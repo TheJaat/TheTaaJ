@@ -7,7 +7,7 @@
 //! (Bernstein's attack, 2005; Osvik, Shamir and Tromer's). Here the
 //! S-box is computed, as the standard defines it: the inverse in
 //! GF(2^8), then an affine map, with every multiplication done the same
-//! way whatever the bits. It is slow - some hundred times a table's -
+//! way whatever the bits. It is slow - hundreds of operations where a table takes one -
 //! and the CPU's own AES instructions are K181's, once the kernel saves
 //! the vector registers.
 

@@ -4,8 +4,8 @@
 //! A secret key is a 32-byte seed. Its SHA-512 gives the scalar `a`
 //! (clamped as X25519's) and a prefix; the public key is A = a * B. To
 //! sign M: r = SHA-512(prefix || M) mod L - the nonce, from the key and
-//! the message, never from a random generator that could repeat it (as
-//! the PS3's did) - R = r * B, k = SHA-512(R || A || M) mod L, and
+//! the message, never from a random generator: one nonce on two
+//! signatures gives the key away (the PS3's ECDSA nonce never changed) - R = r * B, k = SHA-512(R || A || M) mod L, and
 //! S = r + k * a mod L. The signature is R || S. To verify, S * B must
 //! equal R + k * A.
 //!
@@ -38,8 +38,7 @@ fn d() -> Fe {
 
 /// sqrt(-1) = 2^((p - 1) / 4).
 fn sqrt_minus_one() -> Fe {
-    // 2^((p-1)/4) = 2 * 2^((p-5)/8 * 2)... computed as the RFC's way:
-    // the x with x^2 = -1 is 2^((p-1)/4); (p-1)/4 = 2 * (p-5)/8 + 1.
+    // (p - 1) / 4 = 2 * (p - 5) / 8 + 1.
     let two = Fe::small(2);
     two.pow_p58().square().mul(&two)
 }
@@ -113,11 +112,11 @@ impl Point {
         let v7 = v3.square().mul(&v);
         let mut x = u.mul(&v3).mul(&u.mul(&v7).pow_p58());
         let check = v.mul(&x.square());
-        if check.equals(&u) {
-        } else if check.equals(&u.negate()) {
+        if !check.equals(&u) {
+            if !check.equals(&u.negate()) {
+                return None;
+            }
             x = x.mul(&sqrt_minus_one());
-        } else {
-            return None;
         }
         if x.is_zero() && sign == 1 {
             return None;
