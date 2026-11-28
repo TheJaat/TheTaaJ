@@ -26,7 +26,7 @@ A channel's two ends are each a handle, and one in flight - in a message, not ye
 ## How I checked it
 
 - `boot64-test`, `boot64-uefi-test`, `aarch64-keys-test`: passed, `ps` with its new column. The tables' printing, on a log made to differ: both tables, in order.
-- `make test64`: RESULT.
+- `make test64`: no clean run in three - `boot64-uefi-test` (the lost Enter, bug 1); `aarch64-tcp-test`, `e1000-64-ip-test`, `nvme64-test`; `boot64-test`; none of them in what this step changes. Main itself, checked the same evening (entry 172, in a spare tree, nothing else running): `boot64-test` alone 8 of 8 at entries 165 and 172; `make test64` 2 of 3, the third failing `aarch64-keys-test` with two channels more at the last `ps` than the first (31, then 33) - K75's bug 6, on main. So these failures come with `make test64`'s load and are main's, not this branch's. The next time it fails here, the two tables say whose the channels are.
 
 ## What is still missing
 
