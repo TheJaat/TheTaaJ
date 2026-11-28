@@ -119,7 +119,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | E: LLVM 23 - **paused**: a work-in-progress commit on `llvm-23` in TheTaaJ and TheKernel, to be finished later (what is left is in its commit message) | `llvm-23` |
-| TheJat-VM/files: J55, programs moved into `/bin` (J65 merged, entry 127) | `j55-bin` |
+| TheJat-VM is unavailable (2026-11-28): its lanes run from TheJat-WSL. TheJat-WSL/files: J55 `/bin` on `j55-bin` (the day's queue merged in, quick checks passed; test64 at night); then J66 `/proc` on `j66-proc` (from `j55-bin`; taken over as work in progress and finished, quick checks passed; test64 at night) | `j55-bin`, `j66-proc` |
 
 ### Now: MaK-WSL
 
@@ -132,7 +132,7 @@ Each machine has its own table and changes only its own, so two machines never e
 
 | Step | Branch |
 |---|---|
-| TheJat-WSL/ci: J92, K187 and the night runner, waiting for the night test; next J93 | `j92-clean-build`, `k187-miri`, `night-test` |
+| TheJat-WSL/ci: its own items done but J95 (the race hunt, by night: 20 of 50 rounds); K84 for `memory` and K60 for `ipc`, with the user's OK | `k84-smep-smap`, `k60-ipc-benchmark` |
 
 ## Where the items are
 
