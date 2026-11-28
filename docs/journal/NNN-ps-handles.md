@@ -21,7 +21,7 @@ A channel's two ends are each a handle, and one in flight - in a message, not ye
 
 ## Bugs
 
-None.
+**1. Not this step's, and not reproduced: an Enter lost while typing.** The first `make test64`: `boot64-uefi-test` - no `[blk] asked to stall`. The shell had been given `disk stall 6write during x` as one line: the Enter typed after `disk stall 6` never arrived (QEMU's `sendkey`, under test64's load), so the stall was never asked for. The same test alone then passed twice. Never seen in the journal before; written down here in case it comes back.
 
 ## How I checked it
 
