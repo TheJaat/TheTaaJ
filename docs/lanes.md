@@ -352,7 +352,6 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools. It is the lane least 
 
 | Item | Wave | Note |
 |---|---|---|
-| K178 | 1 | Differential tests |
 | K179 | 1 | Constant time and wiping, checked |
 | J98 | 2 | A package format |
 | J100 | 2 | Packages built on the host |

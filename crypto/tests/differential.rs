@@ -1,0 +1,266 @@
+//! Differential tests (K178): random inputs to ours and to the audited
+//! libraries (Monocypher, BearSSL) on every run; any difference in an
+//! output, or in what one refuses and the other does not, fails.
+//!
+//! The vectors (vectors.rs) are fixed cases someone chose; these are
+//! cases nobody chose, new each run - lengths, keys, nonces, and changed
+//! tags and signatures that must be refused alike.
+//!
+//! Each run takes a new seed from the clock, and every failure says it:
+//!
+//!   CRYPTO_SEED=1234 cargo test --features c,audited --test differential
+//!
+//! runs that one again. CRYPTO_ROUNDS (default 200) is how many cases
+//! each algorithm gets; Argon2id, which fills memory, a tenth of that.
+#![cfg(feature = "audited")]
+
+use crypto::argon2::Params;
+use crypto::{Audited, Error, Ours, Suite};
+
+/// SplitMix64: small, fast, and the same everywhere for a seed.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    /// A number in `low..=high`.
+    fn between(&mut self, low: usize, high: usize) -> usize {
+        low + (self.next() % (high - low + 1) as u64) as usize
+    }
+    fn bytes(&mut self, length: usize) -> Vec<u8> {
+        (0..length).map(|_| self.next() as u8).collect()
+    }
+    fn array<const N: usize>(&mut self) -> [u8; N] {
+        core::array::from_fn(|_| self.next() as u8)
+    }
+    /// Bytes, `low..=high` of them.
+    fn bytes_between(&mut self, low: usize, high: usize) -> Vec<u8> {
+        let length = self.between(low, high);
+        self.bytes(length)
+    }
+    /// Bytes, as many as `length` picks.
+    fn some(&mut self) -> Vec<u8> {
+        let length = self.length();
+        self.bytes(length)
+    }
+    /// Mostly short lengths, now and then a long one: the edges of
+    /// blocks are where code goes wrong, and they are short.
+    fn length(&mut self) -> usize {
+        match self.next() % 8 {
+            0 => self.between(0, 3000),
+            _ => self.between(0, 300),
+        }
+    }
+}
+
+fn seed() -> u64 {
+    match std::env::var("CRYPTO_SEED") {
+        Ok(text) => text.parse().expect("CRYPTO_SEED is a number"),
+        Err(_) => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64),
+    }
+}
+
+fn rounds() -> usize {
+    std::env::var("CRYPTO_ROUNDS").ok().and_then(|text| text.parse().ok()).unwrap_or(200)
+}
+
+/// Runs `case` for `rounds` cases from a new seed; a difference names
+/// the seed and the case, to run again.
+fn differential(what: &str, rounds: usize, mut case: impl FnMut(&mut Random) -> Result<(), String>) {
+    let seed = seed();
+    let mut random = Random(seed);
+    for n in 0..rounds {
+        if let Err(difference) = case(&mut random) {
+            panic!("{what}: ours and the audited libraries differ, case {n} of seed {seed} (CRYPTO_SEED={seed} to run it again): {difference}");
+        }
+    }
+}
+
+fn same<T: PartialEq + std::fmt::Debug>(what: &str, ours: T, audited: T) -> Result<(), String> {
+    if ours == audited {
+        Ok(())
+    } else {
+        Err(format!("{what}: ours {ours:?}, audited {audited:?}"))
+    }
+}
+
+#[test]
+fn hashes_and_macs() {
+    differential("hashes and MACs", rounds(), |r| {
+        let data = r.some();
+        let key = r.bytes_between(0, 200);
+        same("SHA-256", Ours::sha256(&data), Audited::sha256(&data))?;
+        same("SHA-512", Ours::sha512(&data).to_vec(), Audited::sha512(&data).to_vec())?;
+        same("HMAC-SHA-256", Ours::hmac_sha256(&key, &data), Audited::hmac_sha256(&key, &data))?;
+        same("HMAC-SHA-512", Ours::hmac_sha512(&key, &data).to_vec(), Audited::hmac_sha512(&key, &data).to_vec())?;
+        // BLAKE2b: any output length and key, the out-of-range ones too.
+        let (out, key_length) = (r.between(0, 66), r.between(0, 66));
+        let key = r.bytes(key_length);
+        let (mut a, mut b) = (vec![0u8; out], vec![0u8; out]);
+        let (ra, rb) = (Ours::blake2b(&mut a, &key, &data), Audited::blake2b(&mut b, &key, &data));
+        same(&format!("BLAKE2b, {out} bytes out, a key of {key_length}"), (ra, a), (rb, b))
+    });
+}
+
+#[test]
+fn hkdf() {
+    differential("HKDF", rounds(), |r| {
+        let (salt, ikm, info) = (r.bytes_between(0, 100), r.bytes_between(0, 100), r.bytes_between(0, 100));
+        // Up to a little past the most each may give (255 outputs).
+        let size = if r.next() % 10 == 0 { r.between(255 * 32 - 2, 255 * 64 + 2) } else { r.between(0, 300) };
+        let (mut a, mut b) = (vec![0u8; size], vec![0u8; size]);
+        let (ra, rb) = (Ours::hkdf_sha256(&salt, &ikm, &info, &mut a), Audited::hkdf_sha256(&salt, &ikm, &info, &mut b));
+        same(&format!("HKDF-SHA-256, {size} bytes"), (ra, &a), (rb, &b))?;
+        let (ra, rb) = (Ours::hkdf_sha512(&salt, &ikm, &info, &mut a), Audited::hkdf_sha512(&salt, &ikm, &info, &mut b));
+        same(&format!("HKDF-SHA-512, {size} bytes"), (ra, &a), (rb, &b))
+    });
+}
+
+/// A copy of `tag` or `data` with one bit changed - or none, a third of
+/// the time: then both must open it.
+fn maybe_change(r: &mut Random, tag: &mut [u8; 16], data: &mut [u8]) -> bool {
+    match r.next() % 3 {
+        0 => {
+            let bit = r.between(0, 127);
+            tag[bit / 8] ^= 1 << (bit % 8);
+            true
+        }
+        1 if !data.is_empty() => {
+            let bit = r.between(0, data.len() * 8 - 1);
+            data[bit / 8] ^= 1 << (bit % 8);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn chacha20_poly1305() {
+    differential("ChaCha20-Poly1305", rounds(), |r| {
+        let (key, nonce) = (r.array::<32>(), r.array::<12>());
+        let (aad, message) = (r.bytes_between(0, 80), r.some());
+        let (mut a, mut b) = (message.clone(), message.clone());
+        let (ta, tb) = (Ours::chacha20poly1305_seal(&key, &nonce, &aad, &mut a), Audited::chacha20poly1305_seal(&key, &nonce, &aad, &mut b));
+        same("seal", (&a, ta), (&b, tb))?;
+        let mut tag = ta;
+        let changed = maybe_change(r, &mut tag, &mut a);
+        let mut b = a.clone();
+        let (ra, rb) = (Ours::chacha20poly1305_open(&key, &nonce, &aad, &mut a, &tag), Audited::chacha20poly1305_open(&key, &nonce, &aad, &mut b, &tag));
+        same(&format!("open, {}", if changed { "changed" } else { "as sealed" }), (ra, &a), (rb, &b))
+    });
+}
+
+#[test]
+fn aes_gcm() {
+    differential("AES-GCM", rounds(), |r| {
+        // Mostly good keys and nonces, sometimes bad ones.
+        let key_length = [16, 24, 32, 16, 24, 32, 0, 20][r.between(0, 7)];
+        let key = r.bytes(key_length);
+        let nonce_length = if r.next() % 4 == 0 { r.between(0, 40) } else { 12 };
+        let nonce = r.bytes(nonce_length);
+        let (aad, message) = (r.bytes_between(0, 80), r.some());
+        let (mut a, mut b) = (message.clone(), message.clone());
+        let (ta, tb) = (Ours::aes_gcm_seal(&key, &nonce, &aad, &mut a), Audited::aes_gcm_seal(&key, &nonce, &aad, &mut b));
+        same(&format!("seal, a key of {} and a nonce of {}", key.len(), nonce.len()), (&a, ta), (&b, tb))?;
+        let Ok(mut tag) = ta else { return Ok(()) };
+        let changed = maybe_change(r, &mut tag, &mut a);
+        let mut b = a.clone();
+        let (ra, rb) = (Ours::aes_gcm_open(&key, &nonce, &aad, &mut a, &tag), Audited::aes_gcm_open(&key, &nonce, &aad, &mut b, &tag));
+        same(&format!("open, {}, a nonce of {}", if changed { "changed" } else { "as sealed" }, nonce.len()), (ra, &a), (rb, &b))
+    });
+}
+
+#[test]
+fn x25519() {
+    differential("X25519", rounds(), |r| {
+        let (scalar, point) = (r.array::<32>(), r.array::<32>());
+        same("public", Ours::x25519_public(&scalar), Audited::x25519_public(&scalar))?;
+        // Any 32 bytes as a point: off the curve, above p, the top bit.
+        same("the RFC's function", Ours::x25519(&scalar, &point), Audited::x25519(&scalar, &point))
+    });
+}
+
+/// L, the group's order, little-endian: S + L is the malleable twin.
+const L: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+];
+
+#[test]
+fn ed25519() {
+    differential("Ed25519", rounds(), |r| {
+        let (seed, message) = (r.array::<32>(), r.bytes_between(0, 300));
+        let public = Ours::ed25519_public(&seed);
+        same("public", public, Audited::ed25519_public(&seed))?;
+        let signature = Ours::ed25519_sign(&seed, &message);
+        same("sign", signature.to_vec(), Audited::ed25519_sign(&seed, &message).to_vec())?;
+        // Verify it as signed, or changed in one of five ways.
+        let (mut signature, mut message, mut public) = (signature, message, public);
+        let how = match r.next() % 6 {
+            0 => "as signed",
+            1 => {
+                let bit = r.between(0, 511);
+                signature[bit / 8] ^= 1 << (bit % 8);
+                "a bit of the signature changed"
+            }
+            2 => {
+                // S + L: the same S mod L, which a strict verifier refuses.
+                let mut carry = 0u16;
+                for (s, l) in signature[32..].iter_mut().zip(L) {
+                    let sum = u16::from(*s) + u16::from(l) + carry;
+                    *s = sum as u8;
+                    carry = sum >> 8;
+                }
+                "S + L"
+            }
+            3 => {
+                message.push(r.next() as u8);
+                "another message"
+            }
+            4 => {
+                public = r.array::<32>();
+                "any 32 bytes as the key"
+            }
+            _ => {
+                signature = core::array::from_fn(|_| r.next() as u8);
+                "any 64 bytes as the signature"
+            }
+        };
+        // Accepted or refused, the same; why may differ - ours says
+        // BadKey for a key that is no point, Monocypher only "no".
+        same(how, Ours::ed25519_verify(&public, &message, &signature).is_ok(), Audited::ed25519_verify(&public, &message, &signature).is_ok())
+    });
+}
+
+#[test]
+fn argon2id() {
+    differential("Argon2id", (rounds() / 10).max(1), |r| {
+        let lanes = r.between(1, 4) as u32;
+        // Now and then too little memory, a salt too short or a tag too
+        // short: both must refuse those alike.
+        let memory = if r.next() % 8 == 0 { 8 * lanes - 1 } else { 8 * lanes + r.between(0, 64) as u32 };
+        let params = Params { passes: r.between(1, 3) as u32, memory, lanes };
+        let password = r.bytes_between(0, 40);
+        let salt_length = if r.next() % 8 == 0 { 7 } else { r.between(8, 32) };
+        let salt = r.bytes(salt_length);
+        let (secret, ad) = (r.bytes_between(0, 16), r.bytes_between(0, 16));
+        let out = if r.next() % 8 == 0 { 3 } else { r.between(4, 100) };
+        let (mut a, mut b) = (vec![0u8; out], vec![0u8; out]);
+        let ra = Ours::argon2id(params, &password, &salt, &secret, &ad, &mut a);
+        let rb = Audited::argon2id(params, &password, &salt, &secret, &ad, &mut b);
+        same(&format!("{params:?}, a salt of {}, {out} bytes out", salt.len()), (ra, &a), (rb, &b))
+    });
+}
+
+#[test]
+fn the_seed_replays() {
+    // The same seed gives the same cases: what CRYPTO_SEED relies on.
+    let (mut a, mut b) = (Random(42), Random(42));
+    assert_eq!(a.bytes(100), b.bytes(100));
+    assert_ne!(Random(1).next(), Random(2).next());
+    let _ = Error::Length;
+}

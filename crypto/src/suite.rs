@@ -52,6 +52,8 @@ pub trait Suite {
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32];
     fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64];
+    /// Forged, or BadKey for a key that is no point - ours; the audited
+    /// libraries say Forged for both (Monocypher's check says only no).
     fn ed25519_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), Error>;
     fn argon2id(params: Params, password: &[u8], salt: &[u8], secret: &[u8], ad: &[u8], out: &mut [u8]) -> Result<(), Error>;
 }
