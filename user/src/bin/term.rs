@@ -8,24 +8,30 @@
 //! a new terminal, which finds the text as it was (init keeps it).
 //!
 //! Startup handles, from init:
-//!   1  the link to the window server (send and receive). On it come
-//!      INFO - the screen's description, from init, sent to each new
-//!      terminal - then TEXT and CRASH_TERMINAL, which the display
-//!      passes on, in order, from the shell (abi::display). The
-//!      terminal's window is opened on it: a window opened there is the
-//!      terminal's, put where the terminal goes and with no close box.
+//!   1  the link to the window server (send). The terminal's window is
+//!      opened on it: a window opened there is the terminal's, put where
+//!      the terminal goes and with no close box. And what the shell asks
+//!      of the display goes on along it (below).
 //!   2  the shell's keys (send): the bytes the keys make while the
 //!      terminal has the focus (`Event::Key`, made by the display from
 //!      the keyboards' key codes in the layout chosen there, K116)
-//!   3  memory init keeps for the text, if it had some
+//!   3  the terminal's own channel (receive, K44): the shell's screen.
+//!      INFO first - the screen's description, from init, sent to each
+//!      new terminal - then the display messages (abi::display) of the
+//!      shell and of every program it gives the screen to: TEXT, drawn
+//!      here; SIZE, answered here; CRASH_TERMINAL, a test; and those for
+//!      the display (STALL, BENCH, KEYS, LAYOUT), passed on to it along
+//!      the link, in order.
+//!   4  memory init keeps for the text, if it had some
 //!
 //! The size of the window and of the cells comes from the screen's size
 //! alone (`gui::terminal::place`), which the display works out the same
 //! way to know where to put it.
 //!
-//! What is not here yet (K44): the shell's text still comes through the
-//! display - one more hop - and the keys go to the one shell init
-//! started. Pseudo-terminals will give each terminal its own.
+//! What is not here yet: the line being typed is the shell's to edit
+//! and echo, not the terminal's, so a program cannot ask for raw keys
+//! (K?-line-discipline, for termios); and there is one terminal, for the
+//! one shell init started (K?-more-terminals).
 
 #![no_std]
 #![no_main]
@@ -167,7 +173,7 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, grid: &Grid, sho
 }
 
 fn main() -> i64 {
-    let (Some(link), Some(shell_keys)) = (taaj::startup_handle(0), taaj::startup_handle(1)) else {
+    let (Some(link), Some(shell_keys), Some(text)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[term] started without its handles");
         return 1;
     };
@@ -178,7 +184,7 @@ fn main() -> i64 {
     let early = unsafe { (&raw mut EARLY).as_mut() }.expect("a static is never null");
     let mut early_length = 0;
     let fb = loop {
-        match receive(link, &mut message) {
+        match receive(text, &mut message) {
             Ok(n) if n > 0 && message[0] == abi::display::INFO => match FramebufferInfo::from_bytes(&message[1..n]) {
                 Some(fb) => break fb,
                 None => return 2,
@@ -202,7 +208,7 @@ fn main() -> i64 {
     // memory is init's, and is still there when this process is not -
     // so a terminal that replaces one that crashed finds the text as it
     // was, and shows it again.
-    let kept = taaj::startup_handle(2)
+    let kept = taaj::startup_handle(3)
         .filter(|&memory| taaj::memory_size(memory).is_ok_and(|size| size >= core::mem::size_of::<Grid>() as u64))
         .and_then(|memory| taaj::memory_map(memory, true).ok());
     let grid: &mut Grid = match kept {
@@ -233,31 +239,59 @@ fn main() -> i64 {
     }
 
     loop {
-        if taaj::object_wait(&[link, window.handle()]).is_err() {
+        if taaj::object_wait(&[text, window.handle()]).is_err() {
             return 5;
         }
         // Everything already waiting, up to BATCH, before any drawing.
         let mut taken = 0;
         let mut lost = false;
+        // Printable characters taken in this batch: told to the display
+        // before the damage that draws them (`Request::Wrote`).
+        let mut wrote = 0u32;
         while taken < BATCH {
-            let Ok(Some(ready)) = taaj::poll(&[link, window.handle()]) else { break };
+            let Ok(Some(ready)) = taaj::poll(&[text, window.handle()]) else { break };
             taken += 1;
             if ready == 0 {
-                let n = match receive(link, &mut message) {
-                    Ok(n) => n,
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                let (n, given) = match taaj::receive(text, &mut message, &mut handles) {
+                    Ok(received) => received,
                     Err(_) => return 5,
                 };
-                if n > 0 && message[0] == abi::display::TEXT {
-                    grid.write_all(&message[1..n], &mut |_| {});
-                }
-                if n == 1 && message[0] == abi::display::CRASH_TERMINAL {
+                let (handles, message) = (&handles[..given], &message[..n]);
+                match message {
+                    [abi::display::TEXT, bytes @ ..] => {
+                        grid.write_all(bytes, &mut |_| {});
+                        wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
+                    }
+                    // How big this terminal is (K44): to the channel that
+                    // came with the question.
+                    [abi::display::SIZE] => {
+                        if let [answer_to] = *handles {
+                            let answer = abi::display::size_answer(place.columns as u16, place.rows as u16);
+                            let _ = taaj::send(answer_to, &answer, &[]);
+                        }
+                    }
                     // The test of a terminal that crashes (K115): a
                     // panic, as a bug would end it.
-                    println!("[term] asked to crash");
-                    panic!("the terminal was asked to crash (a test)");
+                    [abi::display::CRASH_TERMINAL] => {
+                        println!("[term] asked to crash");
+                        panic!("the terminal was asked to crash (a test)");
+                    }
+                    // INFO again: a screen does not change size while
+                    // running; nothing to do.
+                    [abi::display::INFO, ..] | [] => {}
+                    // The rest is the display's - the shell asks it
+                    // through its screen, which is this terminal now
+                    // (K44): on, along the link. A display that is not
+                    // taking them loses them; they are tests and
+                    // measurements, not text.
+                    _ => {
+                        let _ = taaj::send(link, message, &[]);
+                    }
                 }
-                // INFO again: a screen does not change size while
-                // running; nothing to do.
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
             } else {
                 match receive(window.handle(), &mut message) {
                     Ok(n) => {
@@ -289,6 +323,9 @@ fn main() -> i64 {
         }
         let changed = sync(&mut window.surface(), &place, &colours, grid, shown);
         if !changed.is_empty() {
+            if wrote > 0 {
+                window.wrote(wrote);
+            }
             window.damage(changed);
         }
     }

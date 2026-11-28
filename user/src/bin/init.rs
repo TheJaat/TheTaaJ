@@ -522,13 +522,23 @@ fn main() -> i64 {
     // blank.
     let screen_text = taaj::memory_create(abi::display::KEPT_SIZE).unwrap_or(0);
     // The link between the display and the terminal (K115): the
-    // terminal opens its window on it, the display passes the shell's
-    // text on along it, and init tells each new terminal what the
-    // screen is on it (sending on the display's end, which reaches the
-    // terminal's). init keeps both ends: a new display or terminal takes
-    // over the same queue - text the shell sent while the terminal was
-    // being replaced waits there for the new one.
+    // terminal opens its window on it, and passes on to the display what
+    // the shell asks of the screen that is the display's (`display
+    // stall`, `display layout`). init keeps both ends: a new display
+    // takes over the same queue.
     let Ok((term_link_display, term_link_term)) = taaj::channel_create() else { return 2 };
+    // The terminal's own channel (K44): where there is a terminal
+    // program, this is the shell's screen - its text, and every
+    // program's it gives the screen to, goes straight to the terminal.
+    // init tells each new terminal what the screen is on it, first.
+    // init keeps both ends: text sent while the terminal was being
+    // replaced waits there for the new one.
+    let Ok((term_text_tx, term_text_rx)) = taaj::channel_create() else { return 2 };
+    // Whose the shell's screen is: the terminal's where it runs (it does
+    // where the display does), the display channel's reader's otherwise -
+    // the serial port's driver, which is keyboard and screen in one.
+    let has_terminal = framebuffer.is_some() && !serial_terminal;
+    let screen = if has_terminal { term_text_tx } else { display_tx };
     let Ok((requests, shell_requests)) = taaj::channel_create() else { return 2 };
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
@@ -603,7 +613,7 @@ fn main() -> i64 {
         Grant { handle: keys_in, rights: RECEIVE },      // 4
         Grant { handle: fb_memory, rights: READ | WRITE },    // 5
         Grant { handle: display_rx, rights: RECEIVE },   // 6
-        Grant { handle: display_tx, rights: SEND | DELEGABLE }, // 7: text to the screen
+        Grant { handle: screen, rights: SEND | DELEGABLE },     // 7: text to the screen (the terminal's, K44)
         Grant { handle: shell_requests, rights: SEND | RECEIVE }, // 8: requests to init
         Grant { handle: system, rights: 0 },             // 9: looking, not touching
         Grant { handle: files_in, rights: RECEIVE },     // 10: requests, for fs
@@ -653,7 +663,8 @@ fn main() -> i64 {
         Grant { handle: usb_dma, rights: READ | WRITE },      // 47: its DMA memory
         Grant { handle: usb_info_rx, rights: RECEIVE },       // 48: its description, for usb
         Grant { handle: usb_ping_rx, rights: RECEIVE },       // 49: pings, for usb
-        Grant { handle: 0, rights: 0 },                       // 50: not used since K75
+        // 50: the terminal's text, for it (K44); not used from K75 until then
+        Grant { handle: term_text_rx, rights: RECEIVE },
         Grant { handle: tmp_in, rights: RECEIVE },            // 51: requests, for tmp
         Grant { handle: tmp_out, rights: SEND | DELEGABLE },  // 52: requests, to tmp
         Grant { handle: tmp_look_in, rights: RECEIVE },       // 53: read-only requests, for tmp
@@ -783,13 +794,13 @@ fn main() -> i64 {
         // would wait behind the text.
         Service {
             name: "term",
-            // The link, the shell's keys - and its text, kept, if there
-            // was memory for it.
-            grants: if screen_text != 0 { &[33, 41, 24] } else { &[33, 41] },
+            // The link, the shell's keys, its own channel (K44) - and its
+            // text, kept, if there was memory for it.
+            grants: if screen_text != 0 { &[33, 41, 50, 24] } else { &[33, 41, 50] },
             process: 0,
             restarts: [0; MAX_RESTARTS],
             restart_count: 0,
-            given_up: framebuffer.is_none() || serial_terminal,
+            given_up: !has_terminal,
             watch: None,
         },
         Service { name: "fs", grants: &[10, 20, 27], process: 0, restarts: [0; MAX_RESTARTS], restart_count: 0, given_up: false, watch: fs_watch },
@@ -925,11 +936,10 @@ fn main() -> i64 {
         let program = if service.name == "tmp" { "fs" } else { service.name };
         let process = start(launcher, program, &list[..service.grants.len()], 0)?;
         // Each new display, and each new terminal (K115), needs to be
-        // told what it is drawing on: the display on its own channel,
-        // the terminal along its link (from the display's end).
+        // told what it is drawing on, each on its own channel.
         let told = match service.name {
             "display" => Some(display_tx),
-            "term" => Some(term_link_display),
+            "term" => Some(term_text_tx),
             _ => None,
         };
         if let (Some(fb), Some(channel)) = (framebuffer, told) {

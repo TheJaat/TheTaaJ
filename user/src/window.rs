@@ -197,6 +197,16 @@ impl Window {
         }
     }
 
+    /// Tells the server the next damage shows `count` new characters of
+    /// text (K44): what a terminal says, for the desktop benchmark's key
+    /// to screen. Lost, like damage, if the server's queue is full.
+    pub fn wrote(&self, count: u32) {
+        let mut message = [0u8; 8];
+        if let Some(n) = Request::Wrote(count).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
     pub fn set_title(&self, title: &[u8]) {
         let mut message = [0u8; 64];
         if let Some(n) = Request::Title(title).encode(&mut message) {

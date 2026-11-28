@@ -137,7 +137,7 @@ const EDIT_PROGRAMS: &[&str] = &["edit"];
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
 const OWN_COMMANDS: &[&str] =
-    &["help", "echo", "cd", "pwd", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "source", "poweroff", "reboot"];
+    &["help", "echo", "cd", "pwd", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "source", "poweroff", "reboot", "stty"];
 /// The largest script `source` reads.
 const SCRIPT_MAX: u64 = 64 * 1024;
 /// How deep scripts may run scripts: deep enough for any real use, and
@@ -878,6 +878,7 @@ impl Shell {
                   \x20              job N, wait waits for them all\n\
                   \x20 cd [DIR], pwd    go to DIR (to the root); say where this is\n\
                   \x20 time COMMAND     run COMMAND, and say how long it took\n\
+                  \x20 stty size        the terminal's rows and columns\n\
                   \x20 source FILE      run FILE's lines as commands; stop at one that fails\n\
                   \x20 run NAME ARGS    run a program: a file, or hello, peek (Ctrl+C stops it)\n\
                   \x20 NAME ARGS    the same, for a file in the root (./NAME, or a\n\
@@ -916,6 +917,10 @@ impl Shell {
             "pwd" => say!(self, "{}\n", path::display(&self.directory.borrow())),
             "clear" => self.screen_only(b"\x0c"),
             "uptime" => self.uptime(),
+            "stty" => match arguments {
+                [word] if word == "size" => self.terminal_size(),
+                _ => self.write(b"usage: stty size\n"),
+            },
             "mem" => self.mem(),
             "ps" => self.ps(),
             "jobs" => self.list_jobs(),
@@ -1093,6 +1098,38 @@ impl Shell {
                 self.write(b"no system handle: this shell may not look\n");
                 None
             }
+        }
+    }
+
+    /// `stty size` (K44): the terminal's rows and columns, as Unix's
+    /// prints them - asked of the terminal, which is the shell's screen:
+    /// `term` where there is a display, the serial port's driver where
+    /// there is not.
+    fn terminal_size(&self) {
+        let Some(screen) = self.screen else {
+            self.write(b"stty: there is no terminal\n");
+            return;
+        };
+        let Ok((answer_to, answers)) = taaj::channel_create() else {
+            self.write(b"stty: no channel for the answer\n");
+            return;
+        };
+        if taaj::send(screen, &[abi::display::SIZE], &[answer_to]).is_err() {
+            let _ = taaj::close(answer_to);
+            let _ = taaj::close(answers);
+            self.write(b"stty: the terminal cannot be asked\n");
+            return;
+        }
+        let mut answer = [0u8; abi::display::SIZE_ANSWER];
+        // A second: a terminal being started again answers once it runs.
+        let size = match taaj::receive_until(answers, &mut answer, &mut [], taaj::ticks() + 100) {
+            Ok((n, _)) => abi::display::size_of_answer(&answer[..n]),
+            Err(_) => None,
+        };
+        let _ = taaj::close(answers);
+        match size {
+            Some((columns, rows)) => say!(self, "{rows} {columns}\n"),
+            None => self.write(b"stty: the terminal did not say how big it is\n"),
         }
     }
 

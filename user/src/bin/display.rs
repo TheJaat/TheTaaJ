@@ -4,17 +4,18 @@
 //! Startup handles, from init:
 //!   1  the framebuffer's memory object (READ and WRITE)
 //!   2  a channel of display messages (abi::display): first INFO - the
-//!      framebuffer's description - then TEXT from whoever was given
-//!      the sending end (the shell), and POINTER from the drivers of
-//!      the mouse or tablet
+//!      framebuffer's description - then POINTER and KEY from the
+//!      drivers of the keyboards, the mouse or the tablet
 //!   3  pings from init (abi::PING)
 //!   4  the keyboard drivers' bytes: read and dropped - the display makes
 //!      the terminal's bytes itself, from the keys (K116); the drivers'
 //!      are for the serial terminal, where there is no display
 //!   5  the window server's channel (the registry's "windows"): OPEN
 //!      requests from programs (gui::protocol)
-//!   6  the link to the terminal (`term`, K115): the terminal's OPEN
-//!      comes on it, and the shell's TEXT goes on along it
+//!   6  the link from the terminal (`term`, K115): the terminal's OPEN
+//!      comes on it, and what the shell asks of the display (STALL,
+//!      BENCH, KEYS, LAYOUT), which the terminal passes on (K44): the
+//!      shell's screen is the terminal's own channel
 //!
 //! What is on the screen, bottom to top: the desktop (the amber band
 //! with the system's name, and the navy-to-teal gradient), then the
@@ -24,10 +25,8 @@
 //! text console is a program of its own (`term`), so a crash in it
 //! closes one window and leaves the screen. Its window is the one
 //! opened on the link: put where the terminal goes (`gui::terminal`),
-//! below the band, with no close box. The text the shell sends here is
-//! passed on to it in order (`Server::relay`): the shell and the
-//! programs still write to "display" (K44 will give the terminal its
-//! own pseudo-terminal).
+//! below the band, with no close box. The shell's text, and every
+//! program's, goes straight to the terminal (K44): none comes here.
 //!
 //! The screen is *composed*: a damaged rectangle is drawn again, bottom
 //! to top, into a buffer the size of the screen (the back buffer), and
@@ -44,12 +43,6 @@
 //!     click that belongs to a program.
 //!   - Keys go to the window with the focus: to the shell while that is
 //!     the terminal, to the program as KEY events otherwise.
-//!   - Text from the shell goes on to the terminal, which draws it.
-//!     When the terminal is behind - its queue full - the text waits
-//!     here, and nothing more is taken from the shell's channel until
-//!     it has gone: the shell is slowed, not the text lost. A terminal
-//!     that takes nothing for a second (it is gone, and not yet back)
-//!     loses text instead of stopping every program that prints.
 //!
 //! The desktop benchmark (K114) is measured here, where the screen is
 //! drawn: `display bench` times one composition of the whole screen and
@@ -87,13 +80,11 @@ taaj::program!(main);
 /// to the monitor.
 ///
 /// Since K115 the terminal (`term`) draws the echo, in its own process:
-/// the key goes there, on to the shell, the echo comes back here and on
-/// to the terminal, which draws it and reports the damage. So an echo
-/// counts as on the screen at the end of the first composition that
-/// holds damage the terminal reported in a later batch than the one
-/// that passed the echo on - damage from the same batch may be from
-/// text before it. That costs at most one batch more than the truth,
-/// never less.
+/// the key goes there and on to the shell, whose echo goes straight to
+/// the terminal (K44), which draws it. Before the damage that shows new
+/// text it says how many characters it wrote (`Request::Wrote`): those
+/// are the echoes, on the screen at the end of the composition that
+/// holds that damage.
 struct KeyTimes {
     /// How many keys this measurement takes; 0 when none is running.
     wanted: usize,
@@ -101,11 +92,8 @@ struct KeyTimes {
     /// oldest first.
     arrived: [u64; KEYS_WAITING],
     waiting: usize,
-    /// Echoes passed on to the terminal in earlier batches: drawn by the
-    /// terminal's next damage.
+    /// Echoes the terminal said it wrote, not yet on the screen.
     echoed: usize,
-    /// Echoes passed on in this batch.
-    relayed: usize,
     /// How long each measured key took, in ns.
     took: [u64; abi::display::KEYS_MAX as usize],
     done: usize,
@@ -116,7 +104,7 @@ const KEYS_WAITING: usize = 64;
 
 impl KeyTimes {
     const fn new() -> KeyTimes {
-        KeyTimes { wanted: 0, arrived: [0; KEYS_WAITING], waiting: 0, echoed: 0, relayed: 0, took: [0; abi::display::KEYS_MAX as usize], done: 0 }
+        KeyTimes { wanted: 0, arrived: [0; KEYS_WAITING], waiting: 0, echoed: 0, took: [0; abi::display::KEYS_MAX as usize], done: 0 }
     }
 
     fn start(&mut self, count: u32) {
@@ -139,24 +127,21 @@ impl KeyTimes {
         }
     }
 
-    /// Text from the shell, passed on to the terminal.
-    fn text(&mut self, bytes: &[u8]) {
+    /// The terminal wrote `count` characters, its next damage draws.
+    fn wrote(&mut self, count: u32) {
         if self.waiting > 0 {
-            self.relayed += bytes.iter().filter(|&&b| printable(b)).count();
+            self.echoed += count as usize;
         }
     }
 
     /// A batch's composition has just ended. If it held the terminal's
-    /// damage (`drawn`), the echoes passed on in earlier batches are on
-    /// the screen; this batch's are counted from the next one.
+    /// damage (`drawn`), what the terminal said it wrote is on the screen.
     fn shown(&mut self, drawn: bool) {
-        let relayed = core::mem::take(&mut self.relayed);
         if !drawn {
-            self.echoed += relayed;
             return;
         }
         if self.echoed == 0 || self.waiting == 0 {
-            self.echoed = relayed;
+            self.echoed = 0;
             return;
         }
         let now = taaj::monotonic_ns();
@@ -167,7 +152,7 @@ impl KeyTimes {
         }
         self.arrived.copy_within(ended..self.waiting, 0);
         self.waiting -= ended;
-        self.echoed = relayed;
+        self.echoed = 0;
         if self.done == self.wanted {
             let took = &mut self.took[..self.done];
             took.sort_unstable();
@@ -341,24 +326,8 @@ impl Mouse {
     }
 }
 
-/// A message for the terminal that did not fit in its queue: kept, and
-/// tried again, before anything more is taken from the shell.
-struct Waiting {
-    message: [u8; abi::MESSAGE_MAX as usize],
-    length: usize,
-    /// When it was first tried, in ticks; 0 when nothing waits.
-    since: u64,
-    /// The terminal took nothing for PATIENCE: from then on its text is
-    /// dropped at once, until it takes some again.
-    stalled: bool,
-}
-
 /// Bytes of keys kept for a terminal not yet there (`Server::early_keys`).
 const EARLY_KEYS: usize = 256;
-
-/// Ticks a message waits for the terminal before it is dropped: as
-/// long as a program waits for the display (`taaj::write_to_display`).
-const PATIENCE: u64 = 100;
 
 /// Everything the server keeps.
 struct Server {
@@ -372,11 +341,6 @@ struct Server {
     terminal: Option<Id>,
     /// Where the terminal is (`gui::terminal`): its window goes there.
     terminal_at: (i32, i32),
-    /// The link to the terminal: its OPEN comes on it, the shell's text
-    /// goes on along it.
-    link: Handle,
-    /// Text the terminal had no room for yet (`relay`).
-    waiting: Waiting,
     /// The terminal reported damage in this batch: what it drew is in
     /// this batch's composition (the key-to-screen timing's cue).
     terminal_drew: bool,
@@ -648,6 +612,11 @@ impl Server {
                     self.terminal_drew = true;
                 }
             }
+            Some(Request::Wrote(count)) => {
+                if self.terminal == Some(id) {
+                    self.key_times.wrote(count);
+                }
+            }
             Some(Request::Title(title)) => {
                 if let Some(bar) = self.desktop.set_title(id, title) {
                     self.damage.add(bar);
@@ -670,54 +639,6 @@ impl Server {
         }
         let response = self.desktop.close(client.id);
         self.apply(response);
-    }
-
-    /// Passes a message from the shell (TEXT, CRASH_TERMINAL) on to the
-    /// terminal, along the link (K115). False if the terminal had no
-    /// room: the message waits in `self.waiting`, and nothing more is
-    /// taken from the shell's channel until `retry` has sent it - so the
-    /// text stays in order, and the shell waits, as it waited for a busy
-    /// display before.
-    fn relay(&mut self, message: &[u8]) -> bool {
-        match taaj::send(self.link, message, &[]) {
-            Ok(()) => {
-                self.waiting.stalled = false;
-                true
-            }
-            Err(Error::QueueFull) if !self.waiting.stalled => {
-                self.waiting.message[..message.len()].copy_from_slice(message);
-                self.waiting.length = message.len();
-                self.waiting.since = taaj::ticks().max(1);
-                false
-            }
-            // A terminal that has taken nothing for a while: dropped at
-            // once, until it takes something again.
-            Err(_) => true,
-        }
-    }
-
-    /// The waiting message, tried again; true once nothing waits. After
-    /// PATIENCE it is dropped: a terminal that is gone for good must not
-    /// stop the shell, and every program that prints, for good.
-    fn retry(&mut self) -> bool {
-        if self.waiting.since == 0 {
-            return true;
-        }
-        let length = self.waiting.length;
-        match taaj::send(self.link, &self.waiting.message[..length], &[]) {
-            Err(Error::QueueFull) if taaj::ticks() - self.waiting.since < PATIENCE => false,
-            Err(Error::QueueFull) => {
-                println!("[display] the terminal took no text for {} s: its text is dropped until it takes some", PATIENCE / 100);
-                self.waiting.stalled = true;
-                self.waiting.since = 0;
-                true
-            }
-            _ => {
-                self.waiting.stalled = false;
-                self.waiting.since = 0;
-                true
-            }
-        }
     }
 
     /// Everything damaged, to the screen.
@@ -916,8 +837,6 @@ fn main() -> i64 {
         clients: [const { None }; WINDOWS_MAX],
         terminal: None,
         terminal_at,
-        link,
-        waiting: Waiting { message: [0; abi::MESSAGE_MAX as usize], length: 0, since: 0, stalled: false },
         terminal_drew: false,
         early_keys: [0; EARLY_KEYS],
         early_length: 0,
@@ -956,9 +875,6 @@ fn main() -> i64 {
                 pings = None;
             }
         }
-        // Text the terminal had no room for: before anything more from
-        // the shell's channel.
-        let waiting = !server.retry();
         let mut waited = [0 as Handle; FIXED + WINDOWS_MAX];
         let mut from = [From::Messages; FIXED + WINDOWS_MAX];
         let mut count = 0;
@@ -967,11 +883,7 @@ fn main() -> i64 {
             from[count] = what;
             count += 1;
         };
-        // The shell's channel not while text waits for the terminal: its
-        // next message may be more text.
-        if !waiting {
-            wait_on(messages, From::Messages);
-        }
+        wait_on(messages, From::Messages);
         wait_on(keys_in, From::KeysIn);
         wait_on(windows, From::Windows);
         wait_on(link, From::Link);
@@ -984,14 +896,8 @@ fn main() -> i64 {
             }
         }
         let waited = &waited[..count];
-        // Until something comes - or a held key's next repeat (K116), or
-        // the next tick, to try the waiting text again.
-        let deadline = match (server.keyboard.next(), waiting) {
-            (Some(at), true) => Some(at.min(taaj::ticks() + 1)),
-            (None, true) => Some(taaj::ticks() + 1),
-            (at, false) => at,
-        };
-        match deadline {
+        // Until something comes - or a held key's next repeat (K116).
+        match server.keyboard.next() {
             Some(at) => {
                 if taaj::object_wait_until(waited, at).is_err() {
                     return 5;
@@ -1006,9 +912,7 @@ fn main() -> i64 {
         }
         // Everything already waiting, up to BATCH, before any drawing.
         let mut taken = 0;
-        let mut stall = 0;
-        let mut moved = false;
-        let mut bench = false;
+        let mut batch = Batch::default();
         while taken < BATCH {
             let Ok(Some(ready)) = taaj::poll(waited) else { break };
             taken += 1;
@@ -1019,44 +923,7 @@ fn main() -> i64 {
                         Err(Error::PeerClosed) => return 0,
                         Err(_) => return 5,
                     };
-                    if n > 0 && message[0] == abi::display::TEXT {
-                        server.key_times.text(&message[1..n]);
-                    }
-                    // The shell's text and its test of a crashing
-                    // terminal: on to the terminal, in order. If it has
-                    // no room, nothing more from this channel until it has.
-                    let for_terminal = (n > 0 && message[0] == abi::display::TEXT) || (n == 1 && message[0] == abi::display::CRASH_TERMINAL);
-                    if for_terminal && !server.relay(&message[..n]) {
-                        break;
-                    }
-                    if let Some(report) = Report::from_message(&message[..n]) {
-                        mouse.take(report, fb.width, fb.height);
-                        moved = true;
-                        let response = server.desktop.pointer(mouse.x, mouse.y, mouse.buttons);
-                        server.apply(response);
-                        if report.wheel != 0 {
-                            server.wheel(mouse.x, mouse.y, report.wheel);
-                        }
-                    }
-                    if n == 9 && message[0] == abi::display::STALL {
-                        let mut ticks = [0u8; 8];
-                        ticks.copy_from_slice(&message[1..9]);
-                        stall = u64::from_le_bytes(ticks).min(abi::STALL_MAX);
-                    }
-                    if n == abi::display::KEY_SIZE && message[0] == abi::display::KEY && message[3] <= 1 {
-                        server.key_code(u16::from_le_bytes([message[1], message[2]]), message[3] == 1, taaj::ticks());
-                    }
-                    if n > 1 && message[0] == abi::display::LAYOUT {
-                        server.layout(&message[1..n]);
-                    }
-                    if n == 1 && message[0] == abi::display::BENCH {
-                        bench = true;
-                    }
-                    if n == 5 && message[0] == abi::display::KEYS {
-                        let mut count = [0u8; 4];
-                        count.copy_from_slice(&message[1..5]);
-                        server.key_times.start(u32::from_le_bytes(count).min(abi::display::KEYS_MAX));
-                    }
+                    server.take(&message[..n], &mut mouse, &mut batch);
                 }
                 From::KeysIn => {
                     // The drivers' bytes: dropped. The bytes come from the
@@ -1066,11 +933,16 @@ fn main() -> i64 {
                     }
                 }
                 From::Windows | From::Link => {
-                    let channel = if matches!(from[ready], From::Link) { link } else { windows };
+                    let on_link = matches!(from[ready], From::Link);
+                    let channel = if on_link { link } else { windows };
                     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
                     match taaj::receive(channel, &mut message, &mut handles) {
+                        // On the link, a message with no handles is what
+                        // the shell asked of the display, passed on by the
+                        // terminal (K44).
+                        Ok((n, 0)) if on_link => server.take(&message[..n], &mut mouse, &mut batch),
                         Ok((n, given)) => {
-                            server.open(&message[..n], &handles[..given], matches!(from[ready], From::Link));
+                            server.open(&message[..n], &handles[..given], on_link);
                             // A new window: wait again with its channel.
                             break;
                         }
@@ -1092,27 +964,73 @@ fn main() -> i64 {
         // is drawn, back on after.
         let damage = core::mem::take(&mut server.damage);
         let drawn = mouse.arrow.shown().is_some();
-        if !damage.is_empty() || moved {
+        if !damage.is_empty() || batch.moved {
             mouse.arrow.hide(&mut server.screen.surface());
             for rect in damage.rects() {
                 server.compose(*rect);
             }
-            if drawn || moved {
+            if drawn || batch.moved {
                 mouse.arrow.show(&mut server.screen.surface(), mouse.x, mouse.y);
             }
         }
         // What this batch drew is on the screen: keys whose echo the
         // terminal drew have reached it.
         server.key_times.shown(core::mem::take(&mut server.terminal_drew));
-        if bench {
+        if batch.bench {
             server.bench(&mut mouse);
         }
         // The test of a display that has stopped: what was asked for
         // is on the screen, and then nothing is done.
-        if stall > 0 {
-            println!("[display] asked to stall: drawing nothing for {stall} ticks");
-            taaj::sleep(stall);
+        if batch.stall > 0 {
+            println!("[display] asked to stall: drawing nothing for {} ticks", batch.stall);
+            taaj::sleep(batch.stall);
             println!("[display] drawing again");
+        }
+    }
+}
+
+/// What a batch of messages asked for, done once the batch is drawn.
+#[derive(Default)]
+struct Batch {
+    /// Ticks to do nothing for (`display stall`).
+    stall: u64,
+    /// The pointer moved: the arrow is drawn again.
+    moved: bool,
+    /// `display bench`.
+    bench: bool,
+}
+
+impl Server {
+    /// One display message: from the drivers (POINTER, KEY), or what the
+    /// shell asks of the display (STALL, BENCH, KEYS, LAYOUT), which
+    /// comes along the link from the terminal (K44). Text does not come
+    /// here: it goes straight to the terminal.
+    fn take(&mut self, message: &[u8], mouse: &mut Mouse, batch: &mut Batch) {
+        let (width, height) = (self.screen.fb.width, self.screen.fb.height);
+        if let Some(report) = Report::from_message(message) {
+            mouse.take(report, width, height);
+            batch.moved = true;
+            let response = self.desktop.pointer(mouse.x, mouse.y, mouse.buttons);
+            self.apply(response);
+            if report.wheel != 0 {
+                self.wheel(mouse.x, mouse.y, report.wheel);
+            }
+        }
+        match *message {
+            [abi::display::STALL, ..] if message.len() == 9 => {
+                let mut ticks = [0u8; 8];
+                ticks.copy_from_slice(&message[1..9]);
+                batch.stall = u64::from_le_bytes(ticks).min(abi::STALL_MAX);
+            }
+            [abi::display::KEY, low, high, down] if down <= 1 => {
+                self.key_code(u16::from_le_bytes([low, high]), down == 1, taaj::ticks());
+            }
+            [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
+            [abi::display::BENCH] => batch.bench = true,
+            [abi::display::KEYS, a, b, c, d] => {
+                self.key_times.start(u32::from_le_bytes([a, b, c, d]).min(abi::display::KEYS_MAX));
+            }
+            _ => {}
         }
     }
 }

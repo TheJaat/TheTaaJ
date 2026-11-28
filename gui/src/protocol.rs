@@ -217,6 +217,7 @@ impl<'a> Event<'a> {
 // What a program sends on its window's channel.
 const DAMAGE: u8 = 1;
 const TITLE: u8 = 2;
+const WROTE: u8 = 3;
 
 /// What a program asks of the server about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -226,6 +227,12 @@ pub enum Request<'a> {
     Damage(Rect),
     /// A new title.
     Title(&'a [u8]),
+    /// The next damage shows this many new characters of text - what a
+    /// terminal says before the damage that draws them (K44). The
+    /// desktop benchmark's key to screen (K114) counts a key's echo as
+    /// shown when the damage after it is: the terminal draws in a
+    /// process of its own, so only it knows what its damage holds.
+    Wrote(u32),
 }
 
 impl<'a> Request<'a> {
@@ -252,6 +259,10 @@ impl<'a> Request<'a> {
                 writer.byte(TITLE)?;
                 writer.bytes(title)?;
             }
+            Request::Wrote(count) => {
+                writer.byte(WROTE)?;
+                writer.bytes(&count.to_le_bytes())?;
+            }
         }
         Some(writer.length)
     }
@@ -264,6 +275,7 @@ impl<'a> Request<'a> {
                 Some(Request::Damage(Rect::new(i32::from(field(0)), i32::from(field(1)), u32::from(field(2)), u32::from(field(3)))))
             }
             (TITLE, 0..=TITLE_MAX) => Some(Request::Title(rest)),
+            (WROTE, 4) => Some(Request::Wrote(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             _ => None,
         }
     }
@@ -372,7 +384,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b"")] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }

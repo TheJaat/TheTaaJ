@@ -262,7 +262,9 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 
 | Item | Wave | Note |
 |---|---|---|
-| K44 | 1 | Pseudo-terminals: the terminal (`term`, its own program since entry NNN) gets the shell's text straight, not through the display; `libc`'s J85 waits for it |
+| K44 | 1 | Pseudo-terminals: the terminal's own channel and its size done (entry NNN); left: the line discipline in the terminal - raw and cooked, echo (K?-line-discipline), more than one (K?-more-terminals); `libc`'s J85 waits for the line discipline |
+| K?-line-discipline | 1 | The line being typed edited and echoed by the terminal (`term`, and the serial driver), not the shell: raw and cooked modes, echo, Ctrl+C as a signal - termios's ground (`libc`'s J85, `vi`, `less`) |
+| K?-more-terminals | 2 | More than one terminal, each with its own shell (with K40's windows, K121's terminal application) |
 | K?-window-manager | 2 | The window manager and the boot console as programs of their own: K115's rest (entry NNN did the terminal); `gui::desktop` already decides everything, in `display`'s process |
 | K?-replaced-display-keys | 2 | Keys typed while the display is being replaced are lost: a new display throws away what came before its INFO, keys too - on main before entry NNN as well (`echo unseen` in `boot64-test` never ran) |
 | K120 | 1 | Copy and paste (with K41) |
