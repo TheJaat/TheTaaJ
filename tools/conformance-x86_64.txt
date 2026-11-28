@@ -24,7 +24,7 @@ api/libgen api
 api/limits build src/api/limits.c:6:3: error: use of undeclared identifier 'BC_BASE_MAX'
 api/locale build src/api/locale.c:7:3: error: use of undeclared identifier 'locale_t'
 api/main build src/api/main.c:1:13: error: non-void function does not return a value [-Werror,-Wreturn-type]
-api/math build src/api/math.c:23:7: error: use of undeclared identifier 'signgam'
+api/math build src/api/math.c:37:3: error: use of undeclared identifier 'MAXFLOAT'
 api/monetary build src/api/monetary.c:1:10: fatal error: 'monetary.h' file not found
 api/mqueue build src/api/mqueue.c:37:1: error: ISO C requires a translation unit to contain at least one declaration [-Werror,-Wempty-translation-unit]
 api/ndbm api
@@ -156,29 +156,29 @@ math/acos pass
 math/acosf pass
 math/acosh pass
 math/acoshf pass
-math/acoshl build ld.lld: error: undefined symbol: acoshl
-math/acosl build ld.lld: error: undefined symbol: acosl
+math/acoshl pass
+math/acosl pass
 math/asin pass
 math/asinf pass
 math/asinh pass
 math/asinhf pass
-math/asinhl build ld.lld: error: undefined symbol: asinhl
-math/asinl build ld.lld: error: undefined symbol: asinl
+math/asinhl pass
+math/asinl pass
 math/atan pass
 math/atan2 pass
 math/atan2f pass
-math/atan2l build ld.lld: error: undefined symbol: atan2l
+math/atan2l pass
 math/atanf pass
 math/atanh pass
 math/atanhf pass
-math/atanhl build ld.lld: error: undefined symbol: atanhl
-math/atanl build ld.lld: error: undefined symbol: atanl
+math/atanhl pass
+math/atanl pass
 math/cbrt pass
 math/cbrtf pass
-math/cbrtl build ld.lld: error: undefined symbol: cbrtl
+math/cbrtl pass
 math/ceil pass
 math/ceilf pass
-math/ceill build ld.lld: error: undefined symbol: ceill
+math/ceill pass
 math/copysign pass
 math/copysignf pass
 math/copysignl pass
@@ -186,171 +186,171 @@ math/cos pass
 math/cosf pass
 math/cosh pass
 math/coshf pass
-math/coshl build ld.lld: error: undefined symbol: coshl
-math/cosl build ld.lld: error: undefined symbol: cosl
-math/drem build src/math/drem.c:27:7: error: call to undeclared function 'drem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/dremf build src/math/dremf.c:27:7: error: call to undeclared function 'dremf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/erf build ld.lld: error: undefined symbol: erf
-math/erfc build ld.lld: error: undefined symbol: erfc
-math/erfcf build ld.lld: error: undefined symbol: erfcf
-math/erfcl build ld.lld: error: undefined symbol: erfcl
-math/erff build ld.lld: error: undefined symbol: erff
-math/erfl build ld.lld: error: undefined symbol: erfl
+math/coshl pass
+math/cosl pass
+math/drem pass
+math/dremf pass
+math/erf pass
+math/erfc pass
+math/erfcf pass
+math/erfcl pass
+math/erff pass
+math/erfl pass
 math/exp pass
-math/exp10 build src/math/exp10.c:27:7: error: call to undeclared function 'exp10'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/exp10f build src/math/exp10f.c:27:7: error: call to undeclared function 'exp10f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/exp10l build src/math/exp10l.c:33:7: error: call to undeclared function 'exp10l'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/exp10 pass
+math/exp10f pass
+math/exp10l fail 1
 math/exp2 pass
 math/exp2f pass
-math/exp2l build ld.lld: error: undefined symbol: exp2l
+math/exp2l pass
 math/expf pass
-math/expl build ld.lld: error: undefined symbol: expl
+math/expl pass
 math/expm1 pass
 math/expm1f pass
-math/expm1l build ld.lld: error: undefined symbol: expm1l
+math/expm1l pass
 math/fabs pass
 math/fabsf pass
 math/fabsl pass
 math/fdim pass
 math/fdimf pass
-math/fdiml build ld.lld: error: undefined symbol: fdiml
+math/fdiml pass
 math/fenv pass
 math/floor pass
 math/floorf pass
-math/floorl build ld.lld: error: undefined symbol: floorl
+math/floorl pass
 math/fma fail 1
-math/fmaf build ld.lld: error: undefined symbol: fmaf
-math/fmal build ld.lld: error: undefined symbol: fmal
+math/fmaf fail 1
+math/fmal fail 1
 math/fmax pass
 math/fmaxf pass
-math/fmaxl build ld.lld: error: undefined symbol: fmaxl
+math/fmaxl pass
 math/fmin pass
 math/fminf pass
-math/fminl build ld.lld: error: undefined symbol: fminl
+math/fminl pass
 math/fmod pass
 math/fmodf pass
-math/fmodl build ld.lld: error: undefined symbol: fmodl
+math/fmodl pass
 math/fpclassify pass
 math/frexp pass
 math/frexpf pass
-math/frexpl build ld.lld: error: undefined symbol: frexpl
+math/frexpl pass
 math/hypot pass
 math/hypotf pass
-math/hypotl build ld.lld: error: undefined symbol: hypotl
+math/hypotl pass
 math/ilogb pass
 math/ilogbf pass
-math/ilogbl build ld.lld: error: undefined symbol: ilogbl
+math/ilogbl pass
 math/isless pass
-math/j0 build src/math/j0.c:27:7: error: call to undeclared function 'j0'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/j0f build src/math/j0f.c:28:7: error: call to undeclared function 'j0f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/j1 build src/math/j1.c:27:7: error: call to undeclared function 'j1'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/j1f build src/math/j1f.c:28:7: error: call to undeclared function 'j1f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/jn build src/math/jn.c:26:7: error: call to undeclared function 'jn'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/jnf build src/math/jnf.c:27:7: error: call to undeclared function 'jnf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/j0 pass
+math/j0f pass
+math/j1 pass
+math/j1f pass
+math/jn pass
+math/jnf pass
 math/ldexp pass
 math/ldexpf pass
 math/ldexpl pass
-math/lgamma build src/math/lgamma.c:29:8: error: use of undeclared identifier 'signgam'
-math/lgamma_r build src/math/lgamma_r.c:30:7: error: call to undeclared function 'lgamma_r'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/lgammaf build src/math/lgammaf.c:31:8: error: use of undeclared identifier 'signgam'
-math/lgammaf_r build src/math/lgammaf_r.c:30:7: error: call to undeclared function 'lgammaf_r'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/lgammal build src/math/lgammal.c:37:8: error: use of undeclared identifier 'signgam'
-math/lgammal_r build src/math/lgammal_r.c:34:7: error: call to undeclared function 'lgammal_r'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/lgamma pass
+math/lgamma_r pass
+math/lgammaf pass
+math/lgammaf_r pass
+math/lgammal pass
+math/lgammal_r pass
 math/llrint pass
 math/llrintf pass
-math/llrintl build ld.lld: error: undefined symbol: llrintl
+math/llrintl pass
 math/llround pass
 math/llroundf pass
-math/llroundl build ld.lld: error: undefined symbol: llroundl
+math/llroundl pass
 math/log pass
 math/log10 pass
 math/log10f pass
-math/log10l build ld.lld: error: undefined symbol: log10l
+math/log10l pass
 math/log1p pass
 math/log1pf pass
-math/log1pl build ld.lld: error: undefined symbol: log1pl
+math/log1pl pass
 math/log2 pass
 math/log2f pass
-math/log2l build ld.lld: error: undefined symbol: log2l
+math/log2l pass
 math/logb pass
 math/logbf pass
-math/logbl build ld.lld: error: undefined symbol: logbl
+math/logbl pass
 math/logf pass
-math/logl build ld.lld: error: undefined symbol: logl
+math/logl pass
 math/lrint pass
 math/lrintf pass
-math/lrintl build ld.lld: error: undefined symbol: lrintl
+math/lrintl pass
 math/lround pass
 math/lroundf pass
-math/lroundl build ld.lld: error: undefined symbol: lroundl
+math/lroundl pass
 math/modf pass
 math/modff pass
-math/modfl build ld.lld: error: undefined symbol: modfl
+math/modfl pass
 math/nearbyint pass
 math/nearbyintf pass
-math/nearbyintl build ld.lld: error: undefined symbol: nearbyintl
+math/nearbyintl pass
 math/nextafter pass
 math/nextafterf pass
-math/nextafterl build ld.lld: error: undefined symbol: nextafterl
-math/nexttoward build ld.lld: error: undefined symbol: nexttoward
-math/nexttowardf build ld.lld: error: undefined symbol: nexttowardf
-math/nexttowardl build ld.lld: error: undefined symbol: nexttowardl
+math/nextafterl pass
+math/nexttoward pass
+math/nexttowardf pass
+math/nexttowardl pass
 math/pow pass
-math/pow10 build src/math/pow10.c:27:7: error: call to undeclared function 'pow10'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/pow10f build src/math/pow10f.c:27:7: error: call to undeclared function 'pow10f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/pow10l build src/math/pow10l.c:33:7: error: call to undeclared function 'pow10l'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/pow10 pass
+math/pow10f pass
+math/pow10l fail 1
 math/powf fail 1
-math/powl build ld.lld: error: undefined symbol: powl
+math/powl fail 1
 math/remainder pass
 math/remainderf pass
-math/remainderl build ld.lld: error: undefined symbol: remainderl
-math/remquo build ld.lld: error: undefined symbol: remquo
-math/remquof build ld.lld: error: undefined symbol: remquof
-math/remquol build ld.lld: error: undefined symbol: remquol
+math/remainderl pass
+math/remquo pass
+math/remquof pass
+math/remquol pass
 math/rint pass
 math/rintf pass
-math/rintl build ld.lld: error: undefined symbol: rintl
+math/rintl pass
 math/round pass
 math/roundf pass
-math/roundl build ld.lld: error: undefined symbol: roundl
-math/scalb build src/math/scalb.c:28:7: error: call to undeclared function 'scalb'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/scalbf build src/math/scalbf.c:28:7: error: call to undeclared function 'scalbf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/roundl pass
+math/scalb pass
+math/scalbf pass
 math/scalbln pass
 math/scalblnf pass
-math/scalblnl build ld.lld: error: undefined symbol: scalblnl
+math/scalblnl pass
 math/scalbn pass
 math/scalbnf pass
 math/scalbnl pass
 math/sin pass
-math/sincos build src/math/sincos.c:26:3: error: call to undeclared function 'sincos'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/sincosf build src/math/sincosf.c:26:3: error: call to undeclared function 'sincosf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/sincosl build src/math/sincosl.c:31:3: error: call to undeclared function 'sincosl'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/sincos pass
+math/sincosf pass
+math/sincosl pass
 math/sinf pass
 math/sinh pass
 math/sinhf pass
-math/sinhl build ld.lld: error: undefined symbol: sinhl
-math/sinl build ld.lld: error: undefined symbol: sinl
+math/sinhl pass
+math/sinl pass
 math/sqrt pass
 math/sqrtf pass
-math/sqrtl build ld.lld: error: undefined symbol: sqrtl
+math/sqrtl pass
 math/tan pass
 math/tanf pass
 math/tanh pass
 math/tanhf pass
-math/tanhl build ld.lld: error: undefined symbol: tanhl
-math/tanl build ld.lld: error: undefined symbol: tanl
-math/tgamma build ld.lld: error: undefined symbol: tgamma
-math/tgammaf build ld.lld: error: undefined symbol: tgammaf
-math/tgammal build ld.lld: error: undefined symbol: tgammal
+math/tanhl pass
+math/tanl pass
+math/tgamma pass
+math/tgammaf pass
+math/tgammal pass
 math/trunc pass
 math/truncf pass
-math/truncl build ld.lld: error: undefined symbol: truncl
-math/y0 build src/math/y0.c:27:7: error: call to undeclared function 'y0'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/y0f build src/math/y0f.c:28:7: error: call to undeclared function 'y0f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/y1 build src/math/y1.c:27:7: error: call to undeclared function 'y1'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/y1f build src/math/y1f.c:28:7: error: call to undeclared function 'y1f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/yn build src/math/yn.c:26:7: error: call to undeclared function 'yn'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/ynf build src/math/ynf.c:27:7: error: call to undeclared function 'ynf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/truncl pass
+math/y0 pass
+math/y0f pass
+math/y1 pass
+math/y1f pass
+math/yn pass
+math/ynf pass
 musl/pleval build src/musl/pleval.c:53:9: error: chained comparison 'X <= Y >= Z' does not behave the same as a mathematical expression [-Wparentheses]
 regression/daemon-failure build src/regression/daemon-failure.c:53:26: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/dn_expand-empty build src/regression/dn_expand-empty.c:4:10: fatal error: 'resolv.h' file not found

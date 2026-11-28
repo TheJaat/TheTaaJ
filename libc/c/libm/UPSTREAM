@@ -21,6 +21,27 @@ call in turn, all from musl's src/math:
 and the four tables' headers (exp_data.h, log_data.h, log2_data.h,
 pow_data.h).
 
+And since J34 (journal entry NNN), from the same release:
+
+  erf lgamma lgamma_r tgamma remquo sincos exp10 scalb j0 j1 jn signgam
+  nexttoward nexttowardf fmaf                              (both CPUs)
+
+  the long double functions and their helpers, for the x87's 80 bits:
+  __rem_pio2l __sinl __cosl __tanl __polevll __invtrigl(.h)
+  __math_invalidl sqrt_data(.h) sqrtl truncl tgammal tanl tanhl sinl
+  sinhl sincosl scalblnl roundl rintl remquol remainderl powl exp10l
+  nexttowardl nextafterl nearbyintl modfl lroundl lrintl logl logbl
+  log2l log1pl log10l llroundl llrintl lgammal ilogbl hypotl frexpl
+  fmodl fminl fmaxl fmal floorl fdiml expm1l expl exp2l erfl cosl coshl
+  ceill cbrtl atanl atanhl atan2l asinl asinhl acosl acoshl  (the PC)
+
+  of those, only __rem_pio2l __sinl __cosl __polevll sincosl exp10l
+  lgammal on AArch64, where the Rust half's support library has the
+  rest for its 128-bit long double
+
+The float versions of the new double functions are floats.c's, as the
+others are.
+
 TheTaaJ's own, not musl's:
 
   libm.h    what musl's src/internal/libm.h gives these files (its
@@ -35,6 +56,9 @@ TheTaaJ's changes to musl's files:
                    for x below -2 (journal entry 074)
   *_data.h         include libm.h, for `hidden`, instead of <features.h>
   fma.c            includes libm.h, for a_clz_64, instead of atomic.h
+  exp10.c          includes libm.h, for weak_alias (musl: <features.h>)
+  __invtrigl.h,
+  sqrt_data.h      include libm.h, for hidden, instead of <features.h>
 
 Tested on the host against glibc's long double functions by
 libc/c/libm_test.c (`make libc-test`).

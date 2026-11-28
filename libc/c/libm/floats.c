@@ -39,3 +39,29 @@ T1(sin) F1(cos) T1(tan) T1(asin) F1(acos) T1(atan) T2(atan2)
 T1(sinh) F1(cosh) T1(tanh) T1(asinh) F1(acosh) T1(atanh)
 F1(exp) F1(exp2) T1(expm1) F1(log) F1(log2) F1(log10) T1(log1p)
 F2(pow) F1(cbrt)
+
+/* J34: erf, the gamma functions, the Bessel functions and the rest, the
+ * same way. erf(x) is about 1.128 x near 0, so it is one of the `tiny`
+ * ones. */
+T1(erf) F1(erfc) F1(tgamma) F1(lgamma) F1(exp10)
+F2(scalb)
+F1(j0) F1(j1) F1(y0) F1(y1)
+float jnf(int n, float x) { return (float)jn(n, (double)x); }
+float ynf(int n, float x) { return (float)yn(n, (double)x); }
+float lgammaf_r(float x, int *sign) { return (float)lgamma_r((double)x, sign); }
+
+/* The remainder of two floats is a float exactly, so through double it
+ * is the same; and so is the quotient's sign and low bits. */
+float remquof(float x, float y, int *quotient) { return (float)remquo((double)x, (double)y, quotient); }
+
+void sincosf(float x, float *s, float *c)
+{
+    *s = sinf(x);
+    *c = cosf(x);
+}
+
+/* Old names: pow10 for exp10 (musl's exp10.c has that one for double),
+ * drem for remainder. */
+float pow10f(float x) { return exp10f(x); }
+double drem(double x, double y) { return remainder(x, y); }
+float dremf(float x, float y) { return remainderf(x, y); }

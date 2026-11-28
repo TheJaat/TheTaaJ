@@ -24,7 +24,7 @@ api/libgen api
 api/limits build src/api/limits.c:6:3: error: use of undeclared identifier 'BC_BASE_MAX'
 api/locale build src/api/locale.c:7:3: error: use of undeclared identifier 'locale_t'
 api/main build src/api/main.c:1:13: error: non-void function does not return a value [-Werror,-Wreturn-type]
-api/math build src/api/math.c:23:7: error: use of undeclared identifier 'signgam'
+api/math build src/api/math.c:37:3: error: use of undeclared identifier 'MAXFLOAT'
 api/monetary build src/api/monetary.c:1:10: fatal error: 'monetary.h' file not found
 api/mqueue build src/api/mqueue.c:37:1: error: ISO C requires a translation unit to contain at least one declaration [-Werror,-Wempty-translation-unit]
 api/ndbm api
@@ -188,18 +188,18 @@ math/cosh pass
 math/coshf pass
 math/coshl pass
 math/cosl pass
-math/drem build src/math/drem.c:27:7: error: call to undeclared function 'drem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/dremf build src/math/dremf.c:27:7: error: call to undeclared function 'dremf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/erf build ld.lld: error: undefined symbol: erf
-math/erfc build ld.lld: error: undefined symbol: erfc
-math/erfcf build ld.lld: error: undefined symbol: erfcf
+math/drem pass
+math/dremf pass
+math/erf pass
+math/erfc pass
+math/erfcf pass
 math/erfcl pass
-math/erff build ld.lld: error: undefined symbol: erff
+math/erff pass
 math/erfl pass
 math/exp pass
-math/exp10 build src/math/exp10.c:27:7: error: call to undeclared function 'exp10'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/exp10f build src/math/exp10f.c:27:7: error: call to undeclared function 'exp10f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/exp10l build src/math/exp10l.c:33:7: error: call to undeclared function 'exp10l'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/exp10 pass
+math/exp10f pass
+math/exp10l pass
 math/exp2 pass
 math/exp2f pass
 math/exp2l pass
@@ -219,7 +219,7 @@ math/floor pass
 math/floorf pass
 math/floorl pass
 math/fma fail 1
-math/fmaf build ld.lld: error: undefined symbol: fmaf
+math/fmaf fail 1
 math/fmal pass
 math/fmax pass
 math/fmaxf pass
@@ -241,21 +241,21 @@ math/ilogb pass
 math/ilogbf pass
 math/ilogbl pass
 math/isless pass
-math/j0 build src/math/j0.c:27:7: error: call to undeclared function 'j0'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/j0f build src/math/j0f.c:28:7: error: call to undeclared function 'j0f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/j1 build src/math/j1.c:27:7: error: call to undeclared function 'j1'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/j1f build src/math/j1f.c:28:7: error: call to undeclared function 'j1f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/jn build src/math/jn.c:26:7: error: call to undeclared function 'jn'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/jnf build src/math/jnf.c:27:7: error: call to undeclared function 'jnf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/j0 pass
+math/j0f pass
+math/j1 pass
+math/j1f pass
+math/jn pass
+math/jnf pass
 math/ldexp fail 1
 math/ldexpf fail 1
 math/ldexpl pass
-math/lgamma build src/math/lgamma.c:29:8: error: use of undeclared identifier 'signgam'
-math/lgamma_r build src/math/lgamma_r.c:30:7: error: call to undeclared function 'lgamma_r'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/lgammaf build src/math/lgammaf.c:31:8: error: use of undeclared identifier 'signgam'
-math/lgammaf_r build src/math/lgammaf_r.c:30:7: error: call to undeclared function 'lgammaf_r'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/lgammal build src/math/lgammal.c:37:8: error: use of undeclared identifier 'signgam'
-math/lgammal_r build src/math/lgammal_r.c:34:7: error: call to undeclared function 'lgammal_r'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/lgamma pass
+math/lgamma_r pass
+math/lgammaf pass
+math/lgammaf_r pass
+math/lgammal pass
+math/lgammal_r pass
 math/llrint pass
 math/llrintf pass
 math/llrintl pass
@@ -296,16 +296,16 @@ math/nexttoward pass
 math/nexttowardf pass
 math/nexttowardl pass
 math/pow pass
-math/pow10 build src/math/pow10.c:27:7: error: call to undeclared function 'pow10'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/pow10f build src/math/pow10f.c:27:7: error: call to undeclared function 'pow10f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/pow10l build src/math/pow10l.c:33:7: error: call to undeclared function 'pow10l'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/pow10 pass
+math/pow10f pass
+math/pow10l pass
 math/powf fail 1
 math/powl pass
 math/remainder pass
 math/remainderf pass
 math/remainderl pass
-math/remquo build ld.lld: error: undefined symbol: remquo
-math/remquof build ld.lld: error: undefined symbol: remquof
+math/remquo pass
+math/remquof pass
 math/remquol pass
 math/rint pass
 math/rintf pass
@@ -313,8 +313,8 @@ math/rintl pass
 math/round pass
 math/roundf pass
 math/roundl pass
-math/scalb build src/math/scalb.c:28:7: error: call to undeclared function 'scalb'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/scalbf build src/math/scalbf.c:28:7: error: call to undeclared function 'scalbf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/scalb fail 1
+math/scalbf fail 1
 math/scalbln fail 1
 math/scalblnf fail 1
 math/scalblnl pass
@@ -322,9 +322,9 @@ math/scalbn fail 1
 math/scalbnf fail 1
 math/scalbnl pass
 math/sin pass
-math/sincos build src/math/sincos.c:26:3: error: call to undeclared function 'sincos'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/sincosf build src/math/sincosf.c:26:3: error: call to undeclared function 'sincosf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/sincosl build src/math/sincosl.c:31:3: error: call to undeclared function 'sincosl'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/sincos pass
+math/sincosf pass
+math/sincosl pass
 math/sinf pass
 math/sinh pass
 math/sinhf pass
@@ -339,18 +339,18 @@ math/tanh pass
 math/tanhf pass
 math/tanhl pass
 math/tanl pass
-math/tgamma build ld.lld: error: undefined symbol: tgamma
-math/tgammaf build ld.lld: error: undefined symbol: tgammaf
+math/tgamma pass
+math/tgammaf pass
 math/tgammal pass
 math/trunc pass
 math/truncf pass
 math/truncl pass
-math/y0 build src/math/y0.c:27:7: error: call to undeclared function 'y0'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/y0f build src/math/y0f.c:28:7: error: call to undeclared function 'y0f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/y1 build src/math/y1.c:27:7: error: call to undeclared function 'y1'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/y1f build src/math/y1f.c:28:7: error: call to undeclared function 'y1f'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/yn build src/math/yn.c:26:7: error: call to undeclared function 'yn'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/ynf build src/math/ynf.c:27:7: error: call to undeclared function 'ynf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+math/y0 pass
+math/y0f pass
+math/y1 pass
+math/y1f pass
+math/yn pass
+math/ynf pass
 musl/pleval build src/musl/pleval.c:53:9: error: chained comparison 'X <= Y >= Z' does not behave the same as a mathematical expression [-Wparentheses]
 regression/daemon-failure build src/regression/daemon-failure.c:53:26: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/dn_expand-empty build src/regression/dn_expand-empty.c:4:10: fatal error: 'resolv.h' file not found
@@ -372,7 +372,7 @@ regression/lrand48-signextend build src/regression/lrand48-signextend.c:9:6: err
 regression/lseek-large build src/regression/lseek-large.c:19:9: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/malloc-0 pass
 regression/malloc-brk-fail timeout
-regression/malloc-oom nostart 2
+regression/malloc-oom timeout
 regression/mbsrtowcs-overflow build src/regression/mbsrtowcs-overflow.c:13:6: error: call to undeclared function 'mbsrtowcs'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/memmem-oob build src/regression/memmem-oob.c:11:12: error: call to undeclared function 'memmem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/memmem-oob-read build src/regression/memmem-oob-read.c:13:21: error: call to undeclared function 'memmem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]

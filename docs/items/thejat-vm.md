@@ -48,7 +48,7 @@ The order matters here: each item is needed by the ones after it.
 |---|---|---|---|
 | J32 | `scanf`/`fscanf` from streams | S | Only `sscanf` today |
 | J33 | `%a` in printf; long double done properly (`strtold`, `%Lf`) | M | Hexadecimal half done (entry NNN): %a and %A for double and long double, hex floats in strtod, strtof, strtold (libc-test 29.4% and 40.6%). Still to do: decimal strtold and %Lf to the long double's precision (big-number arithmetic) |
-| J34 | `erf`, `erfc`, `tgamma`, `lgamma` and the long double math | S | Declared, not defined |
+| J34 | `erf`, `erfc`, `tgamma`, `lgamma` and the long double math | S | **Done (entry NNN)**: musl's, the long double ones for the x87 on the PC and what compiler-builtins lacks on AArch64, the Bessel functions and the POSIX/GNU extras besides; libc-test 59.7% and 58.5%, math 96.5% and 94.0% |
 | J36 | libc descriptors follow the file, not the name (rename/remove of an open file) | M | **Done (entry 115)**, by J60 |
 | J37 | `getenv`/`setenv` with a real environment passed to children | S | **Done** before this list (`environ`, posix_spawn's envp; checked through exec in entry 100) |
 | J38 | `execvp`, `PATH` search; a `/bin` directory | S | **Done (entry 100)**: the exec family as spawn-and-wait with the exact exit code; PATH, or `/` then `/bin`. The `/bin` directory itself waits for step D |

@@ -226,6 +226,8 @@ spell-keys = $(shell echo $(1) | sed 's/./& /g')
 LIBC_A       = $(C_BIN)/libc.a
 LIBC_C       = format stdio fcntl ctype stdlib inet float setjmp time abort fp128 math scan locale atexit signal mmap users unix fenv \
                $(addprefix libm/,$(LIBM))
+LIBC_C_X86   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_X86))
+LIBC_C_A64   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_A64))
 # libc/c/libm: musl's sin, exp, log, pow and the rest (journal entry 074),
 # and floats.c, TheTaaJ's float versions of them. Each its own file, as
 # in musl: they share names for their constants. Compiled with
@@ -234,7 +236,17 @@ LIBC_C       = format stdio fcntl ctype stdlib inet float setjmp time abort fp12
 # files stay as musl has them).
 LIBM         = __math_oflow __math_uflow __math_xflow __math_invalid __math_divzero __rem_pio2_large __rem_pio2 \
                __sin __cos __tan sin cos tan asin acos atan atan2 __expo2 expm1 exp_data exp exp2 sinh cosh tanh \
-               log_data log log2_data log2 log10 log1p pow_data pow cbrt asinh acosh atanh fma floats
+               log_data log log2_data log2 log10 log1p pow_data pow cbrt asinh acosh atanh fma floats \
+               erf lgamma lgamma_r tgamma remquo sincos exp10 scalb j0 j1 jn signgam nexttoward nexttowardf fmaf
+# The long double functions (J34), musl's: on the PC, all of them, for
+# the x87's 80-bit long double; on AArch64, only what the Rust half's
+# support library does not already give for its 128-bit one.
+LIBM_LD_X86  = __rem_pio2l __sinl __cosl __tanl __polevll __invtrigl __math_invalidl sqrt_data sqrtl truncl tgammal \
+               tanl tanhl sinl sinhl sincosl scalblnl roundl rintl remquol remainderl powl exp10l nexttowardl nextafterl \
+               nearbyintl modfl lroundl lrintl logl logbl log2l log1pl log10l llroundl llrintl lgammal ilogbl hypotl \
+               frexpl fmodl fminl fmaxl fmal floorl fdiml expm1l expl exp2l erfl cosl coshl ceill cbrtl atanl atanhl \
+               atan2l asinl asinhl acosl acoshl
+LIBM_LD_A64  = __rem_pio2l __sinl __cosl __polevll sincosl exp10l lgammal
 # The Rust half is built for targets without floating-point registers,
 # and its support library's floating-point helpers (__multf3 and the
 # like, for AArch64's 128-bit long double) and the few maths functions
@@ -633,13 +645,13 @@ libc64:
 ifeq ($(HAVE_CC),yes)
 	@if $(call libc-stale,$(LIBC_A),$(LIBC_RUST_A)); then \
 	    mkdir -p $(C_BIN)/lib/libm && \
-	    for part in $(LIBC_C); do \
+	    for part in $(LIBC_C_X86); do \
 	        echo "  CC      libc/c/$$part.c"; \
 	        clang $(TAAJ_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_RUST_A) $(LIBC_A).new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(LIBC_A).new && \
-	    ar rs $(LIBC_A).new $(addprefix $(C_BIN)/lib/,$(addsuffix .o,$(LIBC_C))) && \
+	    ar rs $(LIBC_A).new $(addprefix $(C_BIN)/lib/,$(addsuffix .o,$(LIBC_C_X86))) && \
 	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(LIBC_A).new && \
 	    { $(call replace-if-changed,$(LIBC_A)); }; \
 	else echo "  libc.a is up to date"; fi
@@ -1258,12 +1270,12 @@ ifeq ($(HAVE_CC),yes)
 	cd $(LIBC_DIR) && cargo build --release --target $(KERNEL_A64_TARGET)
 	@if $(call libc-stale,$(C_A64_BIN)/libc.a,$(LIBC_A64_RUST)); then \
 	    mkdir -p $(C_A64_BIN)/lib/libm && \
-	    for part in $(LIBC_C); do \
+	    for part in $(LIBC_C_A64); do \
 	        clang $(TAAJ_A64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_A64_RUST) $(C_A64_BIN)/libc.a.new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_A64_BIN)/libc.a.new && \
-	    ar rs $(C_A64_BIN)/libc.a.new $(addprefix $(C_A64_BIN)/lib/,$(addsuffix .o,$(LIBC_C))) && \
+	    ar rs $(C_A64_BIN)/libc.a.new $(addprefix $(C_A64_BIN)/lib/,$(addsuffix .o,$(LIBC_C_A64))) && \
 	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_A64_BIN)/libc.a.new && \
 	    { $(call replace-if-changed,$(C_A64_BIN)/libc.a); }; \
 	else echo "  libc.a (AArch64) is up to date"; fi
