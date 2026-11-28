@@ -42,6 +42,7 @@ use input::pointer::{Events, Report};
 use input::{evdev, terminal_bytes, Decoder};
 use taaj::{println, Error, Handle};
 use virtio::input::{self as vinput, Kind, EVENT_SIZE};
+use virtio::modern::{self, Given, Mapped, Wanted};
 use virtio::{legacy, mmio, Buffer, Layout, Queue};
 
 taaj::program!(main);
@@ -144,16 +145,38 @@ impl Device {
             if read(registers, mmio::MAGIC) != mmio::MAGIC_VALUE || read(registers, mmio::DEVICE_ID) != mmio::DEVICE_INPUT {
                 return Err("these are not a virtio input device's registers");
             }
-            if read(registers, mmio::VERSION) != 1 {
-                return Err("only the legacy register interface is spoken here");
+            // The modern interface (K81, version 2): set up in one go -
+            // features, the queue, ready (`virtio::modern::start`) -
+            // before the questions below, which it allows once the
+            // features are agreed. The legacy one asks first, and gives
+            // the queue after.
+            let modern = match read(registers, mmio::VERSION) {
+                1 => None,
+                2 => {
+                    // Not yet the device's: zeroed, so that it never sees
+                    // an old ring (the DMA memory outlives a driver).
+                    memory.write_bytes(0, QUEUE_AREA);
+                    let queue = Wanted { index: vinput::QUEUE_EVENTS, physical: info.dma_physical, room: QUEUE_AREA, vector: None };
+                    let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
+                    let place = Mapped::new(registers.cast(), info.registers_size);
+                    // No features: there are none this driver needs.
+                    modern::start(&mut modern::Mmio(place), 0, &[queue], &mut given)?;
+                    if usize::from(given[0].layout.size) > DESCRIPTORS_MAX {
+                        return Err("a queue bigger than this driver keeps track of");
+                    }
+                    Some(given[0].layout)
+                }
+                _ => return Err("a version of the register interface not known here"),
+            };
+            if modern.is_none() {
+                status(0); // reset: forget any old queue
+                status(legacy::ACKNOWLEDGE);
+                status(legacy::ACKNOWLEDGE | legacy::DRIVER);
+                // No features: there are none this driver needs.
+                write(registers, mmio::HOST_FEATURES_SELECT, 0);
+                write(registers, mmio::GUEST_FEATURES_SELECT, 0);
+                write(registers, mmio::GUEST_FEATURES, 0);
             }
-            status(0); // reset: forget any old queue
-            status(legacy::ACKNOWLEDGE);
-            status(legacy::ACKNOWLEDGE | legacy::DRIVER);
-            // No features: there are none this driver needs.
-            write(registers, mmio::HOST_FEATURES_SELECT, 0);
-            write(registers, mmio::GUEST_FEATURES_SELECT, 0);
-            write(registers, mmio::GUEST_FEATURES, 0);
 
             // What it is.
             let mut keys = [0u8; vinput::ANSWER_MAX];
@@ -178,17 +201,25 @@ impl Device {
             // The queue: as many entries as the device takes and the
             // memory holds, and a buffer offered for each, up to the
             // number there is room for.
-            write(registers, mmio::GUEST_PAGE_SIZE, 4096);
-            write(registers, mmio::QUEUE_SELECT, u32::from(vinput::QUEUE_EVENTS));
-            let size = mmio::queue_size(read(registers, mmio::QUEUE_SIZE_MAX), QUEUE_AREA)
-                .filter(|&size| usize::from(size) <= DESCRIPTORS_MAX)
-                .ok_or("no queue, or none that fits")?;
+            let size = match modern {
+                Some(layout) => layout.size,
+                None => {
+                    write(registers, mmio::GUEST_PAGE_SIZE, 4096);
+                    write(registers, mmio::QUEUE_SELECT, u32::from(vinput::QUEUE_EVENTS));
+                    mmio::queue_size(read(registers, mmio::QUEUE_SIZE_MAX), QUEUE_AREA)
+                        .filter(|&size| usize::from(size) <= DESCRIPTORS_MAX)
+                        .ok_or("no queue, or none that fits")?
+                }
+            };
             // SAFETY: the first QUEUE_AREA bytes of the DMA memory, which
-            // is page-aligned and this driver's alone.
+            // is page-aligned and this driver's alone. (A modern device
+            // was given these addresses already, zeroed.)
             let queue = Queue::new(memory, Layout::legacy(size));
-            write(registers, mmio::QUEUE_SIZE, u32::from(size));
-            write(registers, mmio::QUEUE_ALIGN, 4096);
-            write(registers, mmio::QUEUE_PFN, (info.dma_physical / 4096) as u32);
+            if modern.is_none() {
+                write(registers, mmio::QUEUE_SIZE, u32::from(size));
+                write(registers, mmio::QUEUE_ALIGN, 4096);
+                write(registers, mmio::QUEUE_PFN, (info.dma_physical / 4096) as u32);
+            }
             let mut device = Device {
                 registers,
                 memory,
@@ -203,7 +234,11 @@ impl Device {
             for n in 0..BUFFERS_MAX.min(usize::from(size)) {
                 device.offer(n);
             }
-            status(legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
+            // Ready - a modern device was told so by `start` already (and
+            // this would take its FEATURES_OK away).
+            if modern.is_none() {
+                status(legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
+            }
             device.notify();
             let what = match kind {
                 Kind::Keyboard => "keyboard",
@@ -212,8 +247,9 @@ impl Device {
                 Kind::Other => "device of no kind this driver uses",
             };
             println!(
-                "[hid] virtio {what} at {:#x}: {name:?}, {} buffers, {}",
+                "[hid] virtio {what} at {:#x}{}: {name:?}, {} buffers, {}",
                 info.registers,
+                if modern.is_some() { ", the modern interface" } else { "" },
                 BUFFERS_MAX.min(usize::from(size)),
                 if interrupt.is_some() { "interrupts" } else { "polled" }
             );

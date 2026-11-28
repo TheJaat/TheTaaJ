@@ -1543,6 +1543,22 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# The same, with virtio devices that speak only the modern interface
+# (virtio 1.x, K81): on the PC a disk and a card with their legacy half
+# switched off, found through their PCI capabilities; on AArch64 virtio
+# places of version 2. The drivers must say they spoke it.
+MODERN64_LOG  = $(BUILD_DIR)/modern64.log
+MODERN_A64_LOG = $(BUILD_DIR)/aarch64/modern.log
+virtio-modern64-test: iso64 cprogs64 tfstool-rs kernel-aarch64 user-aarch64 cprogs-aarch64
+	$(call make-test-disk,$(MODERN64_LOG).disk)
+	@VIRTIO_MODERN=1 $(KERNEL64_DIR)/scripts/ip-test.sh x86_64 $(ISO64_IMG) $(MODERN64_LOG).disk $(MODERN64_LOG)
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(MODERN_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@VIRTIO_MODERN=1 $(KERNEL64_DIR)/scripts/ip-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MODERN_A64_LOG).disk $(MODERN_A64_LOG)
+endif
+	@echo "virtio-modern64-test passed"
+
 tcp64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(TCP64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/tcp-test.sh x86_64 $(ISO64_IMG) $(TCP64_LOG).disk $(TCP64_LOG)
@@ -2325,6 +2341,7 @@ TEST64_PARTS = \
 	aarch64-test \
 	aarch64-uefi-test \
 	net64-test \
+	virtio-modern64-test \
 	$(E1000_64_PARTS) \
 	usb64-test \
 	stick64-test \
