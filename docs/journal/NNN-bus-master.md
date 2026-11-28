@@ -32,7 +32,7 @@ A new driver resets its device first thing, as every driver here does, before th
 ## How I checked it
 
 - `kill64-test` (K82) checks it: each disk driver killed three times mid-write, the device's DMA switched off after each kill and on for each new driver; the network card's switched off when nic was killed. Passed, with `boot64-test`, `ahci64-test`, `nvme64-test`, `usb64-test`, `e1000-64-test` (its four cards), `net64-test` and `aarch64-test`: every driver started with DMA on, and each kill switched it off.
-- `make test64`: RESULT.
+- `make test64`, until one run had nothing failed: four runs. The first and third failed `aarch64-bigmem-test` - blk stalling while bigmem starts its threads, K75's open K?-blk-stall; K77 changes nothing on AArch64. The second failed `http64-test` once: the host waited its 30 s for httpd's 408 to half a request, which comes after 10 s - never seen before, and `http64-test` alone then passed four times out of four; the card's driver is not killed there, so its bus-master handle opens once and stays open. The fourth passed whole, 787 s.
 
 ## What is still missing
 
