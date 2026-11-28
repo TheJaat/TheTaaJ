@@ -1178,6 +1178,17 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/scan.o $(LIBC_DIR)/target/host/scan_test.o \
 	    -o $(LIBC_DIR)/target/host/scan-test
 	$(LIBC_DIR)/target/host/scan-test
+	@# strtold (J33): float.c with every name it defines prefixed taaj_,
+	@# against the host's strtold - glibc's long double is the x87's too.
+	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
+	    -c $(LIBC_DIR)/c/float.c -o $(LIBC_DIR)/target/host/float.o
+	$(LLVM_NM) --defined-only --extern-only -j $(LIBC_DIR)/target/host/float.o | grep -v '^__\(asan\|ubsan\|odr\)' \
+	    | awk '{print $$1, "taaj_" $$1}' > $(LIBC_DIR)/target/host/float_names
+	objcopy --redefine-syms=$(LIBC_DIR)/target/host/float_names $(LIBC_DIR)/target/host/float.o
+	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/float_test.c -o $(LIBC_DIR)/target/host/float_test.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/float.o $(LIBC_DIR)/target/host/float_test.o -lm \
+	    -o $(LIBC_DIR)/target/host/float-test
+	$(LIBC_DIR)/target/host/float-test
 else
 	@echo "Clang not found: the printf comparison and the stream tests are not run (sudo apt install clang lld)"
 endif

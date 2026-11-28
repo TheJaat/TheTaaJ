@@ -318,7 +318,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J33 | 1 | `%a`, long double |
 | K26 | 1 | Stack protector and stack probes |
 | J103 | 2 | Time zones (Era 27) |
 | J86 | 2 | `regex`, `iconv` and the other missing headers |

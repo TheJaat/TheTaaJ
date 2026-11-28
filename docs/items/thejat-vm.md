@@ -47,7 +47,7 @@ The order matters here: each item is needed by the ones after it.
 | # | Item | Size | Notes |
 |---|---|---|---|
 | J32 | `scanf`/`fscanf` from streams | S | **Done (entry NNN)**: one scanner for strings and streams, numbers read by their grammar with one character given back (so "10e" is no number, as C says); libc-test 66.6% and 65.4% |
-| J33 | `%a` in printf; long double done properly (`strtold`, `%Lf`) | M | Hexadecimal half done (entry NNN): %a and %A for double and long double, hex floats in strtod, strtof, strtold (libc-test 29.4% and 40.6%). Still to do: decimal strtold and %Lf to the long double's precision (big-number arithmetic) |
+| J33 | `%a` in printf; long double done properly (`strtold`, `%Lf`) | M | Hexadecimal half done (entry NNN): %a and %A for double and long double, hex floats in strtod, strtof, strtold (libc-test 29.4% and 40.6%). Decimal half done (entry NNN): strtold of decimal text and %Lf, %Le, %Lg to the long double's last bit. **Done** |
 | J34 | `erf`, `erfc`, `tgamma`, `lgamma` and the long double math | S | **Done (entry NNN)**: musl's, the long double ones for the x87 on the PC and what compiler-builtins lacks on AArch64, the Bessel functions and the POSIX/GNU extras besides; libc-test 59.7% and 58.5%, math 96.5% and 94.0% |
 | J36 | libc descriptors follow the file, not the name (rename/remove of an open file) | M | **Done (entry 115)**, by J60 |
 | J37 | `getenv`/`setenv` with a real environment passed to children | S | **Done** before this list (`environ`, posix_spawn's envp; checked through exec in entry 100) |
