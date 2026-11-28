@@ -13,6 +13,8 @@
  *                       then, from the atexit handlers, "library: atexit
  *                       ran its handlers, newest first"
  *   clib assert         a false assert: the message, and exit code 134
+ *   clib smash          writes past an array on the stack: the stack
+ *                       protector ends the program, by SIGABRT (K26)
  *
  * The files checks read `welcome` and `docs/`, which every test disk
  * has, and make and remove a directory `clibtmp` with a file in it. */
@@ -38,6 +40,9 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+/* The stack protector's guard (libc/src/stack.rs, K26). */
+extern uintptr_t __stack_chk_guard;
 #include <utime.h>
 
 static int checks;
@@ -647,14 +652,37 @@ static void for_llvm(void)
     clock_gettime(CLOCK_MONOTONIC, &after);
     long slept = (after.tv_sec - before.tv_sec) * 1000000000L + (after.tv_nsec - before.tv_nsec);
     check(slept >= 20000000, "nanosleep sleeps at least that long");
+    /* Made at random as the program started, its lowest byte 0 - not the
+     * fixed value it has before (K26). */
+    check(__stack_chk_guard != 0 && (__stack_chk_guard & 0xff) == 0 && __stack_chk_guard != (uintptr_t)0x595e9fbd94fda700u,
+          "the stack protector's guard is made at random");
     srand(1);
     int first = rand();
     srand(1);
     check(rand() == first && first == 16838, "rand: the C standard's own sequence");
 }
 
+/* 16 bytes of room, and `length` written into it: past the end, the
+ * copy of the guard the function keeps above its locals. The length is
+ * volatile and the room's address is kept where anyone could read it, so
+ * the compiler can neither see the overflow coming nor leave the writes
+ * out. (No inline assembly: tcc compiles this too, on both CPUs.) */
+char *volatile clib_room;
+
+static __attribute__((noinline)) void smash(volatile size_t length)
+{
+    char room[16];
+    clib_room = room;
+    memset(clib_room, 'x', length);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "smash") == 0) {
+        smash(48);
+        printf("clib: wrote past an array on the stack, and nobody saw\n");
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "assert") == 0) {
         int number = 1;
         assert(number == 2);
