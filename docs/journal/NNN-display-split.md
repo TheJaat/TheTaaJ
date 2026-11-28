@@ -33,12 +33,18 @@ Kept clear of TheJat-WSL's branches: J66 (/proc), carried by all of them, takes 
 
 **1. My own wrong check, caught by the first run.** I added `^unseen` to the watchdog test: `echo unseen`, typed while the display is stalled, should run once it is replaced. It did not - and it never did on main either (no `unseen` in main's `boot64-test` logs at entries 165 and 172): a new display throws away everything that came before its INFO, the keys typed while the old one stalled among them. Not this step's doing; the check removed, and the loss written down as K?-replaced-display-keys.
 
+**2. The shutdown test wanted the shell stopped first** (`power64-test`: "the services were not stopped shell first ...: term shell kbd ..."). init stops the terminal before the shell now - without the display, stopped near the end, it would wait for a window that never comes. The test (`power-test.sh`) takes the terminal, where there is one, just before the shell.
+
+**3. The AArch64 kernel's image passed 4 MiB** (`aarch64-test`, the reserved-high boot: 6123 MiB free, where 6124 to 6127 were allowed). `term` is one more program built into the kernel. The check (`aarch64-test.sh`) allowed the image and the bitmap 4 MiB; now 8, with the reason beside it.
+
+**4. The crash test typed on AArch64 too** (`aarch64-keys-test` shares the PC's keys). There the serial port's driver is the terminal: `display crash terminal` meant nothing to it, and the `[term]` lines expected never came. The keys and their expectations are in `TERMINAL_KEYS` and `EXPECT_TERMINAL` now, which aarch64-keys-test empties; and `check-boot.sh`'s translation of the PC's lines for AArch64 maps the terminal's "display was replaced" line, as it mapped the display's "text was kept" before. The same run's `aarch64-keys-test` also counted two channels *fewer* at the last `ps` than at the first (34, then 32) - K?-ps-channels again, and this time the two tables (entry 173) said whose: at the first `ps` logd held 3 handles, fs 7 and blk 9, at the last 2, 5 and 7 - a log write on its way through all three. Main's, not this step's; written into K?-ps-channels' row.
+
 ## How I checked it
 
 - **Host**: `gui` (the terminal's place on 1024x768 and 1280x800 as the boot logs say, a small screen, the grid's limits, a screen too small).
 - `boot64-test`: passed, with the terminal's crash and restart, its text shown again, and `echo after` run afterwards; the display's stall and restart showing the terminal's 31 lines again.
-- `gui64-test`, `screen64-test`, `deskbench64-test`, `usb64-test`, `boot64-uefi-test`, `aarch64-screen-test`, `aarch64-gui-test`: RESULT.
-- `make test64`: RESULT.
+- `gui64-test`, `screen64-test`, `deskbench64-test`, `usb64-test`, `boot64-uefi-test`, `aarch64-screen-test`, `aarch64-gui-test`: passed.
+- `make test64`: four parts failed (bugs 2 to 4, and `aarch64-tcp-test`: three connections at once to `tcpecho`, one not whole - the network, not this step's); after the fixes, `make test64-again` passed all four - every part has passed.
 
 ## What is still missing
 
