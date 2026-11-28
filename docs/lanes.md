@@ -373,7 +373,6 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 
 | Item | Wave | Note |
 |---|---|---|
-| K160 | 1 | The port contract written down: first |
 | K166 | 1 | The toolchain for every target |
 | K163 | 1 | Byte-order clean, with host tests |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
