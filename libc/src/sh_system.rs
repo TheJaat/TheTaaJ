@@ -4,8 +4,8 @@
 //! current directory and the files as the rest of the library has them.
 //! And `__taaj_sh`, the shell program's whole `main` (programs/sh.c):
 //!
-//!   sh [-ex] -c COMMAND [NAME [ARGUMENT...]]    runs COMMAND; $0 NAME
-//!   sh [-ex] FILE [ARGUMENT...]                 runs the script in FILE
+//!   sh [-eux] -c COMMAND [NAME [ARGUMENT...]]   runs COMMAND; $0 NAME
+//!   sh [-eux] FILE [ARGUMENT...]                runs the script in FILE
 //!
 //! A builtin or function in a pipeline, a compound command that is
 //! (`for ...; done | wc`), a subshell and a command substitution are
@@ -405,8 +405,8 @@ pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c
         }
     };
     let mut system = TheTaaJ { myself };
-    let usage = "usage: sh [-ex] -c COMMAND [NAME [ARGUMENT...]]\n       sh [-ex] FILE [ARGUMENT...]\n";
-    let (mut errexit, mut xtrace, mut command) = (false, false, false);
+    let usage = "usage: sh [-eux] -c COMMAND [NAME [ARGUMENT...]]\n       sh [-eux] FILE [ARGUMENT...]\n";
+    let (mut errexit, mut nounset, mut xtrace, mut command) = (false, false, false, false);
     while let Some(first) = arguments.first() {
         let on = match first.as_bytes() {
             [b'-', b'-'] => {
@@ -420,6 +420,7 @@ pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c
         for option in first.chars().skip(1) {
             match option {
                 'e' => errexit = on,
+                'u' => nounset = on,
                 'x' => xtrace = on,
                 'c' => command = true,
                 _ => {
@@ -456,6 +457,7 @@ pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c
     };
     let mut shell = Shell::new(system, &environment, zero, arguments);
     shell.set_errexit(errexit);
+    shell.set_nounset(nounset);
     shell.set_xtrace(xtrace);
     shell.run(&script)
 }

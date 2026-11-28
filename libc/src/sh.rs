@@ -174,6 +174,10 @@ enum Op {
     Assign { colon: bool, word: Word },
     /// `${NAME+word}`, `${NAME:+word}`: word if NAME is set.
     Alternative { colon: bool, word: Word },
+    /// `${NAME?word}`, `${NAME:?word}`: NAME's value - or, if it is not
+    /// set, word (or POSIX's words) on standard error, and the expansion
+    /// fails: a shell not at the keyboard ends.
+    Error { colon: bool, word: Word },
     /// `${NAME%pattern}`, `%%` (`longest`), and from the front (`prefix`)
     /// `${NAME#pattern}`, `##`: the value without what matches.
     Remove { prefix: bool, longest: bool, pattern: Word },
@@ -642,8 +646,7 @@ impl Lexer {
         }
         let kind = match self.next() {
             Some('}') if !colon => return Ok(Part::Parameter { name, op: Op::Value, quoted }),
-            Some(c @ ('-' | '=' | '+')) => c,
-            Some('?') => return Err(Refused::Missing("${NAME?message}")),
+            Some(c @ ('-' | '=' | '+' | '?')) => c,
             None => return Err(unclosed()),
             Some(c) => return Err(Refused::Syntax(format!("'{c}' in ${{{name}...}}"))),
         };
@@ -651,14 +654,26 @@ impl Lexer {
         let op = match kind {
             '-' => Op::Default { colon, word },
             '=' => Op::Assign { colon, word },
+            '?' => Op::Error { colon, word },
             _ => Op::Alternative { colon, word },
         };
         Ok(Part::Parameter { name, op, quoted })
     }
 
     /// The word in `${NAME-word}`, up to the `}` that closes it.
+    ///
+    /// Inside double quotes ("${X-word}") the word is as if in them: a `"`
+    /// in it starts a quoted string of its own, as bash and dash read it
+    /// ("${X-"'"}" is '); `'` is itself; a backslash keeps its meaning
+    /// only before `$`, `` ` ``, `"`, `\` and `}`, and is itself before
+    /// anything else ("${X-\'}" is \'). Outside them, `~` starting the
+    /// word is $HOME, as starting any word.
     fn word_to_brace(&mut self, quoted: bool) -> Result<Word, Refused> {
         let mut parts = Vec::new();
+        if !quoted && self.peek() == Some('~') && matches!(self.peek_at(1), Some('/' | '}')) {
+            self.at += 1;
+            parts.push(Part::Home);
+        }
         loop {
             match self.next() {
                 None => return Err(Refused::Syntax(String::from("a ${ with no } after it"))),
@@ -667,7 +682,16 @@ impl Lexer {
                     let text = self.single_quoted()?;
                     push_text(&mut parts, &text, true);
                 }
-                Some('"') if !quoted => self.double_quoted(&mut parts)?,
+                Some('"') => self.double_quoted(&mut parts)?,
+                Some('\\') if quoted => match self.next() {
+                    Some('\n') => {}
+                    Some(c @ ('$' | '`' | '"' | '\\' | '}')) => push_text(&mut parts, c.encode_utf8(&mut [0; 4]), true),
+                    Some(c) => {
+                        push_text(&mut parts, "\\", true);
+                        push_text(&mut parts, c.encode_utf8(&mut [0; 4]), true);
+                    }
+                    None => return Err(Refused::Syntax(String::from("a \\ at the end"))),
+                },
                 Some('\\') => match self.next() {
                     Some(c) => push_text(&mut parts, c.encode_utf8(&mut [0; 4]), true),
                     None => return Err(Refused::Syntax(String::from("a \\ at the end"))),
@@ -1568,6 +1592,8 @@ pub struct Shell<S: System> {
     /// `unset_used` by `expand` and reported by `fields_of_checked`.
     nounset: bool,
     unset_used: Option<String>,
+    /// For wordexp: a variable not set is reported, not said.
+    quiet_unset: bool,
     /// `set -x`: each command said on standard error before it runs.
     xtrace: bool,
     /// Set by `exit`, or by `set -e` stopping: the shell's status.
@@ -1623,6 +1649,7 @@ impl<S: System> Shell<S> {
             errexit: false,
             nounset: false,
             unset_used: None,
+            quiet_unset: false,
             xtrace: false,
             exited: None,
             control: None,
@@ -1636,6 +1663,11 @@ impl<S: System> Shell<S> {
 
     pub fn set_errexit(&mut self, on: bool) {
         self.errexit = on;
+    }
+
+    /// `set -u`: a variable used that is not set is an error.
+    pub fn set_nounset(&mut self, on: bool) {
+        self.nounset = on;
     }
 
     pub fn set_xtrace(&mut self, on: bool) {
@@ -2080,12 +2112,7 @@ impl<S: System> Shell<S> {
             "#" => Some(self.arguments.len().to_string()),
             "$" => Some(self.system.pid().to_string()),
             "!" => Some(String::new()),
-            "-" => Some(String::from(match (self.errexit, self.xtrace) {
-                (true, true) => "ex",
-                (true, false) => "e",
-                (false, true) => "x",
-                (false, false) => "",
-            })),
+            "-" => Some([(self.errexit, 'e'), (self.nounset, 'u'), (self.xtrace, 'x')].iter().filter(|(on, _)| *on).map(|(_, c)| *c).collect()),
             "0" => Some(self.zero.clone()),
             "@" | "*" => Some(self.arguments.join(" ")),
             _ if name.bytes().all(|b| b.is_ascii_digit()) => {
@@ -2149,9 +2176,12 @@ impl<S: System> Shell<S> {
     pub fn fields_of_checked(&mut self, script_words: &str, nounset: bool) -> Result<Vec<String>, Unexpanded> {
         let before = self.nounset;
         self.nounset = nounset;
+        self.quiet_unset = true;
         self.unset_used = None;
         let fields = self.fields_of(script_words);
         self.nounset = before;
+        self.quiet_unset = false;
+        self.failed = false;
         match (fields, self.unset_used.take()) {
             (Err(refused), _) => Err(Unexpanded::Refused(refused)),
             (Ok(_), Some(name)) => Err(Unexpanded::Unset(name)),
@@ -2265,12 +2295,14 @@ impl<S: System> Shell<S> {
                     // `set -u`: the value of a variable that is not set,
                     // its length or a part of it, is an error; a default
                     // or alternative (`${NAME-word}`) is what that is for.
-                    if self.nounset
-                        && value.is_none()
-                        && matches!(op, Op::Value | Op::Length | Op::Remove { .. })
-                        && self.unset_used.is_none()
-                    {
-                        self.unset_used = Some(name.clone());
+                    if self.nounset && value.is_none() && matches!(op, Op::Value | Op::Length | Op::Remove { .. }) {
+                        if !self.quiet_unset && !self.failed {
+                            self.complain(&format!("{name}: parameter not set"));
+                        }
+                        self.failed = true;
+                        if self.unset_used.is_none() {
+                            self.unset_used = Some(name.clone());
+                        }
                     }
                     let unset = |colon: bool| value.as_ref().is_none_or(|v| colon && v.is_empty());
                     let text = match op {
@@ -2300,6 +2332,22 @@ impl<S: System> Shell<S> {
                                 self.expand(word, fields, quoted, true);
                             }
                             None
+                        }
+                        Op::Error { colon, word } => {
+                            if unset(*colon) {
+                                let mut message = self.single(word);
+                                if message.is_empty() {
+                                    message = String::from(if *colon { "parameter null or not set" } else { "parameter not set" });
+                                }
+                                self.complain(&format!("{name}: {message}"));
+                                self.failed = true;
+                                if self.unset_used.is_none() {
+                                    self.unset_used = Some(name.clone());
+                                }
+                                None
+                            } else {
+                                value.clone()
+                            }
                         }
                         Op::Remove { prefix, longest, pattern } => {
                             let pattern = self.pattern(pattern);
@@ -2597,6 +2645,7 @@ impl<S: System> Shell<S> {
                 match option {
                     'e' => self.errexit = on,
                     'x' => self.xtrace = on,
+                    'u' => self.nounset = on,
                     _ => {
                         self.complain(&format!("set: -{option}: not an option this shell has"));
                         return 2;
@@ -3085,6 +3134,42 @@ mod tests {
     }
 
     #[test]
+    fn words_inside_braces_as_posix_has_them() {
+        let mut shell = shell();
+        let one = |shell: &mut Shell<Pretend>, words: &str| shell.fields_of(words).unwrap();
+        assert_eq!(one(&mut shell, "\"${X-\\'}\""), vec![String::from("\\'")], "a backslash before ' kept");
+        assert_eq!(one(&mut shell, "\"${X-\"'\"}\""), vec![String::from("'")], "a quoted string inside");
+        assert_eq!(one(&mut shell, "\"${X-\\{}\""), vec![String::from("\\{")]);
+        assert_eq!(one(&mut shell, "\"${X-\\}}\""), vec![String::from("}")], "a backslashed brace is a brace");
+        assert_eq!(one(&mut shell, "\"${X-\"$\"A}\""), vec![String::from("$A")]);
+        assert_eq!(one(&mut shell, "${X-~} ${X-~/src}"), vec![String::from("/home"), String::from("/home/src")]);
+        assert_eq!(one(&mut shell, "\"${X-~}\""), vec![String::from("~")], "quoted: no ~");
+        assert_eq!(one(&mut shell, "${X-'a  b'}"), vec![String::from("a  b")]);
+        // ${NAME?word}: the value if set; if not, an error that names it.
+        assert_eq!(one(&mut shell, "${CC?unset} ${CC:?}"), vec![String::from("tcc"), String::from("tcc")]);
+        assert_eq!(shell.fields_of_checked("${NO?not here}", false), Err(Unexpanded::Unset(String::from("NO"))));
+        assert!(shell.system.err.contains("NO: not here"), "{}", shell.system.err);
+        assert_eq!(shell.fields_of_checked("${NO:?}", false), Err(Unexpanded::Unset(String::from("NO"))));
+        assert!(shell.system.err.contains("NO: parameter null or not set"));
+        // In a script: the error ends it, before the command runs.
+        let shell = run("echo before; echo ${NO?gone} never; echo after");
+        assert_eq!(shell.system.out, "before\n");
+        assert_eq!(shell.status, 2);
+    }
+
+    #[test]
+    fn set_u_ends_a_script_at_a_variable_not_set() {
+        let shell = run("set -u; echo $- ${NO-ok}; echo $CC; echo $NO; echo never");
+        assert_eq!(shell.system.out, "u ok\ntcc\n");
+        assert_eq!(shell.system.err, "sh: NO: parameter not set\n");
+        assert_eq!(shell.status, 2);
+        let shell = run("set -u; set +u; echo $NO end");
+        assert_eq!(shell.system.out, "end\n", "set +u: as before");
+        let shell = run("set -eux; echo $-");
+        assert_eq!(shell.system.out, "eux\n");
+    }
+
+    #[test]
     fn fields_checked_for_unset_variables() {
         let mut shell = shell();
         assert_eq!(shell.fields_of_checked("a $CC 'b c'", true), Ok(vec![String::from("a"), String::from("tcc"), String::from("b c")]));
@@ -3222,7 +3307,6 @@ mod tests {
             ("a; b &", "running a command in the background, &, is not in this shell yet"),
             ("cat << $X", "a here-document's delimiter with $ or ` in it is not in this shell yet"),
             ("a >& file", "a redirection to a file with >& is not in this shell yet"),
-            ("echo ${X?gone}", "${NAME?message} is not in this shell yet"),
         ] {
             let mut shell = shell();
             assert_eq!(shell.run(script), 2, "{script}");
