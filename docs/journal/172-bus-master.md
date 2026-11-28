@@ -1,6 +1,6 @@
 # Bus mastering tied to a handle
 
-*Journal entry #NNN · a step, MaK-WSL/devices' K77, Era 15. Written on MaK-WSL/devices. A PCI device's DMA - its permission to read and write memory on its own - was switched on when its driver first asked for a BAR, and stayed on until the machine was switched off. A driver that died left its device free to go on writing wherever it had been told. Now DMA is on only while the driver holds a **bus-master handle** for it, and when the last one closes - the driver ended, whatever the way - the kernel switches it off, until a new driver asks again.*
+*Journal entry #172 · a step, MaK-WSL/devices' K77, Era 15. Written on MaK-WSL/devices. A PCI device's DMA - its permission to read and write memory on its own - was switched on when its driver first asked for a BAR, and stayed on until the machine was switched off. A driver that died left its device free to go on writing wherever it had been told. Now DMA is on only while the driver holds a **bus-master handle** for it, and when the last one closes - the driver ended, whatever the way - the kernel switches it off, until a new driver asks again.*
 
 ## Why
 

@@ -5192,3 +5192,19 @@ make boot64-test ahci64-test nvme64-test usb64-test e1000-64-test aarch64-test
 | `[virtio] 0xa003e00: interrupt 79 set up for its driver` | on AArch64, the line set up when blk asks |
 
 Automated: `make test64`
+
+---
+
+## 172 · Bus mastering tied to a handle
+
+[The entry](journal/172-bus-master.md)
+
+```
+make kill64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/kill64.log.blk` | `bus mastering off - its driver's last handle for it closed` after each `[init] blk ended with code -1000`, and `bus mastering on, for its driver` before each new `[blk] ... virtio disk at` |
+
+Automated: `make kill64-test`, `make test64`
