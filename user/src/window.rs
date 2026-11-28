@@ -83,12 +83,25 @@ impl Window {
         let mut message = [0u8; 64];
         let length = request.encode(&mut message).ok_or(WindowError::Invalid)?;
         let server = crate::services().ok_or(WindowError::NoServer)?.lookup("windows").map_err(|_| WindowError::NoServer)?;
-        let result = Self::open_with(server, &message[..length], &request);
+        let result = Self::open_with(server, &message[..length], &request, OPEN_WAIT);
         let _ = crate::close(server);
         result
     }
 
-    fn open_with(server: Handle, message: &[u8], request: &Open) -> Result<Window, WindowError> {
+    /// As `open`, but on `server` - a channel to the window server this
+    /// program was given, not the registry's "windows" - and waiting up
+    /// to `wait` ticks for the answer. The terminal opens its window so
+    /// (K115): on a channel of its own, which tells the server the
+    /// window is the terminal's, and patiently - a window server being
+    /// replaced takes longer than OPEN_WAIT to come back.
+    pub fn open_on(server: Handle, title: &[u8], width: u32, height: u32, wait: u64) -> Result<Window, WindowError> {
+        let request = Open { width, height, title };
+        let mut message = [0u8; 64];
+        let length = request.encode(&mut message).ok_or(WindowError::Invalid)?;
+        Self::open_with(server, &message[..length], &request, wait)
+    }
+
+    fn open_with(server: Handle, message: &[u8], request: &Open, wait: u64) -> Result<Window, WindowError> {
         // The pixels: whole pages, mapped here to draw in.
         let size = request.bytes().div_ceil(4096) * 4096;
         let memory = crate::memory_create(size)?;
@@ -118,7 +131,7 @@ impl Window {
             return Err(error.into());
         }
         let mut answer = [0u8; MESSAGE];
-        let deadline = crate::ticks() + OPEN_WAIT;
+        let deadline = crate::ticks() + wait;
         if crate::object_wait_until(&[ours], deadline)?.is_none() {
             return Err(WindowError::System(Error::TimedOut));
         }

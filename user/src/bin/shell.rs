@@ -898,6 +898,7 @@ impl Shell {
                   \x20              for the disk driver and the display\n\
                   \x20 (F11 hangs the keyboard driver, F12 crashes it)\n\
                   \x20 display layout NAME   the keyboard's layout: us, dvorak\n\
+                  \x20 display crash terminal   a test: the terminal crashes, the screen stays\n\
                   \x20 services [NAME]   the services the shell can ask for; ask for one\n\
                   \x20 disk, disk read N, disk write N TEXT   size; show sector N; set it\n\
                   \x20 disk check        test the disk driver\n\
@@ -1033,7 +1034,16 @@ impl Shell {
                         }
                     }
                 }
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display keys COUNT, display layout NAME\n"),
+                // The test of a terminal that crashes (K115): the display
+                // passes it on, in order after the text before it.
+                _ if rest.trim() == "crash terminal" => match self.screen {
+                    Some(screen) => {
+                        self.write(b"display: the terminal will crash\n");
+                        let _ = taaj::send(screen, &[abi::display::CRASH_TERMINAL], &[]);
+                    }
+                    None => self.write(b"no display\n"),
+                },
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display keys COUNT, display layout NAME, display crash terminal\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),

@@ -258,12 +258,13 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
 
-Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src/bin/display.rs`, `edit.rs`, `shell.rs`'s terminal side. Repos: TheTaaJ, TheKernel (tests).
+Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src/bin/display.rs`, `term.rs` (entry NNN), `edit.rs`, `shell.rs`'s terminal side. Repos: TheTaaJ, TheKernel (tests).
 
 | Item | Wave | Note |
 |---|---|---|
-| K115 | 1 | `display` split: compositor, window manager, terminal |
-| K44 | 1 | The terminal as its own program; pseudo-terminals; `libc`'s J85 waits for it |
+| K44 | 1 | Pseudo-terminals: the terminal (`term`, its own program since entry NNN) gets the shell's text straight, not through the display; `libc`'s J85 waits for it |
+| K?-window-manager | 2 | The window manager and the boot console as programs of their own: K115's rest (entry NNN did the terminal); `gui::desktop` already decides everything, in `display`'s process |
+| K?-replaced-display-keys | 2 | Keys typed while the display is being replaced are lost: a new display throws away what came before its INFO, keys too - on main before entry NNN as well (`echo unseen` in `boot64-test` never ran) |
 | K120 | 1 | Copy and paste (with K41) |
 | K41 | 1 | Copy and paste between windows |
 | K119 | 2 | A panel (with K40) |
