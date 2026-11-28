@@ -89,7 +89,7 @@ functional/env pass
 functional/fcntl build src/functional/fcntl.c:41:48: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/fdopen build src/functional/fdopen.c:25:8: error: call to undeclared function 'ftello'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/fnmatch fail 1
-functional/fscanf build src/functional/fscanf.c:46:10: error: call to undeclared function 'fscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/fscanf pass
 functional/fwscanf build src/functional/fwscanf.c:45:11: error: call to undeclared function 'fwscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/iconv_open build src/functional/iconv_open.c:3:10: fatal error: 'iconv.h' file not found
 functional/inet_pton build src/functional/inet_pton.c:127:1: error: use of undeclared identifier 'AF_INET6'
@@ -119,7 +119,7 @@ functional/setjmp pass
 functional/snprintf pass
 functional/socket build src/functional/socket.c:24:34: error: use of undeclared identifier 'SO_RCVTIMEO'
 functional/spawn fail 1
-functional/sscanf fail 1
+functional/sscanf pass
 functional/sscanf_long fail 1
 functional/stat fail 1
 functional/strftime fail 1
@@ -146,7 +146,7 @@ functional/tls_init pass
 functional/tls_init_dlopen dynamic
 functional/tls_local_exec pass
 functional/udiv pass
-functional/ungetc build src/functional/ungetc.c:34:10: error: call to undeclared function 'fscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/ungetc fail 1
 functional/utime fail 1
 functional/vfork build src/functional/vfork.c:26:12: error: call to undeclared function 'vfork'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/wcsstr pass

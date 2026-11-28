@@ -1172,6 +1172,7 @@ ifeq ($(HAVE_CC),yes)
 	    -o $(LIBC_DIR)/target/host/libm-test
 	$(LIBC_DIR)/target/host/libm-test
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include -Dsscanf=taaj_sscanf -Dvsscanf=taaj_vsscanf \
+	    -Dfscanf=taaj_fscanf -Dvfscanf=taaj_vfscanf -Dscanf=taaj_scanf -Dvscanf=taaj_vscanf \
 	    -c $(LIBC_DIR)/c/scan.c -o $(LIBC_DIR)/target/host/scan.o
 	clang $(HOST_CFLAGS) -Wno-format -c $(LIBC_DIR)/c/scan_test.c -o $(LIBC_DIR)/target/host/scan_test.o
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/scan.o $(LIBC_DIR)/target/host/scan_test.o \
