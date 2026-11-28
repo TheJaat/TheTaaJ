@@ -96,14 +96,13 @@ static long days_from_civil(long year, int month, int day)
  * rules has America's (M3.2.0,M11.1.0), as glibc gives it.
  *
  * No TZ, or an empty one, is UTC. A TZ that is not in this form - a
- * zone's name, ":Asia/Kolkata" - is UTC too: the zone files are J103's
- * second part.
+ * zone's name, ":Asia/Kolkata" - is a zone file (below).
  *
  * Offsets here are seconds EAST of UTC (local = UTC + east), the other
  * way round from TZ's. The zone is read again whenever TZ has changed,
  * under a lock of its own; struct tm has no tm_gmtoff or tm_zone (it
- * keeps the layout everything here was built with), so %z and %Z say
- * the zone's offset and name for the tm's tm_isdst. */
+ * keeps the layout everything here was built with), so %z and %Z read
+ * the tm's time in the zone again, as mktime does. */
 
 #define ZONE_NAME 16
 
@@ -254,39 +253,236 @@ static int zone_parse(const char *text, struct zone *zone)
     return 1;
 }
 
-/* The zone TZ says now: parsed again only when TZ has changed. A lock of
- * one int, spun on: held only to copy a few hundred bytes. */
-static int zone_lock;
-static char zone_text[256];
-static int zone_known;
-static struct zone zone_now = {"UTC", "UTC", 0, 0, 0, {'M', 3, 2, 0, 7200}, {'M', 11, 1, 0, 7200}};
-char *tzname[2] = {zone_now.std_name, zone_now.dst_name};
+/* ---- zone files (J103's second part) ----
+ *
+ * A TZ that is not a POSIX string - "Asia/Kolkata", ":Europe/Paris", or
+ * a path from the root - names a zone file: TZif (RFC 8536), as the tz
+ * database's zic writes them, under ZONEINFO (/share/zoneinfo) unless it
+ * is a path. Its transitions are every change of offset in the zone's
+ * history; its footer, a POSIX string, says what comes after the last.
+ * The file is read whole and checked before anything of it is used: a
+ * count past what it holds, a type or name that is not there, times out
+ * of order - and it is not a zone, and the zone is UTC, as for a TZ that
+ * is nothing at all. Leap seconds ("right/" zones) are not counted. */
+#ifndef ZONEINFO
+#define ZONEINFO "/share/zoneinfo"
+#endif
+#define ZONE_TRANSITIONS 4096
+#define ZONE_TYPES 256
+#define ZONE_CHARS 512
+#define ZONE_FILE (64 * 1024 + ZONE_TRANSITIONS * 18)
+
+struct zone_type {
+    long east;
+    unsigned char dst, name;
+};
+
+/* The zone TZ says now, read again whenever TZ has changed - behind a
+ * lock of one int, spun on: localtime, mktime and strftime look a time up
+ * in it while they hold it. */
+static struct {
+    int lock;
+    char text[256];
+    int known;
+    struct zone rules;  /* TZ's own, or a file's footer */
+    int file;           /* the zone is a file's */
+    int has_rules;      /* for a file: a footer, after the last transition */
+    int count;          /* a file's transitions */
+    long long at[ZONE_TRANSITIONS];
+    unsigned char type_of[ZONE_TRANSITIONS];
+    int types;
+    struct zone_type type[ZONE_TYPES];
+    char names[ZONE_CHARS];
+    char std_name[ZONE_NAME], dst_name[ZONE_NAME]; /* tzname's */
+} Z = {
+    .rules = {"UTC", "UTC", 0, 0, 0, {'M', 3, 2, 0, 7200}, {'M', 11, 1, 0, 7200}},
+    .has_rules = 1,
+    .std_name = "UTC",
+    .dst_name = "UTC",
+};
+char *tzname[2] = {Z.std_name, Z.dst_name};
 long timezone = 0;
 int daylight = 0;
 
-static void zone_current(struct zone *out)
+static void zone_take(void)
 {
-    while (__atomic_exchange_n(&zone_lock, 1, __ATOMIC_ACQUIRE))
+    while (__atomic_exchange_n(&Z.lock, 1, __ATOMIC_ACQUIRE))
         ;
+}
+
+static void zone_give(void)
+{
+    __atomic_store_n(&Z.lock, 0, __ATOMIC_RELEASE);
+}
+
+/* A big-endian number of `bytes` bytes, signed. */
+static long long tzif_number(const unsigned char *at, int bytes)
+{
+    unsigned long long value = 0;
+    for (int i = 0; i < bytes; i++)
+        value = value << 8 | at[i];
+    if (bytes < 8 && (value >> (bytes * 8 - 1)) & 1)
+        value |= ~0ull << (bytes * 8); /* the sign */
+    return (long long)value;
+}
+
+/* A TZif file's `length` bytes into Z: 1, or 0 (Z's file part then not
+ * to be used) if they are not one. */
+static int tzif(const unsigned char *data, size_t length)
+{
+    if (length < 44 || memcmp(data, "TZif", 4) != 0)
+        return 0;
+    const unsigned char *head = data;
+    int wide = data[4] >= '2';
+    for (int pass = 0; pass < 1 + wide; pass++) {
+        size_t isut = (size_t)tzif_number(head + 20, 4), isstd = (size_t)tzif_number(head + 24, 4);
+        size_t leap = (size_t)tzif_number(head + 28, 4), times = (size_t)tzif_number(head + 32, 4);
+        size_t types = (size_t)tzif_number(head + 36, 4), chars = (size_t)tzif_number(head + 40, 4);
+        if (times > ZONE_TRANSITIONS || types < 1 || types > ZONE_TYPES || chars < 1 || chars > ZONE_CHARS ||
+            leap > 1000 || (isut != 0 && isut != types) || (isstd != 0 && isstd != types))
+            return 0;
+        size_t size = pass == 0 && wide ? 4 : (wide ? 8 : 4);
+        size_t body = times * size + times + types * 6 + chars + leap * (size + 4) + isstd + isut;
+        if ((size_t)(head - data) + 44 + body > length)
+            return 0;
+        if (pass == 0 && wide) {
+            head += 44 + body; /* the 32-bit data, for readers older than version 2 */
+            if ((size_t)(head - data) + 44 > length || memcmp(head, "TZif", 4) != 0)
+                return 0;
+            continue;
+        }
+        const unsigned char *at = head + 44;
+        for (size_t i = 0; i < times; i++, at += size) {
+            Z.at[i] = tzif_number(at, (int)size);
+            if (i > 0 && Z.at[i] <= Z.at[i - 1])
+                return 0;
+        }
+        for (size_t i = 0; i < times; i++, at++) {
+            if (*at >= types)
+                return 0;
+            Z.type_of[i] = *at;
+        }
+        for (size_t i = 0; i < types; i++, at += 6) {
+            long east = (long)tzif_number(at, 4);
+            if (at[4] > 1 || at[5] >= chars || east < -25 * 3600 || east > 26 * 3600)
+                return 0;
+            Z.type[i].east = east;
+            Z.type[i].dst = at[4];
+            Z.type[i].name = at[5];
+        }
+        memcpy(Z.names, at, chars);
+        if (Z.names[chars - 1] != '\0')
+            return 0; /* every name ends inside the names */
+        at += chars + leap * (size + 4) + isstd + isut;
+        Z.count = (int)times;
+        Z.types = (int)types;
+        /* The footer: a POSIX string between new lines, for the times
+         * after the last transition. One that is not, or none, and the
+         * last transition's type holds for ever. */
+        Z.has_rules = 0;
+        if (wide && (size_t)(at - data) < length && *at == '\n') {
+            const unsigned char *end = memchr(at + 1, '\n', length - (size_t)(at + 1 - data));
+            char footer[64];
+            size_t n = end ? (size_t)(end - at - 1) : sizeof footer;
+            if (end && n > 0 && n < sizeof footer) {
+                memcpy(footer, at + 1, n);
+                footer[n] = '\0';
+                Z.has_rules = zone_parse(footer, &Z.rules);
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* The zone file `name` into Z: 1, or 0 if there is none or it is not one. */
+static int zone_file(const char *name)
+{
+    char path[256];
+    if (name[0] == '/') {
+        if (strlen(name) >= sizeof path)
+            return 0;
+        strcpy(path, name);
+    } else {
+        /* A name in the database: nothing that steps out of it. */
+        if (name[0] == '\0' || strstr(name, "..") != NULL)
+            return 0;
+        if ((size_t)snprintf(path, sizeof path, "%s/%s", ZONEINFO, name) >= sizeof path)
+            return 0;
+    }
+    FILE *file = fopen(path, "rb");
+    if (file == NULL)
+        return 0;
+    static unsigned char data[ZONE_FILE];
+    size_t length = fread(data, 1, sizeof data, file);
+    int more = fgetc(file) != EOF;
+    fclose(file);
+    return !more && tzif(data, length);
+}
+
+/* Z as TZ says, if TZ has changed since it was read. With the lock. */
+static void zone_refresh(void)
+{
     const char *tz = getenv("TZ");
     if (tz == NULL)
         tz = "";
-    if (!zone_known || strncmp(tz, zone_text, sizeof zone_text) != 0) {
-        if (strlen(tz) >= sizeof zone_text || !zone_parse(tz, &zone_now))
-            zone_parse("", &zone_now);
-        strncpy(zone_text, tz, sizeof zone_text - 1);
-        zone_known = 1;
-        timezone = -zone_now.std_east;
-        daylight = zone_now.has_dst;
+    if (Z.known && strcmp(tz, Z.text) == 0)
+        return;
+    /* UTC, unless TZ says something else that is there. */
+    Z.file = 0;
+    zone_parse("", &Z.rules);
+    if (strlen(tz) >= sizeof Z.text) {
+        Z.known = 0; /* never kept: read again next time */
+    } else {
+        strcpy(Z.text, tz);
+        Z.known = 1;
+        if (tz[0] == ':')
+            Z.file = zone_file(tz + 1);
+        else if (!zone_parse(tz, &Z.rules)) /* UTC again, if not */
+            Z.file = zone_file(tz);
     }
-    *out = zone_now;
-    __atomic_store_n(&zone_lock, 0, __ATOMIC_RELEASE);
+    if (!Z.file)
+        Z.has_rules = 1; /* TZ's rules, or UTC's */
+    /* tzname, timezone, daylight: TZ's rules; for a file, as glibc gives
+     * them, its history's - the last standard time's name and offset, the
+     * last daylight time's name, and whether it ever had daylight time
+     * (India's IST/+0630: summer time in 1942-45). */
+    const char *std = Z.rules.std_name, *dst = Z.rules.dst_name;
+    long std_east = Z.rules.std_east;
+    int has_dst = Z.rules.has_dst;
+    if (Z.file) {
+        std = dst = NULL;
+        has_dst = 0;
+        for (int i = Z.count - 1; i >= -1 && (std == NULL || dst == NULL); i--) {
+            const struct zone_type *type = &Z.type[i >= 0 ? Z.type_of[i] : 0];
+            if (type->dst && dst == NULL) {
+                dst = Z.names + type->name;
+                has_dst = 1;
+            } else if (!type->dst && std == NULL) {
+                std = Z.names + type->name;
+                std_east = type->east;
+            }
+        }
+        if (std == NULL) {
+            std = Z.names + Z.type[0].name;
+            std_east = Z.type[0].east;
+        }
+        for (int i = 0; i < Z.types && !has_dst; i++)
+            has_dst = Z.type[i].dst; /* a type no transition uses */
+        if (dst == NULL)
+            dst = std;
+    }
+    snprintf(Z.std_name, sizeof Z.std_name, "%s", std);
+    snprintf(Z.dst_name, sizeof Z.dst_name, "%s", dst);
+    timezone = -std_east;
+    daylight = has_dst;
 }
 
 void tzset(void)
 {
-    struct zone zone;
-    zone_current(&zone);
+    zone_take();
+    zone_refresh();
+    zone_give();
 }
 
 /* Local midnight starting the day `rule` names in `year`, as seconds
@@ -329,12 +525,140 @@ static int zone_is_dst(const struct zone *zone, time_t when)
 
 /* ---- local time ---- */
 
+/* What the zone says of the instant `when`: the offset east, whether it
+ * is daylight time, and the name (Z's own: used while the lock is held).
+ * With the lock. */
+static const char *zone_lookup(long long when, long *east, int *dst)
+{
+    if (Z.file && !(Z.has_rules && Z.count > 0 && when >= Z.at[Z.count - 1]) && !(Z.has_rules && Z.count == 0)) {
+        /* Before the first transition, the first type (RFC 8536); after
+         * one, its type - found by halving. */
+        int type = 0;
+        if (Z.count > 0 && when >= Z.at[0]) {
+            int low = 0, high = Z.count - 1; /* at[low] <= when */
+            while (low < high) {
+                int middle = low + (high - low + 1) / 2;
+                if (Z.at[middle] <= when)
+                    low = middle;
+                else
+                    high = middle - 1;
+            }
+            type = Z.type_of[low];
+        }
+        *east = Z.type[type].east;
+        *dst = Z.type[type].dst;
+        return Z.names + Z.type[type].name;
+    }
+    *dst = zone_is_dst(&Z.rules, (time_t)when);
+    *east = *dst ? Z.rules.dst_east : Z.rules.std_east;
+    return *dst ? Z.rules.dst_name : Z.rules.std_name;
+}
+
+/* The offset of the time nearest `when` whose daylight time is `dst`, if
+ * one is within NEAREST seconds: 1, and *east. With the lock. */
+#define NEAREST 536454000LL
+static int zone_nearest(long long when, int dst, long *east)
+{
+    long long best = NEAREST + 1;
+    if (!Z.file || Z.has_rules) {
+        /* The rules: the whole year has both, if it has daylight time;
+         * for a file, from its last transition on. */
+        long long from = Z.file && Z.count > 0 ? Z.at[Z.count - 1] : -(1LL << 62);
+        if (dst ? Z.rules.has_dst : 1) {
+            long long distance = when >= from ? 0 : from - when;
+            if (distance < best) {
+                best = distance;
+                *east = dst ? Z.rules.dst_east : Z.rules.std_east;
+            }
+        }
+    }
+    if (Z.file) {
+        /* Before the first transition: type 0. */
+        if (Z.type[0].dst == dst) {
+            long long distance = Z.count == 0 || when < Z.at[0] ? 0 : when - Z.at[0];
+            if (distance < best) {
+                best = distance;
+                *east = Z.type[0].east;
+            }
+        }
+        /* Each transition's type, from it to the next. */
+        for (int i = 0; i < Z.count; i++) {
+            const struct zone_type *type = &Z.type[Z.type_of[i]];
+            if (type->dst != dst)
+                continue;
+            long long start = Z.at[i], end = i + 1 < Z.count ? Z.at[i + 1] : (1LL << 62);
+            long long distance = when < start ? start - when : when >= end ? when - end + 1 : 0;
+            if (distance < best) {
+                best = distance;
+                *east = type->east;
+            }
+        }
+    }
+    return best <= NEAREST;
+}
+
+/* The instant a local time is - `local` its seconds counted as if it were
+ * UTC, `want` its tm_isdst - with that instant's offset, daylight time and
+ * name. With the lock.
+ *
+ * The offsets in force a day before and after are the ones it can be
+ * read with (no zone changes offset twice in a day); a reading fits if
+ * the instant it gives has that offset. As glibc:
+ *   - tm_isdst -1: a reading that fits - of two (the hour that happens
+ *     twice, clocks going back), the earlier instant; of none (the hour
+ *     that never happens, clocks going forward), the offset before, so
+ *     2:30 is read in standard time and comes out as 3:30 daylight time;
+ *   - tm_isdst 0 or 1: a reading that fits and is that; if none is (a
+ *     summer time said to be standard), the offset that would be: the
+ *     zone's daylight or standard offset, or an hour from the one there
+ *     is. */
+static long long zone_reading(long long local, int want, long *east, int *dst, const char **name)
+{
+    long offset[3];
+    int daylight_time[3];
+    for (int i = 0; i < 3; i++)
+        zone_lookup(local + (i - 1) * 86400LL, &offset[i], &daylight_time[i]);
+    long long chosen = 0;
+    int found = 0;
+    for (int i = 0; i < 3; i++) {
+        long long when = local - offset[i];
+        long e;
+        int d;
+        zone_lookup(when, &e, &d);
+        if (e != offset[i] || d != daylight_time[i])
+            continue; /* does not fit */
+        if (want >= 0 && d != (want > 0))
+            continue;
+        if (!found || when < chosen) {
+            chosen = when;
+            found = 1;
+        }
+    }
+    if (!found && want < 0) {
+        chosen = local - offset[0]; /* the hour that never happens */
+    } else if (!found) {
+        /* tm_isdst says what the time is not: read it so all the same,
+         * with the offset of the nearest time that is (as glibc, which
+         * looks about 17 years either way); none, and an hour from the
+         * offset there is. */
+        long other = 0;
+        if (!zone_nearest(local - offset[1], want > 0, &other))
+            other = offset[1] + (want > 0 ? 3600 : -3600);
+        chosen = local - other;
+    }
+    *name = zone_lookup(chosen, east, dst);
+    return chosen;
+}
+
 struct tm *localtime_r(const time_t *when, struct tm *out)
 {
-    struct zone zone;
-    zone_current(&zone);
-    int dst = zone_is_dst(&zone, *when);
-    time_t local = *when + (dst ? zone.dst_east : zone.std_east);
+    long east;
+    int dst;
+    zone_take();
+    zone_refresh();
+    zone_lookup(*when, &east, &dst);
+    zone_give();
+    time_t local = *when + east;
     gmtime_r(&local, out);
     out->tm_isdst = dst;
     return out;
@@ -346,11 +670,11 @@ struct tm *localtime(const time_t *when)
     return localtime_r(when, &kept);
 }
 
-time_t mktime(struct tm *t)
+/* A broken-down time's seconds, counted as if it were UTC: months out of
+ * range first, carried into years; then the rest is only seconds, which
+ * may be any number. */
+static long long local_seconds(const struct tm *t)
 {
-    /* Months out of range first, carrying into years; then everything
-     * else is just seconds, which may be any number: the local time, as
-     * if it were UTC. */
     long month = t->tm_mon;
     long year = t->tm_year + 1900L + month / 12;
     month %= 12;
@@ -359,30 +683,22 @@ time_t mktime(struct tm *t)
         year--;
     }
     long days = days_from_civil(year, (int)month + 1, 1) + t->tm_mday - 1;
-    time_t local = days * 86400 + t->tm_hour * 3600L + t->tm_min * 60L + t->tm_sec;
+    return days * 86400LL + t->tm_hour * 3600LL + t->tm_min * 60LL + t->tm_sec;
+}
 
-    /* Which offset. As glibc: the one tm_isdst says, if it says - an
-     * hour more than standard time's for 1, even in a zone with no
-     * daylight time (it is how a program says "this was summer time").
-     * If not (-1), the one under which the time is what it says; in the
-     * hour that never happens (clocks going forward), standard time's;
-     * in the hour that happens twice (going back), the first, daylight
-     * time's - POSIX leaves both to the library. */
-    struct zone zone;
-    zone_current(&zone);
-    time_t as_std = local - zone.std_east, as_dst = local - zone.dst_east;
-    time_t when;
-    if (t->tm_isdst > 0) {
-        when = as_dst;
-    } else if (t->tm_isdst == 0 || !zone.has_dst) {
-        when = as_std;
-    } else {
-        /* Read as daylight time, is it daylight time? Then it is - or
-         * it is the hour that happens twice, and this the first. If not,
-         * standard time: the time is, or it is the hour that never is. */
-        when = zone_is_dst(&zone, as_dst) ? as_dst : as_std;
-    }
-    localtime_r(&when, t);
+time_t mktime(struct tm *t)
+{
+    long long local = local_seconds(t);
+    long east;
+    int dst;
+    const char *name;
+    zone_take();
+    zone_refresh();
+    time_t when = (time_t)zone_reading(local, t->tm_isdst, &east, &dst, &name);
+    zone_give();
+    time_t shown = when + east;
+    gmtime_r(&shown, t);
+    t->tm_isdst = dst;
     return when;
 }
 
@@ -482,19 +798,23 @@ size_t strftime(char *to, size_t size, const char *format, const struct tm *t)
             case 'W': snprintf(piece, sizeof piece, "%02d", (t->tm_yday + 7 - (t->tm_wday + 6) % 7) / 7); break;
             case 'y': snprintf(piece, sizeof piece, "%02d", (t->tm_year + 1900) % 100); break;
             case 'Y': snprintf(piece, sizeof piece, "%d", t->tm_year + 1900); break;
-            case 'z': {
-                /* The zone's offset for the tm's tm_isdst: +hhmm east. */
-                struct zone zone;
-                zone_current(&zone);
-                long east = t->tm_isdst > 0 && zone.has_dst ? zone.dst_east : zone.std_east;
-                long size = east < 0 ? -east : east;
-                snprintf(piece, sizeof piece, "%c%02ld%02ld", east < 0 ? '-' : '+', size / 3600, size / 60 % 60);
-                break;
-            }
+            case 'z':
             case 'Z': {
-                struct zone zone;
-                zone_current(&zone);
-                snprintf(piece, sizeof piece, "%s", t->tm_isdst > 0 && zone.has_dst ? zone.dst_name : zone.std_name);
+                /* The offset, +hhmm east, or the name, of the instant the
+                 * tm is in the zone - read as mktime reads it. */
+                long east;
+                int dst;
+                const char *name;
+                zone_take();
+                zone_refresh();
+                zone_reading(local_seconds(t), t->tm_isdst, &east, &dst, &name);
+                if (*f == 'Z')
+                    snprintf(piece, sizeof piece, "%s", name);
+                zone_give();
+                if (*f == 'z') {
+                    long size = east < 0 ? -east : east;
+                    snprintf(piece, sizeof piece, "%c%02ld%02ld", east < 0 ? '-' : '+', size / 3600, size / 60 % 60);
+                }
                 break;
             }
             case '%': text = "%"; break;

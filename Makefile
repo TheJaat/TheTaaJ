@@ -444,7 +444,7 @@ TEST_TYPED   = Hi there
 # (Joined on one line: a continued line would start each pattern with a
 # space.)
 EXPECT_SHELL = unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
-EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  proc/;^ +dir  tmp/;^ +dir  var/;^7 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
+EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  proc/;^ +dir  share/;^ +dir  tmp/;^ +dir  var/;^8 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
 EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: 16384 sectors of 512 bytes \(8192 KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 9 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
 EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
@@ -541,6 +541,19 @@ endef
 # programs go in /bin (J55). 8 MiB, 2048 blocks: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
 # journal entry), and every C program carries libc.
+# The time zones a test disk has (J103), and a run disk: the zones in use,
+# one or more for every offset there is. tools/put-zoneinfo.sh DISK, with
+# no zones, puts the whole database (435 zones, 3.5 MiB).
+TZ_TEST_ZONES = UTC Asia/Kolkata America/New_York Europe/London
+TZ_RUN_ZONES  = UTC Etc/UTC Europe/London Europe/Dublin Europe/Lisbon Europe/Paris Europe/Berlin Europe/Madrid Europe/Rome \
+                Europe/Amsterdam Europe/Stockholm Europe/Warsaw Europe/Athens Europe/Helsinki Europe/Istanbul Europe/Moscow \
+                Africa/Cairo Africa/Lagos Africa/Johannesburg Africa/Nairobi Africa/Casablanca Asia/Dubai Asia/Tehran \
+                Asia/Karachi Asia/Kolkata Asia/Kathmandu Asia/Dhaka Asia/Bangkok Asia/Jakarta Asia/Shanghai Asia/Hong_Kong \
+                Asia/Singapore Asia/Taipei Asia/Seoul Asia/Tokyo Australia/Perth Australia/Adelaide Australia/Brisbane \
+                Australia/Sydney Pacific/Auckland Pacific/Honolulu America/Anchorage America/Los_Angeles America/Denver \
+                America/Phoenix America/Chicago America/New_York America/Toronto America/Halifax America/St_Johns \
+                America/Mexico_City America/Bogota America/Lima America/Santiago America/Sao_Paulo \
+                America/Argentina/Buenos_Aires Atlantic/Reykjavik Pacific/Chatham
 define make-test-disk-from
 	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) 2048 > /dev/null && truncate -s 8M $(1)
 	@printf 'Hello from the host\n' > $(1).welcome && $(TFSTOOL_RS) put $(1) welcome $(1).welcome > /dev/null
@@ -552,6 +565,7 @@ define make-test-disk-from
 	@$(TFSTOOL_RS) mkdir $(1) docs > /dev/null && printf 'Read me, from the host\n' > $(1).readme \
 	    && $(TFSTOOL_RS) put $(1) docs/readme $(1).readme > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) tools > /dev/null && $(TFSTOOL_RS) put $(1) tools/given $(2)/given > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(1) $(TZ_TEST_ZONES) > /dev/null
 endef
 define make-test-disk
 	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN))
@@ -603,6 +617,7 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 tfstool-rs
 	@for program in $(C_PROGRAMS); do \
 	    $(call put-program,$(RUN_DISK),$$program,$(C_BIN)/$$program) || exit 1; \
 	done
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_DISK) $(TZ_RUN_ZONES)
 	$(call put-site,$(RUN_DISK))
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_DISK) $(TCC_X86_DIR) $(LIBC_A)
@@ -1244,8 +1259,9 @@ ifeq ($(HAVE_CC),yes)
 	    $$(clang -print-libgcc-file-name -rtlib=compiler-rt) -lm -o $(LIBC_DIR)/target/host/complex-test
 	$(LIBC_DIR)/target/host/complex-test
 	@# Time zones (J103): time.c with every name it defines prefixed
-	@# taaj_, against glibc's localtime, mktime and tzset for the same TZ.
-	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
+	@# taaj_, against glibc's localtime, mktime and tzset for the same TZ -
+	@# TZ strings, and the host's zone files (/usr/share/zoneinfo).
+	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include '-DZONEINFO="/usr/share/zoneinfo"' \
 	    -c $(LIBC_DIR)/c/time.c -o $(LIBC_DIR)/target/host/time.o
 	$(LLVM_NM) --defined-only --extern-only -j $(LIBC_DIR)/target/host/time.o | grep -v '^__\(asan\|ubsan\|odr\)' \
 	    | awk '{print $$1, "taaj_" $$1}' > $(LIBC_DIR)/target/host/time_names
@@ -1415,6 +1431,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	@for program in $(C_PROGRAMS); do \
 	    $(call put-program,$(RUN_A64_DISK),$$program,$(C_A64_BIN)/$$program) || exit 1; \
 	done
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_A64_DISK) $(TZ_RUN_ZONES)
 	$(call put-site,$(RUN_A64_DISK))
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_A64_DISK) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a

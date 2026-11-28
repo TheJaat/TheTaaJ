@@ -910,6 +910,25 @@ static void zones(void)
     check(mktime(&spring) == 1710055800 && spring.tm_hour == 3 && spring.tm_isdst == 1, "mktime of the hour that never happens");
     struct tm back = {0, 30, 1, 3, 10, 124, 0, 0, 0}; /* 2024-11-03 01:30 EST: the second time */
     check(mktime(&back) == 1730615400 && back.tm_isdst == 0, "mktime of the hour that happens twice, standard time's");
+    /* A zone file (/share/zoneinfo, tools/put-zoneinfo.sh), if the disk
+     * has them: India's history, and New York's. */
+    if (access("/share/zoneinfo/Asia/Kolkata", R_OK) == 0) {
+        setenv("TZ", "Asia/Kolkata", 1);
+        tzset();
+        time_t war = -800000000; /* 1944-08-25: India's summer time then */
+        check(localtime_r(&zero, &t) && t.tm_hour == 5 && t.tm_min == 30 && localtime_r(&war, &t) && t.tm_isdst == 1 &&
+                  daylight == 1 && strcmp(tzname[0], "IST") == 0,
+              "TZ=Asia/Kolkata: a zone file, with its history");
+        setenv("TZ", ":America/New_York", 1);
+        tzset();
+        check(localtime_r(&july, &t) && t.tm_hour == 5 && t.tm_isdst == 1 && strftime(text, sizeof text, "%Z %z", &t) &&
+                  strcmp(text, "EDT -0400") == 0,
+              "TZ=:America/New_York: a zone file, and its footer's rules");
+        setenv("TZ", "No/Such_Zone", 1);
+        check(localtime_r(&zero, &t) && t.tm_hour == 0, "a zone there is no file for: UTC");
+    } else {
+        printf("clib: zone files not checked: no /share/zoneinfo on this disk\n");
+    }
     unsetenv("TZ");
     tzset();
     check(localtime_r(&zero, &t) && t.tm_hour == 0 && strcmp(tzname[0], "UTC") == 0, "no TZ: UTC");

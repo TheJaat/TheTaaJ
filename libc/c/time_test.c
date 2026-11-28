@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 struct tm *taaj_localtime_r(const time_t *when, struct tm *out);
 time_t taaj_mktime(struct tm *t);
@@ -50,7 +51,12 @@ static uint64_t next(void)
     return seed;
 }
 
-static void zone(const char *tz)
+/* `against` 0 leaves out mktime with tm_isdst against the date, for a
+ * zone file: glibc then takes the offset of the first time with that
+ * tm_isdst its search meets, stepping out a week at a time; time.c the
+ * nearest. POSIX leaves it open, and a TZ string's zone has the same
+ * answer either way (compared). */
+static void zone_between(const char *tz, time_t first, unsigned long long span, int rounds, int against)
 {
     char line[256];
     setenv("TZ", tz, 1);
@@ -63,12 +69,8 @@ static void zone(const char *tz)
                  taaj_tzname[0], taaj_tzname[1], timezone, daylight, tzname[0], tzname[1]);
         fail(tz, line);
     }
-    for (int round = 0; round < 20000; round++) {
-        /* From 1971 to 2096: past a 32-bit time_t's end too. Not before
-         * 1970: glibc keeps a TZ string's daylight time rules from 1970
-         * on, and gives earlier years none; POSIX, musl and time.c keep
-         * them every year. */
-        time_t when = 31536000 + (time_t)(next() % 4000000000ull);
+    for (int round = 0; round < rounds; round++) {
+        time_t when = first + (time_t)(next() % span);
         struct tm ours, theirs;
         memset(&ours, 0, sizeof ours);
         taaj_localtime_r(&when, &ours);
@@ -96,6 +98,8 @@ static void zone(const char *tz)
             struct tm in = theirs;
             if (how == 0)
                 in.tm_isdst = -1;
+            else if (how == 2 && !against)
+                continue;
             else if (how == 2)
                 in.tm_isdst = !in.tm_isdst;
             else if (how == 3) {
@@ -119,6 +123,59 @@ static void zone(const char *tz)
             fail(tz, line);
         }
     }
+}
+
+/* A TZ string's zone: from 1971 to 2096, past a 32-bit time_t's end
+ * too. Not before 1970: glibc keeps a TZ string's daylight time rules
+ * from 1970 on, and gives earlier years none; POSIX, musl and time.c keep
+ * them every year. */
+static void zone(const char *tz)
+{
+    zone_between(tz, 31536000, 4000000000ull, 20000, 1);
+}
+
+/* A zone file's: its whole history, from 1902 to 2096. */
+static void zone_file(const char *tz)
+{
+    zone_between(tz, -2100000000, 6200000000ull, 6000, 0);
+}
+
+/* A zone file spoiled: cut short at every length, and bytes changed - it
+ * must be read as a zone or as nothing (UTC), and never past its end
+ * (ASan says if it is). */
+static void spoiled(const char *from)
+{
+    FILE *in = fopen(from, "rb");
+    if (in == NULL)
+        return;
+    static unsigned char data[1 << 16];
+    size_t length = fread(data, 1, sizeof data, in);
+    fclose(in);
+    char path[] = "/tmp/taaj-time-test-zone-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0)
+        return;
+    close(fd);
+    for (int round = 0; round < 400; round++) {
+        unsigned char copy[1 << 16];
+        size_t cut = round < 200 ? length * (size_t)round / 200 : length;
+        memcpy(copy, data, cut);
+        if (round >= 200)
+            for (int k = 0; k < 4; k++)
+                copy[next() % cut] = (unsigned char)next();
+        FILE *out = fopen(path, "wb");
+        fwrite(copy, 1, cut, out);
+        fclose(out);
+        setenv("TZ", path, 1);
+        taaj_tzset();
+        time_t when = (time_t)(next() % 4000000000ull);
+        struct tm t;
+        taaj_localtime_r(&when, &t);
+        t.tm_isdst = -1;
+        taaj_mktime(&t);
+        checks++;
+    }
+    unlink(path);
 }
 
 int main(void)
@@ -149,10 +206,24 @@ int main(void)
     };
     for (size_t i = 0; i < sizeof zones / sizeof zones[0]; i++)
         zone(zones[i]);
+    /* Zone files: the host's (time.c built with ZONEINFO
+     * /usr/share/zoneinfo for this), with their whole history. */
+    static const char *const files[] = {
+        "Asia/Kolkata", "America/New_York", "Europe/London", "Europe/Paris", "Australia/Sydney", "Australia/Lord_Howe",
+        "Pacific/Chatham", "Asia/Kathmandu", "America/St_Johns", "Africa/Casablanca", "Europe/Dublin", "America/Sao_Paulo",
+        "Pacific/Apia", "Asia/Tehran", "America/Caracas", "Antarctica/Troll", "Europe/Moscow", "Asia/Shanghai",
+        "America/Los_Angeles", "Pacific/Honolulu", "UTC", "Etc/GMT+5", "America/Santiago", "Pacific/Kiritimati",
+        "America/Nuuk", ":Asia/Tokyo", "/usr/share/zoneinfo/Europe/Berlin", "Asia/Gaza",
+    };
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
+        zone_file(files[i]);
+    spoiled("/usr/share/zoneinfo/America/New_York");
+    spoiled("/usr/share/zoneinfo/Europe/Dublin");
     if (failures) {
         printf("time: %ld of %ld checks differ from the host's\n", failures, checks);
         return 1;
     }
-    printf("time: %ld checks of %zu time zones, all the same as the host's\n", checks, sizeof zones / sizeof zones[0]);
+    printf("time: %ld checks of %zu time zones and %zu zone files, all the same as the host's\n", checks,
+           sizeof zones / sizeof zones[0], sizeof files / sizeof files[0]);
     return 0;
 }

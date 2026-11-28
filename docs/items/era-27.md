@@ -11,7 +11,7 @@ What is missing: **no time zones** (`localtime` is UTC, `libc/c/time.c`); no net
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J103 | **Time zones**: the tz database (or the zones in use) on the disk, `TZ`, `localtime` that means local | M | First: small and seen by everyone. **TZ as POSIX writes it done (entry NNN)**: localtime, mktime, tzset, %z and %Z, against glibc. Still to do: the zone files (`TZ=Asia/Kolkata`) |
+| J103 | **Time zones**: the tz database (or the zones in use) on the disk, `TZ`, `localtime` that means local | M | First: small and seen by everyone. TZ as POSIX writes it first (the `time-zones` journal entry), then the zone files, `TZ=Asia/Kolkata`. **Done (entry NNN)** |
 | K156 | **Network time**: an NTP (SNTP) client service that sets the clock and writes the RTC | S | After K30 (DHCP) and K33 (UDP) |
 | K157 | **CPU power**: idle states (C-states, `mwait`; WFI on AArch64) and frequency (P-states) chosen by a user-space policy | M | With K72 and K24 |
 | K158 | **Suspend and resume** end to end: services told before and after, devices saved and restored, the clock corrected | L | Is K18, after K13 and K83 |
