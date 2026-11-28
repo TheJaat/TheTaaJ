@@ -126,7 +126,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | MaK-WSL/sched: K192, K101, K194, K195 next (K193 merged, entry 153) | |
-| MaK-WSL/devices: K77, bus mastering tied to a handle: `make test64` passed whole; waits for the user's yes (K75 merged, entry 171) | `k77-bus-master` |
+| MaK-WSL/devices: K?-ps-channels' first half (sched's, done here while the sched tree waits for tonight's hunt): `ps` shows handles, the boot tests print both tables; `make test64` next (K77 merged, entry 172) | `ps-channels` |
 
 ### Now: TheJat-WSL
 
