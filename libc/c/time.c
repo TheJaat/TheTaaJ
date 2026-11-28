@@ -231,3 +231,13 @@ char *ctime(const time_t *when)
 {
     return asctime(localtime(when));
 }
+
+/* No time zones (time.h): UTC everywhere, which tzset has nothing to
+ * read for (J86). */
+char *tzname[2] = {"UTC", "UTC"};
+long timezone = 0;
+int daylight = 0;
+
+void tzset(void)
+{
+}

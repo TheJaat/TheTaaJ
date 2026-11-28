@@ -52,6 +52,16 @@ double difftime(time_t end, time_t start);
  * many it wrote without it, or 0 if they did not fit. All of C99's
  * conversions, with "C"'s English names. (time.c) */
 size_t strftime(char *to, size_t size, const char *format, const struct tm *t);
+/* strftime the other way: text, read by a format, into a struct tm
+ * (J86; musl's). Returns where reading stopped, or NULL. */
+char *strptime(const char *text, const char *format, struct tm *t);
+
+/* Time zones: there are none - TheTaaJ keeps UTC (J103 is to change
+ * that). tzset does nothing, tzname says "UTC", and the rest are 0. */
+void tzset(void);
+extern char *tzname[2];
+extern long timezone;
+extern int daylight;
 
 /* "Sun Nov 22 17:40:00 2026\n": asctime of a calendar time, ctime of
  * seconds. The string is the library's, overwritten by the next call. */

@@ -87,6 +87,8 @@ double atof(const char *text);
 char *getenv(const char *name);
 int setenv(const char *name, const char *value, int overwrite);
 int unsetenv(const char *name);
+/* Every variable gone (J86). */
+int clearenv(void);
 int putenv(char *entry);
 
 /* Runs a command and waits for it; its status, as waitpid's. A plain
@@ -122,6 +124,30 @@ _Noreturn void _Exit(int code);
 #define RAND_MAX 32767
 int rand(void);
 void srand(unsigned seed);
+/* J86, musl's: random (a better generator than rand, with a state you
+ * may give it), and the rand48 family (48-bit, the old Unix one). Not
+ * for secrets either: arc4random and getrandom are (sys/random.h). */
+long random(void);
+void srandom(unsigned seed);
+char *initstate(unsigned seed, char *state, size_t size);
+char *setstate(char *state);
+double drand48(void);
+double erand48(unsigned short state[3]);
+long lrand48(void);
+long nrand48(unsigned short state[3]);
+long mrand48(void);
+long jrand48(unsigned short state[3]);
+void srand48(long seed);
+unsigned short *seed48(unsigned short seed[3]);
+void lcong48(unsigned short parameters[7]);
+
+/* Files made under a name no other has (J86): `template` ends in six X,
+ * which become letters and digits; the file is made only if new (O_EXCL),
+ * so two programs never get one. mkostemp also takes open's flags;
+ * mkdtemp makes a directory. The name is written into `template`. */
+int mkstemp(char *template);
+int mkostemp(char *template, int flags);
+char *mkdtemp(char *template);
 
 /* Random numbers from the kernel's generator (BSD's, and glibc's since
  * 2.36): unpredictable, unlike rand. arc4random_uniform's numbers below

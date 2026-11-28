@@ -1,0 +1,35 @@
+Some of musl's C library, as it is upstream, for what TheTaaJ's libc did
+not have (J86, journal entry NNN): searching (search.h), the random and
+rand48 number generators, strptime, and four string functions.
+
+  from     https://musl.libc.org
+  release  1.2.5 (musl-1.2.5.tar.gz,
+           sha256 a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4,
+           the release libc/c/libm is from)
+  licence  MIT (COPYRIGHT)
+
+Copied, unchanged but for their includes (below):
+
+  string/  memmem strtok strtok_r strverscmp
+  prng/    random drand48 lrand48 mrand48 __rand48_step __seed48 seed48
+           srand48 lcong48, and rand48.h
+  time/    strptime
+  search/  hsearch insque lsearch tsearch tdelete tdestroy tfind twalk,
+           and tsearch.h
+
+TheTaaJ's own:
+
+  musl.h   what musl's internal headers give these files - `hidden`,
+           `weak_alias`, and LOCK and UNLOCK (random.c's lock: a spun
+           int) - and nothing else
+
+TheTaaJ's changes to musl's files:
+
+  rand48.h, tsearch.h   include "musl.h" instead of <features.h>
+  hsearch.c             includes "musl.h", for weak_alias
+  random.c              includes "musl.h" instead of "lock.h", and not
+                        "fork_impl.h" (TheTaaJ has no fork)
+
+libc/include/search.h is musl's include/search.h, its GNU parts always
+there. strptime reads the names of the days and months from
+nl_langinfo, which libc/c/locale.c now gives (ABDAY_1 ... MON_12).
