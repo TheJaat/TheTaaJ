@@ -34,7 +34,7 @@ None.
 ## How I checked it
 
 - The check, by itself, on the logs of tonight's three failures: each explained ("the first ps" for K115's, "the last ps" for lost-key's); on a log made from one of them with the shell holding one handle more at the last `ps`, and on one with one channel more: not explained - they fail.
-- `make test64`: RESULT.
+- `make test64`: passed whole, every part.
 
 ## What is still missing
 
