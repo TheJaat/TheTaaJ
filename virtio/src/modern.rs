@@ -179,27 +179,32 @@ impl Mapped {
 
 impl Registers for Mapped {
     fn read8(&mut self, offset: u32) -> u8 {
-        // SAFETY: (each of these) inside the mapping and aligned (`at`).
+        // SAFETY: inside the mapping and aligned (`at` checked both).
         self.at(offset, 1).map_or(0, |p| unsafe { p.read_volatile() })
     }
     fn read16(&mut self, offset: u32) -> u16 {
+        // SAFETY: inside the mapping and aligned (`at` checked both).
         self.at(offset, 2).map_or(0, |p| unsafe { p.cast::<u16>().read_volatile() })
     }
     fn read32(&mut self, offset: u32) -> u32 {
+        // SAFETY: inside the mapping and aligned (`at` checked both).
         self.at(offset, 4).map_or(0, |p| unsafe { p.cast::<u32>().read_volatile() })
     }
     fn write8(&mut self, offset: u32, value: u8) {
         if let Some(p) = self.at(offset, 1) {
+            // SAFETY: inside the mapping and aligned (`at` checked both).
             unsafe { p.write_volatile(value) }
         }
     }
     fn write16(&mut self, offset: u32, value: u16) {
         if let Some(p) = self.at(offset, 2) {
+            // SAFETY: inside the mapping and aligned (`at` checked both).
             unsafe { p.cast::<u16>().write_volatile(value) }
         }
     }
     fn write32(&mut self, offset: u32, value: u32) {
         if let Some(p) = self.at(offset, 4) {
+            // SAFETY: inside the mapping and aligned (`at` checked both).
             unsafe { p.cast::<u32>().write_volatile(value) }
         }
     }

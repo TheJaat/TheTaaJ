@@ -480,9 +480,9 @@ fn main() -> i64 {
                     }
                     None => println!("[init] no DMA memory for {name}'s device at {:#x}", info.registers),
                 },
-                _ if info.version != 1 => println!(
-                    "[init] no driver for the device at {:#x} (virtio kind {}): the modern interface - no driver speaks it yet",
-                    info.registers, info.device
+                _ if !matches!(info.version, 1 | 2) => println!(
+                    "[init] no driver for the device at {:#x} (virtio kind {}): version {} of the interface, not known here",
+                    info.registers, info.device, info.version
                 ),
                 _ => println!("[init] no driver for the device at {:#x} (virtio kind {})", info.registers, info.device),
             }

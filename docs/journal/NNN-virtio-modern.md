@@ -23,11 +23,17 @@ virtio-gpu has no legacy interface at all: K123 waits for this. And a machine wh
 
 **1. My test's simulated configuration space, not the code.** The first run of the host tests failed three of them: the 20-byte notify capability I wrote into the simulated space ran over the start of the next one. Laid out apart, they pass.
 
+**2. `aarch64-test` knew there was no driver for a modern disk.** Its boot with `-global virtio-mmio.force-legacy=false` expected init's "no driver speaks it yet" and no `[blk]` at all - true until this step. Now blk drives the disk; the case (a new `driven` check) wants blk's "the modern interface" line and the disk image unwritten - there is no file system on it. The kernel's own disk test still takes version 1 places only, and says so. init's line is now for a version past 2.
+
+**3. The AArch64 kernel's image passed 4 MiB** (`aarch64-test`, reserved-high: 6123 MiB free, 6124 to 6127 allowed) - blk, nic and hid grew, and they are in the image. K115 hit the same with `term`; the same change here (the image and the bitmap under 8 MiB), word for word, so that the two merge as one.
+
+**4. `unsafe-check` (K112): five unsafe blocks under one SAFETY comment** - `Mapped`'s accesses. Each has its own now.
+
 ## How I checked it
 
 - **Host**: `virtio` (QEMU's layout of structures found; no capabilities, no common structure; the first of each kind and a list in a circle; structures in two BARs said to be; the sequence on a simulated device - status in order, features, each queue's size, addresses above 4 GiB, vectors, notify offsets; a legacy-only device, features not taken, a vector refused, a missing queue; a version 2 place given its queue in its own registers and never the legacy page registers; mapped registers kept inside their structure).
 - `virtio-modern64-test`: passed at the first run, both machines: `[blk] virtio disk at 00:03.0, the modern interface: 8192 sectors (4096 KiB), a write cache (flushed on commit), queue of 256, MSI-X interrupts`, the card likewise; on AArch64 `[blk] virtio disk at 0xa003e00, the modern interface: ..., queue of 1024, interrupts` - and every network check, the card's driver replaced mid-way included.
-- `make test64`: RESULT.
+- `make test64`: `aarch64-test` and `unsafe-check` failed (bugs 2 to 4); after the fixes `make test64-again` passed both - every part has passed.
 
 ## What is still missing
 
