@@ -224,7 +224,7 @@ CPRIMES_LIMIT_X86 = $(if $(filter kvm,$(TAAJ_ACCEL)),$(CPRIMES_LIMIT_KVM),$(CPRI
 # A number as keys to type: 24000000 -> 2 4 0 0 0 0 0 0.
 spell-keys = $(shell echo $(1) | sed 's/./& /g')
 LIBC_A       = $(C_BIN)/libc.a
-LIBC_C       = format stdio fcntl ctype stdlib inet float setjmp time abort fp128 math scan locale atexit signal mmap users unix \
+LIBC_C       = format stdio fcntl ctype stdlib inet float setjmp time abort fp128 math scan locale atexit signal mmap users unix fenv \
                $(addprefix libm/,$(LIBM))
 # libc/c/libm: musl's sin, exp, log, pow and the rest (journal entry 074),
 # and floats.c, TheTaaJ's float versions of them. Each its own file, as

@@ -70,6 +70,13 @@ double copysign(double x, double y)
     return from_bits((bits(x) & ~SIGN) | (bits(y) & SIGN));
 }
 
+/* From fabsl and the sign bit: no long double operation the CPU may lack
+ * (AArch64's 128-bit long double is software, fp128.c). */
+long double copysignl(long double x, long double y)
+{
+    return signbit(y) ? -fabsl(x) : fabsl(x);
+}
+
 float copysignf(float x, float y)
 {
     return (float)copysign(x, y);
@@ -317,6 +324,8 @@ float frexpf(float x, int *exponent)
 
 double scalbn(double x, int n) { return ldexp(x, n); }
 float scalbnf(float x, int n) { return ldexpf(x, n); }
+/* The radix is 2, so scaling by it is ldexp (float.c has ldexpl). */
+long double scalbnl(long double x, int n) { return ldexpl(x, n); }
 
 double scalbln(double x, long n)
 {
