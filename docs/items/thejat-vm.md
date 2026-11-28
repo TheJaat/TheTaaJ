@@ -54,8 +54,8 @@ The order matters here: each item is needed by the ones after it.
 | J38 | `execvp`, `PATH` search; a `/bin` directory | S | **Done (entry 100)**: the exec family as spawn-and-wait with the exact exit code; PATH, or `/` then `/bin`. The `/bin` directory itself waits for step D |
 | J39 | `argv[0]` is the program's real name (not "program") | S | **Done**: argv[0] is the parent's (checked in entry 100) |
 | J40 | libc++ `<filesystem>`, `random_device` (after J2), wide streams | M | |
-| J41 | Double `free` and overrun detection in `malloc` (a debug mode) | S | |
-| J42 | Host tests for `malloc`'s family | S | |
+| J41 | Double `free` and overrun detection in `malloc` (a debug mode) | S | **Done (entry NNN, J88)** |
+| J42 | Host tests for `malloc`'s family | S | **Done (entry NNN, J88)** |
 
 ### Developer tools on TheTaaJ
 

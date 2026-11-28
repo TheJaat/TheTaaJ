@@ -125,6 +125,9 @@ pub struct Thread {
     /// C++'s thread_local variables: this thread's copy of each, by
     /// index (see `__emutls_get_address`).
     copies: Vec<*mut c_void>,
+    /// malloc's free blocks kept for this thread alone (memory.rs, J88):
+    /// taken and given without a lock. Given back at its end.
+    cache: heap::pieces::Cache,
 }
 
 impl Thread {
@@ -145,6 +148,7 @@ impl Thread {
             guard: GUARD_DEFAULT,
             values: [ptr::null_mut(); KEYS_MAX],
             copies: Vec::new(),
+            cache: heap::pieces::Cache::new(),
         }
     }
 }
@@ -349,6 +353,14 @@ pub(crate) fn current() -> *mut Thread {
         pointer = if tp == 0 { 0 } else { *(tp as *const usize) };
     }
     if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
+}
+
+/// The running thread's malloc cache (memory.rs): its own, so used
+/// with no lock - by this thread alone, and never from a signal handler
+/// (malloc is not async-signal-safe).
+pub(crate) fn malloc_cache() -> *mut heap::pieces::Cache {
+    // SAFETY: the running thread's own record, alive while it runs.
+    unsafe { &raw mut (*current()).cache }
 }
 
 /// The running thread's signal stack (sigaltstack): base and size.
@@ -697,6 +709,8 @@ pub unsafe extern "C" fn pthread_exit(result: *mut c_void) -> ! {
         for copy in (*thread).copies.drain(..) {
             crate::memory::free(copy.cast());
         }
+        // The last malloc or free this thread does: its cache back.
+        crate::memory::thread_ends(&mut (*thread).cache);
         taaj::thread_exit(&(*thread).running)
     }
 }
