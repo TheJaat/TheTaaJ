@@ -27,7 +27,7 @@ None.
 
 - **Host**: `kernel/abi` (a CRASH_AT request names its sector; a CRASH is not one, nor a short request).
 - `kill64-test`: passed, every disk driver dying at sector 0, at a 17th write, and at sector 8; all 36 acked writes on the disk as written, on each.
-- `make test64`: RESULT.
+- `make test64`: no clean run in three - `aarch64-bigmem-test` (K?-blk-stall); five parts at once in a burst of failures; `aarch64-test` (the AArch64 disk self-test: the disk interrupted 34 and 10 times, 20 wanted - K75's bug 8, a second time); `kill64-test` passed in all three. Main itself, checked the same evening (entry 172, in a spare tree, nothing else running): `boot64-test` alone 8 of 8 at entries 165 and 172; `make test64` 2 of 3, the third failing `aarch64-keys-test` with two channels more at the last `ps` than the first (31, then 33) - K75's bug 6, on main. So these failures come with `make test64`'s load and are main's, not this branch's.
 
 ## What is still missing
 
