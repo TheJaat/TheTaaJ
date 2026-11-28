@@ -26,7 +26,7 @@ The same run's `aarch64-keys-test` failed on K?-ps-channels again - two channels
 - **Host**: `input` (held keys: sent at once with room, later and in order without, behind older ones, the newest dropped and counted when full, a gone reader not waited for, lengths kept).
 - `boot64-test` with the old `kbd` and the new test: failed - the line ran as `echo abcdefghijkkkk...kdisplay stall` (bug 1).
 - `boot64-test` with the held keys: passed; `abcdefghijklmnopqrstuvwxyzabcd` whole, and no keys dropped.
-- `make test64`, first run: `boot64-test` and `boot64-uefi-test` (bug 2), `aarch64-keys-test` (K?-ps-channels). After the fix: RESULT.
+- `make test64`, first run: `boot64-test` and `boot64-uefi-test` (bug 2), `aarch64-keys-test` (K?-ps-channels). After the fix: passed whole, every part.
 
 ## What is still missing
 
