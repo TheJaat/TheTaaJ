@@ -31,6 +31,12 @@
   `sh -c` and make's recipes meet the same gaps. They are **J?-sh-words**, new in the libc lane: the shell's quoting needs care and host tests of its own, not a change made in passing.
 - **A lone `(` or `)`:** libc-test wants WRDE_SYNTAX. POSIX lists `(` and `)` among WRDE_BADCHAR's characters, and that is what wordexp returns.
 
+## The merge tool, numbering a new item's name
+
+The merge rehearsal refused this branch at first: `docs/items/era-20.md` did not merge. The branch below (J86's complex part) added a new item, `J?-quad`, whose name becomes a number at merge (J106), as an entry's NNN does. This branch adds a row and removes one right beside it. Git saw two changes in one place.
+
+`tools/merge-main.py`, which the night test runs on such a conflict, already settled NNN that way: a base line with NNN that main has numbered is numbered the same in the base and the branch, and the file merged again. Now it does the same for a new item's name: `J?-quad` in the base, `J106` in main. The rehearsal then merged all 29 branches, J86 marked done (entry 203 there), and the two new items numbered J106 and J107. The night test uses the merging branch's own copy of the tool, so this branch brings its fix with it.
+
 ## Checked
 
 - **`rustc --test libc/src/sh.rs`** (in `make libc-test`): 35 tests, two new.
