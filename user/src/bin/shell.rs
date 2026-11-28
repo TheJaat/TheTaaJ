@@ -996,6 +996,21 @@ impl Shell {
                     let _ = taaj::send(screen, &message, &[]);
                 }
                 (Some(1..=30), None) => self.write(b"no display\n"),
+                // The test of keys typed while the display lags
+                // (K?-lost-key): it reads nothing for that long, but
+                // answers init. On the serial terminal there is no display
+                // to ask; the keys go straight to the shell anyway.
+                _ if rest.starts_with("deaf ") => match (rest["deaf ".len()..].trim().parse::<u64>().ok().filter(|s| (1..=10).contains(s)), self.screen) {
+                    (Some(seconds), Some(screen)) => {
+                        say!(self, "display: it will read no keys for {seconds} s\n");
+                        let mut message = [0u8; 9];
+                        message[0] = abi::display::DEAF;
+                        message[1..].copy_from_slice(&(seconds * 100).to_le_bytes());
+                        let _ = taaj::send(screen, &message, &[]);
+                    }
+                    (Some(_), None) => self.write(b"no display\n"),
+                    (None, _) => self.write(b"usage: display deaf SECONDS (1 to 10)\n"),
+                },
                 // The desktop benchmark (K114): composing and dragging,
                 // timed by the display itself.
                 _ if rest.trim() == "bench" => match self.screen {

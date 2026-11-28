@@ -61,6 +61,8 @@ use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::protocol::{Event, Open, Request};
 use gui::toolkit::{draw_frame, Theme};
+use core::cell::RefCell;
+use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
 use input::Layout;
 use taaj::{println, Buffer, Error, Handle};
@@ -273,9 +275,41 @@ struct Client {
     pixels: *const u32,
     width: u32,
     height: u32,
+    /// Key events that found the window's queue full (K?-lost-key):
+    /// held, in order, and sent before newer ones - a program that lags
+    /// gets its keys late, not never (other events it loses, as ever).
+    held: RefCell<Held<KEYS_HELD, KEY_EVENT_MAX>>,
 }
 
+/// Key events held for one window, at most; past it the program has
+/// stopped reading.
+const KEYS_HELD: usize = 64;
+/// The longest key event: KEY and a key's bytes, or KEY_CODE.
+const KEY_EVENT_MAX: usize = 24;
+
 impl Client {
+    /// A key event (`Event::Key`, `Event::KeyCode`): held if the window's
+    /// queue is full, and sent after what is held already.
+    fn send_key(&self, event: Event) {
+        let mut message = [0u8; KEY_EVENT_MAX];
+        if let Some(n) = event.encode(&mut message) {
+            let channel = self.channel;
+            self.held.borrow_mut().send(&message[..n], |message| sent(taaj::send(channel, message, &[])));
+        }
+    }
+
+    /// The held key events, tried again; whether any are still held.
+    fn flush_keys(&self) -> bool {
+        let channel = self.channel;
+        let mut held = self.held.borrow_mut();
+        held.flush(|message| sent(taaj::send(channel, message, &[])));
+        let dropped = held.take_dropped();
+        if dropped > 0 {
+            println!("[display] window {}: {dropped} key events dropped - it has read nothing for a while", self.id);
+        }
+        !held.is_empty()
+    }
+
     fn image(&self) -> Image<'_> {
         // SAFETY: mapped read-only in `open`, at least width x height
         // pixels (its size was checked), until `close` unmaps it. The
@@ -311,6 +345,15 @@ impl Client {
 struct Clipboard {
     memory: Handle,
     length: u32,
+}
+
+/// A send's result, as `Held` wants it.
+fn sent(result: Result<(), Error>) -> Sent {
+    match result {
+        Ok(()) => Sent::Sent,
+        Err(Error::QueueFull) => Sent::Full,
+        Err(_) => Sent::Failed,
+    }
 }
 
 /// Where the pointer is, and the buttons that were held.
@@ -507,7 +550,7 @@ impl Server {
             core::mem::take(&mut self.key_window[index])
         };
         if let Some(client) = self.client(to) {
-            client.send(Event::KeyCode { code, down, modifiers: self.modifiers });
+            client.send_key(Event::KeyCode { code, down, modifiers: self.modifiers });
         }
         let Some(bytes) = bytes else { return };
         // To the window with the focus - the terminal's too (K115),
@@ -518,7 +561,7 @@ impl Server {
             self.key_times.key(bytes.as_bytes());
         }
         match focus.and_then(|id| self.client(id)) {
-            Some(client) => client.send(Event::Key(bytes.as_bytes())),
+            Some(client) => client.send_key(Event::Key(bytes.as_bytes())),
             // No window at all, and no terminal: one is being started.
             // Kept for it (`open`), up to EARLY_KEYS.
             None if self.terminal.is_none() => {
@@ -646,7 +689,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()) };
         client.send(Event::Opened { id, format: self.screen.format });
         self.clients[slot] = Some(client);
         if terminal {
@@ -667,7 +710,9 @@ impl Server {
             let length = core::mem::take(&mut self.early_length);
             if length > 0 {
                 if let Some(client) = self.client(id) {
-                    client.send(Event::Key(&self.early_keys[..length]));
+                    for piece in self.early_keys[..length].chunks(16) {
+                        client.send_key(Event::Key(piece));
+                    }
                 }
             }
         }
@@ -1005,8 +1050,20 @@ fn main() -> i64 {
             }
         }
         let waited = &waited[..count];
+        // Key events a window had no room for, again; while any are held,
+        // the next tick is looked at too (K?-lost-key).
+        // (Every window's, not only up to the first still holding some.)
+        let mut holding = false;
+        for client in server.clients.iter().flatten() {
+            holding |= client.flush_keys();
+        }
+        let next = match (server.keyboard.next(), holding) {
+            (Some(at), true) => Some(at.min(taaj::ticks() + 1)),
+            (None, true) => Some(taaj::ticks() + 1),
+            (at, false) => at,
+        };
         // Until something comes - or a held key's next repeat (K116).
-        match server.keyboard.next() {
+        match next {
             Some(at) => {
                 if taaj::object_wait_until(waited, at).is_err() {
                     return 5;
@@ -1088,6 +1145,23 @@ fn main() -> i64 {
         if batch.bench {
             server.bench(&mut mouse);
         }
+        // The test of keys typed while the display lags (K?-lost-key):
+        // nothing read - the keyboards' drivers find the queue full and
+        // hold their keys - but init's pings answered, so that it is not
+        // replaced (a new display would throw the queue away).
+        if batch.deaf > 0 {
+            println!("[display] asked not to listen: reading nothing for {} ticks", batch.deaf);
+            let until = taaj::ticks() + batch.deaf;
+            while taaj::ticks() < until {
+                if let Some(channel) = pings {
+                    if !taaj::answer_pings(channel) {
+                        pings = None;
+                    }
+                }
+                taaj::sleep(until.saturating_sub(taaj::ticks()).min(10));
+            }
+            println!("[display] listening again");
+        }
         // The test of a display that has stopped: what was asked for
         // is on the screen, and then nothing is done.
         if batch.stall > 0 {
@@ -1107,6 +1181,8 @@ struct Batch {
     moved: bool,
     /// `display bench`.
     bench: bool,
+    /// Ticks to read nothing for, answering pings (`display deaf`).
+    deaf: u64,
 }
 
 impl Server {
@@ -1130,6 +1206,11 @@ impl Server {
                 let mut ticks = [0u8; 8];
                 ticks.copy_from_slice(&message[1..9]);
                 batch.stall = u64::from_le_bytes(ticks).min(abi::STALL_MAX);
+            }
+            [abi::display::DEAF, ..] if message.len() == 9 => {
+                let mut ticks = [0u8; 8];
+                ticks.copy_from_slice(&message[1..9]);
+                batch.deaf = u64::from_le_bytes(ticks).min(abi::STALL_MAX);
             }
             [abi::display::KEY, low, high, down] if down <= 1 => {
                 self.key_code(u16::from_le_bytes([low, high]), down == 1, taaj::ticks());
