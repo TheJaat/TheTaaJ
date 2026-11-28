@@ -5263,3 +5263,22 @@ make boot64-test
 By hand, in `make run64`: type `display crash terminal` - the terminal's window goes for a moment and comes back with the same text, and the prompt takes keys again.
 
 Automated: `make boot64-test`, `make gui64-test`, `make test64`
+
+---
+
+## 176 · The terminal's own channel, and its size
+
+[The entry](journal/176-terminal-channel.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | after `stty size`: `31 81` (1024x768) |
+| `build/aarch64/keys.log` | after `stty size`: `24 80` |
+
+By hand, in `make run64`: `stty size`.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
