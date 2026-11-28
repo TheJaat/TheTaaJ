@@ -318,7 +318,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J81 | 1 | `lib.rs`'s overview brought up to date: first |
 | J89 | 1 | A conformance suite: measures the era |
 | J11 | 1 | Wide characters |
 | J87 | 1 | A UTF-8 locale (with J11) |
