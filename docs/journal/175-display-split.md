@@ -1,6 +1,6 @@
 # The terminal, a program of its own
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's K115 (its first part). Until now the window server, `display`, drew the text console itself: the shell's terminal was a window the server owned, its grid of characters and its pixels inside the server's process. A bug in the console's drawing - or anything else in that process - took the whole screen down. Now the console is `term`, a program with a window like any other program's: a crash in it closes one window, the screen and the other windows stay, and init starts a new terminal that shows the text again.*
+*Journal entry #175 · a step, MaK-WSL/desktop's K115 (its first part). Until now the window server, `display`, drew the text console itself: the shell's terminal was a window the server owned, its grid of characters and its pixels inside the server's process. A bug in the console's drawing - or anything else in that process - took the whole screen down. Now the console is `term`, a program with a window like any other program's: a crash in it closes one window, the screen and the other windows stay, and init starts a new terminal that shows the text again.*
 
 ## Why
 
