@@ -22,7 +22,8 @@
 //! channel, and with it the window - as does the program ending, however
 //! it ends.
 
-use abi::rights::{READ, TRANSFER};
+use abi::rights::{DUPLICATE, READ, TRANSFER};
+use core::cell::Cell;
 use gfx::{Format, Rect, Surface};
 use gui::protocol::{Event, Open, Request};
 
@@ -73,6 +74,9 @@ pub struct Window {
     height: u32,
     id: u32,
     format: Format,
+    /// The memory that came with the last `Event::Paste`, until `pasted`
+    /// reads it (K120).
+    paste: Cell<Option<Handle>>,
 }
 
 impl Window {
@@ -114,7 +118,7 @@ impl Window {
         };
         // From here on, a failure must undo the mapping and the memory:
         // `Window`'s Drop does, so build one now with what there is.
-        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888 };
+        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None) };
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.
@@ -214,8 +218,47 @@ impl Window {
         }
     }
 
+    /// Answers `Event::Copy` (K120): `text` is what is selected. It goes
+    /// to the server in a memory object of its own, which the server
+    /// keeps as the clipboard and hands read-only copies of to whoever
+    /// the user pastes into.
+    pub fn copy(&self, text: &[u8]) -> Result<(), Error> {
+        let length = text.len().min(gui::protocol::CLIPBOARD_MAX as usize);
+        let memory = crate::memory_create((length.max(1) as u64).div_ceil(4096) * 4096)?;
+        let result = (|| {
+            let base = crate::memory_map(memory, true)?;
+            // SAFETY: a fresh mapping of at least `length` bytes.
+            unsafe { base.copy_from_nonoverlapping(text.as_ptr(), length) };
+            let _ = crate::memory_unmap(base);
+            let given = crate::duplicate(memory, READ | DUPLICATE | TRANSFER)?;
+            let mut message = [0u8; 8];
+            let n = Request::Copied(length as u32).encode(&mut message).ok_or(Error::InvalidArgument)?;
+            crate::send(self.channel, &message[..n], &[given]).inspect_err(|_| {
+                let _ = crate::close(given);
+            })
+        })();
+        let _ = crate::close(memory);
+        result
+    }
+
+    /// The text of the last `Event::Paste` (K120), into `out` - as much as
+    /// fits - and the memory it came in closed. Empty if there was none.
+    pub fn pasted<'b>(&self, length: u32, out: &'b mut [u8]) -> &'b [u8] {
+        let Some(memory) = self.paste.take() else { return &[] };
+        let size = crate::memory_size(memory).unwrap_or(0);
+        let n = (length as usize).min(size as usize).min(out.len());
+        if let Ok(base) = crate::memory_map(memory, false) {
+            // SAFETY: a mapping of at least `n` bytes (its size, checked).
+            unsafe { out.as_mut_ptr().copy_from_nonoverlapping(base, n) };
+            let _ = crate::memory_unmap(base);
+        }
+        let _ = crate::close(memory);
+        &out[..n]
+    }
+
     /// Waits for the next event about the window. `Err(PeerClosed)`:
-    /// the server is gone, and the window with it.
+    /// the server is gone, and the window with it. After `Event::Paste`,
+    /// `pasted` has its text.
     pub fn event<'b>(&self, buffer: &'b mut [u8; MESSAGE]) -> Result<Event<'b>, Error> {
         loop {
             let n = self.receive(buffer)?;
@@ -227,11 +270,19 @@ impl Window {
         }
     }
 
-    /// One message, its handles (there should be none) closed.
+    /// One message. Its handles are closed - but for the memory a PASTE
+    /// brings, kept for `pasted`.
     fn receive(&self, buffer: &mut [u8]) -> Result<usize, Error> {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, count) = crate::receive(self.channel, buffer, &mut handles)?;
-        for &handle in &handles[..count] {
+        let mut handles = &handles[..count];
+        if let (Some(Event::Paste(_)), [memory, rest @ ..]) = (Event::decode(&buffer[..n]), handles) {
+            if let Some(old) = self.paste.replace(Some(*memory)) {
+                let _ = crate::close(old);
+            }
+            handles = rest;
+        }
+        for &handle in handles {
             let _ = crate::close(handle);
         }
         Ok(n)
@@ -240,6 +291,9 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        if let Some(memory) = self.paste.take() {
+            let _ = crate::close(memory);
+        }
         if self.channel != 0 {
             let _ = crate::close(self.channel);
         }

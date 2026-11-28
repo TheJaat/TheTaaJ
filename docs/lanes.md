@@ -267,8 +267,6 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K?-more-terminals | 2 | More than one terminal, each with its own shell (with K40's windows, K121's terminal application) |
 | K?-window-manager | 2 | The window manager and the boot console as programs of their own: K115's rest (entry NNN did the terminal); `gui::desktop` already decides everything, in `display`'s process |
 | K?-replaced-display-keys | 2 | Keys typed while the display is being replaced are lost: a new display throws away what came before its INFO, keys too - on main before entry NNN as well (`echo unseen` in `boot64-test` never ran) |
-| K120 | 1 | Copy and paste (with K41) |
-| K41 | 1 | Copy and paste between windows |
 | K119 | 2 | A panel (with K40) |
 | K40 | 2 | Resize, minimise, a task bar |
 | K46 | 2 | Scroll wheel and more buttons |

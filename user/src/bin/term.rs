@@ -58,15 +58,18 @@ const _: () = assert!(core::mem::size_of::<Grid>() as u64 <= abi::display::KEPT_
 /// no cell of the grid ever holds - so the first paint draws everything.
 struct Shown {
     cells: [[u8; MAX_COLUMNS]; MAX_ROWS],
+    /// Whether each cell is drawn selected - inverted (K120).
+    selected: [[bool; MAX_COLUMNS]; MAX_ROWS],
     cursor: (usize, usize),
 }
 
-static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], cursor: (usize::MAX, usize::MAX) };
+static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[false; MAX_COLUMNS]; MAX_ROWS], cursor: (usize::MAX, usize::MAX) };
 
 impl Shown {
     /// Nothing drawn: the next sync draws every cell (a new window).
     fn forget(&mut self) {
         self.cells = [[0; MAX_COLUMNS]; MAX_ROWS];
+        self.selected = [[false; MAX_COLUMNS]; MAX_ROWS];
         self.cursor = (usize::MAX, usize::MAX);
     }
 }
@@ -91,10 +94,108 @@ struct Colours {
     background: u32,
 }
 
-/// Redraws one cell, with the cursor's underline if it is there.
-fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, row: usize, c: u8, cursor: bool) {
+/// Text selected with the pointer (K120): from the cell the left button
+/// went down on to the one it is over now (or came up on), in reading
+/// order - the cells in between, row by row, as a terminal selects.
+#[derive(Clone, Copy, Default)]
+struct Selection {
+    /// (column, row) where the button went down, and where it is.
+    anchor: (usize, usize),
+    end: (usize, usize),
+    /// The button is still down: the end follows the pointer.
+    dragging: bool,
+    /// Anything selected at all (a click alone selects nothing).
+    any: bool,
+}
+
+impl Selection {
+    /// The first and last cell, in reading order.
+    fn range(&self) -> ((usize, usize), (usize, usize)) {
+        let key = |(column, row): (usize, usize)| (row, column);
+        if key(self.anchor) <= key(self.end) {
+            (self.anchor, self.end)
+        } else {
+            (self.end, self.anchor)
+        }
+    }
+
+    fn contains(&self, column: usize, row: usize) -> bool {
+        if !self.any {
+            return false;
+        }
+        let ((c0, r0), (c1, r1)) = self.range();
+        (r0..=r1).contains(&row) && (row != r0 || column >= c0) && (row != r1 || column <= c1)
+    }
+
+    /// The pointer, in the window's coordinates: where it is, and the
+    /// buttons held (1 the left one).
+    fn pointer(&mut self, at: (usize, usize), buttons: u8) {
+        let left = buttons & 1 != 0;
+        match (left, self.dragging) {
+            (true, false) => {
+                *self = Selection { anchor: at, end: at, dragging: true, any: false };
+            }
+            (true, true) => {
+                self.end = at;
+                self.any = self.end != self.anchor;
+            }
+            (false, true) => {
+                self.end = at;
+                self.dragging = false;
+                self.any = self.end != self.anchor;
+            }
+            (false, false) => {}
+        }
+    }
+
+    /// The selected text, from the grid: each row's part with the blanks
+    /// at its end left out, rows joined by a line's end.
+    fn text(&self, grid: &Grid, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        if !self.any {
+            return 0;
+        }
+        let ((c0, r0), (c1, r1)) = self.range();
+        let (columns, _) = grid.size();
+        for row in r0..=r1 {
+            let from = if row == r0 { c0 } else { 0 };
+            let to = if row == r1 { c1 } else { columns - 1 };
+            let mut line = [0u8; MAX_COLUMNS];
+            let mut length = 0;
+            for column in from..=to.min(columns - 1) {
+                let c = grid.at(column, row);
+                line[length] = if c == 0 { b' ' } else { c };
+                length += 1;
+            }
+            while length > 0 && line[length - 1] == b' ' {
+                length -= 1;
+            }
+            for &byte in line[..length].iter().chain(if row < r1 { &b"\n"[..] } else { &[][..] }) {
+                if n < out.len() {
+                    out[n] = byte;
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+}
+
+/// The cell under (x, y), in the window's coordinates - clamped to the
+/// grid, as a drag past its edge selects to the edge.
+fn cell_at(place: &Place, grid: &Grid, x: i32, y: i32) -> (usize, usize) {
+    let (columns, rows) = grid.size();
+    let along = |at: i32, size: usize, count: usize| ((at.max(0) as usize).saturating_sub(place.pad) / size).min(count - 1);
+    (along(x, place.cell_width, columns), along(y, place.cell_height, rows))
+}
+
+/// Redraws one cell, with the cursor's underline if it is there - and
+/// inverted if it is `selected`.
+#[allow(clippy::too_many_arguments)]
+fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, row: usize, c: u8, cursor: bool, selected: bool) {
     let (x0, y0) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
-    surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), colours.background);
+    let (ink, paper) = if selected { (colours.background, colours.text) } else { (colours.text, colours.background) };
+    surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
     let glyph = font::glyph(c);
     for dy in 0..place.cell_height {
         let font_row = dy / place.scale;
@@ -110,7 +211,7 @@ fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, 
         for dx in 0..place.cell_width {
             let font_column = dx / place.scale;
             if font_column < font::WIDTH && bits & (1 << (font::WIDTH - 1 - font_column)) != 0 {
-                surface.put((x0 + dx) as i32, (y0 + dy) as i32, colours.text);
+                surface.put((x0 + dx) as i32, (y0 + dy) as i32, ink);
             }
         }
     }
@@ -119,7 +220,7 @@ fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, 
 /// Brings the pixels in line with the grid: draws the cells that differ
 /// from what is shown, and moves the cursor. Returns the rectangle (in
 /// the window's pixels) holding every cell drawn.
-fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, shown: &mut Shown) -> Rect {
+fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, shown: &mut Shown, selection: &Selection) -> Rect {
     let (columns, rows) = grid.size();
     let cursor = grid.cursor();
     let mut changed = Rect::default();
@@ -128,10 +229,12 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, sh
             let c = grid.at(column, row);
             let here = (column, row);
             // A cell is stale if its character changed, or if the
-            // cursor arrived or left.
-            if shown.cells[row][column] != c || (here == cursor) != (here == shown.cursor) {
-                cell(surface, place, colours, column, row, c, here == cursor);
+            // cursor arrived or left, or the selection did (K120).
+            let selected = selection.contains(column, row);
+            if shown.cells[row][column] != c || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != selected {
+                cell(surface, place, colours, column, row, c, here == cursor, selected);
                 shown.cells[row][column] = c;
+                shown.selected[row][column] = selected;
                 let (x, y) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
                 changed = changed.union(&Rect::new(x as i32, y as i32, place.cell_width as u32, place.cell_height as u32));
             }
@@ -163,13 +266,42 @@ fn open(link: Handle, place: &Place) -> Window {
 
 /// A new window's pixels: the background everywhere (the pad round the
 /// cells is never drawn by a cell), then every cell.
-fn paint(window: &mut Window, place: &Place, colours: &Colours, grid: &Grid, shown: &mut Shown) {
+fn paint(window: &mut Window, place: &Place, colours: &Colours, grid: &Grid, shown: &mut Shown, selection: &Selection) {
     shown.forget();
     let (width, height) = (window.width(), window.height());
     let mut surface = window.surface();
     surface.fill(Rect::new(0, 0, width, height), colours.background);
-    sync(&mut surface, place, colours, grid, shown);
+    sync(&mut surface, place, colours, grid, shown, selection);
     window.damage(Rect::new(0, 0, width, height));
+}
+
+/// Pasted text (K120): read from the read-only `memory` the display
+/// handed over (then closed), and sent to the shell as if typed - a
+/// line's end as the Enter key's "\r". A shell whose queue is full is
+/// waited for, a second at most, as a program waits for its screen.
+fn paste(memory: Handle, length: u32, shell_keys: Handle) {
+    let size = taaj::memory_size(memory).unwrap_or(0);
+    let length = (length as usize).min(size as usize);
+    if let Ok(base) = taaj::memory_map(memory, false) {
+        // SAFETY: a mapping of at least `length` bytes (its size, checked).
+        let text = unsafe { core::slice::from_raw_parts(base.cast_const(), length) };
+        let mut chunk = [0u8; 64];
+        for piece in text.chunks(chunk.len()) {
+            for (to, &byte) in chunk.iter_mut().zip(piece) {
+                *to = if byte == b'\n' { b'\r' } else { byte };
+            }
+            let started = taaj::ticks();
+            while let Err(Error::QueueFull) = taaj::send(shell_keys, &chunk[..piece.len()], &[]) {
+                if taaj::ticks() - started > 100 {
+                    break;
+                }
+                taaj::yield_now();
+            }
+        }
+        let _ = taaj::memory_unmap(base);
+        println!("[term] pasted {length} bytes");
+    }
+    let _ = taaj::close(memory);
 }
 
 fn main() -> i64 {
@@ -232,7 +364,9 @@ fn main() -> i64 {
     let colours = Colours { text: format.pixel(0xE0, 0xE8, 0xF0), background: format.pixel(0x10, 0x18, 0x30) };
     // SAFETY: the only reference to SHOWN, taken once; one thread.
     let shown = unsafe { (&raw mut SHOWN).as_mut() }.expect("a static is never null");
-    paint(&mut window, &place, &colours, grid, shown);
+    // What the pointer has selected (K120): nothing at first.
+    let mut selection = Selection::default();
+    paint(&mut window, &place, &colours, grid, shown, &selection);
     println!("[term] console {}x{}, in window {}", place.columns, place.rows, window.id());
     if kept_lines > 0 {
         println!("[term] the text on the screen was kept: {kept_lines} lines shown again");
@@ -260,6 +394,11 @@ fn main() -> i64 {
                 let (handles, message) = (&handles[..given], &message[..n]);
                 match message {
                     [abi::display::TEXT, bytes @ ..] => {
+                        // New text moves what is on the screen: a
+                        // selection would no longer be what was chosen.
+                        if selection.any && !selection.dragging {
+                            selection = Selection::default();
+                        }
                         grid.write_all(bytes, &mut |_| {});
                         wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
                     }
@@ -293,15 +432,43 @@ fn main() -> i64 {
                     let _ = taaj::close(handle);
                 }
             } else {
-                match receive(window.handle(), &mut message) {
-                    Ok(n) => {
-                        if let Some(Event::Key(bytes)) = Event::decode(&message[..n]) {
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                match taaj::receive(window.handle(), &mut message, &mut handles) {
+                    Ok((n, given)) => {
+                        let mut handles = &handles[..given];
+                        match Event::decode(&message[..n]) {
                             // To the shell. A shell that lags loses keys,
                             // as it always has.
-                            let _ = taaj::send(shell_keys, bytes, &[]);
+                            Some(Event::Key(bytes)) => {
+                                let _ = taaj::send(shell_keys, bytes, &[]);
+                            }
+                            // Selecting with the pointer (K120).
+                            Some(Event::Pointer { x, y, buttons }) => selection.pointer(cell_at(&place, grid, x, y), buttons),
+                            // Ctrl+Shift+C: the selection, to the clipboard.
+                            Some(Event::Copy) => {
+                                let mut copied = [0u8; MAX_COLUMNS * MAX_ROWS + MAX_ROWS];
+                                let n = selection.text(grid, &mut copied);
+                                if n == 0 {
+                                    println!("[term] copy: nothing is selected");
+                                } else if window.copy(&copied[..n]).is_ok() {
+                                    println!("[term] copied {n} bytes");
+                                }
+                            }
+                            // Ctrl+Shift+V: the clipboard's text, typed to
+                            // the shell.
+                            Some(Event::Paste(length)) => {
+                                if let [memory, rest @ ..] = handles {
+                                    paste(*memory, length, shell_keys);
+                                    handles = rest;
+                                }
+                            }
+                            // Focus, key codes, the wheel: nothing for a
+                            // terminal yet. Close: it has no close box.
+                            _ => {}
                         }
-                        // Pointer, focus, key codes: nothing for a
-                        // terminal yet. Close: it has no close box.
+                        for &handle in handles {
+                            let _ = taaj::close(handle);
+                        }
                     }
                     Err(Error::PeerClosed) => {
                         lost = true;
@@ -317,11 +484,11 @@ fn main() -> i64 {
             // here: a window on the new one shows it all again.
             drop(window);
             window = open(link, &place);
-            paint(&mut window, &place, &colours, grid, shown);
+            paint(&mut window, &place, &colours, grid, shown, &selection);
             println!("[term] the display was replaced: {} lines shown again in window {}", grid.rows_used(), window.id());
             continue;
         }
-        let changed = sync(&mut window.surface(), &place, &colours, grid, shown);
+        let changed = sync(&mut window.surface(), &place, &colours, grid, shown, &selection);
         if !changed.is_empty() {
             if wrote > 0 {
                 window.wrote(wrote);

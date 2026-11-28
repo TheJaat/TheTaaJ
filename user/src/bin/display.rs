@@ -54,6 +54,7 @@
 #![no_main]
 
 use abi::display::{Pointer as Report, ABSOLUTE_MAX};
+use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
@@ -292,6 +293,24 @@ impl Client {
             let _ = taaj::send(self.channel, &message[..n], &[]);
         }
     }
+
+    /// An event that brings a handle (`Event::Paste`); the handle closed
+    /// if it cannot be sent.
+    fn send_with(&self, event: Event, handle: Handle) {
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let sent = event.encode(&mut message).is_some_and(|n| taaj::send(self.channel, &message[..n], &[handle]).is_ok());
+        if !sent {
+            let _ = taaj::close(handle);
+        }
+    }
+}
+
+/// The clipboard (K120): the text last copied, in a memory object the
+/// copying program made, which this server keeps and hands read-only
+/// copies of to whatever the user pastes into.
+struct Clipboard {
+    memory: Handle,
+    length: u32,
 }
 
 /// Where the pointer is, and the buttons that were held.
@@ -350,6 +369,12 @@ struct Server {
     /// that was being replaced used to find them in its queue.
     early_keys: [u8; EARLY_KEYS],
     early_length: usize,
+    /// What was copied last (K120), if anything.
+    clipboard: Option<Clipboard>,
+    /// The window asked for its selection (Ctrl+Shift+C) and not yet
+    /// answered: only it may fill the clipboard, and only once - text
+    /// moves on the user's keys, never at a program's wish.
+    copy_asked: Option<Id>,
     damage: Damage,
     key_times: KeyTimes,
     /// The modifier keys held now, from the drivers' KEY messages (K42).
@@ -368,6 +393,11 @@ struct Server {
 
 /// Key codes followed: as `input::keyboard`'s.
 const KEY_CODES: usize = 0x300;
+
+/// The C and V keys' codes (Linux's): with Ctrl and Shift, copy and
+/// paste (K120).
+const KEY_C: u16 = 46;
+const KEY_V: u16 = 47;
 
 impl Server {
     fn client(&self, id: Id) -> Option<&Client> {
@@ -449,6 +479,20 @@ impl Server {
             self.modifiers &= !bit;
         }
         let focus = self.desktop.focus().filter(|&id| self.client(id).is_some());
+        // Copy and paste (K120): Ctrl+Shift+C and Ctrl+Shift+V are the
+        // server's, never the window's - not their codes, not their
+        // bytes (Ctrl+C's 0x03 would stop the shell's program).
+        let both = gui::protocol::CONTROL | gui::protocol::SHIFT;
+        if self.modifiers & both == both && matches!(code, KEY_C | KEY_V) {
+            if down && !repeat {
+                match (code, focus) {
+                    (KEY_C, Some(id)) => self.ask_copy(id),
+                    (KEY_V, Some(id)) => self.paste(id),
+                    _ => {}
+                }
+            }
+            return;
+        }
         let index = usize::from(code);
         let to = if index >= KEY_CODES {
             0
@@ -484,6 +528,54 @@ impl Server {
                 self.early_length += room;
             }
             None => {}
+        }
+    }
+
+    /// Ctrl+Shift+C (K120): window `id` is asked for what is selected in it.
+    fn ask_copy(&mut self, id: Id) {
+        if let Some(client) = self.client(id) {
+            client.send(Event::Copy);
+            self.copy_asked = Some(id);
+            let title = self.title(id);
+            println!("[display] copy: window {id} \"{}\" asked for its selection", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
+        }
+    }
+
+    /// Ctrl+Shift+V (K120): window `id` gets a read-only copy of the
+    /// clipboard.
+    fn paste(&mut self, id: Id) {
+        let Some(clipboard) = &self.clipboard else {
+            println!("[display] paste: the clipboard is empty");
+            return;
+        };
+        let (Some(client), Ok(copy)) = (self.client(id), taaj::duplicate(clipboard.memory, READ | TRANSFER)) else { return };
+        client.send_with(Event::Paste(clipboard.length), copy);
+        println!("[display] pasted {} bytes into window {id}", clipboard.length);
+    }
+
+    /// A program's answer to a copy (K120): its selection, kept as the
+    /// clipboard - if this window was asked, and the memory holds what it
+    /// says. Anything else is closed and forgotten.
+    fn copied(&mut self, id: Id, length: u32, handles: &[Handle]) {
+        let asked = self.copy_asked == Some(id);
+        let fits = |memory: Handle| length <= gui::protocol::CLIPBOARD_MAX && taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(length));
+        match handles {
+            [memory] if asked && fits(*memory) => {
+                self.copy_asked = None;
+                if let Some(old) = self.clipboard.replace(Clipboard { memory: *memory, length }) {
+                    let _ = taaj::close(old.memory);
+                }
+                let title = self.title(id);
+                println!("[display] copied {length} bytes from window {id} \"{}\"", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
+            }
+            _ => {
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                if !asked {
+                    println!("[display] window {id} offered a copy nobody asked for: refused");
+                }
+            }
         }
     }
 
@@ -598,10 +690,21 @@ impl Server {
         let Some(client) = &self.clients[slot] else { return false };
         let (id, channel) = (client.id, client.channel);
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        let n = match receive(channel, &mut message) {
-            Ok(n) => n,
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let (n, given) = match taaj::receive(channel, &mut message, &mut handles) {
+            Ok(received) => received,
             Err(_) => return false,
         };
+        let handles = &handles[..given];
+        // Only an answer to a copy brings a handle (K120); any other is
+        // closed, so that none is kept by mistake.
+        if let Some(Request::Copied(length)) = Request::decode(&message[..n]) {
+            self.copied(id, length, handles);
+            return true;
+        }
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
         let Some(window) = self.desktop.window(id) else { return true };
         let content = window.content;
         match Request::decode(&message[..n]) {
@@ -617,6 +720,7 @@ impl Server {
                     self.key_times.wrote(count);
                 }
             }
+            Some(Request::Copied(_)) => {} // above
             Some(Request::Title(title)) => {
                 if let Some(bar) = self.desktop.set_title(id, title) {
                     self.damage.add(bar);
@@ -636,6 +740,9 @@ impl Server {
         println!("[display] window {} closed", client.id);
         if self.terminal == Some(client.id) {
             self.terminal = None;
+        }
+        if self.copy_asked == Some(client.id) {
+            self.copy_asked = None;
         }
         let response = self.desktop.close(client.id);
         self.apply(response);
@@ -840,6 +947,8 @@ fn main() -> i64 {
         terminal_drew: false,
         early_keys: [0; EARLY_KEYS],
         early_length: 0,
+        clipboard: None,
+        copy_asked: None,
         damage: Damage::default(),
         key_times: KeyTimes::new(),
         modifiers: 0,
