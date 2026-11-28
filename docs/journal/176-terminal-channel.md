@@ -1,6 +1,6 @@
 # The terminal's own channel, and its size
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's K44 (its first part), on K115 (the display-split entry just before it: the terminal a program of its own). The shell's screen - the channel the shell, and every program it gives the screen to, writes to - was the display's, and since K115 the display passed the text on to the terminal. Now the screen is the terminal's own channel: the text goes straight there, and the terminal answers what a Unix terminal answers first, how big it is (`stty size`; TIOCGWINSZ for J85's termios).*
+*Journal entry #176 · a step, MaK-WSL/desktop's K44 (its first part), on K115 (the display-split entry just before it: the terminal a program of its own). The shell's screen - the channel the shell, and every program it gives the screen to, writes to - was the display's, and since K115 the display passed the text on to the terminal. Now the screen is the terminal's own channel: the text goes straight there, and the terminal answers what a Unix terminal answers first, how big it is (`stty size`; TIOCGWINSZ for J85's termios).*
 
 ## Why
 

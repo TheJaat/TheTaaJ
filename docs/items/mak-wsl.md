@@ -94,7 +94,7 @@ Era 19 (Desktop: applications people can use daily) builds on these, and points 
 | K41 | Copy and paste between windows | S | **Done (entry NNN)**, with K120 |
 | K42 | Key up/down and lone Shift/Control reach windows | S | **Done (entry 151)**: every key, down and up, to the window with the focus as `Event::KeyCode` (Linux's key codes, modifiers held), from all three keyboard drivers through the one decoder; the bytes unchanged. Left: the rest of K116 (repeat, a layout in user space, the terminal translating) |
 | K43 | A font with more than ASCII (UTF-8 drawn, not '?') | M | |
-| K44 | The terminal as its own program; pseudo-terminals | M | **Done (entry NNN)**, its first part, with K115 (the terminal a program of its own): the terminal's own channel, its size (`stty size`). Left: the line discipline (K?-line-discipline), more than one terminal (K?-more-terminals) |
+| K44 | The terminal as its own program; pseudo-terminals | M | **Done (entry 176)**, its first part, with K115 (the terminal a program of its own): the terminal's own channel, its size (`stty size`). Left: the line discipline (K?-line-discipline), more than one terminal (K?-more-terminals) |
 | K45 | Job control: process groups, Ctrl+Z, `fg`, `bg`, SIGTSTP/SIGCONT | M | |
 | K46 | Scroll wheel, more mouse buttons, pointer acceleration | S | **Wheel and buttons done (entry 152)**: the PS/2 mouse asked for its wheel (ID 4: wheel and five buttons), virtio and USB wheels and side buttons read; `Event::Wheel` to the window under the pointer. Left: acceleration - first the PC's GUI test on an absolute tablet (it checks exact pixels after relative moves) |
 
