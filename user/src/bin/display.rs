@@ -979,6 +979,23 @@ fn main() -> i64 {
         if batch.bench {
             server.bench(&mut mouse);
         }
+        // The test of keys typed while the display lags (K?-lost-key):
+        // nothing read - the keyboards' drivers find the queue full and
+        // hold their keys - but init's pings answered, so that it is not
+        // replaced (a new display would throw the queue away).
+        if batch.deaf > 0 {
+            println!("[display] asked not to listen: reading nothing for {} ticks", batch.deaf);
+            let until = taaj::ticks() + batch.deaf;
+            while taaj::ticks() < until {
+                if let Some(channel) = pings {
+                    if !taaj::answer_pings(channel) {
+                        pings = None;
+                    }
+                }
+                taaj::sleep(until.saturating_sub(taaj::ticks()).min(10));
+            }
+            println!("[display] listening again");
+        }
         // The test of a display that has stopped: what was asked for
         // is on the screen, and then nothing is done.
         if batch.stall > 0 {
@@ -998,6 +1015,8 @@ struct Batch {
     moved: bool,
     /// `display bench`.
     bench: bool,
+    /// Ticks to read nothing for, answering pings (`display deaf`).
+    deaf: u64,
 }
 
 impl Server {
@@ -1021,6 +1040,11 @@ impl Server {
                 let mut ticks = [0u8; 8];
                 ticks.copy_from_slice(&message[1..9]);
                 batch.stall = u64::from_le_bytes(ticks).min(abi::STALL_MAX);
+            }
+            [abi::display::DEAF, ..] if message.len() == 9 => {
+                let mut ticks = [0u8; 8];
+                ticks.copy_from_slice(&message[1..9]);
+                batch.deaf = u64::from_le_bytes(ticks).min(abi::STALL_MAX);
             }
             [abi::display::KEY, low, high, down] if down <= 1 => {
                 self.key_code(u16::from_le_bytes([low, high]), down == 1, taaj::ticks());
