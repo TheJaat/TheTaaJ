@@ -1834,6 +1834,27 @@ ipcbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/ipcbench $(A64_USER_BIN)/ipcbench
 	@echo "ipcbench64-test passed"
 
+# libc-test, the musl project's suite (ports/libc-test), on TheTaaJ (J89,
+# journal entry NNN): every test built for it (tools/conformance.py), run
+# by ctrun (tools/ctrun.c) in one boot, the results kept in
+# tools/conformance-ARCH.txt - a test that passed and fails now fails
+# this. The pass rate is the table it prints.
+CONFORMANCE_DIR = $(BUILD_DIR)/conformance
+conformance64-test: iso64 libc64 tfstool-rs
+	@mkdir -p $(CONFORMANCE_DIR)
+	@clang $(TAAJ_CFLAGS) -c tools/ctrun.c -o $(C_BIN)/ctrun.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/ctrun.o $(LIBC_A) -o $(C_BIN)/ctrun
+	@CC=clang CFLAGS="$(TAAJ_CFLAGS)" LDFLAGS="$(TAAJ_LDFLAGS)" LIBC=$(LIBC_A) python3 -I tools/conformance.py build x86_64 $(CONFORMANCE_DIR)/x86_64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/conformance-test.sh x86_64 $(ISO64_IMG) $(CONFORMANCE_DIR)/x86_64 \
+	    $(CONFORMANCE_DIR)/x86_64.log $(C_BIN)/ctrun tools/conformance-x86_64.txt
+	@echo "conformance64-test passed"
+aarch64-conformance-test: kernel-aarch64 cprogs-aarch64 tfstool-rs
+	@mkdir -p $(CONFORMANCE_DIR)
+	@clang $(TAAJ_A64_CFLAGS) -c tools/ctrun.c -o $(C_A64_BIN)/ctrun.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/ctrun.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/ctrun
+	@CC=clang CFLAGS="$(TAAJ_A64_CFLAGS)" LDFLAGS="$(TAAJ_A64_LDFLAGS)" LIBC=$(C_A64_BIN)/libc.a python3 -I tools/conformance.py build aarch64 $(CONFORMANCE_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/conformance-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CONFORMANCE_DIR)/aarch64 \
+	    $(CONFORMANCE_DIR)/aarch64.log $(C_A64_BIN)/ctrun tools/conformance-aarch64.txt
+	@echo "aarch64-conformance-test passed"
+
 # The file-system benchmark (J70, journal entry NNN): fsbench (small
 # files, one big file, a directory of 2000 names) and the mount of a full
 # volume, on 1 and 2 CPUs, on a PC and on AArch64; and the blocks each
@@ -2418,6 +2439,8 @@ TEST64_PARTS = \
 	schedbench64-test \
 	ipcbench64-test \
 	fsbench64-test \
+	conformance64-test \
+	aarch64-conformance-test \
 	aarch64-thread-test \
 	bigmem64-test \
 	aarch64-bigmem-test \
