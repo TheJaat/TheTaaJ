@@ -13,7 +13,7 @@ api/fenv api
 api/float api
 api/fmtmsg api
 api/fnmatch api
-api/ftw build src/api/ftw.c:2:10: fatal error: 'ftw.h' file not found
+api/ftw api
 api/glob api
 api/grp build src/api/grp.c:1:10: fatal error: 'grp.h' file not found
 api/iconv api
@@ -68,7 +68,7 @@ api/sys_uio build src/api/sys_uio.c:1:10: fatal error: 'sys/uio.h' file not foun
 api/sys_un api
 api/sys_utsname api
 api/sys_wait build src/api/sys_wait.c:20:3: error: call to undeclared function 'WIFCONTINUED'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-api/syslog build src/api/syslog.c:1:10: fatal error: 'syslog.h' file not found
+api/syslog api
 api/tar build src/api/tar.c:1:10: fatal error: 'tar.h' file not found
 api/termios build src/api/termios.c:1:10: fatal error: 'termios.h' file not found
 api/tgmath build /usr/lib/llvm-21/lib/clang/21/include/tgmath.h:26:10: fatal error: 'complex.h' file not found

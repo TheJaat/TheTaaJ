@@ -188,6 +188,9 @@ void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, c
 void *bsearch(const void *key, const void *base, size_t count, size_t size,
               int (*compare)(const void *, const void *));
 
+/* The program's name: argv[0] without its directories (BSD's). */
+const char *getprogname(void);
+
 #ifdef __cplusplus
 }
 #endif

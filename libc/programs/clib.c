@@ -4,7 +4,7 @@
  * point, the long long conversions, strpbrk, the time and the calendar, getcwd, realpath,
  * fdopen, getenv and execvp - and of what C++'s library needs of it:
  * sscanf, asprintf, strftime and mktime, the exact parts of math.h,
- * regular expressions,
+ * regular expressions, C11 threads, nftw, syslog and ioctl,
  * aligned_alloc, the locale, constructors and atexit - and of what
  * LLVM needs of it: stat and directories, chdir, truncate, dup2 and
  * fcntl, mmap, signals, pthreads, sysconf, nanosleep,
@@ -21,6 +21,10 @@
  * has, and make and remove a directory `clibtmp` with a file in it. */
 
 #include <assert.h>
+#include <ftw.h>
+#include <sys/ioctl.h>
+#include <syslog.h>
+#include <threads.h>
 #include <regex.h>
 #include <dirent.h>
 #include <errno.h>
@@ -543,6 +547,207 @@ static void text(void)
      * and regression/iconv-roundtrips check it, on both CPUs. */
 }
 
+/* ---- C11 threads, nftw, syslog, ioctl (J86) ---- */
+
+static int c11_count;
+static mtx_t c11_lock;
+
+static int c11_add(void *times)
+{
+    for (int i = 0; i < *(int *)times; i++) {
+        mtx_lock(&c11_lock);
+        c11_count++;
+        mtx_unlock(&c11_lock);
+    }
+    return 42;
+}
+
+/* Holds the lock until told to let go: the main thread's mtx_timedlock
+ * must time out meanwhile. */
+static mtx_t c11_held;
+static cnd_t c11_told;
+static int c11_go, c11_holding;
+
+static int c11_hold(void *unused)
+{
+    (void)unused;
+    mtx_lock(&c11_held);
+    mtx_lock(&c11_lock);
+    c11_holding = 1;
+    cnd_broadcast(&c11_told);
+    while (!c11_go)
+        cnd_wait(&c11_told, &c11_lock);
+    mtx_unlock(&c11_lock);
+    mtx_unlock(&c11_held);
+    return 0;
+}
+
+static int c11_once_runs;
+static void c11_once(void)
+{
+    c11_once_runs++;
+}
+
+static int c11_freed;
+static void c11_free(void *value)
+{
+    if (value != NULL)
+        c11_freed++;
+}
+
+static int c11_tss_thread(void *key)
+{
+    return tss_set(*(tss_t *)key, &c11_freed) == thrd_success ? 0 : 1;
+}
+
+static int walk_files, walk_dirs, walk_depth_ok;
+static int walk_one(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+    (void)st;
+    if (type == FTW_F)
+        walk_files++;
+    if (type == FTW_DP)
+        walk_dirs++;
+    /* Depth first: clibwalk itself, at level 0, comes last. */
+    if (type == FTW_DP && ftw->level == 0 && strcmp(path + ftw->base, "clibwalk") == 0 && walk_files == 2)
+        walk_depth_ok = 1;
+    return 0;
+}
+
+static int ftw_entries;
+static int ftw_one(const char *path, const struct stat *st, int type)
+{
+    (void)path, (void)st, (void)type;
+    ftw_entries++;
+    return 0;
+}
+
+static void more_headers(void)
+{
+    /* Threads: two adding 1000 each under one mutex, and what they
+     * return coming back through thrd_join. */
+    check(mtx_init(&c11_lock, mtx_plain) == thrd_success, "mtx_init");
+    thrd_t a, b;
+    int times = 1000, ra = 0, rb = 0;
+    check(thrd_create(&a, c11_add, &times) == thrd_success && thrd_create(&b, c11_add, &times) == thrd_success &&
+              thrd_join(a, &ra) == thrd_success && thrd_join(b, &rb) == thrd_success,
+          "thrd_create and thrd_join");
+    check(ra == 42 && rb == 42 && c11_count == 2000, "two C11 threads, one mutex: every addition, and their results");
+    check(thrd_equal(thrd_current(), thrd_current()) && !thrd_equal(thrd_current(), a), "thrd_current and thrd_equal");
+
+    /* A recursive mutex is taken twice; a plain one, held, is busy. */
+    mtx_t again;
+    check(mtx_init(&again, mtx_plain | mtx_recursive) == thrd_success && mtx_lock(&again) == thrd_success &&
+              mtx_trylock(&again) == thrd_success && mtx_unlock(&again) == thrd_success && mtx_unlock(&again) == thrd_success,
+          "a recursive mutex, taken twice");
+    mtx_destroy(&again);
+
+    /* mtx_timedlock times out while another thread holds the lock, and
+     * cnd_timedwait times out with nobody to signal. */
+    check(mtx_init(&c11_held, mtx_timed) == thrd_success && cnd_init(&c11_told) == thrd_success, "mtx_init timed, cnd_init");
+    thrd_t holder;
+    thrd_create(&holder, c11_hold, NULL);
+    mtx_lock(&c11_lock);
+    while (!c11_holding)
+        cnd_wait(&c11_told, &c11_lock);
+    mtx_unlock(&c11_lock);
+    struct timespec start, deadline;
+    timespec_get(&start, TIME_UTC);
+    deadline = start;
+    deadline.tv_nsec += 50 * 1000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    int timed = mtx_timedlock(&c11_held, &deadline);
+    struct timespec now;
+    timespec_get(&now, TIME_UTC);
+    long waited = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+    check(timed == thrd_timedout && waited >= 50, "mtx_timedlock times out while another thread holds it");
+    mtx_lock(&c11_lock);
+    c11_go = 1;
+    cnd_broadcast(&c11_told);
+    mtx_unlock(&c11_lock);
+    thrd_join(holder, NULL);
+    check(mtx_trylock(&c11_held) == thrd_success && mtx_unlock(&c11_held) == thrd_success, "the mutex is free once let go");
+    timespec_get(&deadline, TIME_UTC);
+    deadline.tv_nsec += 20 * 1000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    mtx_lock(&c11_lock);
+    check(cnd_timedwait(&c11_told, &c11_lock, &deadline) == thrd_timedout, "cnd_timedwait times out");
+    mtx_unlock(&c11_lock);
+
+    /* call_once runs once; a thread's tss value is given to its
+     * destructor as the thread ends. */
+    static once_flag flag = ONCE_FLAG_INIT;
+    call_once(&flag, c11_once);
+    call_once(&flag, c11_once);
+    check(c11_once_runs == 1, "call_once");
+    tss_t key;
+    thrd_t keeper;
+    int kept = 1;
+    check(tss_create(&key, c11_free) == thrd_success && tss_set(key, &kept) == thrd_success && tss_get(key) == &kept,
+          "tss_create, tss_set, tss_get");
+    check(thrd_create(&keeper, c11_tss_thread, &key) == thrd_success && thrd_join(keeper, NULL) == thrd_success && c11_freed == 1,
+          "a thread's tss value goes to its destructor as it ends");
+    tss_delete(key);
+    struct timespec nap = {0, 1000000};
+    check(thrd_sleep(&nap, NULL) == 0, "thrd_sleep");
+
+    /* nftw: clibwalk/one, clibwalk/deep/two - two files and two
+     * directories, the directories after what is in them (FTW_DEPTH). */
+    mkdir("clibwalk", 0755);
+    mkdir("clibwalk/deep", 0755);
+    FILE *one = fopen("clibwalk/one", "w"), *two = fopen("clibwalk/deep/two", "w");
+    if (one)
+        fclose(one);
+    if (two)
+        fclose(two);
+    check(nftw("clibwalk", walk_one, 8, FTW_DEPTH | FTW_PHYS) == 0 && walk_files == 2 && walk_dirs == 2 && walk_depth_ok,
+          "nftw: every file and directory, depth first");
+    check(ftw("clibwalk", ftw_one, 8) == 0 && ftw_entries == 4, "ftw");
+    unlink("clibwalk/deep/two");
+    unlink("clibwalk/one");
+    rmdir("clibwalk/deep");
+    check(rmdir("clibwalk") == 0, "the walked tree is gone again");
+
+    /* ioctl: FIONBIO on a file, as fcntl would; a terminal's question on
+     * a pipe, which is not one; a descriptor not open. And fcntl's
+     * F_GETFL of a pipe's ends. */
+    int on = 1, off = 0;
+    int file = open("clibioctl", O_CREAT | O_RDWR, 0644);
+    check(file >= 0 && ioctl(file, FIONBIO, &on) == 0 && (fcntl(file, F_GETFL) & O_NONBLOCK) &&
+              ioctl(file, FIONBIO, &off) == 0 && !(fcntl(file, F_GETFL) & O_NONBLOCK),
+          "ioctl FIONBIO");
+    close(file);
+    unlink("clibioctl");
+    int ends[2];
+    struct winsize size;
+    check(pipe(ends) == 0 && (fcntl(ends[0], F_GETFL) & O_ACCMODE) == O_RDONLY && (fcntl(ends[1], F_GETFL) & O_ACCMODE) == O_WRONLY,
+          "fcntl F_GETFL of a pipe's two ends");
+    errno = 0;
+    check(ioctl(ends[0], TIOCGWINSZ, &size) == -1 && errno == ENOTTY, "ioctl TIOCGWINSZ of a pipe: ENOTTY");
+    close(ends[0]);
+    close(ends[1]);
+    errno = 0;
+    check(ioctl(99, FIONBIO, &on) == -1 && errno == EBADF, "ioctl of a descriptor not open: EBADF");
+
+    /* syslog: a line in the system log - the boot test looks for it -
+     * with the process's number, the level's word, and %m. */
+    openlog("clib", LOG_PID, LOG_USER);
+    errno = ENOENT;
+    syslog(LOG_ERR, "syslog says: %m");
+    check(errno == ENOENT, "syslog leaves errno as it was");
+    int before = setlogmask(LOG_UPTO(LOG_WARNING));
+    syslog(LOG_DEBUG, "syslog: this line is masked and must not be in the log");
+    check(setlogmask(0) == LOG_UPTO(LOG_WARNING) && before == 0xff, "setlogmask");
+    setlogmask(before);
+    closelog();
+}
+
 static void for_llvm(void)
 {
     /* What a file and a directory are. */
@@ -726,6 +931,7 @@ int main(int argc, char **argv)
     for_cxx();
     for_llvm();
     text();
+    more_headers();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else
