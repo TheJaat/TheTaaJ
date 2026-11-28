@@ -25,7 +25,12 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <wordexp.h>
+/* Complex numbers are optional in C11: a compiler without them (tcc, which
+ * compiles this in the TCC test) skips those checks. */
+#if !defined(__STDC_NO_COMPLEX__) && !defined(__TINYC__)
+#define CLIB_COMPLEX 1
 #include <complex.h>
+#endif
 #include <ftw.h>
 #include <sys/ioctl.h>
 #include <syslog.h>
@@ -763,6 +768,7 @@ static int close_to(long double x, long double y, long double within)
 
 static void complex_numbers(void)
 {
+#if CLIB_COMPLEX
     volatile double complex z = 3.0 + 4.0 * I, w = 1.0 - 2.0 * I;
     check(cabs(z) == 5.0 && creal(conj(z)) == 3.0 && cimag(conj(z)) == -4.0, "cabs, conj");
     double complex q = z / w; /* (3+4i)/(1-2i) = -1+2i */
@@ -787,6 +793,10 @@ static void complex_numbers(void)
     check(isinf(creall(big)) || isinf(cimagl(big)), "infinity times a number is infinite (Annex G)");
     check(isinf(creall(by_zero)) || isinf(cimagl(by_zero)), "a number over zero is infinite (Annex G)");
     check(close_to(cabsl(zl), 5.0L, 1e-18L), "cabsl");
+
+#else
+    printf("clib: complex numbers not checked: this compiler has none\n");
+#endif
 
     /* Long double's own functions: on AArch64 these did not link before
      * (the J86 journal entry). There musl computes logl, expl, powl and
