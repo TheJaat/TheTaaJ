@@ -283,6 +283,12 @@ endif
 # order logd writes them. The keyboard's driver is kbd on a PC, serial
 # on AArch64 (aarch64-keys-test sets it).
 CRASHED_DRIVER = kbd
+# The terminal's crash (K115): where the terminal is a program of its
+# own, `term`. Not on AArch64's serial terminal, whose driver is keyboard
+# and screen in one (aarch64-keys-test empties both). see: waits for the
+# new terminal, so that what is typed next goes to its window.
+TERMINAL_KEYS   = d i s p l a y spc c r a s h spc t e r m i n a l ret see:was,kept: e c h o spc a f t e r ret ~
+EXPECT_TERMINAL = \[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the text on the screen was kept: [0-9]+ lines shown again;^after\s*$$
 TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e ret \
                p s ret m e m ret r u n spc h e l l o ret r u n spc p e e k ret \
                w r i t e spc n o t e s spc h e l l o ret \
@@ -381,7 +387,7 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                d i s k spc s t a l l spc 6 ret w r i t e spc d u r i n g spc x ret r m spc d u r i n g ret ~ \
                $(HELD_KEYS) \
                d i s p l a y spc s t a l l spc 6 ret e c h o spc u n s e e n ret ~ \
-               d i s p l a y spc c r a s h spc t e r m i n a l ret see:was,kept: e c h o spc a f t e r ret ~ \
+               $(TERMINAL_KEYS) \
                f11 / e c h o spc k e y s ret ~ \
                d i s k ret d i s k spc r e a d spc 0 ret \
                d i s k spc w r i t e spc 5 spc o o p s ret d i s k spc r e a d spc 9 9 9 9 9 ret \
@@ -404,7 +410,7 @@ EXPECT_MOVE  = ^yes\s*$$;^ +4  docs/house;^docs/welcome: 20 bytes;^docs/long2: [
 EXPECT_QUOTE = ^quoted: 11 bytes;^plain: 10 bytes;^my docs/a file: 2 bytes;^/my docs\s*$$;^ +2  a file;^given: arguments .a b. .c. ..\s*$$;^ab cd\s*$$;^the line has a . that is never closed;^the line ends in a . with nothing after it
 EXPECT_REDIR = ^first\s*$$;^second\s*$$;^6 lines, [0-9]+ words, [0-9]+ bytes;^long: 300 lines, 1200 words, 4692 bytes;^300 lines, 1200 words, 4692 bytes;^a > b\s*$$;^none: no such file or directory;^docs: is a directory;^there is a > with no file name after it;^unknown command: nosuch
 EXPECT_GIVEN = ^given: the screen, no files;^given: arguments .a. .b.\s*$$;^given: the screen, and the files \([0-9]+ of them\), to read and to change;^given: the screen, and the files \([0-9]+ of them\), to read only;^usage: with files COMMAND, with readonly COMMAND;^write: saved: the files are read-only here;^rm: saved: the files are read-only here;\[fs\] asked to stall;^fs: the file service will answer nothing for 6 s;\[init\] fs has not answered for 4 s - stopping it;\[process\] [0-9]+ .fs. stopped: killed by request;\[init\] fs ended with code -1001 - restarting it
-EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - stopping it;\[init\] blk ended with code -1001 - restarting it;^during: 2 bytes;\[display\] asked to stall;\[init\] display has not answered for 2 s - stopping it;\[init\] display ended with code -1001 - restarting it;\[term\] the display was replaced: [0-9]+ lines shown again in window [0-9]+;\[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the text on the screen was kept: [0-9]+ lines shown again;^after\s*$$;\[kbd\] F11: simulating a driver bug;\[init\] kbd has not answered for 2 s - stopping it;\[init\] kbd ended with code -1001 - restarting it;\[shell\] line: .echo keys.
+EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - stopping it;\[init\] blk ended with code -1001 - restarting it;^during: 2 bytes;\[display\] asked to stall;\[init\] display has not answered for 2 s - stopping it;\[init\] display ended with code -1001 - restarting it;\[term\] the display was replaced: [0-9]+ lines shown again in window [0-9]+;$(EXPECT_TERMINAL);\[kbd\] F11: simulating a driver bug;\[init\] kbd has not answered for 2 s - stopping it;\[init\] kbd ended with code -1001 - restarting it;\[shell\] line: .echo keys.
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^there is a . with no command on one side of it;^cd is one of the shell.s own commands;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat ls ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat ls ls . cat > big4;^no jobs;^echo is one of the shell.s own commands: it cannot run in the background;^a & can only end the line;^x & y\s*$$
@@ -1378,6 +1384,8 @@ A64_BUSY_KEYS   = f o r e v e r spc shift-7 ret e c h o spc s t i l l spc h e r 
 # shell among them), and without it, run on its own, this booted the last
 # image built - an old shell (journal entry 114).
 aarch64-keys-test: CRASHED_DRIVER = serial
+aarch64-keys-test: TERMINAL_KEYS =
+aarch64-keys-test: EXPECT_TERMINAL =
 aarch64-keys-test: aarch64-test-disk kernel-aarch64
 ifeq ($(HAVE_A64),yes)
 	@echo "Booting the AArch64 kernel and typing at its serial port (log: $(A64_KEYS_LOG))..."
