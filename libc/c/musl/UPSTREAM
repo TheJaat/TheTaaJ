@@ -16,6 +16,10 @@ Copied, unchanged but for their includes (below):
   time/    strptime
   search/  hsearch insque lsearch tsearch tdelete tdestroy tfind twalk,
            and tsearch.h
+  regex/   regcomp regexec regerror tre-mem, and tre.h (TRE, by Ville
+           Laurikari: its licence is in COPYRIGHT too)
+  locale/  iconv iconv_close, and the tables codepages.h legacychars.h
+           jis0208.h gb18030.h big5.h hkscs.h ksc.h revjis.h
 
 TheTaaJ's own:
 
@@ -29,7 +33,14 @@ TheTaaJ's changes to musl's files:
   hsearch.c             includes "musl.h", for weak_alias
   random.c              includes "musl.h" instead of "lock.h", and not
                         "fork_impl.h" (TheTaaJ has no fork)
+  tre.h                 includes "musl.h", for `hidden`
+  iconv.c               UTF-8 for its own thread while it converts through
+                        __taaj_utf8_here (locale.c), where musl switches the
+                        thread's locale (CURRENT_LOCALE, UTF8_LOCALE): three
+                        lines
 
 libc/include/search.h is musl's include/search.h, its GNU parts always
-there. strptime reads the names of the days and months from
+there; regex.h and iconv.h are musl's, size_t from <stddef.h> and regoff_t
+a long. limits.h has musl's CHARCLASS_NAME_MAX and RE_DUP_MAX, and
+locale_impl.h LCTRANS_CUR (regerror's messages: no translations). strptime reads the names of the days and months from
 nl_langinfo, which libc/c/locale.c now gives (ABDAY_1 ... MON_12).

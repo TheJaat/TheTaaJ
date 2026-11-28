@@ -48,6 +48,11 @@ extern "C" {
    directory's own name. A longer one fails with ENAMETOOLONG. */
 #define NAME_MAX 64
 
+/* Regular expressions (regex.h): the longest name of a character class
+   ("alpha", "xdigit", ...) and the most a {m,n} may repeat - musl's. */
+#define CHARCLASS_NAME_MAX 14
+#define RE_DUP_MAX 255
+
 #ifdef __cplusplus
 }
 #endif

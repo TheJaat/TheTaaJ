@@ -16,7 +16,7 @@ api/fnmatch api
 api/ftw build src/api/ftw.c:2:10: fatal error: 'ftw.h' file not found
 api/glob api
 api/grp build src/api/grp.c:1:10: fatal error: 'grp.h' file not found
-api/iconv build src/api/iconv.c:1:10: fatal error: 'iconv.h' file not found
+api/iconv api
 api/inttypes build src/api/inttypes.c:7:3: error: use of undeclared identifier 'imaxdiv_t'
 api/iso646 api
 api/langinfo build src/api/langinfo.c:6:3: error: use of undeclared identifier 'locale_t'
@@ -36,7 +36,7 @@ api/nl_types build src/api/nl_types.c:1:10: fatal error: 'nl_types.h' file not f
 api/poll api
 api/pthread build src/api/pthread.c:7:3: error: use of undeclared identifier 'pthread_barrier_t'; did you mean 'pthread_attr_t'?
 api/pwd build src/api/pwd.c:22:19: error: use of undeclared identifier 'endpwent'
-api/regex build src/api/regex.c:1:10: fatal error: 'regex.h' file not found
+api/regex api
 api/sched build src/api/sched.c:33:36: error: use of undeclared identifier 'sched_rr_get_interval'
 api/search api
 api/semaphore build src/api/semaphore.c:1:10: fatal error: 'semaphore.h' file not found
@@ -91,7 +91,7 @@ functional/fdopen build src/functional/fdopen.c:25:8: error: call to undeclared 
 functional/fnmatch fail 1
 functional/fscanf pass
 functional/fwscanf build src/functional/fwscanf.c:45:11: error: call to undeclared function 'fwscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/iconv_open build src/functional/iconv_open.c:3:10: fatal error: 'iconv.h' file not found
+functional/iconv_open pass
 functional/inet_pton build src/functional/inet_pton.c:127:1: error: use of undeclared identifier 'AF_INET6'
 functional/ipc_msg build src/functional/ipc_msg.c:9:10: fatal error: 'sys/msg.h' file not found
 functional/ipc_sem build src/functional/ipc_sem.c:9:10: fatal error: 'sys/sem.h' file not found
@@ -364,7 +364,7 @@ regression/fpclassify-invalid-ld80 pass
 regression/ftello-unflushed-append build src/regression/ftello-unflushed-append.c:32:17: error: call to undeclared function 'ftello'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/getpwnam_r-crash pass
 regression/getpwnam_r-errno pass
-regression/iconv-roundtrips build src/regression/iconv-roundtrips.c:3:10: fatal error: 'iconv.h' file not found
+regression/iconv-roundtrips pass
 regression/inet_ntop-v4mapped build src/regression/inet_ntop-v4mapped.c:12:16: error: use of undeclared identifier 'AF_INET6'
 regression/inet_pton-empty-last-field build src/regression/inet_pton-empty-last-field.c:25:16: error: use of undeclared identifier 'AF_INET6'
 regression/iswspace-null pass
@@ -395,14 +395,14 @@ regression/pthread_once-deadlock build src/regression/pthread_once-deadlock.c:4:
 regression/pthread_rwlock-ebusy pass
 regression/putenv-doublefree pass
 regression/raise-race build src/regression/raise-race.c:35:13: error: use of undeclared identifier 'SIGRTMIN'
-regression/regex-backref-0 build src/regression/regex-backref-0.c:3:10: fatal error: 'regex.h' file not found
-regression/regex-backref-oob build src/regression/regex-backref-oob.c:5:10: fatal error: 'regex.h' file not found
-regression/regex-bracket-icase build src/regression/regex-bracket-icase.c:3:10: fatal error: 'regex.h' file not found
-regression/regex-ere-backref build src/regression/regex-ere-backref.c:3:10: fatal error: 'regex.h' file not found
-regression/regex-escaped-high-byte build src/regression/regex-escaped-high-byte.c:4:10: fatal error: 'regex.h' file not found
-regression/regex-negated-range build src/regression/regex-negated-range.c:3:10: fatal error: 'regex.h' file not found
-regression/regexec-backref build src/regression/regexec-backref.c:1:10: fatal error: 'regex.h' file not found
-regression/regexec-nosub build src/regression/regexec-nosub.c:3:10: fatal error: 'regex.h' file not found
+regression/regex-backref-0 pass
+regression/regex-backref-oob fail 1
+regression/regex-bracket-icase pass
+regression/regex-ere-backref pass
+regression/regex-escaped-high-byte pass
+regression/regex-negated-range pass
+regression/regexec-backref fail 1
+regression/regexec-nosub pass
 regression/rewind-clear-error pass
 regression/rlimit-open-files fail 1
 regression/scanf-bytes-consumed pass

@@ -4,6 +4,7 @@
  * point, the long long conversions, strpbrk, the time and the calendar, getcwd, realpath,
  * fdopen, getenv and execvp - and of what C++'s library needs of it:
  * sscanf, asprintf, strftime and mktime, the exact parts of math.h,
+ * regular expressions,
  * aligned_alloc, the locale, constructors and atexit - and of what
  * LLVM needs of it: stat and directories, chdir, truncate, dup2 and
  * fcntl, mmap, signals, pthreads, sysconf, nanosleep,
@@ -20,6 +21,7 @@
  * has, and make and remove a directory `clibtmp` with a file in it. */
 
 #include <assert.h>
+#include <regex.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -515,6 +517,32 @@ static void once_function(void)
     once_calls++;
 }
 
+/* Regular expressions (J86): what grep, sed and awk need. */
+static void text(void)
+{
+    regex_t re;
+    regmatch_t parts[3];
+    check(regcomp(&re, "([a-z]+)-([0-9]+)", REG_EXTENDED) == 0 && re.re_nsub == 2, "regcomp, extended, two groups");
+    check(regexec(&re, "id: abc-123.", 3, parts, 0) == 0 && parts[0].rm_so == 4 && parts[0].rm_eo == 11 &&
+              parts[1].rm_so == 4 && parts[1].rm_eo == 7 && parts[2].rm_so == 8 && parts[2].rm_eo == 11,
+          "regexec says where the match and each group are");
+    check(regexec(&re, "no digits-here", 0, NULL, 0) == REG_NOMATCH, "regexec: no match");
+    regfree(&re);
+    check(regcomp(&re, "^a\\(b*\\)c$", 0) == 0 && regexec(&re, "abbbc", 2, parts, 0) == 0 && parts[1].rm_eo - parts[1].rm_so == 3,
+          "regcomp, basic: \\( \\) and anchors");
+    regfree(&re);
+    check(regcomp(&re, "hello", REG_ICASE | REG_NOSUB) == 0 && regexec(&re, "Say HeLLo", 0, NULL, 0) == 0, "REG_ICASE");
+    regfree(&re);
+    char message[64];
+    int bad = regcomp(&re, "a(b", REG_EXTENDED);
+    check(bad == REG_EPAREN && regerror(bad, &re, message, sizeof message) > 1 && message[0] != 0,
+          "regcomp refuses an open parenthesis, and regerror says why");
+
+    /* iconv is not here: its tables are 200 KiB, which every boot
+     * test's disk would have to hold. libc-test's functional/iconv_open
+     * and regression/iconv-roundtrips check it, on both CPUs. */
+}
+
 static void for_llvm(void)
 {
     /* What a file and a directory are. */
@@ -697,6 +725,7 @@ int main(int argc, char **argv)
     files();
     for_cxx();
     for_llvm();
+    text();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else
