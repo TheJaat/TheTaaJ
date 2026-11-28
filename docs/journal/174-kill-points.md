@@ -1,6 +1,6 @@
 # The kill test's deaths at fixed places again
 
-*Journal entry #NNN · a step, MaK-WSL/devices' K?-kill-points. Written on MaK-WSL/desktop's tree, for the devices lane. `kill64-test` (K82, entry 160) kills each disk driver in the middle of three writes, and entry 160 found them landing in the same places every run - among them a torn superblock. Since entry 163, logd writes the system log to the disk in the background, and `disk crash N` - die in the Nth write from now - counts logd's writes too: where the deaths land became a matter of when logd writes (K77's entry, bug 1). Now two of the three are at a place, not a count: `disk crash at SECTOR`, the next write to that sector, whoever's.*
+*Journal entry #174 · a step, MaK-WSL/devices' K?-kill-points. Written on MaK-WSL/desktop's tree, for the devices lane. `kill64-test` (K82, entry 160) kills each disk driver in the middle of three writes, and entry 160 found them landing in the same places every run - among them a torn superblock. Since entry 163, logd writes the system log to the disk in the background, and `disk crash N` - die in the Nth write from now - counts logd's writes too: where the deaths land became a matter of when logd writes (K77's entry, bug 1). Now two of the three are at a place, not a count: `disk crash at SECTOR`, the next write to that sector, whoever's.*
 
 ## Why
 

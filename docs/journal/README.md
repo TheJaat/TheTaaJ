@@ -181,6 +181,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 171 | [Every device handed out the same way: a device handle for each PCI function and virtio place, which drivers ask for their BAR, interrupt and DMA memory; the kernel's lists of device kinds, vendors and DMA sizes gone (MaK-WSL/devices, merged after its make test64)](171-devices-alike.md) | written | `b0471ac0` (TheKernel `64284fe`) |
 | 172 | [Bus mastering tied to a handle: a device may do DMA only while its driver holds a bus-master handle; the last closed - the driver ended - the kernel switches it off; kill64-test checks it after every kill (MaK-WSL/devices, merged after its make test64)](172-bus-master.md) | written | `e77fbe32` (TheKernel `2d0cae4`) |
 | 173 | [ps shows each process's handles, and when aarch64-keys-test's first and last ps differ the test prints both tables, so the next channel leak (K75's bug 6, seen on main too) says whose it is (MaK-WSL/devices, merged with the user's yes: its make test64 runs failed only in parts main also fails under load)](173-ps-handles.md) | written | `3cb501f1` (TheKernel `8ed160a`) |
+| 174 | [Deaths at fixed places again for kill64-test: `disk crash at SECTOR` makes the disk driver die in the next write to that sector, so the test kills each driver in the first superblock's write (sector 0) and the second's (sector 8), whatever logd writes meanwhile (MaK-WSL/desktop, merged after its make test64)](174-kill-points.md) | written | `6355c2c0` (TheKernel `5f8397e`) |
 
 ## How to run what the entries describe
 

@@ -5225,3 +5225,21 @@ make aarch64-keys-test
 | `build/aarch64/keys.log.out`, if the totals differ | `the first ps:` and `the last ps:`, each table whole |
 
 Automated: `make test64`
+
+---
+
+## 174 · The kill test's deaths at fixed places again
+
+[The entry](journal/174-kill-points.md)
+
+```
+make kill64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/kill64.log.blk` (and `.ahci`, `.nvme`, `.usb`) | `dying mid-write, as asked: 4 of 8 sectors from sector 0 written`, and the same from sector 8 |
+
+By hand, in `make run64` with a disk: `disk crash at 0`, then `with files killcheck write x 3` - the driver dies in the first commit's write to sector 0, init restarts it, and killcheck tries that file again and has all three acked.
+
+Automated: `make kill64-test`, `make test64`
