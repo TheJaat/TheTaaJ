@@ -21,7 +21,7 @@ A channel's two ends are each a handle, and one in flight - in a message, not ye
 
 ## Bugs
 
-**1. Not this step's, and not reproduced: an Enter lost while typing.** The first `make test64`: `boot64-uefi-test` - no `[blk] asked to stall`. The shell had been given `disk stall 6write during x` as one line: the Enter typed after `disk stall 6` never arrived (QEMU's `sendkey`, under test64's load), so the stall was never asked for. The same test alone then passed twice. Never seen in the journal before; written down here in case it comes back.
+**1. Not this step's, and not reproduced: an Enter lost while typing.** The first `make test64`: `boot64-uefi-test` - no `[blk] asked to stall`. The shell had been given `disk stall 6write during x` as one line: the Enter typed after `disk stall 6` never arrived (QEMU's `sendkey`, under test64's load), so the stall was never asked for. The same test alone then passed twice. Never seen in the journal before. It came back in the next `make test64`, the same test: `rm notescat notes`, the Enter after `rm notes` lost - and that time I was building another tree (TheTaaJ-desktop, its first build) outside the test lock, which adds to exactly the load that loses keys; my mistake, and now a rule I keep (big builds under the lock too). Left as K?-lost-key in `sched`, to see whether it comes without my help - where the key is lost (QEMU's keyboard queue, or kbd) is not known yet.
 
 ## How I checked it
 
