@@ -74,6 +74,9 @@
 #![no_std]
 
 extern crate alloc;
+// TheTaaJ's own cryptography (K176): its C names (taaj_sha256 and the
+// rest, include/taaj/crypto.h) are in libc.a with it.
+extern crate crypto as _;
 
 pub mod descriptors;
 pub mod dynamic;

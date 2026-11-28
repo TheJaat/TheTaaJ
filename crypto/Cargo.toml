@@ -1,0 +1,13 @@
+[package]
+name = "crypto"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's own cryptography (K176): hashes, MACs, key derivation, authenticated encryption, X25519, Ed25519 and Argon2id, written to learn them and tested against the standards, Wycheproof and OpenSSL"
+publish = false
+
+[features]
+# The C names (taaj_sha256 and the rest, include/taaj/crypto.h), for
+# libc to export.
+c = []
+
+[dependencies]
