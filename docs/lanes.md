@@ -65,7 +65,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), J76 owners | `taajfs` |
 | ~~`ci` K141 `top`~~ | ~~K21 CPU time per process~~ | `sched` - done (entry 114); K141 done (entry 167) |
-| `desktop` K45 job control, `libc` J84/J85 | K44 pseudo-terminals | `desktop` |
+| `desktop` K45 job control, `libc` J84/J85 | K?-line-discipline (K44's rest: entry 176 did the terminal's own channel) | `desktop` |
 | **Every lane that adds kernel tests** | ~~J51 test programs out of the kernel image, or K130 a kernel of any size~~ - K130 (entry 146) ended the 3 MiB wall: the BIOS loader takes a kernel up to 1 GiB | `boot` - done; J51 is `ci`'s to order |
 
 ## Lanes
@@ -188,8 +188,9 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K194 | 2 | Wake-ups without the directory lock (after K193) |
 | K195 | 2 | The join counter per CPU (after K193) |
 | K?-blk-stall | 2 | blk not answering for 2 s while `aarch64-bigmem-test` starts its 60 threads, beside other boots: 3 times in K75's runs, never alone (K75's entry, bug 5) |
-| K?-lost-key | 2 | An Enter typed by `boot64-uefi-test` lost under `make test64`'s load, twice in a row (the second with my unlocked build beside it): QEMU's queue or kbd (the ps-handles entry, bug 1) |
 | K?-slow-kill | 2 | The self-test's kill that takes too long, three times in one boot: entry 153's bug 10 (x86, one CPU, a race hunt), again in K82's `make test64` (AArch64, emulated, 12 ticks) |
+| K?-disk-interrupts | 2 | The AArch64 disk self-test counting too few of the disk's interrupts ("the disk interrupted 9 and 101 times", 20 each wanted): K75's entry bug 8, K82's run (34 and 10), K44's run - three times, always under `make test64`'s load |
+| K?-repeat-under-load | 2 | A typed key repeated under `make test64`'s load (`withh` in `llvm64-test`): its up reached the machine more than the repeat delay after its down; the display repeats it, as it should for a key really held. The tests could type with a longer delay set, or QEMU's key timing be made less loose |
 | K72 | 2 | Idle CPUs that sleep |
 | K74 | 2 | More than 16 CPUs (with `devices`' K7) |
 | K102 | 2 | More than 64 CPUs |
@@ -257,14 +258,14 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
 
-Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src/bin/display.rs`, `edit.rs`, `shell.rs`'s terminal side. Repos: TheTaaJ, TheKernel (tests).
+Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src/bin/display.rs`, `term.rs` (entry 175), `edit.rs`, `shell.rs`'s terminal side. Repos: TheTaaJ, TheKernel (tests).
 
 | Item | Wave | Note |
 |---|---|---|
-| K115 | 1 | `display` split: compositor, window manager, terminal |
-| K44 | 1 | The terminal as its own program; pseudo-terminals; `libc`'s J85 waits for it |
-| K120 | 1 | Copy and paste (with K41) |
-| K41 | 1 | Copy and paste between windows |
+| K?-line-discipline | 2 | The line being typed edited and echoed by the terminal (`term`, and the serial driver), not the shell: raw and cooked modes, echo, Ctrl+C as a signal - termios's ground (`libc`'s J85, `vi`, `less`); K44's rest (entry 176 did the terminal's own channel and its size); `libc`'s J85 and this lane's K45 wait for it |
+| K?-more-terminals | 2 | More than one terminal, each with its own shell (with K40's windows, K121's terminal application) |
+| K?-window-manager | 2 | The window manager and the boot console as programs of their own: K115's rest (entry 175 did the terminal); `gui::desktop` already decides everything, in `display`'s process |
+| K?-replaced-display-keys | 2 | Keys typed while the display is being replaced are lost: a new display throws away what came before its INFO, keys too - on main before entry 175 as well (`echo unseen` in `boot64-test` never ran) |
 | K119 | 2 | A panel (with K40) |
 | K40 | 2 | Resize, minimise, a task bar |
 | K46 | 2 | Scroll wheel and more buttons |
