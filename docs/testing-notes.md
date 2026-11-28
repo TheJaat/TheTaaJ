@@ -5208,3 +5208,20 @@ make kill64-test
 | `build/kill64.log.blk` | `bus mastering off - its driver's last handle for it closed` after each `[init] blk ended with code -1000`, and `bus mastering on, for its driver` before each new `[blk] ... virtio disk at` |
 
 Automated: `make kill64-test`, `make test64`
+
+---
+
+## 173 · Whose handles: `ps` shows them, and the boot tests print both tables
+
+[The entry](journal/173-ps-handles.md)
+
+```
+make aarch64-keys-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/keys.log`, after `ps` | a HANDLES column, a count for each process |
+| `build/aarch64/keys.log.out`, if the totals differ | `the first ps:` and `the last ps:`, each table whole |
+
+Automated: `make test64`

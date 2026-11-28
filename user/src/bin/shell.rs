@@ -1122,7 +1122,7 @@ impl Shell {
         // CPU: the time the process's threads were on a CPU (journal
         // entry 114), in seconds to the millisecond. HANDLES: what it
         // holds (K141's count) - when the channels' total grows, whose
-        // handles grew with it (K?-ps-channels, TheTaaJ entry NNN).
+        // handles grew with it (K?-ps-channels, TheTaaJ entry 173).
         self.write(b"  PID  NAME        STATE           CPU  HANDLES\n");
         for entry in &entries[..total.min(entries.len())] {
             let state = match entry.exit_code {

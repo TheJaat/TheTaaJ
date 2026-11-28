@@ -1,6 +1,6 @@
 # Whose handles: `ps` shows them, and the boot tests print both tables
 
-*Journal entry #NNN · a step, MaK-WSL/sched's K?-ps-channels, its first half. Written on MaK-WSL/devices. `aarch64-keys-test` checks that its first `ps` and its last say the same number of processes, threads and channels - a program run in between that left something behind would change them. Since K75 it has failed about once in ten runs with two channels more at the end (K75's entry, bug 6), and nothing in the log could say whose they were. Now `ps` shows what each process holds, and when the counts differ, the test prints both tables.*
+*Journal entry #173 · a step, MaK-WSL/sched's K?-ps-channels, its first half. Written on MaK-WSL/devices. `aarch64-keys-test` checks that its first `ps` and its last say the same number of processes, threads and channels - a program run in between that left something behind would change them. Since K75 it has failed about once in ten runs with two channels more at the end (K75's entry, bug 6), and nothing in the log could say whose they were. Now `ps` shows what each process holds, and when the counts differ, the test prints both tables.*
 
 ## Why
 
