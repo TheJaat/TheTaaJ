@@ -36,3 +36,12 @@ Each line was checked against the file it describes: its own opening comment, an
 ## Checked
 
 - `make libc64` and `make libc-test`: libc builds, and its host tests pass. Only comments changed.
+
+## Testing note
+
+| Do | You should see |
+|---|---|
+| Read the top of `libc/src/lib.rs` | A table for each half of the library: each file, and what it holds |
+| `make libc-test` | libc's host tests, all passing: only comments changed |
+
+Automated: nothing new; `make libc-test` is part of `make test64`.
