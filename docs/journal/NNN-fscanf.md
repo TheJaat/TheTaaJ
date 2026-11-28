@@ -45,7 +45,7 @@ Wide scanf (`fwscanf`, `swscanf`): `functional/fwscanf` still doesn't build, wit
 
 | Do | You should see |
 |---|---|
-| `printf '12 3.5\n' > /tmp/n`, then a C program: `fscanf(fopen("/tmp/n", "r"), "%d %lf", &i, &d)` | 2: `i` 12, `d` 3.5 |
+| `echo 12 3.5 > /tmp/n`, then a C program: `fscanf(fopen("/tmp/n", "r"), "%d %lf", &i, &d)` | 2: `i` 12, `d` 3.5 |
 | `sscanf("10e", "%lf", &d)` | 0: "10e" is not a number |
 | `make conformance64-test` | 279 of 419, 66.6% |
 
