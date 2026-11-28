@@ -889,6 +889,32 @@ static void words(void)
     }
 }
 
+/* Time zones (J103): TZ as POSIX writes it. */
+static void zones(void)
+{
+    char text[64];
+    time_t zero = 0;
+    struct tm t;
+    setenv("TZ", "IST-5:30", 1);
+    tzset();
+    check(localtime_r(&zero, &t) && t.tm_hour == 5 && t.tm_min == 30 && t.tm_isdst == 0 && timezone == -19800 && daylight == 0 &&
+              strcmp(tzname[0], "IST") == 0,
+          "TZ=IST-5:30: localtime, timezone, tzname");
+    check(strftime(text, sizeof text, "%H:%M %z %Z", &t) && strcmp(text, "05:30 +0530 IST") == 0, "strftime %z %Z");
+    setenv("TZ", "EST5EDT,M3.2.0,M11.1.0", 1);
+    tzset();
+    time_t july = 1720000000; /* 2024-07-03 09:46:40 UTC */
+    check(localtime_r(&july, &t) && t.tm_hour == 5 && t.tm_isdst == 1 && daylight == 1 && strcmp(tzname[1], "EDT") == 0,
+          "TZ with daylight time: summer");
+    struct tm spring = {0, 30, 2, 10, 2, 124, 0, 0, -1}; /* 2024-03-10 02:30: never happens */
+    check(mktime(&spring) == 1710055800 && spring.tm_hour == 3 && spring.tm_isdst == 1, "mktime of the hour that never happens");
+    struct tm back = {0, 30, 1, 3, 10, 124, 0, 0, 0}; /* 2024-11-03 01:30 EST: the second time */
+    check(mktime(&back) == 1730615400 && back.tm_isdst == 0, "mktime of the hour that happens twice, standard time's");
+    unsetenv("TZ");
+    tzset();
+    check(localtime_r(&zero, &t) && t.tm_hour == 0 && strcmp(tzname[0], "UTC") == 0, "no TZ: UTC");
+}
+
 static void for_llvm(void)
 {
     /* What a file and a directory are. */
@@ -1075,6 +1101,7 @@ int main(int argc, char **argv)
     more_headers();
     complex_numbers();
     words();
+    zones();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

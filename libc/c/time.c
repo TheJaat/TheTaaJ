@@ -3,9 +3,11 @@
  *
  * time() itself is in the Rust half (libc/src/system.rs): seconds since
  * 1970 from the kernel's clock, which the machine's real-time clock set
- * at boot. There are no time zones: localtime is gmtime, UTC. */
+ * at boot. localtime and mktime are in the time zone TZ says (J103: the
+ * zone's section, below). */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -62,16 +64,6 @@ struct tm *gmtime(const time_t *when)
     return gmtime_r(when, &kept);
 }
 
-struct tm *localtime(const time_t *when)
-{
-    return gmtime(when);
-}
-
-struct tm *localtime_r(const time_t *when, struct tm *out)
-{
-    return gmtime_r(when, out);
-}
-
 /* ---- back from the calendar ---- */
 
 /* Days from 1 January 1970 to the given date: civil() undone. */
@@ -85,10 +77,280 @@ static long days_from_civil(long year, int month, int day)
     return era * 146097 + day_of_era - 719468;
 }
 
+/* ---- the time zone (J103) ----
+ *
+ * TZ, as POSIX says it is written: a standard time's name and how far
+ * WEST of UTC it is, then - if there is one - daylight saving time's
+ * name, its offset (an hour less, if not given), and when it starts and
+ * ends each year:
+ *
+ *   IST-5:30                     India: 5 h 30 min east, all year
+ *   EST5EDT,M3.2.0,M11.1.0       New York: from the 2nd Sunday of March
+ *                                to the 1st Sunday of November, at 2:00
+ *   <+0330>-3:30                 a name in <>, digits and signs allowed
+ *   AEST-10AEDT,M10.1.0,M4.1.0/3 Sydney: summer across the new year
+ *
+ * A day is Mm.w.d (month, week 1-5 - 5 the last - and weekday, Sunday
+ * 0), Jn (1-365, 29 February never counted) or n (0-365, counted); each
+ * with /time, local, 2:00 if not said. Daylight saving time with no
+ * rules has America's (M3.2.0,M11.1.0), as glibc gives it.
+ *
+ * No TZ, or an empty one, is UTC. A TZ that is not in this form - a
+ * zone's name, ":Asia/Kolkata" - is UTC too: the zone files are J103's
+ * second part.
+ *
+ * Offsets here are seconds EAST of UTC (local = UTC + east), the other
+ * way round from TZ's. The zone is read again whenever TZ has changed,
+ * under a lock of its own; struct tm has no tm_gmtoff or tm_zone (it
+ * keeps the layout everything here was built with), so %z and %Z say
+ * the zone's offset and name for the tm's tm_isdst. */
+
+#define ZONE_NAME 16
+
+struct rule {
+    char kind; /* 'M', 'J' or 'D' (the day counted from 0) */
+    int month, week, day;
+    long time; /* seconds after local midnight; may be negative */
+};
+
+struct zone {
+    char std_name[ZONE_NAME], dst_name[ZONE_NAME];
+    long std_east, dst_east;
+    int has_dst;
+    struct rule start, end;
+};
+
+/* A name: three or more letters, or anything but '>' between < and >. */
+static const char *zone_name(const char *at, char *name)
+{
+    size_t n = 0;
+    if (*at == '<') {
+        at++;
+        while (*at && *at != '>') {
+            if (!((*at >= 'A' && *at <= 'Z') || (*at >= 'a' && *at <= 'z') || (*at >= '0' && *at <= '9') || *at == '+' || *at == '-'))
+                return NULL;
+            if (n + 1 >= ZONE_NAME)
+                return NULL;
+            name[n++] = *at++;
+        }
+        if (*at != '>')
+            return NULL;
+        at++;
+    } else {
+        while ((*at >= 'A' && *at <= 'Z') || (*at >= 'a' && *at <= 'z')) {
+            if (n + 1 >= ZONE_NAME)
+                return NULL;
+            name[n++] = *at++;
+        }
+    }
+    if (n < 3)
+        return NULL;
+    name[n] = '\0';
+    return at;
+}
+
+/* [+-]hh[:mm[:ss]], hh at most `most`: seconds, signed as written. */
+static const char *zone_seconds(const char *at, long most, long *out)
+{
+    int negative = 0;
+    if (*at == '+' || *at == '-')
+        negative = *at++ == '-';
+    if (!(*at >= '0' && *at <= '9'))
+        return NULL;
+    long hours = 0;
+    while (*at >= '0' && *at <= '9') {
+        hours = hours * 10 + (*at++ - '0');
+        if (hours > most)
+            return NULL;
+    }
+    long seconds = hours * 3600;
+    for (long unit = 60; unit >= 1 && *at == ':'; unit /= 60) {
+        at++;
+        if (!(at[0] >= '0' && at[0] <= '9'))
+            return NULL;
+        long part = at[0] - '0';
+        at++;
+        if (*at >= '0' && *at <= '9')
+            part = part * 10 + (*at++ - '0');
+        if (part > 59)
+            return NULL;
+        seconds += part * unit;
+    }
+    *out = negative ? -seconds : seconds;
+    return at;
+}
+
+static const char *zone_number(const char *at, int least, int most, int *out)
+{
+    if (!(*at >= '0' && *at <= '9'))
+        return NULL;
+    int value = 0;
+    while (*at >= '0' && *at <= '9') {
+        value = value * 10 + (*at++ - '0');
+        if (value > most)
+            return NULL;
+    }
+    if (value < least)
+        return NULL;
+    *out = value;
+    return at;
+}
+
+/* ,start[/time] or ,end[/time]. */
+static const char *zone_rule(const char *at, struct rule *rule)
+{
+    if (*at++ != ',')
+        return NULL;
+    if (*at == 'M') {
+        rule->kind = 'M';
+        if (!(at = zone_number(at + 1, 1, 12, &rule->month)) || *at++ != '.' || !(at = zone_number(at, 1, 5, &rule->week)) ||
+            *at++ != '.' || !(at = zone_number(at, 0, 6, &rule->day)))
+            return NULL;
+    } else if (*at == 'J') {
+        rule->kind = 'J';
+        if (!(at = zone_number(at + 1, 1, 365, &rule->day)))
+            return NULL;
+    } else {
+        rule->kind = 'D';
+        if (!(at = zone_number(at, 0, 365, &rule->day)))
+            return NULL;
+    }
+    rule->time = 2 * 3600;
+    if (*at == '/' && !(at = zone_seconds(at + 1, 167, &rule->time)))
+        return NULL;
+    return at;
+}
+
+/* `text` as a zone; 0 if it is not one, and *zone is then UTC. */
+static int zone_parse(const char *text, struct zone *zone)
+{
+    struct zone z = {"UTC", "UTC", 0, 0, 0, {'M', 3, 2, 0, 7200}, {'M', 11, 1, 0, 7200}};
+    *zone = z;
+    if (text == NULL || *text == '\0')
+        return 1;
+    const char *at = zone_name(text, z.std_name);
+    long west;
+    if (!at || !(at = zone_seconds(at, 24, &west)))
+        return 0;
+    z.std_east = -west;
+    z.dst_east = z.std_east + 3600;
+    if (*at != '\0') {
+        if (!(at = zone_name(at, z.dst_name)))
+            return 0;
+        z.has_dst = 1;
+        if (*at != '\0' && *at != ',') {
+            if (!(at = zone_seconds(at, 24, &west)))
+                return 0;
+            z.dst_east = -west;
+        }
+        if (*at == ',' && (!(at = zone_rule(at, &z.start)) || !(at = zone_rule(at, &z.end))))
+            return 0;
+        if (*at != '\0')
+            return 0;
+    } else {
+        memcpy(z.dst_name, z.std_name, sizeof z.dst_name);
+    }
+    *zone = z;
+    return 1;
+}
+
+/* The zone TZ says now: parsed again only when TZ has changed. A lock of
+ * one int, spun on: held only to copy a few hundred bytes. */
+static int zone_lock;
+static char zone_text[256];
+static int zone_known;
+static struct zone zone_now = {"UTC", "UTC", 0, 0, 0, {'M', 3, 2, 0, 7200}, {'M', 11, 1, 0, 7200}};
+char *tzname[2] = {zone_now.std_name, zone_now.dst_name};
+long timezone = 0;
+int daylight = 0;
+
+static void zone_current(struct zone *out)
+{
+    while (__atomic_exchange_n(&zone_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+    const char *tz = getenv("TZ");
+    if (tz == NULL)
+        tz = "";
+    if (!zone_known || strncmp(tz, zone_text, sizeof zone_text) != 0) {
+        if (strlen(tz) >= sizeof zone_text || !zone_parse(tz, &zone_now))
+            zone_parse("", &zone_now);
+        strncpy(zone_text, tz, sizeof zone_text - 1);
+        zone_known = 1;
+        timezone = -zone_now.std_east;
+        daylight = zone_now.has_dst;
+    }
+    *out = zone_now;
+    __atomic_store_n(&zone_lock, 0, __ATOMIC_RELEASE);
+}
+
+void tzset(void)
+{
+    struct zone zone;
+    zone_current(&zone);
+}
+
+/* Local midnight starting the day `rule` names in `year`, as seconds
+ * since 1970 counted as if local time were UTC. */
+static long rule_day(const struct rule *rule, long year)
+{
+    long first = days_from_civil(year, 1, 1);
+    if (rule->kind == 'J')
+        return (first + rule->day - 1 + (leap((int)year) && rule->day >= 60)) * 86400L;
+    if (rule->kind == 'D')
+        return (first + rule->day) * 86400L;
+    static const int month_days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    long start = days_from_civil(year, rule->month, 1);
+    int weekday = (int)(((start % 7) + 11) % 7); /* 1 January 1970 a Thursday */
+    int day = 1 + (rule->day - weekday + 7) % 7 + 7 * (rule->week - 1);
+    int length = month_days[rule->month - 1] + (rule->month == 2 && leap((int)year));
+    while (day > length)
+        day -= 7;
+    return (start + day - 1) * 86400L;
+}
+
+/* Whether `when` (UTC) is in daylight saving time. The year is the one
+ * standard time is in then; daylight time starts at its start time in
+ * standard time, and ends at its end time in daylight time. */
+static int zone_is_dst(const struct zone *zone, time_t when)
+{
+    if (!zone->has_dst)
+        return 0;
+    time_t local = when + zone->std_east;
+    long days = local / 86400 - (local % 86400 < 0);
+    int year, month, day;
+    civil(days, &year, &month, &day);
+    long start = rule_day(&zone->start, year) + zone->start.time - zone->std_east;
+    long end = rule_day(&zone->end, year) + zone->end.time - zone->dst_east;
+    if (start < end)
+        return when >= start && when < end;
+    /* The southern hemisphere: daylight time across the new year. */
+    return !(when >= end && when < start);
+}
+
+/* ---- local time ---- */
+
+struct tm *localtime_r(const time_t *when, struct tm *out)
+{
+    struct zone zone;
+    zone_current(&zone);
+    int dst = zone_is_dst(&zone, *when);
+    time_t local = *when + (dst ? zone.dst_east : zone.std_east);
+    gmtime_r(&local, out);
+    out->tm_isdst = dst;
+    return out;
+}
+
+struct tm *localtime(const time_t *when)
+{
+    static struct tm kept;
+    return localtime_r(when, &kept);
+}
+
 time_t mktime(struct tm *t)
 {
     /* Months out of range first, carrying into years; then everything
-     * else is just seconds, which may be any number. */
+     * else is just seconds, which may be any number: the local time, as
+     * if it were UTC. */
     long month = t->tm_mon;
     long year = t->tm_year + 1900L + month / 12;
     month %= 12;
@@ -97,9 +359,31 @@ time_t mktime(struct tm *t)
         year--;
     }
     long days = days_from_civil(year, (int)month + 1, 1) + t->tm_mday - 1;
-    time_t seconds = days * 86400 + t->tm_hour * 3600L + t->tm_min * 60L + t->tm_sec;
-    gmtime_r(&seconds, t);
-    return seconds;
+    time_t local = days * 86400 + t->tm_hour * 3600L + t->tm_min * 60L + t->tm_sec;
+
+    /* Which offset. As glibc: the one tm_isdst says, if it says - an
+     * hour more than standard time's for 1, even in a zone with no
+     * daylight time (it is how a program says "this was summer time").
+     * If not (-1), the one under which the time is what it says; in the
+     * hour that never happens (clocks going forward), standard time's;
+     * in the hour that happens twice (going back), the first, daylight
+     * time's - POSIX leaves both to the library. */
+    struct zone zone;
+    zone_current(&zone);
+    time_t as_std = local - zone.std_east, as_dst = local - zone.dst_east;
+    time_t when;
+    if (t->tm_isdst > 0) {
+        when = as_dst;
+    } else if (t->tm_isdst == 0 || !zone.has_dst) {
+        when = as_std;
+    } else {
+        /* Read as daylight time, is it daylight time? Then it is - or
+         * it is the hour that happens twice, and this the first. If not,
+         * standard time: the time is, or it is the hour that never is. */
+        when = zone_is_dst(&zone, as_dst) ? as_dst : as_std;
+    }
+    localtime_r(&when, t);
+    return when;
 }
 
 double difftime(time_t end, time_t start)
@@ -198,8 +482,21 @@ size_t strftime(char *to, size_t size, const char *format, const struct tm *t)
             case 'W': snprintf(piece, sizeof piece, "%02d", (t->tm_yday + 7 - (t->tm_wday + 6) % 7) / 7); break;
             case 'y': snprintf(piece, sizeof piece, "%02d", (t->tm_year + 1900) % 100); break;
             case 'Y': snprintf(piece, sizeof piece, "%d", t->tm_year + 1900); break;
-            case 'z': text = "+0000"; break; /* no time zones: always UTC */
-            case 'Z': text = "UTC"; break;
+            case 'z': {
+                /* The zone's offset for the tm's tm_isdst: +hhmm east. */
+                struct zone zone;
+                zone_current(&zone);
+                long east = t->tm_isdst > 0 && zone.has_dst ? zone.dst_east : zone.std_east;
+                long size = east < 0 ? -east : east;
+                snprintf(piece, sizeof piece, "%c%02ld%02ld", east < 0 ? '-' : '+', size / 3600, size / 60 % 60);
+                break;
+            }
+            case 'Z': {
+                struct zone zone;
+                zone_current(&zone);
+                snprintf(piece, sizeof piece, "%s", t->tm_isdst > 0 && zone.has_dst ? zone.dst_name : zone.std_name);
+                break;
+            }
             case '%': text = "%"; break;
             case '\0': f--; text = ""; break; /* a % at the very end */
             default: /* not a conversion: written as it is */
@@ -232,12 +529,3 @@ char *ctime(const time_t *when)
     return asctime(localtime(when));
 }
 
-/* No time zones (time.h): UTC everywhere, which tzset has nothing to
- * read for (J86). */
-char *tzname[2] = {"UTC", "UTC"};
-long timezone = 0;
-int daylight = 0;
-
-void tzset(void)
-{
-}

@@ -1243,6 +1243,17 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/complex_ops.o $(LIBC_DIR)/target/host/complex_test.o \
 	    $$(clang -print-libgcc-file-name -rtlib=compiler-rt) -lm -o $(LIBC_DIR)/target/host/complex-test
 	$(LIBC_DIR)/target/host/complex-test
+	@# Time zones (J103): time.c with every name it defines prefixed
+	@# taaj_, against glibc's localtime, mktime and tzset for the same TZ.
+	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
+	    -c $(LIBC_DIR)/c/time.c -o $(LIBC_DIR)/target/host/time.o
+	$(LLVM_NM) --defined-only --extern-only -j $(LIBC_DIR)/target/host/time.o | grep -v '^__\(asan\|ubsan\|odr\)' \
+	    | awk '{print $$1, "taaj_" $$1}' > $(LIBC_DIR)/target/host/time_names
+	objcopy --redefine-syms=$(LIBC_DIR)/target/host/time_names $(LIBC_DIR)/target/host/time.o
+	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/time_test.c -o $(LIBC_DIR)/target/host/time_test.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/time.o $(LIBC_DIR)/target/host/time_test.o \
+	    -o $(LIBC_DIR)/target/host/time-test
+	$(LIBC_DIR)/target/host/time-test
 else
 	@echo "Clang not found: the printf comparison and the stream tests are not run (sudo apt install clang lld)"
 endif
