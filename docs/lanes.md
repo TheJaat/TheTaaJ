@@ -42,6 +42,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - E6-E8, J50, J97, which come later or wait for the user.
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
+- K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): for the `devices` lane to take into its table.
 
 ## Across lanes
 
@@ -58,13 +59,12 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `taajfs` J76/J77 (owners, links) | the file protocol's new operations (J61) | `files` |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | `desktop` K123 virtio-gpu | K81 virtio 1.x | `devices` |
-| `arch` K167 PCIe on AArch64 | K75 every device handed out the same way | `devices` |
 | `arch` K161/K162 (page size, page-table shape) | `memory`'s K90/K91 merged (both change `paging.rs`) | `memory` |
 | `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | `network` K156 NTP | K30 DHCP, K33 UDP (its own) | - |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), J76 owners | `taajfs` |
-| `ci` K141 `top` | K21 CPU time per process | `sched` |
+| ~~`ci` K141 `top`~~ | ~~K21 CPU time per process~~ | `sched` - done (entry 114); K141 done (entry 167) |
 | `desktop` K45 job control, `libc` J84/J85 | K44 pseudo-terminals | `desktop` |
 | **Every lane that adds kernel tests** | ~~J51 test programs out of the kernel image, or K130 a kernel of any size~~ - K130 (entry 146) ended the 3 MiB wall: the BIOS loader takes a kernel up to 1 GiB | `boot` - done; J51 is `ci`'s to order |
 
@@ -127,14 +127,7 @@ Its files: the test rules of the `Makefile`, `kernel/kernel64/scripts/*-test.sh`
 | J95 | 2 | No flaky tests (every part 50 times) |
 | K50 | 2 | `bigmem64-test` once did not finish under KVM |
 | K52 | 2 | `aarch64-tcp-test`'s late segment |
-| K189 | 2 | `cargo fuzz` on the host for every parser (K104's second half) |
-| K136 | 3 | The log service |
-| K188 | 3 | A crash record the next boot finds (K137's second half) |
-| K138 | 3 | A crash report per program |
-| K141 | 3 | `top` (after `sched`'s K21) |
-| K139 | 3 | Tracing |
-| K140 | 3 | A profiler |
-| K142 | 3 | A debugger |
+| K198 | 3 | A gdb stub on the serial line for the kernel on a real PC (K142's third part) |
 
 ### `network` - TheJat-WSL/network · Era 12's network items
 
@@ -194,6 +187,8 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K70 | 2 | Futexes without one shared list |
 | K194 | 2 | Wake-ups without the directory lock (after K193) |
 | K195 | 2 | The join counter per CPU (after K193) |
+| K?-blk-stall | 2 | blk not answering for 2 s while `aarch64-bigmem-test` starts its 60 threads, beside other boots: 3 times in K75's runs, never alone (K75's entry, bug 5) |
+| K?-ps-channels | 2 | Two channels more at `aarch64-keys-test`'s last `ps` than its first, once in ten runs; first, a channel count per process in `ps` (K75's entry, bug 6) |
 | K?-slow-kill | 2 | The self-test's kill that takes too long, three times in one boot: entry 153's bug 10 (x86, one CPU, a race hunt), again in K82's `make test64` (AArch64, emulated, 12 ticks) |
 | K72 | 2 | Idle CPUs that sleep |
 | K74 | 2 | More than 16 CPUs (with `devices`' K7) |
@@ -228,8 +223,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 | Item | Wave | Note |
 |---|---|---|
-| K75 | 1 | Every device handed out the same way; `arch`'s K167 waits for it |
-| K77 | 1 | Bus mastering tied to a handle |
+| K?-kill-points | 1 | `kill64-test`'s deaths at fixed writes again: since logd writes the system log (entry 163) `disk crash N` counts its writes too, and the torn superblock is no longer certain (K77's entry, bug 1) |
 | K76 | 1 | The device manager |
 | K81 | 1 | virtio 1.x; `desktop`'s K123 waits for it |
 | K1 | real PC | R7: boot from a USB stick |
@@ -395,7 +389,7 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 | K161 | 2 | The page size a parameter (after `memory`'s K90/K91) |
 | K162 | 2 | Page tables of any shape (with K161) |
 | K164 | 2 | Non-coherent DMA (with `devices`' K80) |
-| K167 | 2 | PCIe on AArch64 (after `devices`' K75) |
+| K167 | 2 | PCIe on AArch64 (`devices`' K75 done, entry 171) |
 | K168 | 2 | Every Tier 1 test on both Tier 1 CPUs |
 | K170 | 3 | LoongArch64 |
 | K171 | 3 | PowerPC64 |

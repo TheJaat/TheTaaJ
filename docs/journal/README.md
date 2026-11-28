@@ -168,6 +168,18 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 158 | [The fourth night: two branches merged, and the race hunt's first ten rounds, all passed (TheJat-WSL/ci, merged after its night test)](158-night-4.md) | written | `b58747f8` |
 | 159 | [The two longest parts split into twelve, and the race hunt measured (TheJat-WSL/ci, merged after its night test)](159-split-long-parts.md) | written | `0c79ed5b` (TheKernel `c17ccbc`) |
 | 160 | [Drivers killed mid-I/O: each disk driver three times mid-write, the network card's mid-download - every acknowledged write on the disk, the download whole (MaK-WSL/devices, merged after its make test64)](160-kill-drivers.md) | written | `c9383961` (TheKernel `1190f85`) |
+| 161 | [The fifth night: the split parts merged, a 20-CPU boot that held up the others, and race-hunt rounds 11 to 20 (TheJat-WSL/ci, merged after its night test)](161-night-5.md) | written | `d9fe795b` (TheKernel `32f6a02`) |
+| 162 | [Fuzzing the parsers on the host: nine targets, LLVM's libFuzzer, and two bugs in the first minute (TheJat-WSL/ci, merged after its night test)](162-fuzzing.md) | written | `b865cbc9` |
+| 163 | [The system log: the kernel's ring, logd, and a `log` command (TheJat-WSL/ci, merged after its night test)](163-log-service.md) | written | `74fcff5d` (TheKernel `0f5ad59`) |
+| 164 | [The crash record: a kernel's last words, found by the next boot (TheJat-WSL/ci, merged after its night test)](164-crash-record.md) | written | `a2931a7e` (TheKernel `ce861ab`) |
+| 165 | [A crash report per program (TheJat-WSL/ci, merged after its night test)](165-crash-report.md) | written | `5ab6f47b` (TheKernel `17d9848`) |
+| 166 | [The sixth night: five branches merged, the 20-CPU boot fixed, and the first retry's finding (TheJat-WSL/ci, merged after its night test)](166-night-6.md) | written | `26a2e423` |
+| 167 | [top (TheJat-WSL/ci, merged after its night test)](167-top.md) | written | `cc1d0f8d` (TheKernel `177bb78`) |
+| 168 | [Tracing: what the kernel does, on every CPU, as it does it (TheJat-WSL/ci, merged after its night test)](168-tracing.md) | written | `7185eee7` (TheKernel `bbfd29a`) |
+| 169 | [A profiler: where the CPUs spend their time (TheJat-WSL/ci, merged after its night test)](169-profiler.md) | written | `6b7c2e5c` (TheKernel `f596c37`) |
+| 170 | [A debugger: stop a program, read its registers and memory, catch it at a breakpoint (TheJat-WSL/ci, merged after its night test)](170-debugger.md) | written | `cf434513` (TheKernel `a2d7a6e`) |
+| 171 | [Every device handed out the same way: a device handle for each PCI function and virtio place, which drivers ask for their BAR, interrupt and DMA memory; the kernel's lists of device kinds, vendors and DMA sizes gone (MaK-WSL/devices, merged after its make test64)](171-devices-alike.md) | written | `b0471ac0` (TheKernel `64284fe`) |
+| 172 | [Bus mastering tied to a handle: a device may do DMA only while its driver holds a bus-master handle; the last closed - the driver ended - the kernel switches it off; kill64-test checks it after every kill (MaK-WSL/devices, merged after its make test64)](172-bus-master.md) | written | `e77fbe32` (TheKernel `2d0cae4`) |
 
 ## How to run what the entries describe
 

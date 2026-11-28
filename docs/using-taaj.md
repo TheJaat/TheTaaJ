@@ -91,6 +91,11 @@ A program you start by name can open **no files at all**: it gets its arguments,
 | `ping`, `netinfo`, `httpd`, `udpecho`, `udpsend`, `tcpecho`, `tcpsend` | The network (below) |
 | `chello`, `cwords`, `cprimes`, `cask`, `cfloat`, ... | C programs (`libc/programs/`) |
 | `forever [spin\|yield\|sleep\|wait]` | Never ends, in the way you choose: for trying Ctrl+C and `kill` |
+| `log [-n LINES \| -a] [-l LEVEL] [-s WRITER] [-b]` | The system log (below) |
+| `top [-n TIMES] [-d SECONDS]` | The processes, refreshed: each one's CPU (the busiest first), memory, threads and handles; Ctrl+C ends it |
+| `trace [-s SECONDS] [-e EVENTS]` | What the kernel does for a while - system calls, messages, switches, page faults, interrupts - counted by kind, CPU and process, and the last events |
+| `profile [-s SECONDS] [-n PLACES]` | Where the CPUs spend their time, for a while (5 s): by program, and the busiest places - the kernel's functions by name, programs' addresses |
+| `debug PROGRAM [ARGUMENTS]` | A small debugger: starts the program, then `stop`, `wait`, `cont`, `regs`, `x ADDR [N]` (its memory), `w ADDR BYTE...`, `break ADDR` or `break pc`, `kill`, `quit` |
 
 ## Windows
 
@@ -151,7 +156,9 @@ then `httpd` at TheTaaJ's prompt, and open `http://localhost:8080` on your machi
 
 Every driver and service is an ordinary program, watched by `init`. One that crashes or stops answering is started again, and the kernel's log says so (`[init] fs ended ... - restarting it`). You can try it: **F12** crashes the keyboard driver, **F11** makes it hang - typing comes back by itself a moment later. `display stall 5` makes the screen freeze for five seconds, the same way; `fs stall 5` and `disk stall 5` the file service and the disk driver.
 
-A program that does something it must not - reads memory it was not given, writes to its own code - is ended, and the log says why; the rest of the system goes on.
+A program that does something it must not - reads memory it was not given, writes to its own code - is ended, and the log says why; the rest of the system goes on. It leaves a crash report: what it did, its registers, the addresses on its stack that point into its code, its memory, and the last lines it printed - in the system log (`log -s NAME`) and in a file of its own in `/var/log/crashes`, the newest also as `/var/log/crashes/latest`. If the kernel itself stops, its last words are in the system log after the next warm restart (`log -s crash`).
+
+**The system log.** Everything the kernel and the programs write to the debug log is also kept on the disk, in `/var/log/system.log` (by the `logd` service): a line each, with the time, who wrote it and a level - `info`, `warn` (something went wrong and was dealt with: a driver restarted), `error` (something failed), `crit` (the system stopped). It is kept across a switch-off; at 1 MiB it becomes `system.log.1` and a new one begins. `log` shows the last 20 lines; `log -l warn` only what went wrong, `log -s fs` only what `fs` wrote (`kernel` for the kernel's), `log -b` only since the last start, `log -a` all of it.
 
 ## More
 

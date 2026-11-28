@@ -5038,3 +5038,173 @@ make kill64-test
 By hand, in `make run64` with a disk: `disk crash 5`, then `with files killcheck write x 10` - one write fails, is tried again, and all ten are acked; `with files killcheck check x 10` says all as written.
 
 Automated: `make kill64-test`, `make test64`
+
+---
+
+## 161 · The fifth night: the split parts merged, a 20-CPU boot that held up the others, and race-hunt rounds 11 to 20
+
+[The entry](journal/161-night-5.md)
+
+| Do | You should see |
+|---|---|
+| `make fault64-page-20-test` | `fault-page-20: ok` in a few seconds |
+| A race-hunt round | `fault64-page-20-test` a few seconds in `round-N.times` |
+
+Automated: the fault parts are parts of `make test64`.
+
+---
+
+## 162 · Fuzzing the parsers on the host: nine targets, LLVM's libFuzzer, and two bugs in the first minute
+
+[The entry](journal/162-fuzzing.md)
+
+| Do | You should see |
+|---|---|
+| `tools/fuzz.sh run 20 elf` | `fuzz: elf: 20 s, cov: ...` over 100, `crashes 0` |
+| `tools/fuzz.sh run 30 usb_descriptors` | `crashes` many, and one place: `usb/src/descriptor.rs:135:45: index out of bounds` (until K197 is fixed) |
+| `make fuzz FUZZ_SECONDS=10` | Each of the nine targets, its edges and corpus |
+
+Automated: not part of `make test64`.
+
+---
+
+## 163 · The system log: the kernel's ring, logd, and a `log` command
+
+[The entry](journal/163-log-service.md)
+
+| Do | You should see |
+|---|---|
+| Boot with a disk, then `log` | The last 20 lines: date, writer, level, text |
+| `log -l warn` after F12 (the keyboard driver crashes) | `init ... kbd ended ... - restarting it` as `warn` |
+| `log -s kernel -n 5` | The kernel's last five lines |
+| `poweroff`, boot again, `log -a -s logd` | `--- the system started ---` once for each boot |
+
+Automated: `make log64-test` (part of `make test64`).
+
+---
+
+## 164 · The crash record: a kernel's last words, found by the next boot
+
+[The entry](journal/164-crash-record.md)
+
+| Do | You should see |
+|---|---|
+| `make crash64-test` | `crash64-test passed`; in `build/crash64.log`, the panic, `[test] resetting...`, then `[kernel] the boot before this one stopped: ...` and the `crash` lines from `log -s crash` |
+| After any panic, a warm reset (QEMU: `system_reset` in the monitor), then `log -s crash` | The last boot's last words, `crit` |
+
+Automated: `make crash64-test` (part of `make test64`).
+
+---
+
+## 165 · A crash report per program
+
+[The entry](journal/165-crash-report.md)
+
+| Do | You should see |
+|---|---|
+| Boot, then `ls /var/log/crashes` | A report for each program the self-test made break a rule |
+| `log -s peek` | Its report as `error` lines: what it did, its registers, its stack, its memory |
+| `cat /var/log/crashes/latest` | The newest report, with the last lines its program printed |
+
+Automated: `make log64-test` (part of `make test64`).
+
+---
+
+## 166 · The sixth night: five branches merged, the 20-CPU boot fixed, and the first retry's finding
+
+[The entry](journal/166-night-6.md)
+
+| Do | You should see |
+|---|---|
+| `make boot64-uefi-test` | `disk check: all 9 checks passed`, with logd writing the system log meanwhile |
+
+Automated: `boot64-test` and `boot64-uefi-test` (part of `make test64`).
+
+---
+
+## 167 · top
+
+[The entry](journal/167-top.md)
+
+| Do | You should see |
+|---|---|
+| `forever spin &`, then `top` | `forever` first, near 100%; Ctrl+C ends `top` (and `jobs` and `kill` the `forever` job) |
+| `top -n 1 -d 2` | One frame, its CPU% over two seconds |
+
+Automated: `make top64-test` (part of `make test64`).
+
+---
+
+## 168 · Tracing: what the kernel does, on every CPU, as it does it
+
+[The entry](journal/168-tracing.md)
+
+| Do | You should see |
+|---|---|
+| `trace` | One second: every kind counted, by CPU and by process, and the last 20 events |
+| `trace -s 2 &`, then `ls` | `ls` among the processes; sends and receives with `fs` |
+| Two `trace` at once | The second says tracing is on already |
+
+Automated: `make trace64-test` (part of `make test64`).
+
+---
+
+## 169 · A profiler: where the CPUs spend their time
+
+[The entry](journal/169-profiler.md)
+
+| Do | You should see |
+|---|---|
+| `forever spin &`, then `profile` | `forever` about half the time on two CPUs, at one or two addresses; `kernel64::threads::idle_loop` the other half |
+| `profile -s 10 -n 30` | Ten seconds, the 30 busiest places |
+
+Automated: `make profile64-test` (part of `make test64`).
+
+---
+
+## 170 · A debugger: stop a program, read its registers and memory, catch it at a breakpoint
+
+[The entry](journal/170-debugger.md)
+
+| Do | You should see |
+|---|---|
+| `debug forever spin`, then `stop`, `regs` | Where it is, its registers |
+| `break pc`, `cont`, `wait` | Stopped at the breakpoint |
+| `cont`, then `quit` | It goes on past it; then it ends |
+
+Automated: `make debug64-test` (part of `make test64`).
+
+---
+
+## 171 · Every device handed out the same way
+
+[The entry](journal/171-devices-alike.md)
+
+```
+make boot64-test ahci64-test nvme64-test usb64-test e1000-64-test aarch64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `[pci] N of N functions handed to init` | every function on the bus, each with a device handle |
+| `[ahci] ... (BAR 5), 132 KiB DMA ..., MSI` | the driver's own choice of BAR and interrupt |
+| `[nvme] ... +0x2000 (BAR 0) ... MSI-X` | the BAR short of the MSI-X table |
+| `[virtio] 0xa003e00: interrupt 79 set up for its driver` | on AArch64, the line set up when blk asks |
+
+Automated: `make test64`
+
+---
+
+## 172 · Bus mastering tied to a handle
+
+[The entry](journal/172-bus-master.md)
+
+```
+make kill64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/kill64.log.blk` | `bus mastering off - its driver's last handle for it closed` after each `[init] blk ended with code -1000`, and `bus mastering on, for its driver` before each new `[blk] ... virtio disk at` |
+
+Automated: `make kill64-test`, `make test64`
