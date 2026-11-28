@@ -902,6 +902,7 @@ impl Shell {
                   \x20 disk, disk read N, disk write N TEXT   size; show sector N; set it\n\
                   \x20 disk check        test the disk driver\n\
                   \x20 disk crash N      a test: the disk driver dies in the middle of its Nth write\n\
+                  \x20 disk crash at S   a test: ... in the middle of the next write to sector S\n\
                   \x20 poweroff, reboot  stop the services, then switch the machine off or reset it\n",
             ),
             "echo" => say!(self, "{rest}\n"),
@@ -1173,7 +1174,8 @@ impl Shell {
             return self.write(b"no disk service\n");
         };
         let mut words = arguments.splitn(3, ' ');
-        let (action, sector, text) = (words.next().unwrap_or(""), words.next().map(str::parse::<u64>), words.next());
+        let (action, second, text) = (words.next().unwrap_or(""), words.next(), words.next());
+        let sector = second.map(str::parse::<u64>);
         match (action, sector, text) {
             ("", None, None) => match disk.info() {
                 Ok((sectors, read_only)) => say!(
@@ -1218,11 +1220,21 @@ impl Shell {
                 },
                 None => say!(self, "usage: disk crash WRITES (1 to {})\n", abi::block::CRASH_MAX),
             },
+            // The same at a place (K?-kill-points): it dies in the next
+            // write to SECTOR, whoever's - 0 and 8, TaajFS's two
+            // superblock slots, are written by every other commit.
+            ("crash", Some(Err(_)), Some(place)) if second == Some("at") => match place.parse::<u64>() {
+                Ok(sector) => match disk.raw(&abi::block::crash_at_request(sector), None) {
+                    Ok(()) => say!(self, "disk: the driver will die in the middle of the next write to sector {sector}\n"),
+                    Err(error) => say!(self, "disk: {}\n", error.describe()),
+                },
+                Err(_) => self.write(b"usage: disk crash at SECTOR\n"),
+            },
             ("check", None, None) => match self.disk_check(disk) {
                 Ok(checks) => say!(self, "disk check: all {checks} checks passed\n"),
                 Err(failed) => say!(self, "disk check: FAILED - {failed}\n"),
             },
-            _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS, disk crash WRITES\n"),
+            _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS, disk crash WRITES, disk crash at SECTOR\n"),
         }
     }
 
