@@ -1027,6 +1027,21 @@ kernel64-test:
 	cd gui && cargo test
 	$(MAKE) libc-test
 
+# Constant time, checked (K179). crypto-ct-test: the conditional branches
+# in the crypto crate's secret-handling functions, compiled for both
+# CPUs, against the reviewed counts (crypto/tools/branches.txt) - a new
+# branch fails until someone reads it. Part of test64. (Wiping is checked
+# by crypto's host tests, tests/wiping.rs, in kernel64-test.)
+.PHONY: crypto-ct-test crypto-timing
+crypto-ct-test:
+	@python3 -I crypto/tools/branches.py
+	@echo "crypto-ct-test passed"
+# The timing half, dudect's method: statistical and slow, so not part of
+# test64. CT_SECONDS for each function (default 2).
+CT_SECONDS ?= 2
+crypto-timing:
+	cd crypto && cargo run --release --quiet --features audited --example constant_time -- $(CT_SECONDS)
+
 # The C library's string functions, compiled for this machine and
 # tested here. They are one file that asks the system for nothing, so
 # it is given to rustc on its own: libc as a whole is built only for
@@ -2365,6 +2380,7 @@ TEST64_PARTS = \
 	kernel64-test \
 	coverage \
 	unsafe-check \
+	crypto-ct-test \
 	fuzz64-test \
 	aarch64-fuzz-test \
 	smp64-test \
