@@ -5301,3 +5301,22 @@ make boot64-test
 By hand, in `make run64`: `display deaf 5`, and type a long line at once - it shows up whole when the 5 s are over.
 
 Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 178 · Copy and paste
+
+[The entry](journal/178-clipboard.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[counter] copied "clicks: 2"`, `[display] copied 9 bytes from window 2 "counter"`, `[display] pasted 9 bytes into window 1`, `[shell] line: "echo clicks: 2"` |
+| | `[term] copied 7 bytes`, `[shell] line: "echo Welcome"` |
+
+By hand, in `make run64`: drag across text in the terminal, Ctrl+Shift+C; type `echo ` and Ctrl+Shift+V, Enter.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`

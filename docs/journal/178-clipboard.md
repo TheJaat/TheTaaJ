@@ -1,6 +1,6 @@
 # Copy and paste
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's K120 and K41, on K?-lost-key (keys held, not dropped) and K44 (the terminal's own channel, and before it K115, the terminal a program of its own). Text selected in one window can be copied and pasted into another - and only when the user says so with the keys: Ctrl+Shift+C, Ctrl+Shift+V.*
+*Journal entry #178 · a step, MaK-WSL/desktop's K120 and K41, on K?-lost-key (keys held, not dropped) and K44 (the terminal's own channel, and before it K115, the terminal a program of its own). Text selected in one window can be copied and pasted into another - and only when the user says so with the keys: Ctrl+Shift+C, Ctrl+Shift+V.*
 
 ## Why
 
