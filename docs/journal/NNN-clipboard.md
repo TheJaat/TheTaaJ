@@ -1,6 +1,6 @@
 # Copy and paste
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's K120 and K41, on K44 (the terminal's own channel, and before it K115, the terminal a program of its own). Text selected in one window can be copied and pasted into another - and only when the user says so with the keys: Ctrl+Shift+C, Ctrl+Shift+V.*
+*Journal entry #NNN · a step, MaK-WSL/desktop's K120 and K41, on K?-lost-key (keys held, not dropped) and K44 (the terminal's own channel, and before it K115, the terminal a program of its own). Text selected in one window can be copied and pasted into another - and only when the user says so with the keys: Ctrl+Shift+C, Ctrl+Shift+V.*
 
 ## Why
 
@@ -22,7 +22,7 @@ The first thing anyone does with two windows. K120 wanted something to select te
 ## How I checked it
 
 - **Host**: `gui` (COPY and PASTE there and back; COPIED among the requests; COPY with something after it, PASTE cut short, and 11 as no such event).
-- `gui64-test`, `aarch64-gui-test`: RESULT.
+- `gui64-test`, `aarch64-gui-test`: passed - copied from counter and pasted into the terminal (`echo clicks: 2`), and "Welcome" selected in the terminal, copied and pasted back.
 - `make test64`: RESULT.
 
 ## What is still missing
