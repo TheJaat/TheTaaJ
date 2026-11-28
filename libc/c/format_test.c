@@ -264,13 +264,30 @@ int main(void)
             SAME("%.17g|%e|%.25e|%g|%.0e", value, value, value, value, value);
             if (value < 1e300 && value > -1e300)
                 SAME("%.3f", value);
+            /* %a (J33): every bit, and rounded to a few hex digits.
+             * Normal numbers only: a subnormal is printed normalised
+             * here, as musl prints it, and the host's library does not. */
+            if (value > 0x1p-1022 || value < -0x1p-1022)
+                SAME("%a|%A|%.3a|%.0a|%#.0a|%.1a|[%30a]|[%-30a]|[%030a]|%+a|% a", value, value, value, value, value, value, value, value, value,
+                     value, value);
         }
+        SAME("%a %a %a %a %a %.2a %.13a %.20a", 1.0, -0.5, 0.0, -0.0, 0.1, 1.0, 0.1, 0.1);
+        SAME("%a %A %a %10a %-10A|", 1.0 / 0.0, -1.0 / 0.0, __builtin_nan(""), 1.0 / 0.0, -1.0 / 0.0);
     }
 
     /* Where this library says what it does and the host need not
      * agree: checked against what is written down, not the host. */
     {
         char ours[64];
+        /* A subnormal and a long double for %a, written as musl writes
+         * them: normalised, with a leading 1. (glibc: 0x0.0000000000001p-1022,
+         * and on the PC 0x8p-3 for 1.0L.) */
+        taaj_snprintf(ours, sizeof ours, "%a %a", 0x1p-1074, 0x1.8p-1030);
+        expect("subnormals with %a", ours, "0x1p-1074 0x1.8p-1030");
+        taaj_snprintf(ours, sizeof ours, "%La %La %La %.1La", 1.0L, -0.75L, 0.0L, 1.96875L);
+        expect("long doubles with %La", ours, "0x1p+0 -0x1.8p-1 0x0p+0 0x2.0p+0");
+        taaj_snprintf(ours, sizeof ours, "%.0a %.0a %.0a", 1.5, 2.5, 3.5);
+        expect("%.0a's ties to even", ours, "0x2p+0 0x1p+1 0x2p+1");
         taaj_snprintf(ours, sizeof ours, "%s", (char *)NULL);
         expect("a null string", ours, "(null)");
         taaj_snprintf(ours, sizeof ours, "%p", NULL);

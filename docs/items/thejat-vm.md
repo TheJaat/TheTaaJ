@@ -47,7 +47,7 @@ The order matters here: each item is needed by the ones after it.
 | # | Item | Size | Notes |
 |---|---|---|---|
 | J32 | `scanf`/`fscanf` from streams | S | Only `sscanf` today |
-| J33 | `%a` in printf; long double done properly (`strtold`, `%Lf`) | M | |
+| J33 | `%a` in printf; long double done properly (`strtold`, `%Lf`) | M | Hexadecimal half done (entry NNN): %a and %A for double and long double, hex floats in strtod, strtof, strtold (libc-test 29.4% and 40.6%). Still to do: decimal strtold and %Lf to the long double's precision (big-number arithmetic) |
 | J34 | `erf`, `erfc`, `tgamma`, `lgamma` and the long double math | S | Declared, not defined |
 | J36 | libc descriptors follow the file, not the name (rename/remove of an open file) | M | **Done (entry 115)**, by J60 |
 | J37 | `getenv`/`setenv` with a real environment passed to children | S | **Done** before this list (`environ`, posix_spawn's envp; checked through exec in entry 100) |

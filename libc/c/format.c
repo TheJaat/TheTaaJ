@@ -18,9 +18,10 @@
  *     %  [flags]  [width]  [.precision]  [length]  conversion
  *        - 0 + space #     5 or *        .3 or .*   hh h l ll z j t L
  *
- * Conversions: d i u x X o c s p %, and the floating-point ones f F e E
- * g G. Not here: a A (hexadecimal floating point), and n. A conversion
- * that is not known is printed as it was written.
+ * Conversions: d i u x X o c s p %, the floating-point ones f F e E g
+ * G, and a A - hexadecimal floating point, every bit of the number (J33,
+ * for long double too). Not here: n. A conversion that is not known is
+ * printed as it was written.
  *
  * A long double (%Lf) is printed as the double nearest to it: on the PC
  * that loses the x87's eleven extra bits. */
@@ -437,6 +438,178 @@ static void put_float(struct output *out, const struct spec *spec, double value,
         fill(out, ' ', padding);
 }
 
+/* A number for %a: its sign, what kind it is, and - for a finite one -
+ * 1.fraction times 2^exponent, the fraction's bits from the top of a
+ * 128-bit number down. Made from a double, or from each CPU's long
+ * double. */
+struct binary {
+    int negative;
+    int kind; /* 0 zero, 1 finite, 2 infinite, 3 NaN */
+    long exponent;
+    unsigned __int128 fraction;
+};
+
+/* m (not 0) times 2^e, as 1.fraction times 2^exponent. */
+static void normalise(struct binary *b, unsigned __int128 m, long e)
+{
+    int top = 127;
+    while (!(m >> top & 1))
+        top--;
+    b->kind = 1;
+    b->exponent = e + top;
+    b->fraction = top == 0 ? 0 : m << (128 - top);
+}
+
+static struct binary from_double(double value)
+{
+    struct binary b = {0, 0, 0, 0};
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    b.negative = (int)(bits >> 63);
+    int field = (int)(bits >> 52 & 0x7ff);
+    uint64_t mantissa = bits & ((UINT64_C(1) << 52) - 1);
+    if (field == 0x7ff)
+        b.kind = mantissa ? 3 : 2;
+    else if (field == 0 && mantissa == 0)
+        b.kind = 0;
+    else if (field == 0)
+        normalise(&b, mantissa, -1074); /* a subnormal: shown normalised, as musl does */
+    else
+        normalise(&b, mantissa | UINT64_C(1) << 52, field - 1075);
+    return b;
+}
+
+static struct binary from_long_double(long double value)
+{
+    struct binary b = {0, 0, 0, 0};
+#if defined(__x86_64__)
+    /* The x87's 80 bits: a 64-bit mantissa with its leading bit written
+     * out, then 15 bits of exponent and the sign. */
+    unsigned char bytes[10];
+    memcpy(bytes, &value, sizeof bytes);
+    uint64_t mantissa;
+    memcpy(&mantissa, bytes, 8);
+    int field = (bytes[8] | bytes[9] << 8) & 0x7fff;
+    b.negative = bytes[9] >> 7;
+    /* Its leading bit must be 1 for any exponent but 0: the x87 calls a
+     * number without it (an "unnormal", or a pseudo-infinity) invalid,
+     * and computes with it as a NaN - so it is printed as one. With
+     * exponent 0 and the bit set (a "pseudo-denormal") it is a number. */
+    int leading = (int)(mantissa >> 63);
+    if (field == 0x7fff)
+        b.kind = !leading || (mantissa << 1) ? 3 : 2;
+    else if (field != 0 && !leading)
+        b.kind = 3;
+    else if (mantissa == 0)
+        b.kind = 0;
+    else
+        normalise(&b, mantissa, (field ? field : 1) - 16383 - 63);
+#elif defined(__aarch64__)
+    /* IEEE's 128-bit: 112 bits of mantissa, 15 of exponent, the sign. */
+    uint64_t low, high;
+    memcpy(&low, &value, 8);
+    memcpy(&high, (const char *)&value + 8, 8);
+    b.negative = (int)(high >> 63);
+    int field = (int)(high >> 48 & 0x7fff);
+    unsigned __int128 mantissa = (unsigned __int128)(high & ((UINT64_C(1) << 48) - 1)) << 64 | low;
+    if (field == 0x7fff)
+        b.kind = mantissa ? 3 : 2;
+    else if (field == 0 && mantissa == 0)
+        b.kind = 0;
+    else if (field == 0)
+        normalise(&b, mantissa, -16494);
+    else
+        normalise(&b, mantissa | (unsigned __int128)1 << 112, field - 16495);
+#else
+#error "format.c: no long double layout for this CPU (docs/port-contract.md)"
+#endif
+    return b;
+}
+
+/* %a and %A: [-]0x1.hhhp+d. Without a precision, as many hex digits as
+ * the fraction needs; with one, rounded to it - to nearest, ties to even
+ * - and a leading 1 that a carry makes 2 is printed as 2. */
+static void put_hex_float(struct output *out, const struct spec *spec, struct binary b, char conversion)
+{
+    int capitals = conversion == 'A';
+    const char *sign = b.negative ? "-" : spec->plus ? "+" : spec->space ? " " : "";
+    size_t sign_length = strlen(sign);
+    if (b.kind >= 2) {
+        const char *word = b.kind == 3 ? (capitals ? "NAN" : "nan") : (capitals ? "INF" : "inf");
+        size_t body = sign_length + 3;
+        size_t padding = (size_t)spec->width > body ? (size_t)spec->width - body : 0;
+        if (!spec->left)
+            fill(out, ' ', padding);
+        put(out, sign, sign_length);
+        put(out, word, 3);
+        if (spec->left)
+            fill(out, ' ', padding);
+        return;
+    }
+    const char *digits = capitals ? "0123456789ABCDEF" : "0123456789abcdef";
+    unsigned lead = b.kind == 1 ? 1 : 0;
+    unsigned __int128 fraction = b.fraction;
+    long exponent = b.kind == 1 ? b.exponent : 0;
+    int count;
+    if (spec->precision < 0) {
+        count = 0;
+        for (unsigned __int128 f = fraction; f != 0; f <<= 4)
+            count++;
+    } else {
+        count = spec->precision > 32 ? 32 : spec->precision;
+        if (count < 32) {
+            int keep_bits = 4 * count;
+            unsigned __int128 kept = keep_bits ? fraction >> (128 - keep_bits) : 0;
+            unsigned __int128 rest = keep_bits ? fraction << keep_bits : fraction;
+            unsigned __int128 half = (unsigned __int128)1 << 127;
+            if (rest > half || (rest == half && (keep_bits ? (kept & 1) : (lead & 1)))) {
+                kept++;
+                if (keep_bits == 0 || kept >> keep_bits) { /* the carry reaches the leading digit */
+                    lead++;
+                    kept = 0;
+                }
+            }
+            fraction = keep_bits ? kept << (128 - keep_bits) : 0;
+        }
+    }
+    char text[96];
+    size_t at = 0;
+    text[at++] = digits[lead];
+    if (count > 0 || spec->alternate)
+        text[at++] = '.';
+    for (int i = 0; i < count; i++) {
+        text[at++] = digits[(unsigned)(fraction >> 124) & 15];
+        fraction <<= 4;
+    }
+    int extra = spec->precision > 32 ? spec->precision - 32 : 0; /* zeros past every bit there is */
+    char power[24];
+    size_t power_length = 0;
+    power[power_length++] = capitals ? 'P' : 'p';
+    power[power_length++] = exponent < 0 ? '-' : '+';
+    unsigned long magnitude = exponent < 0 ? (unsigned long)-exponent : (unsigned long)exponent;
+    char reversed[24];
+    size_t n = 0;
+    do {
+        reversed[n++] = (char)('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude);
+    while (n)
+        power[power_length++] = reversed[--n];
+    size_t body = sign_length + 2 + at + (size_t)extra + power_length;
+    size_t padding = (size_t)spec->width > body ? (size_t)spec->width - body : 0;
+    if (!spec->left && !spec->zero)
+        fill(out, ' ', padding);
+    put(out, sign, sign_length);
+    put(out, capitals ? "0X" : "0x", 2);
+    if (!spec->left && spec->zero)
+        fill(out, '0', padding);
+    put(out, text, at);
+    fill(out, '0', (size_t)extra);
+    put(out, power, power_length);
+    if (spec->left)
+        fill(out, ' ', padding);
+}
+
 int __taaj_format(emit_fn emit, void *context, const char *format, va_list arguments)
 {
     struct output out = { emit, context, 0 };
@@ -596,6 +769,12 @@ int __taaj_format(emit_fn emit, void *context, const char *format, va_list argum
              * one), so only long double is fetched apart. */
             double value = length == LONG_DOUBLE ? (double)va_arg(arguments, long double) : va_arg(arguments, double);
             put_float(&out, &spec, value, *format);
+            break;
+        }
+        case 'a':
+        case 'A': {
+            struct binary b = length == LONG_DOUBLE ? from_long_double(va_arg(arguments, long double)) : from_double(va_arg(arguments, double));
+            put_hex_float(&out, &spec, b, *format);
             break;
         }
         case 'c': {

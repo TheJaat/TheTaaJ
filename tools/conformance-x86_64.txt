@@ -116,7 +116,7 @@ functional/search_tsearch build src/functional/search_tsearch.c:6:10: fatal erro
 functional/sem_init build src/functional/sem_init.c:3:10: fatal error: 'semaphore.h' file not found
 functional/sem_open build src/functional/sem_open.c:6:10: fatal error: 'semaphore.h' file not found
 functional/setjmp pass
-functional/snprintf fail 1
+functional/snprintf pass
 functional/socket build src/functional/socket.c:24:34: error: use of undeclared identifier 'SO_RCVTIMEO'
 functional/spawn fail 1
 functional/sscanf fail 1
@@ -131,9 +131,9 @@ functional/string_strchr pass
 functional/string_strcspn pass
 functional/string_strstr pass
 functional/strptime build src/functional/strptime.c:21:8: error: call to undeclared function 'strptime'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/strtod fail 1
+functional/strtod pass
 functional/strtod_long pass
-functional/strtod_simple fail 1
+functional/strtod_simple pass
 functional/strtof pass
 functional/strtol fail 1
 functional/strtold fail 1
@@ -360,7 +360,7 @@ regression/fflush-exit build src/regression/fflush-exit.c:24:15: error: call to 
 regression/fgets-eof build src/regression/fgets-eof.c:15:14: error: call to undeclared function 'fmemopen'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/fgetwc-buffering build src/regression/fgetwc-buffering.c:21:7: error: call to undeclared function 'fgetwc'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/flockfile-list build src/regression/flockfile-list.c:89:12: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-regression/fpclassify-invalid-ld80 fail 1
+regression/fpclassify-invalid-ld80 pass
 regression/ftello-unflushed-append build src/regression/ftello-unflushed-append.c:24:15: error: call to undeclared function 'mkstemp'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/getpwnam_r-crash pass
 regression/getpwnam_r-errno pass

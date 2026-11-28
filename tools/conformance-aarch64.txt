@@ -116,7 +116,7 @@ functional/search_tsearch build src/functional/search_tsearch.c:6:10: fatal erro
 functional/sem_init build src/functional/sem_init.c:3:10: fatal error: 'semaphore.h' file not found
 functional/sem_open build src/functional/sem_open.c:6:10: fatal error: 'semaphore.h' file not found
 functional/setjmp pass
-functional/snprintf fail 1
+functional/snprintf pass
 functional/socket build src/functional/socket.c:24:34: error: use of undeclared identifier 'SO_RCVTIMEO'
 functional/spawn fail 1
 functional/sscanf fail 1
@@ -131,9 +131,9 @@ functional/string_strchr pass
 functional/string_strcspn pass
 functional/string_strstr pass
 functional/strptime build src/functional/strptime.c:21:8: error: call to undeclared function 'strptime'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/strtod fail 1
+functional/strtod pass
 functional/strtod_long pass
-functional/strtod_simple fail 1
+functional/strtod_simple pass
 functional/strtof pass
 functional/strtol fail 1
 functional/strtold fail 1
@@ -372,7 +372,7 @@ regression/lrand48-signextend build src/regression/lrand48-signextend.c:9:6: err
 regression/lseek-large build src/regression/lseek-large.c:19:9: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/malloc-0 pass
 regression/malloc-brk-fail timeout
-regression/malloc-oom nostart 2
+regression/malloc-oom timeout
 regression/mbsrtowcs-overflow build src/regression/mbsrtowcs-overflow.c:13:6: error: call to undeclared function 'mbsrtowcs'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/memmem-oob build src/regression/memmem-oob.c:11:12: error: call to undeclared function 'memmem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/memmem-oob-read build src/regression/memmem-oob-read.c:13:21: error: call to undeclared function 'memmem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
@@ -388,7 +388,7 @@ regression/pthread_cancel-sem_wait build src/regression/pthread_cancel-sem_wait.
 regression/pthread_cond-smasher pass
 regression/pthread_cond_wait-cancel_ignored build src/regression/pthread_cond_wait-cancel_ignored.c:26:2: error: call to undeclared function 'pthread_cleanup_push'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-
 regression/pthread_condattr_setclock build src/regression/pthread_condattr_setclock.c:22:6: error: call to undeclared function 'pthread_condattr_setclock'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-de
-regression/pthread_create-oom nostart 2
+regression/pthread_create-oom timeout
 regression/pthread_exit-cancel build src/regression/pthread_exit-cancel.c:16:2: error: call to undeclared function 'pthread_cleanup_push'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/pthread_exit-dtor fail 1
 regression/pthread_once-deadlock build src/regression/pthread_once-deadlock.c:4:10: fatal error: 'semaphore.h' file not found
