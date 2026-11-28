@@ -1120,15 +1120,26 @@ impl Shell {
             Err(error) => return say!(self, "cannot list processes: {error:?}\n"),
         };
         // CPU: the time the process's threads were on a CPU (journal
-        // entry 114), in seconds to the millisecond.
-        self.write(b"  PID  NAME        STATE           CPU\n");
+        // entry 114), in seconds to the millisecond. HANDLES: what it
+        // holds (K141's count) - when the channels' total grows, whose
+        // handles grew with it (K?-ps-channels, TheTaaJ entry NNN).
+        self.write(b"  PID  NAME        STATE           CPU  HANDLES\n");
         for entry in &entries[..total.min(entries.len())] {
             let state = match entry.exit_code {
                 None => alloc::string::String::from("running"),
                 Some(code) => alloc::format!("ended ({code})"),
             };
             let millis = entry.cpu_ns / 1_000_000;
-            say!(self, "{:>5}  {:<10}  {:<12}  {:>3}.{:03} s\n", entry.pid, entry.name(), state, millis / 1000, millis % 1000);
+            say!(
+                self,
+                "{:>5}  {:<10}  {:<12}  {:>3}.{:03} s  {:>7}\n",
+                entry.pid,
+                entry.name(),
+                state,
+                millis / 1000,
+                millis % 1000,
+                entry.handles
+            );
         }
         if let Some(info) = self.system_info() {
             say!(self, "{} processes, {} threads, {} channels\n", info.processes, info.threads, info.channels);
