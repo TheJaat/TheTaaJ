@@ -1,6 +1,6 @@
 # Keys held, not dropped
 
-*Journal entry #NNN · a step, MaK-WSL/sched's K?-lost-key (moved ahead of K81 by the user, 2026-11-28), on K44's branch. Twice in a row a `make test64` lost an Enter that `boot64-uefi-test` typed: `rm notes` and `cat notes` ran as one line, `rm notescat notes` (the ps-handles entry, bug 1). The keyboard drivers dropped a key whenever its reader's queue was full - "a reader that lags loses keys, not the driver" - and said nothing. Now they hold it and send it when there is room.*
+*Journal entry #177 · a step, MaK-WSL/sched's K?-lost-key (moved ahead of K81 by the user, 2026-11-28), on K44's branch. Twice in a row a `make test64` lost an Enter that `boot64-uefi-test` typed: `rm notes` and `cat notes` ran as one line, `rm notescat notes` (the ps-handles entry, bug 1). The keyboard drivers dropped a key whenever its reader's queue was full - "a reader that lags loses keys, not the driver" - and said nothing. Now they hold it and send it when there is room.*
 
 ## Why
 

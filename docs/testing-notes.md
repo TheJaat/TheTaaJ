@@ -5282,3 +5282,22 @@ make boot64-test
 By hand, in `make run64`: `stty size`.
 
 Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 177 · Keys held, not dropped
+
+[The entry](journal/177-held-keys.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `[display] asked not to listen: reading nothing for 300 ticks`, `[display] listening again`, then `abcdefghijklmnopqrstuvwxyzabcd` on a line of its own |
+| | no `keys dropped` |
+
+By hand, in `make run64`: `display deaf 5`, and type a long line at once - it shows up whole when the 5 s are over.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
