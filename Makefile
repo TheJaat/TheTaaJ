@@ -225,7 +225,7 @@ CPRIMES_LIMIT_X86 = $(if $(filter kvm,$(TAAJ_ACCEL)),$(CPRIMES_LIMIT_KVM),$(CPRI
 spell-keys = $(shell echo $(1) | sed 's/./& /g')
 LIBC_A       = $(C_BIN)/libc.a
 LIBC_C       = format stdio fcntl ctype stdlib inet float setjmp time abort fp128 math scan locale atexit signal mmap users unix fenv \
-               temp wide threads syslog ioctl $(addprefix libm/,$(LIBM)) $(addprefix musl/,$(LIBC_MUSL))
+               temp wide threads syslog ioctl complex_ops $(addprefix libm/,$(LIBM)) $(addprefix musl/,$(LIBC_MUSL))
 # libc/c/musl: musl's string, random-number, strptime and search.h
 # functions (J86); its UPSTREAM says which and why.
 LIBC_MUSL    = memmem strtok strtok_r strverscmp random drand48 lrand48 mrand48 __rand48_step __seed48 seed48 srand48 \
@@ -249,16 +249,28 @@ LIBC_C_A64   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_A64))
 LIBM         = __math_oflow __math_uflow __math_xflow __math_invalid __math_divzero __rem_pio2_large __rem_pio2 \
                __sin __cos __tan sin cos tan asin acos atan atan2 __expo2 expm1 exp_data exp exp2 sinh cosh tanh \
                log_data log log2_data log2 log10 log1p pow_data pow cbrt asinh acosh atanh fma floats \
-               erf lgamma lgamma_r tgamma remquo sincos exp10 scalb j0 j1 jn signgam nexttoward nexttowardf fmaf
-# The long double functions (J34), musl's: on the PC, all of them, for
-# the x87's 80-bit long double; on AArch64, only what the Rust half's
-# support library does not already give for its 128-bit one.
+               erf lgamma lgamma_r tgamma remquo sincos exp10 scalb j0 j1 jn signgam nexttoward nexttowardf fmaf \
+               $(LIBM_COMPLEX)
+# complex.h (J86), musl's src/complex: every function, for both CPUs.
+LIBM_COMPLEX = \
+               __cexp __cexpf cabs cabsf cabsl cacos cacosf cacosh cacoshf cacoshl cacosl carg cargf cargl \
+               casin casinf casinh casinhf casinhl casinl catan catanf catanh catanhf catanhl catanl ccos \
+               ccosf ccosh ccoshf ccoshl ccosl cexp cexpf cexpl cimag cimagf cimagl clog clogf clogl conj \
+               conjf conjl cpow cpowf cpowl cproj cprojf cprojl creal crealf creall csin csinf csinh csinhf \
+               csinhl csinl csqrt csqrtf csqrtl ctan ctanf ctanh ctanhf ctanhl ctanl
+# The long double functions (J34), musl's, on both CPUs: the x87's 80-bit
+# long double on the PC, IEEE's 128-bit one on AArch64 - musl computes
+# some of those in double (its FIXMEs). Until J86 AArch64 had only a few:
+# the Rust half's support library was thought to give the rest, and does
+# not (LIBC_RUST_PRIVATE hides what it has of them), so a C program
+# calling logl there did not link. libc-test did not see it: its long
+# double tables are the x87's, and its AArch64 tests call nothing.
 LIBM_LD_X86  = __rem_pio2l __sinl __cosl __tanl __polevll __invtrigl __math_invalidl sqrt_data sqrtl truncl tgammal \
                tanl tanhl sinl sinhl sincosl scalblnl roundl rintl remquol remainderl powl exp10l nexttowardl nextafterl \
                nearbyintl modfl lroundl lrintl logl logbl log2l log1pl log10l llroundl llrintl lgammal ilogbl hypotl \
                frexpl fmodl fminl fmaxl fmal floorl fdiml expm1l expl exp2l erfl cosl coshl ceill cbrtl atanl atanhl \
                atan2l asinl asinhl acosl acoshl
-LIBM_LD_A64  = __rem_pio2l __sinl __cosl __polevll sincosl exp10l lgammal
+LIBM_LD_A64  = $(LIBM_LD_X86)
 # The Rust half is built for targets without floating-point registers,
 # and its support library's floating-point helpers (__multf3 and the
 # like, for AArch64's 128-bit long double) and the few maths functions
@@ -1221,6 +1233,16 @@ ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_A64_CFLAGS) -S $(LIBC_DIR)/target/host/stack.c -o - | grep -Eq 'sub[[:space:]]+sp, sp, #1, lsl #12' \
 	    || { echo "FAIL: TAAJ_A64_CFLAGS: no stack probes"; exit 1; }
 	@echo "stack: the stack protector and the probes, in both CPUs' C"
+	@# Complex multiplication and division (J86): complex_ops.c against
+	@# compiler-rt's, the same algorithm - linked before libgcc, whose
+	@# division is another.
+	clang $(HOST_CFLAGS) -ffp-contract=off -c $(LIBC_DIR)/c/complex_ops.c -o $(LIBC_DIR)/target/host/complex_ops.o
+	objcopy --redefine-sym __divsc3=taaj___divsc3 --redefine-sym __divdc3=taaj___divdc3 \
+	    --redefine-sym __mulxc3=taaj___mulxc3 --redefine-sym __divxc3=taaj___divxc3 $(LIBC_DIR)/target/host/complex_ops.o
+	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/complex_test.c -o $(LIBC_DIR)/target/host/complex_test.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/complex_ops.o $(LIBC_DIR)/target/host/complex_test.o \
+	    $$(clang -print-libgcc-file-name -rtlib=compiler-rt) -lm -o $(LIBC_DIR)/target/host/complex-test
+	$(LIBC_DIR)/target/host/complex-test
 else
 	@echo "Clang not found: the printf comparison and the stream tests are not run (sudo apt install clang lld)"
 endif

@@ -4,7 +4,7 @@
  * point, the long long conversions, strpbrk, the time and the calendar, getcwd, realpath,
  * fdopen, getenv and execvp - and of what C++'s library needs of it:
  * sscanf, asprintf, strftime and mktime, the exact parts of math.h,
- * regular expressions, C11 threads, nftw, syslog and ioctl,
+ * regular expressions, C11 threads, nftw, syslog and ioctl, complex.h,
  * aligned_alloc, the locale, constructors and atexit - and of what
  * LLVM needs of it: stat and directories, chdir, truncate, dup2 and
  * fcntl, mmap, signals, pthreads, sysconf, nanosleep,
@@ -21,6 +21,7 @@
  * has, and make and remove a directory `clibtmp` with a file in it. */
 
 #include <assert.h>
+#include <complex.h>
 #include <ftw.h>
 #include <sys/ioctl.h>
 #include <syslog.h>
@@ -29,6 +30,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
@@ -748,6 +750,58 @@ static void more_headers(void)
     closelog();
 }
 
+/* complex.h, and long double's functions on both CPUs (J86). Volatile,
+ * so the compiler cannot work the answers out itself. */
+static int close_to(long double x, long double y, long double within)
+{
+    return fabsl(x - y) <= within;
+}
+
+static void complex_numbers(void)
+{
+    volatile double complex z = 3.0 + 4.0 * I, w = 1.0 - 2.0 * I;
+    check(cabs(z) == 5.0 && creal(conj(z)) == 3.0 && cimag(conj(z)) == -4.0, "cabs, conj");
+    double complex q = z / w; /* (3+4i)/(1-2i) = -1+2i */
+    check(close_to(creal(q), -1.0, 1e-15) && close_to(cimag(q), 2.0, 1e-15), "double complex division");
+    volatile double complex half_turn = I * 3.14159265358979323846;
+    double complex e = cexp(half_turn);
+    check(close_to(creal(e), -1.0, 1e-15) && close_to(cimag(e), 0.0, 1e-15), "cexp: e to the i pi is -1");
+    volatile double complex minus_four = -4.0;
+    double complex root = csqrt(minus_four);
+    check(creal(root) == 0.0 && cimag(root) == 2.0, "csqrt of -4 is 2i");
+    double complex back = cexp(clog(z));
+    check(close_to(creal(back), 3.0, 1e-14) && close_to(cimag(back), 4.0, 1e-14), "clog undoes cexp");
+    volatile float complex zf = 3.0f + 4.0f * I, wf = 1.0f - 2.0f * I;
+    float complex qf = zf / wf;
+    check(close_to(crealf(qf), -1.0f, 1e-6f) && close_to(cimagf(qf), 2.0f, 1e-6f), "float complex division");
+    volatile long double complex zl = 3.0L + 4.0L * I, wl = 1.0L - 2.0L * I;
+    long double complex ml = zl * wl, ql = zl / wl;
+    check(creall(ml) == 11.0L && cimagl(ml) == -2.0L, "long double complex multiplication");
+    check(close_to(creall(ql), -1.0L, 1e-18L) && close_to(cimagl(ql), 2.0L, 1e-18L), "long double complex division");
+    volatile long double complex infinite = INFINITY + 1.0L * I, zero = 0.0L;
+    long double complex big = infinite * wl, by_zero = wl / zero;
+    check(isinf(creall(big)) || isinf(cimagl(big)), "infinity times a number is infinite (Annex G)");
+    check(isinf(creall(by_zero)) || isinf(cimagl(by_zero)), "a number over zero is infinite (Annex G)");
+    check(close_to(cabsl(zl), 5.0L, 1e-18L), "cabsl");
+
+    /* Long double's own functions: on AArch64 these did not link before
+     * (the J86 journal entry). There musl computes logl, expl, powl and
+     * twelve others in double for the 128-bit long double (its "TODO:
+     * broken implementation"): right to a double's precision, not to
+     * 113 bits. atan2l, sqrtl and hypotl are its own. */
+#if LDBL_MANT_DIG == 113
+    const long double as_double = 1e-15L;
+#else
+    const long double as_double = 1e-18L;
+#endif
+    volatile long double two = 2.0L, one = 1.0L;
+    check(logl(one) == 0.0L && close_to(logl(two), 0.693147180559945309417232121458176568L, as_double), "logl");
+    check(close_to(expl(one), 2.718281828459045235360287471352662498L, as_double), "expl");
+    check(close_to(atan2l(one, one) * 4.0L, 3.141592653589793238462643383279502884L, 1e-18L), "atan2l");
+    check(sqrtl(two * two) == 2.0L && hypotl(3.0L, 4.0L) == 5.0L, "sqrtl, hypotl");
+    check(close_to(powl(two, 0.5L), 1.414213562373095048801688724209698079L, as_double), "powl");
+}
+
 static void for_llvm(void)
 {
     /* What a file and a directory are. */
@@ -932,6 +986,7 @@ int main(int argc, char **argv)
     for_llvm();
     text();
     more_headers();
+    complex_numbers();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else
