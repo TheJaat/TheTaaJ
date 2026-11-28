@@ -16,14 +16,16 @@ A pseudo-terminal is a channel pair between a terminal and the programs that run
 
 ## Bugs
 
-None so far.
+None of this step's. The first `make test64` failed two parts, both main's:
+
+- `aarch64-test`, the disk-level boot: the kernel's disk self-test panicked, "the disk interrupted 9 and 101 times" (at least 20 each wanted) - K75's bug 8, a third time (K82's run had 34 and 10). Now a row: K?-disk-interrupts.
+- `llvm64-test`: one of llvm-tblgen's four jobs never ran - the shell got `time withh files llvm-tblgen ...`, one `h` too many. The display repeats a key held half a second (K116); under `make test64`'s load the key's up reached the machine more than half a second after its down, and the display, rightly from what it saw, repeated it. A test that types under load can see this anywhere. Now a row: K?-repeat-under-load.
 
 ## How I checked it
 
 - **Host**: `kernel/abi` (a size answer there and back; short or wrong answers refused), `gui` (`Request::Wrote` there and back).
-- `boot64-test`, `aarch64-keys-test`: RESULT.
-- `deskbench64-test`: RESULT.
-- `make test64`: RESULT.
+- `boot64-test`: passed, `stty size` answered `31 81`. `deskbench64-test`: passed - key to screen timed through `Request::Wrote`.
+- `make test64`: `aarch64-test` and `llvm64-test` failed (above, both main's); `make test64-again` then passed both - every part has passed.
 
 ## What is still missing
 
