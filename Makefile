@@ -1819,6 +1819,17 @@ ipcbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/ipcbench $(A64_USER_BIN)/ipcbench
 	@echo "ipcbench64-test passed"
 
+# The file-system benchmark (J70, journal entry NNN): fsbench (small
+# files, one big file, a directory of 2000 names) and the mount of a full
+# volume, on 1 and 2 CPUs, on a PC and on AArch64; and the blocks each
+# request writes, counted on the host. The numbers in
+# build/fsbench64.log.summary (scripts/fsbench-test.sh).
+FSBENCH64_LOG = $(BUILD_DIR)/fsbench64.log
+fsbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fsbench-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(FSBENCH64_LOG).disk $(FSBENCH64_LOG) \
+	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench
+	@echo "fsbench64-test passed"
+
 schedbench64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_CFLAGS) -c $(SCHEDBENCH_C) -o $(C_BIN)/schedbench.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/schedbench.o $(LIBC_A) -o $(C_BIN)/schedbench
@@ -2390,6 +2401,7 @@ TEST64_PARTS = \
 	thread64-test \
 	schedbench64-test \
 	ipcbench64-test \
+	fsbench64-test \
 	aarch64-thread-test \
 	bigmem64-test \
 	aarch64-bigmem-test \
