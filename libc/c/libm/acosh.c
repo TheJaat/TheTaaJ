@@ -17,8 +17,10 @@ double acosh(double x)
 	 * log is 2x + 2|x|, zero but for rounding, and it can round to a
 	 * small positive number: acosh(-730000) came out as 2.29. So the
 	 * domain is checked here, as glibc does. (A NaN is not below 1,
-	 * and goes on to come out as NaN.) */
-	if (x < 1)
+	 * and goes on to come out as NaN.) isless, not <: compiled with
+	 * the floating-point exceptions kept (J34), < asks the hardware's
+	 * signalling comparison, and a NaN would raise "invalid". */
+	if (isless(x, 1))
 		return __math_invalid(x);
 
 	if (e < 0x3ff + 1)

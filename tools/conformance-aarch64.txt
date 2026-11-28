@@ -159,25 +159,25 @@ math/acoshf pass
 math/acoshl pass
 math/acosl pass
 math/asin pass
-math/asinf fail 1
+math/asinf pass
 math/asinh pass
 math/asinhf pass
 math/asinhl pass
 math/asinl pass
 math/atan pass
 math/atan2 pass
-math/atan2f fail 1
+math/atan2f pass
 math/atan2l pass
-math/atanf fail 1
+math/atanf pass
 math/atanh pass
-math/atanhf fail 1
+math/atanhf pass
 math/atanhl pass
 math/atanl pass
 math/cbrt pass
 math/cbrtf pass
 math/cbrtl pass
-math/ceil fail 1
-math/ceilf fail 1
+math/ceil pass
+math/ceilf pass
 math/ceill pass
 math/copysign pass
 math/copysignf pass
@@ -205,27 +205,27 @@ math/exp2f pass
 math/exp2l pass
 math/expf pass
 math/expl pass
-math/expm1 fail 1
-math/expm1f fail 1
+math/expm1 pass
+math/expm1f pass
 math/expm1l pass
 math/fabs pass
 math/fabsf pass
 math/fabsl pass
-math/fdim fail 1
-math/fdimf fail 1
+math/fdim pass
+math/fdimf pass
 math/fdiml pass
 math/fenv pass
-math/floor fail 1
-math/floorf fail 1
+math/floor pass
+math/floorf pass
 math/floorl pass
 math/fma fail 1
 math/fmaf build ld.lld: error: undefined symbol: fmaf
 math/fmal pass
-math/fmax fail 1
-math/fmaxf fail 1
+math/fmax pass
+math/fmaxf pass
 math/fmaxl pass
-math/fmin fail 1
-math/fminf fail 1
+math/fmin pass
+math/fminf pass
 math/fminl pass
 math/fmod pass
 math/fmodf pass
@@ -237,8 +237,8 @@ math/frexpl pass
 math/hypot fail 1
 math/hypotf pass
 math/hypotl pass
-math/ilogb fail 1
-math/ilogbf fail 1
+math/ilogb pass
+math/ilogbf pass
 math/ilogbl pass
 math/isless pass
 math/j0 build src/math/j0.c:27:7: error: call to undeclared function 'j0'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
@@ -266,14 +266,14 @@ math/log pass
 math/log10 pass
 math/log10f pass
 math/log10l pass
-math/log1p fail 1
-math/log1pf fail 1
+math/log1p pass
+math/log1pf pass
 math/log1pl pass
 math/log2 pass
 math/log2f pass
 math/log2l pass
-math/logb fail 1
-math/logbf fail 1
+math/logb pass
+math/logbf pass
 math/logbl pass
 math/logf pass
 math/logl pass
@@ -283,14 +283,14 @@ math/lrintl pass
 math/lround pass
 math/lroundf pass
 math/lroundl pass
-math/modf fail 1
-math/modff fail 1
+math/modf pass
+math/modff pass
 math/modfl pass
-math/nearbyint fail 1
+math/nearbyint pass
 math/nearbyintf fail 1
 math/nearbyintl pass
-math/nextafter fail 1
-math/nextafterf fail 1
+math/nextafter pass
+math/nextafterf pass
 math/nextafterl pass
 math/nexttoward pass
 math/nexttowardf pass
@@ -310,8 +310,8 @@ math/remquol pass
 math/rint pass
 math/rintf pass
 math/rintl pass
-math/round fail 1
-math/roundf fail 1
+math/round pass
+math/roundf pass
 math/roundl pass
 math/scalb build src/math/scalb.c:28:7: error: call to undeclared function 'scalb'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 math/scalbf build src/math/scalbf.c:28:7: error: call to undeclared function 'scalbf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
@@ -321,22 +321,22 @@ math/scalblnl pass
 math/scalbn fail 1
 math/scalbnf fail 1
 math/scalbnl pass
-math/sin fail 1
+math/sin pass
 math/sincos build src/math/sincos.c:26:3: error: call to undeclared function 'sincos'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 math/sincosf build src/math/sincosf.c:26:3: error: call to undeclared function 'sincosf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 math/sincosl build src/math/sincosl.c:31:3: error: call to undeclared function 'sincosl'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-math/sinf fail 1
-math/sinh fail 1
-math/sinhf fail 1
+math/sinf pass
+math/sinh pass
+math/sinhf pass
 math/sinhl pass
 math/sinl pass
-math/sqrt fail 1
+math/sqrt pass
 math/sqrtf pass
 math/sqrtl pass
-math/tan fail 1
-math/tanf fail 1
+math/tan pass
+math/tanf pass
 math/tanh pass
-math/tanhf fail 1
+math/tanhf pass
 math/tanhl pass
 math/tanl pass
 math/tgamma build ld.lld: error: undefined symbol: tgamma
@@ -372,7 +372,7 @@ regression/lrand48-signextend build src/regression/lrand48-signextend.c:9:6: err
 regression/lseek-large build src/regression/lseek-large.c:19:9: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/malloc-0 pass
 regression/malloc-brk-fail timeout
-regression/malloc-oom timeout
+regression/malloc-oom nostart 2
 regression/mbsrtowcs-overflow build src/regression/mbsrtowcs-overflow.c:13:6: error: call to undeclared function 'mbsrtowcs'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/memmem-oob build src/regression/memmem-oob.c:11:12: error: call to undeclared function 'memmem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/memmem-oob-read build src/regression/memmem-oob-read.c:13:21: error: call to undeclared function 'memmem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
@@ -388,7 +388,7 @@ regression/pthread_cancel-sem_wait build src/regression/pthread_cancel-sem_wait.
 regression/pthread_cond-smasher pass
 regression/pthread_cond_wait-cancel_ignored build src/regression/pthread_cond_wait-cancel_ignored.c:26:2: error: call to undeclared function 'pthread_cleanup_push'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-
 regression/pthread_condattr_setclock build src/regression/pthread_condattr_setclock.c:22:6: error: call to undeclared function 'pthread_condattr_setclock'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-de
-regression/pthread_create-oom timeout
+regression/pthread_create-oom nostart 2
 regression/pthread_exit-cancel build src/regression/pthread_exit-cancel.c:16:2: error: call to undeclared function 'pthread_cleanup_push'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/pthread_exit-dtor fail 1
 regression/pthread_once-deadlock build src/regression/pthread_once-deadlock.c:4:10: fatal error: 'semaphore.h' file not found

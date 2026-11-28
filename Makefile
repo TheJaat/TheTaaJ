@@ -635,7 +635,7 @@ ifeq ($(HAVE_CC),yes)
 	    mkdir -p $(C_BIN)/lib/libm && \
 	    for part in $(LIBC_C); do \
 	        echo "  CC      libc/c/$$part.c"; \
-	        clang $(TAAJ_CFLAGS) -ffp-contract=off -Wno-shift-op-parentheses -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_RUST_A) $(LIBC_A).new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(LIBC_A).new && \
@@ -1259,7 +1259,7 @@ ifeq ($(HAVE_CC),yes)
 	@if $(call libc-stale,$(C_A64_BIN)/libc.a,$(LIBC_A64_RUST)); then \
 	    mkdir -p $(C_A64_BIN)/lib/libm && \
 	    for part in $(LIBC_C); do \
-	        clang $(TAAJ_A64_CFLAGS) -ffp-contract=off -Wno-shift-op-parentheses -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_A64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_A64_RUST) $(C_A64_BIN)/libc.a.new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_A64_BIN)/libc.a.new && \

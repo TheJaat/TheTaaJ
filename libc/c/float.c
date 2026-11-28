@@ -238,13 +238,14 @@ long double ldexpl(long double x, int n)
     while (n > 1000) {
         x *= 0x1p1000L;
         n -= 1000;
-        if (x == 0 || x != x || x - x != 0)
-            return x; /* 0, NaN or infinite: scaling changes nothing more */
+        if (x == 0 || isnan(x) || isinf(x))
+            return x; /* 0, NaN or infinite: scaling changes nothing more
+                       * (asked without arithmetic: inf - inf is "invalid") */
     }
     while (n < -1000) {
         x *= 0x1p-1000L;
         n += 1000;
-        if (x == 0 || x != x || x - x != 0)
+        if (x == 0 || isnan(x) || isinf(x))
             return x;
     }
     long double power = 1;
