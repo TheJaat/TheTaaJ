@@ -1022,7 +1022,7 @@ kernel64-test:
 	cd usb && cargo test
 	cd net && cargo test
 	cd syslog && cargo test
-	cd crypto && cargo test --release --features c
+	cd crypto && cargo test --release --features c,audited
 	cd gfx && cargo test
 	cd gui && cargo test
 	$(MAKE) libc-test

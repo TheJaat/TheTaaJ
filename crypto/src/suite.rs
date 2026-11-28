@@ -1,0 +1,119 @@
+//! One interface, two libraries (K177): a program or service written
+//! against `Suite` uses ours (`Ours`, K176) or the audited ones beside
+//! it (`Audited`: Monocypher and BearSSL, with the `audited` feature)
+//! by naming one type - `fn seal_note<S: Suite>(..)`, then
+//! `seal_note::<Audited>(..)`.
+//!
+//! The Era's rule (the user's decision, 2026-11-26): real secrets use
+//! `Audited` until ours has passed the differential tests (K178) and the
+//! constant-time checks (K179), and takes over one algorithm at a time
+//! (K180). The C names follow it too: `taaj_*` are ours, `taaj_audited_*`
+//! the audited ones (c.rs).
+//!
+//! Every function means what the same-named one in its module means,
+//! with the same refusals: see `sha2`, `blake2`, `hmac`, `hkdf`,
+//! `chacha20poly1305`, `gcm`, `x25519`, `ed25519`, `argon2`.
+
+use crate::argon2::Params;
+use crate::Error;
+
+pub trait Suite {
+    /// Which, for a test's message.
+    const NAME: &'static str;
+
+    fn sha256(data: &[u8]) -> [u8; 32];
+    fn sha512(data: &[u8]) -> [u8; 64];
+    /// Output 1 to 64 bytes, key at most 64.
+    fn blake2b(out: &mut [u8], key: &[u8], data: &[u8]) -> Result<(), Error>;
+    /// Output 1 to 32 bytes, key at most 32. Audited: Unsupported -
+    /// neither library has BLAKE2s.
+    fn blake2s(out: &mut [u8], key: &[u8], data: &[u8]) -> Result<(), Error>;
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32];
+    fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64];
+    /// At most 255 outputs of the hash, else Length.
+    fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), Error>;
+    fn hkdf_sha512(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), Error>;
+    fn chacha20poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16];
+    /// Forged, and `data` as it came, if the tag is wrong.
+    fn chacha20poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error>;
+    /// A 16-, 24- or 32-byte key and a nonce of any length but 0.
+    fn aes_gcm_seal(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], Error>;
+    fn aes_gcm_open(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error>;
+    /// RFC 7748's function: the result may be zero.
+    fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32];
+    fn x25519_public(secret: &[u8; 32]) -> [u8; 32];
+    /// BadKey for an all-zero result.
+    fn x25519_shared(secret: &[u8; 32], their_public: &[u8; 32]) -> Result<[u8; 32], Error> {
+        let shared = Self::x25519(secret, their_public);
+        if crate::ct::equal(&shared, &[0; 32]) {
+            return Err(Error::BadKey);
+        }
+        Ok(shared)
+    }
+    fn ed25519_public(seed: &[u8; 32]) -> [u8; 32];
+    fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64];
+    fn ed25519_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), Error>;
+    fn argon2id(params: Params, password: &[u8], salt: &[u8], secret: &[u8], ad: &[u8], out: &mut [u8]) -> Result<(), Error>;
+}
+
+/// This crate's own (K176).
+pub struct Ours;
+
+impl Suite for Ours {
+    const NAME: &'static str = "ours";
+
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        crate::sha2::sha256(data)
+    }
+    fn sha512(data: &[u8]) -> [u8; 64] {
+        crate::sha2::sha512(data)
+    }
+    fn blake2b(out: &mut [u8], key: &[u8], data: &[u8]) -> Result<(), Error> {
+        crate::blake2::blake2b(out, key, data)
+    }
+    fn blake2s(out: &mut [u8], key: &[u8], data: &[u8]) -> Result<(), Error> {
+        crate::blake2::blake2s(out, key, data)
+    }
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        crate::hmac::hmac_sha256(key, data)
+    }
+    fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
+        crate::hmac::hmac_sha512(key, data)
+    }
+    fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), Error> {
+        crate::hkdf::hkdf::<crate::sha2::Sha256>(salt, ikm, info, okm)
+    }
+    fn hkdf_sha512(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), Error> {
+        crate::hkdf::hkdf::<crate::sha2::Sha512>(salt, ikm, info, okm)
+    }
+    fn chacha20poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+        crate::chacha20poly1305::seal(key, nonce, aad, data)
+    }
+    fn chacha20poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error> {
+        crate::chacha20poly1305::open(key, nonce, aad, data, tag)
+    }
+    fn aes_gcm_seal(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], Error> {
+        crate::gcm::AesGcm::new(key)?.seal(nonce, aad, data)
+    }
+    fn aes_gcm_open(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error> {
+        crate::gcm::AesGcm::new(key)?.open(nonce, aad, data, tag)
+    }
+    fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
+        crate::x25519::x25519(scalar, point)
+    }
+    fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
+        crate::x25519::public(secret)
+    }
+    fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
+        crate::ed25519::public(seed)
+    }
+    fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+        crate::ed25519::sign(seed, message)
+    }
+    fn ed25519_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), Error> {
+        crate::ed25519::verify(public, message, signature)
+    }
+    fn argon2id(params: Params, password: &[u8], salt: &[u8], secret: &[u8], ad: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        crate::argon2::argon2id(params, password, salt, secret, ad, out)
+    }
+}

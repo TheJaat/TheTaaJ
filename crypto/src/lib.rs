@@ -15,6 +15,8 @@
 //! | `x25519` | key agreement (RFC 7748) |
 //! | `ed25519` | signatures (RFC 8032) |
 //! | `argon2` | Argon2id, for passwords (RFC 9106) |
+//! | `suite` | one interface over both libraries: `Ours` and `Audited` |
+//! | `audited` | Monocypher and BearSSL, with the `audited` feature (K177) |
 //! | `c` | the C names, with the `c` feature: `include/taaj/crypto.h` |
 //!
 //! **Not yet for real secrets.** The Era's rule (the user's decision,
@@ -29,7 +31,7 @@
 //! compiler kept it that way is K179's to check.
 //!
 //! `no_std`; `alloc` only for Argon2id's memory. No `unsafe` but the C
-//! names' pointers and `ct::wipe`.
+//! names' pointers, the calls into the audited libraries, and `ct::wipe`.
 
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_code)]
@@ -38,6 +40,9 @@ extern crate alloc;
 
 pub mod aes;
 pub mod argon2;
+#[cfg(feature = "audited")]
+#[allow(unsafe_code)]
+pub mod audited;
 pub mod blake2;
 #[cfg(feature = "c")]
 #[allow(unsafe_code)]
@@ -53,7 +58,12 @@ pub mod hmac;
 pub mod poly1305;
 mod scalar25519;
 pub mod sha2;
+pub mod suite;
 pub mod x25519;
+
+#[cfg(feature = "audited")]
+pub use audited::Audited;
+pub use suite::{Ours, Suite};
 
 /// What can go wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +78,8 @@ pub enum Error {
     BadKey,
     /// Argon2's parameters out of range.
     Parameters,
+    /// Not in this suite: the audited libraries have no BLAKE2s.
+    Unsupported,
 }
 
 /// A hash function, for HMAC and HKDF to be built on.
