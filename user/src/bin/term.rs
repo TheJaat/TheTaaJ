@@ -40,6 +40,7 @@ use abi::FramebufferInfo;
 use console::{font, Grid, MAX_COLUMNS, MAX_ROWS};
 use gfx::{Format, Rect, Surface};
 use gui::protocol::Event;
+use input::held::{Held, Sent};
 use gui::terminal::Place;
 use taaj::window::Window;
 use taaj::{println, Error, Handle};
@@ -172,6 +173,15 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, grid: &Grid, sho
     window.damage(Rect::new(0, 0, width, height));
 }
 
+/// A send's result, as `Held` wants it.
+fn sent(result: Result<(), Error>) -> Sent {
+    match result {
+        Ok(()) => Sent::Sent,
+        Err(Error::QueueFull) => Sent::Full,
+        Err(_) => Sent::Failed,
+    }
+}
+
 fn main() -> i64 {
     let (Some(link), Some(shell_keys), Some(text)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[term] started without its handles");
@@ -238,8 +248,14 @@ fn main() -> i64 {
         println!("[term] the text on the screen was kept: {kept_lines} lines shown again");
     }
 
+    // Keys for the shell that found its queue full (K?-lost-key).
+    let mut keys = Held::<64, 24>::new();
     loop {
-        if taaj::object_wait(&[text, window.handle()]).is_err() {
+        // Keys the shell had no room for, again first (K?-lost-key); while
+        // any are held, the next tick is looked at too.
+        keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+        let deadline = if keys.is_empty() { u64::MAX } else { taaj::ticks() + 1 };
+        if taaj::object_wait_until(&[text, window.handle()], deadline).is_err() {
             return 5;
         }
         // Everything already waiting, up to BATCH, before any drawing.
@@ -296,9 +312,9 @@ fn main() -> i64 {
                 match receive(window.handle(), &mut message) {
                     Ok(n) => {
                         if let Some(Event::Key(bytes)) = Event::decode(&message[..n]) {
-                            // To the shell. A shell that lags loses keys,
-                            // as it always has.
-                            let _ = taaj::send(shell_keys, bytes, &[]);
+                            // To the shell - held if it lags, not lost
+                            // (K?-lost-key).
+                            keys.send(bytes, |message| sent(taaj::send(shell_keys, message, &[])));
                         }
                         // Pointer, focus, key codes: nothing for a
                         // terminal yet. Close: it has no close box.

@@ -17,12 +17,16 @@ Typing is how most boot tests drive the system, so a key lost anywhere fails alm
 
 **1. The lost Enter, made again on purpose.** With the new test and the old `kbd`, the line typed while the display was deaf came out as `echo abcdefghijkkkkkkkk...kkkdisplay stall` - one line, run as one command. What happened: the display's queue filled at `k`; `k`'s down got in, its up was dropped - so the display took `k` as still held and repeated it (K116 repeats held keys itself); the keys after it were dropped, the Enter among them; and the next line typed, `display stall 6`, ran on into this one - just as `rm notes` ran into `cat notes` under `make test64`'s load. So that Enter was most likely lost this way; nothing at the time said where it went, so it is not proven - but if one is lost again, the drivers now say whether they dropped it. A dropped key-up is worse than a dropped key: it leaves a key held, repeating, until another of its downs and ups comes.
 
+**2. Under `make test64`'s load, keys were lost one hop further on.** The first full run failed the new check in `boot64-test` and `boot64-uefi-test` (alone it had passed): the line came as `echo abcdeglmnopqrstuvwbcd`, letters missing, and no driver said it dropped any. The display had them all: after its 3 s of deafness it took the keys in one batch and sent each to the terminal's window as three events (the key's code down, its bytes, its code up) - some 100 events for a queue of 32 - and `Client::send` drops an event a program has no room for ("a program that does not read its events loses them"). Alone the terminal kept up; loaded, it did not. And the terminal passes keys on to the shell the same way. Now both hold keys too: the display, per window, the key events (`Event::Key`, `Event::KeyCode`; other events are still dropped), sent first on its next turn and looked at again each tick while any wait; the terminal, the shell's. The keys a display keeps for a terminal not yet there go through the same, 16 bytes at a time.
+
+The same run's `aarch64-keys-test` failed on K?-ps-channels again - two channels more at the last `ps`, and the tables showed logd, fs and blk each holding two handles more there: a log write on its way through them, as in K115's run (the other way round there). Main's; in its row.
+
 ## How I checked it
 
 - **Host**: `input` (held keys: sent at once with room, later and in order without, behind older ones, the newest dropped and counted when full, a gone reader not waited for, lengths kept).
 - `boot64-test` with the old `kbd` and the new test: failed - the line ran as `echo abcdefghijkkkk...kdisplay stall` (bug 1).
 - `boot64-test` with the held keys: passed; `abcdefghijklmnopqrstuvwxyzabcd` whole, and no keys dropped.
-- `make test64`: RESULT.
+- `make test64`, first run: `boot64-test` and `boot64-uefi-test` (bug 2), `aarch64-keys-test` (K?-ps-channels). After the fix: RESULT.
 
 ## What is still missing
 

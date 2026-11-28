@@ -188,7 +188,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K194 | 2 | Wake-ups without the directory lock (after K193) |
 | K195 | 2 | The join counter per CPU (after K193) |
 | K?-blk-stall | 2 | blk not answering for 2 s while `aarch64-bigmem-test` starts its 60 threads, beside other boots: 3 times in K75's runs, never alone (K75's entry, bug 5) |
-| K?-ps-channels | 2 | Two channels more at `aarch64-keys-test`'s last `ps` than its first, once in ten runs; `ps` shows each process's handles and the test prints both tables when they differ (entry 173): the next failure says whose (K75's entry, bug 6); seen again in K115's run (entry NNN), the other way - two fewer at the last `ps`, and the tables said whose: logd, fs and blk each held two handles more at the first `ps`, a log write on its way through them |
+| K?-ps-channels | 2 | Two channels more at `aarch64-keys-test`'s last `ps` than its first, once in ten runs; `ps` shows each process's handles and the test prints both tables when they differ (entry 173): the next failure says whose (K75's entry, bug 6); seen again in K115's run (entry NNN), the other way - two fewer at the last `ps`, and the tables said whose: logd, fs and blk each held two handles more at the first `ps`, a log write on its way through them; and in lost-key's (entry NNN): at the last `ps` this time - logd's periodic write to the disk caught by either `ps`: the cause, now that the tables show it |
 | K?-slow-kill | 2 | The self-test's kill that takes too long, three times in one boot: entry 153's bug 10 (x86, one CPU, a race hunt), again in K82's `make test64` (AArch64, emulated, 12 ticks) |
 | K72 | 2 | Idle CPUs that sleep |
 | K74 | 2 | More than 16 CPUs (with `devices`' K7) |
