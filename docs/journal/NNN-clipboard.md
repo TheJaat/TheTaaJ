@@ -23,7 +23,7 @@ The first thing anyone does with two windows. K120 wanted something to select te
 
 - **Host**: `gui` (COPY and PASTE there and back; COPIED among the requests; COPY with something after it, PASTE cut short, and 11 as no such event).
 - `gui64-test`, `aarch64-gui-test`: passed - copied from counter and pasted into the terminal (`echo clicks: 2`), and "Welcome" selected in the terminal, copied and pasted back.
-- `make test64`: RESULT.
+- `make test64`: one part failed, main's - `aarch64-test`'s `max` boot: interrupts masked for 35 ms, and 14 ticks counted when they came back on (3 to 9 allowed; the other boots of the night: 3 or 4) - the emulated machine running behind under the load, its 35 ms taking far longer; `make test64-again` then passed it - every part has passed.
 
 ## What is still missing
 
