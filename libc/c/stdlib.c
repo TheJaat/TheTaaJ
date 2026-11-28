@@ -80,6 +80,8 @@ long strtol(const char *text, char **end, int base)
     unsigned long value;
     int negative;
     if (bad_base(base)) {
+        if (end != NULL)
+            *end = (char *)text; /* nothing read: C says end is the start */
         errno = EINVAL;
         return 0;
     }
@@ -100,6 +102,8 @@ unsigned long strtoul(const char *text, char **end, int base)
     unsigned long value;
     int negative;
     if (bad_base(base)) {
+        if (end != NULL)
+            *end = (char *)text; /* nothing read: C says end is the start */
         errno = EINVAL;
         return 0;
     }

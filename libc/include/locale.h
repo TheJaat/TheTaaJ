@@ -27,6 +27,11 @@ extern "C" {
  * other name is refused with NULL, and nothing changes. */
 char *setlocale(int part, const char *name);
 
+/* A locale as a value (POSIX 2008), for the functions that take one
+ * (iswalpha_l and the rest): there is only the one, so each ignores it.
+ * newlocale and uselocale are J87's. */
+typedef struct __locale_struct *locale_t;
+
 /* What localeconv describes: how this locale writes numbers and money.
  * A char of CHAR_MAX means "not given". */
 struct lconv {

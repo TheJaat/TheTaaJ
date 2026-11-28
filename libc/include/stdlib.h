@@ -24,9 +24,18 @@ div_t div(int numerator, int denominator);
 ldiv_t ldiv(long numerator, long denominator);
 lldiv_t lldiv(long long numerator, long long denominator);
 
-/* The most bytes one character can take in the current locale. The
- * only locale is "C", where every character is one byte. */
-#define MB_CUR_MAX ((size_t)1)
+/* The most bytes one character can take in the locale now: 1 in "C",
+ * where a program starts; 4 in UTF-8, which setlocale chooses (J87). */
+size_t __ctype_get_mb_cur_max(void);
+#define MB_CUR_MAX (__ctype_get_mb_cur_max())
+
+/* One character between UTF-8 and wide (wchar.h has the restartable
+ * ones, mbrtowc and the rest), and whole strings. */
+int mblen(const char *text, size_t length);
+int mbtowc(wchar_t *out, const char *text, size_t length);
+int wctomb(char *out, wchar_t c);
+size_t mbstowcs(wchar_t *out, const char *text, size_t length);
+size_t wcstombs(char *out, const wchar_t *text, size_t length);
 
 /* Ends the program. Returning from main does the same. */
 _Noreturn void exit(int code);

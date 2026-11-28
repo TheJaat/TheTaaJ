@@ -484,7 +484,11 @@ static void for_cxx(void)
     check(aligned != NULL && ((uintptr_t)aligned & 255) == 0, "aligned_alloc");
     free(aligned);
 
-    check(strcmp(setlocale(LC_ALL, ""), "C") == 0 && setlocale(LC_ALL, "fr_FR") == NULL, "setlocale");
+    /* "" is the environment's locale, C.UTF-8 when it names none (J87);
+     * "C" back again; a language TheTaaJ does not have, refused. */
+    check(strcmp(setlocale(LC_ALL, ""), "C.UTF-8") == 0 && MB_CUR_MAX == 4 && strcmp(setlocale(LC_ALL, "C"), "C") == 0 &&
+              MB_CUR_MAX == 1 && setlocale(LC_ALL, "fr_FR") == NULL,
+          "setlocale");
     check(strcmp(localeconv()->decimal_point, ".") == 0 && strcoll("a", "b") < 0, "localeconv and strcoll");
 }
 
