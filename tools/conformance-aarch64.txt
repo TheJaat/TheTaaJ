@@ -287,7 +287,7 @@ math/modf pass
 math/modff pass
 math/modfl pass
 math/nearbyint pass
-math/nearbyintf fail 1
+math/nearbyintf pass
 math/nearbyintl pass
 math/nextafter pass
 math/nextafterf pass

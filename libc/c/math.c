@@ -172,7 +172,7 @@ float floorf(float x) { return (float)floor(x); }
 float ceilf(float x) { return (float)ceil(x); }
 float roundf(float x) { return (float)round(x); }
 float rintf(float x) { return (float)rint(x); }
-float nearbyintf(float x) { return (float)rint(x); }
+float nearbyintf(float x) { return (float)nearbyint(x); } /* without inexact, as nearbyint */
 long lroundf(float x) { return (long)round(x); }
 long long llroundf(float x) { return (long long)round(x); }
 long lrintf(float x) { return (long)rint(x); }
