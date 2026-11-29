@@ -42,6 +42,10 @@ Nothing that passed before fails.
 - **`clib`'s own check** said `setlocale(LC_ALL, "")` is "C". It is C.UTF-8 now, so the check now says that, sets "C" back, and still sees `fr_FR` refused.
 - **libc++** was built when `MB_CUR_MAX` was the constant 1. Its library keeps that, which is the "C" locale's value; a rebuild will call the function.
 
+## Found by the night test: libc++ did not build
+
+libc++'s TheTaaJ case (`ports/llvm/libcxx/include/__locale`) took the fallbacks for a C library with no locales: a `locale_t` of its own (`void *`) and inline `iswalpha_l` and the rest. With the library's own, `cxa_demangle.cpp` stopped at `typedef redefinition with different types ('void *' vs 'struct __locale_struct *')`. Now `__nop_locale_mgmt.h` and `__posix_l_fallback.h` leave out, under `__TAAJ__`, what the library has: `locale_t` and the wide `_l` functions. The rest (`newlocale`, the narrow `_l` functions, `strcoll_l`) are still libc++'s fallbacks. `make cxx64 cxx-aarch64` build, and `make cxx64-test` passes: `cxxlib's 66 checks passed`.
+
 ## Not done
 
 - **Wide printf and scanf** (`swprintf`, `fwprintf`, `vfwscanf`...): `functional/swprintf` and `fwscanf` still don't build. They are printf's format machine over wide text, a piece of work of their own.
