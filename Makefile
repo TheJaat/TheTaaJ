@@ -131,10 +131,12 @@ tfstool-rs:
 	cd tools/tfstool-rs && cargo build --release
 
 # Unit tests for the Rust tool, then a cross-check of the two tools
-# against each other.
+# against each other, and of its GPT against gdisk's and util-linux's.
 tfscheck: tfstool tfstool-rs
 	cd tools/tfstool-rs && cargo test
 	sh tools/tfstool-rs/crosscheck.sh
+	@# K11: the GPT tfstool writes and reads, against sgdisk's and sfdisk's.
+	sh tools/tfstool-rs/gpt-check.sh
 
 TFS_IMG = $(BUILD_DIR)/tfs.img
 
@@ -1662,6 +1664,20 @@ stick64-test: iso64 cprogs64 tfstool-rs
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/stick-test.sh $(ISO64_IMG) $(STICK64_LOG).img $(STICK64_LOG).disk $(STICK64_LOG)
 	@echo "stick64-test passed"
 
+# K11: the file service finds its volume in a GPT partition, on both
+# CPUs - each one's test disk wrapped in a GUID partition table by
+# `tfstool gpt`, as a PC's own disk is laid out.
+GPT64_LOG = $(BUILD_DIR)/gpt64.log
+gpt64-test: iso64 cprogs64 tfstool-rs aarch64-test-disk kernel-aarch64
+	$(call make-test-disk,$(GPT64_LOG).volume)
+	@$(TFSTOOL_RS) gpt $(GPT64_LOG).disk $(GPT64_LOG).volume
+	@$(KERNEL64_DIR)/scripts/gpt-test.sh x86_64 $(ISO64_IMG) $(GPT64_LOG).disk $(GPT64_LOG)
+ifeq ($(HAVE_A64),yes)
+	@$(TFSTOOL_RS) gpt $(GPT64_LOG).aarch64.disk $(A64_TEST_DISK)
+	@$(KERNEL64_DIR)/scripts/gpt-test.sh aarch64 $(KERNEL_A64_IMAGE) $(GPT64_LOG).aarch64.disk $(GPT64_LOG).aarch64
+endif
+	@echo "gpt64-test passed"
+
 # Four boots, one part each (journal entry 159): one after another they
 # were the longest part of make test64 (377 s). The test disk is made
 # once; each boot has a copy of its own, as two QEMUs may not share one.
@@ -2596,6 +2612,7 @@ TEST64_PARTS = \
 	$(E1000_64_PARTS) \
 	usb64-test \
 	stick64-test \
+	gpt64-test \
 	aarch64-net-test \
 	ip64-test \
 	aarch64-ip-test \

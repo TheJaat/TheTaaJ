@@ -224,7 +224,6 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K76 | 1 | The device manager |
 | K1 | real PC | R7: boot from a USB stick |
 | K39 | real PC | The native resolution (with `desktop`'s K124) |
-| K11 | real PC | GPT |
 | K7 | real PC | x2APIC |
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
