@@ -46,7 +46,7 @@ use input::pointer::Report;
 use input::usb::{boot_mouse, BootKeyboard, Repeat};
 use input::{evdev, terminal_bytes, Decoder};
 use taaj::block_service::{self, Served};
-use taaj::{println, Error, Handle};
+use taaj::{keys, println, Error, Handle};
 use usb::descriptor;
 use usb::device::{self, Attached, Kind};
 use usb::storage::Storage;
@@ -112,7 +112,9 @@ struct InUse {
 struct Driver {
     controller: Controller<Registers>,
     devices: [Option<InUse>; xhci::SLOTS as usize],
-    keys_out: Handle,
+    /// Where the keys go - held, not dropped, when their reader's queue
+    /// is full (K?-lost-key).
+    keys: keys::Out,
     pointer_out: Handle,
     /// The slot of the stick that is the disk.
     disk: Option<u8>,
@@ -258,8 +260,8 @@ impl Driver {
                     let mut report = [0u8; 8];
                     let n = data.len().min(8);
                     report[..n].copy_from_slice(&data[..n]);
-                    let (decoder, keys_out, events) = (&mut in_use.decoder, self.keys_out, Some(self.pointer_out));
-                    in_use.keyboard.feed(&report[..n], |code, pressed| press(decoder, keys_out, events, code, pressed));
+                    let (decoder, out) = (&mut in_use.decoder, &mut self.keys);
+                    in_use.keyboard.feed(&report[..n], |code, pressed| press(decoder, out, true, code, pressed));
                     in_use.repeat.held(in_use.keyboard.held(), taaj::ticks());
                 }
                 Kind::Mouse => {
@@ -294,7 +296,7 @@ impl Driver {
                 // A repeat: bytes again, for the serial terminal, but no
                 // new key event - with a display, the display repeats
                 // held keys itself (K116) and drops these bytes.
-                press(&mut in_use.decoder, self.keys_out, None, code, true);
+                press(&mut in_use.decoder, &mut self.keys, false, code, true);
             }
             if let Some(at) = in_use.repeat.next() {
                 next = Some(next.map_or(at, |n| n.min(at)));
@@ -362,18 +364,18 @@ impl Driver {
 }
 
 /// One key going down or up: through the PS/2 decoder, out as terminal
-/// bytes - and, given `events` (the display's channel), as the key itself
-/// for windows (K42).
-fn press(decoder: &mut Decoder, keys_out: Handle, events: Option<Handle>, code: u16, pressed: bool) {
+/// bytes - and, if `events` (not a repeat), as the key itself for
+/// windows (K42).
+fn press(decoder: &mut Decoder, out: &mut keys::Out, events: bool, code: u16, pressed: bool) {
     let Some((bytes, length)) = evdev::scancode(code, pressed) else { return };
     for &byte in &bytes[..length] {
         let Some(event) = decoder.feed(byte) else { continue };
-        if let Some(out) = events {
-            let _ = taaj::send(out, &abi::display::key_message(code, event.pressed), &[]);
+        if events {
+            out.code(code, event.pressed);
         }
         if let Some(text) = terminal_bytes(event, decoder.control_held()) {
-            // A reader that lags loses keys, not the driver.
-            let _ = taaj::send(keys_out, text.as_bytes(), &[]);
+            // A reader that lags gets its keys later (held), not never.
+            out.bytes(text.as_bytes());
         }
     }
 }
@@ -427,7 +429,10 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
 }
 
 fn main() -> i64 {
-    let (Some(registers), Some(dma), Some(described), Some(keys_out), Some(pointer_out)) = (
+    // The controller's handle (K75: its registers and interrupt are
+    // asked of it), its DMA memory (init's), its description, and where
+    // keys and movements go.
+    let (Some(handle), Some(dma), Some(described), Some(keys_out), Some(pointer_out)) = (
         taaj::startup_handle(0),
         taaj::startup_handle(1),
         taaj::startup_handle(2),
@@ -438,7 +443,6 @@ fn main() -> i64 {
         return 1;
     };
     let mut pings = taaj::startup_handle(5);
-    let interrupt = taaj::startup_handle(6);
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -456,15 +460,30 @@ fn main() -> i64 {
             [None, None]
         }
     };
-    let Some(info) = PciDeviceInfo::from_bytes(description) else {
+    let Some(mut info) = PciDeviceInfo::from_bytes(description) else {
         println!("[usb] no usable device description");
         return 2;
+    };
+    // Its registers in BAR 0; MSI first, else MSI-X, else polled. MSI
+    // first: an xHCI controller's MSI-X table is usually in BAR 0 among
+    // its registers, and with MSI the kernel hands the whole BAR over
+    // (MSI-X then stays off for good). Only a controller without MSI
+    // (QEMU's `qemu-xhci`) gets MSI-X, and the BAR cut short at the
+    // table; `start` checks that its registers are all before the cut.
+    // (Until K75 the kernel knew this.)
+    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI, abi::device::MSIX], "usb") {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            println!("[usb] the controller's registers or interrupt: {error:?}");
+            return 2;
+        }
     };
     let controller = match start(&info, registers, dma, interrupt) {
         Ok(controller) => controller,
         Err(code) => return code,
     };
-    let mut driver = Driver { controller, devices: [const { None }; xhci::SLOTS as usize], keys_out, pointer_out, disk: None, not_driven: [0; 4] };
+    let keys = keys::Out::new("usb", keys_out, Some(pointer_out));
+    let mut driver = Driver { controller, devices: [const { None }; xhci::SLOTS as usize], keys, pointer_out, disk: None, not_driven: [0; 4] };
 
     // What is plugged in already. A controller may say so with a port
     // event for each once it runs, or may not (QEMU's drops the events
@@ -477,6 +496,8 @@ fn main() -> i64 {
         }
     }
     loop {
+        // Keys that did not fit before, first: older keys go first.
+        driver.keys.flush();
         driver.controller.interrupt_seen();
         while let Some(event) = driver.controller.next_event() {
             driver.event(event);
@@ -507,6 +528,8 @@ fn main() -> i64 {
         }
         let until = match (interrupt, repeat_at) {
             (None, _) => Some(taaj::ticks() + 1),
+            // Keys held: the next tick, to try them again.
+            (Some(_), _) if driver.keys.waiting() => Some(taaj::ticks() + 1),
             (Some(_), at) => at,
         };
         let ready = match (length, until) {

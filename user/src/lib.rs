@@ -11,8 +11,10 @@ extern crate alloc;
 
 mod allocator;
 pub mod block_service;
+pub mod device;
 pub mod disk;
 pub mod files;
+pub mod keys;
 pub mod net;
 pub mod nic;
 pub mod nic_service;
