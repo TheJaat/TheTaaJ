@@ -349,4 +349,133 @@ rm -rf out.ours && mkdir out.ours
 cases=$((cases + 1))
 unset TZ
 
+# awk (J91): programs, run by ours and by gawk, on the same input.
+printf 'alice 30 london 1200.50\nbob 25 paris 800\ncarol 35 london 1500.25\ndave 28 berlin 950\n\neve 22 paris 700.75\n' > people
+printf 'a,b,,d\n1,2,3\n,lead\ntrail,\n' > csv
+printf 'one two\nthree\n\n\nfour five\nsix\n\nseven\n' > paras
+set -f
+for program in '{ print }' '{ print $1 }' '{ print $NF, NF }' '{ print $(NF-1) }' 'NR % 2' 'NR==2, NR==4' \
+    '/london/' '!/london/' '$2 > 26' '$2 >= 28 && $3 == "london"' '$3 ~ /^p/ || $1 == "dave"' '$4 ~ "\\."' \
+    '{ s += $2 } END { print s, s / NR, NR }' '{ $2 = $2 * 2; print }' '{ $6 = "x"; print; print NF }' \
+    '{ NF = 2; print }' '{ NF++; $NF = "end"; print }' '{ $0 = $3; print $1, NF }' 'BEGIN { OFS = "-" } { $1 = $1; print }' \
+    'BEGIN { OFS = ":"; ORS = "|\n" } { print $1, $2 }' '{ n[$3]++ } END { for (c in n) print c, n[c] | "sort" }' \
+    '{ t[$3] += $4 } END { for (c in t) printf "%s %.2f\n", c, t[c] | "sort"; close("sort"); print "done" }' \
+    '{ printf "%-6s|%5d|%8.3f|%x|%o|%e|%c|%5.2s|%%\n", $1, $2, $4, $2, $2, $4, $1, $3 }' \
+    '{ print length, length($1), length() }' '{ print substr($1, 2), substr($1, 2, 2), substr($1, 0, 2), substr($1, -1, 3), substr($1, 1.5, 2.5) }' \
+    '{ print index($1, "a"), index($0, "on"), index($1, "") }' '{ print toupper($1), tolower("MiXeD") }' \
+    '{ n = split($0, w, /o/); print n, w[1], w[n] }' '{ n = split($1, c, ""); print n, c[1], c[n] }' \
+    '{ s = $0; print gsub(/a/, "[&]", s), s }' '{ print sub(/[0-9]+/, "<&&>"), $0 }' '{ gsub(/l+/, "\\&"); print }' \
+    '{ x = $1; gsub(/x*/, "-", x); print x }' '{ x = $1; gsub(/b*/, "-", x); print x }' '{ gsub("o", "0", $1); print $1, NF, $0 }' \
+    '{ if (match($0, /[0-9]+\.[0-9]+/)) print RSTART, RLENGTH, substr($0, RSTART, RLENGTH); else print RSTART, RLENGTH }' \
+    '{ print ($2 > 25 ? "older" : "younger") }' '{ print $2 + 0 == $2, $1 < $3, $2 < 100, $4 "" < "9" }' \
+    'BEGIN { x = 1; x += 2; x -= 1; x *= 10; x /= 4; x %= 3; x ^= 3; print x; print 2^3^2, -2^2, 2**3, 7 % -3, -7 % 3 }' \
+    'BEGIN { print 1/3; OFMT = "%.2f"; print 1/3, 10, 1e6, 1e30, 0.1 + 0.2; x = 1/3 ""; print x; CONVFMT = "%.3g"; y = 2/3 ""; print y }' \
+    'BEGIN { print 100000 * 100000, 2^53, 2^53 + 1, (1e300 * 10 > 1e300), -0, 0.000001, 123456789012 }' \
+    'BEGIN { print length(12345), length(1/4), substr(123456, 2, 3), index(31415, 14) }' \
+    'BEGIN { a["x"] = 1; delete a["x"]; print length(a), ("x" in a); a[1,2] = 3; for (k in a) { split(k, p, SUBSEP); print p[1], p[2] }; print ((1,2) in a) }' \
+    'BEGIN { while (i < 5) { i++; if (i == 2) continue; if (i == 4) break; print i }; do print "do", i--; while (i > 2) }' \
+    'BEGIN { for (i = 0; i < 3; i++) for (j = 0; j < 2; j++) printf "%d%d ", i, j; print "" }' \
+    'function f(n) { return n <= 1 ? 1 : n * f(n - 1) } BEGIN { print f(10), f(1) }' \
+    'function fill(a, n,   i) { for (i = 1; i <= n; i++) a[i] = i * i } BEGIN { fill(sq, 4); print sq[3], length(sq) }' \
+    'function g(x) { x = 5; return } BEGIN { y = 1; g(y); print y, g(2) "" }' \
+    'function h(a) { a["k"] = "v" } BEGIN { h(arr); print arr["k"] }' \
+    '{ print NR, FNR, FILENAME }' 'END { print NR, $0 }' 'NR == 2 { next } { print NR } END { print "end" }' \
+    'NR == 3 { exit 4 } { print } END { print "in end" }' 'BEGIN { exit } END { print "end still" }' 'BEGIN { exit 3 }' \
+    '{ while ((getline line) > 0) n++; print "read", n, NR, $1 }' 'NR == 1 { getline; print "now", $0, NR }' \
+    'BEGIN { while ((getline l < "csv") > 0) print "csv:", l; close("csv"); getline < "csv"; print $0, NF, NR }' \
+    'BEGIN { "echo hello world" | getline; print $2, NR; "echo a b" | getline v; print v, NR }' \
+    'BEGIN { print "to sort b" | "sort"; print "to sort a" | "sort"; close("sort"); print "after" }' \
+    'BEGIN { print system("exit 3"), system("true") }' 'BEGIN { printf "%s %s %d|%5s|%-5s|%.1f\n", "a" }' \
+    'BEGIN { printf "%c%c%c\n", 65, "BCD", 256+67; printf "%d %d %i\n", "12abc", -3.9, 3.9 }' \
+    'BEGIN { printf "%*d|%-*d|%.*f\n", 5, 42, 4, 7, 2, 3.14159 }' 'BEGIN { x["a"]; if ("a" in x) print "in"; if (!("b" in x)) print "not" }' \
+    'BEGIN { s = "a.b.c"; n = split(s, p, "."); print n, p[2]; n = split("  lead  trail  ", q); print n, q[1] }' \
+    'BEGIN { print substr("hello", 2, 100), substr("hello", 10), substr("hello", -5), "|" substr("hello", 3, 0) "|" }' \
+    'BEGIN { print 1 " " 2, 1 " " -1, "a" (1 < 2), 1==1.0, "10" == 10, "abc" < "abd", 2 < 10, "2" < "10" }' \
+    'BEGIN { x; print x == 0, x == "", length(x) }' 'BEGIN { print -"3", +"4x", !"", !"0", !0, !"a" }' \
+    'BEGIN { n = split("3 1 2", a); for (i = 1; i <= n; i++) s = s a[i]; print s; print a[1] < a[2] }' \
+    '{ $3 = ""; print; print NF }' 'BEGIN { $0 = "x y z"; print NF, $2; $5 = "w"; print; print NF }' \
+    'BEGIN { RS = "" } { print NR ": " $1 " (" NF ")" }' 'BEGIN { RS = ""; FS = "," } { print NF; for (i = 1; i <= NF; i++) print "[" $i "]" }' \
+    'BEGIN { RS = "e" } { print NR, $0 }' '{ print $1 > "/dev/stderr" }' 'BEGIN { printf "no newline" }' \
+    '/alice/,/carol/ { print NR }' '/bob/,/bob/ { print "one", NR }' '$1 ~ "^" "c" { print }' 'BEGIN { r = "^[a-c]" } $0 ~ r' \
+    '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' 'BEGIN { getline; print "first:", $0; getline x; print "second:", x }' \
+    'BEGIN { print length("a\tb\n"), "a\tb", "q\"q", "back\\\\slash", "\101\102", "\/" }' \
+    '{ print > "out.awk." NR % 2 } END { close("out.awk.0"); close("out.awk.1"); while ((getline l < "out.awk.1") > 0) print "odd:", l }' \
+    'BEGIN { printf "%5.1f%%\n", 12.345; printf "%s\n" }' 'BEGIN { x = "A"; x = x x x; print x; print x ~ /^A+$/, "A" ~ x }' \
+    'BEGIN { print index("abc", "c"), match("aaa", /b/), RSTART, RLENGTH; print match("xabcx", "b+c") }' \
+    'BEGIN { print int(3.9), int(-3.9), int("4.5x"), sqrt(16), exp(0), log(1), sin(0), cos(0), atan2(0, -1) > 3.14 }' \
+    'BEGIN { srand(1); a = srand(2); print a, srand() }' 'BEGIN { x = rand(); print (x >= 0 && x < 1) }' \
+    'BEGIN { s = "foo bar foo"; print gsub("foo", "[&]", s), s; t = "aaa"; print sub("a", "\\\\&", t), t }' \
+    'BEGIN { ENVIRON["X"]; print ENVIRON["TOOLS_CHECK_VAR"] }' 'BEGIN { print ARGC, ARGV[0], ARGV[1] }' \
+    '{ print; fflush() }' 'BEGIN { if (1) ; else print "no"; print "yes" }' 'BEGIN { if (0)
+print "a"
+else
+print "b" }' 'BEGIN {
+    for (i = 0;
+         i < 2;
+         i++)
+        print i
+}
+# a comment
+END { print "x" } # another' 'BEGIN { a = 1; b = 2; print a" "b; print a, \
+b }' 'BEGIN { print 1,
+2 }' 'function add(a, b) { return a + b }
+BEGIN { print add(1, 2) add(3, 4) }' 'BEGIN { x[1]; delete x; print length(x) }' \
+    'BEGIN { nextfile }' '{ print; nextfile }' 'BEGIN { getline line < "missing.file"; print (getline line < "missing.file") }' \
+    'BEGIN { print substr("abc", 2) ; print 1e3, 1E-2, .5, 5. }' 'BEGIN { print 10.0 + 0, "0x1A" + 0, "1e3" + 0, " 12 " + 0, "+5" + 0 }' \
+    'BEGIN { $3 = "c"; print NF, "[" $0 "]" }' 'BEGIN { print length() }' '{ print $1, $1 = "X", $1, $0 }' \
+    '{ print $ 1 }' 'BEGIN { i = 1; $0 = "a b c"; print $i++, i, $i }' 'BEGIN { print 1 - -1, 1 - - 1, - - 2 }' \
+    'BEGIN { a = "x"; a = a++ ; print a }' 'BEGIN { print (1, 2) in arr }' 'BEGIN { printf("%d-%d\n", 1, 2) > "/dev/stdout" }' \
+    'BEGIN { print "a" > "/dev/stdout"; print "b" }' 'BEGIN { print 1 > 2 ? "yes" : "no" }' 'BEGIN { x = 5; print x " is " (x > 3 ? "big" : "small") }' \
+    'BEGIN {' '{ print $' 'BEGIN { x = 0; print 1/x }' 'BEGIN { f() }' 'function f(a) { a = 1 } BEGIN { b[1]; f(b) }' 'BEGIN { x = 1; x[1] = 2 }'; do
+    INPUT=people same awk "$program"
+done
+set +f
+set -f
+printf '10 9\n9 10\nabc 10\n 3  3.0\n1e2 100\n' > nums
+for program in '{ print ($1 < $2), ($1 == $2), ($1 "" < $2 "") }' '{ a[$1] = $2 } END { n = 0; for (k in a) n++; print n }' \
+    'function f(a) { a["x"] = 1 } BEGIN { f(u); print length(u), u["x"] }' \
+    'function r(n, a) { if (n == 0) return 0; a[n] = n; return n + r(n - 1, a) } BEGIN { print r(5, t), length(t) }' \
+    'BEGIN { a[1]; a[2]; a[3]; for (k in a) delete a[k]; print length(a) }' \
+    'BEGIN { while (("printf \"x\\ny\\n\"" | getline line) > 0) print "got", line; print close("printf \"x\\ny\\n\"") }' \
+    'BEGIN { print close("exit 3") ; "exit 3" | getline; print close("exit 3") }' 'BEGIN { print "data" | "cat 1>&2"; print close("cat 1>&2") }' \
+    'BEGIN { s = "a.b|c*d"; gsub(/[.|*]/, "_", s); print s; t = "a+b"; print (t ~ "a\\+b"), index(t, "+") }' \
+    'BEGIN { printf "%5.3d|%-+5d|% d|%05.1f|%#o|%#x|%X|%E|%G|%g\n", 7, 3, 4, 2.25, 8, 255, 255, 12345.678, 0.0000123, 100000000 }' \
+    'BEGIN { printf "%s|%10.4s|%-10s|\n", 3.14159, "abcdefgh", 1e6 }' 'BEGIN { x = 0.1; y = x * 3; print y, y == 0.3, CONVFMT; a[y] = 1; for (k in a) print k }' \
+    'BEGIN { a[0.5 + 0.5] = "one"; print a[1], a["1"]; b[01] = 2; print b[1] }' \
+    '{ $2 = ""; $0 = $0; print NF }' 'END { $0 = "x y"; print NF, $2 }' '{ print NR ": " $0 > "/dev/stderr" } END { print "done" }' \
+    'BEGIN { FS = "," } { print $1; FS = " " }' 'BEGIN { n = split("a:b:c", p, ":"); delete p[2]; print n, length(p), (2 in p) }' \
+    'BEGIN { print length("héllo") }' 'BEGIN { print substr("héllo", 2, 2) }' 'BEGIN { print toupper("héllo") }' \
+    'BEGIN { print 1e-300 * 1e-300, 2^1024 > 0 }' 'BEGIN { print 3 " " 4 == 3 " " 4 }' 'BEGIN { print 1 < 2 < 3 }' \
+    '{ sum[$1] += $2 } END { for (k in sum) print k, sum[k] | "sort -k1,1"; }' 'NR==1,0' 'BEGIN { printf "%d %d\n", 2^31, -2^31 - 1; printf "%d\n", 1e20 }' \
+    'BEGIN { x = "abc"; print x > "awk.out"; close("awk.out"); print "more" >> "awk.out"; close("awk.out"); while ((getline l < "awk.out") > 0) print "read", l }'; do
+    INPUT=nums same awk "$program"
+done
+set +f
+INPUT=nums same awk '{ print $1 }' RS=' '
+same awk -v 'n=1\n2' 'BEGIN { print n; print length(n) }'
+same awk -F '' '{ print NF }' nums
+same awk -F ' ' '{ print NF }' nums
+same awk -F '[0-9]' '{ print NF, $1 }' nums
+INPUT=people same awk '{ print $1 }' csv - people
+INPUT=people same awk '{ print $1 }' csv - people
+same awk -F , '{ print NF, $2 }' csv
+same awk -F '[,]+' '{ print NF, $1 }' csv
+same awk -F t '{ print NF }' people
+same awk -F '\t' '{ print NF }' people
+same awk -v x=5 -v 'y=a\tb' 'BEGIN { print x + 1, y }'
+same awk '{ print v, $1 }' v=1 csv v=2 people
+same awk 'END { print v, NR }' csv v=3
+INPUT=paras same awk 'BEGIN { RS = "" } { print NR ": " $0; print NF }'
+INPUT=paras same awk 'BEGIN { RS = "" } END { print NR }'
+printf 'BEGIN { print "from a file" }\n' > prog.awk
+printf 'END { print NR }\n' > prog2.awk
+INPUT=people same awk -f prog.awk -f prog2.awk
+same awk -f missing.awk
+INPUT=people same awk -f prog.awk -
+TOOLS_CHECK_VAR=env-here; export TOOLS_CHECK_VAR
+same awk 'BEGIN { print ENVIRON["TOOLS_CHECK_VAR"] }'
+unset TOOLS_CHECK_VAR
+same awk '{ print }' missing.file
+same awk
+
 echo "tools-check: $cases cases, all the same as GNU's"
