@@ -30,7 +30,7 @@ rustup run "$NIGHTLY" cargo miri --version > /dev/null 2>&1 \
     || rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src > /dev/null \
     || { echo "miri-check: cannot install $NIGHTLY with Miri" >&2; exit 1; }
 
-CRATES=${*:-kernel/kernel64 kernel/abi heap virtio taajfs fileserver net registry console input gfx gui ahci nvme usb e1000 acpi}
+CRATES=${*:-kernel/kernel64 kernel/abi heap virtio taajfs fileserver net registry console input gfx gui ahci nvme usb e1000 acpi crypto}
 failed=0
 printf '%-16s %-8s %s\n' crate seconds result
 for dir in $CRATES; do
