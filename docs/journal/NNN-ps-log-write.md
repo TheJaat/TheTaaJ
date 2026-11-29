@@ -34,11 +34,12 @@ None.
 ## How I checked it
 
 - The check, by itself, on the logs of tonight's three failures: each explained ("the first ps" for K115's, "the last ps" for lost-key's); on a log made from one of them with the shell holding one handle more at the last `ps`, and on one with one channel more: not explained - they fail.
-- `make test64`: passed whole, every part.
+- `make test64`: passed whole, every part. And again, whole, with main merged in for the night test (entries 175 to 178: K115 changed `check-boot.sh` too).
 
 ## What is still missing
 
 - A `ps` that never meets a write: logd could be asked to be quiet for a moment. This lets the one harmless difference through instead; any other is still caught.
+- Another difference, seen in K81's run with main merged (the night test): 34 channels, then 33 - the handles those of a log write at the first `ps` (logd 3 then 2, fs 7 then 5, blk 9 then 7), but one channel too few to be it alone: at the last `ps` one more channel was open that no process held - most likely an end on its way in a message. Not let through (it is not the shape above); not known yet whose. The same cure would end both: a `ps` taken when the system is still.
 
 ## Testing note
 
