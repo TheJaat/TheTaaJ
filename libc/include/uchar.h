@@ -12,4 +12,20 @@ typedef unsigned short char16_t;
 typedef unsigned int char32_t;
 #endif
 
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Between UTF-8 and UTF-16 or UTF-32, a character at a time (J11; musl's). */
+size_t mbrtoc16(char16_t *out, const char *text, size_t length, mbstate_t *state);
+size_t c16rtomb(char *out, char16_t c, mbstate_t *state);
+size_t mbrtoc32(char32_t *out, const char *text, size_t length, mbstate_t *state);
+size_t c32rtomb(char *out, char32_t c, mbstate_t *state);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif

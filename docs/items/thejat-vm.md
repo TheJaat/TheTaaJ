@@ -18,7 +18,7 @@ The order matters here: each item is needed by the ones after it.
 | J8 | **`realpath`, `getcwd`, `fchdir`, `opendir` on handles** | S | **Done (entry 100)**: `realpath` and `getcwd` were there; `open` with O_DIRECTORY, `fchdir`, `fdopendir`, `dirfd` added |
 | J9 | **`posix_spawn` file actions for fd 3+** (E11 left over from Era 6) | M | **Done**: entry 092 (E11) for spawn; entry 100 checks it through exec too |
 | J10 | **`waitid`, `WNOHANG` everywhere, SIGCHLD** | S | **Done (entry 099)**: PROCESS_NOTIFY; WNOHANG and WNOWAIT. MaK-WSL fixed an ordering bug in it (entry 105): the exit code is now published after the watchers' signals, so SIGCHLD's handler has run when `waitid` returns |
-| J11 | **Wide characters**: `wchar_t` functions, `mbrtowc`, `wcrtomb` in UTF-8 | M | Also helps libc++'s missing parts |
+| J11 | **Wide characters**: `wchar_t` functions, `mbrtowc`, `wcrtomb` in UTF-8 | M | **Done (entry 205)**, with J87: musl's conversions, wctype and wcs*/wmem*, TheTaaJ's wcsto* and wide I/O; wide printf/scanf not yet; libc-test 66.1% and 64.9% |
 | J12 | **`dlopen`/`dlsym` stubs answering "unsupported"** honestly | S | **Done (entry 100)**: `dlopen(NULL)` works, `dlsym` says no, `dlerror` says why |
 | J13 | **zlib** ported (for rustc's metadata compression) | S | **Done (entry 100)**: zlib 1.3.2 in `ports/zlib`, `make zlib64`/`zlib-aarch64` |
 | J14 | **LLVM 23** for TheTaaJ (our port is 18; rustc 1.100 needs 23) | L | Redo E1-E4's port on the new version, byte-for-byte checks again |
@@ -46,7 +46,7 @@ The order matters here: each item is needed by the ones after it.
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J32 | `scanf`/`fscanf` from streams | S | Only `sscanf` today |
+| J32 | `scanf`/`fscanf` from streams | S | **Done (entry 206)**: one scanner for strings and streams, numbers read by their grammar with one character given back (so "10e" is no number, as C says); libc-test 66.6% and 65.4% |
 | J33 | `%a` in printf; long double done properly (`strtold`, `%Lf`) | M | Hexadecimal half done (entry 199): %a and %A for double and long double, hex floats in strtod, strtof, strtold (libc-test 29.4% and 40.6%). Still to do: decimal strtold and %Lf to the long double's precision (big-number arithmetic) |
 | J34 | `erf`, `erfc`, `tgamma`, `lgamma` and the long double math | S | **Done (entry 201)**: musl's, the long double ones for the x87 on the PC and what compiler-builtins lacks on AArch64, the Bessel functions and the POSIX/GNU extras besides; libc-test 59.7% and 58.5%, math 96.5% and 94.0% |
 | J36 | libc descriptors follow the file, not the name (rename/remove of an open file) | M | **Done (entry 115)**, by J60 |

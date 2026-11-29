@@ -314,9 +314,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J11 | 1 | Wide characters |
-| J87 | 1 | A UTF-8 locale (with J11) |
-| J32 | 1 | `scanf` from streams |
 | J33 | 1 | `%a`, long double |
 | J88 | 1 | A faster `malloc` (covers J41, J42) |
 | J41 | 1 | Done by J88 |

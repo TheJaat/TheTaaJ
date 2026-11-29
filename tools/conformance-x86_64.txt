@@ -22,7 +22,7 @@ api/iso646 api
 api/langinfo build src/api/langinfo.c:6:3: error: use of undeclared identifier 'locale_t'
 api/libgen api
 api/limits build src/api/limits.c:6:3: error: use of undeclared identifier 'BC_BASE_MAX'
-api/locale build src/api/locale.c:7:3: error: use of undeclared identifier 'locale_t'
+api/locale build src/api/locale.c:46:3: error: use of undeclared identifier 'LC_ALL_MASK'
 api/main build src/api/main.c:1:13: error: non-void function does not return a value [-Werror,-Wreturn-type]
 api/math build src/api/math.c:37:3: error: use of undeclared identifier 'MAXFLOAT'
 api/monetary build src/api/monetary.c:1:10: fatal error: 'monetary.h' file not found
@@ -75,12 +75,12 @@ api/tgmath build /usr/lib/llvm-21/lib/clang/21/include/tgmath.h:26:10: fatal err
 api/time build src/api/time.c:13:3: error: use of undeclared identifier 'locale_t'
 api/unistd build src/api/unistd.c:9:3: error: use of undeclared identifier '_POSIX_VERSION'
 api/utmpx build src/api/utmpx.c:1:10: fatal error: 'utmpx.h' file not found
-api/wchar build src/api/wchar.c:8:3: error: use of undeclared identifier 'FILE'
-api/wctype build src/api/wctype.c:1:10: fatal error: 'wctype.h' file not found
+api/wchar build src/api/wchar.c:27:54: error: use of undeclared identifier 'fwprintf'; did you mean 'fprintf'?
+api/wctype api
 api/wordexp build src/api/wordexp.c:1:10: fatal error: 'wordexp.h' file not found
 functional/argv pass
 functional/basename pass
-functional/clocale_mbfuncs build src/functional/clocale_mbfuncs.c:4:10: fatal error: 'wctype.h' file not found
+functional/clocale_mbfuncs pass
 functional/clock_gettime pass
 functional/crypt build src/functional/crypt.c:2:10: fatal error: 'crypt.h' file not found
 functional/dirname pass
@@ -89,14 +89,14 @@ functional/env pass
 functional/fcntl build src/functional/fcntl.c:41:48: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/fdopen build src/functional/fdopen.c:25:8: error: call to undeclared function 'ftello'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/fnmatch fail 1
-functional/fscanf build src/functional/fscanf.c:46:10: error: call to undeclared function 'fscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/fscanf pass
 functional/fwscanf build src/functional/fwscanf.c:45:11: error: call to undeclared function 'fwscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/iconv_open build src/functional/iconv_open.c:3:10: fatal error: 'iconv.h' file not found
 functional/inet_pton build src/functional/inet_pton.c:127:1: error: use of undeclared identifier 'AF_INET6'
 functional/ipc_msg build src/functional/ipc_msg.c:9:10: fatal error: 'sys/msg.h' file not found
 functional/ipc_sem build src/functional/ipc_sem.c:9:10: fatal error: 'sys/sem.h' file not found
 functional/ipc_shm build src/functional/ipc_shm.c:9:10: fatal error: 'sys/shm.h' file not found
-functional/mbc build src/functional/mbc.c:39:4: error: call to undeclared function 'mbsrtowcs'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/mbc pass
 functional/memstream build src/functional/memstream.c:32:13: error: call to undeclared function 'open_memstream'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/mntent build src/functional/mntent.c:5:10: fatal error: 'mntent.h' file not found
 functional/popen fail 1
@@ -119,7 +119,7 @@ functional/setjmp pass
 functional/snprintf pass
 functional/socket build src/functional/socket.c:24:34: error: use of undeclared identifier 'SO_RCVTIMEO'
 functional/spawn fail 1
-functional/sscanf fail 1
+functional/sscanf pass
 functional/sscanf_long fail 1
 functional/stat fail 1
 functional/strftime fail 1
@@ -135,7 +135,7 @@ functional/strtod pass
 functional/strtod_long pass
 functional/strtod_simple pass
 functional/strtof pass
-functional/strtol fail 1
+functional/strtol pass
 functional/strtold fail 1
 functional/swprintf build src/functional/swprintf.c:115:10: error: call to undeclared function 'swprintf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/tgmath build /usr/lib/llvm-21/lib/clang/21/include/tgmath.h:26:10: fatal error: 'complex.h' file not found
@@ -146,11 +146,11 @@ functional/tls_init pass
 functional/tls_init_dlopen dynamic
 functional/tls_local_exec pass
 functional/udiv pass
-functional/ungetc build src/functional/ungetc.c:34:10: error: call to undeclared function 'fscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/ungetc fail 1
 functional/utime fail 1
 functional/vfork build src/functional/vfork.c:26:12: error: call to undeclared function 'vfork'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/wcsstr build src/functional/wcsstr.c:22:2: error: call to undeclared function 'wcsstr'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/wcstol build src/functional/wcstol.c:24:10: error: call to undeclared function 'wcstol'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/wcsstr pass
+functional/wcstol pass
 functional/wordexp build src/functional/wordexp.c:2:10: fatal error: 'wordexp.h' file not found
 math/acos pass
 math/acosf pass
@@ -358,7 +358,7 @@ regression/dn_expand-ptr-0 build src/regression/dn_expand-ptr-0.c:4:10: fatal er
 regression/execle-env fail 1
 regression/fflush-exit fail 1
 regression/fgets-eof build src/regression/fgets-eof.c:15:14: error: call to undeclared function 'fmemopen'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-regression/fgetwc-buffering build src/regression/fgetwc-buffering.c:21:7: error: call to undeclared function 'fgetwc'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/fgetwc-buffering pass
 regression/flockfile-list build ld.lld: error: duplicate symbol: aligned_alloc
 regression/fpclassify-invalid-ld80 pass
 regression/ftello-unflushed-append build src/regression/ftello-unflushed-append.c:32:17: error: call to undeclared function 'ftello'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
@@ -367,13 +367,13 @@ regression/getpwnam_r-errno pass
 regression/iconv-roundtrips build src/regression/iconv-roundtrips.c:3:10: fatal error: 'iconv.h' file not found
 regression/inet_ntop-v4mapped build src/regression/inet_ntop-v4mapped.c:12:16: error: use of undeclared identifier 'AF_INET6'
 regression/inet_pton-empty-last-field build src/regression/inet_pton-empty-last-field.c:25:16: error: use of undeclared identifier 'AF_INET6'
-regression/iswspace-null build src/regression/iswspace-null.c:3:10: fatal error: 'wctype.h' file not found
+regression/iswspace-null pass
 regression/lrand48-signextend pass
 regression/lseek-large pass
 regression/malloc-0 pass
 regression/malloc-brk-fail timeout
 regression/malloc-oom timeout
-regression/mbsrtowcs-overflow build src/regression/mbsrtowcs-overflow.c:13:6: error: call to undeclared function 'mbsrtowcs'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/mbsrtowcs-overflow pass
 regression/memmem-oob pass
 regression/memmem-oob-read pass
 regression/mkdtemp-failure pass
@@ -419,6 +419,6 @@ regression/statvfs fail 1
 regression/strverscmp pass
 regression/syscall-sign-extend build src/regression/syscall-sign-extend.c:7:10: fatal error: 'sys/syscall.h' file not found
 regression/tls_get_new-dtv dynamic
-regression/uselocale-0 build src/regression/uselocale-0.c:8:2: error: use of undeclared identifier 'locale_t'
-regression/wcsncpy-read-overflow build src/regression/wcsncpy-read-overflow.c:10:2: error: call to undeclared function 'wcsncpy'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-regression/wcsstr-false-negative build src/regression/wcsstr-false-negative.c:10:15: error: call to undeclared function 'wcsstr'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/uselocale-0 build src/regression/uselocale-0.c:8:15: error: call to undeclared function 'newlocale'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/wcsncpy-read-overflow pass
+regression/wcsstr-false-negative pass
