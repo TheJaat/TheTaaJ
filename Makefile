@@ -2050,7 +2050,7 @@ AT_C            = $(KERNEL64_DIR)/scripts/at.c
 TMP_C           = $(KERNEL64_DIR)/scripts/tmp.c
 # /dev (J65, journal entry 127): dev.c, as the program devtest.
 DEV_C           = $(KERNEL64_DIR)/scripts/dev.c
-# /proc (J66, journal entry NNN): proc.c, as the program proctest.
+# /proc (J66, journal entry 188): proc.c, as the program proctest.
 PROC_C          = $(KERNEL64_DIR)/scripts/proc.c
 handles64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)

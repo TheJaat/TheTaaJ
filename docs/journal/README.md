@@ -195,6 +195,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 185 | [SMEP, SMAP and PAN: the kernel cannot run or touch a program's memory by mistake (TheJat-WSL/ci, merged after its night test)](185-smep-smap-pan.md) | written | `c9776a21` (TheKernel `751ca7a`) |
 | 186 | [The IPC benchmark: what a message costs, and where the time goes on two CPUs (TheJat-WSL/ci, merged after its night test)](186-ipc-benchmark.md) | written | `64a15d38` (TheKernel `6dd9c0a`) |
 | 187 | [Programs in /bin (TheJat-WSL/files, merged after its night test)](187-bin.md) | written | `d9bd1b2f` (TheKernel `8ca7b5c`) |
+| 188 | [/proc (TheJat-WSL/files, merged after its night test)](188-proc.md) | written | `d4e2f3c1` (TheKernel `838c4fa`) |
 
 ## How to run what the entries describe
 

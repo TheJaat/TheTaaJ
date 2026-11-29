@@ -5468,3 +5468,26 @@ TheJat-VM became unavailable, and the user moved its lanes to TheJat-WSL. TheJat
 - **checked:** `boot64-test`, `boot64-uefi-test`, `aarch64-keys-test`, `debug64-test`, `log64-test`, `kill64-test`, `crash64-test`, `top64-test`, `tcc64-test`, `aarch64-tcc-test`, `stick64-test`, `ipcbench64-test` - every part that reads programs from a disk. The full `make test64` is for the night.
 
 `j66-proc` (J66, `/proc`), TheJat-VM's next, stands on this branch; it is TheJat-WSL/files' next too.
+
+---
+
+## 188 · /proc
+
+[The entry](journal/188-proc.md)
+
+Start TheTaaJ:
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `cat /proc/uptime` | two numbers, like `18.67 1.93` |
+| `cat /proc/meminfo` | `MemTotal`, `MemFree`, `HeapUsed`, `HeapTotal` |
+| `ls /proc` | the processes' numbers as directories, then `cpuinfo meminfo stat uptime` |
+| `ps`, then `cat /proc/PID/status` with a number it shows | that process's `Name`, `Pid`, `State` and numbers |
+
+The same on AArch64 with `make run-aarch64`.
+
+Automated: `cargo test` in `fileserver`, `make handles64-test aarch64-handles-test`, and `make test64`.
