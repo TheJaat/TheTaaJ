@@ -261,7 +261,6 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K?-line-discipline | 2 | The line being typed edited and echoed by the terminal (`term`, and the serial driver), not the shell: raw and cooked modes, echo, Ctrl+C as a signal - termios's ground (`libc`'s J85, `vi`, `less`); K44's rest (entry 176 did the terminal's own channel and its size); `libc`'s J85 and this lane's K45 wait for it |
 | K?-more-terminals | 2 | More than one terminal, each with its own shell (with K40's windows, K121's terminal application) |
 | K?-window-manager | 2 | The window manager and the boot console as programs of their own: K115's rest (entry 175 did the terminal); `gui::desktop` already decides everything, in `display`'s process |
-| K?-replaced-display-keys | 2 | Keys typed while the display is being replaced are lost: a new display throws away what came before its INFO, keys too - on main before entry 175 as well (`echo unseen` in `boot64-test` never ran) |
 | K119 | 2 | A panel (with K40) |
 | K40 | 2 | Resize, minimise, a task bar |
 | K46 | 2 | Scroll wheel and more buttons |
