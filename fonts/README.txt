@@ -1,4 +1,4 @@
-The fonts TheTaaJ carries (K43, K117; journal entry NNN): subsets of
+The fonts TheTaaJ carries (K43, K117; journal entry 228): subsets of
 DejaVu Sans Mono and DejaVu Sans, from Ubuntu's fonts-dejavu-core
 (/usr/share/fonts/truetype/dejavu), with their licence beside them
 (LICENSE-DejaVu.txt).

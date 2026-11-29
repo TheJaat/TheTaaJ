@@ -10,6 +10,9 @@
 //!
 //! Measured (each a mean; the files under /fsbench):
 //!   - small files: 200 files of 1 KiB made and written, read, removed;
+//!   - small files from four threads at once (J71, group commits): the
+//!     same 200, 50 a thread, all writing at the same time - what many
+//!     programs writing at once cost, which one program cannot show;
 //!   - one big file: 8 MiB written (WRITE_FROM, 1 MiB a request), read
 //!     into memory (READ_INTO) and read by messages (READ);
 //!   - a directory of 2000 names: each made, each looked up (in a mixed
@@ -27,7 +30,10 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use taaj::files::{FileError, Files};
 use taaj::{eprintln, println};
 
@@ -74,6 +80,70 @@ fn small_files(files: &Files) -> Result<(), (&'static str, FileError)> {
     let removed = timed(SMALL, |n| files.remove(&name(n))).map_err(|e| ("removing a small file", e))?;
     files.remove("fsbench/small").map_err(|e| ("removing fsbench/small", e))?;
     println!("fsbench: small files, 1 KiB, {SMALL} of them: made and written {} us, read {} us, removed {} us each", mean(made, SMALL), mean(read, SMALL), mean(removed, SMALL));
+    Ok(())
+}
+
+/// Threads writing small files at the same time.
+const WRITERS: usize = 4;
+
+/// The small files again, made by WRITERS threads at once, each its own
+/// share, each through its own `Files` on the service's channel. One
+/// program waits for each answer before it asks again, so the service
+/// never finds two of its requests waiting; several writers do, and
+/// that is when requests share a commit (J71).
+fn small_files_together(files: &Files) -> Result<(), (&'static str, FileError)> {
+    let refused = |what| (what, FileError::Refused(taaj::files::Status::BadRequest));
+    // The root channel, as `file_service` finds it: each thread makes
+    // its own requests on it, with its own reply channels.
+    let channel = taaj::services().and_then(|services| services.lookup("files").ok()).ok_or_else(|| refused("finding the file service"))?;
+    files.make_directory("fsbench/together").map_err(|e| ("making fsbench/together", e))?;
+    let name = |writer: usize, n: usize| format!("fsbench/together/w{writer}f{n:03}");
+    let each = SMALL / WRITERS;
+    let failures = Arc::new(AtomicUsize::new(0));
+    let start = taaj::monotonic_ns();
+    let mut threads = Vec::new();
+    for writer in 0..WRITERS {
+        let failures = failures.clone();
+        let thread = taaj::thread::spawn(move || {
+            let files = Files::new(channel);
+            let data = [0x5au8; 1024];
+            for n in 0..each {
+                if files.write(&name(writer, n), &data).is_err() {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+        .map_err(|_| refused("starting a writer thread"))?;
+        threads.push(thread);
+    }
+    for thread in threads {
+        thread.join();
+    }
+    let made = taaj::monotonic_ns() - start;
+    if failures.load(Ordering::Relaxed) > 0 {
+        return Err(refused("a writer thread could not write its files"));
+    }
+    let mut total = 0u64;
+    for writer in 0..WRITERS {
+        for n in 0..each {
+            files.read(&name(writer, n), |piece| total += piece.len() as u64).map_err(|e| ("reading a file written together", e))?;
+        }
+    }
+    if total != (WRITERS * each * 1024) as u64 {
+        return Err(refused("reading the files written together back: not every byte came"));
+    }
+    for writer in 0..WRITERS {
+        for n in 0..each {
+            files.remove(&name(writer, n)).map_err(|e| ("removing a file written together", e))?;
+        }
+    }
+    files.remove("fsbench/together").map_err(|e| ("removing fsbench/together", e))?;
+    println!(
+        "fsbench: small files, 1 KiB, {} of them from {WRITERS} threads at once: made and written {} us each, {} ms in all",
+        WRITERS * each,
+        mean(made, WRITERS * each),
+        made / 1_000_000
+    );
     Ok(())
 }
 
@@ -137,7 +207,7 @@ fn all(files: &Files) -> i64 {
     if let Err(error) = files.make_directory("fsbench") {
         return failed("making fsbench", error);
     }
-    for step in [small_files, big_file, many_names] {
+    for step in [small_files, small_files_together, big_file, many_names] {
         if let Err((what, error)) = step(files) {
             return failed(what, error);
         }

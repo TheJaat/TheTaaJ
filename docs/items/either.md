@@ -8,7 +8,7 @@
 | E1 | `fsck` for TaajFS: check and repair a damaged disk | M | |
 | E2 | Services that crash on one "poisoned" request again and again: give up on that request | S | Era 23's K148 |
 | E3 | A watchdog for the shell, init and the registry | S | Era 23's K145 and K147 |
-| E4 | A redirected file written in one commit, not one per message | S | Part of J20 |
+| E4 | A redirected file written in one commit, not one per message | S | **Done by J71 (entry 226)**: what waits on an output stream is added in one commit, and with the requests waiting with it |
 | E5 | Swap to a disk file | L | Later; with Era 16's K89 |
 | E6 | TheKernel standalone (not needing `heap`, `virtio`, `console`, `user/` from the parent) | M | |
 | E7 | The 32-bit kernel booted again, or retired officially | S | Decide with the user |

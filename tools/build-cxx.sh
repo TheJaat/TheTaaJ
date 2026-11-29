@@ -55,20 +55,38 @@ esac
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-rm -rf "$OUT/include" "$OUT/obj"
-mkdir -p "$OUT/include/c++/v1" "$OUT/obj/unwind" "$OUT/obj/cxxabi" "$OUT/obj/cxx"
+rm -rf "$OUT/obj" "$OUT/include.new"
+mkdir -p "$OUT/include.new/c++/v1" "$OUT/obj/unwind" "$OUT/obj/cxxabi" "$OUT/obj/cxx"
 
-# The headers, as a program sees them.
-cp -r "$LLVM/libcxx/include/." "$OUT/include/c++/v1/"
-rm -f "$OUT/include/c++/v1/CMakeLists.txt" "$OUT/include/c++/v1/__config_site.in"
-cp "$LLVM/taaj/__config_site" "$OUT/include/c++/v1/"
+# The headers, as a program sees them: made in include.new, then put in
+# include file by file, only where one is new or its words changed. The
+# LLVM port includes them in every file it compiles (tools/build-llvm.py
+# compiles a file again when a header it read is newer): copied afresh
+# each time libc++ was built - for any change to libc/include - they made
+# all of LLVM compile again, about 13 minutes of each night test's 24.
+cp -r "$LLVM/libcxx/include/." "$OUT/include.new/c++/v1/"
+rm -f "$OUT/include.new/c++/v1/CMakeLists.txt" "$OUT/include.new/c++/v1/__config_site.in"
+cp "$LLVM/taaj/__config_site" "$OUT/include.new/c++/v1/"
 # What a failed check inside libc++ does (none are on: hardening is
 # off in __config_site): upstream's default, as CMake would put it.
-cp "$LLVM/libcxx/vendor/llvm/default_assertion_handler.in" "$OUT/include/c++/v1/__assertion_handler"
-cp "$LLVM/libcxxabi/include/cxxabi.h" "$LLVM/libcxxabi/include/__cxxabi_config.h" "$OUT/include/c++/v1/"
+cp "$LLVM/libcxx/vendor/llvm/default_assertion_handler.in" "$OUT/include.new/c++/v1/__assertion_handler"
+cp "$LLVM/libcxxabi/include/cxxabi.h" "$LLVM/libcxxabi/include/__cxxabi_config.h" "$OUT/include.new/c++/v1/"
 for f in unwind.h unwind_arm_ehabi.h unwind_itanium.h libunwind.h __libunwind_config.h; do
-    cp "$LLVM/libunwind/include/$f" "$OUT/include/"
+    cp "$LLVM/libunwind/include/$f" "$OUT/include.new/"
 done
+(cd "$OUT/include.new" && find . -type f) | while IFS= read -r f; do
+    if ! cmp -s "$OUT/include.new/$f" "$OUT/include/$f"; then
+        mkdir -p "$(dirname "$OUT/include/$f")"
+        cp "$OUT/include.new/$f" "$OUT/include/$f"
+    fi
+done
+# And none left that libc++ no longer has.
+if [ -d "$OUT/include" ]; then
+    (cd "$OUT/include" && find . -type f) | while IFS= read -r f; do
+        [ -e "$OUT/include.new/$f" ] || rm -f "$OUT/include/$f"
+    done
+fi
+rm -rf "$OUT/include.new"
 
 INCLUDES="-nostdinc++ -isystem $OUT/include/c++/v1 -isystem $OUT/include -isystem $ROOT/libc/include"
 # shellcheck disable=SC2086 # the flags are words
