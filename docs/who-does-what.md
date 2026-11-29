@@ -126,7 +126,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | MaK-WSL/sched: K101, K194, K195 next; K192's findings merged (entry 181), its fix after K101 | |
-| MaK-WSL/desktop: group C of the day's list - K119 (the panel), K126 (notifications), K125 and K127's first parts (the trusted path, the lock; keys, high contrast, zoom) - stacked on B (`text-editor`) and A (`input-screen`), both tested | `desktop-shell` |
+| MaK-WSL/desktop: group D of the day's list - K118 (the toolkit), K122 (PNG and JPEG), K121 (calc, settings, view, fileman) - stacked on C (`desktop-shell-2`), B and A | `toolkit-apps` |
 
 ### Now: TheJat-WSL
 

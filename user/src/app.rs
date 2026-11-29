@@ -1,0 +1,117 @@
+//! What every application with a window does (K121): open it, turn its
+//! events into keys and pointer reports, know whether Shift is held,
+//! draw a `gui::widgets::Form` on it. Each application says what its
+//! window shows and does with them.
+
+use alloc::vec::Vec;
+
+use gfx::{Format, Rect};
+use gui::glyphs::Glyphs;
+use gui::protocol::{Event, SHIFT};
+use gui::text::{Key, Keys};
+use gui::toolkit::Theme;
+use gui::widgets::Form;
+
+use crate::window::{Window, WindowError, MESSAGE};
+
+/// The Escape key's code (the PC's set 1, as every keyboard's is sent).
+const ESCAPE: u16 = 1;
+
+/// What happened to an application's window.
+pub enum AppEvent {
+    Key(Key),
+    /// The Escape key - its byte alone means nothing (it starts the
+    /// arrows' sequences).
+    Escape,
+    Pointer { x: i32, y: i32, buttons: u8 },
+    Wheel { x: i32, y: i32, clicks: i8 },
+    Focus(bool),
+    /// The close box: the application decides.
+    Close,
+    /// Pasted text.
+    Paste(Vec<u8>),
+    /// The window server asked for a copy (Ctrl+Shift+C).
+    Copy,
+    /// The window server is gone.
+    Gone,
+}
+
+/// An application's window, its colours and fonts, and its keys.
+pub struct App {
+    pub window: Window,
+    pub theme: Theme,
+    pub format: Format,
+    pub glyphs: Option<Glyphs>,
+    keys: Keys,
+    /// Shift held, as last told.
+    pub shift: bool,
+    pending: Vec<AppEvent>,
+}
+
+impl App {
+    pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
+        let window = Window::open(title, width, height)?;
+        let format = window.format();
+        Ok(App { window, theme: Theme::new(format), format, glyphs: None, keys: Keys::new(), shift: false, pending: Vec::new() })
+    }
+
+    /// The whole window, in its own coordinates.
+    pub fn bounds(&self) -> Rect {
+        Rect::new(0, 0, self.window.width(), self.window.height())
+    }
+
+    /// The next thing that happened. A key's bytes may make several keys;
+    /// they come one by one.
+    pub fn next(&mut self) -> AppEvent {
+        loop {
+            if !self.pending.is_empty() {
+                return self.pending.remove(0);
+            }
+            let mut buffer = [0u8; MESSAGE];
+            let event = match self.window.event(&mut buffer) {
+                Ok(event) => event,
+                Err(_) => return AppEvent::Gone,
+            };
+            match event {
+                Event::Key(bytes) => {
+                    let bytes: Vec<u8> = bytes.to_vec();
+                    for byte in bytes {
+                        if let Some(key) = self.keys.feed(byte) {
+                            self.pending.push(AppEvent::Key(key));
+                        }
+                    }
+                }
+                Event::KeyCode { code, down, modifiers } => {
+                    self.shift = modifiers & SHIFT != 0;
+                    if code == ESCAPE && down {
+                        return AppEvent::Escape;
+                    }
+                }
+                Event::Pointer { x, y, buttons } => return AppEvent::Pointer { x, y, buttons },
+                Event::Wheel { x, y, clicks } => return AppEvent::Wheel { x, y, clicks },
+                Event::Focus(focused) => return AppEvent::Focus(focused),
+                Event::Close => return AppEvent::Close,
+                Event::Copy | Event::Cut => return AppEvent::Copy,
+                Event::Paste(length) => {
+                    let mut text = alloc::vec![0u8; length.min(gui::protocol::CLIPBOARD_MAX) as usize];
+                    let n = self.window.pasted(length, &mut text).len();
+                    text.truncate(n);
+                    return AppEvent::Paste(text);
+                }
+                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) => {}
+            }
+        }
+    }
+
+    /// The window filled with the panel's colour, the form drawn on it,
+    /// and all of it shown.
+    pub fn draw(&mut self, form: &Form) {
+        let bounds = self.bounds();
+        let theme = self.theme;
+        let format = self.format;
+        let mut surface = self.window.surface();
+        surface.fill(bounds, theme.panel);
+        form.draw(&mut surface, &theme, &mut self.glyphs, &format);
+        self.window.damage(bounds);
+    }
+}

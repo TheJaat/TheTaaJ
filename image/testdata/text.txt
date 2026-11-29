@@ -1,0 +1,49 @@
+# Using TheTaaJ
+
+What you can do once TheTaaJ is running: the shell, files, programs, windows, writing and compiling programs on TheTaaJ itself, and the network. How to build it and start it the first time is in the [README](../README.md); how each part works, and why, is in the [journal](journal/README.md).
+
+## Starting it
+
+```
+make run64
+```
+
+builds everything and boots TheTaaJ in QEMU from BIOS, on four CPUs with 512 MiB. Two things open:
+
+- **QEMU's window**: the screen. The terminal, where the shell runs, is a window on a desktop; programs with windows of their own open beside it. Type here.
+- **The terminal you ran `make` in**: the kernel's log, the serial port. Every service and program says what it is doing there. Ctrl+C *there* ends QEMU.
+
+| Instead | What it does |
+|---|---|
+| `make run64-uefi` | Boots from UEFI firmware instead of BIOS |
+| `make run-aarch64` | TheTaaJ on a 64-bit ARM machine (emulated: slower) |
+| `make run64 RUN_DISK_BUS=nvme` (or `sata`, `usb`) | The disk on an NVMe drive, a SATA controller or a USB stick, each with its own driver |
+| `make run64 RUN_NIC=e1000` | An Intel network card instead of the virtio one |
+| `make run64 RUN_USB=yes` | A USB keyboard and mouse too (click in QEMU's window to give it the mouse) |
+
+To stop it from inside: `poweroff` (or `reboot`). The services are stopped first, so the disk is left in order.
+
+## The shell
+
+`help` lists everything. The shape of a command line is the one you know:
+
+| Line | What it does |
+|---|---|
+| `ls`, `cat notes`, `wc notes` | Run a program from the disk, with its arguments |
+| `cat notes > copy`, `>> log`, `< input` | Output into a file, added to one; input from one |
+| `cat long \| wc` | What the first prints is what the second reads |
+| `primes &` | Run in the background; `jobs` lists those, `kill 1` ends job 1, `wait` waits for them all |
+| `time cat long` | Run it, and say how long it took |
+| `cd docs`, `cd ..`, `cd`, `pwd` | Move around the directories; `cd` alone goes to the root |
+| `source script` | Run a file's lines as commands; stop at the first that fails |
+| `echo "two words"` | Quotes keep spaces in one argument (`'two words'` and `two\ words` too) |
+
+**Ctrl+C** in QEMU's window stops the program running in the foreground. **Ctrl+D** ends what you type to a program that reads its input from the keyboard.
+
+While typing a line: **Backspace** takes the last character away, **Ctrl+U** the whole line. A line typed while a program runs is kept, and shows up after the program ends, at the next prompt. `stty raw 5` shows the bytes the next five keys send, as a program asking for every key gets them.
+
+Things about the machine: `uptime`, `mem` (memory), `ps` (processes), `services` (what the shell may ask for).
+
+## Files
+
+The disk `make run64` attaches, `build/taaj-disk.img`, is kept from one run to the next: what you write in TheTaaJ is still there next time. It is TaajFS, TheTaaJ's own file system, which survives the power going off in the middle of a wr

@@ -54,6 +54,10 @@ name = "heap"
 version = "0.1.0"
 
 [[package]]
+name = "image"
+version = "0.1.0"
+
+[[package]]
 name = "input"
 version = "0.1.0"
 
@@ -102,6 +106,7 @@ dependencies = [
  "gfx",
  "gui",
  "heap",
+ "image",
  "input",
  "net",
  "nvme",

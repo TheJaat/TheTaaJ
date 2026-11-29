@@ -554,7 +554,7 @@ define put-site
 endef
 # The desktop's programs (K126: notify), on a line of their own: the
 # list above is shared with the libc lane's tools (J47, J48).
-DISK_PROGRAMS += notify
+DISK_PROGRAMS += notify calc settings view fileman
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -1125,6 +1125,7 @@ kernel64-test:
 	cd crypto && cargo test --release --features c,audited
 	cd gfx && cargo test
 	cd ttf && cargo test
+	cd image && cargo test --release
 	cd gui && cargo test
 	$(MAKE) libc-test
 

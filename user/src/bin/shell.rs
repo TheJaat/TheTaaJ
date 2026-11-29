@@ -152,9 +152,13 @@ const NET_PROGRAMS: &[&str] = &["ping", "netinfo", "udpecho", "udpsend", "tcpech
 const WEB_PROGRAMS: &[&str] = &["httpd"];
 /// And these open windows: they are given the window server - notify
 /// (K126) to show a notification, which needs no window of its own.
-const WINDOW_PROGRAMS: &[&str] = &["counter", "notify"];
-/// And these open windows on files they change: the editor.
-const EDIT_PROGRAMS: &[&str] = &["edit"];
+const WINDOW_PROGRAMS: &[&str] = &["counter", "notify", "calc", "settings"];
+/// And these open windows on files they change: the editor, and the
+/// file manager (K121), which removes files when asked.
+const EDIT_PROGRAMS: &[&str] = &["edit", "fileman"];
+/// And these open windows on files they only read: the image viewer
+/// (K121).
+const VIEW_PROGRAMS: &[&str] = &["view"];
 /// The shell's own commands - the words `run_words` knows, and must be
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
@@ -1803,6 +1807,7 @@ impl Shell {
             Grant::Usual if on_disk(WEB_PROGRAMS) => &[("net", "net"), ("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual if on_disk(WINDOW_PROGRAMS) => &[("windows", "windows")],
             Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
+            Grant::Usual if on_disk(VIEW_PROGRAMS) => &[("windows", "windows"), ("files", "files.look"), ("tmp", "tmp.look")],
             Grant::Usual => &[],
         };
         // The registry makes a channel on which only those names exist,
