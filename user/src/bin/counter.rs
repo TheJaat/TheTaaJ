@@ -115,8 +115,22 @@ fn main() -> i64 {
     counter.draw_all();
     log!("window {} open, {}x{}", counter.window.id(), WIDTH, HEIGHT);
 
+    // `counter attention SECONDS` (K126): after that long, the window asks
+    // for the user's attention - without taking the focus.
+    let mut attention_at = match taaj::arguments().as_slice() {
+        [word, seconds] if word == "attention" => seconds.parse::<u64>().ok().map(|s| taaj::ticks() + s * 100),
+        _ => None,
+    };
     let mut buffer = [0u8; MESSAGE];
     loop {
+        if let Some(at) = attention_at {
+            if !counter.window.event_by(at) {
+                counter.window.attention();
+                log!("asked for attention");
+                attention_at = None;
+                continue;
+            }
+        }
         let event = match counter.window.event(&mut buffer) {
             Ok(event) => event,
             Err(_) => {
@@ -169,7 +183,8 @@ fn main() -> i64 {
                 return 0;
             }
             // Copy (K120): what it shows - the whole label is "selected".
-            Event::Copy => {
+            // Cut (J49) copies too: a count is not taken out of a counter.
+            Event::Copy | Event::Cut => {
                 let mut text = Buffer::<32>::new();
                 let _ = write!(text, "clicks: {}", counter.count);
                 match counter.window.copy(text.as_bytes()) {
@@ -191,7 +206,8 @@ fn main() -> i64 {
                 }
                 Err(error) => log!("could not resize: {}", error.describe()),
             },
-            Event::Opened { .. } | Event::Refused(_) => {}
+            // (Launch is for the terminal alone, K119.)
+            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) => {}
         }
     }
 }

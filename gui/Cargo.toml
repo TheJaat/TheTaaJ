@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 gfx = { path = "../gfx" }
+ttf = { path = "../ttf" }

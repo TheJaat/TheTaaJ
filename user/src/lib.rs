@@ -23,6 +23,8 @@ pub mod start;
 pub mod sync;
 pub mod thread;
 pub mod window;
+/// What every application with a window does (K121).
+pub mod app;
 
 use core::arch::asm;
 use core::fmt::{self, Write};

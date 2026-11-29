@@ -150,10 +150,15 @@ const NET_PROGRAMS: &[&str] = &["ping", "netinfo", "udpecho", "udpsend", "tcpech
 /// And these are given both: the network, and the files to read only -
 /// a web server, which gives files out and must never change one.
 const WEB_PROGRAMS: &[&str] = &["httpd"];
-/// And these open windows: they are given the window server.
-const WINDOW_PROGRAMS: &[&str] = &["counter"];
-/// And these open windows on files they change: the editor.
-const EDIT_PROGRAMS: &[&str] = &["edit"];
+/// And these open windows: they are given the window server - notify
+/// (K126) to show a notification, which needs no window of its own.
+const WINDOW_PROGRAMS: &[&str] = &["counter", "notify", "calc", "settings"];
+/// And these open windows on files they change: the editor, and the
+/// file manager (K121), which removes files when asked.
+const EDIT_PROGRAMS: &[&str] = &["edit", "fileman"];
+/// And these open windows on files they only read: the image viewer
+/// (K121).
+const VIEW_PROGRAMS: &[&str] = &["view"];
 /// The shell's own commands - the words `run_words` knows, and must be
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
@@ -893,6 +898,8 @@ impl Shell {
                   \x20              for the disk driver and the display\n\
                   \x20 (F11 hangs the keyboard driver, F12 crashes it)\n\
                   \x20 display layout NAME   the keyboard's layout: us, dvorak\n\
+                  \x20 display accel LEVEL   the mouse's acceleration: 0 (off) to 3\n\
+                  \x20 display contrast on|off, display zoom N   high contrast; a magnifier\n\
                   \x20 display crash terminal   a test: the terminal crashes, the screen stays\n\
                   \x20 display crash wm   a test: the window manager crashes, the windows stay\n\
                   \x20 services [NAME]   the services the shell can ask for; ask for one\n\
@@ -1038,6 +1045,36 @@ impl Shell {
                         (None, _) => say!(self, "usage: display keys COUNT (1 to {})\n", abi::display::KEYS_MAX),
                     }
                 }
+                // The pointer's acceleration (K46): a mouse moved fast goes
+                // further. 0 is off - what the tests that click at exact
+                // pixels set first.
+                _ if rest.starts_with("accel") => {
+                    match (rest["accel".len()..].trim().parse::<u8>().ok().filter(|level| *level <= abi::display::ACCEL_MAX), self.screen) {
+                        (Some(level), Some(screen)) => {
+                            let _ = taaj::send(screen, &[abi::display::ACCEL, level], &[]);
+                            say!(self, "display: pointer acceleration {level}\n");
+                        }
+                        (Some(_), None) => self.write(b"no display\n"),
+                        (None, _) => say!(self, "usage: display accel LEVEL (0, off, to {})\n", abi::display::ACCEL_MAX),
+                    }
+                }
+                // High contrast and the magnifier (K127).
+                _ if rest.starts_with("contrast") => match (rest["contrast".len()..].trim(), self.screen) {
+                    (on @ ("on" | "off"), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::CONTRAST, u8::from(on == "on")], &[]);
+                        say!(self, "display: high contrast {on}\n");
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display contrast on|off\n"),
+                },
+                _ if rest.starts_with("zoom") => match (rest["zoom".len()..].trim().parse::<u8>().ok().filter(|zoom| (1..=3).contains(zoom)), self.screen) {
+                    (Some(zoom), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::ZOOM, zoom], &[]);
+                        say!(self, "display: zoom {zoom}\n");
+                    }
+                    (Some(_), None) => self.write(b"no display\n"),
+                    (None, _) => self.write(b"usage: display zoom N (1, none, to 3)\n"),
+                },
                 // The keyboard layout (K116): the display makes every
                 // keyboard's characters, in the layout chosen here.
                 _ if rest.trim() == "layout" || rest.starts_with("layout ") => {
@@ -1770,6 +1807,7 @@ impl Shell {
             Grant::Usual if on_disk(WEB_PROGRAMS) => &[("net", "net"), ("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual if on_disk(WINDOW_PROGRAMS) => &[("windows", "windows")],
             Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
+            Grant::Usual if on_disk(VIEW_PROGRAMS) => &[("windows", "windows"), ("files", "files.look"), ("tmp", "tmp.look")],
             Grant::Usual => &[],
         };
         // The registry makes a channel on which only those names exist,
@@ -2065,6 +2103,22 @@ impl Shell {
                     }
                 }
                 Some(Source::Keys) => match taaj::receive(self.keys, input, &mut []) {
+                    // The panel's menu (K119), through the terminal: the
+                    // program's command line, as if typed - run at the
+                    // prompt, or after the program running now.
+                    Ok((n, _)) if abi::stream::launched(&input[..n]).is_some() => {
+                        let name = abi::stream::launched(&input[..n]).unwrap_or("");
+                        let line = if name == "terminal" { alloc::format!("{name}\n") } else { alloc::format!("{name} &\n") };
+                        println!("[shell] the panel asked for {name}: \"{}\"", line.trim_end());
+                        if until == Until::Key && line.len() <= input.len() {
+                            input[..line.len()].copy_from_slice(line.as_bytes());
+                            return Ok(Attended::Key(line.len()));
+                        }
+                        let mut typed = self.typed_ahead.borrow_mut();
+                        if typed.len() < TYPED_AHEAD_MAX {
+                            typed.push_back(line.into_bytes());
+                        }
+                    }
                     Ok((n, _)) if until == Until::Key => return Ok(Attended::Key(n)),
                     // The terminal has shown "^C" (and dropped the line
                     // being typed): nothing to show here.
