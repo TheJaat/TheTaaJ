@@ -270,4 +270,83 @@ for flag in -i -i.bak; do
     cases=$((cases + 1))
 done
 
+# tar (J91): each reads what the other writes. Trees taken out are
+# compared by name, kind, mode, size, time and bytes.
+tree_of() { # tree_of DIR: a line for each thing in it
+    (cd "$1" && find . -mindepth 1 -printf '%p %y %m %s %T@\n' | LC_ALL=C sort && find . -type f -exec md5sum {} + | LC_ALL=C sort)
+}
+mkdir -p tsrc/top/sub/deeper tsrc/top/empty
+printf 'hello\n' > tsrc/top/a.txt
+: > tsrc/top/zero
+head -c 512 /dev/urandom > tsrc/top/sub/exactly-512
+head -c 513 /dev/urandom > tsrc/top/sub/past-512
+head -c 30000 /dev/urandom > tsrc/top/sub/deeper/big
+long=tsrc/top/a-directory-name-of-sixty-bytes-or-so-to-make-the-path-longer
+mkdir -p "$long/and-another-of-about-sixty-bytes-to-pass-the-hundred-bytes-mark"
+printf 'long\n' > "$long/and-another-of-about-sixty-bytes-to-pass-the-hundred-bytes-mark/a-file-name-that-is-itself-over-one-hundred-bytes-long-so-that-only-pax-or-gnu-can-hold-it.txt"
+printf 'mid\n' > "$long/and-another-of-about-sixty-bytes-to-pass-the-hundred-bytes-mark/short.txt"
+chmod 755 tsrc/top/a.txt
+chmod 600 tsrc/top/sub/past-512
+chmod 700 tsrc/top/sub/deeper
+find tsrc -exec touch -h -d '2020-02-03 04:05:06' {} +
+touch -d '2021-01-01 00:00' tsrc/top/zero
+export TZ=UTC
+# Ours makes it; GNU's lists it and takes it out.
+(cd tsrc && "$BUILT/tar" -cf ../ours.tar top) || fail "tar -c: exit status $?"
+[ $(($(stat -c %s ours.tar) % 10240)) = 0 ] || fail "tar -c: not a whole number of 10240-byte records"
+tar -tf ours.tar | LC_ALL=C sort > gnu.list
+(cd tsrc && find top -mindepth 0 \( -type d -printf '%p/\n' -o -printf '%p\n' \)) | LC_ALL=C sort > want.list
+cmp -s gnu.list want.list || { diff want.list gnu.list | head; fail "tar -c: GNU's tar lists another set of names"; }
+rm -rf out.gnu && mkdir out.gnu && tar -xf ours.tar -C out.gnu || fail "tar -c: GNU's tar cannot take it out"
+[ "$(tree_of out.gnu)" = "$(tree_of tsrc)" ] || fail "tar -c: GNU's tar takes out another tree"
+cases=$((cases + 3))
+# GNU's makes it, in each of its forms; ours lists it as GNU's does and
+# takes the same tree out.
+for format in ustar gnu pax posix; do
+    if [ $format = ustar ]; then
+        # ustar cannot hold the longest name: the rest of the tree.
+        (cd tsrc && tar --format=ustar -cf ../gnu.tar top/a.txt top/zero top/sub top/empty) 2> /dev/null
+    else
+        (cd tsrc && tar --format=$format -cf ../gnu.tar top)
+    fi
+    for flags in -t -tv; do
+        "$BUILT/tar" $flags -f gnu.tar > ours.out 2>&1; ours=$?
+        tar $flags -f gnu.tar > gnus.out 2>&1; gnus=$?
+        cmp -s ours.out gnus.out || { diff gnus.out ours.out | head; fail "tar $flags ($format): ours lists it otherwise"; }
+        [ $ours = $gnus ] || fail "tar $flags ($format): exit status $ours, GNU's $gnus"
+        cases=$((cases + 1))
+    done
+    rm -rf out.ours out.gnu && mkdir out.ours out.gnu
+    "$BUILT/tar" -xf gnu.tar -C out.ours || fail "tar -x ($format): exit status $?"
+    tar -xf gnu.tar -C out.gnu
+    # (ustar's has no top/ of its own: made by each as it was needed)
+    [ $format = ustar ] && touch -d '2020-02-03 04:05:06' out.ours/top out.gnu/top
+    [ "$(tree_of out.ours)" = "$(tree_of out.gnu)" ] || { tree_of out.gnu > a; tree_of out.ours > b; diff a b | head; fail "tar -x ($format): another tree"; }
+    cases=$((cases + 1))
+done
+# The letters together, names chosen, standard input and output, -O.
+(cd tsrc && tar -cf ../gnu.tar top)
+same tar tf gnu.tar top/sub
+same tar tf gnu.tar top/a.txt top/nothing
+INPUT=gnu.tar same tar -t
+INPUT=gnu.tar same tar -xO top/a.txt
+same tar -xOf gnu.tar top/sub/past-512
+rm -rf out.ours && mkdir out.ours && "$BUILT/tar" xf gnu.tar -C out.ours top/sub
+[ "$(cd out.ours && find . | LC_ALL=C sort | tr '\n' ' ')" = ". ./top ./top/sub ./top/sub/deeper ./top/sub/deeper/big ./top/sub/exactly-512 ./top/sub/past-512 " ] ||
+    fail "tar xf ARCHIVE top/sub: another set of files"
+(cd tsrc && "$BUILT/tar" -cf - top) > ours.tar && cmp -s ours.tar ours.tar
+tar -tf ours.tar > /dev/null || fail "tar -cf -: GNU's cannot read it"
+cases=$((cases + 2))
+# Wrong: no archive, not an archive, nothing to make, two modes, "..".
+same tar -tf missing.tar
+same tar -tf stext
+same tar -cf none.tar
+same tar -ctf none.tar
+(cd tsrc/top && tar -cPf ../../dots.tar ../top/a.txt)
+rm -rf out.ours && mkdir out.ours
+"$BUILT/tar" -xf dots.tar -C out.ours 2> /dev/null && fail "tar -x: took out a name with .. in it"
+[ ! -e top ] && [ -z "$(ls out.ours)" ] || fail "tar -x: wrote something for a name with .."
+cases=$((cases + 1))
+unset TZ
+
 echo "tools-check: $cases cases, all the same as GNU's"
