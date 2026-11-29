@@ -43,7 +43,7 @@ A program with a window drew everything itself: counter its two buttons, edit it
 
 - **Host**: `image` (21 PNG files of every type, depth, filter and interlacing, decoded exactly; five JPEGs - baseline 4:4:4 and 4:2:0, progressive 4:2:0 and 4:4:4, grey - within a mean of 2 of libjpeg-turbo's pixels; every byte of a PNG and two JPEGs flipped, every length cut, thousands of random streams inflated: errors, never a panic; limits; fitting), `gui` (layout; the field, the list and its scroll bar, the menu, the dialog, the form's focus and events, drawing; the calculator's precedence, errors and numbers), the test pictures made by `sharp` (libvips, libjpeg-turbo) and by a PNG writer of the test's own.
 - **`edit64-test`, `aarch64-edit-test`**: `calc` works out 12+3*4; `view` decodes a JPEG and shows it at its own size; `fileman` lists a directory, previews the JPEG, asks, removes it - and on the host the file is gone from the disk, the PNG beside it kept; `settings`' first button sets the pointer's speed through the display.
-- `make test64`: RESULT.
+- `make test64`: all passed.
 
 ## What is still missing
 
