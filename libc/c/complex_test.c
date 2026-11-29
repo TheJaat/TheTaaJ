@@ -13,6 +13,10 @@
 #include <stdio.h>
 #include <string.h>
 
+float _Complex __mulsc3(float, float, float, float);
+double _Complex __muldc3(double, double, double, double);
+float _Complex taaj___mulsc3(float, float, float, float);
+double _Complex taaj___muldc3(double, double, double, double);
 float _Complex __divsc3(float, float, float, float);
 double _Complex __divdc3(double, double, double, double);
 long double _Complex __mulxc3(long double, long double, long double, long double);
@@ -61,6 +65,8 @@ int main(void)
                 for (int l = 0; l < n; l++) {
                     double a = special[i], b = special[j], c = special[k], d = special[l];
                     COMPARE(double, 8, taaj___divdc3, __divdc3, "__divdc3", a, b, c, d);
+                    COMPARE(double, 8, taaj___muldc3, __muldc3, "__muldc3", a, b, c, d);
+                    COMPARE(float, 4, taaj___mulsc3, __mulsc3, "__mulsc3", (float)a, (float)b, (float)c, (float)d);
                     COMPARE(float, 4, taaj___divsc3, __divsc3, "__divsc3", (float)a, (float)b, (float)c, (float)d);
                     long double la = a, lb = b, lc = c, ld = d;
                     if (fabs(a) == 1e308 || fabs(a) == 1.7e308)
@@ -76,6 +82,8 @@ int main(void)
             memcpy(&v[i], &bits, 8);
         }
         COMPARE(double, 8, taaj___divdc3, __divdc3, "__divdc3", v[0], v[1], v[2], v[3]);
+        COMPARE(double, 8, taaj___muldc3, __muldc3, "__muldc3", v[0], v[1], v[2], v[3]);
+        COMPARE(float, 4, taaj___mulsc3, __mulsc3, "__mulsc3", (float)v[0], (float)v[1], (float)v[2], (float)v[3]);
         COMPARE(float, 4, taaj___divsc3, __divsc3, "__divsc3", (float)v[0], (float)v[1], (float)v[2], (float)v[3]);
         COMPARE(long double, 10, taaj___mulxc3, __mulxc3, "__mulxc3", (long double)v[0], (long double)v[1], (long double)v[2], (long double)v[3]);
         COMPARE(long double, 10, taaj___divxc3, __divxc3, "__divxc3", (long double)v[0], (long double)v[1], (long double)v[2], (long double)v[3]);
