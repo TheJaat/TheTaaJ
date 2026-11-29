@@ -58,14 +58,14 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `files` J63-J67, `services` K105, `crypto` J99 | J62 a namespace per process | `files` |
 | `taajfs` J76/J77 (owners, links) | the file protocol's new operations (J61) | `files` |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
-| `desktop` K123 virtio-gpu | K81 virtio 1.x | `devices` |
+| ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
 | `arch` K161/K162 (page size, page-table shape) | `memory`'s K90/K91 merged (both change `paging.rs`) | `memory` |
 | `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | `network` K156 NTP | K30 DHCP, K33 UDP (its own) | - |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), J76 owners | `taajfs` |
 | ~~`ci` K141 `top`~~ | ~~K21 CPU time per process~~ | `sched` - done (entry 114); K141 done (entry 167) |
-| `desktop` K45 job control, `libc` J84/J85 | K44 pseudo-terminals | `desktop` |
+| `desktop` K45 job control, `libc` J84/J85 | K?-line-discipline (K44's rest: entry 176 did the terminal's own channel) | `desktop` |
 | **Every lane that adds kernel tests** | ~~J51 test programs out of the kernel image, or K130 a kernel of any size~~ - K130 (entry 146) ended the 3 MiB wall: the BIOS loader takes a kernel up to 1 GiB | `boot` - done; J51 is `ci`'s to order |
 
 ## Lanes
@@ -179,14 +179,15 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | Item | Wave | Note |
 |---|---|---|
 | K191 | 2 | More POSIX timers, fine timeouts (after K24) |
-| K192 | 1 | Cross-CPU wake-ups under KVM (entry 128's bug 5) |
+| K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs (with K101) - next, count where wakes run |
 | K101 | 2 | A thread prefers its last CPU |
 | K70 | 2 | Futexes without one shared list |
 | K194 | 2 | Wake-ups without the directory lock (after K193) |
 | K195 | 2 | The join counter per CPU (after K193) |
 | K?-blk-stall | 2 | blk not answering for 2 s while `aarch64-bigmem-test` starts its 60 threads, beside other boots: 3 times in K75's runs, never alone (K75's entry, bug 5) |
-| K?-ps-channels | 2 | Two channels more at `aarch64-keys-test`'s last `ps` than its first, once in ten runs; first, a channel count per process in `ps` (K75's entry, bug 6) |
 | K?-slow-kill | 2 | The self-test's kill that takes too long, three times in one boot: entry 153's bug 10 (x86, one CPU, a race hunt), again in K82's `make test64` (AArch64, emulated, 12 ticks) |
+| K?-disk-interrupts | 2 | The AArch64 disk self-test counting too few of the disk's interrupts ("the disk interrupted 9 and 101 times", 20 each wanted): K75's entry bug 8, K82's run (34 and 10), K44's run - three times, always under `make test64`'s load |
+| K?-repeat-under-load | 2 | A typed key repeated under `make test64`'s load (`withh` in `llvm64-test`): its up reached the machine more than the repeat delay after its down; the display repeats it, as it should for a key really held. The tests could type with a longer delay set, or QEMU's key timing be made less loose |
 | K72 | 2 | Idle CPUs that sleep |
 | K74 | 2 | More than 16 CPUs (with `devices`' K7) |
 | K102 | 2 | More than 64 CPUs |
@@ -220,9 +221,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 | Item | Wave | Note |
 |---|---|---|
-| K77 | 1 | Bus mastering tied to a handle |
 | K76 | 1 | The device manager |
-| K81 | 1 | virtio 1.x; `desktop`'s K123 waits for it |
 | K1 | real PC | R7: boot from a USB stick |
 | K39 | real PC | The native resolution (with `desktop`'s K124) |
 | K11 | real PC | GPT |
@@ -255,14 +254,14 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
 
-Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src/bin/display.rs`, `edit.rs`, `shell.rs`'s terminal side. Repos: TheTaaJ, TheKernel (tests).
+Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src/bin/display.rs`, `term.rs` (entry 175), `edit.rs`, `shell.rs`'s terminal side. Repos: TheTaaJ, TheKernel (tests).
 
 | Item | Wave | Note |
 |---|---|---|
-| K115 | 1 | `display` split: compositor, window manager, terminal |
-| K44 | 1 | The terminal as its own program; pseudo-terminals; `libc`'s J85 waits for it |
-| K120 | 1 | Copy and paste (with K41) |
-| K41 | 1 | Copy and paste between windows |
+| K?-line-discipline | 2 | The line being typed edited and echoed by the terminal (`term`, and the serial driver), not the shell: raw and cooked modes, echo, Ctrl+C as a signal - termios's ground (`libc`'s J85, `vi`, `less`); K44's rest (entry 176 did the terminal's own channel and its size); `libc`'s J85 and this lane's K45 wait for it |
+| K?-more-terminals | 2 | More than one terminal, each with its own shell (with K40's windows, K121's terminal application) |
+| K?-window-manager | 2 | The window manager and the boot console as programs of their own: K115's rest (entry 175 did the terminal); `gui::desktop` already decides everything, in `display`'s process |
+| K?-replaced-display-keys | 2 | Keys typed while the display is being replaced are lost: a new display throws away what came before its INFO, keys too - on main before entry 175 as well (`echo unseen` in `boot64-test` never ran) |
 | K119 | 2 | A panel (with K40) |
 | K40 | 2 | Resize, minimise, a task bar |
 | K46 | 2 | Scroll wheel and more buttons |
@@ -274,7 +273,7 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K118 | 3 | The toolkit |
 | K122 | 3 | PNG and JPEG |
 | K121 | 3 | The first applications |
-| K123 | 3 | virtio-gpu (after `devices`' K81) |
+| K123 | 3 | virtio-gpu (`devices`' K81, the modern interface it needs, done: entry 180) |
 | K125 | 3 | A trusted path |
 | K126 | 3 | Notifications |
 | K127 | 3 | Accessibility |
