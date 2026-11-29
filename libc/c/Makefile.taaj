@@ -49,7 +49,10 @@ libm/first.o: $(LIBM1:%=libm/%)
 libm/second.o: $(LIBM2:%=libm/%)
 	cd libm && $(CC) -r $(LIBM2) -o second.o
 
+# Every header of this directory each file includes (J45: u128.h was
+# missing, so a change to it rebuilt neither format.o nor float.o).
 format.o stdio.o: format.h
+format.o float.o: u128.h
 $(LIBM1:%=libm/%) $(LIBM2:%=libm/%): libm/libm.h libm/exp_data.h libm/log_data.h libm/log2_data.h libm/pow_data.h
 
 $(PROGRAMS:%=../programs/%): ../libc.a

@@ -316,8 +316,8 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J91 | 3 | The everyday tools (covers J47, J48) |
 | J47 | 3 | Done by J91 |
 | J48 | 3 | Done by J91 |
-| J45 | 3 | Rebuild only what changed |
-| J46 | 3 | Install over `/lib` |
+| J45 | 3 | Done (083, and the make install entry): rebuild only what changed |
+| J46 | 3 | Done (the make install entry): install over `/lib` and into `/bin` |
 | J40 | 3 | libc++'s `<filesystem>`, `random_device` |
 | J57 | 3 | exec without the go-between |
 | J56 | 3 | zlib on TheTaaJ's disk |
