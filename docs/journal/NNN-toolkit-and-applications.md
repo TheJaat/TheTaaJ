@@ -14,7 +14,7 @@ A program with a window drew everything itself: counter its two buttons, edit it
 - *A list*: a selected row kept in sight; Up, Down, the pages, Home, End, the wheel; a click selects, a click on the selected row (or Enter) chooses it; a scroll bar when the rows do not all fit - a press on its track pages, its thumb can be dragged.
 - *A menu*: a list in a box opened where it is asked, pushed back inside the window; Enter or a click chooses, Escape or a press outside closes. *A dialog*: a message and a row of buttons; Escape is the last one's answer.
 - *A form*: the widgets of a window, and which has the keyboard's focus - Tab forward, Shift+Tab back, a press on one gives it the focus, labels never have it; keys go to the focused one, the pointer to the one under it; it says what happened to which (`FormEvent`).
-- Text beyond ASCII in any of them comes from DejaVu (`text_line`, entry NNN's glyphs).
+- Text beyond ASCII in any of them comes from DejaVu (`text_line`, entry 228's glyphs).
 - `taaj::app`: what every application's window does - its events as keys (the editor's own decoder), pointer reports, Escape by its key code, Shift as told - and a form drawn on it.
 
 **Pictures (K122, the new crate `image`).** Our own decoders, for files anyone may have written: every read checked, every size bounded (`Limits`: 16384 a side, 64 megapixels) before memory is taken, a broken file an `Error`.
