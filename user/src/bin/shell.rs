@@ -155,7 +155,7 @@ const EDIT_PROGRAMS: &[&str] = &["edit"];
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
 const OWN_COMMANDS: &[&str] =
-    &["help", "echo", "cd", "pwd", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "source", "poweroff", "reboot", "stty"];
+    &["help", "echo", "cd", "pwd", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "source", "poweroff", "reboot", "stty", "terminal", "exit"];
 /// The largest script `source` reads.
 const SCRIPT_MAX: u64 = 64 * 1024;
 /// How deep scripts may run scripts: deep enough for any real use, and
@@ -202,6 +202,12 @@ enum Grant {
     /// (posix_spawn), handing them what it was given and no more. clang
     /// needs it to run ld.lld.
     Programs,
+    /// The window server: an extra terminal (K?-more-terminals).
+    Terminal,
+    /// Every name this shell has but its keys and its screen: the shell
+    /// of an extra terminal, whose keys and screen are that terminal's
+    /// (K?-more-terminals).
+    Shell,
 }
 
 struct Shell {
@@ -239,6 +245,16 @@ struct Shell {
     failed: Cell<bool>,
     /// How many scripts are running inside one another.
     sourcing: Cell<u32>,
+    /// This shell is an extra terminal's (K?-more-terminals), started by
+    /// another shell: `exit` ends it. The first terminal's shell is
+    /// init's, which would only start it again.
+    extra: bool,
+    /// `exit` was typed: the shell ends after this line.
+    exiting: Cell<bool>,
+    /// The extra terminals this shell opened, and their shells: their
+    /// processes, kept - not waited for, and not jobs: each ends when its
+    /// window is closed, or its shell exits.
+    terminals: RefCell<Vec<Handle>>,
 }
 
 /// Programs the shell started and has not finished with: one program,
@@ -849,6 +865,8 @@ impl Shell {
                   \x20 time COMMAND     run COMMAND, and say how long it took\n\
                   \x20 stty size        the terminal's rows and columns\n\
                   \x20 stty raw N       the next N keys as a program in raw mode gets them\n\
+                  \x20 terminal         another terminal, in a window, with a shell of its own\n\
+                  \x20 exit             end this shell, in a terminal opened by `terminal`\n\
                   \x20 source FILE      run FILE's lines as commands; stop at one that fails\n\
                   \x20 run NAME ARGS    run a program: a file, or hello, peek (Ctrl+C stops it)\n\
                   \x20 NAME ARGS    the same, for a file in the root (./NAME, or a\n\
@@ -887,6 +905,12 @@ impl Shell {
             "pwd" => say!(self, "{}\n", path::display(&self.directory.borrow())),
             "clear" => self.screen_only(b"\x0c"),
             "uptime" => self.uptime(),
+            "terminal" => self.open_terminal(),
+            "exit" if self.extra => {
+                println!("[shell] exit: this terminal's shell ends (process {})", taaj::process_id());
+                self.exiting.set(true);
+            }
+            "exit" => self.write(b"exit: this is the first terminal's shell - it stays\n"),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
                 [word, count] if word == "raw" => match count.parse::<usize>() {
@@ -1074,6 +1098,36 @@ impl Shell {
             // Any word added above belongs in OWN_COMMANDS too.
             _ => self.run_program(command, arguments, false, Grant::Usual),
         }
+    }
+
+    /// `terminal` (K?-more-terminals): another terminal and a shell for
+    /// it, joined by two new channels - the keys, from the terminal to
+    /// the shell, and the screen, from the shell (and what it runs) to
+    /// the terminal. Both are programs, started through init like any
+    /// other: `term`, whose standard input is the text it shows and whose
+    /// output the keys it sends, and which opens an ordinary window; and
+    /// `shell`, whose standard input is the keys and whose output is its
+    /// screen. Neither is waited for: the window's close box ends the
+    /// terminal, and its shell with it; `exit` ends the shell, and the
+    /// terminal with it.
+    fn open_terminal(&self) {
+        let (Ok((keys_out, keys_in)), Ok((screen_out, screen_in))) = (taaj::channel_create(), taaj::channel_create()) else {
+            return self.write(b"terminal: no channels for it\n");
+        };
+        let Some(terminal) = self.start("term", &[], None, Grant::Terminal, Output::Channel(keys_out), Stdin { channel: Some(screen_in), keyboard: false })
+        else {
+            close_all([keys_in, screen_out]);
+            return;
+        };
+        let Some(shell) = self.start("shell", &[], None, Grant::Shell, Output::Channel(screen_out), Stdin { channel: Some(keys_in), keyboard: false })
+        else {
+            // A terminal with no shell: its screen's other end is gone,
+            // and it ends by itself.
+            self.terminals.borrow_mut().push(terminal);
+            return;
+        };
+        self.terminals.borrow_mut().extend([terminal, shell]);
+        self.write(b"terminal: opened, with a shell of its own\n");
     }
 
     fn system_info(&self) -> Option<abi::SystemInfo> {
@@ -1654,7 +1708,15 @@ impl Shell {
         // built into the kernel image would be another program of the
         // same name.)
         let on_disk = |list: &[&str]| image.is_some() && list.contains(&name);
+        // An extra terminal's shell gets every name this one has but the
+        // keys and the screen: its own come as its standard input and
+        // output (K?-more-terminals).
+        let listed = if matches!(grant, Grant::Shell) { self.services.list().unwrap_or_default() } else { Vec::new() };
+        let shell_names: Vec<(&str, &str)> =
+            listed.iter().map(String::as_str).filter(|&name| name != "keys" && name != "display").map(|name| (name, name)).collect();
         let names: &[(&str, &str)] = match grant {
+            Grant::Terminal => &[("windows", "windows")],
+            Grant::Shell => &shell_names,
             // With the files, /tmp (J64): to change if the files may be
             // changed, to read if not; and /dev (J65) and /proc (J66),
             // which are the same for both - writing to /dev/null changes
@@ -2248,19 +2310,28 @@ fn main() -> i64 {
     // Everything the shell works with, asked for by name. Only the
     // keyboard is needed: without the others there is less it can do,
     // and it says so when asked to.
-    let services = Services::new(taaj::bootstrap());
+    //
+    // An extra terminal's shell (K?-more-terminals) was started by
+    // another shell, with its services as a flagged handle, and its keys
+    // and screen as its standard input and output: its names have no
+    // "keys" or "display".
+    // Taken: what the shell says for the record (`println!`) goes to the
+    // log, as the first shell's does, not onto its screen.
+    let (own_keys, own_screen) = taaj::take_standard_streams();
+    let extra = own_keys.is_some() && own_screen.is_some();
+    let services = if extra { taaj::services() } else { None }.unwrap_or_else(|| Services::new(taaj::bootstrap()));
     let service = |name: &str| services.lookup(name).ok();
-    let keys = match services.lookup("keys") {
-        Ok(keys) => keys,
-        Err(error) => {
-            println!("[shell] no keyboard: {}", error.describe());
+    let keys = match if extra { own_keys } else { services.lookup("keys").ok() } {
+        Some(keys) => keys,
+        None => {
+            println!("[shell] no keyboard");
             return 1;
         }
     };
     let shell = Shell {
         keys,
         typed_ahead: RefCell::new(VecDeque::new()),
-        screen: service("display"),
+        screen: if extra { own_screen } else { service("display") },
         init: service("init"),
         system: service("system"),
         // Each with /tmp mounted (J64), to change or to read, /dev (J65)
@@ -2275,10 +2346,17 @@ fn main() -> i64 {
         jobs: RefCell::new(Vec::new()),
         failed: Cell::new(false),
         sourcing: Cell::new(0),
+        extra,
+        exiting: Cell::new(false),
+        terminals: RefCell::new(Vec::new()),
         // Last: the lookups above borrow it, and this moves it.
         services,
     };
-    println!("[shell] ready - type a command (try help)");
+    if extra {
+        println!("[shell] ready in another terminal (process {})", taaj::process_id());
+    } else {
+        println!("[shell] ready - type a command (try help)");
+    }
     shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
     shell.prompt();
 
@@ -2310,6 +2388,9 @@ fn main() -> i64 {
                 println!("[shell] line: {text:?} (process {})", taaj::process_id());
                 shell.run(text);
                 println!("[shell] ran {text:?}");
+                if shell.exiting.get() {
+                    return 0;
+                }
                 shell.prompt();
                 line.clear();
             }

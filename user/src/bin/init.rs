@@ -101,8 +101,13 @@ use taaj::{println, Buffer, Error, Handle};
 
 taaj::program!(main);
 
-/// What the shell may ask init to run: programs, not services.
-const RUNNABLE: &[&str] = &["hello", "peek"];
+/// What the shell may ask init to run: programs, not services - and
+/// the terminal and the shell, for another terminal (K?-more-terminals,
+/// the shell's `terminal`). Those are services when init starts them,
+/// with init's handles; started for the shell they get only what the
+/// shell hands down - a window, two channels and the shell's own names,
+/// narrowed - so a shell can start no more than it already has.
+const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell"];
 
 /// Whether this machine's keyboard, if it has a screen, is the PS/2
 /// one the kernel hands init the ports of (the PC's), or a virtio one
