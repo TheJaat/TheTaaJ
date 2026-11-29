@@ -15,11 +15,151 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "u128.h"
+
 uint64_t __taaj_parse_double(const char *text, char **end);
 uint32_t __taaj_parse_float(const char *text, char **end);
 
+/* Hexadecimal floating point (C99): "0x1.8p3" is 1.5 times 2^3, exactly
+ * - binary digits written four at a time, so it can say any double to
+ * the bit, which printf's %a prints (J33). Rust's parser, which does the
+ * decimal ones, does not read them; this does.
+ *
+ * The digits go into a 128-bit integer (beyond that, only whether any
+ * was not zero is kept: the sticky bit), then are rounded once - to
+ * nearest, ties to even - to the type's precision, a subnormal's
+ * included, and scaled by its power of two exactly. */
+struct hex {
+    int negative;
+    u128 digits;
+    long exponent; /* the value is digits * 2^exponent */
+    int sticky;    /* a non-zero digit beyond what `digits` holds */
+    const char *end;
+};
+
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* Whether `text` is a hexadecimal float, and if so what it says. */
+static int read_hex(const char *text, struct hex *h)
+{
+    const char *at = text;
+    while (*at == ' ' || (*at >= '\t' && *at <= '\r'))
+        at++;
+    h->negative = *at == '-';
+    if (*at == '-' || *at == '+')
+        at++;
+    if (at[0] != '0' || (at[1] != 'x' && at[1] != 'X'))
+        return 0;
+    at += 2;
+    h->digits = u128_of(0);
+    h->exponent = 0;
+    h->sticky = 0;
+    int seen = 0, point = 0;
+    for (;; at++) {
+        if (*at == '.' && !point) {
+            point = 1;
+            continue;
+        }
+        int d = hex_digit(*at);
+        if (d < 0)
+            break;
+        seen = 1;
+        if (u128_is_zero(u128_shr(h->digits, 120))) {
+            h->digits = u128_or(u128_shl(h->digits, 4), u128_of((unsigned)d));
+            if (point)
+                h->exponent -= 4;
+        } else {
+            h->sticky |= d != 0;
+            if (!point)
+                h->exponent += 4;
+        }
+    }
+    if (!seen)
+        return 0; /* "0x" alone: the 0 is the number, as the caller reads it */
+    if (*at == 'p' || *at == 'P') {
+        const char *p = at + 1;
+        int minus = *p == '-';
+        if (*p == '-' || *p == '+')
+            p++;
+        if (*p >= '0' && *p <= '9') {
+            long e = 0;
+            for (; *p >= '0' && *p <= '9'; p++)
+                if (e < 100000)
+                    e = e * 10 + (*p - '0');
+            h->exponent += minus ? -e : e;
+            at = p;
+        }
+    }
+    h->end = at;
+    return 1;
+}
+
+/* `h` rounded to `precision` bits, the last of them worth at least
+ * 2^lowest (a subnormal's): *mantissa times 2^*exponent. 0 if it is 0. */
+static int round_hex(const struct hex *h, int precision, long lowest, u128 *mantissa, long *exponent)
+{
+    u128 m = h->digits;
+    if (u128_is_zero(m))
+        return 0;
+    int length = u128_top(m) + 1;
+    long e = h->exponent;
+    long drop = length - precision;
+    if (e + drop < lowest)
+        drop = lowest - e;
+    if (drop > 0) {
+        int sticky = h->sticky;
+        int half;
+        u128 kept;
+        if (drop >= 128) {
+            /* m is not 0: past 128, all of it is below the half. */
+            sticky |= drop > 128 ? 1 : !u128_is_zero(u128_low(m, 127));
+            half = drop == 128 ? u128_bit(m, 127) : 0;
+            kept = u128_of(0);
+        } else {
+            kept = u128_shr(m, (int)drop);
+            half = u128_bit(m, (int)drop - 1);
+            sticky |= !u128_is_zero(u128_low(m, (int)drop - 1));
+        }
+        if (half && (sticky || u128_bit(kept, 0)))
+            kept = u128_add1(kept);
+        m = kept;
+        e += drop;
+    }
+    *mantissa = m;
+    *exponent = e;
+    return 1;
+}
+
+static double hex_double(const struct hex *h)
+{
+    u128 m;
+    long e;
+    double value = 0;
+    if (round_hex(h, 53, -1074, &m, &e)) {
+        value = ldexp((double)u128_lo(m), e > 5000 ? 5000 : (int)e);
+        if (value == 0 || value - value != 0 || value < 0x1p-1022)
+            errno = ERANGE; /* overflowed, or below the normal range */
+    }
+    return h->negative ? -value : value;
+}
+
 double strtod(const char *text, char **end)
 {
+    struct hex h;
+    if (read_hex(text, &h)) {
+        if (end)
+            *end = (char *)h.end;
+        return hex_double(&h);
+    }
     uint64_t bits = __taaj_parse_double(text, end);
     double value;
     memcpy(&value, &bits, sizeof value);
@@ -28,17 +168,57 @@ double strtod(const char *text, char **end)
 
 float strtof(const char *text, char **end)
 {
+    struct hex h;
+    if (read_hex(text, &h)) {
+        if (end)
+            *end = (char *)h.end;
+        u128 m;
+        long e;
+        float value = 0;
+        if (round_hex(&h, 24, -149, &m, &e)) {
+            value = (float)ldexp((double)u128_lo(m), e > 5000 ? 5000 : (int)e);
+            if (value == 0 || value - value != 0 || value < 0x1p-126f)
+                errno = ERANGE;
+        }
+        return h.negative ? -value : value;
+    }
     uint32_t bits = __taaj_parse_float(text, end);
     float value;
     memcpy(&value, &bits, sizeof value);
     return value;
 }
 
-/* A long double from the nearest double: exact for anything a double
- * holds, but not the nearest long double to text with more digits than
- * a double keeps (17). */
+/* Hexadecimal text exactly, to the long double's precision. Decimal text
+ * still through the nearest double: exact for anything a double holds,
+ * but not the nearest long double to text with more digits than a double
+ * keeps (17) - the other half of J33, which needs big-number arithmetic. */
 long double strtold(const char *text, char **end)
 {
+    /* Hexadecimal: to the long double's own precision - the x87's 64 bits
+     * on the PC, 113 on AArch64. */
+    struct hex h;
+    if (read_hex(text, &h)) {
+        if (end)
+            *end = (char *)h.end;
+#if defined(__x86_64__)
+        const int precision = 64;
+        const long lowest = -16445;
+#else
+        const int precision = 113;
+        const long lowest = -16494;
+#endif
+        u128 m;
+        long e;
+        long double value = 0;
+        if (round_hex(&h, precision, lowest, &m, &e)) {
+            /* m has at most `precision` bits: exact as a long double. */
+            long double mantissa = (long double)u128_hi(m) * 0x1p64L + (long double)u128_lo(m);
+            value = ldexpl(mantissa, e > 40000 ? 40000 : (int)e);
+            if (value == 0 || value - value != 0)
+                errno = ERANGE;
+        }
+        return h.negative ? -value : value;
+    }
     return strtod(text, end);
 }
 
@@ -58,13 +238,14 @@ long double ldexpl(long double x, int n)
     while (n > 1000) {
         x *= 0x1p1000L;
         n -= 1000;
-        if (x == 0 || x != x || x - x != 0)
-            return x; /* 0, NaN or infinite: scaling changes nothing more */
+        if (x == 0 || isnan(x) || isinf(x))
+            return x; /* 0, NaN or infinite: scaling changes nothing more
+                       * (asked without arithmetic: inf - inf is "invalid") */
     }
     while (n < -1000) {
         x *= 0x1p-1000L;
         n += 1000;
-        if (x == 0 || x != x || x - x != 0)
+        if (x == 0 || isnan(x) || isinf(x))
             return x;
     }
     long double power = 1;

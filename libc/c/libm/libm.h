@@ -67,12 +67,61 @@ static inline void fp_force_evalf(float x)
     (void)y;
 }
 
+/* A long double, kept from being folded away the same way (J34). */
+static inline long double fp_barrierl(long double x)
+{
+    volatile long double y = x;
+    return y;
+}
+
+static inline void fp_force_evall(long double x)
+{
+    volatile long double y;
+    y = x;
+    (void)y;
+}
+
 #define FORCE_EVAL(x) do {                    \
     if (sizeof(x) == sizeof(float))           \
         fp_force_evalf(x);                    \
-    else                                      \
+    else if (sizeof(x) == sizeof(double))     \
         fp_force_eval(x);                     \
+    else                                      \
+        fp_force_evall(x);                    \
 } while (0)
+
+/* musl's names for one function under two (pow10 for exp10, drem for
+ * remainder): a weak alias, as its <features.h> makes them. */
+#define weak_alias(old, new) extern __typeof(old) new __attribute__((__weak__, __alias__(#old)))
+
+/* A long double's bits (musl's src/internal/libm.h, J34): the x87's 80
+ * on the PC - a 64-bit mantissa with its leading bit, then sign and
+ * exponent - and IEEE's 128 on AArch64. Both little-endian. */
+#if LDBL_MANT_DIG == 64 && LDBL_MAX_EXP == 16384
+union ldshape {
+    long double f;
+    struct {
+        uint64_t m;
+        uint16_t se;
+    } i;
+};
+#elif LDBL_MANT_DIG == 113 && LDBL_MAX_EXP == 16384
+union ldshape {
+    long double f;
+    struct {
+        uint64_t lo;
+        uint32_t mid;
+        uint16_t top;
+        uint16_t se;
+    } i;
+    struct {
+        uint64_t lo;
+        uint64_t hi;
+    } i2;
+};
+#else
+#error "libm.h: no long double layout for this CPU (docs/port-contract.md)"
+#endif
 
 /* A number's bits, and a number from bits. */
 static inline uint32_t asuint(float f) { union { float f; uint32_t i; } u; u.f = f; return u.i; }
@@ -116,5 +165,16 @@ hidden double __math_uflow(uint32_t);
 hidden double __math_oflow(uint32_t);
 hidden double __math_divzero(uint32_t);
 hidden double __math_invalid(double);
+
+/* The long double functions' helpers, and lgamma's sign (J34). */
+hidden int __rem_pio2l(long double, long double *);
+hidden long double __sinl(long double, long double, int);
+hidden long double __cosl(long double, long double);
+hidden long double __tanl(long double, long double, int);
+hidden long double __polevll(long double, const long double *, int);
+hidden long double __p1evll(long double, const long double *, int);
+hidden long double __math_invalidl(long double);
+extern int __signgam;
+hidden double __lgamma_r(double, int *);
 
 #endif
