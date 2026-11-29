@@ -258,7 +258,7 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 
 | Item | Wave | Note |
 |---|---|---|
-| K?-window-manager | 2 | The window manager and the boot console as programs of their own: K115's rest (entry 175 did the terminal); `gui::desktop` already decides everything, in `display`'s process |
+| K?-boot-console | 2 | The boot console as a program of its own: K?-window-manager's rest (entry NNN made the window manager one) - what it covers is to be agreed with the user first |
 | K119 | 2 | A panel (with K40) |
 | K40 | 2 | Resize, minimise, a task bar |
 | K46 | 2 | Scroll wheel and more buttons |

@@ -126,7 +126,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | MaK-WSL/sched: K101, K194, K195 next; K192's findings merged (entry 181), its fix after K101 | |
-| MaK-WSL/desktop: K?-more-terminals (`terminal`: another terminal window with a shell of its own); K?-replaced-display-keys and K?-line-discipline merged (entries 202, 203) | `k-more-terminals` |
+| MaK-WSL/desktop: K?-window-manager (`wm`, a program of its own: what the pointer does to the windows); K?-more-terminals merged (entry 207) | `k-window-manager` |
 
 ### Now: TheJat-WSL
 
