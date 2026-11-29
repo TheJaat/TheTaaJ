@@ -5869,3 +5869,16 @@ make gui64-test
 By hand, in `make run64`: `counter &`; click the `_` box in its title bar - it goes, and its button in the band is outlined; click the button - it comes back. Click the terminal's button while the terminal is in front - it is put away.
 
 Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 214 · The tests' disk: 8 MiB
+
+[The entry](journal/214-test-disk-8m.md)
+
+| Do | You should see |
+|---|---|
+| `make boot64-test`, then the log's `[fs] ready` line | `TaajFS on the disk, … of 2048 blocks free` |
+| `disk` in the boot test's session | `disk: 16384 sectors of 512 bytes (8192 KiB)` |
+
+Automated: `boot64-test`, `aarch64-keys-test`, `ahci64-test`, `nvme64-test`, `usb64-test` and `stick64-test` (all part of `make test64`).

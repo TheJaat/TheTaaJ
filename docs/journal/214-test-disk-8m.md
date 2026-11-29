@@ -1,6 +1,6 @@
 # The tests' disk: 8 MiB
 
-*Journal entry #NNN · a fix found by J86 (the `libc` lane, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. No item: the boot tests' disk had run out of room.*
+*Journal entry #214 · a fix found by J86 (the `libc` lane, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. No item: the boot tests' disk had run out of room.*
 
 ## Why
 
