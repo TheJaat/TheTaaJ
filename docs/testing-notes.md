@@ -5586,3 +5586,17 @@ Automated: `make kernel64-test` (the host tests, both suites), `make boot64-test
 | `CRYPTO_SEED=` and a seed a failure named | That failure again |
 
 Automated: `make kernel64-test` (part of `make test64`).
+
+---
+
+## 196 · Constant time and wiping, checked: a branch on the secret bit, found and fixed
+
+[The entry](journal/196-constant-time.md)
+
+| Do | You should see |
+|---|---|
+| `make crypto-ct-test` | A table of 15 functions on both CPUs, each "as reviewed" (or "inlined"), and `crypto-ct-test passed` |
+| `make crypto-timing` | The control **leaks**; every other row "no leak seen" |
+| `cd crypto && cargo test --release --features c,audited --test wiping -- --nocapture` | The table: nothing left on the stack, no unwiped Argon2id memory |
+
+Automated: `make crypto-ct-test` and `make kernel64-test` (the wiping test), both part of `make test64`.

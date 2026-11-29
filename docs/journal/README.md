@@ -203,6 +203,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 193 | [The night of 2026-11-29, continued: the kernel after merge-main (TheJat-WSL/ci, merged after its night test)](193-night-2026-11-29b.md) | written | `0b29ef20` |
 | 194 | [The audited libraries beside ours: Monocypher and BearSSL (TheJat-WSL/crypto, merged after its night test)](194-audited-crypto.md) | written | `c1accb97` (TheKernel `0705513`) |
 | 195 | [Differential tests: ours against the audited libraries, on random inputs (TheJat-WSL/crypto, merged after its night test)](195-differential.md) | written | `17fd1872` |
+| 196 | [Constant time and wiping, checked: a branch on the secret bit, found and fixed (TheJat-WSL/crypto, merged after its night test)](196-constant-time.md) | written | `0fcc2eb4` |
 
 ## How to run what the entries describe
 
