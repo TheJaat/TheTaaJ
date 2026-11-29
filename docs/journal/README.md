@@ -228,6 +228,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 218 | [Time zones: TZ as POSIX writes it (TheJat-WSL/libc, merged after its night test)](218-time-zones.md) | written | `c4aacaf9` |
 | 219 | [Zone files: TZ=Asia/Kolkata, and J103 done (TheJat-WSL/libc, merged after its night test)](219-zone-files.md) | written | `796bed54` |
 | 220 | [Windows resized by their corner (K40's second part): a grip in each window's bottom-right corner; the program is asked to draw at the new size and answers with new memory - terminals take more or fewer cells, counter lays itself out again; a restarted window manager carries on the cascade; the shell's READ no longer lost on a full serial queue (MaK-WSL/desktop)](220-resize.md) | written | `96254cad` (TheKernel `ae22971`) |
+| 221 | [The shell's words: braces, ${NAME?word}, and set -u (TheJat-WSL/libc, merged after its night test)](221-shell-words.md) | written | `8cc5c813` |
 
 ## How to run what the entries describe
 

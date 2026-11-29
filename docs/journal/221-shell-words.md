@@ -1,6 +1,6 @@
 # The shell's words: braces, ${NAME?word}, and set -u
 
-*Journal entry #NNN · the shell-words item's first part (the `libc` lane, run from TheJat-WSL). Written by day, with quick checks only. The item, new with J86's wordexp: "The shell's words as POSIX has them", the gaps libc-test's `functional/wordexp` found in libc's shell (`libc/src/sh.rs`). `sh -c`, `system`, make's recipes and `wordexp` all read words with it.*
+*Journal entry #221 · the shell-words item's first part (the `libc` lane, run from TheJat-WSL). Written by day, with quick checks only. The item, new with J86's wordexp: "The shell's words as POSIX has them", the gaps libc-test's `functional/wordexp` found in libc's shell (`libc/src/sh.rs`). `sh -c`, `system`, make's recipes and `wordexp` all read words with it.*
 
 ## What was wrong, and is now as POSIX has it
 
@@ -25,7 +25,7 @@
 
 ## The item's number
 
-The item came with J86's wordexp, named until its merge gives it a number, as new items are. This branch is stacked on that one and doesn't write the name: the merge tool would take it for another new item and number it twice. Its row in era-20.md is left as it is, and this entry is where its first part is told. The row should say "First part done (entry NNN)", where NNN is this entry's number, once both are merged.
+The item came with J86's wordexp, named until its merge gives it a number, as new items are. This branch is stacked on that one and doesn't write the name: the merge tool would take it for another new item and number it twice. Its row in era-20.md is left as it is, and this entry is where its first part is told. The row should say "First part done (entry 221)", where 221 is this entry's number, once both are merged.
 
 ## Not done
 

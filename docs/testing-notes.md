@@ -5973,3 +5973,17 @@ make gui64-test
 By hand, in `make run64`: `terminal`, then drag the new window's bottom-right corner; let go - the terminal fits as many cells as there is room for; `stty size` says how many.
 
 Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 221 · The shell's words: braces, ${NAME?word}, and set -u
+
+[The entry](journal/221-shell-words.md)
+
+| Do | You should see |
+|---|---|
+| `sh -c 'set -u; echo $NOPE'` | `sh: NOPE: parameter not set`, status 2 |
+| `sh -c 'echo ${NOPE?no such}; echo never'` | `sh: NOPE: no such`, and nothing else |
+| `sh -c 'echo "${NOPE-\'}"'` | `\'` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `boot64-test`, `aarch64-keys-test` and `make64-test` (all part of `make test64`).
