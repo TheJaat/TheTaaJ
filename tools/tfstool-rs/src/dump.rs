@@ -75,7 +75,8 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             3 => "directories and big files",
             4 => "directories, big files and change stamps",
             5 => "directories, big files, change stamps and names of up to 64 bytes",
-            _ => "directories, big files, change stamps, long names and file times",
+            6 => "directories, big files, change stamps, long names and file times",
+            _ => "directories, big files, change stamps, long names, file times and a free map",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
     }
@@ -86,7 +87,20 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
         return Ok(false);
     }
 
-    let reachable = walk.blocks.saturating_add(2); // plus the two superblocks
+    // Version 7: the free map is reachable too, from the superblock.
+    let mut map_blocks = 0u32;
+    if live.free_map() != 0 {
+        let chunks = taajfs::format::map_chunks(live.total_blocks);
+        let mut index = [0u8; taajfs::format::BLOCK_SIZE];
+        device.read_block(live.free_map(), &mut index).map_err(io::Error::other)?;
+        if taajfs::format::get_u32(&index, 0) == taajfs::format::MAP_MAGIC {
+            writeln!(out, "\nfree map: index at block {}, {chunks} chunks", live.free_map())?;
+            map_blocks = 1 + chunks as u32;
+        } else {
+            writeln!(out, "\nfree map: block {} is not its index - a mount walks the tree instead", live.free_map())?;
+        }
+    }
+    let reachable = walk.blocks.saturating_add(2).saturating_add(map_blocks); // plus the two superblocks, and the map
     if walk.directories > 0 {
         write!(out, "\n{} directories, ", walk.directories)?;
     } else {
@@ -132,6 +146,35 @@ impl Walk {
             writeln!(out, "{pad}  (directories nest deeper than {MAX_DEPTH})")?;
             return Ok(false);
         }
+        // A hashed directory (version 7): its index, then each bucket.
+        let mut block = empty_block();
+        device.read_block(first, &mut block).map_err(io::Error::other)?;
+        if taajfs::format::get_u32(&block, 0) == taajfs::format::HASH_MAGIC {
+            if !self.seen.insert(first) {
+                writeln!(out, "{pad}  (directory block {first} is reached twice)")?;
+                return Ok(false);
+            }
+            let count = (taajfs::format::get_u32(&block, 4) as usize).min(taajfs::format::HASH_BUCKETS_MAX);
+            let buckets: Vec<u32> = (0..count)
+                .map(|b| taajfs::format::get_u32(&block, taajfs::format::HASH_HEADER + 4 * b))
+                .collect();
+            let used = buckets.iter().filter(|&&b| b != 0).count();
+            writeln!(out, "{pad}  hashed dir block {first}: {used} of {} buckets used", buckets.len())?;
+            self.blocks = self.blocks.saturating_add(1);
+            for bucket in buckets.into_iter().filter(|&b| b != 0) {
+                if !self.chain(device, out, bucket, depth)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        self.chain(device, out, first, depth)
+    }
+
+    /// Prints one chain of directory blocks - a plain directory, or one
+    /// bucket of a hashed one - and everything under its entries.
+    fn chain<D: BlockDevice, W: Write>(&mut self, device: &mut D, out: &mut W, first: u32, depth: usize) -> io::Result<bool> {
+        let pad = "  ".repeat(depth);
         let mut block = empty_block();
         let mut chain: u32 = 0;
         let mut next = first;

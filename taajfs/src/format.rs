@@ -53,8 +53,19 @@ pub const VERSION_LONG_NAMES: u32 = 5;
 /// knows only 65536 blocks refuses the superblock of a bigger volume -
 /// `is_valid` - so it can never mount one and write over it.)
 pub const VERSION_TIMES: u32 = 6;
+/// Version 7, TaajFS's seventh format (J72-J75):
+///   - the volume keeps its free map on the disk (J73), written with
+///     each commit, so mounting reads the map instead of walking the
+///     whole tree. The superblock's first reserved word says where it is
+///     (`Superblock::free_map`); see `MAP_MAGIC` for its blocks;
+///   - a big directory is hashed (J72): a name is found in one bucket,
+///     not by reading the directory from its start (`HASH_MAGIC`).
+/// Older code would not know the map's blocks are in use, and write
+/// over them; it would take a hashed directory's index for a damaged
+/// directory block.
+pub const VERSION_FREE_MAP: u32 = 7;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_TIMES;
+pub const VERSION_NEWEST: u32 = VERSION_FREE_MAP;
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.
@@ -261,6 +272,15 @@ impl Superblock {
         sum
     }
 
+    /// Where the free map's index is (version 7), or 0: none.
+    pub fn free_map(&self) -> u32 {
+        if self.version >= VERSION_FREE_MAP {
+            self.reserved[0]
+        } else {
+            0
+        }
+    }
+
     /// The same checks `TfsMount` applies before trusting a slot.
     pub fn is_valid(&self) -> bool {
         self.magic == MAGIC
@@ -271,6 +291,110 @@ impl Superblock {
             && self.checksum == self.compute_checksum()
     }
 }
+
+// ---- the free map (version 7) ---------------------------------------
+
+/// The free map's index block starts with this: "JAFM".
+///
+/// ```text
+///  index:  [ "JAFM" ][ chunks ][ newest time (u64) ][ 32 chunk numbers ][ bits of blocks 0.. ]
+///  chunk:  [ bits of the next MAP_BITS blocks                                              ]
+///  bits:   bit n % 8 of byte n / 8, 1 if block n is in use
+/// ```
+///
+/// The first INLINE_BITS blocks' bits are in the index itself - a whole
+/// volume of up to about 123 MiB - and each chunk after it covers
+/// MAP_BITS more: at most 32 of them reach TaajFS's largest volume. The
+/// map is written copy-on-write like everything else: every commit
+/// writes a new index (the changes nearly always fall in its bits, as
+/// blocks are given out lowest first), and to new blocks the chunks
+/// that changed; the rest are shared with the map before. So a commit
+/// on a small volume writes one block more than before version 7, not
+/// two. The map counts its own blocks as in use. The newest time any
+/// inode holds is kept there too: mounting learnt it from the walk,
+/// which the map replaces.
+pub const MAP_MAGIC: u32 = 0x4D46_414A;
+/// The most chunks after the index's own bits.
+pub const MAP_CHUNKS_MAX: usize = 32;
+/// Bytes before the index's bits: magic, chunks, time, chunk numbers.
+pub const MAP_HEADER: usize = 16 + 4 * MAP_CHUNKS_MAX;
+/// Blocks whose bits are in the index itself.
+pub const INLINE_BITS: usize = (BLOCK_SIZE - MAP_HEADER) * 8;
+/// Blocks one chunk after the index covers.
+pub const MAP_BITS: usize = BLOCK_SIZE * 8;
+
+/// How many chunks after the index a volume of `total_blocks` has.
+pub const fn map_chunks(total_blocks: u32) -> usize {
+    (total_blocks as usize).saturating_sub(INLINE_BITS).div_ceil(MAP_BITS)
+}
+
+// The largest volume's map fits the index's chunk numbers.
+const _: () = assert!(map_chunks(MAX_BLOCKS) <= MAP_CHUNKS_MAX);
+
+/// The first block chunk `chunk` covers (0 is the index's own bits),
+/// and how many it covers.
+pub fn map_range(chunk: usize) -> (usize, usize) {
+    match chunk {
+        0 => (0, INLINE_BITS),
+        _ => (INLINE_BITS + (chunk - 1) * MAP_BITS, MAP_BITS),
+    }
+}
+
+// ---- hashed directories (version 7) ---------------------------------
+
+/// A hashed directory's first block starts with this: "JAFH" (a plain
+/// directory block starts with MAGIC, "JAFS").
+///
+/// ```text
+///  index:   [ "JAFH" ][ buckets ][ 0 ][ 0 ][ bucket 0's first block ][ bucket 1's ] ...
+///  bucket:  a chain of ordinary directory blocks (`DirBlock`), or 0 if
+///           no name falls in it
+/// ```
+///
+/// A name is in bucket `name_hash(name) % buckets`: a lookup reads the
+/// index and that bucket, and a change writes a new copy of the bucket
+/// and of the index, not of the whole directory (J72).
+///
+/// How many buckets follows the directory's size: as few as keep every
+/// bucket to one block - from HASH_BUCKETS_MIN, doubled (each name moved
+/// once) whenever a bucket would need a second, up to HASH_BUCKETS_MAX,
+/// past which buckets grow chains. So buckets stay between a quarter and
+/// a half full: listing reads about twice the blocks a chain would, not
+/// a fixed 256 mostly empty ones (which the 1 MiB cache could not hold
+/// for a directory of 2000 names, and listing it took a second).
+pub const HASH_MAGIC: u32 = 0x4846_414A;
+/// The fewest and the most buckets: powers of two.
+pub const HASH_BUCKETS_MIN: usize = 16;
+pub const HASH_BUCKETS_MAX: usize = 512;
+/// Bytes before the bucket numbers.
+pub const HASH_HEADER: usize = 16;
+/// A directory is hashed once it would need more blocks than this as a
+/// plain chain, on a volume of version 7: smaller ones are read whole in
+/// a block or four, faster than through an index.
+pub const HASH_FROM_BLOCKS: usize = 4;
+
+/// The bucket hash of a name: FNV-1a, 32 bits, over its bytes. Fixed:
+/// it decides where names are on the disk.
+pub fn name_hash(name: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for &byte in name {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Which of `buckets` buckets (a power of two) `name` is in.
+pub fn bucket_of(name: &[u8], buckets: usize) -> usize {
+    name_hash(name) as usize & (buckets - 1)
+}
+
+/// Whether `buckets` is a count a hashed directory may have.
+pub fn valid_buckets(buckets: usize) -> bool {
+    buckets.is_power_of_two() && (HASH_BUCKETS_MIN..=HASH_BUCKETS_MAX).contains(&buckets)
+}
+
+const _: () = assert!(HASH_HEADER + 4 * HASH_BUCKETS_MAX <= BLOCK_SIZE);
 
 // ---- directory entries and blocks -----------------------------------
 
@@ -694,11 +818,11 @@ mod tests {
         assert!(sb.is_valid(), "this code mounts it");
         assert!(sb.total_blocks > OLD_MAX_BLOCKS, "older code, checking against 65536, does not");
         assert!(!Superblock::new(MAX_BLOCKS + 1, 1, FIRST_DATA).is_valid());
-        let mut six = Superblock::new(4096, 1, FIRST_DATA);
-        six.version = VERSION_TIMES;
-        assert!(six.sealed().is_valid());
-        six.version = VERSION_TIMES + 1;
-        assert!(!six.sealed().is_valid());
+        let mut newest = Superblock::new(4096, 1, FIRST_DATA);
+        newest.version = VERSION_NEWEST;
+        assert!(newest.sealed().is_valid());
+        newest.version = VERSION_NEWEST + 1;
+        assert!(!newest.sealed().is_valid(), "a version this code does not know");
     }
 
     #[test]
