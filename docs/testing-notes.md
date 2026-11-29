@@ -5572,3 +5572,17 @@ Automated: the night test itself (`tools/night-test.py`).
 | `sha256sum` and `sha512sum` of the two tarballs | The sums in `ports/bearssl/UPSTREAM` and `ports/monocypher/UPSTREAM` |
 
 Automated: `make kernel64-test` (the host tests, both suites), `make boot64-test` and `make aarch64-keys-test` (`ccrypto`), all part of `make test64`.
+
+---
+
+## 195 · Differential tests: ours against the audited libraries, on random inputs
+
+[The entry](journal/195-differential.md)
+
+| Do | You should see |
+|---|---|
+| `cd crypto && cargo test --release --features c,audited --test differential` | 8 passed: a new seed each time |
+| `CRYPTO_ROUNDS=20000` before it | The same, with 100 times as many cases (about 10 s) |
+| `CRYPTO_SEED=` and a seed a failure named | That failure again |
+
+Automated: `make kernel64-test` (part of `make test64`).
