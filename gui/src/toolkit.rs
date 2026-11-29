@@ -282,6 +282,45 @@ mod tests {
     }
 
     #[test]
+    fn the_minimise_box_is_drawn_left_of_the_close_box() {
+        let mut d = Desktop::new(400, 300);
+        let (id, _) = d.open(b"hi", 200, 50, true, Some((10, 20))).unwrap();
+        let window = *d.window(id).unwrap();
+        let mut pixels = vec![0u32; 400 * 300];
+        let mut surface = Surface::new(&mut pixels, 400, 300, 400).unwrap();
+        let t = theme();
+        draw_frame(&mut surface, &window, true, &t, 0, 0);
+        let minimise = window.minimise_box().unwrap();
+        assert!(minimise.x + (minimise.width as i32) < window.close_box().unwrap().x);
+        assert_eq!(surface.get(minimise.x, minimise.y), Some(t.button));
+        // Its mark, a bar at its foot.
+        assert_eq!(surface.get(minimise.x + 4, minimise.y + minimise.height as i32 - 4), Some(t.close_mark));
+    }
+
+    #[test]
+    fn task_buttons_say_which_window_has_the_focus_and_which_is_away() {
+        let mut pixels = vec![0u32; 400 * 100];
+        let mut surface = Surface::new(&mut pixels, 400, 100, 400).unwrap();
+        let t = theme();
+        let rect = Rect::new(10, 10, 180, 32);
+        // Focused: navy, its title in amber.
+        draw_task(&mut surface, rect, b"terminal", true, false, &t, 0, 0);
+        assert_eq!(surface.get(185, 12), Some(t.title_text));
+        let ink = (10..190).flat_map(|x| (10..42).map(move |y| (x, y)));
+        assert!(ink.filter(|&(x, y)| surface.get(x, y) == Some(t.title_focused)).count() > 10);
+        // Not focused: grey.
+        draw_task(&mut surface, rect, b"counter", false, false, &t, 0, 0);
+        assert_eq!(surface.get(185, 12), Some(t.title_unfocused));
+        // Away: the band's amber, outlined; moved by (dx, dy).
+        draw_task(&mut surface, rect, b"counter", false, true, &t, 200, 40);
+        assert_eq!(surface.get(210, 50), Some(t.title_text));
+        assert_eq!(surface.get(385, 52), Some(t.title_focused));
+        // A long title is cut to the button.
+        draw_task(&mut surface, Rect::new(0, 60, 40, 32), b"a title far too long", false, false, &t, 0, 0);
+        assert_eq!(surface.get(45, 70), Some(0));
+    }
+
+    #[test]
     fn a_long_title_stops_before_the_close_box() {
         let mut d = Desktop::new(400, 300);
         let (id, _) = d.open(b"a title far too long for this", 80, 40, true, Some((0, 0))).unwrap();

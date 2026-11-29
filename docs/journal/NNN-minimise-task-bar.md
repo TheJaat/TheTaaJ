@@ -20,13 +20,15 @@ With more than one terminal (entry 207) and programs' windows beside them, the s
 
 ## Bugs
 
-None found: the first runs of both GUI tests passed. Two of `gui::desktop`'s own tests changed, as they should: closing a window now draws the task bar again too, and the terminal's title bar has a minimise box at its right end, where it has no close box.
+**1. `gui` fell below its coverage floor.** The first `make test64` failed `coverage`: `gui` at 94.4% of its lines, its floor 95 (J96) - the new drawing (`draw_task`, the minimise box in `draw_frame`) had no host test. Now it has: the minimise box's place and mark; a task button focused, not, put away, moved, its title cut. `gui` is at 96.0%.
+
+Otherwise the first runs of both GUI tests passed. Two of `gui::desktop`'s own tests changed, as they should: closing a window now draws the task bar again too, and the terminal's title bar has a minimise box at its right end, where it has no close box.
 
 ## How I checked it
 
-- **Host**: `gui` (the task bar's place and its buttons in order, many windows sharing it; the minimise box's place, a press on it putting a window away and the focus moving, the window no longer under the pointer; a task button bringing it back, raising and focusing another, putting away the one on top; the last window keeping the focus; a closed window's focus going to the top window shown; the decisions `Minimise` and `Restore`; `Existing` with a minimised window).
+- **Host**: `gui` (the minimise box and the task buttons drawn; the task bar's place and its buttons in order, many windows sharing it; the minimise box's place, a press on it putting a window away and the focus moving, the window no longer under the pointer; a task button bringing it back, raising and focusing another, putting away the one on top; the last window keeping the focus; a closed window's focus going to the top window shown; the decisions `Minimise` and `Restore`; `Existing` with a minimised window).
 - `gui64-test`, `aarch64-gui-test`: passed, and the screen's picture shows the task bar.
-- `make test64`: RESULT.
+- `make test64`: passed but `coverage` (bug 1) and `tcp64-test` - the kernel's own self-test there, `[fscheck] FAILED: a silent service: gave up after over a second`, then a panic, before the network was reached: a timing check under the run's load, nothing of the desktop's. With bug 1 fixed, `make test64-again`: both passed.
 
 ## What is still missing
 
