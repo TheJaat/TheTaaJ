@@ -112,17 +112,18 @@ Text is UTF-8 everywhere: the terminal and the editor show accented letters, Gre
 |---|---|
 | Alt+Tab | The next window, on top, with the keys (brought back if put away) |
 | Alt+F4, Alt+F9, Alt+F10 | Close, put away, maximise the window with the keys |
+| Alt+F7, Alt+F8 | Move, or resize, the window with the keys by the arrows (16 pixels a press); Enter leaves it there, Escape puts it back |
 | Ctrl+Escape, then 1 to 9 | The menu, and a program from it; Escape closes it |
 | **Ctrl+Alt+Delete** | The system's own screen - always the system, whatever has the keys: L locks the screen (the first time, choose a passphrase, twice); only the passphrase opens it again |
 | Ctrl+Alt+L | Lock now |
 
-**Applications** (also in the panel's menu): `calc`, a calculator - type a sum and Enter, or press its buttons; `fileman [DIR]`, the files - Enter goes into a directory, Backspace back, a picture or a text shows beside the list, Delete (or the right button's menu) removes a file after asking; `view FILE`, a PNG or JPEG picture - `+` at its own size and the arrows to move round it, `-` to fit it again; `settings`, the pointer's speed, high contrast, the magnifier and the keyboard's layout. Tab moves between their buttons and fields, Enter presses.
+**Applications** (also in the panel's menu): `calc`, a calculator - type a sum and Enter, or press its buttons; `fileman [DIR]`, the files - Enter goes into a directory, Backspace back, a picture or a text shows beside the list, Delete (or the right button's menu) removes a file after asking, each entry with its icon (a folder, a picture, a file); `view FILE`, a PNG or JPEG picture - `+` at its own size and the arrows to move round it, `-` to fit it again; `settings`, the pointer's speed, high contrast, the magnifier and the keyboard's layout. Tab moves between their buttons and fields, Enter presses.
 
 `notify TEXT` shows a notification at the screen's top right for a few seconds. `display contrast on` (or `off`) draws the frames, the panel and the menu in black, white and yellow; `display zoom 2` (or `3`, `1` for none) magnifies the desktop round the pointer.
 
 `terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 
-**`edit FILE`** - a text editor in a window, 76 by 24 characters:
+**`edit FILE`** - a text editor in a window, 76 by 23 characters under a menu bar (File, Edit, Search: F10 or a click opens it, the arrows move in it and between its menus, Enter chooses, Escape closes):
 
 | Key | What it does |
 |---|---|
@@ -132,8 +133,8 @@ Text is UTF-8 everywhere: the terminal and the editor show accented letters, Gre
 | Shift with a move, or a drag | Select; Ctrl+A selects everything, Escape drops the selection |
 | Ctrl+Shift+C, Ctrl+Shift+X, Ctrl+Shift+V | Copy, cut, paste (between windows too) |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
-| Ctrl+F, then Ctrl+N | Find (type, then Ctrl+J or Enter), find the next |
-| Ctrl+L | Go to a line |
+| Ctrl+F, then Ctrl+N | Find (asked in a dialog: type, then Enter or OK), find the next |
+| Ctrl+L | Go to a line (asked in a dialog) |
 | Ctrl+W | Long lines wrapped onto the rows below, or cut at the window's edge |
 | Ctrl+S | Save |
 | Ctrl+Q | Quit (twice, if there are unsaved changes) |
