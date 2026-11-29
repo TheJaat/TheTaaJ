@@ -15,11 +15,6 @@
  * multibyte functions read it (libc/c/musl/locale_impl.h). */
 int __taaj_utf8;
 
-/* UTF-8 for this thread alone, whatever LC_CTYPE says: iconv's, while it
- * converts (musl switches the thread's locale for that; here there is
- * no per-thread locale to switch). */
-_Thread_local int __taaj_utf8_here;
-
 /* "UTF-8" or "utf8", alone or after the dot: C.UTF-8, en_US.utf8. */
 static int utf8_name(const char *name)
 {
@@ -66,7 +61,7 @@ char *setlocale(int part, const char *name)
 /* MB_CUR_MAX (stdlib.h): the most bytes one character takes now. */
 size_t __ctype_get_mb_cur_max(void)
 {
-    return __taaj_utf8 || __taaj_utf8_here ? 4 : 1;
+    return __taaj_utf8 ? 4 : 1;
 }
 
 struct lconv *localeconv(void)

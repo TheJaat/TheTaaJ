@@ -23,7 +23,7 @@
 
 musl's iconv switches the thread's locale to UTF-8 while it converts, so that `mbrtowc` and `wctomb` read and write UTF-8 whatever the program chose. TheTaaJ has one LC_CTYPE for the whole program (J87), and switching that would change it under every other thread.
 
-So `locale.c` has a thread-local `__taaj_utf8_here`, read with the program's setting by `MB_CUR_MAX` and musl's `CURRENT_UTF8`. iconv sets it for its own thread and puts it back. That's three lines in `iconv.c`, listed in `libc/c/musl/UPSTREAM` with the other changes. The rest is unchanged, but for `tre.h` including `musl.h` for `hidden`, and `regerror` taking its messages as they are (`LCTRANS_CUR`: no translations).
+So iconv calls `utf8_mbrtowc.c` and `utf8_wcrtomb.c`, TheTaaJ's own: musl's `mbrtowc.c` and `wcrtomb.c` compiled again under other names, with the locale fixed at UTF-8. It changes no locale, for any thread. (A first version had a thread-local flag for iconv's thread; tcc's AArch64 linker cannot place a thread-local, so the AArch64 TCC test failed.) The change to `iconv.c` is in its two `#define`s, listed in `libc/c/musl/UPSTREAM` with the other changes. The rest is unchanged, but for `tre.h` including `musl.h` for `hidden`, and `regerror` taking its messages as they are (`LCTRANS_CUR`: no translations).
 
 musl's style trips four of clang's warnings (missing braces in the tables; `&` in `|`, `&&` in `||`, an index added to a string); those are off for `musl/` files only, as two were already.
 

@@ -36,16 +36,19 @@ TheTaaJ's changes to musl's files:
                         "fork_impl.h" (TheTaaJ has no fork)
   tre.h                 includes "musl.h", for `hidden`
   nftw.c                without pthread_setcancelstate (TheTaaJ has no
-                        thread cancellation), and a directory opened with
-                        O_RDONLY | O_DIRECTORY (fdopendir's need)
+                        thread cancellation), a directory opened with
+                        O_RDONLY | O_DIRECTORY (fdopendir's need), and ftw's
+                        three-argument function walked with too (__taaj_ftw),
+                        each called with its own type
   ftw.c                 rewritten: musl calls the program's three-argument
                         function through a four-argument pointer, which C
-                        leaves undefined; here a wrapper calls it, found in
-                        a thread-local
-  iconv.c               UTF-8 for its own thread while it converts through
-                        __taaj_utf8_here (locale.c), where musl switches the
-                        thread's locale (CURRENT_LOCALE, UTF8_LOCALE): three
-                        lines
+                        leaves undefined; here it calls __taaj_ftw
+  iconv.c               UTF-8 whatever the locale is, through utf8_mbrtowc.c
+                        and utf8_wcrtomb.c (TheTaaJ's own: musl's mbrtowc.c
+                        and wcrtomb.c again, with UTF-8 fixed), where musl
+                        switches the thread's locale (CURRENT_LOCALE,
+                        UTF8_LOCALE) - no thread-local, which tcc's AArch64
+                        linker cannot place
 
 ftw.h is musl's, without <features.h>.
 libc/include/search.h is musl's include/search.h, its GNU parts always

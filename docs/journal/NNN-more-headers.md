@@ -11,7 +11,7 @@
   - The header uses `__restrict` and the noreturn attribute, so C++ can include it too.
 - **`ftw.h`: `nftw` and `ftw`,** musl's, with two changes (`libc/c/musl/UPSTREAM`):
   - **nftw** loses `pthread_setcancelstate`: TheTaaJ has no thread cancellation. It opens a directory with `O_RDONLY | O_DIRECTORY`, which `fdopendir` asks for.
-  - **ftw is rewritten.** musl's called the program's three-argument function through a four-argument pointer, which C leaves undefined. Here `nftw` calls a four-argument wrapper, which calls the program's function, found in a thread-local: ftw can run on several threads at once, and a callback can call ftw.
+  - **ftw is rewritten.** musl's called the program's three-argument function through a four-argument pointer, which C leaves undefined. Here `nftw.c`'s walk takes the program's three-argument function too (`__taaj_ftw`) and calls each function with its own type. (A first version found the function in a thread-local, through a four-argument wrapper; tcc's AArch64 linker cannot place a thread-local, so the AArch64 TCC test failed.)
 - **`syslog.h`: our own** (`libc/c/syslog.c`):
   - `openlog`, `syslog`, `vsyslog`, `setlogmask` and `closelog`, with `%m` for `strerror(errno)` (its own `%` signs doubled, so they stay text).
   - Each line is one write to the kernel's debug log, which the log service (K136) keeps in `/var/log/system.log`, so two threads' lines never mix. It goes through a new `__taaj_log` in the Rust half.
