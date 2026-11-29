@@ -53,7 +53,7 @@ def numbering(base, theirs):
     found = {}
     theirs_lines = set(theirs.split("\n"))
     for line in set(base.split("\n")):
-        # The line as a pattern: its text as it is, each NNN a number,
+        # The line as a pattern: its text as it is, each 217 a number,
         # each new item's name the same letter and a number.
         pieces, at = [], 0
         for match in sorted([*PLACEHOLDER.finditer(line), *ITEM.finditer(line)], key=lambda m: m.start()):

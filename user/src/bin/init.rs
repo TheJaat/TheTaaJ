@@ -101,8 +101,13 @@ use taaj::{println, Buffer, Error, Handle};
 
 taaj::program!(main);
 
-/// What the shell may ask init to run: programs, not services.
-const RUNNABLE: &[&str] = &["hello", "peek"];
+/// What the shell may ask init to run: programs, not services - and
+/// the terminal and the shell, for another terminal (K?-more-terminals,
+/// the shell's `terminal`). Those are services when init starts them,
+/// with init's handles; started for the shell they get only what the
+/// shell hands down - a window, two channels and the shell's own names,
+/// narrowed - so a shell can start no more than it already has.
+const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell"];
 
 /// Whether this machine's keyboard, if it has a screen, is the PS/2
 /// one the kernel hands init the ports of (the PC's), or a virtio one
@@ -291,13 +296,13 @@ struct Service {
 /// made with TRANSFER (needed to hand it over) and then handed over with
 /// only the rights in the grant - so the service cannot pass it on.
 /// The services on the way from a key to the screen: the keyboard
-/// drivers (PS/2, the serial line, USB and its HID devices), the display
-/// and the shell. They run before busy programs, so that typing stays
+/// drivers (PS/2, the serial line, USB and its HID devices), the display,
+/// the terminal (K115) and the shell. They run before busy programs, so that typing stays
 /// quick however many are running (MaK-WSL/sched's K20, journal entry
 /// 124). It is init's decision, not the kernel's: the kernel only keeps
 /// the priorities it is given. Everything else, and everything the shell
 /// and posix_spawn start, runs at the default.
-const INTERACTIVE: &[&str] = &["kbd", "serial", "usb", "hid", "display", "shell"];
+const INTERACTIVE: &[&str] = &["kbd", "serial", "usb", "hid", "display", "wm", "term", "shell"];
 const INTERACTIVE_PRIORITY: i64 = -5;
 
 /// Gives a service its priority, if it is one of INTERACTIVE. init may:
@@ -400,14 +405,19 @@ fn main() -> i64 {
             // which ones get a driver is this table's choice, not the
             // kernel's. The first of each kind wins.
             let class = (info.class, info.subclass, info.interface);
+            // A virtio disk or card: a transitional one (the legacy ids,
+            // which also speaks the modern interface) or a modern-only
+            // one (K81); their drivers speak both.
             let is_virtio = info.vendor_id == virtio::PCI_VENDOR;
-            let driver = if is_virtio && info.device_id == virtio::PCI_DEVICE_BLOCK && disk.is_none() {
+            let virtio_disk = is_virtio && matches!(info.device_id, virtio::PCI_DEVICE_BLOCK | virtio::modern::PCI_DEVICE_BLOCK);
+            let virtio_card = is_virtio && matches!(info.device_id, virtio::PCI_DEVICE_NETWORK | virtio::modern::PCI_DEVICE_NETWORK);
+            let driver = if virtio_disk && disk.is_none() {
                 Some(("blk", DiskOrCard::Disk))
             } else if class == (ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) && disk.is_none() {
                 Some(("ahci", DiskOrCard::Disk))
             } else if class == (nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) && disk.is_none() {
                 Some(("nvme", DiskOrCard::Disk))
-            } else if is_virtio && info.device_id == virtio::PCI_DEVICE_NETWORK && card.is_none() {
+            } else if virtio_card && card.is_none() {
                 Some(("nic", DiskOrCard::Card))
             } else if e1000::model(info.vendor_id, info.device_id).is_some() && card.is_none() {
                 Some(("e1000", DiskOrCard::Card))
@@ -449,13 +459,14 @@ fn main() -> i64 {
             }
         } else if let Some(mut info) = message.strip_prefix(b"mmio").and_then(MmioDeviceInfo::from_bytes) {
             // Every virtio place with a device comes here (K75): the
-            // kinds this system has a driver for, of the legacy
-            // interface, the first of each (up to INPUTS_MAX inputs).
+            // kinds this system has a driver for, of either interface -
+            // legacy (version 1) or modern (2, K81) - the first of each
+            // (up to INPUTS_MAX inputs).
             let input_slot = inputs.iter().position(Option::is_none);
             let driver = match (info.device, info.version) {
-                (virtio::mmio::DEVICE_BLOCK, 1) if disk.is_none() => Some("blk"),
-                (virtio::mmio::DEVICE_NETWORK, 1) if card.is_none() => Some("nic"),
-                (virtio::mmio::DEVICE_INPUT, 1) if input_slot.is_some() => Some("hid"),
+                (virtio::mmio::DEVICE_BLOCK, 1 | 2) if disk.is_none() => Some("blk"),
+                (virtio::mmio::DEVICE_NETWORK, 1 | 2) if card.is_none() => Some("nic"),
+                (virtio::mmio::DEVICE_INPUT, 1 | 2) if input_slot.is_some() => Some("hid"),
                 _ => None,
             };
             match (driver, count) {
@@ -474,9 +485,9 @@ fn main() -> i64 {
                     }
                     None => println!("[init] no DMA memory for {name}'s device at {:#x}", info.registers),
                 },
-                _ if info.version != 1 => println!(
-                    "[init] no driver for the device at {:#x} (virtio kind {}): the modern interface - no driver speaks it yet",
-                    info.registers, info.device
+                _ if !matches!(info.version, 1 | 2) => println!(
+                    "[init] no driver for the device at {:#x} (virtio kind {}): version {} of the interface, not known here",
+                    info.registers, info.device, info.version
                 ),
                 _ => println!("[init] no driver for the device at {:#x} (virtio kind {})", info.registers, info.device),
             }
@@ -516,10 +527,36 @@ fn main() -> i64 {
     let Ok((display_ping_tx, display_ping_rx)) = taaj::channel_create() else { return 2 };
     let Ok((kbd_ping_tx, kbd_ping_rx)) = taaj::channel_create() else { return 2 };
     // Memory for the text on the screen. It is init's, lent to each
-    // display in turn - so the text outlives a display that is
-    // replaced. Without it (no memory to spare) a display keeps its
-    // text itself, and a new one starts blank.
+    // terminal in turn (K115; to each display before) - so the text
+    // outlives a terminal that is replaced. Without it (no memory to
+    // spare) a terminal keeps its text itself, and a new one starts
+    // blank.
     let screen_text = taaj::memory_create(abi::display::KEPT_SIZE).unwrap_or(0);
+    // The link between the display and the terminal (K115): the
+    // terminal opens its window on it, and passes on to the display what
+    // the shell asks of the screen that is the display's (`display
+    // stall`, `display layout`). init keeps both ends: a new display
+    // takes over the same queue.
+    let Ok((term_link_display, term_link_term)) = taaj::channel_create() else { return 2 };
+    // Between the display and the window manager (K?-window-manager): the
+    // display's reports (the pointer, windows opened and closed), and the
+    // manager's decisions. init keeps all four ends: a new manager, or a
+    // new display, takes over the same queues, and they tell each other
+    // where things are (gui::wm).
+    let Ok((wm_reports_tx, wm_reports_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((wm_decisions_tx, wm_decisions_rx)) = taaj::channel_create() else { return 2 };
+    // The terminal's own channel (K44): where there is a terminal
+    // program, this is the shell's screen - its text, and every
+    // program's it gives the screen to, goes straight to the terminal.
+    // init tells each new terminal what the screen is on it, first.
+    // init keeps both ends: text sent while the terminal was being
+    // replaced waits there for the new one.
+    let Ok((term_text_tx, term_text_rx)) = taaj::channel_create() else { return 2 };
+    // Whose the shell's screen is: the terminal's where it runs (it does
+    // where the display does), the display channel's reader's otherwise -
+    // the serial port's driver, which is keyboard and screen in one.
+    let has_terminal = framebuffer.is_some() && !serial_terminal;
+    let screen = if has_terminal { term_text_tx } else { display_tx };
     let Ok((requests, shell_requests)) = taaj::channel_create() else { return 2 };
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
@@ -596,7 +633,7 @@ fn main() -> i64 {
         Grant { handle: keys_in, rights: RECEIVE },      // 4
         Grant { handle: fb_memory, rights: READ | WRITE },    // 5
         Grant { handle: display_rx, rights: RECEIVE },   // 6
-        Grant { handle: display_tx, rights: SEND | DELEGABLE }, // 7: text to the screen
+        Grant { handle: screen, rights: SEND | DELEGABLE },     // 7: text to the screen (the terminal's, K44)
         Grant { handle: shell_requests, rights: SEND | RECEIVE }, // 8: requests to init
         Grant { handle: system, rights: 0 },             // 9: looking, not touching
         Grant { handle: files_in, rights: RECEIVE },     // 10: requests, for fs
@@ -608,7 +645,9 @@ fn main() -> i64 {
         Grant { handle: disk_info_rx, rights: RECEIVE },  // 14: its description
         Grant { handle: disk_in, rights: RECEIVE },       // 15: requests, for blk
         Grant { handle: disk_out, rights: SEND },         // 16: requests, to blk
-        Grant { handle: 0, rights: 0 },                   // 17: not used since K75 (the interrupt: asked for)
+        // 17: the display's end of its link to the terminal (K115); not
+        // used from K75 (the interrupt: asked for) until then
+        Grant { handle: term_link_display, rights: SEND | RECEIVE },
         Grant { handle: disk_look_in, rights: RECEIVE },  // 18: read-only requests, for blk
         Grant { handle: disk_look_out, rights: SEND },    // 19: read-only requests, to blk
         Grant { handle: files_look_in, rights: RECEIVE }, // 20: read-only requests, for fs
@@ -625,7 +664,9 @@ fn main() -> i64 {
         Grant { handle: card_info_rx, rights: RECEIVE },      // 30: its description
         Grant { handle: card_in, rights: RECEIVE },           // 31: requests, for nic or e1000
         Grant { handle: card_out, rights: SEND },             // 32: requests, to nic or e1000
-        Grant { handle: 0, rights: 0 },                       // 33: not used since K75
+        // 33: the terminal's end of its link to the display (K115); not
+        // used from K75 until then
+        Grant { handle: term_link_term, rights: SEND | RECEIVE },
         Grant { handle: net_in, rights: RECEIVE },            // 34: requests, for net
         Grant { handle: net_out, rights: SEND },              // 35: requests, to net
         Grant { handle: net_names_tx, rights: SEND },         // 36: lookups, from net
@@ -642,7 +683,8 @@ fn main() -> i64 {
         Grant { handle: usb_dma, rights: READ | WRITE },      // 47: its DMA memory
         Grant { handle: usb_info_rx, rights: RECEIVE },       // 48: its description, for usb
         Grant { handle: usb_ping_rx, rights: RECEIVE },       // 49: pings, for usb
-        Grant { handle: 0, rights: 0 },                       // 50: not used since K75
+        // 50: the terminal's text, for it (K44); not used from K75 until then
+        Grant { handle: term_text_rx, rights: RECEIVE },
         Grant { handle: tmp_in, rights: RECEIVE },            // 51: requests, for tmp
         Grant { handle: tmp_out, rights: SEND | DELEGABLE },  // 52: requests, to tmp
         Grant { handle: tmp_look_in, rights: RECEIVE },       // 53: read-only requests, for tmp
@@ -654,6 +696,10 @@ fn main() -> i64 {
         Grant { handle: trace_symbols, rights: READ },        // 59: the kernel's symbols (K140), by name
         Grant { handle: proc_in, rights: RECEIVE },           // 60: requests, for proc
         Grant { handle: proc_out, rights: SEND | DELEGABLE }, // 61: requests, to proc
+        Grant { handle: wm_reports_tx, rights: SEND },        // 62: reports, from the display to the window manager
+        Grant { handle: wm_reports_rx, rights: RECEIVE },     // 63: reports, for the window manager
+        Grant { handle: wm_decisions_tx, rights: SEND },      // 64: decisions, from the window manager
+        Grant { handle: wm_decisions_rx, rights: RECEIVE },   // 65: decisions, for the display
     ];
     // Only the shell's screen and the files (the disk's, /tmp's, /dev's
     // and /proc's) can be copied and passed on.
@@ -758,9 +804,9 @@ fn main() -> i64 {
         Service {
             name: "display",
             // The screen, its messages, pings, the drivers' keys, the
-            // shell's keys, the windows to open - and the terminal's
-            // text, kept, if there was memory for it.
-            grants: if screen_text != 0 { &[5, 6, 22, 4, 41, 42, 24] } else { &[5, 6, 22, 4, 41, 42] },
+            // windows to open, the link to the terminal (K115), and the
+            // window manager's two channels (K?-window-manager).
+            grants: &[5, 6, 22, 4, 42, 17, 62, 65],
             process: 0,
             restarts: [0; MAX_RESTARTS],
             restart_count: 0,
@@ -768,6 +814,35 @@ fn main() -> i64 {
             // the display's messages: a window server would take them.
             given_up: framebuffer.is_none() || serial_terminal,
             watch: display_watch,
+        },
+        // The window manager (K?-window-manager): what the pointer does to
+        // the windows. Where there is a display. Watched by its ending
+        // only, as the terminal: a manager that hangs leaves the pointer
+        // still, and the keys and the screen working.
+        Service {
+            name: "wm",
+            grants: &[63, 64],
+            process: 0,
+            restarts: [0; MAX_RESTARTS],
+            restart_count: 0,
+            given_up: framebuffer.is_none() || serial_terminal,
+            watch: None,
+        },
+        // The terminal (K115): the text console, in a window of its own.
+        // Started after the display (it asks the display for its window)
+        // and before the shell (whose text it shows). Watched by its
+        // ending only: it answers no requests, and pings on its link
+        // would wait behind the text.
+        Service {
+            name: "term",
+            // The link, the shell's keys, its own channel (K44) - and its
+            // text, kept, if there was memory for it.
+            grants: if screen_text != 0 { &[33, 41, 50, 24] } else { &[33, 41, 50] },
+            process: 0,
+            restarts: [0; MAX_RESTARTS],
+            restart_count: 0,
+            given_up: !has_terminal,
+            watch: None,
         },
         Service { name: "fs", grants: &[10, 20, 27], process: 0, restarts: [0; MAX_RESTARTS], restart_count: 0, given_up: false, watch: fs_watch },
         // /tmp: the fs program, given no registry and so no disk - its
@@ -904,18 +979,25 @@ fn main() -> i64 {
         // tmp is the fs program, under another name.
         let program = if service.name == "tmp" { "fs" } else { service.name };
         let process = start(launcher, program, &list[..service.grants.len()], 0)?;
-        // Each new display needs to be told what it is drawing on.
-        if let (Some(fb), "display") = (framebuffer, service.name) {
+        // Each new display, and each new terminal (K115), needs to be
+        // told what it is drawing on, each on its own channel.
+        let told = match service.name {
+            "display" => Some(display_tx),
+            "term" => Some(term_text_tx),
+            _ => None,
+        };
+        if let (Some(fb), Some(channel)) = (framebuffer, told) {
             let mut info = [0u8; 1 + FramebufferInfo::SIZE];
             info[0] = abi::display::INFO;
             info[1..].copy_from_slice(&fb.to_bytes());
             // The queue may be full of text nobody showed - that is how
-            // a display that stopped looks from here. The new one
-            // throws text away until its info comes, so there is room
+            // a display or a terminal that stopped looks from here. The
+            // new one takes text in until its info comes (a display
+            // throws it away, a terminal keeps some), so there is room
             // as soon as it has run.
             let started = taaj::ticks();
             loop {
-                match taaj::send(display_tx, &info, &[]) {
+                match taaj::send(channel, &info, &[]) {
                     Err(Error::QueueFull) if taaj::ticks() - started < 200 => taaj::yield_now(),
                     sent => break sent?,
                 }
@@ -1343,10 +1425,20 @@ fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Optio
 fn shut_down(services: &mut [Service], action: u8, power: Handle, files_look: Handle, [disk_driver, card_driver]: [&str; 2]) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
     println!("[init] {what}: stopping the services");
+    // The terminal first (K115): it only passes keys to the shell and
+    // shows its text, and without the display - stopped near the end -
+    // it would wait for a window that never comes.
+    if let Some(term) = services.iter_mut().find(|s| s.name == "term" && !s.given_up) {
+        let _ = taaj::kill(term.process);
+        let ended = matches!(taaj::object_wait_until(&[term.process], taaj::ticks() + 200), Ok(Some(_)));
+        let _ = taaj::close(term.process);
+        term.given_up = true;
+        println!("[init] stopped term{}", if ended { "" } else { " (it did not end within 2 s)" });
+    }
     // usb stops with the keyboards - unless it is the disk's driver,
     // which waits for fs.
     let usb = if disk_driver == "usb" { "" } else { "usb" };
-    let order = ["shell", "hid", usb, "kbd", "serial", "net", card_driver, "logd", "proc", "dev", "tmp", "fs", disk_driver, "display", "registry"];
+    let order = ["shell", "hid", usb, "kbd", "serial", "net", card_driver, "logd", "proc", "dev", "tmp", "fs", disk_driver, "wm", "display", "registry"];
     for name in order {
         let Some(service) = services.iter_mut().find(|s| s.name == name && !s.given_up) else { continue };
         let between = name != "fs" || between_requests(files_look);
