@@ -238,15 +238,19 @@ LIBM         = __math_oflow __math_uflow __math_xflow __math_invalid __math_divz
                __sin __cos __tan sin cos tan asin acos atan atan2 __expo2 expm1 exp_data exp exp2 sinh cosh tanh \
                log_data log log2_data log2 log10 log1p pow_data pow cbrt asinh acosh atanh fma floats \
                erf lgamma lgamma_r tgamma remquo sincos exp10 scalb j0 j1 jn signgam nexttoward nexttowardf fmaf
-# The long double functions (J34), musl's: on the PC, all of them, for
-# the x87's 80-bit long double; on AArch64, only what the Rust half's
-# support library does not already give for its 128-bit one.
+# The long double functions (J34), musl's, on both CPUs: the x87's 80-bit
+# long double on the PC, IEEE's 128-bit one on AArch64 - musl computes
+# some of those in double (its FIXMEs). Until J86 AArch64 had only a few:
+# the Rust half's support library was thought to give the rest, and does
+# not (LIBC_RUST_PRIVATE hides what it has of them), so a C program
+# calling logl there did not link. libc-test did not see it: its long
+# double tables are the x87's, and its AArch64 tests call nothing.
 LIBM_LD_X86  = __rem_pio2l __sinl __cosl __tanl __polevll __invtrigl __math_invalidl sqrt_data sqrtl truncl tgammal \
                tanl tanhl sinl sinhl sincosl scalblnl roundl rintl remquol remainderl powl exp10l nexttowardl nextafterl \
                nearbyintl modfl lroundl lrintl logl logbl log2l log1pl log10l llroundl llrintl lgammal ilogbl hypotl \
                frexpl fmodl fminl fmaxl fmal floorl fdiml expm1l expl exp2l erfl cosl coshl ceill cbrtl atanl atanhl \
                atan2l asinl asinhl acosl acoshl
-LIBM_LD_A64  = __rem_pio2l __sinl __cosl __polevll sincosl exp10l lgammal
+LIBM_LD_A64  = $(LIBM_LD_X86)
 # The Rust half is built for targets without floating-point registers,
 # and its support library's floating-point helpers (__multf3 and the
 # like, for AArch64's 128-bit long double) and the few maths functions
