@@ -21,7 +21,7 @@ call in turn, all from musl's src/math:
 and the four tables' headers (exp_data.h, log_data.h, log2_data.h,
 pow_data.h).
 
-And since J34 (journal entry NNN), from the same release:
+And since J34 (journal entry 201), from the same release:
 
   erf lgamma lgamma_r tgamma remquo sincos exp10 scalb j0 j1 jn signgam
   nexttoward nexttowardf fmaf                              (both CPUs)
