@@ -1,6 +1,6 @@
 # Channels counted while the log is being written
 
-*Journal entry #NNN · a step, MaK-WSL/sched's K?-ps-channels. The boot tests type `ps` before running any program and again after the last, and fail if the processes, threads or channels differ - something a program forgot. Once in ten `aarch64-keys-test`s or so they did differ, by two channels (K75's entry, bug 6). Entry 173 made the test print both `ps` tables when that happens; tonight it happened three times, and the tables said what it is.*
+*Journal entry #179 · a step, MaK-WSL/sched's K?-ps-channels. The boot tests type `ps` before running any program and again after the last, and fail if the processes, threads or channels differ - something a program forgot. Once in ten `aarch64-keys-test`s or so they did differ, by two channels (K75's entry, bug 6). Entry 173 made the test print both `ps` tables when that happens; tonight it happened three times, and the tables said what it is.*
 
 ## Why
 
