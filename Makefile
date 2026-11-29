@@ -2338,7 +2338,7 @@ endif
 # libc/programs/name.cpp); it is then build/cxx/x86_64/bin/name.
 CXX_X86_DIR   = $(BUILD_DIR)/cxx/x86_64
 CXX_A64_DIR   = $(BUILD_DIR)/cxx/aarch64
-CXX_PROGRAMS  = cxxhello cxxlib
+CXX_PROGRAMS  = cxxhello cxxlib cxxfs
 CXX64_LOG     = $(BUILD_DIR)/cxx64.log
 CXX_A64_LOG   = $(BUILD_DIR)/aarch64/cxx.log
 CXX_SOURCES  := $(shell find ports/llvm/libcxx ports/llvm/libcxxabi ports/llvm/libunwind $(LIBC_DIR)/include -type f 2>/dev/null) \

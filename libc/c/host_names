@@ -24,6 +24,8 @@ printf taaj_printf
 perror taaj_perror
 fseek taaj_fseek
 ftell taaj_ftell
+fseeko taaj_fseeko
+ftello taaj_ftello
 rewind taaj_rewind
 feof taaj_feof
 ferror taaj_ferror

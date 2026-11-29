@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,4 +178,127 @@ int fwide(FILE *stream, int mode)
 {
     (void)stream;
     return mode;
+}
+
+/* Wide strings in order (J40): in the C locale, TheTaaJ's only one, the
+ * order of their characters' numbers - wcscmp's. wcsxfrm's form of a
+ * string is then the string itself. */
+int wcscoll(const wchar_t *a, const wchar_t *b)
+{
+    return wcscmp(a, b);
+}
+
+size_t wcsxfrm(wchar_t *to, const wchar_t *from, size_t size)
+{
+    size_t length = wcslen(from);
+    if (length < size)
+        wmemcpy(to, from, length + 1);
+    return length;
+}
+
+/* The wide printf family (J40): the format made UTF-8, printed by the
+ * narrow printf (which knows %lc and %ls), and the text made wide again.
+ * A width or precision counts bytes, as the narrow printf's do: the same
+ * as characters for ASCII text. */
+static char *narrow_format(const wchar_t *format)
+{
+    mbstate_t state = {0};
+    const wchar_t *from = format;
+    size_t length = wcsrtombs(NULL, &from, 0, &state);
+    if (length == (size_t)-1)
+        return NULL;
+    char *text = malloc(length + 1);
+    if (text == NULL)
+        return NULL;
+    from = format;
+    memset(&state, 0, sizeof state);
+    wcsrtombs(text, &from, length + 1, &state);
+    return text;
+}
+
+/* Printed narrow, into a new block; its length, or -1. */
+static int print_narrow(char **text, const wchar_t *format, va_list arguments)
+{
+    char *narrow = narrow_format(format);
+    if (narrow == NULL)
+        return -1;
+    int length = vasprintf(text, narrow, arguments);
+    free(narrow);
+    return length;
+}
+
+int vswprintf(wchar_t *to, size_t size, const wchar_t *format, va_list arguments)
+{
+    char *text;
+    if (print_narrow(&text, format, arguments) < 0)
+        return -1;
+    mbstate_t state = {0};
+    const char *from = text;
+    size_t count = mbsrtowcs(NULL, &from, 0, &state);
+    if (count == (size_t)-1) {
+        free(text);
+        return -1;
+    }
+    if (size == 0) {
+        free(text);
+        errno = EOVERFLOW;
+        return -1;
+    }
+    /* As much as fits, ended; and -1 if that was not all of it (unlike
+     * snprintf, swprintf says no count for what did not fit). */
+    from = text;
+    memset(&state, 0, sizeof state);
+    size_t made = mbsrtowcs(to, &from, size - 1, &state);
+    to[made == (size_t)-1 ? 0 : made] = 0;
+    free(text);
+    if (count >= size) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    return (int)count;
+}
+
+int swprintf(wchar_t *to, size_t size, const wchar_t *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    int count = vswprintf(to, size, format, arguments);
+    va_end(arguments);
+    return count;
+}
+
+int vfwprintf(FILE *stream, const wchar_t *format, va_list arguments)
+{
+    char *text;
+    int length = print_narrow(&text, format, arguments);
+    if (length < 0)
+        return -1;
+    /* What was printed, in characters. */
+    size_t count = mbstowcs(NULL, text, 0);
+    int failed = fwrite(text, 1, (size_t)length, stream) != (size_t)length;
+    free(text);
+    return failed || count == (size_t)-1 ? -1 : (int)count;
+}
+
+int fwprintf(FILE *stream, const wchar_t *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    int count = vfwprintf(stream, format, arguments);
+    va_end(arguments);
+    return count;
+}
+
+int vwprintf(const wchar_t *format, va_list arguments)
+{
+    return vfwprintf(stdout, format, arguments);
+}
+
+int wprintf(const wchar_t *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    int count = vfwprintf(stdout, format, arguments);
+    va_end(arguments);
+    return count;
 }

@@ -933,6 +933,18 @@ long ftell(FILE *stream)
     LOCKED(stream, ftell_unlocked(stream));
 }
 
+/* fseek and ftell with an off_t (J40: libc++'s fstream uses them). An
+ * off_t is a long on TheTaaJ, so they are the same. */
+int fseeko(FILE *stream, long offset, int whence)
+{
+    return fseek(stream, offset, whence);
+}
+
+long ftello(FILE *stream)
+{
+    return ftell(stream);
+}
+
 int feof(FILE *stream)
 {
     LOCKED(stream, feof_unlocked(stream));
