@@ -283,17 +283,19 @@ impl Dma {
     }
 
     /// Volatile, every access: the controller reads and writes this
-    /// memory behind the compiler's back.
+    /// memory behind the compiler's back. Little-endian, as xHCI's
+    /// rings, contexts and tables all are: on a big-endian CPU each word
+    /// is swapped (K163).
     pub fn write32(&mut self, offset: usize, value: u32) {
         assert!(offset + 4 <= self.size && offset.is_multiple_of(4));
         // SAFETY: inside the mapping (checked above), aligned, ours.
-        unsafe { self.base.add(offset).cast::<u32>().write_volatile(value) }
+        unsafe { self.base.add(offset).cast::<u32>().write_volatile(value.to_le()) }
     }
 
     pub fn read32(&self, offset: usize) -> u32 {
         assert!(offset + 4 <= self.size && offset.is_multiple_of(4));
         // SAFETY: as in `write32`.
-        unsafe { self.base.add(offset).cast::<u32>().read_volatile() }
+        u32::from_le(unsafe { self.base.add(offset).cast::<u32>().read_volatile() })
     }
 
     pub fn write64(&mut self, offset: usize, value: u64) {
