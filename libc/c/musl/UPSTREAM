@@ -1,5 +1,5 @@
 Some of musl's C library, as it is upstream, for what TheTaaJ's libc did
-not have (J86, journal entry NNN): searching (search.h), the random and
+not have (J86, journal entry 204): searching (search.h), the random and
 rand48 number generators, strptime, and four string functions.
 
   from     https://musl.libc.org

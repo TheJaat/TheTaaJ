@@ -279,7 +279,7 @@ struct zone_type {
 };
 
 /* The zone TZ says now, read again whenever TZ has changed - behind a
- * lock of one int, spun on: localtime, mktime and strftime look a time up
+ * lock (zone_mutex, below): localtime, mktime and strftime look a time up
  * in it while they hold it. */
 static struct {
     char text[256];

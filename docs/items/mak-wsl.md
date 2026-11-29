@@ -40,7 +40,7 @@
 | K21 | CPU time per process in `ps` | S | **Done (entry 114)**: the kernel counts each process's CPU time at every switch and tick (`clock::PROCESS_CPU`, one more word in `ProcessEntry`); `ps` has a CPU column; libc's `clock()` and `CLOCK_PROCESS_CPUTIME_ID` give it |
 | K190 | A child takes its parent's `nice` - through `posix_spawn` and the shell, as the memory limit travels with the program file (entry 096) - instead of always starting at 0 | S | **Done (entry 130)**: MEMORY_CREATE records its maker's priority, SPAWN_IMAGE gives it to the child, clamped to the child's ceiling (so the shell's -5 is not passed on) |
 | K191 | More POSIX timers: several per process (`timer_create` makes one now), SIGEV_THREAD and SIGEV_NONE, `timer_getoverrun` counting; fine timeouts for futexes and OBJECT_WAIT_UNTIL (`pthread_cond_timedwait`, `poll`), which still wait to the tick | M | After K24 (entry 128) |
-| K192 | **Waking a thread on another CPU is slower under KVM** since the one-shot timers: two CPUs' wake-to-run median 46-109 us against 4 on `main`; not under TCG. Find why (the host waking a halted vCPU; halt polling; the APIC timer's mode) | S | Found in entry 128, bug 5 |
+| K192 | **Waking a thread on another CPU is slower under KVM** since the one-shot timers: two CPUs' wake-to-run median 46-109 us against 4 on `main`; not under TCG. Find why (the host waking a halted vCPU; halt polling; the APIC timer's mode) | S | Found in entry 128, bug 5; measured (entry 181): not the halt - idle polling did not help; crossing CPUs costs 25-56 us here before K24 too; the two-CPU change is likely where the wake runs |
 | K193 | **A lock per CPU's run queue** instead of one for all (K68's other half): a switch takes only its CPU's lock, a thread moving between CPUs takes two, in order; rule 1 of threads.rs (the lock held across a switch) rewritten for it | M | **Done (entry 153)**: a lock per CPU, a settings lock per thread, the table lock off the switch path; "peek, then lock one" (the user's choice): FIFO across queues stays exact; rule 1 is a `leaving` flag per thread. Yield on 2 and 4 CPUs about half of `main`'s. Left: K194, K195, K101's other half |
 | K194 | **Wake-ups without the directory lock**: `WaitQueue` and the sleeper sets name threads by number, so each wake-up looks the thread up under the policy's one directory lock (short, but shared by every CPU). Holding the records instead removes the last lock every CPU takes | S | After K193 (entry 153) |
 | K195 | **The join counter per CPU**: every queueing CPU adds to one atomic (FIFO order across queues, entry 153): one cache line all CPUs write. A per-CPU clock reading (TSC, CNTVCT) compared across CPUs would do, if they are in step | S | After K193; measure first, with more than 4 CPUs |
@@ -55,7 +55,7 @@ K27 (the IOMMU) is in Era 15. Era 18 (Security: hardening, trust and people) has
 | # | Item | Size | Notes |
 |---|---|---|---|
 | K25 | **ASLR**: random program, stack and mmap addresses (after J2) | M | |
-| K26 | Stack protector and stack probes in C programs | S | **Done (entry NNN)**: done in the `libc` lane (docs/lanes.md), from TheJat-WSL |
+| K26 | Stack protector and stack probes in C programs | S | **Done (entry 211)**: done in the `libc` lane (docs/lanes.md), from TheJat-WSL |
 | K28 | Only a chosen program may switch the machine off (not anyone with init's channel) | S | |
 | K29 | A random TCP initial sequence number (after J2) | S | |
 
@@ -90,11 +90,11 @@ Era 19 (Desktop: applications people can use daily) builds on these, and points 
 | # | Item | Size | Notes |
 |---|---|---|---|
 | K39 | The screen at the real PC's native resolution (UEFI GOP and VESA modes chosen well) | S | |
-| K40 | Windows: resize, minimise, a task bar | M | |
-| K41 | Copy and paste between windows | S | Waits for something to select text in - the editor's selection (J49) or the terminal's - to copy from |
+| K40 | Windows: resize, minimise, a task bar | M | **Done (entries 213 and 220)**: minimise and a task bar in the band (213), resize by a window's corner (220) |
+| K41 | Copy and paste between windows | S | **Done (entry 178)**, with K120 |
 | K42 | Key up/down and lone Shift/Control reach windows | S | **Done (entry 151)**: every key, down and up, to the window with the focus as `Event::KeyCode` (Linux's key codes, modifiers held), from all three keyboard drivers through the one decoder; the bytes unchanged. Left: the rest of K116 (repeat, a layout in user space, the terminal translating) |
 | K43 | A font with more than ASCII (UTF-8 drawn, not '?') | M | |
-| K44 | The terminal as its own program; pseudo-terminals | M | |
+| K44 | The terminal as its own program; pseudo-terminals | M | **Done (entry 176)**, its first part, with K115 (the terminal a program of its own): the terminal's own channel, its size (`stty size`). Left: the line discipline (K?-line-discipline), more than one terminal (K?-more-terminals) |
 | K45 | Job control: process groups, Ctrl+Z, `fg`, `bg`, SIGTSTP/SIGCONT | M | |
 | K46 | Scroll wheel, more mouse buttons, pointer acceleration | S | **Wheel and buttons done (entry 152)**: the PS/2 mouse asked for its wheel (ID 4: wheel and five buttons), virtio and USB wheels and side buttons read; `Event::Wheel` to the window under the pointer. Left: acceleration - first the PC's GUI test on an absolute tablet (it checks exact pixels after relative moves) |
 
