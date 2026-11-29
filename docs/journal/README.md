@@ -231,6 +231,11 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 221 | [The shell's words: braces, ${NAME?word}, and set -u (TheJat-WSL/libc, merged after its night test)](221-shell-words.md) | written | `8cc5c813` |
 | 222 | [What tcc can compile: time.c's lock, clib's complex numbers (TheJat-WSL/libc, merged after its night test)](222-tcc-compat.md) | written | `293749ee` |
 | 223 | [tcc builds the C library again (TheJat-WSL/libc, merged after its night test)](223-tcc-builds-libc.md) | written | `9a217bce` (TheKernel `ff93d2c`) |
+| 224 | [The night of 2026-11-29, continued: the network, and what the TCC tests found (TheJat-WSL/ci, merged after its night test)](224-night-2026-11-29c.md) | written | `59987732` |
+| 225 | [libc++'s headers kept: LLVM compiled again only for a real change (TheJat-WSL/ci, merged after its night test)](225-cxx-headers-kept.md) | written | `19de108b` |
+| 226 | [Group commits: the requests waiting together, on the disk together (TheJat-WSL/ci, merged after its night test)](226-group-commits.md) | written | `f3879289` (TheKernel `4a76251`) |
+| 227 | [A faster pointer and the screen at its own size: pointer acceleration, display accel (K46); the loaders take the screen's own size from its EDID (K39); a screen of 2560x1440 or more drawn at half its size, each pixel a 2x2 square (K124) (MaK-WSL/desktop)](227-pointer-and-screen.md) | written | `17088d47` (TheKernel `a9d4232`) |
+| 228 | [The editor grows up, and text beyond ASCII: undo and redo, selection, cut, copy and paste, find, go to line, line wrap (J49); the terminal and the editor draw UTF-8 - accents, Greek, Cyrillic, Hebrew, symbols - with a TrueType rasteriser of our own and DejaVu subsets, tried in turn (K43, K117's first part) (MaK-WSL/desktop)](228-editor-and-text.md) | written | `448c1714` (TheKernel `8065583`) |
 
 ## How to run what the entries describe
 

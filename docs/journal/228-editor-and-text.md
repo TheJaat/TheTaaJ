@@ -1,6 +1,6 @@
 # The editor grows up, and text beyond ASCII
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's group B of 2026-11-29: J49 (the editor: undo, selection, copy and paste, search, go to line, line wrap), K43 (characters beyond ASCII drawn, not '?') and K117's first part (a TrueType rasteriser of our own, fonts tried in turn), written on MaK-WSL.*
+*Journal entry #228 · a step, MaK-WSL/desktop's group B of 2026-11-29: J49 (the editor: undo, selection, copy and paste, search, go to line, line wrap), K43 (characters beyond ASCII drawn, not '?') and K117's first part (a TrueType rasteriser of our own, fonts tried in turn), written on MaK-WSL.*
 
 ## Why
 
@@ -37,7 +37,7 @@
 
 - **Host**: `gui` (undo and redo, words joined, the saved text known; Shift and the arrows, a drag, a Shift-click, typing over, select all, cut, paste; find round to the start, Ctrl+N, the question edited and dropped; go to line; wrapping - rows, Up and Down, a click, the view following; the glyphs placed on the bitmap font's baseline, the second font, the box), `ttf` (the fonts read, characters to glyphs in both, a monospaced font's widths, an 'l' and an 'o' at size, a composite, sizes, exact areas, curves, broken fonts), `console` (characters whole, broken UTF-8 as U+FFFD, a kept grid's cells checked), `gfx` (colours mixed in proportion in any format, a glyph laid on a surface, cut at its edges).
 - **`edit64-test`, `aarch64-edit-test`**: a fifth window, a file of three lines whose first is beyond ASCII: Shift+End selects its 20 characters, copied (26 bytes of UTF-8), pasted at the second line's start, undone, done again; "third" found on line 3; line 1, wrapped; line 3 selected and cut (Ctrl+Shift+X); saved - and on the host the file read back is exactly the first line, it pasted before the second, and an empty third. Then `cat` of the file in the terminal: it loads its fonts and draws.
-- `make test64` (stacked on group A, entry NNN's): passed but `big64-test` (bug 3), `boot64-test` (bug 4) and `gdb64-test` (gdb's session timed out under the load, as in entry 220). With the fonts made subsets, `make test64-again`: the three passed; and, as the fonts are in what the terminal and the editor draw, `edit64-test`, `aarch64-edit-test`, `screen64-test` and `boot64-uefi-test` again - all passed, the last at the second go (its first typed `with filles`, a key repeated: K?-repeat-under-load).
+- `make test64` (stacked on group A, entry 228's): passed but `big64-test` (bug 3), `boot64-test` (bug 4) and `gdb64-test` (gdb's session timed out under the load, as in entry 220). With the fonts made subsets, `make test64-again`: the three passed; and, as the fonts are in what the terminal and the editor draw, `edit64-test`, `aarch64-edit-test`, `screen64-test` and `boot64-uefi-test` again - all passed, the last at the second go (its first typed `with filles`, a key repeated: K?-repeat-under-load).
 
 ## What is still missing
 

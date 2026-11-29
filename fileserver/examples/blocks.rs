@@ -91,6 +91,36 @@ fn main() {
         let _ = s.truncate(&name, 0);
         ok(s.write(&name, 0, &kib), "write");
     });
+    // Group commits (J71): eight programs making a file each at once.
+    // Each sends TRUNCATE, waits for its answer, then WRITE, so fs finds
+    // the eight TRUNCATEs waiting together, answers them as one group,
+    // then the eight WRITEs: two commits for eight files, not sixteen.
+    ok(store.make_directory("together"), "mkdir together");
+    measure(&mut store, &counts, "A new file of 1 KiB, 8 programs at once (TRUNCATE, then WRITE: each 8 answered as one group), per file", 200, |s, n| {
+        if n % 8 == 0 {
+            for step in 0..2 {
+                s.hold();
+                for k in n..n + 8 {
+                    let name = format!("together/f{k:03}");
+                    if step == 0 {
+                        let _ = s.truncate(&name, 0);
+                    } else {
+                        ok(s.write(&name, 0, &kib), "write");
+                    }
+                }
+                ok(s.commit_held(), "commit");
+            }
+        }
+    });
+    measure(&mut store, &counts, "A file of 1 KiB removed, 8 programs at once (one group), per file", 200, |s, n| {
+        if n % 8 == 0 {
+            s.hold();
+            for k in n..n + 8 {
+                ok(s.remove(&format!("together/f{k:03}")), "remove");
+            }
+            ok(s.commit_held(), "commit");
+        }
+    });
     measure(&mut store, &counts, "1 KiB written over the start of a file of 1 KiB", 200, |s, n| {
         ok(s.write(&format!("small/f{n:03}"), 0, &kib[..512]), "overwrite");
     });
