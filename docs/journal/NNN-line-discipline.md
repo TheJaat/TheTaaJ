@@ -34,6 +34,7 @@ An editor in the terminal, `less`, a game, a password prompt that does not echo:
 - With READ: `boot64-test` passed; `aarch64-keys-test` failed (bug 2).
 - With bug 2 fixed: `aarch64-keys-test` passed - `unseen` on its own line after the stall, `raw: 61 | 09 | 0a`.
 - `make test64`, with main (entries 188-189) merged in: passed but `gdb64-test` - new on main (K198, entry 184), and gdb was not installed on this machine; with gdb installed, `make test64-again`: passed.
+- Main moved again (to entry 197, the Makefile among its changes: rule 15), merged in, `make test64` again: passed whole.
 
 ## What is still missing
 
