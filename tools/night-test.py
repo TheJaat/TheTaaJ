@@ -290,10 +290,13 @@ def prepare(branch, base_taaj, base_kernel):
         if [c for c in conflicts if c != "kernel"]:
             git("merge", "--abort", check=False)
             raise RuntimeError(f"does not merge with {base_taaj[:10]}: {' '.join(conflicts)}")
-    if not kernel and merged.returncode != 0:
-        # No TheKernel branch of its own, and the base moved the pointer:
-        # the base's.
-        kernel = git("ls-tree", base_taaj, "kernel").split()[2]
+    if not kernel:
+        # No TheKernel branch of its own: the pointer of the tree being
+        # tested - the base's, if the merge stopped at it; else the merged
+        # commit's, which a clean merge moves too (2026-11-29: night-7,
+        # whose own pointer was an older TheKernel main, was tested on that
+        # one, and merge-item refused the kernel it found checked out).
+        kernel = git("ls-tree", base_taaj if merged.returncode != 0 else "HEAD", "kernel").split()[2]
     if kernel:
         git("checkout", "-q", kernel, cwd=KERNEL)
         git("add", "kernel")
@@ -617,6 +620,11 @@ def merge_now(branch, main_tested):
                 return False, "main moved and does not merge in by itself: " + done.stdout.strip()[-200:]
             if run("git", "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0:
                 git("commit", "-q", "--no-edit")
+            if not kernel_branch:
+                # main's pointer, which that merge may have moved: checked
+                # out, or merge-item.py finds `kernel` changed and merges
+                # nothing (2026-11-29: night-7, twice).
+                git("submodule", "update", "-q", "kernel")
             if kernel_branch:
                 run("git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=KERNEL, check=False)
             run("git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}", check=False)
