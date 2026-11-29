@@ -242,6 +242,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 232 | [Byte order: every device's structures little-endian, and a big-endian CPU to prove it (TheJat-WSL/ci, merged after its night test)](232-byte-order.md) | written | `4a953430` (TheKernel `8f86b59`) |
 | 233 | [Change notification: a channel that is told what changed (TheJat-WSL/ci, merged after its night test)](233-watch.md) | written | `99e19805` (TheKernel `fba6d23`) |
 | 234 | [The everyday tools: grep, find, diff, sort, head, tail; cp -r, rm -r (TheJat-WSL/ci, merged after its night test)](234-tools.md) | written | `f05fdfc1` (TheKernel `26270ef`) |
+| 235 | [A virtio GPU for a screen: the gpu driver makes a 2D resource in its DMA memory and shows it on the scanout, as the framebuffer of a machine whose firmware gives none; the display tells it what changed, flushed and fenced at the host's pace (K123) (MaK-WSL/desktop)](235-virtio-gpu.md) | written | `4519b448` (TheKernel `6c0e373`) |
 
 ## How to run what the entries describe
 

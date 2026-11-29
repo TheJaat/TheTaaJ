@@ -1,6 +1,6 @@
 # A virtio GPU for a screen
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's group E of 2026-11-29: K123 (virtio-gpu: 2D, scanout and pacing; the compositor using it where it is there), written on MaK-WSL.*
+*Journal entry #235 · a step, MaK-WSL/desktop's group E of 2026-11-29: K123 (virtio-gpu: 2D, scanout and pacing; the compositor using it where it is there), written on MaK-WSL.*
 
 ## Why
 
