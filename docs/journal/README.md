@@ -192,6 +192,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 182 | [The night of 2026-11-29 (TheJat-WSL/ci, merged after its night test)](182-night-2026-11-29.md) | written | `c791e821` |
 | 183 | [The seventh night: five branches merged, and logd's writes caught by a leak check (TheJat-WSL/ci, merged after its night test)](183-night-7.md) | written | `9fcc742a` |
 | 184 | [A gdb stub: gdb debugging the kernel through a serial line (TheJat-WSL/ci, merged after its night test)](184-gdb-stub.md) | written | `6ed5bcb2` (TheKernel `1e284ea`) |
+| 185 | [SMEP, SMAP and PAN: the kernel cannot run or touch a program's memory by mistake (TheJat-WSL/ci, merged after its night test)](185-smep-smap-pan.md) | written | `c9776a21` (TheKernel `751ca7a`) |
 
 ## How to run what the entries describe
 

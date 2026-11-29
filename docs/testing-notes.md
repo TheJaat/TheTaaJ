@@ -5408,3 +5408,16 @@ Automated: `aarch64-keys-test`, `boot64-test` (part of `make test64`).
 | A `gdb-stub` kernel in QEMU with `-serial tcp:127.0.0.1:1234,server=on,wait=off` as the second serial port; `gdb kernel64 -ex 'target remote :1234'` | Stopped in `wait_at_boot`; `bt`, `break`, `continue`, `detach` |
 
 Automated: `make gdb64-test` (part of `make test64`).
+
+---
+
+## 185 · SMEP, SMAP and PAN: the kernel cannot run or touch a program's memory by mistake
+
+[The entry](journal/185-smep-smap-pan.md)
+
+| Do | You should see |
+|---|---|
+| `make run64` on a CPU with SMEP and SMAP (QEMU `-cpu max`; an Intel CPU from Broadwell, 2014, or an AMD one from Zen, 2017, on) | `[memory] SMEP and SMAP on: ...` |
+| `make fault64-smep-test fault64-smap-test` | `fault-smep: ok (kernel instruction fetch at 0x1000000000: protection violation)`, and `fault-smap`'s read |
+
+Automated: `make protect64-test`, `make fault64-smep-test`, `make fault64-smap-test` (all part of `make test64`).
