@@ -1,6 +1,6 @@
 # virtio's modern interface
 
-*Journal entry #NNN · a step, MaK-WSL/devices' K81. Every virtio driver here spoke the legacy interface (virtio 0.9.5) only: I/O ports on a PCI bus, version 1 of the memory-mapped places. QEMU's devices speak both by default ("transitional"), so that was enough - until a device has its legacy half switched off, as some hypervisors' do and as virtio-gpu (`desktop`'s K123) always does. Now the disk, network card and input drivers speak the modern one (virtio 1.x) too, on both transports.*
+*Journal entry #180 · a step, MaK-WSL/devices' K81. Every virtio driver here spoke the legacy interface (virtio 0.9.5) only: I/O ports on a PCI bus, version 1 of the memory-mapped places. QEMU's devices speak both by default ("transitional"), so that was enough - until a device has its legacy half switched off, as some hypervisors' do and as virtio-gpu (`desktop`'s K123) always does. Now the disk, network card and input drivers speak the modern one (virtio 1.x) too, on both transports.*
 
 ## Why
 
