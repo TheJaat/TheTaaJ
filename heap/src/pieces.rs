@@ -609,4 +609,83 @@ mod tests {
         assert_eq!(in_use, 0);
         assert_eq!(source.live.len(), 1);
     }
+
+    #[test]
+    fn new_and_default_are_empty() {
+        let pieces = Pieces::default();
+        let cache = Cache::default();
+        for class in 1..CLASSES {
+            assert_eq!(pieces.pieces(class), 0);
+            assert_eq!(cache.count(class), 0);
+        }
+    }
+
+    #[test]
+    fn a_cache_keeps_4_to_64_blocks() {
+        // 16 KiB's worth, bounded: 64 of the small classes, and 4 of the
+        // largest, of which 16 KiB is only two.
+        assert_eq!(class_size(CLASSES - 1), LARGEST);
+        assert_eq!(cache_limit(1), 64);
+        assert_eq!(cache_limit(CLASSES - 1), 4);
+        for class in 1..CLASSES {
+            assert!((4..=64).contains(&cache_limit(class)));
+        }
+    }
+
+    #[test]
+    fn a_piece_emptied_behind_another_goes_back() {
+        // Two pieces of a class, the second taken off the list behind the
+        // first: the list stays whole, and only the emptied piece goes.
+        let mut source = Source::new();
+        let mut pieces = Pieces::new();
+        let class = CLASSES - 1;
+        let per_piece = (PIECE - PIECE_HEADER) / LARGEST;
+        let first: Vec<*mut u8> = (0..per_piece).map(|_| pieces.take(class, || source.get())).collect();
+        assert_eq!(pieces.pieces(class), 0, "a full piece is on no list");
+        let second = pieces.take(class, || source.get());
+        assert_eq!(source.made, 2);
+        assert_ne!(piece_of(second), piece_of(first[0]));
+        // SAFETY: taken above, given once.
+        unsafe { pieces.give(first[0], |piece| source.put(piece)) };
+        assert_eq!(pieces.pieces(class), 2, "the first piece in front of the second");
+        let mut released = ptr::null_mut();
+        // SAFETY: as above.
+        unsafe { pieces.give(second, |piece| released = piece) };
+        assert_eq!(released, piece_of(second).cast());
+        source.put(released);
+        assert_eq!(pieces.pieces(class), 1);
+        assert_eq!(pieces.take(class, || source.get()), first[0]);
+        assert_eq!(source.live.len(), 1);
+    }
+
+    #[test]
+    fn a_refill_stops_at_a_full_cache_or_the_end_of_memory() {
+        let mut source = Source::new();
+        let mut pieces = Pieces::new();
+        let mut cache = Cache::new();
+        let class = CLASSES - 1;
+        let limit = cache_limit(class);
+        // A full cache: the block for malloc, and the one more taken for
+        // the cache goes back to its piece.
+        for _ in 0..limit {
+            // SAFETY: just taken, pushed once.
+            assert!(unsafe { cache.push(class, pieces.take(class, || source.get())) });
+        }
+        let wanted = cache.refill(&mut pieces, class, || source.get());
+        assert!(!wanted.is_null());
+        assert_eq!(cache.count(class), limit);
+        // SAFETY: the piece is live; limit + 1 in use, the extra one back.
+        assert_eq!(unsafe { (*piece_of(wanted)).in_use }, limit + 1);
+        // The memory ends during a refill: the piece's last two blocks are
+        // malloc's and one for the cache, and no new piece comes.
+        let mut empty = Cache::new();
+        let per_piece = (PIECE - PIECE_HEADER) / LARGEST;
+        assert_eq!(per_piece - (limit + 1), 2);
+        let got = empty.refill(&mut pieces, class, ptr::null_mut);
+        assert!(!got.is_null());
+        assert_eq!(empty.count(class), 1);
+        assert_eq!(pieces.pieces(class), 0, "the piece is full");
+        assert_eq!(source.made, 1);
+        assert!(empty.refill(&mut pieces, class, ptr::null_mut).is_null());
+    }
 }
