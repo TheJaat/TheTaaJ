@@ -21,7 +21,7 @@ The watchdog replaces a display that stops answering. Whatever the person typed 
 
 - `boot64-test` and `aarch64-keys-test` with the fix and `^unseen`: AArch64 passed (`unseen` ran there, as before); the PC failed (bug 1) - `[display] 25 key events from before the screen was set up taken, 0 lost` (`echo unseen` and its Enter, each key down and up, and a Shift), then the two commands run as one line.
 - `boot64-test` with bug 1 fixed: passed - `[shell] line: "echo unseen"` alone, `unseen`, 0 lost.
-- `make test64`: RESULT.
+- `make test64`, with main (entries 188-189) merged in: passed but `gdb64-test` - new on main (K198, entry 184), and gdb was not installed on this machine; with gdb installed, `make test64-again`: passed.
 
 ## What is still missing
 
