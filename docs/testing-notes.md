@@ -5869,3 +5869,44 @@ make gui64-test
 By hand, in `make run64`: `counter &`; click the `_` box in its title bar - it goes, and its button in the band is outlined; click the button - it comes back. Click the terminal's button while the terminal is in front - it is put away.
 
 Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 214 · The tests' disk: 8 MiB
+
+[The entry](journal/214-test-disk-8m.md)
+
+| Do | You should see |
+|---|---|
+| `make boot64-test`, then the log's `[fs] ready` line | `TaajFS on the disk, … of 2048 blocks free` |
+| `disk` in the boot test's session | `disk: 16384 sectors of 512 bytes (8192 KiB)` |
+
+Automated: `boot64-test`, `aarch64-keys-test`, `ahci64-test`, `nvme64-test`, `usb64-test` and `stick64-test` (all part of `make test64`).
+
+---
+
+## 215 · C11 threads, nftw, syslog and ioctl
+
+[The entry](journal/215-more-headers.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: 185 checks, all passed` |
+| `log -n 50`, after `with files clib` | `[clib:N] error: syslog says: no such file or directory`, level `error` |
+| A C program: `ioctl(1, TIOCGWINSZ, &ws)` | -1, errno ENOTTY |
+
+Automated: clib, and its line in the log, in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 216 · complex.h, complex arithmetic, and AArch64's long double functions
+
+[The entry](journal/216-complex.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: 201 checks, all passed`, on either CPU |
+| A C program on AArch64 calling `logl(2.0L)` | it links; 0.69314718055994530… to a double's 16 digits |
+| `make libc-test` | `complex: 914244 checks, all the same as compiler-rt's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).

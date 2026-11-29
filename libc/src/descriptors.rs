@@ -1018,6 +1018,10 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             (F_GETFL, Open::Input) => O_RDONLY,
             (F_GETFL, Open::Output | Open::Error) => O_WRONLY,
             (F_GETFL, Open::Socket(_)) => 2, // O_RDWR
+            // A pipe's ends: one way each. O_NONBLOCK is not kept for
+            // them (pipes.rs: they wait), so it is never said.
+            (F_GETFL, Open::PipeRead(_)) => O_RDONLY,
+            (F_GETFL, Open::PipeWrite(_)) => O_WRONLY,
             (F_SETFL, Open::File(file)) => {
                 let mut file = file.lock();
                 let changeable = O_APPEND | O_NONBLOCK;

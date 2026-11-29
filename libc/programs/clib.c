@@ -4,7 +4,7 @@
  * point, the long long conversions, strpbrk, the time and the calendar, getcwd, realpath,
  * fdopen, getenv and execvp - and of what C++'s library needs of it:
  * sscanf, asprintf, strftime and mktime, the exact parts of math.h,
- * regular expressions,
+ * regular expressions, C11 threads, nftw, syslog and ioctl, complex.h,
  * aligned_alloc, the locale, constructors and atexit - and of what
  * LLVM needs of it: stat and directories, chdir, truncate, dup2 and
  * fcntl, mmap, signals, pthreads, sysconf, nanosleep,
@@ -21,10 +21,21 @@
  * has, and make and remove a directory `clibtmp` with a file in it. */
 
 #include <assert.h>
+/* Complex numbers are optional in C11: a compiler without them (tcc, which
+ * compiles this in the TCC test) skips those checks. */
+#if !defined(__STDC_NO_COMPLEX__) && !defined(__TINYC__)
+#define CLIB_COMPLEX 1
+#include <complex.h>
+#endif
+#include <ftw.h>
+#include <sys/ioctl.h>
+#include <syslog.h>
+#include <threads.h>
 #include <regex.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
@@ -543,6 +554,270 @@ static void text(void)
      * and regression/iconv-roundtrips check it, on both CPUs. */
 }
 
+/* ---- C11 threads, nftw, syslog, ioctl (J86) ---- */
+
+static int c11_count;
+static mtx_t c11_lock;
+
+static int c11_add(void *times)
+{
+    for (int i = 0; i < *(int *)times; i++) {
+        mtx_lock(&c11_lock);
+        c11_count++;
+        mtx_unlock(&c11_lock);
+    }
+    return 42;
+}
+
+/* Holds the lock until told to let go: the main thread's mtx_timedlock
+ * must time out meanwhile. */
+static mtx_t c11_held;
+static cnd_t c11_told;
+static int c11_go, c11_holding;
+
+static int c11_hold(void *unused)
+{
+    (void)unused;
+    mtx_lock(&c11_held);
+    mtx_lock(&c11_lock);
+    c11_holding = 1;
+    cnd_broadcast(&c11_told);
+    while (!c11_go)
+        cnd_wait(&c11_told, &c11_lock);
+    mtx_unlock(&c11_lock);
+    mtx_unlock(&c11_held);
+    return 0;
+}
+
+static int c11_once_runs;
+static void c11_once(void)
+{
+    c11_once_runs++;
+}
+
+static int c11_freed;
+static void c11_free(void *value)
+{
+    if (value != NULL)
+        c11_freed++;
+}
+
+static int c11_tss_thread(void *key)
+{
+    return tss_set(*(tss_t *)key, &c11_freed) == thrd_success ? 0 : 1;
+}
+
+static int walk_files, walk_dirs, walk_depth_ok;
+static int walk_one(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+    (void)st;
+    if (type == FTW_F)
+        walk_files++;
+    if (type == FTW_DP)
+        walk_dirs++;
+    /* Depth first: clibwalk itself, at level 0, comes last. */
+    if (type == FTW_DP && ftw->level == 0 && strcmp(path + ftw->base, "clibwalk") == 0 && walk_files == 2)
+        walk_depth_ok = 1;
+    return 0;
+}
+
+static int ftw_entries;
+static int ftw_one(const char *path, const struct stat *st, int type)
+{
+    (void)path, (void)st, (void)type;
+    ftw_entries++;
+    return 0;
+}
+
+static void more_headers(void)
+{
+    /* Threads: two adding 1000 each under one mutex, and what they
+     * return coming back through thrd_join. */
+    check(mtx_init(&c11_lock, mtx_plain) == thrd_success, "mtx_init");
+    thrd_t a, b;
+    int times = 1000, ra = 0, rb = 0;
+    check(thrd_create(&a, c11_add, &times) == thrd_success && thrd_create(&b, c11_add, &times) == thrd_success &&
+              thrd_join(a, &ra) == thrd_success && thrd_join(b, &rb) == thrd_success,
+          "thrd_create and thrd_join");
+    check(ra == 42 && rb == 42 && c11_count == 2000, "two C11 threads, one mutex: every addition, and their results");
+    check(thrd_equal(thrd_current(), thrd_current()) && !thrd_equal(thrd_current(), a), "thrd_current and thrd_equal");
+
+    /* A recursive mutex is taken twice; a plain one, held, is busy. */
+    mtx_t again;
+    check(mtx_init(&again, mtx_plain | mtx_recursive) == thrd_success && mtx_lock(&again) == thrd_success &&
+              mtx_trylock(&again) == thrd_success && mtx_unlock(&again) == thrd_success && mtx_unlock(&again) == thrd_success,
+          "a recursive mutex, taken twice");
+    mtx_destroy(&again);
+
+    /* mtx_timedlock times out while another thread holds the lock, and
+     * cnd_timedwait times out with nobody to signal. */
+    check(mtx_init(&c11_held, mtx_timed) == thrd_success && cnd_init(&c11_told) == thrd_success, "mtx_init timed, cnd_init");
+    thrd_t holder;
+    thrd_create(&holder, c11_hold, NULL);
+    mtx_lock(&c11_lock);
+    while (!c11_holding)
+        cnd_wait(&c11_told, &c11_lock);
+    mtx_unlock(&c11_lock);
+    struct timespec start, deadline;
+    timespec_get(&start, TIME_UTC);
+    deadline = start;
+    deadline.tv_nsec += 50 * 1000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    int timed = mtx_timedlock(&c11_held, &deadline);
+    struct timespec now;
+    timespec_get(&now, TIME_UTC);
+    long waited = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+    check(timed == thrd_timedout && waited >= 50, "mtx_timedlock times out while another thread holds it");
+    mtx_lock(&c11_lock);
+    c11_go = 1;
+    cnd_broadcast(&c11_told);
+    mtx_unlock(&c11_lock);
+    thrd_join(holder, NULL);
+    check(mtx_trylock(&c11_held) == thrd_success && mtx_unlock(&c11_held) == thrd_success, "the mutex is free once let go");
+    timespec_get(&deadline, TIME_UTC);
+    deadline.tv_nsec += 20 * 1000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    mtx_lock(&c11_lock);
+    check(cnd_timedwait(&c11_told, &c11_lock, &deadline) == thrd_timedout, "cnd_timedwait times out");
+    mtx_unlock(&c11_lock);
+
+    /* call_once runs once; a thread's tss value is given to its
+     * destructor as the thread ends. */
+    static once_flag flag = ONCE_FLAG_INIT;
+    call_once(&flag, c11_once);
+    call_once(&flag, c11_once);
+    check(c11_once_runs == 1, "call_once");
+    tss_t key;
+    thrd_t keeper;
+    int kept = 1;
+    check(tss_create(&key, c11_free) == thrd_success && tss_set(key, &kept) == thrd_success && tss_get(key) == &kept,
+          "tss_create, tss_set, tss_get");
+    check(thrd_create(&keeper, c11_tss_thread, &key) == thrd_success && thrd_join(keeper, NULL) == thrd_success && c11_freed == 1,
+          "a thread's tss value goes to its destructor as it ends");
+    tss_delete(key);
+    struct timespec nap = {0, 1000000};
+    check(thrd_sleep(&nap, NULL) == 0, "thrd_sleep");
+
+    /* nftw: clibwalk/one, clibwalk/deep/two - two files and two
+     * directories, the directories after what is in them (FTW_DEPTH). */
+    mkdir("clibwalk", 0755);
+    mkdir("clibwalk/deep", 0755);
+    FILE *one = fopen("clibwalk/one", "w"), *two = fopen("clibwalk/deep/two", "w");
+    if (one)
+        fclose(one);
+    if (two)
+        fclose(two);
+    check(nftw("clibwalk", walk_one, 8, FTW_DEPTH | FTW_PHYS) == 0 && walk_files == 2 && walk_dirs == 2 && walk_depth_ok,
+          "nftw: every file and directory, depth first");
+    check(ftw("clibwalk", ftw_one, 8) == 0 && ftw_entries == 4, "ftw");
+    unlink("clibwalk/deep/two");
+    unlink("clibwalk/one");
+    rmdir("clibwalk/deep");
+    check(rmdir("clibwalk") == 0, "the walked tree is gone again");
+
+    /* ioctl: FIONBIO on a file, as fcntl would; a terminal's question on
+     * a pipe, which is not one; a descriptor not open. And fcntl's
+     * F_GETFL of a pipe's ends. */
+    int on = 1, off = 0;
+    int file = open("clibioctl", O_CREAT | O_RDWR, 0644);
+    check(file >= 0 && ioctl(file, FIONBIO, &on) == 0 && (fcntl(file, F_GETFL) & O_NONBLOCK) &&
+              ioctl(file, FIONBIO, &off) == 0 && !(fcntl(file, F_GETFL) & O_NONBLOCK),
+          "ioctl FIONBIO");
+    close(file);
+    unlink("clibioctl");
+    int ends[2];
+    struct winsize size;
+    check(pipe(ends) == 0 && (fcntl(ends[0], F_GETFL) & O_ACCMODE) == O_RDONLY && (fcntl(ends[1], F_GETFL) & O_ACCMODE) == O_WRONLY,
+          "fcntl F_GETFL of a pipe's two ends");
+    errno = 0;
+    check(ioctl(ends[0], TIOCGWINSZ, &size) == -1 && errno == ENOTTY, "ioctl TIOCGWINSZ of a pipe: ENOTTY");
+    close(ends[0]);
+    close(ends[1]);
+    errno = 0;
+    check(ioctl(99, FIONBIO, &on) == -1 && errno == EBADF, "ioctl of a descriptor not open: EBADF");
+
+    /* syslog: a line in the system log - the boot test looks for it -
+     * with the process's number, the level's word, and %m. */
+    openlog("clib", LOG_PID, LOG_USER);
+    errno = ENOENT;
+    syslog(LOG_ERR, "syslog says: %m");
+    check(errno == ENOENT, "syslog leaves errno as it was");
+    int before = setlogmask(LOG_UPTO(LOG_WARNING));
+    syslog(LOG_DEBUG, "syslog: this line is masked and must not be in the log");
+    check(setlogmask(0) == LOG_UPTO(LOG_WARNING) && before == 0xff, "setlogmask");
+    setlogmask(before);
+    closelog();
+}
+
+/* complex.h, and long double's functions on both CPUs (J86). Volatile,
+ * so the compiler cannot work the answers out itself. */
+static int close_to(long double x, long double y, long double within)
+{
+    return fabsl(x - y) <= within;
+}
+
+static void complex_numbers(void)
+{
+#if CLIB_COMPLEX
+    volatile double complex z = 3.0 + 4.0 * I, w = 1.0 - 2.0 * I;
+    check(cabs(z) == 5.0 && creal(conj(z)) == 3.0 && cimag(conj(z)) == -4.0, "cabs, conj");
+    double complex q = z / w; /* (3+4i)/(1-2i) = -1+2i */
+    check(close_to(creal(q), -1.0, 1e-15) && close_to(cimag(q), 2.0, 1e-15), "double complex division");
+    volatile double complex half_turn = I * 3.14159265358979323846;
+    double complex e = cexp(half_turn);
+    check(close_to(creal(e), -1.0, 1e-15) && close_to(cimag(e), 0.0, 1e-15), "cexp: e to the i pi is -1");
+    volatile double complex minus_four = -4.0;
+    double complex root = csqrt(minus_four);
+    check(creal(root) == 0.0 && cimag(root) == 2.0, "csqrt of -4 is 2i");
+    double complex back = cexp(clog(z));
+    check(close_to(creal(back), 3.0, 1e-14) && close_to(cimag(back), 4.0, 1e-14), "clog undoes cexp");
+    volatile float complex zf = 3.0f + 4.0f * I, wf = 1.0f - 2.0f * I;
+    float complex qf = zf / wf;
+    check(close_to(crealf(qf), -1.0f, 1e-6f) && close_to(cimagf(qf), 2.0f, 1e-6f), "float complex division");
+    volatile long double complex zl = 3.0L + 4.0L * I, wl = 1.0L - 2.0L * I;
+    long double complex ml = zl * wl, ql = zl / wl;
+    check(creall(ml) == 11.0L && cimagl(ml) == -2.0L, "long double complex multiplication");
+    check(close_to(creall(ql), -1.0L, 1e-18L) && close_to(cimagl(ql), 2.0L, 1e-18L), "long double complex division");
+    volatile long double complex infinite = INFINITY + 1.0L * I, zero = 0.0L;
+    long double complex big = infinite * wl, by_zero = wl / zero;
+    check(isinf(creall(big)) || isinf(cimagl(big)), "infinity times a number is infinite (Annex G)");
+    check(isinf(creall(by_zero)) || isinf(cimagl(by_zero)), "a number over zero is infinite (Annex G)");
+    check(close_to(cabsl(zl), 5.0L, 1e-18L), "cabsl");
+
+#else
+    printf("clib: complex numbers not checked: this compiler has none\n");
+#endif
+
+    /* Long double's own functions: on AArch64 these did not link before
+     * (the J86 journal entry). There musl computes logl, expl, powl and
+     * twelve others in double for the 128-bit long double (its "TODO:
+     * broken implementation"): right to a double's precision, not to
+     * 113 bits. atan2l, sqrtl and hypotl are its own. */
+    /* The constants in hexadecimal - the x87's nearest to ln 2, e, pi and
+     * the square root of 2 - and the tolerances powers of two: exact in
+     * both long doubles. A decimal one is read by the compiler with its
+     * own long double, and TCC's cross compiler on the host (80 bits)
+     * would write other bytes than TCC on AArch64 (128): the TCC test
+     * holds the two to the same bytes. */
+#if LDBL_MANT_DIG == 113
+    const long double as_double = 0x1p-49L; /* 1.8e-15 */
+#else
+    const long double as_double = 0x1p-59L; /* 1.7e-18 */
+#endif
+    volatile long double two = 2.0L, one = 1.0L;
+    check(logl(one) == 0.0L && close_to(logl(two), 0xb.17217f7d1cf79acp-4L, as_double), "logl");
+    check(close_to(expl(one), 0xa.df85458a2bb4a9bp-2L, as_double), "expl");
+    check(close_to(atan2l(one, one) * 4.0L, 0xc.90fdaa22168c235p-2L, 0x1p-59L), "atan2l");
+    check(sqrtl(two * two) == 2.0L && hypotl(3.0L, 4.0L) == 5.0L, "sqrtl, hypotl");
+    check(close_to(powl(two, 0.5L), 0xb.504f333f9de6484p-3L, as_double), "powl");
+}
+
 static void for_llvm(void)
 {
     /* What a file and a directory are. */
@@ -726,6 +1001,8 @@ int main(int argc, char **argv)
     for_cxx();
     for_llvm();
     text();
+    more_headers();
+    complex_numbers();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else
