@@ -28,7 +28,7 @@ A window's size was fixed by its program when it opened. A terminal of 64x20 (en
 
 - **Host**: `console` (a smaller grid keeping the cursor's line, a bigger one blank where nothing was, the limits); `gui` (the protocol's new messages, a resize of no size refused; the grip's place, a drag asking for a size, nothing changed until `set_size`, the limits, a window closed while its grip is held; `Resize` decided and `Sized` taken; a new manager carrying on the cascade; the grip drawn).
 - `gui64-test`, `aarch64-gui-test`: counter's resize passed at once; the terminal's failed (bug 1); with it fixed, both passed.
-- `make test64`: passed but `aarch64-keys-test` (bug 2). With it fixed, `aarch64-keys-test` alone: passed; and, as the fix is the shell's, `make test64` again: RESULT.
+- `make test64`: passed but `aarch64-keys-test` (bug 2). With it fixed, `aarch64-keys-test` alone: passed; and, as the fix is the shell's, `make test64` again: passed but three parts, none this step's, all under a load average near 9 - `kill64-test` (the shell got `killcheeck`: a key repeated, K?-repeat-under-load), `aarch64-test` (three boots' kernel selftest, fscheck's "a silent service: gave up after over a second" and "silent while stalled", before any window program runs), `gdb64-test` (gdb's connection to the stub timed out). `make test64-again`: all three passed.
 
 ## What is still missing
 
