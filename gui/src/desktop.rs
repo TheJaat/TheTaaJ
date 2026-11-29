@@ -265,6 +265,51 @@ impl Desktop {
         });
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        Ok((id, self.insert(id, title, width, height, closable, x, y)))
+    }
+
+    /// Opens a window whose number is `id`, given by whoever numbers the
+    /// windows - the window server - for the window manager's copy of the
+    /// screen (K?-window-manager): the same numbers on both sides. Placed
+    /// as `open` places one. None if that number is in use.
+    pub fn open_as(&mut self, id: Id, title: &[u8], width: u32, height: u32, closable: bool, at: Option<(i32, i32)>) -> Result<Response, Refusal> {
+        if id == 0 || self.index(id).is_some() {
+            return Err(Refusal::Full);
+        }
+        let next = self.next_id;
+        self.next_id = id;
+        let opened = self.open(title, width, height, closable, at);
+        // The numbers this side would give next stay past every one in use.
+        self.next_id = next.max(id.checked_add(1).unwrap_or(1));
+        opened.map(|(_, response)| response)
+    }
+
+    /// Moves a window's frame to (x, y), kept where its title bar can be
+    /// reached: what the window manager decided (K?-window-manager).
+    pub fn place(&mut self, id: Id, x: i32, y: i32) -> Response {
+        let mut response = Response::default();
+        self.move_window(id, x, y, &mut response);
+        response
+    }
+
+    /// Puts a window on top: what the window manager decided.
+    pub fn bring_to_top(&mut self, id: Id) -> Response {
+        let mut response = Response::default();
+        self.raise(id, &mut response);
+        response
+    }
+
+    /// Gives a window the focus: what the window manager decided.
+    pub fn focus_on(&mut self, id: Id) -> Response {
+        let mut response = Response::default();
+        if self.index(id).is_some() {
+            self.give_focus(id, &mut response);
+        }
+        response
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(&mut self, id: Id, title: &[u8], width: u32, height: u32, closable: bool, x: i32, y: i32) -> Response {
         let b = BORDER as i32;
         let mut window = Window {
             id,
@@ -279,7 +324,7 @@ impl Desktop {
         let mut response = Response::default();
         response.damage.add(window.frame());
         self.give_focus(id, &mut response);
-        Ok((id, response))
+        response
     }
 
     /// Closes a window: what was under it must be drawn, and if it had
@@ -459,6 +504,50 @@ mod tests {
 
     fn desktop() -> Desktop {
         Desktop::new(1024, 768)
+    }
+
+    #[test]
+    fn open_as_uses_the_number_given_and_numbers_on_past_it() {
+        let mut desktop = desktop();
+        desktop.open_as(5, b"five", 100, 80, true, None).unwrap();
+        assert!(desktop.window(5).is_some());
+        assert_eq!(desktop.focus(), Some(5));
+        // In use: refused.
+        assert!(desktop.open_as(5, b"again", 100, 80, true, None).is_err());
+        // The next number this side gives is past it.
+        let (id, _) = desktop.open(b"next", 100, 80, true, None).unwrap();
+        assert_eq!(id, 6);
+    }
+
+    #[test]
+    fn open_as_places_as_open_does() {
+        let (mut a, mut b) = (desktop(), desktop());
+        let (id, _) = a.open(b"a", 240, 110, true, None).unwrap();
+        b.open_as(id, b"a", 240, 110, true, None).unwrap();
+        assert_eq!(a.window(id).unwrap().frame(), b.window(id).unwrap().frame());
+    }
+
+    #[test]
+    fn place_bring_to_top_and_focus_on_do_what_the_pointer_would() {
+        let mut desktop = desktop();
+        let (first, _) = desktop.open(b"first", 200, 100, true, Some((10, 10))).unwrap();
+        let (second, _) = desktop.open(b"second", 200, 100, true, Some((300, 300))).unwrap();
+        let moved = desktop.place(first, 50, 60);
+        assert_eq!(desktop.window(first).unwrap().frame().x, 50);
+        assert!(!moved.damage.is_empty());
+        // Not on the screen at all: kept where its title bar can be reached.
+        desktop.place(first, 5000, 5000);
+        let frame = desktop.window(first).unwrap().frame();
+        assert!(frame.x < 1024 && frame.y < 768);
+        let raised = desktop.bring_to_top(first);
+        assert_eq!(desktop.stack().last().unwrap().id, first);
+        assert!(!raised.damage.is_empty());
+        let focused = desktop.focus_on(first);
+        assert_eq!(focused.focus, Some((Some(second), first)));
+        // Again: nothing changes.
+        assert_eq!(desktop.focus_on(first).focus, None);
+        // No such window: nothing.
+        assert_eq!(desktop.focus_on(99), Response::default());
     }
 
     /// A press and a release of the left button at (x, y).

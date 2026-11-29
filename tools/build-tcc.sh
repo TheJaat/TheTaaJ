@@ -118,7 +118,11 @@ echo "  LD      libc-rust.o ($ARCH)"
 rm -rf "$OUT/rust"
 mkdir -p "$OUT/rust"
 (cd "$OUT/rust" && ar x "$LIBC_DIR/$(basename "$LIBC_A")")
-C_PARTS=$(cd "$ROOT/libc/c" && ls ./*.c ./libm/*.c | sed -e 's|^.*/||' -e 's/\.c$/.o/')
+# The C objects tcc makes are those libc/build.taaj compiles: every other
+# member - musl's, and C files tcc is not given (threads.c, the newer
+# libm files, ...) - goes into libc-rust.o as clang built it, so that the
+# library tcc builds has everything a program asks of it.
+C_PARTS=$(grep '^tcc -c ' "$ROOT/libc/build.taaj" | tr ' ' '\n' | grep '\.c$' | sed 's/\.c$/.o/')
 RUST_PARTS=$(ar t "$LIBC_A" | grep -vxF "$C_PARTS")
 # shellcheck disable=SC2086 # one word per member
 (cd "$OUT/rust" && ld.lld -r $RUST_PARTS -o "$OUT/libc-rust.o")

@@ -1,0 +1,521 @@
+//! The line discipline (K?-line-discipline): what a terminal does with
+//! the keys typed before anyone reads them.
+//!
+//! Until this step the shell edited the line being typed: it was sent
+//! every key, showed it, took a character away at Backspace, and at
+//! Enter had a line - for itself, or for the program asking for input.
+//! So nothing else could ever get keys as they are typed: a program
+//! that wants every key (an editor in the terminal, `less`, a game) had
+//! no way to ask for them, and termios (J85) had nothing to stand on.
+//!
+//! Now the terminal does it, as a Unix terminal's line discipline does:
+//! `term` where there is a screen, the serial port's driver where there
+//! is not - both with this one piece of logic. Whoever has the screen
+//! sets the mode (abi::display::MODE, flags with the same bits as
+//! here), and what the reader of the keys gets is:
+//!
+//!   - canonical (the default): whole lines, each ending in "\n" - or a
+//!     Ctrl+D's piece: "\x04" alone on an empty line (the end of the
+//!     input), the half-typed line without a "\n" otherwise. Backspace
+//!     (and DEL) take the last character away, Ctrl+U the whole line.
+//!     Other control keys and escape sequences (the arrows) do nothing
+//!     here, as they did in the shell.
+//!   - not canonical (raw): each key's bytes, as they come.
+//!   - with signals (the default): Ctrl+C is not a key. The line being
+//!     typed is dropped, "^C" and a new line shown, and "\x03" sent
+//!     alone - which the shell turns into SIGINT for the job in the
+//!     foreground.
+//!   - with echo (the default): what is typed is shown as it is edited.
+//!
+//! When: a key is taken (edited, shown) only while the reader waits for
+//! the next piece - it says so (`read`: abi::display::READ, from the
+//! shell when it waits for a line, or for a program that asked for
+//! input). Keys typed while nobody waits are kept, unseen, and taken
+//! when someone does: the screen shows a command where the shell takes
+//! it, after the output of the one before - as the shell showed it when
+//! it edited the line itself. A Unix terminal shows type-ahead at once,
+//! in the middle of whatever is being printed; that scrambled a
+//! program's lines (`rtlibrary: 156 checks`, the boot tests' first run
+//! with this, K?-line-discipline's bug 1). Ctrl+C, with signals, is not
+//! kept: it is taken at once, and drops what was kept with the line.
+//! A terminal starts as if asked - whoever reads may have asked the one
+//! before it, which ended.
+//!
+//! What is shown and what is sent are the caller's to do (`echo` and
+//! `send`): pure logic, so it is tested on the host.
+
+/// The bytes of a line, without its "\n": the shell's LINE_MAX. Keys
+/// past it are not taken (the line is full), as the shell did.
+pub const LINE_MAX: usize = 256;
+
+/// The longest piece sent: a whole line and its "\n".
+pub const PIECE_MAX: usize = LINE_MAX + 1;
+
+/// The mode's bits - abi::display's MODE_*, which the programs that use
+/// this check are the same.
+pub const CANONICAL: u8 = 1;
+pub const ECHO: u8 = 2;
+pub const SIGNALS: u8 = 4;
+pub const DEFAULT: u8 = CANONICAL | ECHO | SIGNALS;
+
+const CTRL_C: u8 = 0x03;
+const CTRL_D: u8 = 0x04;
+const CTRL_U: u8 = 0x15;
+const BACKSPACE: u8 = 0x08;
+const DELETE: u8 = 0x7F;
+
+/// Bytes of keys kept while nobody waits (`Discipline::kept`): each key
+/// its length and its bytes. A long paste fits; past this, keys are not
+/// kept - `has_room` says so first, so a driver that can hold back (the
+/// serial port's) does.
+pub const KEPT_MAX: usize = 4096;
+
+/// One terminal's mode, the line being typed in it, and the keys typed
+/// while nobody waited.
+pub struct Discipline {
+    mode: u8,
+    line: [u8; PIECE_MAX],
+    length: usize,
+    /// The reader waits for a piece: keys are taken as they come.
+    waited: bool,
+    kept: [u8; KEPT_MAX],
+    kept_length: usize,
+    /// Keys not kept: there was no room.
+    dropped: u64,
+}
+
+impl Default for Discipline {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Discipline {
+    pub const fn new() -> Self {
+        Discipline { mode: DEFAULT, line: [0; PIECE_MAX], length: 0, waited: true, kept: [0; KEPT_MAX], kept_length: 0, dropped: 0 }
+    }
+
+    /// Whether a key of `size` bytes would be kept, if nobody waits.
+    pub fn has_room(&self, size: usize) -> bool {
+        self.waited || self.kept_length + 1 + size <= KEPT_MAX
+    }
+
+    /// Keys dropped since the last call (there was no room), now 0 again.
+    pub fn take_dropped(&mut self) -> u64 {
+        core::mem::take(&mut self.dropped)
+    }
+
+    /// Whether the reader waits for a piece.
+    pub fn waited(&self) -> bool {
+        self.waited
+    }
+
+    /// The reader waits for the next piece (abi::display::READ): the
+    /// keys kept meanwhile are taken now, until one makes a piece - the
+    /// rest stay kept, for the next time.
+    pub fn read(&mut self, echo: &mut impl FnMut(&[u8]), send: &mut impl FnMut(&[u8])) {
+        self.waited = true;
+        let mut at = 0;
+        while self.waited && at < self.kept_length {
+            let size = self.kept[at] as usize;
+            let mut key = [0u8; 255];
+            key[..size].copy_from_slice(&self.kept[at + 1..at + 1 + size]);
+            at += 1 + size;
+            self.take(&key[..size], echo, send);
+        }
+        self.kept.copy_within(at..self.kept_length, 0);
+        self.kept_length -= at;
+    }
+
+    pub fn mode(&self) -> u8 {
+        self.mode
+    }
+
+    /// The line typed so far, not yet sent.
+    pub fn line(&self) -> &[u8] {
+        &self.line[..self.length]
+    }
+
+    /// A new mode (bits other than DEFAULT's ignored). Leaving the
+    /// canonical mode with half a line typed sends that half: the keys
+    /// are the reader's now, and they were typed.
+    pub fn set_mode(&mut self, mode: u8, send: &mut impl FnMut(&[u8])) {
+        let mode = mode & DEFAULT;
+        if self.mode & CANONICAL != 0 && mode & CANONICAL == 0 && self.length > 0 {
+            send(&self.line[..self.length]);
+            self.length = 0;
+        }
+        self.mode = mode;
+    }
+
+    /// One key's bytes, as the keyboard made them: a character (UTF-8),
+    /// a control code, or an escape sequence. `echo` is given what to
+    /// show, `send` what goes to the reader.
+    pub fn key(&mut self, key: &[u8], echo: &mut impl FnMut(&[u8]), send: &mut impl FnMut(&[u8])) {
+        if self.mode & SIGNALS != 0 && key == [CTRL_C] {
+            // At once, waited for or not; what was typed before it was
+            // for what it stops.
+            self.kept_length = 0;
+            self.length = 0;
+            if self.mode & ECHO != 0 {
+                echo(b"^C\n");
+            }
+            send(&[CTRL_C]);
+            return;
+        }
+        if !self.waited {
+            if key.is_empty() || key.len() > 255 || !self.has_room(key.len()) {
+                self.dropped += 1;
+                return;
+            }
+            self.kept[self.kept_length] = key.len() as u8;
+            self.kept[self.kept_length + 1..self.kept_length + 1 + key.len()].copy_from_slice(key);
+            self.kept_length += 1 + key.len();
+            return;
+        }
+        self.take(key, echo, send);
+    }
+
+    /// A key taken: edited, shown, sent - the reader waits. A piece sent
+    /// ends the wait.
+    fn take(&mut self, key: &[u8], echo: &mut impl FnMut(&[u8]), send: &mut impl FnMut(&[u8])) {
+        let echoing = self.mode & ECHO != 0;
+        if self.mode & CANONICAL == 0 {
+            // Raw: the key as it is. Shown only if it is something to
+            // see - a control code or an escape is not.
+            if echoing && (key == b"\n" || key.first().is_some_and(|&b| b >= 0x20 && b != DELETE)) {
+                echo(key);
+            }
+            self.waited = false;
+            send(key);
+            return;
+        }
+        match key {
+            b"\n" => {
+                if echoing {
+                    echo(b"\n");
+                }
+                self.line[self.length] = b'\n';
+                self.waited = false;
+                send(&self.line[..self.length + 1]);
+                self.length = 0;
+            }
+            [BACKSPACE] | [DELETE] => {
+                if self.rub_out() && echoing {
+                    echo(b"\x08 \x08"); // back, blank, back
+                }
+            }
+            [CTRL_U] => {
+                while self.rub_out() {
+                    if echoing {
+                        echo(b"\x08 \x08");
+                    }
+                }
+            }
+            [CTRL_D] if self.length == 0 => {
+                self.waited = false;
+                send(&[CTRL_D]);
+            }
+            [CTRL_D] => {
+                self.waited = false;
+                send(&self.line[..self.length]);
+                self.length = 0;
+            }
+            // Other control keys, escapes: nothing yet.
+            [first, ..] if *first < 0x20 || *first == DELETE => {}
+            text if self.length + text.len() <= LINE_MAX => {
+                self.line[self.length..self.length + text.len()].copy_from_slice(text);
+                self.length += text.len();
+                if echoing {
+                    echo(text);
+                }
+            }
+            _ => {} // the line is full
+        }
+    }
+
+    /// Pasted text (K120): typed in as if by the keyboard, a character
+    /// at a time - each line's end an Enter ("\r\n" and "\r" too).
+    /// Other control codes in it are dropped: a pasted Ctrl+C must not
+    /// stop a program, nor a pasted escape move anything.
+    pub fn paste(&mut self, text: &[u8], echo: &mut impl FnMut(&[u8]), send: &mut impl FnMut(&[u8])) {
+        let mut rest = text;
+        while let Some(&first) = rest.first() {
+            let size = if first == b'\r' && rest.get(1) == Some(&b'\n') {
+                2
+            } else if first < 0x80 {
+                1
+            } else {
+                // A character's bytes: its first says how many, and only
+                // the ones that are its continuation are taken with it.
+                let wanted = match first {
+                    0xC0..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF7 => 4,
+                    _ => 1,
+                };
+                1 + rest[1..].iter().take(wanted - 1).take_while(|&&b| b & 0xC0 == 0x80).count()
+            };
+            let (character, after) = rest.split_at(size);
+            rest = after;
+            match first {
+                b'\r' | b'\n' => self.key(b"\n", echo, send),
+                _ if first < 0x20 || first == DELETE => {}
+                _ => self.key(character, echo, send),
+            }
+        }
+    }
+
+    /// Takes the last character (however many bytes) off the line;
+    /// false if there was none.
+    fn rub_out(&mut self) -> bool {
+        if self.length == 0 {
+            return false;
+        }
+        self.length -= 1;
+        while self.length > 0 && self.line[self.length] & 0xC0 == 0x80 {
+            self.length -= 1;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Typed keys, and what was shown and sent (each piece sent apart),
+    /// to a reader that waits again as soon as it has a piece.
+    fn run(discipline: &mut Discipline, keys: &[&[u8]]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let (mut shown, mut sent) = (Vec::new(), Vec::new());
+        for key in keys {
+            discipline.key(key, &mut |b: &[u8]| shown.extend_from_slice(b), &mut |b: &[u8]| sent.push(b.to_vec()));
+            while !discipline.waited() {
+                discipline.read(&mut |b: &[u8]| shown.extend_from_slice(b), &mut |b: &[u8]| sent.push(b.to_vec()));
+            }
+        }
+        (shown, sent)
+    }
+
+    /// Typed keys, to a reader that does not wait again by itself.
+    fn typed_to(discipline: &mut Discipline, keys: &[&[u8]]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let (mut shown, mut sent) = (Vec::new(), Vec::new());
+        for key in keys {
+            discipline.key(key, &mut |b: &[u8]| shown.extend_from_slice(b), &mut |b: &[u8]| sent.push(b.to_vec()));
+        }
+        (shown, sent)
+    }
+
+    fn read(discipline: &mut Discipline) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let (mut shown, mut sent) = (Vec::new(), Vec::new());
+        discipline.read(&mut |b: &[u8]| shown.extend_from_slice(b), &mut |b: &[u8]| sent.push(b.to_vec()));
+        (shown, sent)
+    }
+
+    #[test]
+    fn keys_typed_while_nobody_waits_are_kept_unseen() {
+        let mut discipline = Discipline::new();
+        // The first line: the terminal starts as if asked.
+        let (shown, sent) = typed_to(&mut discipline, &[b"a", b"\n", b"b", b"c", b"\n", b"d"]);
+        assert_eq!(shown, b"a\n");
+        assert_eq!(sent, vec![b"a\n".to_vec()]);
+        assert!(!discipline.waited());
+        // Asked again: one line taken, shown and sent; the rest kept.
+        let (shown, sent) = read(&mut discipline);
+        assert_eq!(shown, b"bc\n");
+        assert_eq!(sent, vec![b"bc\n".to_vec()]);
+        // Again: "d" taken and shown; no line yet, so it still waits.
+        let (shown, sent) = read(&mut discipline);
+        assert_eq!(shown, b"d");
+        assert!(sent.is_empty());
+        assert!(discipline.waited());
+        let (shown, sent) = typed_to(&mut discipline, &[b"\n"]);
+        assert_eq!((shown, sent), (b"\n".to_vec(), vec![b"d\n".to_vec()]));
+    }
+
+    #[test]
+    fn ctrl_c_is_taken_at_once_and_drops_what_was_kept() {
+        let mut discipline = Discipline::new();
+        typed_to(&mut discipline, &[b"\n", b"x", b"y"]);
+        let (shown, sent) = typed_to(&mut discipline, &[b"\x03"]);
+        assert_eq!(shown, b"^C\n");
+        assert_eq!(sent, vec![b"\x03".to_vec()]);
+        let (shown, sent) = read(&mut discipline);
+        assert!(shown.is_empty() && sent.is_empty());
+    }
+
+    #[test]
+    fn keys_past_the_room_are_dropped_and_counted() {
+        let mut discipline = Discipline::new();
+        typed_to(&mut discipline, &[b"\n"]);
+        assert!(discipline.has_room(1));
+        let keys: Vec<&[u8]> = vec![b"x"; KEPT_MAX / 2 + 3];
+        typed_to(&mut discipline, &keys);
+        assert!(!discipline.has_room(1));
+        assert_eq!(discipline.take_dropped(), 3);
+        assert_eq!(discipline.take_dropped(), 0);
+    }
+
+    fn typed(keys: &[&[u8]]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        run(&mut Discipline::new(), keys)
+    }
+
+    #[test]
+    fn a_line_is_sent_whole_at_enter() {
+        let (shown, sent) = typed(&[b"l", b"s", b"\n"]);
+        assert_eq!(shown, b"ls\n");
+        assert_eq!(sent, vec![b"ls\n".to_vec()]);
+    }
+
+    #[test]
+    fn nothing_is_sent_before_enter() {
+        let (shown, sent) = typed(&[b"l", b"s"]);
+        assert_eq!(shown, b"ls");
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn backspace_takes_a_whole_character_away() {
+        // "é" is two bytes; Backspace and DEL both rub out.
+        let (shown, sent) = typed(&[b"a", "\u{e9}".as_bytes(), b"\x08", b"b", b"\x7f", b"c", b"\n"]);
+        assert_eq!(sent, vec![b"ac\n".to_vec()]);
+        assert_eq!(shown, "a\u{e9}\x08 \x08b\x08 \x08c\n".as_bytes());
+    }
+
+    #[test]
+    fn backspace_on_an_empty_line_shows_nothing() {
+        let (shown, sent) = typed(&[b"\x08", b"\n"]);
+        assert_eq!(shown, b"\n");
+        assert_eq!(sent, vec![b"\n".to_vec()]);
+    }
+
+    #[test]
+    fn ctrl_u_rubs_out_the_line() {
+        let (shown, sent) = typed(&[b"a", b"b", b"\x15", b"c", b"\n"]);
+        assert_eq!(shown, b"ab\x08 \x08\x08 \x08c\n");
+        assert_eq!(sent, vec![b"c\n".to_vec()]);
+    }
+
+    #[test]
+    fn ctrl_c_drops_the_line_and_is_sent_alone() {
+        let (shown, sent) = typed(&[b"a", b"\x03", b"b", b"\n"]);
+        assert_eq!(shown, b"a^C\nb\n");
+        assert_eq!(sent, vec![b"\x03".to_vec(), b"b\n".to_vec()]);
+    }
+
+    #[test]
+    fn ctrl_d_ends_the_input_or_sends_the_half_line() {
+        assert_eq!(typed(&[b"\x04"]).1, vec![b"\x04".to_vec()]);
+        let (shown, sent) = typed(&[b"a", b"\x04", b"b", b"\n"]);
+        assert_eq!(shown, b"ab\n");
+        assert_eq!(sent, vec![b"a".to_vec(), b"b\n".to_vec()]);
+    }
+
+    #[test]
+    fn other_control_keys_and_escapes_do_nothing() {
+        let (shown, sent) = typed(&[b"\t", b"\x1b[A", b"x", b"\n"]);
+        assert_eq!(shown, b"x\n");
+        assert_eq!(sent, vec![b"x\n".to_vec()]);
+    }
+
+    #[test]
+    fn a_full_line_takes_no_more() {
+        let mut keys: Vec<&[u8]> = vec![b"x"; LINE_MAX + 5];
+        keys.push(b"\n");
+        let (shown, sent) = typed(&keys);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].len(), LINE_MAX + 1);
+        assert_eq!(shown.len(), LINE_MAX + 1);
+    }
+
+    #[test]
+    fn raw_sends_every_key_as_it_comes() {
+        let mut discipline = Discipline::new();
+        discipline.set_mode(0, &mut |_: &[u8]| panic!("nothing was typed"));
+        let (shown, sent) = run(&mut discipline, &[b"a", b"\x08", b"\x03", b"\x1b[A", b"\n"]);
+        assert!(shown.is_empty());
+        assert_eq!(sent, vec![b"a".to_vec(), b"\x08".to_vec(), b"\x03".to_vec(), b"\x1b[A".to_vec(), b"\n".to_vec()]);
+    }
+
+    #[test]
+    fn raw_with_echo_shows_what_can_be_seen() {
+        let mut discipline = Discipline::new();
+        discipline.set_mode(ECHO, &mut |_: &[u8]| {});
+        let (shown, _) = run(&mut discipline, &[b"a", b"\x08", b"\x1b[A", b"\n"]);
+        assert_eq!(shown, b"a\n");
+    }
+
+    #[test]
+    fn raw_with_signals_keeps_ctrl_c_a_signal() {
+        let mut discipline = Discipline::new();
+        discipline.set_mode(SIGNALS, &mut |_: &[u8]| {});
+        let (shown, sent) = run(&mut discipline, &[b"a", b"\x03"]);
+        assert!(shown.is_empty());
+        assert_eq!(sent, vec![b"a".to_vec(), b"\x03".to_vec()]);
+    }
+
+    #[test]
+    fn leaving_canonical_sends_the_half_line() {
+        let mut discipline = Discipline::new();
+        run(&mut discipline, &[b"a", b"b"]);
+        let mut sent = Vec::new();
+        discipline.set_mode(ECHO | SIGNALS, &mut |b: &[u8]| sent.push(b.to_vec()));
+        assert_eq!(sent, vec![b"ab".to_vec()]);
+        assert!(discipline.line().is_empty());
+        assert_eq!(discipline.mode(), ECHO | SIGNALS);
+    }
+
+    #[test]
+    fn unknown_mode_bits_are_ignored() {
+        let mut discipline = Discipline::new();
+        discipline.set_mode(0xF0 | ECHO, &mut |_: &[u8]| {});
+        assert_eq!(discipline.mode(), ECHO);
+    }
+
+    fn pasted(discipline: &mut Discipline, text: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let (mut shown, mut sent) = (Vec::new(), Vec::new());
+        discipline.paste(text, &mut |b: &[u8]| shown.extend_from_slice(b), &mut |b: &[u8]| sent.push(b.to_vec()));
+        while !discipline.waited() {
+            discipline.read(&mut |b: &[u8]| shown.extend_from_slice(b), &mut |b: &[u8]| sent.push(b.to_vec()));
+        }
+        (shown, sent)
+    }
+
+    #[test]
+    fn a_paste_is_typed_in_line_by_line() {
+        let mut discipline = Discipline::new();
+        let (shown, sent) = pasted(&mut discipline, b"echo a\r\necho b\rech");
+        assert_eq!(shown, b"echo a\necho b\nech");
+        assert_eq!(sent, vec![b"echo a\n".to_vec(), b"echo b\n".to_vec()]);
+        assert_eq!(discipline.line(), b"ech");
+    }
+
+    #[test]
+    fn a_pasted_ctrl_c_is_not_a_signal() {
+        let mut discipline = Discipline::new();
+        let (shown, sent) = pasted(&mut discipline, b"a\x03b\x1b\n");
+        assert_eq!(shown, b"ab\n");
+        assert_eq!(sent, vec![b"ab\n".to_vec()]);
+    }
+
+    #[test]
+    fn a_long_paste_fills_the_line_and_stops_on_a_character() {
+        let mut discipline = Discipline::new();
+        let mut text = vec![b'x'; LINE_MAX - 1];
+        text.extend_from_slice("\u{e9}\u{e9}".as_bytes()); // 2 bytes each: neither fits whole
+        pasted(&mut discipline, &text);
+        assert_eq!(discipline.line().len(), LINE_MAX - 1);
+        // An Enter after it still ends the line.
+        let (_, sent) = pasted(&mut discipline, b"\n");
+        assert_eq!(sent[0].len(), LINE_MAX);
+    }
+
+    #[test]
+    fn a_raw_paste_is_sent_as_it_is_typed() {
+        let mut discipline = Discipline::new();
+        discipline.set_mode(0, &mut |_: &[u8]| {});
+        let (_, sent) = pasted(&mut discipline, b"ab\ncd");
+        // A character at a time, as if typed.
+        assert_eq!(sent, vec![b"a".to_vec(), b"b".to_vec(), b"\n".to_vec(), b"c".to_vec(), b"d".to_vec()]);
+    }
+}

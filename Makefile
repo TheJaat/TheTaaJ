@@ -250,15 +250,19 @@ LIBM         = __math_oflow __math_uflow __math_xflow __math_invalid __math_divz
                __sin __cos __tan sin cos tan asin acos atan atan2 __expo2 expm1 exp_data exp exp2 sinh cosh tanh \
                log_data log log2_data log2 log10 log1p pow_data pow cbrt asinh acosh atanh fma floats \
                erf lgamma lgamma_r tgamma remquo sincos exp10 scalb j0 j1 jn signgam nexttoward nexttowardf fmaf
-# The long double functions (J34), musl's: on the PC, all of them, for
-# the x87's 80-bit long double; on AArch64, only what the Rust half's
-# support library does not already give for its 128-bit one.
+# The long double functions (J34), musl's, on both CPUs: the x87's 80-bit
+# long double on the PC, IEEE's 128-bit one on AArch64 - musl computes
+# some of those in double (its FIXMEs). Until J86 AArch64 had only a few:
+# the Rust half's support library was thought to give the rest, and does
+# not (LIBC_RUST_PRIVATE hides what it has of them), so a C program
+# calling logl there did not link. libc-test did not see it: its long
+# double tables are the x87's, and its AArch64 tests call nothing.
 LIBM_LD_X86  = __rem_pio2l __sinl __cosl __tanl __polevll __invtrigl __math_invalidl sqrt_data sqrtl truncl tgammal \
                tanl tanhl sinl sinhl sincosl scalblnl roundl rintl remquol remainderl powl exp10l nexttowardl nextafterl \
                nearbyintl modfl lroundl lrintl logl logbl log2l log1pl log10l llroundl llrintl lgammal ilogbl hypotl \
                frexpl fmodl fminl fmaxl fmal floorl fdiml expm1l expl exp2l erfl cosl coshl ceill cbrtl atanl atanhl \
                atan2l asinl asinhl acosl acoshl
-LIBM_LD_A64  = __rem_pio2l __sinl __cosl __polevll sincosl exp10l lgammal
+LIBM_LD_A64  = $(LIBM_LD_X86)
 # The Rust half is built for targets without floating-point registers,
 # and its support library's floating-point helpers (__multf3 and the
 # like, for AArch64's 128-bit long double) and the few maths functions
@@ -322,6 +326,16 @@ endif
 # order logd writes them. The keyboard's driver is kbd on a PC, serial
 # on AArch64 (aarch64-keys-test sets it).
 CRASHED_DRIVER = kbd
+# The terminal's crash (K115): where the terminal is a program of its
+# own, `term`. Not on AArch64's serial terminal, whose driver is keyboard
+# and screen in one (aarch64-keys-test empties both). see: waits for the
+# new terminal, so that what is typed next goes to its window.
+TERMINAL_KEYS   = d i s p l a y spc c r a s h spc t e r m i n a l ret see:was,kept: e c h o spc a f t e r ret ~
+# `stty size` (K44): the terminal's rows and columns - term's on the PC
+# (31 81 on 1024x768, 33 102 on 1280x800), the serial driver's 80 by 24
+# on AArch64 (aarch64-keys-test).
+EXPECT_SIZE     = ^(31 81|33 102)\s*$$
+EXPECT_TERMINAL = \[term\] asked to crash;\[init\] term ended with code -2 - restarting it;\[term\] the text on the screen was kept: [0-9]+ lines shown again;^after\s*$$
 TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e ret \
                p s ret m e m ret r u n spc h e l l o ret r u n spc p e e k ret \
                w r i t e spc n o t e s spc h e l l o ret \
@@ -418,7 +432,11 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                w i t h spc r e a d o n l y spc r m spc s a v e d ret c a t spc s a v e d ret \
                f s spc s t a l l spc 6 ret l s ret ~ l s ret \
                d i s k spc s t a l l spc 6 ret w r i t e spc d u r i n g spc x ret r m spc d u r i n g ret ~ \
+               $(HELD_KEYS) \
                d i s p l a y spc s t a l l spc 6 ret e c h o spc u n s e e n ret ~ \
+               $(TERMINAL_KEYS) \
+               s t t y spc s i z e ret ~ \
+               s t t y spc r a w spc 3 ret see:reading,3,keys a tab ret ~ \
                f11 / e c h o spc k e y s ret ~ \
                d i s k ret d i s k spc r e a d spc 0 ret \
                d i s k spc w r i t e spc 5 spc o o p s ret d i s k spc r e a d spc 9 9 9 9 9 ret \
@@ -433,7 +451,7 @@ TEST_TYPED   = Hi there
 # space.)
 EXPECT_SHELL = unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
 EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  proc/;^ +dir  tmp/;^ +dir  var/;^7 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
-EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: 8192 sectors of 512 bytes \(4096 KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 9 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
+EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: 16384 sectors of 512 bytes \(8192 KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 9 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
 EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
 EXPECT_CD    = ^/\s*$$;^/docs\s*$$;^here: 7 bytes;^1 directory, 2 files, 30 bytes;^/docs/deep\s*$$;^inside\s*$$;^/docs/here: 12 bytes;\[init\] started \./given for the shell, from a file;^given: started in /tools;^cd: /welcome: not a directory;^cd: nowhere: no such file or directory;^usage: cd \[DIR\];^ls: \.: no such file or directory;^rooted: 4 bytes;^home: 4 bytes
@@ -441,7 +459,7 @@ EXPECT_MOVE  = ^yes\s*$$;^ +4  docs/house;^docs/welcome: 20 bytes;^docs/long2: [
 EXPECT_QUOTE = ^quoted: 11 bytes;^plain: 10 bytes;^my docs/a file: 2 bytes;^/my docs\s*$$;^ +2  a file;^given: arguments .a b. .c. ..\s*$$;^ab cd\s*$$;^the line has a . that is never closed;^the line ends in a . with nothing after it
 EXPECT_REDIR = ^first\s*$$;^second\s*$$;^6 lines, [0-9]+ words, [0-9]+ bytes;^long: 300 lines, 1200 words, 4692 bytes;^300 lines, 1200 words, 4692 bytes;^a > b\s*$$;^none: no such file or directory;^docs: is a directory;^there is a > with no file name after it;^unknown command: nosuch
 EXPECT_GIVEN = ^given: the screen, no files;^given: arguments .a. .b.\s*$$;^given: the screen, and the files \([0-9]+ of them\), to read and to change;^given: the screen, and the files \([0-9]+ of them\), to read only;^usage: with files COMMAND, with readonly COMMAND;^write: saved: the files are read-only here;^rm: saved: the files are read-only here;\[fs\] asked to stall;^fs: the file service will answer nothing for 6 s;\[init\] fs has not answered for 4 s - stopping it;\[process\] [0-9]+ .fs. stopped: killed by request;\[init\] fs ended with code -1001 - restarting it
-EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - stopping it;\[init\] blk ended with code -1001 - restarting it;^during: 2 bytes;\[display\] asked to stall;\[init\] display has not answered for 2 s - stopping it;\[init\] display ended with code -1001 - restarting it;\[display\] the text on the screen was kept: [0-9]+ lines shown again;\[kbd\] F11: simulating a driver bug;\[init\] kbd has not answered for 2 s - stopping it;\[init\] kbd ended with code -1001 - restarting it;\[shell\] line: .echo keys.
+EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - stopping it;\[init\] blk ended with code -1001 - restarting it;^during: 2 bytes;\[display\] asked to stall;\[init\] display has not answered for 2 s - stopping it;\[init\] display ended with code -1001 - restarting it;\[term\] the display was replaced: [0-9]+ lines shown again in window [0-9]+;\[display\] [0-9]+ key events from before the screen was set up taken, 0 lost;^unseen;$(EXPECT_TERMINAL);$(EXPECT_SIZE);^stty: reading 3 keys, raw;^raw: 61 \| 09 \| 0a;\[kbd\] F11: simulating a driver bug;\[init\] kbd has not answered for 2 s - stopping it;\[init\] kbd ended with code -1001 - restarting it;\[shell\] line: .echo keys.
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^there is a . with no command on one side of it;^cd is one of the shell.s own commands;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^echo is one of the shell.s own commands: it cannot run in the background;^a & can only end the line;^x & y\s*$$
@@ -454,7 +472,16 @@ EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look dev pro
 KEYBOARD_KEYS = w c ret t w o spc w o r d s ret ctrl-d c a t spc shift-dot spc t y p e d ret k e p t spc l i n e ret ctrl-d c a t ret a b c ctrl-c e c h o spc c l e a n ret
 EXPECT_KEYBOARD = ^1 line, 2 words, 10 bytes;^\[shell\] line: .echo clean.;^cat was stopped
 EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 bytes;^ls: nodir: no such file or directory
-TEST_EXPECT  = $(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD)$(EXPECT_C)
+# Keys typed while the display lags (K?-lost-key): it reads nothing for
+# 3 s but answers init, and a line of 36 keys is typed meanwhile - 72
+# key messages for a queue of 32. The keyboard's driver holds the rest
+# and sends them once there is room: the whole line runs. (It used to
+# drop them - the likeliest way the Enter that ran two commands together
+# under make test64's load was lost, K?-lost-key.) On AArch64's serial
+# terminal the keys go straight to the shell, and the same line runs.
+HELD_KEYS    = d i s p l a y spc d e a f spc 3 ret ~ e c h o spc a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d ret ~
+EXPECT_HELD  = ^abcdefghijklmnopqrstuvwxyzabcd\s*$$
+TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD)$(EXPECT_C)
 # The disk the boot tests attach: a 4 MiB TaajFS volume made on the host
 # by tfstool, with one file in it for the OS to read. After the boot,
 # check-boot.sh reads back - with tfstool again - the file the OS wrote.
@@ -526,9 +553,11 @@ $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev
 endef
 # make-test-disk-from DISK USER_BIN C_BIN: the programs are those
 # compiled for one CPU or the other; everything else is the same. The
-# programs go in /bin (J55).
+# programs go in /bin (J55). 8 MiB, 2048 blocks: at 4 MiB the boot test's
+# session left 9 blocks of 1024 once libc had regex (the test-disk-8m
+# journal entry), and every C program carries libc.
 define make-test-disk-from
-	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) 1024 > /dev/null && truncate -s 4M $(1)
+	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) 2048 > /dev/null && truncate -s 8M $(1)
 	@printf 'Hello from the host\n' > $(1).welcome && $(TFSTOOL_RS) put $(1) welcome $(1).welcome > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) bin > /dev/null
 	@for program in $(DISK_PROGRAMS); do $(TFSTOOL_RS) put $(1) bin/$$program $(2)/$$program > /dev/null || exit 1; done
@@ -1131,6 +1160,13 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/format.o $(LIBC_DIR)/target/host/format_test.o \
 	    -o $(LIBC_DIR)/target/host/format-test
 	$(LIBC_DIR)/target/host/format-test
+	@# And again with the 128-bit numbers as two 64-bit halves (u128.h), as
+	@# tcc builds it: the same answers.
+	clang $(HOST_CFLAGS) -DTAAJ_NO_INT128 -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include $(FORMAT_RENAMED) \
+	    -c $(LIBC_DIR)/c/format.c -o $(LIBC_DIR)/target/host/format_halves.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/format_halves.o $(LIBC_DIR)/target/host/format_test.o \
+	    -o $(LIBC_DIR)/target/host/format-halves-test
+	$(LIBC_DIR)/target/host/format-halves-test
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
 	    -c $(LIBC_DIR)/c/format.c -o $(LIBC_DIR)/target/host/stdio_format.o
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
@@ -1472,6 +1508,9 @@ A64_BUSY_KEYS   = f o r e v e r spc shift-7 ret e c h o spc s t i l l spc h e r 
 # shell among them), and without it, run on its own, this booted the last
 # image built - an old shell (journal entry 114).
 aarch64-keys-test: CRASHED_DRIVER = serial
+aarch64-keys-test: TERMINAL_KEYS =
+aarch64-keys-test: EXPECT_TERMINAL =
+aarch64-keys-test: EXPECT_SIZE = ^24 80\s*$$
 aarch64-keys-test: aarch64-test-disk kernel-aarch64
 ifeq ($(HAVE_A64),yes)
 	@echo "Booting the AArch64 kernel and typing at its serial port (log: $(A64_KEYS_LOG))..."
@@ -1647,6 +1686,24 @@ ifeq ($(HAVE_A64),yes)
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
+
+# The same, with virtio devices that speak only the modern interface
+# (virtio 1.x, K81): on the PC a disk and a card with their legacy half
+# switched off, found through their PCI capabilities; on AArch64 virtio
+# places of version 2. The drivers must say they spoke it.
+MODERN64_LOG  = $(BUILD_DIR)/modern64.log
+# (Not aarch64/modern.log: aarch64-test's 'modern' boot writes that, and
+# make test64 runs the two at once - each read the other's log.)
+MODERN_A64_LOG = $(BUILD_DIR)/aarch64/virtio-modern.log
+virtio-modern64-test: iso64 cprogs64 tfstool-rs kernel-aarch64 user-aarch64 cprogs-aarch64
+	$(call make-test-disk,$(MODERN64_LOG).disk)
+	@VIRTIO_MODERN=1 $(KERNEL64_DIR)/scripts/ip-test.sh x86_64 $(ISO64_IMG) $(MODERN64_LOG).disk $(MODERN64_LOG)
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(MODERN_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@VIRTIO_MODERN=1 $(KERNEL64_DIR)/scripts/ip-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MODERN_A64_LOG).disk $(MODERN_A64_LOG)
+endif
+	@echo "virtio-modern64-test passed"
 
 tcp64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(TCP64_LOG).disk)
@@ -1900,7 +1957,7 @@ ipcbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	@echo "ipcbench64-test passed"
 
 # libc-test, the musl project's suite (ports/libc-test), on TheTaaJ (J89,
-# journal entry NNN): every test built for it (tools/conformance.py), run
+# journal entry 197): every test built for it (tools/conformance.py), run
 # by ctrun (tools/ctrun.c) in one boot, the results kept in
 # tools/conformance-ARCH.txt - a test that passed and fails now fails
 # this. The pass rate is the table it prints.
@@ -1920,7 +1977,7 @@ aarch64-conformance-test: kernel-aarch64 cprogs-aarch64 tfstool-rs
 	    $(CONFORMANCE_DIR)/aarch64.log $(C_A64_BIN)/ctrun tools/conformance-aarch64.txt
 	@echo "aarch64-conformance-test passed"
 
-# The file-system benchmark (J70, journal entry NNN): fsbench (small
+# The file-system benchmark (J70, journal entry 190): fsbench (small
 # files, one big file, a directory of 2000 names) and the mount of a full
 # volume, on 1 and 2 CPUs, on a PC and on AArch64; and the blocks each
 # request writes, counted on the host. The numbers in
@@ -2122,7 +2179,7 @@ AT_C            = $(KERNEL64_DIR)/scripts/at.c
 TMP_C           = $(KERNEL64_DIR)/scripts/tmp.c
 # /dev (J65, journal entry 127): dev.c, as the program devtest.
 DEV_C           = $(KERNEL64_DIR)/scripts/dev.c
-# /proc (J66, journal entry NNN): proc.c, as the program proctest.
+# /proc (J66, journal entry 188): proc.c, as the program proctest.
 PROC_C          = $(KERNEL64_DIR)/scripts/proc.c
 handles64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
@@ -2481,6 +2538,7 @@ TEST64_PARTS = \
 	aarch64-test \
 	aarch64-uefi-test \
 	net64-test \
+	virtio-modern64-test \
 	$(E1000_64_PARTS) \
 	usb64-test \
 	stick64-test \
