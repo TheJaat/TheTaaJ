@@ -5939,3 +5939,18 @@ Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and
 | `make libc-test` | `time: 1800015 checks of 15 time zones, all the same as the host's` |
 
 Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 219 · Zone files: TZ=Asia/Kolkata, and J103 done
+
+[The entry](journal/219-zone-files.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 221 checks, all passed` |
+| A C program with `TZ=Asia/Kolkata`: `localtime` of 0 | 05:30, IST |
+| `tools/put-zoneinfo.sh DISK` | `put-zoneinfo: 435 zones in /share/zoneinfo` |
+| `make libc-test` | `time: 2640843 checks of 15 time zones and 28 zone files, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).

@@ -1,6 +1,6 @@
 # Zone files: TZ=Asia/Kolkata, and J103 done
 
-*Journal entry #NNN · J103's second part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "Time zones: the tz database (or the zones in use) on the disk, `TZ`, `localtime` that means local". The first part was TZ as POSIX writes it. This one is the database, so J103 is done.*
+*Journal entry #219 · J103's second part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "Time zones: the tz database (or the zones in use) on the disk, `TZ`, `localtime` that means local". The first part was TZ as POSIX writes it. This one is the database, so J103 is done.*
 
 ## What it is
 
