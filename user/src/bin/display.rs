@@ -515,6 +515,10 @@ struct Server {
     key_times: KeyTimes,
     /// The modifier keys held now, from the drivers' KEY messages (K42).
     modifiers: u8,
+    /// A window is being moved or resized by keys (K127, the window
+    /// manager's KeyMode): the arrows, Enter and Escape are its, not the
+    /// window's.
+    key_mode: bool,
     /// Every keyboard's keys, one state (K116): the layout, Shift and
     /// Caps Lock, the held key's repeat, the terminal's bytes.
     keyboard: Keyboard,
@@ -566,7 +570,15 @@ const KEY_ESCAPE: u16 = 1;
 const KEY_TAB: u16 = 15;
 const KEY_L: u16 = 38;
 const KEY_F4: u16 = 62;
+const KEY_F7: u16 = 65;
+const KEY_F8: u16 = 66;
 const KEY_F9: u16 = 67;
+const KEY_ENTER: u16 = 28;
+const KEY_KEYPAD_ENTER: u16 = 96;
+const KEY_UP: u16 = 103;
+const KEY_LEFT: u16 = 105;
+const KEY_RIGHT: u16 = 106;
+const KEY_DOWN: u16 = 108;
 const KEY_F10: u16 = 68;
 const KEY_DELETE: u16 = 111;
 
@@ -762,8 +774,29 @@ impl Server {
             self.trusted_said(outcome);
             return true;
         }
+        if self.key_mode {
+            // Moving or resizing by keys (K127): the arrows step, held
+            // ones too; Enter and Escape end it; no other key reaches a
+            // window meanwhile.
+            let shortcut = match code {
+                KEY_LEFT => Some(Shortcut::Step(-1, 0)),
+                KEY_RIGHT => Some(Shortcut::Step(1, 0)),
+                KEY_UP => Some(Shortcut::Step(0, -1)),
+                KEY_DOWN => Some(Shortcut::Step(0, 1)),
+                KEY_ENTER | KEY_KEYPAD_ENTER => Some(Shortcut::EndKeys(true)),
+                KEY_ESCAPE => Some(Shortcut::EndKeys(false)),
+                _ => None,
+            };
+            if let Some(shortcut) = shortcut.filter(|s| down && (pressed || matches!(s, Shortcut::Step(..)))) {
+                println!("[display] key for the window manager: {shortcut:?}");
+                self.tell_wm(WmReport::Shortcut(shortcut));
+            }
+            return true;
+        }
         let shortcut = match code {
             KEY_TAB if held(ALT) => Some(Shortcut::Cycle),
+            KEY_F7 if held(ALT) => Some(Shortcut::KeyMove),
+            KEY_F8 if held(ALT) => Some(Shortcut::KeyResize),
             KEY_F4 if held(ALT) => Some(Shortcut::Close),
             KEY_F9 if held(ALT) => Some(Shortcut::Minimise),
             KEY_F10 if held(ALT) => Some(Shortcut::Maximise),
@@ -1289,6 +1322,11 @@ impl Server {
                 self.launch(entry);
                 return;
             }
+            Decision::KeyMode { on } => {
+                println!("[display] {}", if on { "moving or resizing by keys: arrows, Enter, Escape" } else { "moving or resizing by keys ended" });
+                self.key_mode = on;
+                return;
+            }
             // Its program is asked to draw at that size (K40); the window
             // takes it when the program answers (`resized`).
             Decision::Resize { id, width, height } => {
@@ -1642,6 +1680,7 @@ fn main() -> i64 {
         damage: Damage::default(),
         key_times: KeyTimes::new(),
         modifiers: 0,
+        key_mode: false,
         keyboard: Keyboard::new(),
         key_window: [0; KEY_CODES],
         wm,
