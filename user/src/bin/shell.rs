@@ -893,6 +893,7 @@ impl Shell {
                   \x20              for the disk driver and the display\n\
                   \x20 (F11 hangs the keyboard driver, F12 crashes it)\n\
                   \x20 display layout NAME   the keyboard's layout: us, dvorak\n\
+                  \x20 display accel LEVEL   the mouse's acceleration: 0 (off) to 3\n\
                   \x20 display crash terminal   a test: the terminal crashes, the screen stays\n\
                   \x20 display crash wm   a test: the window manager crashes, the windows stay\n\
                   \x20 services [NAME]   the services the shell can ask for; ask for one\n\
@@ -1036,6 +1037,19 @@ impl Shell {
                         }
                         (Some(_), None) => self.write(b"no display\n"),
                         (None, _) => say!(self, "usage: display keys COUNT (1 to {})\n", abi::display::KEYS_MAX),
+                    }
+                }
+                // The pointer's acceleration (K46): a mouse moved fast goes
+                // further. 0 is off - what the tests that click at exact
+                // pixels set first.
+                _ if rest.starts_with("accel") => {
+                    match (rest["accel".len()..].trim().parse::<u8>().ok().filter(|level| *level <= abi::display::ACCEL_MAX), self.screen) {
+                        (Some(level), Some(screen)) => {
+                            let _ = taaj::send(screen, &[abi::display::ACCEL, level], &[]);
+                            say!(self, "display: pointer acceleration {level}\n");
+                        }
+                        (Some(_), None) => self.write(b"no display\n"),
+                        (None, _) => say!(self, "usage: display accel LEVEL (0, off, to {})\n", abi::display::ACCEL_MAX),
                     }
                 }
                 // The keyboard layout (K116): the display makes every

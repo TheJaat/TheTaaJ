@@ -20,6 +20,7 @@ builds everything and boots TheTaaJ in QEMU from BIOS, on four CPUs with 512 MiB
 | `make run64 RUN_DISK_BUS=nvme` (or `sata`, `usb`) | The disk on an NVMe drive, a SATA controller or a USB stick, each with its own driver |
 | `make run64 RUN_NIC=e1000` | An Intel network card instead of the virtio one |
 | `make run64 RUN_USB=yes` | A USB keyboard and mouse too (click in QEMU's window to give it the mouse) |
+| `make run64 RUN_SCREEN=2560x1600` | A screen of another size: TheTaaJ takes the screen's own size, and draws everything twice as big on one of 2560x1440 or more |
 
 To stop it from inside: `poweroff` (or `reboot`). The services are stopped first, so the disk is left in order.
 
@@ -101,7 +102,7 @@ A program you start by name can open **no files at all**: it gets its arguments,
 
 ## Windows
 
-`counter &` opens a window beside the terminal, with the keyboard's focus. Click `+1`, or type `+` while it has the focus; click the terminal to give the focus back to it. Drag a window by its title bar; close it with the box at its right end, or put it away with the box beside that. The band at the top has a button for every window: click one to bring its window to the front, or back if it was put away; click the front window's button to put it away. Drag a window's bottom-right corner to make it bigger or smaller: it takes its new size when you let go (a terminal then has more or fewer rows and columns; `stty size` says how many). Every window is an ordinary program that draws into memory it shares with the display.
+`counter &` opens a window beside the terminal, with the keyboard's focus. Click `+1`, or type `+` while it has the focus; click the terminal to give the focus back to it. Drag a window by its title bar; close it with the box at its right end, or put it away with the box beside that. The band at the top has a button for every window: click one to bring its window to the front, or back if it was put away; click the front window's button to put it away. Drag a window's bottom-right corner to make it bigger or smaller: it takes its new size when you let go (a terminal then has more or fewer rows and columns; `stty size` says how many). Every window is an ordinary program that draws into memory it shares with the display. A mouse moved fast goes further than one moved slowly: `display accel 0` (one pixel a count) to `3` (the fastest).
 
 `terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 

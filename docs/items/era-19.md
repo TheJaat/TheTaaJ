@@ -23,7 +23,7 @@ All of it stays out of the kernel: the compositor, window manager, toolkit, font
 | K121 | **The first applications**: a terminal window, a file manager, settings, an image viewer, a calculator; `edit` on the new toolkit | L | After K118; the file manager after Era 14's handles |
 | K122 | **PNG and JPEG** decoders as libraries in user space, fuzzed (K104) | M | For K121' image viewer and icons |
 | K123 | **virtio-gpu**: 2D first, scanout and vsync; the compositor using it where it is there | M | After K81. Real GPUs much later |
-| K124 | **The screen's native resolution and scaling** for big and HiDPI screens | M | With K39 |
+| K124 | **The screen's native resolution and scaling** for big and HiDPI screens | M | **Done (entry NNN)**, with K39: the loaders take the screen's own size (its EDID); `gui::screen` scales 2560x1440 and more twice, 8K three times - the desktop laid out at the screen's size divided, each of its pixels a square (`Surface::copy_scaled`), the arrow as big |
 | K125 | **A trusted path**: a key combination that always reaches the system, whatever has the focus; a screen lock; limits on how many windows a program opens and whether it may cover the screen | M | The lock after K108 |
 | K126 | **Notifications**, and a window asking for attention without taking the focus | S | |
 | K127 | **Accessibility**: everything reachable from the keyboard, high contrast, zoom; a screen reader with Era 11's voice | M | |

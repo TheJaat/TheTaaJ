@@ -73,6 +73,7 @@ use gui::toolkit::{draw_frame, draw_grip, draw_task, Theme};
 use core::cell::RefCell;
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
+use input::pointer::Acceleration;
 use input::Layout;
 use taaj::{println, Buffer, Error, Handle};
 
@@ -225,6 +226,9 @@ struct Screen {
     fb: FramebufferInfo,
     base: *mut u8,
     format: Format,
+    /// Each of the desktop's pixels a square this many pixels wide on the
+    /// screen (K124, `gui::screen`): 1 but on a screen of many pixels.
+    scale: u32,
 }
 
 impl Screen {
@@ -237,6 +241,22 @@ impl Screen {
         // `self` is borrowed mutably.
         let pixels = unsafe { core::slice::from_raw_parts_mut(self.base.cast::<u32>(), stride * self.fb.height as usize) };
         Surface::new(pixels, self.fb.width, self.fb.height, stride).expect("the slice is exactly as big as the surface")
+    }
+
+    /// The desktop's size: the screen's, scaled down.
+    fn desktop(&self) -> (u32, u32) {
+        (self.fb.width / self.scale, self.fb.height / self.scale)
+    }
+
+    /// The arrow, its tip at (x, y) of the desktop: on the screen, where
+    /// that pixel's square starts, as big as the scale.
+    fn show_arrow(&mut self, arrow: &mut Pointer, x: i32, y: i32) {
+        let scale = self.scale as i32;
+        arrow.show(&mut self.surface(), x.saturating_mul(scale), y.saturating_mul(scale));
+    }
+
+    fn hide_arrow(&mut self, arrow: &mut Pointer) {
+        arrow.hide(&mut self.surface());
     }
 }
 
@@ -375,6 +395,8 @@ struct Mouse {
     y: i32,
     buttons: u8,
     arrow: Pointer,
+    /// What a mouse's moves are multiplied by when fast (K46).
+    acceleration: Acceleration,
 }
 
 impl Mouse {
@@ -388,8 +410,9 @@ impl Mouse {
             self.x = (i64::from(report.x) * i64::from(right) / i64::from(ABSOLUTE_MAX)) as i32;
             self.y = (i64::from(report.y) * i64::from(bottom) / i64::from(ABSOLUTE_MAX)) as i32;
         } else {
-            self.x = self.x.saturating_add(report.x).clamp(0, right);
-            self.y = self.y.saturating_add(report.y).clamp(0, bottom);
+            let (dx, dy) = self.acceleration.apply(report.x, report.y);
+            self.x = self.x.saturating_add(dx).clamp(0, right);
+            self.y = self.y.saturating_add(dy).clamp(0, bottom);
         }
         let pressed = report.buttons & !self.buttons;
         self.buttons = report.buttons;
@@ -971,7 +994,7 @@ impl Server {
     /// was; the arrow is put back.
     fn bench(&mut self, mouse: &mut Mouse) {
         let drawn = mouse.arrow.shown().is_some();
-        mouse.arrow.hide(&mut self.screen.surface());
+        self.screen.hide_arrow(&mut mouse.arrow);
 
         const TIMES: usize = 21;
         let mut took = [0u64; TIMES];
@@ -994,7 +1017,7 @@ impl Server {
         let Some(frame) = self.terminal.and_then(|id| self.desktop.window(id)).map(|window| window.frame()) else {
             println!("[display] no terminal's window to drag");
             if drawn {
-                mouse.arrow.show(&mut self.screen.surface(), mouse.x, mouse.y);
+                self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
             }
             return;
         };
@@ -1020,7 +1043,7 @@ impl Server {
         );
 
         if drawn {
-            mouse.arrow.show(&mut self.screen.surface(), mouse.x, mouse.y);
+            self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
         }
     }
 
@@ -1071,8 +1094,10 @@ impl Server {
                 }
             }
         }
+        // To the screen: as it is, or each pixel a square (K124).
         let back = self.back.image();
-        self.screen.surface().copy(&back, area, area.x, area.y);
+        let scale = self.screen.scale;
+        self.screen.surface().copy_scaled(&back, area, scale);
     }
 }
 
@@ -1134,11 +1159,15 @@ fn main() -> i64 {
         blue_size: fb.blue_size,
         blue_shift: fb.blue_shift,
     };
-    let scale = if fb.width >= 800 { 2 } else { 1 };
-    let band_end = gui::terminal::band_end(fb.height);
+    // The desktop's size: the screen's, or on a screen of many pixels
+    // half or a third of it, each pixel drawn as a square (K124).
+    let screen_scale = gui::screen::scale(fb.width, fb.height);
+    let (width, height) = gui::screen::desktop(fb.width, fb.height);
+    let scale = if width >= 800 { 2 } else { 1 };
+    let band_end = gui::terminal::band_end(height);
     let title_scale = 2 * scale;
     let backdrop = Backdrop {
-        height: fb.height,
+        height,
         band_end,
         band: format.pixel(0xE8, 0xA8, 0x38),
         title_x: 16 * scale as i32,
@@ -1152,19 +1181,19 @@ fn main() -> i64 {
     // size as the terminal works out its window's size (K115). With
     // room for no terminal, its window goes in the corner - it will not
     // ask for one.
-    let terminal_at = gui::terminal::place(fb.width, fb.height, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS)
+    let terminal_at = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS)
         .map_or((0, 0), |place| (place.frame_x, place.frame_y));
 
-    let Some(back) = Pixels::new(fb.width, fb.height) else {
+    let Some(back) = Pixels::new(width, height) else {
         println!("[display] no memory for the screen's pixels");
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, format },
+        screen: Screen { fb, base, format, scale: screen_scale },
         back,
         backdrop,
         theme: Theme::new(format),
-        desktop: Desktop::new(fb.width, fb.height),
+        desktop: Desktop::new(width, height),
         clients: [const { None }; WINDOWS_MAX],
         terminal: None,
         terminal_at,
@@ -1186,6 +1215,9 @@ fn main() -> i64 {
     let screen = server.desktop.screen();
     server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0 });
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
+    if screen_scale > 1 {
+        println!("[display] a screen of many pixels: the desktop is {width}x{height}, each of its pixels {screen_scale}x{screen_scale}");
+    }
     // The keys typed while there was no display, in the order typed:
     // kept for the terminal until its window opens again (`early_keys`).
     if early.count > 0 || early.lost > 0 {
@@ -1198,10 +1230,11 @@ fn main() -> i64 {
     // The pointer starts in the middle; it is drawn once something
     // moves it - a screen with no mouse shows no arrow.
     let mut mouse = Mouse {
-        x: fb.width as i32 / 2,
-        y: fb.height as i32 / 2,
+        x: width as i32 / 2,
+        y: height as i32 / 2,
         buttons: 0,
-        arrow: Pointer::new(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF)),
+        arrow: Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), screen_scale),
+        acceleration: Acceleration::default(),
     };
 
     /// What each handle waited on is.
@@ -1342,12 +1375,12 @@ fn main() -> i64 {
         let damage = core::mem::take(&mut server.damage);
         let drawn = mouse.arrow.shown().is_some();
         if !damage.is_empty() || batch.moved {
-            mouse.arrow.hide(&mut server.screen.surface());
+            server.screen.hide_arrow(&mut mouse.arrow);
             for rect in damage.rects() {
                 server.compose(*rect);
             }
             if drawn || batch.moved {
-                mouse.arrow.show(&mut server.screen.surface(), mouse.x, mouse.y);
+                server.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
             }
         }
         // What this batch drew is on the screen: keys whose echo the
@@ -1442,7 +1475,7 @@ impl Server {
     /// comes along the link from the terminal (K44). Text does not come
     /// here: it goes straight to the terminal.
     fn take(&mut self, message: &[u8], mouse: &mut Mouse, batch: &mut Batch) {
-        let (width, height) = (self.screen.fb.width, self.screen.fb.height);
+        let (width, height) = self.screen.desktop();
         if let Some(report) = Report::from_message(message) {
             mouse.take(report, width, height);
             batch.moved = true;
@@ -1469,6 +1502,10 @@ impl Server {
             }
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
+            [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {
+                mouse.acceleration.set_level(level);
+                println!("[display] pointer acceleration {level}");
+            }
             // The test of a window manager that crashes: passed on to it.
             [abi::display::CRASH_WM] => {
                 println!("[display] asking the window manager to crash");

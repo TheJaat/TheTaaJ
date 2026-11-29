@@ -406,8 +406,11 @@ fn main() -> i64 {
             Err(_) => return 2,
         }
     };
-    let Some(place) = gui::terminal::place(fb.width, fb.height, font::WIDTH, font::HEIGHT, MAX_COLUMNS, MAX_ROWS) else {
-        println!("[term] not one cell fits on a {}x{} screen", fb.width, fb.height);
+    // The desktop's size, which the display lays the windows out in: on
+    // a screen of many pixels, the screen's scaled down (K124).
+    let (width, height) = gui::screen::desktop(fb.width, fb.height);
+    let Some(place) = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, MAX_COLUMNS, MAX_ROWS) else {
+        println!("[term] not one cell fits on a {width}x{height} desktop");
         return 3;
     };
 

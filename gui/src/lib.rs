@@ -9,6 +9,7 @@
 //!   for programs to put in their windows.
 //! - `terminal`: where the terminal goes on the screen, and its cells
 //!   (K115) - worked out the same by the terminal and the server.
+//! - `screen`: how much a screen of many pixels is scaled (K124).
 //! - `text`: text being edited - lines, a cursor, the view onto them,
 //!   and the keys that change them - for the editor.
 //!
@@ -22,6 +23,7 @@ extern crate alloc;
 
 pub mod desktop;
 pub mod protocol;
+pub mod screen;
 pub mod terminal;
 pub mod text;
 pub mod toolkit;

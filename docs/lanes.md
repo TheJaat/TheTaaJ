@@ -223,7 +223,6 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 |---|---|---|
 | K76 | 1 | The device manager |
 | K1 | real PC | R7: boot from a USB stick |
-| K39 | real PC | The native resolution (with `desktop`'s K124) |
 | K11 | real PC | GPT |
 | K7 | real PC | x2APIC |
 | K3 | real PC | A day on the real PC |
@@ -260,11 +259,9 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 |---|---|---|
 | K?-boot-console | 2 | The boot console as a program of its own: K?-window-manager's rest (entry 210 made the window manager one) - what it covers is to be agreed with the user first |
 | K119 | 2 | A panel (with K40) |
-| K46 | 2 | Scroll wheel and more buttons |
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
 | K117 | 2 | Text for every language (with K43) |
 | K43 | 2 | A font beyond ASCII |
-| K124 | 2 | Native resolution and scaling |
 | J49 | 2 | The editor: undo, selection, search |
 | K118 | 3 | The toolkit |
 | K122 | 3 | PNG and JPEG |
