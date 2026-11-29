@@ -118,6 +118,9 @@ const CTRL_D: &[u8] = b"\x04";
 /// What the terminal sent while a program ran (lines; keys, in a raw
 /// mode), kept; more than this are dropped.
 const TYPED_AHEAD_MAX: usize = 256;
+/// How long a READ waits for room on the screen before it is kept to
+/// send again, in ticks (`Shell::ask_to_read`).
+const READ_PATIENCE: u64 = 20;
 /// The most keys `stty raw N` reads.
 const RAW_KEYS_MAX: usize = 16;
 
@@ -251,6 +254,9 @@ struct Shell {
     extra: bool,
     /// `exit` was typed: the shell ends after this line.
     exiting: Cell<bool>,
+    /// A READ that found the screen's queue full, to send again
+    /// (`ask_to_read`).
+    read_unsent: Cell<bool>,
     /// The extra terminals this shell opened, and their shells: their
     /// processes, kept - not waited for, and not jobs: each ends when its
     /// window is closed, or its shell exits.
@@ -1183,9 +1189,29 @@ impl Shell {
     /// (abi::display::READ): until then it keeps what is typed, unseen,
     /// so that a command typed ahead shows up here, after the output of
     /// the one before - not in the middle of it (K?-line-discipline).
+    ///
+    /// It must arrive: a terminal not told takes no keys at all. A screen
+    /// whose queue is full - a program's output still being shown, `ls`
+    /// on a serial line - is waited for a while; past that the READ is
+    /// kept (`read_unsent`) and sent again from `attend` each tick until
+    /// it goes. (It was sent once and forgotten: after a long `ls` the
+    /// serial terminal took nothing more, K40's bug 2.)
     fn ask_to_read(&self) {
-        if let Some(screen) = self.screen {
-            let _ = taaj::send(screen, &[abi::display::READ], &[]);
+        let Some(screen) = self.screen else { return };
+        let started = taaj::ticks();
+        loop {
+            match taaj::send(screen, &[abi::display::READ], &[]) {
+                Err(Error::QueueFull) if taaj::ticks() - started < READ_PATIENCE => taaj::yield_now(),
+                Err(Error::QueueFull) => {
+                    self.read_unsent.set(true);
+                    return;
+                }
+                // Sent - or no terminal at all, and nothing to wait for.
+                _ => {
+                    self.read_unsent.set(false);
+                    return;
+                }
+            }
         }
     }
 
@@ -1982,10 +2008,16 @@ impl Shell {
                     watch(*to, Source::Asking(at));
                 }
             }
+            // A READ that found the screen's queue full (K40's bug 2):
+            // again, until it goes - the terminal takes no keys until it
+            // has it.
+            if self.read_unsent.get() {
+                self.ask_to_read();
+            }
             // With input still to send, the wait is short: there is no
             // way to wait for room in a channel, so the shell looks
-            // again a tick later.
-            let ready = if feeding {
+            // again a tick later. So with a READ still to send.
+            let ready = if feeding || self.read_unsent.get() {
                 taaj::object_wait_until(&handles, taaj::ticks() + 1)?
             } else {
                 Some(taaj::object_wait(&handles)?)
@@ -2358,6 +2390,7 @@ fn main() -> i64 {
         sourcing: Cell::new(0),
         extra,
         exiting: Cell::new(false),
+        read_unsent: Cell::new(false),
         terminals: RefCell::new(Vec::new()),
         // Last: the lookups above borrow it, and this moves it.
         services,

@@ -22,11 +22,13 @@ A window's size was fixed by its program when it opened. A terminal of 64x20 (en
 
 **1. A window manager started again put new windows somewhere else.** The first run with the second terminal's resize failed: the drag at its grip landed on the first terminal. A new window opens where the cascade puts it - (200, 150), then 32 further each time - and the window manager counts. The test crashes the manager (entry 210); the new one counted from the start, and put the second terminal at (200, 150), while the server had shown it at (232, 182) and logged that, as its own `Desktop` counted on. Now the server tells a new manager how far the cascade has gone (`Report::Reset`'s `cascaded`, `Desktop::set_cascaded`), and new windows go where they would have.
 
+**2. After a long `ls`, the serial terminal took no more keys** - entry 203's, found by this step's `make test64`. `aarch64-keys-test` failed: after `fs stall 6` and the `ls` that waits for the new file service, nothing typed reached the shell - `ls`, `disk stall 6`, `display deaf 3` with its long line, `display stall 6`, `stty size`, `stty raw 3` - until F11 hung the serial driver and init replaced it. Since entry 203 the terminal takes keys only when the shell says it waits (abi::display::READ), and the shell sent READ once and forgot it; `ls`'s listing had just filled the serial driver's queue, so the READ found it full and was dropped, and the driver went on keeping what was typed, unseen. A new driver starts as if asked, which is why F11 ended it. Now the shell waits for room a while (`READ_PATIENCE`, 20 ticks), and past that keeps the READ and sends it again each tick it waits (`read_unsent`) until it goes. On the PC the terminal reads its queue at once; on the serial line, under `make test64`'s load, the queue filled.
+
 ## How I checked it
 
 - **Host**: `console` (a smaller grid keeping the cursor's line, a bigger one blank where nothing was, the limits); `gui` (the protocol's new messages, a resize of no size refused; the grip's place, a drag asking for a size, nothing changed until `set_size`, the limits, a window closed while its grip is held; `Resize` decided and `Sized` taken; a new manager carrying on the cascade; the grip drawn).
 - `gui64-test`, `aarch64-gui-test`: counter's resize passed at once; the terminal's failed (bug 1); with it fixed, both passed.
-- `make test64`: RESULT.
+- `make test64`: passed but `aarch64-keys-test` (bug 2). With it fixed, `aarch64-keys-test` alone: passed; and, as the fix is the shell's, `make test64` again: RESULT.
 
 ## What is still missing
 
