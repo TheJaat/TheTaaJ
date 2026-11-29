@@ -1121,6 +1121,7 @@ kernel64-test:
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited
 	cd gfx && cargo test
+	cd ttf && cargo test
 	cd gui && cargo test
 	$(MAKE) libc-test
 

@@ -23,6 +23,8 @@
 //!      │◀──────── CLOSE ───────────────────────│   its close box was clicked
 //!      │◀──────── COPY ────────────────────────│   the user pressed Ctrl+Shift+C
 //!      │── COPIED length, + memory ──────────▶│   what is selected, if anything
+//!      │◀──────── CUT ─────────────────────────│   Ctrl+Shift+X: as COPY, and the
+//!      │── COPIED length, + memory ──────────▶│   program takes the selection out
 //!      │◀──────── PASTE length, + memory ──────│   the user pressed Ctrl+Shift+V
 //!      │◀──────── RESIZE width, height ────────│   its corner was dragged (K40)
 //!      │── RESIZED width, height, + memory ──▶│   drawn at that size, or near it
@@ -39,7 +41,9 @@
 //! Copy and paste (K120, K41): the server holds the clipboard, and moves
 //! text only on the user's keys - Ctrl+Shift+C asks the window with the
 //! focus for what is selected in it (a COPIED answers only a COPY just
-//! asked), Ctrl+Shift+V hands that window a read-only copy of it. The
+//! asked), Ctrl+Shift+X the same but the program takes it out of its
+//! text too (CUT, J49), Ctrl+Shift+V hands that window a read-only copy
+//! of it. The
 //! text travels as a memory object, never through the messages, so it
 //! can be longer than one.
 //!
@@ -116,6 +120,7 @@ const WHEEL: u8 = 8;
 const COPY: u8 = 9;
 const PASTE: u8 = 10;
 const RESIZE: u8 = 11;
+const CUT: u8 = 12;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -163,6 +168,9 @@ pub enum Event<'a> {
     /// focus: the program answers `Request::Copied` with what is
     /// selected, or not at all if nothing is (K120).
     Copy,
+    /// The user asked to cut (Ctrl+Shift+X): as `Copy`, and the program
+    /// takes what it gave out of its text (J49).
+    Cut,
     /// The user asked to paste (Ctrl+Shift+V): `length` bytes of text,
     /// in the memory object that comes with this message - read-only,
     /// the program's to close (K120).
@@ -214,6 +222,7 @@ impl<'a> Event<'a> {
                 writer.byte(clicks as u8)?;
             }
             Event::Copy => writer.byte(COPY)?,
+            Event::Cut => writer.byte(CUT)?,
             Event::Paste(length) => {
                 writer.byte(PASTE)?;
                 writer.bytes(&length.to_le_bytes())?;
@@ -256,6 +265,7 @@ impl<'a> Event<'a> {
                 modifiers: rest[3],
             }),
             (COPY, 0) => Some(Event::Copy),
+            (CUT, 0) => Some(Event::Cut),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (RESIZE, 8) => Some(Event::Resize {
                 width: u32::from_le_bytes(rest[0..4].try_into().ok()?),
@@ -445,6 +455,7 @@ mod tests {
             Event::Wheel { x: -5, y: 300, clicks: -2 },
             Event::Wheel { x: 0, y: 0, clicks: 127 },
             Event::Copy,
+            Event::Cut,
             Event::Paste(0),
             Event::Paste(CLIPBOARD_MAX),
             Event::Resize { width: 480, height: 312 },
@@ -454,11 +465,11 @@ mod tests {
             let n = event.encode(&mut out).unwrap();
             assert_eq!(Event::decode(&out[..n]), Some(event), "{event:?}");
         }
-        // Too small a buffer: None, not a panic. Only CLOSE and COPY fit
-        // in one byte.
+        // Too small a buffer: None, not a panic. Only CLOSE, COPY and CUT
+        // fit in one byte.
         for event in events {
             let fits = event.encode(&mut out[..1]).is_some();
-            assert_eq!(fits, matches!(event, Event::Close | Event::Copy), "{event:?}");
+            assert_eq!(fits, matches!(event, Event::Close | Event::Copy | Event::Cut), "{event:?}");
         }
     }
 

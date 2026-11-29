@@ -42,6 +42,7 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "ttf",
 ]
 
 [[package]]
@@ -73,6 +74,10 @@ version = "0.1.0"
 
 [[package]]
 name = "taajfs"
+version = "0.1.0"
+
+[[package]]
+name = "ttf"
 version = "0.1.0"
 
 [[package]]

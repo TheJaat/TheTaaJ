@@ -104,6 +104,8 @@ A program you start by name can open **no files at all**: it gets its arguments,
 
 `counter &` opens a window beside the terminal, with the keyboard's focus. Click `+1`, or type `+` while it has the focus; click the terminal to give the focus back to it. Drag a window by its title bar; close it with the box at its right end, or put it away with the box beside that. The band at the top has a button for every window: click one to bring its window to the front, or back if it was put away; click the front window's button to put it away. Drag a window's bottom-right corner to make it bigger or smaller: it takes its new size when you let go (a terminal then has more or fewer rows and columns; `stty size` says how many). Every window is an ordinary program that draws into memory it shares with the display. A mouse moved fast goes further than one moved slowly: `display accel 0` (one pixel a count) to `3` (the fastest).
 
+Text is UTF-8 everywhere: the terminal and the editor show accented letters, Greek, Cyrillic, Hebrew, box drawing and many symbols, from the DejaVu fonts TheTaaJ carries. A character no font has (Chinese, for now) shows as an empty box.
+
 `terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 
 **`edit FILE`** - a text editor in a window, 76 by 24 characters:
@@ -113,6 +115,12 @@ A program you start by name can open **no files at all**: it gets its arguments,
 | characters, Enter, Tab | Typed at the cursor |
 | Backspace, Delete | Remove before, or under, the cursor |
 | arrows, Home, End, Page Up, Page Down | Move |
+| Shift with a move, or a drag | Select; Ctrl+A selects everything, Escape drops the selection |
+| Ctrl+Shift+C, Ctrl+Shift+X, Ctrl+Shift+V | Copy, cut, paste (between windows too) |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+F, then Ctrl+N | Find (type, then Ctrl+J or Enter), find the next |
+| Ctrl+L | Go to a line |
+| Ctrl+W | Long lines wrapped onto the rows below, or cut at the window's edge |
 | Ctrl+S | Save |
 | Ctrl+Q | Quit (twice, if there are unsaved changes) |
 

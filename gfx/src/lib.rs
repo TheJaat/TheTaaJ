@@ -55,6 +55,28 @@ impl Format {
             | channel(green, self.green_size, self.green_shift)
             | channel(blue, self.blue_size, self.blue_shift)
     }
+
+    /// `over` laid on `under` with `alpha` of 255 (K117: a glyph's edge,
+    /// partly covering its pixel): each channel mixed in proportion, in
+    /// this format's own bits.
+    pub fn mix(&self, under: u32, over: u32, alpha: u8) -> u32 {
+        match alpha {
+            0 => return under,
+            255 => return over,
+            _ => {}
+        }
+        let a = u32::from(alpha);
+        let channel = |size: u8, shift: u8| -> u32 {
+            let size = u32::from(size.min(16));
+            if size == 0 || u32::from(shift) + size > 32 {
+                return 0;
+            }
+            let mask = ((1u32 << size) - 1) << shift;
+            let (u, o) = ((under & mask) >> shift, (over & mask) >> shift);
+            ((o * a + u * (255 - a) + 127) / 255) << shift
+        };
+        channel(self.red_size, self.red_shift) | channel(self.green_size, self.green_shift) | channel(self.blue_size, self.blue_shift)
+    }
 }
 
 /// A rectangle: its top-left corner, and its size. Empty if either size
@@ -292,6 +314,26 @@ impl<'a> Surface<'a> {
             for (n, pixel) in line.iter_mut().enumerate() {
                 let sx = ((i64::from(to.x) + n as i64) / s) as usize;
                 *pixel = source.pixels[sy * source.stride + sx];
+            }
+        }
+    }
+
+    /// A glyph (K117): `coverage`, `width` values a row, how much of
+    /// each pixel it covers (0 to 255), laid on this surface in `colour`
+    /// with its top-left corner at (x, y) - each pixel mixed with what is
+    /// there in proportion (`Format::mix`). Cut to the surface.
+    pub fn coverage(&mut self, x: i32, y: i32, width: u32, coverage: &[u8], colour: u32, format: &Format) {
+        if width == 0 {
+            return;
+        }
+        let height = (coverage.len() / width as usize) as u32;
+        let to = Rect::new(x, y, width, height).clip(&self.bounds());
+        for py in to.y..to.y + to.height as i32 {
+            let row = (py - y) as usize * width as usize;
+            let line = self.row(to.x, py, to.width);
+            for (n, pixel) in line.iter_mut().enumerate() {
+                let alpha = coverage[row + (to.x - x) as usize + n];
+                *pixel = format.mix(*pixel, colour, alpha);
             }
         }
     }
@@ -704,5 +746,38 @@ mod tests {
         arrow.hide(&mut surface);
         assert!(pixels.iter().all(|&p| p == 7));
         assert_eq!(Pointer::scaled(1, 2, 9).scale, SCALE_MAX);
+    }
+
+    #[test]
+    fn colours_mix_in_proportion_in_any_format() {
+        let xrgb = Format::XRGB8888;
+        let (black, white) = (xrgb.pixel(0, 0, 0), xrgb.pixel(255, 255, 255));
+        assert_eq!(xrgb.mix(black, white, 0), black);
+        assert_eq!(xrgb.mix(black, white, 255), white);
+        assert_eq!(xrgb.mix(black, white, 128), xrgb.pixel(128, 128, 128));
+        assert_eq!(xrgb.mix(xrgb.pixel(200, 0, 100), xrgb.pixel(0, 100, 100), 51), xrgb.pixel(160, 20, 100));
+        // 5-6-5: each channel in its own bits.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        assert_eq!(rgb565.mix(0, 0xFFFF, 255), 0xFFFF);
+        assert_eq!(rgb565.mix(0, 0xFFFF, 128), (16 << 11) | (32 << 5) | 16);
+        // A channel with no bits, or past the pixel's 32: nothing.
+        let odd = Format { red_size: 0, red_shift: 0, green_size: 8, green_shift: 30, blue_size: 8, blue_shift: 0 };
+        assert_eq!(odd.mix(0, 0xFF, 128), 0x80);
+    }
+
+    #[test]
+    fn a_glyph_s_coverage_is_laid_on_the_surface() {
+        let xrgb = Format::XRGB8888;
+        let mut pixels = vec![0u32; 4 * 3];
+        let mut surface = Surface::new(&mut pixels, 4, 3, 4).unwrap();
+        // 3x2, put one right and two down: its last row is cut off.
+        surface.coverage(1, 2, 3, &[255, 128, 0, 9, 9, 9], 0xFFFFFF, &xrgb);
+        assert_eq!(&pixels[8..12], &[0, 0xFFFFFF, 0x808080, 0]);
+        assert!(pixels[..8].iter().all(|&p| p == 0));
+        // Off the left edge, and nothing at all.
+        let mut surface = Surface::new(&mut pixels, 4, 3, 4).unwrap();
+        surface.coverage(-2, 0, 3, &[0, 0, 255], 0x123456, &xrgb);
+        surface.coverage(0, 0, 0, &[], 0x123456, &xrgb);
+        assert_eq!(pixels[0], 0x123456);
     }
 }

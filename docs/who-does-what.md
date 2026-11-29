@@ -126,7 +126,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | MaK-WSL/sched: K101, K194, K195 next; K192's findings merged (entry 181), its fix after K101 | |
-| MaK-WSL/desktop: group A of the day's list - K46 (pointer acceleration), K124 with K39 (the screen's own size, and a screen of many pixels scaled); K40 merged (entries 213, 220) | `input-screen` |
+| MaK-WSL/desktop: group B of the day's list - J49 (the editor: undo, selection, search, go to line, wrap), K43 and K117's first part (text beyond ASCII, from TrueType fonts) - stacked on group A (K46, K39, K124: `input-screen`, tested) | `text-editor` |
 
 ### Now: TheJat-WSL
 

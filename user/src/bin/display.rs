@@ -487,6 +487,7 @@ const KEY_CODES: usize = 0x300;
 /// paste (K120).
 const KEY_C: u16 = 46;
 const KEY_V: u16 = 47;
+const KEY_X: u16 = 45;
 
 impl Server {
     fn client(&self, id: Id) -> Option<&Client> {
@@ -574,14 +575,16 @@ impl Server {
             self.modifiers &= !bit;
         }
         let focus = self.desktop.focus().filter(|&id| self.client(id).is_some());
-        // Copy and paste (K120): Ctrl+Shift+C and Ctrl+Shift+V are the
-        // server's, never the window's - not their codes, not their
-        // bytes (Ctrl+C's 0x03 would stop the shell's program).
+        // Copy and paste (K120): Ctrl+Shift+C, Ctrl+Shift+X (cut, J49)
+        // and Ctrl+Shift+V are the server's, never the window's - not
+        // their codes, not their bytes (Ctrl+C's 0x03 would stop the
+        // shell's program).
         let both = gui::protocol::CONTROL | gui::protocol::SHIFT;
-        if self.modifiers & both == both && matches!(code, KEY_C | KEY_V) {
+        if self.modifiers & both == both && matches!(code, KEY_C | KEY_V | KEY_X) {
             if down && !repeat {
                 match (code, focus) {
-                    (KEY_C, Some(id)) => self.ask_copy(id),
+                    (KEY_C, Some(id)) => self.ask_copy(id, false),
+                    (KEY_X, Some(id)) => self.ask_copy(id, true),
                     (KEY_V, Some(id)) => self.paste(id),
                     _ => {}
                 }
@@ -630,13 +633,15 @@ impl Server {
         }
     }
 
-    /// Ctrl+Shift+C (K120): window `id` is asked for what is selected in it.
-    fn ask_copy(&mut self, id: Id) {
+    /// Ctrl+Shift+C (K120), or Ctrl+Shift+X (`cut`, J49): window `id` is
+    /// asked for what is selected in it.
+    fn ask_copy(&mut self, id: Id, cut: bool) {
         if let Some(client) = self.client(id) {
-            client.send(Event::Copy);
+            client.send(if cut { Event::Cut } else { Event::Copy });
             self.copy_asked = Some(id);
             let title = self.title(id);
-            println!("[display] copy: window {id} \"{}\" asked for its selection", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
+            let what = if cut { "cut" } else { "copy" };
+            println!("[display] {what}: window {id} \"{}\" asked for its selection", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
         }
     }
 

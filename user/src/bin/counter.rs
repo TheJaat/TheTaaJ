@@ -169,7 +169,8 @@ fn main() -> i64 {
                 return 0;
             }
             // Copy (K120): what it shows - the whole label is "selected".
-            Event::Copy => {
+            // Cut (J49) copies too: a count is not taken out of a counter.
+            Event::Copy | Event::Cut => {
                 let mut text = Buffer::<32>::new();
                 let _ = write!(text, "clicks: {}", counter.count);
                 match counter.window.copy(text.as_bytes()) {

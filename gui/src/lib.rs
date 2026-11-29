@@ -7,6 +7,8 @@
 //!   a close box means.
 //! - `toolkit`: the colours, the window frame, and a label and a button
 //!   for programs to put in their windows.
+//! - `glyphs`: characters beyond ASCII in cells, from TrueType fonts
+//!   (K43, K117).
 //! - `terminal`: where the terminal goes on the screen, and its cells
 //!   (K115) - worked out the same by the terminal and the server.
 //! - `screen`: how much a screen of many pixels is scaled (K124).
@@ -22,6 +24,7 @@
 extern crate alloc;
 
 pub mod desktop;
+pub mod glyphs;
 pub mod protocol;
 pub mod screen;
 pub mod terminal;
