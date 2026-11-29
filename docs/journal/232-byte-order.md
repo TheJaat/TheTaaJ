@@ -1,6 +1,6 @@
 # Byte order: every device's structures little-endian, and a big-endian CPU to prove it
 
-*Journal entry #NNN · K163, the `arch` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "byte-order clean: every place that reads memory as bytes goes through the explicit little-endian helpers; a big-endian architecture in CI to keep it so".*
+*Journal entry #232 · K163, the `arch` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "byte-order clean: every place that reads memory as bytes goes through the explicit little-endian helpers; a big-endian architecture in CI to keep it so".*
 
 ## Why
 

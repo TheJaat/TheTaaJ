@@ -6143,3 +6143,16 @@ make edit64-test
 By hand: `make run64`, click "TheTaaJ" in the band, choose calc, fileman or settings; `view` a picture copied in with `tfstool put`.
 
 Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
+
+---
+
+## 232 · Byte order: every device's structures little-endian, and a big-endian CPU to prove it
+
+[The entry](journal/232-byte-order.md)
+
+| Do | You should see |
+|---|---|
+| `make -j12 bigendian-test` | `bigendian-test passed: every crate's tests as s390x` (or `skipped` without Miri) |
+| `cd nvme && MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target s390x-unknown-linux-gnu` | 14 passed |
+
+Automated: `make bigendian-test` (part of `make test64`).
