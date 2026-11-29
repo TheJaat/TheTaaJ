@@ -5689,3 +5689,22 @@ make boot64-test
 By hand, in `make run64`: `display stall 6`, then type `echo hello` and Enter at once. When the display comes back (about 2 s later), `hello` is printed.
 
 Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 203 · The terminal edits the line
+
+[The entry](journal/203-line-discipline.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `stty: reading 3 keys, raw`, then `raw: 61 \| 09 \| 0a` |
+| | every command line on its own line after a prompt, none in the middle of a program's output |
+
+By hand, in `make run64`: type a line with mistakes and Backspace them; Ctrl+U to wipe a line; `stty raw 5` and press keys (arrows show their escape sequences); `cat` and type lines, then Ctrl+D; and while `cprimes 100000000` runs, type `echo hi` and Enter - it shows up after the program ends, at the prompt.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`

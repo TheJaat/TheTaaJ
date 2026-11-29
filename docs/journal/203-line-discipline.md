@@ -1,6 +1,6 @@
 # The terminal edits the line
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's K?-line-discipline (written on MaK-WSL, 2026-11-29), on K?-replaced-display-keys' branch. The line being typed was the shell's to edit: it was sent every key, showed it, and made the line itself - so no program could ever have keys as they are typed. Now the terminal does that, as a Unix terminal's line discipline does - `term` where there is a screen, the serial port's driver where there is not, with one piece of logic - and a program can ask for every key: the raw mode, termios's ground (`libc`'s J85, and this lane's K45).*
+*Journal entry #203 · a step, MaK-WSL/desktop's K?-line-discipline (written on MaK-WSL, 2026-11-29), on K?-replaced-display-keys' branch. The line being typed was the shell's to edit: it was sent every key, showed it, and made the line itself - so no program could ever have keys as they are typed. Now the terminal does that, as a Unix terminal's line discipline does - `term` where there is a screen, the serial port's driver where there is not, with one piece of logic - and a program can ask for every key: the raw mode, termios's ground (`libc`'s J85, and this lane's K45).*
 
 ## Why
 

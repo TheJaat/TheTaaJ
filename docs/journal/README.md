@@ -210,6 +210,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 200 | [math.h's exception flags and edge cases: libc-test from 29% to 38% and 49% (TheJat-WSL/libc, merged after its night test)](200-math-flags.md) | written | `b24d943e` |
 | 201 | [The rest of math.h: libc-test's math from half to 96% (TheJat-WSL/libc, merged after its night test)](201-math-rest.md) | written | `6edf76db` (TheKernel `f7f51f6`) |
 | 202 | [Keys typed while the display is being replaced: a new display keeps the keys from before its INFO and takes them once its screen is set up, each key kept whole (MaK-WSL/desktop)](202-replaced-display-keys.md) | written | `efbe273d` (TheKernel `6a9f4da`) |
+| 203 | [The terminal edits the line: term and the serial driver share one line discipline (input::discipline) - Backspace, Ctrl+U, Ctrl+C, Ctrl+D, paste - and send the shell whole lines when it asks (READ); a raw mode for programs (abi::display::MODE, stty raw N), termios's ground (MaK-WSL/desktop)](203-line-discipline.md) | written | `9eba70f6` (TheKernel `45cf9eb`) |
 
 ## How to run what the entries describe
 
