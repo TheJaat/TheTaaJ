@@ -1,6 +1,6 @@
 # Our crypto library
 
-*Journal entry #NNN · K176, the first item of Era 29 and of the `crypto` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "SHA-256/512, BLAKE2s/b, HMAC, HKDF, ChaCha20-Poly1305, AES-128/256-GCM, X25519, Ed25519, Argon2id; `no_std` Rust with a C interface; RFC test vectors and Wycheproof as host tests".*
+*Journal entry #189 · K176, the first item of Era 29 and of the `crypto` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "SHA-256/512, BLAKE2s/b, HMAC, HKDF, ChaCha20-Poly1305, AES-128/256-GCM, X25519, Ed25519, Argon2id; `no_std` Rust with a C interface; RFC test vectors and Wycheproof as host tests".*
 
 ## What it is
 

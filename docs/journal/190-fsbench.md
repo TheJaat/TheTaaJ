@@ -1,6 +1,6 @@
 # The file-system benchmark: what file work costs, and where TaajFS spends it
 
-*Journal entry #NNN · J70, the `taajfs` lane's first item (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "many small files made, written and removed; one big file written and read; a directory of thousands of names looked up; mount time of a full volume; blocks written per request. Both CPUs, KVM and emulated, the numbers kept in the journal". J71-J75, TaajFS version 7, are to be measured against it.*
+*Journal entry #190 · J70, the `taajfs` lane's first item (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "many small files made, written and removed; one big file written and read; a directory of thousands of names looked up; mount time of a full volume; blocks written per request. Both CPUs, KVM and emulated, the numbers kept in the journal". J71-J75, TaajFS version 7, are to be measured against it.*
 
 ## The numbers
 

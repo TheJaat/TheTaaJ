@@ -38,6 +38,10 @@ pub enum Input {
     Function(u8),
 }
 
+/// The most bytes one key comes as (`Bytes`): an escape sequence held
+/// whole, and the byte that ended it.
+pub const KEY_MAX: usize = HELD_MAX + 1;
+
 /// A few bytes, by value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bytes {

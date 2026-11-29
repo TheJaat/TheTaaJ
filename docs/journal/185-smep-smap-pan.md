@@ -1,6 +1,6 @@
 # SMEP, SMAP and PAN: the kernel cannot run or touch a program's memory by mistake
 
-*Journal entry #NNN · K84, the `memory` lane's first item, done by TheJat-WSL/ci with the user's OK: `ci`'s own day work was done, and `memory`'s session had nothing in progress. Written by day, with quick checks only.*
+*Journal entry #185 · K84, the `memory` lane's first item, done by TheJat-WSL/ci with the user's OK: `ci`'s own day work was done, and `memory`'s session had nothing in progress. Written by day, with quick checks only.*
 
 ## What they are
 

@@ -1,6 +1,6 @@
 # Wide characters and a UTF-8 locale
 
-*Journal entry #NNN · J11 and J87 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The items: J11, "wide characters: `wchar_t` functions, `mbrtowc`, `wcrtomb` in UTF-8"; J87, "a UTF-8 locale: `setlocale` takes `C.UTF-8`, `mbrtowc` and the wide functions done properly". They came together: the first try at J11 alone showed that UTF-8 cannot simply be always on.*
+*Journal entry #205 · J11 and J87 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The items: J11, "wide characters: `wchar_t` functions, `mbrtowc`, `wcrtomb` in UTF-8"; J87, "a UTF-8 locale: `setlocale` takes `C.UTF-8`, `mbrtowc` and the wide functions done properly". They came together: the first try at J11 alone showed that UTF-8 cannot simply be always on.*
 
 ## The numbers
 
@@ -41,6 +41,10 @@ Nothing that passed before fails.
 - **`strtol` with a bad base** (`strtol("123", &end, 37)`) left `end` unset; C says it points at the start. Fixed in `strtol` and `strtoul`, so in `wcstol` and the rest too. J89 found it first.
 - **`clib`'s own check** said `setlocale(LC_ALL, "")` is "C". It is C.UTF-8 now, so the check now says that, sets "C" back, and still sees `fr_FR` refused.
 - **libc++** was built when `MB_CUR_MAX` was the constant 1. Its library keeps that, which is the "C" locale's value; a rebuild will call the function.
+
+## Found by the night test: libc++ did not build
+
+libc++'s TheTaaJ case (`ports/llvm/libcxx/include/__locale`) took the fallbacks for a C library with no locales: a `locale_t` of its own (`void *`) and inline `iswalpha_l` and the rest. With the library's own, `cxa_demangle.cpp` stopped at `typedef redefinition with different types ('void *' vs 'struct __locale_struct *')`. Now `__nop_locale_mgmt.h` and `__posix_l_fallback.h` leave out, under `__TAAJ__`, what the library has: `locale_t` and the wide `_l` functions. The rest (`newlocale`, the narrow `_l` functions, `strcoll_l`) are still libc++'s fallbacks. `make cxx64 cxx-aarch64` build, and `make cxx64-test` passes: `cxxlib's 66 checks passed`.
 
 ## Not done
 

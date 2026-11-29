@@ -1,6 +1,6 @@
 # The small missing pieces: search.h, temporary files, strtok and the rest
 
-*Journal entry #NNN · J86's first part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "the missing headers: `regex`, `iconv`, `wctype`, `threads.h`, `complex.h`, `search`, `ftw`/`nftw`, `wordexp`, `syslog`, `sys/ioctl.h`". After math (J34), libc-test's tests that still did not build were stopped mostly by small things - a function nobody had written, a header that did not exist. This is the part of them that is J86's and small; `regex`, `iconv` and the rest of the item are still to do.*
+*Journal entry #204 · J86's first part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "the missing headers: `regex`, `iconv`, `wctype`, `threads.h`, `complex.h`, `search`, `ftw`/`nftw`, `wordexp`, `syslog`, `sys/ioctl.h`". After math (J34), libc-test's tests that still did not build were stopped mostly by small things - a function nobody had written, a header that did not exist. This is the part of them that is J86's and small; `regex`, `iconv` and the rest of the item are still to do.*
 
 ## The numbers
 
@@ -23,7 +23,7 @@ Nothing that passed before fails now.
 - **Random numbers, musl's:** `random`, `srandom`, `initstate` and `setstate`; the rand48 family (`drand48`, `lrand48`, `mrand48`, the `e`/`n`/`j` forms with their own state, `srand48`, `seed48`, `lcong48`). Not for secrets: `arc4random` and `getrandom` are.
 - **`strptime`, musl's:** the reverse of `strftime`. It reads the names of days and months from `nl_langinfo`, which now gives them for the "C" locale (`ABDAY_1` to `MON_12`, `AM_STR`, `PM_STR`, `T_FMT_AMPM`), in musl's order: each set of short names followed by the full ones, read as one run.
 - **Temporary files, TheTaaJ's own** (`libc/c/temp.c`):
-  - `mkstemp`, `mkostemp`, `mkdtemp`. The six `X` become letters and digits from the kernel's generator, and the file is made with `O_EXCL`, so only if new; a name taken is tried again, a hundred times.
+  - `mkstemp`, `mkostemp`, `mkdtemp`. The six `X` become letters and digits from the kernel's generator, and the file is made with `O_EXCL`, so only if new; a name taken is tried again, a hundred times. Their parameter is `pattern` in `stdlib.h`, not POSIX's `template`: C++ includes the header too, and there `template` is a keyword (the night test: libc++ did not build).
   - `tmpfile`: one of those in `/tmp`, removed at once. It lives on while open, as the file service keeps a removed file for whoever holds it.
 - **The environment and the clock:** `clearenv`; `tzset`, with `tzname` ("UTC"), `timezone` and `daylight`. TheTaaJ keeps UTC, and J103 is the time zones.
 - **`O_ACCMODE`** in `fcntl.h`, which POSIX asks for there.

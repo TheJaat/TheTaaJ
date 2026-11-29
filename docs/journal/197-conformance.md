@@ -1,6 +1,6 @@
 # libc-test on TheTaaJ: the C library's first pass rate
 
-*Journal entry #NNN · J89, the `libc` lane's item that measures Era 20 (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "a conformance suite (libc-test, Open POSIX test suite) run on TheTaaJ, its pass rate kept in the journal and watched".*
+*Journal entry #197 · J89, the `libc` lane's item that measures Era 20 (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "a conformance suite (libc-test, Open POSIX test suite) run on TheTaaJ, its pass rate kept in the journal and watched".*
 
 ## The number
 
