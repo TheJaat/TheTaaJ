@@ -112,6 +112,24 @@ pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, theme: 
     }
 }
 
+/// A window's grip (K40), over the content's bottom-right corner: three
+/// short diagonals, light on dark, so they show on any content.
+pub fn draw_grip(surface: &mut Surface, window: &Window, theme: &Theme, dx: i32, dy: i32) {
+    let Some(grip) = window.grip() else { return };
+    let grip = grip.offset(dx, dy);
+    let size = grip.width as i32;
+    for y in 0..size {
+        for x in 0..size {
+            let colour = match x + y - size {
+                9 | 5 | 1 => theme.title_unfocused,
+                8 | 4 | 0 => theme.border,
+                _ => continue,
+            };
+            surface.put(grip.x + x, grip.y + y, colour);
+        }
+    }
+}
+
 /// A window's button on the task bar (K40), at `rect` moved by (dx, dy):
 /// the window with the focus in the title bar's navy with amber text, as
 /// the band it sits in is amber; the others in the unfocused title bar's
@@ -295,6 +313,29 @@ mod tests {
         assert_eq!(surface.get(minimise.x, minimise.y), Some(t.button));
         // Its mark, a bar at its foot.
         assert_eq!(surface.get(minimise.x + 4, minimise.y + minimise.height as i32 - 4), Some(t.close_mark));
+    }
+
+    #[test]
+    fn the_grip_is_drawn_in_the_contents_corner() {
+        let mut d = Desktop::new(400, 300);
+        let (id, _) = d.open(b"hi", 100, 50, true, Some((10, 20))).unwrap();
+        let window = *d.window(id).unwrap();
+        let mut pixels = vec![0u32; 400 * 300];
+        let mut surface = Surface::new(&mut pixels, 400, 300, 400).unwrap();
+        let t = theme();
+        draw_grip(&mut surface, &window, &t, 0, 0);
+        let grip = window.grip().unwrap();
+        // The corner itself, and a pixel off the diagonals: as they were.
+        let (right, bottom) = (grip.x + grip.width as i32 - 1, grip.y + grip.height as i32 - 1);
+        assert_eq!(surface.get(right, bottom), Some(0));
+        assert_eq!(surface.get(grip.x, grip.y), Some(0));
+        // On them: light and dark.
+        assert_eq!(surface.get(right, bottom - 9), Some(t.title_unfocused));
+        assert_eq!(surface.get(right, bottom - 10), Some(t.border));
+        assert_eq!(surface.get(right, bottom - 5), Some(t.title_unfocused));
+        // Too small for one: nothing.
+        let (small, _) = d.open(b"", 10, 10, true, Some((200, 200))).unwrap();
+        draw_grip(&mut surface, d.window(small).unwrap(), &t, 0, 0);
     }
 
     #[test]

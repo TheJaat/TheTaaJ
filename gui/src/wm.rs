@@ -38,6 +38,7 @@ const POINTER: u8 = 4;
 const RESET: u8 = 5;
 const CRASH: u8 = 6;
 const EXISTING: u8 = 7;
+const SIZED: u8 = 8;
 
 const HELLO: u8 = 1;
 const PLACE: u8 = 2;
@@ -48,6 +49,7 @@ const CLOSE: u8 = 6;
 const MOVED: u8 = 7;
 const MINIMISE: u8 = 8;
 const RESTORE: u8 = 9;
+const RESIZE: u8 = 10;
 
 /// From the window server to the window manager.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +63,9 @@ pub enum Report {
     /// decided about it (as `Opened` was at first, the focus moved to
     /// each in turn - bug 1).
     Existing { id: Id, width: u32, height: u32, closable: bool, x: i32, y: i32, minimised: bool },
+    /// A window's program answered a resize (K40): its content is now
+    /// this size - the one asked, or near it.
+    Sized { id: Id, width: u32, height: u32 },
     /// A window is gone: its program closed it, or ended.
     Closed { id: Id },
     /// The server gave this window the focus (when telling a new manager
@@ -69,8 +74,10 @@ pub enum Report {
     /// The pointer is at (x, y) on the screen, with these buttons held.
     Pointer { x: i32, y: i32, buttons: u8 },
     /// No windows, on a screen this big: the server has just started,
-    /// or is about to tell a new manager the windows it has.
-    Reset { width: u32, height: u32 },
+    /// or is about to tell a new manager the windows it has - and how
+    /// many windows the cascade has placed, so that the next goes where
+    /// it would have (K40's bug 1).
+    Reset { width: u32, height: u32, cascaded: u32 },
     /// A test: the manager crashes (the shell's `display crash wm`), to
     /// show that the screen stays and a new manager finds it as it was.
     Crash,
@@ -99,6 +106,8 @@ pub enum Decision {
     Minimise { id: Id },
     /// This window is brought back (K40): its task bar button.
     Restore { id: Id },
+    /// Its grip was dragged (K40): ask its program for this content size.
+    Resize { id: Id, width: u32, height: u32 },
 }
 
 /// The window manager's mind: its `Desktop`, and what each report from
@@ -123,7 +132,10 @@ impl Manager {
     pub fn report(&mut self, report: Report) -> Vec<Decision> {
         let mut decisions = Vec::new();
         match report {
-            Report::Reset { width, height } => self.desktop = Desktop::new(width, height),
+            Report::Reset { width, height, cascaded } => {
+                self.desktop = Desktop::new(width, height);
+                self.desktop.set_cascaded(cascaded);
+            }
             // The program's to do (it panics); nothing to decide.
             Report::Crash => {}
             Report::Opened { id, width, height, closable, at } => {
@@ -142,6 +154,9 @@ impl Manager {
                 if minimised {
                     self.desktop.minimise(id);
                 }
+            }
+            Report::Sized { id, width, height } => {
+                self.desktop.set_size(id, width, height);
             }
             Report::Closed { id } => {
                 let response = self.desktop.close(id);
@@ -187,6 +202,9 @@ impl Manager {
                 }
                 if let Some(id) = response.close {
                     decisions.push(Decision::Close { id });
+                }
+                if let Some((id, width, height)) = response.resize {
+                    decisions.push(Decision::Resize { id, width, height });
                 }
             }
         }
@@ -266,10 +284,11 @@ impl Report {
             Report::Existing { id, width, height, closable, x, y, minimised } => {
                 writer.byte(EXISTING).u32(id).u32(width).u32(height).byte(u8::from(closable)).i32(x).i32(y).byte(u8::from(minimised))
             }
+            Report::Sized { id, width, height } => writer.byte(SIZED).u32(id).u32(width).u32(height),
             Report::Closed { id } => writer.byte(CLOSED).u32(id),
             Report::Focused { id } => writer.byte(FOCUSED).u32(id),
             Report::Pointer { x, y, buttons } => writer.byte(POINTER).i32(x).i32(y).byte(buttons),
-            Report::Reset { width, height } => writer.byte(RESET).u32(width).u32(height),
+            Report::Reset { width, height, cascaded } => writer.byte(RESET).u32(width).u32(height).u32(cascaded),
             Report::Crash => writer.byte(CRASH),
         };
         writer.length
@@ -292,10 +311,11 @@ impl Report {
                 let (x, y) = (reader.i32()?, reader.i32()?);
                 Report::Existing { id, width, height, closable: closable != 0, x, y, minimised: reader.byte()? != 0 }
             }
+            SIZED => Report::Sized { id: reader.u32()?, width: reader.u32()?, height: reader.u32()? },
             CLOSED => Report::Closed { id: reader.u32()? },
             FOCUSED => Report::Focused { id: reader.u32()? },
             POINTER => Report::Pointer { x: reader.i32()?, y: reader.i32()?, buttons: reader.byte()? },
-            RESET => Report::Reset { width: reader.u32()?, height: reader.u32()? },
+            RESET => Report::Reset { width: reader.u32()?, height: reader.u32()?, cascaded: reader.u32()? },
             CRASH => Report::Crash,
             _ => return None,
         };
@@ -317,6 +337,7 @@ impl Decision {
             Decision::Moved { id, x, y } => writer.byte(MOVED).u32(id).i32(x).i32(y),
             Decision::Minimise { id } => writer.byte(MINIMISE).u32(id),
             Decision::Restore { id } => writer.byte(RESTORE).u32(id),
+            Decision::Resize { id, width, height } => writer.byte(RESIZE).u32(id).u32(width).u32(height),
         };
         writer.length
     }
@@ -333,6 +354,7 @@ impl Decision {
             MOVED => Decision::Moved { id: reader.u32()?, x: reader.i32()?, y: reader.i32()? },
             MINIMISE => Decision::Minimise { id: reader.u32()? },
             RESTORE => Decision::Restore { id: reader.u32()? },
+            RESIZE => Decision::Resize { id: reader.u32()?, width: reader.u32()?, height: reader.u32()? },
             _ => return None,
         };
         reader.end(decision)
@@ -362,10 +384,11 @@ mod tests {
             Report::Opened { id: 1, width: 984, height: 632, closable: false, at: Some((19, 80)) },
             Report::Opened { id: 7, width: 1, height: 1, closable: true, at: Some((-40, -5)) },
             Report::Existing { id: 5, width: 780, height: 412, closable: true, x: -3, y: 40, minimised: true },
+            Report::Sized { id: 2, width: 300, height: 150 },
             Report::Closed { id: 2 },
             Report::Focused { id: 4 },
             Report::Pointer { x: 600, y: -3, buttons: 5 },
-            Report::Reset { width: 1024, height: 768 },
+            Report::Reset { width: 1024, height: 768, cascaded: 0 },
             Report::Crash,
         ] {
             assert_eq!(report_again(report), Some(report));
@@ -384,6 +407,7 @@ mod tests {
             Decision::Moved { id: 1, x: 519, y: 330 },
             Decision::Minimise { id: 2 },
             Decision::Restore { id: 2 },
+            Decision::Resize { id: 2, width: 300, height: 150 },
         ] {
             assert_eq!(decision_again(decision), Some(decision));
         }
@@ -391,7 +415,7 @@ mod tests {
 
     fn screen() -> Manager {
         let mut manager = Manager::new();
-        assert!(manager.report(Report::Reset { width: 1024, height: 768 }).is_empty());
+        assert!(manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0 }).is_empty());
         manager
     }
 
@@ -449,6 +473,30 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_is_asked_for_and_taken_when_answered() {
+        let mut manager = screen();
+        manager.report(Report::Opened { id: 2, width: 240, height: 110, closable: true, at: None });
+        // counter's grip, dragged 60 right and 40 down.
+        manager.report(Report::Pointer { x: 435, y: 277, buttons: 1 });
+        let decisions = manager.report(Report::Pointer { x: 495, y: 317, buttons: 0 });
+        assert_eq!(decisions, vec![Decision::Resize { id: 2, width: 300, height: 150 }]);
+        assert_eq!(manager.desktop().window(2).unwrap().content.width, 240);
+        // The program drew at 296 wide: that is the window now.
+        assert!(manager.report(Report::Sized { id: 2, width: 296, height: 150 }).is_empty());
+        assert_eq!(manager.desktop().window(2).unwrap().content.width, 296);
+    }
+
+    #[test]
+    fn a_new_manager_carries_on_the_cascade() {
+        let mut manager = Manager::new();
+        // The server had placed one window by the cascade, at (200, 150):
+        // the next goes one step on, as the server shows it.
+        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 1 });
+        let decisions = manager.report(Report::Opened { id: 3, width: 780, height: 412, closable: true, at: None });
+        assert_eq!(decisions[0], Decision::Place { id: 3, x: 232, y: 182 });
+    }
+
+    #[test]
     fn a_closed_window_passes_the_focus_on() {
         let mut manager = screen();
         manager.report(Report::Opened { id: 1, width: 300, height: 200, closable: false, at: Some((10, 50)) });
@@ -471,7 +519,7 @@ mod tests {
         assert_eq!(manager.desktop().focus(), Some(1));
         assert_eq!(manager.desktop().window(1).unwrap().frame().x, 519);
         // A reset forgets them.
-        manager.report(Report::Reset { width: 1024, height: 768 });
+        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0 });
         assert_eq!(manager.desktop().stack().count(), 0);
     }
 
@@ -481,7 +529,7 @@ mod tests {
         assert_eq!(Report::decode(&[99]), None);
         // Cut short, or with bytes over.
         assert_eq!(Report::decode(&[CLOSED, 1, 0]), None);
-        assert_eq!(Report::decode(&[RESET, 0, 4, 0, 0, 0, 3, 0, 0, 0]), None);
+        assert_eq!(Report::decode(&[RESET, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]), None);
         assert_eq!(Decision::decode(&[PLACE, 1, 0, 0, 0]), None);
         // Opened's "where" is 0 or 1.
         let mut out = [0u8; MESSAGE_MAX];

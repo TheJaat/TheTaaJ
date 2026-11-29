@@ -4,8 +4,8 @@
 //! current directory and the files as the rest of the library has them.
 //! And `__taaj_sh`, the shell program's whole `main` (programs/sh.c):
 //!
-//!   sh [-ex] -c COMMAND [NAME [ARGUMENT...]]    runs COMMAND; $0 NAME
-//!   sh [-ex] FILE [ARGUMENT...]                 runs the script in FILE
+//!   sh [-eux] -c COMMAND [NAME [ARGUMENT...]]   runs COMMAND; $0 NAME
+//!   sh [-eux] FILE [ARGUMENT...]                runs the script in FILE
 //!
 //! A builtin or function in a pipeline, a compound command that is
 //! (`for ...; done | wc`), a subshell and a command substitution are
@@ -405,8 +405,8 @@ pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c
         }
     };
     let mut system = TheTaaJ { myself };
-    let usage = "usage: sh [-ex] -c COMMAND [NAME [ARGUMENT...]]\n       sh [-ex] FILE [ARGUMENT...]\n";
-    let (mut errexit, mut xtrace, mut command) = (false, false, false);
+    let usage = "usage: sh [-eux] -c COMMAND [NAME [ARGUMENT...]]\n       sh [-eux] FILE [ARGUMENT...]\n";
+    let (mut errexit, mut nounset, mut xtrace, mut command) = (false, false, false, false);
     while let Some(first) = arguments.first() {
         let on = match first.as_bytes() {
             [b'-', b'-'] => {
@@ -420,6 +420,7 @@ pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c
         for option in first.chars().skip(1) {
             match option {
                 'e' => errexit = on,
+                'u' => nounset = on,
                 'x' => xtrace = on,
                 'c' => command = true,
                 _ => {
@@ -456,6 +457,144 @@ pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c
     };
     let mut shell = Shell::new(system, &environment, zero, arguments);
     shell.set_errexit(errexit);
+    shell.set_nounset(nounset);
     shell.set_xtrace(xtrace);
     shell.run(&script)
+}
+
+// ---- wordexp (wordexp.h, J86) ---------------------------------------------
+
+/// `wordexp_t`, as wordexp.h has it.
+#[repr(C)]
+pub struct WordExp {
+    we_wordc: usize,
+    we_wordv: *mut *mut c_char,
+    we_offs: usize,
+}
+
+const WRDE_DOOFFS: c_int = 1;
+const WRDE_APPEND: c_int = 2;
+const WRDE_NOCMD: c_int = 4;
+const WRDE_REUSE: c_int = 8;
+const WRDE_UNDEF: c_int = 32;
+const WRDE_NOSPACE: c_int = 1;
+const WRDE_BADCHAR: c_int = 2;
+const WRDE_BADVAL: c_int = 3;
+const WRDE_CMDSUB: c_int = 4;
+const WRDE_SYNTAX: c_int = 5;
+
+/// `wordexp(words, result, flags)`: `words` expanded as sh expands a
+/// command's words (sh.rs `fields_of_checked`), the fields put in
+/// `result` as wordexp.h says. 0, or one of WRDE_BADCHAR, WRDE_CMDSUB,
+/// WRDE_BADVAL, WRDE_SYNTAX, WRDE_NOSPACE. With WRDE_NOSPACE what was
+/// made is in `result`, for wordfree.
+///
+/// # Safety
+/// `words` must be a string ending in a zero byte; `result` must point
+/// to a `wordexp_t` - and with WRDE_APPEND or WRDE_REUSE, one a call
+/// before filled and nothing since freed.
+#[no_mangle]
+pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordExp, flags: c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    let text = unsafe { CStr::from_ptr(words) }.to_string_lossy().into_owned();
+    match crate::sh::wordexp_check(&text, flags & WRDE_NOCMD != 0) {
+        Ok(()) => {}
+        Err(crate::sh::Unwordable::BadCharacter) => return WRDE_BADCHAR,
+        Err(crate::sh::Unwordable::CommandSubstitution) => return WRDE_CMDSUB,
+        Err(crate::sh::Unwordable::Syntax) => return WRDE_SYNTAX,
+    }
+    let mut environment = Vec::new();
+    // SAFETY: environ is always an array of strings, ending in null.
+    unsafe {
+        let mut at = environ;
+        while let Some(entry) = at.read().as_ref() {
+            environment.push(CStr::from_ptr(entry).to_string_lossy().into_owned());
+            at = at.add(1);
+        }
+    }
+    // A command substitution runs sh, found as system() finds it - not
+    // this program, which is not a shell.
+    let system = TheTaaJ { myself: String::from("sh") };
+    let mut shell = Shell::new(system, &environment, String::from("sh"), Vec::new());
+    let fields = match shell.fields_of_checked(&text, flags & WRDE_UNDEF != 0) {
+        Ok(fields) => fields,
+        Err(crate::sh::Unexpanded::Unset(_)) => return WRDE_BADVAL,
+        Err(crate::sh::Unexpanded::Refused(_)) => return WRDE_SYNTAX,
+    };
+    if flags & WRDE_REUSE != 0 {
+        // SAFETY: the caller's promise: a result a call before filled.
+        unsafe { wordfree(result) };
+    }
+    // SAFETY: the caller's promise; with WRDE_APPEND its fields are ours
+    // to add to, and without it nothing in it is looked at but we_offs.
+    let result = unsafe { &mut *result };
+    if flags & WRDE_APPEND == 0 {
+        result.we_wordc = 0;
+        result.we_wordv = core::ptr::null_mut();
+    }
+    let offs = if flags & WRDE_DOOFFS != 0 { result.we_offs } else { 0 };
+    if flags & WRDE_DOOFFS == 0 {
+        result.we_offs = 0;
+    }
+    let existing = result.we_wordc;
+    let Some(total) = offs
+        .checked_add(existing)
+        .and_then(|n| n.checked_add(fields.len()))
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_mul(core::mem::size_of::<*mut c_char>()))
+    else {
+        return WRDE_NOSPACE;
+    };
+    // SAFETY: we_wordv is null or an array wordexp made with malloc.
+    let list = unsafe { crate::memory::realloc(result.we_wordv.cast(), total) }.cast::<*mut c_char>();
+    if list.is_null() {
+        return WRDE_NOSPACE;
+    }
+    // SAFETY: `list` holds offs + existing + fields + 1 pointers; the
+    // nulls first are written only when the list is new.
+    unsafe {
+        if flags & WRDE_APPEND == 0 || result.we_wordv.is_null() {
+            for n in 0..offs {
+                list.add(n).write(core::ptr::null_mut());
+            }
+        }
+        result.we_wordv = list;
+        for (n, field) in fields.iter().enumerate() {
+            let copy = crate::memory::malloc(field.len() + 1).cast::<c_char>();
+            if copy.is_null() {
+                list.add(offs + result.we_wordc).write(core::ptr::null_mut());
+                return WRDE_NOSPACE;
+            }
+            core::ptr::copy_nonoverlapping(field.as_ptr().cast::<c_char>(), copy, field.len());
+            copy.add(field.len()).write(0);
+            list.add(offs + existing + n).write(copy);
+            result.we_wordc = existing + n + 1;
+        }
+        list.add(offs + result.we_wordc).write(core::ptr::null_mut());
+    }
+    0
+}
+
+/// `wordfree(result)`: what wordexp put in `result` given back.
+///
+/// # Safety
+/// `result` must point to a `wordexp_t` wordexp filled (or whose we_wordv
+/// is null), not freed since.
+#[no_mangle]
+pub unsafe extern "C" fn wordfree(result: *mut WordExp) {
+    // SAFETY: the caller's promise.
+    let result = unsafe { &mut *result };
+    if result.we_wordv.is_null() {
+        return;
+    }
+    // SAFETY: we_offs nulls, then we_wordc strings from malloc, in an
+    // array from malloc (wordexp).
+    unsafe {
+        for n in 0..result.we_wordc {
+            crate::memory::free(result.we_wordv.add(result.we_offs + n).read().cast());
+        }
+        crate::memory::free(result.we_wordv.cast());
+    }
+    result.we_wordv = core::ptr::null_mut();
+    result.we_wordc = 0;
 }

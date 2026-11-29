@@ -33,11 +33,19 @@ And since J34 (journal entry 201), from the same release:
   nexttowardl nextafterl nearbyintl modfl lroundl lrintl logl logbl
   log2l log1pl log10l llroundl llrintl lgammal ilogbl hypotl frexpl
   fmodl fminl fmaxl fmal floorl fdiml expm1l expl exp2l erfl cosl coshl
-  ceill cbrtl atanl atanhl atan2l asinl asinhl acosl acoshl  (the PC)
+  ceill cbrtl atanl atanhl atan2l asinl asinhl acosl acoshl
+                                          (both CPUs, since J86)
 
-  of those, only __rem_pio2l __sinl __cosl __polevll sincosl exp10l
-  lgammal on AArch64, where the Rust half's support library has the
-  rest for its 128-bit long double
+  On AArch64, for the 128-bit long double, musl computes 15 of them in
+  double ("TODO: broken implementation"): sinhl log2l acoshl coshl
+  lgammal tanhl asinhl expm1l expl powl erfl tgammal log10l log1pl logl.
+  Until J86 AArch64 had only seven, the Rust half's support library
+  thought to have the rest: it does not (LIBC_RUST_PRIVATE hides what
+  it has), and a C program calling logl there did not link.
+
+And since J86, complex.h: every file of musl's src/complex, and its
+complex_impl.h (68 files: cabs ... ctanl, __cexp, __cexpf). musl's long
+double complex functions mostly call the double ones (its FIXMEs).
 
 The float versions of the new double functions are floats.c's, as the
 others are.

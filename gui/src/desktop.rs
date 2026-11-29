@@ -32,6 +32,9 @@
 //!   - on its content: the press goes to the program, and so does
 //!     everything the pointer does until every button is up (a grab -
 //!     a drag that leaves the window still belongs to it);
+//!   - on its grip, the content's bottom-right corner (K40): the button
+//!     let go somewhere else asks the window's program for that size -
+//!     the window becomes it when the program answers (`set_size`);
 //!   - on its minimise box (K40): the window is put away - not drawn, not
 //!     under the pointer - and the focus goes to the top window left.
 //!
@@ -65,6 +68,12 @@ pub const CASCADE_STEP: i32 = 32;
 pub const TASK_WIDTH: u32 = 180;
 pub const TASK_GAP: u32 = 8;
 
+/// The grip (K40): a square this wide in the content's bottom-right
+/// corner, and the smallest content a window can be dragged to.
+pub const GRIP: u32 = 12;
+pub const MIN_WIDTH: u32 = 64;
+pub const MIN_HEIGHT: u32 = 32;
+
 /// The left button: the one that raises, drags and closes.
 pub const LEFT: u8 = 1;
 
@@ -92,6 +101,7 @@ pub enum Part {
     Title,
     Close,
     Minimise,
+    Grip,
     Content,
     Border,
 }
@@ -142,6 +152,14 @@ impl Window {
         (x >= bar.x + (4 * CLOSE_SIZE) as i32).then(|| Rect::new(x, bar.y + inset as i32, CLOSE_SIZE, CLOSE_SIZE))
     }
 
+    /// The grip (K40): the content's bottom-right corner - drawn over
+    /// what the program drew. None on a window too small for it.
+    pub fn grip(&self) -> Option<Rect> {
+        let c = self.content;
+        (c.width >= 2 * GRIP && c.height >= 2 * GRIP)
+            .then(|| Rect::new(c.x + (c.width - GRIP) as i32, c.y + (c.height - GRIP) as i32, GRIP, GRIP))
+    }
+
     /// Which part of the window (x, y) is on, if any - none of a
     /// minimised one.
     pub fn part(&self, x: i32, y: i32) -> Option<Part> {
@@ -149,6 +167,8 @@ impl Window {
             None
         } else if self.minimise_box().is_some_and(|minimise| minimise.contains(x, y)) {
             Some(Part::Minimise)
+        } else if self.grip().is_some_and(|grip| grip.contains(x, y)) {
+            Some(Part::Grip)
         } else if self.close_box().is_some_and(|close| close.contains(x, y)) {
             Some(Part::Close)
         } else if self.title_bar().contains(x, y) {
@@ -218,6 +238,19 @@ pub struct Response {
     /// This window was minimised, or brought back (K40).
     pub minimised: Option<Id>,
     pub restored: Option<Id>,
+    /// Its grip was dragged (K40): ask its program for this content size.
+    pub resize: Option<(Id, u32, u32)>,
+}
+
+/// A drag of a window's grip (K40): which, where the pointer went down,
+/// and the content's size then.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Resizing {
+    id: Id,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
 }
 
 /// A drag of a window by its title bar: which, and where the pointer
@@ -263,6 +296,8 @@ pub struct Desktop {
     grab: Option<Id>,
     /// The close box the left button went down on.
     closing: Option<Id>,
+    /// The grip the left button went down on (K40).
+    resizing: Option<Resizing>,
 }
 
 impl Desktop {
@@ -278,6 +313,7 @@ impl Desktop {
             drag: None,
             grab: None,
             closing: None,
+            resizing: None,
         }
     }
 
@@ -386,6 +422,9 @@ impl Desktop {
         if self.closing == Some(id) {
             self.closing = None;
         }
+        if self.resizing.is_some_and(|resizing| resizing.id == id) {
+            self.resizing = None;
+        }
         if self.focus == Some(id) {
             self.focus = None;
             if let Some(top) = self.top_shown() {
@@ -422,6 +461,22 @@ impl Desktop {
         let count = self.count as u32;
         let width = if count == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(TASK_GAP * (count - 1)) / count) };
         (0..self.count).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + TASK_GAP)) as i32, bar.y, width, bar.height)))
+    }
+
+    /// A window's content is now `width` x `height` (K40): its program
+    /// answered a resize. Its corner stays where it is; what it covered
+    /// and covers is drawn again.
+    pub fn set_size(&mut self, id: Id, width: u32, height: u32) -> Response {
+        let mut response = Response::default();
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        if (window.content.width, window.content.height) == (width, height) || width == 0 || height == 0 {
+            return response;
+        }
+        response.damage.add(window.frame());
+        window.content = Rect::new(window.content.x, window.content.y, width, height);
+        response.damage.add(window.frame());
+        response
     }
 
     /// Puts a window away (K40): not drawn, not under the pointer; the
@@ -480,6 +535,18 @@ impl Desktop {
         self.index(id).and_then(|index| self.windows[index].as_ref())
     }
 
+    /// How many windows the cascade has placed: where the next goes.
+    pub fn cascaded(&self) -> u32 {
+        self.cascaded as u32
+    }
+
+    /// Carries on a cascade another `Desktop` began: a window manager
+    /// started again places the next window where the one before it would
+    /// have (K40's bug 1: it began again at the first place).
+    pub fn set_cascaded(&mut self, cascaded: u32) {
+        self.cascaded = (cascaded % 8) as i32;
+    }
+
     /// The windows, bottom first - the order to draw them in.
     pub fn stack(&self) -> impl DoubleEndedIterator<Item = &Window> {
         self.windows[..self.count].iter().flatten()
@@ -526,6 +593,19 @@ impl Desktop {
             }
             return response;
         }
+        if let Some(resizing) = self.resizing {
+            if released & LEFT != 0 {
+                self.resizing = None;
+                let screen = self.screen;
+                let grow = |from: u32, by: i32, least: u32, most: u32| (from as i64 + by as i64).clamp(least as i64, most.max(least) as i64) as u32;
+                let width = grow(resizing.width, x - resizing.x, MIN_WIDTH, screen.width - 2 * BORDER);
+                let height = grow(resizing.height, y - resizing.y, MIN_HEIGHT, screen.height - TITLE_HEIGHT - 2 * BORDER);
+                if (width, height) != (resizing.width, resizing.height) && self.index(resizing.id).is_some() {
+                    response.resize = Some((resizing.id, width, height));
+                }
+            }
+            return response;
+        }
         if let Some(id) = self.closing {
             if released & LEFT != 0 {
                 self.closing = None;
@@ -563,6 +643,10 @@ impl Desktop {
         self.give_focus(id, &mut response);
         let frame = self.window(id).expect("just found").frame();
         match part {
+            Part::Grip if pressed & LEFT != 0 => {
+                let content = self.window(id).expect("just found").content;
+                self.resizing = Some(Resizing { id, x, y, width: content.width, height: content.height });
+            }
             Part::Title if pressed & LEFT != 0 => self.drag = Some(Drag { id, dx: x - frame.x, dy: y - frame.y }),
             Part::Close if pressed & LEFT != 0 => self.closing = Some(id),
             Part::Content => {
@@ -729,6 +813,42 @@ mod tests {
         // counter is above the terminal, but away: the terminal gets it.
         let r = d.close(third);
         assert_eq!(r.focus, Some((None, terminal)));
+    }
+
+    #[test]
+    fn the_grip_asks_for_a_size_and_set_size_gives_it() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        // counter's content: 240x110 at (201, 173); its grip the last 12.
+        assert_eq!(d.window(counter).unwrap().grip(), Some(Rect::new(429, 271, 12, 12)));
+        assert_eq!(d.at(435, 277), Some((counter, Part::Grip)));
+        // Pressed, dragged 60 right and 40 down, let go: that size asked.
+        let r = d.pointer(435, 277, LEFT);
+        assert_eq!(r.deliver, None);
+        assert_eq!(d.pointer(495, 317, LEFT).resize, None);
+        let r = d.pointer(495, 317, 0);
+        assert_eq!(r.resize, Some((counter, 300, 150)));
+        // Nothing changed until the program answers.
+        assert_eq!(d.window(counter).unwrap().content.width, 240);
+        let r = d.set_size(counter, 300, 150);
+        let window = d.window(counter).unwrap();
+        assert_eq!((window.content.x, window.content.y, window.content.width, window.content.height), (201, 173, 300, 150));
+        assert!(!r.damage.is_empty());
+        // The same size again: nothing to draw.
+        assert_eq!(d.set_size(counter, 300, 150), Response::default());
+        // Not smaller than the least, not bigger than the screen.
+        d.pointer(495, 317, LEFT);
+        assert_eq!(d.pointer(0, 0, 0).resize, Some((counter, MIN_WIDTH, MIN_HEIGHT)));
+        d.pointer(495, 317, LEFT);
+        assert_eq!(d.pointer(5000, 5000, 0).resize, Some((counter, 1024 - 2, 768 - TITLE_HEIGHT - 2)));
+        // Let go where it went down: nothing asked.
+        d.pointer(495, 317, LEFT);
+        assert_eq!(d.pointer(495, 317, 0).resize, None);
+        // A window closed while its grip is held: nothing asked.
+        let window = *d.window(terminal).unwrap();
+        let grip = window.grip().unwrap();
+        d.pointer(grip.x + 2, grip.y + 2, LEFT);
+        d.close(terminal);
+        assert_eq!(d.pointer(grip.x - 100, grip.y - 100, 0).resize, None);
     }
 
     #[test]

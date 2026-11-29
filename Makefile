@@ -225,7 +225,7 @@ CPRIMES_LIMIT_X86 = $(if $(filter kvm,$(TAAJ_ACCEL)),$(CPRIMES_LIMIT_KVM),$(CPRI
 spell-keys = $(shell echo $(1) | sed 's/./& /g')
 LIBC_A       = $(C_BIN)/libc.a
 LIBC_C       = format stdio fcntl ctype stdlib inet float setjmp time abort fp128 math scan locale atexit signal mmap users unix fenv \
-               temp wide threads syslog ioctl $(addprefix libm/,$(LIBM)) $(addprefix musl/,$(LIBC_MUSL))
+               temp wide threads syslog ioctl complex_ops $(addprefix libm/,$(LIBM)) $(addprefix musl/,$(LIBC_MUSL))
 # libc/c/musl: musl's string, random-number, strptime and search.h
 # functions (J86); its UPSTREAM says which and why.
 LIBC_MUSL    = memmem strtok strtok_r strverscmp random drand48 lrand48 mrand48 __rand48_step __seed48 seed48 srand48 \
@@ -249,7 +249,15 @@ LIBC_C_A64   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_A64))
 LIBM         = __math_oflow __math_uflow __math_xflow __math_invalid __math_divzero __rem_pio2_large __rem_pio2 \
                __sin __cos __tan sin cos tan asin acos atan atan2 __expo2 expm1 exp_data exp exp2 sinh cosh tanh \
                log_data log log2_data log2 log10 log1p pow_data pow cbrt asinh acosh atanh fma floats \
-               erf lgamma lgamma_r tgamma remquo sincos exp10 scalb j0 j1 jn signgam nexttoward nexttowardf fmaf
+               erf lgamma lgamma_r tgamma remquo sincos exp10 scalb j0 j1 jn signgam nexttoward nexttowardf fmaf \
+               $(LIBM_COMPLEX)
+# complex.h (J86), musl's src/complex: every function, for both CPUs.
+LIBM_COMPLEX = \
+               __cexp __cexpf cabs cabsf cabsl cacos cacosf cacosh cacoshf cacoshl cacosl carg cargf cargl \
+               casin casinf casinh casinhf casinhl casinl catan catanf catanh catanhf catanhl catanl ccos \
+               ccosf ccosh ccoshf ccoshl ccosl cexp cexpf cexpl cimag cimagf cimagl clog clogf clogl conj \
+               conjf conjl cpow cpowf cpowl cproj cprojf cprojl creal crealf creall csin csinf csinh csinhf \
+               csinhl csinl csqrt csqrtf csqrtl ctan ctanf ctanh ctanhf ctanhl ctanl
 # The long double functions (J34), musl's, on both CPUs: the x87's 80-bit
 # long double on the PC, IEEE's 128-bit one on AArch64 - musl computes
 # some of those in double (its FIXMEs). Until J86 AArch64 had only a few:
@@ -309,7 +317,7 @@ TAAJ_LDFLAGS = -static -nostdlib --gc-sections -s -T user/user.ld
 ifeq ($(HAVE_CC),yes)
 C_PROGRAMS   = chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib ccrypto sh
 ROOT_FILES   = 4
-C_KEYS       = c h e l l o ret c h e l l o spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c h e l l o spc f a i l ret c h e l l o spc e x i t ret c h e l l o spc f l o a t ret w i t h spc f i l e s spc c f i l e spc c h e c k ret c f i l e spc c a t spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc n o f i l e spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc w r i t e spc c n o spc x ret w i t h spc f i l e s spc c f i l e spc w r i t e spc c n o t e spc m a d e spc b y spc c ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc l o n g spc shift-dot spc c l o n g ret c f i l e spc c a t spc shift-comma spc l o n g spc shift-dot spc c l o n g 2 ret c f i l e ret c a s k ret a d a ret 4 0 ret x ret 2 ret ctrl-d c a s k spc o n e ret f i r s t ret e c h o spc a f t e r ret e c h o spc a d a spc shift-dot spc w h o ret c a s k spc o n e spc shift-comma spc w h o ret c a t spc l o n g spc shift-backslash spc c w o r d s spc minus n spc 3 ret w i t h spc r e a d o n l y spc c w o r d s spc minus n spc 2 5 spc slash b i n slash c w o r d s spc l o n g spc shift-dot spc c w 1 ret c w o r d s spc minus n spc 5 spc shift-comma spc l o n g spc shift-dot spc c w 2 ret c w o r d s spc l o n g ret c w o r d s spc minus n spc n o n e ret c w o r d s spc minus x ret w i t h spc f i l e s spc c s t d i o spc c h e c k ret c s t d i o spc l i n e s spc w e l c o m e ret c s t d i o spc l i n e s spc shift-comma spc w e l c o m e ret w i t h spc r e a d o n l y spc c s t d i o spc l i n e s spc l o n g spc shift-dot spc c n u m ret w i t h spc f i l e s spc c s t d i o spc c o p y spc l o n g spc c c o p y ret c s t d i o spc o r d e r ret c s t d i o spc e n d spc shift-dot spc c e n d ret c s t d i o spc l o s t spc shift-dot spc c l o s t ret c s t d i o spc e n d ret c s t d i o ret c p r i n t spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c p r i n t spc l o n g spc shift-backslash spc w c ret c p r i n t spc shift-dot spc p o u t ret c m e m ret c m e m spc s o r t spc p e a r spc a p p l e spc f i g spc a p p l e ret c m e m spc h u g e ret c m e m spc t w i c e ret c h e l l o spc e r r spc shift-dot spc c e r r ret c h e l l o spc a spc b spc shift-dot spc c o u t ret c h e l l o spc x spc shift-backslash spc w c ret w i t h spc f i l e s spc c l i b ret c l i b spc a s s e r t ret c l i b spc s m a s h ret c c r y p t o ret c p r i m e s spc 1 0 0 ret ~ c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c f l o a t spc 1 spc shift-7 ret c f l o a t spc 2 spc shift-7 ret c f l o a t spc 3 spc shift-7 ret c f l o a t spc 4 spc shift-7 ret t i m e spc w a i t ret ~~
+C_KEYS       = c h e l l o ret c h e l l o spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c h e l l o spc f a i l ret c h e l l o spc e x i t ret c h e l l o spc f l o a t ret w i t h spc f i l e s spc c f i l e spc c h e c k ret c f i l e spc c a t spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc n o f i l e spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc w r i t e spc c n o spc x ret w i t h spc f i l e s spc c f i l e spc w r i t e spc c n o t e spc m a d e spc b y spc c ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc l o n g spc shift-dot spc c l o n g ret c f i l e spc c a t spc shift-comma spc l o n g spc shift-dot spc c l o n g 2 ret c f i l e ret c a s k ret a d a ret 4 0 ret x ret 2 ret ctrl-d c a s k spc o n e ret f i r s t ret e c h o spc a f t e r ret e c h o spc a d a spc shift-dot spc w h o ret c a s k spc o n e spc shift-comma spc w h o ret c a t spc l o n g spc shift-backslash spc c w o r d s spc minus n spc 3 ret w i t h spc r e a d o n l y spc c w o r d s spc minus n spc 2 5 spc slash b i n slash c w o r d s spc l o n g spc shift-dot spc c w 1 ret c w o r d s spc minus n spc 5 spc shift-comma spc l o n g spc shift-dot spc c w 2 ret c w o r d s spc l o n g ret c w o r d s spc minus n spc n o n e ret c w o r d s spc minus x ret w i t h spc f i l e s spc c s t d i o spc c h e c k ret c s t d i o spc l i n e s spc w e l c o m e ret c s t d i o spc l i n e s spc shift-comma spc w e l c o m e ret w i t h spc r e a d o n l y spc c s t d i o spc l i n e s spc l o n g spc shift-dot spc c n u m ret w i t h spc f i l e s spc c s t d i o spc c o p y spc l o n g spc c c o p y ret c s t d i o spc o r d e r ret c s t d i o spc e n d spc shift-dot spc c e n d ret c s t d i o spc l o s t spc shift-dot spc c l o s t ret c s t d i o spc e n d ret c s t d i o ret c p r i n t spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c p r i n t spc l o n g spc shift-backslash spc w c ret c p r i n t spc shift-dot spc p o u t ret c m e m ret c m e m spc s o r t spc p e a r spc a p p l e spc f i g spc a p p l e ret c m e m spc h u g e ret c m e m spc t w i c e ret c h e l l o spc e r r spc shift-dot spc c e r r ret c h e l l o spc a spc b spc shift-dot spc c o u t ret c h e l l o spc x spc shift-backslash spc w c ret w i t h spc p r o g r a m s spc c l i b ret c l i b spc a s s e r t ret c l i b spc s m a s h ret c c r y p t o ret c p r i m e s spc 1 0 0 ret ~ c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c f l o a t spc 1 spc shift-7 ret c f l o a t spc 2 spc shift-7 ret c f l o a t spc 3 spc shift-7 ret c f l o a t spc 4 spc shift-7 ret t i m e spc w a i t ret ~~
 EXPECT_C     = ;^Hello from C;^argc 1\s*$$;^argc 3\s*$$;^argv\[1\] one\s*$$;^argv\[2\] two words\s*$$;^chello exited with code 3;^chello exited with code 4;^7.0 / 2 \* 4 = 14\s*$$;^chello: this line is on standard error;^files: 48 checks, all passed;^cfile: welcome: this program was not given the files;^cfile: nofile: no such file or directory;^cno: the files are read-only here;^cnote: 10 bytes;^usage: cfile cat;^hello, ada \(typed\);^cask: not a number: x;^total: 42;^one line: first \(typed\);^after\s*$$;^one line: ada \(from a file or another program\);^ +301  300\s*$$;^ +300  line\s*$$;^1200 words, 302 different;^cwords: long: this program was not given the files;^0 words, 0 different;^cwords: -n needs a number from 1 up, not .none.;^usage: cwords \[-n COUNT\];^streams: 52 checks, all passed;^cstdio: welcome: this program was not given the files;^   1  Hello from the host;^ccopy: 4692 bytes;^write was called second - printf was called first\s*$$;^no new line, and still here;^usage: cstdio lines;^printf: 42 -7 ff 0X2A \[   hi\] \[hi   \] \[00042\] x 100.\s*$$;^sizes: 18446744073709551615 -9223372036854775808\s*$$;^printf returned 6\s*$$;^snprintf: wanted 12, kept <hello, >;^argument 2 of 2: two words\s*$$;^puts: a line of its own\s*$$;^fputs and putchar\s*$$;^cprint: 9 lines went to standard output;^cprint: 7 lines went to standard output;^1 line, 1 word, 601 bytes;^strings: 28 checks, all passed;^memory: 20 checks, all passed;^apple apple fig pear\s*$$;^cmem: no memory for a terabyte;^cmem exited with code 1;^malloc: free or realloc of a block already freed;^cmem was ended by signal 6 \(SIGABRT\);^3 lines, 7 words, 30 bytes;^library: [0-9]+ checks, all passed;^library: atexit ran its handlers, newest first;\[clib:[0-9]+\] error: syslog says: no such file or directory;^libc/programs/clib.c:[0-9]+: main: assertion failed: number == 2;^clib was ended by signal 6 \(SIGABRT\);^stack protector: a function's stack frame was overwritten \(stack smashing\);^crypto: [0-9]+ checks, all passed;^cprimes: 25 primes below 100\s*$$;^\[4\] cprimes $(CPRIMES_LIMIT);cfloat 1: 30000000 rounds, 0 wrong;cfloat 2: 30000000 rounds, 0 wrong;cfloat 3: 30000000 rounds, 0 wrong;cfloat 4: 30000000 rounds, 0 wrong;^took [0-9]+\.[0-9][0-9] s; the 4 CPUs worked for [0-9]+\.[0-9][0-9] s in all
 else
 C_PROGRAMS   =
@@ -450,7 +458,7 @@ TEST_TYPED   = Hi there
 # (Joined on one line: a continued line would start each pattern with a
 # space.)
 EXPECT_SHELL = unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
-EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  proc/;^ +dir  tmp/;^ +dir  var/;^7 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
+EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  proc/;^ +dir  share/;^ +dir  tmp/;^ +dir  var/;^8 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
 EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: 16384 sectors of 512 bytes \(8192 KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 9 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
 EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
@@ -556,6 +564,19 @@ endef
 # programs go in /bin (J55). 8 MiB, 2048 blocks: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
 # journal entry), and every C program carries libc.
+# The time zones a test disk has (J103), and a run disk: the zones in use,
+# one or more for every offset there is. tools/put-zoneinfo.sh DISK, with
+# no zones, puts the whole database (435 zones, 3.5 MiB).
+TZ_TEST_ZONES = UTC Asia/Kolkata America/New_York Europe/London
+TZ_RUN_ZONES  = UTC Etc/UTC Europe/London Europe/Dublin Europe/Lisbon Europe/Paris Europe/Berlin Europe/Madrid Europe/Rome \
+                Europe/Amsterdam Europe/Stockholm Europe/Warsaw Europe/Athens Europe/Helsinki Europe/Istanbul Europe/Moscow \
+                Africa/Cairo Africa/Lagos Africa/Johannesburg Africa/Nairobi Africa/Casablanca Asia/Dubai Asia/Tehran \
+                Asia/Karachi Asia/Kolkata Asia/Kathmandu Asia/Dhaka Asia/Bangkok Asia/Jakarta Asia/Shanghai Asia/Hong_Kong \
+                Asia/Singapore Asia/Taipei Asia/Seoul Asia/Tokyo Australia/Perth Australia/Adelaide Australia/Brisbane \
+                Australia/Sydney Pacific/Auckland Pacific/Honolulu America/Anchorage America/Los_Angeles America/Denver \
+                America/Phoenix America/Chicago America/New_York America/Toronto America/Halifax America/St_Johns \
+                America/Mexico_City America/Bogota America/Lima America/Santiago America/Sao_Paulo \
+                America/Argentina/Buenos_Aires Atlantic/Reykjavik Pacific/Chatham
 define make-test-disk-from
 	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) 2048 > /dev/null && truncate -s 8M $(1)
 	@printf 'Hello from the host\n' > $(1).welcome && $(TFSTOOL_RS) put $(1) welcome $(1).welcome > /dev/null
@@ -567,6 +588,7 @@ define make-test-disk-from
 	@$(TFSTOOL_RS) mkdir $(1) docs > /dev/null && printf 'Read me, from the host\n' > $(1).readme \
 	    && $(TFSTOOL_RS) put $(1) docs/readme $(1).readme > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) tools > /dev/null && $(TFSTOOL_RS) put $(1) tools/given $(2)/given > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(1) $(TZ_TEST_ZONES) > /dev/null
 endef
 define make-test-disk
 	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN))
@@ -618,6 +640,7 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 tfstool-rs
 	@for program in $(C_PROGRAMS); do \
 	    $(call put-program,$(RUN_DISK),$$program,$(C_BIN)/$$program) || exit 1; \
 	done
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_DISK) $(TZ_RUN_ZONES)
 	$(call put-site,$(RUN_DISK))
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_DISK) $(TCC_X86_DIR) $(LIBC_A)
@@ -1241,6 +1264,12 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/float.o $(LIBC_DIR)/target/host/float_test.o -lm \
 	    -o $(LIBC_DIR)/target/host/float-test
 	$(LIBC_DIR)/target/host/float-test
+	clang $(HOST_CFLAGS) -DTAAJ_NO_INT128 -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
+	    -c $(LIBC_DIR)/c/float.c -o $(LIBC_DIR)/target/host/float_halves.o
+	objcopy --redefine-syms=$(LIBC_DIR)/target/host/float_names $(LIBC_DIR)/target/host/float_halves.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/float_halves.o $(LIBC_DIR)/target/host/float_test.o -lm \
+	    -o $(LIBC_DIR)/target/host/float-halves-test
+	$(LIBC_DIR)/target/host/float-halves-test
 	@# K26: what TAAJ_CFLAGS and TAAJ_A64_CFLAGS compile has the stack
 	@# protector (the guard read) and the probes (a 100 KB frame entered a
 	@# page at a time) - clang drops -fstack-clash-protection without a
@@ -1255,6 +1284,30 @@ ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_A64_CFLAGS) -S $(LIBC_DIR)/target/host/stack.c -o - | grep -Eq 'sub[[:space:]]+sp, sp, #1, lsl #12' \
 	    || { echo "FAIL: TAAJ_A64_CFLAGS: no stack probes"; exit 1; }
 	@echo "stack: the stack protector and the probes, in both CPUs' C"
+	@# Complex multiplication and division (J86): complex_ops.c against
+	@# compiler-rt's, the same algorithm - linked before libgcc, whose
+	@# division is another.
+	clang $(HOST_CFLAGS) -ffp-contract=off -c $(LIBC_DIR)/c/complex_ops.c -o $(LIBC_DIR)/target/host/complex_ops.o
+	objcopy --redefine-sym __divsc3=taaj___divsc3 --redefine-sym __divdc3=taaj___divdc3 \
+	    --redefine-sym __mulsc3=taaj___mulsc3 --redefine-sym __muldc3=taaj___muldc3 \
+	    --redefine-sym __mulxc3=taaj___mulxc3 --redefine-sym __divxc3=taaj___divxc3 $(LIBC_DIR)/target/host/complex_ops.o
+	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/complex_test.c -o $(LIBC_DIR)/target/host/complex_test.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/complex_ops.o $(LIBC_DIR)/target/host/complex_test.o \
+	    $$(clang -print-libgcc-file-name -rtlib=compiler-rt) -lm -o $(LIBC_DIR)/target/host/complex-test
+	$(LIBC_DIR)/target/host/complex-test
+	@# Time zones (J103): time.c with every name it defines prefixed
+	@# taaj_, against glibc's localtime, mktime and tzset for the same TZ -
+	@# TZ strings, and the host's zone files (/usr/share/zoneinfo).
+	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include '-DZONEINFO="/usr/share/zoneinfo"' \
+	    -c $(LIBC_DIR)/c/time.c -o $(LIBC_DIR)/target/host/time.o
+	$(LLVM_NM) --defined-only --extern-only -j $(LIBC_DIR)/target/host/time.o | grep -v '^__\(asan\|ubsan\|odr\)' \
+	    | awk '{print $$1, "taaj_" $$1}' > $(LIBC_DIR)/target/host/time_names
+	objcopy --redefine-syms=$(LIBC_DIR)/target/host/time_names --redefine-sym pthread_mutex_lock=time_test_lock \
+	    --redefine-sym pthread_mutex_unlock=time_test_unlock $(LIBC_DIR)/target/host/time.o
+	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/time_test.c -o $(LIBC_DIR)/target/host/time_test.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/time.o $(LIBC_DIR)/target/host/time_test.o \
+	    -o $(LIBC_DIR)/target/host/time-test
+	$(LIBC_DIR)/target/host/time-test
 else
 	@echo "Clang not found: the printf comparison and the stream tests are not run (sudo apt install clang lld)"
 endif
@@ -1416,6 +1469,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	@for program in $(C_PROGRAMS); do \
 	    $(call put-program,$(RUN_A64_DISK),$$program,$(C_A64_BIN)/$$program) || exit 1; \
 	done
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_A64_DISK) $(TZ_RUN_ZONES)
 	$(call put-site,$(RUN_A64_DISK))
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_A64_DISK) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a
@@ -1962,18 +2016,18 @@ ipcbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 # tools/conformance-ARCH.txt - a test that passed and fails now fails
 # this. The pass rate is the table it prints.
 CONFORMANCE_DIR = $(BUILD_DIR)/conformance
-conformance64-test: iso64 libc64 tfstool-rs
+conformance64-test: iso64 libc64 cprogs64 tfstool-rs
 	@mkdir -p $(CONFORMANCE_DIR)
 	@clang $(TAAJ_CFLAGS) -c tools/ctrun.c -o $(C_BIN)/ctrun.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/ctrun.o $(LIBC_A) -o $(C_BIN)/ctrun
 	@CC=clang CFLAGS="$(TAAJ_CFLAGS)" LDFLAGS="$(TAAJ_LDFLAGS)" LIBC=$(LIBC_A) python3 -I tools/conformance.py build x86_64 $(CONFORMANCE_DIR)/x86_64
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/conformance-test.sh x86_64 $(ISO64_IMG) $(CONFORMANCE_DIR)/x86_64 \
+	@SH=$(C_BIN)/sh TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/conformance-test.sh x86_64 $(ISO64_IMG) $(CONFORMANCE_DIR)/x86_64 \
 	    $(CONFORMANCE_DIR)/x86_64.log $(C_BIN)/ctrun tools/conformance-x86_64.txt
 	@echo "conformance64-test passed"
 aarch64-conformance-test: kernel-aarch64 cprogs-aarch64 tfstool-rs
 	@mkdir -p $(CONFORMANCE_DIR)
 	@clang $(TAAJ_A64_CFLAGS) -c tools/ctrun.c -o $(C_A64_BIN)/ctrun.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/ctrun.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/ctrun
 	@CC=clang CFLAGS="$(TAAJ_A64_CFLAGS)" LDFLAGS="$(TAAJ_A64_LDFLAGS)" LIBC=$(C_A64_BIN)/libc.a python3 -I tools/conformance.py build aarch64 $(CONFORMANCE_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/conformance-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CONFORMANCE_DIR)/aarch64 \
+	@SH=$(C_A64_BIN)/sh TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/conformance-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CONFORMANCE_DIR)/aarch64 \
 	    $(CONFORMANCE_DIR)/aarch64.log $(C_A64_BIN)/ctrun tools/conformance-aarch64.txt
 	@echo "aarch64-conformance-test passed"
 

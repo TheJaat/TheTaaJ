@@ -77,6 +77,9 @@ pub struct Window {
     /// The memory that came with the last `Event::Paste`, until `pasted`
     /// reads it (K120).
     paste: Cell<Option<Handle>>,
+    /// The server's copy of new pixels after `resize` (K40), handed over
+    /// with the next `damage` - once they are drawn.
+    resized: Cell<Option<Handle>>,
 }
 
 impl Window {
@@ -118,7 +121,7 @@ impl Window {
         };
         // From here on, a failure must undo the mapping and the memory:
         // `Window`'s Drop does, so build one now with what there is.
-        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None) };
+        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None) };
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.
@@ -190,10 +193,58 @@ impl Window {
         Surface::new(pixels, self.width, self.height, self.width as usize).expect("exactly width x height pixels")
     }
 
+    /// Makes the window `width` x `height` (K40), as asked by
+    /// `Event::Resize` - or near it, as suits the program: new pixels,
+    /// blank, to draw on (`surface`). The server goes on showing the old
+    /// ones until the next `damage`, which hands the new ones over first
+    /// - so nothing half drawn is ever seen. Each side at least 1, at
+    /// most SIZE_MAX.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), WindowError> {
+        if !(1..=gui::protocol::SIZE_MAX).contains(&width) || !(1..=gui::protocol::SIZE_MAX).contains(&height) {
+            return Err(WindowError::Invalid);
+        }
+        let size = (width as u64 * height as u64 * 4).div_ceil(4096) * 4096;
+        let memory = crate::memory_create(size)?;
+        let pixels = match crate::memory_map(memory, true) {
+            Ok(pixels) => pixels.cast::<u32>(),
+            Err(error) => {
+                let _ = crate::close(memory);
+                return Err(error.into());
+            }
+        };
+        let seen = match crate::duplicate(memory, READ | TRANSFER) {
+            Ok(seen) => seen,
+            Err(error) => {
+                let _ = crate::memory_unmap(pixels.cast());
+                let _ = crate::close(memory);
+                return Err(error.into());
+            }
+        };
+        // The old pixels: the server has its own handle to them, and shows
+        // them until it has the new.
+        let _ = crate::memory_unmap(self.pixels.cast());
+        let _ = crate::close(self.memory);
+        if let Some(earlier) = self.resized.replace(Some(seen)) {
+            let _ = crate::close(earlier);
+        }
+        (self.memory, self.pixels, self.width, self.height) = (memory, pixels, width, height);
+        Ok(())
+    }
+
     /// Tells the server this part changed. If its queue is full, the
     /// damage is lost for now - the next damage, or the next time the
-    /// server draws the window, shows it.
+    /// server draws the window, shows it. After `resize`, it hands the
+    /// new pixels over first (`Request::Resized`).
     pub fn damage(&self, rect: Rect) {
+        if let Some(seen) = self.resized.take() {
+            let mut message = [0u8; 16];
+            let sent = Request::Resized { width: self.width, height: self.height }
+                .encode(&mut message)
+                .map(|n| crate::send(self.channel, &message[..n], &[seen]));
+            if !matches!(sent, Some(Ok(()))) {
+                let _ = crate::close(seen);
+            }
+        }
         let rect = rect.clip(&Rect::new(0, 0, self.width, self.height));
         let mut message = [0u8; 16];
         if let Some(n) = Request::Damage(rect).encode(&mut message) {
@@ -292,6 +343,9 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         if let Some(memory) = self.paste.take() {
+            let _ = crate::close(memory);
+        }
+        if let Some(memory) = self.resized.take() {
             let _ = crate::close(memory);
         }
         if self.channel != 0 {

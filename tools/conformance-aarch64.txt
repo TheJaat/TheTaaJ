@@ -2,7 +2,7 @@
 api/aio build src/api/aio.c:1:10: fatal error: 'aio.h' file not found
 api/arpa_inet build src/api/arpa_inet.c:14:3: error: use of undeclared identifier 'INET6_ADDRSTRLEN'
 api/assert api
-api/complex build src/api/complex.c:1:10: fatal error: 'complex.h' file not found
+api/complex build src/api/complex.c:5:9: error: complex numbers are an extension in a freestanding C99 implementation [-Werror,-Wpedantic]
 api/cpio build src/api/cpio.c:1:10: fatal error: 'cpio.h' file not found
 api/ctype build src/api/ctype.c:23:3: error: use of undeclared identifier 'locale_t'
 api/dirent build src/api/dirent.c:19:57: error: use of undeclared identifier 'alphasort'
@@ -71,13 +71,13 @@ api/sys_wait build src/api/sys_wait.c:20:3: error: call to undeclared function '
 api/syslog api
 api/tar build src/api/tar.c:1:10: fatal error: 'tar.h' file not found
 api/termios build src/api/termios.c:1:10: fatal error: 'termios.h' file not found
-api/tgmath build /usr/lib/llvm-21/lib/clang/21/include/tgmath.h:26:10: fatal error: 'complex.h' file not found
+api/tgmath api
 api/time build src/api/time.c:13:3: error: use of undeclared identifier 'locale_t'
 api/unistd build src/api/unistd.c:9:3: error: use of undeclared identifier '_POSIX_VERSION'
 api/utmpx build src/api/utmpx.c:1:10: fatal error: 'utmpx.h' file not found
 api/wchar build src/api/wchar.c:27:54: error: use of undeclared identifier 'fwprintf'; did you mean 'fprintf'?
 api/wctype api
-api/wordexp build src/api/wordexp.c:1:10: fatal error: 'wordexp.h' file not found
+api/wordexp api
 functional/argv pass
 functional/basename pass
 functional/clocale_mbfuncs pass
@@ -138,7 +138,7 @@ functional/strtof pass
 functional/strtol pass
 functional/strtold pass
 functional/swprintf build src/functional/swprintf.c:115:10: error: call to undeclared function 'swprintf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/tgmath build /usr/lib/llvm-21/lib/clang/21/include/tgmath.h:26:10: fatal error: 'complex.h' file not found
+functional/tgmath pass
 functional/time pass
 functional/tls_align pass
 functional/tls_align_dlopen dynamic
@@ -151,7 +151,7 @@ functional/utime fail 1
 functional/vfork build src/functional/vfork.c:26:12: error: call to undeclared function 'vfork'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/wcsstr pass
 functional/wcstol pass
-functional/wordexp build src/functional/wordexp.c:2:10: fatal error: 'wordexp.h' file not found
+functional/wordexp fail 1
 math/acos pass
 math/acosf pass
 math/acosh pass
@@ -355,7 +355,7 @@ musl/pleval build src/musl/pleval.c:53:9: error: chained comparison 'X <= Y >= Z
 regression/daemon-failure build src/regression/daemon-failure.c:53:26: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/dn_expand-empty build src/regression/dn_expand-empty.c:4:10: fatal error: 'resolv.h' file not found
 regression/dn_expand-ptr-0 build src/regression/dn_expand-ptr-0.c:4:10: fatal error: 'resolv.h' file not found
-regression/execle-env fail 1
+regression/execle-env pass
 regression/fflush-exit fail 1
 regression/fgets-eof build src/regression/fgets-eof.c:15:14: error: call to undeclared function 'fmemopen'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/fgetwc-buffering pass

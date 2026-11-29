@@ -5896,3 +5896,134 @@ Automated: `boot64-test`, `aarch64-keys-test`, `ahci64-test`, `nvme64-test`, `us
 | A C program: `ioctl(1, TIOCGWINSZ, &ws)` | -1, errno ENOTTY |
 
 Automated: clib, and its line in the log, in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 216 · complex.h, complex arithmetic, and AArch64's long double functions
+
+[The entry](journal/216-complex.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: 201 checks, all passed`, on either CPU |
+| A C program on AArch64 calling `logl(2.0L)` | it links; 0.69314718055994530… to a double's 16 digits |
+| `make libc-test` | `complex: 914244 checks, all the same as compiler-rt's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 217 · wordexp, and J86 done
+
+[The entry](journal/217-wordexp.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 212 checks, all passed` |
+| `with files clib` | the same, after `clib: wordexp's command substitution not checked: ...` |
+| A C program: `wordexp("a $HOME '$x' *.c", &we, 0)` | `a`, your home directory, `$x`, the .c files |
+| `wordexp("a | b", &we, 0)` | WRDE_BADCHAR |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 218 · Time zones: TZ as POSIX writes it
+
+[The entry](journal/218-time-zones.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 218 checks, all passed` |
+| A C program with `TZ=IST-5:30`: `strftime(..., "%H:%M %z %Z", localtime(&t))` for t = 0 | `05:30 +0530 IST` |
+| `make libc-test` | `time: 1800015 checks of 15 time zones, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 219 · Zone files: TZ=Asia/Kolkata, and J103 done
+
+[The entry](journal/219-zone-files.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 221 checks, all passed` |
+| A C program with `TZ=Asia/Kolkata`: `localtime` of 0 | 05:30, IST |
+| `tools/put-zoneinfo.sh DISK` | `put-zoneinfo: 435 zones in /share/zoneinfo` |
+| `make libc-test` | `time: 2640843 checks of 15 time zones and 28 zone files, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 220 · Windows resized by their corner
+
+[The entry](journal/220-resize.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] window 2: its program is asked to draw at 300x150`, `[display] window 2 resized to 300x150`, `[counter] resized to 300x150` |
+| | `[term] window 3: now 39x15`, then `[term] window 3: told its size, 39x15` |
+
+By hand, in `make run64`: `terminal`, then drag the new window's bottom-right corner; let go - the terminal fits as many cells as there is room for; `stty size` says how many.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 221 · The shell's words: braces, ${NAME?word}, and set -u
+
+[The entry](journal/221-shell-words.md)
+
+| Do | You should see |
+|---|---|
+| `sh -c 'set -u; echo $NOPE'` | `sh: NOPE: parameter not set`, status 2 |
+| `sh -c 'echo ${NOPE?no such}; echo never'` | `sh: NOPE: no such`, and nothing else |
+| `sh -c 'echo "${NOPE-\'}"'` | `\'` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `boot64-test`, `aarch64-keys-test` and `make64-test` (all part of `make test64`).
+
+---
+
+## 222 · What tcc can compile: time.c's lock, clib's complex numbers
+
+[The entry](journal/222-tcc-compat.md)
+
+| Do | You should see |
+|---|---|
+| `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/time.c` | no output |
+| `make libc-test` | `time: ... all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `boot64-test` and `aarch64-keys-test` (part of `make test64`).
+
+---
+
+## 223 · tcc builds the C library again
+
+[The entry](journal/223-tcc-builds-libc.md)
+
+| Do | You should see |
+|---|---|
+| `make tcc64-test` | `tcc64-test passed` |
+| `make libc-test` | `format: 4147 checks ...` and `strtold: 76052 checks ...`, each twice |
+| `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/format.c` | no output |
+
+Automated: `make libc-test` (in `make kernel64-test`); `tcc64-test`, `libmake64-test` and their AArch64 twins (part of `make test64`).
+
+---
+
+## 224 · The night of 2026-11-29, continued: the network, and what the TCC tests found
+
+[The entry](journal/224-night-2026-11-29c.md)
+
+| Do | You should see |
+|---|---|
+| The network down for a minute while the night test fetches or pushes | `night-test: git ls-remote: the network failed (...) - again in 60 s`, and the night going on |
+| `python3 -c 'import importlib.util as u; s = u.spec_from_file_location("n", "tools/night-test.py"); s.loader.exec_module(u.module_from_spec(s))'` | nothing: no night starts |
+
+Automated: the night test itself (`tools/night-test.py`).

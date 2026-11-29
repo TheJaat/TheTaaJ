@@ -67,7 +67,7 @@ fn main() -> i64 {
         };
         let Some(report) = Report::decode(&message[..n]) else { continue };
         match report {
-            Report::Reset { width, height } => println!("[wm] the screen is {width}x{height}"),
+            Report::Reset { width, height, .. } => println!("[wm] the screen is {width}x{height}"),
             Report::Crash => {
                 println!("[wm] asked to crash");
                 panic!("the window manager was asked to crash (a test)");

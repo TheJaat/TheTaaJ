@@ -260,7 +260,6 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 |---|---|---|
 | K?-boot-console | 2 | The boot console as a program of its own: K?-window-manager's rest (entry 210 made the window manager one) - what it covers is to be agreed with the user first |
 | K119 | 2 | A panel (with K40) |
-| K40 | 2 | Resize - minimise and the task bar done (entry 213): a resize handle in `wm`, and every program redrawing at a new size (a new pixel memory, `Event::Resize`) |
 | K46 | 2 | Scroll wheel and more buttons |
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
 | K117 | 2 | Text for every language (with K43) |
@@ -314,8 +313,8 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J103 | 2 | Time zones (Era 27) |
-| J86 | 2 | `regex`, `iconv` and the other missing headers |
+| J107 | 2 | The shell's words as POSIX has them (wordexp's test) |
+| J106 | 2 | AArch64's long double functions in 113 bits |
 | J82 | 2 | One shell language (supersedes J43, J44) |
 | J43 | 2 | Done by J82 |
 | J44 | 2 | Done by J82 |
