@@ -237,7 +237,7 @@ LIBC_MUSL    = memmem strtok strtok_r strverscmp random drand48 lrand48 mrand48 
                wcscasecmp wcscasecmp_l wcscat wcschr wcscmp wcscpy wcscspn wcsdup wcslen wcsncasecmp wcsncasecmp_l \
                wcsncat wcsncmp wcsncpy wcsnlen wcspbrk wcsrchr wcsspn wcsstr wcstok wcswcs wmemchr wmemcmp wmemcpy \
                wmemmove wmemset \
-               regcomp regexec regerror tre-mem iconv iconv_close nftw ftw
+               regcomp regexec regerror tre-mem iconv iconv_close nftw ftw utf8_mbrtowc utf8_wcrtomb
 LIBC_C_X86   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_X86))
 LIBC_C_A64   = $(LIBC_C) $(addprefix libm/,$(LIBM_LD_A64))
 # libc/c/libm: musl's sin, exp, log, pow and the rest (journal entry 074),
@@ -1160,6 +1160,13 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/format.o $(LIBC_DIR)/target/host/format_test.o \
 	    -o $(LIBC_DIR)/target/host/format-test
 	$(LIBC_DIR)/target/host/format-test
+	@# And again with the 128-bit numbers as two 64-bit halves (u128.h), as
+	@# tcc builds it: the same answers.
+	clang $(HOST_CFLAGS) -DTAAJ_NO_INT128 -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include $(FORMAT_RENAMED) \
+	    -c $(LIBC_DIR)/c/format.c -o $(LIBC_DIR)/target/host/format_halves.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/format_halves.o $(LIBC_DIR)/target/host/format_test.o \
+	    -o $(LIBC_DIR)/target/host/format-halves-test
+	$(LIBC_DIR)/target/host/format-halves-test
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
 	    -c $(LIBC_DIR)/c/format.c -o $(LIBC_DIR)/target/host/stdio_format.o
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
@@ -1234,6 +1241,12 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/float.o $(LIBC_DIR)/target/host/float_test.o -lm \
 	    -o $(LIBC_DIR)/target/host/float-test
 	$(LIBC_DIR)/target/host/float-test
+	clang $(HOST_CFLAGS) -DTAAJ_NO_INT128 -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
+	    -c $(LIBC_DIR)/c/float.c -o $(LIBC_DIR)/target/host/float_halves.o
+	objcopy --redefine-syms=$(LIBC_DIR)/target/host/float_names $(LIBC_DIR)/target/host/float_halves.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/float_halves.o $(LIBC_DIR)/target/host/float_test.o -lm \
+	    -o $(LIBC_DIR)/target/host/float-halves-test
+	$(LIBC_DIR)/target/host/float-halves-test
 	@# K26: what TAAJ_CFLAGS and TAAJ_A64_CFLAGS compile has the stack
 	@# protector (the guard read) and the probes (a 100 KB frame entered a
 	@# page at a time) - clang drops -fstack-clash-protection without a
@@ -1253,6 +1266,7 @@ ifeq ($(HAVE_CC),yes)
 	@# division is another.
 	clang $(HOST_CFLAGS) -ffp-contract=off -c $(LIBC_DIR)/c/complex_ops.c -o $(LIBC_DIR)/target/host/complex_ops.o
 	objcopy --redefine-sym __divsc3=taaj___divsc3 --redefine-sym __divdc3=taaj___divdc3 \
+	    --redefine-sym __mulsc3=taaj___mulsc3 --redefine-sym __muldc3=taaj___muldc3 \
 	    --redefine-sym __mulxc3=taaj___mulxc3 --redefine-sym __divxc3=taaj___divxc3 $(LIBC_DIR)/target/host/complex_ops.o
 	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/complex_test.c -o $(LIBC_DIR)/target/host/complex_test.o
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/complex_ops.o $(LIBC_DIR)/target/host/complex_test.o \

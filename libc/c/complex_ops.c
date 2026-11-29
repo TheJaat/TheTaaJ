@@ -1,13 +1,18 @@
 /* complex_ops.c - what clang calls for `z * w` and `z / w` of complex
  * numbers when no instruction does it (J86, for complex.h):
  *
+ *   __mulsc3 __muldc3   float and double multiplication, both CPUs
  *   __divsc3 __divdc3   float and double division, both CPUs
  *   __mulxc3 __divxc3   the x87's 80-bit long double, on the PC
  *   __multc3 __divtc3   IEEE's 128-bit long double, on AArch64
  *
  * The Rust half's support library has float's and double's
- * multiplication (__mulsc3, __muldc3), and nothing else of these: until
- * now a C program dividing two complex numbers did not link.
+ * multiplication, and nothing else of these: until J86 a C program
+ * dividing two complex numbers did not link. Its multiplication is here
+ * too, so that the library does not keep the member of it that has them
+ * (tools/thin-archive.py): that member has AArch64's quad multiplication
+ * as well, which needs helpers the PC does not have, and the TCC test,
+ * which links the Rust half whole, could not link it.
  *
  * Each is the C standard's own (C11 Annex G.5.1, _Cmultd and _Cdivd), as
  * compiler-rt and libgcc have them: the plain formula, and only when
@@ -105,6 +110,8 @@
         return result.z;                                                                \
     }
 
+MULTIPLY(__mulsc3, float, f)
+MULTIPLY(__muldc3, double, )
 DIVIDE(__divsc3, float, f)
 DIVIDE(__divdc3, double, )
 
