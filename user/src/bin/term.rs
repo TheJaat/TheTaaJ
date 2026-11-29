@@ -19,19 +19,20 @@
 //!      INFO first - the screen's description, from init, sent to each
 //!      new terminal - then the display messages (abi::display) of the
 //!      shell and of every program it gives the screen to: TEXT, drawn
-//!      here; SIZE, answered here; CRASH_TERMINAL, a test; and those for
-//!      the display (STALL, BENCH, KEYS, LAYOUT), passed on to it along
-//!      the link, in order.
+//!      here; SIZE, answered here; MODE and READ, the line discipline's;
+//!      CRASH_TERMINAL, a test; and those for the display (STALL, BENCH,
+//!      KEYS, LAYOUT), passed on to it along the link, in order.
 //!   4  memory init keeps for the text, if it had some
 //!
 //! The size of the window and of the cells comes from the screen's size
 //! alone (`gui::terminal::place`), which the display works out the same
 //! way to know where to put it.
 //!
-//! What is not here yet: the line being typed is the shell's to edit
-//! and echo, not the terminal's, so a program cannot ask for raw keys
-//! (K?-line-discipline, for termios); and there is one terminal, for the
-//! one shell init started (K?-more-terminals).
+//! The line being typed is edited and shown here, not by the shell
+//! (K?-line-discipline, `input::discipline`): the shell is sent whole
+//! lines - or, when whoever has the screen asks for it (MODE), every key
+//! as it comes, shown or not. What is not here yet: there is one
+//! terminal, for the one shell init started (K?-more-terminals).
 
 #![no_std]
 #![no_main]
@@ -40,6 +41,7 @@ use abi::FramebufferInfo;
 use console::{font, Grid, MAX_COLUMNS, MAX_ROWS};
 use gfx::{Format, Rect, Surface};
 use gui::protocol::Event;
+use input::discipline::{Discipline, PIECE_MAX};
 use input::held::{Held, Sent};
 use gui::terminal::Place;
 use taaj::window::Window;
@@ -277,33 +279,51 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, grid: &Grid, sho
 }
 
 /// Pasted text (K120): read from the read-only `memory` the display
-/// handed over (then closed), and sent to the shell as if typed - a
-/// line's end as the Enter key's "\r". A shell whose queue is full is
-/// waited for, a second at most, as a program waits for its screen.
-fn paste(memory: Handle, length: u32, shell_keys: Handle) {
+/// handed over (then closed), and typed in as if by the keyboard - the
+/// line discipline's (`Discipline::paste`): lines sent whole, shown as
+/// they go in. A shell whose queue is full is waited for, a second at
+/// most for each piece, as a program waits for its screen: a long paste
+/// is more than the held keys could keep.
+fn paste(memory: Handle, length: u32, shell_keys: Handle, discipline: &mut Discipline, echo: &mut impl FnMut(&[u8])) {
     let size = taaj::memory_size(memory).unwrap_or(0);
     let length = (length as usize).min(size as usize);
     if let Ok(base) = taaj::memory_map(memory, false) {
         // SAFETY: a mapping of at least `length` bytes (its size, checked).
         let text = unsafe { core::slice::from_raw_parts(base.cast_const(), length) };
-        let mut chunk = [0u8; 64];
-        for piece in text.chunks(chunk.len()) {
-            for (to, &byte) in chunk.iter_mut().zip(piece) {
-                *to = if byte == b'\n' { b'\r' } else { byte };
-            }
+        discipline.paste(text, echo, &mut |piece: &[u8]| {
             let started = taaj::ticks();
-            while let Err(Error::QueueFull) = taaj::send(shell_keys, &chunk[..piece.len()], &[]) {
+            while let Err(Error::QueueFull) = taaj::send(shell_keys, piece, &[]) {
                 if taaj::ticks() - started > 100 {
                     break;
                 }
                 taaj::yield_now();
             }
-        }
+        });
         let _ = taaj::memory_unmap(base);
         println!("[term] pasted {length} bytes");
     }
     let _ = taaj::close(memory);
 }
+
+/// What the line discipline shows: drawn into the grid like the shell's
+/// text, and - where the log is not the screen - written to the log too,
+/// as the shell did with its echo (the boot tests read what was typed
+/// there). Counts the printable characters, for `Request::Wrote`.
+fn show(grid: &mut Grid, wrote: &mut u32, bytes: &[u8]) {
+    grid.write_all(bytes, &mut |_| {});
+    *wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
+    if !taaj::LOG_IS_SCREEN {
+        let _ = taaj::write(bytes);
+    }
+}
+
+// The discipline's mode bits are the ABI's.
+const _: () = assert!(
+    input::discipline::CANONICAL == abi::display::MODE_CANONICAL
+        && input::discipline::ECHO == abi::display::MODE_ECHO
+        && input::discipline::SIGNALS == abi::display::MODE_SIGNALS
+        && input::discipline::DEFAULT == abi::display::MODE_DEFAULT
+);
 
 /// A send's result, as `Held` wants it.
 fn sent(result: Result<(), Error>) -> Sent {
@@ -382,8 +402,14 @@ fn main() -> i64 {
         println!("[term] the text on the screen was kept: {kept_lines} lines shown again");
     }
 
-    // Keys for the shell that found its queue full (K?-lost-key).
-    let mut keys = Held::<64, 24>::new();
+    // What the shell is sent - lines, or keys in a raw mode - that found
+    // its queue full (K?-lost-key): fewer than the display's 64 keys, as
+    // a line is many keys.
+    let mut keys = Held::<32, PIECE_MAX>::new();
+    // The line being typed, and the mode (K?-line-discipline). A new
+    // terminal starts in the default mode, whatever the one it replaces
+    // was in: a program that wanted raw keys asks again.
+    let mut discipline = Discipline::new();
     loop {
         // Keys the shell had no room for, again first (K?-lost-key); while
         // any are held, the next tick is looked at too.
@@ -417,6 +443,18 @@ fn main() -> i64 {
                         }
                         grid.write_all(bytes, &mut |_| {});
                         wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
+                    }
+                    // How the keys are to be treated (K?-line-discipline).
+                    // Half a line typed is sent if the new mode is raw.
+                    [abi::display::MODE, mode] => {
+                        discipline.set_mode(*mode, &mut |piece: &[u8]| keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[]))));
+                    }
+                    // The shell waits for the next piece: the keys kept
+                    // meanwhile are taken, and shown, now.
+                    [abi::display::READ] => {
+                        discipline.read(&mut |shown: &[u8]| show(grid, &mut wrote, shown), &mut |piece: &[u8]| {
+                            keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])))
+                        });
                     }
                     // How big this terminal is (K44): to the channel that
                     // came with the question.
@@ -453,9 +491,18 @@ fn main() -> i64 {
                     Ok((n, given)) => {
                         let mut handles = &handles[..given];
                         match Event::decode(&message[..n]) {
-                            // To the shell - held if it lags, not lost
-                            // (K?-lost-key).
-                            Some(Event::Key(bytes)) => keys.send(bytes, |message| sent(taaj::send(shell_keys, message, &[]))),
+                            // Through the line discipline: shown here, and
+                            // to the shell when it is a whole line (or at
+                            // once, in a raw mode) - held if the shell
+                            // lags, not lost (K?-lost-key).
+                            Some(Event::Key(bytes)) => {
+                                if selection.any && !selection.dragging {
+                                    selection = Selection::default();
+                                }
+                                discipline.key(bytes, &mut |shown: &[u8]| show(grid, &mut wrote, shown), &mut |piece: &[u8]| {
+                                    keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])))
+                                });
+                            }
                             // Selecting with the pointer (K120).
                             Some(Event::Pointer { x, y, buttons }) => selection.pointer(cell_at(&place, grid, x, y), buttons),
                             // Ctrl+Shift+C: the selection, to the clipboard.
@@ -474,7 +521,7 @@ fn main() -> i64 {
                                 if let [memory, rest @ ..] = handles {
                                     // The keys typed before it go first.
                                     keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
-                                    paste(*memory, length, shell_keys);
+                                    paste(*memory, length, shell_keys, &mut discipline, &mut |shown: &[u8]| show(grid, &mut wrote, shown));
                                     handles = rest;
                                 }
                             }
@@ -503,6 +550,12 @@ fn main() -> i64 {
             paint(&mut window, &place, &colours, grid, shown, &selection);
             println!("[term] the display was replaced: {} lines shown again in window {}", grid.rows_used(), window.id());
             continue;
+        }
+        // Keys typed while the shell read nothing, past what is kept for
+        // it (`input::discipline::KEPT_MAX`): said, not lost silently.
+        let dropped = discipline.take_dropped();
+        if dropped > 0 {
+            println!("[term] {dropped} keys dropped: typed while nothing read them, more than are kept");
         }
         let changed = sync(&mut window.surface(), &place, &colours, grid, shown, &selection);
         if !changed.is_empty() {

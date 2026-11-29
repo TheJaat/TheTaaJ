@@ -20,13 +20,26 @@
 //! with a handle to the new process, which lets the shell wait for it
 //! to end - and end it: Ctrl+C stops the program in the foreground.
 //!
-//! Keys typed while a program runs belong to whoever reads next. A
+//! The line being typed is not the shell's to edit: the terminal does
+//! that (K?-line-discipline - `term`, or the serial port's driver, with
+//! `input::discipline`), shows it as it is typed, and sends it whole at
+//! Enter. So what comes from the keyboard is lines, and Ctrl+C alone
+//! (the terminal has dropped the line and shown "^C"), and Ctrl+D alone
+//! on an empty line. And it does so when the shell says it waits for
+//! the next line (abi::display::READ): a line typed while a program runs
+//! is kept by the terminal, unseen, and shows up after the program's
+//! output, at the next prompt - as when the shell edited it.
+//!
+//! Lines typed while a program runs belong to whoever reads next. A
 //! program in the foreground that was given no other input has the
 //! keyboard as its standard input - but only when it asks: it says it
 //! is about to wait for input (abi::stream::WANT), and the shell then
-//! lets a line be typed for it, shown and corrected as the shell's own
-//! lines are, and sends it at Enter. Ctrl+D ends that input. Keys a
-//! program never asks for are kept, and read as the shell's next line.
+//! sends it the next line. Ctrl+D ends that input. Lines a program
+//! never asks for are kept, and read as the shell's next commands. A
+//! program may ask the terminal for every key instead (abi::display::
+//! MODE, termios's raw mode): each then comes as typed, and goes to it
+//! the same way; the shell puts the terminal back as it was when the
+//! program ends.
 //!
 //! A word that is not one of the shell's own commands is looked for as
 //! a file: `ls`, `cat`, `write`, `append`, `rm`, `mv` and `cp` are
@@ -96,12 +109,17 @@ use taaj::{println, Buffer, Error, Handle};
 
 taaj::program!(main);
 
-const LINE_MAX: usize = 256;
+const LINE_MAX: usize = input::discipline::LINE_MAX;
+/// The most the terminal sends at once: a whole line and its "\n".
+const PIECE_MAX: usize = input::discipline::PIECE_MAX;
 const CTRL_C: &[u8] = b"\x03";
 /// "No more input": the end of what is being typed to a program.
 const CTRL_D: &[u8] = b"\x04";
-/// Keys kept while a program runs; more than this are dropped.
+/// What the terminal sent while a program ran (lines; keys, in a raw
+/// mode), kept; more than this are dropped.
 const TYPED_AHEAD_MAX: usize = 256;
+/// The most keys `stty raw N` reads.
+const RAW_KEYS_MAX: usize = 16;
 
 /// The programs that are given the file service when run by name:
 /// the ones whose whole job is files - and each only as much of it as
@@ -190,12 +208,11 @@ struct Shell {
     /// Where the shell asks for services by name.
     services: Services,
     keys: Handle,
-    /// Keys that arrived while a program was running and not asking
-    /// for input, oldest first. They go to whoever reads next: the
-    /// program, if it asks after all, or else the shell's next line.
+    /// What the terminal sent while a program was running and not
+    /// asking for input (lines, or keys in a raw mode), oldest first. It
+    /// goes to whoever reads next: the program, if it asks after all, or
+    /// else the shell, as its next commands.
     typed_ahead: RefCell<VecDeque<Vec<u8>>>,
-    /// The line being typed to the program in the foreground.
-    typing: RefCell<Typing>,
     screen: Option<Handle>,
     init: Option<Handle>,
     system: Option<Handle>,
@@ -324,54 +341,6 @@ enum Supply {
     /// The keyboard: what is typed while the program is asking for
     /// input, a line at a time.
     Keyboard,
-}
-
-/// A line as it is typed: the bytes so far. Used for the shell's own
-/// command line, and for a line typed to a program - the same keys do
-/// the same things in both.
-struct Typing {
-    line: [u8; LINE_MAX],
-    length: usize,
-}
-
-impl Typing {
-    const fn new() -> Typing {
-        Typing { line: [0; LINE_MAX], length: 0 }
-    }
-
-    fn bytes(&self) -> &[u8] {
-        &self.line[..self.length]
-    }
-
-    fn clear(&mut self) {
-        self.length = 0;
-    }
-
-    /// A key that changes the line: a character is added, Backspace
-    /// takes the last one away. `show` is given what to put on the
-    /// screen for it. (Enter, Ctrl+C and Ctrl+D are the caller's: what
-    /// they mean depends on whose line this is.)
-    fn key(&mut self, key: &[u8], show: impl FnOnce(&[u8])) {
-        match key {
-            b"\x08" => {
-                if self.length > 0 {
-                    // Drop the whole last character, however many bytes.
-                    self.length -= 1;
-                    while self.length > 0 && self.line[self.length] & 0xC0 == 0x80 {
-                        self.length -= 1;
-                    }
-                    show(b"\x08 \x08"); // back, blank, back
-                }
-            }
-            [first, ..] if *first < 0x20 => {} // other control keys, escapes: not yet
-            text if self.length + text.len() <= LINE_MAX => {
-                self.line[self.length..self.length + text.len()].copy_from_slice(text);
-                self.length += text.len();
-                show(text);
-            }
-            _ => {} // line full
-        }
-    }
 }
 
 /// A line's redirections.
@@ -879,6 +848,7 @@ impl Shell {
                   \x20 cd [DIR], pwd    go to DIR (to the root); say where this is\n\
                   \x20 time COMMAND     run COMMAND, and say how long it took\n\
                   \x20 stty size        the terminal's rows and columns\n\
+                  \x20 stty raw N       the next N keys as a program in raw mode gets them\n\
                   \x20 source FILE      run FILE's lines as commands; stop at one that fails\n\
                   \x20 run NAME ARGS    run a program: a file, or hello, peek (Ctrl+C stops it)\n\
                   \x20 NAME ARGS    the same, for a file in the root (./NAME, or a\n\
@@ -919,7 +889,11 @@ impl Shell {
             "uptime" => self.uptime(),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
-                _ => self.write(b"usage: stty size\n"),
+                [word, count] if word == "raw" => match count.parse::<usize>() {
+                    Ok(count @ 1..=RAW_KEYS_MAX) => self.raw_keys(count),
+                    _ => say!(self, "usage: stty raw N (1 to {RAW_KEYS_MAX} keys)\n"),
+                },
+                _ => self.write(b"usage: stty size, stty raw N\n"),
             },
             "mem" => self.mem(),
             "ps" => self.ps(),
@@ -927,7 +901,7 @@ impl Shell {
             // Until every background job is over, or Ctrl+C. The next
             // prompt says how each ended.
             "wait" => {
-                let _ = self.attend(Until::Jobs, &mut [0u8; 16]);
+                let _ = self.attend(Until::Jobs, &mut [0u8; PIECE_MAX]);
             }
             "kill" => match arguments {
                 // `%1` is how a Unix shell writes job 1; allowed.
@@ -1114,6 +1088,47 @@ impl Shell {
                 None
             }
         }
+    }
+
+    /// `stty raw N`: the terminal asked for every key as it comes, with
+    /// no echo and Ctrl+C a key like any other (K?-line-discipline), and
+    /// the next N keys' bytes said in hex, one key's apart from the
+    /// next's - then the terminal put back. What a program asking for
+    /// raw keys (termios, J85) would get; the test of the raw mode.
+    fn raw_keys(&self, count: usize) {
+        if !self.set_mode(0) {
+            return self.write(b"stty: there is no terminal\n");
+        }
+        say!(self, "stty: reading {count} keys, raw\n");
+        let mut said = String::new();
+        let mut piece = [0u8; PIECE_MAX];
+        for _ in 0..count {
+            let Ok(n) = self.next_key(&mut piece) else { break };
+            if !said.is_empty() {
+                said.push_str(" |");
+            }
+            for byte in &piece[..n] {
+                let _ = write!(said, " {byte:02x}");
+            }
+        }
+        self.set_mode(abi::display::MODE_DEFAULT);
+        say!(self, "raw:{said}\n");
+    }
+
+    /// Tells the terminal that the shell waits for the next piece
+    /// (abi::display::READ): until then it keeps what is typed, unseen,
+    /// so that a command typed ahead shows up here, after the output of
+    /// the one before - not in the middle of it (K?-line-discipline).
+    fn ask_to_read(&self) {
+        if let Some(screen) = self.screen {
+            let _ = taaj::send(screen, &[abi::display::READ], &[]);
+        }
+    }
+
+    /// Asks the terminal to treat the keys so (abi::display::MODE);
+    /// false if there is no terminal to ask.
+    fn set_mode(&self, mode: u8) -> bool {
+        self.screen.is_some_and(|screen| taaj::send(screen, &[abi::display::MODE, mode], &[]).is_ok())
     }
 
     /// `stty size` (K44): the terminal's rows and columns, as Unix's
@@ -1762,7 +1777,12 @@ impl Shell {
             feed,
             failed: None,
         });
-        match self.attend(Until::Foreground, &mut [0u8; 16]) {
+        let attended = self.attend(Until::Foreground, &mut [0u8; PIECE_MAX]);
+        // The terminal as it was, whatever the programs asked of it (a
+        // raw mode, no echo): the shell's next line is typed as usual -
+        // as a Unix shell puts the terminal back (K?-line-discipline).
+        self.set_mode(abi::display::MODE_DEFAULT);
+        match attended {
             Ok(Attended::Ended(codes)) => Ok(codes),
             result => {
                 // The wait itself failed: the job is given up.
@@ -1814,7 +1834,7 @@ impl Shell {
     /// channel. That is why there is one loop and not two: a
     /// background job must be served while a foreground one runs, and
     /// while the shell is idle at its prompt.
-    fn attend(&self, until: Until, input: &mut [u8; 16]) -> Result<Attended, Error> {
+    fn attend(&self, until: Until, input: &mut [u8; PIECE_MAX]) -> Result<Attended, Error> {
         #[derive(Clone, Copy)]
         enum Source {
             Keys,
@@ -1921,21 +1941,29 @@ impl Shell {
                             // program's - starting with whatever was
                             // typed before it asked (`type_to`, at the
                             // top of the loop).
-                            Ok((1, _)) if message[0] == abi::stream::WANT => asking.wanted = true,
+                            Ok((1, _)) if message[0] == abi::stream::WANT => {
+                                asking.wanted = true;
+                                // Nothing kept for it here: the terminal
+                                // is told someone waits, and takes the
+                                // keys typed meanwhile now.
+                                if self.typed_ahead.borrow().is_empty() {
+                                    self.ask_to_read();
+                                }
+                            }
                             Ok(_) => {}
                             // The program has let go of its input.
                             Err(_) => {
                                 let _ = taaj::close(asking.to);
                                 job.feed = None;
-                                self.typing.borrow_mut().clear();
                             }
                         }
                     }
                 }
                 Some(Source::Keys) => match taaj::receive(self.keys, input, &mut []) {
                     Ok((n, _)) if until == Until::Key => return Ok(Attended::Key(n)),
+                    // The terminal has shown "^C" (and dropped the line
+                    // being typed): nothing to show here.
                     Ok((n, _)) if &input[..n] == CTRL_C => {
-                        self.tell(b"^C\n");
                         if until == Until::Jobs {
                             return Ok(Attended::Ended(Vec::new()));
                         }
@@ -1943,7 +1971,6 @@ impl Shell {
                         // was meant for the program being stopped,
                         // not for the shell's next line.
                         self.typed_ahead.borrow_mut().clear();
-                        self.typing.borrow_mut().clear();
                         // The foreground job only: a background job is
                         // ended by name, with `kill`.
                         for job in jobs.iter().filter(|job| job.number == 0) {
@@ -1993,51 +2020,31 @@ impl Shell {
         }
         if let Some(feed) = job.feed.take() {
             let _ = taaj::close(feed.to);
-            // Half a line typed to a program that has ended is nobody's.
-            if matches!(feed.from, Supply::Keyboard) {
-                self.typing.borrow_mut().clear();
-            }
         }
     }
 
-    /// Gives the keyboard to a program that has asked for input: the
-    /// keys typed - before it asked, and since - go into a line, shown
-    /// as they are typed, and Enter sends the line. Then the program
-    /// has what it asked for, and what is typed next waits again, for
-    /// whoever reads next.
+    /// Gives the keyboard to a program that has asked for input: what
+    /// the terminal sent - before it asked, and since - goes to it, one
+    /// piece for each time it asks. A piece is a line, as the terminal
+    /// edited it (K?-line-discipline); in a raw mode, a key. Then the
+    /// program has what it asked for, and what comes next waits again,
+    /// for whoever reads next. (Unix has the same division: the terminal's
+    /// line discipline makes the lines, the program reads them.)
     ///
-    /// This is the shell doing for a program what it does for itself
-    /// at its prompt: the program never sees a key, a Backspace or a
-    /// half-typed line - only whole lines. (Unix has the same division,
-    /// with the kernel's terminal driver in the shell's place.)
-    ///
-    /// Ctrl+D ends the input: at the start of a line the channel is
-    /// closed, which is how any input ends - false is returned for
-    /// that, and when the program is no longer there to be sent to. In
-    /// the middle of a line it sends what has been typed, with no new
-    /// line after it.
+    /// Ctrl+D alone ends the input - the channel is closed, which is how
+    /// any input ends: false is returned for that, and when the program
+    /// is no longer there to be sent to. (Ctrl+D in the middle of a line
+    /// is the terminal's: it sends the half line, with no new line after
+    /// it.)
     fn type_to(&self, feed: &mut Feed) -> bool {
         while feed.wanted {
-            let Some(key) = self.typed_ahead.borrow_mut().pop_front() else { break };
-            let mut typing = self.typing.borrow_mut();
-            let end: &[u8] = match key.as_slice() {
-                b"\n" => {
-                    self.tell(b"\n");
-                    b"\n"
-                }
-                CTRL_D if typing.bytes().is_empty() => return false,
-                CTRL_D => b"",
-                key => {
-                    typing.key(key, |shown| self.tell(shown));
-                    continue;
-                }
-            };
-            let line = typing.bytes();
-            let length = 1 + line.len() + end.len();
+            let Some(piece) = self.typed_ahead.borrow_mut().pop_front() else { break };
+            if piece == CTRL_D {
+                return false;
+            }
+            let length = 1 + piece.len();
             feed.message[0] = abi::stream::DATA;
-            feed.message[1..=line.len()].copy_from_slice(line);
-            feed.message[1 + line.len()..length].copy_from_slice(end);
-            typing.clear();
+            feed.message[1..length].copy_from_slice(&piece);
             feed.wanted = false;
             if taaj::send(feed.to, &feed.message[..length], &[]).is_err() {
                 return false;
@@ -2189,11 +2196,12 @@ impl Shell {
     /// The next key: one typed while a program ran, if any are left,
     /// else one from the keyboard driver - waiting for it, and looking
     /// after the background jobs meanwhile.
-    fn next_key(&self, input: &mut [u8; 16]) -> Result<usize, Error> {
+    fn next_key(&self, input: &mut [u8; PIECE_MAX]) -> Result<usize, Error> {
         if let Some(key) = self.typed_ahead.borrow_mut().pop_front() {
             input[..key.len()].copy_from_slice(&key);
             return Ok(key.len());
         }
+        self.ask_to_read();
         match self.attend(Until::Key, input)? {
             Attended::Key(n) => Ok(n),
             Attended::Ended(_) => Err(Error::InvalidArgument), // not asked for
@@ -2251,7 +2259,6 @@ fn main() -> i64 {
     let shell = Shell {
         keys,
         typed_ahead: RefCell::new(VecDeque::new()),
-        typing: RefCell::new(Typing::new()),
         screen: service("display"),
         init: service("init"),
         system: service("system"),
@@ -2273,8 +2280,12 @@ fn main() -> i64 {
     shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
     shell.prompt();
 
-    let mut line = Typing::new();
-    let mut input = [0u8; 16];
+    // What the terminal sends: a line, ending in "\n", is run. Ctrl+C
+    // (the terminal dropped the line and showed "^C") gives a new
+    // prompt. A piece with no "\n" - Ctrl+D in the middle of a line - is
+    // the start of the next line, as typed; Ctrl+D alone is nothing here.
+    let mut line: Vec<u8> = Vec::new();
+    let mut input = [0u8; PIECE_MAX];
     loop {
         let n = match shell.next_key(&mut input) {
             Ok(n) => n,
@@ -2284,25 +2295,26 @@ fn main() -> i64 {
             }
             Err(_) => return 1,
         };
-        // The driver sends one key per message: a character (as UTF-8),
-        // a control code, or an escape sequence.
         match &input[..n] {
-            b"\n" => {
-                shell.tell(b"\n");
-                let text = core::str::from_utf8(line.bytes()).unwrap_or("(not UTF-8)");
+            CTRL_C => {
+                shell.prompt();
+                line.clear();
+            }
+            CTRL_D => {}
+            [typed @ .., b'\n'] => {
+                line.extend_from_slice(typed);
+                line.truncate(LINE_MAX);
+                let text = core::str::from_utf8(&line).unwrap_or("(not UTF-8)");
                 println!("[shell] line: {text:?} (process {})", taaj::process_id());
                 shell.run(text);
                 println!("[shell] ran {text:?}");
                 shell.prompt();
                 line.clear();
             }
-            CTRL_C => {
-                // Abandon the line.
-                shell.tell(b"^C\n");
-                shell.prompt();
-                line.clear();
+            typed => {
+                line.extend_from_slice(typed);
+                line.truncate(LINE_MAX);
             }
-            key => line.key(key, |shown| shell.tell(shown)),
         }
     }
 }

@@ -65,7 +65,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), J76 owners | `taajfs` |
 | ~~`ci` K141 `top`~~ | ~~K21 CPU time per process~~ | `sched` - done (entry 114); K141 done (entry 167) |
-| `desktop` K45 job control, `libc` J84/J85 | K?-line-discipline (K44's rest: entry 176 did the terminal's own channel) | `desktop` |
+| `desktop` K45 job control, `libc` J84/J85 | ~~K?-line-discipline (K44's rest: entry 176 did the terminal's own channel)~~ | `desktop` - done (entry NNN): abi::display::MODE and READ for J85's `tcsetattr` |
 | **Every lane that adds kernel tests** | ~~J51 test programs out of the kernel image, or K130 a kernel of any size~~ - K130 (entry 146) ended the 3 MiB wall: the BIOS loader takes a kernel up to 1 GiB | `boot` - done; J51 is `ci`'s to order |
 
 ## Lanes
@@ -258,7 +258,6 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 
 | Item | Wave | Note |
 |---|---|---|
-| K?-line-discipline | 2 | The line being typed edited and echoed by the terminal (`term`, and the serial driver), not the shell: raw and cooked modes, echo, Ctrl+C as a signal - termios's ground (`libc`'s J85, `vi`, `less`); K44's rest (entry 176 did the terminal's own channel and its size); `libc`'s J85 and this lane's K45 wait for it |
 | K?-more-terminals | 2 | More than one terminal, each with its own shell (with K40's windows, K121's terminal application) |
 | K?-window-manager | 2 | The window manager and the boot console as programs of their own: K115's rest (entry 175 did the terminal); `gui::desktop` already decides everything, in `display`'s process |
 | K119 | 2 | A panel (with K40) |
