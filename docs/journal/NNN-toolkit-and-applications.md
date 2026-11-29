@@ -39,6 +39,8 @@ A program with a window drew everything itself: counter its two buttons, edit it
 
 **3. The boot test's own mistakes, found by running it.** The applications' steps made the edit test longer than its two minutes: the AArch64 boot ended after `calc`, and the time is now four. `keys` types letters and spaces only, so `view pics/pic.jpg` arrived as `view picspicjpg` - the slash and the dot are now typed as keys of their own. And `view` and `fileman` say a path as it was given (`pics`, not `/pics`), which the checks now expect.
 
+**4. The merge tool stopped at the test pictures.** `tools/merge-item.py` reads the branch's diff as text, to number its entry; the raw pixels in `image/testdata` (`.rgb`, `.rgba`) have no zero byte, so git took them for text and put their bytes in the diff, and one was not UTF-8 - a `UnicodeDecodeError` before anything was merged. `image/.gitattributes` marks the test data binary: git says "binary files differ", as for any picture.
+
 ## How I checked it
 
 - **Host**: `image` (21 PNG files of every type, depth, filter and interlacing, decoded exactly; five JPEGs - baseline 4:4:4 and 4:2:0, progressive 4:2:0 and 4:4:4, grey - within a mean of 2 of libjpeg-turbo's pixels; every byte of a PNG and two JPEGs flipped, every length cut, thousands of random streams inflated: errors, never a panic; limits; fitting), `gui` (layout; the field, the list and its scroll bar, the menu, the dialog, the form's focus and events, drawing; the calculator's precedence, errors and numbers), the test pictures made by `sharp` (libvips, libjpeg-turbo) and by a PNG writer of the test's own.
