@@ -220,6 +220,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 210 | [The window manager, a program of its own: wm decides what the pointer does to the windows (gui::wm, a Desktop on each side), display draws what it decides; a crashed manager is started again and told the windows as they are (MaK-WSL/desktop)](210-window-manager.md) | written | `6b9af44b` (TheKernel `b35661f`) |
 | 211 | [The stack protector and stack probes in C programs (TheJat-WSL/libc, merged after its night test)](211-stack-protector.md) | written | `17a2a29b` (TheKernel `7304dec`) |
 | 212 | [Regular expressions and iconv (TheJat-WSL/libc, merged after its night test)](212-regex-iconv.md) | written | `4d5e96e0` |
+| 213 | [Minimise, and a task bar (K40's first part): a minimise box in every title bar, and a button for every window in the band at the top - decided by wm, drawn by display (MaK-WSL/desktop)](213-minimise-task-bar.md) | written | `7d67a11e` (TheKernel `8f4b2bd`) |
 
 ## How to run what the entries describe
 
