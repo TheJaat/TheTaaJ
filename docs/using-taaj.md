@@ -40,6 +40,8 @@ To stop it from inside: `poweroff` (or `reboot`). The services are stopped first
 
 **Ctrl+C** in QEMU's window stops the program running in the foreground. **Ctrl+D** ends what you type to a program that reads its input from the keyboard.
 
+While typing a line: **Backspace** takes the last character away, **Ctrl+U** the whole line. A line typed while a program runs is kept, and shows up after the program ends, at the next prompt. `stty raw 5` shows the bytes the next five keys send, as a program asking for every key gets them.
+
 Things about the machine: `uptime`, `mem` (memory), `ps` (processes), `services` (what the shell may ask for).
 
 ## Files

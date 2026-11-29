@@ -1,6 +1,6 @@
 # libc's overview brought up to date
 
-*Journal entry #NNN · J81, the first item of Era 20 and of the `libc` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day. The item: "`libc/src/lib.rs`'s overview brought up to date: real threads, native thread-local storage, what each file holds now". The rest of the era reads it first.*
+*Journal entry #191 · J81, the first item of Era 20 and of the `libc` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day. The item: "`libc/src/lib.rs`'s overview brought up to date: real threads, native thread-local storage, what each file holds now". The rest of the era reads it first.*
 
 ## What was wrong
 

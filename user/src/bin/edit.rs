@@ -288,6 +288,24 @@ fn main() -> i64 {
                 }
                 log!("the close box: unsaved changes, asked again");
             }
+            // Paste (K120): the text, as if typed - a line's end as the
+            // Enter key's "\r", the other control bytes left out (a
+            // pasted Ctrl+Q must not quit, nor Ctrl+S save).
+            Event::Paste(length) => {
+                // On the heap: as big as the clipboard, it would fill the
+                // stack.
+                let mut text = alloc::vec![0u8; length.min(gui::protocol::CLIPBOARD_MAX) as usize];
+                let text = edit.window.pasted(length, &mut text);
+                for &byte in text {
+                    let byte = if byte == b'\n' { b'\r' } else { byte };
+                    if byte == b'\r' || byte == b'\t' || byte >= 0x20 {
+                        let _ = edit.editor.feed(byte);
+                    }
+                }
+                log!("pasted {} bytes", text.len());
+            }
+            // Copy: nothing can be selected in the editor yet (J49).
+            Event::Copy => log!("copy: nothing is selected here yet"),
             // The editor works with the bytes (Key); the keys themselves
             // (K42) say nothing it needs.
             Event::Opened { .. } | Event::Refused(_) | Event::KeyCode { .. } | Event::Wheel { .. } => {}
