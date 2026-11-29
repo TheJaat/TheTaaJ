@@ -25,7 +25,7 @@ Each file is copied beside its place (`/lib/libc.a.new`) and then renamed over i
 
 ## How it is held to what it should do
 
-**`libmake64-test` and `aarch64-libmake-test`** (entry 083's) have two more steps, and the disk they boot has `cp` and `mv` on it:
+**`libmake64-test` and `aarch64-libmake-test`** (entry 083's) have two more steps, and the disk they boot (now 64 MiB) has `cp` and `mv` on it:
 - `with programs make install`: `make` exits with 0, and its recipe puts `libc.a` over `/lib`'s.
 - `with programs /bin/sh -c 'echo installed: $((6 * 7))'`: the shell just installed runs and prints `installed: 42`.
 
@@ -33,7 +33,7 @@ After the boot, on the host, the disk is read: `/lib/libc.a` and each of the twe
 
 ## Checked
 
-- **`make libmake64-test` and `aarch64-libmake-test`:** see below.
+- **`make libmake64-test` and `aarch64-libmake-test`:** both pass, `all 87 files byte for byte the host's tcc's` (75 before, and the 12 installed). The first try found the test's 32 MiB disk too small for the installed copies. It is 64 MiB now.
 - The full `make test64` is for the night.
 
 ## Not done
