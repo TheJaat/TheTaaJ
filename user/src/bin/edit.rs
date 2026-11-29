@@ -308,6 +308,10 @@ fn main() -> i64 {
             Event::Copy => log!("copy: nothing is selected here yet"),
             // The editor works with the bytes (Key); the keys themselves
             // (K42) say nothing it needs.
+            // Resizing (K40): not yet - its text area is 76x24 cells,
+            // laid out once (`gui::text`). Not answered: the window keeps
+            // its size.
+            Event::Resize { .. } => log!("resizing is not done here yet: the window keeps its size"),
             Event::Opened { .. } | Event::Refused(_) | Event::KeyCode { .. } | Event::Wheel { .. } => {}
         }
         if edit.editor.top() != top {

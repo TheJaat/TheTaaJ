@@ -442,7 +442,7 @@ fn main() -> i64 {
 /// The terminal at work: its window opened, and then the shell's text
 /// drawn and the keys passed on, for as long as it runs. `link` is the
 /// first terminal's to the display; an extra one has none.
-fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, place: Place, grid: &mut Grid) -> i64 {
+fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &mut Grid) -> i64 {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
@@ -523,6 +523,10 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, place: Place, gri
                         if let [answer_to] = *handles {
                             let answer = abi::display::size_answer(place.columns as u16, place.rows as u16);
                             let _ = taaj::send(answer_to, &answer, &[]);
+                            // Said for the record: a test reads it there
+                            // (K40: the size after a resize), where the
+                            // shell's own answer is only on this screen.
+                            println!("[term] window {}: told its size, {}x{}", window.id(), place.columns, place.rows);
                         }
                     }
                     // The test of a terminal that crashes (K115): a
@@ -591,6 +595,25 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, place: Place, gri
                             // An extra terminal's close box (the first has
                             // none): it ends, and its shell with it - the
                             // shell's keys are gone.
+                            // Its corner dragged (K40): as many whole cells
+                            // as fit in the size asked - the window made
+                            // exactly that - the text kept, and all of it
+                            // drawn again. `stty size` says the new size.
+                            Some(Event::Resize { width, height }) => {
+                                let fit = |room: u32, cell: usize, most: usize| ((room as usize).saturating_sub(2 * place.pad) / cell).clamp(1, most);
+                                let (columns, rows) = (fit(width, place.cell_width, MAX_COLUMNS), fit(height, place.cell_height, MAX_ROWS));
+                                let (width, height) = ((columns * place.cell_width + 2 * place.pad) as u32, (rows * place.cell_height + 2 * place.pad) as u32);
+                                match window.resize(width, height) {
+                                    Ok(()) => {
+                                        (place.columns, place.rows, place.content_width, place.content_height) = (columns, rows, width, height);
+                                        grid.resize(columns, rows);
+                                        selection = Selection::default();
+                                        paint(&mut window, &place, &colours, grid, shown, &selection);
+                                        println!("[term] window {}: now {columns}x{rows}", window.id());
+                                    }
+                                    Err(error) => println!("[term] window {}: cannot resize: {}", window.id(), error.describe()),
+                                }
+                            }
                             Some(Event::Close) => {
                                 println!("[term] window {} closed: this terminal ends", window.id());
                                 return 0;
