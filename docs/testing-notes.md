@@ -5736,3 +5736,17 @@ Automated: `make conformance64-test` and `make aarch64-conformance-test` (both p
 | `make conformance64-test` | 277 of 419, 66.1% |
 
 Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`); `clib` in `boot64-test`.
+
+---
+
+## 206 · scanf from streams, and numbers read as C reads them
+
+[The entry](journal/206-fscanf.md)
+
+| Do | You should see |
+|---|---|
+| `echo 12 3.5 > /tmp/n`, then a C program: `fscanf(fopen("/tmp/n", "r"), "%d %lf", &i, &d)` | 2: `i` 12, `d` 3.5 |
+| `sscanf("10e", "%lf", &d)` | 0: "10e" is not a number |
+| `make conformance64-test` | 279 of 419, 66.6% |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).

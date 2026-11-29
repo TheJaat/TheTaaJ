@@ -46,7 +46,7 @@ The order matters here: each item is needed by the ones after it.
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J32 | `scanf`/`fscanf` from streams | S | **Done (entry NNN)**: one scanner for strings and streams, numbers read by their grammar with one character given back (so "10e" is no number, as C says); libc-test 66.6% and 65.4% |
+| J32 | `scanf`/`fscanf` from streams | S | **Done (entry 206)**: one scanner for strings and streams, numbers read by their grammar with one character given back (so "10e" is no number, as C says); libc-test 66.6% and 65.4% |
 | J33 | `%a` in printf; long double done properly (`strtold`, `%Lf`) | M | Hexadecimal half done (entry 199): %a and %A for double and long double, hex floats in strtod, strtof, strtold (libc-test 29.4% and 40.6%). Still to do: decimal strtold and %Lf to the long double's precision (big-number arithmetic) |
 | J34 | `erf`, `erfc`, `tgamma`, `lgamma` and the long double math | S | **Done (entry 201)**: musl's, the long double ones for the x87 on the PC and what compiler-builtins lacks on AArch64, the Bessel functions and the POSIX/GNU extras besides; libc-test 59.7% and 58.5%, math 96.5% and 94.0% |
 | J36 | libc descriptors follow the file, not the name (rename/remove of an open file) | M | **Done (entry 115)**, by J60 |
