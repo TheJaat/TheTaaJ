@@ -55,38 +55,104 @@ struct Open {
 /// one busy stream does not keep the requests waiting.
 const STREAM_TURN: usize = 64;
 
+/// Most requests answered in one group (J71): one commit for all of
+/// them, their answers sent after it. A request waits for the others in
+/// its group to be served - at most this many - and then for one commit
+/// instead of its own.
+const GROUP_MAX: usize = 32;
+
+/// An answer kept until its group's commit is on the disk.
+struct Answer {
+    to: Handle,
+    bytes: Vec<u8>,
+}
+
+/// What serving one ready channel came to.
+enum Served {
+    /// An answer, to send once the group is committed.
+    Answer(Answer),
+    /// Nothing to answer: stream bytes taken, an open file closed, a
+    /// message that was not a request.
+    Nothing,
+    /// A STALL request: its answer, then silence for this many ticks.
+    Stall(Answer, u64),
+    /// The request channel's last sender is gone: the service ends,
+    /// once the group is answered.
+    End,
+    /// Waiting or receiving failed: the service ends with this code.
+    Fail(i64),
+}
+
+/// Everything the service keeps between requests.
+struct Service<'a, S: Store> {
+    name: &'a str,
+    store: &'a mut S,
+    nodes: Nodes,
+    /// The root open to change: requests on it may change files.
+    requests: Handle,
+    /// The root open to read only, while anyone holds its other end.
+    look: Option<Handle>,
+    streams: Vec<Open>,
+    opened: Vec<(Handle, NodeId)>,
+    message: [u8; MESSAGE_MAX],
+    reply: [u8; MESSAGE_MAX],
+}
+
+/// The channels watched, in the order a ready one is matched against:
+/// requests that may change files, then - while anyone holds its other
+/// end - requests that may only look, then the streams, then the open
+/// files and directories. Returns where the streams and the open files
+/// start.
+fn watched_channels<S: Store>(service: &Service<S>, watched: &mut Vec<Handle>) -> (usize, usize) {
+    watched.clear();
+    watched.push(service.requests);
+    watched.extend(service.look);
+    let first_stream = watched.len();
+    watched.extend(service.streams.iter().map(|open| open.channel));
+    let first_node = watched.len();
+    watched.extend(service.opened.iter().map(|&(channel, _)| channel));
+    (first_stream, first_node)
+}
+
 /// Serves `store` until nobody holds the other end of `requests`: the
 /// root, open to change; `look`, if given, the root open to read only.
 /// `name` is how this service signs what it prints. Returns the exit
 /// code.
-pub fn serve(name: &str, store: &mut impl Store, requests: Handle, look: Option<Handle>) -> i64 {
-    let mut message = [0u8; MESSAGE_MAX];
-    let mut reply = [0u8; MESSAGE_MAX];
-    let mut nodes = Nodes::new(store);
-    // The channels watched: requests that may change files, then -
-    // while anyone holds its other end - requests that may only look,
-    // then the streams, then the open files and directories.
-    let mut look = look;
-    let mut streams: Vec<Open> = Vec::new();
-    let mut opened: Vec<(Handle, NodeId)> = Vec::new();
+///
+/// Group commits (J71). Once a channel is ready, every request already
+/// waiting - on any channel, up to GROUP_MAX - is served before any is
+/// answered, with the store holding: their changes go to the disk in
+/// one commit, and the answers go out after it, so an answer still
+/// means "on the disk". A program alone never waits for a group: its
+/// next request comes only after its answer, and a group of one is a
+/// commit of one, as before. Many programs at once share commits, and
+/// each costs the disk far less (journal entry NNN).
+pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>) -> i64 {
+    let nodes = Nodes::new(store);
+    let mut service = Service {
+        name,
+        store,
+        nodes,
+        requests,
+        look,
+        streams: Vec::new(),
+        opened: Vec::new(),
+        message: [0u8; MESSAGE_MAX],
+        reply: [0u8; MESSAGE_MAX],
+    };
     let mut watched: Vec<Handle> = Vec::new();
+    let mut answers: Vec<Answer> = Vec::new();
     loop {
-        send_inputs(store, &mut streams, &mut message);
-        watched.clear();
-        watched.push(requests);
-        watched.extend(look);
-        let first_stream = watched.len();
-        watched.extend(streams.iter().map(|open| open.channel));
-        let first_node = watched.len();
-        watched.extend(opened.iter().map(|&(channel, _)| channel));
+        send_inputs(service.store, &mut service.streams, &mut service.message);
+        watched_channels(&service, &mut watched);
         // An input stream waiting for room is tried again a tick later:
         // the kernel has no "wake me when there is room".
-        let ready = if streams.iter().any(|open| open.full) {
+        let ready = if service.streams.iter().any(|open| open.full) {
             taaj::object_wait_until(&watched, taaj::ticks() + 1)
         } else {
             taaj::object_wait(&watched).map(Some)
         };
-        let from = match ready {
+        let mut from = match ready {
             Ok(Some(from)) => from,
             Ok(None) => continue,
             Err(error) => {
@@ -94,115 +160,175 @@ pub fn serve(name: &str, store: &mut impl Store, requests: Handle, look: Option<
                 return 2;
             }
         };
-        if (first_stream..first_node).contains(&from) {
-            take_from(store, &mut streams, from - first_stream, &mut message);
-            continue;
-        }
-        empty_outputs(store, &mut streams, &mut message);
-        let node = match from {
-            0 => ROOT,
-            _ if from < first_stream => ROOT_READ_ONLY,
-            _ => opened[from - first_node].1,
-        };
-        // Room for the largest message and the most handles one can
-        // carry: a message that did not fit would stay at the head of
-        // the queue, and be refused again, forever.
-        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let (n, count) = match taaj::receive(watched[from], &mut message, &mut handles) {
-            Ok(received) => received,
-            // The service lives as long as its first channel has a
-            // sender; the second going only means fewer to watch.
-            Err(Error::PeerClosed) if from == 0 => return 0,
-            Err(Error::PeerClosed) if from < first_stream => {
-                look = None;
-                continue;
-            }
-            // Every handle to an open file closed: the client is done
-            // with it.
-            Err(Error::PeerClosed) => {
-                let (channel, node) = opened.remove(from - first_node);
-                let _ = taaj::close(channel);
-                nodes.close(store, node);
-                continue;
-            }
-            Err(error) => {
-                println!("[{name}] cannot receive: {error:?}");
-                return 2;
-            }
-        };
-        // Two handles: a file to open, with its channel; a stream to
-        // open, with its channel; or a READ_INTO or WRITE_FROM, with its
-        // memory object. The object is let go before the answer goes: a
-        // client that starts a program from it at once must find it its
-        // own alone, or the kernel copies it first (ipc::spawn).
-        if count == 2 && message[0] == protocol::OPEN {
-            let (length, node) = nodes.open(store, node, &message[..n], &mut reply);
-            match node {
-                Some(node) => opened.push((handles[1], node)),
-                None => {
-                    let _ = taaj::close(handles[1]);
+
+        // The group: this request, and every one already waiting.
+        service.store.hold();
+        let mut stall = None;
+        let mut end = None;
+        let mut served = 0;
+        loop {
+            match serve_one(&mut service, &watched, from) {
+                Served::Answer(answer) => answers.push(answer),
+                Served::Nothing => {}
+                Served::Stall(answer, ticks) => {
+                    answers.push(answer);
+                    stall = Some(ticks);
                 }
+                Served::End => end = Some(0),
+                Served::Fail(code) => end = Some(code),
             }
-            let _ = taaj::send(handles[0], &reply[..length], &[]);
-            let _ = taaj::close(handles[0]);
-            continue;
-        }
-        if count == 2 && Stream::is_opened_by(&message[..n]) {
-            let (length, stream) = if streams.len() >= protocol::STREAMS_MAX {
-                reply[0] = Status::Busy as u8;
-                (1, None)
-            } else {
-                nodes.open_stream(store, node, &message[..n], &mut reply)
-            };
-            match stream {
-                Some(stream) => streams.push(Open { channel: handles[1], stream, full: false }),
-                None => {
-                    let _ = taaj::close(handles[1]);
-                }
+            served += 1;
+            if stall.is_some() || end.is_some() || served >= GROUP_MAX {
+                break;
             }
-            let _ = taaj::send(handles[0], &reply[..length], &[]);
-            let _ = taaj::close(handles[0]);
-            continue;
-        }
-        if count == 2 && message[0] == protocol::WRITE_FROM {
-            let length = write_from(store, &nodes, node, &message[..n], handles[1], &mut reply);
-            let _ = taaj::close(handles[1]);
-            if let Some(length) = length {
-                let _ = taaj::send(handles[0], &reply[..length], &[]);
+            watched_channels(&service, &mut watched);
+            match taaj::poll(&watched) {
+                Ok(Some(next)) => from = next,
+                _ => break,
             }
-            let _ = taaj::close(handles[0]);
-            continue;
         }
-        if count == 2 {
-            let length = read_into(store, &nodes, node, &message[..n], handles[1], &mut reply);
-            let _ = taaj::close(handles[1]);
-            if let Some(length) = length {
-                let _ = taaj::send(handles[0], &reply[..length], &[]);
+
+        // On the disk, then answered.
+        if let Err(status) = service.store.commit_held() {
+            // Every answer said what its request did, and none of it is
+            // on the disk: each is told so instead. What this service
+            // keeps in memory - the open files' paths, renamed with the
+            // tree - is no longer what the disk holds, so it ends, and
+            // init starts it again from what the disk does hold.
+            println!("[{name}] cannot write the disk: {}; {} requests answered with that, and ending", status.describe(), answers.len());
+            for answer in answers.drain(..) {
+                let _ = taaj::send(answer.to, &[status as u8], &[]);
+                let _ = taaj::close(answer.to);
             }
-            let _ = taaj::close(handles[0]);
-            continue;
+            return 3;
         }
-        // One handle, the reply channel. Anything else: not a request.
-        if count != 1 {
-            for &handle in &handles[..count] {
-                let _ = taaj::close(handle);
-            }
-            continue;
+        for answer in answers.drain(..) {
+            // A client that gave up has closed its end: nothing to do.
+            let _ = taaj::send(answer.to, &answer.bytes, &[]);
+            let _ = taaj::close(answer.to);
         }
-        let length = nodes.serve(store, node, &message[..n], &mut reply);
-        // A client that gave up has closed its end: nothing to do.
-        let _ = taaj::send(handles[0], &reply[..length], &[]);
-        let _ = taaj::close(handles[0]);
+        if let Some(code) = end {
+            return code;
+        }
         // The test of a service that stops answering: answered - so
         // the one who asked is not the one kept waiting - then silence.
-        if reply[0] == Status::Ok as u8 {
-            if let Some(Request { op: protocol::STALL, number, .. }) = Request::decode(&message[..n]) {
-                println!("[{name}] asked to stall: answering nothing for {number} ticks");
-                taaj::sleep(number);
-                println!("[{name}] answering again");
-            }
+        if let Some(ticks) = stall {
+            println!("[{name}] asked to stall: answering nothing for {ticks} ticks");
+            taaj::sleep(ticks);
+            println!("[{name}] answering again");
         }
     }
+}
+
+/// Serves what channel `from` of `watched` has: a stream's messages, or
+/// one request. A request's answer is returned, not sent: it goes once
+/// its group is on the disk.
+fn serve_one<S: Store>(service: &mut Service<S>, watched: &[Handle], from: usize) -> Served {
+    let first_stream = 1 + usize::from(service.look.is_some());
+    let first_node = first_stream + service.streams.len();
+    if (first_stream..first_node).contains(&from) {
+        take_from(service.store, &mut service.streams, from - first_stream, &mut service.message);
+        return Served::Nothing;
+    }
+    // Before any request is served, every output stream is emptied into
+    // its file: a program that waited for another to end, and then reads
+    // what it wrote, finds all of it there.
+    empty_outputs(service.store, &mut service.streams, &mut service.message);
+    let node = match from {
+        0 => ROOT,
+        _ if from < first_stream => ROOT_READ_ONLY,
+        _ => service.opened[from - first_node].1,
+    };
+    let name = service.name;
+    let (store, nodes, message, reply) = (&mut *service.store, &mut service.nodes, &mut service.message, &mut service.reply);
+    // Room for the largest message and the most handles one can carry:
+    // a message that did not fit would stay at the head of the queue,
+    // and be refused again, forever.
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let (n, count) = match taaj::receive(watched[from], message, &mut handles) {
+        Ok(received) => received,
+        // The service lives as long as its first channel has a sender;
+        // the second going only means fewer to watch.
+        Err(Error::PeerClosed) if from == 0 => return Served::End,
+        Err(Error::PeerClosed) if from < first_stream => {
+            service.look = None;
+            return Served::Nothing;
+        }
+        // Every handle to an open file closed: the client is done with it.
+        Err(Error::PeerClosed) => {
+            let (channel, node) = service.opened.remove(from - first_node);
+            let _ = taaj::close(channel);
+            nodes.close(store, node);
+            return Served::Nothing;
+        }
+        Err(error) => {
+            println!("[{name}] cannot receive: {error:?}");
+            return Served::Fail(2);
+        }
+    };
+    let answer = |to: Handle, reply: &[u8]| Answer { to, bytes: reply.to_vec() };
+    // Two handles: a file to open, with its channel; a stream to open,
+    // with its channel; or a READ_INTO or WRITE_FROM, with its memory
+    // object. The object is let go before the answer goes: a client that
+    // starts a program from it at once must find it its own alone, or
+    // the kernel copies it first (ipc::spawn).
+    if count == 2 && message[0] == protocol::OPEN {
+        let (length, opened) = nodes.open(store, node, &message[..n], reply);
+        match opened {
+            Some(opened) => service.opened.push((handles[1], opened)),
+            None => {
+                let _ = taaj::close(handles[1]);
+            }
+        }
+        return Served::Answer(answer(handles[0], &reply[..length]));
+    }
+    if count == 2 && Stream::is_opened_by(&message[..n]) {
+        let (length, stream) = if service.streams.len() >= protocol::STREAMS_MAX {
+            reply[0] = Status::Busy as u8;
+            (1, None)
+        } else {
+            nodes.open_stream(store, node, &message[..n], reply)
+        };
+        match stream {
+            Some(stream) => service.streams.push(Open { channel: handles[1], stream, full: false }),
+            None => {
+                let _ = taaj::close(handles[1]);
+            }
+        }
+        return Served::Answer(answer(handles[0], &reply[..length]));
+    }
+    if count == 2 {
+        let length = if message[0] == protocol::WRITE_FROM {
+            write_from(store, nodes, node, &message[..n], handles[1], reply)
+        } else {
+            read_into(store, nodes, node, &message[..n], handles[1], reply)
+        };
+        let _ = taaj::close(handles[1]);
+        return match length {
+            Some(length) => Served::Answer(answer(handles[0], &reply[..length])),
+            // No answer worth sending: the client sees its reply
+            // channel closed.
+            None => {
+                let _ = taaj::close(handles[0]);
+                Served::Nothing
+            }
+        };
+    }
+    // One handle, the reply channel. Anything else: not a request.
+    if count != 1 {
+        for &handle in &handles[..count] {
+            let _ = taaj::close(handle);
+        }
+        return Served::Nothing;
+    }
+    let length = nodes.serve(store, node, &message[..n], reply);
+    let kept = answer(handles[0], &reply[..length]);
+    if reply[0] == Status::Ok as u8 {
+        if let Some(Request { op: protocol::STALL, number, .. }) = Request::decode(&message[..n]) {
+            return Served::Stall(kept, number);
+        }
+    }
+    Served::Answer(kept)
 }
 
 // Every channel is watched in one object_wait: the root's two, the

@@ -10,6 +10,19 @@
 //!   - a change writes new blocks, then a new directory, then commits by
 //!     writing ONE superblock into the slot that is not live
 //!   - there is no free map on disk; it is rebuilt from the tree
+//!
+//! Group commits (J71): a volume told to `hold` commits nothing until
+//! `commit_held`. Each change in between still makes a new tree - from
+//! the one before it, not from the committed one - and the volume reads
+//! as that newest tree; `commit_held` then publishes the last of them
+//! with one superblock, two flushes, however many changes it carries.
+//! Nothing committed is written over in between either, so a power cut
+//! before the superblock lands leaves the volume as it was before the
+//! first of them. TheTaaJ's file service holds while it answers the
+//! requests that are already waiting, and sends their answers only
+//! after the commit (journal entry NNN). Not holding - every call that
+//! changes something commits before it returns - is what the C tool
+//! does, and what `crosscheck.sh` compares.
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -215,6 +228,15 @@ pub struct Volume<D: BlockDevice> {
     /// Blocks handed out since the last commit: the ones the new tree
     /// does not use are free again once it is committed.
     fresh: Vec<u32>,
+    /// Changes are held for one commit (`hold`, `commit_held`).
+    holding: bool,
+    /// While holding: the root of the newest tree, changed and not yet
+    /// committed - what the volume reads as. None: nothing changed yet.
+    pending: Option<u32>,
+    /// While holding: why changes held earlier could not be committed,
+    /// when a version had to be raised in the middle (`raise_version`).
+    /// `commit_held` says so: they were answered as done, and are not.
+    lost: Option<Error>,
     /// Where times for timed inodes come from (version 6): nanoseconds
     /// since 1970. TheTaaJ's file service gives the machine's clock,
     /// the host's tool the host's. None: no clock, and a file written
@@ -264,6 +286,9 @@ impl<D: BlockDevice> Volume<D> {
             used: Vec::new(),
             used_count: 0,
             fresh: Vec::new(),
+            holding: false,
+            pending: None,
+            lost: None,
             clock: None,
             newest: 0,
         };
@@ -379,12 +404,35 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Walks the committed tree and marks everything reachable. This is
     /// the whole allocator: whatever the tree does not reach is free.
+    ///
+    /// While changes are held, the tree they made is walked too: its
+    /// blocks are not committed, but a request that failed after them
+    /// must not give them out again (J71). And the blocks only it
+    /// reaches are fresh again - handed out since the last commit - so
+    /// that those a later held change replaces are freed by the commit,
+    /// as they would have been without the rebuild.
     fn rebuild_free_map(&mut self) -> Result<()> {
         self.used = vec![false; self.sb.total_blocks as usize];
         self.used_count = 0;
         self.fresh.clear();
         self.mark_used(SUPER_A)?;
         self.mark_used(SUPER_B)?;
+        self.mark_tree(self.sb.root_dir)?;
+        if let Some(pending) = self.pending {
+            self.mark_tree(pending)?;
+            let (_, uncommitted) = self.changed_blocks(self.sb.root_dir, pending)?;
+            self.fresh = uncommitted;
+        }
+        Ok(())
+    }
+
+    /// Marks every block the tree whose root directory starts at `root`
+    /// reaches. Two trees share blocks - the pending one shares all it
+    /// did not change with the committed one - so a block already
+    /// marked is no fault; a directory block reached twice within one
+    /// tree is.
+    fn mark_tree(&mut self, root: u32) -> Result<()> {
+        let mut seen = BTreeSet::new();
 
         // `directory_chain` returns an owned Vec, so the loop below owns
         // the blocks and is free to call `&mut self` methods while
@@ -399,13 +447,13 @@ impl<D: BlockDevice> Volume<D> {
         // refused: a tree deeper than MAX_DEPTH, and a directory block
         // reached twice - which, since a directory's blocks belong to it
         // alone, means a loop or two names for one directory.
-        let mut to_visit = vec![(self.sb.root_dir, 0usize)];
+        let mut to_visit = vec![(root, 0usize)];
         while let Some((first, depth)) = to_visit.pop() {
             if depth > MAX_DEPTH {
                 return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
             }
             for (number, dir) in self.directory_chain(first)? {
-                if self.used.get(number as usize).copied().unwrap_or(false) {
+                if !seen.insert(number) {
                     return Err(Error::Corrupt(format!("directory block {number} is reached twice")));
                 }
                 self.mark_used(number)?;
@@ -564,8 +612,63 @@ impl<D: BlockDevice> Volume<D> {
     /// Publishes a new root with one block write, into the slot that is
     /// NOT live. Until it lands the volume reads as before; after it
     /// lands every change is visible at once.
+    ///
+    /// While holding, nothing is written: the new root is the pending
+    /// one, which the next change builds on and `commit_held` publishes.
     fn commit(&mut self, new_root: u32) -> Result<()> {
+        if self.holding {
+            self.pending = Some(new_root);
+            return Ok(());
+        }
         self.commit_as(new_root, self.sb.version)
+    }
+
+    /// The root of the tree the volume reads as: the pending one while
+    /// changes are held, else the committed one.
+    fn root(&self) -> u32 {
+        self.pending.unwrap_or(self.sb.root_dir)
+    }
+
+    /// From now until `commit_held`, changes are not committed one by
+    /// one: they wait, and go to the disk together (J71). Each still
+    /// fails or succeeds alone, as without holding - a change that fails
+    /// leaves the ones before it - but none is on the disk until
+    /// `commit_held` says so.
+    pub fn hold(&mut self) {
+        self.holding = true;
+    }
+
+    /// Commits what was changed since `hold`, if anything: one
+    /// superblock for all of it. Holding ends either way. If the commit
+    /// fails, none of the held changes is on the disk, and the volume is
+    /// as it was before the first: they are gone, and every request that
+    /// made one must be told so.
+    pub fn commit_held(&mut self) -> Result<()> {
+        self.holding = false;
+        let pending = self.pending.take();
+        if let Some(error) = self.lost.take() {
+            // What was held before the failure is gone, and what came
+            // after it was built on that: none of it is committed.
+            if pending.is_some() {
+                let _ = self.rebuild_free_map();
+            }
+            return Err(error);
+        }
+        let Some(root) = pending else {
+            return Ok(());
+        };
+        if let Err(error) = self.commit_as(root, self.sb.version) {
+            // The committed tree is the old one: what only the held
+            // changes reached is free again.
+            let _ = self.rebuild_free_map();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Whether changes made since `hold` are waiting for `commit_held`.
+    pub fn has_held_changes(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// The same, saying which version of the format the volume now is.
@@ -728,6 +831,20 @@ impl<D: BlockDevice> Volume<D> {
         if self.lowest >= version {
             return Ok(());
         }
+        // Raising commits the tree as it is, twice. Changes held so far
+        // are committed first, with one commit of their own: raising the
+        // committed tree under them would give their blocks out again
+        // (the commit frees `fresh`), and they were made under the old
+        // version, which the new one still reads. Holding goes on after.
+        if self.holding && self.pending.is_some() {
+            let held = self.commit_held();
+            self.holding = true;
+            if let Err(error) = held {
+                let said = format!("the changes held before it could not be committed: {error}");
+                self.lost = Some(error);
+                return Err(Error::Corrupt(said));
+            }
+        }
         let version = version.max(self.sb.version);
         self.commit_as(self.sb.root_dir, version)?;
         self.commit_as(self.sb.root_dir, version)?;
@@ -819,7 +936,7 @@ impl<D: BlockDevice> Volume<D> {
     /// root's, then one per name. Fails if a name is missing, or is a
     /// file.
     fn descend(&mut self, dirs: &[&str]) -> Result<Vec<u32>> {
-        self.descend_from(self.sb.root_dir, dirs)
+        self.descend_from(self.root(), dirs)
     }
 
     /// The same, down a tree whose root directory starts at `root` -
@@ -856,7 +973,7 @@ impl<D: BlockDevice> Volume<D> {
     /// everything off that path shared, untouched, with the old tree.
     /// Committing that root publishes the whole change at once.
     fn rewrite_path(&mut self, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<u32> {
-        self.rewrite_path_from(self.sb.root_dir, dirs, leaf, replacement)
+        self.rewrite_path_from(self.root(), dirs, leaf, replacement)
     }
 
     /// The same, starting from the tree whose root directory starts at
@@ -933,7 +1050,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn lookup(&mut self, path: &str) -> Result<FileInfo> {
         let mut dirs = components(path)?;
         let Some(leaf) = dirs.pop() else {
-            return Ok(FileInfo { name: String::new(), inode: self.sb.root_dir, size: 0, kind: TYPE_DIR });
+            return Ok(FileInfo { name: String::new(), inode: self.root(), size: 0, kind: TYPE_DIR });
         };
         self.find(&dirs, leaf)?.as_ref().map(FileInfo::from).ok_or(Error::NotFound)
     }
@@ -2676,5 +2793,184 @@ mod tests {
         }
 
         assert!(cuts > 12, "only {cuts} cut points were tried");
+    }
+
+    // ---- group commits (J71) ------------------------------------------
+
+    fn read(volume: &mut Volume<MemDevice>, path: &str) -> Vec<u8> {
+        let file = volume.lookup(path).unwrap();
+        volume.read_all(&file).unwrap()
+    }
+
+    /// The changes the group tests make: every kind of change, each on
+    /// the tree the one before it made.
+    fn some_changes(v: &mut Volume<MemDevice>) {
+        v.create("new").unwrap();
+        v.write_at("new", 0, b"written").unwrap();
+        v.make_directory("dir").unwrap();
+        v.put("dir/inner", b"inside").unwrap();
+        v.write_at("old", 6, b" and after").unwrap();
+        v.rename("dir/inner", "moved").unwrap();
+        v.delete("gone").unwrap();
+    }
+
+    fn holding_volume() -> Volume<MemDevice> {
+        let mut v = fresh_big();
+        v.allow_stamps().unwrap();
+        v.put("old", b"before").unwrap();
+        v.put("gone", b"soon").unwrap();
+        v
+    }
+
+    #[test]
+    fn held_changes_are_one_commit_and_the_same_tree() {
+        let mut held = holding_volume();
+        let generation = held.superblock().generation;
+        held.hold();
+        some_changes(&mut held);
+        // Nothing committed, and every change read back as made.
+        assert_eq!(held.superblock().generation, generation);
+        assert!(held.has_held_changes());
+        assert_eq!(read(&mut held, "new"), b"written");
+        assert_eq!(read(&mut held, "old"), b"before and after");
+        assert!(matches!(held.lookup("gone"), Err(Error::NotFound)));
+        held.commit_held().unwrap();
+        assert_eq!(held.superblock().generation, generation + 1, "one commit for all of them");
+        assert!(!held.has_held_changes());
+        // Every change in it carries that commit's stamp.
+        assert_eq!(stamp_of(&mut held, "new"), u64::from(generation) + 1);
+        assert_eq!(stamp_of(&mut held, "moved"), u64::from(generation) + 1);
+
+        // The same changes one commit each: the same files, and the same
+        // blocks free - nothing a held change made is lost or kept.
+        let mut one_by_one = holding_volume();
+        some_changes(&mut one_by_one);
+        let mut held = remount(held);
+        for path in ["new", "old", "moved"] {
+            assert_eq!(read(&mut held, path), read(&mut one_by_one, path), "{path}");
+        }
+        assert!(held.lookup("dir").is_ok());
+        assert!(matches!(held.lookup("dir/inner"), Err(Error::NotFound)));
+        assert_eq!(held.free_blocks(), one_by_one.free_blocks());
+        // And holding is over: the next change commits on its own.
+        held.put("after", b"x").unwrap();
+        assert_eq!(held.superblock().generation, generation + 2);
+    }
+
+    #[test]
+    fn a_change_that_fails_while_holding_keeps_the_ones_before() {
+        let mut v = holding_volume();
+        v.hold();
+        v.put("first", b"kept").unwrap();
+        // Too big for what is left: it fails inside the change, after
+        // allocating, and the free map is rebuilt - which must still
+        // count "first"'s blocks as used.
+        let huge = vec![7u8; (v.free_blocks() as usize + 8) * BLOCK_SIZE];
+        assert!(matches!(v.put("huge", &huge), Err(Error::Full)));
+        v.put("second", b"also kept").unwrap();
+        v.commit_held().unwrap();
+        let mut v = remount(v);
+        assert_eq!(read(&mut v, "first"), b"kept");
+        assert_eq!(read(&mut v, "second"), b"also kept");
+        assert_eq!(read(&mut v, "old"), b"before");
+        assert!(matches!(v.lookup("huge"), Err(Error::NotFound)));
+        // No block lost or kept by the failure: as many free as after
+        // the two changes made one by one.
+        let mut one_by_one = holding_volume();
+        one_by_one.put("first", b"kept").unwrap();
+        one_by_one.put("second", b"also kept").unwrap();
+        assert_eq!(v.free_blocks(), one_by_one.free_blocks());
+    }
+
+    #[test]
+    fn holding_with_nothing_changed_writes_nothing() {
+        let mut v = holding_volume();
+        let generation = v.superblock().generation;
+        v.device.writes_left = Some(0);
+        v.hold();
+        assert_eq!(read(&mut v, "old"), b"before");
+        assert!(!v.has_held_changes());
+        v.commit_held().unwrap();
+        assert_eq!(v.superblock().generation, generation);
+    }
+
+    #[test]
+    fn a_power_cut_while_holding_leaves_none_or_all_of_the_changes() {
+        // The power goes after `writes` writes - during a change, or the
+        // commit - and the volume mounts as it was before the first held
+        // change, or with every one of them: never some.
+        let mut cuts = 0;
+        for writes in 0.. {
+            let mut v = holding_volume();
+            v.hold();
+            v.device.writes_left = Some(writes);
+            let mut failed = false;
+            for change in [
+                &mut |v: &mut Volume<MemDevice>| v.put("a", b"one").map(|_| ()),
+                &mut |v: &mut Volume<MemDevice>| v.write_at("old", 0, b"BEFORE").map(|_| ()),
+                &mut |v: &mut Volume<MemDevice>| v.delete("gone"),
+            ] as [&mut dyn FnMut(&mut Volume<MemDevice>) -> Result<()>; 3]
+            {
+                failed |= change(&mut v).is_err();
+            }
+            // (Every change failing holds nothing: then commit_held has
+            // nothing to write, and succeeds.)
+            let committed = v.commit_held().is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let mut v = Volume::mount(device).unwrap();
+            if committed && !failed {
+                assert_eq!(read(&mut v, "a"), b"one");
+                assert_eq!(read(&mut v, "old"), b"BEFORE");
+                assert!(v.lookup("gone").is_err());
+                break;
+            }
+            // Not all of them committed: none of them is there.
+            assert!(v.lookup("a").is_err(), "cut after {writes} writes");
+            assert_eq!(read(&mut v, "old"), b"before", "cut after {writes} writes");
+            assert_eq!(read(&mut v, "gone"), b"soon", "cut after {writes} writes");
+            cuts += 1;
+        }
+        assert!(cuts > 5, "only {cuts} cut points were tried");
+    }
+
+    #[test]
+    fn a_version_raised_while_holding_commits_the_changes_before_it() {
+        // A name too long for one slot raises the volume to version 5.
+        // The change held before it is committed first, under the old
+        // version; the long name and what follows wait for commit_held.
+        let long = "a-name-longer-than-one-slot-holds";
+        assert!(long.len() > crate::format::NAME_MAX);
+        let mut v = fresh_big();
+        v.put("old", b"before").unwrap();
+        let generation = v.superblock().generation;
+        v.hold();
+        v.put("short", b"first").unwrap();
+        v.put(long, b"second").unwrap();
+        v.put("last", b"third").unwrap();
+        // One commit for "short", two to raise the version.
+        assert_eq!(v.superblock().generation, generation + 3);
+        assert!(v.has_held_changes());
+        v.commit_held().unwrap();
+        let mut v = remount(v);
+        assert_eq!(read(&mut v, "short"), b"first");
+        assert_eq!(read(&mut v, long), b"second");
+        assert_eq!(read(&mut v, "last"), b"third");
+
+        // If that first commit fails, commit_held says so at the end,
+        // though nothing was held after it, and none of them is there.
+        let mut v = fresh_big();
+        v.put("old", b"before").unwrap();
+        v.hold();
+        v.put("short", b"first").unwrap();
+        v.device.writes_left = Some(0);
+        assert!(v.put(long, b"second").is_err());
+        v.device.writes_left = None;
+        v.put("last", b"third").unwrap();
+        assert!(v.commit_held().is_err());
+        let mut v = remount(v);
+        assert!(v.lookup("short").is_err());
+        assert!(v.lookup("last").is_err());
+        assert_eq!(read(&mut v, "old"), b"before");
     }
 }
