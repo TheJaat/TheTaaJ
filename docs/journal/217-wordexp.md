@@ -1,6 +1,6 @@
 # wordexp, and J86 done
 
-*Journal entry #NNN · J86's last part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "The missing headers". With `wordexp`, J86 is done.*
+*Journal entry #217 · J86's last part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "The missing headers". With `wordexp`, J86 is done.*
 
 ## What it is
 
@@ -13,7 +13,7 @@
   - A backslash at the end gives WRDE_SYNTAX.
 - **The flags:**
   - WRDE_DOOFFS (`we_offs` nulls first), WRDE_APPEND (after the fields of a call before) and WRDE_REUSE (free those first).
-  - **WRDE_UNDEF:** a variable used that isn't set gives WRDE_BADVAL. That is `set -u`'s rule, now in the shell: `nounset` and `fields_of_checked`. A default (`${X-word}`) is still fine. The shell doesn't offer `set -u` to scripts yet; J?-sh-words does.
+  - **WRDE_UNDEF:** a variable used that isn't set gives WRDE_BADVAL. That is `set -u`'s rule, now in the shell: `nounset` and `fields_of_checked`. A default (`${X-word}`) is still fine. The shell doesn't offer `set -u` to scripts yet; J107 does.
   - WRDE_SHOWERR: errors are always shown.
 - **The conformance disk has `/bin/sh` now** (`conformance-test.sh`, TheKernel), as a system does: popen, system and wordexp's command substitution need it.
 
@@ -28,14 +28,14 @@
   - a `case` inside `$( )`, whose `)` patterns the check counts as closing it;
   - very deep `$((...))`.
   
-  `sh -c` and make's recipes meet the same gaps. They are **J?-sh-words**, new in the libc lane: the shell's quoting needs care and host tests of its own, not a change made in passing.
+  `sh -c` and make's recipes meet the same gaps. They are **J107**, new in the libc lane: the shell's quoting needs care and host tests of its own, not a change made in passing.
 - **A lone `(` or `)`:** libc-test wants WRDE_SYNTAX. POSIX lists `(` and `)` among WRDE_BADCHAR's characters, and that is what wordexp returns.
 
 ## The merge tool, numbering a new item's name
 
-The merge rehearsal refused this branch at first: `docs/items/era-20.md` did not merge. The branch below (J86's complex part) added a new item, `J?-quad`, whose name becomes a number at merge (J106), as an entry's NNN does. This branch adds a row and removes one right beside it. Git saw two changes in one place.
+The merge rehearsal refused this branch at first: `docs/items/era-20.md` did not merge. The branch below (J86's complex part) added a new item, `J?-quad`, whose name becomes a number at merge (J106), as an entry's 217 does. This branch adds a row and removes one right beside it. Git saw two changes in one place.
 
-`tools/merge-main.py`, which the night test runs on such a conflict, already settled NNN that way: a base line with NNN that main has numbered is numbered the same in the base and the branch, and the file merged again. Now it does the same for a new item's name: `J?-quad` in the base, `J106` in main. The rehearsal then merged all 29 branches, J86 marked done (entry 203 there), and the two new items numbered J106 and J107. The night test uses the merging branch's own copy of the tool, so this branch brings its fix with it.
+`tools/merge-main.py`, which the night test runs on such a conflict, already settled 217 that way: a base line with 217 that main has numbered is numbered the same in the base and the branch, and the file merged again. Now it does the same for a new item's name: `J?-quad` in the base, `J106` in main. The rehearsal then merged all 29 branches, J86 marked done (entry 203 there), and the two new items numbered J106 and J107. The night test uses the merging branch's own copy of the tool, so this branch brings its fix with it.
 
 ## Checked
 

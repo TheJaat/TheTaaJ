@@ -5910,3 +5910,18 @@ Automated: clib, and its line in the log, in `boot64-test` and `aarch64-keys-tes
 | `make libc-test` | `complex: 914244 checks, all the same as compiler-rt's` |
 
 Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 217 · wordexp, and J86 done
+
+[The entry](journal/217-wordexp.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 212 checks, all passed` |
+| `with files clib` | the same, after `clib: wordexp's command substitution not checked: ...` |
+| A C program: `wordexp("a $HOME '$x' *.c", &we, 0)` | `a`, your home directory, `$x`, the .c files |
+| `wordexp("a | b", &we, 0)` | WRDE_BADCHAR |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
