@@ -356,7 +356,6 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 | Item | Wave | Note |
 |---|---|---|
 | K166 | 1 | The toolchain for every target |
-| K163 | 1 | Byte-order clean, with host tests |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
 | K165 | 2 | Interrupt controllers and timers behind one interface |
 | K161 | 2 | The page size a parameter (after `memory`'s K90/K91) |

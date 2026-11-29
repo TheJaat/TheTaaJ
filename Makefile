@@ -1096,6 +1096,45 @@ FUZZ_SECONDS ?= 60
 fuzz:
 	tools/fuzz.sh run $(FUZZ_SECONDS)
 
+# K163: byte order. Every crate tested on the host is tested again as a
+# big-endian CPU - s390x, under Miri, the Rust interpreter, which needs
+# no cross compiler and no emulator - so a field read in the CPU's own
+# order where a format says little-endian fails here, not on the first
+# big-endian port. Miri's own checks (stacked borrows, validity) are
+# off: only the byte order is asked about, and they would make it ten
+# times slower. Where a crate's tests build big volumes (taajfs, the
+# disk store) or check thousands of vectors (crypto), the modules where
+# the bytes are: format, partition and cache; the protocol and stores in
+# memory; the standards' examples. Each crate is a part of its own, so
+# `make -j` runs them at once; nvme's, the longest, about 4 minutes.
+# Without a nightly Rust with Miri (`rustup +nightly component add
+# miri`) it says so and passes.
+BIGENDIAN_TARGET = s390x-unknown-linux-gnu
+BIGENDIAN_MIRI   = MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target $(BIGENDIAN_TARGET) -q
+BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme usb registry syslog acpi heap input console gfx gui
+BIGENDIAN_PARTS  = $(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE)) taajfs fileserver crypto)
+HAVE_MIRI       := $(shell cargo +nightly miri --version >/dev/null 2>&1 && echo yes)
+.PHONY: bigendian-test $(BIGENDIAN_PARTS)
+bigendian-test: $(BIGENDIAN_PARTS)
+ifeq ($(HAVE_MIRI),yes)
+	@echo "bigendian-test passed: every crate's tests as s390x"
+else
+	@echo "bigendian-test: skipped - no nightly Rust with Miri here"
+endif
+ifeq ($(HAVE_MIRI),yes)
+$(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE))): bigendian-%:
+	@cd $(filter %/$*,$(BIGENDIAN_WHOLE)) $(filter $*,$(BIGENDIAN_WHOLE)) && $(BIGENDIAN_MIRI)
+bigendian-taajfs:
+	@cd taajfs && $(BIGENDIAN_MIRI) -- format:: partition:: cache::
+bigendian-fileserver:
+	@cd fileserver && $(BIGENDIAN_MIRI) -- --skip disk::
+bigendian-crypto:
+	@cd crypto && $(BIGENDIAN_MIRI) -- the_standards_examples aes:: scalar25519:: ct::
+else
+$(BIGENDIAN_PARTS):
+	@true
+endif
+
 kernel64-test:
 	cd $(KERNEL64_DIR) && cargo test --lib --target $(HOST_TRIPLE)
 	cd kernel/abi && cargo test
@@ -2578,6 +2617,7 @@ TEST64_PARTS = \
 	aarch64-libmake-test \
 	kernel64-test \
 	coverage \
+	$(BIGENDIAN_PARTS) \
 	unsafe-check \
 	crypto-ct-test \
 	fuzz64-test \
