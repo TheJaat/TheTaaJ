@@ -155,6 +155,21 @@ fn main() -> i64 {
                 log!("closed by its close box");
                 return 0;
             }
+            // Copy (K120): what it shows - the whole label is "selected".
+            Event::Copy => {
+                let mut text = Buffer::<32>::new();
+                let _ = write!(text, "clicks: {}", counter.count);
+                match counter.window.copy(text.as_bytes()) {
+                    Ok(()) => log!("copied \"{}\"", core::str::from_utf8(text.as_bytes()).unwrap_or("?")),
+                    Err(error) => log!("could not copy: {error:?}"),
+                }
+            }
+            // Paste: a counter takes no text; it says what it was given.
+            Event::Paste(length) => {
+                let mut text = [0u8; 64];
+                let text = counter.window.pasted(length, &mut text);
+                log!("pasted {} bytes: \"{}\"", length, core::str::from_utf8(text).unwrap_or("?"));
+            }
             Event::Opened { .. } | Event::Refused(_) => {}
         }
     }
