@@ -183,4 +183,31 @@ for pair in "d1 d2" "d2 d1" "d1 d3" "d4 d5" "d5 d4" "d4 d6" "empty d6" "d6 empty
 done
 same diff d1 missing
 
+# xargs (J91): words, quotes, counts, lines, -I, -0, -E, -r, statuses.
+printf 'one two  three\n\tfour\n\nfive "six seven" '"'"'eight nine'"'"' ten\\ eleven\n' > xwords
+printf 'a b \nc\nd e\n\nf\n' > xlines
+printf 'one\0two words\0\0three\0' > xnul
+printf 'it'"'"'s\n' > xquote
+for input in xwords xlines empty partial lines; do
+    INPUT=$input same xargs
+    INPUT=$input same xargs -n 2
+    INPUT=$input same xargs -n 1 echo got
+    INPUT=$input same xargs -L 1
+    INPUT=$input same xargs -L 2 echo
+    INPUT=$input same xargs -r echo was
+    INPUT=$input same xargs -I X echo '[X]' and X
+    INPUT=$input same xargs -E four
+    INPUT=$input same xargs -s 20
+    INPUT=$input same xargs -t -n 3 echo
+done
+INPUT=xnul same xargs -0
+INPUT=xnul same xargs -0 -n 1
+INPUT=xquote same xargs
+INPUT=lines same xargs -n 5 sh -c 'exit 3'
+INPUT=lines same xargs -n 5 sh -c 'test $1 = 11 && exit 255; echo $1' sh
+INPUT=lines same xargs no-such-command-here
+INPUT=lines same xargs -n 0
+INPUT=lines same xargs -x -s 5 echo
+INPUT=lines same xargs -I {} sh -c 'echo {}; test {} != 7'
+
 echo "tools-check: $cases cases, all the same as GNU's"
