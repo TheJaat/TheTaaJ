@@ -5421,3 +5421,16 @@ Automated: `make gdb64-test` (part of `make test64`).
 | `make fault64-smep-test fault64-smap-test` | `fault-smep: ok (kernel instruction fetch at 0x1000000000: protection violation)`, and `fault-smap`'s read |
 
 Automated: `make protect64-test`, `make fault64-smep-test`, `make fault64-smap-test` (all part of `make test64`).
+
+---
+
+## 186 · The IPC benchmark: what a message costs, and where the time goes on two CPUs
+
+[The entry](journal/186-ipc-benchmark.md)
+
+| Do | You should see |
+|---|---|
+| `with programs ipcbench all`, with `ipcbench` put on the disk (`tfstool put DISK ipcbench user/target/x86_64-unknown-none/release/ipcbench`) | Four measurements and `done in ... ms` |
+| `make ipcbench64-test` | The table, for 1 and 2 CPUs, a PC and AArch64 |
+
+Automated: `make ipcbench64-test` (part of `make test64`).
