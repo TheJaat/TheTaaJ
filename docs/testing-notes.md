@@ -5355,3 +5355,19 @@ make virtio-modern64-test
 By hand, with `make run64`'s QEMU line: `-device virtio-blk-pci,disable-legacy=on,...`.
 
 Automated: `make virtio-modern64-test`, `make test64`
+
+---
+
+## 181 · Waking a thread on another CPU under KVM: measured, not fixed
+
+[The entry](journal/181-kvm-wake.md)
+
+```
+make schedbench64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/schedbench64.log.2.text` | `schedbench: wake median N us, ...` - on MaK-WSL tonight, 21 to 39 |
+
+Automated: `make schedbench64-test`

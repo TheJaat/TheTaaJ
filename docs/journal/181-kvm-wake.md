@@ -1,6 +1,6 @@
 # Waking a thread on another CPU under KVM: measured, not fixed
 
-*Journal entry #NNN · a finding, MaK-WSL/sched's K192 - no code changed. Entry 128 (K24, one-shot timers) found that waking a thread on another CPU had become slower under KVM: a two-CPU wake-to-run median of 46-109 us against `main`'s 4. The guess was the host's side: with one-shot timers a halted virtual CPU stays halted longer, the host stops polling for it, and waking it costs the host's scheduler. Tested tonight, the guess does not hold; what the numbers say instead is below, with the next step.*
+*Journal entry #181 · a finding, MaK-WSL/sched's K192 - no code changed. Entry 128 (K24, one-shot timers) found that waking a thread on another CPU had become slower under KVM: a two-CPU wake-to-run median of 46-109 us against `main`'s 4. The guess was the host's side: with one-shot timers a halted virtual CPU stays halted longer, the host stops polling for it, and waking it costs the host's scheduler. Tested tonight, the guess does not hold; what the numbers say instead is below, with the next step.*
 
 ## Why
 
