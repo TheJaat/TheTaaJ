@@ -282,10 +282,8 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| J73 | 1 | Version 7: the free map on disk |
-| J72 | 1 | Version 7: hashed directories |
-| J74 | 1 | Version 7: checksums |
-| J75 | 1 | Version 7: 64-bit sizes and block numbers |
+| J74 | 1 | Version 8: checksums |
+| J75 | 1 | Version 8: 64-bit sizes and block numbers |
 | J76 | 2 | Version 7: owners, permissions, times (the protocol after `files`' J61) |
 | J77 | 2 | Version 7: symbolic and hard links |
 | E1 | 2 | `fsck` for version 7 |
