@@ -20,6 +20,8 @@ The screen TheTaaJ drew on was always the firmware's: a VESA mode the BIOS loade
 
 **1. A ninth startup handle.** The first way gave the display the flushes' channel as a ninth grant: a kernel starts a program with eight handles at most (`abi::SPAWN_HANDLES_MAX`), and without a GPU that grant was a handle 0, which cannot be copied - the display would not have started on any machine. Found before it ran: the channel now comes attached to INFO, and only when there is a GPU.
 
+**2. init could not start the driver.** The first boot with only a virtio GPU said "the GPU's driver would not start": init starts drivers from the programs built into the kernel's image (`kernel64/src/programs.rs`), and `gpu` was not one. It is now, on the PC, beside `usb`.
+
 ## How I checked it
 
 - **Host**: `virtio` (each command's bytes where the specification puts them; the display info answer; the mode: the display's own, the biggest that fits, none).
