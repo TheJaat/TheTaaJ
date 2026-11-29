@@ -19,7 +19,11 @@ struct history
 #undef dirfd
 #define dirfd(d) (*(int *)d)
 
-static int do_nftw(char *path, int (*fn)(const char *, const struct stat *, int, struct FTW *), int fd_limit, int flags, struct history *h)
+/* TheTaaJ: ftw's three-argument function too (fn3, fn then null), each
+ * called with its own type - musl's ftw called a three-argument function
+ * through a four-argument pointer, which C leaves undefined. */
+typedef int (*ftw_function)(const char *, const struct stat *, int);
+static int do_nftw(char *path, int (*fn)(const char *, const struct stat *, int, struct FTW *), ftw_function fn3, int fd_limit, int flags, struct history *h)
 {
 	size_t l = strlen(path), j = l && path[l-1]=='/' ? l-1 : l;
 	struct stat st;
@@ -73,7 +77,7 @@ static int do_nftw(char *path, int (*fn)(const char *, const struct stat *, int,
 		if (!fd_limit) close(dfd);
 	}
 
-	if (!(flags & FTW_DEPTH) && (r=fn(path, &st, type, &lev)))
+	if (!(flags & FTW_DEPTH) && (r=(fn3 ? fn3(path, &st, type) : fn(path, &st, type, &lev))))
 		return r;
 
 	for (; h; h = h->chain)
@@ -100,7 +104,7 @@ static int do_nftw(char *path, int (*fn)(const char *, const struct stat *, int,
 				}
 				path[j]='/';
 				strcpy(path+j+1, de->d_name);
-				if ((r=do_nftw(path, fn, fd_limit-1, flags, &new))) {
+				if ((r=do_nftw(path, fn, fn3, fd_limit-1, flags, &new))) {
 					closedir(d);
 					return r;
 				}
@@ -113,13 +117,13 @@ static int do_nftw(char *path, int (*fn)(const char *, const struct stat *, int,
 	}
 
 	path[l] = 0;
-	if ((flags & FTW_DEPTH) && (r=fn(path, &st, type, &lev)))
+	if ((flags & FTW_DEPTH) && (r=(fn3 ? fn3(path, &st, type) : fn(path, &st, type, &lev))))
 		return r;
 
 	return 0;
 }
 
-int nftw(const char *path, int (*fn)(const char *, const struct stat *, int, struct FTW *), int fd_limit, int flags)
+static int walk(const char *path, int (*fn)(const char *, const struct stat *, int, struct FTW *), ftw_function fn3, int fd_limit, int flags)
 {
 	int r;
 	size_t l;
@@ -134,6 +138,17 @@ int nftw(const char *path, int (*fn)(const char *, const struct stat *, int, str
 	}
 	memcpy(pathbuf, path, l+1);
 	
-	r = do_nftw(pathbuf, fn, fd_limit, flags, NULL);
+	r = do_nftw(pathbuf, fn, fn3, fd_limit, flags, NULL);
 	return r;
+}
+
+int nftw(const char *path, int (*fn)(const char *, const struct stat *, int, struct FTW *), int fd_limit, int flags)
+{
+	return walk(path, fn, NULL, fd_limit, flags);
+}
+
+/* TheTaaJ: ftw (ftw.c) - nftw with FTW_PHYS, calling fn as it is. */
+int __taaj_ftw(const char *path, ftw_function fn, int fd_limit)
+{
+	return walk(path, NULL, fn, fd_limit, FTW_PHYS);
 }
