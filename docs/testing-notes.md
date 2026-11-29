@@ -5395,3 +5395,16 @@ Automated: the night test itself (`tools/night-test.py`).
 | `ps`, then programs that end, then `ps` | The same processes, threads and channels, with logd writing the log meanwhile |
 
 Automated: `aarch64-keys-test`, `boot64-test` (part of `make test64`).
+
+---
+
+## 184 · A gdb stub: gdb debugging the kernel through a serial line
+
+[The entry](journal/184-gdb-stub.md)
+
+| Do | You should see |
+|---|---|
+| `make gdb64-test` | `gdb64-test passed`; gdb's session in `build/gdb64.log.gdb` |
+| A `gdb-stub` kernel in QEMU with `-serial tcp:127.0.0.1:1234,server=on,wait=off` as the second serial port; `gdb kernel64 -ex 'target remote :1234'` | Stopped in `wait_at_boot`; `bt`, `break`, `continue`, `detach` |
+
+Automated: `make gdb64-test` (part of `make test64`).

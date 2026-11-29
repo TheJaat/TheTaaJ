@@ -191,6 +191,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 181 | [Waking a thread on another CPU under KVM, measured: idle polling before a halt does not help; on this nested KVM a wake that crosses CPUs costs 25-56 us before K24 and after, so K24's two-CPU change is most likely where the wake runs - no code changed; K192 left open, wave 2, with the next step (MaK-WSL/sched's K192, merged in the night test)](181-kvm-wake.md) | written | `1177cde6` |
 | 182 | [The night of 2026-11-29 (TheJat-WSL/ci, merged after its night test)](182-night-2026-11-29.md) | written | `c791e821` |
 | 183 | [The seventh night: five branches merged, and logd's writes caught by a leak check (TheJat-WSL/ci, merged after its night test)](183-night-7.md) | written | `9fcc742a` |
+| 184 | [A gdb stub: gdb debugging the kernel through a serial line (TheJat-WSL/ci, merged after its night test)](184-gdb-stub.md) | written | `6ed5bcb2` (TheKernel `1e284ea`) |
 
 ## How to run what the entries describe
 
