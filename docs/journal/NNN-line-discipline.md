@@ -33,7 +33,7 @@ An editor in the terminal, `less`, a game, a password prompt that does not echo:
 - `boot64-test`, `aarch64-keys-test`, first version: the raw mode passed (`raw: 61 | 09 | 0a`), and bug 1 on both.
 - With READ: `boot64-test` passed; `aarch64-keys-test` failed (bug 2).
 - With bug 2 fixed: `aarch64-keys-test` passed - `unseen` on its own line after the stall, `raw: 61 | 09 | 0a`.
-- `make test64`: RESULT.
+- `make test64`, with main (entries 188-189) merged in: passed but `gdb64-test` - new on main (K198, entry 184), and gdb was not installed on this machine; with gdb installed, `make test64-again`: passed.
 
 ## What is still missing
 
