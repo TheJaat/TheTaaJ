@@ -33,7 +33,7 @@ virtio-gpu has no legacy interface at all: K123 waits for this. And a machine wh
 
 - **Host**: `virtio` (QEMU's layout of structures found; no capabilities, no common structure; the first of each kind and a list in a circle; structures in two BARs said to be; the sequence on a simulated device - status in order, features, each queue's size, addresses above 4 GiB, vectors, notify offsets; a legacy-only device, features not taken, a vector refused, a missing queue; a version 2 place given its queue in its own registers and never the legacy page registers; mapped registers kept inside their structure).
 - `virtio-modern64-test`: passed at the first run, both machines: `[blk] virtio disk at 00:03.0, the modern interface: 8192 sectors (4096 KiB), a write cache (flushed on commit), queue of 256, MSI-X interrupts`, the card likewise; on AArch64 `[blk] virtio disk at 0xa003e00, the modern interface: ..., queue of 1024, interrupts` - and every network check, the card's driver replaced mid-way included.
-- `make test64`: `aarch64-test` and `unsafe-check` failed (bugs 2 to 4); after the fixes `make test64-again` passed both - every part has passed.
+- `make test64`: `aarch64-test` and `unsafe-check` failed (bugs 2 to 4); after the fixes `make test64-again` passed both - every part has passed. With main merged in for the night test (K115 to K120 had changed init, hid, the Makefile and aarch64-test.sh too: rule 15), `make test64` again: one part failed, main's - `aarch64-keys-test`'s channel count (34, then 33: a log write and one channel in transit; written into the ps-log-write entry); `make test64-again` then passed it.
 
 ## What is still missing
 
