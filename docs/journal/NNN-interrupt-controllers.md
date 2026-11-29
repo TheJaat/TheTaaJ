@@ -68,8 +68,13 @@ The boot says which, on both CPUs:
 ## Checked
 
 - The kernel builds for both CPUs with no warning.
-- **By booting:** see below.
-- The full `make test64` is for the night: every boot test uses interrupts.
+- **`smp64-test`, `boot64-test` and `nvme64-test`** pass. They exercise the reschedule and TLB interrupts, MSI-X through `message()`, and the boot's new line (`local APIC; ... TSC and local APIC timer`).
+- **`aarch64-test`** failed twice, each time on a timing self-test, while the night runner loaded the machine:
+  - first the read-only disk boot's "the disk interrupted 1 and 121 times", the known K?-disk-interrupts (always under load);
+  - then `fault-rodata`'s "no timer interrupt came within 5 ms of unmasking", in a count that took 92 ms for the 100 expected.
+  
+  Neither path changed: `rearm` is `gic::enable` and `timer_wake_by` is `timer::wake_by`, as before. K165's own parts showed in every boot: the GIC's line set up, the new line (`GICv2; ... generic timer`), and `blkcheck` with interrupts.
+- The full `make test64` is for the night, with its retry: every boot test uses interrupts.
 
 ## Not done
 
