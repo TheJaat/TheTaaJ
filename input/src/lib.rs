@@ -22,6 +22,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod evdev;
+pub mod held;
 pub mod keyboard;
 pub mod line;
 pub mod pointer;

@@ -1,6 +1,6 @@
 # A gdb stub: gdb debugging the kernel through a serial line
 
-*Journal entry #NNN · K198, K142's third part (Era 22). Written on TheJat-WSL/ci, by day, with quick checks only. QEMU has its own gdb server, so the kernel could always be debugged in QEMU. A real PC has nothing of the kind: when the kernel goes wrong there, its log is all there is. Now a kernel built for it speaks gdb's own protocol on the PC's second serial port.*
+*Journal entry #184 · K198, K142's third part (Era 22). Written on TheJat-WSL/ci, by day, with quick checks only. QEMU has its own gdb server, so the kernel could always be debugged in QEMU. A real PC has nothing of the kind: when the kernel goes wrong there, its log is all there is. Now a kernel built for it speaks gdb's own protocol on the PC's second serial port.*
 
 ## A session
 

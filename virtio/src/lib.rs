@@ -23,6 +23,8 @@
 
 use core::sync::atomic::{fence, Ordering};
 
+pub mod modern;
+
 /// Vendor id of every virtio PCI device; and the transitional device
 /// ids, 0x1000 + the device type.
 pub const PCI_VENDOR: u16 = 0x1AF4;
@@ -263,6 +265,10 @@ pub mod net {
     /// features accepted it is all zeroes going out, and ignored
     /// coming in.
     pub const HEADER_SIZE: usize = 10;
+    /// The same header on a modern card (VERSION_1 accepted, K81): two
+    /// bytes more, `num_buffers`, which the legacy interface has only
+    /// with merged receive buffers - the modern one always.
+    pub const HEADER_SIZE_MODERN: usize = 12;
 
     /// Whether the link is up, from what was accepted and the status
     /// in the configuration. A card that does not say is taken to be

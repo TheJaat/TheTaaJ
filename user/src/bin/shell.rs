@@ -137,7 +137,7 @@ const EDIT_PROGRAMS: &[&str] = &["edit"];
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
 const OWN_COMMANDS: &[&str] =
-    &["help", "echo", "cd", "pwd", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "source", "poweroff", "reboot"];
+    &["help", "echo", "cd", "pwd", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "source", "poweroff", "reboot", "stty"];
 /// The largest script `source` reads.
 const SCRIPT_MAX: u64 = 64 * 1024;
 /// How deep scripts may run scripts: deep enough for any real use, and
@@ -878,6 +878,7 @@ impl Shell {
                   \x20              job N, wait waits for them all\n\
                   \x20 cd [DIR], pwd    go to DIR (to the root); say where this is\n\
                   \x20 time COMMAND     run COMMAND, and say how long it took\n\
+                  \x20 stty size        the terminal's rows and columns\n\
                   \x20 source FILE      run FILE's lines as commands; stop at one that fails\n\
                   \x20 run NAME ARGS    run a program: a file, or hello, peek (Ctrl+C stops it)\n\
                   \x20 NAME ARGS    the same, for a file in the root (./NAME, or a\n\
@@ -898,10 +899,12 @@ impl Shell {
                   \x20              for the disk driver and the display\n\
                   \x20 (F11 hangs the keyboard driver, F12 crashes it)\n\
                   \x20 display layout NAME   the keyboard's layout: us, dvorak\n\
+                  \x20 display crash terminal   a test: the terminal crashes, the screen stays\n\
                   \x20 services [NAME]   the services the shell can ask for; ask for one\n\
                   \x20 disk, disk read N, disk write N TEXT   size; show sector N; set it\n\
                   \x20 disk check        test the disk driver\n\
                   \x20 disk crash N      a test: the disk driver dies in the middle of its Nth write\n\
+                  \x20 disk crash at S   a test: ... in the middle of the next write to sector S\n\
                   \x20 poweroff, reboot  stop the services, then switch the machine off or reset it\n",
             ),
             "echo" => say!(self, "{rest}\n"),
@@ -914,6 +917,10 @@ impl Shell {
             "pwd" => say!(self, "{}\n", path::display(&self.directory.borrow())),
             "clear" => self.screen_only(b"\x0c"),
             "uptime" => self.uptime(),
+            "stty" => match arguments {
+                [word] if word == "size" => self.terminal_size(),
+                _ => self.write(b"usage: stty size\n"),
+            },
             "mem" => self.mem(),
             "ps" => self.ps(),
             "jobs" => self.list_jobs(),
@@ -989,6 +996,21 @@ impl Shell {
                     let _ = taaj::send(screen, &message, &[]);
                 }
                 (Some(1..=30), None) => self.write(b"no display\n"),
+                // The test of keys typed while the display lags
+                // (K?-lost-key): it reads nothing for that long, but
+                // answers init. On the serial terminal there is no display
+                // to ask; the keys go straight to the shell anyway.
+                _ if rest.starts_with("deaf ") => match (rest["deaf ".len()..].trim().parse::<u64>().ok().filter(|s| (1..=10).contains(s)), self.screen) {
+                    (Some(seconds), Some(screen)) => {
+                        say!(self, "display: it will read no keys for {seconds} s\n");
+                        let mut message = [0u8; 9];
+                        message[0] = abi::display::DEAF;
+                        message[1..].copy_from_slice(&(seconds * 100).to_le_bytes());
+                        let _ = taaj::send(screen, &message, &[]);
+                    }
+                    (Some(_), None) => self.write(b"no display\n"),
+                    (None, _) => self.write(b"usage: display deaf SECONDS (1 to 10)\n"),
+                },
                 // The desktop benchmark (K114): composing and dragging,
                 // timed by the display itself.
                 _ if rest.trim() == "bench" => match self.screen {
@@ -1032,7 +1054,16 @@ impl Shell {
                         }
                     }
                 }
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display keys COUNT, display layout NAME\n"),
+                // The test of a terminal that crashes (K115): the display
+                // passes it on, in order after the text before it.
+                _ if rest.trim() == "crash terminal" => match self.screen {
+                    Some(screen) => {
+                        self.write(b"display: the terminal will crash\n");
+                        let _ = taaj::send(screen, &[abi::display::CRASH_TERMINAL], &[]);
+                    }
+                    None => self.write(b"no display\n"),
+                },
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display keys COUNT, display layout NAME, display crash terminal\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),
@@ -1085,6 +1116,38 @@ impl Shell {
         }
     }
 
+    /// `stty size` (K44): the terminal's rows and columns, as Unix's
+    /// prints them - asked of the terminal, which is the shell's screen:
+    /// `term` where there is a display, the serial port's driver where
+    /// there is not.
+    fn terminal_size(&self) {
+        let Some(screen) = self.screen else {
+            self.write(b"stty: there is no terminal\n");
+            return;
+        };
+        let Ok((answer_to, answers)) = taaj::channel_create() else {
+            self.write(b"stty: no channel for the answer\n");
+            return;
+        };
+        if taaj::send(screen, &[abi::display::SIZE], &[answer_to]).is_err() {
+            let _ = taaj::close(answer_to);
+            let _ = taaj::close(answers);
+            self.write(b"stty: the terminal cannot be asked\n");
+            return;
+        }
+        let mut answer = [0u8; abi::display::SIZE_ANSWER];
+        // A second: a terminal being started again answers once it runs.
+        let size = match taaj::receive_until(answers, &mut answer, &mut [], taaj::ticks() + 100) {
+            Ok((n, _)) => abi::display::size_of_answer(&answer[..n]),
+            Err(_) => None,
+        };
+        let _ = taaj::close(answers);
+        match size {
+            Some((columns, rows)) => say!(self, "{rows} {columns}\n"),
+            None => self.write(b"stty: the terminal did not say how big it is\n"),
+        }
+    }
+
     fn uptime(&self) {
         let Some(info) = self.system_info() else { return };
         let hundredths = info.ticks * 100 / info.ticks_per_second.max(1);
@@ -1120,15 +1183,26 @@ impl Shell {
             Err(error) => return say!(self, "cannot list processes: {error:?}\n"),
         };
         // CPU: the time the process's threads were on a CPU (journal
-        // entry 114), in seconds to the millisecond.
-        self.write(b"  PID  NAME        STATE           CPU\n");
+        // entry 114), in seconds to the millisecond. HANDLES: what it
+        // holds (K141's count) - when the channels' total grows, whose
+        // handles grew with it (K?-ps-channels, TheTaaJ entry 173).
+        self.write(b"  PID  NAME        STATE           CPU  HANDLES\n");
         for entry in &entries[..total.min(entries.len())] {
             let state = match entry.exit_code {
                 None => alloc::string::String::from("running"),
                 Some(code) => alloc::format!("ended ({code})"),
             };
             let millis = entry.cpu_ns / 1_000_000;
-            say!(self, "{:>5}  {:<10}  {:<12}  {:>3}.{:03} s\n", entry.pid, entry.name(), state, millis / 1000, millis % 1000);
+            say!(
+                self,
+                "{:>5}  {:<10}  {:<12}  {:>3}.{:03} s  {:>7}\n",
+                entry.pid,
+                entry.name(),
+                state,
+                millis / 1000,
+                millis % 1000,
+                entry.handles
+            );
         }
         if let Some(info) = self.system_info() {
             say!(self, "{} processes, {} threads, {} channels\n", info.processes, info.threads, info.channels);
@@ -1173,7 +1247,8 @@ impl Shell {
             return self.write(b"no disk service\n");
         };
         let mut words = arguments.splitn(3, ' ');
-        let (action, sector, text) = (words.next().unwrap_or(""), words.next().map(str::parse::<u64>), words.next());
+        let (action, second, text) = (words.next().unwrap_or(""), words.next(), words.next());
+        let sector = second.map(str::parse::<u64>);
         match (action, sector, text) {
             ("", None, None) => match disk.info() {
                 Ok((sectors, read_only)) => say!(
@@ -1218,11 +1293,21 @@ impl Shell {
                 },
                 None => say!(self, "usage: disk crash WRITES (1 to {})\n", abi::block::CRASH_MAX),
             },
+            // The same at a place (K?-kill-points): it dies in the next
+            // write to SECTOR, whoever's - 0 and 8, TaajFS's two
+            // superblock slots, are written by every other commit.
+            ("crash", Some(Err(_)), Some(place)) if second == Some("at") => match place.parse::<u64>() {
+                Ok(sector) => match disk.raw(&abi::block::crash_at_request(sector), None) {
+                    Ok(()) => say!(self, "disk: the driver will die in the middle of the next write to sector {sector}\n"),
+                    Err(error) => say!(self, "disk: {}\n", error.describe()),
+                },
+                Err(_) => self.write(b"usage: disk crash at SECTOR\n"),
+            },
             ("check", None, None) => match self.disk_check(disk) {
                 Ok(checks) => say!(self, "disk check: all {checks} checks passed\n"),
                 Err(failed) => say!(self, "disk check: FAILED - {failed}\n"),
             },
-            _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS, disk crash WRITES\n"),
+            _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS, disk crash WRITES, disk crash at SECTOR\n"),
         }
     }
 
