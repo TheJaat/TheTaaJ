@@ -241,6 +241,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 231 | [A toolkit, pictures, and the first applications: layout, a text field, a list and its scroll bar, a menu, a dialog, a form that moves the focus (K118); PNG and JPEG decoders of our own, fuzzed (K122); calc, settings, view and fileman, edit drawing through the toolkit (K121) (MaK-WSL/desktop)](231-toolkit-and-applications.md) | written | `54f9eb60` (TheKernel `96d2ad3`) |
 | 232 | [Byte order: every device's structures little-endian, and a big-endian CPU to prove it (TheJat-WSL/ci, merged after its night test)](232-byte-order.md) | written | `4a953430` (TheKernel `8f86b59`) |
 | 233 | [Change notification: a channel that is told what changed (TheJat-WSL/ci, merged after its night test)](233-watch.md) | written | `99e19805` (TheKernel `fba6d23`) |
+| 234 | [The everyday tools: grep, find, diff, sort, head, tail; cp -r, rm -r (TheJat-WSL/ci, merged after its night test)](234-tools.md) | written | `f05fdfc1` (TheKernel `26270ef`) |
 
 ## How to run what the entries describe
 

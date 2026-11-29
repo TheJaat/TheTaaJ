@@ -6169,3 +6169,17 @@ Automated: `make bigendian-test` (part of `make test64`).
 | `with files watchcheck` in TheTaaJ's shell | `watchcheck: 17 checks passed` |
 
 Automated: `cargo test` in fileserver (in `make kernel64-test`); `watch64-test` (part of `make test64`).
+
+---
+
+## 234 · The everyday tools: grep, find, diff, sort, head, tail; cp -r, rm -r
+
+[The entry](journal/234-tools.md)
+
+| Do | You should see |
+|---|---|
+| `make tools-check` | `tools-check: 199 cases, all the same as GNU's` |
+| `make tools64-test` | `the everyday tools (x86_64): 9 commands as the host's build says, and cp -r, mv, rm -r`, and the same for aarch64 |
+| In TheTaaJ's shell: `with readonly grep -n apple docs/readme` | the lines with `apple`, numbered |
+
+Automated: `make tools-check` and `tools64-test` (part of `make test64`); `make libc-test` (getline).
