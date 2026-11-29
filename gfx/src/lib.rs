@@ -55,6 +55,28 @@ impl Format {
             | channel(green, self.green_size, self.green_shift)
             | channel(blue, self.blue_size, self.blue_shift)
     }
+
+    /// `over` laid on `under` with `alpha` of 255 (K117: a glyph's edge,
+    /// partly covering its pixel): each channel mixed in proportion, in
+    /// this format's own bits.
+    pub fn mix(&self, under: u32, over: u32, alpha: u8) -> u32 {
+        match alpha {
+            0 => return under,
+            255 => return over,
+            _ => {}
+        }
+        let a = u32::from(alpha);
+        let channel = |size: u8, shift: u8| -> u32 {
+            let size = u32::from(size.min(16));
+            if size == 0 || u32::from(shift) + size > 32 {
+                return 0;
+            }
+            let mask = ((1u32 << size) - 1) << shift;
+            let (u, o) = ((under & mask) >> shift, (over & mask) >> shift);
+            ((o * a + u * (255 - a) + 127) / 255) << shift
+        };
+        channel(self.red_size, self.red_shift) | channel(self.green_size, self.green_shift) | channel(self.blue_size, self.blue_shift)
+    }
 }
 
 /// A rectangle: its top-left corner, and its size. Empty if either size
@@ -262,6 +284,73 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// `from`, a rectangle of `source`, enlarged `scale` times (K124):
+    /// each of its pixels becomes a `scale` x `scale` square of this
+    /// surface, (x, y) of the source landing at (x * scale, y * scale).
+    /// How a screen too fine to read at one pixel a pixel shows a
+    /// desktop laid out at its size divided by `scale`. Scale 1 is
+    /// `copy`; 0 is taken as 1.
+    pub fn copy_scaled(&mut self, source: &Image, from: Rect, scale: u32) {
+        let scale = scale.max(1);
+        if scale == 1 {
+            self.copy(source, from, from.x, from.y);
+            return;
+        }
+        let s = i64::from(scale);
+        let corner = |v: i32| (i64::from(v) * s).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        self.copy_scaled_at(source, from, scale, corner(from.x), corner(from.y));
+    }
+
+    /// `from`, a rectangle of `source`, enlarged `scale` times with its
+    /// top-left corner at (x, y) of this surface - a magnifier's view of
+    /// part of a desktop (K127's zoom), or `copy_scaled`'s.
+    pub fn copy_scaled_at(&mut self, source: &Image, from: Rect, scale: u32, x: i32, y: i32) {
+        let scale = scale.max(1);
+        // How far everything moves, from the rectangle as asked (as
+        // `copy`): a corner off the source does not move the rest.
+        let (fx, fy) = (from.x, from.y);
+        let from = from.clip(&source.bounds());
+        if from.is_empty() {
+            return;
+        }
+        let s = i64::from(scale);
+        let landed = Rect::new(
+            (i64::from(x) + i64::from(from.x - fx) * s).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            (i64::from(y) + i64::from(from.y - fy) * s).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            from.width.saturating_mul(scale),
+            from.height.saturating_mul(scale),
+        );
+        let to = landed.clip(&self.bounds());
+        for py in to.y..to.y + to.height as i32 {
+            let sy = (i64::from(from.y) + (i64::from(py) - i64::from(landed.y)) / s) as usize;
+            let line = self.row(to.x, py, to.width);
+            for (n, pixel) in line.iter_mut().enumerate() {
+                let sx = (i64::from(from.x) + (i64::from(to.x) + n as i64 - i64::from(landed.x)) / s) as usize;
+                *pixel = source.pixels[sy * source.stride + sx];
+            }
+        }
+    }
+
+    /// A glyph (K117): `coverage`, `width` values a row, how much of
+    /// each pixel it covers (0 to 255), laid on this surface in `colour`
+    /// with its top-left corner at (x, y) - each pixel mixed with what is
+    /// there in proportion (`Format::mix`). Cut to the surface.
+    pub fn coverage(&mut self, x: i32, y: i32, width: u32, coverage: &[u8], colour: u32, format: &Format) {
+        if width == 0 {
+            return;
+        }
+        let height = (coverage.len() / width as usize) as u32;
+        let to = Rect::new(x, y, width, height).clip(&self.bounds());
+        for py in to.y..to.y + to.height as i32 {
+            let row = (py - y) as usize * width as usize;
+            let line = self.row(to.x, py, to.width);
+            for (n, pixel) in line.iter_mut().enumerate() {
+                let alpha = coverage[row + (to.x - x) as usize + n];
+                *pixel = format.mix(*pixel, colour, alpha);
+            }
+        }
+    }
+
     /// `text` in TheTaaJ's font, each font pixel `scale` x `scale`, the
     /// first character's top-left corner at (x, y), one font column of
     /// space between characters. Only the glyphs' pixels are drawn: what
@@ -316,6 +405,9 @@ const ARROW: [&[u8; POINTER_WIDTH]; POINTER_HEIGHT] = [
 ];
 pub const POINTER_WIDTH: usize = 12;
 pub const POINTER_HEIGHT: usize = 19;
+/// The most a screen is scaled (K124), and so the arrow.
+pub const SCALE_MAX: u32 = 3;
+const SAVED_MAX: usize = POINTER_WIDTH * POINTER_HEIGHT * (SCALE_MAX * SCALE_MAX) as usize;
 
 /// Whether the arrow covers pixel (x, y) of its picture, and with
 /// which of its two colours: Some(true) for the outline.
@@ -335,13 +427,21 @@ pub struct Pointer {
     shown: Option<(i32, i32)>,
     /// What was there before it was drawn: the rectangle under it, cut
     /// to the surface, row by row.
-    saved: [u32; POINTER_WIDTH * POINTER_HEIGHT],
+    saved: [u32; SAVED_MAX],
     saved_rect: Rect,
+    /// Each of the arrow's pixels a square this big (K124).
+    scale: u32,
 }
 
 impl Pointer {
     pub fn new(outline: u32, inside: u32) -> Pointer {
-        Pointer { outline, inside, shown: None, saved: [0; POINTER_WIDTH * POINTER_HEIGHT], saved_rect: Rect::default() }
+        Pointer::scaled(outline, inside, 1)
+    }
+
+    /// An arrow `scale` times as big (1 to SCALE_MAX), for a screen
+    /// that is scaled (K124).
+    pub fn scaled(outline: u32, inside: u32, scale: u32) -> Pointer {
+        Pointer { outline, inside, shown: None, saved: [0; SAVED_MAX], saved_rect: Rect::default(), scale: scale.clamp(1, SCALE_MAX) }
     }
 
     /// Where it is drawn, if it is.
@@ -353,15 +453,17 @@ impl Pointer {
     /// If it is already drawn somewhere, that is put back first.
     pub fn show(&mut self, surface: &mut Surface, x: i32, y: i32) {
         self.hide(surface);
-        let under = Rect::new(x, y, POINTER_WIDTH as u32, POINTER_HEIGHT as u32).clip(&surface.bounds());
+        let scale = self.scale as usize;
+        let width = POINTER_WIDTH * scale;
+        let under = Rect::new(x, y, width as u32, (POINTER_HEIGHT * scale) as u32).clip(&surface.bounds());
         for row in 0..under.height as usize {
             let line = surface.row(under.x, under.y + row as i32, under.width);
-            self.saved[row * POINTER_WIDTH..row * POINTER_WIDTH + line.len()].copy_from_slice(line);
+            self.saved[row * width..row * width + line.len()].copy_from_slice(line);
         }
         self.saved_rect = under;
-        for py in 0..POINTER_HEIGHT {
-            for px in 0..POINTER_WIDTH {
-                if let Some(edge) = arrow(px, py) {
+        for py in 0..POINTER_HEIGHT * scale {
+            for px in 0..width {
+                if let Some(edge) = arrow(px / scale, py / scale) {
                     surface.put(x + px as i32, y + py as i32, if edge { self.outline } else { self.inside });
                 }
             }
@@ -375,8 +477,9 @@ impl Pointer {
             return;
         }
         let under = self.saved_rect;
+        let width = POINTER_WIDTH * self.scale as usize;
         for row in 0..under.height as usize {
-            let saved = &self.saved[row * POINTER_WIDTH..row * POINTER_WIDTH + under.width as usize];
+            let saved = &self.saved[row * width..row * width + under.width as usize];
             surface.row(under.x, under.y + row as i32, under.width).copy_from_slice(saved);
         }
     }
@@ -609,5 +712,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_scaled_copy_makes_each_pixel_a_square() {
+        // A 3x2 source, enlarged twice into a 8x5 surface.
+        let source_pixels: Vec<u32> = (1..=6).collect();
+        let source = Image::new(&source_pixels, 3, 2, 3).unwrap();
+        let mut pixels = vec![0u32; 8 * 5];
+        let mut surface = Surface::new(&mut pixels, 8, 5, 8).unwrap();
+        surface.copy_scaled(&source, Rect::new(1, 0, 2, 2), 2);
+        #[rustfmt::skip]
+        let want = [
+            0, 0, 2, 2, 3, 3, 0, 0,
+            0, 0, 2, 2, 3, 3, 0, 0,
+            0, 0, 5, 5, 6, 6, 0, 0,
+            0, 0, 5, 5, 6, 6, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(pixels, want);
+        // Cut at the surface's edge; scale 1 is a plain copy.
+        let mut pixels = vec![0u32; 3 * 3];
+        let mut surface = Surface::new(&mut pixels, 3, 3, 3).unwrap();
+        surface.copy_scaled(&source, source.bounds(), 3);
+        assert_eq!(pixels, [1, 1, 1, 1, 1, 1, 1, 1, 1]);
+        let mut pixels = vec![0u32; 6];
+        let mut surface = Surface::new(&mut pixels, 3, 2, 3).unwrap();
+        surface.copy_scaled(&source, source.bounds(), 1);
+        // A rectangle off the source: nothing.
+        surface.copy_scaled(&source, Rect::new(10, 10, 2, 2), 2);
+        assert_eq!(pixels, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_scaled_arrow_is_bigger_and_puts_back_what_it_covered() {
+        let mut pixels = vec![7u32; 64 * 64];
+        let mut surface = Surface::new(&mut pixels, 64, 64, 64).unwrap();
+        let mut arrow = Pointer::scaled(1, 2, 2);
+        arrow.show(&mut surface, 10, 10);
+        // The tip, 2x2 of outline; the arrow's last row of outline
+        // (row 17, "       ##   ") at 34..36.
+        assert_eq!(surface.row(10, 10, 2), &[1, 1]);
+        assert_eq!(surface.row(10, 11, 2), &[1, 1]);
+        assert_eq!(surface.row(10 + 14, 10 + 34, 4), &[1, 1, 1, 1]);
+        assert!(arrow.covers(&Rect::new(33, 47, 1, 1)), "24 wide, 38 high");
+        arrow.hide(&mut surface);
+        assert!(pixels.iter().all(|&p| p == 7));
+        assert_eq!(Pointer::scaled(1, 2, 9).scale, SCALE_MAX);
+    }
+
+    #[test]
+    fn colours_mix_in_proportion_in_any_format() {
+        let xrgb = Format::XRGB8888;
+        let (black, white) = (xrgb.pixel(0, 0, 0), xrgb.pixel(255, 255, 255));
+        assert_eq!(xrgb.mix(black, white, 0), black);
+        assert_eq!(xrgb.mix(black, white, 255), white);
+        assert_eq!(xrgb.mix(black, white, 128), xrgb.pixel(128, 128, 128));
+        assert_eq!(xrgb.mix(xrgb.pixel(200, 0, 100), xrgb.pixel(0, 100, 100), 51), xrgb.pixel(160, 20, 100));
+        // 5-6-5: each channel in its own bits.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        assert_eq!(rgb565.mix(0, 0xFFFF, 255), 0xFFFF);
+        assert_eq!(rgb565.mix(0, 0xFFFF, 128), (16 << 11) | (32 << 5) | 16);
+        // A channel with no bits, or past the pixel's 32: nothing.
+        let odd = Format { red_size: 0, red_shift: 0, green_size: 8, green_shift: 30, blue_size: 8, blue_shift: 0 };
+        assert_eq!(odd.mix(0, 0xFF, 128), 0x80);
+    }
+
+    #[test]
+    fn a_glyph_s_coverage_is_laid_on_the_surface() {
+        let xrgb = Format::XRGB8888;
+        let mut pixels = vec![0u32; 4 * 3];
+        let mut surface = Surface::new(&mut pixels, 4, 3, 4).unwrap();
+        // 3x2, put one right and two down: its last row is cut off.
+        surface.coverage(1, 2, 3, &[255, 128, 0, 9, 9, 9], 0xFFFFFF, &xrgb);
+        assert_eq!(&pixels[8..12], &[0, 0xFFFFFF, 0x808080, 0]);
+        assert!(pixels[..8].iter().all(|&p| p == 0));
+        // Off the left edge, and nothing at all.
+        let mut surface = Surface::new(&mut pixels, 4, 3, 4).unwrap();
+        surface.coverage(-2, 0, 3, &[0, 0, 255], 0x123456, &xrgb);
+        surface.coverage(0, 0, 0, &[], 0x123456, &xrgb);
+        assert_eq!(pixels[0], 0x123456);
+    }
+
+    #[test]
+    fn a_magnified_part_lands_where_it_is_asked() {
+        // The source's middle 2x2 (of 4x4), three times, at (1, 1).
+        let source_pixels: Vec<u32> = (0..16).collect();
+        let source = Image::new(&source_pixels, 4, 4, 4).unwrap();
+        let mut pixels = vec![99u32; 8 * 8];
+        let mut surface = Surface::new(&mut pixels, 8, 8, 8).unwrap();
+        surface.copy_scaled_at(&source, Rect::new(1, 1, 2, 2), 3, 1, 1);
+        assert_eq!(&pixels[8..16], &[99, 5, 5, 5, 6, 6, 6, 99]);
+        assert_eq!(&pixels[4 * 8..5 * 8], &[99, 9, 9, 9, 10, 10, 10, 99]);
+        assert_eq!(pixels[7 * 8 + 1], 99);
+        // A rectangle partly off the source: the rest stays where it was
+        // asked to go - (-1, -1) of the source would have been at (0, 0).
+        let mut pixels = vec![99u32; 4 * 4];
+        let mut surface = Surface::new(&mut pixels, 4, 4, 4).unwrap();
+        surface.copy_scaled_at(&source, Rect::new(-1, -1, 2, 2), 2, 0, 0);
+        assert_eq!(&pixels[..4], &[99, 99, 99, 99]);
+        assert_eq!(&pixels[8..12], &[99, 99, 0, 0]);
     }
 }
