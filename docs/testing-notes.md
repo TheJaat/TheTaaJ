@@ -5520,3 +5520,16 @@ Automated: `make kernel64-test` (the host tests), `make boot64-test` and `make a
 | `make fsbench64-test` | The tables, for 1 and 2 CPUs, a PC and AArch64 |
 
 Automated: `make fsbench64-test` (part of `make test64`).
+
+---
+
+## 191 · libc's overview brought up to date
+
+[The entry](journal/191-libc-overview.md)
+
+| Do | You should see |
+|---|---|
+| Read the top of `libc/src/lib.rs` | A table for each half of the library: each file, and what it holds |
+| `make libc-test` | libc's host tests, all passing: only comments changed |
+
+Automated: nothing new; `make libc-test` is part of `make test64`.

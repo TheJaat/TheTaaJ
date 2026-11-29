@@ -17,7 +17,7 @@ All of it is user space: the shells and libc are programs and a library.
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J81 | **`libc/src/lib.rs`'s overview brought up to date**: real threads, native thread-local storage, what each file holds now | S | **Done (entry NNN)**: a table per half (each file and what it holds), threads and TLS as they are, what is tested on the host; found: `sysconf` says 1 CPU |
+| J81 | **`libc/src/lib.rs`'s overview brought up to date**: real threads, native thread-local storage, what each file holds now | S | **Done (entry 191)**: a table per half (each file and what it holds), threads and TLS as they are, what is tested on the host; found: `sysconf` says 1 CPU |
 | J82 | **One shell language**: the shell at the keyboard parses and runs with `sh.rs`, keeping what only it does (grants, jobs, the keyboard); one parser left | M | Supersedes J43 and J44 |
 | J83 | **Line editing**: history (kept in a file), Tab completion of commands and names, arrow keys, Ctrl+R search, a start-up file (`.shrc`) | M | After J82 |
 | J84 | **`&` and job control in scripts** as at the keyboard | M | With K45 |
