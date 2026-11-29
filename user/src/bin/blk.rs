@@ -52,6 +52,7 @@ use taaj::block_service::{self, Device};
 #[cfg(target_arch = "x86_64")]
 use taaj::port::{in16, in32, out16, out32, out8};
 use taaj::{println, Handle};
+use virtio::modern::{self, Given, Mapped, Registers, Structures, Wanted};
 use virtio::{legacy, mmio, Buffer, Layout, Queue};
 
 taaj::program!(main);
@@ -70,8 +71,12 @@ enum Transport {
     #[cfg(target_arch = "x86_64")]
     Ports(u16),
     /// Memory: where the registers are mapped here. Each is 32 bits, at
-    /// a multiple of four (`virtio::mmio`).
+    /// a multiple of four (`virtio::mmio`) - a legacy place's or a
+    /// modern one's: they notify and take interrupts the same way.
     Memory(*mut u32),
+    /// A modern device on a PCI bus (K81): its queue's notify register,
+    /// in the mapped BAR. Its interrupts are MSI-X messages, or none.
+    Notify(*mut u16),
 }
 
 impl Transport {
@@ -101,6 +106,10 @@ impl Transport {
             Transport::Ports(ports) => unsafe { out16(ports + legacy::QUEUE_NOTIFY, 0) },
             // SAFETY: the same register, in memory.
             Transport::Memory(registers) => unsafe { Transport::write(registers, mmio::QUEUE_NOTIFY, 0) },
+            // SAFETY: the queue's notify register, inside the notify
+            // area (checked in `start_modern`). A modern device is told
+            // which queue by the value: 0.
+            Transport::Notify(at) => unsafe { at.write_volatile(0) },
         }
     }
 
@@ -118,6 +127,7 @@ impl Transport {
         match self {
             #[cfg(target_arch = "x86_64")]
             Transport::Ports(_) => {}
+            Transport::Notify(_) => {}
             // SAFETY: the two interrupt registers.
             Transport::Memory(registers) => unsafe {
                 let why = Transport::read(registers, mmio::INTERRUPT_STATUS);
@@ -140,6 +150,8 @@ struct Disk {
     /// writes are answered before they are on the medium, and `flush`
     /// puts them there. Without it, every write is.
     cache: bool,
+    /// Whether it speaks the modern interface (K81): said on the log.
+    modern: bool,
 }
 
 impl Disk {
@@ -196,6 +208,7 @@ impl Disk {
                 sectors,
                 read_only: offered & virtio::block::FEATURE_READ_ONLY != 0,
                 cache: offered & virtio::block::FEATURE_FLUSH != 0,
+                modern: false,
             })
         }
     }
@@ -229,8 +242,32 @@ impl Disk {
             if read(mmio::MAGIC) != mmio::MAGIC_VALUE || read(mmio::DEVICE_ID) != mmio::DEVICE_BLOCK {
                 return Err("these are not a virtio block device's registers");
             }
-            if read(mmio::VERSION) != 1 {
-                return Err("only the legacy register interface is spoken here");
+            match read(mmio::VERSION) {
+                1 => {}
+                // The modern interface (K81): the same registers for the
+                // most part, the queue given its parts' addresses.
+                2 => {
+                    // SAFETY: as in `start_modern`: not yet the device's.
+                    memory.write_bytes(0, QUEUE_AREA);
+                    let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY);
+                    let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: None };
+                    let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
+                    let place = Mapped::new(registers.cast(), info.registers_size);
+                    let accepted = modern::start(&mut modern::Mmio(place), wanted, &[queue], &mut given)?;
+                    let sectors = u64::from(read(mmio::CONFIG)) | u64::from(read(mmio::CONFIG + 4)) << 32;
+                    return Ok(Disk {
+                        transport: Transport::Memory(registers),
+                        queue: Queue::new(memory, given[0].layout),
+                        memory,
+                        physical: info.dma_physical,
+                        interrupt,
+                        sectors,
+                        read_only: accepted & u64::from(virtio::block::FEATURE_READ_ONLY) != 0,
+                        cache: accepted & u64::from(virtio::block::FEATURE_FLUSH) != 0,
+                        modern: true,
+                    });
+                }
+                _ => return Err("a version of the register interface not known here"),
             }
             status(0); // reset: forget any old queue, let go of the interrupt
             status(legacy::ACKNOWLEDGE);
@@ -265,10 +302,72 @@ impl Disk {
                 sectors,
                 read_only: offered & virtio::block::FEATURE_READ_ONLY != 0,
                 cache: offered & virtio::block::FEATURE_FLUSH != 0,
+                modern: false,
             })
         }
     }
 
+
+    /// A modern device on a PCI bus (K81): its structures (found in its
+    /// capability list) all in one BAR, mapped at `bar` (`bar_size`
+    /// bytes). The sequence is virtio 1.x's (`virtio::modern::start`);
+    /// the queue is told its three parts' addresses, and is notified at
+    /// its own offset in the notify area.
+    ///
+    /// # Safety
+    /// `bar` must be a mapping of the BAR, `bar_size` bytes, and `memory`
+    /// one of the DMA memory `info` describes.
+    unsafe fn start_modern(
+        info: &PciDeviceInfo,
+        structures: &Structures,
+        bar: *mut u8,
+        bar_size: u64,
+        memory: *mut u8,
+        interrupt: Option<Handle>,
+    ) -> Result<Disk, &'static str> {
+        // Each structure, if it is inside the BAR.
+        let region = |r: modern::Region| {
+            (u64::from(r.offset) + u64::from(r.length) <= bar_size && r.offset.is_multiple_of(8)).then(|| {
+                // SAFETY: inside the mapping (just checked), aligned.
+                unsafe { Mapped::new(bar.add(r.offset as usize), r.length) }
+            })
+        };
+        let (Some(common), Some(mut config)) = (region(structures.common), structures.device.and_then(region)) else {
+            return Err("its structures are not inside its BAR");
+        };
+        // The device has not been given the queue yet, but may have had
+        // one from a driver before this one (the DMA memory is kept):
+        // zeroed, so that it never sees an old ring.
+        // SAFETY: the DMA memory, mapped here, QUEUE_AREA bytes and more.
+        unsafe { memory.write_bytes(0, QUEUE_AREA) };
+        let wanted = u64::from(virtio::block::FEATURE_FLUSH | virtio::block::FEATURE_READ_ONLY);
+        let queue = Wanted { index: 0, physical: info.dma_physical, room: QUEUE_AREA, vector: interrupt.map(|_| 0) };
+        let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }];
+        let accepted = modern::start(&mut modern::Pci(common), wanted, &[queue], &mut given)?;
+        // Where queue 0 is notified: inside the notify area, or not at all.
+        let notify = u64::from(given[0].notify_off) * u64::from(structures.notify_multiplier);
+        if notify + 2 > u64::from(structures.notify.length) || u64::from(structures.notify.offset) + notify + 2 > bar_size {
+            return Err("its queue's notify register is outside the notify area");
+        }
+        // SAFETY: inside the BAR (just checked), and 2-aligned: the
+        // multiplier and offsets the spec allows are even.
+        let notify = unsafe { bar.add((u64::from(structures.notify.offset) + notify) as usize).cast::<u16>() };
+        // SAFETY: as in `start` - the start of the DMA memory; the device
+        // sees the same rings, zeroed, at the addresses it was given.
+        let queue = unsafe { Queue::new(memory, given[0].layout) };
+        let sectors = u64::from(config.read32(0)) | u64::from(config.read32(4)) << 32;
+        Ok(Disk {
+            transport: Transport::Notify(notify),
+            queue,
+            memory,
+            physical: info.dma_physical,
+            interrupt,
+            sectors,
+            read_only: accepted & u64::from(virtio::block::FEATURE_READ_ONLY) != 0,
+            cache: accepted & u64::from(virtio::block::FEATURE_FLUSH) != 0,
+            modern: true,
+        })
+    }
 }
 
 impl Device for Disk {
@@ -386,6 +485,41 @@ fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Opt
     Ok(disk)
 }
 
+/// A modern virtio disk on a PCI bus (K81): its structures in the BAR
+/// `registers` maps (`structures` says where).
+fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Disk, i64> {
+    // Where the BAR begins in the mapping, and how much of it there is:
+    // asked of the kernel, not taken from the description.
+    let offset = (info.registers % 4096) as usize;
+    let mapped = taaj::memory_size(registers).unwrap_or(0);
+    let size = info.registers_size.min(mapped.saturating_sub(offset as u64));
+    if info.dma_size < DMA_NEEDED || !info.registers_in_memory() || size == 0 {
+        println!("[blk] no usable device description");
+        return Err(2);
+    }
+    let page = map(registers, "the device's registers")?;
+    let memory = map(dma, "the DMA memory")?;
+    // SAFETY: the BAR, `size` bytes from `offset` in the mapping; the
+    // DMA memory `info` describes.
+    let disk = unsafe { Disk::start_modern(info, structures, page.add(offset), size, memory, interrupt) }.map_err(|why| {
+        println!("[blk] the device would not start: {why}");
+        5
+    })?;
+    println!(
+        "[blk] virtio disk at {:02x}:{:02x}.{}, the modern interface: {} sectors ({} KiB){}{}, queue of {}, {}",
+        info.bus,
+        info.device,
+        info.function,
+        disk.sectors,
+        disk.sectors / 2,
+        if disk.read_only { ", read-only" } else { "" },
+        if disk.cache { ", a write cache (flushed on commit)" } else { "" },
+        disk.queue.size(),
+        if interrupt.is_some() { "MSI-X interrupts" } else { "polled" }
+    );
+    Ok(disk)
+}
+
 /// No PCI bus on this CPU's machines so far.
 #[cfg(not(target_arch = "x86_64"))]
 fn start_on_pci(_: &PciDeviceInfo, _: Handle, _: Handle, _: Option<Handle>) -> Result<Disk, i64> {
@@ -421,8 +555,9 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
         5
     })?;
     println!(
-        "[blk] virtio disk at {:#x}: {} sectors ({} KiB){}{}, queue of {}, {}",
+        "[blk] virtio disk at {:#x}{}: {} sectors ({} KiB){}{}, queue of {}, {}",
         info.registers,
+        if disk.modern { ", the modern interface" } else { "" },
         disk.sectors,
         disk.sectors / 2,
         if disk.read_only { ", read-only" } else { "" },
@@ -441,7 +576,10 @@ fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
 }
 
 fn main() -> i64 {
-    let (Some(registers), Some(dma), Some(device), Some(writers), Some(readers)) = (
+    // The device's handle (K75: its registers and interrupt are asked
+    // of it), its DMA memory (init's, kept across restarts), its
+    // description, and the two request channels.
+    let (Some(handle), Some(dma), Some(device), Some(writers), Some(readers)) = (
         taaj::startup_handle(0),
         taaj::startup_handle(1),
         taaj::startup_handle(2),
@@ -451,18 +589,52 @@ fn main() -> i64 {
         println!("[blk] started without its device");
         return 1;
     };
-    let interrupt = taaj::startup_handle(5);
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let described = match taaj::receive(device, &mut message, &mut []) {
         Ok((n, _)) => &message[..n],
         Err(_) => &[],
     };
-    // Which kind of device: the two descriptions differ in length.
-    let started = if let Some(info) = PciDeviceInfo::from_bytes(described) {
-        start_on_pci(&info, registers, dma, interrupt)
+    // Which kind of device: the two descriptions differ in length. A
+    // legacy virtio device: its ports in BAR 0, its interrupt MSI-X or
+    // none (it has no MSI).
+    let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_BLOCK) {
+        // A modern one (K81): its structures, from its capability list,
+        // all in one BAR - its interrupt MSI-X, or none.
+        let read = |at: u8| taaj::device::config_read(handle, u64::from(at), 1).map_or(0, |byte| byte as u8);
+        match modern::structures(read).map(|found| (found, found.one_bar())) {
+            Ok((structures, Some(bar))) => match taaj::device::claim_pci(handle, &mut info, u64::from(bar), &[abi::device::MSIX], "blk") {
+                Ok((registers, interrupt)) => start_modern_on_pci(&info, &structures, registers, dma, interrupt),
+                Err(error) => {
+                    println!("[blk] the device's registers or interrupt: {error:?}");
+                    Err(2)
+                }
+            },
+            Ok((_, None)) => {
+                println!("[blk] the device's structures are in more than one BAR: not driven yet");
+                Err(2)
+            }
+            Err(missing) => {
+                println!("[blk] not a modern virtio device: {missing:?}");
+                Err(2)
+            }
+        }
+    } else if let Some(mut info) = PciDeviceInfo::from_bytes(described) {
+        match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX], "blk") {
+            Ok((ports, interrupt)) => start_on_pci(&info, ports, dma, interrupt),
+            Err(error) => {
+                println!("[blk] the device's ports or interrupt: {error:?}");
+                Err(2)
+            }
+        }
     } else if let Some(info) = MmioDeviceInfo::from_bytes(described) {
-        start_in_memory(&info, registers, dma, interrupt)
+        match taaj::device::claim_mmio(handle, &info, "blk") {
+            Ok((registers, interrupt)) => start_in_memory(&info, registers, dma, interrupt),
+            Err(error) => {
+                println!("[blk] the device's registers or interrupt: {error:?}");
+                Err(2)
+            }
+        }
     } else {
         println!("[blk] no usable device description");
         Err(2)
