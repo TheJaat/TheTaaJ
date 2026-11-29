@@ -15,6 +15,10 @@ abi = { path = "../kernel/abi" }
 input = { path = "../input" }
 gfx = { path = "../gfx" }
 gui = { path = "../gui" }
+# The screen lock's passphrase, hashed (K125).
+crypto = { path = "../crypto" }
+# Pictures: the image viewer and the file manager (K121, K122).
+image = { path = "../image" }
 console = { path = "../console" }
 heap = { path = "../heap" }
 fileserver = { path = "../fileserver" }

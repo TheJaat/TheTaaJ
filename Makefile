@@ -552,6 +552,9 @@ define put-site
 	    $(TFSTOOL_RS) put $(1) www/$$file $(SITE_DIR)/$$file > /dev/null || exit 1; \
 	done
 endef
+# The desktop's programs (K126: notify), on a line of their own: the
+# list above is shared with the libc lane's tools (J47, J48).
+DISK_PROGRAMS += notify calc settings view fileman
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -853,17 +856,23 @@ RUN_MEMORY ?= 512M
 RUN_ACCEL ?= $(TAAJ_ACCEL)
 
 run64: iso64 run-disk
-	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS)
+	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS)
 
 run64-uefi: iso64 run-disk
 ifneq ($(HAVE_CLANG),yes)
 	@echo "ERROR: no UEFI loader in the ISO - it needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
-	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS)
+	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS)
 
 # Booted from the USB stick (make stick64), with no CD and no other
 # disk: a USB keyboard and mouse beside it. The files written land in
 # build/stick64.img.
+# A screen of another size (K124): `make run64 RUN_SCREEN=2560x1600` -
+# QEMU's screen says it is that big (its EDID); the loader takes that
+# size, and a screen of 2560x1440 or more is scaled.
+RUN_SCREEN ?=
+screen_comma := ,
+RUN_SCREEN_ARGS = $(if $(RUN_SCREEN),-vga none -device VGA$(screen_comma)edid=on$(screen_comma)xres=$(word 1,$(subst x, ,$(RUN_SCREEN)))$(screen_comma)yres=$(word 2,$(subst x, ,$(RUN_SCREEN)))$(screen_comma)vgamem_mb=64)
 RUN_STICK_ARGS = -device qemu-xhci,id=xhci -drive file=$(STICK64_IMG),format=raw,if=none,id=stick \
 	-device usb-storage,bus=xhci.0,drive=stick,bootindex=0 -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
 run64-stick: stick64
@@ -1096,6 +1105,45 @@ FUZZ_SECONDS ?= 60
 fuzz:
 	tools/fuzz.sh run $(FUZZ_SECONDS)
 
+# K163: byte order. Every crate tested on the host is tested again as a
+# big-endian CPU - s390x, under Miri, the Rust interpreter, which needs
+# no cross compiler and no emulator - so a field read in the CPU's own
+# order where a format says little-endian fails here, not on the first
+# big-endian port. Miri's own checks (stacked borrows, validity) are
+# off: only the byte order is asked about, and they would make it ten
+# times slower. Where a crate's tests build big volumes (taajfs, the
+# disk store) or check thousands of vectors (crypto), the modules where
+# the bytes are: format, partition and cache; the protocol and stores in
+# memory; the standards' examples. Each crate is a part of its own, so
+# `make -j` runs them at once; nvme's, the longest, about 4 minutes.
+# Without a nightly Rust with Miri (`rustup +nightly component add
+# miri`) it says so and passes.
+BIGENDIAN_TARGET = s390x-unknown-linux-gnu
+BIGENDIAN_MIRI   = MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target $(BIGENDIAN_TARGET) -q
+BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme usb registry syslog acpi heap input console gfx gui
+BIGENDIAN_PARTS  = $(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE)) taajfs fileserver crypto)
+HAVE_MIRI       := $(shell cargo +nightly miri --version >/dev/null 2>&1 && echo yes)
+.PHONY: bigendian-test $(BIGENDIAN_PARTS)
+bigendian-test: $(BIGENDIAN_PARTS)
+ifeq ($(HAVE_MIRI),yes)
+	@echo "bigendian-test passed: every crate's tests as s390x"
+else
+	@echo "bigendian-test: skipped - no nightly Rust with Miri here"
+endif
+ifeq ($(HAVE_MIRI),yes)
+$(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE))): bigendian-%:
+	@cd $(filter %/$*,$(BIGENDIAN_WHOLE)) $(filter $*,$(BIGENDIAN_WHOLE)) && $(BIGENDIAN_MIRI)
+bigendian-taajfs:
+	@cd taajfs && $(BIGENDIAN_MIRI) -- format:: partition:: cache::
+bigendian-fileserver:
+	@cd fileserver && $(BIGENDIAN_MIRI) -- --skip disk::
+bigendian-crypto:
+	@cd crypto && $(BIGENDIAN_MIRI) -- the_standards_examples aes:: scalar25519:: ct::
+else
+$(BIGENDIAN_PARTS):
+	@true
+endif
+
 kernel64-test:
 	cd $(KERNEL64_DIR) && cargo test --lib --target $(HOST_TRIPLE)
 	cd kernel/abi && cargo test
@@ -1115,6 +1163,8 @@ kernel64-test:
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited
 	cd gfx && cargo test
+	cd ttf && cargo test
+	cd image && cargo test --release
 	cd gui && cargo test
 	$(MAKE) libc-test
 
@@ -2587,6 +2637,7 @@ TEST64_PARTS = \
 	aarch64-libmake-test \
 	kernel64-test \
 	coverage \
+	$(BIGENDIAN_PARTS) \
 	unsafe-check \
 	crypto-ct-test \
 	fuzz64-test \

@@ -18,4 +18,9 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "ttf",
 ]
+
+[[package]]
+name = "ttf"
+version = "0.1.0"

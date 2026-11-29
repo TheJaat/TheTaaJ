@@ -67,13 +67,14 @@ impl Bus for Registers {
         // SAFETY: inside the mapping (checked above), a 32-bit register
         // at a multiple of four (every offset in the crate is).
         // Volatile: each read is a question to the controller.
-        unsafe { self.base.add(register).cast::<u32>().read_volatile() }
+        // Little-endian, as every xHCI register is (TheTaaJ K163).
+        u32::from_le(unsafe { self.base.add(register).cast::<u32>().read_volatile() })
     }
 
     fn write(&mut self, register: usize, value: u32) {
         assert!(register + 4 <= self.size, "register {register:#x} is past the controller's");
         // SAFETY: as for `read`.
-        unsafe { self.base.add(register).cast::<u32>().write_volatile(value) }
+        unsafe { self.base.add(register).cast::<u32>().write_volatile(value.to_le()) }
     }
 
     /// With an interrupt: until it fires, or the next tick. The kernel
