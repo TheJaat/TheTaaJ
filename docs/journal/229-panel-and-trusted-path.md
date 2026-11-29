@@ -1,6 +1,6 @@
 # The panel, notifications, and keys the system keeps
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's group C of 2026-11-29: K119 (a panel: a launcher, the windows, a clock; maximise), K126 (notifications, and a window asking for attention), and the first parts of K125 (a trusted path and a screen lock) and K127 (accessibility: keys, high contrast, zoom), written on MaK-WSL.*
+*Journal entry #229 · a step, MaK-WSL/desktop's group C of 2026-11-29: K119 (a panel: a launcher, the windows, a clock; maximise), K126 (notifications, and a window asking for attention), and the first parts of K125 (a trusted path and a screen lock) and K127 (accessibility: keys, high contrast, zoom), written on MaK-WSL.*
 
 ## Why
 

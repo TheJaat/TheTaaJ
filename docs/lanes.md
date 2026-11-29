@@ -265,8 +265,8 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K122 | 3 | PNG and JPEG |
 | K121 | 3 | The first applications |
 | K123 | 3 | virtio-gpu (`devices`' K81, the modern interface it needs, done: entry 180) |
-| K125 | 3 | A trusted path: a window limit per program, after a channel per program (`services`), and the lock's passphrase the user's after K108 (its first part, entry NNN) |
-| K127 | 3 | Accessibility: the screen reader (Era 11's voice), programs' content in high contrast, keys to move and resize (its first part, entry NNN) |
+| K125 | 3 | A trusted path: a window limit per program, after a channel per program (`services`), and the lock's passphrase the user's after K108 (its first part, entry 229) |
+| K127 | 3 | Accessibility: the screen reader (Era 11's voice), programs' content in high contrast, keys to move and resize (its first part, entry 229) |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 

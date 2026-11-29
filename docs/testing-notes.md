@@ -6091,3 +6091,23 @@ make edit64-test
 By hand: `make run64`, `edit notes`; type, Shift and the arrows, Ctrl+Z; `cat` a file with accents in the terminal.
 
 Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
+
+---
+
+## 229 · The panel, notifications, and keys the system keeps
+
+[The entry](journal/229-panel-and-trusted-path.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] menu: start counter, asked of the terminal's shell`, `[shell] the panel asked for counter: "counter &"` |
+| | `[display] notification: hello from the panel`, `[display] window 5 "counter" asks for attention` |
+| | `[display] Ctrl+Alt+Delete: the system's own screen`, `... a passphrase chosen: the screen is locked`, `... unlocked` |
+
+By hand: `make run64`; click "TheTaaJ" in the band; Alt+Tab; `notify hello`; Ctrl+Alt+Delete, L (QEMU's own Ctrl+Alt is taken by its window: use its monitor's `sendkey ctrl-alt-delete`, or a real keyboard on a PC).
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
