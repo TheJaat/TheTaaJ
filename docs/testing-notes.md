@@ -6014,3 +6014,42 @@ Automated: `make libc-test` (in `make kernel64-test`); `boot64-test` and `aarch6
 | `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/format.c` | no output |
 
 Automated: `make libc-test` (in `make kernel64-test`); `tcc64-test`, `libmake64-test` and their AArch64 twins (part of `make test64`).
+
+---
+
+## 224 · The night of 2026-11-29, continued: the network, and what the TCC tests found
+
+[The entry](journal/224-night-2026-11-29c.md)
+
+| Do | You should see |
+|---|---|
+| The network down for a minute while the night test fetches or pushes | `night-test: git ls-remote: the network failed (...) - again in 60 s`, and the night going on |
+| `python3 -c 'import importlib.util as u; s = u.spec_from_file_location("n", "tools/night-test.py"); s.loader.exec_module(u.module_from_spec(s))'` | nothing: no night starts |
+
+Automated: the night test itself (`tools/night-test.py`).
+
+---
+
+## 225 · libc++'s headers kept: LLVM compiled again only for a real change
+
+[The entry](journal/225-cxx-headers-kept.md)
+
+| Do | You should see |
+|---|---|
+| `make cxx64`, `touch libc/include/complex.h`, `make cxx64`, then `find build/cxx/x86_64/include -newer libc/include/complex.h` | nothing |
+
+Automated: the night test (`make test64` builds libc++ and LLVM).
+
+---
+
+## 226 · Group commits: the requests waiting together, on the disk together
+
+[The entry](journal/226-group-commits.md)
+
+| Do | You should see |
+|---|---|
+| `make fsbench64-test` | `fsbench: small files, 1 KiB, 200 of them from 4 threads at once: made and written N us each`, and a column for it in the table |
+| `cd fileserver && cargo run --release --example blocks` | `8 programs at once` rows with 0.5 and 0.2 flushes per file |
+| `cd taajfs && cargo test held` | the group-commit tests pass |
+
+Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`); `fsbench64-test`, `boot64-test` and the rest (part of `make test64`).
