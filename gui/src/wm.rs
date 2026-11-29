@@ -39,6 +39,7 @@ const RESET: u8 = 5;
 const CRASH: u8 = 6;
 const EXISTING: u8 = 7;
 const SIZED: u8 = 8;
+const SHORTCUT: u8 = 9;
 
 const HELLO: u8 = 1;
 const PLACE: u8 = 2;
@@ -50,6 +51,8 @@ const MOVED: u8 = 7;
 const MINIMISE: u8 = 8;
 const RESTORE: u8 = 9;
 const RESIZE: u8 = 10;
+const MENU: u8 = 11;
+const LAUNCH: u8 = 12;
 
 /// From the window server to the window manager.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,11 +79,36 @@ pub enum Report {
     /// No windows, on a screen this big: the server has just started,
     /// or is about to tell a new manager the windows it has - and how
     /// many windows the cascade has placed, so that the next goes where
-    /// it would have (K40's bug 1).
-    Reset { width: u32, height: u32, cascaded: u32 },
+    /// it would have (K40's bug 1), and how many entries the panel's
+    /// menu has (K119).
+    Reset { width: u32, height: u32, cascaded: u32, menu: u8 },
+    /// A key the server keeps for the system (K127): everything the
+    /// pointer does to the windows has a key too.
+    Shortcut(Shortcut),
     /// A test: the manager crashes (the shell's `display crash wm`), to
     /// show that the screen stays and a new manager finds it as it was.
     Crash,
+}
+
+/// The keys the server keeps for the system (K127), and what they ask.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shortcut {
+    /// Alt+Tab: the next window by number gets the focus, on top -
+    /// brought back if it was put away.
+    Cycle,
+    /// The window with the focus maximised, or put back (Alt+F10).
+    Maximise,
+    /// ... put away (Alt+F9).
+    Minimise,
+    /// ... its program asked to close it (Alt+F4).
+    Close,
+    /// The panel's menu opened, or closed (Ctrl+Escape).
+    Menu,
+    /// The menu's entry `n` chosen (a digit, 1 for the first, while it is
+    /// open).
+    Choose(u8),
+    /// The menu closed (Escape, while it is open).
+    Dismiss,
 }
 
 /// From the window manager to the window server.
@@ -108,6 +136,10 @@ pub enum Decision {
     Restore { id: Id },
     /// Its grip was dragged (K40): ask its program for this content size.
     Resize { id: Id, width: u32, height: u32 },
+    /// The panel's menu opens, or closes (K119).
+    Menu { open: bool },
+    /// The menu's entry `entry` was chosen: start that program (K119).
+    Launch { entry: u8 },
 }
 
 /// The window manager's mind: its `Desktop`, and what each report from
@@ -132,10 +164,12 @@ impl Manager {
     pub fn report(&mut self, report: Report) -> Vec<Decision> {
         let mut decisions = Vec::new();
         match report {
-            Report::Reset { width, height, cascaded } => {
+            Report::Reset { width, height, cascaded, menu } => {
                 self.desktop = Desktop::new(width, height);
                 self.desktop.set_cascaded(cascaded);
+                self.desktop.set_menu_entries(usize::from(menu));
             }
+            Report::Shortcut(shortcut) => self.shortcut(shortcut, &mut decisions),
             // The program's to do (it panics); nothing to decide.
             Report::Crash => {}
             Report::Opened { id, width, height, closable, at } => {
@@ -206,9 +240,88 @@ impl Manager {
                 if let Some((id, width, height)) = response.resize {
                     decisions.push(Decision::Resize { id, width, height });
                 }
+                if let Some(id) = response.maximise {
+                    self.maximise(id, &mut decisions);
+                }
+                if let Some(open) = response.menu {
+                    decisions.push(Decision::Menu { open });
+                }
+                if let Some(entry) = response.launch {
+                    decisions.push(Decision::Launch { entry: entry as u8 });
+                }
             }
         }
         decisions
+    }
+
+    /// Maximised, or put back (K119): moved, and its program asked for
+    /// the size.
+    fn maximise(&mut self, id: Id, decisions: &mut Vec<Decision>) {
+        let response = self.desktop.toggle_maximise(id);
+        if let Some((id, x, y)) = response.moved {
+            decisions.push(Decision::Place { id, x, y });
+        }
+        if let Some((id, width, height)) = response.resize {
+            decisions.push(Decision::Resize { id, width, height });
+        }
+    }
+
+    /// A key the server keeps (K127): what the pointer would have done.
+    fn shortcut(&mut self, shortcut: Shortcut, decisions: &mut Vec<Decision>) {
+        let focus = self.desktop.focus();
+        match shortcut {
+            Shortcut::Cycle => {
+                let Some(id) = self.desktop.next_window() else { return };
+                if self.desktop.window(id).is_some_and(|window| window.minimised) {
+                    self.desktop.restore(id);
+                    decisions.push(Decision::Restore { id });
+                } else {
+                    self.desktop.bring_to_top(id);
+                    self.desktop.focus_on(id);
+                }
+                decisions.push(Decision::Raise { id });
+                decisions.push(Decision::Focus { id });
+            }
+            Shortcut::Maximise => {
+                if let Some(id) = focus {
+                    self.maximise(id, decisions);
+                }
+            }
+            Shortcut::Minimise => {
+                if let Some(id) = focus {
+                    let response = self.desktop.minimise(id);
+                    if response.minimised.is_some() {
+                        decisions.push(Decision::Minimise { id });
+                    }
+                    if let Some((_, to)) = response.focus {
+                        decisions.push(Decision::Focus { id: to });
+                    }
+                }
+            }
+            Shortcut::Close => {
+                if let Some(id) = focus.filter(|&id| self.desktop.window(id).is_some_and(|window| window.closable)) {
+                    decisions.push(Decision::Close { id });
+                }
+            }
+            Shortcut::Menu => {
+                let open = !self.desktop.menu_open();
+                if let Some(open) = self.desktop.set_menu(open).menu {
+                    decisions.push(Decision::Menu { open });
+                }
+            }
+            Shortcut::Choose(n) => {
+                if self.desktop.menu_open() && self.desktop.menu().any(|(entry, _)| entry == usize::from(n)) {
+                    self.desktop.set_menu(false);
+                    decisions.push(Decision::Menu { open: false });
+                    decisions.push(Decision::Launch { entry: n });
+                }
+            }
+            Shortcut::Dismiss => {
+                if self.desktop.set_menu(false).menu.is_some() {
+                    decisions.push(Decision::Menu { open: false });
+                }
+            }
+        }
     }
 
     /// Every window's number and frame's corner, bottom first.
@@ -288,7 +401,19 @@ impl Report {
             Report::Closed { id } => writer.byte(CLOSED).u32(id),
             Report::Focused { id } => writer.byte(FOCUSED).u32(id),
             Report::Pointer { x, y, buttons } => writer.byte(POINTER).i32(x).i32(y).byte(buttons),
-            Report::Reset { width, height, cascaded } => writer.byte(RESET).u32(width).u32(height).u32(cascaded),
+            Report::Reset { width, height, cascaded, menu } => writer.byte(RESET).u32(width).u32(height).u32(cascaded).byte(menu),
+            Report::Shortcut(shortcut) => {
+                let (kind, n) = match shortcut {
+                    Shortcut::Cycle => (1, 0),
+                    Shortcut::Maximise => (2, 0),
+                    Shortcut::Minimise => (3, 0),
+                    Shortcut::Close => (4, 0),
+                    Shortcut::Menu => (5, 0),
+                    Shortcut::Choose(n) => (6, n),
+                    Shortcut::Dismiss => (7, 0),
+                };
+                writer.byte(SHORTCUT).byte(kind).byte(n)
+            }
             Report::Crash => writer.byte(CRASH),
         };
         writer.length
@@ -315,7 +440,20 @@ impl Report {
             CLOSED => Report::Closed { id: reader.u32()? },
             FOCUSED => Report::Focused { id: reader.u32()? },
             POINTER => Report::Pointer { x: reader.i32()?, y: reader.i32()?, buttons: reader.byte()? },
-            RESET => Report::Reset { width: reader.u32()?, height: reader.u32()?, cascaded: reader.u32()? },
+            RESET => Report::Reset { width: reader.u32()?, height: reader.u32()?, cascaded: reader.u32()?, menu: reader.byte()? },
+            SHORTCUT => {
+                let (kind, n) = (reader.byte()?, reader.byte()?);
+                Report::Shortcut(match (kind, n) {
+                    (1, 0) => Shortcut::Cycle,
+                    (2, 0) => Shortcut::Maximise,
+                    (3, 0) => Shortcut::Minimise,
+                    (4, 0) => Shortcut::Close,
+                    (5, 0) => Shortcut::Menu,
+                    (6, n) => Shortcut::Choose(n),
+                    (7, 0) => Shortcut::Dismiss,
+                    _ => return None,
+                })
+            }
             CRASH => Report::Crash,
             _ => return None,
         };
@@ -338,6 +476,8 @@ impl Decision {
             Decision::Minimise { id } => writer.byte(MINIMISE).u32(id),
             Decision::Restore { id } => writer.byte(RESTORE).u32(id),
             Decision::Resize { id, width, height } => writer.byte(RESIZE).u32(id).u32(width).u32(height),
+            Decision::Menu { open } => writer.byte(MENU).byte(u8::from(open)),
+            Decision::Launch { entry } => writer.byte(LAUNCH).byte(entry),
         };
         writer.length
     }
@@ -355,6 +495,12 @@ impl Decision {
             MINIMISE => Decision::Minimise { id: reader.u32()? },
             RESTORE => Decision::Restore { id: reader.u32()? },
             RESIZE => Decision::Resize { id: reader.u32()?, width: reader.u32()?, height: reader.u32()? },
+            MENU => match reader.byte()? {
+                0 => Decision::Menu { open: false },
+                1 => Decision::Menu { open: true },
+                _ => return None,
+            },
+            LAUNCH => Decision::Launch { entry: reader.byte()? },
             _ => return None,
         };
         reader.end(decision)
@@ -388,7 +534,14 @@ mod tests {
             Report::Closed { id: 2 },
             Report::Focused { id: 4 },
             Report::Pointer { x: 600, y: -3, buttons: 5 },
-            Report::Reset { width: 1024, height: 768, cascaded: 0 },
+            Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2 },
+            Report::Shortcut(Shortcut::Cycle),
+            Report::Shortcut(Shortcut::Maximise),
+            Report::Shortcut(Shortcut::Minimise),
+            Report::Shortcut(Shortcut::Close),
+            Report::Shortcut(Shortcut::Menu),
+            Report::Shortcut(Shortcut::Choose(3)),
+            Report::Shortcut(Shortcut::Dismiss),
             Report::Crash,
         ] {
             assert_eq!(report_again(report), Some(report));
@@ -408,6 +561,9 @@ mod tests {
             Decision::Minimise { id: 2 },
             Decision::Restore { id: 2 },
             Decision::Resize { id: 2, width: 300, height: 150 },
+            Decision::Menu { open: true },
+            Decision::Menu { open: false },
+            Decision::Launch { entry: 1 },
         ] {
             assert_eq!(decision_again(decision), Some(decision));
         }
@@ -415,7 +571,8 @@ mod tests {
 
     fn screen() -> Manager {
         let mut manager = Manager::new();
-        assert!(manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0 }).is_empty());
+        // Two entries in the menu: terminal and counter, say.
+        assert!(manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2 }).is_empty());
         manager
     }
 
@@ -464,9 +621,9 @@ mod tests {
         manager.report(Report::Opened { id: 1, width: 984, height: 632, closable: false, at: Some((19, 80)) });
         manager.report(Report::Opened { id: 2, width: 240, height: 110, closable: true, at: None });
         // counter's minimise box.
-        let decisions = manager.report(Report::Pointer { x: 412, y: 162, buttons: 1 });
+        let decisions = manager.report(Report::Pointer { x: 394, y: 162, buttons: 1 });
         assert_eq!(decisions, vec![Decision::Minimise { id: 2 }, Decision::Focus { id: 1 }]);
-        manager.report(Report::Pointer { x: 412, y: 162, buttons: 0 });
+        manager.report(Report::Pointer { x: 394, y: 162, buttons: 0 });
         // Its task bar button.
         let decisions = manager.report(Report::Pointer { x: 585, y: 32, buttons: 1 });
         assert_eq!(decisions, vec![Decision::Restore { id: 2 }, Decision::Focus { id: 2 }]);
@@ -491,7 +648,7 @@ mod tests {
         let mut manager = Manager::new();
         // The server had placed one window by the cascade, at (200, 150):
         // the next goes one step on, as the server shows it.
-        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 1 });
+        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 1, menu: 2 });
         let decisions = manager.report(Report::Opened { id: 3, width: 780, height: 412, closable: true, at: None });
         assert_eq!(decisions[0], Decision::Place { id: 3, x: 232, y: 182 });
     }
@@ -519,7 +676,7 @@ mod tests {
         assert_eq!(manager.desktop().focus(), Some(1));
         assert_eq!(manager.desktop().window(1).unwrap().frame().x, 519);
         // A reset forgets them.
-        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0 });
+        manager.report(Report::Reset { width: 1024, height: 768, cascaded: 0, menu: 2 });
         assert_eq!(manager.desktop().stack().count(), 0);
     }
 
@@ -529,12 +686,97 @@ mod tests {
         assert_eq!(Report::decode(&[99]), None);
         // Cut short, or with bytes over.
         assert_eq!(Report::decode(&[CLOSED, 1, 0]), None);
-        assert_eq!(Report::decode(&[RESET, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(Report::decode(&[RESET, 0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 2, 0]), None);
         assert_eq!(Decision::decode(&[PLACE, 1, 0, 0, 0]), None);
         // Opened's "where" is 0 or 1.
         let mut out = [0u8; MESSAGE_MAX];
         let length = Report::Opened { id: 1, width: 2, height: 3, closable: true, at: None }.encode(&mut out);
         out[length - 1] = 2;
         assert_eq!(Report::decode(&out[..length]), None);
+    }
+
+    // ---- K119, K127: maximise, the menu, the keys -----------------------
+
+    fn terminal_and_counter() -> Manager {
+        let mut manager = screen();
+        manager.report(Report::Opened { id: 1, width: 984, height: 632, closable: false, at: Some((19, 57)) });
+        manager.report(Report::Opened { id: 2, width: 240, height: 110, closable: true, at: None });
+        manager
+    }
+
+    #[test]
+    fn the_maximise_box_moves_and_sizes_and_a_second_press_puts_back() {
+        let mut manager = terminal_and_counter();
+        // counter's maximise box at (405, 155).
+        let decisions = manager.report(Report::Pointer { x: 412, y: 162, buttons: 1 });
+        // Below the panel (48 rows), the whole width: 1022 x 696.
+        assert_eq!(decisions, vec![Decision::Place { id: 2, x: 0, y: 48 }, Decision::Resize { id: 2, width: 1022, height: 696 }]);
+        manager.report(Report::Pointer { x: 412, y: 162, buttons: 0 });
+        manager.report(Report::Sized { id: 2, width: 1022, height: 696 });
+        // Its box is now at the right end of the screen's width.
+        let box_now = manager.desktop().window(2).unwrap().maximise_box().unwrap();
+        let decisions = manager.report(Report::Pointer { x: box_now.x + 3, y: box_now.y + 3, buttons: 1 });
+        assert_eq!(decisions, vec![Decision::Place { id: 2, x: 200, y: 150 }, Decision::Resize { id: 2, width: 240, height: 110 }]);
+        // By key, the window with the focus.
+        manager.report(Report::Pointer { x: 0, y: 0, buttons: 0 });
+        let decisions = manager.report(Report::Shortcut(Shortcut::Maximise));
+        assert_eq!(decisions[0], Decision::Place { id: 2, x: 0, y: 48 });
+    }
+
+    #[test]
+    fn the_menu_opens_under_the_name_and_an_entry_is_launched() {
+        let mut manager = terminal_and_counter();
+        // The system's name, at the band's left end.
+        assert_eq!(manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 }), vec![Decision::Menu { open: true }]);
+        manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
+        // Its second entry: 28 high each, from the panel's foot.
+        assert_eq!(manager.report(Report::Pointer { x: 40, y: 48 + 28 + 10, buttons: 1 }), vec![Decision::Menu { open: false }, Decision::Launch { entry: 1 }]);
+        manager.report(Report::Pointer { x: 40, y: 86, buttons: 0 });
+        // Open again, a press elsewhere only closes it - nothing raised.
+        manager.report(Report::Pointer { x: 40, y: 30, buttons: 1 });
+        manager.report(Report::Pointer { x: 40, y: 30, buttons: 0 });
+        assert_eq!(manager.report(Report::Pointer { x: 600, y: 400, buttons: 1 }), vec![Decision::Menu { open: false }]);
+        // By key: Ctrl+Escape, a digit; Escape closes; a digit with the
+        // menu closed, or past its entries, does nothing.
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Menu)), vec![Decision::Menu { open: true }]);
+        assert!(manager.report(Report::Shortcut(Shortcut::Choose(5))).is_empty());
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Choose(0))), vec![Decision::Menu { open: false }, Decision::Launch { entry: 0 }]);
+        assert!(manager.report(Report::Shortcut(Shortcut::Choose(0))).is_empty());
+        manager.report(Report::Shortcut(Shortcut::Menu));
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Dismiss)), vec![Decision::Menu { open: false }]);
+        assert!(manager.report(Report::Shortcut(Shortcut::Dismiss)).is_empty());
+        // Ctrl+Escape twice: opened, closed.
+        manager.report(Report::Shortcut(Shortcut::Menu));
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Menu)), vec![Decision::Menu { open: false }]);
+    }
+
+    #[test]
+    fn keys_cycle_the_focus_put_away_and_close() {
+        let mut manager = terminal_and_counter();
+        // counter (2) has the focus: Alt+Tab goes round to 1, then 2.
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Cycle)), vec![Decision::Raise { id: 1 }, Decision::Focus { id: 1 }]);
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Cycle)), vec![Decision::Raise { id: 2 }, Decision::Focus { id: 2 }]);
+        // Put away by key, and brought back by Alt+Tab.
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Minimise)), vec![Decision::Minimise { id: 2 }, Decision::Focus { id: 1 }]);
+        assert_eq!(
+            manager.report(Report::Shortcut(Shortcut::Cycle)),
+            vec![Decision::Restore { id: 2 }, Decision::Raise { id: 2 }, Decision::Focus { id: 2 }]
+        );
+        // Alt+F4: counter may be closed; the terminal may not.
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Close)), vec![Decision::Close { id: 2 }]);
+        manager.report(Report::Closed { id: 2 });
+        assert!(manager.report(Report::Shortcut(Shortcut::Close)).is_empty());
+        // No windows at all: nothing to cycle to, maximise or put away.
+        let mut empty = screen();
+        for shortcut in [Shortcut::Cycle, Shortcut::Maximise, Shortcut::Minimise, Shortcut::Close] {
+            assert!(empty.report(Report::Shortcut(shortcut)).is_empty(), "{shortcut:?}");
+        }
+    }
+
+    #[test]
+    fn broken_shortcuts_and_menus_are_refused() {
+        assert_eq!(Report::decode(&[SHORTCUT, 9, 0]), None);
+        assert_eq!(Report::decode(&[SHORTCUT, 1, 4]), None, "Cycle takes no number");
+        assert_eq!(Decision::decode(&[MENU, 2]), None);
     }
 }

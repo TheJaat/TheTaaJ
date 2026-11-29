@@ -73,12 +73,15 @@ impl<D: BlockDevice> DiskStore<D> {
     /// The volume is made one whose files carry change stamps and
     /// times (version 6, `Volume::allow_times`; stamps came with
     /// version 4), so that `make` can tell what changed last and `ls -l`
-    /// when. If that cannot be written the volume is used as it is: the
-    /// disk is then refusing writes anyway, and a cut partway leaves it
-    /// as safe to use as before (see `raise_version`).
+    /// when - and one that keeps its free map on the disk (version 7,
+    /// `Volume::allow_free_map`, J73), so that the next mount reads the
+    /// map, not the whole tree. If that cannot be written the volume is
+    /// used as it is: the disk is then refusing writes anyway, and a cut
+    /// partway leaves it as safe to use as before (see `raise_version`).
     pub fn mount(device: D) -> Result<DiskStore<D>, Error> {
         let mut volume = Volume::mount(device)?;
         let _ = volume.allow_times();
+        let _ = volume.allow_free_map();
         Ok(DiskStore { volume })
     }
 
@@ -199,6 +202,14 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn remove(&mut self, name: &str) -> Result<(), Status> {
         self.volume.delete(check(name)?).map_err(status)
+    }
+
+    fn hold(&mut self) {
+        self.volume.hold();
+    }
+
+    fn commit_held(&mut self) -> Result<(), Status> {
+        self.volume.commit_held().map_err(status)
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
@@ -452,5 +463,68 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn requests_answered_while_holding_reach_the_disk_in_one_commit() {
+        // What the request loop does with the requests already waiting
+        // (J71): each served on the tree the one before it left, none on
+        // the disk until commit_held, then all of them at once.
+        let mut s = fresh();
+        s.write("log", 0, b"one\n").unwrap();
+        let before = s.stamp("log").unwrap();
+        let mut message = [0u8; MESSAGE_MAX];
+        let mut reply = [0u8; MESSAGE_MAX];
+        let mut call = |s: &mut DiskStore<MemDevice>, request: Request| {
+            let n = request.encode(&mut message).unwrap();
+            let length = serve(s, Access::ReadWrite, &message[..n], &mut reply);
+            (Status::from_u8(reply[0]), reply[1..length].to_vec())
+        };
+        s.hold();
+        assert_eq!(call(&mut s, Request { op: protocol::WRITE, name: "log", number: APPEND, data: b"two\n" }).0, Status::Ok);
+        assert_eq!(call(&mut s, Request { op: protocol::WRITE, name: "new", number: 0, data: b"made" }).0, Status::Ok);
+        assert_eq!(call(&mut s, Request::new(READ, "log", 0)), (Status::Ok, b"one\ntwo\n".to_vec()), "it reads what the one before wrote");
+        assert_eq!(call(&mut s, Request::new(READ, "kiwi", 0)).0, Status::NotFound, "a refusal changes nothing");
+        assert_eq!(call(&mut s, Request::new(protocol::REMOVE, "new", 0)).0, Status::Ok);
+        s.commit_held().unwrap();
+        // One commit: one stamp more, whatever it carried.
+        assert_eq!(s.stamp("log").unwrap(), before + 1);
+        let mut s = remount(s);
+        assert_eq!(contents(&mut s, "log"), b"one\ntwo\n");
+        assert_eq!(s.stat("new"), Err(Status::NotFound));
+    }
+
+    #[test]
+    fn a_held_commit_that_fails_is_a_disk_error_and_changes_nothing() {
+        // The power goes after every possible number of writes: while
+        // the held request writes, or at the commit. A request that
+        // succeeded, in a commit that did not, leaves nothing on the
+        // disk, and the store reads as the disk is at once.
+        let mut base = fresh();
+        base.write("log", 0, b"one\n").unwrap();
+        let base = base.into_device();
+        let mut commit_failed = 0;
+        for allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(allowed) };
+            let mut s = DiskStore::mount(device).unwrap();
+            s.hold();
+            let written = s.write("log", APPEND, b"two\n").is_ok();
+            let committed = s.commit_held();
+            if written && committed.is_ok() {
+                let mut s = remount(s);
+                assert_eq!(contents(&mut s, "log"), b"one\ntwo\n");
+                break;
+            }
+            if written {
+                assert_eq!(committed, Err(Status::DiskError));
+                commit_failed += 1;
+            }
+            assert_eq!(contents(&mut s, "log"), b"one\n", "after {allowed} writes");
+            let mut device = s.into_device();
+            device.writes_left = None;
+            let mut s = DiskStore::mount(device).unwrap();
+            assert_eq!(contents(&mut s, "log"), b"one\n", "after {allowed} writes, mounted again");
+        }
+        assert!(commit_failed > 0, "no cut came at the commit");
     }
 }

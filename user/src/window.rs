@@ -82,6 +82,18 @@ pub struct Window {
     resized: Cell<Option<Handle>>,
 }
 
+/// A notification (K126): `text` shown by the window server for a while,
+/// at the screen's top right - from any program that may open windows,
+/// with one or not.
+pub fn notify(text: &str) -> Result<(), WindowError> {
+    let mut message = [0u8; 1 + gui::protocol::NOTICE_MAX];
+    let length = gui::protocol::Notice { text }.encode(&mut message).ok_or(WindowError::Invalid)?;
+    let server = crate::services().ok_or(WindowError::NoServer)?.lookup("windows").map_err(|_| WindowError::NoServer)?;
+    let sent = crate::send(server, &message[..length], &[]);
+    let _ = crate::close(server);
+    sent.map_err(|_| WindowError::NoServer)
+}
+
 impl Window {
     /// Opens a window whose content is `width` x `height` pixels, with
     /// `title`; waits for the server's answer.
@@ -305,6 +317,31 @@ impl Window {
         }
         let _ = crate::close(memory);
         &out[..n]
+    }
+
+    /// Asks for the user's attention (K126): the window's task bar button
+    /// is marked until the window has the focus - which it does not take.
+    pub fn attention(&self) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Attention.encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// One of the user's settings (K121's `settings`): `kind` is the
+    /// display's message for it (`abi::display::ACCEL`...), `value` its
+    /// value.
+    pub fn setting(&self, kind: u8, value: u8) {
+        let mut message = [0u8; 4];
+        if let Some(n) = (Request::Setting { kind, value }).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// Whether an event comes before tick `at`: waits until one does, or
+    /// until then (a program with something to do at a time).
+    pub fn event_by(&self, at: u64) -> bool {
+        matches!(crate::object_wait_until(&[self.channel], at), Ok(Some(_)))
     }
 
     /// Waits for the next event about the window. `Err(PeerClosed)`:

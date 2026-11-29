@@ -1,0 +1,8 @@
+[package]
+name = "ttf"
+version = "0.1.0"
+edition = "2021"
+description = "TrueType fonts: tables read, outlines followed, glyphs rasterised with exact coverage - with no machine in it (K117)"
+publish = false
+
+[dependencies]

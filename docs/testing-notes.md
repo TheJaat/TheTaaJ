@@ -6014,3 +6014,132 @@ Automated: `make libc-test` (in `make kernel64-test`); `boot64-test` and `aarch6
 | `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/format.c` | no output |
 
 Automated: `make libc-test` (in `make kernel64-test`); `tcc64-test`, `libmake64-test` and their AArch64 twins (part of `make test64`).
+
+---
+
+## 224 · The night of 2026-11-29, continued: the network, and what the TCC tests found
+
+[The entry](journal/224-night-2026-11-29c.md)
+
+| Do | You should see |
+|---|---|
+| The network down for a minute while the night test fetches or pushes | `night-test: git ls-remote: the network failed (...) - again in 60 s`, and the night going on |
+| `python3 -c 'import importlib.util as u; s = u.spec_from_file_location("n", "tools/night-test.py"); s.loader.exec_module(u.module_from_spec(s))'` | nothing: no night starts |
+
+Automated: the night test itself (`tools/night-test.py`).
+
+---
+
+## 225 · libc++'s headers kept: LLVM compiled again only for a real change
+
+[The entry](journal/225-cxx-headers-kept.md)
+
+| Do | You should see |
+|---|---|
+| `make cxx64`, `touch libc/include/complex.h`, `make cxx64`, then `find build/cxx/x86_64/include -newer libc/include/complex.h` | nothing |
+
+Automated: the night test (`make test64` builds libc++ and LLVM).
+
+---
+
+## 226 · Group commits: the requests waiting together, on the disk together
+
+[The entry](journal/226-group-commits.md)
+
+| Do | You should see |
+|---|---|
+| `make fsbench64-test` | `fsbench: small files, 1 KiB, 200 of them from 4 threads at once: made and written N us each`, and a column for it in the table |
+| `cd fileserver && cargo run --release --example blocks` | `8 programs at once` rows with 0.5 and 0.2 flushes per file |
+| `cd taajfs && cargo test held` | the group-commit tests pass |
+
+Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`); `fsbench64-test`, `boot64-test` and the rest (part of `make test64`).
+
+---
+
+## 227 · A faster pointer, and the screen at its own size
+
+[The entry](journal/227-pointer-and-screen.md)
+
+```
+make screen64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/screen64.log` | `[display] pointer acceleration 2`, then the last click `left button at (819, 527)` |
+| `build/screen64.log.big` | `framebuffer    2560x1600`, `[display] a screen of many pixels: the desktop is 1280x800, each of its pixels 2x2` |
+
+By hand: `make run64`, then `display accel 3` and move the mouse fast; `display accel 0` for one pixel a count. A big screen: `make run64 RUN_SCREEN=2560x1600` (new: QEMU's screen says it is that size) - everything twice as big, and sharp; `RUN_SCREEN=1920x1080` is taken as it is.
+
+Automated: `make screen64-test`, `make test64`
+
+---
+
+## 228 · The editor grows up, and text beyond ASCII
+
+[The entry](journal/228-editor-and-text.md)
+
+```
+make edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/edit64.log` | `[edit] copied 26 bytes`, `[edit] undone: cursor at line 2, column 1`, `[edit] found: cursor at line 3, column 6`, `[edit] cut 10 bytes`, `[edit] saved utf8: 65 bytes, 3 lines` |
+| | `[term] characters beyond ASCII: DejaVu Sans Mono, then DejaVu Sans, 19 pixels per em` |
+
+By hand: `make run64`, `edit notes`; type, Shift and the arrows, Ctrl+Z; `cat` a file with accents in the terminal.
+
+Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
+
+---
+
+## 229 · The panel, notifications, and keys the system keeps
+
+[The entry](journal/229-panel-and-trusted-path.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] menu: start counter, asked of the terminal's shell`, `[shell] the panel asked for counter: "counter &"` |
+| | `[display] notification: hello from the panel`, `[display] window 5 "counter" asks for attention` |
+| | `[display] Ctrl+Alt+Delete: the system's own screen`, `... a passphrase chosen: the screen is locked`, `... unlocked` |
+
+By hand: `make run64`; click "TheTaaJ" in the band; Alt+Tab; `notify hello`; Ctrl+Alt+Delete, L (QEMU's own Ctrl+Alt is taken by its window: use its monitor's `sendkey ctrl-alt-delete`, or a real keyboard on a PC).
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 230 · TaajFS version 7: the free map on the disk, and hashed directories
+
+[The entry](journal/230-taajfs-7.md)
+
+| Do | You should see |
+|---|---|
+| `cd fileserver && cargo run --release --example blocks` | `Mounting ... 3` blocks read; a new name in a directory of 2000: about 6 blocks written |
+| `make boot64-test`, then `tfstool dump build/serial64.log.disk` | `format version 7`, `free map: index at block N, 0 chunks` |
+| `make fsbench64-test` | the mount of a full volume in about 2 ms under KVM |
+
+Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`), `make tfscheck`; the boot tests and `fsbench64-test` (part of `make test64`).
+
+---
+
+## 231 · A toolkit, pictures, and the first applications
+
+[The entry](journal/231-toolkit-and-applications.md)
+
+```
+make edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/edit64.log` | `[calc] 12+3*4 = 24`, `[view] pic.jpg: 37x29, shown at 37x29`, `[fileman] removed pics/pic.jpg`, `[display] a window asked for a setting: 15 0` |
+
+By hand: `make run64`, click "TheTaaJ" in the band, choose calc, fileman or settings; `view` a picture copied in with `tfstool put`.
+
+Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
