@@ -1,6 +1,6 @@
 # What tcc can compile: time.c's lock, clib's complex numbers
 
-*Journal entry #NNN · a fix for the TCC test (the `libc` lane, run from TheJat-WSL). Written by day, with quick checks only. No item.*
+*Journal entry #222 · a fix for the TCC test (the `libc` lane, run from TheJat-WSL). Written by day, with quick checks only. No item.*
 
 ## Why
 

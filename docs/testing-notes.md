@@ -5987,3 +5987,16 @@ Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
 | `sh -c 'echo "${NOPE-\'}"'` | `\'` |
 
 Automated: `make libc-test` (in `make kernel64-test`); `boot64-test`, `aarch64-keys-test` and `make64-test` (all part of `make test64`).
+
+---
+
+## 222 · What tcc can compile: time.c's lock, clib's complex numbers
+
+[The entry](journal/222-tcc-compat.md)
+
+| Do | You should see |
+|---|---|
+| `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/time.c` | no output |
+| `make libc-test` | `time: ... all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `boot64-test` and `aarch64-keys-test` (part of `make test64`).
