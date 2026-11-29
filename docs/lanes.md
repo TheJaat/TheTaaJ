@@ -291,8 +291,6 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| J71 | 1 | Group commits (covers E4) |
-| E4 | 1 | Done by J71 |
 | J73 | 1 | Version 7: the free map on disk |
 | J72 | 1 | Version 7: hashed directories |
 | J74 | 1 | Version 7: checksums |
