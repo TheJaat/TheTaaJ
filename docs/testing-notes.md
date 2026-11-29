@@ -5173,3 +5173,298 @@ Automated: `make profile64-test` (part of `make test64`).
 | `cont`, then `quit` | It goes on past it; then it ends |
 
 Automated: `make debug64-test` (part of `make test64`).
+
+---
+
+## 171 · Every device handed out the same way
+
+[The entry](journal/171-devices-alike.md)
+
+```
+make boot64-test ahci64-test nvme64-test usb64-test e1000-64-test aarch64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `[pci] N of N functions handed to init` | every function on the bus, each with a device handle |
+| `[ahci] ... (BAR 5), 132 KiB DMA ..., MSI` | the driver's own choice of BAR and interrupt |
+| `[nvme] ... +0x2000 (BAR 0) ... MSI-X` | the BAR short of the MSI-X table |
+| `[virtio] 0xa003e00: interrupt 79 set up for its driver` | on AArch64, the line set up when blk asks |
+
+Automated: `make test64`
+
+---
+
+## 172 · Bus mastering tied to a handle
+
+[The entry](journal/172-bus-master.md)
+
+```
+make kill64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/kill64.log.blk` | `bus mastering off - its driver's last handle for it closed` after each `[init] blk ended with code -1000`, and `bus mastering on, for its driver` before each new `[blk] ... virtio disk at` |
+
+Automated: `make kill64-test`, `make test64`
+
+---
+
+## 173 · Whose handles: `ps` shows them, and the boot tests print both tables
+
+[The entry](journal/173-ps-handles.md)
+
+```
+make aarch64-keys-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/keys.log`, after `ps` | a HANDLES column, a count for each process |
+| `build/aarch64/keys.log.out`, if the totals differ | `the first ps:` and `the last ps:`, each table whole |
+
+Automated: `make test64`
+
+---
+
+## 174 · The kill test's deaths at fixed places again
+
+[The entry](journal/174-kill-points.md)
+
+```
+make kill64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/kill64.log.blk` (and `.ahci`, `.nvme`, `.usb`) | `dying mid-write, as asked: 4 of 8 sectors from sector 0 written`, and the same from sector 8 |
+
+By hand, in `make run64` with a disk: `disk crash at 0`, then `with files killcheck write x 3` - the driver dies in the first commit's write to sector 0, init restarts it, and killcheck tries that file again and has all three acked.
+
+Automated: `make kill64-test`, `make test64`
+
+---
+
+## 175 · The terminal, a program of its own
+
+[The entry](journal/175-display-split.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `[term] console 81x31, in window 1` |
+| | after `display stall 6`: `[term] the display was replaced: 31 lines shown again in window 1` |
+| | after `display crash terminal`: `[term] asked to crash`, `[init] term ended with code -2 - restarting it`, `[term] the text on the screen was kept: 30 lines shown again` |
+
+By hand, in `make run64`: type `display crash terminal` - the terminal's window goes for a moment and comes back with the same text, and the prompt takes keys again.
+
+Automated: `make boot64-test`, `make gui64-test`, `make test64`
+
+---
+
+## 176 · The terminal's own channel, and its size
+
+[The entry](journal/176-terminal-channel.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | after `stty size`: `31 81` (1024x768) |
+| `build/aarch64/keys.log` | after `stty size`: `24 80` |
+
+By hand, in `make run64`: `stty size`.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 177 · Keys held, not dropped
+
+[The entry](journal/177-held-keys.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `[display] asked not to listen: reading nothing for 300 ticks`, `[display] listening again`, then `abcdefghijklmnopqrstuvwxyzabcd` on a line of its own |
+| | no `keys dropped` |
+
+By hand, in `make run64`: `display deaf 5`, and type a long line at once - it shows up whole when the 5 s are over.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 178 · Copy and paste
+
+[The entry](journal/178-clipboard.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[counter] copied "clicks: 2"`, `[display] copied 9 bytes from window 2 "counter"`, `[display] pasted 9 bytes into window 1`, `[shell] line: "echo clicks: 2"` |
+| | `[term] copied 7 bytes`, `[shell] line: "echo Welcome"` |
+
+By hand, in `make run64`: drag across text in the terminal, Ctrl+Shift+C; type `echo ` and Ctrl+Shift+V, Enter.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 179 · Channels counted while the log is being written
+
+[The entry](journal/179-ps-log-write.md)
+
+```
+make aarch64-keys-test
+```
+
+| Look for | You should see |
+|---|---|
+| its output | nothing about channels - or, now and then, `check-boot: the channels differ by a log write on its way at ...` |
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 180 · virtio's modern interface
+
+[The entry](journal/180-virtio-modern.md)
+
+```
+make virtio-modern64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/modern64.log` | `[blk] virtio disk at ..., the modern interface: ...` and `[nic] virtio network card at ..., the modern interface: ...` |
+| `build/aarch64/modern.log` | the same, at `0x...` places |
+
+By hand, with `make run64`'s QEMU line: `-device virtio-blk-pci,disable-legacy=on,...`.
+
+Automated: `make virtio-modern64-test`, `make test64`
+
+---
+
+## 181 · Waking a thread on another CPU under KVM: measured, not fixed
+
+[The entry](journal/181-kvm-wake.md)
+
+```
+make schedbench64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/schedbench64.log.2.text` | `schedbench: wake median N us, ...` - on MaK-WSL tonight, 21 to 39 |
+
+Automated: `make schedbench64-test`
+
+---
+
+## 182 · The night of 2026-11-29
+
+[The entry](journal/182-night-2026-11-29.md)
+
+| Do | You should see |
+|---|---|
+| The night's report, `~/.cache/taaj-night/reports/` | each branch tested with the TheKernel commit its tree points at |
+
+Automated: the night test itself (`tools/night-test.py`).
+
+---
+
+## 183 · The seventh night: five branches merged, and logd's writes caught by a leak check
+
+[The entry](journal/183-night-7.md)
+
+| Do | You should see |
+|---|---|
+| `ps`, then programs that end, then `ps` | The same processes, threads and channels, with logd writing the log meanwhile |
+
+Automated: `aarch64-keys-test`, `boot64-test` (part of `make test64`).
+
+---
+
+## 184 · A gdb stub: gdb debugging the kernel through a serial line
+
+[The entry](journal/184-gdb-stub.md)
+
+| Do | You should see |
+|---|---|
+| `make gdb64-test` | `gdb64-test passed`; gdb's session in `build/gdb64.log.gdb` |
+| A `gdb-stub` kernel in QEMU with `-serial tcp:127.0.0.1:1234,server=on,wait=off` as the second serial port; `gdb kernel64 -ex 'target remote :1234'` | Stopped in `wait_at_boot`; `bt`, `break`, `continue`, `detach` |
+
+Automated: `make gdb64-test` (part of `make test64`).
+
+---
+
+## 185 · SMEP, SMAP and PAN: the kernel cannot run or touch a program's memory by mistake
+
+[The entry](journal/185-smep-smap-pan.md)
+
+| Do | You should see |
+|---|---|
+| `make run64` on a CPU with SMEP and SMAP (QEMU `-cpu max`; an Intel CPU from Broadwell, 2014, or an AMD one from Zen, 2017, on) | `[memory] SMEP and SMAP on: ...` |
+| `make fault64-smep-test fault64-smap-test` | `fault-smep: ok (kernel instruction fetch at 0x1000000000: protection violation)`, and `fault-smap`'s read |
+
+Automated: `make protect64-test`, `make fault64-smep-test`, `make fault64-smap-test` (all part of `make test64`).
+
+---
+
+## 186 · The IPC benchmark: what a message costs, and where the time goes on two CPUs
+
+[The entry](journal/186-ipc-benchmark.md)
+
+| Do | You should see |
+|---|---|
+| `with programs ipcbench all`, with `ipcbench` put on the disk (`tfstool put DISK ipcbench user/target/x86_64-unknown-none/release/ipcbench`) | Four measurements and `done in ... ms` |
+| `make ipcbench64-test` | The table, for 1 and 2 CPUs, a PC and AArch64 |
+
+Automated: `make ipcbench64-test` (part of `make test64`).
+
+---
+
+## 187 · Programs in /bin
+
+[The entry](journal/187-bin.md)
+
+Start TheTaaJ:
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `ls /` | `bin/` among the directories, and no programs |
+| `ls /bin` | `cat`, `ls`, `edit`, `tcc`, `chello`, `sh` and the rest |
+| `ls` and `chello` | they run as before: found in `/bin` |
+
+On a disk from before this change, the first `make run64` moves the programs. Your own files in the root stay.
+
+The same on AArch64 with `make run-aarch64`.
+
+Automated: `make boot64-test`, and `make test64`.
+
+## Taken over by TheJat-WSL (2026-11-28)
+
+TheJat-VM became unavailable, and the user moved its lanes to TheJat-WSL. TheJat-WSL/files took this branch as it was - written, its quick checks run, "untested: test64 waits for the night" - and:
+
+- **merged in the queue of the day** (`night-7`, K198, K84, K60, and main with them: entries 141 to 175), so that it merges after them at night. The one conflict was the boot test's expectations in the `Makefile`: the root's count stays 4 (the programs those branches added - `log`, `top`, `trace`, `profile`, `debug` - go in `/bin` like the rest), the root has `var/` too (K136's log), so **6 directories**, and the shell's names include `trace trace.symbols` (K139, K140);
+- **`taaj::start`** (K60's, which `debug` and `ipcbench` start programs with) now looks for `/NAME`, then `/bin/NAME`, as the shell and libc do: `debug forever` found no `/forever` any more;
+- **checked:** `boot64-test`, `boot64-uefi-test`, `aarch64-keys-test`, `debug64-test`, `log64-test`, `kill64-test`, `crash64-test`, `top64-test`, `tcc64-test`, `aarch64-tcc-test`, `stick64-test`, `ipcbench64-test` - every part that reads programs from a disk. The full `make test64` is for the night.
+
+`j66-proc` (J66, `/proc`), TheJat-VM's next, stands on this branch; it is TheJat-WSL/files' next too.

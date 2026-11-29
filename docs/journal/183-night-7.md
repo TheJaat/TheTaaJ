@@ -1,6 +1,6 @@
 # The seventh night: five branches merged, and logd's writes caught by a leak check
 
-*Journal entry #NNN · the night of 2026-11-28, on TheJat-WSL, written by TheJat-WSL/ci. The user asked for the queue only, with no race-hunt rounds. All five branches passed and were merged under the user's standing yes (rule 2), one on the runner's retry. As agreed after night 6, its first failure was read before anything else: it was a race between the system log's writes and a boot test's leak check, and this entry fixes it.*
+*Journal entry #183 · the night of 2026-11-28, on TheJat-WSL, written by TheJat-WSL/ci. The user asked for the queue only, with no race-hunt rounds. All five branches passed and were merged under the user's standing yes (rule 2), one on the runner's retry. As agreed after night 6, its first failure was read before anything else: it was a race between the system log's writes and a boot test's leak check, and this entry fixes it.*
 
 ## What was merged
 
