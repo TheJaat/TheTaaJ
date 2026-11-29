@@ -6053,3 +6053,133 @@ Automated: the night test (`make test64` builds libc++ and LLVM).
 | `cd taajfs && cargo test held` | the group-commit tests pass |
 
 Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`); `fsbench64-test`, `boot64-test` and the rest (part of `make test64`).
+
+---
+
+## 227 · A faster pointer, and the screen at its own size
+
+[The entry](journal/227-pointer-and-screen.md)
+
+```
+make screen64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/screen64.log` | `[display] pointer acceleration 2`, then the last click `left button at (819, 527)` |
+| `build/screen64.log.big` | `framebuffer    2560x1600`, `[display] a screen of many pixels: the desktop is 1280x800, each of its pixels 2x2` |
+
+By hand: `make run64`, then `display accel 3` and move the mouse fast; `display accel 0` for one pixel a count. A big screen: `make run64 RUN_SCREEN=2560x1600` (new: QEMU's screen says it is that size) - everything twice as big, and sharp; `RUN_SCREEN=1920x1080` is taken as it is.
+
+Automated: `make screen64-test`, `make test64`
+
+---
+
+## 228 · The editor grows up, and text beyond ASCII
+
+[The entry](journal/228-editor-and-text.md)
+
+```
+make edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/edit64.log` | `[edit] copied 26 bytes`, `[edit] undone: cursor at line 2, column 1`, `[edit] found: cursor at line 3, column 6`, `[edit] cut 10 bytes`, `[edit] saved utf8: 65 bytes, 3 lines` |
+| | `[term] characters beyond ASCII: DejaVu Sans Mono, then DejaVu Sans, 19 pixels per em` |
+
+By hand: `make run64`, `edit notes`; type, Shift and the arrows, Ctrl+Z; `cat` a file with accents in the terminal.
+
+Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
+
+---
+
+## 229 · The panel, notifications, and keys the system keeps
+
+[The entry](journal/229-panel-and-trusted-path.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] menu: start counter, asked of the terminal's shell`, `[shell] the panel asked for counter: "counter &"` |
+| | `[display] notification: hello from the panel`, `[display] window 5 "counter" asks for attention` |
+| | `[display] Ctrl+Alt+Delete: the system's own screen`, `... a passphrase chosen: the screen is locked`, `... unlocked` |
+
+By hand: `make run64`; click "TheTaaJ" in the band; Alt+Tab; `notify hello`; Ctrl+Alt+Delete, L (QEMU's own Ctrl+Alt is taken by its window: use its monitor's `sendkey ctrl-alt-delete`, or a real keyboard on a PC).
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 230 · TaajFS version 7: the free map on the disk, and hashed directories
+
+[The entry](journal/230-taajfs-7.md)
+
+| Do | You should see |
+|---|---|
+| `cd fileserver && cargo run --release --example blocks` | `Mounting ... 3` blocks read; a new name in a directory of 2000: about 6 blocks written |
+| `make boot64-test`, then `tfstool dump build/serial64.log.disk` | `format version 7`, `free map: index at block N, 0 chunks` |
+| `make fsbench64-test` | the mount of a full volume in about 2 ms under KVM |
+
+Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`), `make tfscheck`; the boot tests and `fsbench64-test` (part of `make test64`).
+
+---
+
+## 231 · A toolkit, pictures, and the first applications
+
+[The entry](journal/231-toolkit-and-applications.md)
+
+```
+make edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/edit64.log` | `[calc] 12+3*4 = 24`, `[view] pic.jpg: 37x29, shown at 37x29`, `[fileman] removed pics/pic.jpg`, `[display] a window asked for a setting: 15 0` |
+
+By hand: `make run64`, click "TheTaaJ" in the band, choose calc, fileman or settings; `view` a picture copied in with `tfstool put`.
+
+Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
+
+---
+
+## 232 · Byte order: every device's structures little-endian, and a big-endian CPU to prove it
+
+[The entry](journal/232-byte-order.md)
+
+| Do | You should see |
+|---|---|
+| `make -j12 bigendian-test` | `bigendian-test passed: every crate's tests as s390x` (or `skipped` without Miri) |
+| `cd nvme && MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target s390x-unknown-linux-gnu` | 14 passed |
+
+Automated: `make bigendian-test` (part of `make test64`).
+
+---
+
+## 233 · Change notification: a channel that is told what changed
+
+[The entry](journal/233-watch.md)
+
+| Do | You should see |
+|---|---|
+| `make watch64-test` | `change notification (x86_64): watchcheck: 17 checks passed`, and the same for aarch64 |
+| `with files watchcheck` in TheTaaJ's shell | `watchcheck: 17 checks passed` |
+
+Automated: `cargo test` in fileserver (in `make kernel64-test`); `watch64-test` (part of `make test64`).
+
+---
+
+## 234 · The everyday tools: grep, find, diff, sort, head, tail; cp -r, rm -r
+
+[The entry](journal/234-tools.md)
+
+| Do | You should see |
+|---|---|
+| `make tools-check` | `tools-check: 199 cases, all the same as GNU's` |
+| `make tools64-test` | `the everyday tools (x86_64): 9 commands as the host's build says, and cp -r, mv, rm -r`, and the same for aarch64 |
+| In TheTaaJ's shell: `with readonly grep -n apple docs/readme` | the lines with `apple`, numbered |
+
+Automated: `make tools-check` and `tools64-test` (part of `make test64`); `make libc-test` (getline).

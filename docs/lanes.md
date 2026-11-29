@@ -187,6 +187,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K?-blk-stall | 2 | blk not answering for 2 s while `aarch64-bigmem-test` starts its 60 threads, beside other boots: 3 times in K75's runs, never alone (K75's entry, bug 5); again in K?-replaced-display-keys' second run (entry 202) |
 | K?-slow-kill | 2 | The self-test's kill that takes too long, three times in one boot: entry 153's bug 10 (x86, one CPU, a race hunt), again in K82's `make test64` (AArch64, emulated, 12 ticks) |
 | K?-disk-interrupts | 2 | The AArch64 disk self-test counting too few of the disk's interrupts ("the disk interrupted 9 and 101 times", 20 each wanted): K75's entry bug 8, K82's run (34 and 10), K44's run - three times, always under `make test64`'s load |
+| K?-fscheck-under-load | 2 | The kernel's boot self-test of the file service failing under `make test64`'s load: `[fscheck] FAILED: a silent service: gave up after over a second` or `silent while stalled`, then a panic, before any program of the step runs - entry 213's `tcp64-test`, entry 220's three AArch64 boots, entry 227's `aarch64-make-test`. Its time limits are ticks, counted while the CPUs are shared with every other part's QEMU. Each passed alone |
 | K?-repeat-under-load | 2 | A typed key repeated under `make test64`'s load (`withh` in `llvm64-test`): its up reached the machine more than the repeat delay after its down; the display repeats it, as it should for a key really held. The tests could type with a longer delay set, or QEMU's key timing be made less loose |
 | K72 | 2 | Idle CPUs that sleep |
 | K74 | 2 | More than 16 CPUs (with `devices`' K7) |
@@ -223,7 +224,6 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 |---|---|---|
 | K76 | 1 | The device manager |
 | K1 | real PC | R7: boot from a USB stick |
-| K39 | real PC | The native resolution (with `desktop`'s K124) |
 | K7 | real PC | x2APIC |
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
@@ -258,20 +258,11 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | Item | Wave | Note |
 |---|---|---|
 | K?-boot-console | 2 | The boot console as a program of its own: K?-window-manager's rest (entry 210 made the window manager one) - what it covers is to be agreed with the user first |
-| K119 | 2 | A panel (with K40) |
-| K46 | 2 | Scroll wheel and more buttons |
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
-| K117 | 2 | Text for every language (with K43) |
-| K43 | 2 | A font beyond ASCII |
-| K124 | 2 | Native resolution and scaling |
-| J49 | 2 | The editor: undo, selection, search |
-| K118 | 3 | The toolkit |
-| K122 | 3 | PNG and JPEG |
-| K121 | 3 | The first applications |
+| K117 | 2 | Text for every language: the fonts and scripts left (its first part, and K43, entry 228) |
 | K123 | 3 | virtio-gpu (`devices`' K81, the modern interface it needs, done: entry 180) |
-| K125 | 3 | A trusted path |
-| K126 | 3 | Notifications |
-| K127 | 3 | Accessibility |
+| K125 | 3 | A trusted path: a window limit per program, after a channel per program (`services`), and the lock's passphrase the user's after K108 (its first part, entry 229) |
+| K127 | 3 | Accessibility: the screen reader (Era 11's voice), programs' content in high contrast, keys to move and resize (its first part, entry 229) |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 
@@ -280,7 +271,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | Item | Wave | Note |
 |---|---|---|
 | J67 | 2 | A second disk (with `devices`' K11) |
-| J69 | 2 | Change notification |
 | J68 | 3 | FAT32 as a service |
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
@@ -291,10 +281,8 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| J73 | 1 | Version 7: the free map on disk |
-| J72 | 1 | Version 7: hashed directories |
-| J74 | 1 | Version 7: checksums |
-| J75 | 1 | Version 7: 64-bit sizes and block numbers |
+| J74 | 1 | Version 8: checksums |
+| J75 | 1 | Version 8: 64-bit sizes and block numbers |
 | J76 | 2 | Version 7: owners, permissions, times (the protocol after `files`' J61) |
 | J77 | 2 | Version 7: symbolic and hard links |
 | E1 | 2 | `fsck` for version 7 |
@@ -318,8 +306,7 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J83 | 2 | Line editing |
 | J85 | 2 | `termios` (after `desktop`'s K44) |
 | J84 | 2 | `&` and job control (with `desktop`'s K45) |
-| J91 | 3 | The everyday tools (covers J47, J48) |
-| J47 | 3 | Done by J91 |
+| J91 | 3 | The everyday tools: J47 done (the tools entry), J48 and sed, awk, tar, xargs left |
 | J48 | 3 | Done by J91 |
 | J45 | 3 | Rebuild only what changed |
 | J46 | 3 | Install over `/lib` |
@@ -353,7 +340,6 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 | Item | Wave | Note |
 |---|---|---|
 | K166 | 1 | The toolchain for every target |
-| K163 | 1 | Byte-order clean, with host tests |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
 | K165 | 2 | Interrupt controllers and timers behind one interface |
 | K161 | 2 | The page size a parameter (after `memory`'s K90/K91) |

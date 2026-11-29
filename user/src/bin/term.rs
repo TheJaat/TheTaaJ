@@ -46,9 +46,12 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use abi::FramebufferInfo;
 use console::{font, Grid, MAX_COLUMNS, MAX_ROWS};
 use gfx::{Format, Rect, Surface};
+use gui::glyphs::Glyphs;
 use gui::protocol::Event;
 use input::discipline::{Discipline, PIECE_MAX};
 use input::held::{Held, Sent};
@@ -66,10 +69,11 @@ static mut GRID: Grid = Grid::new(MAX_COLUMNS, MAX_ROWS);
 const _: () = assert!(core::mem::size_of::<Grid>() as u64 <= abi::display::KEPT_SIZE);
 
 /// What the window's pixels show now: the character drawn in each
-/// cell, and where the cursor is drawn. 0 is "nothing drawn yet", which
-/// no cell of the grid ever holds - so the first paint draws everything.
+/// cell (as its number), and where the cursor is drawn. 0 is "nothing
+/// drawn yet", which no cell of the grid ever holds - so the first paint
+/// draws everything.
 struct Shown {
-    cells: [[u8; MAX_COLUMNS]; MAX_ROWS],
+    cells: [[u32; MAX_COLUMNS]; MAX_ROWS],
     /// Whether each cell is drawn selected - inverted (K120).
     selected: [[bool; MAX_COLUMNS]; MAX_ROWS],
     cursor: (usize, usize),
@@ -85,6 +89,10 @@ impl Shown {
         self.cursor = (usize::MAX, usize::MAX);
     }
 }
+
+/// The TrueType fonts, for the characters beyond ASCII (K43, K117):
+/// made at the first such character, for the cells' scale.
+static mut GLYPHS: Option<Glyphs> = None;
 
 /// Text that came before the screen's description: the shell's, while
 /// this terminal was being started (an earlier one crashed). Kept and
@@ -116,6 +124,8 @@ const OPEN_PATIENCE: u64 = 1000;
 struct Colours {
     text: u32,
     background: u32,
+    /// The window's pixels' format: a glyph's edges are mixed in it.
+    format: Format,
 }
 
 /// Text selected with the pointer (K120): from the cell the left button
@@ -184,21 +194,23 @@ impl Selection {
         for row in r0..=r1 {
             let from = if row == r0 { c0 } else { 0 };
             let to = if row == r1 { c1 } else { columns - 1 };
-            let mut line = [0u8; MAX_COLUMNS];
-            let mut length = 0;
-            for column in from..=to.min(columns - 1) {
-                let c = grid.at(column, row);
-                line[length] = if c == 0 { b' ' } else { c };
-                length += 1;
-            }
-            while length > 0 && line[length - 1] == b' ' {
-                length -= 1;
-            }
-            for &byte in line[..length].iter().chain(if row < r1 { &b"\n"[..] } else { &[][..] }) {
-                if n < out.len() {
-                    out[n] = byte;
-                    n += 1;
+            // The row's part, the blanks at its end left out, as UTF-8.
+            let last = (from..=to.min(columns - 1)).rev().find(|&column| grid.at(column, row) != ' ');
+            let mut put = |text: &[u8]| {
+                // A character whole, or not at all.
+                if n + text.len() <= out.len() {
+                    out[n..n + text.len()].copy_from_slice(text);
+                    n += text.len();
                 }
+            };
+            if let Some(last) = last {
+                for column in from..=last {
+                    let mut utf8 = [0u8; 4];
+                    put(grid.at(column, row).encode_utf8(&mut utf8).as_bytes());
+                }
+            }
+            if row < r1 {
+                put(b"\n");
             }
         }
         n
@@ -216,11 +228,31 @@ fn cell_at(place: &Place, grid: &Grid, x: i32, y: i32) -> (usize, usize) {
 /// Redraws one cell, with the cursor's underline if it is there - and
 /// inverted if it is `selected`.
 #[allow(clippy::too_many_arguments)]
-fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, row: usize, c: u8, cursor: bool, selected: bool) {
+fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, row: usize, c: char, cursor: bool, selected: bool) {
     let (x0, y0) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
     let (ink, paper) = if selected { (colours.background, colours.text) } else { (colours.text, colours.background) };
     surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
-    let glyph = font::glyph(c);
+    // Beyond ASCII (K43): a TrueType glyph, and the bitmap font's loop
+    // below draws only the cursor's underline.
+    let ascii = if Glyphs::wanted(c) {
+        // SAFETY: the only references to GLYPHS are here, one at a time;
+        // one thread.
+        let glyphs = unsafe { &mut *(&raw mut GLYPHS) };
+        if glyphs.is_none() {
+            *glyphs = Glyphs::new(place.scale);
+            match glyphs {
+                Some(fonts) => println!("[term] characters beyond ASCII: DejaVu Sans Mono, then DejaVu Sans, {} pixels per em", fonts.size()),
+                None => println!("[term] characters beyond ASCII: the fonts cannot be read"),
+            }
+        }
+        if let Some(glyphs) = glyphs {
+            glyphs.draw(surface, &colours.format, c, x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32, ink);
+        }
+        b' '
+    } else {
+        c as u8
+    };
+    let glyph = font::glyph(ascii);
     for dy in 0..place.cell_height {
         let font_row = dy / place.scale;
         // The glyph's rows, then one row of underline for the cursor.
@@ -255,9 +287,9 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, sh
             // A cell is stale if its character changed, or if the
             // cursor arrived or left, or the selection did (K120).
             let selected = selection.contains(column, row);
-            if shown.cells[row][column] != c || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != selected {
+            if shown.cells[row][column] != c as u32 || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != selected {
                 cell(surface, place, colours, column, row, c, here == cursor, selected);
-                shown.cells[row][column] = c;
+                shown.cells[row][column] = c as u32;
                 shown.selected[row][column] = selected;
                 let (x, y) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
                 changed = changed.union(&Rect::new(x as i32, y as i32, place.cell_width as u32, place.cell_height as u32));
@@ -406,8 +438,11 @@ fn main() -> i64 {
             Err(_) => return 2,
         }
     };
-    let Some(place) = gui::terminal::place(fb.width, fb.height, font::WIDTH, font::HEIGHT, MAX_COLUMNS, MAX_ROWS) else {
-        println!("[term] not one cell fits on a {}x{} screen", fb.width, fb.height);
+    // The desktop's size, which the display lays the windows out in: on
+    // a screen of many pixels, the screen's scaled down (K124).
+    let (width, height) = gui::screen::desktop(fb.width, fb.height);
+    let Some(place) = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, MAX_COLUMNS, MAX_ROWS) else {
+        println!("[term] not one cell fits on a {width}x{height} desktop");
         return 3;
     };
 
@@ -446,7 +481,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
-    let colours = Colours { text: format.pixel(0xE0, 0xE8, 0xF0), background: format.pixel(0x10, 0x18, 0x30) };
+    let colours = Colours { text: format.pixel(0xE0, 0xE8, 0xF0), background: format.pixel(0x10, 0x18, 0x30), format };
     // SAFETY: the only reference to SHOWN, taken once; one thread.
     let shown = unsafe { (&raw mut SHOWN).as_mut() }.expect("a static is never null");
     // What the pointer has selected (K120): nothing at first.
@@ -573,8 +608,13 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             // Selecting with the pointer (K120).
                             Some(Event::Pointer { x, y, buttons }) => selection.pointer(cell_at(&place, grid, x, y), buttons),
                             // Ctrl+Shift+C: the selection, to the clipboard.
-                            Some(Event::Copy) => {
-                                let mut copied = [0u8; MAX_COLUMNS * MAX_ROWS + MAX_ROWS];
+                            // Ctrl+Shift+X (J49) the same: what a terminal
+                            // has shown can't be taken back out of it.
+                            Some(Event::Copy | Event::Cut) => {
+                                // Up to four bytes a character (K43): on the
+                                // heap, as it would not fit on the stack;
+                                // no more than the clipboard takes.
+                                let mut copied = alloc::vec![0u8; (MAX_COLUMNS * MAX_ROWS * 4 + MAX_ROWS).min(gui::protocol::CLIPBOARD_MAX as usize)];
                                 let n = selection.text(grid, &mut copied);
                                 if n == 0 {
                                     println!("[term] copy: nothing is selected");
@@ -617,6 +657,20 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             Some(Event::Close) => {
                                 println!("[term] window {} closed: this terminal ends", window.id());
                                 return 0;
+                            }
+                            // The panel's menu (K119): a program to start,
+                            // which the shell may do - passed on, after the
+                            // keys typed before it.
+                            Some(Event::Launch(name)) => {
+                                keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+                                let mut message = [0u8; 64];
+                                let length = abi::stream::LAUNCH.len() + name.len();
+                                if length <= message.len() {
+                                    message[..abi::stream::LAUNCH.len()].copy_from_slice(abi::stream::LAUNCH);
+                                    message[abi::stream::LAUNCH.len()..length].copy_from_slice(name);
+                                    let _ = taaj::send(shell_keys, &message[..length], &[]);
+                                    println!("[term] asked to start {}: passed to the shell", core::str::from_utf8(name).unwrap_or("?"));
+                                }
                             }
                             // Focus, key codes, the wheel: nothing for a
                             // terminal yet.

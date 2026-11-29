@@ -177,6 +177,11 @@ impl Mapped {
     }
 }
 
+// Every register of a virtio device in memory - the modern interface's,
+// and virtio-mmio's of either version - is little-endian (the virtio
+// specification, 4.1.3 and 4.2.2): read and written through to_le and
+// from_le, which are nothing on a little-endian CPU, and a byte swap on
+// a big-endian one (K163).
 impl Registers for Mapped {
     fn read8(&mut self, offset: u32) -> u8 {
         // SAFETY: inside the mapping and aligned (`at` checked both).
@@ -184,11 +189,11 @@ impl Registers for Mapped {
     }
     fn read16(&mut self, offset: u32) -> u16 {
         // SAFETY: inside the mapping and aligned (`at` checked both).
-        self.at(offset, 2).map_or(0, |p| unsafe { p.cast::<u16>().read_volatile() })
+        self.at(offset, 2).map_or(0, |p| u16::from_le(unsafe { p.cast::<u16>().read_volatile() }))
     }
     fn read32(&mut self, offset: u32) -> u32 {
         // SAFETY: inside the mapping and aligned (`at` checked both).
-        self.at(offset, 4).map_or(0, |p| unsafe { p.cast::<u32>().read_volatile() })
+        self.at(offset, 4).map_or(0, |p| u32::from_le(unsafe { p.cast::<u32>().read_volatile() }))
     }
     fn write8(&mut self, offset: u32, value: u8) {
         if let Some(p) = self.at(offset, 1) {
@@ -199,13 +204,13 @@ impl Registers for Mapped {
     fn write16(&mut self, offset: u32, value: u16) {
         if let Some(p) = self.at(offset, 2) {
             // SAFETY: inside the mapping and aligned (`at` checked both).
-            unsafe { p.cast::<u16>().write_volatile(value) }
+            unsafe { p.cast::<u16>().write_volatile(value.to_le()) }
         }
     }
     fn write32(&mut self, offset: u32, value: u32) {
         if let Some(p) = self.at(offset, 4) {
             // SAFETY: inside the mapping and aligned (`at` checked both).
-            unsafe { p.cast::<u32>().write_volatile(value) }
+            unsafe { p.cast::<u32>().write_volatile(value.to_le()) }
         }
     }
 }
@@ -650,7 +655,9 @@ mod tests {
         mapped.write32(64, 1);
         assert_eq!((mapped.read32(64), mapped.read16(63), mapped.read32(2)), (0, 0, 0));
         drop(mapped);
-        assert_eq!(memory[7] >> 32, 0xAABB_CCDD);
+        // In memory, the device's order: little-endian (K163).
+        let bytes: Vec<u8> = memory.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        assert_eq!(&bytes[60..64], &0xAABB_CCDDu32.to_le_bytes());
     }
 
     /// A version 2 memory-mapped place: its registers, as written.

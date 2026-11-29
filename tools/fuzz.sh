@@ -63,6 +63,12 @@ seed() { # seed TARGET DIR
                 [ "$(stat -c %s "$f")" -lt 65536 ] && cp "$f" "$2/$(basename "$(dirname "$(dirname "$f")")")-$(basename "$f")"
         done 2>/dev/null
         ;;
+    png | jpeg)
+        # The image crate's own test pictures (K122): every PNG colour
+        # type and interlacing, JPEG baseline and progressive.
+        ext=$1; [ "$ext" = jpeg ] && ext=jpg
+        cp "$ROOT"/image/testdata/*."$ext" "$2"/ 2>/dev/null
+        ;;
     devicetree)
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt.dtb" -cpu cortex-a57 -nographic > /dev/null 2>&1
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt-smp4.dtb" -cpu cortex-a57 -smp 4 -m 1G -nographic > /dev/null 2>&1
