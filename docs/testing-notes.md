@@ -6072,3 +6072,22 @@ make screen64-test
 By hand: `make run64`, then `display accel 3` and move the mouse fast; `display accel 0` for one pixel a count. A big screen: `make run64 RUN_SCREEN=2560x1600` (new: QEMU's screen says it is that size) - everything twice as big, and sharp; `RUN_SCREEN=1920x1080` is taken as it is.
 
 Automated: `make screen64-test`, `make test64`
+
+---
+
+## 228 · The editor grows up, and text beyond ASCII
+
+[The entry](journal/228-editor-and-text.md)
+
+```
+make edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/edit64.log` | `[edit] copied 26 bytes`, `[edit] undone: cursor at line 2, column 1`, `[edit] found: cursor at line 3, column 6`, `[edit] cut 10 bytes`, `[edit] saved utf8: 65 bytes, 3 lines` |
+| | `[term] characters beyond ASCII: DejaVu Sans Mono, then DejaVu Sans, 19 pixels per em` |
+
+By hand: `make run64`, `edit notes`; type, Shift and the arrows, Ctrl+Z; `cat` a file with accents in the terminal.
+
+Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
