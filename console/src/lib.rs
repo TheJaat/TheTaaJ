@@ -132,6 +132,37 @@ impl Grid {
         sound
     }
 
+    /// A new size (K40: the terminal's window resized), clamped as `new`
+    /// clamps. The text stays where it is, from the top left: what no
+    /// longer fits across is hidden, not wrapped again; rows lost at the
+    /// bottom take the text up with them, so that the cursor's line is
+    /// still the last one shown, as a terminal does. Cells that come into
+    /// view are blank.
+    pub fn resize(&mut self, columns: usize, rows: usize) {
+        let columns = columns.clamp(1, MAX_COLUMNS);
+        let rows = rows.clamp(1, MAX_ROWS);
+        if self.row >= rows {
+            let up = self.row + 1 - rows;
+            self.cells.copy_within(up..self.rows, 0);
+            for row in &mut self.cells[self.rows - up..self.rows] {
+                *row = [b' '; MAX_COLUMNS];
+            }
+            self.row -= up;
+        }
+        if columns > self.columns {
+            for row in &mut self.cells[..rows.max(self.rows)] {
+                row[self.columns..columns].fill(b' ');
+            }
+        }
+        if rows > self.rows {
+            for row in &mut self.cells[self.rows..rows] {
+                *row = [b' '; MAX_COLUMNS];
+            }
+        }
+        self.column = self.column.min(columns);
+        (self.columns, self.rows) = (columns, rows);
+    }
+
     /// How many rows hold any text.
     pub fn rows_used(&self) -> usize {
         self.cells[..self.rows].iter().filter(|row| row[..self.columns].iter().any(|&c| c != b' ')).count()
@@ -216,6 +247,35 @@ mod tests {
     fn row_text(g: &Grid, row: usize) -> String {
         let (columns, _) = g.size();
         (0..columns).map(|c| g.at(c, row) as char).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn a_smaller_grid_keeps_the_cursors_line_in_view() {
+        let mut g = Grid::new(10, 4);
+        write(&mut g, "one\ntwo\nthree\nfour");
+        g.resize(3, 2);
+        assert_eq!(g.size(), (3, 2));
+        // The last two lines, cut to three columns; the cursor on the last.
+        assert_eq!((row_text(&g, 0), row_text(&g, 1)), ("thr".into(), "fou".into()));
+        assert_eq!(g.cursor(), (3, 1));
+        // Writing goes on at the cursor, wrapping at the new width.
+        write(&mut g, "x");
+        assert_eq!(row_text(&g, 1), "x");
+    }
+
+    #[test]
+    fn a_bigger_grid_shows_blanks_where_nothing_was() {
+        let mut g = Grid::new(10, 2);
+        write(&mut g, "abcdefghij");
+        g.resize(4, 2);
+        g.resize(10, 4);
+        // What was hidden across is gone: blank, not the old letters.
+        assert_eq!(row_text(&g, 0), "abcd");
+        assert_eq!((row_text(&g, 2), row_text(&g, 3)), (String::new(), String::new()));
+        assert_eq!(g.size(), (10, 4));
+        // Clamped, as `new`.
+        g.resize(0, 10_000);
+        assert_eq!(g.size(), (1, MAX_ROWS));
     }
 
     #[test]

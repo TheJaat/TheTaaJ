@@ -10,8 +10,7 @@
 #include <stdlib.h>
 
 extern int __taaj_utf8;
-extern _Thread_local int __taaj_utf8_here;
-#define CURRENT_UTF8 (__taaj_utf8 || __taaj_utf8_here)
+#define CURRENT_UTF8 (__taaj_utf8)
 
 /* A message in the current locale's language (regerror's): there are no
  * translations, so the message as it is. */

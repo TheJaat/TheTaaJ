@@ -86,15 +86,21 @@ pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, theme: 
     surface.fill(Rect::new(frame.x + (frame.width - b) as i32, frame.y, b, frame.height), theme.border);
     let bar = window.title_bar().offset(dx, dy);
     surface.fill(bar, if focused { theme.title_focused } else { theme.title_unfocused });
-    // The title, from the left, cut before the close box.
-    let room = match window.close_box() {
-        Some(close) => (close.x - window.title_bar().x) as u32,
+    // The title, from the left, cut before the boxes.
+    let room = match window.minimise_box().or(window.close_box()) {
+        Some(first) => (first.x - window.title_bar().x) as u32,
         None => bar.width,
     };
     let fits = (room.saturating_sub(8) / ((GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
     let title = &window.title()[..window.title().len().min(fits)];
     let text_y = bar.y + ((TITLE_HEIGHT - text_height()) / 2) as i32;
     surface.text(bar.x + 6, text_y, title, TEXT_SCALE, theme.title_text);
+    // The minimise box (K40): a bar at its foot.
+    if let Some(minimise) = window.minimise_box() {
+        let minimise = minimise.offset(dx, dy);
+        surface.fill(minimise, theme.button);
+        surface.fill(Rect::new(minimise.x + 3, minimise.y + minimise.height as i32 - 5, minimise.width - 6, 2), theme.close_mark);
+    }
     if let Some(close) = window.close_box() {
         let close = close.offset(dx, dy);
         surface.fill(close, theme.close);
@@ -104,6 +110,50 @@ pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, theme: 
             surface.put(close.x + close.width as i32 - 1 - n, close.y + n, theme.close_mark);
         }
     }
+}
+
+/// A window's grip (K40), over the content's bottom-right corner: three
+/// short diagonals, light on dark, so they show on any content.
+pub fn draw_grip(surface: &mut Surface, window: &Window, theme: &Theme, dx: i32, dy: i32) {
+    let Some(grip) = window.grip() else { return };
+    let grip = grip.offset(dx, dy);
+    let size = grip.width as i32;
+    for y in 0..size {
+        for x in 0..size {
+            let colour = match x + y - size {
+                9 | 5 | 1 => theme.title_unfocused,
+                8 | 4 | 0 => theme.border,
+                _ => continue,
+            };
+            surface.put(grip.x + x, grip.y + y, colour);
+        }
+    }
+}
+
+/// A window's button on the task bar (K40), at `rect` moved by (dx, dy):
+/// the window with the focus in the title bar's navy with amber text, as
+/// the band it sits in is amber; the others in the unfocused title bar's
+/// grey; a minimised one only outlined, on the band. Its title, cut to
+/// fit.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_task(surface: &mut Surface, rect: Rect, title: &[u8], focused: bool, minimised: bool, theme: &Theme, dx: i32, dy: i32) {
+    let rect = rect.offset(dx, dy);
+    let (paper, ink) = match (focused, minimised) {
+        (_, true) => (theme.title_focused, theme.title_text),
+        (true, false) => (theme.title_text, theme.title_focused),
+        (false, false) => (theme.title_unfocused, theme.title_text),
+    };
+    surface.fill(rect, paper);
+    if minimised {
+        surface.fill(Rect::new(rect.x, rect.y, rect.width, 1), ink);
+        surface.fill(Rect::new(rect.x, rect.y + rect.height as i32 - 1, rect.width, 1), ink);
+        surface.fill(Rect::new(rect.x, rect.y, 1, rect.height), ink);
+        surface.fill(Rect::new(rect.x + rect.width as i32 - 1, rect.y, 1, rect.height), ink);
+    }
+    let fits = (rect.width.saturating_sub(12) / ((GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
+    let title = &title[..title.len().min(fits)];
+    let y = rect.y + (rect.height.saturating_sub(text_height()) / 2) as i32;
+    surface.text(rect.x + 6, y, title, TEXT_SCALE, ink);
 }
 
 /// Text in a rectangle: drawn on the panel colour, cut to the rectangle.
@@ -247,6 +297,68 @@ mod tests {
         // Unfocused: the other colour. Moved by (dx, dy): drawn there.
         draw_frame(&mut surface, &window, false, &t, 100, 100);
         assert_eq!(surface.get(112, 122), Some(t.title_unfocused));
+    }
+
+    #[test]
+    fn the_minimise_box_is_drawn_left_of_the_close_box() {
+        let mut d = Desktop::new(400, 300);
+        let (id, _) = d.open(b"hi", 200, 50, true, Some((10, 20))).unwrap();
+        let window = *d.window(id).unwrap();
+        let mut pixels = vec![0u32; 400 * 300];
+        let mut surface = Surface::new(&mut pixels, 400, 300, 400).unwrap();
+        let t = theme();
+        draw_frame(&mut surface, &window, true, &t, 0, 0);
+        let minimise = window.minimise_box().unwrap();
+        assert!(minimise.x + (minimise.width as i32) < window.close_box().unwrap().x);
+        assert_eq!(surface.get(minimise.x, minimise.y), Some(t.button));
+        // Its mark, a bar at its foot.
+        assert_eq!(surface.get(minimise.x + 4, minimise.y + minimise.height as i32 - 4), Some(t.close_mark));
+    }
+
+    #[test]
+    fn the_grip_is_drawn_in_the_contents_corner() {
+        let mut d = Desktop::new(400, 300);
+        let (id, _) = d.open(b"hi", 100, 50, true, Some((10, 20))).unwrap();
+        let window = *d.window(id).unwrap();
+        let mut pixels = vec![0u32; 400 * 300];
+        let mut surface = Surface::new(&mut pixels, 400, 300, 400).unwrap();
+        let t = theme();
+        draw_grip(&mut surface, &window, &t, 0, 0);
+        let grip = window.grip().unwrap();
+        // The corner itself, and a pixel off the diagonals: as they were.
+        let (right, bottom) = (grip.x + grip.width as i32 - 1, grip.y + grip.height as i32 - 1);
+        assert_eq!(surface.get(right, bottom), Some(0));
+        assert_eq!(surface.get(grip.x, grip.y), Some(0));
+        // On them: light and dark.
+        assert_eq!(surface.get(right, bottom - 9), Some(t.title_unfocused));
+        assert_eq!(surface.get(right, bottom - 10), Some(t.border));
+        assert_eq!(surface.get(right, bottom - 5), Some(t.title_unfocused));
+        // Too small for one: nothing.
+        let (small, _) = d.open(b"", 10, 10, true, Some((200, 200))).unwrap();
+        draw_grip(&mut surface, d.window(small).unwrap(), &t, 0, 0);
+    }
+
+    #[test]
+    fn task_buttons_say_which_window_has_the_focus_and_which_is_away() {
+        let mut pixels = vec![0u32; 400 * 100];
+        let mut surface = Surface::new(&mut pixels, 400, 100, 400).unwrap();
+        let t = theme();
+        let rect = Rect::new(10, 10, 180, 32);
+        // Focused: navy, its title in amber.
+        draw_task(&mut surface, rect, b"terminal", true, false, &t, 0, 0);
+        assert_eq!(surface.get(185, 12), Some(t.title_text));
+        let ink = (10..190).flat_map(|x| (10..42).map(move |y| (x, y)));
+        assert!(ink.filter(|&(x, y)| surface.get(x, y) == Some(t.title_focused)).count() > 10);
+        // Not focused: grey.
+        draw_task(&mut surface, rect, b"counter", false, false, &t, 0, 0);
+        assert_eq!(surface.get(185, 12), Some(t.title_unfocused));
+        // Away: the band's amber, outlined; moved by (dx, dy).
+        draw_task(&mut surface, rect, b"counter", false, true, &t, 200, 40);
+        assert_eq!(surface.get(210, 50), Some(t.title_text));
+        assert_eq!(surface.get(385, 52), Some(t.title_focused));
+        // A long title is cut to the button.
+        draw_task(&mut surface, Rect::new(0, 60, 40, 32), b"a title far too long", false, false, &t, 0, 0);
+        assert_eq!(surface.get(45, 70), Some(0));
     }
 
     #[test]

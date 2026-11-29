@@ -194,8 +194,12 @@ static void put_32(unsigned char *s, unsigned c, int e)
 }
 
 /* Adapt as needed */
-#define mbrtowc_utf8 mbrtowc
-#define wctomb_utf8 wctomb
+/* TheTaaJ: UTF-8 whatever the locale is (utf8_mbrtowc.c, utf8_wcrtomb.c),
+ * where musl switches the thread's locale to UTF-8 while it converts. */
+size_t __taaj_mbrtowc_utf8(wchar_t *restrict, const char *restrict, size_t, mbstate_t *restrict);
+size_t __taaj_wcrtomb_utf8(char *restrict, wchar_t, mbstate_t *restrict);
+#define mbrtowc_utf8 __taaj_mbrtowc_utf8
+#define wctomb_utf8(s, c) __taaj_wcrtomb_utf8(s, c, 0)
 
 static unsigned legacy_map(const unsigned char *map, unsigned c)
 {
@@ -243,11 +247,9 @@ size_t iconv(iconv_t cd, char **restrict in, size_t *restrict inb, char **restri
 	int err;
 	unsigned char type = map[-1];
 	unsigned char totype = tomap[-1];
-	int loc = __taaj_utf8_here;
 
 	if (!in || !*in || !*inb) return 0;
 
-	__taaj_utf8_here = 1;
 
 	for (; *inb; *in+=l, *inb-=l) {
 		c = *(unsigned char *)*in;
@@ -665,7 +667,6 @@ size_t iconv(iconv_t cd, char **restrict in, size_t *restrict inb, char **restri
 			break;
 		}
 	}
-	__taaj_utf8_here = loc;
 	return x;
 ilseq:
 	err = EILSEQ;
@@ -680,6 +681,5 @@ starved:
 	x = -1;
 end:
 	errno = err;
-	__taaj_utf8_here = loc;
 	return x;
 }

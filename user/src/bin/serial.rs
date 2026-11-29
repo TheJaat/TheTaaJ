@@ -12,13 +12,19 @@
 //!   1  the port's interrupt line (it may wait on it, nothing more)
 //!   2  the memory its registers are in
 //!   3  a channel to send terminal bytes on - the keys
-//!   4  a channel of display messages (abi::display): TEXT to show
+//!   4  a channel of display messages (abi::display): TEXT to show,
+//!      SIZE to answer (K44), MODE and READ for the line discipline
+//!      (K?-line-discipline)
 //!   5  a channel of pings from init (abi::PING)
 //!
 //! In: the port interrupts when bytes have arrived. They are read out,
 //! turned into what a keyboard would have sent (`input::serial` - Enter
 //! is a carriage return on the wire, and escape sequences are kept
-//! whole), and sent on. If whoever reads the keys is not keeping up,
+//! whole), and passed through the line discipline (`input::discipline`,
+//! as `term` does where there is a screen): shown here as they are
+//! typed, and sent on as whole lines - or each key as it comes, if whoever
+//! has the screen asked for that (MODE). If whoever reads the keys is
+//! not keeping up,
 //! the bytes are left in the port, which then stops taking more: the
 //! far end waits. A keyboard's driver has to drop keys; this one never
 //! does.
@@ -36,7 +42,9 @@
 #![no_std]
 #![no_main]
 
-use input::serial::{Bytes, Decoder, Input};
+use input::discipline::{Discipline, PIECE_MAX};
+use input::held::{Held, Sent};
+use input::serial::{Decoder, Input};
 use taaj::{println, Error, Handle};
 
 taaj::program!(main);
@@ -87,6 +95,22 @@ impl Port {
 
 /// Shows `text` (terminal bytes, as the display takes them). A form
 /// feed clears the PC's screen; a terminal is asked to in its own way.
+/// The next display message, and the channel that came with it if it
+/// is a SIZE question (K44). Any other handles are closed: a message
+/// whose handles found no room would stay at the head of the queue,
+/// refused again for ever.
+fn receive(channel: Handle, message: &mut [u8]) -> Result<(usize, Option<Handle>), Error> {
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let (n, count) = taaj::receive(channel, message, &mut handles)?;
+    let keep = (n, count) == (1, 1) && message[0] == abi::display::SIZE;
+    if !keep {
+        for &handle in &handles[..count] {
+            let _ = taaj::close(handle);
+        }
+    }
+    Ok((n, keep.then_some(handles[0])))
+}
+
 fn show(text: &[u8]) {
     for piece in text.split_inclusive(|&byte| byte == 0x0C) {
         match piece.split_last() {
@@ -131,15 +155,33 @@ fn main() -> i64 {
     let mut interrupts = 0u32;
     let mut decoder = Decoder::new();
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    // A key that could not be sent yet: its reader's queue was full.
-    let mut unsent: Option<Bytes> = None;
-    // Sends one key. Ok(false): no room - the reader is busy.
-    let send = |bytes: &Bytes| match taaj::send(keys, bytes.as_bytes(), &[]) {
-        Ok(()) => Ok(true),
-        Err(Error::QueueFull) => Ok(false),
-        Err(Error::PeerClosed) => Err(0), // nobody listening any more
-        Err(_) => Err(4),
+    // The line being typed, and the mode (K?-line-discipline).
+    let mut discipline = Discipline::new();
+    // What could not be sent yet - a line, or a key in a raw mode: its
+    // reader's queue was full. While anything is here no more is read
+    // from the port (below); a mode's change may add one more piece.
+    let mut unsent = Held::<4, PIECE_MAX>::new();
+    // Why sending failed for good, if it did: the code to end with.
+    let failed = core::cell::Cell::new(None::<i64>);
+    let mut send = |piece: &[u8]| match taaj::send(keys, piece, &[]) {
+        Ok(()) => Sent::Sent,
+        Err(Error::QueueFull) => Sent::Full,
+        Err(Error::PeerClosed) => {
+            failed.set(Some(0)); // nobody listening any more
+            Sent::Failed
+        }
+        Err(_) => {
+            failed.set(Some(4));
+            Sent::Failed
+        }
     };
+    // Starting: the text already waiting is shown before any key is
+    // read. A driver that replaces one that stopped finds the shell's
+    // prompt (and its READ) in the queue, and the keys typed meanwhile in
+    // the port; taking the keys first, their echo came before the prompt
+    // and the command's output after it (`taaj:/> unseen`,
+    // K?-line-discipline's bug 2).
+    let mut starting = true;
     loop {
         // Everything that has arrived, first: before the driver waits
         // again the port must have nothing left to interrupt about -
@@ -151,22 +193,14 @@ fn main() -> i64 {
         // the port stops taking bytes, and the other end holds on to
         // them. Nothing typed is lost, however long the shell is busy.
         port.write(INTERRUPT_CLEAR, RECEIVE_TIMEOUT);
-        if let Some(bytes) = unsent.take() {
-            match send(&bytes) {
-                Ok(true) => {}
-                Ok(false) => unsent = Some(bytes),
-                Err(code) => return code,
-            }
-        }
-        while unsent.is_none() {
+        unsent.flush(&mut send);
+        // And unless the line discipline has no room left for keys typed
+        // while nobody waits for them: those too stay in the port.
+        while !starting && unsent.is_empty() && discipline.has_room(input::serial::KEY_MAX) {
             let Some(byte) = port.next() else { break };
             match decoder.feed(byte) {
                 Input::Nothing => {}
-                Input::Bytes(bytes) => match send(&bytes) {
-                    Ok(true) => {}
-                    Ok(false) => unsent = Some(bytes),
-                    Err(code) => return code,
-                },
+                Input::Bytes(bytes) => discipline.key(bytes.as_bytes(), &mut |shown: &[u8]| show(shown), &mut |piece: &[u8]| unsent.send(piece, &mut send)),
                 Input::Function(12) => {
                     println!("[serial] F12: simulating a driver bug - reading address 0");
                     // SAFETY: none - this is the bug.
@@ -190,9 +224,21 @@ fn main() -> i64 {
         let others: [Handle; 2] = [text, pings.unwrap_or(text)];
         let all: [Handle; 3] = [interrupt, others[0], others[1]];
         let now = taaj::ticks();
-        let ready = match unsent {
-            Some(_) => taaj::object_wait_until(&others, now + RETRY_WAIT).map(|ready| ready.map(|index| index + 1)),
-            None => taaj::object_wait_until(&all, if decoder.holding() { now + SEQUENCE_WAIT } else { u64::MAX }),
+        if let Some(code) = failed.get() {
+            return code;
+        }
+        let ready = if starting {
+            match taaj::object_wait_until(&others, now) {
+                Ok(None) => {
+                    starting = false;
+                    continue;
+                }
+                ready => ready.map(|ready| ready.map(|index| index + 1)),
+            }
+        } else if !unsent.is_empty() {
+            taaj::object_wait_until(&others, now + RETRY_WAIT).map(|ready| ready.map(|index| index + 1))
+        } else {
+            taaj::object_wait_until(&all, if decoder.holding() { now + SEQUENCE_WAIT } else { u64::MAX })
         };
         match ready {
             Ok(Some(0)) => {
@@ -206,8 +252,26 @@ fn main() -> i64 {
                     println!("[serial] {interrupts} interrupts taken: the port says when it has something");
                 }
             }
-            Ok(Some(1)) => match taaj::receive(text, &mut message, &mut []) {
+            Ok(Some(1)) => match receive(text, &mut message) {
                 Ok((n, _)) if n >= 1 && message[0] == abi::display::TEXT => show(&message[1..n]),
+                // How the keys are to be treated (K?-line-discipline).
+                Ok((2, _)) if message[0] == abi::display::MODE => {
+                    discipline.set_mode(message[1], &mut |piece: &[u8]| unsent.send(piece, &mut send));
+                }
+                // The shell waits for the next piece: the keys kept
+                // meanwhile are taken, and shown, now.
+                Ok((1, _)) if message[0] == abi::display::READ => {
+                    discipline.read(&mut |shown: &[u8]| show(shown), &mut |piece: &[u8]| unsent.send(piece, &mut send));
+                }
+                // How big this terminal is (K44). The serial line does not
+                // say, so the size every terminal starts as: 80 by 24 - as
+                // a Unix system says for a serial terminal it knows nothing
+                // of. The far end may be bigger; a program that lays out a
+                // screen fits in it.
+                Ok((1, Some(answer_to))) if message[0] == abi::display::SIZE => {
+                    let _ = taaj::send(answer_to, &abi::display::size_answer(80, 24), &[]);
+                    let _ = taaj::close(answer_to);
+                }
                 Ok((n, _)) if n == 9 && message[0] == abi::display::STALL => {
                     let ticks = u64::from_le_bytes(message[1..9].try_into().unwrap_or([0; 8]));
                     if (1..=abi::STALL_MAX).contains(&ticks) {
@@ -229,13 +293,9 @@ fn main() -> i64 {
             }
             // Nothing more came: an ESC alone was the Escape key. (Or
             // it is only time to try the reader again.)
-            Ok(None) if unsent.is_none() => {
+            Ok(None) if unsent.is_empty() => {
                 if let Some(bytes) = decoder.flush() {
-                    match send(&bytes) {
-                        Ok(true) => {}
-                        Ok(false) => unsent = Some(bytes),
-                        Err(code) => return code,
-                    }
+                    discipline.key(bytes.as_bytes(), &mut |shown: &[u8]| show(shown), &mut |piece: &[u8]| unsent.send(piece, &mut send));
                 }
             }
             Ok(None) => {}
