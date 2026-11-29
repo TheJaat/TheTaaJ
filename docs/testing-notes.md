@@ -5505,3 +5505,18 @@ Automated: `cargo test` in `fileserver`, `make handles64-test aarch64-handles-te
 | `python3 -I crypto/tools/vectors.py DIR` (DIR: Wycheproof's `testvectors_v1`) | The vector files again, byte for byte the same |
 
 Automated: `make kernel64-test` (the host tests), `make boot64-test` and `make aarch64-keys-test` (`ccrypto`), all part of `make test64`.
+
+---
+
+## 190 · The file-system benchmark: what file work costs, and where TaajFS spends it
+
+[The entry](journal/190-fsbench.md)
+
+| Do | You should see |
+|---|---|
+| `with files fsbench all`, with `fsbench` on the disk (`tfstool put DISK bin/fsbench user/target/x86_64-unknown-none/release/fsbench`) | The three measurements and `done in ... ms` |
+| A boot with a TaajFS disk | `[fs] ready: TaajFS on the disk, ...; mounted in N ms` |
+| `cd fileserver && cargo run --release --example blocks` | The table of blocks per request |
+| `make fsbench64-test` | The tables, for 1 and 2 CPUs, a PC and AArch64 |
+
+Automated: `make fsbench64-test` (part of `make test64`).

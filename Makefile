@@ -1860,7 +1860,7 @@ ipcbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/ipcbench $(A64_USER_BIN)/ipcbench
 	@echo "ipcbench64-test passed"
 
-# The file-system benchmark (J70, journal entry NNN): fsbench (small
+# The file-system benchmark (J70, journal entry 190): fsbench (small
 # files, one big file, a directory of 2000 names) and the mount of a full
 # volume, on 1 and 2 CPUs, on a PC and on AArch64; and the blocks each
 # request writes, counted on the host. The numbers in

@@ -197,6 +197,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 187 | [Programs in /bin (TheJat-WSL/files, merged after its night test)](187-bin.md) | written | `d9bd1b2f` (TheKernel `8ca7b5c`) |
 | 188 | [/proc (TheJat-WSL/files, merged after its night test)](188-proc.md) | written | `d4e2f3c1` (TheKernel `838c4fa`) |
 | 189 | [Our crypto library (TheJat-WSL/crypto, merged after its night test)](189-crypto.md) | written | `48278400` (TheKernel `39113f4`) |
+| 190 | [The file-system benchmark: what file work costs, and where TaajFS spends it (TheJat-WSL/taajfs, merged after its night test)](190-fsbench.md) | written | `47dc8fbe` (TheKernel `6635a87`) |
 
 ## How to run what the entries describe
 
