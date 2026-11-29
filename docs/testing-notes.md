@@ -5643,3 +5643,17 @@ Automated: `make conformance64-test` and `make aarch64-conformance-test` (both p
 | `make conformance64-test` | 123 of 419, 29.4% |
 
 Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 200 · math.h's exception flags and edge cases: libc-test from 29% to 38% and 49%
+
+[The entry](journal/200-math-flags.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 162 of 419, 38.7% |
+| `make aarch64-conformance-test` | 208 of 419, 49.6% |
+| A C program: `feclearexcept(FE_ALL_EXCEPT); sqrt(2.0);` then `fetestexcept(FE_INEXACT)` | Non-zero: the root of 2 is not a double |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
