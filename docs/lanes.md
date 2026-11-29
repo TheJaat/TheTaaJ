@@ -295,7 +295,6 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| J70 | 1 | The file-system benchmark: first |
 | J71 | 1 | Group commits (covers E4) |
 | E4 | 1 | Done by J71 |
 | J73 | 1 | Version 7: the free map on disk |
@@ -317,8 +316,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J81 | 1 | `lib.rs`'s overview brought up to date: first |
-| J89 | 1 | A conformance suite: measures the era |
 | J11 | 1 | Wide characters |
 | J87 | 1 | A UTF-8 locale (with J11) |
 | J32 | 1 | `scanf` from streams |
@@ -352,9 +349,6 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools. It is the lane least 
 
 | Item | Wave | Note |
 |---|---|---|
-| K177 | 1 | The audited library beside it |
-| K178 | 1 | Differential tests |
-| K179 | 1 | Constant time and wiping, checked |
 | J98 | 2 | A package format |
 | J100 | 2 | Packages built on the host |
 | K106 | 2 | Signed programs (after `services`' K105) |
@@ -373,7 +367,6 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 
 | Item | Wave | Note |
 |---|---|---|
-| K160 | 1 | The port contract written down: first |
 | K166 | 1 | The toolchain for every target |
 | K163 | 1 | Byte-order clean, with host tests |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |

@@ -128,22 +128,26 @@ impl Point {
     }
 }
 
-/// The seed's hash: the clamped scalar and the prefix.
-fn expand(seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    let hash = crate::sha2::sha512(seed);
-    let mut a = [0u8; 32];
+/// The seed's hash: the clamped scalar `a` and the `prefix`, into the
+/// caller's arrays - returned by value, they would leave copies (K179) -
+/// and the hash wiped.
+fn expand(seed: &[u8; 32], a: &mut [u8; 32], prefix: &mut [u8; 32]) {
+    let mut hash = [0u8; 64];
+    let mut hasher = Sha512::new();
+    hasher.update(seed);
+    hasher.finish_to(&mut hash);
     a.copy_from_slice(&hash[..32]);
     a[0] &= 248;
     a[31] &= 127;
     a[31] |= 64;
-    let mut prefix = [0u8; 32];
     prefix.copy_from_slice(&hash[32..]);
-    (a, prefix)
+    crate::ct::wipe(&mut hash);
 }
 
 /// The public key of the secret `seed`.
 pub fn public(seed: &[u8; 32]) -> [u8; 32] {
-    let (mut a, mut prefix) = expand(seed);
+    let (mut a, mut prefix) = ([0u8; 32], [0u8; 32]);
+    expand(seed, &mut a, &mut prefix);
     let public = Point::base().multiply(&a).encode();
     crate::ct::wipe(&mut a);
     crate::ct::wipe(&mut prefix);
@@ -156,12 +160,17 @@ fn hash_mod_l(pieces: &[&[u8]]) -> [u8; 32] {
     for piece in pieces {
         hash.update(piece);
     }
-    scalar25519::reduce(&hash.finish())
+    let mut digest = [0u8; 64];
+    hash.finish_to(&mut digest);
+    let reduced = scalar25519::reduce(&digest);
+    crate::ct::wipe(&mut digest);
+    reduced
 }
 
 /// `message`'s signature with the secret `seed`.
 pub fn sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
-    let (mut a, mut prefix) = expand(seed);
+    let (mut a, mut prefix) = ([0u8; 32], [0u8; 32]);
+    expand(seed, &mut a, &mut prefix);
     let base = Point::base();
     let public = base.multiply(&a).encode();
     let mut r = hash_mod_l(&[&prefix, message]);

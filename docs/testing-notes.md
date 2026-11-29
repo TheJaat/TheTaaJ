@@ -5505,3 +5505,113 @@ Automated: `cargo test` in `fileserver`, `make handles64-test aarch64-handles-te
 | `python3 -I crypto/tools/vectors.py DIR` (DIR: Wycheproof's `testvectors_v1`) | The vector files again, byte for byte the same |
 
 Automated: `make kernel64-test` (the host tests), `make boot64-test` and `make aarch64-keys-test` (`ccrypto`), all part of `make test64`.
+
+---
+
+## 190 · The file-system benchmark: what file work costs, and where TaajFS spends it
+
+[The entry](journal/190-fsbench.md)
+
+| Do | You should see |
+|---|---|
+| `with files fsbench all`, with `fsbench` on the disk (`tfstool put DISK bin/fsbench user/target/x86_64-unknown-none/release/fsbench`) | The three measurements and `done in ... ms` |
+| A boot with a TaajFS disk | `[fs] ready: TaajFS on the disk, ...; mounted in N ms` |
+| `cd fileserver && cargo run --release --example blocks` | The table of blocks per request |
+| `make fsbench64-test` | The tables, for 1 and 2 CPUs, a PC and AArch64 |
+
+Automated: `make fsbench64-test` (part of `make test64`).
+
+---
+
+## 191 · libc's overview brought up to date
+
+[The entry](journal/191-libc-overview.md)
+
+| Do | You should see |
+|---|---|
+| Read the top of `libc/src/lib.rs` | A table for each half of the library: each file, and what it holds |
+| `make libc-test` | libc's host tests, all passing: only comments changed |
+
+Automated: nothing new; `make libc-test` is part of `make test64`.
+
+---
+
+## 192 · The port contract written down
+
+[The entry](journal/192-port-contract.md)
+
+| Do | You should see |
+|---|---|
+| Read `docs/port-contract.md` | What a CPU's `arch/` must provide and may call, what is per CPU outside it, and a checklist for a new CPU |
+| `grep -rc target_arch kernel/kernel64/src --include=*.rs`, outside `arch/` | The counts in the contract's section 3 (until an item moves one) |
+
+Automated: none; a document.
+
+---
+
+## 193 · The night of 2026-11-29, continued: the kernel after merge-main
+
+[The entry](journal/193-night-2026-11-29b.md)
+
+| Do | You should see |
+|---|---|
+| A night in which main moves while a branch with no TheKernel branch is tested | the branch merged, not "has changes not committed: M kernel" |
+
+Automated: the night test itself (`tools/night-test.py`).
+
+---
+
+## 194 · The audited libraries beside ours: Monocypher and BearSSL
+
+[The entry](journal/194-audited-crypto.md)
+
+| Do | You should see |
+|---|---|
+| `cd crypto && cargo test --release --features c,audited` | 12 tests passed, each for both suites |
+| `ccrypto` at TheTaaJ's prompt | `crypto: 50 checks, all passed` |
+| `sha256sum` and `sha512sum` of the two tarballs | The sums in `ports/bearssl/UPSTREAM` and `ports/monocypher/UPSTREAM` |
+
+Automated: `make kernel64-test` (the host tests, both suites), `make boot64-test` and `make aarch64-keys-test` (`ccrypto`), all part of `make test64`.
+
+---
+
+## 195 · Differential tests: ours against the audited libraries, on random inputs
+
+[The entry](journal/195-differential.md)
+
+| Do | You should see |
+|---|---|
+| `cd crypto && cargo test --release --features c,audited --test differential` | 8 passed: a new seed each time |
+| `CRYPTO_ROUNDS=20000` before it | The same, with 100 times as many cases (about 10 s) |
+| `CRYPTO_SEED=` and a seed a failure named | That failure again |
+
+Automated: `make kernel64-test` (part of `make test64`).
+
+---
+
+## 196 · Constant time and wiping, checked: a branch on the secret bit, found and fixed
+
+[The entry](journal/196-constant-time.md)
+
+| Do | You should see |
+|---|---|
+| `make crypto-ct-test` | A table of 15 functions on both CPUs, each "as reviewed" (or "inlined"), and `crypto-ct-test passed` |
+| `make crypto-timing` | The control **leaks**; every other row "no leak seen" |
+| `cd crypto && cargo test --release --features c,audited --test wiping -- --nocapture` | The table: nothing left on the stack, no unwiped Argon2id memory |
+
+Automated: `make crypto-ct-test` and `make kernel64-test` (the wiping test), both part of `make test64`.
+
+---
+
+## 197 · libc-test on TheTaaJ: the C library's first pass rate
+
+[The entry](journal/197-conformance.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | The table: 419 tests, 12.9%, and `conformance64-test passed` |
+| `make aarch64-conformance-test` | The same for AArch64: 13.1% |
+| `CONFORMANCE_UPDATE=1 make conformance64-test` | The baseline rewritten (`tools/conformance-x86_64.txt`), after a libc change that makes more tests pass |
+| `with programs ctrun /ct/list` on a disk with the tests (the test makes it: `build/conformance/x86_64.log.disk`) | One `ct:` line per test, then `ct: done 58` |
+
+Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).

@@ -33,7 +33,7 @@ All of it stays the kernel's mechanism behind `arch/` and a few per-CPU files; n
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K160 | **The port contract written down**: what `arch/` must provide (entry, context switch, page-table format and levels, TLB, interrupts, timer, SMP start, cache maintenance, the console), what libc's per-CPU files must, and a checklist for a new architecture | S | First. The rest is measured against it |
+| K160 | **The port contract written down**: what `arch/` must provide (entry, context switch, page-table format and levels, TLB, interrupts, timer, SMP start, cache maintenance, the console), what libc's per-CPU files must, and a checklist for a new architecture | S | **Done (entry 192)**: `docs/port-contract.md` - what `arch/` provides (start, interrupts and time, memory, threads and programs, several CPUs, debugging) and may call back, what is still per CPU outside it (13 files), what libc and programs need per CPU, and a 10-step checklist; `arch/mod.rs` points to it |
 | K161 | **The page size a parameter**: read from `abi` at run time by programs, a constant per architecture in the kernel; every 4096 in `user/`, libc and the services removed; tested at 16 KiB and 64 KiB on AArch64 | M | Early: touches everything |
 | K162 | **Page tables of any shape**: the number of levels and entries per level part of each CPU's `Format` (3 for Sv39, 5 for LA57 and Sv57), and room for CPUs whose tables are not a tree | M | With K161 |
 | K163 | **Byte-order clean**: every place that reads memory as bytes goes through the explicit little-endian helpers; a big-endian architecture (s390x or PowerPC64 BE) in CI to keep it so | M | Proven by Tier 3 |

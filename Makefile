@@ -1044,10 +1044,25 @@ kernel64-test:
 	cd usb && cargo test
 	cd net && cargo test
 	cd syslog && cargo test
-	cd crypto && cargo test --release --features c
+	cd crypto && cargo test --release --features c,audited
 	cd gfx && cargo test
 	cd gui && cargo test
 	$(MAKE) libc-test
+
+# Constant time, checked (K179). crypto-ct-test: the conditional branches
+# in the crypto crate's secret-handling functions, compiled for both
+# CPUs, against the reviewed counts (crypto/tools/branches.txt) - a new
+# branch fails until someone reads it. Part of test64. (Wiping is checked
+# by crypto's host tests, tests/wiping.rs, in kernel64-test.)
+.PHONY: crypto-ct-test crypto-timing
+crypto-ct-test:
+	@python3 -I crypto/tools/branches.py
+	@echo "crypto-ct-test passed"
+# The timing half, dudect's method: statistical and slow, so not part of
+# test64. CT_SECONDS for each function (default 2).
+CT_SECONDS ?= 2
+crypto-timing:
+	cd crypto && cargo run --release --quiet --features audited --example constant_time -- $(CT_SECONDS)
 
 # The C library's string functions, compiled for this machine and
 # tested here. They are one file that asks the system for nothing, so
@@ -1598,7 +1613,9 @@ endif
 # switched off, found through their PCI capabilities; on AArch64 virtio
 # places of version 2. The drivers must say they spoke it.
 MODERN64_LOG  = $(BUILD_DIR)/modern64.log
-MODERN_A64_LOG = $(BUILD_DIR)/aarch64/modern.log
+# (Not aarch64/modern.log: aarch64-test's 'modern' boot writes that, and
+# make test64 runs the two at once - each read the other's log.)
+MODERN_A64_LOG = $(BUILD_DIR)/aarch64/virtio-modern.log
 virtio-modern64-test: iso64 cprogs64 tfstool-rs kernel-aarch64 user-aarch64 cprogs-aarch64
 	$(call make-test-disk,$(MODERN64_LOG).disk)
 	@VIRTIO_MODERN=1 $(KERNEL64_DIR)/scripts/ip-test.sh x86_64 $(ISO64_IMG) $(MODERN64_LOG).disk $(MODERN64_LOG)
@@ -1859,6 +1876,38 @@ ipcbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/ipcbench-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(IPCBENCH64_LOG).disk $(IPCBENCH64_LOG) \
 	    $(USER_BIN)/ipcbench $(A64_USER_BIN)/ipcbench
 	@echo "ipcbench64-test passed"
+
+# libc-test, the musl project's suite (ports/libc-test), on TheTaaJ (J89,
+# journal entry 197): every test built for it (tools/conformance.py), run
+# by ctrun (tools/ctrun.c) in one boot, the results kept in
+# tools/conformance-ARCH.txt - a test that passed and fails now fails
+# this. The pass rate is the table it prints.
+CONFORMANCE_DIR = $(BUILD_DIR)/conformance
+conformance64-test: iso64 libc64 tfstool-rs
+	@mkdir -p $(CONFORMANCE_DIR)
+	@clang $(TAAJ_CFLAGS) -c tools/ctrun.c -o $(C_BIN)/ctrun.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/ctrun.o $(LIBC_A) -o $(C_BIN)/ctrun
+	@CC=clang CFLAGS="$(TAAJ_CFLAGS)" LDFLAGS="$(TAAJ_LDFLAGS)" LIBC=$(LIBC_A) python3 -I tools/conformance.py build x86_64 $(CONFORMANCE_DIR)/x86_64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/conformance-test.sh x86_64 $(ISO64_IMG) $(CONFORMANCE_DIR)/x86_64 \
+	    $(CONFORMANCE_DIR)/x86_64.log $(C_BIN)/ctrun tools/conformance-x86_64.txt
+	@echo "conformance64-test passed"
+aarch64-conformance-test: kernel-aarch64 cprogs-aarch64 tfstool-rs
+	@mkdir -p $(CONFORMANCE_DIR)
+	@clang $(TAAJ_A64_CFLAGS) -c tools/ctrun.c -o $(C_A64_BIN)/ctrun.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/ctrun.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/ctrun
+	@CC=clang CFLAGS="$(TAAJ_A64_CFLAGS)" LDFLAGS="$(TAAJ_A64_LDFLAGS)" LIBC=$(C_A64_BIN)/libc.a python3 -I tools/conformance.py build aarch64 $(CONFORMANCE_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/conformance-test.sh aarch64 $(KERNEL_A64_IMAGE) $(CONFORMANCE_DIR)/aarch64 \
+	    $(CONFORMANCE_DIR)/aarch64.log $(C_A64_BIN)/ctrun tools/conformance-aarch64.txt
+	@echo "aarch64-conformance-test passed"
+
+# The file-system benchmark (J70, journal entry 190): fsbench (small
+# files, one big file, a directory of 2000 names) and the mount of a full
+# volume, on 1 and 2 CPUs, on a PC and on AArch64; and the blocks each
+# request writes, counted on the host. The numbers in
+# build/fsbench64.log.summary (scripts/fsbench-test.sh).
+FSBENCH64_LOG = $(BUILD_DIR)/fsbench64.log
+fsbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fsbench-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(FSBENCH64_LOG).disk $(FSBENCH64_LOG) \
+	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench
+	@echo "fsbench64-test passed"
 
 schedbench64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
@@ -2395,6 +2444,7 @@ TEST64_PARTS = \
 	kernel64-test \
 	coverage \
 	unsafe-check \
+	crypto-ct-test \
 	fuzz64-test \
 	aarch64-fuzz-test \
 	smp64-test \
@@ -2432,6 +2482,9 @@ TEST64_PARTS = \
 	thread64-test \
 	schedbench64-test \
 	ipcbench64-test \
+	fsbench64-test \
+	conformance64-test \
+	aarch64-conformance-test \
 	aarch64-thread-test \
 	bigmem64-test \
 	aarch64-bigmem-test \
