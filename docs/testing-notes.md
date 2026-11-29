@@ -5491,3 +5491,17 @@ make run64
 The same on AArch64 with `make run-aarch64`.
 
 Automated: `cargo test` in `fileserver`, `make handles64-test aarch64-handles-test`, and `make test64`.
+
+---
+
+## 189 · Our crypto library
+
+[The entry](journal/189-crypto.md)
+
+| Do | You should see |
+|---|---|
+| `cd crypto && cargo test --release` | 12 tests passed: the standards' examples, Wycheproof, OpenSSL's answers |
+| `ccrypto` at TheTaaJ's prompt | `crypto: 25 checks, all passed` |
+| `python3 -I crypto/tools/vectors.py DIR` (DIR: Wycheproof's `testvectors_v1`) | The vector files again, byte for byte the same |
+
+Automated: `make kernel64-test` (the host tests), `make boot64-test` and `make aarch64-keys-test` (`ccrypto`), all part of `make test64`.
