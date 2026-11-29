@@ -1,6 +1,6 @@
 # Differential tests: ours against the audited libraries, on random inputs
 
-*Journal entry #NNN · K178, the `crypto` lane's third item (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "random inputs to ours and the audited one on every host test run; any difference fails the build".*
+*Journal entry #195 · K178, the `crypto` lane's third item (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "random inputs to ours and the audited one on every host test run; any difference fails the build".*
 
 ## What it is
 
