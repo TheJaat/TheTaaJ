@@ -1,6 +1,6 @@
 # scanf from streams, and numbers read as C reads them
 
-*Journal entry #NNN · J32 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "`scanf`/`fscanf` from streams - only `sscanf` today".*
+*Journal entry #206 · J32 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "`scanf`/`fscanf` from streams - only `sscanf` today".*
 
 ## Why it needed a new scanner
 

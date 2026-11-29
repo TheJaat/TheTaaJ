@@ -40,6 +40,8 @@ To stop it from inside: `poweroff` (or `reboot`). The services are stopped first
 
 **Ctrl+C** in QEMU's window stops the program running in the foreground. **Ctrl+D** ends what you type to a program that reads its input from the keyboard.
 
+While typing a line: **Backspace** takes the last character away, **Ctrl+U** the whole line. A line typed while a program runs is kept, and shows up after the program ends, at the next prompt. `stty raw 5` shows the bytes the next five keys send, as a program asking for every key gets them.
+
 Things about the machine: `uptime`, `mem` (memory), `ps` (processes), `services` (what the shell may ask for).
 
 ## Files
@@ -100,6 +102,8 @@ A program you start by name can open **no files at all**: it gets its arguments,
 ## Windows
 
 `counter &` opens a window beside the terminal, with the keyboard's focus. Click `+1`, or type `+` while it has the focus; click the terminal to give the focus back to it. Drag a window by its title bar; close it with the box at its right end. Every window is an ordinary program that draws into memory it shares with the display.
+
+`terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 
 **`edit FILE`** - a text editor in a window, 76 by 24 characters:
 

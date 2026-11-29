@@ -1,6 +1,6 @@
 # math.h's exception flags and edge cases: libc-test from 29% to 38% and 49%
 
-*Journal entry #NNN · J?-mathflags, a new item of Era 20 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away), numbered at merge. Written by day, with quick checks only. With `%a` (entry J33's first half) the math tests' failures became readable; most were not wrong answers but wrong flags - the inexact, underflow, invalid and divide-by-zero C asks a function to raise - and a few edge cases. This fixes them. J34's own work (`erf`, `tgamma`, the long double functions) is still to do.*
+*Journal entry #200 · J105, a new item of Era 20 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away), numbered at merge. Written by day, with quick checks only. With `%a` (entry J33's first half) the math tests' failures became readable; most were not wrong answers but wrong flags - the inexact, underflow, invalid and divide-by-zero C asks a function to raise - and a few edge cases. This fixes them. J34's own work (`erf`, `tgamma`, the long double functions) is still to do.*
 
 ## The numbers
 

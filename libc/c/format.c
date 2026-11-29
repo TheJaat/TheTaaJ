@@ -27,6 +27,7 @@
  * that loses the x87's eleven extra bits. */
 
 #include "format.h"
+#include "u128.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -446,23 +447,22 @@ struct binary {
     int negative;
     int kind; /* 0 zero, 1 finite, 2 infinite, 3 NaN */
     long exponent;
-    unsigned __int128 fraction;
+    u128 fraction;
 };
 
 /* m (not 0) times 2^e, as 1.fraction times 2^exponent. */
-static void normalise(struct binary *b, unsigned __int128 m, long e)
+static void normalise(struct binary *b, u128 m, long e)
 {
-    int top = 127;
-    while (!(m >> top & 1))
-        top--;
+    int top = u128_top(m);
     b->kind = 1;
     b->exponent = e + top;
-    b->fraction = top == 0 ? 0 : m << (128 - top);
+    b->fraction = top == 0 ? u128_of(0) : u128_shl(m, 128 - top);
 }
 
 static struct binary from_double(double value)
 {
-    struct binary b = {0, 0, 0, 0};
+    struct binary b;
+    memset(&b, 0, sizeof b);
     uint64_t bits;
     memcpy(&bits, &value, sizeof bits);
     b.negative = (int)(bits >> 63);
@@ -473,15 +473,16 @@ static struct binary from_double(double value)
     else if (field == 0 && mantissa == 0)
         b.kind = 0;
     else if (field == 0)
-        normalise(&b, mantissa, -1074); /* a subnormal: shown normalised, as musl does */
+        normalise(&b, u128_of(mantissa), -1074); /* a subnormal: shown normalised, as musl does */
     else
-        normalise(&b, mantissa | UINT64_C(1) << 52, field - 1075);
+        normalise(&b, u128_of(mantissa | UINT64_C(1) << 52), field - 1075);
     return b;
 }
 
 static struct binary from_long_double(long double value)
 {
-    struct binary b = {0, 0, 0, 0};
+    struct binary b;
+    memset(&b, 0, sizeof b);
 #if defined(__x86_64__)
     /* The x87's 80 bits: a 64-bit mantissa with its leading bit written
      * out, then 15 bits of exponent and the sign. */
@@ -503,7 +504,7 @@ static struct binary from_long_double(long double value)
     else if (mantissa == 0)
         b.kind = 0;
     else
-        normalise(&b, mantissa, (field ? field : 1) - 16383 - 63);
+        normalise(&b, u128_of(mantissa), (field ? field : 1) - 16383 - 63);
 #elif defined(__aarch64__)
     /* IEEE's 128-bit: 112 bits of mantissa, 15 of exponent, the sign. */
     uint64_t low, high;
@@ -511,15 +512,15 @@ static struct binary from_long_double(long double value)
     memcpy(&high, (const char *)&value + 8, 8);
     b.negative = (int)(high >> 63);
     int field = (int)(high >> 48 & 0x7fff);
-    unsigned __int128 mantissa = (unsigned __int128)(high & ((UINT64_C(1) << 48) - 1)) << 64 | low;
+    u128 mantissa = u128_make(high & ((UINT64_C(1) << 48) - 1), low);
     if (field == 0x7fff)
-        b.kind = mantissa ? 3 : 2;
-    else if (field == 0 && mantissa == 0)
+        b.kind = !u128_is_zero(mantissa) ? 3 : 2;
+    else if (field == 0 && u128_is_zero(mantissa))
         b.kind = 0;
     else if (field == 0)
         normalise(&b, mantissa, -16494);
     else
-        normalise(&b, mantissa | (unsigned __int128)1 << 112, field - 16495);
+        normalise(&b, u128_or(mantissa, u128_shl(u128_of(1), 112)), field - 16495);
 #else
 #error "format.c: no long double layout for this CPU (docs/port-contract.md)"
 #endif
@@ -548,28 +549,29 @@ static void put_hex_float(struct output *out, const struct spec *spec, struct bi
     }
     const char *digits = capitals ? "0123456789ABCDEF" : "0123456789abcdef";
     unsigned lead = b.kind == 1 ? 1 : 0;
-    unsigned __int128 fraction = b.fraction;
+    u128 fraction = b.fraction;
     long exponent = b.kind == 1 ? b.exponent : 0;
     int count;
     if (spec->precision < 0) {
         count = 0;
-        for (unsigned __int128 f = fraction; f != 0; f <<= 4)
+        for (u128 f = fraction; !u128_is_zero(f); f = u128_shl(f, 4))
             count++;
     } else {
         count = spec->precision > 32 ? 32 : spec->precision;
         if (count < 32) {
             int keep_bits = 4 * count;
-            unsigned __int128 kept = keep_bits ? fraction >> (128 - keep_bits) : 0;
-            unsigned __int128 rest = keep_bits ? fraction << keep_bits : fraction;
-            unsigned __int128 half = (unsigned __int128)1 << 127;
-            if (rest > half || (rest == half && (keep_bits ? (kept & 1) : (lead & 1)))) {
-                kept++;
-                if (keep_bits == 0 || kept >> keep_bits) { /* the carry reaches the leading digit */
+            u128 kept = keep_bits ? u128_shr(fraction, 128 - keep_bits) : u128_of(0);
+            u128 rest = keep_bits ? u128_shl(fraction, keep_bits) : fraction;
+            int against_half = u128_cmp(rest, u128_shl(u128_of(1), 127));
+            if (against_half > 0 || (against_half == 0 && (keep_bits ? u128_bit(kept, 0) : (int)(lead & 1)))) {
+                kept = u128_add1(kept);
+                /* the carry reaches the leading digit */
+                if (keep_bits == 0 || !u128_is_zero(u128_shr(kept, keep_bits))) {
                     lead++;
-                    kept = 0;
+                    kept = u128_of(0);
                 }
             }
-            fraction = keep_bits ? kept << (128 - keep_bits) : 0;
+            fraction = keep_bits ? u128_shl(kept, 128 - keep_bits) : u128_of(0);
         }
     }
     char text[96];
@@ -578,8 +580,8 @@ static void put_hex_float(struct output *out, const struct spec *spec, struct bi
     if (count > 0 || spec->alternate)
         text[at++] = '.';
     for (int i = 0; i < count; i++) {
-        text[at++] = digits[(unsigned)(fraction >> 124) & 15];
-        fraction <<= 4;
+        text[at++] = digits[(unsigned)(u128_hi(fraction) >> 60) & 15];
+        fraction = u128_shl(fraction, 4);
     }
     int extra = spec->precision > 32 ? spec->precision - 32 : 0; /* zeros past every bit there is */
     char power[24];

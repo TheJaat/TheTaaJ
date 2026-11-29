@@ -1,6 +1,6 @@
 # fenv.h: the floating-point environment, and libc-test from 13% to 28% and 40%
 
-*Journal entry #NNN · J?-fenv, a new item of Era 20 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away), numbered at merge. Written by day, with quick checks only. J89's first run (entry before this) found `<fenv.h>` missing and stopping 199 of libc-test's 419 tests; this adds it, and the two long double functions libc-test's math helper needed next.*
+*Journal entry #198 · J104, a new item of Era 20 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away), numbered at merge. Written by day, with quick checks only. J89's first run (entry before this) found `<fenv.h>` missing and stopping 199 of libc-test's 419 tests; this adds it, and the two long double functions libc-test's math helper needed next.*
 
 ## The numbers
 
@@ -47,6 +47,10 @@ Nothing that passed before fails now on either CPU. The baselines (`tools/confor
 - `make libc-test`: libc's own host tests.
 - `boot64-test` and `aarch64-keys-test`: the C programs.
 - The full `make test64` is for the night.
+
+## Found by the night test: what tcc builds
+
+`libmake64-test` and `aarch64-libmake-test` failed: `src/libc/c/fenv.o cannot be read off the disk`. They build the C library with make and tcc on TheTaaJ, and expected an object of every file in libc/c; `libc/c/Makefile.taaj` doesn't compile fenv.c, and tcc's `build-tcc.sh` left it out of the Rust half as well. Now `libc-make-test.sh` (TheKernel) expects the objects `libc/build.taaj` names, and `build-tcc.sh` puts every other member of libc.a - fenv.o among them - in `libc-rust.o`, as clang built it. The same lines as the tcc-int128 branch, which needed them later in the queue.
 
 ## Testing note
 

@@ -1,6 +1,6 @@
 # The audited libraries beside ours: Monocypher and BearSSL
 
-*Journal entry #NNN · K177, the `crypto` lane's second item (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "one ported (RustCrypto, `rustls`, or Monocypher/BearSSL), behind the same interface, so a program or service can use either". The libraries were the user's choice: Monocypher and BearSSL.*
+*Journal entry #194 · K177, the `crypto` lane's second item (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "one ported (RustCrypto, `rustls`, or Monocypher/BearSSL), behind the same interface, so a program or service can use either". The libraries were the user's choice: Monocypher and BearSSL.*
 
 ## Why two libraries, and these
 
@@ -57,6 +57,12 @@ That is K178's work, differences between the two, found one item early.
 - **K178:** random inputs to both suites on every host test run. The `Suite` interface and the known-difference list are ready for it.
 - **BLAKE2s** has no audited twin.
 - **Nothing uses either suite yet.** The first users are TLS (K37), signed programs (K106) and the key service (K182).
+
+## Found by the night test: the TCC test's disk
+
+The TCC and libmake tests build the C library with tcc on TheTaaJ, and link every C program with the whole Rust half (`libc-rust.o`), now with Monocypher and BearSSL in it. Each program is bigger by them (cmem 630 KB), and their 16 MiB disks filled up at clib: 6 blocks of 4096 left, clib on the disk 149 888 bytes of what it should be, and "src/libc/programs/clib is not a program". Both disks are 32 MiB now (`tcc-test.sh`, `libc-make-test.sh`, TheKernel).
+
+tcc on TheTaaJ wrote the program short and still exited 0: a full disk there is not always reported to the program writing. Recorded for the files lane.
 
 ## Testing note
 
