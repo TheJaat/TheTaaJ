@@ -1,6 +1,6 @@
 # Regular expressions and iconv
 
-*Journal entry #NNN · J86's second part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "The missing headers: `regex`, `iconv`, …". This part is `regex.h` and `iconv.h`. J86 stays open for `threads.h`, `complex.h`, `ftw`, `wordexp`, `syslog` and `sys/ioctl.h`.*
+*Journal entry #212 · J86's second part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "The missing headers: `regex`, `iconv`, …". This part is `regex.h` and `iconv.h`. J86 stays open for `threads.h`, `complex.h`, `ftw`, `wordexp`, `syslog` and `sys/ioctl.h`.*
 
 ## Why these two
 

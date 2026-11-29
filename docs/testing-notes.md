@@ -5835,3 +5835,18 @@ Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
 | `make libc-test` | `stack: the stack protector and the probes, in both CPUs' C` |
 
 Automated: `make libc-test` (in `make kernel64-test`); `clib smash` in `boot64-test` and `aarch64-keys-test`; `bigmem64-test` and `aarch64-bigmem-test` (all part of `make test64`).
+
+---
+
+## 212 · Regular expressions and iconv
+
+[The entry](journal/212-regex-iconv.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: N checks, all passed`, regex among them |
+| A C program: `regcomp(&re, "([a-z]+)-([0-9]+)", REG_EXTENDED)`, then `regexec` on `"id: abc-123."` | 0; the match from 4 to 11, the groups 4-7 and 8-11 |
+| `iconv_open("UTF-8", "ISO-8859-1")`, then `"caf\xe9"` through it | `café` in UTF-8, 5 bytes |
+| `make conformance64-test` | 290 of 419, 69.2% |
+
+Automated: clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
