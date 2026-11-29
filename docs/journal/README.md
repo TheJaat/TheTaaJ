@@ -224,6 +224,9 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 214 | [The tests' disk: 8 MiB (TheJat-WSL/libc, merged after its night test)](214-test-disk-8m.md) | written | `ecf51495` (TheKernel `aaf99c9`) |
 | 215 | [C11 threads, nftw, syslog and ioctl (TheJat-WSL/libc, merged after its night test)](215-more-headers.md) | written | `fdbbc289` |
 | 216 | [complex.h, complex arithmetic, and AArch64's long double functions (TheJat-WSL/libc, merged after its night test)](216-complex.md) | written | `0127a5e9` (TheKernel `a9f71c3`) |
+| 217 | [wordexp, and J86 done (TheJat-WSL/libc, merged after its night test)](217-wordexp.md) | written | `1cc4c0a0` (TheKernel `cde6620`) |
+| 218 | [Time zones: TZ as POSIX writes it (TheJat-WSL/libc, merged after its night test)](218-time-zones.md) | written | `c4aacaf9` |
+| 219 | [Zone files: TZ=Asia/Kolkata, and J103 done (TheJat-WSL/libc, merged after its night test)](219-zone-files.md) | written | `796bed54` |
 
 ## How to run what the entries describe
 

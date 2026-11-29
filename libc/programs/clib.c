@@ -5,6 +5,7 @@
  * fdopen, getenv and execvp - and of what C++'s library needs of it:
  * sscanf, asprintf, strftime and mktime, the exact parts of math.h,
  * regular expressions, C11 threads, nftw, syslog and ioctl, complex.h,
+ * wordexp,
  * aligned_alloc, the locale, constructors and atexit - and of what
  * LLVM needs of it: stat and directories, chdir, truncate, dup2 and
  * fcntl, mmap, signals, pthreads, sysconf, nanosleep,
@@ -21,6 +22,9 @@
  * has, and make and remove a directory `clibtmp` with a file in it. */
 
 #include <assert.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <wordexp.h>
 /* Complex numbers are optional in C11: a compiler without them (tcc, which
  * compiles this in the TCC test) skips those checks. */
 #if !defined(__STDC_NO_COMPLEX__) && !defined(__TINYC__)
@@ -818,6 +822,134 @@ static void complex_numbers(void)
     check(close_to(powl(two, 0.5L), 0xb.504f333f9de6484p-3L, as_double), "powl");
 }
 
+extern char **environ;
+
+/* Whether this program may start programs: `with programs` gives it the
+ * right, `with files` does not (the boot tests use the first, the TCC
+ * test the second). Asked by starting one - sh, which does nothing. */
+static int may_start_programs(void)
+{
+    char *arguments[] = {"sh", "-c", "true", NULL};
+    pid_t child;
+    if (posix_spawnp(&child, "sh", NULL, NULL, arguments, environ) != 0)
+        return 0;
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* wordexp (J86): words as the shell expands them. */
+static int fields_are(const wordexp_t *we, size_t first, const char *const *wanted, size_t count)
+{
+    if (we->we_wordc != count || we->we_wordv[first + count] != NULL)
+        return 0;
+    for (size_t n = 0; n < count; n++)
+        if (we->we_wordv[first + n] == NULL || strcmp(we->we_wordv[first + n], wanted[n]) != 0)
+            return 0;
+    return 1;
+}
+
+static void words(void)
+{
+    setenv("CLIBWORD", "two words", 1);
+    setenv("HOME", "/home/ada", 1);
+    unsetenv("CLIBNOSUCH");
+    wordexp_t we;
+    static const char *const plain[] = {"a", "two", "words", "c  d", "/home/ada/x", "3"};
+    check(wordexp("a $CLIBWORD 'c  d' ~/x $((1+2))", &we, 0) == 0 && fields_are(&we, 0, plain, 6),
+          "wordexp: a variable split, quotes kept, ~, arithmetic");
+    wordfree(&we);
+
+    /* Two nulls first, then one call's fields and another's after. */
+    we.we_offs = 2;
+    static const char *const both[] = {"one", "two", "three"};
+    check(wordexp("one", &we, WRDE_DOOFFS) == 0 && wordexp("two three", &we, WRDE_DOOFFS | WRDE_APPEND) == 0 &&
+              we.we_wordv[0] == NULL && we.we_wordv[1] == NULL && fields_are(&we, 2, both, 3),
+          "wordexp: WRDE_DOOFFS and WRDE_APPEND");
+    static const char *const again[] = {"four"};
+    check(wordexp("four", &we, WRDE_DOOFFS | WRDE_REUSE) == 0 && fields_are(&we, 2, again, 1), "wordexp: WRDE_REUSE");
+    wordfree(&we);
+    check(we.we_wordv == NULL && we.we_wordc == 0, "wordfree");
+
+    check(wordexp("a|b", &we, 0) == WRDE_BADCHAR && wordexp("x; y", &we, 0) == WRDE_BADCHAR, "wordexp refuses | and ;");
+    check(wordexp("${CLIBWORD} 'a|b'", &we, WRDE_NOCMD) == 0 && we.we_wordc == 3, "wordexp: ${NAME} and a quoted | are words");
+    wordfree(&we);
+    check(wordexp("$(echo x)", &we, WRDE_NOCMD) == WRDE_CMDSUB, "wordexp: WRDE_NOCMD refuses $( )");
+    check(wordexp("$CLIBNOSUCH", &we, WRDE_UNDEF) == WRDE_BADVAL, "wordexp: WRDE_UNDEF refuses a variable not set");
+    check(wordexp("'open", &we, 0) == WRDE_SYNTAX, "wordexp: a quote left open");
+
+    /* Wildcards, against files made for it. */
+    mkdir("clibglob", 0755);
+    FILE *a = fopen("clibglob/a.c", "w"), *b = fopen("clibglob/b.c", "w"), *h = fopen("clibglob/c.h", "w");
+    if (a)
+        fclose(a);
+    if (b)
+        fclose(b);
+    if (h)
+        fclose(h);
+    static const char *const sources[] = {"clibglob/a.c", "clibglob/b.c"};
+    check(wordexp("clibglob/*.c", &we, 0) == 0 && fields_are(&we, 0, sources, 2), "wordexp: wildcards");
+    wordfree(&we);
+    unlink("clibglob/a.c");
+    unlink("clibglob/b.c");
+    unlink("clibglob/c.h");
+    rmdir("clibglob");
+
+    /* A command substitution: sh runs it, as for system() - if this
+     * program may start one. */
+    if (may_start_programs()) {
+        static const char *const said[] = {"hi", "there"};
+        check(wordexp("$(echo hi there)", &we, 0) == 0 && fields_are(&we, 0, said, 2), "wordexp: command substitution, by sh");
+        wordfree(&we);
+    } else {
+        printf("clib: wordexp's command substitution not checked: this program may not start programs\n");
+    }
+}
+
+/* Time zones (J103): TZ as POSIX writes it. */
+static void zones(void)
+{
+    char text[64];
+    time_t zero = 0;
+    struct tm t;
+    setenv("TZ", "IST-5:30", 1);
+    tzset();
+    check(localtime_r(&zero, &t) && t.tm_hour == 5 && t.tm_min == 30 && t.tm_isdst == 0 && timezone == -19800 && daylight == 0 &&
+              strcmp(tzname[0], "IST") == 0,
+          "TZ=IST-5:30: localtime, timezone, tzname");
+    check(strftime(text, sizeof text, "%H:%M %z %Z", &t) && strcmp(text, "05:30 +0530 IST") == 0, "strftime %z %Z");
+    setenv("TZ", "EST5EDT,M3.2.0,M11.1.0", 1);
+    tzset();
+    time_t july = 1720000000; /* 2024-07-03 09:46:40 UTC */
+    check(localtime_r(&july, &t) && t.tm_hour == 5 && t.tm_isdst == 1 && daylight == 1 && strcmp(tzname[1], "EDT") == 0,
+          "TZ with daylight time: summer");
+    struct tm spring = {0, 30, 2, 10, 2, 124, 0, 0, -1}; /* 2024-03-10 02:30: never happens */
+    check(mktime(&spring) == 1710055800 && spring.tm_hour == 3 && spring.tm_isdst == 1, "mktime of the hour that never happens");
+    struct tm back = {0, 30, 1, 3, 10, 124, 0, 0, 0}; /* 2024-11-03 01:30 EST: the second time */
+    check(mktime(&back) == 1730615400 && back.tm_isdst == 0, "mktime of the hour that happens twice, standard time's");
+    /* A zone file (/share/zoneinfo, tools/put-zoneinfo.sh), if the disk
+     * has them: India's history, and New York's. */
+    if (access("/share/zoneinfo/Asia/Kolkata", R_OK) == 0) {
+        setenv("TZ", "Asia/Kolkata", 1);
+        tzset();
+        time_t war = -800000000; /* 1944-08-25: India's summer time then */
+        check(localtime_r(&zero, &t) && t.tm_hour == 5 && t.tm_min == 30 && localtime_r(&war, &t) && t.tm_isdst == 1 &&
+                  daylight == 1 && strcmp(tzname[0], "IST") == 0,
+              "TZ=Asia/Kolkata: a zone file, with its history");
+        setenv("TZ", ":America/New_York", 1);
+        tzset();
+        check(localtime_r(&july, &t) && t.tm_hour == 5 && t.tm_isdst == 1 && strftime(text, sizeof text, "%Z %z", &t) &&
+                  strcmp(text, "EDT -0400") == 0,
+              "TZ=:America/New_York: a zone file, and its footer's rules");
+        setenv("TZ", "No/Such_Zone", 1);
+        check(localtime_r(&zero, &t) && t.tm_hour == 0, "a zone there is no file for: UTC");
+    } else {
+        printf("clib: zone files not checked: no /share/zoneinfo on this disk\n");
+    }
+    unsetenv("TZ");
+    tzset();
+    check(localtime_r(&zero, &t) && t.tm_hour == 0 && strcmp(tzname[0], "UTC") == 0, "no TZ: UTC");
+}
+
 static void for_llvm(void)
 {
     /* What a file and a directory are. */
@@ -1003,6 +1135,8 @@ int main(int argc, char **argv)
     text();
     more_headers();
     complex_numbers();
+    words();
+    zones();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

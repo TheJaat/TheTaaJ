@@ -313,8 +313,7 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J103 | 2 | Time zones (Era 27) |
-| J86 | 2 | `regex`, `iconv` and the other missing headers |
+| J107 | 2 | The shell's words as POSIX has them (wordexp's test) |
 | J106 | 2 | AArch64's long double functions in 113 bits |
 | J82 | 2 | One shell language (supersedes J43, J44) |
 | J43 | 2 | Done by J82 |

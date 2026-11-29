@@ -12,6 +12,9 @@ bookkeeping (journal entry 132):
      with a number instead is numbered the same way in the base and in
      this branch too, and the file merged again - main's change is then
      already in both, and only real changes are left.
+     The same for a new item's name: `J?-quad` in the base, `J106` in
+     main once the branch that added it is merged (its number given at
+     merge, as the entry's is), numbered so in the base and this branch.
   2. **The work list split** (entry 132): a conflict in
      docs/who-does-what.md is handed to tools/work-list-move.py.
 
@@ -28,6 +31,8 @@ import sys
 ROOT = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
 MARK = "NN" + "N"  # in two pieces: this file's own lines are not numbered at its merge
 PLACEHOLDER = re.compile(r"(?<![`\w])" + MARK + r"(?![-\w`])")
+# A new item, named until its merge gives it a number: J?-quad, K?-lock.
+ITEM = re.compile(r"(?<![\w`?-])([JK])\?-[a-z][a-z0-9-]*(?![\w-])")
 
 
 def git(*args, cwd=ROOT, check=True):
@@ -48,10 +53,19 @@ def numbering(base, theirs):
     found = {}
     theirs_lines = set(theirs.split("\n"))
     for line in set(base.split("\n")):
-        parts = PLACEHOLDER.split(line)
-        if len(parts) < 2:
+        # The line as a pattern: its text as it is, each 217 a number,
+        # each new item's name the same letter and a number.
+        pieces, at = [], 0
+        for match in sorted([*PLACEHOLDER.finditer(line), *ITEM.finditer(line)], key=lambda m: m.start()):
+            if match.start() < at:
+                continue
+            pieces.append(re.escape(line[at:match.start()]))
+            pieces.append(r"\d+" if match.re is PLACEHOLDER else match.group(1) + r"\d+")
+            at = match.end()
+        if not pieces:
             continue
-        pattern = re.compile("^" + r"\d+".join(re.escape(part) for part in parts) + "$")
+        pieces.append(re.escape(line[at:]))
+        pattern = re.compile("^" + "".join(pieces) + "$")
         matches = [t for t in theirs_lines if pattern.match(t)]
         if len(matches) == 1:
             found[line] = matches[0]
