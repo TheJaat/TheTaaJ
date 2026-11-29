@@ -1,6 +1,6 @@
 # A faster pointer, and the screen at its own size
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's group A of 2026-11-29: K46's last part (pointer acceleration), K124 (a screen of many pixels scaled) and K39 (the screen's own size), written on MaK-WSL. The day's list is grouped by the files it changes (input and screen, text, the desktop's shell, the toolkit and applications, virtio-gpu), a branch and an entry for each group.*
+*Journal entry #227 · a step, MaK-WSL/desktop's group A of 2026-11-29: K46's last part (pointer acceleration), K124 (a screen of many pixels scaled) and K39 (the screen's own size), written on MaK-WSL. The day's list is grouped by the files it changes (input and screen, text, the desktop's shell, the toolkit and applications, virtio-gpu), a branch and an entry for each group.*
 
 ## Why
 

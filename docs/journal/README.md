@@ -234,6 +234,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 224 | [The night of 2026-11-29, continued: the network, and what the TCC tests found (TheJat-WSL/ci, merged after its night test)](224-night-2026-11-29c.md) | written | `59987732` |
 | 225 | [libc++'s headers kept: LLVM compiled again only for a real change (TheJat-WSL/ci, merged after its night test)](225-cxx-headers-kept.md) | written | `19de108b` |
 | 226 | [Group commits: the requests waiting together, on the disk together (TheJat-WSL/ci, merged after its night test)](226-group-commits.md) | written | `f3879289` (TheKernel `4a76251`) |
+| 227 | [A faster pointer and the screen at its own size: pointer acceleration, display accel (K46); the loaders take the screen's own size from its EDID (K39); a screen of 2560x1440 or more drawn at half its size, each pixel a 2x2 square (K124) (MaK-WSL/desktop)](227-pointer-and-screen.md) | written | `17088d47` (TheKernel `a9d4232`) |
 
 ## How to run what the entries describe
 

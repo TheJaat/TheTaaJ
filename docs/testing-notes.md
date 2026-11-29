@@ -6053,3 +6053,22 @@ Automated: the night test (`make test64` builds libc++ and LLVM).
 | `cd taajfs && cargo test held` | the group-commit tests pass |
 
 Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`); `fsbench64-test`, `boot64-test` and the rest (part of `make test64`).
+
+---
+
+## 227 · A faster pointer, and the screen at its own size
+
+[The entry](journal/227-pointer-and-screen.md)
+
+```
+make screen64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/screen64.log` | `[display] pointer acceleration 2`, then the last click `left button at (819, 527)` |
+| `build/screen64.log.big` | `framebuffer    2560x1600`, `[display] a screen of many pixels: the desktop is 1280x800, each of its pixels 2x2` |
+
+By hand: `make run64`, then `display accel 3` and move the mouse fast; `display accel 0` for one pixel a count. A big screen: `make run64 RUN_SCREEN=2560x1600` (new: QEMU's screen says it is that size) - everything twice as big, and sharp; `RUN_SCREEN=1920x1080` is taken as it is.
+
+Automated: `make screen64-test`, `make test64`
