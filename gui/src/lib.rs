@@ -12,6 +12,8 @@
 //! - `terminal`: where the terminal goes on the screen, and its cells
 //!   (K115) - worked out the same by the terminal and the server.
 //! - `screen`: how much a screen of many pixels is scaled (K124).
+//! - `trusted`: the key that always reaches the system, and the screen
+//!   lock (K125).
 //! - `text`: text being edited - lines, a cursor, the view onto them,
 //!   and the keys that change them - for the editor.
 //!
@@ -30,4 +32,5 @@ pub mod screen;
 pub mod terminal;
 pub mod text;
 pub mod toolkit;
+pub mod trusted;
 pub mod wm;

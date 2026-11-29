@@ -658,6 +658,20 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 println!("[term] window {} closed: this terminal ends", window.id());
                                 return 0;
                             }
+                            // The panel's menu (K119): a program to start,
+                            // which the shell may do - passed on, after the
+                            // keys typed before it.
+                            Some(Event::Launch(name)) => {
+                                keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+                                let mut message = [0u8; 64];
+                                let length = abi::stream::LAUNCH.len() + name.len();
+                                if length <= message.len() {
+                                    message[..abi::stream::LAUNCH.len()].copy_from_slice(abi::stream::LAUNCH);
+                                    message[abi::stream::LAUNCH.len()..length].copy_from_slice(name);
+                                    let _ = taaj::send(shell_keys, &message[..length], &[]);
+                                    println!("[term] asked to start {}: passed to the shell", core::str::from_utf8(name).unwrap_or("?"));
+                                }
+                            }
                             // Focus, key codes, the wheel: nothing for a
                             // terminal yet.
                             _ => {}

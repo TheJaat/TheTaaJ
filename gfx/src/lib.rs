@@ -296,23 +296,36 @@ impl<'a> Surface<'a> {
             self.copy(source, from, from.x, from.y);
             return;
         }
+        let s = i64::from(scale);
+        let corner = |v: i32| (i64::from(v) * s).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        self.copy_scaled_at(source, from, scale, corner(from.x), corner(from.y));
+    }
+
+    /// `from`, a rectangle of `source`, enlarged `scale` times with its
+    /// top-left corner at (x, y) of this surface - a magnifier's view of
+    /// part of a desktop (K127's zoom), or `copy_scaled`'s.
+    pub fn copy_scaled_at(&mut self, source: &Image, from: Rect, scale: u32, x: i32, y: i32) {
+        let scale = scale.max(1);
+        // How far everything moves, from the rectangle as asked (as
+        // `copy`): a corner off the source does not move the rest.
+        let (fx, fy) = (from.x, from.y);
         let from = from.clip(&source.bounds());
         if from.is_empty() {
             return;
         }
-        let s = scale as i64;
+        let s = i64::from(scale);
         let landed = Rect::new(
-            (i64::from(from.x) * s).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-            (i64::from(from.y) * s).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            (i64::from(x) + i64::from(from.x - fx) * s).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            (i64::from(y) + i64::from(from.y - fy) * s).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             from.width.saturating_mul(scale),
             from.height.saturating_mul(scale),
         );
         let to = landed.clip(&self.bounds());
-        for y in to.y..to.y + to.height as i32 {
-            let sy = (i64::from(y) / s) as usize;
-            let line = self.row(to.x, y, to.width);
+        for py in to.y..to.y + to.height as i32 {
+            let sy = (i64::from(from.y) + (i64::from(py) - i64::from(landed.y)) / s) as usize;
+            let line = self.row(to.x, py, to.width);
             for (n, pixel) in line.iter_mut().enumerate() {
-                let sx = ((i64::from(to.x) + n as i64) / s) as usize;
+                let sx = (i64::from(from.x) + (i64::from(to.x) + n as i64 - i64::from(landed.x)) / s) as usize;
                 *pixel = source.pixels[sy * source.stride + sx];
             }
         }
@@ -779,5 +792,25 @@ mod tests {
         surface.coverage(-2, 0, 3, &[0, 0, 255], 0x123456, &xrgb);
         surface.coverage(0, 0, 0, &[], 0x123456, &xrgb);
         assert_eq!(pixels[0], 0x123456);
+    }
+
+    #[test]
+    fn a_magnified_part_lands_where_it_is_asked() {
+        // The source's middle 2x2 (of 4x4), three times, at (1, 1).
+        let source_pixels: Vec<u32> = (0..16).collect();
+        let source = Image::new(&source_pixels, 4, 4, 4).unwrap();
+        let mut pixels = vec![99u32; 8 * 8];
+        let mut surface = Surface::new(&mut pixels, 8, 8, 8).unwrap();
+        surface.copy_scaled_at(&source, Rect::new(1, 1, 2, 2), 3, 1, 1);
+        assert_eq!(&pixels[8..16], &[99, 5, 5, 5, 6, 6, 6, 99]);
+        assert_eq!(&pixels[4 * 8..5 * 8], &[99, 9, 9, 9, 10, 10, 10, 99]);
+        assert_eq!(pixels[7 * 8 + 1], 99);
+        // A rectangle partly off the source: the rest stays where it was
+        // asked to go - (-1, -1) of the source would have been at (0, 0).
+        let mut pixels = vec![99u32; 4 * 4];
+        let mut surface = Surface::new(&mut pixels, 4, 4, 4).unwrap();
+        surface.copy_scaled_at(&source, Rect::new(-1, -1, 2, 2), 2, 0, 0);
+        assert_eq!(&pixels[..4], &[99, 99, 99, 99]);
+        assert_eq!(&pixels[8..12], &[99, 99, 0, 0]);
     }
 }

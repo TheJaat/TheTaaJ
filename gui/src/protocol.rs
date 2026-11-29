@@ -104,6 +104,41 @@ impl<'a> Open<'a> {
     }
 }
 
+/// On the server's channel: a notification (K126) - a line of text the
+/// server shows for a while at the screen's top right, over everything,
+/// from any program that may open windows, with a window or not.
+pub const NOTIFY: u8 = 2;
+/// The longest notification, in bytes of UTF-8.
+pub const NOTICE_MAX: usize = 120;
+
+/// A notification: NOTIFY, then its text - 1 to NOTICE_MAX bytes of
+/// UTF-8.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Notice<'a> {
+    pub text: &'a str,
+}
+
+impl<'a> Notice<'a> {
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let text = self.text.as_bytes();
+        if text.is_empty() || text.len() > NOTICE_MAX {
+            return None;
+        }
+        let out = out.get_mut(..1 + text.len())?;
+        out[0] = NOTIFY;
+        out[1..].copy_from_slice(text);
+        Some(1 + text.len())
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> Option<Notice<'a>> {
+        let (&NOTIFY, text) = bytes.split_first()? else { return None };
+        if text.is_empty() || text.len() > NOTICE_MAX {
+            return None;
+        }
+        core::str::from_utf8(text).ok().map(|text| Notice { text })
+    }
+}
+
 fn valid_size(width: u32, height: u32) -> bool {
     (1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height)
 }
@@ -121,6 +156,7 @@ const COPY: u8 = 9;
 const PASTE: u8 = 10;
 const RESIZE: u8 = 11;
 const CUT: u8 = 12;
+const LAUNCH: u8 = 13;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -171,6 +207,10 @@ pub enum Event<'a> {
     /// The user asked to cut (Ctrl+Shift+X): as `Copy`, and the program
     /// takes what it gave out of its text (J49).
     Cut,
+    /// To the terminal only (K119): the panel's menu asked to start this
+    /// program - the terminal passes it on to its shell, which may start
+    /// programs (`abi::stream::LAUNCH`). Its name, at most TITLE_MAX.
+    Launch(&'a [u8]),
     /// The user asked to paste (Ctrl+Shift+V): `length` bytes of text,
     /// in the memory object that comes with this message - read-only,
     /// the program's to close (K120).
@@ -223,6 +263,13 @@ impl<'a> Event<'a> {
             }
             Event::Copy => writer.byte(COPY)?,
             Event::Cut => writer.byte(CUT)?,
+            Event::Launch(name) => {
+                if name.is_empty() || name.len() > TITLE_MAX {
+                    return None;
+                }
+                writer.byte(LAUNCH)?;
+                writer.bytes(name)?;
+            }
             Event::Paste(length) => {
                 writer.byte(PASTE)?;
                 writer.bytes(&length.to_le_bytes())?;
@@ -266,6 +313,7 @@ impl<'a> Event<'a> {
             }),
             (COPY, 0) => Some(Event::Copy),
             (CUT, 0) => Some(Event::Cut),
+            (LAUNCH, 1..=TITLE_MAX) => Some(Event::Launch(rest)),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (RESIZE, 8) => Some(Event::Resize {
                 width: u32::from_le_bytes(rest[0..4].try_into().ok()?),
@@ -282,6 +330,7 @@ const TITLE: u8 = 2;
 const WROTE: u8 = 3;
 const COPIED: u8 = 4;
 const RESIZED: u8 = 5;
+const ATTENTION: u8 = 6;
 
 /// What a program asks of the server about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -307,6 +356,9 @@ pub enum Request<'a> {
     /// message - READ and TRANSFER, as at OPEN. Each side at most
     /// SIZE_MAX.
     Resized { width: u32, height: u32 },
+    /// The window asks for the user's attention (K126) without taking
+    /// the focus: its task bar button is marked until it has the focus.
+    Attention,
 }
 
 impl<'a> Request<'a> {
@@ -349,6 +401,7 @@ impl<'a> Request<'a> {
                 writer.bytes(&width.to_le_bytes())?;
                 writer.bytes(&height.to_le_bytes())?;
             }
+            Request::Attention => writer.byte(ATTENTION)?,
         }
         Some(writer.length)
     }
@@ -368,6 +421,7 @@ impl<'a> Request<'a> {
                 let height = u32::from_le_bytes(rest[4..8].try_into().ok()?);
                 ((1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height)).then_some(Request::Resized { width, height })
             }
+            (ATTENTION, 0) => Some(Request::Attention),
             _ => None,
         }
     }
@@ -456,6 +510,7 @@ mod tests {
             Event::Wheel { x: 0, y: 0, clicks: 127 },
             Event::Copy,
             Event::Cut,
+            Event::Launch(b"terminal"),
             Event::Paste(0),
             Event::Paste(CLIPBOARD_MAX),
             Event::Resize { width: 480, height: 312 },
@@ -496,7 +551,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
@@ -509,5 +564,27 @@ mod tests {
         long.extend_from_slice(&[b'x'; TITLE_MAX + 1]);
         assert_eq!(Request::decode(&long), None);
         assert_eq!(Request::decode(b"\x03"), None);
+    }
+
+    #[test]
+    fn a_notice_is_a_line_of_utf8() {
+        let mut out = [0u8; 200];
+        let n = Notice { text: "Grüße: the build is done" }.encode(&mut out).unwrap();
+        assert_eq!(out[0], NOTIFY);
+        assert_eq!(Notice::decode(&out[..n]), Some(Notice { text: "Grüße: the build is done" }));
+        // Empty, too long, too small a buffer, not UTF-8, not a notice.
+        assert_eq!(Notice { text: "" }.encode(&mut out), None);
+        assert_eq!(Notice { text: &"x".repeat(NOTICE_MAX + 1) }.encode(&mut out), None);
+        assert_eq!(Notice { text: "hello" }.encode(&mut out[..3]), None);
+        assert_eq!(Notice::decode(&[NOTIFY]), None);
+        assert_eq!(Notice::decode(&[NOTIFY, 0xFF]), None);
+        assert_eq!(Notice::decode(b"\x01hello"), None);
+        assert_eq!(Notice::decode(&[]), None);
+        let mut long = vec![NOTIFY];
+        long.extend_from_slice(&[b'x'; NOTICE_MAX + 1]);
+        assert_eq!(Notice::decode(&long), None);
+        // Not an OPEN either.
+        assert_eq!(Open::decode(&out[..n]), None);
+        assert_eq!(Request::decode(&[ATTENTION, 0]), None, "Attention has nothing after it");
     }
 }

@@ -106,6 +106,18 @@ A program you start by name can open **no files at all**: it gets its arguments,
 
 Text is UTF-8 everywhere: the terminal and the editor show accented letters, Greek, Cyrillic, Hebrew, box drawing and many symbols, from the DejaVu fonts TheTaaJ carries. A character no font has (Chinese, for now) shows as an empty box.
 
+**The panel**, the band at the top: click the system's name for a menu of programs to start (a terminal, counter); the task bar beside it, a button for every window; the clock (UTC) at the right end. No window covers it. The box between a window's minimise and close boxes **maximises** it - again puts it back.
+
+| Keys | What they do |
+|---|---|
+| Alt+Tab | The next window, on top, with the keys (brought back if put away) |
+| Alt+F4, Alt+F9, Alt+F10 | Close, put away, maximise the window with the keys |
+| Ctrl+Escape, then 1 to 9 | The menu, and a program from it; Escape closes it |
+| **Ctrl+Alt+Delete** | The system's own screen - always the system, whatever has the keys: L locks the screen (the first time, choose a passphrase, twice); only the passphrase opens it again |
+| Ctrl+Alt+L | Lock now |
+
+`notify TEXT` shows a notification at the screen's top right for a few seconds. `display contrast on` (or `off`) draws the frames, the panel and the menu in black, white and yellow; `display zoom 2` (or `3`, `1` for none) magnifies the desktop round the pointer.
+
 `terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 
 **`edit FILE`** - a text editor in a window, 76 by 24 characters:

@@ -552,6 +552,9 @@ define put-site
 	    $(TFSTOOL_RS) put $(1) www/$$file $(SITE_DIR)/$$file > /dev/null || exit 1; \
 	done
 endef
+# The desktop's programs (K126: notify), on a line of their own: the
+# list above is shared with the libc lane's tools (J47, J48).
+DISK_PROGRAMS += notify
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found

@@ -381,7 +381,7 @@ fn main() -> i64 {
             // laid out once (`gui::text`). Not answered: the window keeps
             // its size.
             Event::Resize { .. } => log!("resizing is not done here yet: the window keeps its size"),
-            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) => {}
         }
         if edit.editor.top() != top {
             top = edit.editor.top();
