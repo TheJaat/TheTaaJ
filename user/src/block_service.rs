@@ -155,6 +155,9 @@ fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write:
 /// writes until it dies in one, 0 for never. Set by a CRASH request;
 /// one driver per process, so one count.
 static CRASH_IN: AtomicU64 = AtomicU64::new(0);
+/// The same test at a place (K?-kill-points): the sector whose next
+/// write the driver is to die in, plus one; 0 for none. Set by CRASH_AT.
+static CRASH_AT: AtomicU64 = AtomicU64::new(0);
 
 /// Before a request is answered: if it is the write the driver is to
 /// die in, the first half of a WRITE_MANY's sectors written (none of a
@@ -163,10 +166,19 @@ static CRASH_IN: AtomicU64 = AtomicU64::new(0);
 /// client is told the driver stopped (its reply channel closes).
 fn crash_if_due(device: &mut impl Device, name: &str, request: &[u8], lent: Option<Handle>) {
     let op = request.first().copied();
-    if !matches!(op, Some(block::WRITE | block::WRITE_MANY)) || CRASH_IN.load(Ordering::Relaxed) == 0 {
+    if !matches!(op, Some(block::WRITE | block::WRITE_MANY)) || request.len() < 9 {
         return;
     }
-    if CRASH_IN.fetch_sub(1, Ordering::Relaxed) != 1 {
+    // Where it writes: a WRITE one sector, a WRITE_MANY its count.
+    let first = u64::from_le_bytes(request[1..9].try_into().unwrap_or([0; 8]));
+    let sectors = match (op, request.get(9..13)) {
+        (Some(block::WRITE_MANY), Some(count)) => u64::from(u32::from_le_bytes(count.try_into().unwrap_or([0; 4]))),
+        _ => 1,
+    };
+    let at = CRASH_AT.load(Ordering::Relaxed);
+    let at_place = at != 0 && (first..first + sectors).contains(&(at - 1));
+    let counted = CRASH_IN.load(Ordering::Relaxed) != 0 && CRASH_IN.fetch_sub(1, Ordering::Relaxed) == 1;
+    if !(at_place || counted) {
         return;
     }
     if let (Some(block::WRITE_MANY), Some(lent), true) = (op, lent, request.len() == block::MANY_REQUEST_SIZE) {
@@ -232,7 +244,13 @@ pub fn serve_one(device: &mut impl Device, name: &str, requests: Handle, may_wri
     // On either channel, as STALL: the shell, which only reads the disk,
     // asks; the writes counted are fs's (K82).
     let crash = block::crash_count(&message[..n]);
+    let crash_at = block::crash_at_sector(&message[..n]);
     let length = if (1..=abi::STALL_MAX).contains(&stall) {
+        reply[0] = block::OK;
+        1
+    } else if let Some(sector) = crash_at.filter(|&sector| sector < u64::MAX) {
+        CRASH_AT.store(sector + 1, Ordering::Relaxed);
+        println!("[{name}] asked to die in the middle of the next write to sector {sector}");
         reply[0] = block::OK;
         1
     } else if let Some(writes) = crash {

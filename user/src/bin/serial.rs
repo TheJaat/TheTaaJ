@@ -12,7 +12,8 @@
 //!   1  the port's interrupt line (it may wait on it, nothing more)
 //!   2  the memory its registers are in
 //!   3  a channel to send terminal bytes on - the keys
-//!   4  a channel of display messages (abi::display): TEXT to show
+//!   4  a channel of display messages (abi::display): TEXT to show, and
+//!      SIZE to answer (K44)
 //!   5  a channel of pings from init (abi::PING)
 //!
 //! In: the port interrupts when bytes have arrived. They are read out,
@@ -87,6 +88,22 @@ impl Port {
 
 /// Shows `text` (terminal bytes, as the display takes them). A form
 /// feed clears the PC's screen; a terminal is asked to in its own way.
+/// The next display message, and the channel that came with it if it
+/// is a SIZE question (K44). Any other handles are closed: a message
+/// whose handles found no room would stay at the head of the queue,
+/// refused again for ever.
+fn receive(channel: Handle, message: &mut [u8]) -> Result<(usize, Option<Handle>), Error> {
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let (n, count) = taaj::receive(channel, message, &mut handles)?;
+    let keep = (n, count) == (1, 1) && message[0] == abi::display::SIZE;
+    if !keep {
+        for &handle in &handles[..count] {
+            let _ = taaj::close(handle);
+        }
+    }
+    Ok((n, keep.then_some(handles[0])))
+}
+
 fn show(text: &[u8]) {
     for piece in text.split_inclusive(|&byte| byte == 0x0C) {
         match piece.split_last() {
@@ -206,8 +223,17 @@ fn main() -> i64 {
                     println!("[serial] {interrupts} interrupts taken: the port says when it has something");
                 }
             }
-            Ok(Some(1)) => match taaj::receive(text, &mut message, &mut []) {
+            Ok(Some(1)) => match receive(text, &mut message) {
                 Ok((n, _)) if n >= 1 && message[0] == abi::display::TEXT => show(&message[1..n]),
+                // How big this terminal is (K44). The serial line does not
+                // say, so the size every terminal starts as: 80 by 24 - as
+                // a Unix system says for a serial terminal it knows nothing
+                // of. The far end may be bigger; a program that lays out a
+                // screen fits in it.
+                Ok((1, Some(answer_to))) if message[0] == abi::display::SIZE => {
+                    let _ = taaj::send(answer_to, &abi::display::size_answer(80, 24), &[]);
+                    let _ = taaj::close(answer_to);
+                }
                 Ok((n, _)) if n == 9 && message[0] == abi::display::STALL => {
                     let ticks = u64::from_le_bytes(message[1..9].try_into().unwrap_or([0; 8]));
                     if (1..=abi::STALL_MAX).contains(&ticks) {
