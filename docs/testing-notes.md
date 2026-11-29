@@ -5243,3 +5243,115 @@ make kill64-test
 By hand, in `make run64` with a disk: `disk crash at 0`, then `with files killcheck write x 3` - the driver dies in the first commit's write to sector 0, init restarts it, and killcheck tries that file again and has all three acked.
 
 Automated: `make kill64-test`, `make test64`
+
+---
+
+## 175 · The terminal, a program of its own
+
+[The entry](journal/175-display-split.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `[term] console 81x31, in window 1` |
+| | after `display stall 6`: `[term] the display was replaced: 31 lines shown again in window 1` |
+| | after `display crash terminal`: `[term] asked to crash`, `[init] term ended with code -2 - restarting it`, `[term] the text on the screen was kept: 30 lines shown again` |
+
+By hand, in `make run64`: type `display crash terminal` - the terminal's window goes for a moment and comes back with the same text, and the prompt takes keys again.
+
+Automated: `make boot64-test`, `make gui64-test`, `make test64`
+
+---
+
+## 176 · The terminal's own channel, and its size
+
+[The entry](journal/176-terminal-channel.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | after `stty size`: `31 81` (1024x768) |
+| `build/aarch64/keys.log` | after `stty size`: `24 80` |
+
+By hand, in `make run64`: `stty size`.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 177 · Keys held, not dropped
+
+[The entry](journal/177-held-keys.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `[display] asked not to listen: reading nothing for 300 ticks`, `[display] listening again`, then `abcdefghijklmnopqrstuvwxyzabcd` on a line of its own |
+| | no `keys dropped` |
+
+By hand, in `make run64`: `display deaf 5`, and type a long line at once - it shows up whole when the 5 s are over.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 178 · Copy and paste
+
+[The entry](journal/178-clipboard.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[counter] copied "clicks: 2"`, `[display] copied 9 bytes from window 2 "counter"`, `[display] pasted 9 bytes into window 1`, `[shell] line: "echo clicks: 2"` |
+| | `[term] copied 7 bytes`, `[shell] line: "echo Welcome"` |
+
+By hand, in `make run64`: drag across text in the terminal, Ctrl+Shift+C; type `echo ` and Ctrl+Shift+V, Enter.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 179 · Channels counted while the log is being written
+
+[The entry](journal/179-ps-log-write.md)
+
+```
+make aarch64-keys-test
+```
+
+| Look for | You should see |
+|---|---|
+| its output | nothing about channels - or, now and then, `check-boot: the channels differ by a log write on its way at ...` |
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 180 · virtio's modern interface
+
+[The entry](journal/180-virtio-modern.md)
+
+```
+make virtio-modern64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/modern64.log` | `[blk] virtio disk at ..., the modern interface: ...` and `[nic] virtio network card at ..., the modern interface: ...` |
+| `build/aarch64/modern.log` | the same, at `0x...` places |
+
+By hand, with `make run64`'s QEMU line: `-device virtio-blk-pci,disable-legacy=on,...`.
+
+Automated: `make virtio-modern64-test`, `make test64`
