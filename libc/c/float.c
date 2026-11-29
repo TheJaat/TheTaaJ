@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "u128.h"
+
 uint64_t __taaj_parse_double(const char *text, char **end);
 uint32_t __taaj_parse_float(const char *text, char **end);
 
@@ -29,7 +31,7 @@ uint32_t __taaj_parse_float(const char *text, char **end);
  * included, and scaled by its power of two exactly. */
 struct hex {
     int negative;
-    unsigned __int128 digits;
+    u128 digits;
     long exponent; /* the value is digits * 2^exponent */
     int sticky;    /* a non-zero digit beyond what `digits` holds */
     const char *end;
@@ -58,7 +60,7 @@ static int read_hex(const char *text, struct hex *h)
     if (at[0] != '0' || (at[1] != 'x' && at[1] != 'X'))
         return 0;
     at += 2;
-    h->digits = 0;
+    h->digits = u128_of(0);
     h->exponent = 0;
     h->sticky = 0;
     int seen = 0, point = 0;
@@ -71,8 +73,8 @@ static int read_hex(const char *text, struct hex *h)
         if (d < 0)
             break;
         seen = 1;
-        if (h->digits >> 120 == 0) {
-            h->digits = h->digits << 4 | (unsigned)d;
+        if (u128_is_zero(u128_shr(h->digits, 120))) {
+            h->digits = u128_or(u128_shl(h->digits, 4), u128_of((unsigned)d));
             if (point)
                 h->exponent -= 4;
         } else {
@@ -103,34 +105,32 @@ static int read_hex(const char *text, struct hex *h)
 
 /* `h` rounded to `precision` bits, the last of them worth at least
  * 2^lowest (a subnormal's): *mantissa times 2^*exponent. 0 if it is 0. */
-static int round_hex(const struct hex *h, int precision, long lowest, unsigned __int128 *mantissa, long *exponent)
+static int round_hex(const struct hex *h, int precision, long lowest, u128 *mantissa, long *exponent)
 {
-    unsigned __int128 m = h->digits;
-    if (m == 0)
+    u128 m = h->digits;
+    if (u128_is_zero(m))
         return 0;
-    int length = 128;
-    while (!(m >> (length - 1) & 1))
-        length--;
+    int length = u128_top(m) + 1;
     long e = h->exponent;
     long drop = length - precision;
     if (e + drop < lowest)
         drop = lowest - e;
     if (drop > 0) {
         int sticky = h->sticky;
-        unsigned __int128 half, rest, kept;
+        int half;
+        u128 kept;
         if (drop >= 128) {
-            sticky |= drop > 128 ? m != 0 : (m & (((unsigned __int128)1 << 127) - 1)) != 0;
-            half = drop == 128 ? m >> 127 & 1 : 0;
-            kept = 0;
-            rest = 0;
+            /* m is not 0: past 128, all of it is below the half. */
+            sticky |= drop > 128 ? 1 : !u128_is_zero(u128_low(m, 127));
+            half = drop == 128 ? u128_bit(m, 127) : 0;
+            kept = u128_of(0);
         } else {
-            kept = m >> drop;
-            half = m >> (drop - 1) & 1;
-            rest = m & ((((unsigned __int128)1) << (drop - 1)) - 1);
+            kept = u128_shr(m, (int)drop);
+            half = u128_bit(m, (int)drop - 1);
+            sticky |= !u128_is_zero(u128_low(m, (int)drop - 1));
         }
-        sticky |= rest != 0;
-        if (half && (sticky || (kept & 1)))
-            kept++;
+        if (half && (sticky || u128_bit(kept, 0)))
+            kept = u128_add1(kept);
         m = kept;
         e += drop;
     }
@@ -141,11 +141,11 @@ static int round_hex(const struct hex *h, int precision, long lowest, unsigned _
 
 static double hex_double(const struct hex *h)
 {
-    unsigned __int128 m;
+    u128 m;
     long e;
     double value = 0;
     if (round_hex(h, 53, -1074, &m, &e)) {
-        value = ldexp((double)(uint64_t)m, e > 5000 ? 5000 : (int)e);
+        value = ldexp((double)u128_lo(m), e > 5000 ? 5000 : (int)e);
         if (value == 0 || value - value != 0 || value < 0x1p-1022)
             errno = ERANGE; /* overflowed, or below the normal range */
     }
@@ -172,11 +172,11 @@ float strtof(const char *text, char **end)
     if (read_hex(text, &h)) {
         if (end)
             *end = (char *)h.end;
-        unsigned __int128 m;
+        u128 m;
         long e;
         float value = 0;
         if (round_hex(&h, 24, -149, &m, &e)) {
-            value = (float)ldexp((double)(uint64_t)m, e > 5000 ? 5000 : (int)e);
+            value = (float)ldexp((double)u128_lo(m), e > 5000 ? 5000 : (int)e);
             if (value == 0 || value - value != 0 || value < 0x1p-126f)
                 errno = ERANGE;
         }
@@ -207,12 +207,12 @@ long double strtold(const char *text, char **end)
         const int precision = 113;
         const long lowest = -16494;
 #endif
-        unsigned __int128 m;
+        u128 m;
         long e;
         long double value = 0;
         if (round_hex(&h, precision, lowest, &m, &e)) {
             /* m has at most `precision` bits: exact as a long double. */
-            long double mantissa = (long double)(uint64_t)(m >> 64) * 0x1p64L + (long double)(uint64_t)m;
+            long double mantissa = (long double)u128_hi(m) * 0x1p64L + (long double)u128_lo(m);
             value = ldexpl(mantissa, e > 40000 ? 40000 : (int)e);
             if (value == 0 || value - value != 0)
                 errno = ERANGE;
