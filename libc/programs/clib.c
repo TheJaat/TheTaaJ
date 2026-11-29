@@ -21,7 +21,12 @@
  * has, and make and remove a directory `clibtmp` with a file in it. */
 
 #include <assert.h>
+/* Complex numbers are optional in C11: a compiler without them (tcc, which
+ * compiles this in the TCC test) skips those checks. */
+#if !defined(__STDC_NO_COMPLEX__) && !defined(__TINYC__)
+#define CLIB_COMPLEX 1
 #include <complex.h>
+#endif
 #include <ftw.h>
 #include <sys/ioctl.h>
 #include <syslog.h>
@@ -759,6 +764,7 @@ static int close_to(long double x, long double y, long double within)
 
 static void complex_numbers(void)
 {
+#if CLIB_COMPLEX
     volatile double complex z = 3.0 + 4.0 * I, w = 1.0 - 2.0 * I;
     check(cabs(z) == 5.0 && creal(conj(z)) == 3.0 && cimag(conj(z)) == -4.0, "cabs, conj");
     double complex q = z / w; /* (3+4i)/(1-2i) = -1+2i */
@@ -784,22 +790,32 @@ static void complex_numbers(void)
     check(isinf(creall(by_zero)) || isinf(cimagl(by_zero)), "a number over zero is infinite (Annex G)");
     check(close_to(cabsl(zl), 5.0L, 1e-18L), "cabsl");
 
+#else
+    printf("clib: complex numbers not checked: this compiler has none\n");
+#endif
+
     /* Long double's own functions: on AArch64 these did not link before
      * (the J86 journal entry). There musl computes logl, expl, powl and
      * twelve others in double for the 128-bit long double (its "TODO:
      * broken implementation"): right to a double's precision, not to
      * 113 bits. atan2l, sqrtl and hypotl are its own. */
+    /* The constants in hexadecimal - the x87's nearest to ln 2, e, pi and
+     * the square root of 2 - and the tolerances powers of two: exact in
+     * both long doubles. A decimal one is read by the compiler with its
+     * own long double, and TCC's cross compiler on the host (80 bits)
+     * would write other bytes than TCC on AArch64 (128): the TCC test
+     * holds the two to the same bytes. */
 #if LDBL_MANT_DIG == 113
-    const long double as_double = 1e-15L;
+    const long double as_double = 0x1p-49L; /* 1.8e-15 */
 #else
-    const long double as_double = 1e-18L;
+    const long double as_double = 0x1p-59L; /* 1.7e-18 */
 #endif
     volatile long double two = 2.0L, one = 1.0L;
-    check(logl(one) == 0.0L && close_to(logl(two), 0.693147180559945309417232121458176568L, as_double), "logl");
-    check(close_to(expl(one), 2.718281828459045235360287471352662498L, as_double), "expl");
-    check(close_to(atan2l(one, one) * 4.0L, 3.141592653589793238462643383279502884L, 1e-18L), "atan2l");
+    check(logl(one) == 0.0L && close_to(logl(two), 0xb.17217f7d1cf79acp-4L, as_double), "logl");
+    check(close_to(expl(one), 0xa.df85458a2bb4a9bp-2L, as_double), "expl");
+    check(close_to(atan2l(one, one) * 4.0L, 0xc.90fdaa22168c235p-2L, 0x1p-59L), "atan2l");
     check(sqrtl(two * two) == 2.0L && hypotl(3.0L, 4.0L) == 5.0L, "sqrtl, hypotl");
-    check(close_to(powl(two, 0.5L), 1.414213562373095048801688724209698079L, as_double), "powl");
+    check(close_to(powl(two, 0.5L), 0xb.504f333f9de6484p-3L, as_double), "powl");
 }
 
 static void for_llvm(void)

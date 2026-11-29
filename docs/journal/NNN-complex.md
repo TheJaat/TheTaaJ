@@ -10,7 +10,7 @@
   
   As musl has them, most long double complex functions compute in double (its FIXMEs).
 - **Complex multiplication and division** (`libc/c/complex_ops.c`). clang calls a function for `z * w` and `z / w`. The Rust half's support library has float's and double's multiplication (`__mulsc3`, `__muldc3`) and nothing else, so a C program that divided two complex numbers didn't link on either CPU. Now there are:
-  - `__divsc3` and `__divdc3`, on both;
+  - `__mulsc3`, `__muldc3`, `__divsc3` and `__divdc3`, on both (the multiplication too, so that libc.a does not keep the support library's member that has it: see below);
   - `__mulxc3` and `__divxc3` for the x87's long double;
   - `__multc3` and `__divtc3` for AArch64's.
   
@@ -26,16 +26,25 @@ Now AArch64 builds the same list as the PC (`LIBM_LD_A64 = $(LIBM_LD_X86)`). Eve
 
 **J?-quad** is new, in the libc lane: those 15 in 113 bits.
 
+## What tcc builds
+
+The TCC tests build libc and clib with tcc on TheTaaJ, and three things here broke them (found by a rehearsal of the night test):
+
+- **tcc has no complex numbers** (C11 makes them optional). clib checks them only where the compiler has them; under tcc it says `clib: complex numbers not checked: this compiler has none` and checks the rest.
+- **clib's long double constants are hexadecimal**: the x87's nearest to ln 2, e, π and √2, exact in both long doubles, and the tolerances powers of two. A decimal one is read by the compiler with its own long double, so the host's cross tcc (80 bits) and tcc on AArch64 (128) would write different bytes, and the AArch64 TCC test holds the two to the same bytes.
+- **The support library's member with `__mulsc3` and `__muldc3`** also holds AArch64's quad multiplication, which calls `__multf3` and others the PC does not have. A normal link never takes that part, but the TCC test links the Rust half whole. With complex_ops.c defining the two, libc.a leaves that member out.
+
 ## Checked
 
-- **`make libc-test`:** `complex: 914244 checks, all the same as compiler-rt's` (new, `libc/c/complex_test.c`).
-  - complex_ops.c, built for the host with its names prefixed `taaj_`, against compiler-rt's own `__divsc3`, `__divdc3`, `__mulxc3` and `__divxc3`, which the host's clang brings.
+- **`make libc-test`:** `complex: 1371366 checks, all the same as compiler-rt's` (new, `libc/c/complex_test.c`).
+  - complex_ops.c, built for the host with its names prefixed `taaj_`, against compiler-rt's own `__mulsc3`, `__muldc3`, `__divsc3`, `__divdc3`, `__mulxc3` and `__divxc3`, which the host's clang brings.
   - The same algorithm must give the same bits. That covers every mix of zeros, ones, infinities, NaN, subnormals and huge numbers in all four operands, and 200 000 random ones.
 - **`with files clib`:** 16 new checks.
   - `cabs` and `conj`; double, float and long double complex division and long double multiplication;
   - `cexp(iπ) = -1`; `csqrt(-4) = 2i`; `cexp(clog(z)) = z`; an infinity times a number, and a number over zero, infinite;
   - `cabsl`, and `logl`, `expl`, `atan2l`, `sqrtl`, `hypotl` and `powl`.
-  - The tolerance is 1e-18. On AArch64 it is 1e-15 for the three musl computes in double: a check against what is there, not against what isn't.
+  - The tolerance is 2⁻⁵⁹ (1.7e-18). On AArch64 it is 2⁻⁴⁹ (1.8e-15) for the three musl computes in double: a check against what is there, not against what isn't.
+- The cross tcc compiles clib.c.
 - **`boot64-test` and `aarch64-keys-test`:** `library: 201 checks, all passed` on both CPUs. Before this, clib would not have linked on AArch64 with these checks in it.
 - **`make conformance64-test` and `make aarch64-conformance-test`:** the table below.
   - `functional/tgmath` passes, and `api/tgmath` builds: clang's `tgmath.h` includes `complex.h`.
