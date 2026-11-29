@@ -28,7 +28,7 @@ The screen TheTaaJ drew on was always the firmware's: a VESA mode the BIOS loade
 
 - **Host**: `virtio` (each command's bytes where the specification puts them; the display info answer; the mode: the display's own, the biggest that fits, none).
 - **`screen64-test`'s third boot**: QEMU with `-vga none -device virtio-gpu-pci`: no VESA mode, no framebuffer from the loader; the GPU's driver makes an 800x600 screen (the display says 1280x800; 2 MiB holds 800x600), the display paints it, its first flush is shown, a typed line runs - and QEMU's picture of the GPU's scanout has the band's amber where it should be.
-- `make test64`: passed but `aarch64-bigmem-test` - blk not answering for 2 s while the test starts its 60 threads, the known K?-blk-stall, nothing of this step; `make test64-again`: passed.
+- `make test64`: passed but `aarch64-bigmem-test` - blk not answering for 2 s while the test starts its 60 threads, the known K?-blk-stall, nothing of this step; `make test64-again`: passed. Then main brought K163 (entry 232), which changed `virtio` and `blk`: merged in, `make test64` again - passed but `aarch64-bigmem-test` once more, and again at the second go. I took it for K163's: main alone failed it twice, main before K163 passed it twice. Wrong: K163's changes are all byte-order conversions, nothing on a little-endian CPU, and run in turn with the machine quiet, main and main before K163 each passed twice. The flake fails under load, and those runs came straight after full tests. With the machine quiet, `make test64-again`: passed.
 
 ## What is still missing
 
