@@ -31,6 +31,8 @@
 
 **4. A line typed in `boot64-test` lost seven keys** ("with readonloted x" for "with readonly mv rooted x"), while I was building group C's programs beside the test, at low priority: nothing of this step is on the keys' way (the display, the terminal's line discipline, the shell). Run again (`make test64-again`): passed.
 
+**5. 53 MiB of build output committed.** The new `ttf` crate had no `.gitignore` of its own, as every crate here has (`target/`), and `git add -A ttf` took its `target/` directory into the branch's commits. Found when group C merged this branch: the merge's list of files was the build's. The branch was made again, the same files less that directory, and `ttf/.gitignore` added - `text-editor-2`; the first, `text-editor`, keeps the 53 MiB, and is never merged.
+
 ## How I checked it
 
 - **Host**: `gui` (undo and redo, words joined, the saved text known; Shift and the arrows, a drag, a Shift-click, typing over, select all, cut, paste; find round to the start, Ctrl+N, the question edited and dropped; go to line; wrapping - rows, Up and Down, a click, the view following; the glyphs placed on the bitmap font's baseline, the second font, the box), `ttf` (the fonts read, characters to glyphs in both, a monospaced font's widths, an 'l' and an 'o' at size, a composite, sizes, exact areas, curves, broken fonts), `console` (characters whole, broken UTF-8 as U+FFFD, a kept grid's cells checked), `gfx` (colours mixed in proportion in any format, a glyph laid on a surface, cut at its edges).
