@@ -73,12 +73,15 @@ impl<D: BlockDevice> DiskStore<D> {
     /// The volume is made one whose files carry change stamps and
     /// times (version 6, `Volume::allow_times`; stamps came with
     /// version 4), so that `make` can tell what changed last and `ls -l`
-    /// when. If that cannot be written the volume is used as it is: the
-    /// disk is then refusing writes anyway, and a cut partway leaves it
-    /// as safe to use as before (see `raise_version`).
+    /// when - and one that keeps its free map on the disk (version 7,
+    /// `Volume::allow_free_map`, J73), so that the next mount reads the
+    /// map, not the whole tree. If that cannot be written the volume is
+    /// used as it is: the disk is then refusing writes anyway, and a cut
+    /// partway leaves it as safe to use as before (see `raise_version`).
     pub fn mount(device: D) -> Result<DiskStore<D>, Error> {
         let mut volume = Volume::mount(device)?;
         let _ = volume.allow_times();
+        let _ = volume.allow_free_map();
         Ok(DiskStore { volume })
     }
 

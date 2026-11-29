@@ -75,7 +75,8 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             3 => "directories and big files",
             4 => "directories, big files and change stamps",
             5 => "directories, big files, change stamps and names of up to 64 bytes",
-            _ => "directories, big files, change stamps, long names and file times",
+            6 => "directories, big files, change stamps, long names and file times",
+            _ => "directories, big files, change stamps, long names, file times and a free map",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
     }
@@ -86,7 +87,20 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
         return Ok(false);
     }
 
-    let reachable = walk.blocks.saturating_add(2); // plus the two superblocks
+    // Version 7: the free map is reachable too, from the superblock.
+    let mut map_blocks = 0u32;
+    if live.free_map() != 0 {
+        let chunks = taajfs::format::map_chunks(live.total_blocks);
+        let mut index = [0u8; taajfs::format::BLOCK_SIZE];
+        device.read_block(live.free_map(), &mut index).map_err(io::Error::other)?;
+        if taajfs::format::get_u32(&index, 0) == taajfs::format::MAP_MAGIC {
+            writeln!(out, "\nfree map: index at block {}, {chunks} chunks", live.free_map())?;
+            map_blocks = 1 + chunks as u32;
+        } else {
+            writeln!(out, "\nfree map: block {} is not its index - a mount walks the tree instead", live.free_map())?;
+        }
+    }
+    let reachable = walk.blocks.saturating_add(2).saturating_add(map_blocks); // plus the two superblocks, and the map
     if walk.directories > 0 {
         write!(out, "\n{} directories, ", walk.directories)?;
     } else {
