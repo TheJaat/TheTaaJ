@@ -6027,3 +6027,15 @@ Automated: `make libc-test` (in `make kernel64-test`); `tcc64-test`, `libmake64-
 | `python3 -c 'import importlib.util as u; s = u.spec_from_file_location("n", "tools/night-test.py"); s.loader.exec_module(u.module_from_spec(s))'` | nothing: no night starts |
 
 Automated: the night test itself (`tools/night-test.py`).
+
+---
+
+## 225 · libc++'s headers kept: LLVM compiled again only for a real change
+
+[The entry](journal/225-cxx-headers-kept.md)
+
+| Do | You should see |
+|---|---|
+| `make cxx64`, `touch libc/include/complex.h`, `make cxx64`, then `find build/cxx/x86_64/include -newer libc/include/complex.h` | nothing |
+
+Automated: the night test (`make test64` builds libc++ and LLVM).

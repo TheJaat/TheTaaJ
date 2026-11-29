@@ -232,6 +232,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 222 | [What tcc can compile: time.c's lock, clib's complex numbers (TheJat-WSL/libc, merged after its night test)](222-tcc-compat.md) | written | `293749ee` |
 | 223 | [tcc builds the C library again (TheJat-WSL/libc, merged after its night test)](223-tcc-builds-libc.md) | written | `9a217bce` (TheKernel `ff93d2c`) |
 | 224 | [The night of 2026-11-29, continued: the network, and what the TCC tests found (TheJat-WSL/ci, merged after its night test)](224-night-2026-11-29c.md) | written | `59987732` |
+| 225 | [libc++'s headers kept: LLVM compiled again only for a real change (TheJat-WSL/ci, merged after its night test)](225-cxx-headers-kept.md) | written | `19de108b` |
 
 ## How to run what the entries describe
 

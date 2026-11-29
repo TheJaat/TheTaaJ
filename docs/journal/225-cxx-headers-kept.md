@@ -1,6 +1,6 @@
 # libc++'s headers kept: LLVM compiled again only for a real change
 
-*Journal entry #NNN · a fix for the night test's time (the `ci` lane, TheJat-WSL). Written by day. No item. Asked for by the user, on the night of 2026-11-29: "faster rebuilds".*
+*Journal entry #225 · a fix for the night test's time (the `ci` lane, TheJat-WSL). Written by day. No item. Asked for by the user, on the night of 2026-11-29: "faster rebuilds".*
 
 ## Why
 
