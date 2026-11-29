@@ -5708,3 +5708,17 @@ make boot64-test
 By hand, in `make run64`: type a line with mistakes and Backspace them; Ctrl+U to wipe a line; `stty raw 5` and press keys (arrows show their escape sequences); `cat` and type lines, then Ctrl+D; and while `cprimes 100000000` runs, type `echo hi` and Enter - it shows up after the program ends, at the prompt.
 
 Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 204 · The small missing pieces: search.h, temporary files, strtok and the rest
+
+[The entry](journal/204-missing-small.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 266 of 419, 63.5% |
+| A C program: `char t[] = "/tmp/xXXXXXX"; int fd = mkstemp(t);` | A new file, its name in `t` |
+| `strtok` over "a,b,,c" with "," | "a", "b", "c" |
+
+Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).

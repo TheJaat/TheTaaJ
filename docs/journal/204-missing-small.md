@@ -1,6 +1,6 @@
 # The small missing pieces: search.h, temporary files, strtok and the rest
 
-*Journal entry #NNN · J86's first part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "the missing headers: `regex`, `iconv`, `wctype`, `threads.h`, `complex.h`, `search`, `ftw`/`nftw`, `wordexp`, `syslog`, `sys/ioctl.h`". After math (J34), libc-test's tests that still did not build were stopped mostly by small things - a function nobody had written, a header that did not exist. This is the part of them that is J86's and small; `regex`, `iconv` and the rest of the item are still to do.*
+*Journal entry #204 · J86's first part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "the missing headers: `regex`, `iconv`, `wctype`, `threads.h`, `complex.h`, `search`, `ftw`/`nftw`, `wordexp`, `syslog`, `sys/ioctl.h`". After math (J34), libc-test's tests that still did not build were stopped mostly by small things - a function nobody had written, a header that did not exist. This is the part of them that is J86's and small; `regex`, `iconv` and the rest of the item are still to do.*
 
 ## The numbers
 
