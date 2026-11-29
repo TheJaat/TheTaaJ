@@ -40,7 +40,7 @@ use abi::display::Pointer;
 use abi::MmioDeviceInfo;
 use input::pointer::{Events, Report};
 use input::{evdev, terminal_bytes, Decoder};
-use taaj::{println, Error, Handle};
+use taaj::{keys, println, Error, Handle};
 use virtio::input::{self as vinput, Kind, EVENT_SIZE};
 use virtio::{legacy, mmio, Buffer, Layout, Queue};
 
@@ -248,7 +248,7 @@ impl Device {
 
     /// Every event the device has written since the last look: passed
     /// on, and its buffer offered again.
-    fn take_events(&mut self, keys_out: Handle, pointer_out: Handle) {
+    fn take_events(&mut self, out: &mut keys::Out, pointer_out: Handle) {
         let mut any = false;
         while let Some((descriptor, _)) = self.queue.take_used() {
             any = true;
@@ -258,7 +258,7 @@ impl Device {
             // handed it back and will not write it until offered again.
             unsafe { self.memory.add(EVENTS_AT + n * EVENT_SIZE).copy_to_nonoverlapping(bytes.as_mut_ptr(), EVENT_SIZE) };
             let (kind, code, value) = vinput::event(&bytes);
-            self.event(kind, code, value, keys_out, pointer_out);
+            self.event(kind, code, value, out, pointer_out);
             self.offer(n);
         }
         if any {
@@ -266,7 +266,7 @@ impl Device {
         }
     }
 
-    fn event(&mut self, kind: u16, code: u16, value: u32, keys_out: Handle, pointer_out: Handle) {
+    fn event(&mut self, kind: u16, code: u16, value: u32, out: &mut keys::Out, pointer_out: Handle) {
         use input::pointer::codes::{BTN_MISC, EV_KEY};
         if self.kind == Kind::Keyboard && kind == EV_KEY && code < BTN_MISC {
             // 1 down, 2 held (repeating), 0 up.
@@ -279,11 +279,12 @@ impl Device {
                 // repeats too, are for the serial terminal only - with a
                 // display, it makes the bytes from the key events.
                 if value != 2 {
-                    let _ = taaj::send(pointer_out, &abi::display::key_message(code, event.pressed), &[]);
+                    out.code(code, event.pressed);
                 }
                 if let Some(text) = terminal_bytes(event, self.keys.control_held()) {
-                    // A reader that lags loses keys, not the driver.
-                    let _ = taaj::send(keys_out, text.as_bytes(), &[]);
+                    // A reader that lags gets its keys later (held), not
+                    // never (K?-lost-key).
+                    out.bytes(text.as_bytes());
                 }
             }
             return;
@@ -316,10 +317,13 @@ fn main() -> i64 {
     while let Ok(Some(_)) = taaj::poll(&[arrivals]) {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let Ok((n, given)) = taaj::receive(arrivals, &mut message, &mut handles) else { break };
+        // Each device: its handle (K75: its registers and interrupt are
+        // asked of it) and its DMA memory (init's).
         let started = match (MmioDeviceInfo::from_bytes(&message[..n]), given) {
-            (Some(info), 2 | 3) if count < DEVICES_MAX => {
-                Device::start(&info, handles[0], handles[1], (given == 3).then_some(handles[2])).map_err(|why| (info.registers, why))
-            }
+            (Some(info), 2) if count < DEVICES_MAX => match taaj::device::claim_mmio(handles[0], &info, "hid") {
+                Ok((registers, interrupt)) => Device::start(&info, registers, handles[1], interrupt).map_err(|why| (info.registers, why)),
+                Err(_) => Err((info.registers, "its registers or interrupt were refused")),
+            },
             _ => Err((0, "not a device description, or one too many")),
         };
         match started {
@@ -340,15 +344,19 @@ fn main() -> i64 {
         return 2;
     }
 
+    let mut out = keys::Out::new("hid", keys_out, Some(pointer_out));
     loop {
+        // Keys that did not fit before, first: older keys go first.
+        out.flush();
         for device in devices.iter_mut().flatten() {
-            device.take_events(keys_out, pointer_out);
+            device.take_events(&mut out, pointer_out);
         }
         // What to wait for: every device's interrupt, and init's pings.
         // A device without an interrupt is looked at every tick.
         let mut waiting = [0u64; DEVICES_MAX + 1];
         let mut length = 0;
-        let mut polled = false;
+        // Keys held: the next tick, to try them again.
+        let mut polled = out.waiting();
         for device in devices.iter().flatten() {
             match device.interrupt {
                 Some(line) => {

@@ -21,8 +21,18 @@
 //!      │◀──────── KEY bytes ───────────────────│   typed while it has the focus
 //!      │◀──────── FOCUS yes/no ────────────────│
 //!      │◀──────── CLOSE ───────────────────────│   its close box was clicked
+//!      │◀──────── COPY ────────────────────────│   the user pressed Ctrl+Shift+C
+//!      │── COPIED length, + memory ──────────▶│   what is selected, if anything
+//!      │◀──────── PASTE length, + memory ──────│   the user pressed Ctrl+Shift+V
 //!      │── (closes its end) ─────────────────▶│   the window goes
 //! ```
+//!
+//! Copy and paste (K120, K41): the server holds the clipboard, and moves
+//! text only on the user's keys - Ctrl+Shift+C asks the window with the
+//! focus for what is selected in it (a COPIED answers only a COPY just
+//! asked), Ctrl+Shift+V hands that window a read-only copy of it. The
+//! text travels as a memory object, never through the messages, so it
+//! can be longer than one.
 //!
 //! The pixels never travel in messages: they are shared memory, and a
 //! DAMAGE message only says which part changed. A window is closed by
@@ -94,6 +104,11 @@ const FOCUS: u8 = 5;
 const CLOSE: u8 = 6;
 const KEY_CODE: u8 = 7;
 const WHEEL: u8 = 8;
+const COPY: u8 = 9;
+const PASTE: u8 = 10;
+
+/// The most text the clipboard holds, in bytes (K120).
+pub const CLIPBOARD_MAX: u32 = 64 * 1024;
 
 /// The modifier keys held, in `Event::KeyCode` (K42).
 pub const SHIFT: u8 = 1;
@@ -134,6 +149,14 @@ pub enum Event<'a> {
     /// for `Pointer`, and by how many clicks, positive away from the
     /// user (scrolling up).
     Wheel { x: i32, y: i32, clicks: i8 },
+    /// The user asked to copy (Ctrl+Shift+C) while the window has the
+    /// focus: the program answers `Request::Copied` with what is
+    /// selected, or not at all if nothing is (K120).
+    Copy,
+    /// The user asked to paste (Ctrl+Shift+V): `length` bytes of text,
+    /// in the memory object that comes with this message - read-only,
+    /// the program's to close (K120).
+    Paste(u32),
 }
 
 impl<'a> Event<'a> {
@@ -177,6 +200,11 @@ impl<'a> Event<'a> {
                 writer.bytes(&y.to_le_bytes())?;
                 writer.byte(clicks as u8)?;
             }
+            Event::Copy => writer.byte(COPY)?,
+            Event::Paste(length) => {
+                writer.byte(PASTE)?;
+                writer.bytes(&length.to_le_bytes())?;
+            }
         }
         Some(writer.length)
     }
@@ -209,6 +237,8 @@ impl<'a> Event<'a> {
                 down: rest[2] == 1,
                 modifiers: rest[3],
             }),
+            (COPY, 0) => Some(Event::Copy),
+            (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             _ => None,
         }
     }
@@ -217,6 +247,8 @@ impl<'a> Event<'a> {
 // What a program sends on its window's channel.
 const DAMAGE: u8 = 1;
 const TITLE: u8 = 2;
+const WROTE: u8 = 3;
+const COPIED: u8 = 4;
 
 /// What a program asks of the server about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -226,6 +258,17 @@ pub enum Request<'a> {
     Damage(Rect),
     /// A new title.
     Title(&'a [u8]),
+    /// The next damage shows this many new characters of text - what a
+    /// terminal says before the damage that draws them (K44). The
+    /// desktop benchmark's key to screen (K114) counts a key's echo as
+    /// shown when the damage after it is: the terminal draws in a
+    /// process of its own, so only it knows what its damage holds.
+    Wrote(u32),
+    /// The answer to `Event::Copy`: `length` bytes of text, in the memory
+    /// object that comes with this message - with READ, DUPLICATE and
+    /// TRANSFER, so that the server can hand out read-only copies of it
+    /// (K120).
+    Copied(u32),
 }
 
 impl<'a> Request<'a> {
@@ -252,6 +295,14 @@ impl<'a> Request<'a> {
                 writer.byte(TITLE)?;
                 writer.bytes(title)?;
             }
+            Request::Wrote(count) => {
+                writer.byte(WROTE)?;
+                writer.bytes(&count.to_le_bytes())?;
+            }
+            Request::Copied(length) => {
+                writer.byte(COPIED)?;
+                writer.bytes(&length.to_le_bytes())?;
+            }
         }
         Some(writer.length)
     }
@@ -264,6 +315,8 @@ impl<'a> Request<'a> {
                 Some(Request::Damage(Rect::new(i32::from(field(0)), i32::from(field(1)), u32::from(field(2)), u32::from(field(3)))))
             }
             (TITLE, 0..=TITLE_MAX) => Some(Request::Title(rest)),
+            (WROTE, 4) => Some(Request::Wrote(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
+            (COPIED, 4) => Some(Request::Copied(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             _ => None,
         }
     }
@@ -338,16 +391,20 @@ mod tests {
             Event::KeyCode { code: 30, down: false, modifiers: CONTROL },
             Event::Wheel { x: -5, y: 300, clicks: -2 },
             Event::Wheel { x: 0, y: 0, clicks: 127 },
+            Event::Copy,
+            Event::Paste(0),
+            Event::Paste(CLIPBOARD_MAX),
         ];
         let mut out = [0u8; 64];
         for event in events {
             let n = event.encode(&mut out).unwrap();
             assert_eq!(Event::decode(&out[..n]), Some(event), "{event:?}");
         }
-        // Too small a buffer: None, not a panic. Only CLOSE fits in one byte.
+        // Too small a buffer: None, not a panic. Only CLOSE and COPY fit
+        // in one byte.
         for event in events {
             let fits = event.encode(&mut out[..1]).is_some();
-            assert_eq!(fits, event == Event::Close, "{event:?}");
+            assert_eq!(fits, matches!(event, Event::Close | Event::Copy), "{event:?}");
         }
     }
 
@@ -363,7 +420,9 @@ mod tests {
             b"\x07\x2a\x00\x01",                 // KEY_CODE cut short
             b"\x07\x2a\x00\x02\x00",             // a key neither down nor up
             b"\x08\x00\x00\x00\x00\x00\x00\x00\x00",     // WHEEL cut short
-            b"\x09",                             // no such event
+            b"\x09\x00",                         // COPY with something after it
+            b"\x0a\x05\x00",                     // PASTE cut short
+            b"\x0b",                             // no such event
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");
         }
@@ -372,7 +431,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b"")] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12)] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }

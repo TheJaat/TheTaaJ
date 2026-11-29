@@ -59,14 +59,13 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `taajfs` J76/J77 (owners, links) | the file protocol's new operations (J61) | `files` |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | `desktop` K123 virtio-gpu | K81 virtio 1.x | `devices` |
-| `arch` K167 PCIe on AArch64 | K75 every device handed out the same way | `devices` |
 | `arch` K161/K162 (page size, page-table shape) | `memory`'s K90/K91 merged (both change `paging.rs`) | `memory` |
 | `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | `network` K156 NTP | K30 DHCP, K33 UDP (its own) | - |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), J76 owners | `taajfs` |
 | ~~`ci` K141 `top`~~ | ~~K21 CPU time per process~~ | `sched` - done (entry 114); K141 done (entry 167) |
-| `desktop` K45 job control, `libc` J84/J85 | K44 pseudo-terminals | `desktop` |
+| `desktop` K45 job control, `libc` J84/J85 | K?-line-discipline (K44's rest: entry 176 did the terminal's own channel) | `desktop` |
 | **Every lane that adds kernel tests** | ~~J51 test programs out of the kernel image, or K130 a kernel of any size~~ - K130 (entry 146) ended the 3 MiB wall: the BIOS loader takes a kernel up to 1 GiB | `boot` - done; J51 is `ci`'s to order |
 
 ## Lanes
@@ -188,7 +187,11 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K70 | 2 | Futexes without one shared list |
 | K194 | 2 | Wake-ups without the directory lock (after K193) |
 | K195 | 2 | The join counter per CPU (after K193) |
+| K?-blk-stall | 2 | blk not answering for 2 s while `aarch64-bigmem-test` starts its 60 threads, beside other boots: 3 times in K75's runs, never alone (K75's entry, bug 5) |
+| K?-ps-channels | 2 | Two channels more at `aarch64-keys-test`'s last `ps` than its first, once in ten runs; `ps` shows each process's handles and the test prints both tables when they differ (entry 173): the next failure says whose (K75's entry, bug 6); seen again in K115's run (entry 177), the other way - two fewer at the last `ps`, and the tables said whose: logd, fs and blk each held two handles more at the first `ps`, a log write on its way through them; and in lost-key's (entry 177): at the last `ps` this time - logd's periodic write to the disk caught by either `ps`: the cause, now that the tables show it |
 | K?-slow-kill | 2 | The self-test's kill that takes too long, three times in one boot: entry 153's bug 10 (x86, one CPU, a race hunt), again in K82's `make test64` (AArch64, emulated, 12 ticks) |
+| K?-disk-interrupts | 2 | The AArch64 disk self-test counting too few of the disk's interrupts ("the disk interrupted 9 and 101 times", 20 each wanted): K75's entry bug 8, K82's run (34 and 10), K44's run - three times, always under `make test64`'s load |
+| K?-repeat-under-load | 2 | A typed key repeated under `make test64`'s load (`withh` in `llvm64-test`): its up reached the machine more than the repeat delay after its down; the display repeats it, as it should for a key really held. The tests could type with a longer delay set, or QEMU's key timing be made less loose |
 | K72 | 2 | Idle CPUs that sleep |
 | K74 | 2 | More than 16 CPUs (with `devices`' K7) |
 | K102 | 2 | More than 64 CPUs |
@@ -222,8 +225,6 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 | Item | Wave | Note |
 |---|---|---|
-| K75 | 1 | Every device handed out the same way; `arch`'s K167 waits for it |
-| K77 | 1 | Bus mastering tied to a handle |
 | K76 | 1 | The device manager |
 | K81 | 1 | virtio 1.x; `desktop`'s K123 waits for it |
 | K1 | real PC | R7: boot from a USB stick |
@@ -258,14 +259,14 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
 
-Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src/bin/display.rs`, `edit.rs`, `shell.rs`'s terminal side. Repos: TheTaaJ, TheKernel (tests).
+Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src/bin/display.rs`, `term.rs` (entry 175), `edit.rs`, `shell.rs`'s terminal side. Repos: TheTaaJ, TheKernel (tests).
 
 | Item | Wave | Note |
 |---|---|---|
-| K115 | 1 | `display` split: compositor, window manager, terminal |
-| K44 | 1 | The terminal as its own program; pseudo-terminals; `libc`'s J85 waits for it |
-| K120 | 1 | Copy and paste (with K41) |
-| K41 | 1 | Copy and paste between windows |
+| K?-line-discipline | 2 | The line being typed edited and echoed by the terminal (`term`, and the serial driver), not the shell: raw and cooked modes, echo, Ctrl+C as a signal - termios's ground (`libc`'s J85, `vi`, `less`); K44's rest (entry 176 did the terminal's own channel and its size); `libc`'s J85 and this lane's K45 wait for it |
+| K?-more-terminals | 2 | More than one terminal, each with its own shell (with K40's windows, K121's terminal application) |
+| K?-window-manager | 2 | The window manager and the boot console as programs of their own: K115's rest (entry 175 did the terminal); `gui::desktop` already decides everything, in `display`'s process |
+| K?-replaced-display-keys | 2 | Keys typed while the display is being replaced are lost: a new display throws away what came before its INFO, keys too - on main before entry 175 as well (`echo unseen` in `boot64-test` never ran) |
 | K119 | 2 | A panel (with K40) |
 | K40 | 2 | Resize, minimise, a task bar |
 | K46 | 2 | Scroll wheel and more buttons |
@@ -389,7 +390,7 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 | K161 | 2 | The page size a parameter (after `memory`'s K90/K91) |
 | K162 | 2 | Page tables of any shape (with K161) |
 | K164 | 2 | Non-coherent DMA (with `devices`' K80) |
-| K167 | 2 | PCIe on AArch64 (after `devices`' K75) |
+| K167 | 2 | PCIe on AArch64 (`devices`' K75 done, entry 171) |
 | K168 | 2 | Every Tier 1 test on both Tier 1 CPUs |
 | K170 | 3 | LoongArch64 |
 | K171 | 3 | PowerPC64 |
