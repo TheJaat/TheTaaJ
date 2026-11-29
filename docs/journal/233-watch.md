@@ -1,6 +1,6 @@
 # Change notification: a channel that is told what changed
 
-*Journal entry #NNN · J69, the `files` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "change notification: a handle that is told when a directory or file changes". Stacked on J71 (group commits), whose request loop it builds on.*
+*Journal entry #233 · J69, the `files` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "change notification: a handle that is told when a directory or file changes". Stacked on J71 (group commits), whose request loop it builds on.*
 
 ## Why
 

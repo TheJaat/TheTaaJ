@@ -27,7 +27,7 @@ The design is Fuchsia's and Plan 9's, not Linux's:
 | J66 | **`/proc`**: `/proc/self/exe` (and the LLVM patch removed), `/proc/self/fd`, a directory per process with what `ps` shows | M | **Done (entry 188)**, but for the LLVM patch, which waits for the `llvm-23` step: the `proc` service (`ProcStore`, host-tested) with `uptime`, `meminfo`, `cpuinfo`, `stat` and `PID/status`, from the system handle; mounted at `/proc`; libc's `/proc/self`, `/proc/self/exe` (and `readlink`) and `/proc/self/fd/N`; open to write refused (`Store::read_only`); `proc.c`'s 27 checks in `handles64-test` |
 | J67 | **A second disk, partition or USB stick**: a second `fs` service for it, under `/mnt` | S | After J62; with K11 (GPT) |
 | J68 | **FAT32**, read and write, as its own service: USB sticks made elsewhere, and the EFI partition | M | After J61 |
-| J69 | **Change notification**: a handle that is told when a directory or file changes | M | **Done (entry NNN)**: WATCH a file or a directory, and a channel is told what changed (made, changed, removed, renamed; overflowed when not read), once it is on the disk; `Files::watch` and `Watch::next`; `watch64-test` on both CPUs |
+| J69 | **Change notification**: a handle that is told when a directory or file changes | M | **Done (entry 233)**: WATCH a file or a directory, and a channel is told what changed (made, changed, removed, renamed; overflowed when not read), once it is on the disk; `Files::watch` and `Watch::next`; `watch64-test` on both CPUs |
 
 ### TaajFS version 7
 
