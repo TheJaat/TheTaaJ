@@ -1,6 +1,6 @@
 # The stack protector and stack probes in C programs
 
-*Journal entry #NNN · K26 (the `libc` lane, run from TheJat-WSL while TheJat-VM is away; the row is in MaK-WSL's list, the lane in docs/lanes.md). Written by day, with quick checks only. The item: "Stack protector and stack probes in C programs".*
+*Journal entry #211 · K26 (the `libc` lane, run from TheJat-WSL while TheJat-VM is away; the row is in MaK-WSL's list, the lane in docs/lanes.md). Written by day, with quick checks only. The item: "Stack protector and stack probes in C programs".*
 
 ## What was missing
 

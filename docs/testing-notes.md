@@ -5821,3 +5821,17 @@ make gui64-test
 By hand, in `make run64`: `counter &`, drag it about; `display crash wm` - the windows stay, and a second later they can be dragged again.
 
 Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 211 · The stack protector and stack probes in C programs
+
+[The entry](journal/211-stack-protector.md)
+
+| Do | You should see |
+|---|---|
+| `clib smash` | `stack protector: a function's stack frame was overwritten (stack smashing)`, then `clib was ended by signal 6 (SIGABRT)` |
+| `with files clib` | `library: N checks, all passed`, the guard check among them |
+| `make libc-test` | `stack: the stack protector and the probes, in both CPUs' C` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `clib smash` in `boot64-test` and `aarch64-keys-test`; `bigmem64-test` and `aarch64-bigmem-test` (all part of `make test64`).
