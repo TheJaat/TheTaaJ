@@ -5629,3 +5629,17 @@ Automated: `make conformance64-test` and `make aarch64-conformance-test` (both p
 | A C program: `fesetround(FE_UPWARD)`, then `fegetround() == FE_UPWARD`; `feraiseexcept(FE_INEXACT)`, then `fetestexcept(FE_INEXACT)` | Both true (libc-test's `math/fenv` checks these and more) |
 
 Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).
+
+---
+
+## 199 · Hexadecimal floating point: %a, and 0x1.8p3 read back
+
+[The entry](journal/199-hex-float.md)
+
+| Do | You should see |
+|---|---|
+| A C program: `printf("%a %.1a %La\n", 0.1, 1.96875, 1.0L)` | `0x1.999999999999ap-4 0x2.0p+0 0x1p+0` |
+| `strtod("0x1.8p3", NULL)` | 12 |
+| `make conformance64-test` | 123 of 419, 29.4% |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
