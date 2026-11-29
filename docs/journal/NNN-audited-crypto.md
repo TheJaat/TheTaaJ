@@ -58,6 +58,12 @@ That is K178's work, differences between the two, found one item early.
 - **BLAKE2s** has no audited twin.
 - **Nothing uses either suite yet.** The first users are TLS (K37), signed programs (K106) and the key service (K182).
 
+## Found by the night test: the TCC test's disk
+
+The TCC and libmake tests build the C library with tcc on TheTaaJ, and link every C program with the whole Rust half (`libc-rust.o`), now with Monocypher and BearSSL in it. Each program is bigger by them (cmem 630 KB), and their 16 MiB disks filled up at clib: 6 blocks of 4096 left, clib on the disk 149 888 bytes of what it should be, and "src/libc/programs/clib is not a program". Both disks are 32 MiB now (`tcc-test.sh`, `libc-make-test.sh`, TheKernel).
+
+tcc on TheTaaJ wrote the program short and still exited 0: a full disk there is not always reported to the program writing. Recorded for the files lane.
+
 ## Testing note
 
 | Do | You should see |
