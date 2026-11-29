@@ -1,6 +1,6 @@
 # The port contract written down
 
-*Journal entry #NNN · K160, the first item of Era 28 and of the `arch` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day; documents only. The item: "what `arch/` must provide (entry, context switch, page-table format and levels, TLB, interrupts, timer, SMP start, cache maintenance, the console), what libc's per-CPU files must, and a checklist for a new architecture". The rest of the era is measured against it.*
+*Journal entry #192 · K160, the first item of Era 28 and of the `arch` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day; documents only. The item: "what `arch/` must provide (entry, context switch, page-table format and levels, TLB, interrupts, timer, SMP start, cache maintenance, the console), what libc's per-CPU files must, and a checklist for a new architecture". The rest of the era is measured against it.*
 
 ## What it is
 

@@ -1,6 +1,6 @@
 # Constant time and wiping, checked: a branch on the secret bit, found and fixed
 
-*Journal entry #NNN · K179, the `crypto` lane's fourth item (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "a tool on the host that checks the secret-dependent code takes the same path and time (dudect-style, or checking the machine code for branches on secrets); secrets zeroed after use, in the library and the services".*
+*Journal entry #196 · K179, the `crypto` lane's fourth item (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "a tool on the host that checks the secret-dependent code takes the same path and time (dudect-style, or checking the machine code for branches on secrets); secrets zeroed after use, in the library and the services".*
 
 ## What it found
 
