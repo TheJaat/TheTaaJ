@@ -5,7 +5,8 @@
 
 use alloc::vec::Vec;
 
-use gfx::{Format, Rect};
+use gfx::{Format, Rect, Surface};
+use image::{Limits, Picture};
 use gui::glyphs::Glyphs;
 use gui::protocol::{Event, SHIFT};
 use gui::text::{Key, Keys};
@@ -113,5 +114,31 @@ impl App {
         surface.fill(bounds, theme.panel);
         form.draw(&mut surface, &theme, &mut self.glyphs, &format);
         self.window.damage(bounds);
+    }
+}
+
+/// A picture drawn with its top-left corner at (x, y): each pixel mixed
+/// by its alpha over `under`, the colour already there (K122).
+pub fn draw_picture(surface: &mut Surface, format: &Format, x: i32, y: i32, picture: &Picture, under: u32) {
+    for py in 0..picture.height {
+        for px in 0..picture.width {
+            let [r, g, b, a] = picture.pixels[(py * picture.width + px) as usize];
+            if a != 0 {
+                surface.put(x + px as i32, y + py as i32, format.mix(under, format.pixel(r, g, b), a));
+            }
+        }
+    }
+}
+
+/// An icon (K122): a small PNG built into the program, decoded once.
+/// None, said, if it is not one - a program draws without it.
+pub fn icon(name: &str, bytes: &[u8]) -> Option<Picture> {
+    let limits = Limits { side: 64, pixels: 64 * 64 };
+    match image::decode(bytes, limits) {
+        Ok(picture) => Some(picture),
+        Err(error) => {
+            crate::eprintln!("icon {name}: {}", error.describe());
+            None
+        }
     }
 }

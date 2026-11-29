@@ -1,7 +1,8 @@
 //! The toolkit (K118): what applications are built from - laid out in
 //! rows and columns, a text field, a list with its scroll bar, buttons
 //! and labels, a form that moves the keyboard's focus between them, and
-//! a dialog. Every decision - where the cursor goes, which row a click
+//! a dialog (with a field, to ask for a line of text), a menu bar and a
+//! tree. Every decision - where the cursor goes, which row a click
 //! selects, where the scroll bar's thumb is, which widget Tab moves to -
 //! is here, tested on the host; a program draws what they say on its
 //! window and passes them its events.
@@ -309,11 +310,17 @@ pub struct List {
     /// The scroll bar's thumb, held by the pointer: where in it.
     dragging: Option<i32>,
     buttons: u8,
+    /// Each row's text this far in, in pixels (a tree's depth); rows
+    /// without one, none.
+    indents: Vec<u32>,
+    /// Room before each row's text for an icon its program draws there
+    /// (K122, `icon_place`), in pixels.
+    pub icon_room: u32,
 }
 
 impl List {
     pub fn new(rect: Rect) -> List {
-        List { rect, items: Vec::new(), selected: None, top: 0, row_height: text_height() + 8, dragging: None, buttons: 0 }
+        List { rect, items: Vec::new(), selected: None, top: 0, row_height: text_height() + 8, dragging: None, buttons: 0, indents: Vec::new(), icon_room: 0 }
     }
 
     /// New rows; the first selected, if there is one.
@@ -325,6 +332,37 @@ impl List {
 
     pub fn items(&self) -> &[String] {
         &self.items
+    }
+
+    /// The rows' indents, in pixels, one per row (a tree's).
+    pub fn set_indents(&mut self, indents: Vec<u32>) {
+        self.indents = indents;
+    }
+
+    fn indent(&self, row: usize) -> u32 {
+        self.indents.get(row).copied().unwrap_or(0)
+    }
+
+    /// Selects a row (and scrolls to it), as a key would.
+    pub fn select_row(&mut self, row: usize) {
+        self.select(row);
+    }
+
+    /// Where row `row` is drawn, if it shows.
+    pub fn row_rect(&self, row: usize) -> Option<Rect> {
+        if row < self.top || row >= self.top + self.visible() || row >= self.items.len() {
+            return None;
+        }
+        let width = if self.scrolls() { self.rect.width - SCROLL_BAR } else { self.rect.width };
+        Some(Rect::new(self.rect.x, self.rect.y + ((row - self.top) as u32 * self.row_height) as i32, width, self.row_height))
+    }
+
+    /// Where row `row`'s icon goes (K122): the top-left corner of the
+    /// room before its text, if it shows - its program draws it there,
+    /// `icon_room` wide and the row less 4 high, after the list.
+    pub fn icon_place(&self, row: usize) -> Option<(i32, i32)> {
+        let rect = self.row_rect(row)?;
+        (self.icon_room > 0).then(|| (rect.x + 4 + self.indent(row) as i32, rect.y + 2))
     }
 
     pub fn selected(&self) -> Option<usize> {
@@ -457,7 +495,9 @@ impl List {
                 surface.fill(row, if focused { theme.title_focused } else { theme.title_unfocused });
             }
             let colour = if selected { theme.title_text } else { theme.text };
-            text_line(surface, r.x + 6, y + 4, item, cells, colour, glyphs, format);
+            let before = self.indent(n) + if self.icon_room > 0 { self.icon_room + 4 } else { 0 };
+            let cells = cells.saturating_sub((before / CELL_WIDTH) as usize);
+            text_line(surface, r.x + 6 + before as i32, y + 4, item, cells, colour, glyphs, format);
         }
         if let Some((track, thumb)) = self.scroll_bar() {
             surface.fill(track, theme.border);
@@ -722,46 +762,78 @@ pub struct Dialog {
     pub rect: Rect,
     pub message: String,
     pub form: Form,
+    /// The first button's widget: after the message, and the field if
+    /// it asks for one.
+    first_button: usize,
 }
 
 impl Dialog {
     /// `message` and `buttons`, in a box `width` wide in the middle of
     /// `area`.
     pub fn new(area: Rect, width: u32, message: &str, buttons: &[&'static str]) -> Dialog {
-        let height = 3 * text_height() + 64;
+        Dialog::build(area, width, message, None, buttons)
+    }
+
+    /// A question with a line to type the answer in (K121): `text` in
+    /// it to begin with, at most `max` characters. The field has the
+    /// focus; Enter in it chooses the first button.
+    pub fn asking(area: Rect, width: u32, message: &str, text: &str, max: usize, buttons: &[&'static str]) -> Dialog {
+        Dialog::build(area, width, message, Some((text, max)), buttons)
+    }
+
+    fn build(area: Rect, width: u32, message: &str, field: Option<(&str, usize)>, buttons: &[&'static str]) -> Dialog {
+        let row_height = text_height() + 8;
+        let field_room = if field.is_some() { row_height + 8 } else { 0 };
+        let height = 3 * text_height() + 64 + field_room;
         let rect = Rect::new(area.x + (area.width.saturating_sub(width) / 2) as i32, area.y + (area.height.saturating_sub(height) / 2) as i32, width, height);
         let inside = inset(rect, 12);
-        let parts = column(inside, &[Size::Fill(1), Size::Fixed(32)], 8);
+        let parts = match field {
+            Some(_) => column(inside, &[Size::Fill(1), Size::Fixed(row_height), Size::Fixed(32)], 8),
+            None => column(inside, &[Size::Fill(1), Size::Fixed(32)], 8),
+        };
         let sizes: Vec<Size> = buttons.iter().map(|_| Size::Fixed(96)).collect();
         let mut widths = Vec::from([Size::Fill(1)]);
         widths.extend(sizes);
-        let places = row(parts[1], &widths, 8);
+        let places = row(parts[parts.len() - 1], &widths, 8);
         let mut widgets = Vec::from([Widget::Label { rect: parts[0], text: String::from(message) }]);
+        if let Some((text, max)) = field {
+            let mut line = TextField::new(parts[1], max);
+            line.set_text(text);
+            widgets.push(Widget::Field(line));
+        }
+        let first_button = widgets.len();
         for (label, place) in buttons.iter().zip(&places[1..]) {
             widgets.push(Widget::Button(Button::new(*place, label.as_bytes())));
         }
-        Dialog { rect, message: String::from(message), form: Form::new(widgets) }
+        Dialog { rect, message: String::from(message), form: Form::new(widgets), first_button }
     }
 
-    /// A key: Some(n) when button n is chosen - Escape is the last.
+    /// The answer typed, if it asks for one.
+    pub fn answer(&self) -> Option<String> {
+        self.form.field(1).filter(|_| self.first_button == 2).map(TextField::text)
+    }
+
+    /// A key: Some(n) when button n is chosen - Escape is the last;
+    /// Enter in the field, the first.
     pub fn key(&mut self, key: Key, shift: bool) -> Option<usize> {
         if let Key::Char('\u{1b}') = key {
-            return Some(self.form.widgets.len() - 2);
+            return Some(self.cancel());
         }
         match self.form.key(key, shift) {
-            FormEvent::Clicked(index) => Some(index - 1),
+            FormEvent::Clicked(index) => Some(index - self.first_button),
+            FormEvent::Submitted(_) => Some(0),
             _ => None,
         }
     }
 
     /// Escape: the last button's answer.
     pub fn cancel(&self) -> usize {
-        self.form.widgets.len() - 2
+        self.form.widgets.len() - 1 - self.first_button
     }
 
     pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Option<usize> {
         match self.form.pointer(x, y, buttons) {
-            FormEvent::Clicked(index) => Some(index - 1),
+            FormEvent::Clicked(index) => Some(index - self.first_button),
             _ => None,
         }
     }
@@ -770,6 +842,421 @@ impl Dialog {
         surface.fill(self.rect, theme.title_focused);
         surface.fill(inset(self.rect, 2), theme.panel);
         self.form.draw(surface, theme, glyphs, format);
+    }
+}
+
+// ---- a menu bar ----------------------------------------------------------------
+
+/// What a key or the pointer did to a menu bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BarOutcome {
+    Nothing,
+    /// A menu opened, closed, or moved: draw the bar and what was under
+    /// the menu again.
+    Redraw,
+    /// Entry `entry` of menu `menu` was chosen; the menu is closed.
+    Chosen { menu: usize, entry: usize },
+}
+
+/// A menu bar (K118): the menus' titles in a row along the top of a
+/// window. A press on a title, or the key its program opens it with
+/// (`open`, F10 by custom), opens its menu under it; Left and Right move
+/// to the menu beside it, Up, Down and Enter choose in it, Escape (or a
+/// press elsewhere) closes it.
+pub struct MenuBar {
+    pub rect: Rect,
+    menus: Vec<(String, Vec<String>)>,
+    /// The open menu: which, and its list.
+    open: Option<(usize, Menu)>,
+    /// Where the menus may go: the window.
+    area: Rect,
+}
+
+impl MenuBar {
+    /// `menus`, each a title and its entries, along `rect` (the bar,
+    /// a row high), their menus kept inside `area`.
+    pub fn new(rect: Rect, area: Rect, menus: &[(&str, &[&str])]) -> MenuBar {
+        let menus = menus.iter().map(|(title, entries)| (String::from(*title), entries.iter().map(|&e| String::from(e)).collect())).collect();
+        MenuBar { rect, menus, open: None, area }
+    }
+
+    /// The bar's height, for a program laying out its window.
+    pub fn height() -> u32 {
+        text_height() + 4
+    }
+
+    /// Where menu `index`'s title is: its characters and a cell each
+    /// side.
+    pub fn title_rect(&self, index: usize) -> Rect {
+        let mut x = self.rect.x;
+        for (n, (title, _)) in self.menus.iter().enumerate() {
+            let width = (title.chars().count() as u32 + 2) * CELL_WIDTH;
+            if n == index {
+                return Rect::new(x, self.rect.y, width, self.rect.height);
+            }
+            x += width as i32;
+        }
+        Rect::new(x, self.rect.y, 0, self.rect.height)
+    }
+
+    /// The open menu's index, if one is.
+    pub fn open_menu(&self) -> Option<usize> {
+        self.open.as_ref().map(|(index, _)| *index)
+    }
+
+    /// The open menu's box, if one is: what to draw again when it closes.
+    pub fn menu_rect(&self) -> Option<Rect> {
+        self.open.as_ref().map(|(_, menu)| {
+            let r = menu.list.rect;
+            Rect::new(r.x - 1, r.y - 1, r.width + 2, r.height + 2)
+        })
+    }
+
+    /// Opens menu `index` under its title (closing another).
+    pub fn open(&mut self, index: usize) {
+        let Some((_, entries)) = self.menus.get(index) else { return };
+        let title = self.title_rect(index);
+        let cells = entries.iter().map(|e| e.chars().count()).max().unwrap_or(0) as u32 + 2;
+        let names: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let menu = Menu::new(self.area, title.x, title.y + title.height as i32 + 1, cells * CELL_WIDTH + 12, &names);
+        self.open = Some((index, menu));
+    }
+
+    pub fn close(&mut self) {
+        self.open = None;
+    }
+
+    /// A key, while a menu is open (a closed bar takes none).
+    pub fn key(&mut self, key: Key) -> BarOutcome {
+        let Some((index, menu)) = self.open.as_mut() else { return BarOutcome::Nothing };
+        let index = *index;
+        let count = self.menus.len();
+        match key {
+            Key::Left => self.open((index + count - 1) % count),
+            Key::Right => self.open((index + 1) % count),
+            _ => {
+                return match menu.key(key) {
+                    Some(Some(entry)) => {
+                        self.open = None;
+                        BarOutcome::Chosen { menu: index, entry }
+                    }
+                    Some(None) => {
+                        self.open = None;
+                        BarOutcome::Redraw
+                    }
+                    None => BarOutcome::Redraw,
+                };
+            }
+        }
+        BarOutcome::Redraw
+    }
+
+    /// The pointer: a press on a title opens its menu (or closes it, if
+    /// it is the open one); with a menu open, a press in it chooses and
+    /// one elsewhere closes it.
+    pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> BarOutcome {
+        if buttons & LEFT == 0 {
+            return BarOutcome::Nothing;
+        }
+        if self.rect.contains(x, y) {
+            let title = (0..self.menus.len()).find(|&n| self.title_rect(n).contains(x, y));
+            return match title {
+                Some(n) if self.open_menu() == Some(n) => {
+                    self.open = None;
+                    BarOutcome::Redraw
+                }
+                Some(n) => {
+                    self.open(n);
+                    BarOutcome::Redraw
+                }
+                None if self.open.take().is_some() => BarOutcome::Redraw,
+                None => BarOutcome::Nothing,
+            };
+        }
+        let Some((index, menu)) = self.open.as_mut() else { return BarOutcome::Nothing };
+        let index = *index;
+        match menu.pointer(x, y, buttons) {
+            Some(Some(entry)) => {
+                self.open = None;
+                BarOutcome::Chosen { menu: index, entry }
+            }
+            Some(None) => {
+                self.open = None;
+                BarOutcome::Redraw
+            }
+            None => BarOutcome::Nothing,
+        }
+    }
+
+    /// The bar, and the open menu over what is under it.
+    pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) {
+        surface.fill(self.rect, theme.button);
+        let y = self.rect.y + (self.rect.height.saturating_sub(text_height()) / 2) as i32;
+        for (n, (title, _)) in self.menus.iter().enumerate() {
+            let place = self.title_rect(n);
+            let open = self.open_menu() == Some(n);
+            if open {
+                surface.fill(place, theme.title_focused);
+            }
+            let colour = if open { theme.title_text } else { theme.button_text };
+            text_line(surface, place.x + CELL_WIDTH as i32, y, title, title.chars().count(), colour, glyphs, format);
+        }
+        if let Some((_, menu)) = &self.open {
+            menu.draw(surface, theme, glyphs, format);
+        }
+    }
+}
+
+// ---- a tree ----------------------------------------------------------------------
+
+/// A row of a tree: its text, how deep it is, and its children's
+/// state.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Node {
+    pub label: String,
+    pub depth: u8,
+    /// It may have children (a directory): it shows a + or a -.
+    pub parent: bool,
+    /// Its children show.
+    pub expanded: bool,
+    /// Its children have been given (`set_children`): until they are,
+    /// opening it asks for them.
+    pub loaded: bool,
+}
+
+/// What a key or the pointer did to a tree. Nodes are counted in the
+/// tree's order (`nodes`), shown or not.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TreeOutcome {
+    Nothing,
+    /// Opened, closed, scrolled: draw it again.
+    Redraw,
+    Selected(usize),
+    /// Enter, or a click on the selected row.
+    Activated(usize),
+    /// A node opened whose children are not yet known: its program
+    /// gives them (`set_children`).
+    Wanted(usize),
+}
+
+/// How far in a level of the tree is drawn.
+pub const TREE_INDENT: u32 = 16;
+
+/// A tree (K118): nodes under nodes, shown as a list whose rows are
+/// indented by their depth, a parent's marked + (closed) or - (open).
+/// Right opens the selected node (or goes to its first child), Left
+/// closes it (or goes to its parent); a click on the marker opens or
+/// closes. Children may come late: a program lists a directory when it
+/// is opened.
+pub struct Tree {
+    pub list: List,
+    nodes: Vec<Node>,
+    /// The shown rows' nodes.
+    shown: Vec<usize>,
+}
+
+impl Tree {
+    pub fn new(rect: Rect) -> Tree {
+        Tree { list: List::new(rect), nodes: Vec::new(), shown: Vec::new() }
+    }
+
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// The top level's nodes: (label, parent).
+    pub fn set_roots(&mut self, roots: &[(&str, bool)]) {
+        self.nodes = roots.iter().map(|&(label, parent)| Node { label: String::from(label), depth: 0, parent, expanded: false, loaded: !parent }).collect();
+        self.reshow(None);
+        self.list.select_row(0);
+    }
+
+    /// Node `node`'s children (label, parent), in place of any it had;
+    /// it is opened.
+    pub fn set_children(&mut self, node: usize, children: &[(&str, bool)]) {
+        let Some(depth) = self.nodes.get(node).map(|n| n.depth) else { return };
+        let end = self.subtree_end(node);
+        let new: Vec<Node> = children.iter().map(|&(label, parent)| Node { label: String::from(label), depth: depth.saturating_add(1), parent, expanded: false, loaded: !parent }).collect();
+        self.nodes.splice(node + 1..end, new);
+        let at = &mut self.nodes[node];
+        at.loaded = true;
+        at.expanded = true;
+        at.parent = true;
+        self.reshow(Some(node));
+    }
+
+    /// The node after `node`'s descendants.
+    fn subtree_end(&self, node: usize) -> usize {
+        let depth = self.nodes[node].depth;
+        (node + 1..self.nodes.len()).find(|&n| self.nodes[n].depth <= depth).unwrap_or(self.nodes.len())
+    }
+
+    /// The selected node, if any.
+    pub fn selected(&self) -> Option<usize> {
+        self.list.selected().and_then(|row| self.shown.get(row).copied())
+    }
+
+    /// A node's path from the top: its ancestors' labels and its own.
+    pub fn path(&self, node: usize) -> Vec<&str> {
+        let mut path = Vec::new();
+        let mut depth = u8::MAX;
+        for n in (0..=node.min(self.nodes.len().saturating_sub(1))).rev() {
+            if self.nodes[n].depth < depth {
+                depth = self.nodes[n].depth;
+                path.push(self.nodes[n].label.as_str());
+            }
+        }
+        path.reverse();
+        path
+    }
+
+    /// The rows again, after a node opened or closed; `keep` (a node)
+    /// stays selected.
+    fn reshow(&mut self, keep: Option<usize>) {
+        let keep = keep.or_else(|| self.selected());
+        self.shown.clear();
+        let mut hidden_below: Option<u8> = None;
+        for (n, node) in self.nodes.iter().enumerate() {
+            if let Some(depth) = hidden_below {
+                if node.depth > depth {
+                    continue;
+                }
+                hidden_below = None;
+            }
+            self.shown.push(n);
+            if node.parent && !node.expanded {
+                hidden_below = Some(node.depth);
+            }
+        }
+        let items = self
+            .shown
+            .iter()
+            .map(|&n| {
+                let node = &self.nodes[n];
+                let marker = if !node.parent { "  " } else if node.expanded { "- " } else { "+ " };
+                let mut text = String::from(marker);
+                text.push_str(&node.label);
+                text
+            })
+            .collect();
+        let indents = self.shown.iter().map(|&n| u32::from(self.nodes[n].depth) * TREE_INDENT).collect();
+        let top = self.list.top();
+        self.list.set_items(items);
+        self.list.set_indents(indents);
+        // Back where it was, then the kept node in sight.
+        self.list.top = top.min(self.list.top_max());
+        if let Some(row) = keep.and_then(|k| self.shown.iter().position(|&n| n == k)) {
+            self.list.select_row(row);
+        }
+    }
+
+    /// Opens node `node`: its children show, or are asked for.
+    pub fn expand(&mut self, node: usize) -> TreeOutcome {
+        let Some(at) = self.nodes.get_mut(node) else { return TreeOutcome::Nothing };
+        if !at.parent || at.expanded {
+            return TreeOutcome::Nothing;
+        }
+        if !at.loaded {
+            return TreeOutcome::Wanted(node);
+        }
+        at.expanded = true;
+        self.reshow(Some(node));
+        TreeOutcome::Redraw
+    }
+
+    /// Closes node `node`: its children hide.
+    pub fn collapse(&mut self, node: usize) -> TreeOutcome {
+        let Some(at) = self.nodes.get_mut(node) else { return TreeOutcome::Nothing };
+        if !at.expanded {
+            return TreeOutcome::Nothing;
+        }
+        at.expanded = false;
+        self.reshow(Some(node));
+        TreeOutcome::Redraw
+    }
+
+    fn parent_of(&self, node: usize) -> Option<usize> {
+        let depth = self.nodes[node].depth;
+        (0..node).rev().find(|&n| self.nodes[n].depth < depth)
+    }
+
+    fn select_node(&mut self, node: usize) -> TreeOutcome {
+        match self.shown.iter().position(|&n| n == node) {
+            Some(row) => {
+                self.list.select_row(row);
+                TreeOutcome::Selected(node)
+            }
+            None => TreeOutcome::Nothing,
+        }
+    }
+
+    pub fn key(&mut self, key: Key) -> TreeOutcome {
+        let Some(node) = self.selected() else { return TreeOutcome::Nothing };
+        match key {
+            Key::Right => {
+                let at = &self.nodes[node];
+                if at.parent && at.expanded {
+                    // Open already: to its first child.
+                    match self.nodes.get(node + 1).filter(|n| n.depth > at.depth) {
+                        Some(_) => self.select_node(node + 1),
+                        None => TreeOutcome::Nothing,
+                    }
+                } else {
+                    self.expand(node)
+                }
+            }
+            Key::Left => {
+                if self.nodes[node].expanded {
+                    self.collapse(node)
+                } else {
+                    match self.parent_of(node) {
+                        Some(parent) => self.select_node(parent),
+                        None => TreeOutcome::Nothing,
+                    }
+                }
+            }
+            _ => {
+                let outcome = self.list.key(key);
+                self.from_list(outcome)
+            }
+        }
+    }
+
+    pub fn wheel(&mut self, clicks: i32) -> TreeOutcome {
+        let outcome = self.list.wheel(clicks);
+        self.from_list(outcome)
+    }
+
+    /// The pointer: a press on a parent's marker opens or closes it;
+    /// elsewhere, as a list's.
+    pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> TreeOutcome {
+        let pressed = buttons & LEFT != 0 && self.list.buttons & LEFT == 0;
+        if pressed && self.list.rect.contains(x, y) && self.list.scroll_bar().is_none_or(|(track, _)| !track.contains(x, y)) {
+            let row = self.list.top() + ((y - self.list.rect.y) as u32 / self.list.row_height) as usize;
+            if let Some(&node) = self.shown.get(row) {
+                let marker = self.list.rect.x + 6 + (u32::from(self.nodes[node].depth) * TREE_INDENT) as i32;
+                if self.nodes[node].parent && (marker..marker + 2 * CELL_WIDTH as i32).contains(&x) {
+                    self.list.buttons = buttons;
+                    self.list.select_row(row);
+                    return if self.nodes[node].expanded { self.collapse(node) } else { self.expand(node) };
+                }
+            }
+        }
+        let outcome = self.list.pointer(x, y, buttons);
+        self.from_list(outcome)
+    }
+
+    fn from_list(&self, outcome: ListOutcome) -> TreeOutcome {
+        match outcome {
+            ListOutcome::Nothing => TreeOutcome::Nothing,
+            ListOutcome::Scrolled => TreeOutcome::Redraw,
+            ListOutcome::Selected(row) => TreeOutcome::Selected(self.shown[row]),
+            ListOutcome::Activated(row) => TreeOutcome::Activated(self.shown[row]),
+        }
+    }
+
+    pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format) {
+        self.list.draw(surface, theme, focused, glyphs, format);
     }
 }
 
@@ -1020,4 +1507,179 @@ mod tests {
         short.list.rect.height = 100;
         assert_eq!(short.pointer(50, 90, LEFT), None, "below the last entry");
     }
+
+    // ---- K118: the menu bar, the tree; K121: a dialog that asks --------
+
+    fn bar() -> MenuBar {
+        let area = Rect::new(0, 0, 400, 300);
+        MenuBar::new(Rect::new(0, 0, 400, MenuBar::height()), area, &[("File", &["Save", "Quit"]), ("Edit", &["Undo", "Redo", "Copy"]), ("Search", &["Find"])])
+    }
+
+    #[test]
+    fn a_menu_bar_opens_moves_and_chooses() {
+        let mut bar = bar();
+        // Titles side by side: "File" is 6 cells, "Edit" after it.
+        assert_eq!(bar.title_rect(0), Rect::new(0, 0, 6 * CELL_WIDTH, MenuBar::height()));
+        assert_eq!(bar.title_rect(1).x, (6 * CELL_WIDTH) as i32);
+        assert_eq!(bar.key(Key::Down), BarOutcome::Nothing, "closed: no keys");
+        bar.open(0);
+        assert_eq!(bar.open_menu(), Some(0));
+        let menu = bar.menu_rect().unwrap();
+        assert_eq!(menu.y, MenuBar::height() as i32, "under the bar");
+        // Right to Edit, Left round to Search, Right back to File.
+        assert_eq!(bar.key(Key::Right), BarOutcome::Redraw);
+        assert_eq!(bar.open_menu(), Some(1));
+        bar.key(Key::Left);
+        bar.key(Key::Left);
+        assert_eq!(bar.open_menu(), Some(2));
+        bar.key(Key::Right);
+        assert_eq!(bar.key(Key::Down), BarOutcome::Redraw);
+        assert_eq!(bar.key(Key::Enter), BarOutcome::Chosen { menu: 0, entry: 1 });
+        assert_eq!(bar.open_menu(), None);
+        bar.open(1);
+        assert_eq!(bar.key(Key::Char('\u{1b}')), BarOutcome::Redraw);
+        assert_eq!(bar.open_menu(), None);
+        bar.open(9);
+        assert_eq!(bar.open_menu(), None, "no such menu");
+    }
+
+    #[test]
+    fn a_menu_bar_follows_the_pointer() {
+        let mut bar = bar();
+        let edit = bar.title_rect(1);
+        assert_eq!(bar.pointer(edit.x + 4, 4, LEFT), BarOutcome::Redraw);
+        assert_eq!(bar.open_menu(), Some(1));
+        // Its third entry: a row is the list's row height.
+        let menu = bar.menu_rect().unwrap();
+        let row = text_height() + 8;
+        assert_eq!(bar.pointer(menu.x + 8, menu.y + 1 + 2 * row as i32 + 4, LEFT), BarOutcome::Chosen { menu: 1, entry: 2 });
+        // The same title twice: opened, closed; a press elsewhere closes.
+        bar.pointer(edit.x + 4, 4, LEFT);
+        assert_eq!(bar.pointer(edit.x + 4, 4, LEFT), BarOutcome::Redraw);
+        assert_eq!(bar.open_menu(), None);
+        bar.pointer(4, 4, LEFT);
+        assert_eq!(bar.pointer(390, 290, LEFT), BarOutcome::Redraw);
+        assert_eq!(bar.open_menu(), None);
+        assert_eq!(bar.pointer(390, 290, LEFT), BarOutcome::Nothing);
+        assert_eq!(bar.pointer(390, 4, LEFT), BarOutcome::Nothing, "the bar past the titles");
+        assert_eq!(bar.pointer(4, 4, 0), BarOutcome::Nothing, "no button");
+        // Drawn: the bar's colour, the open title amber.
+        let theme = theme();
+        let mut pixels = vec![0u32; 400 * 300];
+        let mut surface = Surface::new(&mut pixels, 400, 300, 400).unwrap();
+        bar.open(0);
+        bar.draw(&mut surface, &theme, &mut None, &Format::XRGB8888);
+        assert_eq!(pixels[2 * 400 + 2], theme.title_focused);
+        assert_eq!(pixels[2 * 400 + 398], theme.button);
+    }
+
+    fn tree() -> Tree {
+        let mut tree = Tree::new(Rect::new(0, 0, 200, 10 * (text_height() + 8)));
+        tree.set_roots(&[("bin", true), ("home", true), ("readme", false)]);
+        tree
+    }
+
+    fn rows(tree: &Tree) -> Vec<&str> {
+        tree.list.items().iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn a_tree_opens_and_closes_its_nodes() {
+        let mut tree = tree();
+        assert_eq!(rows(&tree), ["+ bin", "+ home", "  readme"]);
+        assert_eq!(tree.selected(), Some(0));
+        // Children not yet known: asked for; given, the node is open.
+        assert_eq!(tree.key(Key::Right), TreeOutcome::Wanted(0));
+        tree.set_children(0, &[("ls", false), ("sub", true)]);
+        assert_eq!(rows(&tree), ["- bin", "  ls", "+ sub", "+ home", "  readme"]);
+        assert_eq!(tree.nodes()[1].depth, 1);
+        assert_eq!(tree.list.icon_place(1), None, "no icon room");
+        tree.list.icon_room = 16;
+        assert_eq!(tree.list.icon_place(1), Some((4 + TREE_INDENT as i32, (text_height() + 8) as i32 + 2)));
+        // Right again: to its first child; Left: back to the parent;
+        // Left on the open parent: closed.
+        assert_eq!(tree.key(Key::Right), TreeOutcome::Selected(1));
+        assert_eq!(tree.key(Key::Left), TreeOutcome::Selected(0));
+        assert_eq!(tree.key(Key::Left), TreeOutcome::Redraw);
+        assert_eq!(rows(&tree), ["+ bin", "+ home", "  readme"]);
+        // Opened again: its children are known now.
+        assert_eq!(tree.key(Key::Right), TreeOutcome::Redraw);
+        assert_eq!(rows(&tree).len(), 5);
+        // A grandchild, and the path to it.
+        tree.key(Key::Down);
+        assert_eq!(tree.key(Key::Down), TreeOutcome::Selected(2));
+        assert_eq!(tree.key(Key::Right), TreeOutcome::Wanted(2));
+        tree.set_children(2, &[("deep", false)]);
+        assert_eq!(rows(&tree), ["- bin", "  ls", "- sub", "  deep", "+ home", "  readme"]);
+        assert_eq!(tree.path(3), ["bin", "sub", "deep"]);
+        assert_eq!(tree.path(5), ["readme"]);
+        // Closing bin hides sub and deep; the selection stays on bin.
+        tree.list.select_row(0);
+        tree.key(Key::Left);
+        assert_eq!(rows(&tree), ["+ bin", "+ home", "  readme"]);
+        assert_eq!(tree.key(Key::End), TreeOutcome::Selected(5), "the node, counted in the tree's order");
+        assert_eq!(tree.key(Key::Enter), TreeOutcome::Activated(5));
+        assert_eq!(tree.key(Key::Right), TreeOutcome::Nothing, "a leaf");
+        assert_eq!(tree.key(Key::Left), TreeOutcome::Nothing, "at the top");
+        // New children replace the old.
+        tree.set_children(0, &[("only", false)]);
+        assert_eq!(rows(&tree), ["- bin", "  only", "+ home", "  readme"]);
+    }
+
+    #[test]
+    fn a_click_on_a_marker_opens_or_closes() {
+        let mut tree = tree();
+        let row = (text_height() + 8) as i32;
+        // The marker of "home" (row 1), 6 pixels in.
+        assert_eq!(tree.pointer(8, row + 4, LEFT), TreeOutcome::Wanted(1));
+        tree.pointer(8, row + 4, 0);
+        tree.set_children(1, &[("user", true)]);
+        assert_eq!(rows(&tree), ["+ bin", "- home", "+ user", "  readme"], "the depth is the indent, not the text");
+        assert_eq!(tree.pointer(8, row + 4, LEFT), TreeOutcome::Redraw, "closed");
+        tree.pointer(8, row + 4, 0);
+        assert_eq!(rows(&tree), ["+ bin", "+ home", "  readme"]);
+        // A click on its text selects, as a list's; again, chooses.
+        assert_eq!(tree.pointer(100, 2 * row + 4, LEFT), TreeOutcome::Selected(2 + 1));
+        tree.pointer(100, 2 * row + 4, 0);
+        assert_eq!(tree.pointer(100, 2 * row + 4, LEFT), TreeOutcome::Activated(3));
+        // Drawn indented: the child's text further in than its parent's.
+        tree.pointer(100, 2 * row + 4, 0);
+        tree.list.select_row(1);
+        tree.key(Key::Right);
+        let theme = theme();
+        let mut pixels = vec![0u32; 200 * 10 * row as usize];
+        let mut surface = Surface::new(&mut pixels, 200, 10 * row as u32, 200).unwrap();
+        tree.draw(&mut surface, &theme, true, &mut None, &Format::XRGB8888);
+        let first_ink = |r: i32| (0..200).find(|&x| (0..row).any(|y| pixels[((r * row + y) * 200 + x) as usize] == theme.text));
+        assert!(first_ink(2).unwrap() >= first_ink(0).unwrap() + TREE_INDENT as i32, "the child is indented");
+    }
+
+    #[test]
+    fn a_dialog_asks_for_a_line() {
+        let area = Rect::new(0, 0, 600, 400);
+        let mut dialog = Dialog::asking(area, 400, "Find:", "ab", 40, &["Find", "Cancel"]);
+        assert_eq!(dialog.answer(), Some(String::from("ab")));
+        assert_eq!(dialog.form.focus(), Some(1), "the field has the keys");
+        assert_eq!(dialog.key(Key::Char('c'), false), None);
+        assert_eq!(dialog.answer(), Some(String::from("abc")));
+        assert_eq!(dialog.key(Key::Enter, false), Some(0), "Enter in the field: the first button");
+        assert_eq!(dialog.key(Key::Char('\u{1b}'), false), Some(1));
+        assert_eq!(dialog.cancel(), 1);
+        // Tab to the buttons; Enter on Cancel.
+        dialog.key(Key::Tab, false);
+        dialog.key(Key::Tab, false);
+        assert_eq!(dialog.key(Key::Enter, false), Some(1));
+        // The buttons by the pointer.
+        let cancel = dialog.form.widgets[3].rect();
+        dialog.pointer(cancel.x + 4, cancel.y + 4, LEFT);
+        assert_eq!(dialog.pointer(cancel.x + 4, cancel.y + 4, 0), Some(1));
+        // A plain dialog has no answer, and its buttons count from 0.
+        let mut plain = Dialog::new(area, 300, "Remove it?", &["Yes", "No"]);
+        assert_eq!(plain.answer(), None);
+        assert_eq!(plain.key(Key::Char('\u{1b}'), false), Some(1));
+        assert_eq!(plain.key(Key::Enter, false), Some(0));
+        // Drawn: the field's box inside the dialog's.
+        assert!(dialog.rect.contains(dialog.form.widgets[1].rect().x, dialog.form.widgets[1].rect().y));
+    }
+
 }

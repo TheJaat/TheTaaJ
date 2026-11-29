@@ -192,4 +192,19 @@ mod tests {
         assert_eq!(limits.check(50, 50), Err(Error::TooBig));
         assert_eq!(limits.check(0, 5), Err(Error::Corrupt("a picture of no pixels")));
     }
+
+    /// The icons programs draw (K122, `user/icons`, made by
+    /// `tools/make-icons.py`): PNGs this crate decodes, 16x16, clear
+    /// where they are drawn so.
+    #[test]
+    fn the_icons_decode() {
+        let limits = Limits { side: 64, pixels: 64 * 64 };
+        for (name, bytes) in [("folder", &include_bytes!("../../user/icons/folder.png")[..]), ("file", include_bytes!("../../user/icons/file.png")), ("picture", include_bytes!("../../user/icons/picture.png"))] {
+            assert_eq!(kind(bytes), Some(Kind::Png), "{name}");
+            let icon = decode(bytes, limits).unwrap_or_else(|e| panic!("{name}: {}", e.describe()));
+            assert_eq!((icon.width, icon.height), (16, 16), "{name}");
+            assert_eq!(icon.pixels[0][3], 0, "{name}: its corner clear");
+            assert!(icon.pixels.iter().filter(|p| p[3] == 255).count() > 100, "{name}: mostly drawn");
+        }
+    }
 }

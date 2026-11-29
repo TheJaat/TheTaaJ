@@ -1,8 +1,8 @@
 //! edit FILE - a text editor in a window.
 //!
 //! It reads FILE (or starts it empty, if there is none), shows it in a
-//! window of 76 x 24 characters with a status line under them, and
-//! takes keys while the window has the focus:
+//! window of 76 x 23 characters with a menu bar over them and a status
+//! line under them, and takes keys while the window has the focus:
 //!
 //!   characters, Enter, Tab      typed in at the cursor
 //!   Backspace, Delete           remove before / under the cursor
@@ -11,8 +11,9 @@
 //!   Shift with a move           selects (J49); Ctrl+A selects all
 //!   Ctrl+Shift+C, X, V          copy, cut, paste
 //!   Ctrl+Z, Ctrl+Y              undo, redo
-//!   Ctrl+F, then Ctrl+N         find, find the next
-//!   Ctrl+L                      go to a line
+//!   Ctrl+F, then Ctrl+N         find, find the next (asked in a dialog)
+//!   Ctrl+L                      go to a line (asked in a dialog)
+//!   F10, or a click on a title  the menu bar: File, Edit, Search (K118)
 //!   Ctrl+W                      wrap long lines, or cut them
 //!   Escape                      drop the question, or the selection
 //!   Ctrl+S                      save
@@ -42,8 +43,8 @@ use core::fmt::Write;
 use gfx::Rect;
 use gui::protocol::{Event, TITLE_MAX};
 use gui::glyphs::Glyphs;
-use gui::text::{Damage, Editor, Outcome, FILE_MAX};
-use gui::widgets::text_line;
+use gui::text::{Damage, Editor, Keys, Outcome, Prompt, FILE_MAX};
+use gui::widgets::{text_line, BarOutcome, Dialog, MenuBar};
 use gui::toolkit::Theme;
 use taaj::files::{FileError, Files, Kind, Status};
 use taaj::window::{Window, MESSAGE};
@@ -52,16 +53,56 @@ use taaj::{eprintln, Buffer};
 taaj::program!(main);
 
 const COLUMNS: usize = 76;
-const ROWS: usize = 24;
+/// 23 rows: the 24th's room is the menu bar's, so the window keeps its
+/// size (the tests' clicks and the cascade of windows count on it).
+const ROWS: usize = 23;
 /// A character's cell: the font's 5x8 drawn twice the size, with a
 /// column of space after it and four rows between lines.
 const CELL_WIDTH: u32 = 12;
 const CELL_HEIGHT: u32 = 20;
 /// Space round the text.
 const PAD: u32 = 6;
+/// The menu bar along the top (K118): a row's height.
+const BAR: u32 = CELL_HEIGHT;
 const WIDTH: u32 = COLUMNS as u32 * CELL_WIDTH + 2 * PAD;
-/// The text's rows and the status line.
-const HEIGHT: u32 = (ROWS as u32 + 1) * CELL_HEIGHT + 2 * PAD;
+/// The bar, the text's rows and the status line.
+const HEIGHT: u32 = BAR + (ROWS as u32 + 1) * CELL_HEIGHT + 2 * PAD;
+/// The F10 key's code: it opens the menu bar.
+const F10: u16 = 68;
+/// The longest answer a dialog takes.
+const ANSWER_MAX: usize = 200;
+
+/// The menus: each entry's key beside it, and what it does.
+const MENUS: &[(&str, &[&str])] = &[
+    ("File", &["Save        ctrl+s", "Quit        ctrl+q"]),
+    ("Edit", &["Undo        ctrl+z", "Redo        ctrl+y", "Cut   ctrl+shift+x", "Copy  ctrl+shift+c", "Select all  ctrl+a", "Wrap lines  ctrl+w"]),
+    ("Search", &["Find        ctrl+f", "Find next   ctrl+n", "Go to line  ctrl+l"]),
+];
+
+/// What a menu's entry does: the key's byte it stands for - or the copy
+/// and cut, which are the window server's keys (Ctrl+Shift+C, X).
+enum Command {
+    Byte(u8),
+    Copy { cut: bool },
+}
+
+fn command(menu: usize, entry: usize) -> Option<Command> {
+    let control = |c: u8| Some(Command::Byte(c - b'a' + 1));
+    match (menu, entry) {
+        (0, 0) => control(b's'),
+        (0, 1) => control(b'q'),
+        (1, 0) => control(b'z'),
+        (1, 1) => control(b'y'),
+        (1, 2) => Some(Command::Copy { cut: true }),
+        (1, 3) => Some(Command::Copy { cut: false }),
+        (1, 4) => control(b'a'),
+        (1, 5) => control(b'w'),
+        (2, 0) => control(b'f'),
+        (2, 1) => control(b'n'),
+        (2, 2) => control(b'l'),
+        _ => None,
+    }
+}
 const LEFT: u8 = 1;
 /// The Escape key's code (the PC's set 1, as every keyboard's is sent).
 const ESCAPE: u16 = 1;
@@ -89,13 +130,22 @@ struct Edit {
     path: String,
     focused: bool,
     buttons: u8,
+    /// The menu bar (K118), and the question asked in a dialog (K121):
+    /// while either is open, the keys are theirs.
+    bar: MenuBar,
+    dialog: Option<Dialog>,
+    /// The keys' bytes as keys, for the bar and the dialog.
+    keys: Keys,
+    shift: bool,
+    /// Everything to draw again: a menu or a dialog closed over the text.
+    whole: bool,
 }
 
 impl Edit {
     /// The rectangle of row `row` of the text in the window (ROWS is
     /// the status line).
     fn row_rect(row: usize) -> Rect {
-        Rect::new(PAD as i32, (PAD + row as u32 * CELL_HEIGHT) as i32, COLUMNS as u32 * CELL_WIDTH, CELL_HEIGHT)
+        Rect::new(PAD as i32, (BAR + PAD + row as u32 * CELL_HEIGHT) as i32, COLUMNS as u32 * CELL_WIDTH, CELL_HEIGHT)
     }
 
     /// Draws row `row` of the view, and the cursor if it is on it.
@@ -161,10 +211,15 @@ impl Edit {
         rect
     }
 
-    /// Draws what changed, and tells the server where.
+    /// Draws what changed, and tells the server where. With a menu or
+    /// a dialog open - or one just closed - all of it: they lie over
+    /// the text.
     fn redraw(&mut self) {
+        let over = self.bar.open_menu().is_some() || self.dialog.is_some();
+        let whole = core::mem::take(&mut self.whole) || over;
         let mut damage = self.draw_status();
         let rows = match self.editor.take_damage() {
+            _ if whole => 0..ROWS,
             Damage::None => 0..0,
             Damage::Rows { first, last } => first..last + 1,
             Damage::All => 0..ROWS,
@@ -172,7 +227,104 @@ impl Edit {
         for row in rows {
             damage = damage.union(&self.draw_row(row));
         }
+        if whole {
+            let theme = self.theme;
+            let format = self.window.format();
+            let mut surface = self.window.surface();
+            // The edges round the text, which no row covers.
+            surface.fill(Rect::new(0, BAR as i32, WIDTH, PAD), theme.panel);
+            self.bar.draw(&mut surface, &theme, &mut self.glyphs, &format);
+            if let Some(dialog) = &self.dialog {
+                dialog.draw(&mut surface, &theme, &mut self.glyphs, &format);
+            }
+            damage = Rect::new(0, 0, WIDTH, HEIGHT);
+        }
         self.window.damage(damage);
+    }
+
+    /// The editor asks a question (Ctrl+F, Ctrl+L): in a dialog with a
+    /// field (K121), not in the status line.
+    fn ask_if_asked(&mut self) {
+        let Some(prompt) = self.editor.asking() else { return };
+        if self.dialog.is_some() {
+            return;
+        }
+        let (message, kind) = match prompt {
+            Prompt::Find => ("Find:", "find"),
+            Prompt::GoTo => ("Go to line:", "go to a line"),
+        };
+        let area = Rect::new(0, BAR as i32, WIDTH, HEIGHT - BAR);
+        self.dialog = Some(Dialog::asking(area, 480, message, "", ANSWER_MAX, &["OK", "Cancel"]));
+        log!("asked in a dialog: {kind}");
+    }
+
+    /// The dialog's answer: button 0 (OK, or Enter in its field) gives
+    /// the editor the text; the other drops the question.
+    fn answered(&mut self, button: usize) {
+        let Some(dialog) = self.dialog.take() else { return };
+        match (button, dialog.answer()) {
+            (0, Some(text)) => {
+                log!("the dialog answered: {text}");
+                self.editor.answer(&text);
+            }
+            _ => {
+                log!("the dialog was cancelled");
+                self.editor.cancel();
+            }
+        }
+        self.whole = true;
+    }
+
+    /// A key's byte: to the menu bar or the dialog when one is open,
+    /// else to the editor. Some(code) when the program ends.
+    fn byte(&mut self, byte: u8) -> Option<i64> {
+        if self.bar.open_menu().is_none() && self.dialog.is_none() {
+            // Started afresh for the bar or dialog's keys: Escape's byte,
+            // alone, would leave it in the middle of a sequence.
+            self.keys = Keys::new();
+            return self.feed(byte);
+        }
+        let key = self.keys.feed(byte)?;
+        if let Some(dialog) = self.dialog.as_mut() {
+            if let Some(button) = dialog.key(key, self.shift) {
+                self.answered(button);
+            }
+            return None;
+        }
+        match self.bar.key(key) {
+            BarOutcome::Chosen { menu, entry } => return self.chosen(menu, entry),
+            BarOutcome::Redraw if self.bar.open_menu().is_none() => self.whole = true,
+            _ => {}
+        }
+        None
+    }
+
+    /// A byte for the editor, and what it says to do.
+    fn feed(&mut self, byte: u8) -> Option<i64> {
+        match self.editor.feed(byte) {
+            Outcome::Nothing => {}
+            Outcome::Save => self.save(),
+            Outcome::Warned => log!("unsaved changes: ctrl+q again to drop them"),
+            Outcome::Quit => {
+                log!("quit");
+                return Some(0);
+            }
+        }
+        self.ask_if_asked();
+        None
+    }
+
+    /// A menu's entry, chosen: as its key.
+    fn chosen(&mut self, menu: usize, entry: usize) -> Option<i64> {
+        self.whole = true;
+        log!("menu: {} {}", MENUS[menu].0, MENUS[menu].1[entry].split("  ").next().unwrap_or(""));
+        match command(menu, entry)? {
+            Command::Byte(byte) => self.feed(byte),
+            Command::Copy { cut } => {
+                self.copy(cut);
+                None
+            }
+        }
     }
 
     fn save(&mut self) {
@@ -192,11 +344,27 @@ impl Edit {
 
     /// A pointer event: a press of the left button in the text puts
     /// the cursor there; moved with the button held, it selects (J49).
-    fn pointer(&mut self, x: i32, y: i32, buttons: u8) {
+    fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Option<i64> {
         let pressed = buttons & LEFT != 0 && self.buttons & LEFT == 0;
         let held = buttons & LEFT != 0 && self.buttons & LEFT != 0;
         self.buttons = buttons;
-        let text = Rect::new(PAD as i32, PAD as i32, COLUMNS as u32 * CELL_WIDTH, ROWS as u32 * CELL_HEIGHT);
+        // The dialog's, while it is open; the bar's, on it or with a
+        // menu open.
+        if let Some(dialog) = self.dialog.as_mut() {
+            if let Some(button) = dialog.pointer(x, y, buttons) {
+                self.answered(button);
+            }
+            return None;
+        }
+        if self.bar.open_menu().is_some() || (pressed && y < BAR as i32) {
+            match self.bar.pointer(x, y, buttons) {
+                BarOutcome::Chosen { menu, entry } => return self.chosen(menu, entry),
+                BarOutcome::Redraw => self.whole = true,
+                BarOutcome::Nothing => {}
+            }
+            return None;
+        }
+        let text = Rect::new(PAD as i32, (BAR + PAD) as i32, COLUMNS as u32 * CELL_WIDTH, ROWS as u32 * CELL_HEIGHT);
         // The cell under the pointer; a drag past the text's edges is
         // taken to its nearest cell.
         let column = ((x - text.x).max(0) as u32 / CELL_WIDTH).min(COLUMNS as u32 - 1) as usize;
@@ -206,6 +374,7 @@ impl Edit {
         } else if held {
             self.editor.drag(column, row);
         }
+        None
     }
 
     /// Copy or cut (Ctrl+Shift+C, X): the selection, to the clipboard.
@@ -284,9 +453,10 @@ fn main() -> i64 {
         }
     };
     let theme = Theme::new(window.format());
-    let mut edit = Edit { window, theme, glyphs: None, editor, files, name: name.clone(), path, focused: true, buttons: 0 };
-    edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), theme.panel);
-    edit.window.damage(Rect::new(0, 0, WIDTH, HEIGHT));
+    let bounds = Rect::new(0, 0, WIDTH, HEIGHT);
+    let bar = MenuBar::new(Rect::new(0, 0, WIDTH, BAR), bounds, MENUS);
+    let mut edit = Edit { window, theme, glyphs: None, editor, files, name: name.clone(), path, focused: true, buttons: 0, bar, dialog: None, keys: Keys::new(), shift: false, whole: true };
+    edit.window.surface().fill(bounds, theme.panel);
     edit.redraw();
     log!("window {} open, {}x{}: {} x {} characters", edit.window.id(), WIDTH, HEIGHT, COLUMNS, ROWS);
 
@@ -303,19 +473,18 @@ fn main() -> i64 {
         };
         match event {
             Event::Key(bytes) => {
-                for &byte in bytes {
-                    match edit.editor.feed(byte) {
-                        Outcome::Nothing => {}
-                        Outcome::Save => edit.save(),
-                        Outcome::Warned => log!("unsaved changes: ctrl+q again to drop them"),
-                        Outcome::Quit => {
-                            log!("quit");
-                            return 0;
-                        }
+                let bytes: Vec<u8> = bytes.to_vec();
+                for byte in bytes {
+                    if let Some(code) = edit.byte(byte) {
+                        return code;
                     }
                 }
             }
-            Event::Pointer { x, y, buttons } => edit.pointer(x, y, buttons),
+            Event::Pointer { x, y, buttons } => {
+                if let Some(code) = edit.pointer(x, y, buttons) {
+                    return code;
+                }
+            }
             Event::Focus(focused) => {
                 edit.focused = focused;
                 edit.editor.touch_cursor();
@@ -346,8 +515,25 @@ fn main() -> i64 {
             // nothing to the editor (it starts the arrows' sequences).
             Event::KeyCode { code, down, modifiers } => {
                 edit.editor.set_modifiers(modifiers);
+                edit.shift = modifiers & gui::protocol::SHIFT != 0;
                 if code == ESCAPE && down {
-                    edit.editor.cancel();
+                    if edit.dialog.is_some() {
+                        edit.answered(1);
+                    } else if edit.bar.open_menu().is_some() {
+                        edit.bar.close();
+                        edit.whole = true;
+                    } else {
+                        edit.editor.cancel();
+                    }
+                } else if code == F10 && down && edit.dialog.is_none() {
+                    // F10: the bar's first menu, or the bar closed.
+                    if edit.bar.open_menu().is_some() {
+                        edit.bar.close();
+                    } else {
+                        edit.bar.open(0);
+                        log!("the menu bar opened");
+                    }
+                    edit.whole = true;
                 }
             }
             // Resizing (K40): not yet - its text area is 76x24 cells,

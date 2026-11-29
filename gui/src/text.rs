@@ -200,10 +200,11 @@ struct Change {
     with_previous: bool,
 }
 
-/// A question the status line asks (J49): what to find, which line to
-/// go to. Keys answer it until Enter (or Escape, `cancel`).
+/// A question the editor asks (J49): what to find, which line to go
+/// to. Keys answer it until Enter (or Escape, `cancel`) - or a program
+/// asks it in a dialog of its own (K121: `asking`, `answer`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Prompt {
+pub enum Prompt {
     Find,
     GoTo,
 }
@@ -672,6 +673,40 @@ impl Editor {
 
     // ---- the question in the status line -------------------------------
 
+    /// The question asked now, if one is: a program that asks it in a
+    /// dialog (K121) gives the answer to `answer`, or drops it (`cancel`).
+    pub fn asking(&self) -> Option<Prompt> {
+        self.prompt
+    }
+
+    /// The question's answer, whole: what Enter does to the answer typed
+    /// in the status line.
+    pub fn answer(&mut self, answer: &str) {
+        let Some(prompt) = self.prompt.take() else { return };
+        self.answer.clear();
+        self.message.clear();
+        match prompt {
+            Prompt::Find => {
+                self.found = answer.chars().collect();
+                let what = self.found.clone();
+                self.find(&what);
+            }
+            Prompt::GoTo => match answer.trim().parse::<usize>() {
+                Ok(line) if line >= 1 => {
+                    let before = (self.row, self.top, self.left);
+                    self.anchor = None;
+                    self.row = (line - 1).min(self.lines.len() - 1);
+                    self.column = 0;
+                    self.wanted = 0;
+                    self.follow(before);
+                    self.damage = Damage::All;
+                    self.action = Some("went to a line");
+                }
+                _ => self.set_message("no such line"),
+            },
+        }
+    }
+
     fn ask(&mut self, prompt: Prompt, question: &str) {
         self.prompt = Some(prompt);
         self.answer.clear();
@@ -689,29 +724,8 @@ impl Editor {
                 self.answer.pop();
             }
             Key::Enter => {
-                self.prompt = None;
                 let answer = core::mem::take(&mut self.answer);
-                self.message.clear();
-                match prompt {
-                    Prompt::Find => {
-                        self.found = answer.chars().collect();
-                        let what = self.found.clone();
-                        self.find(&what);
-                    }
-                    Prompt::GoTo => match answer.parse::<usize>() {
-                        Ok(line) if line >= 1 => {
-                            let before = (self.row, self.top, self.left);
-                            self.anchor = None;
-                            self.row = (line - 1).min(self.lines.len() - 1);
-                            self.column = 0;
-                            self.wanted = 0;
-                            self.follow(before);
-                            self.damage = Damage::All;
-                            self.action = Some("went to a line");
-                        }
-                        _ => self.set_message("no such line"),
-                    },
-                }
+                self.answer(&answer);
                 return;
             }
             // Ctrl+G, or Escape (`cancel`): drop the question.
@@ -1578,6 +1592,33 @@ mod tests {
         type_bytes(&mut e, b"\x0c\n");
         assert_eq!(e.message(), "no such line");
         e.cancel();
+    }
+
+    #[test]
+    fn a_question_is_answered_from_a_dialog() {
+        // K121: the program asks it in a dialog with a field, and gives
+        // the answer whole.
+        let mut e = editor("cat dog\nbird cat\nfish");
+        assert_eq!(e.asking(), None);
+        type_bytes(&mut e, b"\x06");
+        assert_eq!(e.asking(), Some(Prompt::Find));
+        e.answer("bird");
+        assert_eq!(e.asking(), None);
+        assert_eq!(e.selection(), Some(((1, 0), (1, 4))));
+        type_bytes(&mut e, b"\x0c");
+        assert_eq!(e.asking(), Some(Prompt::GoTo));
+        e.answer(" 3 ");
+        assert_eq!(e.cursor(), (2, 0));
+        type_bytes(&mut e, b"\x0c");
+        e.answer("three");
+        assert_eq!(e.message(), "no such line");
+        // Not asked: an answer does nothing; Escape drops a question.
+        e.answer("1");
+        assert_eq!(e.cursor(), (2, 0));
+        type_bytes(&mut e, b"\x06");
+        e.cancel();
+        assert_eq!(e.asking(), None);
+        assert!(!e.modified());
     }
 
     #[test]

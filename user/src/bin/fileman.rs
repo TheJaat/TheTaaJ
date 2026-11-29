@@ -4,7 +4,9 @@
 //! text, a directory's count. Enter (or a click on the selected row)
 //! goes into a directory, Backspace back up; Delete removes the file
 //! selected, asked first in a dialog. The right button opens a menu
-//! (Open, Remove) where it is pressed.
+//! (Open, Remove) where it is pressed. Each entry has an icon (K122): a
+//! folder, a picture (a .png or .jpg), a file - PNGs built in, from
+//! `user/icons` (made by `tools/make-icons.py`).
 
 #![no_std]
 #![no_main]
@@ -19,7 +21,7 @@ use gfx::Rect;
 use gui::text::Key;
 use gui::widgets::{column, inset, row, Dialog, Form, FormEvent, List, Menu, Size, Widget};
 use image::{Limits, Picture};
-use taaj::app::{App, AppEvent};
+use taaj::app::{draw_picture, icon, App, AppEvent};
 use taaj::files::{Files, Kind};
 use taaj::{eprintln, Buffer};
 
@@ -29,6 +31,25 @@ const WIDTH: u32 = 720;
 const HEIGHT: u32 = 460;
 /// The biggest file looked into for the preview.
 const PREVIEW_MAX: u64 = 4 << 20;
+/// The icons' room before each entry's name.
+const ICON: u32 = 16;
+
+/// The icons, as PNGs: a directory, a picture, any other file.
+const FOLDER_PNG: &[u8] = include_bytes!("../../icons/folder.png");
+const PICTURE_PNG: &[u8] = include_bytes!("../../icons/picture.png");
+const FILE_PNG: &[u8] = include_bytes!("../../icons/file.png");
+
+/// Which icon an entry has: by its name - not read for it.
+fn icon_of(name: &str, dir: bool) -> usize {
+    let lower = name.to_ascii_lowercase();
+    if dir {
+        0
+    } else if [".png", ".jpg", ".jpeg"].iter().any(|end| lower.ends_with(end)) {
+        1
+    } else {
+        2
+    }
+}
 
 macro_rules! log {
     ($($arg:tt)*) => {{
@@ -56,6 +77,9 @@ struct FileMan {
     /// Where the preview goes.
     preview: Rect,
     picture: Option<Picture>,
+    /// The icons, decoded once (`icon_of`'s order); one that would not
+    /// decode is left out.
+    icons: [Option<Picture>; 3],
     dialog: Option<(Dialog, String)>,
     menu: Option<Menu>,
 }
@@ -149,15 +173,24 @@ impl FileMan {
         let mut surface = self.app.window.surface();
         surface.fill(bounds, theme.panel);
         self.form.draw(&mut surface, &theme, &mut self.app.glyphs, &format);
+        // Each row's icon, over the row's colour: the selected one's is
+        // the selection's.
+        if let Some(list) = self.form.list(LIST) {
+            let focused = self.form.focus() == Some(LIST);
+            for (n, (name, dir, _)) in self.entries.iter().enumerate() {
+                let (Some((x, y)), Some(picture)) = (list.icon_place(n), &self.icons[icon_of(name, *dir)]) else { continue };
+                let under = match list.selected() == Some(n) {
+                    true if focused => theme.title_focused,
+                    true => theme.title_unfocused,
+                    false => theme.panel,
+                };
+                draw_picture(&mut surface, &format, x, y + 2, picture, under);
+            }
+        }
         surface.fill(self.preview, theme.border);
         if let Some(picture) = &self.picture {
             let (ox, oy) = (self.preview.x + ((self.preview.width - picture.width) / 2) as i32, self.preview.y + ((self.preview.height - picture.height) / 2) as i32);
-            for y in 0..picture.height {
-                for x in 0..picture.width {
-                    let [r, g, b, a] = picture.pixels[(y * picture.width + x) as usize];
-                    surface.put(ox + x as i32, oy + y as i32, format.mix(theme.border, format.pixel(r, g, b), a));
-                }
-            }
+            draw_picture(&mut surface, &format, ox, oy, picture, theme.border);
         }
         if let Some(menu) = &self.menu {
             menu.draw(&mut surface, &theme, &mut self.app.glyphs, &format);
@@ -213,12 +246,17 @@ fn main() -> i64 {
     let parts = column(inset(app.bounds(), 12), &[Size::Fixed(24), Size::Fill(1)], 8);
     let halves = row(parts[1], &[Size::Fill(5), Size::Fill(4)], 12);
     let right = column(halves[1], &[Size::Fixed(24), Size::Fill(1)], 8);
+    let mut list = List::new(halves[0]);
+    list.icon_room = ICON;
     let widgets = Vec::from([
         Widget::Label { rect: parts[0], text: String::new() },
-        Widget::List(List::new(halves[0])),
+        Widget::List(list),
         Widget::Label { rect: right[0], text: String::new() },
     ]);
-    let mut man = FileMan { app, files, form: Form::new(widgets), path: if start.is_empty() { String::from("/") } else { start }, entries: Vec::new(), preview: right[1], picture: None, dialog: None, menu: None };
+    let mut man = FileMan { app, files, form: Form::new(widgets), path: if start.is_empty() { String::from("/") } else { start }, entries: Vec::new(), preview: right[1], picture: None, icons: [None, None, None], dialog: None, menu: None };
+    man.icons = [icon("folder", FOLDER_PNG), icon("picture", PICTURE_PNG), icon("file", FILE_PNG)];
+    let sizes: Vec<String> = man.icons.iter().flatten().map(|p| alloc::format!("{}x{}", p.width, p.height)).collect();
+    log!("icons from PNGs: {} decoded ({})", sizes.len(), sizes.join(", "));
     man.form.set_focus(LIST);
     man.load();
     man.draw();
