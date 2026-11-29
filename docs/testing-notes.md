@@ -6014,3 +6014,16 @@ Automated: `make libc-test` (in `make kernel64-test`); `boot64-test` and `aarch6
 | `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/format.c` | no output |
 
 Automated: `make libc-test` (in `make kernel64-test`); `tcc64-test`, `libmake64-test` and their AArch64 twins (part of `make test64`).
+
+---
+
+## 224 · The night of 2026-11-29, continued: the network, and what the TCC tests found
+
+[The entry](journal/224-night-2026-11-29c.md)
+
+| Do | You should see |
+|---|---|
+| The network down for a minute while the night test fetches or pushes | `night-test: git ls-remote: the network failed (...) - again in 60 s`, and the night going on |
+| `python3 -c 'import importlib.util as u; s = u.spec_from_file_location("n", "tools/night-test.py"); s.loader.exec_module(u.module_from_spec(s))'` | nothing: no night starts |
+
+Automated: the night test itself (`tools/night-test.py`).
