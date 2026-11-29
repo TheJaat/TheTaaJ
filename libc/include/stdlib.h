@@ -141,13 +141,15 @@ void srand48(long seed);
 unsigned short *seed48(unsigned short seed[3]);
 void lcong48(unsigned short parameters[7]);
 
-/* Files made under a name no other has (J86): `template` ends in six X,
+/* Files made under a name no other has (J86): `pattern` ends in six X,
  * which become letters and digits; the file is made only if new (O_EXCL),
  * so two programs never get one. mkostemp also takes open's flags;
- * mkdtemp makes a directory. The name is written into `template`. */
-int mkstemp(char *template);
-int mkostemp(char *template, int flags);
-char *mkdtemp(char *template);
+ * mkdtemp makes a directory. The name is written into `pattern`. (Not
+ * POSIX's word, `template`: C++ includes this header too, and there it
+ * is a keyword.) */
+int mkstemp(char *pattern);
+int mkostemp(char *pattern, int flags);
+char *mkdtemp(char *pattern);
 
 /* Random numbers from the kernel's generator (BSD's, and glibc's since
  * 2.36): unpredictable, unlike rand. arc4random_uniform's numbers below
