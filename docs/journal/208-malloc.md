@@ -1,6 +1,6 @@
 # A faster malloc: size classes to 8 KiB, a cache per thread, and mistakes caught
 
-*Journal entry #NNN · J88, covering J41 and J42 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "A faster `malloc`: size classes and per-thread caches, a debug mode for double frees and overruns, host tests for the family".*
+*Journal entry #208 · J88, covering J41 and J42 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "A faster `malloc`: size classes and per-thread caches, a debug mode for double frees and overruns, host tests for the family".*
 
 ## What was there
 
@@ -59,6 +59,11 @@ With every size kept within 8 KiB, four threads take 100 ms. The other 130 ms is
 The first `boot64-test` failed: `"both" is not the two files, one after the other`. The command had written `both: the file system is full`. Every C program had grown by 66 KiB: chello from 92 KiB to 159 KiB. To read `TAAJ_MALLOC_CHECK`, malloc called `getenv`, which is in `unix.c`. C objects are not split per function, so the linker took the whole file and everything it calls: popen, the shell's pipelines, opendir, qsort. Thirteen programs at 66 KiB each was more than the 4 MiB test disk had spare.
 
 Now the program's start (`lib.rs`), which already walks the environment in Rust to make `environ`, tells malloc (`memory::note_environment`). chello is 97.7 KiB: 5 KiB more than before. That is the cache in the main thread's record (1.2 KiB of data), the code above, and the write path that reports a mistake.
+
+## Found by the night test
+
+- **The test disk was still too small.** With every C program 5 KiB bigger, the tests that add more to the boot test's 4 MiB disk (`http64-test` and `aarch64-http-test` the web site's files, `kill64-test` a second disk) stopped at `put: no free blocks`. The disk is 8 MiB, as the test-disk-8m entry has it: 2048 blocks, and the AHCI, NVMe and USB tests (TheKernel) expect 16384 sectors.
+- **`make coverage`: heap fell below its floor** (95.3%, floor 99): `pieces.rs` had code no test ran. Four tests more: `Default` for `Pieces` and `Cache`; the cache's bounds, 4 to 64 blocks (the largest class keeps 4, though 16 KiB is two of them); a piece emptied while another is in front of it on the list; a refill that stops at a full cache, giving back the block it took, or where memory ends. heap is at 99.6%.
 
 ## Not done
 

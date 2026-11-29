@@ -1,6 +1,6 @@
 # Hexadecimal floating point: %a, and 0x1.8p3 read back
 
-*Journal entry #NNN · J33's first half (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "`%a` in printf; long double done properly (`strtold`, `%Lf`)". This is the hexadecimal half, both ways and for long double too. The decimal half - `strtold` of decimal text, `%Lf` - needs big-number arithmetic and is still to do, so J33 stays open.*
+*Journal entry #199 · J33's first half (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "`%a` in printf; long double done properly (`strtold`, `%Lf`)". This is the hexadecimal half, both ways and for long double too. The decimal half - `strtold` of decimal text, `%Lf` - needs big-number arithmetic and is still to do, so J33 stays open.*
 
 ## Why hex floats
 

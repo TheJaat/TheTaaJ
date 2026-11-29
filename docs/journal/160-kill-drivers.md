@@ -25,7 +25,7 @@ A fault, not an exit: the driver is killed by the kernel as a buggy one would be
 
 `kill-test.sh` types, on each PC: `disk crash 3`, `killcheck write a 12`; `disk crash 17`, `... b 12`; `disk crash 40`, `... c 12`; then `killcheck check` for each set. After the machine is off, on the host: `tfstool dump` (the volume healthy) and `tfstool get` of every acked file, compared byte for byte (`killcheck-file.py`, the same pattern) - on the medium, not only in fs's cache.
 
-Where the three deaths land is the same on every driver - the test is deterministic:
+Where the three deaths land is the same on every driver - the test is deterministic (until entry 163; since then two of them are at a place - `disk crash at 0` and `at 8` - see K?-kill-points' entry):
 
 | `disk crash` | The write it dies in | What that is |
 |---|---|---|
