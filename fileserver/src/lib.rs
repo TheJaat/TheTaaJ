@@ -31,6 +31,7 @@ extern crate alloc;
 
 pub mod dev;
 pub mod disk;
+pub mod fat;
 pub mod nodes;
 pub mod path;
 pub mod proc;
@@ -38,6 +39,7 @@ pub mod ram;
 
 pub use dev::DevStore;
 pub use disk::DiskStore;
+pub use fat::FatStore;
 pub use proc::ProcStore;
 pub use nodes::{NodeId, Nodes};
 pub use ram::RamStore;
