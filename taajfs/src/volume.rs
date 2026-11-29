@@ -20,7 +20,7 @@
 //! before the superblock lands leaves the volume as it was before the
 //! first of them. TheTaaJ's file service holds while it answers the
 //! requests that are already waiting, and sends their answers only
-//! after the commit (journal entry NNN). Not holding - every call that
+//! after the commit (journal entry 226). Not holding - every call that
 //! changes something commits before it returns - is what the C tool
 //! does, and what `crosscheck.sh` compares.
 
