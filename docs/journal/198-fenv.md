@@ -1,6 +1,6 @@
 # fenv.h: the floating-point environment, and libc-test from 13% to 28% and 40%
 
-*Journal entry #NNN · J?-fenv, a new item of Era 20 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away), numbered at merge. Written by day, with quick checks only. J89's first run (entry before this) found `<fenv.h>` missing and stopping 199 of libc-test's 419 tests; this adds it, and the two long double functions libc-test's math helper needed next.*
+*Journal entry #198 · J104, a new item of Era 20 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away), numbered at merge. Written by day, with quick checks only. J89's first run (entry before this) found `<fenv.h>` missing and stopping 199 of libc-test's 419 tests; this adds it, and the two long double functions libc-test's math helper needed next.*
 
 ## The numbers
 

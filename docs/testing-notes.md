@@ -5615,3 +5615,17 @@ Automated: `make crypto-ct-test` and `make kernel64-test` (the wiping test), bot
 | `with programs ctrun /ct/list` on a disk with the tests (the test makes it: `build/conformance/x86_64.log.disk`) | One `ct:` line per test, then `ct: done 58` |
 
 Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).
+
+---
+
+## 198 · fenv.h: the floating-point environment, and libc-test from 13% to 28% and 40%
+
+[The entry](journal/198-fenv.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 119 of 419, 28.4% |
+| `make aarch64-conformance-test` | 167 of 419, 39.9% |
+| A C program: `fesetround(FE_UPWARD)`, then `fegetround() == FE_UPWARD`; `feraiseexcept(FE_INEXACT)`, then `fetestexcept(FE_INEXACT)` | Both true (libc-test's `math/fenv` checks these and more) |
+
+Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).

@@ -205,6 +205,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 195 | [Differential tests: ours against the audited libraries, on random inputs (TheJat-WSL/crypto, merged after its night test)](195-differential.md) | written | `17fd1872` |
 | 196 | [Constant time and wiping, checked: a branch on the secret bit, found and fixed (TheJat-WSL/crypto, merged after its night test)](196-constant-time.md) | written | `0fcc2eb4` |
 | 197 | [libc-test on TheTaaJ: the C library's first pass rate (TheJat-WSL/libc, merged after its night test)](197-conformance.md) | written | `44fb47de` (TheKernel `5530a43`) |
+| 198 | [fenv.h: the floating-point environment, and libc-test from 13% to 28% and 40% (TheJat-WSL/libc, merged after its night test)](198-fenv.md) | written | `19a28a68` (TheKernel `9610ba9`) |
 
 ## How to run what the entries describe
 
