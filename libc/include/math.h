@@ -14,9 +14,10 @@
  * (libc/c/libm): sin, cos, tan, asin, acos, atan, atan2, sinh, cosh,
  * tanh, asinh, acosh, atanh, exp, exp2, expm1, log, log2, log10, log1p,
  * pow and cbrt, for double and float; each within one unit in the last
- * place of the true value. erf, erfc, tgamma, lgamma and the long double
- * versions are declared but not there: a program that calls one does
- * not link.
+ * place of the true value. And since J34, musl's erf, erfc, tgamma,
+ * lgamma, remquo, the Bessel functions and the long double versions:
+ * all of them on the PC (the x87's 80 bits), and on AArch64 what the
+ * Rust half's support library does not already give for its 128.
  *
  * The classification macros (isnan, fpclassify, signbit, ...) are the
  * compiler's own built-ins with clang; TCC has none, and calls the
@@ -209,6 +210,36 @@ _TAAJ_MATH1(erf)
 _TAAJ_MATH1(erfc)
 _TAAJ_MATH1(tgamma)
 _TAAJ_MATH1(lgamma)
+
+/* Beyond C (J34): POSIX's Bessel functions, scalb and lgamma's sign
+ * (signgam); and from GNU and the BSDs, what much code calls anyway -
+ * lgamma_r, exp10 and its older name pow10, drem (remainder), sincos.
+ * musl's, as the rest. */
+double j0(double x);
+double j1(double x);
+double jn(int n, double x);
+double y0(double x);
+double y1(double x);
+double yn(int n, double x);
+float j0f(float x);
+float j1f(float x);
+float jnf(int n, float x);
+float y0f(float x);
+float y1f(float x);
+float ynf(int n, float x);
+double scalb(double x, double n);
+float scalbf(float x, float n);
+extern int signgam;
+double lgamma_r(double x, int *sign);
+float lgammaf_r(float x, int *sign);
+long double lgammal_r(long double x, int *sign);
+_TAAJ_MATH1(exp10)
+_TAAJ_MATH1(pow10)
+double drem(double x, double y);
+float dremf(float x, float y);
+void sincos(double x, double *s, double *c);
+void sincosf(float x, float *s, float *c);
+void sincosl(long double x, long double *s, long double *c);
 
 #undef _TAAJ_MATH1
 #undef _TAAJ_MATH2

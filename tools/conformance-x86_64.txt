@@ -9,7 +9,7 @@ api/dirent build src/api/dirent.c:19:57: error: use of undeclared identifier 'al
 api/dlfcn api
 api/errno api
 api/fcntl build src/api/fcntl.c:17:3: error: use of undeclared identifier 'F_GETOWN'
-api/fenv build src/api/fenv.c:1:10: fatal error: 'fenv.h' file not found
+api/fenv api
 api/float api
 api/fmtmsg api
 api/fnmatch api
@@ -24,7 +24,7 @@ api/libgen api
 api/limits build src/api/limits.c:6:3: error: use of undeclared identifier 'BC_BASE_MAX'
 api/locale build src/api/locale.c:7:3: error: use of undeclared identifier 'locale_t'
 api/main build src/api/main.c:1:13: error: non-void function does not return a value [-Werror,-Wreturn-type]
-api/math build src/api/math.c:23:7: error: use of undeclared identifier 'signgam'
+api/math build src/api/math.c:37:3: error: use of undeclared identifier 'MAXFLOAT'
 api/monetary build src/api/monetary.c:1:10: fatal error: 'monetary.h' file not found
 api/mqueue build src/api/mqueue.c:37:1: error: ISO C requires a translation unit to contain at least one declaration [-Werror,-Wempty-translation-unit]
 api/ndbm api
@@ -116,7 +116,7 @@ functional/search_tsearch build src/functional/search_tsearch.c:6:10: fatal erro
 functional/sem_init build src/functional/sem_init.c:3:10: fatal error: 'semaphore.h' file not found
 functional/sem_open build src/functional/sem_open.c:6:10: fatal error: 'semaphore.h' file not found
 functional/setjmp pass
-functional/snprintf fail 1
+functional/snprintf pass
 functional/socket build src/functional/socket.c:24:34: error: use of undeclared identifier 'SO_RCVTIMEO'
 functional/spawn fail 1
 functional/sscanf fail 1
@@ -131,9 +131,9 @@ functional/string_strchr pass
 functional/string_strcspn pass
 functional/string_strstr pass
 functional/strptime build src/functional/strptime.c:21:8: error: call to undeclared function 'strptime'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/strtod fail 1
+functional/strtod pass
 functional/strtod_long pass
-functional/strtod_simple fail 1
+functional/strtod_simple pass
 functional/strtof pass
 functional/strtol fail 1
 functional/strtold fail 1
@@ -152,205 +152,205 @@ functional/vfork build src/functional/vfork.c:26:12: error: call to undeclared f
 functional/wcsstr build src/functional/wcsstr.c:22:2: error: call to undeclared function 'wcsstr'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/wcstol build src/functional/wcstol.c:24:10: error: call to undeclared function 'wcstol'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/wordexp build src/functional/wordexp.c:2:10: fatal error: 'wordexp.h' file not found
-math/acos build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/acosf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/acosh build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/acoshf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/acoshl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/acosl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/asin build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/asinf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/asinh build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/asinhf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/asinhl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/asinl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/atan build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/atan2 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/atan2f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/atan2l build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/atanf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/atanh build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/atanhf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/atanhl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/atanl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/cbrt build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/cbrtf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/cbrtl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/ceil build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/ceilf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/ceill build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/copysign build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/copysignf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/copysignl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/cos build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/cosf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/cosh build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/coshf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/coshl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/cosl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/drem build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/dremf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/erf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/erfc build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/erfcf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/erfcl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/erff build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/erfl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/exp build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/exp10 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/exp10f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/exp10l build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/exp2 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/exp2f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/exp2l build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/expf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/expl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/expm1 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/expm1f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/expm1l build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fabs build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fabsf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fabsl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fdim build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fdimf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fdiml build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fenv build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/floor build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/floorf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/floorl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fma build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fmaf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fmal build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fmax build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fmaxf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fmaxl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fmin build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fminf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fminl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fmod build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fmodf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/fmodl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
+math/acos pass
+math/acosf pass
+math/acosh pass
+math/acoshf pass
+math/acoshl pass
+math/acosl pass
+math/asin pass
+math/asinf pass
+math/asinh pass
+math/asinhf pass
+math/asinhl pass
+math/asinl pass
+math/atan pass
+math/atan2 pass
+math/atan2f pass
+math/atan2l pass
+math/atanf pass
+math/atanh pass
+math/atanhf pass
+math/atanhl pass
+math/atanl pass
+math/cbrt pass
+math/cbrtf pass
+math/cbrtl pass
+math/ceil pass
+math/ceilf pass
+math/ceill pass
+math/copysign pass
+math/copysignf pass
+math/copysignl pass
+math/cos pass
+math/cosf pass
+math/cosh pass
+math/coshf pass
+math/coshl pass
+math/cosl pass
+math/drem pass
+math/dremf pass
+math/erf pass
+math/erfc pass
+math/erfcf pass
+math/erfcl pass
+math/erff pass
+math/erfl pass
+math/exp pass
+math/exp10 pass
+math/exp10f pass
+math/exp10l fail 1
+math/exp2 pass
+math/exp2f pass
+math/exp2l pass
+math/expf pass
+math/expl pass
+math/expm1 pass
+math/expm1f pass
+math/expm1l pass
+math/fabs pass
+math/fabsf pass
+math/fabsl pass
+math/fdim pass
+math/fdimf pass
+math/fdiml pass
+math/fenv pass
+math/floor pass
+math/floorf pass
+math/floorl pass
+math/fma fail 1
+math/fmaf fail 1
+math/fmal fail 1
+math/fmax pass
+math/fmaxf pass
+math/fmaxl pass
+math/fmin pass
+math/fminf pass
+math/fminl pass
+math/fmod pass
+math/fmodf pass
+math/fmodl pass
 math/fpclassify pass
-math/frexp build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/frexpf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/frexpl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/hypot build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/hypotf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/hypotl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/ilogb build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/ilogbf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/ilogbl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/isless build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/j0 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/j0f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/j1 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/j1f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/jn build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/jnf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/ldexp build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/ldexpf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/ldexpl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lgamma build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lgamma_r build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lgammaf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lgammaf_r build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lgammal build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lgammal_r build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/llrint build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/llrintf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/llrintl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/llround build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/llroundf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/llroundl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/log build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/log10 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/log10f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/log10l build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/log1p build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/log1pf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/log1pl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/log2 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/log2f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/log2l build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/logb build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/logbf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/logbl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/logf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/logl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lrint build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lrintf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lrintl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lround build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lroundf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/lroundl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/modf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/modff build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/modfl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/nearbyint build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/nearbyintf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/nearbyintl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/nextafter build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/nextafterf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/nextafterl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/nexttoward build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/nexttowardf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/nexttowardl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/pow build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/pow10 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/pow10f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/pow10l build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/powf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/powl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/remainder build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/remainderf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/remainderl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/remquo build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/remquof build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/remquol build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/rint build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/rintf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/rintl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/round build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/roundf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/roundl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/scalb build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/scalbf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/scalbln build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/scalblnf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/scalblnl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/scalbn build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/scalbnf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/scalbnl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sin build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sincos build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sincosf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sincosl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sinf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sinh build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sinhf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sinhl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sinl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sqrt build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sqrtf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/sqrtl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/tan build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/tanf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/tanh build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/tanhf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/tanhl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/tanl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/tgamma build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/tgammaf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/tgammal build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/trunc build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/truncf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/truncl build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/y0 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/y0f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/y1 build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/y1f build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/yn build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
-math/ynf build src/common/mtest.h:1:10: fatal error: 'fenv.h' file not found
+math/frexp pass
+math/frexpf pass
+math/frexpl pass
+math/hypot pass
+math/hypotf pass
+math/hypotl pass
+math/ilogb pass
+math/ilogbf pass
+math/ilogbl pass
+math/isless pass
+math/j0 pass
+math/j0f pass
+math/j1 pass
+math/j1f pass
+math/jn pass
+math/jnf pass
+math/ldexp pass
+math/ldexpf pass
+math/ldexpl pass
+math/lgamma pass
+math/lgamma_r pass
+math/lgammaf pass
+math/lgammaf_r pass
+math/lgammal pass
+math/lgammal_r pass
+math/llrint pass
+math/llrintf pass
+math/llrintl pass
+math/llround pass
+math/llroundf pass
+math/llroundl pass
+math/log pass
+math/log10 pass
+math/log10f pass
+math/log10l pass
+math/log1p pass
+math/log1pf pass
+math/log1pl pass
+math/log2 pass
+math/log2f pass
+math/log2l pass
+math/logb pass
+math/logbf pass
+math/logbl pass
+math/logf pass
+math/logl pass
+math/lrint pass
+math/lrintf pass
+math/lrintl pass
+math/lround pass
+math/lroundf pass
+math/lroundl pass
+math/modf pass
+math/modff pass
+math/modfl pass
+math/nearbyint pass
+math/nearbyintf pass
+math/nearbyintl pass
+math/nextafter pass
+math/nextafterf pass
+math/nextafterl pass
+math/nexttoward pass
+math/nexttowardf pass
+math/nexttowardl pass
+math/pow pass
+math/pow10 pass
+math/pow10f pass
+math/pow10l fail 1
+math/powf fail 1
+math/powl fail 1
+math/remainder pass
+math/remainderf pass
+math/remainderl pass
+math/remquo pass
+math/remquof pass
+math/remquol pass
+math/rint pass
+math/rintf pass
+math/rintl pass
+math/round pass
+math/roundf pass
+math/roundl pass
+math/scalb pass
+math/scalbf pass
+math/scalbln pass
+math/scalblnf pass
+math/scalblnl pass
+math/scalbn pass
+math/scalbnf pass
+math/scalbnl pass
+math/sin pass
+math/sincos pass
+math/sincosf pass
+math/sincosl pass
+math/sinf pass
+math/sinh pass
+math/sinhf pass
+math/sinhl pass
+math/sinl pass
+math/sqrt pass
+math/sqrtf pass
+math/sqrtl pass
+math/tan pass
+math/tanf pass
+math/tanh pass
+math/tanhf pass
+math/tanhl pass
+math/tanl pass
+math/tgamma pass
+math/tgammaf pass
+math/tgammal pass
+math/trunc pass
+math/truncf pass
+math/truncl pass
+math/y0 pass
+math/y0f pass
+math/y1 pass
+math/y1f pass
+math/yn pass
+math/ynf pass
 musl/pleval build src/musl/pleval.c:53:9: error: chained comparison 'X <= Y >= Z' does not behave the same as a mathematical expression [-Wparentheses]
 regression/daemon-failure build src/regression/daemon-failure.c:53:26: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/dn_expand-empty build src/regression/dn_expand-empty.c:4:10: fatal error: 'resolv.h' file not found
@@ -360,7 +360,7 @@ regression/fflush-exit build src/regression/fflush-exit.c:24:15: error: call to 
 regression/fgets-eof build src/regression/fgets-eof.c:15:14: error: call to undeclared function 'fmemopen'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/fgetwc-buffering build src/regression/fgetwc-buffering.c:21:7: error: call to undeclared function 'fgetwc'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/flockfile-list build src/regression/flockfile-list.c:89:12: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-regression/fpclassify-invalid-ld80 fail 1
+regression/fpclassify-invalid-ld80 pass
 regression/ftello-unflushed-append build src/regression/ftello-unflushed-append.c:24:15: error: call to undeclared function 'mkstemp'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/getpwnam_r-crash pass
 regression/getpwnam_r-errno pass

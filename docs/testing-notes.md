@@ -5615,3 +5615,59 @@ Automated: `make crypto-ct-test` and `make kernel64-test` (the wiping test), bot
 | `with programs ctrun /ct/list` on a disk with the tests (the test makes it: `build/conformance/x86_64.log.disk`) | One `ct:` line per test, then `ct: done 58` |
 
 Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).
+
+---
+
+## 198 · fenv.h: the floating-point environment, and libc-test from 13% to 28% and 40%
+
+[The entry](journal/198-fenv.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 119 of 419, 28.4% |
+| `make aarch64-conformance-test` | 167 of 419, 39.9% |
+| A C program: `fesetround(FE_UPWARD)`, then `fegetround() == FE_UPWARD`; `feraiseexcept(FE_INEXACT)`, then `fetestexcept(FE_INEXACT)` | Both true (libc-test's `math/fenv` checks these and more) |
+
+Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).
+
+---
+
+## 199 · Hexadecimal floating point: %a, and 0x1.8p3 read back
+
+[The entry](journal/199-hex-float.md)
+
+| Do | You should see |
+|---|---|
+| A C program: `printf("%a %.1a %La\n", 0.1, 1.96875, 1.0L)` | `0x1.999999999999ap-4 0x2.0p+0 0x1p+0` |
+| `strtod("0x1.8p3", NULL)` | 12 |
+| `make conformance64-test` | 123 of 419, 29.4% |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 200 · math.h's exception flags and edge cases: libc-test from 29% to 38% and 49%
+
+[The entry](journal/200-math-flags.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 162 of 419, 38.7% |
+| `make aarch64-conformance-test` | 208 of 419, 49.6% |
+| A C program: `feclearexcept(FE_ALL_EXCEPT); sqrt(2.0);` then `fetestexcept(FE_INEXACT)` | Non-zero: the root of 2 is not a double |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 201 · The rest of math.h: libc-test's math from half to 96%
+
+[The entry](journal/201-math-rest.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 250 of 419, 59.7%; math 192 of 199 |
+| `make aarch64-conformance-test` | 245 of 419, 58.5% |
+| A C program printing `tgamma(5.0)`, `erf(1.0)` and `sinl(1.0L)` | `24`, `0.842701`, and sin 1 to the x87's 64 bits |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).

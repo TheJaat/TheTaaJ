@@ -157,8 +157,34 @@ static void check2(double x, double y)
     } while (0)
     C2(fmod);
     C2(remainder);
-    C2(fmin);
-    C2(fmax);
+    /* fmin and fmax of zeros of both signs: C leaves the sign to each
+     * library. glibc gives back its first argument; TheTaaJ follows
+     * IEEE 754-2019 and musl - the minimum is -0, the maximum +0 - which
+     * libc-test asks for (J34). So for those the answer is written
+     * down here; for everything else, glibc's. (A double and its float
+     * are checked apart: tiny doubles can be zeros as floats.) */
+    {
+        checks += 4;
+        double min = fmin(x, y), max = fmax(x, y);
+        if (x == 0 && y == 0 && signbit(x) != signbit(y)) {
+            min = -0.0;
+            max = 0.0;
+        }
+        if (!same(taaj_fmin(x, y), min))
+            fail("fmin", x, y, taaj_fmin(x, y), min);
+        if (!same(taaj_fmax(x, y), max))
+            fail("fmax", x, y, taaj_fmax(x, y), max);
+        float fx = (float)x, fy = (float)y;
+        float minf = fminf(fx, fy), maxf = fmaxf(fx, fy);
+        if (fx == 0 && fy == 0 && signbit(fx) != signbit(fy)) {
+            minf = -0.0f;
+            maxf = 0.0f;
+        }
+        if (!samef(taaj_fminf(fx, fy), minf))
+            fail("fminf", fx, fy, taaj_fminf(fx, fy), minf);
+        if (!samef(taaj_fmaxf(fx, fy), maxf))
+            fail("fmaxf", fx, fy, taaj_fmaxf(fx, fy), maxf);
+    }
     C2(fdim);
     C2(copysign);
     C2(nextafter);
