@@ -5954,3 +5954,22 @@ Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and
 | `make libc-test` | `time: 2640843 checks of 15 time zones and 28 zone files, all the same as the host's` |
 
 Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 220 · Windows resized by their corner
+
+[The entry](journal/220-resize.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] window 2: its program is asked to draw at 300x150`, `[display] window 2 resized to 300x150`, `[counter] resized to 300x150` |
+| | `[term] window 3: now 39x15`, then `[term] window 3: told its size, 39x15` |
+
+By hand, in `make run64`: `terminal`, then drag the new window's bottom-right corner; let go - the terminal fits as many cells as there is room for; `stty size` says how many.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`

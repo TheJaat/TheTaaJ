@@ -1,6 +1,6 @@
 # Windows resized by their corner
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's K40, its second part (written on MaK-WSL, 2026-11-29). Entry 213 did minimise and the task bar; this is the rest of K40: a window's bottom-right corner can be dragged, and the window takes the new size - the terminals with more or fewer rows and columns, counter laid out again. A program that does not know how keeps its size.*
+*Journal entry #220 · a step, MaK-WSL/desktop's K40, its second part (written on MaK-WSL, 2026-11-29). Entry 213 did minimise and the task bar; this is the rest of K40: a window's bottom-right corner can be dragged, and the window takes the new size - the terminals with more or fewer rows and columns, counter laid out again. A program that does not know how keeps its size.*
 
 ## Why
 
