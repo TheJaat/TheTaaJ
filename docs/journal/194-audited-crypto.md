@@ -1,6 +1,6 @@
 # The audited libraries beside ours: Monocypher and BearSSL
 
-*Journal entry #NNN · K177, the `crypto` lane's second item (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "one ported (RustCrypto, `rustls`, or Monocypher/BearSSL), behind the same interface, so a program or service can use either". The libraries were the user's choice: Monocypher and BearSSL.*
+*Journal entry #194 · K177, the `crypto` lane's second item (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "one ported (RustCrypto, `rustls`, or Monocypher/BearSSL), behind the same interface, so a program or service can use either". The libraries were the user's choice: Monocypher and BearSSL.*
 
 ## Why two libraries, and these
 

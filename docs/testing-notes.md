@@ -5558,3 +5558,17 @@ Automated: none; a document.
 | A night in which main moves while a branch with no TheKernel branch is tested | the branch merged, not "has changes not committed: M kernel" |
 
 Automated: the night test itself (`tools/night-test.py`).
+
+---
+
+## 194 · The audited libraries beside ours: Monocypher and BearSSL
+
+[The entry](journal/194-audited-crypto.md)
+
+| Do | You should see |
+|---|---|
+| `cd crypto && cargo test --release --features c,audited` | 12 tests passed, each for both suites |
+| `ccrypto` at TheTaaJ's prompt | `crypto: 50 checks, all passed` |
+| `sha256sum` and `sha512sum` of the two tarballs | The sums in `ports/bearssl/UPSTREAM` and `ports/monocypher/UPSTREAM` |
+
+Automated: `make kernel64-test` (the host tests, both suites), `make boot64-test` and `make aarch64-keys-test` (`ccrypto`), all part of `make test64`.
