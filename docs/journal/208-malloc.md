@@ -1,6 +1,6 @@
 # A faster malloc: size classes to 8 KiB, a cache per thread, and mistakes caught
 
-*Journal entry #NNN · J88, covering J41 and J42 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "A faster `malloc`: size classes and per-thread caches, a debug mode for double frees and overruns, host tests for the family".*
+*Journal entry #208 · J88, covering J41 and J42 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "A faster `malloc`: size classes and per-thread caches, a debug mode for double frees and overruns, host tests for the family".*
 
 ## What was there
 
