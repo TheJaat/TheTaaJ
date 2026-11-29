@@ -10,6 +10,7 @@ extern "C" {
 #define O_RDONLY 0      /* reading */
 #define O_WRONLY 1      /* writing */
 #define O_RDWR   2      /* both */
+#define O_ACCMODE 3     /* the bits that say which of the three (J86) */
 
 /* And any of these, joined on with |. */
 #define O_CREAT  0100   /* make the file if it is not there */

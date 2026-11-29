@@ -183,6 +183,16 @@ static int bad_name(const char *name)
     return 0;
 }
 
+/* Every variable gone (J86). The strings are not freed, as unsetenv
+ * leaves them: getenv may have handed one out. */
+int clearenv(void)
+{
+    environ = empty;
+    owned = 0;
+    count = 0;
+    return 0;
+}
+
 /* Sets name to value; with overwrite 0, only if it is not set. The
  * strings are copied. (An entry replaced is not freed: getenv may have
  * handed it out.) */

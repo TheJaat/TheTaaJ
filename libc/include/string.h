@@ -45,6 +45,14 @@ char *strncat(char *to, const char *from, size_t count);
 char *strchr(const char *s, int byte);    /* the first byte */
 char *strrchr(const char *s, int byte);   /* the last */
 char *strstr(const char *in, const char *find);
+/* J86, musl's (libc/c/musl): the first `needle` in `haystack` - bytes,
+ * not strings; splitting a string into words at `separators` (strtok
+ * keeps its place in itself, strtok_r in *place); and comparing names
+ * with numbers in them as people read them ("file9" before "file10"). */
+void *memmem(const void *haystack, size_t haystack_length, const void *needle, size_t needle_length);
+char *strtok(char *text, const char *separators);
+char *strtok_r(char *text, const char *separators, char **place);
+int strverscmp(const char *a, const char *b);
 
 /* How many bytes at the start of s are all in set (strspn), or none of
  * them in set (strcspn). line[strcspn(line, "\n")] = 0 cuts a line at

@@ -48,7 +48,19 @@ char *nl_langinfo(nl_item item)
 {
     static char codeset[] = "ASCII", point[] = ".", date_time[] = "%a %b %e %H:%M:%S %Y",
                 date[] = "%m/%d/%y", time[] = "%H:%M:%S", none[] = "";
+    static char *const names[] = {
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat",
+        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+    };
+    static char ampm[] = "%I:%M:%S %p", am[] = "AM", pm[] = "PM";
+    if (item >= ABDAY_1 && item <= MON_12)
+        return names[item - ABDAY_1];
     switch (item) {
+    case T_FMT_AMPM: return ampm;
+    case AM_STR: return am;
+    case PM_STR: return pm;
     case CODESET: return codeset;
     case RADIXCHAR: return point;
     case D_T_FMT: return date_time;

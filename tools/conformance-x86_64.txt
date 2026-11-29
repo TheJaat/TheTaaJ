@@ -38,7 +38,7 @@ api/pthread build src/api/pthread.c:7:3: error: use of undeclared identifier 'pt
 api/pwd build src/api/pwd.c:22:19: error: use of undeclared identifier 'endpwent'
 api/regex build src/api/regex.c:1:10: fatal error: 'regex.h' file not found
 api/sched build src/api/sched.c:33:36: error: use of undeclared identifier 'sched_rr_get_interval'
-api/search build src/api/search.c:1:10: fatal error: 'search.h' file not found
+api/search api
 api/semaphore build src/api/semaphore.c:1:10: fatal error: 'semaphore.h' file not found
 api/setjmp api
 api/signal build src/api/signal.c:12:18: error: use of undeclared identifier 'SIG_HOLD'
@@ -49,7 +49,7 @@ api/stddef build src/api/stddef.c:7:12: error: defining a type within '__builtin
 api/stdint build src/api/stdint.c:80:3: error: use of undeclared identifier 'SIG_ATOMIC_MIN'
 api/stdio build src/api/stdio.c:8:3: error: use of undeclared identifier 'fpos_t'
 api/stdlib build src/api/stdlib.c:19:3: error: call to undeclared function 'WEXITSTATUS'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-api/string build src/api/string.c:28:49: error: use of undeclared identifier 'strtok'
+api/string build src/api/string.c:31:3: error: use of undeclared identifier 'locale_t'
 api/strings build src/api/strings.c:6:3: error: use of undeclared identifier 'locale_t'
 api/sys_ipc build src/api/sys_ipc.c:1:10: fatal error: 'sys/ipc.h' file not found
 api/sys_mman build src/api/sys_mman.c:24:3: error: use of undeclared identifier 'MCL_CURRENT'
@@ -85,12 +85,12 @@ functional/clock_gettime pass
 functional/crypt build src/functional/crypt.c:2:10: fatal error: 'crypt.h' file not found
 functional/dirname pass
 functional/dlopen dynamic
-functional/env build src/functional/env.c:19:6: error: call to undeclared function 'clearenv'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/fcntl build src/functional/fcntl.c:20:15: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/fdopen build src/functional/fdopen.c:21:13: error: call to undeclared function 'mkstemp'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/env pass
+functional/fcntl build src/functional/fcntl.c:41:48: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/fdopen build src/functional/fdopen.c:25:8: error: call to undeclared function 'ftello'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/fnmatch fail 1
-functional/fscanf build src/functional/fscanf.c:18:12: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/fwscanf build src/functional/fwscanf.c:19:12: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/fscanf build src/functional/fscanf.c:46:10: error: call to undeclared function 'fscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/fwscanf build src/functional/fwscanf.c:45:11: error: call to undeclared function 'fwscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/iconv_open build src/functional/iconv_open.c:3:10: fatal error: 'iconv.h' file not found
 functional/inet_pton build src/functional/inet_pton.c:127:1: error: use of undeclared identifier 'AF_INET6'
 functional/ipc_msg build src/functional/ipc_msg.c:9:10: fatal error: 'sys/msg.h' file not found
@@ -108,11 +108,11 @@ functional/pthread_mutex_pi build src/functional/pthread_mutex_pi.c:3:10: fatal 
 functional/pthread_robust build src/functional/pthread_robust.c:21:2: error: call to undeclared function 'pthread_barrier_wait'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/pthread_tsd pass
 functional/qsort pass
-functional/random build src/functional/random.c:46:2: error: call to undeclared function 'srandom'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/search_hsearch build src/functional/search_hsearch.c:7:10: fatal error: 'search.h' file not found
-functional/search_insque build src/functional/search_insque.c:5:10: fatal error: 'search.h' file not found
-functional/search_lsearch build src/functional/search_lsearch.c:5:10: fatal error: 'search.h' file not found
-functional/search_tsearch build src/functional/search_tsearch.c:6:10: fatal error: 'search.h' file not found
+functional/random pass
+functional/search_hsearch pass
+functional/search_insque pass
+functional/search_lsearch pass
+functional/search_tsearch pass
 functional/sem_init build src/functional/sem_init.c:3:10: fatal error: 'semaphore.h' file not found
 functional/sem_open build src/functional/sem_open.c:6:10: fatal error: 'semaphore.h' file not found
 functional/setjmp pass
@@ -121,16 +121,16 @@ functional/socket build src/functional/socket.c:24:34: error: use of undeclared 
 functional/spawn fail 1
 functional/sscanf fail 1
 functional/sscanf_long fail 1
-functional/stat build src/functional/stat.c:31:11: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/stat fail 1
 functional/strftime fail 1
-functional/string build src/functional/string.c:70:10: error: call to undeclared function 'strtok'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/string build src/functional/string.c:83:10: error: call to undeclared function 'strlcpy'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/string_memcpy pass
-functional/string_memmem build src/functional/string_memmem.c:26:2: error: call to undeclared function 'memmem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/string_memmem pass
 functional/string_memset pass
 functional/string_strchr pass
 functional/string_strcspn pass
 functional/string_strstr pass
-functional/strptime build src/functional/strptime.c:21:8: error: call to undeclared function 'strptime'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/strptime build src/functional/strptime.c:48:16: error: no member named 'tm_gmtoff' in 'struct tm'
 functional/strtod pass
 functional/strtod_long pass
 functional/strtod_simple pass
@@ -139,15 +139,15 @@ functional/strtol fail 1
 functional/strtold fail 1
 functional/swprintf build src/functional/swprintf.c:115:10: error: call to undeclared function 'swprintf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/tgmath build /usr/lib/llvm-21/lib/clang/21/include/tgmath.h:26:10: fatal error: 'complex.h' file not found
-functional/time build src/functional/time.c:99:2: error: call to undeclared function 'tzset'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/time pass
 functional/tls_align pass
 functional/tls_align_dlopen dynamic
 functional/tls_init pass
 functional/tls_init_dlopen dynamic
 functional/tls_local_exec pass
 functional/udiv pass
-functional/ungetc build src/functional/ungetc.c:22:16: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/utime build src/functional/utime.c:26:16: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/ungetc build src/functional/ungetc.c:34:10: error: call to undeclared function 'fscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/utime fail 1
 functional/vfork build src/functional/vfork.c:26:12: error: call to undeclared function 'vfork'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/wcsstr build src/functional/wcsstr.c:22:2: error: call to undeclared function 'wcsstr'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/wcstol build src/functional/wcstol.c:24:10: error: call to undeclared function 'wcstol'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
@@ -356,28 +356,28 @@ regression/daemon-failure build src/regression/daemon-failure.c:53:26: error: ca
 regression/dn_expand-empty build src/regression/dn_expand-empty.c:4:10: fatal error: 'resolv.h' file not found
 regression/dn_expand-ptr-0 build src/regression/dn_expand-ptr-0.c:4:10: fatal error: 'resolv.h' file not found
 regression/execle-env fail 1
-regression/fflush-exit build src/regression/fflush-exit.c:24:15: error: call to undeclared function 'mkstemp'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/fflush-exit fail 1
 regression/fgets-eof build src/regression/fgets-eof.c:15:14: error: call to undeclared function 'fmemopen'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/fgetwc-buffering build src/regression/fgetwc-buffering.c:21:7: error: call to undeclared function 'fgetwc'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-regression/flockfile-list build src/regression/flockfile-list.c:89:12: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/flockfile-list build ld.lld: error: duplicate symbol: aligned_alloc
 regression/fpclassify-invalid-ld80 pass
-regression/ftello-unflushed-append build src/regression/ftello-unflushed-append.c:24:15: error: call to undeclared function 'mkstemp'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/ftello-unflushed-append build src/regression/ftello-unflushed-append.c:32:17: error: call to undeclared function 'ftello'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/getpwnam_r-crash pass
 regression/getpwnam_r-errno pass
 regression/iconv-roundtrips build src/regression/iconv-roundtrips.c:3:10: fatal error: 'iconv.h' file not found
 regression/inet_ntop-v4mapped build src/regression/inet_ntop-v4mapped.c:12:16: error: use of undeclared identifier 'AF_INET6'
 regression/inet_pton-empty-last-field build src/regression/inet_pton-empty-last-field.c:25:16: error: use of undeclared identifier 'AF_INET6'
 regression/iswspace-null build src/regression/iswspace-null.c:3:10: fatal error: 'wctype.h' file not found
-regression/lrand48-signextend build src/regression/lrand48-signextend.c:9:6: error: call to undeclared function 'lrand48'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-regression/lseek-large build src/regression/lseek-large.c:19:9: error: call to undeclared function 'tmpfile'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/lrand48-signextend pass
+regression/lseek-large pass
 regression/malloc-0 pass
 regression/malloc-brk-fail timeout
 regression/malloc-oom timeout
 regression/mbsrtowcs-overflow build src/regression/mbsrtowcs-overflow.c:13:6: error: call to undeclared function 'mbsrtowcs'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-regression/memmem-oob build src/regression/memmem-oob.c:11:12: error: call to undeclared function 'memmem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-regression/memmem-oob-read build src/regression/memmem-oob-read.c:13:21: error: call to undeclared function 'memmem'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-regression/mkdtemp-failure build ld.lld: error: undefined symbol: mkdtemp
-regression/mkstemp-failure build ld.lld: error: undefined symbol: mkstemp
+regression/memmem-oob pass
+regression/memmem-oob-read pass
+regression/mkdtemp-failure pass
+regression/mkstemp-failure pass
 regression/printf-1e9-oob pass
 regression/printf-fmt-g-round pass
 regression/printf-fmt-g-zeros pass
@@ -416,7 +416,7 @@ regression/sigprocmask-internal build src/regression/sigprocmask-internal.c:16:1
 regression/sigreturn pass
 regression/sscanf-eof pass
 regression/statvfs fail 1
-regression/strverscmp build src/regression/strverscmp.c:10:9: error: call to undeclared function 'strverscmp'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/strverscmp pass
 regression/syscall-sign-extend build src/regression/syscall-sign-extend.c:7:10: fatal error: 'sys/syscall.h' file not found
 regression/tls_get_new-dtv dynamic
 regression/uselocale-0 build src/regression/uselocale-0.c:8:2: error: use of undeclared identifier 'locale_t'

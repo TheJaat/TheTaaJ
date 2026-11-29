@@ -97,6 +97,9 @@ int pclose(FILE *stream);
  * fopen's (which must suit how the descriptor was opened; it is not
  * checked). fclose closes the descriptor too. */
 FILE *fdopen(int descriptor, const char *mode);
+/* A file of its own, removed already (J86): it goes when it is closed, or
+ * when the program ends. In /tmp, which is in memory. */
+FILE *tmpfile(void);
 
 /* Sends what waits, and gives the stream up. 0, or EOF if what waited
  * could not be written: for a file being written, this is the call
