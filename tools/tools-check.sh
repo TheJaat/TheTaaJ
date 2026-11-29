@@ -200,6 +200,9 @@ for input in xwords xlines empty partial lines; do
     INPUT=$input same xargs -s 20
     INPUT=$input same xargs -t -n 3 echo
 done
+same xargs -a xwords -n 2
+same xargs -a missing echo
+INPUT=xwords same xargs -a xlines -L 1 echo
 INPUT=xnul same xargs -0
 INPUT=xnul same xargs -0 -n 1
 INPUT=xquote same xargs

@@ -1,6 +1,6 @@
 /* xargs - a command run with the words of its input.
  *
- *   xargs [-0rtx] [-E EOF] [-I REPLACE | -L LINES | -n COUNT] [-s SIZE] [COMMAND [ARG...]]
+ *   xargs [-0rtx] [-a FILE] [-E EOF] [-I REPLACE | -L LINES | -n COUNT] [-s SIZE] [COMMAND [ARG...]]
  *
  * Reads words from standard input and runs COMMAND (echo if none) with
  * its own ARGs and as many of them as fit, again until they are all
@@ -16,7 +16,10 @@
  *   -x          stop if a command would not fit
  *   -t          each command, written to standard error first
  * and GNU's -0 (the words end in NUL bytes, nothing else special: for
- * `find -print0`) and -r (no command at all if there are no words).
+ * `find -print0`), -r (no command at all if there are no words) and -a
+ * FILE (the words from FILE, not standard input: on TheTaaJ, where only
+ * a pipeline's first program can be given more by `with`, xargs can be
+ * first and still read its words).
  *
  * The exit status is as POSIX and GNU have it: 0; 123 if a command
  * exited with 1 to 125; 124 if one exited with 255 (xargs stops there);
@@ -43,6 +46,7 @@ static int nul_ends, no_empty, trace, exact;
 static const char *eof_word, *replace;
 static long max_words, max_lines, max_size = 128 * 1024;
 static int status;
+static FILE *input; /* the words: standard input, or -a's file */
 
 static char **fixed; /* COMMAND and its ARGs */
 static int fixed_count;
@@ -84,7 +88,7 @@ static int next_word(int *line_end)
         word[0] = 0;
     int c, have = 0;
     if (nul_ends) {
-        while ((c = getchar()) != EOF && c != 0) {
+        while ((c = getc(input)) != EOF && c != 0) {
             add_byte(c);
             have = 1;
         }
@@ -99,7 +103,7 @@ static int next_word(int *line_end)
     }
     /* Blanks before it (and, but for -I, empty lines). */
     for (;;) {
-        c = getchar();
+        c = getc(input);
         if (c == ' ' || c == '\t')
             continue;
         if (c == '\n')
@@ -111,7 +115,7 @@ static int next_word(int *line_end)
         return 0;
     }
     int quote = 0, trailing_blank = 0;
-    for (;; c = getchar()) {
+    for (;; c = getc(input)) {
         if (c == EOF) {
             if (quote) {
                 fprintf(stderr, "xargs: unmatched %s quote; by default quotes are special to xargs unless you use the -0 option\n",
@@ -141,13 +145,13 @@ static int next_word(int *line_end)
         if ((c == ' ' || c == '\t') && !replace) {
             /* The word ends; whether the line does is in what follows. */
             int d;
-            while ((d = getchar()) == ' ' || d == '\t')
+            while ((d = getc(input)) == ' ' || d == '\t')
                 ;
             if (d == '\n') {
                 /* -L: a line ending in a blank goes on. */
                 *line_end = max_lines ? 0 : 1;
             } else if (d != EOF)
-                ungetc(d, stdin);
+                ungetc(d, input);
             else {
                 at_eof = 1;
                 *line_end = 1;
@@ -161,7 +165,7 @@ static int next_word(int *line_end)
             continue;
         }
         if (c == '\\') {
-            c = getchar();
+            c = getc(input);
             if (c == EOF)
                 break;
         }
@@ -267,19 +271,26 @@ int main(int argc, char **argv)
     int option;
     static char echo[] = "echo";
     static char *just_echo[] = {echo, NULL};
-    while ((option = getopt(argc, argv, "+0rtxE:I:L:n:s:")) != -1) {
+    input = stdin;
+    while ((option = getopt(argc, argv, "+0rtxa:E:I:L:n:s:")) != -1) {
         switch (option) {
         case '0': nul_ends = 1; break;
         case 'r': no_empty = 1; break;
         case 't': trace = 1; break;
         case 'x': exact = 1; break;
+        case 'a':
+            if (!(input = fopen(optarg, "r"))) {
+                fprintf(stderr, "xargs: %s: %s\n", optarg, strerror(errno));
+                return 1;
+            }
+            break;
         case 'E': eof_word = *optarg ? optarg : NULL; break;
         case 'I': replace = optarg; max_lines = 0; max_words = 0; break;
         case 'L': max_lines = number(optarg, 'L'); max_words = 0; replace = NULL; break;
         case 'n': max_words = number(optarg, 'n'); max_lines = 0; replace = NULL; break;
         case 's': max_size = number(optarg, 's'); break;
         default:
-            fprintf(stderr, "usage: xargs [-0rtx] [-E EOF] [-I REPLACE | -L LINES | -n COUNT] [-s SIZE] [COMMAND [ARG...]]\n");
+            fprintf(stderr, "usage: xargs [-0rtx] [-a FILE] [-E EOF] [-I REPLACE | -L LINES | -n COUNT] [-s SIZE] [COMMAND [ARG...]]\n");
             return 1;
         }
     }
