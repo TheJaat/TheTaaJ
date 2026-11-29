@@ -67,7 +67,7 @@ The order matters here: each item is needed by the ones after it.
 | J46 | Install the built libc and programs over `/lib` and the root | S | |
 | J47 | `cp -r`, `rm -r`, `mv`/`cp` with many names, `find`, `grep`, `diff`, `wc`, `sort`, `head`, `tail` | M | |
 | J48 | A pager (`less`-like) and per-command help | S | `help` is at the screen's limit |
-| J49 | Editor: undo, selection, copy and paste, search, go to line, line wrap | M | |
+| J49 | Editor: undo, selection, copy and paste, search, go to line, line wrap | M | **Done (entry 228)**, by MaK-WSL/desktop (its lane): every change through `gui::text`'s two primitives, kept to undo (Ctrl+Z, Ctrl+Y; a word typed is one change, a paste one, a selection typed over one); Shift with the moves, a drag, Ctrl+A select; Ctrl+Shift+C, X (new: `Event::Cut`), V; Ctrl+F, Ctrl+N find, round to the start; Ctrl+L go to line; Ctrl+W wrap, the view by rows |
 | J50 | `git`-like tool, or at least `patch` | L | Later |
 
 ### Test suite health

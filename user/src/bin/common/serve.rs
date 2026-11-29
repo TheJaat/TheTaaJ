@@ -126,7 +126,7 @@ fn watched_channels<S: Store>(service: &Service<S>, watched: &mut Vec<Handle>) -
 /// means "on the disk". A program alone never waits for a group: its
 /// next request comes only after its answer, and a group of one is a
 /// commit of one, as before. Many programs at once share commits, and
-/// each costs the disk far less (journal entry NNN).
+/// each costs the disk far less (journal entry 226).
 pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option<Handle>) -> i64 {
     let nodes = Nodes::new(store);
     let mut service = Service {

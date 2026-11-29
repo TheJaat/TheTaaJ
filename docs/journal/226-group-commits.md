@@ -1,6 +1,6 @@
 # Group commits: the requests waiting together, on the disk together
 
-*Journal entry #NNN · J71, the `taajfs` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "the requests that arrive while one commit is being written go into the next commit together, so many small writes don't each rewrite the path to the root and the superblock. A reply still goes out only once its commit is on the disk." It covers E4.*
+*Journal entry #226 · J71, the `taajfs` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "the requests that arrive while one commit is being written go into the next commit together, so many small writes don't each rewrite the path to the root and the superblock. A reply still goes out only once its commit is on the disk." It covers E4.*
 
 ## Why
 

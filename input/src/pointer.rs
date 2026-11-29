@@ -268,6 +268,99 @@ fn scale(value: i32, (min, max): (i32, i32)) -> i32 {
     (value * i64::from(ABSOLUTE_MAX) / (i64::from(max) - i64::from(min))) as i32
 }
 
+/// Pointer acceleration (K46): a mouse moved fast goes further than its
+/// counts say, one moved slowly exactly as far - so a small mouse pad
+/// crosses a big screen and a button can still be hit to the pixel.
+///
+/// The X Window System's old rule, per report: a move of `m` counts
+/// (the length of (dx, dy)) up to `threshold` is taken as it is; past it,
+/// what is past is multiplied by `numerator / denominator`, the
+/// direction kept. A mouse reports 100 to 200 times a second, so the
+/// counts in one report are its speed. What the division leaves, a
+/// fraction of a pixel, is kept for the next move: a slow, steady hand
+/// does not lose it. A tablet says where it is: it is never accelerated.
+///
+/// The rule is the report's own, not the time's: the same reports give
+/// the same pointer, under any load - what the tests rely on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Acceleration {
+    level: u8,
+    /// The fractions left over, in 1/denominator pixels.
+    left: (i64, i64),
+}
+
+impl Default for Acceleration {
+    fn default() -> Self {
+        Acceleration::new(Acceleration::DEFAULT)
+    }
+}
+
+impl Acceleration {
+    /// Levels 0 (off: every count a pixel) to MAX.
+    pub const MAX: u8 = 3;
+    /// What a pointer starts with.
+    pub const DEFAULT: u8 = 1;
+    /// The counts per report taken as they are.
+    pub const THRESHOLD: i64 = 4;
+    /// The factor past the threshold at each level, as a fraction over
+    /// DENOMINATOR: 1, 1.5, 2, 3.
+    const NUMERATORS: [i64; Acceleration::MAX as usize + 1] = [2, 3, 4, 6];
+    const DENOMINATOR: i64 = 2;
+
+    /// A pointer at `level`, clamped to 0..=MAX.
+    pub fn new(level: u8) -> Self {
+        Acceleration { level: level.min(Acceleration::MAX), left: (0, 0) }
+    }
+
+    pub fn level(&self) -> u8 {
+        self.level
+    }
+
+    /// The level changed; the fractions kept go.
+    pub fn set_level(&mut self, level: u8) {
+        *self = Acceleration::new(level);
+    }
+
+    /// A relative move of (dx, dy) counts, as pixels.
+    pub fn apply(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        let (dx, dy) = (i64::from(dx), i64::from(dy));
+        let length = isqrt(dx * dx + dy * dy);
+        let numerator = Acceleration::NUMERATORS[usize::from(self.level)];
+        if self.level == 0 || length <= Acceleration::THRESHOLD {
+            return (dx as i32, dy as i32);
+        }
+        // The new length, in 1/DENOMINATOR pixels.
+        let scaled = Acceleration::THRESHOLD * Acceleration::DENOMINATOR + (length - Acceleration::THRESHOLD) * numerator;
+        let step = |d: i64, left: &mut i64| -> i32 {
+            // d * scaled / length, in 1/DENOMINATOR pixels, plus what was
+            // left; whole pixels go, the rest stays (rounded towards zero,
+            // so it stays below one pixel either way).
+            let total = d * scaled / length + *left;
+            let whole = total / Acceleration::DENOMINATOR;
+            *left = total - whole * Acceleration::DENOMINATOR;
+            whole.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        };
+        let x = step(dx, &mut self.left.0);
+        let y = step(dy, &mut self.left.1);
+        (x, y)
+    }
+}
+
+/// The integer square root: the largest r with r * r <= n.
+fn isqrt(n: i64) -> i64 {
+    if n < 2 {
+        return n.max(0);
+    }
+    // Newton's method from above: it falls to the root and stops.
+    let mut x = n;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +496,55 @@ mod tests {
         tablet.feed(EV_ABS, ABS_X, 50);
         tablet.feed(EV_REL, codes::REL_WHEEL, 1);
         assert_eq!(tablet.feed(EV_SYN, 0, 0).map(|r| r.wheel()), Some(1));
+    }
+
+    #[test]
+    fn a_slow_move_is_taken_as_it_is_and_level_0_never_accelerates() {
+        let mut slow = Acceleration::new(3);
+        assert_eq!(slow.apply(3, -2), (3, -2), "under the threshold");
+        assert_eq!(slow.apply(4, 0), (4, 0), "at it");
+        let mut off = Acceleration::new(0);
+        assert_eq!(off.apply(120, 120), (120, 120));
+        assert_eq!(off.apply(-100, 50), (-100, 50));
+        assert_eq!(Acceleration::default().level(), Acceleration::DEFAULT);
+        assert_eq!(Acceleration::new(9).level(), Acceleration::MAX, "clamped");
+    }
+
+    #[test]
+    fn a_fast_move_goes_further_and_keeps_its_direction() {
+        // Level 2, twice past the threshold: 4 + (100 - 4) * 2 = 196.
+        let mut two = Acceleration::new(2);
+        assert_eq!(two.apply(100, 0), (196, 0));
+        assert_eq!(two.apply(0, -100), (0, -196));
+        // (60, 80) is 100 long: 196 along it is (117.6, 156.8).
+        let mut diagonal = Acceleration::new(2);
+        assert_eq!(diagonal.apply(60, 80), (117, 156));
+        // Level 1: 4 + 96 * 1.5 = 148. Level 3: 4 + 96 * 3 = 292.
+        assert_eq!(Acceleration::new(1).apply(100, 0), (148, 0));
+        assert_eq!(Acceleration::new(3).apply(-100, 0), (-292, 0));
+    }
+
+    #[test]
+    fn the_fractions_are_kept_for_the_next_move() {
+        // Level 1, a move of 5: 4 + 1.5 = 5.5 pixels. Twice is 11.
+        let mut one = Acceleration::new(1);
+        assert_eq!(one.apply(5, 0), (5, 0));
+        assert_eq!(one.apply(5, 0), (6, 0), "the half kept, now whole");
+        assert_eq!(one.apply(-5, 0), (-5, 0), "back: the half cancels");
+        // A new level starts afresh.
+        one.set_level(1);
+        assert_eq!(one.apply(5, 0), (5, 0));
+    }
+
+    #[test]
+    fn integer_square_roots() {
+        for n in 0..2000i64 {
+            let r = isqrt(n);
+            assert!(r * r <= n && (r + 1) * (r + 1) > n, "{n}");
+        }
+        assert_eq!(isqrt(-5), 0);
+        let big = 2 * 2147483647i64 * 2147483647;
+        let r = isqrt(big);
+        assert!(r * r <= big && (r + 1) * (r + 1) > big);
     }
 }
