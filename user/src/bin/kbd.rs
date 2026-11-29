@@ -31,7 +31,7 @@ use abi::display::Pointer;
 use input::pointer::{Ps2Format, Ps2Mouse, Report};
 use input::{terminal_bytes, Decoder, Key};
 use taaj::port::{in8, out8};
-use taaj::{println, Error};
+use taaj::{keys, println};
 
 taaj::program!(main);
 
@@ -262,8 +262,13 @@ fn main() -> i64 {
 
     let mut decoder = Decoder::new();
     let mut packets = Ps2Mouse::with_format(format);
+    // Where the keys go - held, not dropped, when their reader's queue
+    // is full (K?-lost-key).
+    let mut out = keys::Out::new("kbd", output, pointer_out);
     let mut early = early.bytes.into_iter().take(early.count);
     loop {
+        // Keys that did not fit before, first: older keys go first.
+        out.flush();
         // Everything waiting first: the interrupt may have fired before
         // this driver started, or several times while it was busy. (And
         // before that, the keys pressed while the mouse was set up.)
@@ -293,8 +298,8 @@ fn main() -> i64 {
             let Some(event) = decoder.feed(byte) else { continue };
             // The key itself, to the display, for a window that wants keys
             // and not bytes (K42) - Shift alone, a key going up.
-            if let (Some(out), code @ 1..) = (pointer_out, decoder.code()) {
-                let _ = taaj::send(out, &abi::display::key_message(code, event.pressed), &[]);
+            if let code @ 1.. = decoder.code() {
+                out.code(code, event.pressed);
             }
             if event.pressed && event.key == Key::Function(12) {
                 println!("[kbd] F12: simulating a driver bug - reading address 0");
@@ -308,19 +313,33 @@ fn main() -> i64 {
                 }
             }
             let Some(bytes) = terminal_bytes(event, decoder.control_held()) else { continue };
-            match taaj::send(output, bytes.as_bytes(), &[]) {
-                Ok(()) | Err(Error::QueueFull) => {} // a reader that lags loses keys, not the driver
-                Err(Error::PeerClosed) => return 0, // nobody listening any more
-                Err(_) => return 4,
+            // A reader that lags gets its keys later (held), not never.
+            out.bytes(bytes.as_bytes());
+            if out.gone() {
+                return 0; // nobody listening any more
             }
         }
-        // A key, or init asking whether this loop still turns.
-        if let Some(channel) = pings {
-            match taaj::object_wait(&[interrupt, channel]) {
-                Ok(0) => {}
-                Ok(_) => {
-                    if !taaj::answer_pings(channel) {
-                        pings = None;
+        // A key, or init asking whether this loop still turns - or, with
+        // keys held, the next tick, to try them again.
+        if pings.is_some() || out.waiting() {
+            let mut waited = [interrupt; 2];
+            let count = match pings {
+                Some(channel) => {
+                    waited[1] = channel;
+                    2
+                }
+                None => 1,
+            };
+            let deadline = if out.waiting() { taaj::ticks() + 1 } else { u64::MAX };
+            match taaj::object_wait_until(&waited[..count], deadline) {
+                Ok(Some(0)) => {}
+                // The tick: the held keys are tried at the top.
+                Ok(None) => continue,
+                Ok(Some(_)) => {
+                    if let Some(channel) = pings {
+                        if !taaj::answer_pings(channel) {
+                            pings = None;
+                        }
                     }
                     continue;
                 }
