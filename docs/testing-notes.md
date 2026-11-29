@@ -5801,3 +5801,23 @@ Automated: `heap`'s `cargo test` (in `make kernel64-test`), and `cmem` and `cmem
 | `make libc-test` | `strtold: 76052 checks, all the same as the host's` |
 
 Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 210 · The window manager, a program of its own
+
+[The entry](journal/210-window-manager.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[wm] window manager ready`, `[display] a window manager said hello: told it 0 windows` at the start |
+| | after `display crash wm`: `[wm] asked to crash`, `[init] wm ended with code -2 - restarting it`, `[display] a window manager said hello: told it 2 windows` |
+| | then `[display] window 1 moved to (519, 330)` - the new manager's drag |
+
+By hand, in `make run64`: `counter &`, drag it about; `display crash wm` - the windows stay, and a second later they can be dragged again.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`

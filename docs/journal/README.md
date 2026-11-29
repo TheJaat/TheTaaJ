@@ -217,6 +217,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 207 | [More than one terminal: `terminal` opens another terminal window with a shell of its own - term and shell started for the shell, joined by two channels; exit ends it, its close box too (MaK-WSL/desktop)](207-more-terminals.md) | written | `d1f415db` (TheKernel `45461f9`) |
 | 208 | [A faster malloc: size classes to 8 KiB, a cache per thread, and mistakes caught (TheJat-WSL/libc, merged after its night test)](208-malloc.md) | written | `c4ba42da` (TheKernel `78f5628`) |
 | 209 | [Long doubles to the last bit: decimal strtold and %Lf (TheJat-WSL/libc, merged after its night test)](209-long-double.md) | written | `b43bda9f` |
+| 210 | [The window manager, a program of its own: wm decides what the pointer does to the windows (gui::wm, a Desktop on each side), display draws what it decides; a crashed manager is started again and told the windows as they are (MaK-WSL/desktop)](210-window-manager.md) | written | `6b9af44b` (TheKernel `b35661f`) |
 
 ## How to run what the entries describe
 
