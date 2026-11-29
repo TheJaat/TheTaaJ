@@ -4,6 +4,7 @@
  * point, the long long conversions, strpbrk, the time and the calendar, getcwd, realpath,
  * fdopen, getenv and execvp - and of what C++'s library needs of it:
  * sscanf, asprintf, strftime and mktime, the exact parts of math.h,
+ * regular expressions,
  * aligned_alloc, the locale, constructors and atexit - and of what
  * LLVM needs of it: stat and directories, chdir, truncate, dup2 and
  * fcntl, mmap, signals, pthreads, sysconf, nanosleep,
@@ -13,11 +14,14 @@
  *                       then, from the atexit handlers, "library: atexit
  *                       ran its handlers, newest first"
  *   clib assert         a false assert: the message, and exit code 134
+ *   clib smash          writes past an array on the stack: the stack
+ *                       protector ends the program, by SIGABRT (K26)
  *
  * The files checks read `welcome` and `docs/`, which every test disk
  * has, and make and remove a directory `clibtmp` with a file in it. */
 
 #include <assert.h>
+#include <regex.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -38,6 +42,9 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+/* The stack protector's guard (libc/src/stack.rs, K26). */
+extern uintptr_t __stack_chk_guard;
 #include <utime.h>
 
 static int checks;
@@ -510,6 +517,32 @@ static void once_function(void)
     once_calls++;
 }
 
+/* Regular expressions (J86): what grep, sed and awk need. */
+static void text(void)
+{
+    regex_t re;
+    regmatch_t parts[3];
+    check(regcomp(&re, "([a-z]+)-([0-9]+)", REG_EXTENDED) == 0 && re.re_nsub == 2, "regcomp, extended, two groups");
+    check(regexec(&re, "id: abc-123.", 3, parts, 0) == 0 && parts[0].rm_so == 4 && parts[0].rm_eo == 11 &&
+              parts[1].rm_so == 4 && parts[1].rm_eo == 7 && parts[2].rm_so == 8 && parts[2].rm_eo == 11,
+          "regexec says where the match and each group are");
+    check(regexec(&re, "no digits-here", 0, NULL, 0) == REG_NOMATCH, "regexec: no match");
+    regfree(&re);
+    check(regcomp(&re, "^a\\(b*\\)c$", 0) == 0 && regexec(&re, "abbbc", 2, parts, 0) == 0 && parts[1].rm_eo - parts[1].rm_so == 3,
+          "regcomp, basic: \\( \\) and anchors");
+    regfree(&re);
+    check(regcomp(&re, "hello", REG_ICASE | REG_NOSUB) == 0 && regexec(&re, "Say HeLLo", 0, NULL, 0) == 0, "REG_ICASE");
+    regfree(&re);
+    char message[64];
+    int bad = regcomp(&re, "a(b", REG_EXTENDED);
+    check(bad == REG_EPAREN && regerror(bad, &re, message, sizeof message) > 1 && message[0] != 0,
+          "regcomp refuses an open parenthesis, and regerror says why");
+
+    /* iconv is not here: its tables are 200 KiB, which every boot
+     * test's disk would have to hold. libc-test's functional/iconv_open
+     * and regression/iconv-roundtrips check it, on both CPUs. */
+}
+
 static void for_llvm(void)
 {
     /* What a file and a directory are. */
@@ -647,14 +680,37 @@ static void for_llvm(void)
     clock_gettime(CLOCK_MONOTONIC, &after);
     long slept = (after.tv_sec - before.tv_sec) * 1000000000L + (after.tv_nsec - before.tv_nsec);
     check(slept >= 20000000, "nanosleep sleeps at least that long");
+    /* Made at random as the program started, its lowest byte 0 - not the
+     * fixed value it has before (K26). */
+    check(__stack_chk_guard != 0 && (__stack_chk_guard & 0xff) == 0 && __stack_chk_guard != (uintptr_t)0x595e9fbd94fda700u,
+          "the stack protector's guard is made at random");
     srand(1);
     int first = rand();
     srand(1);
     check(rand() == first && first == 16838, "rand: the C standard's own sequence");
 }
 
+/* 16 bytes of room, and `length` written into it: past the end, the
+ * copy of the guard the function keeps above its locals. The length is
+ * volatile and the room's address is kept where anyone could read it, so
+ * the compiler can neither see the overflow coming nor leave the writes
+ * out. (No inline assembly: tcc compiles this too, on both CPUs.) */
+char *volatile clib_room;
+
+static __attribute__((noinline)) void smash(volatile size_t length)
+{
+    char room[16];
+    clib_room = room;
+    memset(clib_room, 'x', length);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "smash") == 0) {
+        smash(48);
+        printf("clib: wrote past an array on the stack, and nobody saw\n");
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "assert") == 0) {
         int number = 1;
         assert(number == 2);
@@ -669,6 +725,7 @@ int main(int argc, char **argv)
     files();
     for_cxx();
     for_llvm();
+    text();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

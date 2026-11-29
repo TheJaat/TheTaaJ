@@ -97,9 +97,9 @@ put lib/libc.a "$C_BIN/libc.a"
 put user.ld "$ROOT/user/user.ld"
 case $(file -b "$BIN_DIR/clang") in
     *aarch64*) echo "--target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding" \
-                    "-fno-stack-protector -fno-pic -nostdlibinc -isystem /include" > "$WORK/cflags" ;;
+                    "-fstack-protector-strong -Xclang -fstack-clash-protection -fno-pic -nostdlibinc -isystem /include" > "$WORK/cflags" ;;
     *) echo "--target=x86_64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding" \
-            "-fno-stack-protector -fno-pic -mno-red-zone -nostdlibinc -isystem /include" > "$WORK/cflags" ;;
+            "-fstack-protector-strong -Xclang -fstack-clash-protection -fno-pic -mno-red-zone -nostdlibinc -isystem /include" > "$WORK/cflags" ;;
 esac
 put cflags "$WORK/cflags"
 echo "-static -nostdlib --gc-sections -s -T user.ld" > "$WORK/ldflags"

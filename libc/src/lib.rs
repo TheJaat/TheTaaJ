@@ -107,6 +107,7 @@ pub mod dynamic;
 pub mod errno;
 pub mod at;
 pub mod memory;
+pub mod stack;
 pub mod namespace;
 pub mod number;
 pub mod sockets;
@@ -195,6 +196,9 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
     // and the locks need (threads.rs).
     threads::init();
     taaj::set_startup(startup_handles, argument);
+    // Then the stack protector's guard (stack.rs, K26), before any of
+    // C's functions - the program's or libc's own - is running.
+    stack::init();
     // The strings: the name it was started by, then the arguments as
     // the shell divided them - each given the zero byte that ends a C
     // string. (None can have one inside: they travelled here divided by
