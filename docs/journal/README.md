@@ -214,6 +214,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 204 | [The small missing pieces: search.h, temporary files, strtok and the rest (TheJat-WSL/libc, merged after its night test)](204-missing-small.md) | written | `096fa150` |
 | 205 | [Wide characters and a UTF-8 locale (TheJat-WSL/libc, merged after its night test)](205-wide-utf8.md) | written | `089ddda3` |
 | 206 | [scanf from streams, and numbers read as C reads them (TheJat-WSL/libc, merged after its night test)](206-fscanf.md) | written | `5f73dfb3` |
+| 207 | [More than one terminal: `terminal` opens another terminal window with a shell of its own - term and shell started for the shell, joined by two channels; exit ends it, its close box too (MaK-WSL/desktop)](207-more-terminals.md) | written | `d1f415db` (TheKernel `45461f9`) |
 
 ## How to run what the entries describe
 

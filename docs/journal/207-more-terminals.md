@@ -1,6 +1,6 @@
 # More than one terminal
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's K?-more-terminals (written on MaK-WSL, 2026-11-29). There was one terminal, for the one shell init started. Now `terminal` opens another: a window with a shell of its own, as many as you like - a program can run in one while you work in another.*
+*Journal entry #207 · a step, MaK-WSL/desktop's K?-more-terminals (written on MaK-WSL, 2026-11-29). There was one terminal, for the one shell init started. Now `terminal` opens another: a window with a shell of its own, as many as you like - a program can run in one while you work in another.*
 
 ## Why
 

@@ -5750,3 +5750,23 @@ Automated: `make conformance64-test` and `make aarch64-conformance-test` (both p
 | `make conformance64-test` | 279 of 419, 66.6% |
 
 Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 207 · More than one terminal
+
+[The entry](journal/207-more-terminals.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `terminal: opened, with a shell of its own`, `[term] another terminal 64x20, in window 3`, `[shell] ready in another terminal (process N)` |
+| | `[shell] line: "echo two" (process N)` - not the first shell's number |
+| | `[term] window 3: its shell has ended - closing`, then `[display] focus: window 1 "terminal"` |
+
+By hand, in `make run64`: type `terminal` - a second terminal opens; type there, click the first one and type there; `cprimes 100000000` in one while `ls` runs in the other; `exit` or the close box ends it.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
