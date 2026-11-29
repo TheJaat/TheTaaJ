@@ -1250,7 +1250,8 @@ ifeq ($(HAVE_CC),yes)
 	    -c $(LIBC_DIR)/c/time.c -o $(LIBC_DIR)/target/host/time.o
 	$(LLVM_NM) --defined-only --extern-only -j $(LIBC_DIR)/target/host/time.o | grep -v '^__\(asan\|ubsan\|odr\)' \
 	    | awk '{print $$1, "taaj_" $$1}' > $(LIBC_DIR)/target/host/time_names
-	objcopy --redefine-syms=$(LIBC_DIR)/target/host/time_names $(LIBC_DIR)/target/host/time.o
+	objcopy --redefine-syms=$(LIBC_DIR)/target/host/time_names --redefine-sym pthread_mutex_lock=time_test_lock \
+	    --redefine-sym pthread_mutex_unlock=time_test_unlock $(LIBC_DIR)/target/host/time.o
 	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/time_test.c -o $(LIBC_DIR)/target/host/time_test.o
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/time.o $(LIBC_DIR)/target/host/time_test.o \
 	    -o $(LIBC_DIR)/target/host/time-test

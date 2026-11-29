@@ -26,6 +26,22 @@ extern char *taaj_tzname[2];
 extern long taaj_timezone;
 extern int taaj_daylight;
 
+/* time.c's lock, built against our pthread.h, whose mutex is not glibc's:
+ * its two calls come here (the Makefile renames them), a spin on the
+ * mutex's first int. */
+int time_test_lock(int *mutex)
+{
+    while (__atomic_exchange_n(mutex, 1, __ATOMIC_ACQUIRE))
+        ;
+    return 0;
+}
+
+int time_test_unlock(int *mutex)
+{
+    __atomic_store_n(mutex, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static long checks, failures;
 
 static void fail(const char *zone, const char *what)

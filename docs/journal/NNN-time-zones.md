@@ -21,7 +21,7 @@
   - POSIX leaves both choices to the library.
 - **`tzset`** sets `tzname`, `timezone` and `daylight`. `strftime`'s `%z` and `%Z` give the zone's offset and name for the tm's `tm_isdst`.
 - **`struct tm` keeps its layout:** no `tm_gmtoff` or `tm_zone`. libc++ and the LLVM port were built with today's struct, and a longer one would have `localtime_r` write past their copies.
-- **TZ is read again whenever it changes,** under a lock of its own: a spun int, held to copy a few hundred bytes.
+- **TZ is read again whenever it changes,** under a lock of its own, held to copy a few hundred bytes: libc's own mutex (`pthread_mutex_lock`). (A first version spun on an int with `__atomic` builtins; tcc, which builds time.c in the TCC tests, has none. In the host test the two calls go to a spin lock of the test's own, `time_test_lock` and `time_test_unlock`, which the Makefile renames them to: our `pthread_mutex_t` isn't glibc's.)
 - **No TZ, or an empty one, is UTC,** as before, so nothing changes for a program that never sets it. A zone's name (`Asia/Kolkata`, `:UTC`) is UTC too, until the zone files.
 
 ## Checked

@@ -6,6 +6,7 @@
  * at boot. localtime and mktime are in the time zone TZ says (J103: the
  * zone's section, below). */
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -254,9 +255,10 @@ static int zone_parse(const char *text, struct zone *zone)
     return 1;
 }
 
-/* The zone TZ says now: parsed again only when TZ has changed. A lock of
- * one int, spun on: held only to copy a few hundred bytes. */
-static int zone_lock;
+/* The zone TZ says now: parsed again only when TZ has changed. The lock
+ * is libc's own mutex (threads.rs): a call any compiler can make - tcc,
+ * which builds this file in the TCC test, has no __atomic builtins. */
+static pthread_mutex_t zone_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char zone_text[256];
 static int zone_known;
 static struct zone zone_now = {"UTC", "UTC", 0, 0, 0, {'M', 3, 2, 0, 7200}, {'M', 11, 1, 0, 7200}};
@@ -266,8 +268,7 @@ int daylight = 0;
 
 static void zone_current(struct zone *out)
 {
-    while (__atomic_exchange_n(&zone_lock, 1, __ATOMIC_ACQUIRE))
-        ;
+    pthread_mutex_lock(&zone_mutex);
     const char *tz = getenv("TZ");
     if (tz == NULL)
         tz = "";
@@ -280,7 +281,7 @@ static void zone_current(struct zone *out)
         daylight = zone_now.has_dst;
     }
     *out = zone_now;
-    __atomic_store_n(&zone_lock, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&zone_mutex);
 }
 
 void tzset(void)
