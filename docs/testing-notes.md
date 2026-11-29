@@ -5434,3 +5434,37 @@ Automated: `make protect64-test`, `make fault64-smep-test`, `make fault64-smap-t
 | `make ipcbench64-test` | The table, for 1 and 2 CPUs, a PC and AArch64 |
 
 Automated: `make ipcbench64-test` (part of `make test64`).
+
+---
+
+## 187 · Programs in /bin
+
+[The entry](journal/187-bin.md)
+
+Start TheTaaJ:
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `ls /` | `bin/` among the directories, and no programs |
+| `ls /bin` | `cat`, `ls`, `edit`, `tcc`, `chello`, `sh` and the rest |
+| `ls` and `chello` | they run as before: found in `/bin` |
+
+On a disk from before this change, the first `make run64` moves the programs. Your own files in the root stay.
+
+The same on AArch64 with `make run-aarch64`.
+
+Automated: `make boot64-test`, and `make test64`.
+
+## Taken over by TheJat-WSL (2026-11-28)
+
+TheJat-VM became unavailable, and the user moved its lanes to TheJat-WSL. TheJat-WSL/files took this branch as it was - written, its quick checks run, "untested: test64 waits for the night" - and:
+
+- **merged in the queue of the day** (`night-7`, K198, K84, K60, and main with them: entries 141 to 175), so that it merges after them at night. The one conflict was the boot test's expectations in the `Makefile`: the root's count stays 4 (the programs those branches added - `log`, `top`, `trace`, `profile`, `debug` - go in `/bin` like the rest), the root has `var/` too (K136's log), so **6 directories**, and the shell's names include `trace trace.symbols` (K139, K140);
+- **`taaj::start`** (K60's, which `debug` and `ipcbench` start programs with) now looks for `/NAME`, then `/bin/NAME`, as the shell and libc do: `debug forever` found no `/forever` any more;
+- **checked:** `boot64-test`, `boot64-uefi-test`, `aarch64-keys-test`, `debug64-test`, `log64-test`, `kill64-test`, `crash64-test`, `top64-test`, `tcc64-test`, `aarch64-tcc-test`, `stick64-test`, `ipcbench64-test` - every part that reads programs from a disk. The full `make test64` is for the night.
+
+`j66-proc` (J66, `/proc`), TheJat-VM's next, stands on this branch; it is TheJat-WSL/files' next too.
