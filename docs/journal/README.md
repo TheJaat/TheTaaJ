@@ -200,6 +200,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 190 | [The file-system benchmark: what file work costs, and where TaajFS spends it (TheJat-WSL/taajfs, merged after its night test)](190-fsbench.md) | written | `47dc8fbe` (TheKernel `6635a87`) |
 | 191 | [libc's overview brought up to date (TheJat-WSL/libc, merged after its night test)](191-libc-overview.md) | written | `57c3dfea` |
 | 192 | [The port contract written down (TheJat-WSL/arch, merged after its night test)](192-port-contract.md) | written | `c8be836f` (TheKernel `4e74b93`) |
+| 193 | [The night of 2026-11-29, continued: the kernel after merge-main (TheJat-WSL/ci, merged after its night test)](193-night-2026-11-29b.md) | written | `0b29ef20` |
 
 ## How to run what the entries describe
 

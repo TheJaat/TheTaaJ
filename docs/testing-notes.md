@@ -5546,3 +5546,15 @@ Automated: nothing new; `make libc-test` is part of `make test64`.
 | `grep -rc target_arch kernel/kernel64/src --include=*.rs`, outside `arch/` | The counts in the contract's section 3 (until an item moves one) |
 
 Automated: none; a document.
+
+---
+
+## 193 · The night of 2026-11-29, continued: the kernel after merge-main
+
+[The entry](journal/193-night-2026-11-29b.md)
+
+| Do | You should see |
+|---|---|
+| A night in which main moves while a branch with no TheKernel branch is tested | the branch merged, not "has changes not committed: M kernel" |
+
+Automated: the night test itself (`tools/night-test.py`).
