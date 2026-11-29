@@ -5671,3 +5671,21 @@ Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test`
 | A C program printing `tgamma(5.0)`, `erf(1.0)` and `sinl(1.0L)` | `24`, `0.842701`, and sin 1 to the x87's 64 bits |
 
 Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 202 · Keys typed while the display is replaced
+
+[The entry](journal/202-replaced-display-keys.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `[display] asked to stall`, init replacing the display, `[display] N key events from before the screen was set up taken, 0 lost`, then `unseen` on a line of its own |
+
+By hand, in `make run64`: `display stall 6`, then type `echo hello` and Enter at once. When the display comes back (about 2 s later), `hello` is printed.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
