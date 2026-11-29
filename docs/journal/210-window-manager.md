@@ -1,6 +1,6 @@
 # The window manager, a program of its own
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's K?-window-manager (written on MaK-WSL, 2026-11-29). The window server, `display`, drew the windows and also decided everything about them: which window a press raises and focuses, where a dragged one goes, which close box was clicked, whose content a press is for, where a new window opens. Now those decisions are `wm`'s, a program of its own; `display` draws what it decides. A crash in the window manager costs the pointer for a moment - the screen, the windows and the keys stay - and a new manager finds the windows where they were.*
+*Journal entry #210 · a step, MaK-WSL/desktop's K?-window-manager (written on MaK-WSL, 2026-11-29). The window server, `display`, drew the windows and also decided everything about them: which window a press raises and focuses, where a dragged one goes, which close box was clicked, whose content a press is for, where a new window opens. Now those decisions are `wm`'s, a program of its own; `display` draws what it decides. A crash in the window manager costs the pointer for a moment - the screen, the windows and the keys stay - and a new manager finds the windows where they were.*
 
 ## Why
 
