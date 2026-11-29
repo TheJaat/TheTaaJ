@@ -103,6 +103,8 @@ A program you start by name can open **no files at all**: it gets its arguments,
 
 `counter &` opens a window beside the terminal, with the keyboard's focus. Click `+1`, or type `+` while it has the focus; click the terminal to give the focus back to it. Drag a window by its title bar; close it with the box at its right end. Every window is an ordinary program that draws into memory it shares with the display.
 
+`terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
+
 **`edit FILE`** - a text editor in a window, 76 by 24 characters:
 
 | Key | What it does |
