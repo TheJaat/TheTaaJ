@@ -1,6 +1,6 @@
 # TaajFS version 7: the free map on the disk, and hashed directories
 
-*Journal entry #NNN · J73 and J72, the `taajfs` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The items: "the free map kept on the disk, written with each commit, so mount doesn't walk the whole tree" and "directories that aren't scanned: a name found by its hash". Built on J71 (group commits): the branch is stacked on it.*
+*Journal entry #230 · J73 and J72, the `taajfs` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The items: "the free map kept on the disk, written with each commit, so mount doesn't walk the whole tree" and "directories that aren't scanned: a name found by its hash". Built on J71 (group commits): the branch is stacked on it.*
 
 ## Why
 
