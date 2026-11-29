@@ -1878,7 +1878,7 @@ ipcbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	@echo "ipcbench64-test passed"
 
 # libc-test, the musl project's suite (ports/libc-test), on TheTaaJ (J89,
-# journal entry NNN): every test built for it (tools/conformance.py), run
+# journal entry 197): every test built for it (tools/conformance.py), run
 # by ctrun (tools/ctrun.c) in one boot, the results kept in
 # tools/conformance-ARCH.txt - a test that passed and fails now fails
 # this. The pass rate is the table it prints.

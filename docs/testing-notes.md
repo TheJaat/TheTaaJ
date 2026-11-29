@@ -5600,3 +5600,18 @@ Automated: `make kernel64-test` (part of `make test64`).
 | `cd crypto && cargo test --release --features c,audited --test wiping -- --nocapture` | The table: nothing left on the stack, no unwiped Argon2id memory |
 
 Automated: `make crypto-ct-test` and `make kernel64-test` (the wiping test), both part of `make test64`.
+
+---
+
+## 197 · libc-test on TheTaaJ: the C library's first pass rate
+
+[The entry](journal/197-conformance.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | The table: 419 tests, 12.9%, and `conformance64-test passed` |
+| `make aarch64-conformance-test` | The same for AArch64: 13.1% |
+| `CONFORMANCE_UPDATE=1 make conformance64-test` | The baseline rewritten (`tools/conformance-x86_64.txt`), after a libc change that makes more tests pass |
+| `with programs ctrun /ct/list` on a disk with the tests (the test makes it: `build/conformance/x86_64.log.disk`) | One `ct:` line per test, then `ct: done 58` |
+
+Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).
