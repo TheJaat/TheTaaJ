@@ -409,7 +409,11 @@ struct Server {
     /// Keys typed while there was no window at all to take them - the
     /// terminal being started (or started again, after it or this
     /// display ended): kept for the terminal's window, as a display
-    /// that was being replaced used to find them in its queue.
+    /// that was being replaced used to find them in its queue. Each key
+    /// is kept apart - its length, then its bytes - and sent on as the
+    /// key it was: sent as pieces of so many bytes, an Enter inside one
+    /// was a character of the line, and two commands ran as one line
+    /// (K?-replaced-display-keys, bug 1).
     early_keys: [u8; EARLY_KEYS],
     early_length: usize,
     /// What was copied last (K120), if anything.
@@ -554,9 +558,9 @@ impl Server {
         }
         let Some(bytes) = bytes else { return };
         // To the window with the focus - the terminal's too (K115),
-        // which passes them on to the shell. With no window there (the
-        // terminal being started again), they are lost, as they were
-        // while the display itself was.
+        // which passes them on to the shell. With no window there and no
+        // terminal (one being started again, or this display new), they
+        // are kept for it; with a terminal but no window, lost.
         if focus.is_some() && focus == self.terminal {
             self.key_times.key(bytes.as_bytes());
         }
@@ -565,10 +569,14 @@ impl Server {
             // No window at all, and no terminal: one is being started.
             // Kept for it (`open`), up to EARLY_KEYS.
             None if self.terminal.is_none() => {
+                // Whole, or not at all: half a key is not a key.
                 let bytes = bytes.as_bytes();
-                let room = (EARLY_KEYS - self.early_length).min(bytes.len());
-                self.early_keys[self.early_length..self.early_length + room].copy_from_slice(&bytes[..room]);
-                self.early_length += room;
+                let at = self.early_length;
+                if !bytes.is_empty() && bytes.len() < 256 && at + 1 + bytes.len() <= EARLY_KEYS {
+                    self.early_keys[at] = bytes.len() as u8;
+                    self.early_keys[at + 1..at + 1 + bytes.len()].copy_from_slice(bytes);
+                    self.early_length = at + 1 + bytes.len();
+                }
             }
             None => {}
         }
@@ -710,8 +718,11 @@ impl Server {
             let length = core::mem::take(&mut self.early_length);
             if length > 0 {
                 if let Some(client) = self.client(id) {
-                    for piece in self.early_keys[..length].chunks(16) {
-                        client.send_key(Event::Key(piece));
+                    let mut kept = &self.early_keys[..length];
+                    while let [size, rest @ ..] = kept {
+                        let (key, after) = rest.split_at((*size as usize).min(rest.len()));
+                        client.send_key(Event::Key(key));
+                        kept = after;
                     }
                 }
             }
@@ -924,15 +935,20 @@ fn main() -> i64 {
     let mut pings = taaj::startup_handle(2);
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
 
-    // INFO first. Anything before it is text from a previous display's
-    // time, with no screen yet to show it on.
+    // INFO first. Before it, the queue holds what came while the
+    // display before this one had stopped: text with no screen to show
+    // it on (when there is no terminal), thrown away - and the keys typed
+    // meanwhile, kept and taken once the screen is set up
+    // (K?-replaced-display-keys: until then a command typed while the
+    // display stalled was lost with it).
+    let mut early = EarlyKeys::default();
     let fb = loop {
         match receive(messages, &mut message) {
             Ok(n) if n > 0 && message[0] == abi::display::INFO => match FramebufferInfo::from_bytes(&message[1..n]) {
                 Some(fb) => break fb,
                 None => return 2,
             },
-            Ok(_) => continue,
+            Ok(n) => early.keep(&message[..n]),
             Err(_) => return 2,
         }
     };
@@ -1002,6 +1018,15 @@ fn main() -> i64 {
     };
     server.compose(server.desktop.screen());
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
+    // The keys typed while there was no display, in the order typed:
+    // kept for the terminal until its window opens again (`early_keys`).
+    if early.count > 0 || early.lost > 0 {
+        let now = taaj::ticks();
+        for &(code, down) in &early.keys[..early.count] {
+            server.key_code(code, down, now);
+        }
+        println!("[display] {} key events from before the screen was set up taken, {} lost", early.count, early.lost);
+    }
     // The pointer starts in the middle; it is drawn once something
     // moves it - a screen with no mouse shows no arrow.
     let mut mouse = Mouse {
@@ -1148,7 +1173,8 @@ fn main() -> i64 {
         // The test of keys typed while the display lags (K?-lost-key):
         // nothing read - the keyboards' drivers find the queue full and
         // hold their keys - but init's pings answered, so that it is not
-        // replaced (a new display would throw the queue away).
+        // replaced (a new display would throw the queue's text away; its
+        // keys it keeps since K?-replaced-display-keys).
         if batch.deaf > 0 {
             println!("[display] asked not to listen: reading nothing for {} ticks", batch.deaf);
             let until = taaj::ticks() + batch.deaf;
@@ -1168,6 +1194,45 @@ fn main() -> i64 {
             println!("[display] asked to stall: drawing nothing for {} ticks", batch.stall);
             taaj::sleep(batch.stall);
             println!("[display] drawing again");
+        }
+    }
+}
+
+/// Key events kept before the display's INFO (`EarlyKeys`): as many as
+/// fill a display queue twice over - the queue the stalled display left,
+/// and what the keyboards' drivers held for it (K?-lost-key) and send
+/// once there is room again, still before init's INFO.
+const EARLY_KEY_EVENTS: usize = 128;
+
+/// The keys that came before the display's INFO: those typed while the
+/// display before this one had stopped (K?-replaced-display-keys).
+struct EarlyKeys {
+    keys: [(u16, bool); EARLY_KEY_EVENTS],
+    count: usize,
+    /// Past EARLY_KEY_EVENTS: counted, and said.
+    lost: usize,
+}
+
+impl Default for EarlyKeys {
+    fn default() -> Self {
+        EarlyKeys { keys: [(0, false); EARLY_KEY_EVENTS], count: 0, lost: 0 }
+    }
+}
+
+impl EarlyKeys {
+    /// A message from before INFO: a KEY kept, anything else (text, the
+    /// pointer, what the shell asked of the display that stopped) not.
+    fn keep(&mut self, message: &[u8]) {
+        if let [abi::display::KEY, low, high, down] = *message {
+            if down > 1 {
+                return;
+            }
+            if self.count < EARLY_KEY_EVENTS {
+                self.keys[self.count] = (u16::from_le_bytes([low, high]), down == 1);
+                self.count += 1;
+            } else {
+                self.lost += 1;
+            }
         }
     }
 }
