@@ -5383,3 +5383,15 @@ Automated: `make schedbench64-test`
 | The night's report, `~/.cache/taaj-night/reports/` | each branch tested with the TheKernel commit its tree points at |
 
 Automated: the night test itself (`tools/night-test.py`).
+
+---
+
+## 183 · The seventh night: five branches merged, and logd's writes caught by a leak check
+
+[The entry](journal/183-night-7.md)
+
+| Do | You should see |
+|---|---|
+| `ps`, then programs that end, then `ps` | The same processes, threads and channels, with logd writing the log meanwhile |
+
+Automated: `aarch64-keys-test`, `boot64-test` (part of `make test64`).
