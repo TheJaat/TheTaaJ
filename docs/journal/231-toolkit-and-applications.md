@@ -1,6 +1,6 @@
 # A toolkit, pictures, and the first applications
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's group D of 2026-11-29: K118 (a toolkit to build applications with), K122 (PNG and JPEG decoders, fuzzed) and K121 (the first applications), written on MaK-WSL.*
+*Journal entry #231 · a step, MaK-WSL/desktop's group D of 2026-11-29: K118 (a toolkit to build applications with), K122 (PNG and JPEG decoders, fuzzed) and K121 (the first applications), written on MaK-WSL.*
 
 ## Why
 

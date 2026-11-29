@@ -6125,3 +6125,21 @@ Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
 | `make fsbench64-test` | the mount of a full volume in about 2 ms under KVM |
 
 Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`), `make tfscheck`; the boot tests and `fsbench64-test` (part of `make test64`).
+
+---
+
+## 231 · A toolkit, pictures, and the first applications
+
+[The entry](journal/231-toolkit-and-applications.md)
+
+```
+make edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/edit64.log` | `[calc] 12+3*4 = 24`, `[view] pic.jpg: 37x29, shown at 37x29`, `[fileman] removed pics/pic.jpg`, `[display] a window asked for a setting: 15 0` |
+
+By hand: `make run64`, click "TheTaaJ" in the band, choose calc, fileman or settings; `view` a picture copied in with `tfstool put`.
+
+Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
