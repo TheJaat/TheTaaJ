@@ -1,6 +1,6 @@
 # Keys typed while the display is replaced
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's K?-replaced-display-keys (written on MaK-WSL, 2026-11-29). Keys typed while the display had stopped were lost when init replaced it: a new display threw away everything in its queue before its INFO, the keys among the text. Found by K115's first run (entry 175, bug 1): `echo unseen`, typed during `display stall 6`, never ran - on main before entry 175 too. Now the new display keeps them, and they reach the terminal as typed.*
+*Journal entry #202 · a step, MaK-WSL/desktop's K?-replaced-display-keys (written on MaK-WSL, 2026-11-29). Keys typed while the display had stopped were lost when init replaced it: a new display threw away everything in its queue before its INFO, the keys among the text. Found by K115's first run (entry 175, bug 1): `echo unseen`, typed during `display stall 6`, never ran - on main before entry 175 too. Now the new display keeps them, and they reach the terminal as typed.*
 
 ## Why
 
