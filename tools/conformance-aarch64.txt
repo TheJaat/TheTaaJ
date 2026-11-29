@@ -75,7 +75,7 @@ api/tgmath api
 api/time build src/api/time.c:13:3: error: use of undeclared identifier 'locale_t'
 api/unistd build src/api/unistd.c:9:3: error: use of undeclared identifier '_POSIX_VERSION'
 api/utmpx build src/api/utmpx.c:1:10: fatal error: 'utmpx.h' file not found
-api/wchar build src/api/wchar.c:27:54: error: use of undeclared identifier 'fwprintf'; did you mean 'fprintf'?
+api/wchar build src/api/wchar.c:28:54: error: use of undeclared identifier 'fwscanf'; did you mean 'fscanf'?
 api/wctype api
 api/wordexp api
 functional/argv pass
@@ -87,7 +87,7 @@ functional/dirname pass
 functional/dlopen dynamic
 functional/env pass
 functional/fcntl build src/functional/fcntl.c:41:48: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/fdopen build src/functional/fdopen.c:25:8: error: call to undeclared function 'ftello'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/fdopen pass
 functional/fnmatch fail 1
 functional/fscanf pass
 functional/fwscanf build src/functional/fwscanf.c:45:11: error: call to undeclared function 'fwscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
@@ -137,7 +137,7 @@ functional/strtod_simple pass
 functional/strtof pass
 functional/strtol pass
 functional/strtold pass
-functional/swprintf build src/functional/swprintf.c:115:10: error: call to undeclared function 'swprintf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/swprintf pass
 functional/tgmath pass
 functional/time pass
 functional/tls_align pass
@@ -361,7 +361,7 @@ regression/fgets-eof build src/regression/fgets-eof.c:15:14: error: call to unde
 regression/fgetwc-buffering pass
 regression/flockfile-list build ld.lld: error: duplicate symbol: aligned_alloc
 regression/fpclassify-invalid-ld80 pass
-regression/ftello-unflushed-append build src/regression/ftello-unflushed-append.c:32:17: error: call to undeclared function 'ftello'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/ftello-unflushed-append pass
 regression/getpwnam_r-crash pass
 regression/getpwnam_r-errno pass
 regression/iconv-roundtrips pass
