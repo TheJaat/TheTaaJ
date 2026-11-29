@@ -272,6 +272,32 @@ int main(void)
                      value, value);
         }
         SAME("%a %a %a %a %a %.2a %.13a %.20a", 1.0, -0.5, 0.0, -0.0, 0.1, 1.0, 0.1, 0.1);
+
+        /* Long doubles (J33): every digit of the x87's 64 bits, as the
+         * host prints them - its long double is the same. Random bits
+         * from all over the range, a leading 1 written out (one without
+         * is not a number to the x87), and the extremes. */
+        for (int i = 0; i < 1000; i++) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            unsigned char bytes[16] = {0};
+            uint64_t mantissa = state | 1ull << 63;
+            memcpy(bytes, &mantissa, 8);
+            unsigned field = (unsigned)(state >> 17) % 32767;
+            bytes[8] = (unsigned char)field;
+            bytes[9] = (unsigned char)(field >> 8 | (state & 1) << 7);
+            long double value;
+            memcpy(&value, bytes, sizeof value);
+            SAME("%.21Lg|%Le|%.40Le|%Lg|%.0Le|%#.3Lg|[%30.10Le]", value, value, value, value, value, value, value);
+            if (field > 16383 - 200 && field < 16383 + 200)
+                SAME("%.3Lf|%.30Lf|%Lf", value, value, value);
+        }
+        SAME("%.0Lf", 1.18973149535723176502e+4932L);
+        SAME("%.30Le %.25Lg", 3.64519953188247460253e-4951L, 3.64519953188247460253e-4951L);
+        SAME("%.400Le", 3.36210314311209350626e-4932L);
+        SAME("%.21Lf %.3Lf %.0Lf %.0Lf", 0.1L, 9.9995L, 2.5L, 3.5L);
+        SAME("%Lf %Le %Lg %LF", 1.0L / 0.0L, -1.0L / 0.0L, (long double)__builtin_nan(""), 1.0L / 0.0L);
         SAME("%a %A %a %10a %-10A|", 1.0 / 0.0, -1.0 / 0.0, __builtin_nan(""), 1.0 / 0.0, -1.0 / 0.0);
     }
 

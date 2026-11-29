@@ -223,6 +223,7 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
             .into_iter()
             .map(|entry| {
                 let mut entry = entry.into_bytes();
+                memory::note_environment(&entry);
                 entry.push(0);
                 Vec::leak(entry).as_mut_ptr().cast()
             })

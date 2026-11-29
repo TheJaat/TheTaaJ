@@ -40,24 +40,41 @@
 //! malloc's blocks keep 16 in the "align" word, so free can tell how
 //! far back their start is - 16 bytes - the same way.
 //!
-//! Small blocks - 1 KiB or less, header included - do not go back to
-//! the heap when they are freed. The heap is a list of free blocks in
-//! address order (the `heap` crate), simple and O(n): every allocation
-//! walks it for the first block big enough, every free walks it for the
-//! place to put the block back. A C or C++ program makes and frees
-//! small blocks by the million - LLVM's TableGen took three minutes
-//! over work the host does in a second - and the list grows with them.
-//! So each size of small block, in steps of 16 bytes, has a list of its
-//! own: free puts a block on the front of its size's list, malloc takes
-//! it off again - one step each way, however many there are. New small
-//! blocks are cut from 64 KiB pieces of the heap. What is on these
-//! lists stays there for blocks of that size: it is never given back to
-//! the heap for others.
+//! Blocks of 8 KiB or less, header included, do not go to the heap at
+//! all. The heap is a list of free blocks in address order (the `heap`
+//! crate), simple and O(n): every allocation walks it for the first
+//! block big enough, every free walks it for the place to put the block
+//! back. A C or C++ program makes and frees small blocks by the million -
+//! LLVM's TableGen took three minutes over work the host does in a
+//! second - and the list grows with them. So each size class (16, 32,
+//! ... 1024, then four steps between powers of two up to 8192) has
+//! pieces of 64 KiB of its own, cut into blocks of that size
+//! (heap::pieces, tested on the host): taking one or giving it back is
+//! one step, however many there are.
+//!
+//! And each thread keeps a few free blocks of each class for itself
+//! (J88): malloc takes from them and free gives to them with no lock at
+//! all, and only when they run out or overflow does the thread take the
+//! lock over the pieces, for a batch at a time. Four threads sharing one
+//! lock for every malloc and free took twenty times as long as one
+//! thread alone; the journal entry has the numbers.
+//!
+//! Mistakes are caught where it costs nothing (J41): free reads the
+//! header, and a block it has already freed has a mark there (FREED),
+//! and a pointer malloc never returned has nonsense there. Either ends
+//! the program, saying so, before the lists are spoiled. With
+//! TAAJ_MALLOC_CHECK=1 in the environment the program starts with, more: every block gets 8
+//! bytes after it holding a known value, and free ends the program if
+//! they have changed - something wrote past the end; new blocks are
+//! filled with 0xaa and freed ones with 0xdd, so a program that reads
+//! memory it never wrote, or has given back, sees nonsense at once.
 
 use alloc::alloc::{alloc, dealloc};
 use core::alloc::Layout;
 use core::ffi::{c_char, c_void};
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
+use heap::pieces::{self, Cache, Pieces};
 
 /// `__taaj_reserve(size)` (for mmap.c): `size` bytes of reserved memory
 /// (MEMORY_RESERVE), readable and writable, each page zeroed when first
@@ -102,7 +119,7 @@ fn memory_failure(error: taaj::Error) -> core::ffi::c_int {
         taaj::Error::InvalidArgument => crate::errno::EINVAL,
         _ => crate::errno::ENOMEM,
     };
-    crate::errno::errno.store(code, core::sync::atomic::Ordering::Relaxed);
+    crate::errno::errno.store(code, Ordering::Relaxed);
     -1
 }
 
@@ -117,280 +134,288 @@ pub extern "C" fn __taaj_memory_used() -> u64 {
 /// The bytes in front of every block of malloc's, where its size and
 /// alignment are kept.
 const HEADER: usize = 16;
-
 /// Every block starts on a multiple of this. C promises that what
 /// malloc returns is aligned for any ordinary type; on x86-64 the
 /// strictest of them (long double) wants 16. The header is the same
 /// size, so the address after it is as well aligned as the block.
-const ALIGNMENT: usize = 16;
+const ALIGNMENT: usize = pieces::ALIGNMENT;
+/// The alignment word's low bit: the block has a guard after it
+/// (TAAJ_MALLOC_CHECK=1). Alignments are 16 or more, so it is free.
+const GUARDED: usize = 1;
+/// The guard's size, and the value it holds: this, mixed with the
+/// block's address, so that a guard copied from one block to another
+/// is not taken for its own.
+const GUARD: usize = 8;
+const GUARD_VALUE: u64 = 0x6a09_e667_f3bc_c908;
+/// The largest alignment free will believe a header that claims it.
+const ALIGNMENT_MAX: usize = 1 << 30;
 
-/// The largest block, header included, kept on a list of its size.
-const SMALL_MAX: usize = 1024;
-
-/// How much is taken from the heap at a time to cut small blocks of one
-/// size from: a piece, on a multiple of its own size, so the piece a
-/// block is in is its address with the low bits cleared.
-const PIECE: usize = 64 * 1024;
-
-/// The start of every piece: which size its blocks are, how many are in
-/// use, its own list of free blocks, where uncut room begins, and its
-/// neighbours on its size's list of pieces with a block to spare.
-#[repr(C)]
-struct Piece {
-    class: usize,
-    in_use: usize,
-    free: *mut u8,
-    uncut: *mut u8,
-    previous: *mut Piece,
-    next: *mut Piece,
-}
-
-/// Room for the Piece at the start of each, kept a multiple of 16.
-const PIECE_HEADER: usize = 64;
-const _: () = assert!(core::mem::size_of::<Piece>() <= PIECE_HEADER);
-
-/// The small blocks: for each size (16, 32, ..., SMALL_MAX, at index
-/// size / 16), the pieces with a block to give - one free, or room not
-/// yet cut. A piece whose blocks are all taken is on no list, and comes
-/// back onto its list when one is freed. A piece whose blocks are all
-/// free goes back to the heap (whose memory goes back to the kernel:
-/// user/src/allocator.rs) - unless it is the only one its size has, so
-/// a program that takes and frees one block over and over does not
-/// make and break a piece each time.
-struct Small {
-    pieces: [*mut Piece; SMALL_MAX / ALIGNMENT + 1],
-}
-
-/// The one Small, behind a futex lock (taaj::sync): the program's
-/// threads take turns, and one that finds it taken sleeps.
-struct SmallLock {
+/// The pieces every thread's cache fills from and drains to, behind a
+/// futex lock (taaj::sync): one that finds it taken sleeps.
+struct PiecesLock {
     locked: taaj::sync::Lock,
-    small: core::cell::UnsafeCell<Small>,
+    pieces: core::cell::UnsafeCell<Pieces>,
 }
 
-// SAFETY: `small` is reached only while `locked` is held.
-unsafe impl Sync for SmallLock {}
+// SAFETY: `pieces` is reached only while `locked` is held.
+unsafe impl Sync for PiecesLock {}
 
-static SMALL: SmallLock = SmallLock {
-    locked: taaj::sync::Lock::new(),
-    small: core::cell::UnsafeCell::new(Small { pieces: [ptr::null_mut(); SMALL_MAX / ALIGNMENT + 1] }),
-};
+static PIECES: PiecesLock =
+    PiecesLock { locked: taaj::sync::Lock::new(), pieces: core::cell::UnsafeCell::new(Pieces::new()) };
 
-fn with_small<R>(f: impl FnOnce(&mut Small) -> R) -> R {
-    SMALL.locked.lock();
+fn with_pieces<R>(f: impl FnOnce(&mut Pieces) -> R) -> R {
+    PIECES.locked.lock();
     // SAFETY: the lock is held, so this is the only reference.
-    let result = f(unsafe { &mut *SMALL.small.get() });
-    SMALL.locked.unlock();
+    let result = f(unsafe { &mut *PIECES.pieces.get() });
+    PIECES.locked.unlock();
     result
-}
-
-/// Which list a block for `size` bytes is on, if it is small: its whole
-/// size, header included, in 16-byte steps.
-fn small_class(size: usize) -> Option<usize> {
-    let whole = size.checked_add(HEADER)?;
-    (whole <= SMALL_MAX).then(|| whole.div_ceil(ALIGNMENT))
 }
 
 fn piece_layout() -> Layout {
     // A power of two, so this cannot fail.
-    Layout::from_size_align(PIECE, PIECE).unwrap()
+    Layout::from_size_align(pieces::PIECE, pieces::PIECE).unwrap()
 }
 
-impl Small {
-    /// Puts `piece` at the front of its size's list.
-    ///
-    /// # Safety
-    /// `piece` is a live piece of this Small's, on no list.
-    unsafe fn push(&mut self, piece: *mut Piece) {
-        // SAFETY: the caller's promise, in the `# Safety` above.
-        unsafe {
-            let class = (*piece).class;
-            (*piece).previous = ptr::null_mut();
-            (*piece).next = self.pieces[class];
-            if !self.pieces[class].is_null() {
-                (*self.pieces[class]).previous = piece;
-            }
-            self.pieces[class] = piece;
-        }
-    }
-
-    /// Takes `piece` off its size's list.
-    ///
-    /// # Safety
-    /// `piece` is a live piece of this Small's, on its list.
-    unsafe fn unlink(&mut self, piece: *mut Piece) {
-        // SAFETY: the caller's promise, in the `# Safety` above.
-        unsafe {
-            let (previous, next) = ((*piece).previous, (*piece).next);
-            if previous.is_null() {
-                self.pieces[(*piece).class] = next;
-            } else {
-                (*previous).next = next;
-            }
-            if !next.is_null() {
-                (*next).previous = previous;
-            }
-            (*piece).previous = ptr::null_mut();
-            (*piece).next = ptr::null_mut();
-        }
-    }
+/// A new piece from the heap, or null. Called with the pieces' lock
+/// held: the heap has its own, always taken after this one, never
+/// before.
+fn new_piece() -> *mut u8 {
+    // SAFETY: the layout is of nonzero size.
+    unsafe { alloc(piece_layout()) }
 }
 
-/// Whether `piece` has a block to give: one free, or room for one more.
-///
-/// # Safety
-/// `piece` is a live piece.
-unsafe fn has_room(piece: *mut Piece) -> bool {
-    // SAFETY: the caller's promise, in the `# Safety` above.
-    unsafe { !(*piece).free.is_null() || (*piece).uncut as usize + (*piece).class * ALIGNMENT <= piece as usize + PIECE }
+/// A piece with no block in use, back to the heap (whose memory goes
+/// back to the kernel: user/src/allocator.rs).
+fn release_piece(piece: *mut u8) {
+    // SAFETY: a piece from new_piece, with this layout, none of its
+    // blocks in use.
+    unsafe { dealloc(piece, piece_layout()) };
 }
 
-/// A block of `class` * 16 bytes: from the first piece of its size with
-/// one to give, or from a new piece.
+/// A block of `class`: from this thread's cache, or a batch from the
+/// pieces into it.
 fn take_small(class: usize) -> *mut u8 {
-    with_small(|small| {
-        let mut piece = small.pieces[class];
-        if piece.is_null() {
-            // SAFETY: the layout is of nonzero size.
-            let memory = unsafe { alloc(piece_layout()) };
-            if memory.is_null() {
-                return ptr::null_mut();
-            }
-            piece = memory.cast::<Piece>();
-            // SAFETY: PIECE bytes, aligned for a Piece, ours alone.
-            unsafe {
-                piece.write(Piece {
-                    class,
-                    in_use: 0,
-                    free: ptr::null_mut(),
-                    uncut: memory.add(PIECE_HEADER),
-                    previous: ptr::null_mut(),
-                    next: ptr::null_mut(),
-                });
-                small.push(piece);
-            }
+    let cache = crate::threads::malloc_cache();
+    // SAFETY: this thread's own cache: nothing else uses it while this
+    // runs.
+    unsafe {
+        let block = (*cache).pop(class);
+        if !block.is_null() {
+            return block;
         }
-        // SAFETY: a live piece on its list, so it has room (has_room).
-        unsafe {
-            let block = if (*piece).free.is_null() {
-                let block = (*piece).uncut;
-                (*piece).uncut = block.add(class * ALIGNMENT);
-                block
-            } else {
-                // A free block holds the next one's address in its first
-                // word (put there by give_small).
-                let block = (*piece).free;
-                (*piece).free = block.cast::<*mut u8>().read();
-                block
-            };
-            (*piece).in_use += 1;
-            if !has_room(piece) {
-                small.unlink(piece);
-            }
-            block
-        }
-    })
+        with_pieces(|pieces| (*cache).refill(pieces, class, new_piece))
+    }
 }
 
-/// Gives a small block back to its piece - and the piece back to the
-/// heap, if that was its last block in use and its size has another.
+/// Gives a block of `class` back: to this thread's cache, and half of
+/// that to the pieces if it is full.
 ///
 /// # Safety
-/// `block` must be a block of `class` taken by take_small, not in use.
+/// `block` is a block of `class` that take_small gave, not in use.
 unsafe fn give_small(block: *mut u8, class: usize) {
-    let empty = with_small(|small| {
-        // SAFETY: the block is in a live piece (pieces are aligned to
-        // their size), at least 16 bytes and aligned for a pointer.
-        unsafe {
-            let piece = (block as usize & !(PIECE - 1)) as *mut Piece;
-            debug_assert_eq!((*piece).class, class);
-            let was_full = !has_room(piece);
-            block.cast::<*mut u8>().write((*piece).free);
-            (*piece).free = block;
-            (*piece).in_use -= 1;
-            if was_full {
-                small.push(piece);
-            }
-            let alone = small.pieces[class] == piece && (*piece).next.is_null();
-            if (*piece).in_use == 0 && !alone {
-                small.unlink(piece);
-                return piece;
-            }
-            ptr::null_mut()
+    let cache = crate::threads::malloc_cache();
+    // SAFETY: this thread's own cache; the caller's promise for the
+    // block.
+    unsafe {
+        if !(*cache).push(class, block) {
+            with_pieces(|pieces| (*cache).drain(pieces, class, pieces::cache_limit(class) / 2, release_piece));
+            (*cache).push(class, block);
         }
-    });
-    if !empty.is_null() {
-        // Outside the small lock: the heap has its own.
-        // SAFETY: a piece from `alloc` with this layout, on no list, no
-        // block of it in use.
-        unsafe { dealloc(empty.cast(), piece_layout()) };
     }
 }
 
-/// The size written in front of a block that malloc returned.
-///
-/// # Safety
-/// `pointer` must have come from `malloc` (or aligned_alloc) and not
-/// have been freed.
-unsafe fn size_of_block(pointer: *mut c_void) -> usize {
-    // SAFETY: malloc wrote a usize `HEADER` bytes before the address it
-    // returned, at an address aligned for one.
-    unsafe { pointer.cast::<u8>().sub(HEADER).cast::<usize>().read() }
+/// A thread's last: its cache back to the pieces (threads.rs, from
+/// pthread_exit).
+pub(crate) fn thread_ends(cache: &mut Cache) {
+    with_pieces(|pieces| cache.drain_all(pieces, release_piece));
 }
 
-/// The alignment written in front of a block: 16 for malloc's.
-///
-/// # Safety
-/// As for `size_of_block`.
-unsafe fn alignment_of_block(pointer: *mut c_void) -> usize {
-    // SAFETY: the word after the size, 8 bytes before the address.
-    unsafe { pointer.cast::<u8>().sub(HEADER / 2).cast::<usize>().read() }
+/// Whether blocks get a guard and are filled (TAAJ_MALLOC_CHECK=1): set
+/// once, by the program's start (lib.rs), before main and before any
+/// malloc. Not through getenv: that would link all of unix.c, and what it
+/// calls, into every C program.
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+/// lib.rs's start, given each "NAME=value" of the environment.
+pub(crate) fn note_environment(entry: &[u8]) {
+    if entry == b"TAAJ_MALLOC_CHECK=1" {
+        CHECKING.store(true, Ordering::Relaxed);
+    }
 }
 
-/// Asks the heap for `size` bytes on a multiple of `alignment` (a power
-/// of two, 16 or more), behind a header of `alignment` bytes, and writes
-/// the size and alignment at the header's end.
+fn checking() -> bool {
+    CHECKING.load(Ordering::Relaxed)
+}
+
+extern "C" {
+    fn abort() -> !;
+    fn write(descriptor: core::ffi::c_int, bytes: *const c_void, count: usize) -> isize;
+}
+
+/// Ends the program because of a mistake with a block: `what`, and the
+/// block's address, on standard error, then abort (SIGABRT).
+fn mistake(what: &str, pointer: *mut c_void) -> ! {
+    let mut line = [0u8; 160];
+    let mut length = 0;
+    let mut put = |bytes: &[u8]| {
+        for &byte in bytes {
+            if length < line.len() {
+                line[length] = byte;
+                length += 1;
+            }
+        }
+    };
+    put(b"malloc: ");
+    put(what.as_bytes());
+    put(b" (the block at 0x");
+    let address = pointer as usize;
+    for shift in (0..16).rev() {
+        put(&[b"0123456789abcdef"[(address >> (shift * 4)) & 15]]);
+    }
+    put(b")\n");
+    // SAFETY: `length` bytes of `line`; abort takes nothing and does
+    // not return.
+    unsafe {
+        write(2, line.as_ptr().cast(), length);
+        abort()
+    }
+}
+
+/// What the header in front of a block says: its size, its alignment
+/// (the header's own size), and whether it has a guard.
+struct Header {
+    size: usize,
+    alignment: usize,
+    guarded: bool,
+}
+
+impl Header {
+    /// The bytes the block takes, header and guard included - a small
+    /// block's class is reckoned from this.
+    fn whole(&self) -> usize {
+        self.size + self.alignment + if self.guarded { GUARD } else { 0 }
+    }
+}
+
+/// The header of a block the program hands back, read and believed only
+/// if it makes sense: one freed already, or never malloc's, ends the
+/// program here, before the lists are spoiled.
+///
+/// # Safety
+/// The 16 bytes before `pointer` are readable: true of every block of
+/// malloc's, live or freed. (A pointer from anywhere else is the
+/// program's bug; it is caught if the bytes before it are nonsense, as
+/// they mostly are.)
+unsafe fn header(pointer: *mut c_void) -> Header {
+    // SAFETY: the caller's promise; malloc wrote both words, aligned.
+    let (size, word) = unsafe {
+        let at = pointer.cast::<u8>().sub(HEADER).cast::<usize>();
+        (at.read(), at.add(1).read())
+    };
+    if word == pieces::FREED {
+        mistake("free or realloc of a block already freed", pointer);
+    }
+    let alignment = word & !GUARDED;
+    if !alignment.is_power_of_two() || !(ALIGNMENT..=ALIGNMENT_MAX).contains(&alignment) || size > isize::MAX as usize {
+        mistake("free or realloc of an address malloc never returned", pointer);
+    }
+    Header { size, alignment, guarded: word & GUARDED != 0 }
+}
+
+/// Writes a block's header, and its guard if it has one.
+///
+/// # Safety
+/// `start` has `size` bytes (and the guard's 8 after them, if guarded)
+/// and the 16-byte header before it, all the block's own.
+unsafe fn write_header(start: *mut u8, size: usize, alignment: usize, guarded: bool) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        let at = start.sub(HEADER).cast::<usize>();
+        at.write(size);
+        at.add(1).write(alignment | if guarded { GUARDED } else { 0 });
+        if guarded {
+            start.add(size).cast::<u64>().write_unaligned(GUARD_VALUE ^ start as u64);
+        }
+    }
+}
+
+/// Whether a guarded block's guard is as malloc wrote it.
+///
+/// # Safety
+/// As for `write_header`, of a guarded block.
+unsafe fn guard_intact(start: *mut u8, size: usize) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe { start.add(size).cast::<u64>().read_unaligned() == GUARD_VALUE ^ start as u64 }
+}
+
+/// A block's class, if it is one of the pieces': malloc's own alignment
+/// and 8 KiB or less in all.
+fn class(whole: usize, alignment: usize) -> Option<usize> {
+    if alignment == ALIGNMENT { pieces::class_of(whole) } else { None }
+}
+
+/// `size` bytes on a multiple of `alignment` (a power of two, 16 or
+/// more), behind a header of `alignment` bytes whose last 16 say the
+/// size and alignment; a guard after, if checking.
 fn allocate(size: usize, alignment: usize) -> *mut c_void {
-    if alignment == ALIGNMENT {
-        if let Some(class) = small_class(size) {
-            let block = take_small(class);
-            if block.is_null() {
-                return no_memory();
-            }
-            // SAFETY: the block has class * 16 >= size + HEADER bytes,
-            // aligned to 16: the header's two words fit before `start`.
-            unsafe {
-                let start = block.add(HEADER);
-                start.sub(HEADER).cast::<usize>().write(size);
-                start.sub(HEADER / 2).cast::<usize>().write(ALIGNMENT);
-                return start.cast();
-            }
-        }
-    }
-    let Some(layout) = size.checked_add(alignment).and_then(|total| Layout::from_size_align(total, alignment).ok())
-    else {
+    let guarded = checking();
+    let Some(whole) = size.checked_add(alignment).and_then(|n| n.checked_add(if guarded { GUARD } else { 0 })) else {
         return no_memory();
     };
-    // SAFETY: the layout is never of size zero: it includes the header.
-    let block = unsafe { alloc(layout) };
+    let block = if let Some(class) = class(whole, alignment) {
+        take_small(class)
+    } else {
+        let Ok(layout) = Layout::from_size_align(whole, alignment) else {
+            return no_memory();
+        };
+        // SAFETY: the layout is never of size zero: it includes the
+        // header.
+        unsafe { alloc(layout) }
+    };
     if block.is_null() {
         return no_memory();
     }
-    // SAFETY: the block is at least `alignment` (>= 16) bytes and aligned
-    // to it, so the address `alignment` bytes on is aligned too and the
-    // two words just before it are inside the block, each aligned for a
-    // usize.
+    // SAFETY: the block has `whole` bytes, aligned to `alignment` (>= 16):
+    // the address `alignment` bytes on is aligned too, the header's two
+    // words just before it, and `size` bytes and the guard after.
     unsafe {
         let start = block.add(alignment);
-        start.sub(HEADER).cast::<usize>().write(size);
-        start.sub(HEADER / 2).cast::<usize>().write(alignment);
+        write_header(start, size, alignment, guarded);
+        if guarded {
+            ptr::write_bytes(start, 0xaa, size);
+        }
         start.cast()
+    }
+}
+
+/// Gives a block back, its header already read.
+///
+/// # Safety
+/// `pointer` is a live block of malloc's, and `header` its header.
+unsafe fn release(pointer: *mut c_void, header: Header) {
+    let start = pointer.cast::<u8>();
+    // SAFETY: the caller's promise: the block has its size, its guard
+    // if it has one, and its header, and the heap's (or the piece's)
+    // block starts `alignment` bytes back, of `whole` bytes.
+    unsafe {
+        if header.guarded {
+            if !guard_intact(start, header.size) {
+                mistake("something wrote past the end of a block", pointer);
+            }
+            ptr::write_bytes(start, 0xdd, header.size);
+        }
+        start.sub(HEADER / 2).cast::<usize>().write(pieces::FREED);
+        let block = start.sub(header.alignment);
+        match class(header.whole(), header.alignment) {
+            Some(class) => give_small(block, class),
+            None => dealloc(block, Layout::from_size_align_unchecked(header.whole(), header.alignment)),
+        }
     }
 }
 
 /// The answer when there is no memory: null, and the reason in errno.
 fn no_memory() -> *mut c_void {
-    crate::errno::errno.store(crate::errno::ENOMEM, core::sync::atomic::Ordering::Relaxed);
+    crate::errno::errno.store(crate::errno::ENOMEM, Ordering::Relaxed);
     ptr::null_mut()
 }
 
@@ -409,8 +434,8 @@ pub extern "C" fn malloc(size: usize) -> *mut c_void {
 /// EINVAL, if it is not. Freed by free.
 #[no_mangle]
 pub extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
-    if !alignment.is_power_of_two() {
-        crate::errno::errno.store(crate::errno::EINVAL, core::sync::atomic::Ordering::Relaxed);
+    if !alignment.is_power_of_two() || alignment > ALIGNMENT_MAX {
+        crate::errno::errno.store(crate::errno::EINVAL, Ordering::Relaxed);
         return ptr::null_mut();
     }
     allocate(size, alignment.max(ALIGNMENT))
@@ -421,29 +446,17 @@ pub extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
 ///
 /// # Safety
 /// `pointer` must be null, or have come from one of those three and
-/// not have been freed already. Freeing twice, or using the memory
-/// afterwards, is the program's own bug and nothing here catches it.
+/// not have been freed already. Freeing twice is caught if the block
+/// has not been handed out again since, and ends the program; using the
+/// memory afterwards is caught only by TAAJ_MALLOC_CHECK's filling.
 #[no_mangle]
 pub unsafe extern "C" fn free(pointer: *mut c_void) {
     if pointer.is_null() {
         return;
     }
-    // SAFETY: by the caller's promise this is a live block of malloc's
-    // or aligned_alloc's: its size and alignment are in front of it, the
-    // heap's own block starts `alignment` bytes back, and was asked for
-    // with exactly this layout - which was valid then, so it is now.
-    unsafe {
-        let size = size_of_block(pointer);
-        let alignment = alignment_of_block(pointer);
-        if alignment == ALIGNMENT {
-            if let Some(class) = small_class(size) {
-                give_small(pointer.cast::<u8>().sub(HEADER), class);
-                return;
-            }
-        }
-        let layout = Layout::from_size_align_unchecked(size + alignment, alignment);
-        dealloc(pointer.cast::<u8>().sub(alignment), layout);
-    }
+    // SAFETY: by the caller's promise a block of malloc's: header() reads
+    // and checks its header, and release gives it back.
+    unsafe { release(pointer, header(pointer)) };
 }
 
 /// `calloc(count, size)`: room for `count` things of `size` bytes each,
@@ -485,19 +498,40 @@ pub unsafe extern "C" fn realloc(pointer: *mut c_void, size: usize) -> *mut c_vo
         unsafe { free(pointer) };
         return ptr::null_mut();
     }
-    // Always a new block, a copy, and the old one freed. A better one
-    // would first see whether the block can grow where it is.
+    // SAFETY: the caller's promise; header() checks it.
+    let old = unsafe { header(pointer) };
+    // A block of the pieces whose new size is still its class stays
+    // where it is: a string or vector grown a little at a time mostly
+    // is.
+    let class_now = class(old.whole(), old.alignment);
+    let new_whole = size.saturating_add(old.whole() - old.size);
+    if class_now.is_some() && class(new_whole, old.alignment) == class_now {
+        // SAFETY: the block's class has room for `new_whole` bytes; its
+        // header is in front of `pointer`.
+        unsafe {
+            if old.guarded {
+                if !guard_intact(pointer.cast(), old.size) {
+                    mistake("something wrote past the end of a block", pointer);
+                }
+                if size > old.size {
+                    ptr::write_bytes(pointer.cast::<u8>().add(old.size), 0xaa, size - old.size);
+                }
+            }
+            write_header(pointer.cast(), size, old.alignment, old.guarded);
+        }
+        return pointer;
+    }
+    // Otherwise a new block, a copy, and the old one freed.
     let new = malloc(size);
     if new.is_null() {
         return ptr::null_mut();
     }
-    // SAFETY: the old block holds `old` bytes and the new one `size`;
-    // the smaller of the two is in both. They are different blocks, so
-    // they do not overlap. Then the old one is given back.
+    // SAFETY: the old block holds `old.size` bytes and the new one
+    // `size`; the smaller of the two is in both. They are different
+    // blocks, so they do not overlap. Then the old one is given back.
     unsafe {
-        let old = size_of_block(pointer);
-        ptr::copy_nonoverlapping(pointer.cast::<u8>(), new.cast::<u8>(), old.min(size));
-        free(pointer);
+        ptr::copy_nonoverlapping(pointer.cast::<u8>(), new.cast::<u8>(), old.size.min(size));
+        release(pointer, old);
     }
     new
 }

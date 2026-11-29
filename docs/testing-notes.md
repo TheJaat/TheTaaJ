@@ -5770,3 +5770,34 @@ make gui64-test
 By hand, in `make run64`: type `terminal` - a second terminal opens; type there, click the first one and type there; `cprimes 100000000` in one while `ls` runs in the other; `exit` or the close box ends it.
 
 Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 208 · A faster malloc: size classes to 8 KiB, a cache per thread, and mistakes caught
+
+[The entry](journal/208-malloc.md)
+
+| Do | You should see |
+|---|---|
+| `cmem` | `memory: 20 checks, all passed` |
+| `cmem twice` | `malloc: free or realloc of a block already freed (the block at 0x…)`, then `cmem was ended by signal 6 (SIGABRT)` |
+| `with programs sh -c "TAAJ_MALLOC_CHECK=1 cmem past"` | `malloc: something wrote past the end of a block (…)`, and SIGABRT |
+| `cmem past` (no check) | `cmem: wrote past a block, and nobody saw` |
+| `cmem bench 4` | `bench: 4 threads, 8000000 rounds, …`: about 230 ms under KVM |
+
+Automated: `heap`'s `cargo test` (in `make kernel64-test`), and `cmem` and `cmem twice` in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 209 · Long doubles to the last bit: decimal strtold and %Lf
+
+[The entry](journal/209-long-double.md)
+
+| Do | You should see |
+|---|---|
+| A C program: `printf("%.25Lg\n", strtold("0.1", 0))` on x86_64 | `0.1000000000000000000013553` (the x87's nearest; a double's would be `0.1000000000000000055511151`) |
+| `printf("%Le\n", strtold("1e4000", 0))` | `1.000000e+4000`, not `inf` |
+| `printf("%Lg\n", 1e-4940L)` | `1e-4940`: a subnormal, beyond any double |
+| `make libc-test` | `strtold: 76052 checks, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).

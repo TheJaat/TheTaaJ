@@ -47,15 +47,15 @@ The order matters here: each item is needed by the ones after it.
 | # | Item | Size | Notes |
 |---|---|---|---|
 | J32 | `scanf`/`fscanf` from streams | S | **Done (entry 206)**: one scanner for strings and streams, numbers read by their grammar with one character given back (so "10e" is no number, as C says); libc-test 66.6% and 65.4% |
-| J33 | `%a` in printf; long double done properly (`strtold`, `%Lf`) | M | Hexadecimal half done (entry 199): %a and %A for double and long double, hex floats in strtod, strtof, strtold (libc-test 29.4% and 40.6%). Still to do: decimal strtold and %Lf to the long double's precision (big-number arithmetic) |
+| J33 | `%a` in printf; long double done properly (`strtold`, `%Lf`) | M | **Done (entry 209)**, in two halves: hexadecimal first (the `hex-float` journal entry: %a and %A for double and long double, hex floats in strtod, strtof, strtold), then decimal (strtold of decimal text and %Lf, %Le, %Lg to the long double's last bit) |
 | J34 | `erf`, `erfc`, `tgamma`, `lgamma` and the long double math | S | **Done (entry 201)**: musl's, the long double ones for the x87 on the PC and what compiler-builtins lacks on AArch64, the Bessel functions and the POSIX/GNU extras besides; libc-test 59.7% and 58.5%, math 96.5% and 94.0% |
 | J36 | libc descriptors follow the file, not the name (rename/remove of an open file) | M | **Done (entry 115)**, by J60 |
 | J37 | `getenv`/`setenv` with a real environment passed to children | S | **Done** before this list (`environ`, posix_spawn's envp; checked through exec in entry 100) |
 | J38 | `execvp`, `PATH` search; a `/bin` directory | S | **Done (entry 100)**: the exec family as spawn-and-wait with the exact exit code; PATH, or `/` then `/bin`. The `/bin` directory itself waits for step D |
 | J39 | `argv[0]` is the program's real name (not "program") | S | **Done**: argv[0] is the parent's (checked in entry 100) |
 | J40 | libc++ `<filesystem>`, `random_device` (after J2), wide streams | M | |
-| J41 | Double `free` and overrun detection in `malloc` (a debug mode) | S | |
-| J42 | Host tests for `malloc`'s family | S | |
+| J41 | Double `free` and overrun detection in `malloc` (a debug mode) | S | **Done (entry 208, J88)** |
+| J42 | Host tests for `malloc`'s family | S | **Done (entry 208, J88)** |
 
 ### Developer tools on TheTaaJ
 

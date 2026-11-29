@@ -136,7 +136,7 @@ functional/strtod_long pass
 functional/strtod_simple pass
 functional/strtof pass
 functional/strtol pass
-functional/strtold fail 1
+functional/strtold pass
 functional/swprintf build src/functional/swprintf.c:115:10: error: call to undeclared function 'swprintf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/tgmath build /usr/lib/llvm-21/lib/clang/21/include/tgmath.h:26:10: fatal error: 'complex.h' file not found
 functional/time pass
