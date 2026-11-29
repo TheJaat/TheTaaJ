@@ -37,6 +37,8 @@ A program with a window drew everything itself: counter its two buttons, edit it
 
 **2. Tests that were wrong.** A test's hand-made zlib streams were not what zlib makes: the vectors are now Python's `zlib.compress`, and a dynamic-code block is the repository's own user guide compressed (`image/testdata`). The calculator showed 1/3 with eleven digits, counting the 0 before the point as significant. A click 17 pixels into a field was taken for the right half of a 12-pixel cell. Each now says what the code does.
 
+**3. The boot test's own mistakes, found by running it.** The applications' steps made the edit test longer than its two minutes: the AArch64 boot ended after `calc`, and the time is now four. `keys` types letters and spaces only, so `view pics/pic.jpg` arrived as `view picspicjpg` - the slash and the dot are now typed as keys of their own. And `view` and `fileman` say a path as it was given (`pics`, not `/pics`), which the checks now expect.
+
 ## How I checked it
 
 - **Host**: `image` (21 PNG files of every type, depth, filter and interlacing, decoded exactly; five JPEGs - baseline 4:4:4 and 4:2:0, progressive 4:2:0 and 4:4:4, grey - within a mean of 2 of libjpeg-turbo's pixels; every byte of a PNG and two JPEGs flipped, every length cut, thousands of random streams inflated: errors, never a panic; limits; fitting), `gui` (layout; the field, the list and its scroll bar, the menu, the dialog, the form's focus and events, drawing; the calculator's precedence, errors and numbers), the test pictures made by `sharp` (libvips, libjpeg-turbo) and by a PNG writer of the test's own.
@@ -58,7 +60,7 @@ make edit64-test
 
 | Look for | You should see |
 |---|---|
-| `build/edit64.log` | `[calc] 12+3*4 = 24`, `[view] pic.jpg: 37x29, shown at 37x29`, `[fileman] removed /pics/pic.jpg`, `[display] a window asked for a setting: 15 0` |
+| `build/edit64.log` | `[calc] 12+3*4 = 24`, `[view] pic.jpg: 37x29, shown at 37x29`, `[fileman] removed pics/pic.jpg`, `[display] a window asked for a setting: 15 0` |
 
 By hand: `make run64`, click "TheTaaJ" in the band, choose calc, fileman or settings; `view` a picture copied in with `tfstool put`.
 
