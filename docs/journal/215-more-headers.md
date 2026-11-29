@@ -1,6 +1,6 @@
 # C11 threads, nftw, syslog and ioctl
 
-*Journal entry #NNN · J86's third part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "The missing headers". This part is `threads.h`, `ftw.h`, `syslog.h` and `sys/ioctl.h`. J86 stays open for `complex.h` and `wordexp`.*
+*Journal entry #215 · J86's third part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "The missing headers". This part is `threads.h`, `ftw.h`, `syslog.h` and `sys/ioctl.h`. J86 stays open for `complex.h` and `wordexp`.*
 
 ## What it is
 

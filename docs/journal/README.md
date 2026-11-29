@@ -222,6 +222,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 212 | [Regular expressions and iconv (TheJat-WSL/libc, merged after its night test)](212-regex-iconv.md) | written | `4d5e96e0` |
 | 213 | [Minimise, and a task bar (K40's first part): a minimise box in every title bar, and a button for every window in the band at the top - decided by wm, drawn by display (MaK-WSL/desktop)](213-minimise-task-bar.md) | written | `7d67a11e` (TheKernel `8f4b2bd`) |
 | 214 | [The tests' disk: 8 MiB (TheJat-WSL/libc, merged after its night test)](214-test-disk-8m.md) | written | `ecf51495` (TheKernel `aaf99c9`) |
+| 215 | [C11 threads, nftw, syslog and ioctl (TheJat-WSL/libc, merged after its night test)](215-more-headers.md) | written | `fdbbc289` |
 
 ## How to run what the entries describe
 
