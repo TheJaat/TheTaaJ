@@ -5533,3 +5533,16 @@ Automated: `make fsbench64-test` (part of `make test64`).
 | `make libc-test` | libc's host tests, all passing: only comments changed |
 
 Automated: nothing new; `make libc-test` is part of `make test64`.
+
+---
+
+## 192 · The port contract written down
+
+[The entry](journal/192-port-contract.md)
+
+| Do | You should see |
+|---|---|
+| Read `docs/port-contract.md` | What a CPU's `arch/` must provide and may call, what is per CPU outside it, and a checklist for a new CPU |
+| `grep -rc target_arch kernel/kernel64/src --include=*.rs`, outside `arch/` | The counts in the contract's section 3 (until an item moves one) |
+
+Automated: none; a document.
