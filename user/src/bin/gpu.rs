@@ -221,7 +221,13 @@ fn main() -> i64 {
     let mut told = [0u8; 11 + FramebufferInfo::SIZE];
     told[..11].copy_from_slice(b"framebuffer");
     told[11..].copy_from_slice(&fb.to_bytes());
-    let Ok(copy) = taaj::duplicate(dma, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) else { return 6 };
+    let copy = match taaj::duplicate(dma, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) {
+        Ok(copy) => copy,
+        Err(error) => {
+            println!("[gpu] the screen's memory cannot be given to init: {error:?}");
+            return 6;
+        }
+    };
     if taaj::send(to_init, &told, &[copy]).is_err() {
         println!("[gpu] init would not take the screen");
         return 6;
