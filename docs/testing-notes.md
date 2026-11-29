@@ -5320,3 +5320,19 @@ make gui64-test
 By hand, in `make run64`: drag across text in the terminal, Ctrl+Shift+C; type `echo ` and Ctrl+Shift+V, Enter.
 
 Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 179 · Channels counted while the log is being written
+
+[The entry](journal/179-ps-log-write.md)
+
+```
+make aarch64-keys-test
+```
+
+| Look for | You should see |
+|---|---|
+| its output | nothing about channels - or, now and then, `check-boot: the channels differ by a log write on its way at ...` |
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
