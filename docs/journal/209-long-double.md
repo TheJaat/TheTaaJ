@@ -1,6 +1,6 @@
 # Long doubles to the last bit: decimal strtold and %Lf
 
-*Journal entry #NNN · J33's second half (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "`%a` in printf; long double done properly (`strtold`, `%Lf`)". The hexadecimal half came first. This is the decimal half, so J33 is done.*
+*Journal entry #209 · J33's second half (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "`%a` in printf; long double done properly (`strtold`, `%Lf`)". The hexadecimal half came first. This is the decimal half, so J33 is done.*
 
 ## What was wrong
 
