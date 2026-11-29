@@ -1,6 +1,6 @@
 # Hexadecimal floating point: %a, and 0x1.8p3 read back
 
-*Journal entry #NNN · J33's first half (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "`%a` in printf; long double done properly (`strtold`, `%Lf`)". This is the hexadecimal half, both ways and for long double too. The decimal half - `strtold` of decimal text, `%Lf` - needs big-number arithmetic and is still to do, so J33 stays open.*
+*Journal entry #199 · J33's first half (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "`%a` in printf; long double done properly (`strtold`, `%Lf`)". This is the hexadecimal half, both ways and for long double too. The decimal half - `strtold` of decimal text, `%Lf` - needs big-number arithmetic and is still to do, so J33 stays open.*
 
 ## Why hex floats
 
@@ -41,6 +41,10 @@ libc-test:
 - **`make conformance64-test` and `make aarch64-conformance-test`:** the table above, nothing worse. The baselines are updated.
 - **`boot64-test` and `aarch64-keys-test`:** the C programs' printf.
 - The full `make test64` is for the night.
+
+## Found by the night test: tcc has no 128-bit integers
+
+The TCC and libmake tests build the C library with tcc on TheTaaJ, and tcc has no `unsigned __int128`: `format.c: error: ',' expected (got 'fraction')`. `libc/c/u128.h` is a 128-bit number that is the compiler's own where there is one and two 64-bit halves where there isn't, with the operations used here (shifts, or, comparison, increment, bit tests, the highest bit). format.c and float.c use it. `make libc-test` builds format.c both ways and holds both to the host's printf. (The same u128.h as the tcc-int128 branch, which needed it later in the queue.)
 
 ## Testing note
 
