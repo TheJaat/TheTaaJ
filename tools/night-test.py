@@ -124,8 +124,29 @@ KERNEL = os.path.join(TREE, "kernel")
 LLVM = os.path.join(HOME, "opt/llvm-18.1.3/env.sh")
 
 
+# What git says when the network, not the request, failed: GitHub's name
+# not found, a connection that timed out or was dropped. (A push refused
+# because the branch moved says none of these.)
+NETWORK_FAILED = re.compile(r"Could not resolve hostname|Temporary failure in name resolution|"
+                            r"Connection timed out|Connection reset|Connection refused|"
+                            r"Network is unreachable|Connection closed by remote host|"
+                            r"Could not resolve host|The remote end hung up unexpectedly")
+NETWORK_TRIES, NETWORK_WAIT = 10, 60  # ten minutes before a network failure ends the night
+
+
 def run(*command, cwd=TREE, check=True):
     done = subprocess.run(list(command), cwd=cwd, capture_output=True, text=True)
+    # git's calls to GitHub, tried again while the network is down
+    # (2026-11-29: a minute without DNS, in push's ls-remote, ended the
+    # night after a branch had passed).
+    tries = 1
+    while (done.returncode != 0 and command[0] == "git" and len(command) > 1
+           and command[1] in ("fetch", "ls-remote", "push", "pull")
+           and NETWORK_FAILED.search(done.stderr) and tries < NETWORK_TRIES):
+        print(f"night-test: git {command[1]}: the network failed ({done.stderr.strip().splitlines()[0][:120]}) - again in {NETWORK_WAIT} s", flush=True)
+        time.sleep(NETWORK_WAIT)
+        done = subprocess.run(list(command), cwd=cwd, capture_output=True, text=True)
+        tries += 1
     if check and done.returncode != 0:
         raise RuntimeError(f"{' '.join(command)}: {done.stderr.strip()[:300]}")
     return done
@@ -742,4 +763,7 @@ def main():
     print(f"\nnight-test: the report is {report}")
 
 
-main()
+# Only when run: loading this file (to test a function of it) starts no
+# night (2026-11-29: a test of run() did, beside the real one).
+if __name__ == "__main__":
+    main()
