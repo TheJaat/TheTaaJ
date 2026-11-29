@@ -29,7 +29,7 @@ With one terminal, a program in the foreground has the keyboard until it ends; `
 
 - **Host**: `gui` (an extra terminal's cells are the first one's, 64x20 of them, 780x412 pixels).
 - `gui64-test`, first: bug 2. Then bug 1. Then passed: `[term] another terminal 64x20, in window 3`, `[shell] ready in another terminal (process 52)`, `echo two` run by 52 (the first shell is 47), `exit`, window 3 closed, the focus back on window 1, `echo three` run by 47.
-- `make test64`: RESULT.
+- `make test64`, with main (to entry 203) merged in: passed whole, every part (52 min).
 
 ## What is still missing
 
