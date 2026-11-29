@@ -112,18 +112,24 @@ impl Sha256 {
         self.pending.feed(data, |block| compress256(state, block));
     }
 
-    pub fn finish(mut self) -> [u8; 32] {
+    pub fn finish(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        self.finish_to(&mut out);
+        out
+    }
+
+    /// The digest into `out`; the state, which holds it too, is wiped
+    /// when `self` goes (Drop).
+    pub fn finish_to(mut self, out: &mut [u8; 32]) {
         let bits = self.length.wrapping_mul(8);
         self.update(&[0x80]);
         while self.pending.filled != 56 {
             self.update(&[0]);
         }
         self.update(&bits.to_be_bytes());
-        let mut out = [0u8; 32];
         for (bytes, word) in out.chunks_exact_mut(4).zip(self.state) {
             bytes.copy_from_slice(&word.to_be_bytes());
         }
-        out
     }
 }
 
@@ -184,18 +190,23 @@ impl Sha512 {
         self.pending.feed(data, |block| compress512(state, block));
     }
 
-    pub fn finish(mut self) -> [u8; 64] {
+    pub fn finish(self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        self.finish_to(&mut out);
+        out
+    }
+
+    /// The digest into `out`; the state is wiped when `self` goes.
+    pub fn finish_to(mut self, out: &mut [u8; 64]) {
         let bits = self.length.wrapping_mul(8);
         self.update(&[0x80]);
         while self.pending.filled != 112 {
             self.update(&[0]);
         }
         self.update(&bits.to_be_bytes());
-        let mut out = [0u8; 64];
         for (bytes, word) in out.chunks_exact_mut(8).zip(self.state) {
             bytes.copy_from_slice(&word.to_be_bytes());
         }
-        out
     }
 }
 
@@ -241,8 +252,10 @@ impl Hash for Sha256 {
         Sha256::update(self, data);
     }
     fn finish_into(self, out: &mut [u8]) {
-        let digest = self.finish();
+        let mut digest = [0u8; 32];
+        self.finish_to(&mut digest);
         out.copy_from_slice(&digest[..out.len()]);
+        crate::ct::wipe(&mut digest);
     }
 }
 
@@ -256,7 +269,25 @@ impl Hash for Sha512 {
         Sha512::update(self, data);
     }
     fn finish_into(self, out: &mut [u8]) {
-        let digest = self.finish();
+        let mut digest = [0u8; 64];
+        self.finish_to(&mut digest);
         out.copy_from_slice(&digest[..out.len()]);
+        crate::ct::wipe(&mut digest);
+    }
+}
+
+/// A hash's state is what was hashed, folded: of a key, the key's
+/// secret. Wiped when it goes (K179).
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        crate::ct::wipe_value(&mut self.state, [0; 8]);
+        crate::ct::wipe(&mut self.pending.block);
+    }
+}
+
+impl Drop for Sha512 {
+    fn drop(&mut self) {
+        crate::ct::wipe_value(&mut self.state, [0; 8]);
+        crate::ct::wipe(&mut self.pending.block);
     }
 }

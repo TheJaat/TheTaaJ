@@ -14,9 +14,15 @@ pub fn equal(a: &[u8], b: &[u8]) -> bool {
     core::hint::black_box(difference) == 0
 }
 
-/// All ones if `bit` is 1, all zeros if 0.
+/// All ones if `bit` is 1, all zeros if 0 - a mask the optimizer
+/// cannot see through. Hiding only `bit` is not enough: from `bit & 1`
+/// LLVM still knows the mask is 0 or all ones, turns `mask & x` back into
+/// a choice, and the x86 backend makes the choice a branch - on the
+/// secret bit. K179 found exactly that in the X25519 ladder and Ed25519's
+/// scalar multiplication (`test ..., 1; jne`), and dudect saw it in the
+/// time. So the mask itself goes through black_box.
 pub(crate) fn mask64(bit: u64) -> u64 {
-    0u64.wrapping_sub(core::hint::black_box(bit) & 1)
+    core::hint::black_box(0u64.wrapping_sub(bit & 1))
 }
 
 /// Zeros over `secret`, in writes the compiler may not leave out as
@@ -27,6 +33,33 @@ pub fn wipe(secret: &mut [u8]) {
         // SAFETY: `byte` is a valid, aligned, exclusive reference.
         unsafe { core::ptr::write_volatile(byte, 0) };
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// The same, for words (key schedules and states kept as numbers).
+#[allow(unsafe_code)]
+pub fn wipe_words(secret: &mut [u64]) {
+    for word in secret.iter_mut() {
+        // SAFETY: `word` is a valid, aligned, exclusive reference.
+        unsafe { core::ptr::write_volatile(word, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// The same, for a 128-bit value (GHASH's H and Y).
+#[allow(unsafe_code)]
+pub fn wipe_u128(secret: &mut u128) {
+    // SAFETY: `secret` is a valid, aligned, exclusive reference.
+    unsafe { core::ptr::write_volatile(secret, 0) };
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Any value overwritten with `zero` the same way: arrays of words,
+/// states. (`zero` is passed: big arrays have no Default.)
+#[allow(unsafe_code)]
+pub fn wipe_value<T>(secret: &mut T, zero: T) {
+    // SAFETY: `secret` is a valid, aligned, exclusive reference.
+    unsafe { core::ptr::write_volatile(secret, zero) };
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 

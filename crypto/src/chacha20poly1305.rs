@@ -11,9 +11,13 @@ use crate::poly1305::Poly1305;
 use crate::{chacha20, Error};
 
 fn tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let block = chacha20::block(key, nonce, 0);
+    // The one-time key: the first half of ChaCha20's block 0. The whole
+    // block is wiped, not only the copy (K179 found it left behind).
+    let mut block = [0u8; 64];
+    chacha20::block_into(key, nonce, 0, &mut block);
     let mut one_time = [0u8; 32];
     one_time.copy_from_slice(&block[..32]);
+    crate::ct::wipe(&mut block);
     let mut mac = Poly1305::new(&one_time);
     crate::ct::wipe(&mut one_time);
     let zeros = [0u8; 16];

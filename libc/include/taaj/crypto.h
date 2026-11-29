@@ -6,7 +6,7 @@
  *
  * Not yet for real secrets: until it has passed the differential tests
  * and the checks of constant time (K178, K179), secrets that matter use
- * the audited library (K177). */
+ * the audited libraries (K177), the taaj_audited_ names below. */
 #ifndef _TAAJ_CRYPTO_H
 #define _TAAJ_CRYPTO_H
 
@@ -54,6 +54,33 @@ int taaj_ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32
 /* Passwords (RFC 9106): Argon2id, a tag of at least 4 bytes, a salt of at
  * least 8, at least 8 KiB of memory per lane. */
 int taaj_argon2id(uint8_t *out, size_t out_length, const uint8_t *password, size_t password_length, const uint8_t *salt, size_t salt_length, uint32_t passes, uint32_t memory_kib, uint32_t lanes);
+
+/* The same, from the audited libraries beside ours (K177): Monocypher
+ * 4.0.3 (BLAKE2b, SHA-512 and its HMAC and HKDF, ChaCha20-Poly1305,
+ * X25519, Ed25519, Argon2id) and BearSSL 0.6 (SHA-256 and its HMAC and
+ * HKDF, AES-GCM), in ports/. Each refuses what ours refuses, and
+ * taaj_audited_blake2s always fails: neither library has BLAKE2s. One
+ * known difference: taaj_audited_ed25519_verify accepts an R that
+ * encodes x = 0 with the sign bit set, which ours refuses. Until K180,
+ * secrets that matter use these. */
+void taaj_audited_sha256(const uint8_t *data, size_t length, uint8_t out[32]);
+void taaj_audited_sha512(const uint8_t *data, size_t length, uint8_t out[64]);
+int taaj_audited_blake2b(uint8_t *out, size_t out_length, const uint8_t *key, size_t key_length, const uint8_t *data, size_t length);
+int taaj_audited_blake2s(uint8_t *out, size_t out_length, const uint8_t *key, size_t key_length, const uint8_t *data, size_t length);
+void taaj_audited_hmac_sha256(const uint8_t *key, size_t key_length, const uint8_t *data, size_t length, uint8_t out[32]);
+void taaj_audited_hmac_sha512(const uint8_t *key, size_t key_length, const uint8_t *data, size_t length, uint8_t out[64]);
+int taaj_audited_hkdf_sha256(uint8_t *out, size_t out_length, const uint8_t *salt, size_t salt_length, const uint8_t *ikm, size_t ikm_length, const uint8_t *info, size_t info_length);
+int taaj_audited_hkdf_sha512(uint8_t *out, size_t out_length, const uint8_t *salt, size_t salt_length, const uint8_t *ikm, size_t ikm_length, const uint8_t *info, size_t info_length);
+void taaj_audited_chacha20poly1305_seal(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad, size_t aad_length, uint8_t *data, size_t length, uint8_t tag[16]);
+int taaj_audited_chacha20poly1305_open(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad, size_t aad_length, uint8_t *data, size_t length, const uint8_t tag[16]);
+int taaj_audited_aes_gcm_seal(const uint8_t *key, size_t key_length, const uint8_t *nonce, size_t nonce_length, const uint8_t *aad, size_t aad_length, uint8_t *data, size_t length, uint8_t tag[16]);
+int taaj_audited_aes_gcm_open(const uint8_t *key, size_t key_length, const uint8_t *nonce, size_t nonce_length, const uint8_t *aad, size_t aad_length, uint8_t *data, size_t length, const uint8_t tag[16]);
+void taaj_audited_x25519_public(uint8_t public_key[32], const uint8_t secret[32]);
+int taaj_audited_x25519(uint8_t shared[32], const uint8_t secret[32], const uint8_t their_public[32]);
+void taaj_audited_ed25519_public(uint8_t public_key[32], const uint8_t seed[32]);
+void taaj_audited_ed25519_sign(uint8_t signature[64], const uint8_t seed[32], const uint8_t *message, size_t length);
+int taaj_audited_ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32], const uint8_t *message, size_t length);
+int taaj_audited_argon2id(uint8_t *out, size_t out_length, const uint8_t *password, size_t password_length, const uint8_t *salt, size_t salt_length, uint32_t passes, uint32_t memory_kib, uint32_t lanes);
 
 /* Comparing secrets in a time that does not depend on where they differ
  * (1 if equal), and wiping them so the compiler cannot skip it. */

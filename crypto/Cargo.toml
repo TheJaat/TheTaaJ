@@ -9,5 +9,13 @@ publish = false
 # The C names (taaj_sha256 and the rest, include/taaj/crypto.h), for
 # libc to export.
 c = []
+# Monocypher and BearSSL beside ours (K177, ports/): `crypto::Audited`.
+# build.rs compiles them; it needs clang (or $CC) and llvm-ar (or ar).
+audited = []
 
 [dependencies]
+
+# The timing check (K179) compares both suites.
+[[example]]
+name = "constant_time"
+required-features = ["audited"]

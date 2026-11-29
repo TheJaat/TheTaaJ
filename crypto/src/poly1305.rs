@@ -147,6 +147,18 @@ impl Poly1305 {
     }
 }
 
+/// The state holds the key (r, s, the pad) and what was hashed: wiped
+/// when it goes, `finish` included (K179).
+impl Drop for Poly1305 {
+    fn drop(&mut self) {
+        crate::ct::wipe_words(&mut self.r);
+        crate::ct::wipe_words(&mut self.s);
+        crate::ct::wipe_words(&mut self.h);
+        crate::ct::wipe_words(&mut self.pad);
+        crate::ct::wipe(&mut self.block);
+    }
+}
+
 /// The tag of `data` under the one-time `key`.
 pub fn poly1305(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
     let mut mac = Poly1305::new(key);

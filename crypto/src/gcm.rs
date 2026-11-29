@@ -46,6 +46,21 @@ impl Ghash {
     }
 }
 
+/// H is the key's own, and Y (GHASH's running value) depends on it:
+/// both wiped when they go (K179 found H left behind).
+impl Drop for Ghash {
+    fn drop(&mut self) {
+        crate::ct::wipe_u128(&mut self.h);
+        crate::ct::wipe_u128(&mut self.y);
+    }
+}
+
+impl Drop for AesGcm {
+    fn drop(&mut self) {
+        crate::ct::wipe_u128(&mut self.h);
+    }
+}
+
 /// AES-GCM with one key.
 pub struct AesGcm {
     aes: Aes,
@@ -58,7 +73,9 @@ impl AesGcm {
         let aes = Aes::new(key)?;
         let mut zero = [0u8; 16];
         aes.encrypt(&mut zero);
-        Ok(AesGcm { aes, h: u128::from_be_bytes(zero) })
+        let h = u128::from_be_bytes(zero);
+        crate::ct::wipe(&mut zero);
+        Ok(AesGcm { aes, h })
     }
 
     /// The first counter block, J0.

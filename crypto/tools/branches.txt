@@ -1,0 +1,31 @@
+# branches.py's reviewed counts: TARGET COUNT FUNCTION. Each function's
+# conditional branches were read and are on lengths, loop counters or
+# public values. Change only after reading the new ones.
+aarch64-unknown-none-softfloat 4 Aes::encrypt
+aarch64-unknown-none-softfloat 10 Aes::new
+aarch64-unknown-none-softfloat 17 AesGcm::ctr
+aarch64-unknown-none-softfloat 8 AesGcm::tag
+aarch64-unknown-none-softfloat 2 Fe::pow
+aarch64-unknown-none-softfloat 3 Fe::to_bytes
+aarch64-unknown-none-softfloat 3 Poly1305::finish
+aarch64-unknown-none-softfloat 5 Poly1305::update
+aarch64-unknown-none-softfloat 4 argon2::compress
+aarch64-unknown-none-softfloat 1 chacha20::block_into
+aarch64-unknown-none-softfloat 6 ct::equal
+aarch64-unknown-none-softfloat 1 ed25519 Point::multiply
+aarch64-unknown-none-softfloat 2 scalar25519::reduce
+aarch64-unknown-none-softfloat 1 x25519::x25519
+x86_64-unknown-none 4 Aes::encrypt
+x86_64-unknown-none 12 Aes::new
+x86_64-unknown-none 17 AesGcm::ctr
+x86_64-unknown-none 8 AesGcm::tag
+x86_64-unknown-none 2 Fe::pow
+x86_64-unknown-none 3 Fe::to_bytes
+x86_64-unknown-none 3 Poly1305::finish
+x86_64-unknown-none 6 Poly1305::update
+x86_64-unknown-none 4 argon2::compress
+x86_64-unknown-none 1 chacha20::block_into
+x86_64-unknown-none 6 ct::equal
+x86_64-unknown-none 1 ed25519 Point::multiply
+x86_64-unknown-none 2 scalar25519::reduce
+x86_64-unknown-none 1 x25519::x25519

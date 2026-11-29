@@ -1,0 +1,15 @@
+libc-test (https://wiki.musl-libc.org/libc-test), the musl project's
+test suite for C libraries, by Szabolcs Nagy and its AUTHORS, under the
+MIT licence (COPYRIGHT). Copied unchanged from commit
+63e36e934e8f2bedf645303a90b64098e2af6c8f (2026-11-01), cloned from the
+mirror the musl wiki lists, https://repo.or.cz/libc-test.git
+(git.musl-libc.org answered 502 that day).
+
+Copied: src/ (api, common, functional, math, musl, regression), the
+Makefile and config.mak.def (for reference: TheTaaJ does not use them),
+README, AUTHORS, COPYRIGHT. Not copied: .git.
+
+TheTaaJ builds and runs it with tools/conformance.py and ctrun (J89):
+each test as a static program for TheTaaJ, run on TheTaaJ, its result
+kept. src/common/runtest.c, the suite's own runner, is not used: it
+forks, and TheTaaJ starts programs with posix_spawn.
