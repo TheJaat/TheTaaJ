@@ -119,14 +119,14 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | E: LLVM 23 - **paused**: a work-in-progress commit on `llvm-23` in TheTaaJ and TheKernel, to be finished later (what is left is in its commit message) | `llvm-23` |
-| TheJat-VM is unavailable (2026-11-28): its lanes run from TheJat-WSL. TheJat-WSL/files: J55 `/bin` on `j55-bin` (the day's queue merged in, quick checks passed; test64 at night); then J66 `/proc` on `j66-proc` (from `j55-bin`; taken over as work in progress and finished, quick checks passed; test64 at night); then K176, the crypto library (TheJat-WSL/crypto), on `k176-crypto` (from `j66-proc`; quick checks passed; test64 at night); then J70, the file-system benchmark (TheJat-WSL/taajfs), on `j70-fsbench` (from `k176-crypto`; quick checks passed; test64 at night); then J81, libc's overview (TheJat-WSL/libc), on `j81-libc-overview` (from `j70-fsbench`; comments only); then K160, the port contract (TheJat-WSL/arch), on `k160-port-contract` (from `j81-libc-overview`; documents only); then K177, the audited libraries (TheJat-WSL/crypto), on `k177-audited` (from `k160-port-contract`; quick checks passed; test64 at night); then K178, the differential tests (TheJat-WSL/crypto), on `k178-differential` (from `k177-audited`; host tests); then K179, constant time and wiping (TheJat-WSL/crypto), on `k179-constant-time` (from `k178-differential`; quick checks passed; test64 at night); then J89, libc-test (TheJat-WSL/libc), on `j89-conformance` (from `k179-constant-time`; both CPUs run; test64 at night); then J104, `<fenv.h>` (TheJat-WSL/libc), on `jx-fenv` (from `j89-conformance`; libc-test 28.4% and 39.9%) | `j55-bin`, `j66-proc`, `k176-crypto`, `j70-fsbench`, `j81-libc-overview`, `k160-port-contract`, `k177-audited`, `k178-differential`, `k179-constant-time`, `j89-conformance`, `jx-fenv` |
+| TheJat-VM is unavailable (2026-11-28): its lanes run from TheJat-WSL. All it had queued is merged (the nights of 2026-11-28 and 29). TheJat-WSL/taajfs: J71, group commits, on `j71-group-commits` (quick checks passed; test64 at night) | `j71-group-commits` |
 
 ### Now: MaK-WSL
 
 | Step | Branch |
 |---|---|
 | MaK-WSL/sched: K101, K194, K195 next; K192's findings merged (entry 181), its fix after K101 | |
-| MaK-WSL/desktop: K40's second part (resize by a window's corner: counter and the terminals draw at the new size); minimise and the task bar merged (entry 213) | `k40-resize` |
+| MaK-WSL/desktop: group C of the day's list - K119 (the panel), K126 (notifications), K125 and K127's first parts (the trusted path, the lock; keys, high contrast, zoom) - stacked on B (`text-editor`) and A (`input-screen`), both tested | `desktop-shell` |
 
 ### Now: TheJat-WSL
 

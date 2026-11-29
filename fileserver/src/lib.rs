@@ -460,6 +460,20 @@ pub trait Store {
     /// a directory that exists, and not be inside `from`. All of it
     /// happens or none of it.
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status>;
+    /// From now until `commit_held`, the changes requests make may wait
+    /// and go to the disk together (J71, group commits): the request
+    /// loop holds while it answers the requests already waiting, and
+    /// sends their answers only after `commit_held`. Each request still
+    /// succeeds or fails alone, and a request reads what the ones before
+    /// it changed. A store with nothing to commit (memory, /dev, /proc)
+    /// has nothing to hold.
+    fn hold(&mut self) {}
+    /// Puts on the disk what was changed since `hold`. Err if it could
+    /// not: then none of it is there, though each request that made a
+    /// change had succeeded - every answer held must say so instead.
+    fn commit_held(&mut self) -> Result<(), Status> {
+        Ok(())
+    }
 }
 
 /// Answers one request message: writes the reply into `reply` and

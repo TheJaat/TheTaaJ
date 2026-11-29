@@ -76,20 +76,28 @@ pub const MAX_ROWS: usize = 120;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Damage {
     /// One cell now holds `character`.
-    Cell { column: usize, row: usize, character: u8 },
+    Cell { column: usize, row: usize, character: char },
     /// Everything moved (a scroll) or went (a clear): redraw it all.
     Scrolled,
 }
 
+/// A blank cell.
+const BLANK: u32 = b' ' as u32;
+
 #[repr(C)]
 pub struct Grid {
-    cells: [[u8; MAX_COLUMNS]; MAX_ROWS],
+    /// Each cell a character (K43), as its number: a plain integer, so
+    /// whatever bytes a grid found in memory holds are a value - whether
+    /// a character is `at`'s question.
+    cells: [[u32; MAX_COLUMNS]; MAX_ROWS],
     columns: usize,
     rows: usize,
     column: usize,
     row: usize,
-    /// Inside a UTF-8 sequence: its remaining continuation bytes.
+    /// Inside a UTF-8 sequence: its remaining continuation bytes, and
+    /// the character's bits so far.
     continuation: u8,
+    partial: u32,
 }
 
 impl Grid {
@@ -97,7 +105,7 @@ impl Grid {
     pub const fn new(columns: usize, rows: usize) -> Grid {
         let columns = if columns > MAX_COLUMNS { MAX_COLUMNS } else if columns == 0 { 1 } else { columns };
         let rows = if rows > MAX_ROWS { MAX_ROWS } else if rows == 0 { 1 } else { rows };
-        Grid { cells: [[b' '; MAX_COLUMNS]; MAX_ROWS], columns, rows, column: 0, row: 0, continuation: 0 }
+        Grid { cells: [[BLANK; MAX_COLUMNS]; MAX_ROWS], columns, rows, column: 0, row: 0, continuation: 0, partial: 0 }
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -124,8 +132,8 @@ impl Grid {
             && self.continuation <= 3;
         if sound {
             for cell in self.cells.iter_mut().flatten() {
-                if !(0x20..=0x7E).contains(cell) {
-                    *cell = b' ';
+                if char::from_u32(*cell).is_none_or(char::is_control) {
+                    *cell = BLANK;
                 }
             }
         }
@@ -145,18 +153,18 @@ impl Grid {
             let up = self.row + 1 - rows;
             self.cells.copy_within(up..self.rows, 0);
             for row in &mut self.cells[self.rows - up..self.rows] {
-                *row = [b' '; MAX_COLUMNS];
+                *row = [BLANK; MAX_COLUMNS];
             }
             self.row -= up;
         }
         if columns > self.columns {
             for row in &mut self.cells[..rows.max(self.rows)] {
-                row[self.columns..columns].fill(b' ');
+                row[self.columns..columns].fill(BLANK);
             }
         }
         if rows > self.rows {
             for row in &mut self.cells[self.rows..rows] {
-                *row = [b' '; MAX_COLUMNS];
+                *row = [BLANK; MAX_COLUMNS];
             }
         }
         self.column = self.column.min(columns);
@@ -165,33 +173,44 @@ impl Grid {
 
     /// How many rows hold any text.
     pub fn rows_used(&self) -> usize {
-        self.cells[..self.rows].iter().filter(|row| row[..self.columns].iter().any(|&c| c != b' ')).count()
+        self.cells[..self.rows].iter().filter(|row| row[..self.columns].iter().any(|&c| c != BLANK)).count()
     }
 
     pub fn cursor(&self) -> (usize, usize) {
         (self.column, self.row)
     }
 
-    pub fn at(&self, column: usize, row: usize) -> u8 {
-        self.cells[row][column]
+    pub fn at(&self, column: usize, row: usize) -> char {
+        char::from_u32(self.cells[row][column]).unwrap_or(' ')
     }
 
     /// One byte of a terminal stream.
     pub fn write(&mut self, byte: u8, damage: &mut impl FnMut(Damage)) {
-        // UTF-8: the font has ASCII only, so a multi-byte character is
-        // one '?' - shown for its first byte, its continuations skipped.
-        if self.continuation > 0 && byte & 0xC0 == 0x80 {
-            self.continuation -= 1;
-            return;
+        // UTF-8 (K43): a character's bits gathered from its bytes, put in
+        // one cell when the last arrives. Cut short - a byte that is not
+        // a continuation where one was due - it is one U+FFFD, and the
+        // byte is taken afresh.
+        if self.continuation > 0 {
+            if byte & 0xC0 == 0x80 {
+                self.partial = (self.partial << 6) | u32::from(byte & 0x3F);
+                self.continuation -= 1;
+                if self.continuation == 0 {
+                    // Overlong forms and surrogates are not characters.
+                    let c = char::from_u32(self.partial).filter(|_| self.partial >= 0x80).unwrap_or('\u{FFFD}');
+                    self.put(c, damage);
+                }
+                return;
+            }
+            self.continuation = 0;
+            self.put('\u{FFFD}', damage);
         }
-        self.continuation = 0;
         match byte {
             b'\n' => self.newline(damage),
             b'\r' => self.column = 0,
             0x0C => {
                 // Form feed: a new page - clear, cursor home.
                 for row in &mut self.cells[..self.rows] {
-                    *row = [b' '; MAX_COLUMNS];
+                    *row = [BLANK; MAX_COLUMNS];
                 }
                 (self.column, self.row) = (0, 0);
                 damage(Damage::Scrolled);
@@ -200,15 +219,21 @@ impl Grid {
             b'\t' => {
                 let stop = ((self.column / 8 + 1) * 8).min(self.columns);
                 while self.column < stop {
-                    self.put(b' ', damage);
+                    self.put(' ', damage);
                 }
             }
             0x00..=0x1F | 0x7F => {} // other control codes: ignored
-            0xC0..=0xF7 => {
-                self.continuation = if byte >= 0xF0 { 3 } else if byte >= 0xE0 { 2 } else { 1 };
-                self.put(b'?', damage);
+            0xC2..=0xF4 => {
+                (self.continuation, self.partial) = match byte {
+                    0xC2..=0xDF => (1, u32::from(byte & 0x1F)),
+                    0xE0..=0xEF => (2, u32::from(byte & 0x0F)),
+                    _ => (3, u32::from(byte & 0x07)),
+                };
             }
-            _ => self.put(byte, damage),
+            0x20..=0x7E => self.put(char::from(byte), damage),
+            // A continuation with nothing before it, or a byte UTF-8
+            // never has.
+            _ => self.put('\u{FFFD}', damage),
         }
     }
 
@@ -218,11 +243,11 @@ impl Grid {
         }
     }
 
-    fn put(&mut self, c: u8, damage: &mut impl FnMut(Damage)) {
+    fn put(&mut self, c: char, damage: &mut impl FnMut(Damage)) {
         if self.column == self.columns {
             self.newline(damage); // wrap
         }
-        self.cells[self.row][self.column] = c;
+        self.cells[self.row][self.column] = c as u32;
         damage(Damage::Cell { column: self.column, row: self.row, character: c });
         self.column += 1;
     }
@@ -235,7 +260,7 @@ impl Grid {
         }
         // At the bottom: everything up one line, a blank line below.
         self.cells.copy_within(1..self.rows, 0);
-        self.cells[self.rows - 1] = [b' '; MAX_COLUMNS];
+        self.cells[self.rows - 1] = [BLANK; MAX_COLUMNS];
         damage(Damage::Scrolled);
     }
 }
@@ -246,7 +271,7 @@ mod tests {
 
     fn row_text(g: &Grid, row: usize) -> String {
         let (columns, _) = g.size();
-        (0..columns).map(|c| g.at(c, row) as char).collect::<String>().trim_end().to_string()
+        (0..columns).map(|c| g.at(c, row)).collect::<String>().trim_end().to_string()
     }
 
     #[test]
@@ -338,9 +363,13 @@ mod tests {
         write(&mut g, "abc");
         g.cells[0][1] = 0;
         g.cells[3][19] = 0x90;
+        g.cells[3][18] = 0xD800; // a surrogate: no character
+        g.cells[3][17] = 0x11_0000; // past Unicode
+        g.cells[3][16] = 'Ж' as u32;
         assert!(g.adopt(20, 4));
         assert_eq!(row_text(&g, 0), "a c");
-        assert_eq!(g.at(19, 3), b' ');
+        assert_eq!(g.at(19, 3), ' ');
+        assert_eq!((g.at(18, 3), g.at(17, 3), g.at(16, 3)), (' ', ' ', 'Ж'));
     }
 
     fn write(g: &mut Grid, s: &str) -> Vec<Damage> {
@@ -375,8 +404,8 @@ mod tests {
         assert_eq!(
             damage,
             vec![
-                Damage::Cell { column: 0, row: 0, character: b'a' },
-                Damage::Cell { column: 1, row: 0, character: b'b' }
+                Damage::Cell { column: 0, row: 0, character: 'a' },
+                Damage::Cell { column: 1, row: 0, character: 'b' }
             ]
         );
         write(&mut g, "cdefg");
@@ -419,10 +448,17 @@ mod tests {
     fn tabs_and_unicode_and_control_codes() {
         let mut g = Grid::new(20, 2);
         write(&mut g, "a\tb");
-        assert_eq!(g.at(8, 0), b'b');
+        assert_eq!(g.at(8, 0), 'b');
         let mut g = Grid::new(20, 2);
-        write(&mut g, "é€😀!\x07\x1b");
-        assert_eq!(row_text(&g, 0), "???!", "one ? per character; bell and escape ignored");
+        let damage = write(&mut g, "é€😀!\x07\x1b");
+        assert_eq!(row_text(&g, 0), "é€😀!", "a cell each; bell and escape ignored");
+        assert_eq!(damage[1], Damage::Cell { column: 1, row: 0, character: '€' }, "drawn when whole");
+        // Broken: cut short, a lone continuation, an overlong form, a
+        // surrogate, a byte UTF-8 never has - each one U+FFFD, and the
+        // byte that cut a character short taken afresh.
+        let mut g = Grid::new(20, 2);
+        g.write_all(b"\xE2\x82a\x80\xC0\xAF\xED\xA0\x80\xFFz", &mut |_| {});
+        assert_eq!(row_text(&g, 0), "\u{FFFD}a\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}z");
     }
 
     #[test]

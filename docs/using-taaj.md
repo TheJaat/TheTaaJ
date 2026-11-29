@@ -20,6 +20,7 @@ builds everything and boots TheTaaJ in QEMU from BIOS, on four CPUs with 512 MiB
 | `make run64 RUN_DISK_BUS=nvme` (or `sata`, `usb`) | The disk on an NVMe drive, a SATA controller or a USB stick, each with its own driver |
 | `make run64 RUN_NIC=e1000` | An Intel network card instead of the virtio one |
 | `make run64 RUN_USB=yes` | A USB keyboard and mouse too (click in QEMU's window to give it the mouse) |
+| `make run64 RUN_SCREEN=2560x1600` | A screen of another size: TheTaaJ takes the screen's own size, and draws everything twice as big on one of 2560x1440 or more |
 
 To stop it from inside: `poweroff` (or `reboot`). The services are stopped first, so the disk is left in order.
 
@@ -101,7 +102,21 @@ A program you start by name can open **no files at all**: it gets its arguments,
 
 ## Windows
 
-`counter &` opens a window beside the terminal, with the keyboard's focus. Click `+1`, or type `+` while it has the focus; click the terminal to give the focus back to it. Drag a window by its title bar; close it with the box at its right end, or put it away with the box beside that. The band at the top has a button for every window: click one to bring its window to the front, or back if it was put away; click the front window's button to put it away. Drag a window's bottom-right corner to make it bigger or smaller: it takes its new size when you let go (a terminal then has more or fewer rows and columns; `stty size` says how many). Every window is an ordinary program that draws into memory it shares with the display.
+`counter &` opens a window beside the terminal, with the keyboard's focus. Click `+1`, or type `+` while it has the focus; click the terminal to give the focus back to it. Drag a window by its title bar; close it with the box at its right end, or put it away with the box beside that. The band at the top has a button for every window: click one to bring its window to the front, or back if it was put away; click the front window's button to put it away. Drag a window's bottom-right corner to make it bigger or smaller: it takes its new size when you let go (a terminal then has more or fewer rows and columns; `stty size` says how many). Every window is an ordinary program that draws into memory it shares with the display. A mouse moved fast goes further than one moved slowly: `display accel 0` (one pixel a count) to `3` (the fastest).
+
+Text is UTF-8 everywhere: the terminal and the editor show accented letters, Greek, Cyrillic, Hebrew, box drawing and many symbols, from the DejaVu fonts TheTaaJ carries. A character no font has (Chinese, for now) shows as an empty box.
+
+**The panel**, the band at the top: click the system's name for a menu of programs to start (a terminal, counter); the task bar beside it, a button for every window; the clock (UTC) at the right end. No window covers it. The box between a window's minimise and close boxes **maximises** it - again puts it back.
+
+| Keys | What they do |
+|---|---|
+| Alt+Tab | The next window, on top, with the keys (brought back if put away) |
+| Alt+F4, Alt+F9, Alt+F10 | Close, put away, maximise the window with the keys |
+| Ctrl+Escape, then 1 to 9 | The menu, and a program from it; Escape closes it |
+| **Ctrl+Alt+Delete** | The system's own screen - always the system, whatever has the keys: L locks the screen (the first time, choose a passphrase, twice); only the passphrase opens it again |
+| Ctrl+Alt+L | Lock now |
+
+`notify TEXT` shows a notification at the screen's top right for a few seconds. `display contrast on` (or `off`) draws the frames, the panel and the menu in black, white and yellow; `display zoom 2` (or `3`, `1` for none) magnifies the desktop round the pointer.
 
 `terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 
@@ -112,6 +127,12 @@ A program you start by name can open **no files at all**: it gets its arguments,
 | characters, Enter, Tab | Typed at the cursor |
 | Backspace, Delete | Remove before, or under, the cursor |
 | arrows, Home, End, Page Up, Page Down | Move |
+| Shift with a move, or a drag | Select; Ctrl+A selects everything, Escape drops the selection |
+| Ctrl+Shift+C, Ctrl+Shift+X, Ctrl+Shift+V | Copy, cut, paste (between windows too) |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+F, then Ctrl+N | Find (type, then Ctrl+J or Enter), find the next |
+| Ctrl+L | Go to a line |
+| Ctrl+W | Long lines wrapped onto the rows below, or cut at the window's edge |
 | Ctrl+S | Save |
 | Ctrl+Q | Quit (twice, if there are unsaved changes) |
 

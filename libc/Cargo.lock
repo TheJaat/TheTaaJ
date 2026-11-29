@@ -46,6 +46,7 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "ttf",
 ]
 
 [[package]]
@@ -90,6 +91,10 @@ name = "taajfs"
 version = "0.1.0"
 
 [[package]]
+name = "ttf"
+version = "0.1.0"
+
+[[package]]
 name = "usb"
 version = "0.1.0"
 
@@ -101,6 +106,7 @@ dependencies = [
  "acpi",
  "ahci",
  "console",
+ "crypto",
  "e1000",
  "fileserver",
  "gfx",

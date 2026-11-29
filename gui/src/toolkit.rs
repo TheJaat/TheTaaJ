@@ -12,7 +12,7 @@ use crate::desktop::{Window, BORDER, LEFT, TITLE_HEIGHT};
 
 /// The font's size at scale 1: 5 x 8, and a column of space after each
 /// character.
-const GLYPH_WIDTH: u32 = 5;
+pub const GLYPH_WIDTH: u32 = 5;
 const GLYPH_HEIGHT: u32 = 8;
 /// Text in windows is drawn at twice the font's size.
 pub const TEXT_SCALE: u32 = 2;
@@ -70,6 +70,28 @@ impl Theme {
             button_text: p(0xF4, 0xF0, 0xE0),
         }
     }
+
+    /// High contrast (K127): black, white and yellow - every text at
+    /// the most contrast a screen has, the window with the keys in
+    /// yellow, as the band.
+    pub fn high_contrast(format: Format) -> Theme {
+        let p = |r, g, b| format.pixel(r, g, b);
+        let (black, white, yellow) = (p(0, 0, 0), p(0xFF, 0xFF, 0xFF), p(0xFF, 0xFF, 0x00));
+        Theme {
+            border: white,
+            title_focused: yellow,
+            title_unfocused: white,
+            title_text: black,
+            close: p(0xFF, 0x30, 0x30),
+            close_mark: white,
+            panel: black,
+            text: white,
+            button: black,
+            button_pressed: p(0x40, 0x40, 0x40),
+            button_edge: white,
+            button_text: white,
+        }
+    }
 }
 
 /// Draws a window's frame - border, title bar, title, close box - with
@@ -95,6 +117,24 @@ pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, theme: 
     let title = &window.title()[..window.title().len().min(fits)];
     let text_y = bar.y + ((TITLE_HEIGHT - text_height()) / 2) as i32;
     surface.text(bar.x + 6, text_y, title, TEXT_SCALE, theme.title_text);
+    // The maximise box (K119): a square's outline - two-pixel top, as a
+    // window's title bar - or, maximised, two overlapping.
+    if let Some(maximise) = window.maximise_box() {
+        let m = maximise.offset(dx, dy);
+        surface.fill(m, theme.button);
+        let outline = |surface: &mut Surface, r: Rect| {
+            surface.fill(Rect::new(r.x, r.y, r.width, 2), theme.close_mark);
+            surface.fill(Rect::new(r.x, r.y + r.height as i32 - 1, r.width, 1), theme.close_mark);
+            surface.fill(Rect::new(r.x, r.y, 1, r.height), theme.close_mark);
+            surface.fill(Rect::new(r.x + r.width as i32 - 1, r.y, 1, r.height), theme.close_mark);
+        };
+        if window.maximised.is_some() {
+            outline(surface, Rect::new(m.x + 5, m.y + 3, m.width - 8, m.height - 8));
+            outline(surface, Rect::new(m.x + 3, m.y + 5, m.width - 8, m.height - 8));
+        } else {
+            outline(surface, Rect::new(m.x + 3, m.y + 3, m.width - 6, m.height - 6));
+        }
+    }
     // The minimise box (K40): a bar at its foot.
     if let Some(minimise) = window.minimise_box() {
         let minimise = minimise.offset(dx, dy);
@@ -135,8 +175,11 @@ pub fn draw_grip(surface: &mut Surface, window: &Window, theme: &Theme, dx: i32,
 /// the band it sits in is amber; the others in the unfocused title bar's
 /// grey; a minimised one only outlined, on the band. Its title, cut to
 /// fit.
+///
+/// A window asking for attention (K126), not having the focus: a red
+/// stripe along the button's foot.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_task(surface: &mut Surface, rect: Rect, title: &[u8], focused: bool, minimised: bool, theme: &Theme, dx: i32, dy: i32) {
+pub fn draw_task(surface: &mut Surface, rect: Rect, title: &[u8], focused: bool, minimised: bool, attention: bool, theme: &Theme, dx: i32, dy: i32) {
     let rect = rect.offset(dx, dy);
     let (paper, ink) = match (focused, minimised) {
         (_, true) => (theme.title_focused, theme.title_text),
@@ -150,10 +193,38 @@ pub fn draw_task(surface: &mut Surface, rect: Rect, title: &[u8], focused: bool,
         surface.fill(Rect::new(rect.x, rect.y, 1, rect.height), ink);
         surface.fill(Rect::new(rect.x + rect.width as i32 - 1, rect.y, 1, rect.height), ink);
     }
+    if attention && !focused {
+        surface.fill(Rect::new(rect.x, rect.y + rect.height as i32 - 4, rect.width, 4), theme.close);
+    }
     let fits = (rect.width.saturating_sub(12) / ((GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
     let title = &title[..title.len().min(fits)];
     let y = rect.y + (rect.height.saturating_sub(text_height()) / 2) as i32;
     surface.text(rect.x + 6, y, title, TEXT_SCALE, ink);
+}
+
+/// One entry of the panel's menu (K119), at `rect` moved by (dx, dy):
+/// its number - the key that chooses it - and the program's name, amber
+/// on navy, as the window with the keys; a line between entries.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_menu_entry(surface: &mut Surface, rect: Rect, number: usize, name: &[u8], theme: &Theme, dx: i32, dy: i32) {
+    let rect = rect.offset(dx, dy);
+    surface.fill(rect, theme.title_text);
+    surface.fill(Rect::new(rect.x, rect.y + rect.height as i32 - 1, rect.width, 1), theme.title_unfocused);
+    let y = rect.y + (rect.height.saturating_sub(text_height()) / 2) as i32;
+    let digit = [b'1' + (number % 9) as u8];
+    let x = rect.x + 8;
+    let width = surface.text(x, y, &digit, TEXT_SCALE, theme.title_unfocused);
+    let fits = (rect.width.saturating_sub(40) / ((GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
+    surface.text(x + width as i32 + 12, y, &name[..name.len().min(fits)], TEXT_SCALE, theme.title_focused);
+}
+
+/// A notification's box (K126), at `rect` moved by (dx, dy): navy with
+/// an amber edge - its text is the caller's to draw in it (it may be
+/// beyond ASCII: `glyphs`).
+pub fn draw_notice_box(surface: &mut Surface, rect: Rect, theme: &Theme, dx: i32, dy: i32) {
+    let rect = rect.offset(dx, dy);
+    surface.fill(rect, theme.title_focused);
+    surface.fill(Rect::new(rect.x + 2, rect.y + 2, rect.width.saturating_sub(4), rect.height.saturating_sub(4)), theme.title_text);
 }
 
 /// Text in a rectangle: drawn on the panel colour, cut to the rectangle.
@@ -345,19 +416,19 @@ mod tests {
         let t = theme();
         let rect = Rect::new(10, 10, 180, 32);
         // Focused: navy, its title in amber.
-        draw_task(&mut surface, rect, b"terminal", true, false, &t, 0, 0);
+        draw_task(&mut surface, rect, b"terminal", true, false, false, &t, 0, 0);
         assert_eq!(surface.get(185, 12), Some(t.title_text));
         let ink = (10..190).flat_map(|x| (10..42).map(move |y| (x, y)));
         assert!(ink.filter(|&(x, y)| surface.get(x, y) == Some(t.title_focused)).count() > 10);
         // Not focused: grey.
-        draw_task(&mut surface, rect, b"counter", false, false, &t, 0, 0);
+        draw_task(&mut surface, rect, b"counter", false, false, false, &t, 0, 0);
         assert_eq!(surface.get(185, 12), Some(t.title_unfocused));
         // Away: the band's amber, outlined; moved by (dx, dy).
-        draw_task(&mut surface, rect, b"counter", false, true, &t, 200, 40);
+        draw_task(&mut surface, rect, b"counter", false, true, false, &t, 200, 40);
         assert_eq!(surface.get(210, 50), Some(t.title_text));
         assert_eq!(surface.get(385, 52), Some(t.title_focused));
         // A long title is cut to the button.
-        draw_task(&mut surface, Rect::new(0, 60, 40, 32), b"a title far too long", false, false, &t, 0, 0);
+        draw_task(&mut surface, Rect::new(0, 60, 40, 32), b"a title far too long", false, false, false, &t, 0, 0);
         assert_eq!(surface.get(45, 70), Some(0));
     }
 
@@ -427,5 +498,61 @@ mod tests {
         label.draw(&mut surface, b"clicks: 1234567890", &t);
         assert_eq!(surface.get(0, 40), Some(t.panel));
         assert!((30..100).all(|x| (40..60).all(|y| surface.get(x, y) == Some(0))));
+    }
+
+    #[test]
+    fn a_task_asking_for_attention_has_a_red_foot_until_it_has_the_focus() {
+        let mut pixels = vec![0u32; 400 * 100];
+        let mut surface = Surface::new(&mut pixels, 400, 100, 400).unwrap();
+        let t = theme();
+        let rect = Rect::new(10, 10, 180, 32);
+        draw_task(&mut surface, rect, b"counter", false, false, true, &t, 0, 0);
+        assert_eq!(surface.get(100, 40), Some(t.close));
+        assert_eq!(surface.get(100, 38), Some(t.close), "four rows: 38 to 41");
+        // Focused: asked and answered - no stripe.
+        draw_task(&mut surface, rect, b"counter", true, false, true, &t, 0, 0);
+        assert_eq!(surface.get(100, 40), Some(t.title_text));
+    }
+
+    #[test]
+    fn the_maximise_box_is_a_square_and_two_when_maximised() {
+        let mut d = Desktop::new(1024, 768);
+        let (id, _) = d.open(b"counter", 240, 110, true, Some((200, 150))).unwrap();
+        let mut pixels = vec![0u32; 1024 * 768];
+        let mut surface = Surface::new(&mut pixels, 1024, 768, 1024).unwrap();
+        let t = theme();
+        draw_frame(&mut surface, d.window(id).unwrap(), true, &t, 0, 0);
+        // The box at (405, 155): its outline's top-left corner 3 in.
+        assert_eq!(surface.get(408, 158), Some(t.close_mark));
+        assert_eq!(surface.get(411, 162), Some(t.button), "inside the square");
+        d.toggle_maximise(id);
+        let window = *d.window(id).unwrap();
+        draw_frame(&mut surface, &window, true, &t, 0, 0);
+        let m = window.maximise_box().unwrap();
+        assert_eq!(surface.get(m.x + 5, m.y + 3), Some(t.close_mark), "the back square");
+        assert_eq!(surface.get(m.x + 3, m.y + 5), Some(t.close_mark), "the front square");
+        assert_eq!(surface.get(m.x + 3, m.y + 3), Some(t.button));
+    }
+
+    #[test]
+    fn menu_entries_and_notices() {
+        let mut pixels = vec![0u32; 400 * 100];
+        let mut surface = Surface::new(&mut pixels, 400, 100, 400).unwrap();
+        let t = theme();
+        draw_menu_entry(&mut surface, Rect::new(10, 10, 200, 28), 1, b"counter", &t, 0, 0);
+        assert_eq!(surface.get(12, 12), Some(t.title_text));
+        assert_eq!(surface.get(100, 37), Some(t.title_unfocused), "the line under it");
+        let lit = |surface: &Surface, colour: u32| (10..210).flat_map(|x| (10..38).map(move |y| (x, y))).filter(|&(x, y)| surface.get(x, y) == Some(colour)).count();
+        assert!(lit(&surface, t.title_focused) > 20, "the name, in amber");
+        draw_notice_box(&mut surface, Rect::new(220, 10, 170, 40), &t, 0, 0);
+        assert_eq!(surface.get(220, 10), Some(t.title_focused));
+        assert_eq!(surface.get(300, 30), Some(t.title_text));
+    }
+
+    #[test]
+    fn high_contrast_is_black_white_and_yellow() {
+        let t = Theme::high_contrast(Format::XRGB8888);
+        assert_eq!((t.panel, t.text, t.title_focused), (0, 0xFFFFFF, 0xFFFF00));
+        assert_ne!(t.text, t.panel);
     }
 }

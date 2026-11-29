@@ -8,9 +8,16 @@
 //!   Backspace, Delete           remove before / under the cursor
 //!   arrows, Home, End           move
 //!   Page Up, Page Down          move a page, the view with the cursor
+//!   Shift with a move           selects (J49); Ctrl+A selects all
+//!   Ctrl+Shift+C, X, V          copy, cut, paste
+//!   Ctrl+Z, Ctrl+Y              undo, redo
+//!   Ctrl+F, then Ctrl+N         find, find the next
+//!   Ctrl+L                      go to a line
+//!   Ctrl+W                      wrap long lines, or cut them
+//!   Escape                      drop the question, or the selection
 //!   Ctrl+S                      save
 //!   Ctrl+Q                      quit (twice, with unsaved changes)
-//!   a click in the text         puts the cursor there
+//!   a click in the text         puts the cursor there; a drag selects
 //!   the close box               as Ctrl+Q
 //!
 //! The editing is `gui::text`'s; this program reads and writes the
@@ -34,6 +41,7 @@ use core::fmt::Write;
 
 use gfx::Rect;
 use gui::protocol::{Event, TITLE_MAX};
+use gui::glyphs::Glyphs;
 use gui::text::{glyph, Damage, Editor, Outcome, FILE_MAX};
 use gui::toolkit::Theme;
 use taaj::files::{FileError, Files, Kind, Status};
@@ -54,6 +62,8 @@ const WIDTH: u32 = COLUMNS as u32 * CELL_WIDTH + 2 * PAD;
 /// The text's rows and the status line.
 const HEIGHT: u32 = (ROWS as u32 + 1) * CELL_HEIGHT + 2 * PAD;
 const LEFT: u8 = 1;
+/// The Escape key's code (the PC's set 1, as every keyboard's is sent).
+const ESCAPE: u16 = 1;
 
 /// A line for the log.
 macro_rules! log {
@@ -68,6 +78,8 @@ macro_rules! log {
 struct Edit {
     window: Window,
     theme: Theme,
+    /// The TrueType fonts, for characters beyond ASCII (K43).
+    glyphs: Option<Glyphs>,
     editor: Editor,
     files: Files,
     /// The file's name as given, and as a whole path.
@@ -89,15 +101,31 @@ impl Edit {
         let rect = Self::row_rect(row);
         let theme = self.theme;
         let mut glyphs = [0u8; COLUMNS];
+        let mut beyond = [' '; COLUMNS];
         let visible = self.editor.visible(row);
-        for (cell, &c) in glyphs.iter_mut().zip(visible) {
+        for ((cell, other), &c) in glyphs.iter_mut().zip(beyond.iter_mut()).zip(visible) {
             *cell = glyph(c);
+            if Glyphs::wanted(c) && !c.is_control() {
+                *other = c;
+            }
         }
         let count = visible.len();
         let (cursor_column, cursor_row) = self.editor.screen_cursor();
+        let selected = self.editor.selected(row);
+        let format = self.window.format();
         let mut surface = self.window.surface();
         surface.fill(rect, theme.panel);
         surface.text(rect.x, rect.y + 2, &glyphs[..count], 2, theme.text);
+        // The selection (J49): amber, as the title of the window with
+        // the keys, its characters drawn out of it.
+        if let Some((first, last)) = selected {
+            let last = last.min(COLUMNS);
+            let x = rect.x + (first as u32 * CELL_WIDTH) as i32;
+            surface.fill(Rect::new(x, rect.y, (last - first) as u32 * CELL_WIDTH, CELL_HEIGHT), theme.title_focused);
+            if first < count {
+                surface.text(x, rect.y + 2, &glyphs[first..last.min(count)], 2, theme.title_text);
+            }
+        }
         if cursor_row == row {
             let x = rect.x + (cursor_column as u32 * CELL_WIDTH) as i32;
             if self.focused {
@@ -109,6 +137,23 @@ impl Edit {
             } else {
                 // Without the keys, only a line under where it is.
                 surface.fill(Rect::new(x, rect.y + CELL_HEIGHT as i32 - 3, CELL_WIDTH - 2, 2), theme.text);
+            }
+        }
+        // Characters beyond ASCII (K43): each a TrueType glyph in its
+        // cell, last - over the selection and the cursor, in the colour
+        // the cell's text is drawn in there.
+        if let Some(fonts) = self.glyphs.as_mut() {
+            for (column, &c) in beyond[..count].iter().enumerate().filter(|(_, &c)| c != ' ') {
+                let on_cursor = self.focused && cursor_row == row && cursor_column == column;
+                let picked = selected.is_some_and(|(first, last)| (first..last).contains(&column));
+                let colour = if on_cursor { theme.panel } else if picked { theme.title_text } else { theme.text };
+                let x = rect.x + (column as u32 * CELL_WIDTH) as i32;
+                if on_cursor {
+                    surface.fill(Rect::new(x, rect.y, CELL_WIDTH - 2, CELL_HEIGHT), theme.text);
+                } else if picked {
+                    surface.fill(Rect::new(x, rect.y, CELL_WIDTH, CELL_HEIGHT), theme.title_focused);
+                }
+                fonts.draw(&mut surface, &format, c, x, rect.y + 2, CELL_WIDTH, CELL_HEIGHT - 2, colour);
             }
         }
         rect
@@ -123,6 +168,9 @@ impl Edit {
         let _ = write!(status, " {}  line {}/{}, column {}", self.name, row + 1, self.editor.line_count(), column + 1);
         if self.editor.modified() {
             let _ = write!(status, "  [modified]");
+        }
+        if self.editor.wrapping() {
+            let _ = write!(status, "  [wrap]");
         }
         if !self.editor.message().is_empty() {
             let _ = write!(status, "  {}", self.editor.message());
@@ -170,15 +218,32 @@ impl Edit {
     }
 
     /// A pointer event: a press of the left button in the text puts
-    /// the cursor there.
+    /// the cursor there; moved with the button held, it selects (J49).
     fn pointer(&mut self, x: i32, y: i32, buttons: u8) {
         let pressed = buttons & LEFT != 0 && self.buttons & LEFT == 0;
+        let held = buttons & LEFT != 0 && self.buttons & LEFT != 0;
         self.buttons = buttons;
         let text = Rect::new(PAD as i32, PAD as i32, COLUMNS as u32 * CELL_WIDTH, ROWS as u32 * CELL_HEIGHT);
+        // The cell under the pointer; a drag past the text's edges is
+        // taken to its nearest cell.
+        let column = ((x - text.x).max(0) as u32 / CELL_WIDTH).min(COLUMNS as u32 - 1) as usize;
+        let row = ((y - text.y).max(0) as u32 / CELL_HEIGHT).min(ROWS as u32 - 1) as usize;
         if pressed && text.contains(x, y) {
-            let column = (x - text.x) as u32 / CELL_WIDTH;
-            let row = (y - text.y) as u32 / CELL_HEIGHT;
-            self.editor.click(column as usize, row as usize);
+            self.editor.click(column, row);
+        } else if held {
+            self.editor.drag(column, row);
+        }
+    }
+
+    /// Copy or cut (Ctrl+Shift+C, X): the selection, to the clipboard.
+    fn copy(&mut self, cut: bool) {
+        let text = if cut { self.editor.cut() } else { self.editor.selected_text() };
+        match text {
+            Some(text) => match self.window.copy(text.as_bytes()) {
+                Ok(()) => log!("{} {} bytes", if cut { "cut" } else { "copied" }, text.len()),
+                Err(error) => log!("could not copy: {error:?}"),
+            },
+            None => log!("{}: nothing is selected", if cut { "cut" } else { "copy" }),
         }
     }
 }
@@ -246,13 +311,14 @@ fn main() -> i64 {
         }
     };
     let theme = Theme::new(window.format());
-    let mut edit = Edit { window, theme, editor, files, name: name.clone(), path, focused: true, buttons: 0 };
+    let mut edit = Edit { window, theme, glyphs: Glyphs::new(2), editor, files, name: name.clone(), path, focused: true, buttons: 0 };
     edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), theme.panel);
     edit.window.damage(Rect::new(0, 0, WIDTH, HEIGHT));
     edit.redraw();
     log!("window {} open, {}x{}: {} x {} characters", edit.window.id(), WIDTH, HEIGHT, COLUMNS, ROWS);
 
     let mut top = edit.editor.top();
+    let mut selected = None;
     let mut buffer = [0u8; MESSAGE];
     loop {
         let event = match edit.window.event(&mut buffer) {
@@ -288,35 +354,52 @@ fn main() -> i64 {
                 }
                 log!("the close box: unsaved changes, asked again");
             }
-            // Paste (K120): the text, as if typed - a line's end as the
-            // Enter key's "\r", the other control bytes left out (a
-            // pasted Ctrl+Q must not quit, nor Ctrl+S save).
+            // Paste (K120): the text put in at once, over the selection -
+            // one change, one Ctrl+Z (J49); the control bytes but line
+            // ends and tabs left out (a pasted Ctrl+Q must not quit, nor
+            // Ctrl+S save).
             Event::Paste(length) => {
                 // On the heap: as big as the clipboard, it would fill the
                 // stack.
                 let mut text = alloc::vec![0u8; length.min(gui::protocol::CLIPBOARD_MAX) as usize];
                 let text = edit.window.pasted(length, &mut text);
-                for &byte in text {
-                    let byte = if byte == b'\n' { b'\r' } else { byte };
-                    if byte == b'\r' || byte == b'\t' || byte >= 0x20 {
-                        let _ = edit.editor.feed(byte);
-                    }
-                }
+                edit.editor.paste(&String::from_utf8_lossy(text));
                 log!("pasted {} bytes", text.len());
             }
-            // Copy: nothing can be selected in the editor yet (J49).
-            Event::Copy => log!("copy: nothing is selected here yet"),
-            // The editor works with the bytes (Key); the keys themselves
-            // (K42) say nothing it needs.
+            Event::Copy => edit.copy(false),
+            Event::Cut => edit.copy(true),
+            // The keys themselves (K42): the modifiers, for Shift's
+            // selecting (J49), and Escape - whose byte alone means
+            // nothing to the editor (it starts the arrows' sequences).
+            Event::KeyCode { code, down, modifiers } => {
+                edit.editor.set_modifiers(modifiers);
+                if code == ESCAPE && down {
+                    edit.editor.cancel();
+                }
+            }
             // Resizing (K40): not yet - its text area is 76x24 cells,
             // laid out once (`gui::text`). Not answered: the window keeps
             // its size.
             Event::Resize { .. } => log!("resizing is not done here yet: the window keeps its size"),
-            Event::Opened { .. } | Event::Refused(_) | Event::KeyCode { .. } | Event::Wheel { .. } => {}
+            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) => {}
         }
         if edit.editor.top() != top {
             top = edit.editor.top();
             log!("view from line {}", top + 1);
+        }
+        // For the record (J49): what a key did, where the cursor is then,
+        // and what is selected - a test reads them.
+        if let Some(action) = edit.editor.take_action() {
+            let (row, column) = edit.editor.cursor();
+            log!("{action}: cursor at line {}, column {}, {} lines", row + 1, column + 1, edit.editor.line_count());
+        }
+        let selection = edit.editor.selection();
+        if selection != selected {
+            selected = selection;
+            match selection {
+                Some(((r0, c0), (r1, c1))) => log!("selected from line {}, column {} to line {}, column {}", r0 + 1, c0 + 1, r1 + 1, c1 + 1),
+                None => log!("nothing selected"),
+            }
         }
         edit.redraw();
     }
