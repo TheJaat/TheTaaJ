@@ -620,6 +620,11 @@ def merge_now(branch, main_tested):
                 return False, "main moved and does not merge in by itself: " + done.stdout.strip()[-200:]
             if run("git", "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0:
                 git("commit", "-q", "--no-edit")
+            if not kernel_branch:
+                # main's pointer, which that merge may have moved: checked
+                # out, or merge-item.py finds `kernel` changed and merges
+                # nothing (2026-11-29: night-7, twice).
+                git("submodule", "update", "-q", "kernel")
             if kernel_branch:
                 run("git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=KERNEL, check=False)
             run("git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}", check=False)
