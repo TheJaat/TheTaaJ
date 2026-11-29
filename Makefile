@@ -1092,6 +1092,13 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/format.o $(LIBC_DIR)/target/host/format_test.o \
 	    -o $(LIBC_DIR)/target/host/format-test
 	$(LIBC_DIR)/target/host/format-test
+	@# And again with the 128-bit numbers as two 64-bit halves (u128.h), as
+	@# tcc builds it: the same answers.
+	clang $(HOST_CFLAGS) -DTAAJ_NO_INT128 -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include $(FORMAT_RENAMED) \
+	    -c $(LIBC_DIR)/c/format.c -o $(LIBC_DIR)/target/host/format_halves.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/format_halves.o $(LIBC_DIR)/target/host/format_test.o \
+	    -o $(LIBC_DIR)/target/host/format-halves-test
+	$(LIBC_DIR)/target/host/format-halves-test
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
 	    -c $(LIBC_DIR)/c/format.c -o $(LIBC_DIR)/target/host/stdio_format.o
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
