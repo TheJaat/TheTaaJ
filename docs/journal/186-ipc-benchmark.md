@@ -1,6 +1,6 @@
 # The IPC benchmark: what a message costs, and where the time goes on two CPUs
 
-*Journal entry #NNN · K60, the `ipc` lane's first item, done by TheJat-WSL/ci with the user's OK (`ipc`'s session had nothing in progress). Written by day, with quick checks only. The item: "round-trip time of a small request and reply, and bulk throughput through messages and through a shared memory object; on both CPUs, under KVM and emulated; the numbers kept in the journal". K61 (`channel_call`) and K62 (one copy per message) are to be measured against it.*
+*Journal entry #186 · K60, the `ipc` lane's first item, done by TheJat-WSL/ci with the user's OK (`ipc`'s session had nothing in progress). Written by day, with quick checks only. The item: "round-trip time of a small request and reply, and bulk throughput through messages and through a shared memory object; on both CPUs, under KVM and emulated; the numbers kept in the journal". K61 (`channel_call`) and K62 (one copy per message) are to be measured against it.*
 
 ## The numbers
 

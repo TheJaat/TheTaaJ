@@ -1,6 +1,6 @@
 # /proc
 
-*Journal entry #NNN · J66 of Era 14: the kernel's numbers as files, from a small service of its own mounted at `/proc`; and `/proc/self`, `/proc/self/exe` and `/proc/self/fd/N` from libc. Begun on TheJat-VM/files on the branch `j66-proc` in TheTaaJ and TheKernel (written, not yet compiled), and finished on TheJat-WSL while TheJat-VM is away. Written by day, with quick checks only.*
+*Journal entry #188 · J66 of Era 14: the kernel's numbers as files, from a small service of its own mounted at `/proc`; and `/proc/self`, `/proc/self/exe` and `/proc/self/fd/N` from libc. Begun on TheJat-VM/files on the branch `j66-proc` in TheTaaJ and TheKernel (written, not yet compiled), and finished on TheJat-WSL while TheJat-VM is away. Written by day, with quick checks only.*
 
 ## Why
 
