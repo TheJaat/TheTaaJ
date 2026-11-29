@@ -15,7 +15,7 @@ All of it stays out of the kernel but the random generator (there already) and s
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K176 | **Our crypto library**: SHA-256/512, BLAKE2s/b, HMAC, HKDF, ChaCha20-Poly1305, AES-128/256-GCM, X25519, Ed25519, Argon2id; `no_std` Rust with a C interface; RFC test vectors and Wycheproof as host tests | L | First |
+| K176 | **Our crypto library**: SHA-256/512, BLAKE2s/b, HMAC, HKDF, ChaCha20-Poly1305, AES-128/256-GCM, X25519, Ed25519, Argon2id; `no_std` Rust with a C interface; RFC test vectors and Wycheproof as host tests | L | **Done (entry 189)**: the `crypto` crate (AES-192 too), constant time by construction (AES's S-box computed, GHASH and the curves masked); 3,300 cases - the standards' examples, 1,886 of Wycheproof's, 1,392 of OpenSSL's answers (`tools/vectors.py`); the C names in libc (`taaj/crypto.h`), `ccrypto`'s 25 checks on both CPUs. Not for real secrets until K177 to K180 |
 | K177 | **The audited library beside it**: one ported (RustCrypto, `rustls`, or Monocypher/BearSSL), behind the same interface, so a program or service can use either | M | With K176; real secrets use this one until K180 |
 | K178 | **Differential tests**: random inputs to ours and the audited one on every host test run; any difference fails the build | S | After both |
 | K179 | **Constant time and wiping**: a tool on the host that checks the secret-dependent code takes the same path and time (dudect-style, or checking the machine code for branches on secrets); secrets zeroed after use, in the library and the services | M | |

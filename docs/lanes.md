@@ -282,7 +282,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 
 | Item | Wave | Note |
 |---|---|---|
-| J66 | 2 | `/proc` |
 | J67 | 2 | A second disk (with `devices`' K11) |
 | J69 | 2 | Change notification |
 | J68 | 3 | FAT32 as a service |
@@ -352,7 +351,6 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools. It is the lane least 
 
 | Item | Wave | Note |
 |---|---|---|
-| K176 | 1 | Our crypto library: first |
 | K177 | 1 | The audited library beside it |
 | K178 | 1 | Differential tests |
 | K179 | 1 | Constant time and wiping, checked |
