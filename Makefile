@@ -1573,7 +1573,9 @@ endif
 # switched off, found through their PCI capabilities; on AArch64 virtio
 # places of version 2. The drivers must say they spoke it.
 MODERN64_LOG  = $(BUILD_DIR)/modern64.log
-MODERN_A64_LOG = $(BUILD_DIR)/aarch64/modern.log
+# (Not aarch64/modern.log: aarch64-test's 'modern' boot writes that, and
+# make test64 runs the two at once - each read the other's log.)
+MODERN_A64_LOG = $(BUILD_DIR)/aarch64/virtio-modern.log
 virtio-modern64-test: iso64 cprogs64 tfstool-rs kernel-aarch64 user-aarch64 cprogs-aarch64
 	$(call make-test-disk,$(MODERN64_LOG).disk)
 	@VIRTIO_MODERN=1 $(KERNEL64_DIR)/scripts/ip-test.sh x86_64 $(ISO64_IMG) $(MODERN64_LOG).disk $(MODERN64_LOG)

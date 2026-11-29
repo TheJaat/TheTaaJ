@@ -10,6 +10,10 @@ This time main had moved during the test: other sessions merged while it ran. Be
 
 `merge_now` now runs `git submodule update kernel` after merge-main, for a branch with no TheKernel branch: the checkout is the commit's. (A change to kernel/abi among main's new commits still means a test again first, as rule 15 says.)
 
+## Two tests, one log
+
+`aarch64-test` failed on its first try twice in a row, on night-7 and on k60-ipc-benchmark, in its 'modern' boot: no virtio lines, no "boot done". Both passed when run again. The log it read was a network session's: `virtio-modern64-test`'s AArch64 half writes `build/aarch64/modern.log` (`MODERN_A64_LOG`), and so does `aarch64-test`'s 'modern' boot (`$OUT/modern.log`). Both came with K81. `make test64` runs the two at once, and whichever wrote last was read by both. Now the network test's is `build/aarch64/virtio-modern.log`.
+
 ## The rest of the night
 
 What the queue did after this is in the report (`~/.cache/taaj-night/reports/`), and the next entry.
