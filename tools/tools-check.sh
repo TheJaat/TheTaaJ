@@ -210,4 +210,64 @@ INPUT=lines same xargs -n 0
 INPUT=lines same xargs -x -s 5 echo
 INPUT=lines same xargs -I {} sh -c 'echo {}; test {} != 7'
 
+# sed (J91): addresses, ranges, every command, s's flags and
+# replacements, the hold space, branches, a last line without its new
+# line, several files, -n, -s, -E, -f, and -i.
+printf 'alpha beta\nGamma delta\n\nepsilon  zeta eta\nbeta alpha\nlast\n' > stext
+printf 'one\ttwo\\three\001\nfour' > sodd
+set -f
+for script in p 'n;p' 'N;P;D' '$!N;s/\n/ /' 2d '2,4d' '2,4!d' '$d' '/beta/d' '/beta/,/eta/d' '/^$/,$d' '3,1p' \
+    '2~2d' '0~3d' '2,+2d' '2,~4d' '/alpha/,+1s/^/> /' 's/a/A/' 's/a/A/g' 's/a/A/2' 's/a/A/2g' 's/a*/x/g' 's/b*/-/g' \
+    's/x*/-/g' 's/\(al\)\(pha\)/\2\1/' 's/[[:upper:]]/(&)/g' 's/a/\&/g' 's/ /\n/g' 's|a|/|g' 's/A/Z/Ig' 's/eta/<\U&>/' \
+    's/\(\w\+\) \(\w\+\)/\u\1 \U\2\E!/' 's/.*/\L&/' 's/a/X/;ta;s/$/ no;b;:a;s/$/ yes/' 's/a/X/;Tn;s/$/!/;:n' \
+    'h;s/.*/[&]/;x;G' 'H;$!d;x;s/\n/,/g' '1h;1!H;$!d;g' 'x;$G' 'y/abe/ABE/' '=' 'l' 'l 5' '2q' '2q5' '2Q' '3Q7' \
+    '1i\
+first' '$a\
+after\
+two lines' '2c\
+changed' '2,3c\
+range changed' '/eta/a appended' '/eta/i\   kept blanks' '1!G;h;$!d' '$!d' '/beta/{s/beta/B/;s/alpha/A/}' \
+    '/^$/!{/a/!d}' '2{p;p}' 'n;d' '$=' 's/a/A/p' 's/[/]/x/' 's,a\,b,x,' '\,alpha,d' '/ALPHA/Id' '#n
+/beta/p' 's/a/A/w /dev/stdout' 'N;N;s/\n/+/g' 'D' 'G' 'P' ; do
+    INPUT=stext same sed "$script"
+    INPUT=stext same sed -n "$script"
+done
+for script in p 'N;s/\n/-/' l '$!d' 's/$/!/' 'y/\\t/|/' G; do
+    INPUT=sodd same sed "$script"
+    same sed "$script" stext sodd
+    same sed -s "$script" sodd stext
+done
+INPUT=stext same sed -E 's/(a|e)+/[\1]/g'
+INPUT=stext same sed -E 's/^([a-z]+) ([a-z]+)$/\2 \1/'
+INPUT=stext same sed -r '/^(beta|last)/d'
+INPUT=stext same sed -e 's/a/1/' -e 's/b/2/'
+INPUT=stext same sed -e 'a\' -e 'from two -e'
+INPUT=stext same sed '1~3r sodd'
+INPUT=stext same sed 'r missing'
+# w: the files written, ours and GNU's.
+"$BUILT/sed" -n -e '/beta/w swritten' -e 's/a/A/gw swritten.s' stext > /dev/null
+mv swritten ours.w
+mv swritten.s ours.w.s
+sed -n -e '/beta/w swritten' -e 's/a/A/gw swritten.s' stext > /dev/null
+cmp -s ours.w swritten && cmp -s ours.w.s swritten.s || fail "sed w: the files written differ"
+cases=$((cases + 1))
+printf 's/alpha/ALPHA/\n# a note\n/^$/d\n$a\\\nthe end\n' > sscript
+INPUT=stext same sed -f sscript
+same sed p missing stext
+same sed 's/a/b'
+same sed 'k'
+same sed '/x/{p'
+same sed 'b nowhere'
+INPUT=stext same sed 's/a/b/;}'
+set +f
+for flag in -i -i.bak; do
+    cp stext ours.txt
+    cp stext theirs.txt
+    "$BUILT/sed" $flag 's/a/A/;1d' ours.txt
+    sed $flag 's/a/A/;1d' theirs.txt
+    cmp -s ours.txt theirs.txt || fail "sed $flag: the files differ"
+    [ "$flag" = -i ] || cmp -s ours.txt.bak theirs.txt.bak || fail "sed $flag: the old files differ"
+    cases=$((cases + 1))
+done
+
 echo "tools-check: $cases cases, all the same as GNU's"
