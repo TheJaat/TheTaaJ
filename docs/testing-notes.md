@@ -5925,3 +5925,17 @@ Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and
 | `wordexp("a | b", &we, 0)` | WRDE_BADCHAR |
 
 Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 218 · Time zones: TZ as POSIX writes it
+
+[The entry](journal/218-time-zones.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 218 checks, all passed` |
+| A C program with `TZ=IST-5:30`: `strftime(..., "%H:%M %z %Z", localtime(&t))` for t = 0 | `05:30 +0530 IST` |
+| `make libc-test` | `time: 1800015 checks of 15 time zones, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).

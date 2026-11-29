@@ -1,6 +1,6 @@
 # Time zones: TZ as POSIX writes it
 
-*Journal entry #NNN · J103's first part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "Time zones: the tz database (or the zones in use) on the disk, `TZ`, `localtime` that means local". This part is `TZ` itself; the zone files are the second, so J103 stays open.*
+*Journal entry #218 · J103's first part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "Time zones: the tz database (or the zones in use) on the disk, `TZ`, `localtime` that means local". This part is `TZ` itself; the zone files are the second, so J103 stays open.*
 
 ## What it is
 
