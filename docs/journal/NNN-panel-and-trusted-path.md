@@ -33,7 +33,7 @@ The band at the top of the screen had the system's name and, since K40, a task b
 
 - **Host**: `gui` (the maximise box and toggling it, the panel's foot kept by drags, placements and resizes, the menu's entries and choosing them, the clock's and the menu button's places; the window manager's maximise, menu, launch and every shortcut, and their messages; notices and attention in the protocol; the trusted path - the screen, choosing a passphrase, a mismatch, wrong and right, Escape, lock at once; drawing the maximise box, a task asking for attention, menu entries, a notice's box, high contrast), `gfx` (a magnified part where it is asked), `abi` (a LAUNCH and what is not one).
 - **`gui64-test`, `aarch64-gui-test`**: counter maximised (1022x696 at the panel's foot) and put back (240x110); the menu opened by a click and its counter entry started by the shell; Alt+Tab twice, Alt+F4; Ctrl+Escape and Escape; a notification; a counter asking for attention while the terminal has the focus; Ctrl+Alt+Delete, a passphrase chosen twice, a wrong one, the right one - and none of those keys reaching the shell; high contrast and zoom 2. Pictures: the clock's digits in the band, the notification's box, the yellow band of high contrast, and the magnified screen, every desktop pixel a 2x2 square.
-- `make test64`: RESULT.
+- `make test64` (stacked on groups B and A): all passed.
 
 ## What is still missing
 
