@@ -146,6 +146,34 @@ impl Walk {
             writeln!(out, "{pad}  (directories nest deeper than {MAX_DEPTH})")?;
             return Ok(false);
         }
+        // A hashed directory (version 7): its index, then each bucket.
+        let mut block = empty_block();
+        device.read_block(first, &mut block).map_err(io::Error::other)?;
+        if taajfs::format::get_u32(&block, 0) == taajfs::format::HASH_MAGIC {
+            if !self.seen.insert(first) {
+                writeln!(out, "{pad}  (directory block {first} is reached twice)")?;
+                return Ok(false);
+            }
+            let buckets: Vec<u32> = (0..taajfs::format::HASH_BUCKETS)
+                .map(|b| taajfs::format::get_u32(&block, taajfs::format::HASH_HEADER + 4 * b))
+                .collect();
+            let used = buckets.iter().filter(|&&b| b != 0).count();
+            writeln!(out, "{pad}  hashed dir block {first}: {used} of {} buckets used", buckets.len())?;
+            self.blocks = self.blocks.saturating_add(1);
+            for bucket in buckets.into_iter().filter(|&b| b != 0) {
+                if !self.chain(device, out, bucket, depth)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        self.chain(device, out, first, depth)
+    }
+
+    /// Prints one chain of directory blocks - a plain directory, or one
+    /// bucket of a hashed one - and everything under its entries.
+    fn chain<D: BlockDevice, W: Write>(&mut self, device: &mut D, out: &mut W, first: u32, depth: usize) -> io::Result<bool> {
+        let pad = "  ".repeat(depth);
         let mut block = empty_block();
         let mut chain: u32 = 0;
         let mut next = first;

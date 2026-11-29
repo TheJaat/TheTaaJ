@@ -53,11 +53,16 @@ pub const VERSION_LONG_NAMES: u32 = 5;
 /// knows only 65536 blocks refuses the superblock of a bigger volume -
 /// `is_valid` - so it can never mount one and write over it.)
 pub const VERSION_TIMES: u32 = 6;
-/// Version 7 (J73): the volume keeps its free map on the disk, written
-/// with each commit, so mounting reads the map instead of walking the
-/// whole tree. The superblock's first reserved word says where it is
-/// (`Superblock::free_map`); see `MAP_MAGIC` for its blocks. Older code
-/// would not know the map's blocks are in use, and write over them.
+/// Version 7, TaajFS's seventh format (J72-J75):
+///   - the volume keeps its free map on the disk (J73), written with
+///     each commit, so mounting reads the map instead of walking the
+///     whole tree. The superblock's first reserved word says where it is
+///     (`Superblock::free_map`); see `MAP_MAGIC` for its blocks;
+///   - a big directory is hashed (J72): a name is found in one bucket,
+///     not by reading the directory from its start (`HASH_MAGIC`).
+/// Older code would not know the map's blocks are in use, and write
+/// over them; it would take a hashed directory's index for a damaged
+/// directory block.
 pub const VERSION_FREE_MAP: u32 = 7;
 /// The newest version this code reads and writes.
 pub const VERSION_NEWEST: u32 = VERSION_FREE_MAP;
@@ -334,6 +339,49 @@ pub fn map_range(chunk: usize) -> (usize, usize) {
         _ => (INLINE_BITS + (chunk - 1) * MAP_BITS, MAP_BITS),
     }
 }
+
+// ---- hashed directories (version 7) ---------------------------------
+
+/// A hashed directory's first block starts with this: "JAFH" (a plain
+/// directory block starts with MAGIC, "JAFS").
+///
+/// ```text
+///  index:   [ "JAFH" ][ buckets ][ 0 ][ 0 ][ bucket 0's first block ][ bucket 1's ] ...
+///  bucket:  a chain of ordinary directory blocks (`DirBlock`), or 0 if
+///           no name falls in it
+/// ```
+///
+/// A name is in bucket `name_hash(name) % buckets`: a lookup reads the
+/// index and that bucket, and a change writes a new copy of the bucket
+/// and of the index, not of the whole directory (J72).
+pub const HASH_MAGIC: u32 = 0x4846_414A;
+/// The buckets of a hashed directory: 256, each a block of about 100
+/// names before it needs a second - 25,000 names at one block a bucket.
+pub const HASH_BUCKETS: usize = 256;
+/// Bytes before the bucket numbers.
+pub const HASH_HEADER: usize = 16;
+/// A directory is hashed once it would need more blocks than this as a
+/// plain chain, on a volume of version 7: smaller ones are read whole in
+/// a block or four, faster than through an index.
+pub const HASH_FROM_BLOCKS: usize = 4;
+
+/// The bucket hash of a name: FNV-1a, 32 bits, over its bytes. Fixed:
+/// it decides where names are on the disk.
+pub fn name_hash(name: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for &byte in name {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Which bucket of a hashed directory `name` is in.
+pub fn bucket_of(name: &[u8]) -> usize {
+    name_hash(name) as usize % HASH_BUCKETS
+}
+
+const _: () = assert!(HASH_HEADER + 4 * HASH_BUCKETS <= BLOCK_SIZE);
 
 // ---- directory entries and blocks -----------------------------------
 

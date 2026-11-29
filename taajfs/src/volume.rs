@@ -38,7 +38,8 @@ use crate::format::{
     empty_block, get_u32, put_u32, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
     FIRST_DATA, INDEX_BLOCKS, INODE_BLOCKS, MAGIC, MAX_BLOCKS, MAX_FILE_SIZE, LONG_NAME_MAX, NAME_MAX, SUPER_A, SUPER_B,
     TYPE_DIR, TYPE_FILE, VERSION_BIG_FILES, VERSION_DIRECTORIES, VERSION_LONG_NAMES, VERSION_NEWEST, VERSION_STAMPS,
-    VERSION_TIMES, STAMPED_BLOCKS, TIMED_BLOCKS, VERSION_FREE_MAP, MAP_MAGIC, MAP_HEADER, map_chunks, map_range,
+    VERSION_TIMES, STAMPED_BLOCKS, TIMED_BLOCKS, VERSION_FREE_MAP, MAP_MAGIC, MAP_HEADER, map_chunks, map_range, bucket_of, HASH_BUCKETS,
+    HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
 };
 
 /// The most blocks `read_at` asks the device for at once: 256 KiB.
@@ -175,6 +176,23 @@ fn split_leaf(path: &str) -> Result<(Vec<&str>, &str)> {
 /// between blocks. Always at least one block, if an empty one: an empty
 /// directory still needs a block for its parent to point at. With only
 /// short names this is `chunks(DIR_ENTRIES)`, the blocks C writes.
+/// One entry of a directory's list replaced, added (`replacement` named
+/// something new) or removed (`replacement` None).
+fn change_entries(entries: &mut Vec<DirEntry>, name: &str, replacement: Option<DirEntry>) -> Result<()> {
+    let position = entries.iter().position(|e| e.is_named(name));
+    // Matching on a pair covers all four cases, and the compiler checks
+    // none was forgotten.
+    match (position, replacement) {
+        (Some(i), Some(entry)) => entries[i] = entry,
+        (Some(i), None) => {
+            entries.remove(i);
+        }
+        (None, Some(entry)) => entries.push(entry),
+        (None, None) => return Err(Error::NotFound),
+    }
+    Ok(())
+}
+
 fn pack(entries: &[DirEntry]) -> Vec<&[DirEntry]> {
     let mut blocks = Vec::new();
     let (mut start, mut used) = (0, 0);
@@ -416,8 +434,23 @@ impl<D: BlockDevice> Volume<D> {
     fn directory_chain(&mut self, first: u32) -> Result<Vec<(u32, DirBlock)>> {
         let mut chain = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut next = first;
+        // A hashed directory (version 7): its index - a block with no
+        // entries, as far as the callers go - then each bucket's chain.
+        if let Some(buckets) = self.hashed_index(first)? {
+            seen.insert(first);
+            chain.push((first, DirBlock { magic: HASH_MAGIC, count: 0, next: 0, entries: Vec::new() }));
+            for bucket in buckets.into_iter().filter(|&b| b != 0) {
+                self.follow_chain(bucket, &mut seen, &mut chain)?;
+            }
+            return Ok(chain);
+        }
+        self.follow_chain(first, &mut seen, &mut chain)?;
+        Ok(chain)
+    }
 
+    /// The directory blocks of the chain that starts at `next`, onto
+    /// `chain`; `seen` holds those already visited.
+    fn follow_chain(&mut self, mut next: u32, seen: &mut BTreeSet<u32>, chain: &mut Vec<(u32, DirBlock)>) -> Result<()> {
         while next != 0 {
             if next >= self.sb.total_blocks {
                 return Err(Error::Corrupt(format!(
@@ -435,7 +468,44 @@ impl<D: BlockDevice> Volume<D> {
             chain.push((next, dir));
             next = following;
         }
-        Ok(chain)
+        Ok(())
+    }
+
+    /// If the directory that starts at `first` is hashed (version 7), the
+    /// first block of each of its buckets (0 for an empty one).
+    fn hashed_index(&mut self, first: u32) -> Result<Option<Vec<u32>>> {
+        if first >= self.sb.total_blocks {
+            return Err(Error::Corrupt(format!("directory block {first} is outside the volume")));
+        }
+        let block = self.read(first)?;
+        if get_u32(&block, 0) != HASH_MAGIC {
+            return Ok(None);
+        }
+        if self.sb.version < VERSION_FREE_MAP || get_u32(&block, 4) as usize != HASH_BUCKETS {
+            return Err(Error::Corrupt(format!("block {first} is a hashed directory this volume cannot hold")));
+        }
+        Ok(Some((0..HASH_BUCKETS).map(|b| get_u32(&block, HASH_HEADER + 4 * b)).collect()))
+    }
+
+    /// The entry called `name` in the directory that starts at `first`,
+    /// if there is one: in a hashed directory, from its one bucket.
+    fn find_in(&mut self, first: u32, name: &str) -> Result<Option<DirEntry>> {
+        let entries = match self.hashed_index(first)? {
+            Some(buckets) => match buckets[bucket_of(name.as_bytes())] {
+                0 => return Ok(None),
+                bucket => self.chain_entries(bucket)?,
+            },
+            None => self.entries(first)?,
+        };
+        Ok(entries.into_iter().find(|e| e.is_named(name)))
+    }
+
+    /// Every live entry of the one chain of directory blocks that starts
+    /// at `first` (a plain directory, or one bucket of a hashed one).
+    fn chain_entries(&mut self, first: u32) -> Result<Vec<DirEntry>> {
+        let mut chain = Vec::new();
+        self.follow_chain(first, &mut BTreeSet::new(), &mut chain)?;
+        Ok(chain.into_iter().flat_map(|(_, dir)| dir.entries).filter(|entry| entry.inode != 0).collect())
     }
 
     /// Every live entry of the directory that starts at block `first`
@@ -692,17 +762,51 @@ impl<D: BlockDevice> Volume<D> {
             if depth > MAX_DEPTH {
                 return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
             }
+            // The blocks of each directory to compare: all of them - or,
+            // both being hashed (J72), the two indexes and the buckets
+            // whose first blocks differ: a bucket both point to is the
+            // same blocks, with the same names, in both trees.
+            let (old_chains, new_chains) = match (self.hashed_index(old)?, self.hashed_index(new)?) {
+                (Some(old_buckets), Some(new_buckets)) => {
+                    gone.push(old);
+                    came.push(new);
+                    let differ = |(&a, &b): (&u32, &u32)| (a != b).then_some((a, b));
+                    let pairs: Vec<(u32, u32)> = old_buckets.iter().zip(new_buckets.iter()).filter_map(differ).collect();
+                    (
+                        pairs.iter().map(|p| p.0).filter(|&b| b != 0).collect::<Vec<u32>>(),
+                        pairs.iter().map(|p| p.1).filter(|&b| b != 0).collect::<Vec<u32>>(),
+                    )
+                }
+                (old_hash, new_hash) => {
+                    let chains = |first: u32, buckets: Option<Vec<u32>>, list: &mut Vec<u32>| match buckets {
+                        Some(buckets) => {
+                            list.push(first);
+                            buckets.into_iter().filter(|&b| b != 0).collect::<Vec<u32>>()
+                        }
+                        None => vec![first],
+                    };
+                    (chains(old, old_hash, &mut gone), chains(new, new_hash, &mut came))
+                }
+            };
             let mut before = alloc::collections::BTreeMap::new();
-            for (number, dir) in self.directory_chain(old)? {
-                gone.push(number);
-                for entry in dir.entries.into_iter().filter(|e| e.inode != 0) {
-                    before.insert(entry.name, entry);
+            for chain in old_chains {
+                let mut blocks = Vec::new();
+                self.follow_chain(chain, &mut BTreeSet::new(), &mut blocks)?;
+                for (number, dir) in blocks {
+                    gone.push(number);
+                    for entry in dir.entries.into_iter().filter(|e| e.inode != 0) {
+                        before.insert(entry.name, entry);
+                    }
                 }
             }
             let mut after = Vec::new();
-            for (number, dir) in self.directory_chain(new)? {
-                came.push(number);
-                after.extend(dir.entries.into_iter().filter(|e| e.inode != 0));
+            for chain in new_chains {
+                let mut blocks = Vec::new();
+                self.follow_chain(chain, &mut BTreeSet::new(), &mut blocks)?;
+                for (number, dir) in blocks {
+                    came.push(number);
+                    after.extend(dir.entries.into_iter().filter(|e| e.inode != 0));
+                }
             }
             for entry in after {
                 match before.remove(&entry.name) {
@@ -1226,7 +1330,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut firsts = vec![root];
         for name in dirs {
             let here = firsts[firsts.len() - 1];
-            let entry = self.entries(here)?.into_iter().find(|e| e.is_named(name)).ok_or(Error::NotFound)?;
+            let entry = self.find_in(here, name)?.ok_or(Error::NotFound)?;
             if entry.kind != TYPE_DIR {
                 return Err(Error::NotDirectory);
             }
@@ -1239,7 +1343,7 @@ impl<D: BlockDevice> Volume<D> {
     /// there is one.
     fn find(&mut self, dirs: &[&str], leaf: &str) -> Result<Option<DirEntry>> {
         let firsts = self.descend(dirs)?;
-        Ok(self.entries(firsts[dirs.len()])?.into_iter().find(|e| e.is_named(leaf)))
+        self.find_in(firsts[dirs.len()], leaf)
     }
 
     /// Changes one entry of the directory `dirs` leads to - and, because
@@ -1274,21 +1378,45 @@ impl<D: BlockDevice> Volume<D> {
     /// something new) or removed (`replacement` None), and returns the
     /// copy's first block.
     fn rewrite_directory(&mut self, first: u32, name: &str, replacement: Option<DirEntry>) -> Result<u32> {
-        let mut entries = self.entries(first)?;
-        let position = entries.iter().position(|e| e.is_named(name));
-
-        // Matching on a pair covers all four cases, and the compiler
-        // checks none was forgotten.
-        match (position, replacement) {
-            (Some(i), Some(entry)) => entries[i] = entry,
-            (Some(i), None) => {
-                entries.remove(i);
-            }
-            (None, Some(entry)) => entries.push(entry),
-            (None, None) => return Err(Error::NotFound),
+        // A hashed directory: only the bucket the name is in changes, and
+        // the index that points to it (J72).
+        if let Some(mut buckets) = self.hashed_index(first)? {
+            let bucket = bucket_of(name.as_bytes());
+            let mut entries = match buckets[bucket] {
+                0 => Vec::new(),
+                chain => self.chain_entries(chain)?,
+            };
+            change_entries(&mut entries, name, replacement)?;
+            buckets[bucket] = if entries.is_empty() { 0 } else { self.write_chain(&entries)? };
+            return self.write_hash_index(&buckets);
         }
 
-        let chunks = pack(&entries);
+        let mut entries = self.entries(first)?;
+        change_entries(&mut entries, name, replacement)?;
+
+        // Big enough to hash, on a volume that may hold hashed
+        // directories (version 7 in both slots): its names into buckets.
+        if pack(&entries).len() > HASH_FROM_BLOCKS && self.lowest >= VERSION_FREE_MAP {
+            let mut buckets: Vec<Vec<DirEntry>> = vec![Vec::new(); HASH_BUCKETS];
+            for entry in entries {
+                buckets[bucket_of(entry.name_bytes())].push(entry);
+            }
+            let mut firsts = vec![0u32; HASH_BUCKETS];
+            for (bucket, names) in buckets.iter().enumerate() {
+                if !names.is_empty() {
+                    firsts[bucket] = self.write_chain(names)?;
+                }
+            }
+            return self.write_hash_index(&firsts);
+        }
+        self.write_chain(&entries)
+    }
+
+    /// Writes `entries` as a new chain of directory blocks, and returns
+    /// its first block. A directory, or a bucket, of more than
+    /// MAX_DIR_BLOCKS blocks is refused.
+    fn write_chain(&mut self, entries: &[DirEntry]) -> Result<u32> {
+        let chunks = pack(entries);
         if chunks.len() > MAX_DIR_BLOCKS {
             return Err(Error::Full);
         }
@@ -1309,6 +1437,20 @@ impl<D: BlockDevice> Volume<D> {
             self.write(numbers[i], &block)?;
         }
         Ok(numbers[0])
+    }
+
+    /// Writes a new index of a hashed directory, its buckets starting
+    /// at `buckets`, and returns its block: the directory's first.
+    fn write_hash_index(&mut self, buckets: &[u32]) -> Result<u32> {
+        let mut block = empty_block();
+        put_u32(&mut block, 0, HASH_MAGIC);
+        put_u32(&mut block, 4, HASH_BUCKETS as u32);
+        for (bucket, &first) in buckets.iter().enumerate() {
+            put_u32(&mut block, HASH_HEADER + 4 * bucket, first);
+        }
+        let number = self.allocate()?;
+        self.write(number, &block)?;
+        Ok(number)
     }
 
     // ---- reading ----------------------------------------------------
@@ -3413,5 +3555,127 @@ mod tests {
         v.delete("big").unwrap();
         let v = remount(v);
         assert!(v.map.is_some());
+    }
+
+    // ---- hashed directories (version 7, J72) ---------------------------
+
+    fn is_hashed(v: &mut Volume<MemDevice>, path: &str) -> bool {
+        let first = if path.is_empty() { v.root() } else { v.lookup(path).unwrap().inode };
+        v.hashed_index(first).unwrap().is_some()
+    }
+
+    #[test]
+    fn a_big_directory_becomes_hashed_on_version_7() {
+        let mut v = mapped();
+        v.make_directory("big").unwrap();
+        // About 400 names fill four blocks: hashed from the next.
+        for n in 0..600 {
+            v.put(&format!("big/name{n:04}"), &[n as u8]).unwrap();
+        }
+        assert!(is_hashed(&mut v, "big"));
+        let mut v = remount(v);
+        for n in 0..600 {
+            assert_eq!(read(&mut v, &format!("big/name{n:04}")), [n as u8], "name{n:04}");
+        }
+        assert!(matches!(v.lookup("big/nobody"), Err(Error::NotFound)));
+        assert_eq!(v.list_in("big").unwrap().len(), 600);
+        // Emptied, it is empty, and can go.
+        for n in 0..600 {
+            v.delete(&format!("big/name{n:04}")).unwrap();
+        }
+        assert!(v.list_in("big").unwrap().is_empty());
+        v.delete("big").unwrap();
+        assert!(v.lookup("big").is_err());
+    }
+
+    #[test]
+    fn below_version_7_a_directory_stays_a_chain() {
+        let mut v = fresh_big();
+        v.make_directory("big").unwrap();
+        for n in 0..600 {
+            v.put(&format!("big/name{n:04}"), b"x").unwrap();
+        }
+        assert!(!is_hashed(&mut v, "big"), "what older code reads");
+    }
+
+    #[test]
+    fn hashed_directories_hold_long_names_directories_and_renames() {
+        let mut v = mapped();
+        v.make_directory("a").unwrap();
+        v.make_directory("b").unwrap();
+        for n in 0..500 {
+            v.put(&format!("a/a-rather-long-name-of-a-file-number-{n:04}"), b"long").unwrap();
+        }
+        v.make_directory("a/inner").unwrap();
+        v.put("a/inner/deep", b"down").unwrap();
+        for n in 0..500 {
+            v.put(&format!("b/f{n}"), b"b").unwrap();
+        }
+        assert!(is_hashed(&mut v, "a") && is_hashed(&mut v, "b"));
+        // Between two hashed directories, and a directory moved into one.
+        v.rename("a/a-rather-long-name-of-a-file-number-0007", "b/moved").unwrap();
+        v.rename("a/inner", "b/inner").unwrap();
+        let mut v = remount(v);
+        assert_eq!(read(&mut v, "b/moved"), b"long");
+        assert_eq!(read(&mut v, "b/inner/deep"), b"down");
+        assert!(v.lookup("a/a-rather-long-name-of-a-file-number-0007").is_err());
+        assert_eq!(v.list_in("a").unwrap().len(), 499);
+        assert_eq!(v.list_in("b").unwrap().len(), 502);
+    }
+
+    #[test]
+    fn a_name_added_to_a_big_hashed_directory_writes_a_few_blocks() {
+        let mut v = mapped();
+        v.make_directory("many").unwrap();
+        for n in 0..2000 {
+            v.put(&format!("many/n{n:04}"), b"").unwrap();
+        }
+        assert!(is_hashed(&mut v, "many"));
+        // A plain chain of 2000 names is 20 blocks, all written again
+        // for each change. Hashed: the file's inode, the bucket, the
+        // index, the root above it, the map, the superblock.
+        v.device.writes_left = Some(1_000_000);
+        v.put("many/one-more", b"").unwrap();
+        let writes = 1_000_000 - v.device.writes_left.unwrap();
+        assert!(writes <= 8, "{writes} blocks written");
+    }
+
+    #[test]
+    fn a_power_cut_while_a_directory_turns_hashed_leaves_one_or_the_other() {
+        // Fill a directory to just below hashing, then cut the power at
+        // every write of the change that hashes it.
+        let mut base = mapped();
+        base.make_directory("d").unwrap();
+        let mut n = 0;
+        while pack(&base.list_in("d").unwrap().iter().map(|f| DirEntry::new(&f.name, 1, 0, TYPE_FILE)).collect::<Vec<_>>()).len() <= HASH_FROM_BLOCKS
+            && !is_hashed(&mut base, "d")
+        {
+            base.put(&format!("d/f{n:04}"), b"x").unwrap();
+            n += 1;
+        }
+        // The last put hashed it: undo by starting from one name fewer.
+        base.delete(&format!("d/f{:04}", n - 1)).unwrap();
+        let count = n - 1;
+        let device = base.into_device();
+        let mut cuts = 0;
+        for writes in 0.. {
+            let mut copy = MemDevice::new(BIG_TOTAL);
+            copy.blocks = device.blocks.clone();
+            copy.writes_left = Some(writes);
+            let mut v = Volume::mount(copy).unwrap();
+            let done = v.put("d/the-last-straw", b"y").is_ok();
+            let mut copy = v.into_device();
+            copy.writes_left = None;
+            let mut v = Volume::mount(copy).unwrap();
+            let names = v.list_in("d").unwrap().len();
+            if done {
+                assert_eq!(names, count + 1);
+                assert_eq!(read(&mut v, "d/the-last-straw"), b"y");
+                break;
+            }
+            assert_eq!(names, count, "after {writes} writes");
+            cuts += 1;
+        }
+        assert!(cuts > 3, "only {cuts} cuts");
     }
 }
