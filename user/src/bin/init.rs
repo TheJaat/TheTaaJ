@@ -400,14 +400,19 @@ fn main() -> i64 {
             // which ones get a driver is this table's choice, not the
             // kernel's. The first of each kind wins.
             let class = (info.class, info.subclass, info.interface);
+            // A virtio disk or card: a transitional one (the legacy ids,
+            // which also speaks the modern interface) or a modern-only
+            // one (K81); their drivers speak both.
             let is_virtio = info.vendor_id == virtio::PCI_VENDOR;
-            let driver = if is_virtio && info.device_id == virtio::PCI_DEVICE_BLOCK && disk.is_none() {
+            let virtio_disk = is_virtio && matches!(info.device_id, virtio::PCI_DEVICE_BLOCK | virtio::modern::PCI_DEVICE_BLOCK);
+            let virtio_card = is_virtio && matches!(info.device_id, virtio::PCI_DEVICE_NETWORK | virtio::modern::PCI_DEVICE_NETWORK);
+            let driver = if virtio_disk && disk.is_none() {
                 Some(("blk", DiskOrCard::Disk))
             } else if class == (ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) && disk.is_none() {
                 Some(("ahci", DiskOrCard::Disk))
             } else if class == (nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) && disk.is_none() {
                 Some(("nvme", DiskOrCard::Disk))
-            } else if is_virtio && info.device_id == virtio::PCI_DEVICE_NETWORK && card.is_none() {
+            } else if virtio_card && card.is_none() {
                 Some(("nic", DiskOrCard::Card))
             } else if e1000::model(info.vendor_id, info.device_id).is_some() && card.is_none() {
                 Some(("e1000", DiskOrCard::Card))
@@ -449,13 +454,14 @@ fn main() -> i64 {
             }
         } else if let Some(mut info) = message.strip_prefix(b"mmio").and_then(MmioDeviceInfo::from_bytes) {
             // Every virtio place with a device comes here (K75): the
-            // kinds this system has a driver for, of the legacy
-            // interface, the first of each (up to INPUTS_MAX inputs).
+            // kinds this system has a driver for, of either interface -
+            // legacy (version 1) or modern (2, K81) - the first of each
+            // (up to INPUTS_MAX inputs).
             let input_slot = inputs.iter().position(Option::is_none);
             let driver = match (info.device, info.version) {
-                (virtio::mmio::DEVICE_BLOCK, 1) if disk.is_none() => Some("blk"),
-                (virtio::mmio::DEVICE_NETWORK, 1) if card.is_none() => Some("nic"),
-                (virtio::mmio::DEVICE_INPUT, 1) if input_slot.is_some() => Some("hid"),
+                (virtio::mmio::DEVICE_BLOCK, 1 | 2) if disk.is_none() => Some("blk"),
+                (virtio::mmio::DEVICE_NETWORK, 1 | 2) if card.is_none() => Some("nic"),
+                (virtio::mmio::DEVICE_INPUT, 1 | 2) if input_slot.is_some() => Some("hid"),
                 _ => None,
             };
             match (driver, count) {
@@ -474,9 +480,9 @@ fn main() -> i64 {
                     }
                     None => println!("[init] no DMA memory for {name}'s device at {:#x}", info.registers),
                 },
-                _ if info.version != 1 => println!(
-                    "[init] no driver for the device at {:#x} (virtio kind {}): the modern interface - no driver speaks it yet",
-                    info.registers, info.device
+                _ if !matches!(info.version, 1 | 2) => println!(
+                    "[init] no driver for the device at {:#x} (virtio kind {}): version {} of the interface, not known here",
+                    info.registers, info.device, info.version
                 ),
                 _ => println!("[init] no driver for the device at {:#x} (virtio kind {})", info.registers, info.device),
             }

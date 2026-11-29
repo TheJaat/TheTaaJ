@@ -58,7 +58,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `files` J63-J67, `services` K105, `crypto` J99 | J62 a namespace per process | `files` |
 | `taajfs` J76/J77 (owners, links) | the file protocol's new operations (J61) | `files` |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
-| `desktop` K123 virtio-gpu | K81 virtio 1.x | `devices` |
+| ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
 | `arch` K161/K162 (page size, page-table shape) | `memory`'s K90/K91 merged (both change `paging.rs`) | `memory` |
 | `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | `network` K156 NTP | K30 DHCP, K33 UDP (its own) | - |
@@ -182,7 +182,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | Item | Wave | Note |
 |---|---|---|
 | K191 | 2 | More POSIX timers, fine timeouts (after K24) |
-| K192 | 1 | Cross-CPU wake-ups under KVM (entry 128's bug 5) |
+| K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs (with K101) - next, count where wakes run |
 | K101 | 2 | A thread prefers its last CPU |
 | K70 | 2 | Futexes without one shared list |
 | K194 | 2 | Wake-ups without the directory lock (after K193) |
@@ -225,7 +225,6 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | Item | Wave | Note |
 |---|---|---|
 | K76 | 1 | The device manager |
-| K81 | 1 | virtio 1.x; `desktop`'s K123 waits for it |
 | K1 | real PC | R7: boot from a USB stick |
 | K39 | real PC | The native resolution (with `desktop`'s K124) |
 | K11 | real PC | GPT |
@@ -277,7 +276,7 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K118 | 3 | The toolkit |
 | K122 | 3 | PNG and JPEG |
 | K121 | 3 | The first applications |
-| K123 | 3 | virtio-gpu (after `devices`' K81) |
+| K123 | 3 | virtio-gpu (`devices`' K81, the modern interface it needs, done: entry 180) |
 | K125 | 3 | A trusted path |
 | K126 | 3 | Notifications |
 | K127 | 3 | Accessibility |
