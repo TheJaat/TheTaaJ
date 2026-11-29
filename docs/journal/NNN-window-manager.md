@@ -23,7 +23,7 @@ K115 (entry 175) took the terminal out of the window server, so that a bug in it
 
 - **Host**: `gui` (the protocol both ways, refused messages; a new window placed and focused, a press raising and focusing, a drag placing and ending, a press on content delivered, a close box asking, a closed window passing the focus on, a new manager told the screen and deciding nothing, a reset; `Desktop::open_as`, `place`, `bring_to_top`, `focus_on`).
 - `gui64-test`, `aarch64-gui-test`: passed, with bug 1 in the log; with it fixed, passed - the focus stays on the terminal across the manager's restart.
-- `make test64`: RESULT.
+- `make test64`: passed whole, every part (56 min).
 
 ## What is still missing
 
