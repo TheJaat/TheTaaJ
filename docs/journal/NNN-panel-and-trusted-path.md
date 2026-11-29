@@ -13,7 +13,7 @@ The band at the top of the screen had the system's name and, since K40, a task b
 - *The clock*: hours and minutes, UTC (the realtime clock's; time zones are libc's, J103, and the display is not libc). The display wakes at each minute to draw it.
 - *Maximise*: a third box between minimise and close (minimise moves left of it). The window manager moves the window to the panel's foot at the left edge and asks its program for the size of the screen below (the resize of K40); a second press puts back its corner and size (`Desktop::toggle_maximise`).
 
-**Notifications (K126).** `NOTIFY` and a line of UTF-8 on the windows channel (`gui::protocol::Notice`) - from any program that may open windows, with one or not: the `notify` program sends its words. The display shows each for five seconds at the top right under the panel, over everything, three at most, the oldest going first; text beyond ASCII in DejaVu (`gui::glyphs`, entry NNN's). A window asks for attention with `Request::Attention`: its task bar button gets a red foot until it has the focus - it does not take it. `counter attention SECONDS` asks after that long.
+**Notifications (K126).** `NOTIFY` and a line of UTF-8 on the windows channel (`gui::protocol::Notice`) - from any program that may open windows, with one or not: the `notify` program sends its words. The display shows each for five seconds at the top right under the panel, over everything, three at most, the oldest going first; text beyond ASCII in DejaVu (`gui::glyphs`, entry 228's). A window asks for attention with `Request::Attention`: its task bar button gets a red foot until it has the focus - it does not take it. `counter attention SECONDS` asks after that long.
 
 **The trusted path (K125).** Ctrl+Alt+Delete is the display's, as Ctrl+Shift+C is: no window is told of it, its down or its up. It brings up the system's own screen (`gui::trusted`, tested on the host), over everything - no window shows through, every key goes to it, the pointer to nobody. L locks: the first time a passphrase is chosen, typed twice; it is kept as a SHA-256 of a salt and it (`crypto::sha2`), never as itself. Locked, only it opens the screen again; Ctrl+Alt+Delete while locked stays locked. Ctrl+Alt+L locks at once. A program can draw a picture of the lock screen, but not stop the keys that bring up the real one, and not draw over the panel.
 
@@ -27,7 +27,7 @@ The band at the top of the screen had the system's name and, since K40, a task b
 
 **3. `notify` could not reach the window server.** In `aarch64-gui-test` it ran and ended with code 2: the shell gives "windows" only to the programs it knows open windows (`WINDOW_PROGRAMS`, counter), and notify was not one. It is now - a notification goes on the same channel windows are opened on.
 
-**4. The ISO did not fit its EFI boot image** ("Disk full", `gui64-test`): group B's whole fonts, in the terminal in the kernel's image - fixed there (entry NNN's bug 3: the fonts made subsets).
+**4. The ISO did not fit its EFI boot image** ("Disk full", `gui64-test`): group B's whole fonts, in the terminal in the kernel's image - fixed there (entry 228's bug 3: the fonts made subsets).
 
 ## How I checked it
 
