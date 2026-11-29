@@ -46,6 +46,8 @@ const FOCUS: u8 = 4;
 const DELIVER: u8 = 5;
 const CLOSE: u8 = 6;
 const MOVED: u8 = 7;
+const MINIMISE: u8 = 8;
+const RESTORE: u8 = 9;
 
 /// From the window server to the window manager.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,7 +60,7 @@ pub enum Report {
     /// new manager, bottom first: it is taken as it is, and nothing is
     /// decided about it (as `Opened` was at first, the focus moved to
     /// each in turn - bug 1).
-    Existing { id: Id, width: u32, height: u32, closable: bool, x: i32, y: i32 },
+    Existing { id: Id, width: u32, height: u32, closable: bool, x: i32, y: i32, minimised: bool },
     /// A window is gone: its program closed it, or ended.
     Closed { id: Id },
     /// The server gave this window the focus (when telling a new manager
@@ -92,6 +94,11 @@ pub enum Decision {
     Close { id: Id },
     /// A drag by its title bar ended, its frame at (x, y).
     Moved { id: Id, x: i32, y: i32 },
+    /// This window is put away (K40): its minimise box, or its task bar
+    /// button.
+    Minimise { id: Id },
+    /// This window is brought back (K40): its task bar button.
+    Restore { id: Id },
 }
 
 /// The window manager's mind: its `Desktop`, and what each report from
@@ -130,8 +137,11 @@ impl Manager {
                     decisions.push(Decision::Focus { id });
                 }
             }
-            Report::Existing { id, width, height, closable, x, y } => {
+            Report::Existing { id, width, height, closable, x, y, minimised } => {
                 let _ = self.desktop.open_as(id, b"", width, height, closable, Some((x, y)));
+                if minimised {
+                    self.desktop.minimise(id);
+                }
             }
             Report::Closed { id } => {
                 let response = self.desktop.close(id);
@@ -146,6 +156,14 @@ impl Manager {
                 let before = self.layout();
                 let response = self.desktop.pointer(x, y, buttons);
                 let after = self.layout();
+                // Put away, or brought back (K40): first, so that the
+                // raise and the focus below find it as it is now.
+                if let Some(id) = response.minimised {
+                    decisions.push(Decision::Minimise { id });
+                }
+                if let Some(id) = response.restored {
+                    decisions.push(Decision::Restore { id });
+                }
                 // Raised: the top is another window.
                 if let (Some(&(top, ..)), Some(&(was, ..))) = (after.last(), before.last()) {
                     if top != was {
@@ -245,8 +263,8 @@ impl Report {
                     None => writer.byte(0),
                 }
             }
-            Report::Existing { id, width, height, closable, x, y } => {
-                writer.byte(EXISTING).u32(id).u32(width).u32(height).byte(u8::from(closable)).i32(x).i32(y)
+            Report::Existing { id, width, height, closable, x, y, minimised } => {
+                writer.byte(EXISTING).u32(id).u32(width).u32(height).byte(u8::from(closable)).i32(x).i32(y).byte(u8::from(minimised))
             }
             Report::Closed { id } => writer.byte(CLOSED).u32(id),
             Report::Focused { id } => writer.byte(FOCUSED).u32(id),
@@ -271,7 +289,8 @@ impl Report {
             }
             EXISTING => {
                 let (id, width, height, closable) = (reader.u32()?, reader.u32()?, reader.u32()?, reader.byte()?);
-                Report::Existing { id, width, height, closable: closable != 0, x: reader.i32()?, y: reader.i32()? }
+                let (x, y) = (reader.i32()?, reader.i32()?);
+                Report::Existing { id, width, height, closable: closable != 0, x, y, minimised: reader.byte()? != 0 }
             }
             CLOSED => Report::Closed { id: reader.u32()? },
             FOCUSED => Report::Focused { id: reader.u32()? },
@@ -296,6 +315,8 @@ impl Decision {
             Decision::Deliver { id, x, y, buttons } => writer.byte(DELIVER).u32(id).i32(x).i32(y).byte(buttons),
             Decision::Close { id } => writer.byte(CLOSE).u32(id),
             Decision::Moved { id, x, y } => writer.byte(MOVED).u32(id).i32(x).i32(y),
+            Decision::Minimise { id } => writer.byte(MINIMISE).u32(id),
+            Decision::Restore { id } => writer.byte(RESTORE).u32(id),
         };
         writer.length
     }
@@ -310,6 +331,8 @@ impl Decision {
             DELIVER => Decision::Deliver { id: reader.u32()?, x: reader.i32()?, y: reader.i32()?, buttons: reader.byte()? },
             CLOSE => Decision::Close { id: reader.u32()? },
             MOVED => Decision::Moved { id: reader.u32()?, x: reader.i32()?, y: reader.i32()? },
+            MINIMISE => Decision::Minimise { id: reader.u32()? },
+            RESTORE => Decision::Restore { id: reader.u32()? },
             _ => return None,
         };
         reader.end(decision)
@@ -338,7 +361,7 @@ mod tests {
             Report::Opened { id: 3, width: 780, height: 412, closable: true, at: None },
             Report::Opened { id: 1, width: 984, height: 632, closable: false, at: Some((19, 80)) },
             Report::Opened { id: 7, width: 1, height: 1, closable: true, at: Some((-40, -5)) },
-            Report::Existing { id: 5, width: 780, height: 412, closable: true, x: -3, y: 40 },
+            Report::Existing { id: 5, width: 780, height: 412, closable: true, x: -3, y: 40, minimised: true },
             Report::Closed { id: 2 },
             Report::Focused { id: 4 },
             Report::Pointer { x: 600, y: -3, buttons: 5 },
@@ -359,6 +382,8 @@ mod tests {
             Decision::Deliver { id: 2, x: 64, y: 74, buttons: 1 },
             Decision::Close { id: 2 },
             Decision::Moved { id: 1, x: 519, y: 330 },
+            Decision::Minimise { id: 2 },
+            Decision::Restore { id: 2 },
         ] {
             assert_eq!(decision_again(decision), Some(decision));
         }
@@ -410,6 +435,20 @@ mod tests {
     }
 
     #[test]
+    fn minimise_and_restore_are_decided() {
+        let mut manager = screen();
+        manager.report(Report::Opened { id: 1, width: 984, height: 632, closable: false, at: Some((19, 80)) });
+        manager.report(Report::Opened { id: 2, width: 240, height: 110, closable: true, at: None });
+        // counter's minimise box.
+        let decisions = manager.report(Report::Pointer { x: 412, y: 162, buttons: 1 });
+        assert_eq!(decisions, vec![Decision::Minimise { id: 2 }, Decision::Focus { id: 1 }]);
+        manager.report(Report::Pointer { x: 412, y: 162, buttons: 0 });
+        // Its task bar button.
+        let decisions = manager.report(Report::Pointer { x: 585, y: 32, buttons: 1 });
+        assert_eq!(decisions, vec![Decision::Restore { id: 2 }, Decision::Focus { id: 2 }]);
+    }
+
+    #[test]
     fn a_closed_window_passes_the_focus_on() {
         let mut manager = screen();
         manager.report(Report::Opened { id: 1, width: 300, height: 200, closable: false, at: Some((10, 50)) });
@@ -423,8 +462,9 @@ mod tests {
         let mut manager = screen();
         // Bottom first, where they are, then the focus - and nothing
         // decided about any of it.
-        assert!(manager.report(Report::Existing { id: 1, width: 984, height: 632, closable: false, x: 519, y: 330 }).is_empty());
-        assert!(manager.report(Report::Existing { id: 3, width: 240, height: 110, closable: true, x: 40, y: 40 }).is_empty());
+        assert!(manager.report(Report::Existing { id: 1, width: 984, height: 632, closable: false, x: 519, y: 330, minimised: false }).is_empty());
+        assert!(manager.report(Report::Existing { id: 3, width: 240, height: 110, closable: true, x: 40, y: 40, minimised: true }).is_empty());
+        assert!(manager.desktop().window(3).unwrap().minimised);
         assert!(manager.report(Report::Focused { id: 1 }).is_empty());
         let stack: Vec<Id> = manager.desktop().stack().map(|window| window.id).collect();
         assert_eq!(stack, vec![1, 3]);

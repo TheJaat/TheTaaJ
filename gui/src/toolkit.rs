@@ -86,15 +86,21 @@ pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, theme: 
     surface.fill(Rect::new(frame.x + (frame.width - b) as i32, frame.y, b, frame.height), theme.border);
     let bar = window.title_bar().offset(dx, dy);
     surface.fill(bar, if focused { theme.title_focused } else { theme.title_unfocused });
-    // The title, from the left, cut before the close box.
-    let room = match window.close_box() {
-        Some(close) => (close.x - window.title_bar().x) as u32,
+    // The title, from the left, cut before the boxes.
+    let room = match window.minimise_box().or(window.close_box()) {
+        Some(first) => (first.x - window.title_bar().x) as u32,
         None => bar.width,
     };
     let fits = (room.saturating_sub(8) / ((GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
     let title = &window.title()[..window.title().len().min(fits)];
     let text_y = bar.y + ((TITLE_HEIGHT - text_height()) / 2) as i32;
     surface.text(bar.x + 6, text_y, title, TEXT_SCALE, theme.title_text);
+    // The minimise box (K40): a bar at its foot.
+    if let Some(minimise) = window.minimise_box() {
+        let minimise = minimise.offset(dx, dy);
+        surface.fill(minimise, theme.button);
+        surface.fill(Rect::new(minimise.x + 3, minimise.y + minimise.height as i32 - 5, minimise.width - 6, 2), theme.close_mark);
+    }
     if let Some(close) = window.close_box() {
         let close = close.offset(dx, dy);
         surface.fill(close, theme.close);
@@ -104,6 +110,32 @@ pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, theme: 
             surface.put(close.x + close.width as i32 - 1 - n, close.y + n, theme.close_mark);
         }
     }
+}
+
+/// A window's button on the task bar (K40), at `rect` moved by (dx, dy):
+/// the window with the focus in the title bar's navy with amber text, as
+/// the band it sits in is amber; the others in the unfocused title bar's
+/// grey; a minimised one only outlined, on the band. Its title, cut to
+/// fit.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_task(surface: &mut Surface, rect: Rect, title: &[u8], focused: bool, minimised: bool, theme: &Theme, dx: i32, dy: i32) {
+    let rect = rect.offset(dx, dy);
+    let (paper, ink) = match (focused, minimised) {
+        (_, true) => (theme.title_focused, theme.title_text),
+        (true, false) => (theme.title_text, theme.title_focused),
+        (false, false) => (theme.title_unfocused, theme.title_text),
+    };
+    surface.fill(rect, paper);
+    if minimised {
+        surface.fill(Rect::new(rect.x, rect.y, rect.width, 1), ink);
+        surface.fill(Rect::new(rect.x, rect.y + rect.height as i32 - 1, rect.width, 1), ink);
+        surface.fill(Rect::new(rect.x, rect.y, 1, rect.height), ink);
+        surface.fill(Rect::new(rect.x + rect.width as i32 - 1, rect.y, 1, rect.height), ink);
+    }
+    let fits = (rect.width.saturating_sub(12) / ((GLYPH_WIDTH + 1) * TEXT_SCALE)) as usize;
+    let title = &title[..title.len().min(fits)];
+    let y = rect.y + (rect.height.saturating_sub(text_height()) / 2) as i32;
+    surface.text(rect.x + 6, y, title, TEXT_SCALE, ink);
 }
 
 /// Text in a rectangle: drawn on the panel colour, cut to the rectangle.

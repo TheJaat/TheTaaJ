@@ -31,7 +31,15 @@
 //!     the program is asked to close the window;
 //!   - on its content: the press goes to the program, and so does
 //!     everything the pointer does until every button is up (a grab -
-//!     a drag that leaves the window still belongs to it).
+//!     a drag that leaves the window still belongs to it);
+//!   - on its minimise box (K40): the window is put away - not drawn, not
+//!     under the pointer - and the focus goes to the top window left.
+//!
+//! And the task bar (K40), in the band at the top of the screen: a
+//! button for every window, in the order they opened. A press on one
+//! brings a minimised window back (on top, with the focus), puts away
+//! the window that has the focus and is on top, and raises and focuses
+//! any other.
 
 use gfx::Rect;
 
@@ -53,6 +61,10 @@ pub const KEEP_VISIBLE: u32 = 48;
 pub const CASCADE: (i32, i32) = (200, 150);
 pub const CASCADE_STEP: i32 = 32;
 
+/// The task bar's buttons (K40): at most this wide, this far apart.
+pub const TASK_WIDTH: u32 = 180;
+pub const TASK_GAP: u32 = 8;
+
 /// The left button: the one that raises, drags and closes.
 pub const LEFT: u8 = 1;
 
@@ -67,6 +79,9 @@ pub struct Window {
     pub content: Rect,
     /// Whether it has a close box.
     pub closable: bool,
+    /// Put away by its minimise box (K40): not drawn, not under the
+    /// pointer; its task bar button brings it back.
+    pub minimised: bool,
     title: [u8; TITLE_MAX],
     title_length: usize,
 }
@@ -76,6 +91,7 @@ pub struct Window {
 pub enum Part {
     Title,
     Close,
+    Minimise,
     Content,
     Border,
 }
@@ -112,9 +128,28 @@ impl Window {
         })
     }
 
-    /// Which part of the window (x, y) is on, if any.
+    /// The minimise box (K40): as the close box, left of it - or where
+    /// the close box would be, on a window with none. None on a window
+    /// too narrow for it beside the title.
+    pub fn minimise_box(&self) -> Option<Rect> {
+        let bar = self.title_bar();
+        let inset = (TITLE_HEIGHT - CLOSE_SIZE) / 2;
+        let right = match self.close_box() {
+            Some(close) => close.x - inset as i32,
+            None => bar.x + bar.width as i32 - inset as i32,
+        };
+        let x = right - CLOSE_SIZE as i32;
+        (x >= bar.x + (4 * CLOSE_SIZE) as i32).then(|| Rect::new(x, bar.y + inset as i32, CLOSE_SIZE, CLOSE_SIZE))
+    }
+
+    /// Which part of the window (x, y) is on, if any - none of a
+    /// minimised one.
     pub fn part(&self, x: i32, y: i32) -> Option<Part> {
-        if self.close_box().is_some_and(|close| close.contains(x, y)) {
+        if self.minimised {
+            None
+        } else if self.minimise_box().is_some_and(|minimise| minimise.contains(x, y)) {
+            Some(Part::Minimise)
+        } else if self.close_box().is_some_and(|close| close.contains(x, y)) {
             Some(Part::Close)
         } else if self.title_bar().contains(x, y) {
             Some(Part::Title)
@@ -180,6 +215,9 @@ pub struct Response {
     pub moved: Option<(Id, i32, i32)>,
     /// This window's close box was clicked.
     pub close: Option<Id>,
+    /// This window was minimised, or brought back (K40).
+    pub minimised: Option<Id>,
+    pub restored: Option<Id>,
 }
 
 /// A drag of a window by its title bar: which, and where the pointer
@@ -315,6 +353,7 @@ impl Desktop {
             id,
             content: Rect::new(x + b, y + b + TITLE_HEIGHT as i32, width, height),
             closable,
+            minimised: false,
             title: [0; TITLE_MAX],
             title_length: 0,
         };
@@ -323,6 +362,7 @@ impl Desktop {
         self.count += 1;
         let mut response = Response::default();
         response.damage.add(window.frame());
+        response.damage.add(self.task_bar());
         self.give_focus(id, &mut response);
         response
     }
@@ -348,11 +388,82 @@ impl Desktop {
         }
         if self.focus == Some(id) {
             self.focus = None;
-            if let Some(top) = self.stack().last() {
-                let top = top.id;
+            if let Some(top) = self.top_shown() {
                 self.give_focus(top, &mut response);
             }
         }
+        // Its task bar button is gone.
+        response.damage.add(self.task_bar());
+        response
+    }
+
+    /// The top window that is not minimised.
+    fn top_shown(&self) -> Option<Id> {
+        self.stack().rev().find(|window| !window.minimised).map(|window| window.id)
+    }
+
+    /// The task bar (K40): in the band at the top of the screen, right of
+    /// the system's name.
+    pub fn task_bar(&self) -> Rect {
+        let band = crate::terminal::band_end(self.screen.height);
+        let x = self.screen.width * 3 / 10;
+        Rect::new(x as i32, (band / 4) as i32, self.screen.width.saturating_sub(x + TASK_GAP), band / 2)
+    }
+
+    /// The task bar's buttons: every window's, in the order they opened
+    /// (their numbers), as wide as TASK_WIDTH or as fit.
+    pub fn tasks(&self) -> impl Iterator<Item = (Id, Rect)> + '_ {
+        let bar = self.task_bar();
+        let mut ids = [0 as Id; WINDOWS_MAX];
+        for (slot, window) in ids.iter_mut().zip(self.stack()) {
+            *slot = window.id;
+        }
+        ids[..self.count].sort_unstable();
+        let count = self.count as u32;
+        let width = if count == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(TASK_GAP * (count - 1)) / count) };
+        (0..self.count).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + TASK_GAP)) as i32, bar.y, width, bar.height)))
+    }
+
+    /// Puts a window away (K40): not drawn, not under the pointer; the
+    /// focus, if it had it, to the top window left - or kept, if there is
+    /// none (the keys go on to it; nothing else could take them).
+    pub fn minimise(&mut self, id: Id) -> Response {
+        let mut response = Response::default();
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        if window.minimised {
+            return response;
+        }
+        window.minimised = true;
+        let frame = window.frame();
+        response.damage.add(frame);
+        response.damage.add(self.task_bar());
+        response.minimised = Some(id);
+        if self.drag.is_some_and(|drag| drag.id == id) {
+            self.drag = None;
+        }
+        if self.focus == Some(id) {
+            if let Some(top) = self.top_shown() {
+                self.give_focus(top, &mut response);
+            }
+        }
+        response
+    }
+
+    /// Brings a minimised window back (K40): on top, with the focus.
+    pub fn restore(&mut self, id: Id) -> Response {
+        let mut response = Response::default();
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        if !window.minimised {
+            return response;
+        }
+        window.minimised = false;
+        response.damage.add(window.frame());
+        response.damage.add(self.task_bar());
+        response.restored = Some(id);
+        self.raise(id, &mut response);
+        self.give_focus(id, &mut response);
         response
     }
 
@@ -361,6 +472,7 @@ impl Desktop {
         let index = self.index(id)?;
         let window = self.windows[index].as_mut().expect("inside the count");
         window.set_title(title);
+        // (Its task bar button too - the caller's to draw, K40.)
         Some(window.title_bar())
     }
 
@@ -426,7 +538,27 @@ impl Desktop {
         if pressed == 0 {
             return response;
         }
+        // The task bar (K40), under every window: a window dragged over
+        // the band covers it.
+        if pressed & LEFT != 0 && self.at(x, y).is_none() {
+            let task = self.tasks().find(|(_, button)| button.contains(x, y)).map(|(id, _)| id);
+            if let Some(id) = task {
+                let window = *self.window(id).expect("a task is a window");
+                if window.minimised {
+                    return self.restore(id);
+                }
+                if self.focus == Some(id) && self.top_shown() == Some(id) {
+                    return self.minimise(id);
+                }
+                self.raise(id, &mut response);
+                self.give_focus(id, &mut response);
+                return response;
+            }
+        }
         let Some((id, part)) = self.at(x, y) else { return response };
+        if part == Part::Minimise && pressed & LEFT != 0 {
+            return self.minimise(id);
+        }
         self.raise(id, &mut response);
         self.give_focus(id, &mut response);
         let frame = self.window(id).expect("just found").frame();
@@ -474,6 +606,8 @@ impl Desktop {
         if let Some(new) = self.window(id) {
             response.damage.add(new.title_bar());
         }
+        // The task bar shows which window has the focus (K40).
+        response.damage.add(self.task_bar());
         self.focus = Some(id);
         response.focus = Some((from, id));
     }
@@ -504,6 +638,97 @@ mod tests {
 
     fn desktop() -> Desktop {
         Desktop::new(1024, 768)
+    }
+
+    /// The 1024x768 screen of the gui test (K40): the terminal (1) and
+    /// counter (2).
+    fn terminal_and_counter() -> (Desktop, Id, Id) {
+        let mut d = desktop();
+        let (terminal, _) = d.open(b"terminal", 984, 632, false, Some((19, 80))).unwrap();
+        let (counter, _) = d.open(b"counter", 240, 110, true, None).unwrap();
+        (d, terminal, counter)
+    }
+
+    #[test]
+    fn the_task_bar_has_a_button_for_every_window_in_their_order() {
+        let (d, terminal, counter) = terminal_and_counter();
+        // The band ends at 64: the bar from 16, 32 high, from x 307.
+        assert_eq!(d.task_bar(), Rect::new(307, 16, 709, 32));
+        let tasks: Vec<(Id, Rect)> = d.tasks().collect();
+        assert_eq!(tasks, vec![(terminal, Rect::new(307, 16, 180, 32)), (counter, Rect::new(495, 16, 180, 32))]);
+    }
+
+    #[test]
+    fn many_windows_share_the_task_bar() {
+        let mut d = desktop();
+        for n in 0..WINDOWS_MAX {
+            d.open(b"w", 50, 50, true, Some((10 * n as i32, 100))).unwrap();
+        }
+        let tasks: Vec<Rect> = d.tasks().map(|(_, rect)| rect).collect();
+        assert_eq!(tasks.len(), WINDOWS_MAX);
+        let bar = d.task_bar();
+        assert!(tasks.iter().all(|rect| rect.width < TASK_WIDTH && rect.x + rect.width as i32 <= bar.x + bar.width as i32));
+    }
+
+    #[test]
+    fn the_minimise_box_puts_a_window_away_and_its_button_brings_it_back() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        // counter's frame at (200, 150): its close box at (423, 155), its
+        // minimise box left of it at (405, 155).
+        assert_eq!(d.window(counter).unwrap().minimise_box(), Some(Rect::new(405, 155, 14, 14)));
+        let r = d.pointer(412, 162, LEFT);
+        d.pointer(412, 162, 0);
+        assert_eq!(r.minimised, Some(counter));
+        assert!(d.window(counter).unwrap().minimised);
+        // The focus went to the terminal, the top window left.
+        assert_eq!(r.focus, Some((Some(counter), terminal)));
+        // Not under the pointer any more: the terminal is.
+        assert_eq!(d.at(300, 200).map(|(id, _)| id), Some(terminal));
+        // Its task bar button: back, on top, with the focus.
+        let r = d.pointer(585, 32, LEFT);
+        d.pointer(585, 32, 0);
+        assert_eq!(r.restored, Some(counter));
+        assert!(!d.window(counter).unwrap().minimised);
+        assert_eq!(d.focus(), Some(counter));
+        assert_eq!(d.stack().last().unwrap().id, counter);
+    }
+
+    #[test]
+    fn a_task_button_raises_focuses_or_puts_away() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        // The terminal's button: raised and focused.
+        let r = d.pointer(400, 32, LEFT);
+        d.pointer(400, 32, 0);
+        assert_eq!(r.focus, Some((Some(counter), terminal)));
+        assert_eq!(d.stack().last().unwrap().id, terminal);
+        // Again, now that it is on top with the focus: put away.
+        let r = d.pointer(400, 32, LEFT);
+        d.pointer(400, 32, 0);
+        assert_eq!(r.minimised, Some(terminal));
+        assert_eq!(d.focus(), Some(counter));
+    }
+
+    #[test]
+    fn the_last_window_put_away_keeps_the_focus() {
+        let mut d = desktop();
+        let (only, _) = d.open(b"only", 200, 100, true, Some((100, 100))).unwrap();
+        let r = d.minimise(only);
+        assert_eq!(r.focus, None);
+        assert_eq!(d.focus(), Some(only));
+        // Putting away twice, or bringing back one that is not away: nothing.
+        assert_eq!(d.minimise(only), Response::default());
+        d.restore(only);
+        assert_eq!(d.restore(only), Response::default());
+    }
+
+    #[test]
+    fn a_closed_window_gives_the_focus_to_the_top_one_shown() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        let (third, _) = d.open(b"third", 100, 100, true, Some((600, 400))).unwrap();
+        d.minimise(counter);
+        // counter is above the terminal, but away: the terminal gets it.
+        let r = d.close(third);
+        assert_eq!(r.focus, Some((None, terminal)));
     }
 
     #[test]
@@ -575,11 +800,13 @@ mod tests {
         assert_eq!(w.part(150, 100), Some(Part::Content));
         assert_eq!(w.part(100, 100), Some(Part::Border));
         assert_eq!(w.part(99, 100), None);
-        // One that cannot be closed has no close box: that corner is title.
+        // One that cannot be closed has no close box: its minimise box
+        // (K40) is where that would be, and left of it is title.
         let (other, _) = d.open(b"terminal", 200, 100, false, Some((500, 50))).unwrap();
         let t = d.window(other).unwrap();
         assert_eq!(t.close_box(), None);
-        assert_eq!(t.part(690, 60), Some(Part::Title));
+        assert_eq!(t.part(690, 60), Some(Part::Minimise));
+        assert_eq!(t.part(670, 60), Some(Part::Title));
         // Too narrow for a box: none.
         let (narrow, _) = d.open(b"", 10, 10, true, Some((0, 300))).unwrap();
         assert_eq!(d.window(narrow).unwrap().close_box(), None);
@@ -732,7 +959,8 @@ mod tests {
         // Closing one that has no focus moves nothing.
         let r = d.close(a);
         assert_eq!(r.focus, None);
-        assert_eq!(r.damage.rects(), &[Rect::new(0, 100, 102, 124)]);
+        // Where it was, and the task bar (K40), its button gone.
+        assert_eq!(r.damage.rects(), &[Rect::new(0, 100, 102, 124), d.task_bar()]);
         // Closing the focused one: the one now on top gets it.
         let r = d.close(c);
         assert_eq!(r.focus, Some((None, b)));

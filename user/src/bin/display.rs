@@ -69,7 +69,7 @@ use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::protocol::{Event, Open, Request};
 use gui::wm::{Decision, Report as WmReport, MESSAGE_MAX as WM_MESSAGE_MAX};
-use gui::toolkit::{draw_frame, Theme};
+use gui::toolkit::{draw_frame, draw_task, Theme};
 use core::cell::RefCell;
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
@@ -506,6 +506,12 @@ impl Server {
                 println!("[display] window {id}: its program is asked to close it");
             }
         }
+        if let Some(id) = response.minimised {
+            println!("[display] window {id} minimised");
+        }
+        if let Some(id) = response.restored {
+            println!("[display] window {id} restored");
+        }
     }
 
     /// A key went down or up, at tick `now` (K42, K116): through the
@@ -799,6 +805,8 @@ impl Server {
             Some(Request::Title(title)) => {
                 if let Some(bar) = self.desktop.set_title(id, title) {
                     self.damage.add(bar);
+                    // Its task bar button shows the title too (K40).
+                    self.damage.add(self.desktop.task_bar());
                 }
             }
             None => {}
@@ -860,6 +868,7 @@ impl Server {
                         closable: window.closable,
                         x: frame.x,
                         y: frame.y,
+                        minimised: window.minimised,
                     });
                 }
                 let count = windows.iter().flatten().count();
@@ -878,6 +887,8 @@ impl Server {
             Decision::Deliver { id, x, y, buttons } => Response { deliver: Some((id, x, y, buttons)), ..Response::default() },
             Decision::Close { id } => Response { close: Some(id), ..Response::default() },
             Decision::Moved { id, x, y } => Response { moved: Some((id, x, y)), ..Response::default() },
+            Decision::Minimise { id } => self.desktop.minimise(id),
+            Decision::Restore { id } => self.desktop.restore(id),
         };
         self.apply(response);
     }
@@ -963,7 +974,7 @@ impl Server {
         let focus = self.desktop.focus();
         // The top window that reaches into the area: if its content
         // covers all of it, nothing else can show there - copy just that.
-        let top = self.desktop.stack().rev().find(|window| !window.frame().clip(&area).is_empty()).copied();
+        let top = self.desktop.stack().rev().find(|window| !window.minimised && !window.frame().clip(&area).is_empty()).copied();
         {
             let Server { back, backdrop, theme, desktop, clients, .. } = self;
             let mut back = back.surface();
@@ -977,8 +988,17 @@ impl Server {
                 }
                 _ => {
                     backdrop.draw(&mut region, area);
+                    // The task bar (K40), in the band: under the windows.
+                    if !desktop.task_bar().clip(&area).is_empty() {
+                        for (id, button) in desktop.tasks() {
+                            if let Some(window) = desktop.window(id).filter(|_| !button.clip(&area).is_empty()) {
+                                draw_task(&mut region, button, window.title(), focus == Some(id), window.minimised, theme, -area.x, -area.y);
+                            }
+                        }
+                    }
                     for window in desktop.stack() {
-                        if window.frame().clip(&area).is_empty() {
+                        // Put away (K40): not drawn.
+                        if window.minimised || window.frame().clip(&area).is_empty() {
                             continue;
                         }
                         draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
