@@ -25,3 +25,4 @@ pub mod protocol;
 pub mod terminal;
 pub mod text;
 pub mod toolkit;
+pub mod wm;

@@ -107,6 +107,7 @@ pub mod dynamic;
 pub mod errno;
 pub mod at;
 pub mod memory;
+pub mod stack;
 pub mod namespace;
 pub mod number;
 pub mod sockets;
@@ -159,6 +160,39 @@ const NAME: &[u8] = b"program";
 /// image). Set once, by `_start`, before `main`.
 static EXECUTABLE: core::sync::atomic::AtomicPtr<c_char> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+/// `argv[0]`, as `_start` made it: a zero-ended string that lives as long
+/// as the program. Null before `_start`.
+static PROGRAM_NAME: core::sync::atomic::AtomicPtr<c_char> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// `getprogname()` (BSD's, and macOS's): the program's name, `argv[0]`
+/// without its directories - what syslog says a line is from.
+#[no_mangle]
+pub extern "C" fn getprogname() -> *const c_char {
+    let name = PROGRAM_NAME.load(core::sync::atomic::Ordering::Relaxed);
+    if name.is_null() {
+        return c"program".as_ptr();
+    }
+    // SAFETY: a zero-ended string `_start` made, never freed or changed.
+    let bytes = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
+    let start = bytes.iter().rposition(|&byte| byte == b'/').map_or(0, |slash| slash + 1);
+    // SAFETY: `start` is within the string, at most at its zero.
+    unsafe { name.add(start) }
+}
+
+/// `__taaj_log(bytes, count)`: `count` bytes to the system log - the
+/// kernel's debug log, which the log service (K136) keeps in
+/// /var/log/system.log, a line at a time, each with who wrote it. For
+/// syslog (libc/c/syslog.c). Returns 0, or -1 if the kernel refused.
+///
+/// # Safety
+/// `bytes` must be readable for `count` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_log(bytes: *const c_char, count: usize) -> c_int {
+    // SAFETY: the caller's promise.
+    let bytes = unsafe { core::slice::from_raw_parts(bytes.cast::<u8>(), count) };
+    if taaj::debug_write(bytes).is_ok() { 0 } else { -1 }
+}
+
 /// The program's own file - "/clang" - or null: what a program on Linux
 /// learns from /proc/self/exe. LLVM's sys::fs::getMainExecutable asks
 /// (ports/llvm/llvm/lib/Support/Unix/Path.inc), and with it clang finds
@@ -195,6 +229,9 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
     // and the locks need (threads.rs).
     threads::init();
     taaj::set_startup(startup_handles, argument);
+    // Then the stack protector's guard (stack.rs, K26), before any of
+    // C's functions - the program's or libc's own - is running.
+    stack::init();
     // The strings: the name it was started by, then the arguments as
     // the shell divided them - each given the zero byte that ends a C
     // string. (None can have one inside: they travelled here divided by
@@ -214,6 +251,9 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
     }
     // And the array: a pointer to each, then null.
     let mut argv: Vec<*mut c_char> = strings.iter_mut().map(|string| string.as_mut_ptr().cast()).collect();
+    // `strings` lives as long as the program (`exit` below never returns),
+    // so its first is a name getprogname can hand out.
+    PROGRAM_NAME.store(argv[0], core::sync::atomic::Ordering::Relaxed);
     argv.push(core::ptr::null_mut());
     // The environment whoever started it gave (spawn.rs), as `environ`:
     // its own strings and array, kept for as long as the program runs.
@@ -223,6 +263,7 @@ pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
             .into_iter()
             .map(|entry| {
                 let mut entry = entry.into_bytes();
+                memory::note_environment(&entry);
                 entry.push(0);
                 Vec::leak(entry).as_mut_ptr().cast()
             })

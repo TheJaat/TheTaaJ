@@ -23,8 +23,8 @@
  * for long double too). Not here: n. A conversion that is not known is
  * printed as it was written.
  *
- * A long double (%Lf) is printed as the double nearest to it: on the PC
- * that loses the x87's eleven extra bits. */
+ * A long double (%Lf) is printed to its own last bit, as a double is
+ * (J33): the x87's 64 on the PC, 113 on AArch64. */
 
 #include "format.h"
 #include "u128.h"
@@ -166,23 +166,22 @@ static void put_number(struct output *out, const struct spec *spec, uintmax_t va
  * every digit of its exact value may matter. So it is worked out in
  * full first.
  *
- * Every double is a whole number m (53 bits at most) times a power of
- * two, 2^e. For e >= 0 that is a whole number: m doubled e times. For
+ * Every double is a whole number m (53 bits at most; a long double's,
+ * 64 or 113) times a power of two, 2^e. For e >= 0 that is a whole number: m doubled e times. For
  * e < 0 it is m / 2^-e - and since 1/2 = 5/10, that is m * 5^-e,
  * written with the decimal point -e digits from the right. Either way
  * the digits come from multiplying m by 2 or by 5, over and over, in an
  * integer as long as it needs to be: base 10^9, nine decimal digits to
- * each 32-bit "limb". The longest, m * 5^1074 for the smallest numbers,
- * is 767 digits. */
-
-/* Up to 90 limbs of 9 digits: more than the longest needs. */
-#define LIMBS 90
-#define DIGITS (LIMBS * 9)
+ * each 32-bit "limb". The longest double, m * 5^1074 for the smallest
+ * numbers, is 767 digits; the longest long double, AArch64's smallest,
+ * about 11 500. So the room is worked out for each number (decimal_room)
+ * and taken on the stack just then: a double never needs more than a
+ * kilobyte, and only the extreme long doubles 16 KiB. */
 
 /* A number as decimal digits: 0.d1 d2 d3 ... times 10^point. Digits past
  * `count`, and before the first, are zeros; with count 0 it is 0. */
 struct decimal {
-    char digits[DIGITS + 1];
+    char *digits;
     int count;
     int point;
 };
@@ -192,32 +191,64 @@ static char digit_at(const struct decimal *d, int i)
     return i >= 0 && i < d->count ? d->digits[i] : '0';
 }
 
-/* The exact digits of x, which is finite and not negative. */
-static void exact_decimal(double x, struct decimal *d)
+/* A number for %a and the others: its sign, what kind it is, and - for a
+ * finite one - 1.fraction times 2^exponent, the fraction's bits from the
+ * top of a 128-bit number down. Made from a double, or from each CPU's
+ * long double. */
+struct binary {
+    int negative;
+    int kind; /* 0 zero, 1 finite, 2 infinite, 3 NaN */
+    long exponent;
+    u128 fraction;
+};
+
+/* A finite b that is not 0, as a whole number m times 2^e: m odd. */
+static void whole_and_power(const struct binary *b, u128 *m, long *e)
 {
-    uint64_t bits;
-    memcpy(&bits, &x, sizeof bits);
-    int biased = (int)(bits >> 52) & 0x7ff;
-    uint64_t m = bits & ((UINT64_C(1) << 52) - 1);
-    int e;
-    if (biased == 0) {
-        e = -1074; /* subnormal: no hidden bit */
-    } else {
-        m |= UINT64_C(1) << 52;
-        e = biased - 1075;
+    /* The leading 1 and the fraction's top 127 bits: a long double's
+     * fraction has at most 112, so nothing is lost. */
+    u128 whole = u128_or(u128_shl(u128_of(1), 127), u128_shr(b->fraction, 1));
+    long power = b->exponent - 127;
+    while (!u128_bit(whole, 0)) {
+        whole = u128_shr(whole, 1);
+        power++;
     }
-    if (m == 0) {
+    *m = whole;
+    *e = power;
+}
+
+/* How many digits b's exact value has, at most: m's (bits * log10 2),
+ * and e's - doubling adds log10 2 of a digit each time, halving (times 5,
+ * a place further right) log10 5. With some to spare. */
+static int decimal_room(const struct binary *b)
+{
+    if (b->kind != 1)
+        return 1;
+    u128 m;
+    long e;
+    whole_and_power(b, &m, &e);
+    long room = 128 * 30103L / 100000 + (e >= 0 ? e * 30103L / 100000 : -e * 69898L / 100000) + 20;
+    return (int)room;
+}
+
+/* The exact digits of b, which is finite or 0 (its sign not looked at),
+ * into d, whose digits have decimal_room(b) + 1 bytes. */
+static void exact_decimal(const struct binary *b, struct decimal *d)
+{
+    if (b->kind != 1) {
         d->count = 0;
         d->point = 1;
         return;
     }
+    u128 m;
+    long e;
+    whole_and_power(b, &m, &e);
+    int room = decimal_room(b);
 
-    uint32_t limb[LIMBS]; /* the least significant first */
+    uint32_t limb[room / 9 + 2]; /* the least significant first */
     int used = 0;
-    while (m > 0) {
-        limb[used++] = (uint32_t)(m % 1000000000);
-        m /= 1000000000;
-    }
+    while (!u128_is_zero(m))
+        limb[used++] = u128_divide(&m, 1000000000);
     /* Multiply by 2 (or 5) as many times as it takes - several at once,
      * by the biggest power of it below 4 * 10^9, so a limb times it plus
      * the carry still fits in 64 bits. */
@@ -330,18 +361,16 @@ static int last_nonzero(const struct decimal *d)
  *
  * where lead and fraction are runs of digits - for %f the whole part
  * and the decimals, for %e the first digit and the rest. */
-static void put_float(struct output *out, const struct spec *spec, double value, char conversion)
+static void put_float(struct output *out, const struct spec *spec, struct binary b, char conversion)
 {
-    uint64_t bits;
-    memcpy(&bits, &value, sizeof bits);
-    int negative = (int)(bits >> 63);
+    int negative = b.negative;
     int capitals = conversion == 'F' || conversion == 'E' || conversion == 'G';
     const char *sign = negative ? "-" : spec->plus ? "+" : spec->space ? " " : "";
     size_t sign_length = strlen(sign);
 
     /* Infinity and NaN: words, padded with spaces only. */
-    if (((bits >> 52) & 0x7ff) == 0x7ff) {
-        int nan = (bits & ((UINT64_C(1) << 52) - 1)) != 0;
+    if (b.kind >= 2) {
+        int nan = b.kind == 3;
         const char *word = nan ? (capitals ? "NAN" : "nan") : (capitals ? "INF" : "inf");
         size_t body = sign_length + 3;
         size_t padding = (size_t)spec->width > body ? (size_t)spec->width - body : 0;
@@ -354,10 +383,11 @@ static void put_float(struct output *out, const struct spec *spec, double value,
         return;
     }
 
-    /* 800 bytes on the stack - not static, so two threads can print
-     * numbers at once. */
-    struct decimal d;
-    exact_decimal(negative ? -value : value, &d);
+    /* On the stack - not static, so two threads can print numbers at
+     * once - and only as much as this number needs. */
+    char digits[decimal_room(&b) + 1];
+    struct decimal d = {digits, 0, 0};
+    exact_decimal(&b, &d);
     int precision = spec->precision < 0 ? 6 : spec->precision;
     char kind = (char)(conversion | 0x20); /* f, e or g */
     int lead_from, lead_count, fraction;
@@ -409,12 +439,15 @@ static void put_float(struct output *out, const struct spec *spec, double value,
     char tail[8] = "";
     size_t tail_length = 0;
     if (scientific) {
-        /* e, the exponent's sign, and at least two digits of it. */
+        /* e, the exponent's sign, and at least two digits of it - up
+         * to four, for a long double's (e+4932). */
         int size = exponent < 0 ? -exponent : exponent;
         tail[tail_length++] = capitals ? 'E' : 'e';
         tail[tail_length++] = exponent < 0 ? '-' : '+';
+        if (size >= 1000)
+            tail[tail_length++] = (char)('0' + size / 1000);
         if (size >= 100)
-            tail[tail_length++] = (char)('0' + size / 100);
+            tail[tail_length++] = (char)('0' + size / 100 % 10);
         tail[tail_length++] = (char)('0' + size / 10 % 10);
         tail[tail_length++] = (char)('0' + size % 10);
     }
@@ -438,17 +471,6 @@ static void put_float(struct output *out, const struct spec *spec, double value,
     if (spec->left)
         fill(out, ' ', padding);
 }
-
-/* A number for %a: its sign, what kind it is, and - for a finite one -
- * 1.fraction times 2^exponent, the fraction's bits from the top of a
- * 128-bit number down. Made from a double, or from each CPU's long
- * double. */
-struct binary {
-    int negative;
-    int kind; /* 0 zero, 1 finite, 2 infinite, 3 NaN */
-    long exponent;
-    u128 fraction;
-};
 
 /* m (not 0) times 2^e, as 1.fraction times 2^exponent. */
 static void normalise(struct binary *b, u128 m, long e)
@@ -769,8 +791,8 @@ int __taaj_format(emit_fn emit, void *context, const char *format, va_list argum
         case 'G': {
             /* A float argument arrives as a double (the dots make it
              * one), so only long double is fetched apart. */
-            double value = length == LONG_DOUBLE ? (double)va_arg(arguments, long double) : va_arg(arguments, double);
-            put_float(&out, &spec, value, *format);
+            struct binary b = length == LONG_DOUBLE ? from_long_double(va_arg(arguments, long double)) : from_double(va_arg(arguments, double));
+            put_float(&out, &spec, b, *format);
             break;
         }
         case 'a':

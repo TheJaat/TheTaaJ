@@ -101,8 +101,13 @@ use taaj::{println, Buffer, Error, Handle};
 
 taaj::program!(main);
 
-/// What the shell may ask init to run: programs, not services.
-const RUNNABLE: &[&str] = &["hello", "peek"];
+/// What the shell may ask init to run: programs, not services - and
+/// the terminal and the shell, for another terminal (K?-more-terminals,
+/// the shell's `terminal`). Those are services when init starts them,
+/// with init's handles; started for the shell they get only what the
+/// shell hands down - a window, two channels and the shell's own names,
+/// narrowed - so a shell can start no more than it already has.
+const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell"];
 
 /// Whether this machine's keyboard, if it has a screen, is the PS/2
 /// one the kernel hands init the ports of (the PC's), or a virtio one
@@ -297,7 +302,7 @@ struct Service {
 /// 124). It is init's decision, not the kernel's: the kernel only keeps
 /// the priorities it is given. Everything else, and everything the shell
 /// and posix_spawn start, runs at the default.
-const INTERACTIVE: &[&str] = &["kbd", "serial", "usb", "hid", "display", "term", "shell"];
+const INTERACTIVE: &[&str] = &["kbd", "serial", "usb", "hid", "display", "wm", "term", "shell"];
 const INTERACTIVE_PRIORITY: i64 = -5;
 
 /// Gives a service its priority, if it is one of INTERACTIVE. init may:
@@ -533,6 +538,13 @@ fn main() -> i64 {
     // stall`, `display layout`). init keeps both ends: a new display
     // takes over the same queue.
     let Ok((term_link_display, term_link_term)) = taaj::channel_create() else { return 2 };
+    // Between the display and the window manager (K?-window-manager): the
+    // display's reports (the pointer, windows opened and closed), and the
+    // manager's decisions. init keeps all four ends: a new manager, or a
+    // new display, takes over the same queues, and they tell each other
+    // where things are (gui::wm).
+    let Ok((wm_reports_tx, wm_reports_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((wm_decisions_tx, wm_decisions_rx)) = taaj::channel_create() else { return 2 };
     // The terminal's own channel (K44): where there is a terminal
     // program, this is the shell's screen - its text, and every
     // program's it gives the screen to, goes straight to the terminal.
@@ -684,6 +696,10 @@ fn main() -> i64 {
         Grant { handle: trace_symbols, rights: READ },        // 59: the kernel's symbols (K140), by name
         Grant { handle: proc_in, rights: RECEIVE },           // 60: requests, for proc
         Grant { handle: proc_out, rights: SEND | DELEGABLE }, // 61: requests, to proc
+        Grant { handle: wm_reports_tx, rights: SEND },        // 62: reports, from the display to the window manager
+        Grant { handle: wm_reports_rx, rights: RECEIVE },     // 63: reports, for the window manager
+        Grant { handle: wm_decisions_tx, rights: SEND },      // 64: decisions, from the window manager
+        Grant { handle: wm_decisions_rx, rights: RECEIVE },   // 65: decisions, for the display
     ];
     // Only the shell's screen and the files (the disk's, /tmp's, /dev's
     // and /proc's) can be copied and passed on.
@@ -788,8 +804,9 @@ fn main() -> i64 {
         Service {
             name: "display",
             // The screen, its messages, pings, the drivers' keys, the
-            // windows to open, and the link to the terminal (K115).
-            grants: &[5, 6, 22, 4, 42, 17],
+            // windows to open, the link to the terminal (K115), and the
+            // window manager's two channels (K?-window-manager).
+            grants: &[5, 6, 22, 4, 42, 17, 62, 65],
             process: 0,
             restarts: [0; MAX_RESTARTS],
             restart_count: 0,
@@ -797,6 +814,19 @@ fn main() -> i64 {
             // the display's messages: a window server would take them.
             given_up: framebuffer.is_none() || serial_terminal,
             watch: display_watch,
+        },
+        // The window manager (K?-window-manager): what the pointer does to
+        // the windows. Where there is a display. Watched by its ending
+        // only, as the terminal: a manager that hangs leaves the pointer
+        // still, and the keys and the screen working.
+        Service {
+            name: "wm",
+            grants: &[63, 64],
+            process: 0,
+            restarts: [0; MAX_RESTARTS],
+            restart_count: 0,
+            given_up: framebuffer.is_none() || serial_terminal,
+            watch: None,
         },
         // The terminal (K115): the text console, in a window of its own.
         // Started after the display (it asks the display for its window)
@@ -1408,7 +1438,7 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, files_look: Ha
     // usb stops with the keyboards - unless it is the disk's driver,
     // which waits for fs.
     let usb = if disk_driver == "usb" { "" } else { "usb" };
-    let order = ["shell", "hid", usb, "kbd", "serial", "net", card_driver, "logd", "proc", "dev", "tmp", "fs", disk_driver, "display", "registry"];
+    let order = ["shell", "hid", usb, "kbd", "serial", "net", card_driver, "logd", "proc", "dev", "tmp", "fs", disk_driver, "wm", "display", "registry"];
     for name in order {
         let Some(service) = services.iter_mut().find(|s| s.name == name && !s.given_up) else { continue };
         let between = name != "fs" || between_requests(files_look);

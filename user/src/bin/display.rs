@@ -16,6 +16,9 @@
 //!      comes on it, and what the shell asks of the display (STALL,
 //!      BENCH, KEYS, LAYOUT), which the terminal passes on (K44): the
 //!      shell's screen is the terminal's own channel
+//!   7  reports, to the window manager (`wm`, K?-window-manager): the
+//!      pointer, and the windows opened and closed (gui::wm::Report)
+//!   8  the window manager's decisions (gui::wm::Decision)
 //!
 //! What is on the screen, bottom to top: the desktop (the amber band
 //! with the system's name, and the navy-to-teal gradient), then the
@@ -38,9 +41,14 @@
 //!
 //! Where things go, and who decides:
 //!
-//!   - The pointer's reports go to `gui::desktop::Desktop`, which says
-//!     what they mean: a window raised, dragged, asked to close, or a
-//!     click that belongs to a program.
+//!   - The pointer's reports go to the window manager, a program of its
+//!     own (`wm`, K?-window-manager), which says what they mean: a window
+//!     raised, dragged, asked to close, or a click that belongs to a
+//!     program. Its decisions are carried out here on a copy of its
+//!     `gui::desktop::Desktop`, which is drawn. (Before, that `Desktop`
+//!     decided, in this process.) A new window is shown at once, on top
+//!     with the focus, where the manager will put it; the manager's word
+//!     is applied when it comes.
 //!   - Keys go to the window with the focus: to the shell while that is
 //!     the terminal, to the program as KEY events otherwise.
 //!
@@ -60,7 +68,8 @@ use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::protocol::{Event, Open, Request};
-use gui::toolkit::{draw_frame, Theme};
+use gui::wm::{Decision, Report as WmReport, MESSAGE_MAX as WM_MESSAGE_MAX};
+use gui::toolkit::{draw_frame, draw_grip, draw_task, Theme};
 use core::cell::RefCell;
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
@@ -279,6 +288,10 @@ struct Client {
     /// held, in order, and sent before newer ones - a program that lags
     /// gets its keys late, not never (other events it loses, as ever).
     held: RefCell<Held<KEYS_HELD, KEY_EVENT_MAX>>,
+    /// Asked to draw at another size (K40), and not answered yet: only
+    /// then is a `Request::Resized` taken - a program does not resize its
+    /// window on its own.
+    resize_asked: bool,
 }
 
 /// Key events held for one window, at most; past it the program has
@@ -436,6 +449,12 @@ struct Server {
     /// focus by the time Enter comes up), and the window that saw the
     /// down sees the up even if the focus moved meanwhile (K116).
     key_window: [Id; KEY_CODES],
+    /// The window manager's channels (K?-window-manager): reports to it,
+    /// and - read in the main loop - its decisions. None without one.
+    wm: Option<Handle>,
+    /// Reports the manager had no room for yet, in order: a press or a
+    /// release among the pointer's moves must not be lost.
+    wm_held: Held<64, WM_MESSAGE_MAX>,
 }
 
 /// Key codes followed: as `input::keyboard`'s.
@@ -490,6 +509,12 @@ impl Server {
                 client.send(Event::Close);
                 println!("[display] window {id}: its program is asked to close it");
             }
+        }
+        if let Some(id) = response.minimised {
+            println!("[display] window {id} minimised");
+        }
+        if let Some(id) = response.restored {
+            println!("[display] window {id} restored");
         }
     }
 
@@ -697,7 +722,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()) };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false };
         client.send(Event::Opened { id, format: self.screen.format });
         self.clients[slot] = Some(client);
         if terminal {
@@ -727,6 +752,10 @@ impl Server {
                 }
             }
         }
+        // The window manager says where it goes, and gives it the focus
+        // (it has it here already): told it opened, and where the
+        // terminal's goes - none of the rest go anywhere in particular.
+        self.tell_wm(WmReport::Opened { id, width: request.width, height: request.height, closable: !terminal, at });
         let frame = self.desktop.window(id).expect("just opened").frame();
         let title = self.title(id);
         println!(
@@ -752,11 +781,19 @@ impl Server {
             Err(_) => return false,
         };
         let handles = &handles[..given];
-        // Only an answer to a copy brings a handle (K120); any other is
-        // closed, so that none is kept by mistake.
-        if let Some(Request::Copied(length)) = Request::decode(&message[..n]) {
-            self.copied(id, length, handles);
-            return true;
+        // Only an answer to a copy brings a handle (K120), and an answer
+        // to a resize (K40); any other is closed, so that none is kept by
+        // mistake.
+        match Request::decode(&message[..n]) {
+            Some(Request::Copied(length)) => {
+                self.copied(id, length, handles);
+                return true;
+            }
+            Some(Request::Resized { width, height }) => {
+                self.resized(slot, width, height, handles);
+                return true;
+            }
+            _ => {}
         }
         for &handle in handles {
             let _ = taaj::close(handle);
@@ -776,15 +813,55 @@ impl Server {
                     self.key_times.wrote(count);
                 }
             }
-            Some(Request::Copied(_)) => {} // above
+            Some(Request::Copied(_) | Request::Resized { .. }) => {} // above
             Some(Request::Title(title)) => {
                 if let Some(bar) = self.desktop.set_title(id, title) {
                     self.damage.add(bar);
+                    // Its task bar button shows the title too (K40).
+                    self.damage.add(self.desktop.task_bar());
                 }
             }
             None => {}
         }
         true
+    }
+
+    /// A program's answer to `Event::Resize` (K40): its window is now
+    /// `width` x `height`, its pixels in the memory that came with it.
+    /// Taken only when asked, and only memory big enough; then the old
+    /// pixels go, the window takes its new size where its corner is, and
+    /// the window manager is told.
+    fn resized(&mut self, slot: usize, width: u32, height: u32, handles: &[Handle]) {
+        let Some(client) = self.clients[slot].as_mut() else { return };
+        let id = client.id;
+        let memory = match *handles {
+            [memory] if client.resize_asked => memory,
+            _ => {
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                println!("[display] window {id}: a resize that was not asked for, refused");
+                return;
+            }
+        };
+        let screen = self.desktop.screen();
+        let big_enough = taaj::memory_size(memory).is_ok_and(|size| size >= width as u64 * height as u64 * 4);
+        let pixels = (big_enough && width <= screen.width && height <= screen.height).then(|| taaj::memory_map(memory, false).ok()).flatten();
+        let Some(pixels) = pixels else {
+            let _ = taaj::close(memory);
+            println!("[display] window {id}: its new pixels cannot be used");
+            return;
+        };
+        let _ = taaj::memory_unmap(client.pixels.cast_mut().cast());
+        let _ = taaj::close(client.memory);
+        client.pixels = pixels.cast::<u32>().cast_const();
+        client.memory = memory;
+        (client.width, client.height) = (width, height);
+        client.resize_asked = false;
+        let response = self.desktop.set_size(id, width, height);
+        self.tell_wm(WmReport::Sized { id, width, height });
+        println!("[display] window {id} resized to {width}x{height}");
+        self.apply(response);
     }
 
     /// Closes a program's window: its handles, its mapping, its place.
@@ -801,6 +878,78 @@ impl Server {
             self.copy_asked = None;
         }
         let response = self.desktop.close(client.id);
+        self.tell_wm(WmReport::Closed { id: client.id });
+        self.apply(response);
+    }
+
+    /// A report to the window manager (K?-window-manager) - after the
+    /// ones it had no room for, kept in order (`wm_held`).
+    fn tell_wm(&mut self, report: WmReport) {
+        let Some(wm) = self.wm else { return };
+        let mut message = [0u8; WM_MESSAGE_MAX];
+        let length = report.encode(&mut message);
+        self.wm_held.send(&message[..length], |message| sent(taaj::send(wm, message, &[])));
+    }
+
+    /// The reports the manager had no room for, again; true while any are
+    /// still held.
+    fn flush_wm(&mut self) -> bool {
+        let Some(wm) = self.wm else { return false };
+        !self.wm_held.flush(|message| sent(taaj::send(wm, message, &[])))
+    }
+
+    /// A decision of the window manager's (K?-window-manager), carried out
+    /// on this server's copy of the desktop: the same `Response` - damage,
+    /// focus, a delivery, a close - as when this server decided itself.
+    fn decided(&mut self, decision: Decision) {
+        let response = match decision {
+            // A new manager: told the screen as it is - its size, every
+            // window bottom first, where it is, and the focus.
+            Decision::Hello => {
+                let screen = self.desktop.screen();
+                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded() });
+                let mut windows = [None; WINDOWS_MAX];
+                for (slot, window) in windows.iter_mut().zip(self.desktop.stack()) {
+                    let frame = window.frame();
+                    *slot = Some(WmReport::Existing {
+                        id: window.id,
+                        width: window.content.width,
+                        height: window.content.height,
+                        closable: window.closable,
+                        x: frame.x,
+                        y: frame.y,
+                        minimised: window.minimised,
+                    });
+                }
+                let count = windows.iter().flatten().count();
+                for report in windows.into_iter().flatten() {
+                    self.tell_wm(report);
+                }
+                if let Some(id) = self.desktop.focus() {
+                    self.tell_wm(WmReport::Focused { id });
+                }
+                println!("[display] a window manager said hello: told it {count} windows");
+                return;
+            }
+            Decision::Place { id, x, y } => self.desktop.place(id, x, y),
+            Decision::Raise { id } => self.desktop.bring_to_top(id),
+            Decision::Focus { id } => self.desktop.focus_on(id),
+            Decision::Deliver { id, x, y, buttons } => Response { deliver: Some((id, x, y, buttons)), ..Response::default() },
+            Decision::Close { id } => Response { close: Some(id), ..Response::default() },
+            Decision::Moved { id, x, y } => Response { moved: Some((id, x, y)), ..Response::default() },
+            Decision::Minimise { id } => self.desktop.minimise(id),
+            Decision::Restore { id } => self.desktop.restore(id),
+            // Its program is asked to draw at that size (K40); the window
+            // takes it when the program answers (`resized`).
+            Decision::Resize { id, width, height } => {
+                if let Some(client) = self.clients.iter_mut().flatten().find(|client| client.id == id) {
+                    client.resize_asked = true;
+                    client.send(Event::Resize { width, height });
+                    println!("[display] window {id}: its program is asked to draw at {width}x{height}");
+                }
+                return;
+            }
+        };
         self.apply(response);
     }
 
@@ -885,28 +1034,39 @@ impl Server {
         let focus = self.desktop.focus();
         // The top window that reaches into the area: if its content
         // covers all of it, nothing else can show there - copy just that.
-        let top = self.desktop.stack().rev().find(|window| !window.frame().clip(&area).is_empty()).copied();
+        let top = self.desktop.stack().rev().find(|window| !window.minimised && !window.frame().clip(&area).is_empty()).copied();
         {
             let Server { back, backdrop, theme, desktop, clients, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
             match top {
-                Some(window) if window.content.clip(&area) == area => {
+                // (Not where its grip is drawn over the content, K40.)
+                Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) => {
                     if let Some(image) = content_of(window.id) {
                         region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
                     }
                 }
                 _ => {
                     backdrop.draw(&mut region, area);
+                    // The task bar (K40), in the band: under the windows.
+                    if !desktop.task_bar().clip(&area).is_empty() {
+                        for (id, button) in desktop.tasks() {
+                            if let Some(window) = desktop.window(id).filter(|_| !button.clip(&area).is_empty()) {
+                                draw_task(&mut region, button, window.title(), focus == Some(id), window.minimised, theme, -area.x, -area.y);
+                            }
+                        }
+                    }
                     for window in desktop.stack() {
-                        if window.frame().clip(&area).is_empty() {
+                        // Put away (K40): not drawn.
+                        if window.minimised || window.frame().clip(&area).is_empty() {
                             continue;
                         }
                         draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
                         if let Some(image) = content_of(window.id) {
                             region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
                         }
+                        draw_grip(&mut region, window, theme, -area.x, -area.y);
                     }
                 }
             }
@@ -933,6 +1093,9 @@ fn main() -> i64 {
         return 1;
     };
     let mut pings = taaj::startup_handle(2);
+    // The window manager's channels (K?-window-manager): without them,
+    // nothing the pointer does moves a window.
+    let (wm, decisions) = (taaj::startup_handle(6), taaj::startup_handle(7));
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
 
     // INFO first. Before it, the queue holds what came while the
@@ -1015,8 +1178,13 @@ fn main() -> i64 {
         modifiers: 0,
         keyboard: Keyboard::new(),
         key_window: [0; KEY_CODES],
+        wm,
+        wm_held: Held::new(),
     };
     server.compose(server.desktop.screen());
+    // A new screen, with no windows: the manager forgets those it knew.
+    let screen = server.desktop.screen();
+    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0 });
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
     // The keys typed while there was no display, in the order typed:
     // kept for the terminal until its window opens again (`early_keys`).
@@ -1043,10 +1211,11 @@ fn main() -> i64 {
         KeysIn,
         Windows,
         Link,
+        Decisions,
         Pings,
         Client(usize),
     }
-    const FIXED: usize = 5;
+    const FIXED: usize = 6;
     loop {
         // First, between batches, whoever asks if this loop is turning.
         if let Some(channel) = pings {
@@ -1066,6 +1235,9 @@ fn main() -> i64 {
         wait_on(keys_in, From::KeysIn);
         wait_on(windows, From::Windows);
         wait_on(link, From::Link);
+        if let Some(channel) = decisions {
+            wait_on(channel, From::Decisions);
+        }
         if let Some(channel) = pings {
             wait_on(channel, From::Pings);
         }
@@ -1082,6 +1254,8 @@ fn main() -> i64 {
         for client in server.clients.iter().flatten() {
             holding |= client.flush_keys();
         }
+        // And the window manager's reports (K?-window-manager).
+        holding |= server.flush_wm();
         let next = match (server.keyboard.next(), holding) {
             (Some(at), true) => Some(at.min(taaj::ticks() + 1)),
             (None, true) => Some(taaj::ticks() + 1),
@@ -1136,6 +1310,18 @@ fn main() -> i64 {
                             server.open(&message[..n], &handles[..given], on_link);
                             // A new window: wait again with its channel.
                             break;
+                        }
+                        Err(_) => return 5,
+                    }
+                }
+                // What the window manager decided (K?-window-manager).
+                From::Decisions => {
+                    let Some(channel) = decisions else { continue };
+                    match receive(channel, &mut message) {
+                        Ok(n) => {
+                            if let Some(decision) = Decision::decode(&message[..n]) {
+                                server.decided(decision);
+                            }
                         }
                         Err(_) => return 5,
                     }
@@ -1260,8 +1446,9 @@ impl Server {
         if let Some(report) = Report::from_message(message) {
             mouse.take(report, width, height);
             batch.moved = true;
-            let response = self.desktop.pointer(mouse.x, mouse.y, mouse.buttons);
-            self.apply(response);
+            // What it does to the windows is the window manager's to say
+            // (K?-window-manager); the arrow is drawn here, now.
+            self.tell_wm(WmReport::Pointer { x: mouse.x, y: mouse.y, buttons: mouse.buttons });
             if report.wheel != 0 {
                 self.wheel(mouse.x, mouse.y, report.wheel);
             }
@@ -1282,6 +1469,11 @@ impl Server {
             }
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
+            // The test of a window manager that crashes: passed on to it.
+            [abi::display::CRASH_WM] => {
+                println!("[display] asking the window manager to crash");
+                self.tell_wm(WmReport::Crash);
+            }
             [abi::display::KEYS, a, b, c, d] => {
                 self.key_times.start(u32::from_le_bytes([a, b, c, d]).min(abi::display::KEYS_MAX));
             }

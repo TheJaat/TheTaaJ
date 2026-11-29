@@ -58,9 +58,30 @@ pub fn place(width: u32, height: u32, glyph_width: usize, glyph_height: usize, m
     Some(Place { scale, cell_width, cell_height, pad, columns, rows, content_width, content_height, frame_x, frame_y: frame_top as i32 })
 }
 
+/// An extra terminal's window (K?-more-terminals): `columns` x `rows`
+/// cells at `scale`, the cells as the first terminal's at that scale.
+/// It is an ordinary window, put where the window server puts windows,
+/// so the frame's place is left 0; and it knows nothing of the screen,
+/// so a size that does not fit is the caller's to avoid.
+pub fn window(columns: usize, rows: usize, glyph_width: usize, glyph_height: usize, scale: usize) -> Place {
+    let (cell_width, cell_height) = ((glyph_width + 1) * scale, (glyph_height + 2) * scale);
+    let pad = 3 * scale;
+    let (content_width, content_height) = ((columns * cell_width + 2 * pad) as u32, (rows * cell_height + 2 * pad) as u32);
+    Place { scale, cell_width, cell_height, pad, columns, rows, content_width, content_height, frame_x: 0, frame_y: 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_extra_terminal_has_the_first_ones_cells() {
+        let first = place_on(1024, 768).unwrap();
+        let extra = window(64, 20, 5, 8, first.scale);
+        assert_eq!((extra.cell_width, extra.cell_height, extra.pad), (first.cell_width, first.cell_height, first.pad));
+        assert_eq!((extra.columns, extra.rows), (64, 20));
+        assert_eq!((extra.content_width, extra.content_height), (64 * 12 + 12, 20 * 20 + 12));
+    }
 
     /// The console crate's font, and its grid's limits.
     fn place_on(width: u32, height: u32) -> Option<Place> {

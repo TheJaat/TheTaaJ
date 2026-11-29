@@ -2,7 +2,7 @@
 api/aio build src/api/aio.c:1:10: fatal error: 'aio.h' file not found
 api/arpa_inet build src/api/arpa_inet.c:14:3: error: use of undeclared identifier 'INET6_ADDRSTRLEN'
 api/assert api
-api/complex build src/api/complex.c:1:10: fatal error: 'complex.h' file not found
+api/complex build src/api/complex.c:5:9: error: complex numbers are an extension in a freestanding C99 implementation [-Werror,-Wpedantic]
 api/cpio build src/api/cpio.c:1:10: fatal error: 'cpio.h' file not found
 api/ctype build src/api/ctype.c:23:3: error: use of undeclared identifier 'locale_t'
 api/dirent build src/api/dirent.c:19:57: error: use of undeclared identifier 'alphasort'
@@ -13,10 +13,10 @@ api/fenv api
 api/float api
 api/fmtmsg api
 api/fnmatch api
-api/ftw build src/api/ftw.c:2:10: fatal error: 'ftw.h' file not found
+api/ftw api
 api/glob api
 api/grp build src/api/grp.c:1:10: fatal error: 'grp.h' file not found
-api/iconv build src/api/iconv.c:1:10: fatal error: 'iconv.h' file not found
+api/iconv api
 api/inttypes build src/api/inttypes.c:7:3: error: use of undeclared identifier 'imaxdiv_t'
 api/iso646 api
 api/langinfo build src/api/langinfo.c:6:3: error: use of undeclared identifier 'locale_t'
@@ -36,7 +36,7 @@ api/nl_types build src/api/nl_types.c:1:10: fatal error: 'nl_types.h' file not f
 api/poll api
 api/pthread build src/api/pthread.c:7:3: error: use of undeclared identifier 'pthread_barrier_t'; did you mean 'pthread_attr_t'?
 api/pwd build src/api/pwd.c:22:19: error: use of undeclared identifier 'endpwent'
-api/regex build src/api/regex.c:1:10: fatal error: 'regex.h' file not found
+api/regex api
 api/sched build src/api/sched.c:33:36: error: use of undeclared identifier 'sched_rr_get_interval'
 api/search api
 api/semaphore build src/api/semaphore.c:1:10: fatal error: 'semaphore.h' file not found
@@ -68,16 +68,16 @@ api/sys_uio build src/api/sys_uio.c:1:10: fatal error: 'sys/uio.h' file not foun
 api/sys_un api
 api/sys_utsname api
 api/sys_wait build src/api/sys_wait.c:20:3: error: call to undeclared function 'WIFCONTINUED'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-api/syslog build src/api/syslog.c:1:10: fatal error: 'syslog.h' file not found
+api/syslog api
 api/tar build src/api/tar.c:1:10: fatal error: 'tar.h' file not found
 api/termios build src/api/termios.c:1:10: fatal error: 'termios.h' file not found
-api/tgmath build /usr/lib/llvm-21/lib/clang/21/include/tgmath.h:26:10: fatal error: 'complex.h' file not found
+api/tgmath api
 api/time build src/api/time.c:13:3: error: use of undeclared identifier 'locale_t'
 api/unistd build src/api/unistd.c:9:3: error: use of undeclared identifier '_POSIX_VERSION'
 api/utmpx build src/api/utmpx.c:1:10: fatal error: 'utmpx.h' file not found
 api/wchar build src/api/wchar.c:27:54: error: use of undeclared identifier 'fwprintf'; did you mean 'fprintf'?
 api/wctype api
-api/wordexp build src/api/wordexp.c:1:10: fatal error: 'wordexp.h' file not found
+api/wordexp api
 functional/argv pass
 functional/basename pass
 functional/clocale_mbfuncs pass
@@ -89,9 +89,9 @@ functional/env pass
 functional/fcntl build src/functional/fcntl.c:41:48: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/fdopen build src/functional/fdopen.c:25:8: error: call to undeclared function 'ftello'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/fnmatch fail 1
-functional/fscanf build src/functional/fscanf.c:46:10: error: call to undeclared function 'fscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/fscanf pass
 functional/fwscanf build src/functional/fwscanf.c:45:11: error: call to undeclared function 'fwscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/iconv_open build src/functional/iconv_open.c:3:10: fatal error: 'iconv.h' file not found
+functional/iconv_open pass
 functional/inet_pton build src/functional/inet_pton.c:127:1: error: use of undeclared identifier 'AF_INET6'
 functional/ipc_msg build src/functional/ipc_msg.c:9:10: fatal error: 'sys/msg.h' file not found
 functional/ipc_sem build src/functional/ipc_sem.c:9:10: fatal error: 'sys/sem.h' file not found
@@ -119,7 +119,7 @@ functional/setjmp pass
 functional/snprintf pass
 functional/socket build src/functional/socket.c:24:34: error: use of undeclared identifier 'SO_RCVTIMEO'
 functional/spawn fail 1
-functional/sscanf fail 1
+functional/sscanf pass
 functional/sscanf_long fail 1
 functional/stat fail 1
 functional/strftime fail 1
@@ -136,9 +136,9 @@ functional/strtod_long pass
 functional/strtod_simple pass
 functional/strtof pass
 functional/strtol pass
-functional/strtold fail 1
+functional/strtold pass
 functional/swprintf build src/functional/swprintf.c:115:10: error: call to undeclared function 'swprintf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
-functional/tgmath build /usr/lib/llvm-21/lib/clang/21/include/tgmath.h:26:10: fatal error: 'complex.h' file not found
+functional/tgmath pass
 functional/time pass
 functional/tls_align pass
 functional/tls_align_dlopen dynamic
@@ -146,12 +146,12 @@ functional/tls_init pass
 functional/tls_init_dlopen dynamic
 functional/tls_local_exec pass
 functional/udiv pass
-functional/ungetc build src/functional/ungetc.c:34:10: error: call to undeclared function 'fscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/ungetc fail 1
 functional/utime fail 1
 functional/vfork build src/functional/vfork.c:26:12: error: call to undeclared function 'vfork'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/wcsstr pass
 functional/wcstol pass
-functional/wordexp build src/functional/wordexp.c:2:10: fatal error: 'wordexp.h' file not found
+functional/wordexp fail 1
 math/acos pass
 math/acosf pass
 math/acosh pass
@@ -355,7 +355,7 @@ musl/pleval build src/musl/pleval.c:53:9: error: chained comparison 'X <= Y >= Z
 regression/daemon-failure build src/regression/daemon-failure.c:53:26: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/dn_expand-empty build src/regression/dn_expand-empty.c:4:10: fatal error: 'resolv.h' file not found
 regression/dn_expand-ptr-0 build src/regression/dn_expand-ptr-0.c:4:10: fatal error: 'resolv.h' file not found
-regression/execle-env fail 1
+regression/execle-env pass
 regression/fflush-exit fail 1
 regression/fgets-eof build src/regression/fgets-eof.c:15:14: error: call to undeclared function 'fmemopen'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/fgetwc-buffering pass
@@ -364,7 +364,7 @@ regression/fpclassify-invalid-ld80 pass
 regression/ftello-unflushed-append build src/regression/ftello-unflushed-append.c:32:17: error: call to undeclared function 'ftello'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 regression/getpwnam_r-crash pass
 regression/getpwnam_r-errno pass
-regression/iconv-roundtrips build src/regression/iconv-roundtrips.c:3:10: fatal error: 'iconv.h' file not found
+regression/iconv-roundtrips pass
 regression/inet_ntop-v4mapped build src/regression/inet_ntop-v4mapped.c:12:16: error: use of undeclared identifier 'AF_INET6'
 regression/inet_pton-empty-last-field build src/regression/inet_pton-empty-last-field.c:25:16: error: use of undeclared identifier 'AF_INET6'
 regression/iswspace-null pass
@@ -395,14 +395,14 @@ regression/pthread_once-deadlock build src/regression/pthread_once-deadlock.c:4:
 regression/pthread_rwlock-ebusy pass
 regression/putenv-doublefree pass
 regression/raise-race build src/regression/raise-race.c:35:13: error: use of undeclared identifier 'SIGRTMIN'
-regression/regex-backref-0 build src/regression/regex-backref-0.c:3:10: fatal error: 'regex.h' file not found
-regression/regex-backref-oob build src/regression/regex-backref-oob.c:5:10: fatal error: 'regex.h' file not found
-regression/regex-bracket-icase build src/regression/regex-bracket-icase.c:3:10: fatal error: 'regex.h' file not found
-regression/regex-ere-backref build src/regression/regex-ere-backref.c:3:10: fatal error: 'regex.h' file not found
-regression/regex-escaped-high-byte build src/regression/regex-escaped-high-byte.c:4:10: fatal error: 'regex.h' file not found
-regression/regex-negated-range build src/regression/regex-negated-range.c:3:10: fatal error: 'regex.h' file not found
-regression/regexec-backref build src/regression/regexec-backref.c:1:10: fatal error: 'regex.h' file not found
-regression/regexec-nosub build src/regression/regexec-nosub.c:3:10: fatal error: 'regex.h' file not found
+regression/regex-backref-0 pass
+regression/regex-backref-oob fail 1
+regression/regex-bracket-icase pass
+regression/regex-ere-backref pass
+regression/regex-escaped-high-byte pass
+regression/regex-negated-range pass
+regression/regexec-backref fail 1
+regression/regexec-nosub pass
 regression/rewind-clear-error pass
 regression/rlimit-open-files fail 1
 regression/scanf-bytes-consumed pass

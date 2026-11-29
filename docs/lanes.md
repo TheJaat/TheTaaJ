@@ -258,10 +258,8 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 
 | Item | Wave | Note |
 |---|---|---|
-| K?-more-terminals | 2 | More than one terminal, each with its own shell (with K40's windows, K121's terminal application) |
-| K?-window-manager | 2 | The window manager and the boot console as programs of their own: K115's rest (entry 175 did the terminal); `gui::desktop` already decides everything, in `display`'s process |
+| K?-boot-console | 2 | The boot console as a program of its own: K?-window-manager's rest (entry 210 made the window manager one) - what it covers is to be agreed with the user first |
 | K119 | 2 | A panel (with K40) |
-| K40 | 2 | Resize, minimise, a task bar |
 | K46 | 2 | Scroll wheel and more buttons |
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
 | K117 | 2 | Text for every language (with K43) |
@@ -315,14 +313,8 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J32 | 1 | `scanf` from streams |
-| J33 | 1 | `%a`, long double |
-| J88 | 1 | A faster `malloc` (covers J41, J42) |
-| J41 | 1 | Done by J88 |
-| J42 | 1 | Done by J88 |
-| K26 | 1 | Stack protector and stack probes |
-| J103 | 2 | Time zones (Era 27) |
-| J86 | 2 | `regex`, `iconv` and the other missing headers |
+| J107 | 2 | The shell's words as POSIX has them (wordexp's test) |
+| J106 | 2 | AArch64's long double functions in 113 bits |
 | J82 | 2 | One shell language (supersedes J43, J44) |
 | J43 | 2 | Done by J82 |
 | J44 | 2 | Done by J82 |

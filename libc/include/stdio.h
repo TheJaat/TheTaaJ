@@ -218,6 +218,12 @@ int vasprintf(char **to, const char *format, va_list arguments) __attribute__((f
  * first. Only from strings so far. (scan.c) */
 int sscanf(const char *text, const char *format, ...) __attribute__((format(scanf, 2, 3)));
 int vsscanf(const char *text, const char *format, va_list arguments) __attribute__((format(scanf, 2, 0)));
+/* The same from a stream (J32): at most one character read too far, and
+ * given back to the stream. scanf reads standard input. */
+int fscanf(FILE *stream, const char *format, ...) __attribute__((format(scanf, 2, 3)));
+int vfscanf(FILE *stream, const char *format, va_list arguments) __attribute__((format(scanf, 2, 0)));
+int scanf(const char *format, ...) __attribute__((format(scanf, 1, 2)));
+int vscanf(const char *format, va_list arguments) __attribute__((format(scanf, 1, 0)));
 
 /* Says on standard error why the last call failed: "doing: reason". */
 void perror(const char *doing);

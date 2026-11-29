@@ -55,7 +55,7 @@ K27 (the IOMMU) is in Era 15. Era 18 (Security: hardening, trust and people) has
 | # | Item | Size | Notes |
 |---|---|---|---|
 | K25 | **ASLR**: random program, stack and mmap addresses (after J2) | M | |
-| K26 | Stack protector and stack probes in C programs | S | |
+| K26 | Stack protector and stack probes in C programs | S | **Done (entry 211)**: done in the `libc` lane (docs/lanes.md), from TheJat-WSL |
 | K28 | Only a chosen program may switch the machine off (not anyone with init's channel) | S | |
 | K29 | A random TCP initial sequence number (after J2) | S | |
 
@@ -90,7 +90,7 @@ Era 19 (Desktop: applications people can use daily) builds on these, and points 
 | # | Item | Size | Notes |
 |---|---|---|---|
 | K39 | The screen at the real PC's native resolution (UEFI GOP and VESA modes chosen well) | S | |
-| K40 | Windows: resize, minimise, a task bar | M | |
+| K40 | Windows: resize, minimise, a task bar | M | **Done (entries 213 and 220)**: minimise and a task bar in the band (213), resize by a window's corner (220) |
 | K41 | Copy and paste between windows | S | **Done (entry 178)**, with K120 |
 | K42 | Key up/down and lone Shift/Control reach windows | S | **Done (entry 151)**: every key, down and up, to the window with the focus as `Event::KeyCode` (Linux's key codes, modifiers held), from all three keyboard drivers through the one decoder; the bytes unchanged. Left: the rest of K116 (repeat, a layout in user space, the terminal translating) |
 | K43 | A font with more than ASCII (UTF-8 drawn, not '?') | M | |

@@ -213,6 +213,24 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 203 | [The terminal edits the line: term and the serial driver share one line discipline (input::discipline) - Backspace, Ctrl+U, Ctrl+C, Ctrl+D, paste - and send the shell whole lines when it asks (READ); a raw mode for programs (abi::display::MODE, stty raw N), termios's ground (MaK-WSL/desktop)](203-line-discipline.md) | written | `9eba70f6` (TheKernel `45cf9eb`) |
 | 204 | [The small missing pieces: search.h, temporary files, strtok and the rest (TheJat-WSL/libc, merged after its night test)](204-missing-small.md) | written | `096fa150` |
 | 205 | [Wide characters and a UTF-8 locale (TheJat-WSL/libc, merged after its night test)](205-wide-utf8.md) | written | `089ddda3` |
+| 206 | [scanf from streams, and numbers read as C reads them (TheJat-WSL/libc, merged after its night test)](206-fscanf.md) | written | `5f73dfb3` |
+| 207 | [More than one terminal: `terminal` opens another terminal window with a shell of its own - term and shell started for the shell, joined by two channels; exit ends it, its close box too (MaK-WSL/desktop)](207-more-terminals.md) | written | `d1f415db` (TheKernel `45461f9`) |
+| 208 | [A faster malloc: size classes to 8 KiB, a cache per thread, and mistakes caught (TheJat-WSL/libc, merged after its night test)](208-malloc.md) | written | `c4ba42da` (TheKernel `78f5628`) |
+| 209 | [Long doubles to the last bit: decimal strtold and %Lf (TheJat-WSL/libc, merged after its night test)](209-long-double.md) | written | `b43bda9f` |
+| 210 | [The window manager, a program of its own: wm decides what the pointer does to the windows (gui::wm, a Desktop on each side), display draws what it decides; a crashed manager is started again and told the windows as they are (MaK-WSL/desktop)](210-window-manager.md) | written | `6b9af44b` (TheKernel `b35661f`) |
+| 211 | [The stack protector and stack probes in C programs (TheJat-WSL/libc, merged after its night test)](211-stack-protector.md) | written | `17a2a29b` (TheKernel `7304dec`) |
+| 212 | [Regular expressions and iconv (TheJat-WSL/libc, merged after its night test)](212-regex-iconv.md) | written | `4d5e96e0` |
+| 213 | [Minimise, and a task bar (K40's first part): a minimise box in every title bar, and a button for every window in the band at the top - decided by wm, drawn by display (MaK-WSL/desktop)](213-minimise-task-bar.md) | written | `7d67a11e` (TheKernel `8f4b2bd`) |
+| 214 | [The tests' disk: 8 MiB (TheJat-WSL/libc, merged after its night test)](214-test-disk-8m.md) | written | `ecf51495` (TheKernel `aaf99c9`) |
+| 215 | [C11 threads, nftw, syslog and ioctl (TheJat-WSL/libc, merged after its night test)](215-more-headers.md) | written | `fdbbc289` |
+| 216 | [complex.h, complex arithmetic, and AArch64's long double functions (TheJat-WSL/libc, merged after its night test)](216-complex.md) | written | `0127a5e9` (TheKernel `a9f71c3`) |
+| 217 | [wordexp, and J86 done (TheJat-WSL/libc, merged after its night test)](217-wordexp.md) | written | `1cc4c0a0` (TheKernel `cde6620`) |
+| 218 | [Time zones: TZ as POSIX writes it (TheJat-WSL/libc, merged after its night test)](218-time-zones.md) | written | `c4aacaf9` |
+| 219 | [Zone files: TZ=Asia/Kolkata, and J103 done (TheJat-WSL/libc, merged after its night test)](219-zone-files.md) | written | `796bed54` |
+| 220 | [Windows resized by their corner (K40's second part): a grip in each window's bottom-right corner; the program is asked to draw at the new size and answers with new memory - terminals take more or fewer cells, counter lays itself out again; a restarted window manager carries on the cascade; the shell's READ no longer lost on a full serial queue (MaK-WSL/desktop)](220-resize.md) | written | `96254cad` (TheKernel `ae22971`) |
+| 221 | [The shell's words: braces, ${NAME?word}, and set -u (TheJat-WSL/libc, merged after its night test)](221-shell-words.md) | written | `8cc5c813` |
+| 222 | [What tcc can compile: time.c's lock, clib's complex numbers (TheJat-WSL/libc, merged after its night test)](222-tcc-compat.md) | written | `293749ee` |
+| 223 | [tcc builds the C library again (TheJat-WSL/libc, merged after its night test)](223-tcc-builds-libc.md) | written | `9a217bce` (TheKernel `ff93d2c`) |
 
 ## How to run what the entries describe
 

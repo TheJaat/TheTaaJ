@@ -5736,3 +5736,281 @@ Automated: `make conformance64-test` and `make aarch64-conformance-test` (both p
 | `make conformance64-test` | 277 of 419, 66.1% |
 
 Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`); `clib` in `boot64-test`.
+
+---
+
+## 206 · scanf from streams, and numbers read as C reads them
+
+[The entry](journal/206-fscanf.md)
+
+| Do | You should see |
+|---|---|
+| `echo 12 3.5 > /tmp/n`, then a C program: `fscanf(fopen("/tmp/n", "r"), "%d %lf", &i, &d)` | 2: `i` 12, `d` 3.5 |
+| `sscanf("10e", "%lf", &d)` | 0: "10e" is not a number |
+| `make conformance64-test` | 279 of 419, 66.6% |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 207 · More than one terminal
+
+[The entry](journal/207-more-terminals.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `terminal: opened, with a shell of its own`, `[term] another terminal 64x20, in window 3`, `[shell] ready in another terminal (process N)` |
+| | `[shell] line: "echo two" (process N)` - not the first shell's number |
+| | `[term] window 3: its shell has ended - closing`, then `[display] focus: window 1 "terminal"` |
+
+By hand, in `make run64`: type `terminal` - a second terminal opens; type there, click the first one and type there; `cprimes 100000000` in one while `ls` runs in the other; `exit` or the close box ends it.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 208 · A faster malloc: size classes to 8 KiB, a cache per thread, and mistakes caught
+
+[The entry](journal/208-malloc.md)
+
+| Do | You should see |
+|---|---|
+| `cmem` | `memory: 20 checks, all passed` |
+| `cmem twice` | `malloc: free or realloc of a block already freed (the block at 0x…)`, then `cmem was ended by signal 6 (SIGABRT)` |
+| `with programs sh -c "TAAJ_MALLOC_CHECK=1 cmem past"` | `malloc: something wrote past the end of a block (…)`, and SIGABRT |
+| `cmem past` (no check) | `cmem: wrote past a block, and nobody saw` |
+| `cmem bench 4` | `bench: 4 threads, 8000000 rounds, …`: about 230 ms under KVM |
+
+Automated: `heap`'s `cargo test` (in `make kernel64-test`), and `cmem` and `cmem twice` in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 209 · Long doubles to the last bit: decimal strtold and %Lf
+
+[The entry](journal/209-long-double.md)
+
+| Do | You should see |
+|---|---|
+| A C program: `printf("%.25Lg\n", strtold("0.1", 0))` on x86_64 | `0.1000000000000000000013553` (the x87's nearest; a double's would be `0.1000000000000000055511151`) |
+| `printf("%Le\n", strtold("1e4000", 0))` | `1.000000e+4000`, not `inf` |
+| `printf("%Lg\n", 1e-4940L)` | `1e-4940`: a subnormal, beyond any double |
+| `make libc-test` | `strtold: 76052 checks, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 210 · The window manager, a program of its own
+
+[The entry](journal/210-window-manager.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[wm] window manager ready`, `[display] a window manager said hello: told it 0 windows` at the start |
+| | after `display crash wm`: `[wm] asked to crash`, `[init] wm ended with code -2 - restarting it`, `[display] a window manager said hello: told it 2 windows` |
+| | then `[display] window 1 moved to (519, 330)` - the new manager's drag |
+
+By hand, in `make run64`: `counter &`, drag it about; `display crash wm` - the windows stay, and a second later they can be dragged again.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 211 · The stack protector and stack probes in C programs
+
+[The entry](journal/211-stack-protector.md)
+
+| Do | You should see |
+|---|---|
+| `clib smash` | `stack protector: a function's stack frame was overwritten (stack smashing)`, then `clib was ended by signal 6 (SIGABRT)` |
+| `with files clib` | `library: N checks, all passed`, the guard check among them |
+| `make libc-test` | `stack: the stack protector and the probes, in both CPUs' C` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `clib smash` in `boot64-test` and `aarch64-keys-test`; `bigmem64-test` and `aarch64-bigmem-test` (all part of `make test64`).
+
+---
+
+## 212 · Regular expressions and iconv
+
+[The entry](journal/212-regex-iconv.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: N checks, all passed`, regex among them |
+| A C program: `regcomp(&re, "([a-z]+)-([0-9]+)", REG_EXTENDED)`, then `regexec` on `"id: abc-123."` | 0; the match from 4 to 11, the groups 4-7 and 8-11 |
+| `iconv_open("UTF-8", "ISO-8859-1")`, then `"caf\xe9"` through it | `café` in UTF-8, 5 bytes |
+| `make conformance64-test` | 290 of 419, 69.2% |
+
+Automated: clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 213 · Minimise, and a task bar
+
+[The entry](journal/213-minimise-task-bar.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] window 2 minimised`, then `[display] window 2 restored` |
+| `build/gui64.log.ppm` | the band with a button for the terminal, navy |
+
+By hand, in `make run64`: `counter &`; click the `_` box in its title bar - it goes, and its button in the band is outlined; click the button - it comes back. Click the terminal's button while the terminal is in front - it is put away.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 214 · The tests' disk: 8 MiB
+
+[The entry](journal/214-test-disk-8m.md)
+
+| Do | You should see |
+|---|---|
+| `make boot64-test`, then the log's `[fs] ready` line | `TaajFS on the disk, … of 2048 blocks free` |
+| `disk` in the boot test's session | `disk: 16384 sectors of 512 bytes (8192 KiB)` |
+
+Automated: `boot64-test`, `aarch64-keys-test`, `ahci64-test`, `nvme64-test`, `usb64-test` and `stick64-test` (all part of `make test64`).
+
+---
+
+## 215 · C11 threads, nftw, syslog and ioctl
+
+[The entry](journal/215-more-headers.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: 185 checks, all passed` |
+| `log -n 50`, after `with files clib` | `[clib:N] error: syslog says: no such file or directory`, level `error` |
+| A C program: `ioctl(1, TIOCGWINSZ, &ws)` | -1, errno ENOTTY |
+
+Automated: clib, and its line in the log, in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 216 · complex.h, complex arithmetic, and AArch64's long double functions
+
+[The entry](journal/216-complex.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: 201 checks, all passed`, on either CPU |
+| A C program on AArch64 calling `logl(2.0L)` | it links; 0.69314718055994530… to a double's 16 digits |
+| `make libc-test` | `complex: 914244 checks, all the same as compiler-rt's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 217 · wordexp, and J86 done
+
+[The entry](journal/217-wordexp.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 212 checks, all passed` |
+| `with files clib` | the same, after `clib: wordexp's command substitution not checked: ...` |
+| A C program: `wordexp("a $HOME '$x' *.c", &we, 0)` | `a`, your home directory, `$x`, the .c files |
+| `wordexp("a | b", &we, 0)` | WRDE_BADCHAR |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 218 · Time zones: TZ as POSIX writes it
+
+[The entry](journal/218-time-zones.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 218 checks, all passed` |
+| A C program with `TZ=IST-5:30`: `strftime(..., "%H:%M %z %Z", localtime(&t))` for t = 0 | `05:30 +0530 IST` |
+| `make libc-test` | `time: 1800015 checks of 15 time zones, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 219 · Zone files: TZ=Asia/Kolkata, and J103 done
+
+[The entry](journal/219-zone-files.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 221 checks, all passed` |
+| A C program with `TZ=Asia/Kolkata`: `localtime` of 0 | 05:30, IST |
+| `tools/put-zoneinfo.sh DISK` | `put-zoneinfo: 435 zones in /share/zoneinfo` |
+| `make libc-test` | `time: 2640843 checks of 15 time zones and 28 zone files, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 220 · Windows resized by their corner
+
+[The entry](journal/220-resize.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] window 2: its program is asked to draw at 300x150`, `[display] window 2 resized to 300x150`, `[counter] resized to 300x150` |
+| | `[term] window 3: now 39x15`, then `[term] window 3: told its size, 39x15` |
+
+By hand, in `make run64`: `terminal`, then drag the new window's bottom-right corner; let go - the terminal fits as many cells as there is room for; `stty size` says how many.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 221 · The shell's words: braces, ${NAME?word}, and set -u
+
+[The entry](journal/221-shell-words.md)
+
+| Do | You should see |
+|---|---|
+| `sh -c 'set -u; echo $NOPE'` | `sh: NOPE: parameter not set`, status 2 |
+| `sh -c 'echo ${NOPE?no such}; echo never'` | `sh: NOPE: no such`, and nothing else |
+| `sh -c 'echo "${NOPE-\'}"'` | `\'` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `boot64-test`, `aarch64-keys-test` and `make64-test` (all part of `make test64`).
+
+---
+
+## 222 · What tcc can compile: time.c's lock, clib's complex numbers
+
+[The entry](journal/222-tcc-compat.md)
+
+| Do | You should see |
+|---|---|
+| `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/time.c` | no output |
+| `make libc-test` | `time: ... all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `boot64-test` and `aarch64-keys-test` (part of `make test64`).
+
+---
+
+## 223 · tcc builds the C library again
+
+[The entry](journal/223-tcc-builds-libc.md)
+
+| Do | You should see |
+|---|---|
+| `make tcc64-test` | `tcc64-test passed` |
+| `make libc-test` | `format: 4147 checks ...` and `strtold: 76052 checks ...`, each twice |
+| `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/format.c` | no output |
+
+Automated: `make libc-test` (in `make kernel64-test`); `tcc64-test`, `libmake64-test` and their AArch64 twins (part of `make test64`).

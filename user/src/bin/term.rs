@@ -31,8 +31,17 @@
 //! The line being typed is edited and shown here, not by the shell
 //! (K?-line-discipline, `input::discipline`): the shell is sent whole
 //! lines - or, when whoever has the screen asks for it (MODE), every key
-//! as it comes, shown or not. What is not here yet: there is one
-//! terminal, for the one shell init started (K?-more-terminals).
+//! as it comes, shown or not.
+//!
+//! More terminals (K?-more-terminals): the shell's `terminal` starts
+//! another of these, with a shell of its own, as programs. Such a one is
+//! told so by its handles - standard input, the text it shows, and
+//! standard output, the keys it sends - and opens an ordinary window of
+//! EXTRA_COLUMNS x EXTRA_ROWS on the registry's "windows": put where the
+//! window server puts windows, with a close box, which ends it (and so
+//! its shell, whose keys are gone). It has no link to the display (what
+//! its shell asks of the display - `display stall` - is dropped) and no
+//! kept text: a crash in it ends it, as any program.
 
 #![no_std]
 #![no_main]
@@ -85,6 +94,18 @@ static mut EARLY: [u8; 4096] = [0; 4096];
 /// Most messages taken in before the window is brought up to date: a
 /// program that never stops printing must not keep the window frozen.
 const BATCH: usize = 64;
+
+/// An extra terminal's size, in cells (K?-more-terminals): smaller than
+/// the first, so that both can be seen.
+const EXTRA_COLUMNS: usize = 64;
+const EXTRA_ROWS: usize = 20;
+/// Its cells' scale: the first terminal's on any screen 800 pixels wide
+/// or more (`gui::terminal::place`) - an extra one is not told the
+/// screen's size.
+const EXTRA_SCALE: usize = 2;
+/// How many times an extra terminal asks for its window before it gives
+/// up: there may be no window server at all (a serial terminal).
+const EXTRA_TRIES: u32 = 3;
 
 /// How long to wait for the window server to answer an OPEN, in ticks.
 /// Long: a display that was stopped is being replaced (init gives it
@@ -250,12 +271,25 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, sh
 /// Opens the terminal's window on `link`, waiting as long as it takes:
 /// with no window there is nothing to do but wait for one. Says so once
 /// if it does not come at the first try.
-fn open(link: Handle, place: &Place) -> Window {
+///
+/// An extra terminal (no link) opens an ordinary window on the
+/// registry's "windows", and gives up after EXTRA_TRIES: None.
+fn open(link: Option<Handle>, place: &Place) -> Option<Window> {
     let mut said = false;
+    let mut tries = 0;
     loop {
-        match Window::open_on(link, b"terminal", place.content_width, place.content_height, OPEN_PATIENCE) {
-            Ok(window) => return window,
+        let opened = match link {
+            Some(link) => Window::open_on(link, b"terminal", place.content_width, place.content_height, OPEN_PATIENCE),
+            None => Window::open(b"terminal", place.content_width, place.content_height),
+        };
+        match opened {
+            Ok(window) => return Some(window),
             Err(error) => {
+                tries += 1;
+                if link.is_none() && tries >= EXTRA_TRIES {
+                    println!("[term] no window ({}): this terminal ends", error.describe());
+                    return None;
+                }
                 if !said {
                     println!("[term] no window yet ({}): waiting for the window server", error.describe());
                     said = true;
@@ -335,6 +369,17 @@ fn sent(result: Result<(), Error>) -> Sent {
 }
 
 fn main() -> i64 {
+    // An extra terminal, started by a shell (K?-more-terminals): its
+    // text comes on standard input, its keys go out on standard output.
+    // Taken, so that what this program says goes to the log, not to the
+    // shell as keys.
+    if let (Some(text), Some(shell_keys)) = taaj::take_standard_streams() {
+        let place = gui::terminal::window(EXTRA_COLUMNS, EXTRA_ROWS, font::WIDTH, font::HEIGHT, EXTRA_SCALE);
+        // SAFETY: the only reference to GRID, taken once; one thread.
+        let grid = unsafe { (&raw mut GRID).as_mut() }.expect("a static is never null");
+        *grid = Grid::new(place.columns, place.rows);
+        return run(None, shell_keys, text, place, grid);
+    }
     let (Some(link), Some(shell_keys), Some(text)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[term] started without its handles");
         return 1;
@@ -388,8 +433,18 @@ fn main() -> i64 {
     }
     let kept_lines = if found { grid.rows_used() } else { 0 };
     grid.write_all(&early[..early_length], &mut |_| {});
+    if kept_lines > 0 {
+        println!("[term] the text on the screen was kept: {kept_lines} lines shown again");
+    }
+    run(Some(link), shell_keys, text, place, grid)
+}
 
-    let mut window = open(link, &place);
+/// The terminal at work: its window opened, and then the shell's text
+/// drawn and the keys passed on, for as long as it runs. `link` is the
+/// first terminal's to the display; an extra one has none.
+fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &mut Grid) -> i64 {
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
     let colours = Colours { text: format.pixel(0xE0, 0xE8, 0xF0), background: format.pixel(0x10, 0x18, 0x30) };
     // SAFETY: the only reference to SHOWN, taken once; one thread.
@@ -397,10 +452,8 @@ fn main() -> i64 {
     // What the pointer has selected (K120): nothing at first.
     let mut selection = Selection::default();
     paint(&mut window, &place, &colours, grid, shown, &selection);
-    println!("[term] console {}x{}, in window {}", place.columns, place.rows, window.id());
-    if kept_lines > 0 {
-        println!("[term] the text on the screen was kept: {kept_lines} lines shown again");
-    }
+    let what = if link.is_some() { "console" } else { "another terminal" };
+    println!("[term] {what} {}x{}, in window {}", place.columns, place.rows, window.id());
 
     // What the shell is sent - lines, or keys in a raw mode - that found
     // its queue full (K?-lost-key): fewer than the display's 64 keys, as
@@ -431,6 +484,14 @@ fn main() -> i64 {
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
                 let (n, given) = match taaj::receive(text, &mut message, &mut handles) {
                     Ok(received) => received,
+                    // An extra terminal's shell has ended, and every
+                    // program it gave the screen to: nothing will be
+                    // shown here any more. (The first terminal's text
+                    // channel is init's, and is never closed.)
+                    Err(Error::PeerClosed) if link.is_none() => {
+                        println!("[term] window {}: its shell has ended - closing", window.id());
+                        return 0;
+                    }
                     Err(_) => return 5,
                 };
                 let (handles, message) = (&handles[..given], &message[..n]);
@@ -462,6 +523,10 @@ fn main() -> i64 {
                         if let [answer_to] = *handles {
                             let answer = abi::display::size_answer(place.columns as u16, place.rows as u16);
                             let _ = taaj::send(answer_to, &answer, &[]);
+                            // Said for the record: a test reads it there
+                            // (K40: the size after a resize), where the
+                            // shell's own answer is only on this screen.
+                            println!("[term] window {}: told its size, {}x{}", window.id(), place.columns, place.rows);
                         }
                     }
                     // The test of a terminal that crashes (K115): a
@@ -479,7 +544,9 @@ fn main() -> i64 {
                     // taking them loses them; they are tests and
                     // measurements, not text.
                     _ => {
-                        let _ = taaj::send(link, message, &[]);
+                        if let Some(link) = link {
+                            let _ = taaj::send(link, message, &[]);
+                        }
                     }
                 }
                 for &handle in handles {
@@ -525,8 +592,34 @@ fn main() -> i64 {
                                     handles = rest;
                                 }
                             }
+                            // An extra terminal's close box (the first has
+                            // none): it ends, and its shell with it - the
+                            // shell's keys are gone.
+                            // Its corner dragged (K40): as many whole cells
+                            // as fit in the size asked - the window made
+                            // exactly that - the text kept, and all of it
+                            // drawn again. `stty size` says the new size.
+                            Some(Event::Resize { width, height }) => {
+                                let fit = |room: u32, cell: usize, most: usize| ((room as usize).saturating_sub(2 * place.pad) / cell).clamp(1, most);
+                                let (columns, rows) = (fit(width, place.cell_width, MAX_COLUMNS), fit(height, place.cell_height, MAX_ROWS));
+                                let (width, height) = ((columns * place.cell_width + 2 * place.pad) as u32, (rows * place.cell_height + 2 * place.pad) as u32);
+                                match window.resize(width, height) {
+                                    Ok(()) => {
+                                        (place.columns, place.rows, place.content_width, place.content_height) = (columns, rows, width, height);
+                                        grid.resize(columns, rows);
+                                        selection = Selection::default();
+                                        paint(&mut window, &place, &colours, grid, shown, &selection);
+                                        println!("[term] window {}: now {columns}x{rows}", window.id());
+                                    }
+                                    Err(error) => println!("[term] window {}: cannot resize: {}", window.id(), error.describe()),
+                                }
+                            }
+                            Some(Event::Close) => {
+                                println!("[term] window {} closed: this terminal ends", window.id());
+                                return 0;
+                            }
                             // Focus, key codes, the wheel: nothing for a
-                            // terminal yet. Close: it has no close box.
+                            // terminal yet.
                             _ => {}
                         }
                         for &handle in handles {
@@ -546,7 +639,10 @@ fn main() -> i64 {
             // for not answering - and the window with it. The text is
             // here: a window on the new one shows it all again.
             drop(window);
-            window = open(link, &place);
+            window = match open(link, &place) {
+                Some(window) => window,
+                None => return 3,
+            };
             paint(&mut window, &place, &colours, grid, shown, &selection);
             println!("[term] the display was replaced: {} lines shown again in window {}", grid.rows_used(), window.id());
             continue;
