@@ -1,6 +1,6 @@
 # Wide characters and a UTF-8 locale
 
-*Journal entry #NNN · J11 and J87 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The items: J11, "wide characters: `wchar_t` functions, `mbrtowc`, `wcrtomb` in UTF-8"; J87, "a UTF-8 locale: `setlocale` takes `C.UTF-8`, `mbrtowc` and the wide functions done properly". They came together: the first try at J11 alone showed that UTF-8 cannot simply be always on.*
+*Journal entry #205 · J11 and J87 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The items: J11, "wide characters: `wchar_t` functions, `mbrtowc`, `wcrtomb` in UTF-8"; J87, "a UTF-8 locale: `setlocale` takes `C.UTF-8`, `mbrtowc` and the wide functions done properly". They came together: the first try at J11 alone showed that UTF-8 cannot simply be always on.*
 
 ## The numbers
 

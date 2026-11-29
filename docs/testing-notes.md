@@ -5722,3 +5722,17 @@ Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
 | `strtok` over "a,b,,c" with "," | "a", "b", "c" |
 
 Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).
+
+---
+
+## 205 · Wide characters and a UTF-8 locale
+
+[The entry](journal/205-wide-utf8.md)
+
+| Do | You should see |
+|---|---|
+| A C program: `setlocale(LC_ALL, "");` then `mbrtowc` on "é" (2 bytes) | 2 bytes read, the character 0xe9 |
+| The same without `setlocale` | 1 byte read, the code unit 0xdfc3 ("C" is one byte a character) |
+| `make conformance64-test` | 277 of 419, 66.1% |
+
+Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`); `clib` in `boot64-test`.

@@ -212,6 +212,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 202 | [Keys typed while the display is being replaced: a new display keeps the keys from before its INFO and takes them once its screen is set up, each key kept whole (MaK-WSL/desktop)](202-replaced-display-keys.md) | written | `efbe273d` (TheKernel `6a9f4da`) |
 | 203 | [The terminal edits the line: term and the serial driver share one line discipline (input::discipline) - Backspace, Ctrl+U, Ctrl+C, Ctrl+D, paste - and send the shell whole lines when it asks (READ); a raw mode for programs (abi::display::MODE, stty raw N), termios's ground (MaK-WSL/desktop)](203-line-discipline.md) | written | `9eba70f6` (TheKernel `45cf9eb`) |
 | 204 | [The small missing pieces: search.h, temporary files, strtok and the rest (TheJat-WSL/libc, merged after its night test)](204-missing-small.md) | written | `096fa150` |
+| 205 | [Wide characters and a UTF-8 locale (TheJat-WSL/libc, merged after its night test)](205-wide-utf8.md) | written | `089ddda3` |
 
 ## How to run what the entries describe
 
