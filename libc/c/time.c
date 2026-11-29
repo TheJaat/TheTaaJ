@@ -6,6 +6,7 @@
  * at boot. localtime and mktime are in the time zone TZ says (J103: the
  * zone's section, below). */
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -278,10 +279,9 @@ struct zone_type {
 };
 
 /* The zone TZ says now, read again whenever TZ has changed - behind a
- * lock of one int, spun on: localtime, mktime and strftime look a time up
+ * lock (zone_mutex, below): localtime, mktime and strftime look a time up
  * in it while they hold it. */
 static struct {
-    int lock;
     char text[256];
     int known;
     struct zone rules;  /* TZ's own, or a file's footer */
@@ -304,15 +304,18 @@ char *tzname[2] = {Z.std_name, Z.dst_name};
 long timezone = 0;
 int daylight = 0;
 
+/* libc's own mutex (threads.rs): a call any compiler can make - tcc,
+ * which builds this file in the TCC test, has no __atomic builtins. */
+static pthread_mutex_t zone_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 static void zone_take(void)
 {
-    while (__atomic_exchange_n(&Z.lock, 1, __ATOMIC_ACQUIRE))
-        ;
+    pthread_mutex_lock(&zone_mutex);
 }
 
 static void zone_give(void)
 {
-    __atomic_store_n(&Z.lock, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&zone_mutex);
 }
 
 /* A big-endian number of `bytes` bytes, signed. */

@@ -1253,6 +1253,7 @@ ifeq ($(HAVE_CC),yes)
 	@# division is another.
 	clang $(HOST_CFLAGS) -ffp-contract=off -c $(LIBC_DIR)/c/complex_ops.c -o $(LIBC_DIR)/target/host/complex_ops.o
 	objcopy --redefine-sym __divsc3=taaj___divsc3 --redefine-sym __divdc3=taaj___divdc3 \
+	    --redefine-sym __mulsc3=taaj___mulsc3 --redefine-sym __muldc3=taaj___muldc3 \
 	    --redefine-sym __mulxc3=taaj___mulxc3 --redefine-sym __divxc3=taaj___divxc3 $(LIBC_DIR)/target/host/complex_ops.o
 	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/complex_test.c -o $(LIBC_DIR)/target/host/complex_test.o
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/complex_ops.o $(LIBC_DIR)/target/host/complex_test.o \
@@ -1265,7 +1266,8 @@ ifeq ($(HAVE_CC),yes)
 	    -c $(LIBC_DIR)/c/time.c -o $(LIBC_DIR)/target/host/time.o
 	$(LLVM_NM) --defined-only --extern-only -j $(LIBC_DIR)/target/host/time.o | grep -v '^__\(asan\|ubsan\|odr\)' \
 	    | awk '{print $$1, "taaj_" $$1}' > $(LIBC_DIR)/target/host/time_names
-	objcopy --redefine-syms=$(LIBC_DIR)/target/host/time_names $(LIBC_DIR)/target/host/time.o
+	objcopy --redefine-syms=$(LIBC_DIR)/target/host/time_names --redefine-sym pthread_mutex_lock=time_test_lock \
+	    --redefine-sym pthread_mutex_unlock=time_test_unlock $(LIBC_DIR)/target/host/time.o
 	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/time_test.c -o $(LIBC_DIR)/target/host/time_test.o
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/time.o $(LIBC_DIR)/target/host/time_test.o \
 	    -o $(LIBC_DIR)/target/host/time-test
