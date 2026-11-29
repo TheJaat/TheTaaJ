@@ -223,6 +223,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 213 | [Minimise, and a task bar (K40's first part): a minimise box in every title bar, and a button for every window in the band at the top - decided by wm, drawn by display (MaK-WSL/desktop)](213-minimise-task-bar.md) | written | `7d67a11e` (TheKernel `8f4b2bd`) |
 | 214 | [The tests' disk: 8 MiB (TheJat-WSL/libc, merged after its night test)](214-test-disk-8m.md) | written | `ecf51495` (TheKernel `aaf99c9`) |
 | 215 | [C11 threads, nftw, syslog and ioctl (TheJat-WSL/libc, merged after its night test)](215-more-headers.md) | written | `fdbbc289` |
+| 216 | [complex.h, complex arithmetic, and AArch64's long double functions (TheJat-WSL/libc, merged after its night test)](216-complex.md) | written | `0127a5e9` (TheKernel `a9f71c3`) |
 
 ## How to run what the entries describe
 

@@ -1,6 +1,6 @@
 # complex.h, complex arithmetic, and AArch64's long double functions
 
-*Journal entry #NNN · J86's fourth part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "The missing headers". This part is `complex.h`. J86 stays open for `wordexp`.*
+*Journal entry #216 · J86's fourth part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "The missing headers". This part is `complex.h`. J86 stays open for `wordexp`.*
 
 ## What it is
 
@@ -24,7 +24,7 @@ J34 had put only seven of musl's long double files on AArch64. It assumed the Ru
 
 Now AArch64 builds the same list as the PC (`LIBM_LD_A64 = $(LIBM_LD_X86)`). (The night test found it too, in J34's branch, where tcc's library on AArch64 did not link; the change was made there, and this branch has it from there.) Every long double function links. 15 of them (`logl`, `expl`, `powl`, the hyperbolic ones, `log2l`, `log10l`, `log1pl`, `expm1l`, `erfl`, `lgammal`, `tgammal`) are musl's "TODO: broken implementation" for the 128-bit format: they compute in double. That is as on AArch64 Linux with musl, and better than not linking. The rest (`atan2l`, `sqrtl`, `hypotl`, the trigonometric ones, ...) are musl's own 113-bit code.
 
-**J?-quad** is new, in the libc lane: those 15 in 113 bits.
+**J106** is new, in the libc lane: those 15 in 113 bits.
 
 ## What tcc builds
 

@@ -5896,3 +5896,17 @@ Automated: `boot64-test`, `aarch64-keys-test`, `ahci64-test`, `nvme64-test`, `us
 | A C program: `ioctl(1, TIOCGWINSZ, &ws)` | -1, errno ENOTTY |
 
 Automated: clib, and its line in the log, in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 216 · complex.h, complex arithmetic, and AArch64's long double functions
+
+[The entry](journal/216-complex.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: 201 checks, all passed`, on either CPU |
+| A C program on AArch64 calling `logl(2.0L)` | it links; 0.69314718055994530… to a double's 16 digits |
+| `make libc-test` | `complex: 914244 checks, all the same as compiler-rt's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
