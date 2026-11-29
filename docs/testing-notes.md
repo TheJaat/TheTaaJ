@@ -6183,3 +6183,21 @@ Automated: `cargo test` in fileserver (in `make kernel64-test`); `watch64-test` 
 | In TheTaaJ's shell: `with readonly grep -n apple docs/readme` | the lines with `apple`, numbered |
 
 Automated: `make tools-check` and `tools64-test` (part of `make test64`); `make libc-test` (getline).
+
+---
+
+## 235 · A virtio GPU for a screen
+
+[The entry](journal/235-virtio-gpu.md)
+
+```
+make screen64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/screen64.log.gpu` | `[gpu] virtio GPU at 00:..: a 800x600 screen`, `[display] painted the 800x600 screen from ring 3`, `[gpu] the display's first flush shown` |
+
+By hand: `qemu-system-x86_64 -cdrom build/image64.iso -vga none -device virtio-gpu-pci -serial stdio`.
+
+Automated: `make screen64-test`, `make test64`

@@ -24,6 +24,8 @@
 use core::sync::atomic::{fence, Ordering};
 
 pub mod modern;
+/// The GPU's 2D commands (K123).
+pub mod gpu;
 
 /// Vendor id of every virtio PCI device; and the transitional device
 /// ids, 0x1000 + the device type.

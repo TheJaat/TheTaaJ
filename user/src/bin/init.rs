@@ -131,6 +131,7 @@ enum DiskOrCard {
     Disk,
     Card,
     Usb,
+    Gpu,
 }
 
 /// How many pages of DMA memory each driver's device gets (K75: the
@@ -157,6 +158,9 @@ const DRIVER_DMA_PAGES: &[(&str, u64)] = &[
     ("usb", 5 + 8 * 4 + 32 + 1 + 32),
     // One small queue of events (two pages), and the events (one).
     ("hid", 3),
+    // The screen's pixels, then the control queue and a command page
+    // (user/src/bin/gpu.rs): all a device may have, 2 MiB - 800x600.
+    ("gpu", abi::device::DMA_PAGES_MAX),
 ];
 
 /// DMA memory for the device a handle names, as much as `driver` gets:
@@ -339,6 +343,47 @@ fn start(launcher: Handle, name: &str, grants: &[&Grant], argument: u64) -> Resu
     })
 }
 
+/// Starts the GPU's driver (K123) on its device, and waits for the
+/// screen it makes: its description, its memory, and the channel the
+/// display's flushes go to. None if it made none - then there is no
+/// screen, and the terminal is the serial port.
+fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle) -> Option<(FramebufferInfo, Handle, Handle)> {
+    let (info_tx, info_rx) = taaj::channel_create().ok()?;
+    let (told_tx, told_rx) = taaj::channel_create().ok()?;
+    let (flushes_tx, flushes_rx) = taaj::channel_create().ok()?;
+    taaj::send(info_tx, &info.to_bytes(), &[]).ok()?;
+    let grants = [
+        Grant { handle: device, rights: 0 },
+        // (DELEGABLE: the driver gives a copy of it to init, the screen,
+        // which init copies again for the display.)
+        Grant { handle: dma, rights: READ | WRITE | DELEGABLE },
+        Grant { handle: info_rx, rights: RECEIVE },
+        Grant { handle: told_tx, rights: SEND },
+        Grant { handle: flushes_rx, rights: RECEIVE },
+    ];
+    let started = start(launcher, "gpu", &grants.iter().collect::<alloc::vec::Vec<_>>(), 0);
+    for handle in [info_tx, info_rx, told_tx, flushes_rx] {
+        let _ = taaj::close(handle);
+    }
+    if started.is_err() {
+        println!("[init] the GPU's driver would not start");
+        return None;
+    }
+    // Five seconds for the screen.
+    if !matches!(taaj::object_wait_until(&[told_rx], taaj::ticks() + 500), Ok(Some(_))) {
+        println!("[init] the GPU's driver made no screen");
+        return None;
+    }
+    let mut message = [0u8; 64];
+    let mut handles = [0u64; 1];
+    let screen = match taaj::receive(told_rx, &mut message, &mut handles) {
+        Ok((n, 1)) => message[..n].strip_prefix(b"framebuffer").and_then(FramebufferInfo::from_bytes).map(|fb| (fb, handles[0], flushes_tx)),
+        _ => None,
+    };
+    let _ = taaj::close(told_rx);
+    screen
+}
+
 fn main() -> i64 {
     // The input device's two resources after its interrupt: a PS/2
     // keyboard's two ports, or a serial port's registers (and nothing).
@@ -384,6 +429,9 @@ fn main() -> i64 {
     // A USB (xHCI) controller: its description, registers, DMA memory
     // and interrupt - the first one only.
     let mut usb_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // A virtio GPU (K123): its driver makes the screen where the
+    // firmware made none.
+    let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
@@ -423,6 +471,8 @@ fn main() -> i64 {
                 Some(("e1000", DiskOrCard::Card))
             } else if class == (usb::xhci::CLASS, usb::xhci::SUBCLASS, usb::xhci::INTERFACE) && usb_controller.is_none() {
                 Some(("usb", DiskOrCard::Usb))
+            } else if is_virtio && info.device_id == virtio::modern::PCI_DEVICE_GPU && gpu_device.is_none() {
+                Some(("gpu", DiskOrCard::Gpu))
             } else {
                 None
             };
@@ -436,6 +486,7 @@ fn main() -> i64 {
                             DiskOrCard::Disk => disk = Some((Device::Pci(info), kept, 2)),
                             DiskOrCard::Card => card = Some((Device::Pci(info), kept, 2)),
                             DiskOrCard::Usb => usb_controller = Some((info, kept, 2)),
+                            DiskOrCard::Gpu => gpu_device = Some((info, kept, 2)),
                         }
                         used = true;
                     }
@@ -499,6 +550,16 @@ fn main() -> i64 {
         }
     }
     let _ = taaj::close(devices);
+    // A virtio GPU, where the firmware gave no screen (K123): its driver
+    // makes one, and gives it here as the kernel would have.
+    let mut gpu_flushes = 0;
+    if let (None, Some((info, [device, dma, _], _))) = (framebuffer, gpu_device) {
+        if let Some((fb, memory, flushes)) = start_gpu(launcher, &info, device, dma) {
+            framebuffer = Some(fb);
+            fb_memory = memory;
+            gpu_flushes = flushes;
+        }
+    }
     // The terminal: a serial port - keyboard and screen in one, driven
     // by `serial` - unless there is a screen and a keyboard for it: the
     // PC's PS/2 keyboard, or virtio input devices.
@@ -805,7 +866,9 @@ fn main() -> i64 {
             name: "display",
             // The screen, its messages, pings, the drivers' keys, the
             // windows to open, the link to the terminal (K115), and the
-            // window manager's two channels (K?-window-manager).
+            // window manager's two channels (K?-window-manager). (Eight,
+            // the most a program is started with: the GPU's flushes, K123,
+            // come with the screen's INFO.)
             grants: &[5, 6, 22, 4, 42, 17, 62, 65],
             process: 0,
             restarts: [0; MAX_RESTARTS],
@@ -995,11 +1058,25 @@ fn main() -> i64 {
             // new one takes text in until its info comes (a display
             // throws it away, a terminal keeps some), so there is room
             // as soon as it has run.
+            // The display's comes with a copy of the GPU's flushes (K123),
+            // where there is one: it has no room among its startup handles.
+            let flushes = (service.name == "display" && gpu_flushes != 0).then(|| taaj::duplicate(gpu_flushes, SEND | TRANSFER).ok()).flatten();
+            let attached: &[Handle] = match &flushes {
+                Some(copy) => core::slice::from_ref(copy),
+                None => &[],
+            };
             let started = taaj::ticks();
             loop {
-                match taaj::send(channel, &info, &[]) {
+                match taaj::send(channel, &info, attached) {
                     Err(Error::QueueFull) if taaj::ticks() - started < 200 => taaj::yield_now(),
-                    sent => break sent?,
+                    sent => {
+                        if sent.is_err() {
+                            if let Some(copy) = flushes {
+                                let _ = taaj::close(copy);
+                            }
+                        }
+                        break sent?;
+                    }
                 }
             }
         }

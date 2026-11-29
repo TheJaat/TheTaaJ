@@ -260,7 +260,6 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K?-boot-console | 2 | The boot console as a program of its own: K?-window-manager's rest (entry 210 made the window manager one) - what it covers is to be agreed with the user first |
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
 | K117 | 2 | Text for every language: the fonts and scripts left (its first part, and K43, entry 228) |
-| K123 | 3 | virtio-gpu (`devices`' K81, the modern interface it needs, done: entry 180) |
 | K125 | 3 | A trusted path: a window limit per program, after a channel per program (`services`), and the lock's passphrase the user's after K108 (its first part, entry 229) |
 | K127 | 3 | Accessibility: the screen reader (Era 11's voice), programs' content in high contrast, keys to move and resize (its first part, entry 229) |
 

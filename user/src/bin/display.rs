@@ -235,6 +235,10 @@ struct Screen {
     /// Each of the desktop's pixels a square this many pixels wide on the
     /// screen (K124, `gui::screen`): 1 but on a screen of many pixels.
     scale: u32,
+    /// A virtio GPU's screen (K123): where the flushes are told, and what
+    /// changed since the last one, in the screen's pixels.
+    gpu: Option<Handle>,
+    changed: Rect,
 }
 
 impl Screen {
@@ -249,6 +253,31 @@ impl Screen {
         Surface::new(pixels, self.fb.width, self.fb.height, stride).expect("the slice is exactly as big as the surface")
     }
 
+    /// `rect` of the screen (its pixels) was drawn: for the GPU to show.
+    fn touch(&mut self, rect: Rect) {
+        if self.gpu.is_some() {
+            self.changed = if self.changed.is_empty() { rect } else { self.changed.union(&rect) };
+        }
+    }
+
+    /// What changed, told to the GPU's driver (K123): it copies it to the
+    /// host's screen and shows it.
+    fn flush(&mut self) {
+        let Some(gpu) = self.gpu else { return };
+        let changed = core::mem::take(&mut self.changed).clip(&Rect::new(0, 0, self.fb.width, self.fb.height));
+        if changed.is_empty() {
+            return;
+        }
+        let mut message = [0u8; 16];
+        for (n, field) in [changed.x as u32, changed.y as u32, changed.width, changed.height].iter().enumerate() {
+            message[4 * n..4 * n + 4].copy_from_slice(&field.to_le_bytes());
+        }
+        // A driver with no room: this flush joins the next.
+        if taaj::send(gpu, &message, &[]).is_err() {
+            self.changed = changed;
+        }
+    }
+
     /// The desktop's size: the screen's, scaled down.
     fn desktop(&self) -> (u32, u32) {
         (self.fb.width / self.scale, self.fb.height / self.scale)
@@ -258,11 +287,23 @@ impl Screen {
     /// that pixel's square starts, as big as the scale.
     fn show_arrow(&mut self, arrow: &mut Pointer, x: i32, y: i32) {
         let scale = self.scale as i32;
-        arrow.show(&mut self.surface(), x.saturating_mul(scale), y.saturating_mul(scale));
+        let (x, y) = (x.saturating_mul(scale), y.saturating_mul(scale));
+        arrow.show(&mut self.surface(), x, y);
+        self.touch_arrow(x, y);
     }
 
     fn hide_arrow(&mut self, arrow: &mut Pointer) {
+        if let Some((x, y)) = arrow.shown() {
+            self.touch_arrow(x, y);
+        }
         arrow.hide(&mut self.surface());
+    }
+
+    /// The most an arrow at (x, y) covers: drawn as big as the biggest
+    /// scale (`gfx::SCALE_MAX`).
+    fn touch_arrow(&mut self, x: i32, y: i32) {
+        let most = gfx::SCALE_MAX;
+        self.touch(Rect::new(x, y, gfx::POINTER_WIDTH as u32 * most, gfx::POINTER_HEIGHT as u32 * most));
     }
 }
 
@@ -868,6 +909,8 @@ impl Server {
         self.screen.surface().copy_scaled_at(&back, Rect::new(left, top, width as u32, height as u32), scale, 0, 0);
         let s = scale as i32;
         mouse.arrow.show(&mut self.screen.surface(), (x - left) * s, (y - top) * s);
+        let whole = Rect::new(0, 0, self.screen.fb.width, self.screen.fb.height);
+        self.screen.touch(whole);
     }
 
     /// The panel's menu chose entry `entry` (K119): its program, started
@@ -1436,6 +1479,7 @@ impl Server {
         let back = self.back.image();
         let scale = self.screen.scale;
         self.screen.surface().copy_scaled(&back, area, scale);
+        self.screen.touch(Rect::new(area.x * scale as i32, area.y * scale as i32, area.width * scale, area.height * scale));
     }
 }
 
@@ -1465,6 +1509,7 @@ impl Server {
         let back = self.back.image();
         let scale = self.screen.scale;
         self.screen.surface().copy_scaled(&back, area, scale);
+        self.screen.touch(Rect::new(area.x * scale as i32, area.y * scale as i32, area.width * scale, area.height * scale));
     }
 }
 
@@ -1506,13 +1551,28 @@ fn main() -> i64 {
     // (K?-replaced-display-keys: until then a command typed while the
     // display stalled was lost with it).
     let mut early = EarlyKeys::default();
+    // (With it, on a machine whose screen is a virtio GPU's, the channel
+    // the screen's changes are told on: K123.)
+    let gpu;
     let fb = loop {
-        match receive(messages, &mut message) {
-            Ok(n) if n > 0 && message[0] == abi::display::INFO => match FramebufferInfo::from_bytes(&message[1..n]) {
-                Some(fb) => break fb,
-                None => return 2,
-            },
-            Ok(n) => early.keep(&message[..n]),
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::receive(messages, &mut message, &mut handles) {
+            Ok((n, count)) if n > 0 && message[0] == abi::display::INFO => {
+                gpu = (count == 1).then_some(handles[0]);
+                for &extra in handles.get(1..count).unwrap_or(&[]) {
+                    let _ = taaj::close(extra);
+                }
+                match FramebufferInfo::from_bytes(&message[1..n]) {
+                    Some(fb) => break fb,
+                    None => return 2,
+                }
+            }
+            Ok((n, count)) => {
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+                early.keep(&message[..n]);
+            }
             Err(_) => return 2,
         }
     };
@@ -1566,7 +1626,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, format, scale: screen_scale },
+        screen: Screen { fb, base, format, scale: screen_scale, gpu, changed: Rect::default() },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -1802,6 +1862,8 @@ fn main() -> i64 {
                 server.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
             }
         }
+        // A virtio GPU's screen (K123): what was drawn, shown.
+        server.screen.flush();
         // What this batch drew is on the screen: keys whose echo the
         // terminal drew have reached it.
         server.key_times.shown(core::mem::take(&mut server.terminal_drew));
