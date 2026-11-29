@@ -2,7 +2,7 @@
 BOOTLOADER_DIR = bootloader
 KERNEL_DIR = kernel
 
-.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck \
+.PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test aarch64-esp run-aarch64-uefi aarch64-uefi-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
@@ -137,6 +137,13 @@ tfscheck: tfstool tfstool-rs
 	sh tools/tfstool-rs/crosscheck.sh
 	@# K11: the GPT tfstool writes and reads, against sgdisk's and sfdisk's.
 	sh tools/tfstool-rs/gpt-check.sh
+
+# J68: the fat crate's own tests, then the crate on real FAT volumes,
+# held to mtools and fsck.fat (tools/fat-check.sh).
+fatcheck:
+	cd fat && cargo test
+	cd fat && cargo build --release --example fattool
+	sh tools/fat-check.sh fat/target/release/examples/fattool
 
 TFS_IMG = $(BUILD_DIR)/tfs.img
 
@@ -2593,6 +2600,7 @@ TEST64_PARTS = \
 	libmake64-test \
 	aarch64-libmake-test \
 	kernel64-test \
+	fatcheck \
 	coverage \
 	unsafe-check \
 	crypto-ct-test \
