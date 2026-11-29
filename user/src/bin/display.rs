@@ -69,7 +69,7 @@ use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::protocol::{Event, Open, Request};
 use gui::wm::{Decision, Report as WmReport, MESSAGE_MAX as WM_MESSAGE_MAX};
-use gui::toolkit::{draw_frame, draw_task, Theme};
+use gui::toolkit::{draw_frame, draw_grip, draw_task, Theme};
 use core::cell::RefCell;
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
@@ -288,6 +288,10 @@ struct Client {
     /// held, in order, and sent before newer ones - a program that lags
     /// gets its keys late, not never (other events it loses, as ever).
     held: RefCell<Held<KEYS_HELD, KEY_EVENT_MAX>>,
+    /// Asked to draw at another size (K40), and not answered yet: only
+    /// then is a `Request::Resized` taken - a program does not resize its
+    /// window on its own.
+    resize_asked: bool,
 }
 
 /// Key events held for one window, at most; past it the program has
@@ -718,7 +722,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()) };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false };
         client.send(Event::Opened { id, format: self.screen.format });
         self.clients[slot] = Some(client);
         if terminal {
@@ -777,11 +781,19 @@ impl Server {
             Err(_) => return false,
         };
         let handles = &handles[..given];
-        // Only an answer to a copy brings a handle (K120); any other is
-        // closed, so that none is kept by mistake.
-        if let Some(Request::Copied(length)) = Request::decode(&message[..n]) {
-            self.copied(id, length, handles);
-            return true;
+        // Only an answer to a copy brings a handle (K120), and an answer
+        // to a resize (K40); any other is closed, so that none is kept by
+        // mistake.
+        match Request::decode(&message[..n]) {
+            Some(Request::Copied(length)) => {
+                self.copied(id, length, handles);
+                return true;
+            }
+            Some(Request::Resized { width, height }) => {
+                self.resized(slot, width, height, handles);
+                return true;
+            }
+            _ => {}
         }
         for &handle in handles {
             let _ = taaj::close(handle);
@@ -801,7 +813,7 @@ impl Server {
                     self.key_times.wrote(count);
                 }
             }
-            Some(Request::Copied(_)) => {} // above
+            Some(Request::Copied(_) | Request::Resized { .. }) => {} // above
             Some(Request::Title(title)) => {
                 if let Some(bar) = self.desktop.set_title(id, title) {
                     self.damage.add(bar);
@@ -812,6 +824,44 @@ impl Server {
             None => {}
         }
         true
+    }
+
+    /// A program's answer to `Event::Resize` (K40): its window is now
+    /// `width` x `height`, its pixels in the memory that came with it.
+    /// Taken only when asked, and only memory big enough; then the old
+    /// pixels go, the window takes its new size where its corner is, and
+    /// the window manager is told.
+    fn resized(&mut self, slot: usize, width: u32, height: u32, handles: &[Handle]) {
+        let Some(client) = self.clients[slot].as_mut() else { return };
+        let id = client.id;
+        let memory = match *handles {
+            [memory] if client.resize_asked => memory,
+            _ => {
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                println!("[display] window {id}: a resize that was not asked for, refused");
+                return;
+            }
+        };
+        let screen = self.desktop.screen();
+        let big_enough = taaj::memory_size(memory).is_ok_and(|size| size >= width as u64 * height as u64 * 4);
+        let pixels = (big_enough && width <= screen.width && height <= screen.height).then(|| taaj::memory_map(memory, false).ok()).flatten();
+        let Some(pixels) = pixels else {
+            let _ = taaj::close(memory);
+            println!("[display] window {id}: its new pixels cannot be used");
+            return;
+        };
+        let _ = taaj::memory_unmap(client.pixels.cast_mut().cast());
+        let _ = taaj::close(client.memory);
+        client.pixels = pixels.cast::<u32>().cast_const();
+        client.memory = memory;
+        (client.width, client.height) = (width, height);
+        client.resize_asked = false;
+        let response = self.desktop.set_size(id, width, height);
+        self.tell_wm(WmReport::Sized { id, width, height });
+        println!("[display] window {id} resized to {width}x{height}");
+        self.apply(response);
     }
 
     /// Closes a program's window: its handles, its mapping, its place.
@@ -857,7 +907,7 @@ impl Server {
             // window bottom first, where it is, and the focus.
             Decision::Hello => {
                 let screen = self.desktop.screen();
-                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height });
+                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded() });
                 let mut windows = [None; WINDOWS_MAX];
                 for (slot, window) in windows.iter_mut().zip(self.desktop.stack()) {
                     let frame = window.frame();
@@ -889,6 +939,16 @@ impl Server {
             Decision::Moved { id, x, y } => Response { moved: Some((id, x, y)), ..Response::default() },
             Decision::Minimise { id } => self.desktop.minimise(id),
             Decision::Restore { id } => self.desktop.restore(id),
+            // Its program is asked to draw at that size (K40); the window
+            // takes it when the program answers (`resized`).
+            Decision::Resize { id, width, height } => {
+                if let Some(client) = self.clients.iter_mut().flatten().find(|client| client.id == id) {
+                    client.resize_asked = true;
+                    client.send(Event::Resize { width, height });
+                    println!("[display] window {id}: its program is asked to draw at {width}x{height}");
+                }
+                return;
+            }
         };
         self.apply(response);
     }
@@ -981,7 +1041,8 @@ impl Server {
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
             match top {
-                Some(window) if window.content.clip(&area) == area => {
+                // (Not where its grip is drawn over the content, K40.)
+                Some(window) if window.content.clip(&area) == area && window.grip().is_none_or(|grip| grip.clip(&area).is_empty()) => {
                     if let Some(image) = content_of(window.id) {
                         region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
                     }
@@ -1005,6 +1066,7 @@ impl Server {
                         if let Some(image) = content_of(window.id) {
                             region.copy(&image, image.bounds(), window.content.x - area.x, window.content.y - area.y);
                         }
+                        draw_grip(&mut region, window, theme, -area.x, -area.y);
                     }
                 }
             }
@@ -1122,7 +1184,7 @@ fn main() -> i64 {
     server.compose(server.desktop.screen());
     // A new screen, with no windows: the manager forgets those it knew.
     let screen = server.desktop.screen();
-    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height });
+    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0 });
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
     // The keys typed while there was no display, in the order typed:
     // kept for the terminal until its window opens again (`early_keys`).

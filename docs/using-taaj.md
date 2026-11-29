@@ -101,7 +101,7 @@ A program you start by name can open **no files at all**: it gets its arguments,
 
 ## Windows
 
-`counter &` opens a window beside the terminal, with the keyboard's focus. Click `+1`, or type `+` while it has the focus; click the terminal to give the focus back to it. Drag a window by its title bar; close it with the box at its right end, or put it away with the box beside that. The band at the top has a button for every window: click one to bring its window to the front, or back if it was put away; click the front window's button to put it away. Every window is an ordinary program that draws into memory it shares with the display.
+`counter &` opens a window beside the terminal, with the keyboard's focus. Click `+1`, or type `+` while it has the focus; click the terminal to give the focus back to it. Drag a window by its title bar; close it with the box at its right end, or put it away with the box beside that. The band at the top has a button for every window: click one to bring its window to the front, or back if it was put away; click the front window's button to put it away. Drag a window's bottom-right corner to make it bigger or smaller: it takes its new size when you let go (a terminal then has more or fewer rows and columns; `stty size` says how many). Every window is an ordinary program that draws into memory it shares with the display.
 
 `terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 

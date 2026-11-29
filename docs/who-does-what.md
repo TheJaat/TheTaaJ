@@ -126,7 +126,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | MaK-WSL/sched: K101, K194, K195 next; K192's findings merged (entry 181), its fix after K101 | |
-| MaK-WSL/desktop: K40's first part (minimise, a task bar in the band); resize next; K?-window-manager merged (entry 210) | `k40-minimise` |
+| MaK-WSL/desktop: K40's second part (resize by a window's corner: counter and the terminals draw at the new size); minimise and the task bar merged (entry 213) | `k40-resize` |
 
 ### Now: TheJat-WSL
 

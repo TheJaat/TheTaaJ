@@ -260,7 +260,6 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 |---|---|---|
 | K?-boot-console | 2 | The boot console as a program of its own: K?-window-manager's rest (entry 210 made the window manager one) - what it covers is to be agreed with the user first |
 | K119 | 2 | A panel (with K40) |
-| K40 | 2 | Resize - minimise and the task bar done (entry 213): a resize handle in `wm`, and every program redrawing at a new size (a new pixel memory, `Event::Resize`) |
 | K46 | 2 | Scroll wheel and more buttons |
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
 | K117 | 2 | Text for every language (with K43) |

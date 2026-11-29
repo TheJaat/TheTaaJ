@@ -24,8 +24,17 @@
 //!      │◀──────── COPY ────────────────────────│   the user pressed Ctrl+Shift+C
 //!      │── COPIED length, + memory ──────────▶│   what is selected, if anything
 //!      │◀──────── PASTE length, + memory ──────│   the user pressed Ctrl+Shift+V
+//!      │◀──────── RESIZE width, height ────────│   its corner was dragged (K40)
+//!      │── RESIZED width, height, + memory ──▶│   drawn at that size, or near it
 //!      │── (closes its end) ─────────────────▶│   the window goes
 //! ```
+//!
+//! Resizing (K40): the user drags a window's corner; the server asks its
+//! program to draw at the size the window manager chose (RESIZE). The
+//! program makes a new memory object of the size it will draw at - that
+//! one, or one near it that suits it better (a terminal, whole cells) -
+//! draws, and hands it over (RESIZED); from then on the window is that
+//! size and those pixels. A program that does not answer keeps its size.
 //!
 //! Copy and paste (K120, K41): the server holds the clipboard, and moves
 //! text only on the user's keys - Ctrl+Shift+C asks the window with the
@@ -106,6 +115,7 @@ const KEY_CODE: u8 = 7;
 const WHEEL: u8 = 8;
 const COPY: u8 = 9;
 const PASTE: u8 = 10;
+const RESIZE: u8 = 11;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -157,6 +167,9 @@ pub enum Event<'a> {
     /// in the memory object that comes with this message - read-only,
     /// the program's to close (K120).
     Paste(u32),
+    /// The window was dragged to this size by its corner (K40): draw at
+    /// it - or near it - and answer `Request::Resized`.
+    Resize { width: u32, height: u32 },
 }
 
 impl<'a> Event<'a> {
@@ -205,6 +218,11 @@ impl<'a> Event<'a> {
                 writer.byte(PASTE)?;
                 writer.bytes(&length.to_le_bytes())?;
             }
+            Event::Resize { width, height } => {
+                writer.byte(RESIZE)?;
+                writer.bytes(&width.to_le_bytes())?;
+                writer.bytes(&height.to_le_bytes())?;
+            }
         }
         Some(writer.length)
     }
@@ -239,6 +257,10 @@ impl<'a> Event<'a> {
             }),
             (COPY, 0) => Some(Event::Copy),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
+            (RESIZE, 8) => Some(Event::Resize {
+                width: u32::from_le_bytes(rest[0..4].try_into().ok()?),
+                height: u32::from_le_bytes(rest[4..8].try_into().ok()?),
+            }),
             _ => None,
         }
     }
@@ -249,6 +271,7 @@ const DAMAGE: u8 = 1;
 const TITLE: u8 = 2;
 const WROTE: u8 = 3;
 const COPIED: u8 = 4;
+const RESIZED: u8 = 5;
 
 /// What a program asks of the server about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -269,6 +292,11 @@ pub enum Request<'a> {
     /// TRANSFER, so that the server can hand out read-only copies of it
     /// (K120).
     Copied(u32),
+    /// The answer to `Event::Resize` (K40): the window is now `width` x
+    /// `height`, its pixels in the memory object that comes with this
+    /// message - READ and TRANSFER, as at OPEN. Each side at most
+    /// SIZE_MAX.
+    Resized { width: u32, height: u32 },
 }
 
 impl<'a> Request<'a> {
@@ -303,6 +331,14 @@ impl<'a> Request<'a> {
                 writer.byte(COPIED)?;
                 writer.bytes(&length.to_le_bytes())?;
             }
+            Request::Resized { width, height } => {
+                if !(1..=SIZE_MAX).contains(&width) || !(1..=SIZE_MAX).contains(&height) {
+                    return None;
+                }
+                writer.byte(RESIZED)?;
+                writer.bytes(&width.to_le_bytes())?;
+                writer.bytes(&height.to_le_bytes())?;
+            }
         }
         Some(writer.length)
     }
@@ -317,6 +353,11 @@ impl<'a> Request<'a> {
             (TITLE, 0..=TITLE_MAX) => Some(Request::Title(rest)),
             (WROTE, 4) => Some(Request::Wrote(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (COPIED, 4) => Some(Request::Copied(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
+            (RESIZED, 8) => {
+                let width = u32::from_le_bytes(rest[0..4].try_into().ok()?);
+                let height = u32::from_le_bytes(rest[4..8].try_into().ok()?);
+                ((1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height)).then_some(Request::Resized { width, height })
+            }
             _ => None,
         }
     }
@@ -378,6 +419,18 @@ mod tests {
     }
 
     #[test]
+    fn a_resized_window_has_a_size() {
+        let mut out = [0u8; 16];
+        // Nothing, or more than the largest window: not said, not read.
+        assert_eq!(Request::Resized { width: 0, height: 10 }.encode(&mut out), None);
+        assert_eq!(Request::Resized { width: 10, height: SIZE_MAX + 1 }.encode(&mut out), None);
+        let mut bytes = [RESIZED, 0, 0, 0, 0, 10, 0, 0, 0];
+        assert_eq!(Request::decode(&bytes), None);
+        bytes[1] = 7;
+        assert_eq!(Request::decode(&bytes), Some(Request::Resized { width: 7, height: 10 }));
+    }
+
+    #[test]
     fn every_event_goes_there_and_back() {
         let events = [
             Event::Opened { id: 7, format: Format::XRGB8888 },
@@ -394,6 +447,7 @@ mod tests {
             Event::Copy,
             Event::Paste(0),
             Event::Paste(CLIPBOARD_MAX),
+            Event::Resize { width: 480, height: 312 },
         ];
         let mut out = [0u8; 64];
         for event in events {
@@ -431,7 +485,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12)] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
