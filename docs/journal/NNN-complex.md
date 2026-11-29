@@ -22,7 +22,7 @@ Linking a program that calls every complex function showed that on AArch64 `logl
 
 J34 had put only seven of musl's long double files on AArch64. It assumed the Rust half's support library had the rest for the 128-bit long double, but it doesn't: what it has of them, `LIBC_RUST_PRIVATE` hides. libc-test didn't show it either. Its long double tables are written for the x87's format only, so on AArch64 its 72 long double tests loop over nothing and call nothing. They "passed".
 
-Now AArch64 builds the same list as the PC (`LIBM_LD_A64 = $(LIBM_LD_X86)`). Every long double function links. 15 of them (`logl`, `expl`, `powl`, the hyperbolic ones, `log2l`, `log10l`, `log1pl`, `expm1l`, `erfl`, `lgammal`, `tgammal`) are musl's "TODO: broken implementation" for the 128-bit format: they compute in double. That is as on AArch64 Linux with musl, and better than not linking. The rest (`atan2l`, `sqrtl`, `hypotl`, the trigonometric ones, ...) are musl's own 113-bit code.
+Now AArch64 builds the same list as the PC (`LIBM_LD_A64 = $(LIBM_LD_X86)`). (The night test found it too, in J34's branch, where tcc's library on AArch64 did not link; the change was made there, and this branch has it from there.) Every long double function links. 15 of them (`logl`, `expl`, `powl`, the hyperbolic ones, `log2l`, `log10l`, `log1pl`, `expm1l`, `erfl`, `lgammal`, `tgammal`) are musl's "TODO: broken implementation" for the 128-bit format: they compute in double. That is as on AArch64 Linux with musl, and better than not linking. The rest (`atan2l`, `sqrtl`, `hypotl`, the trigonometric ones, ...) are musl's own 113-bit code.
 
 **J?-quad** is new, in the libc lane: those 15 in 113 bits.
 
