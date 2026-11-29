@@ -354,8 +354,9 @@ fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle
     taaj::send(info_tx, &info.to_bytes(), &[]).ok()?;
     let grants = [
         Grant { handle: device, rights: 0 },
-        // (DUPLICATE: the driver gives a copy of it to init, the screen.)
-        Grant { handle: dma, rights: READ | WRITE | DUPLICATE },
+        // (DELEGABLE: the driver gives a copy of it to init, the screen,
+        // which init copies again for the display.)
+        Grant { handle: dma, rights: READ | WRITE | DELEGABLE },
         Grant { handle: info_rx, rights: RECEIVE },
         Grant { handle: told_tx, rights: SEND },
         Grant { handle: flushes_rx, rights: RECEIVE },

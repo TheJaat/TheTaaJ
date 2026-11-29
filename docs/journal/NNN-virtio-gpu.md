@@ -22,7 +22,7 @@ The screen TheTaaJ drew on was always the firmware's: a VESA mode the BIOS loade
 
 **2. init could not start the driver.** The first boot with only a virtio GPU said "the GPU's driver would not start": init starts drivers from the programs built into the kernel's image (`kernel64/src/programs.rs`), and `gpu` was not one. It is now, on the PC, beside `usb`.
 
-**3. The driver could not hand the screen over.** Next it made its 800x600 screen and ended, code 6, saying nothing: it gives init a copy of its DMA memory, and init had given it that memory without the right to copy it (DUPLICATE). init gives it now - to this driver's memory alone - and a refusal is said.
+**3. The driver could not hand the screen over.** Next it made its 800x600 screen and ended, code 6, saying nothing: it gives init a copy of its DMA memory, and init had given it that memory without the rights to copy it and pass the copy on (DUPLICATE, TRANSFER) - and init, which copies it again for the display, needs the same in the copy it gets. init gives both now - to this driver's memory alone - the driver passes them on, and a refusal is said (the first try gave DUPLICATE alone: still refused, `AccessDenied`).
 
 ## How I checked it
 

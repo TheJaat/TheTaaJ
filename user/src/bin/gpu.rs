@@ -221,7 +221,9 @@ fn main() -> i64 {
     let mut told = [0u8; 11 + FramebufferInfo::SIZE];
     told[..11].copy_from_slice(b"framebuffer");
     told[11..].copy_from_slice(&fb.to_bytes());
-    let copy = match taaj::duplicate(dma, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) {
+    // Copyable and passable: init copies it again for the display.
+    let rights = abi::rights::READ | abi::rights::WRITE | abi::rights::DUPLICATE | abi::rights::TRANSFER;
+    let copy = match taaj::duplicate(dma, rights) {
         Ok(copy) => copy,
         Err(error) => {
             println!("[gpu] the screen's memory cannot be given to init: {error:?}");
