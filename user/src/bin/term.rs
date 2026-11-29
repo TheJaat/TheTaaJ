@@ -1,0 +1,654 @@
+//! The terminal (K115): the text console, as a program of its own, in a
+//! window like any other program's.
+//!
+//! Until K115 the window server (`display`) drew the console itself, so
+//! a bug in the console's drawing took the whole screen down with it.
+//! Now the console is here: a crash in it closes one window - the
+//! screen, the desktop and the programs' windows stay - and init starts
+//! a new terminal, which finds the text as it was (init keeps it).
+//!
+//! Startup handles, from init:
+//!   1  the link to the window server (send). The terminal's window is
+//!      opened on it: a window opened there is the terminal's, put where
+//!      the terminal goes and with no close box. And what the shell asks
+//!      of the display goes on along it (below).
+//!   2  the shell's keys (send): the bytes the keys make while the
+//!      terminal has the focus (`Event::Key`, made by the display from
+//!      the keyboards' key codes in the layout chosen there, K116)
+//!   3  the terminal's own channel (receive, K44): the shell's screen.
+//!      INFO first - the screen's description, from init, sent to each
+//!      new terminal - then the display messages (abi::display) of the
+//!      shell and of every program it gives the screen to: TEXT, drawn
+//!      here; SIZE, answered here; MODE and READ, the line discipline's;
+//!      CRASH_TERMINAL, a test; and those for the display (STALL, BENCH,
+//!      KEYS, LAYOUT), passed on to it along the link, in order.
+//!   4  memory init keeps for the text, if it had some
+//!
+//! The size of the window and of the cells comes from the screen's size
+//! alone (`gui::terminal::place`), which the display works out the same
+//! way to know where to put it.
+//!
+//! The line being typed is edited and shown here, not by the shell
+//! (K?-line-discipline, `input::discipline`): the shell is sent whole
+//! lines - or, when whoever has the screen asks for it (MODE), every key
+//! as it comes, shown or not.
+//!
+//! More terminals (K?-more-terminals): the shell's `terminal` starts
+//! another of these, with a shell of its own, as programs. Such a one is
+//! told so by its handles - standard input, the text it shows, and
+//! standard output, the keys it sends - and opens an ordinary window of
+//! EXTRA_COLUMNS x EXTRA_ROWS on the registry's "windows": put where the
+//! window server puts windows, with a close box, which ends it (and so
+//! its shell, whose keys are gone). It has no link to the display (what
+//! its shell asks of the display - `display stall` - is dropped) and no
+//! kept text: a crash in it ends it, as any program.
+
+#![no_std]
+#![no_main]
+
+use abi::FramebufferInfo;
+use console::{font, Grid, MAX_COLUMNS, MAX_ROWS};
+use gfx::{Format, Rect, Surface};
+use gui::protocol::Event;
+use input::discipline::{Discipline, PIECE_MAX};
+use input::held::{Held, Sent};
+use gui::terminal::Place;
+use taaj::window::Window;
+use taaj::{println, Error, Handle};
+
+taaj::program!(main);
+
+/// The grid when init gave no memory to keep it in. In static memory:
+/// at 38 KiB it would crowd the 64 KiB stack.
+static mut GRID: Grid = Grid::new(MAX_COLUMNS, MAX_ROWS);
+
+// The kept grid must fit in the memory init keeps for it.
+const _: () = assert!(core::mem::size_of::<Grid>() as u64 <= abi::display::KEPT_SIZE);
+
+/// What the window's pixels show now: the character drawn in each
+/// cell, and where the cursor is drawn. 0 is "nothing drawn yet", which
+/// no cell of the grid ever holds - so the first paint draws everything.
+struct Shown {
+    cells: [[u8; MAX_COLUMNS]; MAX_ROWS],
+    /// Whether each cell is drawn selected - inverted (K120).
+    selected: [[bool; MAX_COLUMNS]; MAX_ROWS],
+    cursor: (usize, usize),
+}
+
+static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[false; MAX_COLUMNS]; MAX_ROWS], cursor: (usize::MAX, usize::MAX) };
+
+impl Shown {
+    /// Nothing drawn: the next sync draws every cell (a new window).
+    fn forget(&mut self) {
+        self.cells = [[0; MAX_COLUMNS]; MAX_ROWS];
+        self.selected = [[false; MAX_COLUMNS]; MAX_ROWS];
+        self.cursor = (usize::MAX, usize::MAX);
+    }
+}
+
+/// Text that came before the screen's description: the shell's, while
+/// this terminal was being started (an earlier one crashed). Kept and
+/// shown once the grid is there, rather than lost; more than this is.
+static mut EARLY: [u8; 4096] = [0; 4096];
+
+/// Most messages taken in before the window is brought up to date: a
+/// program that never stops printing must not keep the window frozen.
+const BATCH: usize = 64;
+
+/// An extra terminal's size, in cells (K?-more-terminals): smaller than
+/// the first, so that both can be seen.
+const EXTRA_COLUMNS: usize = 64;
+const EXTRA_ROWS: usize = 20;
+/// Its cells' scale: the first terminal's on any screen 800 pixels wide
+/// or more (`gui::terminal::place`) - an extra one is not told the
+/// screen's size.
+const EXTRA_SCALE: usize = 2;
+/// How many times an extra terminal asks for its window before it gives
+/// up: there may be no window server at all (a serial terminal).
+const EXTRA_TRIES: u32 = 3;
+
+/// How long to wait for the window server to answer an OPEN, in ticks.
+/// Long: a display that was stopped is being replaced (init gives it
+/// 2 s to answer pings, then starts a new one).
+const OPEN_PATIENCE: u64 = 1000;
+
+/// The colours, in the screen's format.
+struct Colours {
+    text: u32,
+    background: u32,
+}
+
+/// Text selected with the pointer (K120): from the cell the left button
+/// went down on to the one it is over now (or came up on), in reading
+/// order - the cells in between, row by row, as a terminal selects.
+#[derive(Clone, Copy, Default)]
+struct Selection {
+    /// (column, row) where the button went down, and where it is.
+    anchor: (usize, usize),
+    end: (usize, usize),
+    /// The button is still down: the end follows the pointer.
+    dragging: bool,
+    /// Anything selected at all (a click alone selects nothing).
+    any: bool,
+}
+
+impl Selection {
+    /// The first and last cell, in reading order.
+    fn range(&self) -> ((usize, usize), (usize, usize)) {
+        let key = |(column, row): (usize, usize)| (row, column);
+        if key(self.anchor) <= key(self.end) {
+            (self.anchor, self.end)
+        } else {
+            (self.end, self.anchor)
+        }
+    }
+
+    fn contains(&self, column: usize, row: usize) -> bool {
+        if !self.any {
+            return false;
+        }
+        let ((c0, r0), (c1, r1)) = self.range();
+        (r0..=r1).contains(&row) && (row != r0 || column >= c0) && (row != r1 || column <= c1)
+    }
+
+    /// The pointer, in the window's coordinates: where it is, and the
+    /// buttons held (1 the left one).
+    fn pointer(&mut self, at: (usize, usize), buttons: u8) {
+        let left = buttons & 1 != 0;
+        match (left, self.dragging) {
+            (true, false) => {
+                *self = Selection { anchor: at, end: at, dragging: true, any: false };
+            }
+            (true, true) => {
+                self.end = at;
+                self.any = self.end != self.anchor;
+            }
+            (false, true) => {
+                self.end = at;
+                self.dragging = false;
+                self.any = self.end != self.anchor;
+            }
+            (false, false) => {}
+        }
+    }
+
+    /// The selected text, from the grid: each row's part with the blanks
+    /// at its end left out, rows joined by a line's end.
+    fn text(&self, grid: &Grid, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        if !self.any {
+            return 0;
+        }
+        let ((c0, r0), (c1, r1)) = self.range();
+        let (columns, _) = grid.size();
+        for row in r0..=r1 {
+            let from = if row == r0 { c0 } else { 0 };
+            let to = if row == r1 { c1 } else { columns - 1 };
+            let mut line = [0u8; MAX_COLUMNS];
+            let mut length = 0;
+            for column in from..=to.min(columns - 1) {
+                let c = grid.at(column, row);
+                line[length] = if c == 0 { b' ' } else { c };
+                length += 1;
+            }
+            while length > 0 && line[length - 1] == b' ' {
+                length -= 1;
+            }
+            for &byte in line[..length].iter().chain(if row < r1 { &b"\n"[..] } else { &[][..] }) {
+                if n < out.len() {
+                    out[n] = byte;
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+}
+
+/// The cell under (x, y), in the window's coordinates - clamped to the
+/// grid, as a drag past its edge selects to the edge.
+fn cell_at(place: &Place, grid: &Grid, x: i32, y: i32) -> (usize, usize) {
+    let (columns, rows) = grid.size();
+    let along = |at: i32, size: usize, count: usize| ((at.max(0) as usize).saturating_sub(place.pad) / size).min(count - 1);
+    (along(x, place.cell_width, columns), along(y, place.cell_height, rows))
+}
+
+/// Redraws one cell, with the cursor's underline if it is there - and
+/// inverted if it is `selected`.
+#[allow(clippy::too_many_arguments)]
+fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, row: usize, c: u8, cursor: bool, selected: bool) {
+    let (x0, y0) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
+    let (ink, paper) = if selected { (colours.background, colours.text) } else { (colours.text, colours.background) };
+    surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
+    let glyph = font::glyph(c);
+    for dy in 0..place.cell_height {
+        let font_row = dy / place.scale;
+        // The glyph's rows, then one row of underline for the cursor.
+        let bits = match font_row {
+            r if r < font::HEIGHT => glyph[r],
+            r if r == font::HEIGHT && cursor => 0xFF,
+            _ => 0,
+        };
+        if bits == 0 {
+            continue;
+        }
+        for dx in 0..place.cell_width {
+            let font_column = dx / place.scale;
+            if font_column < font::WIDTH && bits & (1 << (font::WIDTH - 1 - font_column)) != 0 {
+                surface.put((x0 + dx) as i32, (y0 + dy) as i32, ink);
+            }
+        }
+    }
+}
+
+/// Brings the pixels in line with the grid: draws the cells that differ
+/// from what is shown, and moves the cursor. Returns the rectangle (in
+/// the window's pixels) holding every cell drawn.
+fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, shown: &mut Shown, selection: &Selection) -> Rect {
+    let (columns, rows) = grid.size();
+    let cursor = grid.cursor();
+    let mut changed = Rect::default();
+    for row in 0..rows {
+        for column in 0..columns {
+            let c = grid.at(column, row);
+            let here = (column, row);
+            // A cell is stale if its character changed, or if the
+            // cursor arrived or left, or the selection did (K120).
+            let selected = selection.contains(column, row);
+            if shown.cells[row][column] != c || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != selected {
+                cell(surface, place, colours, column, row, c, here == cursor, selected);
+                shown.cells[row][column] = c;
+                shown.selected[row][column] = selected;
+                let (x, y) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
+                changed = changed.union(&Rect::new(x as i32, y as i32, place.cell_width as u32, place.cell_height as u32));
+            }
+        }
+    }
+    shown.cursor = cursor;
+    changed
+}
+
+/// Opens the terminal's window on `link`, waiting as long as it takes:
+/// with no window there is nothing to do but wait for one. Says so once
+/// if it does not come at the first try.
+///
+/// An extra terminal (no link) opens an ordinary window on the
+/// registry's "windows", and gives up after EXTRA_TRIES: None.
+fn open(link: Option<Handle>, place: &Place) -> Option<Window> {
+    let mut said = false;
+    let mut tries = 0;
+    loop {
+        let opened = match link {
+            Some(link) => Window::open_on(link, b"terminal", place.content_width, place.content_height, OPEN_PATIENCE),
+            None => Window::open(b"terminal", place.content_width, place.content_height),
+        };
+        match opened {
+            Ok(window) => return Some(window),
+            Err(error) => {
+                tries += 1;
+                if link.is_none() && tries >= EXTRA_TRIES {
+                    println!("[term] no window ({}): this terminal ends", error.describe());
+                    return None;
+                }
+                if !said {
+                    println!("[term] no window yet ({}): waiting for the window server", error.describe());
+                    said = true;
+                }
+                // Refused rather than not answered: not at once again.
+                taaj::sleep(100);
+            }
+        }
+    }
+}
+
+/// A new window's pixels: the background everywhere (the pad round the
+/// cells is never drawn by a cell), then every cell.
+fn paint(window: &mut Window, place: &Place, colours: &Colours, grid: &Grid, shown: &mut Shown, selection: &Selection) {
+    shown.forget();
+    let (width, height) = (window.width(), window.height());
+    let mut surface = window.surface();
+    surface.fill(Rect::new(0, 0, width, height), colours.background);
+    sync(&mut surface, place, colours, grid, shown, selection);
+    window.damage(Rect::new(0, 0, width, height));
+}
+
+/// Pasted text (K120): read from the read-only `memory` the display
+/// handed over (then closed), and typed in as if by the keyboard - the
+/// line discipline's (`Discipline::paste`): lines sent whole, shown as
+/// they go in. A shell whose queue is full is waited for, a second at
+/// most for each piece, as a program waits for its screen: a long paste
+/// is more than the held keys could keep.
+fn paste(memory: Handle, length: u32, shell_keys: Handle, discipline: &mut Discipline, echo: &mut impl FnMut(&[u8])) {
+    let size = taaj::memory_size(memory).unwrap_or(0);
+    let length = (length as usize).min(size as usize);
+    if let Ok(base) = taaj::memory_map(memory, false) {
+        // SAFETY: a mapping of at least `length` bytes (its size, checked).
+        let text = unsafe { core::slice::from_raw_parts(base.cast_const(), length) };
+        discipline.paste(text, echo, &mut |piece: &[u8]| {
+            let started = taaj::ticks();
+            while let Err(Error::QueueFull) = taaj::send(shell_keys, piece, &[]) {
+                if taaj::ticks() - started > 100 {
+                    break;
+                }
+                taaj::yield_now();
+            }
+        });
+        let _ = taaj::memory_unmap(base);
+        println!("[term] pasted {length} bytes");
+    }
+    let _ = taaj::close(memory);
+}
+
+/// What the line discipline shows: drawn into the grid like the shell's
+/// text, and - where the log is not the screen - written to the log too,
+/// as the shell did with its echo (the boot tests read what was typed
+/// there). Counts the printable characters, for `Request::Wrote`.
+fn show(grid: &mut Grid, wrote: &mut u32, bytes: &[u8]) {
+    grid.write_all(bytes, &mut |_| {});
+    *wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
+    if !taaj::LOG_IS_SCREEN {
+        let _ = taaj::write(bytes);
+    }
+}
+
+// The discipline's mode bits are the ABI's.
+const _: () = assert!(
+    input::discipline::CANONICAL == abi::display::MODE_CANONICAL
+        && input::discipline::ECHO == abi::display::MODE_ECHO
+        && input::discipline::SIGNALS == abi::display::MODE_SIGNALS
+        && input::discipline::DEFAULT == abi::display::MODE_DEFAULT
+);
+
+/// A send's result, as `Held` wants it.
+fn sent(result: Result<(), Error>) -> Sent {
+    match result {
+        Ok(()) => Sent::Sent,
+        Err(Error::QueueFull) => Sent::Full,
+        Err(_) => Sent::Failed,
+    }
+}
+
+fn main() -> i64 {
+    // An extra terminal, started by a shell (K?-more-terminals): its
+    // text comes on standard input, its keys go out on standard output.
+    // Taken, so that what this program says goes to the log, not to the
+    // shell as keys.
+    if let (Some(text), Some(shell_keys)) = taaj::take_standard_streams() {
+        let place = gui::terminal::window(EXTRA_COLUMNS, EXTRA_ROWS, font::WIDTH, font::HEIGHT, EXTRA_SCALE);
+        // SAFETY: the only reference to GRID, taken once; one thread.
+        let grid = unsafe { (&raw mut GRID).as_mut() }.expect("a static is never null");
+        *grid = Grid::new(place.columns, place.rows);
+        return run(None, shell_keys, text, place, grid);
+    }
+    let (Some(link), Some(shell_keys), Some(text)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
+        println!("[term] started without its handles");
+        return 1;
+    };
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+
+    // INFO first. Text before it is kept for when there is a grid.
+    // SAFETY: the only reference to EARLY, taken once; one thread.
+    let early = unsafe { (&raw mut EARLY).as_mut() }.expect("a static is never null");
+    let mut early_length = 0;
+    let fb = loop {
+        match receive(text, &mut message) {
+            Ok(n) if n > 0 && message[0] == abi::display::INFO => match FramebufferInfo::from_bytes(&message[1..n]) {
+                Some(fb) => break fb,
+                None => return 2,
+            },
+            Ok(n) if n > 0 && message[0] == abi::display::TEXT => {
+                let text = &message[1..n];
+                let room = (early.len() - early_length).min(text.len());
+                early[early_length..early_length + room].copy_from_slice(&text[..room]);
+                early_length += room;
+            }
+            Ok(_) => continue,
+            Err(_) => return 2,
+        }
+    };
+    let Some(place) = gui::terminal::place(fb.width, fb.height, font::WIDTH, font::HEIGHT, MAX_COLUMNS, MAX_ROWS) else {
+        println!("[term] not one cell fits on a {}x{} screen", fb.width, fb.height);
+        return 3;
+    };
+
+    // Where the text lives. If init gave memory for it, there: that
+    // memory is init's, and is still there when this process is not -
+    // so a terminal that replaces one that crashed finds the text as it
+    // was, and shows it again.
+    let kept = taaj::startup_handle(3)
+        .filter(|&memory| taaj::memory_size(memory).is_ok_and(|size| size >= core::mem::size_of::<Grid>() as u64))
+        .and_then(|memory| taaj::memory_map(memory, true).ok());
+    let grid: &mut Grid = match kept {
+        // SAFETY: a mapping at least as big as a Grid, page-aligned,
+        // this process's alone while it runs; and every field of Grid is
+        // a plain integer, so whatever bytes are there are *a* Grid -
+        // whether one to trust is `adopt`'s question, below.
+        Some(base) => unsafe { &mut *base.cast::<Grid>() },
+        // SAFETY: the only reference to GRID, taken once; one thread.
+        None => unsafe { (&raw mut GRID).as_mut() }.expect("a static is never null"),
+    };
+    let found = kept.is_some() && grid.adopt(place.columns, place.rows);
+    if !found {
+        *grid = Grid::new(place.columns, place.rows);
+    }
+    let kept_lines = if found { grid.rows_used() } else { 0 };
+    grid.write_all(&early[..early_length], &mut |_| {});
+    if kept_lines > 0 {
+        println!("[term] the text on the screen was kept: {kept_lines} lines shown again");
+    }
+    run(Some(link), shell_keys, text, place, grid)
+}
+
+/// The terminal at work: its window opened, and then the shell's text
+/// drawn and the keys passed on, for as long as it runs. `link` is the
+/// first terminal's to the display; an extra one has none.
+fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, place: Place, grid: &mut Grid) -> i64 {
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    let Some(mut window) = open(link, &place) else { return 3 };
+    let format: Format = window.format();
+    let colours = Colours { text: format.pixel(0xE0, 0xE8, 0xF0), background: format.pixel(0x10, 0x18, 0x30) };
+    // SAFETY: the only reference to SHOWN, taken once; one thread.
+    let shown = unsafe { (&raw mut SHOWN).as_mut() }.expect("a static is never null");
+    // What the pointer has selected (K120): nothing at first.
+    let mut selection = Selection::default();
+    paint(&mut window, &place, &colours, grid, shown, &selection);
+    let what = if link.is_some() { "console" } else { "another terminal" };
+    println!("[term] {what} {}x{}, in window {}", place.columns, place.rows, window.id());
+
+    // What the shell is sent - lines, or keys in a raw mode - that found
+    // its queue full (K?-lost-key): fewer than the display's 64 keys, as
+    // a line is many keys.
+    let mut keys = Held::<32, PIECE_MAX>::new();
+    // The line being typed, and the mode (K?-line-discipline). A new
+    // terminal starts in the default mode, whatever the one it replaces
+    // was in: a program that wanted raw keys asks again.
+    let mut discipline = Discipline::new();
+    loop {
+        // Keys the shell had no room for, again first (K?-lost-key); while
+        // any are held, the next tick is looked at too.
+        keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+        let deadline = if keys.is_empty() { u64::MAX } else { taaj::ticks() + 1 };
+        if taaj::object_wait_until(&[text, window.handle()], deadline).is_err() {
+            return 5;
+        }
+        // Everything already waiting, up to BATCH, before any drawing.
+        let mut taken = 0;
+        let mut lost = false;
+        // Printable characters taken in this batch: told to the display
+        // before the damage that draws them (`Request::Wrote`).
+        let mut wrote = 0u32;
+        while taken < BATCH {
+            let Ok(Some(ready)) = taaj::poll(&[text, window.handle()]) else { break };
+            taken += 1;
+            if ready == 0 {
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                let (n, given) = match taaj::receive(text, &mut message, &mut handles) {
+                    Ok(received) => received,
+                    // An extra terminal's shell has ended, and every
+                    // program it gave the screen to: nothing will be
+                    // shown here any more. (The first terminal's text
+                    // channel is init's, and is never closed.)
+                    Err(Error::PeerClosed) if link.is_none() => {
+                        println!("[term] window {}: its shell has ended - closing", window.id());
+                        return 0;
+                    }
+                    Err(_) => return 5,
+                };
+                let (handles, message) = (&handles[..given], &message[..n]);
+                match message {
+                    [abi::display::TEXT, bytes @ ..] => {
+                        // New text moves what is on the screen: a
+                        // selection would no longer be what was chosen.
+                        if selection.any && !selection.dragging {
+                            selection = Selection::default();
+                        }
+                        grid.write_all(bytes, &mut |_| {});
+                        wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
+                    }
+                    // How the keys are to be treated (K?-line-discipline).
+                    // Half a line typed is sent if the new mode is raw.
+                    [abi::display::MODE, mode] => {
+                        discipline.set_mode(*mode, &mut |piece: &[u8]| keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[]))));
+                    }
+                    // The shell waits for the next piece: the keys kept
+                    // meanwhile are taken, and shown, now.
+                    [abi::display::READ] => {
+                        discipline.read(&mut |shown: &[u8]| show(grid, &mut wrote, shown), &mut |piece: &[u8]| {
+                            keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])))
+                        });
+                    }
+                    // How big this terminal is (K44): to the channel that
+                    // came with the question.
+                    [abi::display::SIZE] => {
+                        if let [answer_to] = *handles {
+                            let answer = abi::display::size_answer(place.columns as u16, place.rows as u16);
+                            let _ = taaj::send(answer_to, &answer, &[]);
+                        }
+                    }
+                    // The test of a terminal that crashes (K115): a
+                    // panic, as a bug would end it.
+                    [abi::display::CRASH_TERMINAL] => {
+                        println!("[term] asked to crash");
+                        panic!("the terminal was asked to crash (a test)");
+                    }
+                    // INFO again: a screen does not change size while
+                    // running; nothing to do.
+                    [abi::display::INFO, ..] | [] => {}
+                    // The rest is the display's - the shell asks it
+                    // through its screen, which is this terminal now
+                    // (K44): on, along the link. A display that is not
+                    // taking them loses them; they are tests and
+                    // measurements, not text.
+                    _ => {
+                        if let Some(link) = link {
+                            let _ = taaj::send(link, message, &[]);
+                        }
+                    }
+                }
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+            } else {
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                match taaj::receive(window.handle(), &mut message, &mut handles) {
+                    Ok((n, given)) => {
+                        let mut handles = &handles[..given];
+                        match Event::decode(&message[..n]) {
+                            // Through the line discipline: shown here, and
+                            // to the shell when it is a whole line (or at
+                            // once, in a raw mode) - held if the shell
+                            // lags, not lost (K?-lost-key).
+                            Some(Event::Key(bytes)) => {
+                                if selection.any && !selection.dragging {
+                                    selection = Selection::default();
+                                }
+                                discipline.key(bytes, &mut |shown: &[u8]| show(grid, &mut wrote, shown), &mut |piece: &[u8]| {
+                                    keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])))
+                                });
+                            }
+                            // Selecting with the pointer (K120).
+                            Some(Event::Pointer { x, y, buttons }) => selection.pointer(cell_at(&place, grid, x, y), buttons),
+                            // Ctrl+Shift+C: the selection, to the clipboard.
+                            Some(Event::Copy) => {
+                                let mut copied = [0u8; MAX_COLUMNS * MAX_ROWS + MAX_ROWS];
+                                let n = selection.text(grid, &mut copied);
+                                if n == 0 {
+                                    println!("[term] copy: nothing is selected");
+                                } else if window.copy(&copied[..n]).is_ok() {
+                                    println!("[term] copied {n} bytes");
+                                }
+                            }
+                            // Ctrl+Shift+V: the clipboard's text, typed to
+                            // the shell.
+                            Some(Event::Paste(length)) => {
+                                if let [memory, rest @ ..] = handles {
+                                    // The keys typed before it go first.
+                                    keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+                                    paste(*memory, length, shell_keys, &mut discipline, &mut |shown: &[u8]| show(grid, &mut wrote, shown));
+                                    handles = rest;
+                                }
+                            }
+                            // An extra terminal's close box (the first has
+                            // none): it ends, and its shell with it - the
+                            // shell's keys are gone.
+                            Some(Event::Close) => {
+                                println!("[term] window {} closed: this terminal ends", window.id());
+                                return 0;
+                            }
+                            // Focus, key codes, the wheel: nothing for a
+                            // terminal yet.
+                            _ => {}
+                        }
+                        for &handle in handles {
+                            let _ = taaj::close(handle);
+                        }
+                    }
+                    Err(Error::PeerClosed) => {
+                        lost = true;
+                        break;
+                    }
+                    Err(_) => return 5,
+                }
+            }
+        }
+        if lost {
+            // The window server ended - it crashed, or init stopped it
+            // for not answering - and the window with it. The text is
+            // here: a window on the new one shows it all again.
+            drop(window);
+            window = match open(link, &place) {
+                Some(window) => window,
+                None => return 3,
+            };
+            paint(&mut window, &place, &colours, grid, shown, &selection);
+            println!("[term] the display was replaced: {} lines shown again in window {}", grid.rows_used(), window.id());
+            continue;
+        }
+        // Keys typed while the shell read nothing, past what is kept for
+        // it (`input::discipline::KEPT_MAX`): said, not lost silently.
+        let dropped = discipline.take_dropped();
+        if dropped > 0 {
+            println!("[term] {dropped} keys dropped: typed while nothing read them, more than are kept");
+        }
+        let changed = sync(&mut window.surface(), &place, &colours, grid, shown, &selection);
+        if !changed.is_empty() {
+            if wrote > 0 {
+                window.wrote(wrote);
+            }
+            window.damage(changed);
+        }
+    }
+}
+
+/// The next message's length. Handles are not part of these messages,
+/// but a message may bring some - and one that did not fit would stay
+/// at the head of the queue, refused again forever. So they are taken,
+/// and closed.
+fn receive(channel: Handle, message: &mut [u8]) -> Result<usize, Error> {
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let (n, count) = taaj::receive(channel, message, &mut handles)?;
+    for &handle in &handles[..count] {
+        let _ = taaj::close(handle);
+    }
+    Ok(n)
+}

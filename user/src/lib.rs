@@ -14,6 +14,7 @@ pub mod block_service;
 pub mod device;
 pub mod disk;
 pub mod files;
+pub mod keys;
 pub mod net;
 pub mod nic;
 pub mod nic_service;
@@ -908,15 +909,32 @@ pub fn descriptors() -> Option<Handle> {
     flagged_handle(abi::startup::DESCRIPTORS)
 }
 
-/// Standard output's channel, if the parent gave one.
+/// Standard output's channel, if the parent gave one (and it was not
+/// taken, `take_standard_streams`).
 pub fn stdout() -> Option<Handle> {
-    flagged_handle(abi::startup::STDOUT)
+    flagged_handle(abi::startup::STDOUT).filter(|_| !STREAMS_TAKEN.load(Ordering::Relaxed))
 }
 
-/// Standard input's channel, if the parent gave one. (To read it, use
-/// `input`; this is the handle, to hand on.)
+/// Standard input's channel, if the parent gave one (and it was not
+/// taken). (To read it, use `input`; this is the handle, to hand on.)
 pub fn stdin() -> Option<Handle> {
-    flagged_handle(abi::startup::STDIN)
+    flagged_handle(abi::startup::STDIN).filter(|_| !STREAMS_TAKEN.load(Ordering::Relaxed))
+}
+
+static STREAMS_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Standard input's and output's channels, taken by a program that uses
+/// them as something else: an extra terminal and its shell
+/// (K?-more-terminals), joined by them - the terminal's input is the text
+/// it shows, its output the keys it sends, and the shell's the other way
+/// round. From here on this program has none: `write` and `println!` go
+/// to the kernel's log, as for a service, and not into the other
+/// program's channel as a stream (the first try's `term` sent its
+/// greeting to the shell as keys, bug 1).
+pub fn take_standard_streams() -> (Option<Handle>, Option<Handle>) {
+    let streams = (stdin(), stdout());
+    STREAMS_TAKEN.store(true, Ordering::Relaxed);
+    streams
 }
 
 /// Standard error's channel, if the parent gave one.
