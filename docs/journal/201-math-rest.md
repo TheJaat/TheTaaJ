@@ -1,6 +1,6 @@
 # The rest of math.h: libc-test's math from half to 96%
 
-*Journal entry #NNN · J34 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "`erf`, `erfc`, `tgamma`, `lgamma` and the long double math - declared, not defined". After the flags (J?-mathflags), what stopped most of libc-test's remaining math tests was that they did not link.*
+*Journal entry #201 · J34 (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by day, with quick checks only. The item: "`erf`, `erfc`, `tgamma`, `lgamma` and the long double math - declared, not defined". After the flags (J?-mathflags), what stopped most of libc-test's remaining math tests was that they did not link.*
 
 ## The numbers
 

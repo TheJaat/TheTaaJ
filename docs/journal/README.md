@@ -208,6 +208,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 198 | [fenv.h: the floating-point environment, and libc-test from 13% to 28% and 40% (TheJat-WSL/libc, merged after its night test)](198-fenv.md) | written | `19a28a68` (TheKernel `9610ba9`) |
 | 199 | [Hexadecimal floating point: %a, and 0x1.8p3 read back (TheJat-WSL/libc, merged after its night test)](199-hex-float.md) | written | `85f4949f` |
 | 200 | [math.h's exception flags and edge cases: libc-test from 29% to 38% and 49% (TheJat-WSL/libc, merged after its night test)](200-math-flags.md) | written | `b24d943e` |
+| 201 | [The rest of math.h: libc-test's math from half to 96% (TheJat-WSL/libc, merged after its night test)](201-math-rest.md) | written | `6edf76db` (TheKernel `f7f51f6`) |
 
 ## How to run what the entries describe
 

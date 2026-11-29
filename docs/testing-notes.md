@@ -5657,3 +5657,17 @@ Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test`
 | A C program: `feclearexcept(FE_ALL_EXCEPT); sqrt(2.0);` then `fetestexcept(FE_INEXACT)` | Non-zero: the root of 2 is not a double |
 
 Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 201 · The rest of math.h: libc-test's math from half to 96%
+
+[The entry](journal/201-math-rest.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 250 of 419, 59.7%; math 192 of 199 |
+| `make aarch64-conformance-test` | 245 of 419, 58.5% |
+| A C program printing `tgamma(5.0)`, `erf(1.0)` and `sinl(1.0L)` | `24`, `0.842701`, and sin 1 to the x87's 64 bits |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
