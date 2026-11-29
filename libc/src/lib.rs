@@ -1,4 +1,4 @@
-//! The C library for TheTaaJ - its beginning.
+//! The C library for TheTaaJ.
 //!
 //! A C program expects a world: `main` is called with its arguments,
 //! `write` puts bytes somewhere, `exit` ends it. None of that is C; it
@@ -18,54 +18,78 @@
 //! for the Rust programs. A libc in C would be all of that a second
 //! time. Here it is the same code, with C names on it.
 //!
-//! So far:
-//!   _start   where the kernel starts the program: gets the arguments,
-//!            runs the constructors, calls main, exits with what main
-//!            returned
-//!   exit, _exit
-//!   open, close, read, write, lseek, unlink,
-//!   rename, isatty                                 (descriptors.rs)
-//!   socket, connect, bind, listen, accept, send, recv,
-//!   shutdown, setsockopt, getsockname              (sockets.rs)
-//!   dup, dup2, fsync, fcntl                        (descriptors.rs)
-//!   stat, fstat, mkdir, rmdir, access, chdir,
-//!   opendir, readdir, truncate and the rest of
-//!   what a file *is*                               (status.rs)
-//!   nanosleep, getpid, sysconf, getrlimit, and
-//!   fork, exec and wait, which say they cannot     (system.rs)
-//!   alarm, pause, and the kernel's half of signal.c (signals.rs)
-//!   errno, strerror, strerror_r                    (errno.rs)
-//!   malloc, free, calloc, realloc, strdup          (memory.rs)
-//!   strcmp, strcpy, strchr, strstr and the others  (string.rs)
-//!   memcpy, memmove, memset, memcmp, strlen: these five come with
-//!            Rust's own support library, which is inside libc.a
+//! What is where. The Rust half, in `src/`:
 //!
-//! One part of the library is written in C, in `c/`: printf and its
-//! relations, which are built around the one thing C does that stable
-//! Rust will not define - a function taking any number of arguments -
-//! and with them the rest of stdio: streams, their buffers, fopen and
-//! fgets. And arpa/inet.h's arithmetic on addresses (inet.c). The Makefile compiles those files and adds them to this
-//! archive. The two halves call each other: C's fopen calls `open`
-//! here, and `exit` here calls C to write out what is still waiting in
-//! the streams' buffers.
+//! | File | What |
+//! |---|---|
+//! | `lib.rs` | `_start` - where the kernel starts the program: the arguments, the constructors, `main`, `exit` with what it returned; `exit`, `_exit`, `_Exit`; `__taaj_executable` (the program's own file) |
+//! | `descriptors.rs` | the descriptor table: `open`, `read`, `write`, `lseek`, `close`, `dup`, `fcntl`, `unlink`, `rename`, `isatty`; `/dev/stdin` and the rest, and `/proc/self/fd/N`, as the program's own |
+//! | `at.rs` | the `*at` calls' names, from a directory descriptor; `/proc/self` turned into `/proc/PID` |
+//! | `status.rs` | what a file is: `stat`, `mkdir`, `opendir`, `readdir`, `access`, `utimensat`, `readlink`, `truncate` |
+//! | `namespace.rs` | a namespace per process: `taaj_mount`, `taaj_unmount` (taaj.h) |
+//! | `pipes.rs`, `poll.rs` | `pipe`; `poll` and `select` |
+//! | `sockets.rs` | the Berkeley socket calls, over `taaj::net` |
+//! | `spawn.rs` | `posix_spawn`, `waitpid`; `exec` (the new program started, this one waiting for it); `system` |
+//! | `threads.rs` | POSIX threads, thread-local storage, futex locks, `errno` per thread (below) |
+//! | `sched.rs`, `timers.rs` | priorities (`nice`, `sched_*`); `clock_nanosleep`, `setitimer`, `timer_*` |
+//! | `signals.rs` | the kernel's half of signals (`signal.c` has the rest); `alarm`, `pause` |
+//! | `system.rs` | `time`, `nanosleep`, `getpid`, `sysconf`, `getrlimit`, `uname`; `fork`, which says it cannot (ENOSYS); the work of `strtod` |
+//! | `memory.rs` | `malloc` and the rest, over the Rust programs' own heap; `__taaj_reserve` for `mmap` |
+//! | `dynamic.rs` | `dl_iterate_phdr`, `getauxval`, and `dlopen`, which finds nothing: every program is one static file |
+//! | `random.rs` | `getrandom`, `getentropy`, `arc4random` |
+//! | `errno.rs`, `string.rs` | `errno` and `strerror`; string.h |
+//! | `sh.rs`, `sh_system.rs`, `words.rs` | a POSIX shell's language (`sh -c`, `system`, make's recipes), what it asks of the system, and a command's words |
+//! | `number.rs` | how long the number at the start of some text is, for `strtod` |
 //!
-//! Since C++ came (journal entry 072) the C half also has the rest of
-//! what libc++ asks of a C library: math.c, scan.c (sscanf), locale.c
-//! (only the "C" locale), and atexit.c, which runs the constructors
-//! before `main` and, from `exit`, the atexit handlers and destructors.
+//! `string.rs`, `errno.rs`, `number.rs`, `words.rs` and `sh.rs` are
+//! also compiled alone for the host and tested there (`make libc-test`). `memcpy`, `memmove`,
+//! `memset`, `memcmp` and `strlen` are not here: they come with Rust's
+//! own support library, which is inside libc.a.
 //!
-//! And since LLVM (journal entry 073), what LLVM's Support library asks
-//! of a POSIX system: pthread.c (a process has one thread, so its locks
-//! only count and catch a thread waiting on itself), emutls.c (C++'s
-//! `thread_local` without a thread pointer), signal.c (signals a process
-//! sends itself), mmap.c (a file "mapped" by reading it into memory) and
-//! users.c (there are no users: everyone is 0).
+//! The C half, in `c/`, for what C does that stable Rust will not
+//! define - a function taking any number of arguments - and what is
+//! plainest in C:
 //!
-//! And since LLVM's code generators (journal entry 074), the rest of
-//! math.h - sin, exp, log, pow, fma and their kind - as musl writes them
-//! (c/libm), and `uname` here, for the name of the system.
+//! | File | What |
+//! |---|---|
+//! | `format.c`, `stdio.c` | `printf` and its relations; streams, their buffers, `fopen`, `fgets` |
+//! | `scan.c` | `sscanf` |
+//! | `fcntl.c` | `open` and `fcntl`, for their three dots |
+//! | `stdlib.c`, `float.c` | text into numbers, `qsort`, `bsearch`; `strtod` around `system.rs` |
+//! | `math.c`, `libm/` | math.h: the exact part here; `sin`, `exp`, `pow` and their kind as musl writes them |
+//! | `fp128.c` | AArch64's 128-bit `long double` arithmetic |
+//! | `signal.c`, `abort.c`, `setjmp.c` | handlers, masks, `raise`, `kill`; `abort`; `setjmp`, `longjmp` |
+//! | `atexit.c` | the constructors before `main`; the `atexit` handlers and destructors after |
+//! | `mmap.c` | memory mappings: reserved memory, and files read into it |
+//! | `unix.c` | `getopt`, the environment, `basename`, `fnmatch`, `glob`, `popen` |
+//! | `time.c` | `gmtime`, `mktime`, `strftime`; no time zones (UTC) |
+//! | `ctype.c`, `locale.c` | character classes; the one locale, "C" |
+//! | `inet.c` | arpa/inet.h's arithmetic on addresses |
+//! | `users.c` | users and groups, of which there are none: everyone is 0 |
 //!
-//! The headers a C program includes for these are in `include/`.
+//! `format.c`, `scan.c`, `stdio.c`, `stdlib.c`, `math.c`, `libm`,
+//! `inet.c` and `unix.c` are compiled for the host too, and tested there
+//! (`*_test.c`, `make libc-test`). The
+//! two halves call each other: C's `fopen` calls `open` here, and `exit`
+//! here calls C to write out what is still waiting in the streams.
+//!
+//! **Threads are real** (`threads.rs`). The kernel gives a program
+//! threads, a thread pointer for each and futexes; `pthread_create` and
+//! the locks are built on them here. **Thread-local storage is native**:
+//! each thread has its own copy of `_Thread_local`, C++'s `thread_local`
+//! and Rust's `#[thread_local]` variables, at its thread pointer, laid
+//! out from the program's PT_TLS template the way each CPU's ELF ABI
+//! says (variant II on x86_64, I on AArch64). `errno` is each thread's
+//! own too, a field of its record. C++ is still compiled with
+//! `-femulated-tls` (the Makefile's flags for it), so its `thread_local`
+//! goes through `__emutls_get_address`, here: a copy per thread, made
+//! when the thread first asks. What came before - one thread, locks that only counted, `pthread.c`
+//! and `emutls.c` in the C half - is gone.
+//!
+//! **TheTaaJ's own** beyond POSIX: `taaj.h` (mounts), and since K176
+//! the crypto crate's C names, linked in below (`taaj/crypto.h`).
+//!
+//! The headers a C program includes are in `include/`.
 //!
 //! Built as a static library (libc.a). The C program's object file and
 //! this are joined by the linker with the same linker script the Rust
@@ -74,6 +98,9 @@
 #![no_std]
 
 extern crate alloc;
+// TheTaaJ's own cryptography (K176): its C names (taaj_sha256 and the
+// rest, include/taaj/crypto.h) are in libc.a with it.
+extern crate crypto as _;
 
 pub mod descriptors;
 pub mod dynamic;
@@ -140,6 +167,18 @@ static EXECUTABLE: core::sync::atomic::AtomicPtr<c_char> = core::sync::atomic::A
 #[no_mangle]
 pub extern "C" fn __taaj_executable() -> *const c_char {
     EXECUTABLE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The same, as text: what /proc/self/exe names (at.rs), or None for
+/// a program built into the kernel image.
+pub(crate) fn executable() -> Option<&'static str> {
+    let file = EXECUTABLE.load(core::sync::atomic::Ordering::Relaxed);
+    if file.is_null() {
+        return None;
+    }
+    // SAFETY: `file` is the zero-ended string `_start` leaked, never
+    // freed or changed.
+    unsafe { core::ffi::CStr::from_ptr(file) }.to_str().ok()
 }
 
 /// Where the kernel starts the program - what C calls crt0, "C runtime,

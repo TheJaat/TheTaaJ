@@ -22,7 +22,7 @@ The second and later waves follow on the same lanes in the weeks after, in the s
 |---|---|---|
 | **TheJat-WSL** (KVM, 24 CPUs, 15 GiB; `make test64` 389 s, entry 109) | `ipc`, `memory`, `ci`, `network`, `services` | The kernel's hot paths and the network need fast, real-time boots; the most CPUs for five sessions; Era 25's CI suits it |
 | **MaK-WSL** (KVM, laptop, the real PC, owns TheBootloader) | `sched`, `boot`, `devices`, `desktop` | `sched` continues step A (K20); `boot` is TheBootloader's (rule 7); `devices` and `desktop` need the real PC now and then |
-| **TheJat-VM** (no KVM, 16 CPUs, 15 GB, the reference host versions) | `files`, `taajfs`, `libc`, `crypto`, `arch` | Mostly user space and host-tested crates, where emulated boots cost least; `arch`'s new CPUs are emulated on every machine |
+| **TheJat-VM** (no KVM, 16 CPUs, 15 GB, the reference host versions) - **unavailable from 2026-11-28: its lanes are run from TheJat-WSL** (the user's choice), as `TheJat-WSL/files` and so on, until it is back | `files`, `taajfs`, `libc`, `crypto`, `arch` | Mostly user space and host-tested crates, where emulated boots cost least; `arch`'s new CPUs are emulated on every machine |
 
 **Starting a session.** Open a new session on the machine, in its first TheTaaJ checkout, and type one line:
 
@@ -78,7 +78,6 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
-| K60 | 1 | The IPC benchmark: first |
 | K64 | 1 | Waiting until a channel is writable |
 | K66 | 1 | The cycle leak |
 | K61 | 1 | `channel_call`: `sched`'s K98 and this lane's K73 wait for it |
@@ -99,7 +98,6 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 
 | Item | Wave | Note |
 |---|---|---|
-| K84 | 1 | SMEP, SMAP, PAN: small, first |
 | K85 | 1 | No kernel panic for want of memory |
 | K103 | 1 | Kernel objects counted against their creator (Era 18's milestone; with K85) |
 | K86 | 1 | The memory-pressure signal |
@@ -127,7 +125,6 @@ Its files: the test rules of the `Makefile`, `kernel/kernel64/scripts/*-test.sh`
 | J95 | 2 | No flaky tests (every part 50 times) |
 | K50 | 2 | `bigmem64-test` once did not finish under KVM |
 | K52 | 2 | `aarch64-tcp-test`'s late segment |
-| K198 | 3 | A gdb stub on the serial line for the kernel on a real PC (K142's third part) |
 
 ### `network` - TheJat-WSL/network · Era 12's network items
 
@@ -287,8 +284,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 
 | Item | Wave | Note |
 |---|---|---|
-| J55 | 2 | Programs moved into `/bin` |
-| J66 | 2 | `/proc` |
 | J67 | 2 | A second disk (with `devices`' K11) |
 | J69 | 2 | Change notification |
 | J68 | 3 | FAT32 as a service |
@@ -301,7 +296,6 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| J70 | 1 | The file-system benchmark: first |
 | J71 | 1 | Group commits (covers E4) |
 | E4 | 1 | Done by J71 |
 | J73 | 1 | Version 7: the free map on disk |
@@ -323,7 +317,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J81 | 1 | `lib.rs`'s overview brought up to date: first |
 | J89 | 1 | A conformance suite: measures the era |
 | J11 | 1 | Wide characters |
 | J87 | 1 | A UTF-8 locale (with J11) |
@@ -358,7 +351,6 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools. It is the lane least 
 
 | Item | Wave | Note |
 |---|---|---|
-| K176 | 1 | Our crypto library: first |
 | K177 | 1 | The audited library beside it |
 | K178 | 1 | Differential tests |
 | K179 | 1 | Constant time and wiping, checked |
@@ -380,7 +372,6 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 
 | Item | Wave | Note |
 |---|---|---|
-| K160 | 1 | The port contract written down: first |
 | K166 | 1 | The toolchain for every target |
 | K163 | 1 | Byte-order clean, with host tests |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |

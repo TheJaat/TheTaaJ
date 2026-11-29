@@ -218,13 +218,19 @@ fn main() -> i64 {
             return 1;
         }
     };
+    // How long mounting took: what a full volume costs at every boot
+    // (TheTaaJ J70, the file-system benchmark, measures it).
+    let started = taaj::monotonic_ns();
     match disk.and_then(mount) {
         Some(mut store) => {
+            let took = taaj::monotonic_ns() - started;
             println!(
-                "[fs] ready: TaajFS on the disk, {} of {} blocks free; a cache of {} blocks",
+                "[fs] ready: TaajFS on the disk, {} of {} blocks free; a cache of {} blocks; mounted in {}.{:03} ms",
                 store.free_blocks(),
                 store.total_blocks(),
-                CACHE_BLOCKS
+                CACHE_BLOCKS,
+                took / 1_000_000,
+                took / 1000 % 1000
             );
             serve::serve("fs", &mut store, requests, look)
         }
