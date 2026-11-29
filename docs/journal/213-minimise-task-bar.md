@@ -1,6 +1,6 @@
 # Minimise, and a task bar
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's K40, its first part (written on MaK-WSL, 2026-11-29). K40 is "resize, minimise, a task bar". This step does the two that are the window manager's alone: a minimise box in every title bar, and a task bar in the band at the top of the screen, a button for every window. Resizing needs every program to draw at a new size, and is K40's next step.*
+*Journal entry #213 · a step, MaK-WSL/desktop's K40, its first part (written on MaK-WSL, 2026-11-29). K40 is "resize, minimise, a task bar". This step does the two that are the window manager's alone: a minimise box in every title bar, and a task bar in the band at the top of the screen, a button for every window. Resizing needs every program to draw at a new size, and is K40's next step.*
 
 ## Why
 

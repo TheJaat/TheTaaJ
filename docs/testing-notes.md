@@ -5850,3 +5850,22 @@ Automated: `make libc-test` (in `make kernel64-test`); `clib smash` in `boot64-t
 | `make conformance64-test` | 290 of 419, 69.2% |
 
 Automated: clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 213 · Minimise, and a task bar
+
+[The entry](journal/213-minimise-task-bar.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] window 2 minimised`, then `[display] window 2 restored` |
+| `build/gui64.log.ppm` | the band with a button for the terminal, navy |
+
+By hand, in `make run64`: `counter &`; click the `_` box in its title bar - it goes, and its button in the band is outlined; click the button - it comes back. Click the terminal's button while the terminal is in front - it is put away.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
