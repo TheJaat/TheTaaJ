@@ -354,10 +354,18 @@ pub fn map_range(chunk: usize) -> (usize, usize) {
 /// A name is in bucket `name_hash(name) % buckets`: a lookup reads the
 /// index and that bucket, and a change writes a new copy of the bucket
 /// and of the index, not of the whole directory (J72).
+///
+/// How many buckets follows the directory's size: as few as keep every
+/// bucket to one block - from HASH_BUCKETS_MIN, doubled (each name moved
+/// once) whenever a bucket would need a second, up to HASH_BUCKETS_MAX,
+/// past which buckets grow chains. So buckets stay between a quarter and
+/// a half full: listing reads about twice the blocks a chain would, not
+/// a fixed 256 mostly empty ones (which the 1 MiB cache could not hold
+/// for a directory of 2000 names, and listing it took a second).
 pub const HASH_MAGIC: u32 = 0x4846_414A;
-/// The buckets of a hashed directory: 256, each a block of about 100
-/// names before it needs a second - 25,000 names at one block a bucket.
-pub const HASH_BUCKETS: usize = 256;
+/// The fewest and the most buckets: powers of two.
+pub const HASH_BUCKETS_MIN: usize = 16;
+pub const HASH_BUCKETS_MAX: usize = 512;
 /// Bytes before the bucket numbers.
 pub const HASH_HEADER: usize = 16;
 /// A directory is hashed once it would need more blocks than this as a
@@ -376,12 +384,17 @@ pub fn name_hash(name: &[u8]) -> u32 {
     hash
 }
 
-/// Which bucket of a hashed directory `name` is in.
-pub fn bucket_of(name: &[u8]) -> usize {
-    name_hash(name) as usize % HASH_BUCKETS
+/// Which of `buckets` buckets (a power of two) `name` is in.
+pub fn bucket_of(name: &[u8], buckets: usize) -> usize {
+    name_hash(name) as usize & (buckets - 1)
 }
 
-const _: () = assert!(HASH_HEADER + 4 * HASH_BUCKETS <= BLOCK_SIZE);
+/// Whether `buckets` is a count a hashed directory may have.
+pub fn valid_buckets(buckets: usize) -> bool {
+    buckets.is_power_of_two() && (HASH_BUCKETS_MIN..=HASH_BUCKETS_MAX).contains(&buckets)
+}
+
+const _: () = assert!(HASH_HEADER + 4 * HASH_BUCKETS_MAX <= BLOCK_SIZE);
 
 // ---- directory entries and blocks -----------------------------------
 

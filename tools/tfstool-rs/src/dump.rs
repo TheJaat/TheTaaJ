@@ -154,7 +154,8 @@ impl Walk {
                 writeln!(out, "{pad}  (directory block {first} is reached twice)")?;
                 return Ok(false);
             }
-            let buckets: Vec<u32> = (0..taajfs::format::HASH_BUCKETS)
+            let count = (taajfs::format::get_u32(&block, 4) as usize).min(taajfs::format::HASH_BUCKETS_MAX);
+            let buckets: Vec<u32> = (0..count)
                 .map(|b| taajfs::format::get_u32(&block, taajfs::format::HASH_HEADER + 4 * b))
                 .collect();
             let used = buckets.iter().filter(|&&b| b != 0).count();

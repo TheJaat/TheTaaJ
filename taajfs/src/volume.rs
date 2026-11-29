@@ -38,8 +38,8 @@ use crate::format::{
     empty_block, get_u32, put_u32, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
     FIRST_DATA, INDEX_BLOCKS, INODE_BLOCKS, MAGIC, MAX_BLOCKS, MAX_FILE_SIZE, LONG_NAME_MAX, NAME_MAX, SUPER_A, SUPER_B,
     TYPE_DIR, TYPE_FILE, VERSION_BIG_FILES, VERSION_DIRECTORIES, VERSION_LONG_NAMES, VERSION_NEWEST, VERSION_STAMPS,
-    VERSION_TIMES, STAMPED_BLOCKS, TIMED_BLOCKS, VERSION_FREE_MAP, MAP_MAGIC, MAP_HEADER, map_chunks, map_range, bucket_of, HASH_BUCKETS,
-    HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
+    VERSION_TIMES, STAMPED_BLOCKS, TIMED_BLOCKS, VERSION_FREE_MAP, MAP_MAGIC, MAP_HEADER, map_chunks, map_range, bucket_of, valid_buckets,
+    HASH_BUCKETS_MAX, HASH_BUCKETS_MIN, HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
 };
 
 /// The most blocks `read_at` asks the device for at once: 256 KiB.
@@ -481,17 +481,18 @@ impl<D: BlockDevice> Volume<D> {
         if get_u32(&block, 0) != HASH_MAGIC {
             return Ok(None);
         }
-        if self.sb.version < VERSION_FREE_MAP || get_u32(&block, 4) as usize != HASH_BUCKETS {
+        let buckets = get_u32(&block, 4) as usize;
+        if self.sb.version < VERSION_FREE_MAP || !valid_buckets(buckets) {
             return Err(Error::Corrupt(format!("block {first} is a hashed directory this volume cannot hold")));
         }
-        Ok(Some((0..HASH_BUCKETS).map(|b| get_u32(&block, HASH_HEADER + 4 * b)).collect()))
+        Ok(Some((0..buckets).map(|b| get_u32(&block, HASH_HEADER + 4 * b)).collect()))
     }
 
     /// The entry called `name` in the directory that starts at `first`,
     /// if there is one: in a hashed directory, from its one bucket.
     fn find_in(&mut self, first: u32, name: &str) -> Result<Option<DirEntry>> {
         let entries = match self.hashed_index(first)? {
-            Some(buckets) => match buckets[bucket_of(name.as_bytes())] {
+            Some(buckets) => match buckets[bucket_of(name.as_bytes(), buckets.len())] {
                 0 => return Ok(None),
                 bucket => self.chain_entries(bucket)?,
             },
@@ -767,7 +768,7 @@ impl<D: BlockDevice> Volume<D> {
             // whose first blocks differ: a bucket both point to is the
             // same blocks, with the same names, in both trees.
             let (old_chains, new_chains) = match (self.hashed_index(old)?, self.hashed_index(new)?) {
-                (Some(old_buckets), Some(new_buckets)) => {
+                (Some(old_buckets), Some(new_buckets)) if old_buckets.len() == new_buckets.len() => {
                     gone.push(old);
                     came.push(new);
                     let differ = |(&a, &b): (&u32, &u32)| (a != b).then_some((a, b));
@@ -1379,14 +1380,25 @@ impl<D: BlockDevice> Volume<D> {
     /// copy's first block.
     fn rewrite_directory(&mut self, first: u32, name: &str, replacement: Option<DirEntry>) -> Result<u32> {
         // A hashed directory: only the bucket the name is in changes, and
-        // the index that points to it (J72).
+        // the index that points to it (J72) - unless the bucket would
+        // need a second block, and then it has twice the buckets.
         if let Some(mut buckets) = self.hashed_index(first)? {
-            let bucket = bucket_of(name.as_bytes());
+            let bucket = bucket_of(name.as_bytes(), buckets.len());
             let mut entries = match buckets[bucket] {
                 0 => Vec::new(),
                 chain => self.chain_entries(chain)?,
             };
             change_entries(&mut entries, name, replacement)?;
+            if pack(&entries).len() > 1 && buckets.len() < HASH_BUCKETS_MAX {
+                let mut all = Vec::new();
+                for (other, &chain) in buckets.iter().enumerate() {
+                    if other != bucket && chain != 0 {
+                        all.extend(self.chain_entries(chain)?);
+                    }
+                }
+                all.extend(entries);
+                return self.write_hashed(all, buckets.len() * 2);
+            }
             buckets[bucket] = if entries.is_empty() { 0 } else { self.write_chain(&entries)? };
             return self.write_hash_index(&buckets);
         }
@@ -1395,21 +1407,36 @@ impl<D: BlockDevice> Volume<D> {
         change_entries(&mut entries, name, replacement)?;
 
         // Big enough to hash, on a volume that may hold hashed
-        // directories (version 7 in both slots): its names into buckets.
+        // directories (version 7 in both slots).
         if pack(&entries).len() > HASH_FROM_BLOCKS && self.lowest >= VERSION_FREE_MAP {
-            let mut buckets: Vec<Vec<DirEntry>> = vec![Vec::new(); HASH_BUCKETS];
-            for entry in entries {
-                buckets[bucket_of(entry.name_bytes())].push(entry);
-            }
-            let mut firsts = vec![0u32; HASH_BUCKETS];
-            for (bucket, names) in buckets.iter().enumerate() {
-                if !names.is_empty() {
-                    firsts[bucket] = self.write_chain(names)?;
-                }
-            }
-            return self.write_hash_index(&firsts);
+            return self.write_hashed(entries, HASH_BUCKETS_MIN);
         }
         self.write_chain(&entries)
+    }
+
+    /// Writes `entries` as a hashed directory of at least `buckets`
+    /// buckets - doubled until each holds one block of names, or there
+    /// are HASH_BUCKETS_MAX - and returns its index's block.
+    fn write_hashed(&mut self, entries: Vec<DirEntry>, mut buckets: usize) -> Result<u32> {
+        let split = |buckets: usize| {
+            let mut split: Vec<Vec<DirEntry>> = vec![Vec::new(); buckets];
+            for entry in &entries {
+                split[bucket_of(entry.name_bytes(), buckets)].push(*entry);
+            }
+            split
+        };
+        let mut names = split(buckets);
+        while buckets < HASH_BUCKETS_MAX && names.iter().any(|bucket| pack(bucket).len() > 1) {
+            buckets *= 2;
+            names = split(buckets);
+        }
+        let mut firsts = vec![0u32; buckets];
+        for (bucket, list) in names.iter().enumerate() {
+            if !list.is_empty() {
+                firsts[bucket] = self.write_chain(list)?;
+            }
+        }
+        self.write_hash_index(&firsts)
     }
 
     /// Writes `entries` as a new chain of directory blocks, and returns
@@ -1444,7 +1471,7 @@ impl<D: BlockDevice> Volume<D> {
     fn write_hash_index(&mut self, buckets: &[u32]) -> Result<u32> {
         let mut block = empty_block();
         put_u32(&mut block, 0, HASH_MAGIC);
-        put_u32(&mut block, 4, HASH_BUCKETS as u32);
+        put_u32(&mut block, 4, buckets.len() as u32);
         for (bucket, &first) in buckets.iter().enumerate() {
             put_u32(&mut block, HASH_HEADER + 4 * bucket, first);
         }
@@ -3677,5 +3704,25 @@ mod tests {
             cuts += 1;
         }
         assert!(cuts > 3, "only {cuts} cuts");
+    }
+
+    #[test]
+    fn a_hashed_directory_has_as_many_buckets_as_its_names_need() {
+        let mut v = mapped();
+        v.make_directory("many").unwrap();
+        for n in 0..2000 {
+            v.put(&format!("many/n{n:04}"), b"").unwrap();
+        }
+        let first = v.lookup("many").unwrap().inode;
+        let buckets = v.hashed_index(first).unwrap().unwrap();
+        // 2000 names are 20 blocks as a chain: a few times that many
+        // buckets, each one block - not 512, nearly all empty.
+        assert!((32..=128).contains(&buckets.len()), "{} buckets", buckets.len());
+        for &bucket in buckets.iter().filter(|&&b| b != 0) {
+            let mut chain = Vec::new();
+            v.follow_chain(bucket, &mut BTreeSet::new(), &mut chain).unwrap();
+            assert_eq!(chain.len(), 1, "a bucket of one block");
+        }
+        assert_eq!(v.list_in("many").unwrap().len(), 2000);
     }
 }
