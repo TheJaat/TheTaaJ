@@ -684,6 +684,8 @@ mod tests {
         let mut pixels = vec![0u32; 6];
         let mut surface = Surface::new(&mut pixels, 3, 2, 3).unwrap();
         surface.copy_scaled(&source, source.bounds(), 1);
+        // A rectangle off the source: nothing.
+        surface.copy_scaled(&source, Rect::new(10, 10, 2, 2), 2);
         assert_eq!(pixels, [1, 2, 3, 4, 5, 6]);
     }
 
