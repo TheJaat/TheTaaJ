@@ -20,6 +20,7 @@ heap = { path = "../heap" }
 fileserver = { path = "../fileserver" }
 registry = { path = "../registry" }
 taajfs = { path = "../taajfs" }
+fat = { path = "../fat" }
 virtio = { path = "../virtio" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
