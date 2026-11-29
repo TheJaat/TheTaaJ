@@ -42,7 +42,8 @@ use core::fmt::Write;
 use gfx::Rect;
 use gui::protocol::{Event, TITLE_MAX};
 use gui::glyphs::Glyphs;
-use gui::text::{glyph, Damage, Editor, Outcome, FILE_MAX};
+use gui::text::{Damage, Editor, Outcome, FILE_MAX};
+use gui::widgets::text_line;
 use gui::toolkit::Theme;
 use taaj::files::{FileError, Files, Kind, Status};
 use taaj::window::{Window, MESSAGE};
@@ -78,7 +79,8 @@ macro_rules! log {
 struct Edit {
     window: Window,
     theme: Theme,
-    /// The TrueType fonts, for characters beyond ASCII (K43).
+    /// The TrueType fonts, for characters beyond ASCII (K43): made by the
+    /// toolkit's `text_line` at the first such character.
     glyphs: Option<Glyphs>,
     editor: Editor,
     files: Files,
@@ -100,60 +102,36 @@ impl Edit {
     fn draw_row(&mut self, row: usize) -> Rect {
         let rect = Self::row_rect(row);
         let theme = self.theme;
-        let mut glyphs = [0u8; COLUMNS];
-        let mut beyond = [' '; COLUMNS];
-        let visible = self.editor.visible(row);
-        for ((cell, other), &c) in glyphs.iter_mut().zip(beyond.iter_mut()).zip(visible) {
-            *cell = glyph(c);
-            if Glyphs::wanted(c) && !c.is_control() {
-                *other = c;
-            }
-        }
+        // The row's characters, drawn by the toolkit (K121): ASCII in the
+        // bitmap font, the rest from DejaVu (K43), control characters as
+        // '?' - one cell each.
+        let visible: Vec<char> = self.editor.visible(row).to_vec();
         let count = visible.len();
+        let part = |from: usize, to: usize| -> String { visible[from.min(count)..to.min(count)].iter().collect() };
         let (cursor_column, cursor_row) = self.editor.screen_cursor();
         let selected = self.editor.selected(row);
         let format = self.window.format();
+        let y = rect.y + 2;
         let mut surface = self.window.surface();
         surface.fill(rect, theme.panel);
-        surface.text(rect.x, rect.y + 2, &glyphs[..count], 2, theme.text);
+        text_line(&mut surface, rect.x, y, &part(0, count), COLUMNS, theme.text, &mut self.glyphs, &format);
         // The selection (J49): amber, as the title of the window with
         // the keys, its characters drawn out of it.
         if let Some((first, last)) = selected {
             let last = last.min(COLUMNS);
             let x = rect.x + (first as u32 * CELL_WIDTH) as i32;
             surface.fill(Rect::new(x, rect.y, (last - first) as u32 * CELL_WIDTH, CELL_HEIGHT), theme.title_focused);
-            if first < count {
-                surface.text(x, rect.y + 2, &glyphs[first..last.min(count)], 2, theme.title_text);
-            }
+            text_line(&mut surface, x, y, &part(first, last), COLUMNS, theme.title_text, &mut self.glyphs, &format);
         }
         if cursor_row == row {
             let x = rect.x + (cursor_column as u32 * CELL_WIDTH) as i32;
             if self.focused {
                 // A block, with the character under it drawn out of it.
                 surface.fill(Rect::new(x, rect.y, CELL_WIDTH - 2, CELL_HEIGHT), theme.text);
-                if cursor_column < count {
-                    surface.text(x, rect.y + 2, &glyphs[cursor_column..=cursor_column], 2, theme.panel);
-                }
+                text_line(&mut surface, x, y, &part(cursor_column, cursor_column + 1), 1, theme.panel, &mut self.glyphs, &format);
             } else {
                 // Without the keys, only a line under where it is.
                 surface.fill(Rect::new(x, rect.y + CELL_HEIGHT as i32 - 3, CELL_WIDTH - 2, 2), theme.text);
-            }
-        }
-        // Characters beyond ASCII (K43): each a TrueType glyph in its
-        // cell, last - over the selection and the cursor, in the colour
-        // the cell's text is drawn in there.
-        if let Some(fonts) = self.glyphs.as_mut() {
-            for (column, &c) in beyond[..count].iter().enumerate().filter(|(_, &c)| c != ' ') {
-                let on_cursor = self.focused && cursor_row == row && cursor_column == column;
-                let picked = selected.is_some_and(|(first, last)| (first..last).contains(&column));
-                let colour = if on_cursor { theme.panel } else if picked { theme.title_text } else { theme.text };
-                let x = rect.x + (column as u32 * CELL_WIDTH) as i32;
-                if on_cursor {
-                    surface.fill(Rect::new(x, rect.y, CELL_WIDTH - 2, CELL_HEIGHT), theme.text);
-                } else if picked {
-                    surface.fill(Rect::new(x, rect.y, CELL_WIDTH, CELL_HEIGHT), theme.title_focused);
-                }
-                fonts.draw(&mut surface, &format, c, x, rect.y + 2, CELL_WIDTH, CELL_HEIGHT - 2, colour);
             }
         }
         rect
@@ -175,16 +153,11 @@ impl Edit {
         if !self.editor.message().is_empty() {
             let _ = write!(status, "  {}", self.editor.message());
         }
-        let mut glyphs = [0u8; COLUMNS];
-        let mut count = 0;
-        for (cell, c) in glyphs.iter_mut().zip(status.chars()) {
-            *cell = glyph(c);
-            count += 1;
-        }
         let theme = self.theme;
+        let format = self.window.format();
         let mut surface = self.window.surface();
         surface.fill(rect, theme.button);
-        surface.text(rect.x, rect.y + 2, &glyphs[..count], 2, theme.button_text);
+        text_line(&mut surface, rect.x, rect.y + 2, &status, COLUMNS, theme.button_text, &mut self.glyphs, &format);
         rect
     }
 
@@ -311,7 +284,7 @@ fn main() -> i64 {
         }
     };
     let theme = Theme::new(window.format());
-    let mut edit = Edit { window, theme, glyphs: Glyphs::new(2), editor, files, name: name.clone(), path, focused: true, buttons: 0 };
+    let mut edit = Edit { window, theme, glyphs: None, editor, files, name: name.clone(), path, focused: true, buttons: 0 };
     edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), theme.panel);
     edit.window.damage(Rect::new(0, 0, WIDTH, HEIGHT));
     edit.redraw();

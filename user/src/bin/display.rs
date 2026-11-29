@@ -505,11 +505,14 @@ struct Server {
     /// this many times bigger; where the pointer is, for it.
     zoom: u32,
     pointer_at: (i32, i32),
+    /// Settings windows asked for (K121's `settings`), done after the
+    /// batch as the shell's `display` commands are.
+    settings: Vec<(u8, u8)>,
 }
 
 /// The panel's menu (K119): the programs it starts, in its order - the
 /// first terminal's shell starts them (`Event::Launch`).
-const LAUNCHERS: [&str; 2] = ["terminal", "counter"];
+const LAUNCHERS: [&str; 5] = ["terminal", "counter", "calc", "fileman", "settings"];
 
 /// A notification shows this many ticks (K126), at most NOTICES at once.
 const NOTICE_TICKS: u64 = 500;
@@ -1102,6 +1105,13 @@ impl Server {
                     println!("[display] window {id} \"{}\" asks for attention", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
                 }
             }
+            // One of the user's settings (K121): done after the batch,
+            // as the shell's `display` command would do it.
+            Some(Request::Setting { kind, value }) => {
+                if self.settings.len() < 8 {
+                    self.settings.push((kind, value));
+                }
+            }
             Some(Request::Title(title)) => {
                 if let Some(bar) = self.desktop.set_title(id, title) {
                     self.damage.add(bar);
@@ -1584,6 +1594,7 @@ fn main() -> i64 {
         format,
         zoom: 1,
         pointer_at: (width as i32 / 2, height as i32 / 2),
+        settings: Vec::new(),
     };
     server.desktop.set_menu_entries(LAUNCHERS.len());
     server.compose(server.desktop.screen());
@@ -1753,6 +1764,26 @@ fn main() -> i64 {
                     }
                 }
             }
+        }
+        // Settings windows asked for (K121): as the shell's commands.
+        for (kind, value) in core::mem::take(&mut server.settings) {
+            let mut message = [0u8; 40];
+            let length = match kind {
+                abi::display::LAYOUT => match Layout::ALL.get(usize::from(value)).and_then(|layout| abi::display::layout_message(layout.name().as_bytes())) {
+                    Some((layout, n)) => {
+                        message[..n].copy_from_slice(&layout[..n]);
+                        n
+                    }
+                    None => continue,
+                },
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM => {
+                    message[..2].copy_from_slice(&[kind, value]);
+                    2
+                }
+                _ => continue,
+            };
+            println!("[display] a window asked for a setting: {kind} {value}");
+            server.take(&message[..length], &mut mouse, &mut batch);
         }
         // Everything damaged, to the screen - the arrow off while that
         // is drawn, back on after.

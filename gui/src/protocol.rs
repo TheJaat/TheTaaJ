@@ -331,6 +331,7 @@ const WROTE: u8 = 3;
 const COPIED: u8 = 4;
 const RESIZED: u8 = 5;
 const ATTENTION: u8 = 6;
+const SETTING: u8 = 7;
 
 /// What a program asks of the server about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -359,6 +360,12 @@ pub enum Request<'a> {
     /// The window asks for the user's attention (K126) without taking
     /// the focus: its task bar button is marked until it has the focus.
     Attention,
+    /// One of the user's settings (K121's `settings`): `kind` is the
+    /// display's message for it (`abi::display::ACCEL`, `CONTRAST`,
+    /// `ZOOM`, `LAYOUT`) and `value` its value - for LAYOUT, the place
+    /// in `input::Layout::ALL`. What the shell's `display` commands do,
+    /// from a window: preferences, not powers - any window may ask.
+    Setting { kind: u8, value: u8 },
 }
 
 impl<'a> Request<'a> {
@@ -402,6 +409,11 @@ impl<'a> Request<'a> {
                 writer.bytes(&height.to_le_bytes())?;
             }
             Request::Attention => writer.byte(ATTENTION)?,
+            Request::Setting { kind, value } => {
+                writer.byte(SETTING)?;
+                writer.byte(kind)?;
+                writer.byte(value)?;
+            }
         }
         Some(writer.length)
     }
@@ -422,6 +434,7 @@ impl<'a> Request<'a> {
                 ((1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height)).then_some(Request::Resized { width, height })
             }
             (ATTENTION, 0) => Some(Request::Attention),
+            (SETTING, 2) => Some(Request::Setting { kind: rest[0], value: rest[1] }),
             _ => None,
         }
     }
@@ -551,7 +564,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
