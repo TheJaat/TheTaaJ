@@ -5336,3 +5336,38 @@ make aarch64-keys-test
 | its output | nothing about channels - or, now and then, `check-boot: the channels differ by a log write on its way at ...` |
 
 Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 180 · virtio's modern interface
+
+[The entry](journal/180-virtio-modern.md)
+
+```
+make virtio-modern64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/modern64.log` | `[blk] virtio disk at ..., the modern interface: ...` and `[nic] virtio network card at ..., the modern interface: ...` |
+| `build/aarch64/modern.log` | the same, at `0x...` places |
+
+By hand, with `make run64`'s QEMU line: `-device virtio-blk-pci,disable-legacy=on,...`.
+
+Automated: `make virtio-modern64-test`, `make test64`
+
+---
+
+## 181 · Waking a thread on another CPU under KVM: measured, not fixed
+
+[The entry](journal/181-kvm-wake.md)
+
+```
+make schedbench64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/schedbench64.log.2.text` | `schedbench: wake median N us, ...` - on MaK-WSL tonight, 21 to 39 |
+
+Automated: `make schedbench64-test`
