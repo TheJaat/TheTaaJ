@@ -318,7 +318,7 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J48 | 3 | Done by J91 |
 | J45 | 3 | Rebuild only what changed |
 | J46 | 3 | Install over `/lib` |
-| J40 | 3 | libc++'s `<filesystem>`, `random_device` |
+| J40 | 3 | Done (the C++ files entry): libc++'s `<filesystem>`, `random_device`, wide characters |
 | J57 | 3 | exec without the go-between |
 | J56 | 3 | zlib on TheTaaJ's disk |
 | J90 | 3 | A shared libc (after `memory`'s J29, K87) |
