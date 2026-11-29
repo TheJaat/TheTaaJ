@@ -271,7 +271,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | Item | Wave | Note |
 |---|---|---|
 | J67 | 2 | A second disk (with `devices`' K11) |
-| J69 | 2 | Change notification |
 | J68 | 3 | FAT32 as a service |
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
@@ -307,8 +306,7 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J83 | 2 | Line editing |
 | J85 | 2 | `termios` (after `desktop`'s K44) |
 | J84 | 2 | `&` and job control (with `desktop`'s K45) |
-| J91 | 3 | The everyday tools (covers J47, J48) |
-| J47 | 3 | Done by J91 |
+| J91 | 3 | The everyday tools: J47 done (the tools entry), J48 and sed, awk, tar, xargs left |
 | J48 | 3 | Done by J91 |
 | J45 | 3 | Rebuild only what changed |
 | J46 | 3 | Install over `/lib` |

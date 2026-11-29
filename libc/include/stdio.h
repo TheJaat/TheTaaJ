@@ -134,6 +134,14 @@ int ungetc(int byte, FILE *stream);
  * line too long for that is returned in pieces. NULL at the end, when
  * nothing was read. */
 char *fgets(char *to, int size, FILE *stream);
+/* A line of any length into *line, made or grown with realloc (POSIX
+ * 2008): the bytes read, or -1 at the end or on an error. */
+#ifndef __TAAJ_SSIZE_T
+#define __TAAJ_SSIZE_T
+typedef long ssize_t;
+#endif
+ssize_t getdelim(char **line, size_t *size, int delim, FILE *stream);
+ssize_t getline(char **line, size_t *size, FILE *stream);
 
 /* count items of size bytes each. Returns how many whole items were
  * read or written: fewer than count means the end, or a failure. */
