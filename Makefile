@@ -2042,6 +2042,15 @@ fsbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench
 	@echo "fsbench64-test passed"
 
+# Change notification (J69): watchcheck - every event a watch on a
+# directory and on a file hears, and the overflow - on both CPUs
+# (scripts/watch-test.sh).
+WATCH64_LOG = $(BUILD_DIR)/watch64.log
+watch64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/watch-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(WATCH64_LOG).disk $(WATCH64_LOG) \
+	    $(USER_BIN)/watchcheck $(A64_USER_BIN)/watchcheck
+	@echo "watch64-test passed"
+
 schedbench64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_CFLAGS) -c $(SCHEDBENCH_C) -o $(C_BIN)/schedbench.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/schedbench.o $(LIBC_A) -o $(C_BIN)/schedbench
@@ -2618,6 +2627,7 @@ TEST64_PARTS = \
 	schedbench64-test \
 	ipcbench64-test \
 	fsbench64-test \
+	watch64-test \
 	conformance64-test \
 	aarch64-conformance-test \
 	aarch64-thread-test \

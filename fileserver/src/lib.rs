@@ -35,6 +35,7 @@ pub mod nodes;
 pub mod path;
 pub mod proc;
 pub mod ram;
+pub mod watch;
 
 pub use dev::DevStore;
 pub use disk::DiskStore;
@@ -171,6 +172,38 @@ pub mod protocol {
     /// its clients together. Each is a channel the service waits on, with
     /// its two request channels and its streams, in one object_wait.
     pub const OPEN_MAX: usize = 200;
+
+    /// WATCH name: tell me when `name` changes (J69). The request carries,
+    /// after its reply channel, one end of a new channel: the service
+    /// keeps it, and sends an event on it after each change that touches
+    /// what was watched - a file: its bytes or its time changed, it was
+    /// removed, renamed, or something new took its name; a directory:
+    /// a name made, changed, removed or renamed in it, or the directory
+    /// itself removed or renamed. Only changes the service made, and on
+    /// the disk: events go out after the commit, with the answers.
+    /// Closing the channel ends the watch. Payload: STAT's, of what is
+    /// watched.
+    pub const WATCH: u8 = 17;
+    /// Most watches one service keeps at once.
+    pub const WATCHES_MAX: usize = 16;
+    /// What comes on a watch's channel: an event's code, then a name -
+    /// in a watched directory, of what changed in it; empty for the
+    /// watched thing itself.
+    pub mod event {
+        /// A name that was not there is: made, or moved here.
+        pub const MADE: u8 = 1;
+        /// A file's bytes or its time changed.
+        pub const CHANGED: u8 = 2;
+        /// A name is gone: removed, or moved away.
+        pub const REMOVED: u8 = 3;
+        /// A name changed to another, both in what is watched: the old
+        /// name, a 0 byte, the new one. For what is watched itself, the
+        /// name is empty and the new one its whole path from the root.
+        pub const RENAMED: u8 = 4;
+        /// Events were lost: the channel was full. What is watched may
+        /// have changed in any way since the last event read.
+        pub const OVERFLOWED: u8 = 5;
+    }
 
     /// The longest STALL: 30 seconds of 100 Hz ticks.
     pub const STALL_MAX: u64 = 3000;

@@ -281,7 +281,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | Item | Wave | Note |
 |---|---|---|
 | J67 | 2 | A second disk (with `devices`' K11) |
-| J69 | 2 | Change notification |
 | J68 | 3 | FAT32 as a service |
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
