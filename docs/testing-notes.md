@@ -5371,3 +5371,15 @@ make schedbench64-test
 | `build/schedbench64.log.2.text` | `schedbench: wake median N us, ...` - on MaK-WSL tonight, 21 to 39 |
 
 Automated: `make schedbench64-test`
+
+---
+
+## 182 · The night of 2026-11-29
+
+[The entry](journal/182-night-2026-11-29.md)
+
+| Do | You should see |
+|---|---|
+| The night's report, `~/.cache/taaj-night/reports/` | each branch tested with the TheKernel commit its tree points at |
+
+Automated: the night test itself (`tools/night-test.py`).

@@ -189,6 +189,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 179 | [Channels counted while the log is written: the two `ps` tables showed logd's periodic write passing through logd, fs and the disk's driver at one `ps` and not the other; check-boot lets exactly that difference through, and says so, and still fails any other (MaK-WSL/sched's K?-ps-channels, merged in the night test after its make test64)](179-ps-log-write.md) | written | `d20f784f` (TheKernel `f0c6bc6`) |
 | 180 | [virtio's modern interface: virtio::modern finds a PCI device's structures in its capability list and sets a device up the 1.x way on both transports (PCI structures, version 2 places), tested on the host against simulated devices; blk, nic and hid speak it; virtio-modern64-test drives modern-only devices on both machines (MaK-WSL/devices' K81, merged in the night test after its make test64)](180-virtio-modern.md) | written | `109b353a` (TheKernel `ac53502`) |
 | 181 | [Waking a thread on another CPU under KVM, measured: idle polling before a halt does not help; on this nested KVM a wake that crosses CPUs costs 25-56 us before K24 and after, so K24's two-CPU change is most likely where the wake runs - no code changed; K192 left open, wave 2, with the next step (MaK-WSL/sched's K192, merged in the night test)](181-kvm-wake.md) | written | `1177cde6` |
+| 182 | [The night of 2026-11-29 (TheJat-WSL/ci, merged after its night test)](182-night-2026-11-29.md) | written | `c791e821` |
 
 ## How to run what the entries describe
 
