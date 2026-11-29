@@ -6000,3 +6000,17 @@ Automated: `make libc-test` (in `make kernel64-test`); `boot64-test`, `aarch64-k
 | `make libc-test` | `time: ... all the same as the host's` |
 
 Automated: `make libc-test` (in `make kernel64-test`); `boot64-test` and `aarch64-keys-test` (part of `make test64`).
+
+---
+
+## 223 · tcc builds the C library again
+
+[The entry](journal/223-tcc-builds-libc.md)
+
+| Do | You should see |
+|---|---|
+| `make tcc64-test` | `tcc64-test passed` |
+| `make libc-test` | `format: 4147 checks ...` and `strtold: 76052 checks ...`, each twice |
+| `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/format.c` | no output |
+
+Automated: `make libc-test` (in `make kernel64-test`); `tcc64-test`, `libmake64-test` and their AArch64 twins (part of `make test64`).

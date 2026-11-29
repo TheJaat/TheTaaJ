@@ -1,6 +1,6 @@
 # tcc builds the C library again
 
-*Journal entry #NNN · a fix for the TCC tests (the `libc` lane, run from TheJat-WSL). Written by day, with quick checks only. No item. Found by night-test rehearsal: `tcc64-test` and `libmake64-test` failed from the hex-float branch on, and the night would have stopped there.*
+*Journal entry #223 · a fix for the TCC tests (the `libc` lane, run from TheJat-WSL). Written by day, with quick checks only. No item. Found by night-test rehearsal: `tcc64-test` and `libmake64-test` failed from the hex-float branch on, and the night would have stopped there.*
 
 ## What was wrong
 

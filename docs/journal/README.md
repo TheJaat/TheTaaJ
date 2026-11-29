@@ -230,6 +230,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 220 | [Windows resized by their corner (K40's second part): a grip in each window's bottom-right corner; the program is asked to draw at the new size and answers with new memory - terminals take more or fewer cells, counter lays itself out again; a restarted window manager carries on the cascade; the shell's READ no longer lost on a full serial queue (MaK-WSL/desktop)](220-resize.md) | written | `96254cad` (TheKernel `ae22971`) |
 | 221 | [The shell's words: braces, ${NAME?word}, and set -u (TheJat-WSL/libc, merged after its night test)](221-shell-words.md) | written | `8cc5c813` |
 | 222 | [What tcc can compile: time.c's lock, clib's complex numbers (TheJat-WSL/libc, merged after its night test)](222-tcc-compat.md) | written | `293749ee` |
+| 223 | [tcc builds the C library again (TheJat-WSL/libc, merged after its night test)](223-tcc-builds-libc.md) | written | `9a217bce` (TheKernel `ff93d2c`) |
 
 ## How to run what the entries describe
 
