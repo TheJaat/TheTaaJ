@@ -1173,6 +1173,9 @@ FORMAT_RENAMED = -Dvsnprintf=taaj_vsnprintf -Dsnprintf=taaj_snprintf -Dvsprintf=
 # calls to malloc, fprintf and the rest go to the host's).
 UNIX_NAMES = __errno_location basename dirname getopt optarg optind opterr optopt environ getenv setenv unsetenv putenv \
              fnmatch glob globfree popen pclose errno
+# wide.c's functions, renamed for the host (wide_test.c).
+WIDE_RENAMED = $(foreach f,swprintf vswprintf fwprintf vfwprintf wprintf vwprintf wcscoll wcsxfrm wcstol wcstoul wcstoll \
+                 wcstoull wcstod wcstof wcstold fgetwc getwc getwchar fputwc putwc putwchar ungetwc fgetws fputws fwide,-D$(f)=taaj_$(f))
 libc-test:
 	@mkdir -p $(LIBC_DIR)/target
 	rustc --edition 2021 --test $(LIBC_DIR)/src/string.rs -o $(LIBC_DIR)/target/string-test
@@ -1219,6 +1222,12 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/ctype.o $(LIBC_DIR)/target/host/stdlib.o \
 	    $(LIBC_DIR)/target/host/stdlib_test.o -o $(LIBC_DIR)/target/host/stdlib-test
 	$(LIBC_DIR)/target/host/stdlib-test
+	@# J40: the wide printf family against the host's, in its UTF-8 locale.
+	clang $(HOST_CFLAGS) -D_POSIX_C_SOURCE=200809L $(WIDE_RENAMED) -c $(LIBC_DIR)/c/wide.c -o $(LIBC_DIR)/target/host/wide.o
+	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/wide_test.c -o $(LIBC_DIR)/target/host/wide_test.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/wide.o $(LIBC_DIR)/target/host/wide_test.o \
+	    -o $(LIBC_DIR)/target/host/wide-test
+	$(LIBC_DIR)/target/host/wide-test
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
 	    -c $(LIBC_DIR)/c/unix.c -o $(LIBC_DIR)/target/host/unix.o
 	objcopy $(foreach name,$(UNIX_NAMES),--redefine-sym $(name)=taaj_$(name)) $(LIBC_DIR)/target/host/unix.o

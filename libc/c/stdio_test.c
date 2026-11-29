@@ -455,6 +455,18 @@ int main(void)
         taaj_fclose(file);
     }
 
+    /* Appending: what is waiting goes to the end, and ftell says so
+     * before and after it is written (libc-test's
+     * regression/ftello-unflushed-append, J40). */
+    {
+        taaj_FILE *file = taaj_fopen("thousand", "a");
+        CHECK(taaj_fputs("xyz", file) >= 0 && taaj_ftell(file) == 1003, "appending: ftell counts from the end");
+        CHECK(taaj_fflush(file) == 0 && taaj_ftell(file) == 1003, "and after it is written");
+        taaj_fclose(file);
+        CHECK(size_of("thousand") == 1003, "the file grew by what was appended");
+        truncate("thousand", 1000);
+    }
+
     /* fseeko and ftello (J40): fseek and ftell with an off_t. */
     {
         taaj_FILE *file = taaj_fopen("thousand", "r");

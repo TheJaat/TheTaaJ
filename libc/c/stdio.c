@@ -73,6 +73,7 @@
 #define BY_LINE    0x040u /* send at the end of every line */
 #define ASK_SCREEN 0x080u /* not decided yet: BY_LINE if it is the screen */
 #define ALLOCATED  0x100u /* made by fopen: fclose gives the memory back */
+#define APPENDING  0x200u /* "a": every write goes to the end of the file */
 
 struct _FILE {
     int descriptor;
@@ -414,10 +415,12 @@ static int parse_mode(const char *mode, unsigned *flags)
         }
     }
     if (both) {
-        *flags = CAN_READ | CAN_WRITE;
+        *flags = CAN_READ | CAN_WRITE | (mode[0] == 'a' ? APPENDING : 0);
         return how | O_RDWR;
     }
     *flags = mode[0] == 'r' ? CAN_READ : CAN_WRITE;
+    if (mode[0] == 'a')
+        *flags |= APPENDING;
     return how | (mode[0] == 'r' ? O_RDONLY : O_WRONLY);
 }
 
@@ -469,6 +472,14 @@ FILE *fdopen(int descriptor, const char *mode)
     if (parse_mode(mode, &flags) < 0) {
         errno = EINVAL;
         return NULL;
+    }
+    /* "a" on a descriptor not opened to append: it is made to, so that
+     * every write goes to the end, as fopen's would (musl does the same;
+     * libc-test's regression/ftello-unflushed-append). */
+    if (flags & APPENDING) {
+        int now = fcntl(descriptor, F_GETFL);
+        if (now >= 0 && !(now & O_APPEND))
+            fcntl(descriptor, F_SETFL, now | O_APPEND);
     }
     FILE *stream = malloc(sizeof *stream + BUFSIZ);
     if (stream == NULL)
@@ -805,7 +816,9 @@ static int fseek_unlocked(FILE *stream, long offset, int whence)
 
 static long ftell_unlocked(FILE *stream)
 {
-    off_t place = lseek(stream->descriptor, 0, SEEK_CUR);
+    /* Appending, with bytes not yet written: they will go to the end,
+     * wherever the descriptor is now. */
+    off_t place = lseek(stream->descriptor, 0, (stream->flags & (APPENDING | WRITING)) == (APPENDING | WRITING) ? SEEK_END : SEEK_CUR);
     if (place < 0)
         return -1;
     if (stream->flags & WRITING)
