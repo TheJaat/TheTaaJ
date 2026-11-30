@@ -9,6 +9,8 @@
 //!   - the round trip of a small request (16 bytes) and its reply, to
 //!     another program (a switch of address space each way) and to
 //!     another thread of this one;
+//!   - the same round trip on one channel, as a send and a receive and
+//!     as one channel_call (K61);
 //!   - bulk data through messages of 1024 bytes, one way;
 //!   - bulk data through a shared memory object: written here, read
 //!     there, a short message each way per megabyte.
@@ -42,6 +44,9 @@ const BULK_END: u8 = b'E';
 const MEMORY: u8 = b'M';
 const GO: u8 = b'G';
 const QUIT: u8 = b'Q';
+/// A channel end comes with it: answer requests on it, on the same end,
+/// until it closes (K61).
+const CALLS: u8 = b'C';
 
 /// The other end: answers requests on `requests`, replies on `replies`,
 /// until QUIT (or the channel closes).
@@ -74,10 +79,36 @@ fn serve(requests: Handle, replies: Handle) {
                 });
                 let _ = send(replies, &sum.to_le_bytes(), &[]);
             }
+            Some(CALLS) if count == 1 => serve_calls(handles[0]),
             Some(QUIT) | None => return,
             _ => {}
         }
     }
+}
+
+/// Answers each request on `channel` with itself, on the same end, until
+/// the channel closes.
+fn serve_calls(channel: Handle) {
+    let mut message = [0u8; 16];
+    while let Ok((length, _)) = taaj::receive(channel, &mut message, &mut []) {
+        let _ = send(channel, &message[..length], &[]);
+    }
+    let _ = taaj::close(channel);
+}
+
+/// Round trips of 16 bytes on one channel as channel_call's (K61); their
+/// times in ns.
+fn calls(channel: Handle) -> Option<Vec<u64>> {
+    let mut request = [0u8; 16];
+    request[0] = ROUND_TRIP;
+    let mut reply = [0u8; 16];
+    let mut times = Vec::with_capacity(ROUND_TRIPS);
+    for _ in 0..ROUND_TRIPS {
+        let start = taaj::monotonic_ns();
+        taaj::call(channel, &request, &[], &mut reply, &mut [], None).ok()?;
+        times.push(taaj::monotonic_ns() - start);
+    }
+    Some(times)
 }
 
 /// Sends, waiting while the queue is full: bulk data outruns its reader.
@@ -154,6 +185,26 @@ fn all() -> i64 {
     };
     let (median, p99) = spread(&mut times);
     println!("ipcbench: round trip, two programs, 16 bytes: median {median} ns, 99% {p99} ns ({ROUND_TRIPS} times)");
+
+    // 1b. The same on one channel: a send and a receive, then one call
+    // (K61).
+    let Ok((mine, theirs)) = taaj::channel_create() else {
+        eprintln!("ipcbench: no channels");
+        return 1;
+    };
+    if send(to_it, &[CALLS], &[theirs]).is_err() {
+        eprintln!("ipcbench: the channel for calls could not be sent");
+        return 1;
+    }
+    match (round_trips(mine, mine), calls(mine)) {
+        (Some(mut two), Some(mut one)) => {
+            let (two_median, two_p99) = spread(&mut two);
+            let (median, p99) = spread(&mut one);
+            println!("ipcbench: round trip, two programs, one channel: send and receive median {two_median} ns, 99% {two_p99} ns; channel_call median {median} ns, 99% {p99} ns");
+        }
+        _ => println!("ipcbench: the round trips on one channel failed"),
+    }
+    let _ = taaj::close(mine);
 
     // 2. Round trips, to a thread of this program.
     let (Ok((to_thread, thread_requests)), Ok((thread_replies, from_thread))) = (taaj::channel_create(), taaj::channel_create()) else {

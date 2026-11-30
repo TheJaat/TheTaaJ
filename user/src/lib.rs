@@ -188,24 +188,21 @@ pub fn debug_write(bytes: &[u8]) -> Result<u64, Error> {
 /// end may be a file. It ends early only if the other end is closed -
 /// nobody is reading any more - and says so.
 ///
-/// (Stepping aside is a loop that asks again: the kernel has no "wake
-/// me when there is room" yet. It yields at first, since a reader with
-/// a full queue is ready to run, and then sleeps a tick at a time, so
-/// that a reader that is itself waiting for a disk is not raced.)
+/// (Stepping aside is a wait until there is room: the kernel wakes the
+/// writer when the reader takes a message, K64.)
 pub fn write_to_stream(channel: Handle, bytes: &[u8]) -> Result<(), Error> {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     message[0] = abi::stream::DATA;
     for chunk in bytes.chunks(abi::stream::DATA_MAX) {
         message[1..=chunk.len()].copy_from_slice(chunk);
-        let mut tries = 0u32;
         loop {
             match send(channel, &message[..=chunk.len()], &[]) {
                 Ok(()) => break,
-                Err(Error::QueueFull) if tries < 64 => yield_now(),
-                Err(Error::QueueFull) => sleep(1),
+                Err(Error::QueueFull) => {
+                    wait_writable(channel, None)?;
+                }
                 Err(error) => return Err(error),
             }
-            tries += 1;
         }
     }
     Ok(())
@@ -370,9 +367,12 @@ pub fn write_to_display(channel: Handle, bytes: &[u8]) {
         loop {
             match send(channel, &message[..=chunk.len()], &[]) {
                 Err(Error::QueueFull) if ticks() - started < PATIENCE && !STALLED.load(Ordering::Relaxed) => {
-                    // A full queue means the display has work, so it is
-                    // ready to run: giving up the CPU lets it.
-                    yield_now();
+                    // Woken when the display takes a message (K64); a
+                    // wait that ends with no room is the patience gone.
+                    if !wait_writable(channel, Some(started + PATIENCE)).unwrap_or(false) {
+                        STALLED.store(true, Ordering::Relaxed);
+                        break; // dropped
+                    }
                 }
                 Err(Error::QueueFull) => {
                     STALLED.store(true, Ordering::Relaxed);
@@ -683,6 +683,52 @@ pub fn object_wait_until(handles: &[Handle], deadline: u64) -> Result<Option<usi
         Err(Error::TimedOut) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Waits until any entry is ready, for what it says (K64): each is a
+/// handle and one of `abi::wait`'s - READY, as `object_wait`, or WRITABLE,
+/// a channel a send would not find full. Until the tick count reaches
+/// `deadline`, if there is one: None if nothing was ready by then.
+pub fn object_wait_for(entries: &[[Handle; 2]], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    let deadline = deadline.unwrap_or(abi::wait::FOREVER);
+    match restarting(|| syscall(call::OBJECT_WAIT_FOR, entries.as_ptr() as u64, entries.len() as u64, deadline)) {
+        Ok(index) => Ok(Some(index as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Waits until a send on `channel` would not find its queue full (room,
+/// or a closed peer), until `deadline` if there is one: false if it
+/// did not come by then (K64).
+pub fn wait_writable(channel: Handle, deadline: Option<u64>) -> Result<bool, Error> {
+    object_wait_for(&[[channel, abi::wait::WRITABLE]], deadline).map(|ready| ready.is_some())
+}
+
+/// Sends a request on `channel` and waits for the next message at the
+/// same end, its reply, in one call (K61): as `send`, then `receive`.
+/// Until `deadline`, if there is one (TimedOut, the request sent).
+pub fn call(
+    channel: Handle,
+    request: &[u8],
+    handles: &[Handle],
+    reply: &mut [u8],
+    reply_handles: &mut [Handle],
+    deadline: Option<u64>,
+) -> Result<(usize, usize), Error> {
+    let words: [u64; abi::CALL_REQUEST_WORDS] = [
+        request.as_ptr() as u64,
+        request.len() as u64,
+        handles.as_ptr() as u64,
+        handles.len() as u64,
+        reply.as_mut_ptr() as u64,
+        reply.len() as u64,
+        reply_handles.as_mut_ptr() as u64,
+        reply_handles.len() as u64,
+        deadline.unwrap_or(abi::wait::FOREVER),
+    ];
+    let packed = abi::decode(syscall(call::CHANNEL_CALL, channel, words.as_ptr() as u64, 0))?;
+    Ok(((packed & 0xffff_ffff) as usize, (packed >> 32) as usize))
 }
 
 /// As `object_wait_until` (or `object_wait`, with no deadline), but a

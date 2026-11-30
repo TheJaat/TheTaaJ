@@ -101,10 +101,14 @@ fn main() -> i64 {
         check!(taaj::send(a, &[n as u8; 5], &[]) == Ok(()), "send within the limit");
     }
     check!(taaj::send(a, b"one more", &[]) == Err(Error::QueueFull), "the queue grew without bound");
+    // K64: a full channel is not writable; it is once a message is taken.
+    check!(taaj::wait_writable(a, Some(taaj::ticks())) == Ok(false), "a full channel said it had room");
     let mut small = [0u8; 2];
     check!(taaj::receive(b, &mut small, &mut []) == Err(Error::BufferTooSmall), "small buffer");
     check!(taaj::receive(b, &mut buffer, &mut []) == Ok((5, 0)), "the message stayed queued");
     check!(buffer[..5] == [0; 5], "the first message first");
+    check!(taaj::wait_writable(a, Some(taaj::ticks())) == Ok(true), "no room after a receive");
+    check!(taaj::object_wait_for(&[[b, abi::wait::WRITABLE + 7]], None) == Err(Error::InvalidArgument), "an unknown wait");
     check!(taaj::receive(b, &mut buffer, &mut []) == Ok((5, 0)) && buffer[0] == 1, "in order");
     check!(taaj::receive(0x7000_0000_0000, &mut buffer, &mut []) == Err(Error::InvalidHandle), "bad handle");
     // A buffer in unmapped memory: an error, and the message survives.
@@ -174,7 +178,28 @@ fn main() -> i64 {
     check!(taaj::close(chain) == Ok(()), "close the chain");
     println!("[echoc] built and destroyed a chain of 2000 nested channels");
 
-    // 8. The service crashes. The kernel kills it and closes its handles;
+    // 8. No cycles (K66): an end may not go where its channel would be
+    //    kept alive by its own inbox - here, channel 1's end into
+    //    channel 2, which channel 1 already holds an end of. Nobody could
+    //    ever free the two.
+    let (Ok((a1, b1)), Ok((a2, b2)), Ok((a3, b3))) = (taaj::channel_create(), taaj::channel_create(), taaj::channel_create()) else {
+        return 104;
+    };
+    check!(taaj::send(a1, b"", &[a2]) == Ok(()), "an end into another channel");
+    check!(taaj::send(b2, b"", &[b1]) == Err(Error::InvalidArgument), "a cycle of two channels was let form");
+    check!(taaj::send(b2, b"", &[a3]) == Ok(()), "a chain: 1 holds 2's end, 2 holds 3's");
+    check!(taaj::send(b3, b"", &[b1]) == Err(Error::InvalidArgument), "a cycle of three channels was let form");
+    for end in [a1, b1, b2, b3] {
+        check!(taaj::close(end) == Ok(()), "close what is left");
+    }
+    println!("[echoc] cycles of two and three channels refused; a chain let through");
+
+    // 9. A request and its reply in one call (K61).
+    let n = taaj::call(boot, b"one call", &[], &mut buffer, &mut [], None);
+    check!(n.map(|(n, _)| &buffer[..n]) == Ok(b"ONE CALL"), "channel_call's reply");
+    println!("[echoc] a request and its reply in one call");
+
+    // 10. The service crashes. The kernel kills it and closes its handles;
     //    this client gets PeerClosed - an error to handle, not a hang and
     //    not a crash of its own.
     check!(taaj::send(boot, b"crash", &[]) == Ok(()), "send crash");
