@@ -54,7 +54,7 @@ K27 (the IOMMU) is in Era 15. Era 18 (Security: hardening, trust and people) has
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K25 | **ASLR**: random program, stack and mmap addresses (after J2) | M | |
+| K25 | **ASLR**: random program, stack and mmap addresses (after J2) | M | **Stack and memory on branch `boot-aslr` (journal entry NNN), not merged**: a random stack top and memory base per process. Left: PIE programs, the kernel's half (K135) |
 | K26 | Stack protector and stack probes in C programs | S | **Done (entry 211)**: done in the `libc` lane (docs/lanes.md), from TheJat-WSL |
 | K28 | Only a chosen program may switch the machine off (not anyone with init's channel) | S | |
 | K29 | A random TCP initial sequence number (after J2) | S | |

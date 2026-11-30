@@ -563,9 +563,19 @@ pub unsafe extern "C" fn pthread_attr_getguardsize(attr: *const Attributes, size
     0
 }
 
-/// The main thread's stack, (lowest address, size): it ends at
-/// abi::stack::TOP, and is as big as the program's PT_GNU_STACK asked
-/// (the kernel's rule, abi::stack::size).
+/// Where the main thread's stack ends: a page boundary at most a page
+/// above an address in `_start`'s frame (K25: the kernel lowers it by a
+/// random number of pages). 0 until `_start` says.
+static STACK_TOP: AtomicUsize = AtomicUsize::new(0);
+
+/// `_start`: an address in its own frame, near the stack's top.
+pub(crate) fn stack_top_near(address: usize) {
+    STACK_TOP.store((address + 4095) & !4095, Ordering::Relaxed);
+}
+
+/// The main thread's stack, (lowest address, size): it ends where
+/// `_start` found (K25; abi::stack::TOP if it did not), and is as big as
+/// the program's PT_GNU_STACK asked (the kernel's rule, abi::stack::size).
 fn main_stack() -> (usize, usize) {
     let mut headers = [0u8; 56 * 32];
     let total = taaj::program_headers(&mut headers).unwrap_or(0).min(headers.len());
@@ -576,7 +586,11 @@ fn main_stack() -> (usize, usize) {
         }
     }
     let size = abi::stack::size(wanted).unwrap_or(abi::stack::DEFAULT);
-    ((abi::stack::TOP - size) as usize, size as usize)
+    let top = match STACK_TOP.load(Ordering::Relaxed) {
+        0 => abi::stack::TOP as usize,
+        top => top,
+    };
+    (top - size as usize, size as usize)
 }
 
 /// `pthread_getattr_np(thread, attr)`: `thread`'s attributes as they
