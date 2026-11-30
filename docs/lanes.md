@@ -78,9 +78,6 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
-| K64 | 1 | Waiting until a channel is writable |
-| K66 | 1 | The cycle leak |
-| K61 | 1 | `channel_call`: `sched`'s K98 and this lane's K73 wait for it |
 | K62 | 1 | One copy per message |
 | K?-port | 2 | A port: one wait for many channels (the file service's open files need it, entry 115) |
 | K63 | 2 | Bigger messages or rings; `network`'s K54 waits for it |
@@ -176,6 +173,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | Item | Wave | Note |
 |---|---|---|
 | K191 | 2 | More POSIX timers, fine timeouts (after K24) |
+| K?-handoff | 2 | A call switches straight to the server's thread and back (after `ipc`'s K61) |
 | K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
 | K70 | 2 | Futexes without one shared list |
 | K194 | 2 | Wake-ups without the directory lock (after K193) |
