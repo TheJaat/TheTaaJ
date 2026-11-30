@@ -233,7 +233,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K5 | 2 | Intel I219 |
 | K6 | 2 | Realtek |
 | K79 | 2 | MSI-X queues (K68 done, entry 129) |
-| K22 | 2 | A transmit-interrupt serial writer |
+| K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts` |
 | K13 | 2 | The AML interpreter |
 | K14 | 2 | `_PRT` |
 | K15 | 2 | The power button |
