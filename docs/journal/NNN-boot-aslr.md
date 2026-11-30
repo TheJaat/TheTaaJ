@@ -22,11 +22,22 @@ Every program's stack ended at the same address (`abi::stack::TOP`), and its fir
 
 ## Bugs
 
-None found.
+**2. `aarch64-test` looked for memro's fault at a fixed address.** Every AArch64 boot failed: `no line matching: [process]   user write at 0x100000000000`. The log had the fault at the random address memro said it mapped: `[memro] mapped read-only at 0x1ab15476c000`, then `user write at 0x1ab15476c000`.
+- **Cause:** the check was written when every process's memory began at 0x1000_0000_0000. K25 makes that base random, as it should. The PC's checks did not name the address.
+- **Fix:** `aarch64-test.sh` reads the address from memro's own line and looks for the fault there.
+- **Proof:** `aarch64-test` all passed.
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (KVM for the PC boots):
+
+| Test | Result |
+|---|---|
+| `boot64-test` (with `smp64-test`) | passed: `[selftest] aslr: one program loaded 8 times: 8 stack tops, 8 memory bases` |
+| `thread64-test` | passed |
+| `aarch64-test` | failed at first on every boot (bug 2). All passed after the fix |
+
+A full `make test64` has not been run on this branch.
 
 ## What is still missing
 
