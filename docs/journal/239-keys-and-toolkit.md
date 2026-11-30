@@ -1,6 +1,6 @@
 # Windows moved by keys, a menu bar and a tree, dialogs that ask, icons
 
-*Journal entry #NNN · a step, MaK-WSL/desktop's leftovers of 2026-11-29: K127 (moving and resizing a window by keys), K118 (a menu bar and a tree in the toolkit), K121 (`edit`'s find and go-to as dialogs with a field), K122 (icons drawn from PNGs), written on MaK-WSL.*
+*Journal entry #239 · a step, MaK-WSL/desktop's leftovers of 2026-11-29: K127 (moving and resizing a window by keys), K118 (a menu bar and a tree in the toolkit), K121 (`edit`'s find and go-to as dialogs with a field), K122 (icons drawn from PNGs), written on MaK-WSL.*
 
 ## Why
 

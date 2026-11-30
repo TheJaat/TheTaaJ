@@ -6243,3 +6243,23 @@ Automated: `make libc-test` (in `make kernel64-test`); `conformance64-test` (fun
 | In TheTaaJ's shell: `with files tar -cf all.tar docs`, then `with readonly tar -tf all.tar` | the archive made, then its names |
 
 Automated: `make tools-check` and `tools64-test` (part of `make test64`).
+
+---
+
+## 239 · Windows moved by keys, a menu bar and a tree, dialogs that ask, icons
+
+[The entry](journal/239-keys-and-toolkit.md)
+
+```
+make gui64-test edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] key for the window manager: KeyMove`, `[display] moving or resizing by keys: arrows, Enter, Escape`, `[display] window 1 moved to (551, 330)`, `[display] window 1: its program is asked to draw at 1000x648` |
+| `build/edit64.log` | `[edit] asked in a dialog: find`, `[edit] the dialog answered: third`, `[edit] the menu bar opened`, `[edit] menu: Search Go to line`, `[fileman] icons from PNGs: 3 decoded (16x16, 16x16, 16x16)` |
+| `build/edit64.log.menu.ppm`, `.dialog.ppm`, `.fileman.ppm` | The Search menu open, the go-to dialog, `fileman` with its icons |
+
+By hand: in a window, Alt+F7, then the arrows, then Enter. `edit note`, then F10. `fileman /`.
+
+Automated: `make gui64-test`, `make edit64-test`, `make test64`.

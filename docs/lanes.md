@@ -261,7 +261,7 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
 | K117 | 2 | Text for every language: the fonts and scripts left (its first part, and K43, entry 228) |
 | K125 | 3 | A trusted path: a window limit per program, after a channel per program (`services`), and the lock's passphrase the user's after K108 (its first part, entry 229) |
-| K127 | 3 | Accessibility: the screen reader (Era 11's voice), programs' content in high contrast (its first part, entry 229; keys to move and resize, entry NNN) |
+| K127 | 3 | Accessibility: the screen reader (Era 11's voice), programs' content in high contrast (its first part, entry 229; keys to move and resize, entry 239) |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 

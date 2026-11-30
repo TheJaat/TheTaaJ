@@ -246,6 +246,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 236 | [GPT: TaajFS in a partition of its own type, as on a PC's own disk (TheJat-WSL/ci, merged after its night test)](236-gpt.md) | written | `48ecca38` (TheKernel `8154f79`) |
 | 237 | [The shell's words, second part: a case in $( ), and arithmetic expanded first (TheJat-WSL/ci, merged after its night test)](237-shell-words-2.md) | written | `d6d5467c` |
 | 238 | [sed, awk, tar and xargs (TheJat-WSL/ci, merged after its night test)](238-text-tools.md) | written | `0de8d4eb` (TheKernel `b8d4c17`) |
+| 239 | [Windows moved and resized by keys (Alt+F7, Alt+F8, the arrows, Enter, Escape: the window manager's); the toolkit's menu bar and tree, and a dialog that asks for a line - edit's menu bar, its find and go-to asked in dialogs; icons drawn from PNGs beside fileman's entries (K127, K118, K121, K122) (MaK-WSL/desktop)](239-keys-and-toolkit.md) | written | `a4259a58` (TheKernel `bdc9092`) |
 
 ## How to run what the entries describe
 
