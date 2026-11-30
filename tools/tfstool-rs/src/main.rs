@@ -13,6 +13,7 @@
 //!   tfstool rm    <image> <name>
 //!   tfstool touch <image> <name>              an empty file, or a newer stamp for one that is there
 //!   tfstool write <image> <name> <offset> <file>
+//!   tfstool gpt   <disk> <image>              a GPT disk whose TaajFS partition holds the volume
 //!
 //! A name is a path from the root: `docs/notes`. The C tool knows no
 //! directories; a volume that has had one made on it is marked (format
@@ -20,7 +21,7 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 
 use tfstool::device::FileDevice;
@@ -38,7 +39,8 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool rm    <image> <name>
        tfstool mv    <image> <from> <to>
        tfstool touch <image> <name>
-       tfstool write <image> <name> <offset> <file>";
+       tfstool write <image> <name> <offset> <file>
+       tfstool gpt   <disk> <image>";
 
 fn main() -> ExitCode {
     let owned: Vec<String> = env::args().skip(1).collect();
@@ -62,6 +64,7 @@ fn main() -> ExitCode {
 fn run(args: &[&str]) -> Result<ExitCode, String> {
     match args {
         ["mkfs", image] => mkfs(image, 4096),
+        ["gpt", disk, image] => gpt(disk, image),
         ["mkfs", image, blocks] => {
             let blocks = blocks
                 .parse::<u32>()
@@ -176,6 +179,42 @@ fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
     } else {
         println!("  {directories} directories, {files} files, {} blocks free", v.free_blocks());
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Makes `disk` a GPT disk (K11) with one partition, of TaajFS's type,
+/// holding the volume in `image`: 1 MiB in, where partitioning tools put
+/// the first one. TheTaaJ's file service finds the volume there, and so
+/// do this tool's other commands (`taajfs::partition`). Its GUIDs - the
+/// disk's and the partition's - are random, as every tool makes them.
+fn gpt(disk: &str, image: &str) -> Result<ExitCode, String> {
+    use taajfs::partition::{gpt_sectors, GPT_FIRST, SECTOR};
+    let volume = fs::read(image).map_err(|e| format!("gpt: cannot read {image}: {e}"))?;
+    let count = (volume.len() as u64).div_ceil(SECTOR as u64);
+    // The partition, then the copy of the table: 33 sectors at the end.
+    let total = GPT_FIRST + count + 33;
+    let mut random = [0u8; 32];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut random))
+        .map_err(|e| format!("gpt: no random numbers for the GUIDs: {e}"))?;
+    // A version-4 GUID: random but for its version and variant bits (the
+    // version in byte 7, the third field being stored little-endian).
+    let guid = |bytes: &[u8]| {
+        let mut g = [0u8; 16];
+        g.copy_from_slice(bytes);
+        g[7] = (g[7] & 0x0F) | 0x40;
+        g[8] = (g[8] & 0x3F) | 0x80;
+        g
+    };
+    let sectors = gpt_sectors(total, GPT_FIRST, count, guid(&random[..16]), guid(&random[16..]))
+        .ok_or_else(|| format!("gpt: {image} does not fit a disk of {total} sectors"))?;
+    let mut file = File::create(disk).map_err(|e| format!("gpt: cannot create {disk}: {e}"))?;
+    file.set_len(total * SECTOR as u64).map_err(|e| format!("gpt: {e}"))?;
+    let mut write_at = |offset: u64, bytes: &[u8]| file.seek(SeekFrom::Start(offset)).and_then(|_| file.write_all(bytes));
+    for (lba, sector) in &sectors {
+        write_at(lba * SECTOR as u64, sector).map_err(|e| format!("gpt: {e}"))?;
+    }
+    write_at(GPT_FIRST * SECTOR as u64, &volume).map_err(|e| format!("gpt: {e}"))?;
     Ok(ExitCode::SUCCESS)
 }
 
