@@ -6317,3 +6317,23 @@ make aarch64-gui-test
 | the test's output | `aarch64-gui-test passed`; a torn picture, if one was taken, as `zoom: torn, and another picture whole: ...` |
 
 Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`.
+
+---
+
+## 243 · Text in every language
+
+[The entry](journal/243-k117-scripts.md)
+
+```
+make languages64-test aarch64-languages-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/languages64.log` | `[term] loaded NotoSansCJK-Regular.ttf: 13155 glyphs`, and one line for each of the ten other fonts, for `term` and for `edit` |
+| the test's output | `terminal: term.1.ppm at (x, y)` for rows 1-7, `editor: edit.2.ppm at ...` for rows 2-7, `languages64-test passed` |
+| `build/languages64.log.term.ppm` | the terminal with the seven lines: CJK, Hindi, Tamil, Bengali, Punjabi, Gujarati, Oriya, Telugu, Kannada, Malayalam, Hebrew, Arabic, Thai |
+
+By hand: `make run64`, then `cat` a file in any of those languages, or `edit` it.
+
+Automated: `make languages64-test`, `make aarch64-languages-test`, `make test64`.

@@ -250,6 +250,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 240 | [High contrast inside the windows: the display tells every window (Event::Contrast), and the toolkit's applications, edit and counter draw in black, white and yellow, the terminal on black (K127) (MaK-WSL/desktop)](240-app-contrast.md) | written | `1ad2827e` (TheKernel `07d9f9b`) |
 | 241 | [The web-site test disks 4096 blocks: at 2048 they started with 37 blocks free, the crash reports and logs a test writes filled them, fs ended in the middle of a download, and kill64-test and http64-test failed (broken since entry 239, bisected by TheJat-WSL); entry 240's 'load' corrected (MaK-WSL/desktop)](241-fix-kill64.md) | written | `e6692935` |
 | 242 | [Pictures taken before, or during, the drawing: the magnifier's check takes three pictures, any one whole (a copy of the zoomed screen caught half done); edit says what menu or dialog it has drawn, and edit-test's pictures wait for it (MaK-WSL/desktop)](242-zoom-tear.md) | written | `f841dda4` (TheKernel `1ac353d`) |
+| 243 | [Text in every language: CJK in two-cell characters, the Indian scripts shaped, Hebrew and Arabic right to left and joined, accents as marks - in the terminal, the editor and the toolkit; eleven Noto fonts on TaajFS (/fonts), loaded when a character needs them; the test disks 12 MiB, the big-image ballast 3 MiB (K117) (MaK-WSL/desktop)](243-k117-scripts.md) | written | `6070fc9d` (TheKernel `5a2dcd1`) |
 
 ## How to run what the entries describe
 
