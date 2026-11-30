@@ -236,7 +236,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K22 | 2 | A transmit-interrupt serial writer |
 | K13 | 2 | The AML interpreter |
 | K14 | 2 | `_PRT` |
-| K15 | 2 | The power button |
+| K15 | 2 | The power button: on branch `devices-acpi` |
 | K16 | 2 | A clean shutdown's driver half (`services`' K149 has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |

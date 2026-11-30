@@ -1170,8 +1170,8 @@ fn main() -> i64 {
 
     loop {
         // Watch every service still running, and the request channel.
-        let mut watched = [0u64; 24];
-        let mut which = [0usize; 24];
+        let mut watched = [0u64; 32];
+        let mut which = [0usize; 32];
         let mut count = 0;
         for (n, service) in services.iter().enumerate() {
             if !service.given_up {
@@ -1205,6 +1205,11 @@ fn main() -> i64 {
             which[count] = n;
         }
 
+        // And power, which says when the power button is pressed (K15).
+        count += 1;
+        watched[count] = power_ask;
+        let power_index = count;
+
         let index = match taaj::object_wait_until(&watched[..=count], wake) {
             Ok(Some(index)) => index,
             Ok(None) => continue, // time for the watchdog
@@ -1218,6 +1223,18 @@ fn main() -> i64 {
             let power_ready = services.iter().any(|s| s.name == "power" && !s.given_up);
             if let Some(action) = serve_request(launcher, requests, power_ready) {
                 shut_down(&mut services, action, power_ask, files_look_out, [disk_driver, card_driver]);
+            }
+            continue;
+        }
+        if index == power_index {
+            // Unasked, power says only one thing: the button (K15). It is
+            // switched off as `poweroff` would - if power is there to
+            // finish it.
+            let mut said = [0u8; 16];
+            let pressed = matches!(taaj::receive(power_ask, &mut said, &mut []), Ok((1, _)) if said[0] == abi::power::BUTTON);
+            if pressed {
+                println!("[init] the power button was pressed: switching off");
+                shut_down(&mut services, abi::power::OFF, power_ask, files_look_out, [disk_driver, card_driver]);
             }
             continue;
         }
