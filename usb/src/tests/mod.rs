@@ -300,3 +300,96 @@ fn intervals_are_converted() {
     assert_eq!(xhci::xhci_interval(Speed::High, 0), 0);
     assert_eq!(layout::device(1), layout::DEVICES);
 }
+
+/// K197: the fuzzer's smallest input - a configuration whose total
+/// length (2) is under its own descriptor's 9 bytes. It panicked.
+#[test]
+fn a_configuration_shorter_than_its_own_descriptor_is_refused() {
+    use crate::descriptor::configuration;
+    assert!(configuration(&[0x09, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).is_none());
+    assert!(configuration(&[0x09, 0x02, 0x08, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32]).is_none());
+    assert!(configuration(&[0x09, 0x02, 0x09, 0x00, 0x00, 0x01, 0x00, 0x80, 0x32]).is_some());
+}
+
+/// K2: a hub descriptor gives its ports, and route strings grow a
+/// nibble a tier (xHCI 8.9), never past five tiers.
+#[test]
+fn hubs_say_their_ports_and_routes_grow_a_tier_at_a_time() {
+    use crate::descriptor::{hub, route_below};
+    // QEMU's usb-hub: 9 bytes, 8 ports, power on in 0 * 2 ms.
+    assert_eq!(hub(&[0x09, 0x29, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]), Some((8, 0)));
+    assert_eq!(hub(&[0x09, 0x02, 0x08, 0x00, 0x00, 0x00, 0x00]), None);
+    assert_eq!(hub(&[0x09, 0x29]), None);
+    assert_eq!(route_below(0, 3), Some(0x3));
+    assert_eq!(route_below(0x3, 2), Some(0x23));
+    assert_eq!(route_below(0x23, 20), Some(0xF23));
+    assert_eq!(route_below(0x1_2345, 1), None, "five tiers is the most");
+}
+
+/// K2: a hub on a root port is configured, told to the controller,
+/// its ports powered; a keyboard on its third port is reset through it,
+/// addressed with route string 3, and reports as one on a root port.
+#[test]
+fn a_keyboard_behind_a_hub_is_enumerated_through_it() {
+    let sim = Sim::new(4, 2);
+    let hub = sim.plug(1, sim::make::hub(4));
+    let kbd = sim.plug_below(hub, 3, sim::make::keyboard(1));
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 1, true).expect("the hub attaches");
+    assert_eq!((attached.hub_ports, attached.route), (4, 0));
+    assert!(attached.functions.iter().all(Option::is_none));
+    {
+        let s = sim.0.borrow();
+        assert!(s.devices[hub].hub.iter().all(|p| p.powered), "every port powered");
+    }
+    for empty in [1, 2, 4] {
+        assert_eq!(device::attach_below(&mut controller, &attached, empty, true).err(), Some("nothing on the port"));
+    }
+    let below = device::attach_below(&mut controller, &attached, 3, true).expect("the keyboard behind it attaches");
+    assert_eq!((below.port, below.route, below.speed), (1, 0x3, Speed::Full));
+    assert_eq!(controller.place(below.slot), Some((1, 0x3)));
+    assert_eq!(sim.0.borrow().devices[hub].hub[2].resets, 1, "the hub's port was reset");
+    sim.report(kbd, 0x81, &[0, 0, 0x04, 0, 0, 0, 0, 0]);
+    assert_eq!(reports(&mut controller, &below), [(Kind::Keyboard, std::vec![0, 0, 0x04, 0, 0, 0, 0, 0])]);
+}
+
+/// K2: behind a high-speed hub, a low-speed mouse goes through the
+/// hub's translator and a high-speed keyboard does not; a device whose
+/// descriptor is refused gives its slot back, and a port that a reset
+/// never enables is given up on.
+#[test]
+fn behind_a_high_speed_hub_slow_devices_use_its_translator() {
+    let sim = Sim::new(4, 2);
+    let mut hub = sim::make::hub(4);
+    hub.speed = 3;
+    hub.descriptor[7] = 64;
+    let hub = sim.plug(2, hub);
+    sim.plug_below(hub, 1, sim::make::mouse(2, 8));
+    sim.plug_below(hub, 2, sim::make::keyboard(3));
+    // Endpoint 0 packets of 7 bytes: no size USB allows.
+    sim.plug_below(hub, 3, sim::Device { speed: 1, descriptor: std::vec![18, 1, 0, 2, 0, 0, 0, 7], ..sim::Device::default() });
+    sim.plug_below(hub, 4, sim::make::keyboard(1));
+    sim.0.borrow_mut().devices[hub].hub[3].stuck = true;
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 2, true).expect("the hub attaches");
+    assert_eq!(attached.speed, Speed::High);
+    let mouse = device::attach_below(&mut controller, &attached, 1, true).expect("the mouse");
+    assert_eq!((mouse.speed.name(), mouse.route), ("low speed", 1));
+    let keyboard = device::attach_below(&mut controller, &attached, 2, true).expect("the keyboard");
+    assert_eq!((keyboard.speed.name(), keyboard.route), ("high speed", 2));
+    let slots = sim.0.borrow().commands.iter().filter(|c| c.0 == trb::ENABLE_SLOT).count();
+    assert_eq!(
+        device::attach_below(&mut controller, &attached, 3, true).err(),
+        Some("the device's endpoint 0 packet size is not one USB allows")
+    );
+    assert_eq!(
+        sim.0.borrow().commands.iter().filter(|c| c.0 == trb::DISABLE_SLOT).count(),
+        1,
+        "its slot given back"
+    );
+    assert_eq!(sim.0.borrow().commands.iter().filter(|c| c.0 == trb::ENABLE_SLOT).count(), slots + 1);
+    assert_eq!(device::attach_below(&mut controller, &attached, 4, true).err(), Some("the port did not enable after its reset"));
+    assert_eq!((Speed::Full.name(), Speed::Super.name(), Speed::Unknown(9).name()), ("full speed", "SuperSpeed", "unknown speed"));
+}

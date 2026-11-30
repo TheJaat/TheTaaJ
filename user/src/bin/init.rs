@@ -115,7 +115,7 @@ const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell"];
 const PS2_KEYBOARD: bool = cfg!(target_arch = "x86_64");
 
 /// The most input devices passed on to `hid`.
-const INPUTS_MAX: usize = 4;
+const INPUTS_MAX: usize = devices::Kind::Input.most();
 
 /// A device the kernel found (a disk, a network card), as it described
 /// it: on a PCI bus, or at a place in memory. Each kind's driver is the
@@ -126,50 +126,15 @@ enum Device {
     Mmio(MmioDeviceInfo),
 }
 
-/// Which of init's device slots a PCI device is taken for.
-enum DiskOrCard {
-    Disk,
-    Card,
-    Usb,
-    Gpu,
-}
-
-/// How many pages of DMA memory each driver's device gets (K75: the
-/// kernel's own table until then). Each says in its source where in
-/// them its queues and buffers lie.
-const DRIVER_DMA_PAGES: &[(&str, u64)] = &[
-    // The virtqueue and request buffers - 36 KiB - then room for
-    // abi::block::SECTORS_MAX sectors (128 KiB; user/src/bin/blk.rs).
-    ("blk", 48),
-    // Two queues, and forty buffers of a frame each (user/src/bin/nic.rs).
-    ("nic", 40),
-    // A page for one port's command list, received FISes and a command
-    // table, then 128 KiB of data (ahci/src/lib.rs, `layout`).
-    ("ahci", 1 + 32),
-    // A page each for the admin queues and one I/O queue pair, one for
-    // a PRP list, then 128 KiB of data (nvme/src/lib.rs, `layout`).
-    ("nvme", 5 + 32),
-    // Two descriptor rings (a page each), 32 receive and 16 transmit
-    // buffers of 2048 bytes (e1000/src/lib.rs, `layout`).
-    ("e1000", 2 + (32 + 16) / 2),
-    // Five pages of the controller's own, four for each of 8 devices, up
-    // to 32 scratchpad pages, then a USB stick's: a page for its
-    // commands and statuses, 32 for its data (usb/src/xhci.rs, `layout`).
-    ("usb", 5 + 8 * 4 + 32 + 1 + 32),
-    // One small queue of events (two pages), and the events (one).
-    ("hid", 3),
-    // The screen's pixels, then the control queue and a command page
-    // (user/src/bin/gpu.rs): all a device may have, 2 MiB - 800x600.
-    ("gpu", abi::device::DMA_PAGES_MAX),
-];
-
 /// DMA memory for the device a handle names, as much as `driver` gets:
 /// the memory's handle, its physical address and its size. Kept by
 /// init, so that a restarted driver is given the same memory, and the
 /// device - which may still be writing it - never writes memory that
 /// went back to the system.
 fn device_dma(device: Handle, driver: &str) -> Option<(Handle, u64, u64)> {
-    let pages = DRIVER_DMA_PAGES.iter().find(|(name, _)| *name == driver)?.1;
+    // How much each driver's device gets is the device manager's table
+    // (the `devices` crate, K76), as which driver takes it is.
+    let pages = devices::dma_pages(driver)?;
     let (memory, physical) = taaj::device::dma(device, pages).ok()?;
     Some((memory, physical, pages * abi::PAGE_SIZE))
 }
@@ -438,6 +403,9 @@ fn main() -> i64 {
     // How the machine is switched off: its description and handles
     // (abi::power), for `power`.
     let mut power: Option<(PowerInfo, [Handle; 5], usize)> = None;
+    // How many devices of each kind have a driver so far: the first of
+    // each, as the device manager's table says (K76).
+    let mut taken = devices::Taken::new();
     loop {
         let mut message = [0u8; 64];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -450,48 +418,39 @@ fn main() -> i64 {
             used = true;
         } else if let Some(mut info) = message.strip_prefix(b"pci").and_then(PciDeviceInfo::from_bytes) {
             // Every PCI function comes here (K75), with its device handle:
-            // which ones get a driver is this table's choice, not the
-            // kernel's. The first of each kind wins.
-            let class = (info.class, info.subclass, info.interface);
-            // A virtio disk or card: a transitional one (the legacy ids,
-            // which also speaks the modern interface) or a modern-only
-            // one (K81); their drivers speak both.
-            let is_virtio = info.vendor_id == virtio::PCI_VENDOR;
-            let virtio_disk = is_virtio && matches!(info.device_id, virtio::PCI_DEVICE_BLOCK | virtio::modern::PCI_DEVICE_BLOCK);
-            let virtio_card = is_virtio && matches!(info.device_id, virtio::PCI_DEVICE_NETWORK | virtio::modern::PCI_DEVICE_NETWORK);
-            let driver = if virtio_disk && disk.is_none() {
-                Some(("blk", DiskOrCard::Disk))
-            } else if class == (ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) && disk.is_none() {
-                Some(("ahci", DiskOrCard::Disk))
-            } else if class == (nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) && disk.is_none() {
-                Some(("nvme", DiskOrCard::Disk))
-            } else if virtio_card && card.is_none() {
-                Some(("nic", DiskOrCard::Card))
-            } else if e1000::model(info.vendor_id, info.device_id).is_some() && card.is_none() {
-                Some(("e1000", DiskOrCard::Card))
-            } else if class == (usb::xhci::CLASS, usb::xhci::SUBCLASS, usb::xhci::INTERFACE) && usb_controller.is_none() {
-                Some(("usb", DiskOrCard::Usb))
-            } else if is_virtio && info.device_id == virtio::modern::PCI_DEVICE_GPU && gpu_device.is_none() {
-                Some(("gpu", DiskOrCard::Gpu))
-            } else {
-                None
+            // which ones get a driver is the device manager's table (K76,
+            // the `devices` crate), not the kernel's - nor, since K76,
+            // a chain of tests here. The first of each kind wins.
+            let pci = devices::Pci {
+                vendor: info.vendor_id,
+                device: info.device_id,
+                class: info.class,
+                subclass: info.subclass,
+                interface: info.interface,
             };
+            let driver = devices::for_pci(&pci).filter(|driver| taken.take(driver.kind).is_some()).map(|driver| (driver.name, driver.kind));
             match (driver, count) {
-                (Some((name, what)), 1) => match device_dma(handles[0], name) {
+                (Some((name, kind)), 1) => match device_dma(handles[0], name) {
                     Some((dma, physical, size)) => {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
-                        match what {
-                            DiskOrCard::Disk => disk = Some((Device::Pci(info), kept, 2)),
-                            DiskOrCard::Card => card = Some((Device::Pci(info), kept, 2)),
-                            DiskOrCard::Usb => usb_controller = Some((info, kept, 2)),
-                            DiskOrCard::Gpu => gpu_device = Some((info, kept, 2)),
+                        match kind {
+                            devices::Kind::Disk => disk = Some((Device::Pci(info), kept, 2)),
+                            devices::Kind::Card => card = Some((Device::Pci(info), kept, 2)),
+                            devices::Kind::Usb => usb_controller = Some((info, kept, 2)),
+                            devices::Kind::Gpu => gpu_device = Some((info, kept, 2)),
+                            // Inputs arrive in memory (AArch64), not on PCI.
+                            devices::Kind::Input => {}
                         }
                         used = true;
                     }
-                    None => println!("[init] no DMA memory for {name}'s device {:04x}:{:04x}", info.vendor_id, info.device_id),
+                    None => {
+                        taken.give_back(kind);
+                        println!("[init] no DMA memory for {name}'s device {:04x}:{:04x}", info.vendor_id, info.device_id)
+                    }
                 },
+                (Some((_, kind)), _) => taken.give_back(kind),
                 _ => {}
             }
         } else if (message, count) == (&b"log"[..], 1) {
@@ -513,29 +472,29 @@ fn main() -> i64 {
             // kinds this system has a driver for, of either interface -
             // legacy (version 1) or modern (2, K81) - the first of each
             // (up to INPUTS_MAX inputs).
-            let input_slot = inputs.iter().position(Option::is_none);
-            let driver = match (info.device, info.version) {
-                (virtio::mmio::DEVICE_BLOCK, 1 | 2) if disk.is_none() => Some("blk"),
-                (virtio::mmio::DEVICE_NETWORK, 1 | 2) if card.is_none() => Some("nic"),
-                (virtio::mmio::DEVICE_INPUT, 1 | 2) if input_slot.is_some() => Some("hid"),
-                _ => None,
-            };
+            let found = devices::for_mmio(info.device, info.version);
+            let slot = found.and_then(|driver| taken.take(driver.kind));
+            let driver = found.filter(|_| slot.is_some());
             match (driver, count) {
-                (Some(name), 1) => match device_dma(handles[0], name) {
+                (Some(driver), 1) => match device_dma(handles[0], driver.name) {
                     Some((dma, physical, size)) => {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
-                        match (name, input_slot) {
-                            ("blk", _) => disk = Some((Device::Mmio(info), kept, 2)),
-                            ("nic", _) => card = Some((Device::Mmio(info), kept, 2)),
-                            (_, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
+                        match (driver.kind, slot) {
+                            (devices::Kind::Disk, _) => disk = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Card, _) => card = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Input, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
                             _ => {}
                         }
                         used = true;
                     }
-                    None => println!("[init] no DMA memory for {name}'s device at {:#x}", info.registers),
+                    None => {
+                        taken.give_back(driver.kind);
+                        println!("[init] no DMA memory for {}'s device at {:#x}", driver.name, info.registers)
+                    }
                 },
+                (Some(driver), _) => taken.give_back(driver.kind),
                 _ if !matches!(info.version, 1 | 2) => println!(
                     "[init] no driver for the device at {:#x} (virtio kind {}): version {} of the interface, not known here",
                     info.registers, info.device, info.version

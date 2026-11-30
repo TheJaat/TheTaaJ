@@ -1196,6 +1196,7 @@ kernel64-test:
 	cd acpi && cargo test
 	cd e1000 && cargo test
 	cd usb && cargo test
+	cd devices && cargo test
 	cd net && cargo test
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited

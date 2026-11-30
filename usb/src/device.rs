@@ -52,7 +52,14 @@ pub struct Function {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attached {
     pub slot: u8,
+    /// The root port it is under: its own, or its hub's (K2).
     pub port: u8,
+    /// Its route string below that port: a nibble per hub, 0 on the
+    /// root port itself.
+    pub route: u32,
+    /// A hub: its number of ports, all powered. Its devices are
+    /// enumerated one by one with `attach_below`.
+    pub hub_ports: u8,
     pub speed: Speed,
     pub vendor: u16,
     pub product: u16,
@@ -87,7 +94,7 @@ pub fn attach<B: Bus>(controller: &mut Controller<B>, port: u8, storage_wanted: 
     let speed = if status.enabled { status.speed } else { controller.reset_port(port)? };
     controller.port_seen(port);
     let slot = controller.enable_slot()?;
-    match set_up(controller, slot, port, speed, storage_wanted) {
+    match set_up(controller, slot, (port, 0, None), speed, storage_wanted) {
         Ok(attached) => Ok(attached),
         Err(why) => {
             controller.disable_slot(slot);
@@ -96,8 +103,14 @@ pub fn attach<B: Bus>(controller: &mut Controller<B>, port: u8, storage_wanted: 
     }
 }
 
-fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, port: u8, speed: Speed, storage_wanted: bool) -> Result<Attached, &'static str> {
-    controller.address_device(slot, port, speed)?;
+/// Where a device is: its root port, its route below it, and the
+/// transaction translator it goes through (a low- or full-speed device
+/// behind a high-speed hub).
+type Place = (u8, u32, Option<(u8, u8)>);
+
+fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed: Speed, storage_wanted: bool) -> Result<Attached, &'static str> {
+    let (port, route, translator) = place;
+    controller.address_device_behind(slot, port, route, translator, speed)?;
 
     let read = |controller: &mut Controller<B>, kind: u8, length: u16| -> Result<usize, &'static str> {
         controller.control(slot, descriptor::get_descriptor(kind, length), &[]).map_err(|_| "the device would not give a descriptor")
@@ -124,6 +137,8 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, port: u8, speed: Spe
     let mut attached = Attached {
         slot,
         port,
+        route,
+        hub_ports: 0,
         speed,
         vendor: device.vendor,
         product: device.product,
@@ -132,6 +147,10 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, port: u8, speed: Spe
         storage: None,
         storage_problem: None,
     };
+    if device.class == descriptor::CLASS_HUB || attached.class == descriptor::CLASS_HUB {
+        attached.hub_ports = set_up_hub(controller, slot, config.value)?;
+        return Ok(attached);
+    }
     let wanted = boot_functions(&config);
     if wanted.iter().all(Option::is_none) {
         if let Some(interface) = storage_interface(&config) {
@@ -223,4 +242,87 @@ fn set_up_storage<B: Bus>(
         .map_err(|_| "the device would not take its configuration")?;
     let (out_dci, in_dci) = controller.configure_bulk(slot, out, inward)?;
     Storage::start(controller, slot, interface.number, (out_dci, out.0), (in_dci, inward.0))
+}
+
+/// A hub (K2, journal entry NNN): configured, the controller told it is
+/// one, and every port powered. Returns its number of ports. What is on
+/// them is enumerated by `attach_below`, a port at a time.
+fn set_up_hub<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8) -> Result<u8, &'static str> {
+    controller
+        .control(slot, descriptor::set_configuration(configuration), &[])
+        .map_err(|_| "the hub would not take its configuration")?;
+    let n = controller.control(slot, descriptor::get_hub_descriptor(9), &[]).map_err(|_| "the hub would not give its descriptor")?;
+    let (ports, power_on) = descriptor::hub(controller.control_data(n)).ok_or("the hub descriptor is not one")?;
+    let ports = ports.min(15);
+    controller.make_hub(slot, ports)?;
+    for port in 1..=ports {
+        controller
+            .control(slot, descriptor::hub_port_feature(true, port, descriptor::PORT_POWER), &[])
+            .map_err(|_| "the hub would not power a port")?;
+    }
+    // Power on to power good: the hub says, in 2 ms units; at least
+    // 100 ms more for a device to connect (USB 2.0, 7.1.7.3). Ticks are
+    // 10 ms.
+    controller.pause_for(u64::from(power_on) / 5 + 11);
+    Ok(ports)
+}
+
+/// The status of a hub's port: (status, what changed).
+fn hub_port_status<B: Bus>(controller: &mut Controller<B>, hub: u8, port: u8) -> Result<(u16, u16), &'static str> {
+    let n = controller.control(hub, descriptor::hub_port_status(port), &[]).map_err(|_| "the hub would not say how a port is")?;
+    let data = controller.control_data(n);
+    if data.len() < 4 {
+        return Err("the hub's port status is short");
+    }
+    Ok((u16::from_le_bytes([data[0], data[1]]), u16::from_le_bytes([data[2], data[3]])))
+}
+
+/// Enumerates the device on port `port` of `hub` (from 1): the port is
+/// reset through the hub, which enables it, then the device is set up as
+/// one on a root port is - with its route string, and through the hub's
+/// transaction translator if it is slower than a high-speed hub.
+pub fn attach_below<B: Bus>(controller: &mut Controller<B>, hub: &Attached, port: u8, storage_wanted: bool) -> Result<Attached, &'static str> {
+    let (status, _) = hub_port_status(controller, hub.slot, port)?;
+    if status & descriptor::PORT_CONNECTED == 0 {
+        return Err("nothing on the port");
+    }
+    let route = descriptor::route_below(hub.route, port).ok_or("hubs more than five deep")?;
+    let _ = controller.control(hub.slot, descriptor::hub_port_feature(false, port, descriptor::C_PORT_CONNECTION), &[]);
+    controller
+        .control(hub.slot, descriptor::hub_port_feature(true, port, descriptor::PORT_RESET), &[])
+        .map_err(|_| "the hub would not reset the port")?;
+    // A reset lasts 10 to 20 ms; it is over when the port is enabled
+    // and no longer in reset. At most half a second.
+    let mut status = 0;
+    for _ in 0..50 {
+        controller.pause_for(1);
+        status = hub_port_status(controller, hub.slot, port)?.0;
+        if status & descriptor::PORT_IN_RESET == 0 && status & descriptor::PORT_ENABLED != 0 {
+            break;
+        }
+    }
+    if status & descriptor::PORT_ENABLED == 0 {
+        return Err("the port did not enable after its reset");
+    }
+    let _ = controller.control(hub.slot, descriptor::hub_port_feature(false, port, descriptor::C_PORT_RESET), &[]);
+    // 10 ms for the device to recover from the reset (USB 2.0, 7.1.7.5).
+    controller.pause_for(2);
+    let speed = if status & descriptor::PORT_LOW_SPEED != 0 {
+        Speed::Low
+    } else if status & descriptor::PORT_HIGH_SPEED != 0 {
+        Speed::High
+    } else {
+        Speed::Full
+    };
+    // A slower device behind a high-speed hub goes through the hub's
+    // translator; behind a full-speed hub (QEMU's) it needs none.
+    let translator = (matches!(hub.speed, Speed::High) && matches!(speed, Speed::Low | Speed::Full)).then_some((hub.slot, port));
+    let slot = controller.enable_slot()?;
+    match set_up(controller, slot, (hub.port, route, translator), speed, storage_wanted) {
+        Ok(attached) => Ok(attached),
+        Err(why) => {
+            controller.disable_slot(slot);
+            Err(why)
+        }
+    }
 }

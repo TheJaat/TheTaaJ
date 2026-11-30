@@ -57,6 +57,19 @@ pub struct Device {
     pub requests: Vec<Setup>,
     /// A USB stick's insides.
     pub disk: Option<Disk>,
+    /// A hub (K2): what is on each of its ports, and each port's state.
+    pub hub: Vec<HubPort>,
+}
+
+/// One port of a simulated hub.
+#[derive(Clone, Copy, Default)]
+pub struct HubPort {
+    pub device: Option<usize>,
+    pub powered: bool,
+    pub enabled: bool,
+    pub resets: u32,
+    /// A reset never enables it: a broken port, or device.
+    pub stuck: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -205,6 +218,17 @@ impl Sim {
 
     /// Plugs `device` into port `port` (from 1). If the controller runs,
     /// it says so with an event.
+    /// Plugs `device` into port `port` (from 1) of the hub that is
+    /// device `hub` (K2). The hub's status-change endpoint is not
+    /// simulated: a driver sees it when it enumerates the hub.
+    pub fn plug_below(&self, hub: usize, port: u8, device: Device) -> usize {
+        let mut s = self.0.borrow_mut();
+        s.devices.push(device);
+        let index = s.devices.len() - 1;
+        s.devices[hub].hub[usize::from(port) - 1].device = Some(index);
+        index
+    }
+
     pub fn plug(&self, port: u8, device: Device) -> usize {
         let mut s = self.0.borrow_mut();
         s.devices.push(device);
@@ -418,7 +442,33 @@ impl State {
                 let port = (s1 >> 16) as u8;
                 let p = self.ports[usize::from(port) - 1];
                 assert!(p.enabled, "Address Device for a port that is not enabled");
-                let device = p.device.expect("a device on the port");
+                let mut device = p.device.expect("a device on the port");
+                // Down the route string, a hub port a tier (K2): each
+                // must be a hub's, powered and enabled by a reset.
+                let mut route = s0 & 0xF_FFFF;
+                let mut last_hub = None;
+                while route & 0xF != 0 {
+                    let below = (route & 0xF) as usize;
+                    last_hub = Some((device, below));
+                    let hub = &self.devices[device];
+                    assert!(!hub.hub.is_empty(), "a route through a device that is not a hub");
+                    let hp = hub.hub[below - 1];
+                    assert!(hp.powered && hp.enabled, "Address Device behind a hub port not powered and reset");
+                    device = hp.device.expect("a device on the hub's port");
+                    route >>= 4;
+                }
+                // Low or full speed behind a high-speed hub: through its
+                // transaction translator, named in dword 2 (xHCI 6.2.2).
+                if let Some((hub, port)) = last_hub {
+                    let s2 = self.word(ctx + 8);
+                    let slow = matches!(self.devices[device].speed, 1 | 2);
+                    if self.devices[hub].speed == 3 && slow {
+                        assert!(s2 & 0xFF != 0, "a slow device behind a high-speed hub without its translator");
+                        assert_eq!((s2 >> 8) & 0xFF, port as u32, "the translator's port");
+                    } else {
+                        assert_eq!(s2 & 0xFFFF, 0, "a translator where none is needed");
+                    }
+                }
                 assert_eq!((s0 >> 20) & 0xF, u32::from(self.devices[device].speed), "the slot context's speed");
                 assert!(s0 >> 27 >= 1, "the slot context's context entries");
                 let ep0 = self.input(parameter, 2);
@@ -445,6 +495,12 @@ impl State {
                 assert!(self.devices[device].configured.is_some(), "endpoints configured before SET_CONFIGURATION");
                 let add = self.word(parameter + 4);
                 assert!(add & 1 == 1, "Configure Endpoint without the slot context");
+                if !self.devices[device].hub.is_empty() {
+                    let s1 = self.word(self.input(parameter, 1) + 4);
+                    let s0 = self.word(self.input(parameter, 1));
+                    assert!(s0 & 1 << 26 != 0, "a hub's slot context says Hub");
+                    assert_eq!((s1 >> 24) as usize, self.devices[device].hub.len(), "a hub's slot context gives its ports");
+                }
                 let entries = self.word(self.input(parameter, 1)) >> 27;
                 for dci in 2..32u8 {
                     if add & (1 << dci) == 0 {
@@ -608,6 +664,40 @@ impl State {
             (0x21, 0xFF) => {
                 d.disk.as_mut()?.reset();
                 Some(Vec::new())
+            }
+            // A hub's (K2): its descriptor, its ports' features, status.
+            (0xA0, 6) if !d.hub.is_empty() && setup.value >> 8 == 0x29 => {
+                Some(std::vec![9, 0x29, d.hub.len() as u8, 0, 0, 1, 0, 0, 0xFF])
+            }
+            (0x23, 3 | 1) if !d.hub.is_empty() => {
+                assert!(d.configured.is_some(), "a hub's port touched before SET_CONFIGURATION");
+                let port = d.hub.get_mut(usize::from(setup.index).checked_sub(1)?)?;
+                match (setup.request, setup.value) {
+                    (3, 8) => port.powered = true,
+                    (3, 4) => {
+                        assert!(port.powered, "a reset of a hub port without power");
+                        port.resets += 1;
+                        port.enabled = port.device.is_some() && !port.stuck;
+                    }
+                    (1, 16 | 20) => {}
+                    other => panic!("a hub port feature the simulator does not know: {other:?}"),
+                }
+                Some(Vec::new())
+            }
+            (0xA3, 0) if !d.hub.is_empty() => {
+                let port = *d.hub.get(usize::from(setup.index).checked_sub(1)?)?;
+                let speed = port.device.map_or(0, |n| self.devices[n].speed);
+                let mut status = u16::from(port.device.is_some() && port.powered)
+                    | u16::from(port.enabled) << 1
+                    | u16::from(port.powered) << 8;
+                status |= match speed {
+                    2 => 1 << 9,
+                    3 => 1 << 10,
+                    _ => 0,
+                };
+                let mut answer = status.to_le_bytes().to_vec();
+                answer.extend_from_slice(&[0, 0]);
+                Some(answer)
             }
             _ => None,
         }
@@ -1130,6 +1220,19 @@ pub mod make {
             descriptor: device(64, 0x46F4, 0x0001),
             config: c,
             disk: Some(super::Disk::new(sectors)),
+            ..super::Device::default()
+        }
+    }
+
+    /// A full-speed hub of `ports` ports, as QEMU's usb-hub is.
+    pub fn hub(ports: usize) -> super::Device {
+        let mut d = device(8, 0x0409, 0x55AA);
+        d[4] = 9; // the device's class: a hub
+        super::Device {
+            speed: 1,
+            descriptor: d,
+            config: config(1, &[(9, 0, 0, Some((0x81, 1)))]),
+            hub: std::vec![super::HubPort::default(); ports],
             ..super::Device::default()
         }
     }

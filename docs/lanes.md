@@ -42,7 +42,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - E6-E8, J50, J97, which come later or wait for the user.
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
-- K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): for the `devices` lane to take into its table.
+- K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry NNN).
 
 ## Across lanes
 
@@ -220,7 +220,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 | Item | Wave | Note |
 |---|---|---|
-| K76 | 1 | The device manager |
+| K76 | 1 | The device manager (its table: branch `devices-manager`) |
 | K1 | real PC | R7: boot from a USB stick |
 | K7 | real PC | x2APIC |
 | K3 | real PC | A day on the real PC |
@@ -228,7 +228,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K10 | 2 | A queue per disk; `taajfs`' J78 waits for it |
 | K8 | 2 | NVMe |
 | K9 | 2 | AHCI |
-| K2 | 2 | USB hubs (with K78) |
+| K2 | 2 | USB hubs (with K78): branch `devices-manager` |
 | K78 | 2 | USB as a bus |
 | K5 | 2 | Intel I219 |
 | K6 | 2 | Realtek |

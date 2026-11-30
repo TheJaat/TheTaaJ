@@ -143,6 +143,23 @@ impl Driver {
     }
 }
 
+/// Where a device is, for the log: its root port, then the hub port at
+/// each tier below it - "13" on the root port, "13.2" behind a hub.
+#[derive(Clone, Copy)]
+struct Place(u8, u32);
+
+impl core::fmt::Display for Place {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "{}", self.0)?;
+        let mut route = self.1;
+        while route & 0xF != 0 {
+            write!(f, ".{}", route & 0xF)?;
+            route >>= 4;
+        }
+        Ok(())
+    }
+}
+
 /// A name as INQUIRY gives it: ASCII, padded with spaces.
 fn trimmed(name: &[u8]) -> &str {
     let name = core::str::from_utf8(name).unwrap_or("?");
@@ -176,7 +193,29 @@ impl Driver {
                 return;
             }
         };
+        self.adopt(attached);
+    }
+
+    /// Says what an enumerated device is, and keeps it if it is driven.
+    /// A hub is kept, and each device on its ports enumerated and
+    /// adopted in turn (K2, journal entry NNN).
+    fn adopt(&mut self, attached: Attached) {
+        let port = Place(attached.port, attached.route);
         let (vendor, product, speed) = (attached.vendor, attached.product, attached.speed.name());
+        if attached.hub_ports > 0 {
+            println!("[usb] port {port}: a hub ({vendor:04x}:{product:04x}, {speed}), {} ports", attached.hub_ports);
+            let slot = usize::from(attached.slot) - 1;
+            self.devices[slot] =
+                Some(InUse { attached, keyboard: BootKeyboard::new(), decoder: Decoder::new(), repeat: Repeat::new(), errors: 0 });
+            for below in 1..=attached.hub_ports {
+                match device::attach_below(&mut self.controller, &attached, below, self.disk.is_none()) {
+                    Ok(child) => self.adopt(child),
+                    Err("nothing on the port") => {}
+                    Err(why) => println!("[usb] port {}: {why}", Place(attached.port, descriptor::route_below(attached.route, below).unwrap_or(0))),
+                }
+            }
+            return;
+        }
         if let Some(storage) = attached.storage {
             println!(
                 "[usb] port {port}: disk \"{} {}\" ({vendor:04x}:{product:04x}, {speed}), {} sectors ({} MiB){} ready",
@@ -197,7 +236,9 @@ impl Driver {
                 ),
             }
             self.controller.disable_slot(attached.slot);
-            self.set_not_driven(port, true);
+            if attached.route == 0 {
+                self.set_not_driven(attached.port, true);
+            }
             return;
         }
         for function in attached.functions.iter().flatten() {
@@ -212,18 +253,19 @@ impl Driver {
             Some(InUse { attached, keyboard: BootKeyboard::new(), decoder: Decoder::new(), repeat: Repeat::new(), errors: 0 });
     }
 
-    /// The device on `port` is gone.
+    /// The device on root port `port` is gone - and, if it was a hub,
+    /// every device behind it (K2).
     fn detach(&mut self, port: u8) {
-        let Some(slot) = self.devices.iter().flatten().find(|d| d.attached.port == port).map(|d| d.attached.slot) else {
-            return;
-        };
-        self.devices[usize::from(slot) - 1] = None;
-        self.controller.disable_slot(slot);
-        if self.disk == Some(slot) {
-            self.disk = None;
-            println!("[usb] port {port}: unplugged - the disk is gone");
-        } else {
-            println!("[usb] port {port}: unplugged");
+        while let Some((slot, route)) = self.devices.iter().flatten().find(|d| d.attached.port == port).map(|d| (d.attached.slot, d.attached.route)) {
+            self.devices[usize::from(slot) - 1] = None;
+            self.controller.disable_slot(slot);
+            let place = Place(port, route);
+            if self.disk == Some(slot) {
+                self.disk = None;
+                println!("[usb] port {place}: unplugged - the disk is gone");
+            } else {
+                println!("[usb] port {place}: unplugged");
+            }
         }
     }
 
