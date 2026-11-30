@@ -190,7 +190,11 @@ Also in that run, and not this item's: `ipcbench64-test`'s x86 2-CPU boot panick
   - Each program loads all eleven fonts from `/fonts`, once each.
   - Every row of the terminal (7) and of the editor (6; its first has the cursor) is found on QEMU's picture of the screen, pixel for pixel, as `gui/examples/rows.rs` draws it on the host.
   - In the editor, Right twice on हिन्दी क्षत्रिय and an `x`: on the disk the `x` is after the whole word.
-- RESULTS
+- **`make test64`, under the lock (2026-11-30):**
+  - first run: 10 parts failed - bugs 11-14, and `ipcbench64-test` (a loaded host) and `gdb64-test` (a flake);
+  - second run: 7 - bug 15 and `gdb64-test`;
+  - `make test64-again` on those 7: all passed. Then `languages64-test` and `aarch64-languages-test` again: passed, no wait given up.
+- **`make coverage`:** every crate at or above its floor (`ttf` 92.1%, `gui` 95.3%, `script` 85.4%).
 
 ## What is still missing
 
