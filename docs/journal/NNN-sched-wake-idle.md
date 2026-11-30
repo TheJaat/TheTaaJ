@@ -25,7 +25,15 @@ Since K24 a CPU's timer is one-shot, but every CPU still set it for its next 10 
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (KVM for the PC boots):
+
+| Test | Result |
+|---|---|
+| `smp64-test`, `boot64-test` | passed (`[selftest] idle CPUs: at most 2 timer interrupts each in 50 ticks (K72)`) |
+| `schedbench64-test` | passed (1, 2 and 4 CPUs) |
+| `aarch64-test` | failed at first, on `sched-cpus`' bug 2 (that entry). All passed with its fix under this branch |
+
+A full `make test64` has not been run on this branch.
 
 ## What is still missing
 
