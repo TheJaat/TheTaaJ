@@ -53,6 +53,7 @@ const RESTORE: u8 = 9;
 const RESIZE: u8 = 10;
 const MENU: u8 = 11;
 const LAUNCH: u8 = 12;
+const KEY_MODE: u8 = 13;
 
 /// From the window server to the window manager.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,6 +110,32 @@ pub enum Shortcut {
     Choose(u8),
     /// The menu closed (Escape, while it is open).
     Dismiss,
+    /// The window with the focus moved by keys (Alt+F7), or resized
+    /// (Alt+F8): the arrows then move it or change its size, a step at a
+    /// time; Enter ends it there, Escape puts it back as it was.
+    KeyMove,
+    KeyResize,
+    /// An arrow while moving or resizing by keys: (-1, 0) is left.
+    Step(i8, i8),
+    /// Enter (true: done) or Escape (false: put back).
+    EndKeys(bool),
+}
+
+/// How far an arrow moves a window, or changes its size (K127).
+pub const KEY_STEP: i32 = 16;
+
+/// Moving or resizing a window by keys: which, how, and where it was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct KeyMode {
+    id: Id,
+    resizing: bool,
+    /// Its frame's corner and content's size when it began.
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    /// The size asked for so far, while resizing.
+    to: (u32, u32),
 }
 
 /// From the window manager to the window server.
@@ -140,6 +167,9 @@ pub enum Decision {
     Menu { open: bool },
     /// The menu's entry `entry` was chosen: start that program (K119).
     Launch { entry: u8 },
+    /// Moving or resizing by keys began, or ended (K127): while it is
+    /// on, the server gives the manager the arrows, Enter and Escape.
+    KeyMode { on: bool },
 }
 
 /// The window manager's mind: its `Desktop`, and what each report from
@@ -147,12 +177,13 @@ pub enum Decision {
 /// channels.
 pub struct Manager {
     desktop: Desktop,
+    keys: Option<KeyMode>,
 }
 
 impl Manager {
     /// A manager that knows no screen yet: it waits for `Reset`.
     pub fn new() -> Manager {
-        Manager { desktop: Desktop::new(0, 0) }
+        Manager { desktop: Desktop::new(0, 0), keys: None }
     }
 
     /// Its copy of the screen.
@@ -321,6 +352,60 @@ impl Manager {
                     decisions.push(Decision::Menu { open: false });
                 }
             }
+            Shortcut::KeyMove | Shortcut::KeyResize => {
+                let Some(window) = focus.and_then(|id| self.desktop.window(id)).filter(|w| !w.minimised).copied() else { return };
+                if self.keys.is_some() {
+                    return;
+                }
+                let frame = window.frame();
+                let size = (window.content.width, window.content.height);
+                self.keys = Some(KeyMode { id: window.id, resizing: shortcut == Shortcut::KeyResize, x: frame.x, y: frame.y, width: size.0, height: size.1, to: size });
+                decisions.push(Decision::KeyMode { on: true });
+            }
+            Shortcut::Step(dx, dy) => {
+                let Some(mode) = self.keys.as_mut() else { return };
+                let Some(window) = self.desktop.window(mode.id).copied() else {
+                    self.keys = None;
+                    decisions.push(Decision::KeyMode { on: false });
+                    return;
+                };
+                let (dx, dy) = (i32::from(dx) * KEY_STEP, i32::from(dy) * KEY_STEP);
+                if mode.resizing {
+                    // Asked for at the end; the size kept to what a grip
+                    // could ask for.
+                    let room = self.desktop.screen();
+                    let grow = |from: u32, by: i32, least: u32, most: u32| (i64::from(from) + i64::from(by)).clamp(i64::from(least), i64::from(most.max(least))) as u32;
+                    mode.to = (grow(mode.to.0, dx, crate::desktop::MIN_WIDTH, room.width - 2), grow(mode.to.1, dy, crate::desktop::MIN_HEIGHT, room.height));
+                } else {
+                    let frame = window.frame();
+                    self.desktop.place(mode.id, frame.x + dx, frame.y + dy);
+                    if let Some(moved) = self.desktop.window(mode.id) {
+                        let frame = moved.frame();
+                        decisions.push(Decision::Place { id: mode.id, x: frame.x, y: frame.y });
+                    }
+                }
+            }
+            Shortcut::EndKeys(done) => {
+                let Some(mode) = self.keys.take() else { return };
+                decisions.push(Decision::KeyMode { on: false });
+                if self.desktop.window(mode.id).is_none() {
+                    return;
+                }
+                match (done, mode.resizing) {
+                    (true, true) if mode.to != (mode.width, mode.height) => decisions.push(Decision::Resize { id: mode.id, width: mode.to.0, height: mode.to.1 }),
+                    (true, false) => {
+                        if let Some(frame) = self.desktop.window(mode.id).map(|w| w.frame()) {
+                            decisions.push(Decision::Moved { id: mode.id, x: frame.x, y: frame.y });
+                        }
+                    }
+                    // Escape: put back where it was.
+                    (false, false) => {
+                        self.desktop.place(mode.id, mode.x, mode.y);
+                        decisions.push(Decision::Place { id: mode.id, x: mode.x, y: mode.y });
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -411,6 +496,11 @@ impl Report {
                     Shortcut::Menu => (5, 0),
                     Shortcut::Choose(n) => (6, n),
                     Shortcut::Dismiss => (7, 0),
+                    Shortcut::KeyMove => (8, 0),
+                    Shortcut::KeyResize => (9, 0),
+                    // Each way's step, -1, 0 or 1, kept in two bits.
+                    Shortcut::Step(dx, dy) => (10, ((dx + 1) as u8) | (((dy + 1) as u8) << 2)),
+                    Shortcut::EndKeys(done) => (11, u8::from(done)),
                 };
                 writer.byte(SHORTCUT).byte(kind).byte(n)
             }
@@ -451,6 +541,10 @@ impl Report {
                     (5, 0) => Shortcut::Menu,
                     (6, n) => Shortcut::Choose(n),
                     (7, 0) => Shortcut::Dismiss,
+                    (8, 0) => Shortcut::KeyMove,
+                    (9, 0) => Shortcut::KeyResize,
+                    (10, n) if n & 3 <= 2 && (n >> 2) <= 2 => Shortcut::Step((n & 3) as i8 - 1, (n >> 2) as i8 - 1),
+                    (11, n @ 0..=1) => Shortcut::EndKeys(n == 1),
                     _ => return None,
                 })
             }
@@ -478,6 +572,7 @@ impl Decision {
             Decision::Resize { id, width, height } => writer.byte(RESIZE).u32(id).u32(width).u32(height),
             Decision::Menu { open } => writer.byte(MENU).byte(u8::from(open)),
             Decision::Launch { entry } => writer.byte(LAUNCH).byte(entry),
+            Decision::KeyMode { on } => writer.byte(KEY_MODE).byte(u8::from(on)),
         };
         writer.length
     }
@@ -501,6 +596,11 @@ impl Decision {
                 _ => return None,
             },
             LAUNCH => Decision::Launch { entry: reader.byte()? },
+            KEY_MODE => match reader.byte()? {
+                0 => Decision::KeyMode { on: false },
+                1 => Decision::KeyMode { on: true },
+                _ => return None,
+            },
             _ => return None,
         };
         reader.end(decision)
@@ -775,8 +875,79 @@ mod tests {
 
     #[test]
     fn broken_shortcuts_and_menus_are_refused() {
-        assert_eq!(Report::decode(&[SHORTCUT, 9, 0]), None);
+        assert_eq!(Report::decode(&[SHORTCUT, 12, 0]), None);
         assert_eq!(Report::decode(&[SHORTCUT, 1, 4]), None, "Cycle takes no number");
         assert_eq!(Decision::decode(&[MENU, 2]), None);
+    }
+
+    // ---- K127: moving and resizing by keys -------------------------------
+
+    #[test]
+    fn a_window_is_moved_by_keys_and_put_back_by_escape() {
+        let mut manager = terminal_and_counter();
+        // counter (2) has the focus, its frame at (200, 150).
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::KeyMove)), vec![Decision::KeyMode { on: true }]);
+        assert!(manager.report(Report::Shortcut(Shortcut::KeyResize)).is_empty(), "one at a time");
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Step(1, 0))), vec![Decision::Place { id: 2, x: 216, y: 150 }]);
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::Step(0, -1))), vec![Decision::Place { id: 2, x: 216, y: 134 }]);
+        assert_eq!(
+            manager.report(Report::Shortcut(Shortcut::EndKeys(true))),
+            vec![Decision::KeyMode { on: false }, Decision::Moved { id: 2, x: 216, y: 134 }]
+        );
+        // Again, and Escape: back where it began.
+        manager.report(Report::Shortcut(Shortcut::KeyMove));
+        manager.report(Report::Shortcut(Shortcut::Step(-1, 1)));
+        assert_eq!(
+            manager.report(Report::Shortcut(Shortcut::EndKeys(false))),
+            vec![Decision::KeyMode { on: false }, Decision::Place { id: 2, x: 216, y: 134 }]
+        );
+        // Not moving: arrows and ends are nothing.
+        assert!(manager.report(Report::Shortcut(Shortcut::Step(1, 1))).is_empty());
+        assert!(manager.report(Report::Shortcut(Shortcut::EndKeys(true))).is_empty());
+    }
+
+    #[test]
+    fn a_window_is_resized_by_keys_asked_for_at_the_end() {
+        let mut manager = terminal_and_counter();
+        manager.report(Report::Shortcut(Shortcut::KeyResize));
+        assert!(manager.report(Report::Shortcut(Shortcut::Step(1, 1))).is_empty(), "nothing asked yet");
+        manager.report(Report::Shortcut(Shortcut::Step(1, 0)));
+        assert_eq!(
+            manager.report(Report::Shortcut(Shortcut::EndKeys(true))),
+            vec![Decision::KeyMode { on: false }, Decision::Resize { id: 2, width: 272, height: 126 }]
+        );
+        // Smaller than the least: kept to it. Escape: nothing asked.
+        manager.report(Report::Shortcut(Shortcut::KeyResize));
+        for _ in 0..30 {
+            manager.report(Report::Shortcut(Shortcut::Step(-1, -1)));
+        }
+        assert_eq!(
+            manager.report(Report::Shortcut(Shortcut::EndKeys(true))),
+            vec![Decision::KeyMode { on: false }, Decision::Resize { id: 2, width: 64, height: 32 }]
+        );
+        manager.report(Report::Shortcut(Shortcut::KeyResize));
+        manager.report(Report::Shortcut(Shortcut::Step(1, 0)));
+        assert_eq!(manager.report(Report::Shortcut(Shortcut::EndKeys(false))), vec![Decision::KeyMode { on: false }]);
+        // The window closed while moving: the mode ends at the next key.
+        manager.report(Report::Shortcut(Shortcut::KeyMove));
+        manager.report(Report::Closed { id: 2 });
+        let after = manager.report(Report::Shortcut(Shortcut::Step(1, 0)));
+        assert_eq!(after, vec![Decision::KeyMode { on: false }]);
+        // No window with the focus: nothing begins.
+        let mut empty = screen();
+        assert!(empty.report(Report::Shortcut(Shortcut::KeyMove)).is_empty());
+    }
+
+    #[test]
+    fn the_key_steps_travel_as_bytes() {
+        for shortcut in [Shortcut::KeyMove, Shortcut::KeyResize, Shortcut::Step(-1, 1), Shortcut::Step(1, -1), Shortcut::Step(0, 0), Shortcut::EndKeys(true), Shortcut::EndKeys(false)] {
+            assert_eq!(report_again(Report::Shortcut(shortcut)), Some(Report::Shortcut(shortcut)));
+        }
+        assert_eq!(Report::decode(&[SHORTCUT, 10, 3]), None, "a step of 2");
+        assert_eq!(Report::decode(&[SHORTCUT, 11, 2]), None);
+        for decision in [Decision::KeyMode { on: true }, Decision::KeyMode { on: false }] {
+            assert_eq!(decision_again(decision), Some(decision));
+        }
+        assert_eq!(Decision::decode(&[KEY_MODE, 2]), None);
     }
 }

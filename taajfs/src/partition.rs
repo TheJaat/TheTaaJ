@@ -17,14 +17,248 @@
 //!   bytes 510, 511: 0x55 0xAA, "this is a boot record"
 //! ```
 //!
-//! (GPT, the newer partition table, starts with an MBR too: one entry
-//! of type 0xEE covering the disk. Such a disk has no 0x7F entry here.)
+//! A disk partitioned with a GUID partition table (GPT, K11), as a PC's
+//! own disk is today, starts with an MBR too - a "protective" one, one
+//! entry of type 0xEE covering the disk, so that tools which know only
+//! MBRs see it full. The table itself is in sector 1, and a copy at the
+//! disk's last sector:
+//!
+//! ```text
+//!   the header (92 bytes): "EFI PART", the revision, its own size, its
+//!     CRC32 (computed with that field zero), where it is and where the
+//!     other copy is, the sectors partitions may use, the disk's GUID,
+//!     where its entries are, how many and how big, and their CRC32
+//!   each entry (128 bytes): the partition's type GUID, its own GUID,
+//!     its first and last sector (the last included), attributes, and a
+//!     name in UTF-16
+//! ```
+//!
+//! TaajFS's type is a GUID of its own (`TAAJFS_GUID`), made at random,
+//! as each system names its own. The table is believed only when both
+//! CRCs say it is whole; a damaged primary is passed over for the copy,
+//! as the UEFI specification says.
 
 /// The MBR partition type TaajFS volumes are given.
 pub const TAAJFS_TYPE: u8 = 0x7F;
 
 /// Bytes in a sector, as the MBR counts them.
 pub const SECTOR: usize = 512;
+
+/// TaajFS's partition type in a GUID partition table:
+/// 63269D6B-DB35-4854-9CD8-787AF848B87B (a random, version-4 GUID made
+/// for it), as it is stored: the first three fields little-endian.
+pub const TAAJFS_GUID: [u8; 16] = [
+    0x6b, 0x9d, 0x26, 0x63, 0x35, 0xdb, 0x54, 0x48, 0x9c, 0xd8, 0x78, 0x7a, 0xf8, 0x48, 0xb8, 0x7b,
+];
+/// The same, as tools write it (sgdisk's `-t 1:...`).
+pub const TAAJFS_GUID_TEXT: &str = "63269D6B-DB35-4854-9CD8-787AF848B87B";
+
+/// The MBR type of a GPT disk's one protective entry.
+pub const PROTECTIVE_TYPE: u8 = 0xEE;
+
+/// Where `make` and tfstool put a TaajFS partition on a GPT disk they
+/// make: 1 MiB in, as partitioning tools align them.
+pub const GPT_FIRST: u64 = 2048;
+
+/// The entries a table has room for (the size every tool uses), and
+/// the sectors they take: 128 of 128 bytes, 32 sectors.
+const GPT_ENTRIES: u32 = 128;
+const GPT_ENTRY_SIZE: u32 = 128;
+const GPT_ENTRY_SECTORS: u64 = (GPT_ENTRIES * GPT_ENTRY_SIZE) as u64 / SECTOR as u64;
+
+/// The most a table read from a disk may say its entries take: what a
+/// disk claims is not believed past this (4 MiB of entries is 32768 of
+/// them, far more than any tool makes).
+const GPT_ENTRIES_MAX_BYTES: u64 = 4 << 20;
+
+/// The CRC32 every GPT field is checked with (IEEE 802.3, reflected,
+/// as zlib's): `crc32_update(0xFFFF_FFFF, ...)`, then inverted.
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    crc
+}
+
+/// The CRC32 of `bytes`.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFF, bytes)
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from(u32_at(bytes, at)) | u64::from(u32_at(bytes, at + 4)) << 32
+}
+
+/// Where on a disk of `disk_sectors` sectors the TaajFS volume is, read
+/// through `read` (a sector's number and room for it; false if it could
+/// not be read): (first sector, sector count) of the partition holding
+/// it - an MBR partition of type 0x7F, or a GPT partition of type
+/// TAAJFS_GUID - or None, and then the volume is the whole disk.
+pub fn find_volume(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
+    let mut sector0 = [0u8; SECTOR];
+    if !read(0, &mut sector0) {
+        return None;
+    }
+    if let Some(found) = find_taajfs(&sector0, disk_sectors) {
+        return Some(found);
+    }
+    // A GPT disk says so in its MBR: an entry of type 0xEE.
+    let protective = sector0[510] == 0x55 && sector0[511] == 0xAA && (0..4).any(|n| sector0[446 + 16 * n + 4] == PROTECTIVE_TYPE);
+    if !protective || disk_sectors < 3 {
+        return None;
+    }
+    // The primary table, or - if it is damaged - the copy at the end.
+    match gpt_at(1, disk_sectors, read) {
+        Some(found) => found,
+        None => gpt_at(disk_sectors - 1, disk_sectors, read).flatten(),
+    }
+}
+
+/// The GPT whose header is in sector `lba`: None if it is not a whole,
+/// consistent table; Some(the TaajFS partition it lists, if any).
+fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<Option<(u64, u64)>> {
+    let mut header = [0u8; SECTOR];
+    if !read(lba, &mut header) || &header[..8] != b"EFI PART" {
+        return None;
+    }
+    let size = u32_at(&header, 12) as usize;
+    if !(92..=SECTOR).contains(&size) {
+        return None;
+    }
+    let stored = u32_at(&header, 16);
+    let mut copy = header;
+    copy[16..20].fill(0);
+    if crc32(&copy[..size]) != stored || u64_at(&header, 24) != lba {
+        return None;
+    }
+    let (first_usable, last_usable) = (u64_at(&header, 40), u64_at(&header, 48));
+    let entries_lba = u64_at(&header, 72);
+    let (count, entry_size) = (u64::from(u32_at(&header, 80)), u64::from(u32_at(&header, 84)));
+    let entries_crc = u32_at(&header, 88);
+    let bytes = count.checked_mul(entry_size)?;
+    if first_usable > last_usable
+        || last_usable >= disk_sectors
+        || entry_size < 128
+        || entry_size % 8 != 0
+        || bytes == 0
+        || bytes > GPT_ENTRIES_MAX_BYTES
+        || entries_lba < 2
+    {
+        return None;
+    }
+    let sectors = bytes.div_ceil(SECTOR as u64);
+    if entries_lba.checked_add(sectors)? > disk_sectors {
+        return None;
+    }
+    // The entries, a sector at a time: their CRC over exactly `bytes`,
+    // and the first of TaajFS's type that lies where partitions may.
+    let mut crc = 0xFFFF_FFFF;
+    let mut found = None;
+    let mut entry = [0u8; 512];
+    let mut filled = 0usize;
+    let mut sector = [0u8; SECTOR];
+    for n in 0..sectors {
+        if !read(entries_lba + n, &mut sector) {
+            return None;
+        }
+        let take = (bytes - n * SECTOR as u64).min(SECTOR as u64) as usize;
+        crc = crc32_update(crc, &sector[..take]);
+        // Entries may be bigger than a sector's share: gather each one.
+        for &byte in &sector[..take] {
+            if filled < entry.len() {
+                entry[filled] = byte;
+            }
+            filled += 1;
+            if filled as u64 == entry_size {
+                if found.is_none() && entry[..16] == TAAJFS_GUID {
+                    let (first, last) = (u64_at(&entry, 32), u64_at(&entry, 40));
+                    if first >= first_usable && first <= last && last <= last_usable {
+                        found = Some((first, last - first + 1));
+                    }
+                }
+                filled = 0;
+            }
+        }
+    }
+    (!crc == entries_crc).then_some(found)
+}
+
+/// The sectors that make a disk of `disk_sectors` sectors a GPT disk with
+/// one TaajFS partition, from `first` for `count` sectors: the protective
+/// MBR, both headers and both copies of the entries - everything but the
+/// partition's own contents. `disk` and `partition` are their GUIDs.
+/// None if the partition does not fit between the two tables.
+pub fn gpt_sectors(disk_sectors: u64, first: u64, count: u64, disk: [u8; 16], partition: [u8; 16]) -> Option<alloc::vec::Vec<(u64, [u8; SECTOR])>> {
+    let first_usable = 2 + GPT_ENTRY_SECTORS;
+    let last_usable = disk_sectors.checked_sub(2 + GPT_ENTRY_SECTORS)?;
+    let last = first.checked_add(count)?.checked_sub(1)?;
+    if count == 0 || first < first_usable || last > last_usable {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::new();
+
+    // The protective MBR: one entry, type 0xEE, from sector 1 to the end
+    // (or as far as 32 bits reach), its CHS fields as the spec gives.
+    let mut mbr = [0u8; SECTOR];
+    let entry = &mut mbr[446..462];
+    entry[1..4].copy_from_slice(&[0x00, 0x02, 0x00]);
+    entry[4] = PROTECTIVE_TYPE;
+    entry[5..8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+    entry[8..12].copy_from_slice(&1u32.to_le_bytes());
+    entry[12..16].copy_from_slice(&u32::try_from(disk_sectors - 1).unwrap_or(u32::MAX).to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    out.push((0, mbr));
+
+    // The entries: TaajFS's, then 127 empty ones.
+    let mut entries = alloc::vec![0u8; (GPT_ENTRIES * GPT_ENTRY_SIZE) as usize];
+    entries[..16].copy_from_slice(&TAAJFS_GUID);
+    entries[16..32].copy_from_slice(&partition);
+    entries[32..40].copy_from_slice(&first.to_le_bytes());
+    entries[40..48].copy_from_slice(&last.to_le_bytes());
+    for (n, unit) in "TaajFS".encode_utf16().enumerate() {
+        entries[56 + 2 * n..58 + 2 * n].copy_from_slice(&unit.to_le_bytes());
+    }
+    let entries_crc = crc32(&entries);
+
+    // The two headers: each says where it is and where the other is.
+    let header = |mine: u64, other: u64, entries_lba: u64| {
+        let mut h = [0u8; SECTOR];
+        h[..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&mine.to_le_bytes());
+        h[32..40].copy_from_slice(&other.to_le_bytes());
+        h[40..48].copy_from_slice(&first_usable.to_le_bytes());
+        h[48..56].copy_from_slice(&last_usable.to_le_bytes());
+        h[56..72].copy_from_slice(&disk);
+        h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+        h[80..84].copy_from_slice(&GPT_ENTRIES.to_le_bytes());
+        h[84..88].copy_from_slice(&GPT_ENTRY_SIZE.to_le_bytes());
+        h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        h
+    };
+    let last_sector = disk_sectors - 1;
+    let backup_entries = last_sector - GPT_ENTRY_SECTORS;
+    out.push((1, header(1, last_sector, 2)));
+    for (n, chunk) in entries.chunks(SECTOR).enumerate() {
+        let mut sector = [0u8; SECTOR];
+        sector.copy_from_slice(chunk);
+        out.push((2 + n as u64, sector));
+        out.push((backup_entries + n as u64, sector));
+    }
+    out.push((last_sector, header(last_sector, 1, backup_entries)));
+    Some(out)
+}
 
 /// The first TaajFS partition in a master boot record (sector 0):
 /// (first sector, sector count). None when sector 0 is not an MBR, or
@@ -84,5 +318,142 @@ mod tests {
         // The first that fits wins.
         let s = mbr(&[(TAAJFS_TYPE, 1 << 30, 8), (TAAJFS_TYPE, 100, 8)]);
         assert_eq!(find_taajfs(&s, 1 << 20), Some((100, 8)));
+    }
+
+    // ---- GPT (K11) ------------------------------------------------------
+
+    #[test]
+    fn crc32_is_the_one_everyone_uses() {
+        // The standard check value of CRC-32/ISO-HDLC (zlib's crc32).
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    /// A disk in memory, made a GPT disk with one TaajFS partition.
+    fn gpt_disk(sectors: u64, first: u64, count: u64) -> Vec<[u8; SECTOR]> {
+        let mut disk = vec![[0u8; SECTOR]; sectors as usize];
+        for (lba, sector) in gpt_sectors(sectors, first, count, [1; 16], [2; 16]).unwrap() {
+            disk[lba as usize] = sector;
+        }
+        disk
+    }
+
+    fn find_on(disk: &[[u8; SECTOR]]) -> Option<(u64, u64)> {
+        find_volume(disk.len() as u64, &mut |lba, out| match disk.get(lba as usize) {
+            Some(sector) => {
+                *out = *sector;
+                true
+            }
+            None => false,
+        })
+    }
+
+    /// Re-seals a header after a test changed it, as a tool that wrote it
+    /// so would: its CRC made right again.
+    fn reseal(header: &mut [u8; SECTOR]) {
+        header[16..20].fill(0);
+        let crc = crc32(&header[..92]);
+        header[16..20].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn a_gpt_partition_is_found() {
+        let disk = gpt_disk(1 << 16, GPT_FIRST, 8192);
+        assert_eq!(find_on(&disk), Some((GPT_FIRST, 8192)));
+        // Its MBR is a protective one: no 0x7F entry there.
+        assert_eq!(find_taajfs(&disk[0], 1 << 16), None);
+        assert_eq!(disk[0][446 + 4], PROTECTIVE_TYPE);
+    }
+
+    #[test]
+    fn a_damaged_primary_table_is_passed_over_for_the_copy() {
+        let sectors = 1 << 16;
+        // The header's CRC wrong.
+        let mut disk = gpt_disk(sectors, GPT_FIRST, 8192);
+        disk[1][40] ^= 1;
+        assert_eq!(find_on(&disk), Some((GPT_FIRST, 8192)));
+        // The header whole but its entries changed: their CRC is wrong.
+        let mut disk = gpt_disk(sectors, GPT_FIRST, 8192);
+        disk[2][32] ^= 1;
+        assert_eq!(find_on(&disk), Some((GPT_FIRST, 8192)));
+        // Both copies damaged: no table at all.
+        disk[(sectors - 1) as usize][40] ^= 1;
+        assert_eq!(find_on(&disk), None);
+        // The copy alone gone: the primary is enough.
+        let mut disk = gpt_disk(sectors, GPT_FIRST, 8192);
+        disk[(sectors - 1) as usize] = [0; SECTOR];
+        assert_eq!(find_on(&disk), Some((GPT_FIRST, 8192)));
+    }
+
+    #[test]
+    fn only_a_whole_sensible_table_is_believed() {
+        let sectors = 1 << 16;
+        // No protective MBR: not a GPT disk, whatever sector 1 holds.
+        let mut disk = gpt_disk(sectors, GPT_FIRST, 8192);
+        disk[0][446 + 4] = 0x0C;
+        assert_eq!(find_on(&disk), None);
+        // Another type of partition: the disk has no TaajFS partition.
+        let mut disk = gpt_disk(sectors, GPT_FIRST, 8192);
+        for lba in [2, sectors - 33] {
+            disk[lba as usize][0] ^= 1;
+        }
+        let crc = crc32(&disk[2..34].concat());
+        for lba in [1, sectors - 1] {
+            disk[lba as usize][88..92].copy_from_slice(&crc.to_le_bytes());
+            reseal(&mut disk[lba as usize]);
+        }
+        assert_eq!(find_on(&disk), None);
+        // A header that claims entries past the disk, or a million of
+        // them, or entries too small: not believed, nothing read.
+        for (at, value) in [(72usize, sectors), (80, 1 << 20), (84, 64)] {
+            let mut disk = gpt_disk(sectors, GPT_FIRST, 8192);
+            for lba in [1, sectors - 1] {
+                let header = &mut disk[lba as usize];
+                if at == 72 {
+                    header[at..at + 8].copy_from_slice(&value.to_le_bytes());
+                } else {
+                    header[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+                }
+                reseal(header);
+            }
+            assert_eq!(find_on(&disk), None, "field at {at}");
+        }
+        // A disk that cannot be read past sector 0.
+        let disk = gpt_disk(sectors, GPT_FIRST, 8192);
+        let found = find_volume(sectors, &mut |lba, out| {
+            *out = disk[lba as usize];
+            lba == 0
+        });
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn a_partition_outside_the_usable_sectors_is_not_used() {
+        let sectors = 1 << 16;
+        assert!(gpt_sectors(sectors, 33, 100, [1; 16], [2; 16]).is_none(), "over the primary table");
+        assert!(gpt_sectors(sectors, GPT_FIRST, sectors, [1; 16], [2; 16]).is_none(), "over the copy");
+        assert!(gpt_sectors(sectors, GPT_FIRST, 0, [1; 16], [2; 16]).is_none(), "empty");
+        // Written by another tool, past the last usable sector: refused.
+        let mut disk = gpt_disk(sectors, GPT_FIRST, 8192);
+        let last = (sectors - 1).to_le_bytes();
+        for lba in [2, sectors - 33] {
+            disk[lba as usize][40..48].copy_from_slice(&last);
+        }
+        let crc = crc32(&disk[2..34].concat());
+        for lba in [1, sectors - 1] {
+            disk[lba as usize][88..92].copy_from_slice(&crc.to_le_bytes());
+            reseal(&mut disk[lba as usize]);
+        }
+        assert_eq!(find_on(&disk), None);
+    }
+
+    #[test]
+    fn an_mbr_partition_is_still_found_first() {
+        let mut disk = vec![[0u8; SECTOR]; 1 << 12];
+        disk[0] = mbr(&[(TAAJFS_TYPE, 2048, 1024)]);
+        assert_eq!(find_on(&disk), Some((2048, 1024)));
+        // And a disk with no table at all is the volume itself.
+        let blank = vec![[0u8; SECTOR]; 1 << 12];
+        assert_eq!(find_on(&blank), None);
     }
 }

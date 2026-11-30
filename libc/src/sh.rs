@@ -218,6 +218,76 @@ pub enum Unwordable {
     Syntax,
 }
 
+/// Where the command substitution whose script starts at `start` - just
+/// after its `$(` - ends: the index just past the `)` that closes it.
+///
+/// By the shell's grammar, not by counting (POSIX 2.6.3): the first `)`
+/// after which the script so far parses. So a `case` pattern's `)`, as
+/// in `$(case $A in a) echo x;; esac)`, does not close it - the script
+/// before it is a `case` with no `esac`. If none parses - a script with
+/// a mistake in it - the first `)` counting would close it at, and the
+/// mistake is the script's to report. None: there is no such `)`.
+fn command_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 1;
+    let mut first = None;
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let script: String = chars[start..i].iter().collect();
+                    if parse(&script).is_ok() {
+                        return Some(i + 1);
+                    }
+                    first.get_or_insert(i + 1);
+                    depth = 1;
+                }
+            }
+            '\\' => i += 1,
+            '\'' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    first
+}
+
+/// Where the arithmetic expansion whose expression starts at `start` -
+/// just after its `$((` - ends: the index just past its `))`. None if
+/// a `)` with no `)` right after it closes it instead: then `$((` was a
+/// command substitution whose script starts with a subshell, as in
+/// `$((echo a); (echo b))`.
+fn arithmetic_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' => return (chars.get(i + 1) == Some(&')')).then_some(i + 2),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// What wordexp checks before expanding: no character that would make
 /// the words more than words, outside quotes - but `(` `)` inside `$(`
 /// and `$((`, and `{` `}` of `${NAME}` and inside it, are words' own. With `nocmd`,
@@ -254,12 +324,32 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
                 }
             }
             '$' if text.get(i + 1) == Some(&'(') => {
-                let arithmetic = text.get(i + 2) == Some(&'(');
-                if nocmd && !arithmetic {
+                // Arithmetic: its whole expression, where `<`, `>`, `&`
+                // and `|` are operators - but a command substitution in
+                // it is still one.
+                if text.get(i + 2) == Some(&'(') {
+                    if let Some(end) = arithmetic_end(&text, i + 3) {
+                        if nocmd && (i + 3..end).any(|j| text[j] == '`' || (text[j] == '$' && text.get(j + 1) == Some(&'(') && text.get(j + 2) != Some(&'('))) {
+                            return Err(Unwordable::CommandSubstitution);
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+                if nocmd {
                     return Err(Unwordable::CommandSubstitution);
                 }
-                parens += 1;
-                i += 2;
+                // A command substitution: its script, to the `)` the
+                // grammar closes it at - a list, `;` and all, is its own.
+                match command_end(&text, i + 2) {
+                    Some(end) => i = end,
+                    // No `)` at all: open as far as the words go, which
+                    // the expansion then refuses.
+                    None => {
+                        parens += 1;
+                        i += 2;
+                    }
+                }
                 continue;
             }
             '$' if text.get(i + 1) == Some(&'{') => {
@@ -724,34 +814,13 @@ impl Lexer {
         }
     }
 
-    /// After `$(`: the script, up to the `)` that closes it.
+    /// After `$(`: the script, up to the `)` the shell's grammar closes
+    /// it at (`command_end`): not a `case` pattern's.
     fn parenthesised(&mut self) -> Result<String, Refused> {
         let start = self.at;
-        let mut depth = 1;
-        loop {
-            match self.next() {
-                None => return Err(Refused::Syntax(String::from("a $( with no ) after it"))),
-                Some('(') => depth += 1,
-                Some(')') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(self.chars[start..self.at - 1].iter().collect());
-                    }
-                }
-                Some('\\') => self.at += 1,
-                Some('\'') => {
-                    while self.next().is_some_and(|c| c != '\'') {}
-                }
-                Some('"') => loop {
-                    match self.next() {
-                        None | Some('"') => break,
-                        Some('\\') => self.at += 1,
-                        Some(_) => {}
-                    }
-                },
-                Some(_) => {}
-            }
-        }
+        let end = command_end(&self.chars, start).ok_or_else(|| Refused::Syntax(String::from("a $( with no ) after it")))?;
+        self.at = end;
+        Ok(self.chars[start..end - 1].iter().collect())
     }
 
     /// After a backquote: the script, up to the next one; `\``, `\\`
@@ -1385,7 +1454,15 @@ struct Arithmetic<'a> {
     tokens: Vec<Atom>,
     at: usize,
     lookup: &'a dyn Fn(&str) -> Option<String>,
+    /// Parentheses open around where the parser is: each is two calls
+    /// deeper, so how many is limited (NESTING_MAX).
+    nesting: usize,
 }
+
+/// The most parentheses an arithmetic expression may nest: 1000, two
+/// calls each - well inside even a thread's smaller stack. libc-test's
+/// deepest is 300; past this, an error instead of a stack overflow.
+const NESTING_MAX: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Atom {
@@ -1473,7 +1550,7 @@ fn arithmetic(expression: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Resu
             }
         }
     }
-    let mut parser = Arithmetic { tokens, at: 0, lookup };
+    let mut parser = Arithmetic { tokens, at: 0, lookup, nesting: 0 };
     let value = parser.binary(0)?;
     match parser.tokens.get(parser.at) {
         None => Ok(value),
@@ -1482,13 +1559,19 @@ fn arithmetic(expression: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Resu
 }
 
 impl Arithmetic<'_> {
-    fn binary(&mut self, level: usize) -> Result<i64, String> {
-        if level == LEVELS.len() {
-            return self.unary();
-        }
-        let mut left = self.binary(level + 1)?;
+    /// An expression of operators at least as tight as LEVELS[`min`]
+    /// (0 is the loosest, `||`), by precedence climbing: one call deeper
+    /// for each operator met, not one for each level - so a parenthesis
+    /// costs two calls (`unary`, then this), and a deep expression a
+    /// small stack. Left-associative: the right operand takes only
+    /// tighter operators.
+    fn binary(&mut self, min: usize) -> Result<i64, String> {
+        let mut left = self.unary()?;
         while let Some(&Atom::Operator(op)) = self.tokens.get(self.at) {
-            if !LEVELS[level].contains(&op) {
+            let Some(level) = LEVELS.iter().position(|ops| ops.contains(&op)) else {
+                break;
+            };
+            if level < min {
                 break;
             }
             self.at += 1;
@@ -1533,7 +1616,12 @@ impl Arithmetic<'_> {
             Some(Atom::Operator("!")) => Ok(i64::from(self.unary()? == 0)),
             Some(Atom::Operator("~")) => Ok(!self.unary()?),
             Some(Atom::Operator("(")) => {
+                self.nesting += 1;
+                if self.nesting > NESTING_MAX {
+                    return Err(format!("parentheses nested deeper than {NESTING_MAX}"));
+                }
                 let value = self.binary(0)?;
+                self.nesting -= 1;
                 match self.tokens.get(self.at) {
                     Some(Atom::Operator(")")) => {
                         self.at += 1;
@@ -2260,8 +2348,24 @@ impl<S: System> Shell<S> {
                     Self::put(fields, output.trim_end_matches('\n'), *quoted || whole, &separators);
                 }
                 Part::Arithmetic { expression, quoted } => {
+                    // The expression is first expanded as if in double
+                    // quotes, a `"` being itself (POSIX 2.6.4) - its
+                    // parameters, command substitutions and arithmetic
+                    // expansions, `$((1+$((2))))` and `${X-1}` - then
+                    // evaluated.
+                    let expanded = match Lexer::new(expression.chars().collect()).here_text() {
+                        Ok(word) => self.single(&word),
+                        Err(why) => {
+                            self.complain(&format!("$(({expression})): {}", why.describe()));
+                            self.failed = true;
+                            continue;
+                        }
+                    };
+                    if self.failed {
+                        continue;
+                    }
                     let lookup = |name: &str| self.get(name);
-                    match arithmetic(expression, &lookup) {
+                    match arithmetic(&expanded, &lookup) {
                         Ok(value) => Self::put(fields, &value.to_string(), *quoted || whole, &separators),
                         Err(why) => {
                             self.complain(&format!("$(({expression})): {why}"));
@@ -3496,6 +3600,43 @@ mod tests {
         assert_eq!(shell.system.err, "sh: $((x + 1)): x: abc: not a number\n");
         let shell = run("echo $((x = 1))");
         assert!(shell.system.err.contains("assignment in $((...)) is not in this shell yet"));
+    }
+
+    #[test]
+    fn a_case_in_a_command_substitution_and_deep_arithmetic() {
+        // J107: a `case` pattern's `)` does not close `$( )`: the whole
+        // `case` is the script run.
+        let shell = run("A=a; echo $(case $A in a) echo x ;; *) echo y ;; esac) $(case b in (a) echo 1;; (*) echo 2;; esac) end");
+        assert_eq!(shell.system.captured, vec!["case $A in a) echo x ;; *) echo y ;; esac", "case b in (a) echo 1;; (*) echo 2;; esac"]);
+        assert_eq!(shell.system.out, "end\n");
+        // What libc-test's functional/wordexp asks of the check.
+        use Unwordable::*;
+        let case = "$(case $A in a) echo x ;; *) echo y ;; esac)";
+        assert_eq!(wordexp_check(case, false), Ok(()));
+        assert_eq!(wordexp_check(case, true), Err(CommandSubstitution));
+        // `$((` closed by one `)`: a command substitution starting with
+        // a subshell.
+        assert_eq!(wordexp_check("$((case $A in a) echo x ;; *) echo y ;; esac))", true), Err(CommandSubstitution));
+        assert_eq!(wordexp_check("$((echo a);(echo b))", true), Err(CommandSubstitution));
+        // Arithmetic's operators are not a list or a redirection; a
+        // command substitution inside it still is one.
+        assert_eq!(wordexp_check("$((1 < 2 && 3 | 4)) $((1+$((2))))", true), Ok(()));
+        assert_eq!(wordexp_check("$((1 + $(echo 2)))", true), Err(CommandSubstitution));
+        // The expression expanded first: nested arithmetic, defaults,
+        // command substitutions.
+        let mut shell = self::shell();
+        shell.system.outputs.insert(String::from("four"), String::from("4\n"));
+        shell.run("echo $((1+$((2*3)))) $(( ${X-1} + 1 )) $(( $(four) * 2 ))");
+        assert_eq!(shell.system.out, "7 2 8\n");
+        // libc-test's deepest: `$` and 300 parentheses - its `$((` and 298
+        // more - around 1+$(((${X-1}+1))), and 300 closing them.
+        let deep = format!("${}1+$(((${{X-1}}+1))){}", "(".repeat(300), ")".repeat(300));
+        assert_eq!(wordexp_check(&deep, true), Ok(()));
+        let shell = run(&format!("echo {deep}"));
+        assert_eq!((shell.system.out.as_str(), shell.system.err.as_str()), ("3\n", ""));
+        // Deeper than any stack should go: an error, not a crash.
+        let shell = run(&format!("echo $(({}1{}))", "(".repeat(5000), ")".repeat(5000)));
+        assert!(shell.system.err.contains("parentheses nested deeper than 1000"), "{}", shell.system.err);
     }
 
     #[test]

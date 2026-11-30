@@ -7,10 +7,12 @@
 //! The protocol itself, each request's answer, is the `fileserver`
 //! crate's, tested on the host; here it is only connected to channels.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
+use fileserver::watch::{self, Change, What};
 use fileserver::{Nodes, Store, Stream};
 use taaj::{println, Error, Handle};
 
@@ -31,7 +33,7 @@ fn read_into(store: &mut impl Store, nodes: &Nodes, node: NodeId, message: &[u8]
 
 /// A WRITE_FROM: the bytes, straight from the memory object the client
 /// sent. The reply, or None if the object cannot be mapped.
-fn write_from(store: &mut impl Store, nodes: &Nodes, node: NodeId, message: &[u8], memory: Handle, reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+fn write_from(store: &mut impl Store, nodes: &mut Nodes, node: NodeId, message: &[u8], memory: Handle, reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
     let size = usize::try_from(taaj::memory_size(memory).ok()?).ok()?;
     let base = taaj::memory_map(memory, false).ok()?;
     // SAFETY: the mapping is `size` bytes long and ours until it is
@@ -83,6 +85,17 @@ enum Served {
     Fail(i64),
 }
 
+/// A watch a client asked for (J69): the end of its channel the service
+/// keeps, and what it watches.
+struct Watcher {
+    channel: Handle,
+    path: String,
+    directory: bool,
+    /// An event found the channel full: OVERFLOWED goes first, as soon
+    /// as there is room.
+    overflowed: bool,
+}
+
 /// Everything the service keeps between requests.
 struct Service<'a, S: Store> {
     name: &'a str,
@@ -94,6 +107,9 @@ struct Service<'a, S: Store> {
     look: Option<Handle>,
     streams: Vec<Open>,
     opened: Vec<(Handle, NodeId)>,
+    /// The watches (J69): each its channel, what it watches, and
+    /// whether events were lost on it since the last that went.
+    watchers: Vec<Watcher>,
     message: [u8; MESSAGE_MAX],
     reply: [u8; MESSAGE_MAX],
 }
@@ -137,6 +153,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         look,
         streams: Vec::new(),
         opened: Vec::new(),
+        watchers: Vec::new(),
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
     };
@@ -207,6 +224,9 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             let _ = taaj::send(answer.to, &answer.bytes, &[]);
             let _ = taaj::close(answer.to);
         }
+        // And the watches told what changed: on the disk, and answered.
+        let changes = service.nodes.take_changes();
+        tell_watchers(&mut service.watchers, &changes);
         if let Some(code) = end {
             return code;
         }
@@ -224,16 +244,18 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
 /// one request. A request's answer is returned, not sent: it goes once
 /// its group is on the disk.
 fn serve_one<S: Store>(service: &mut Service<S>, watched: &[Handle], from: usize) -> Served {
+    // Changes are noted only while someone watches (J69).
+    service.nodes.watching = !service.watchers.is_empty();
     let first_stream = 1 + usize::from(service.look.is_some());
     let first_node = first_stream + service.streams.len();
     if (first_stream..first_node).contains(&from) {
-        take_from(service.store, &mut service.streams, from - first_stream, &mut service.message);
+        take_from(service.store, &mut service.nodes, &mut service.streams, from - first_stream, &mut service.message);
         return Served::Nothing;
     }
     // Before any request is served, every output stream is emptied into
     // its file: a program that waited for another to end, and then reads
     // what it wrote, finds all of it there.
-    empty_outputs(service.store, &mut service.streams, &mut service.message);
+    empty_outputs(service.store, &mut service.nodes, &mut service.streams, &mut service.message);
     let node = match from {
         0 => ROOT,
         _ if from < first_stream => ROOT_READ_ONLY,
@@ -272,6 +294,32 @@ fn serve_one<S: Store>(service: &mut Service<S>, watched: &[Handle], from: usize
     // object. The object is let go before the answer goes: a client that
     // starts a program from it at once must find it its own alone, or
     // the kernel copies it first (ipc::spawn).
+    // A watch: its channel kept, events sent on it after each commit.
+    if count == 2 && message[0] == protocol::WATCH {
+        if service.watchers.len() >= protocol::WATCHES_MAX {
+            let mut index = 0;
+            while index < service.watchers.len() {
+                if closed(service.watchers[index].channel) {
+                    let _ = taaj::close(service.watchers.remove(index).channel);
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        let (length, watching) = if service.watchers.len() >= protocol::WATCHES_MAX {
+            reply[0] = Status::Busy as u8;
+            (1, None)
+        } else {
+            nodes.watch(store, node, &message[..n], reply)
+        };
+        match watching {
+            Some((path, directory)) => service.watchers.push(Watcher { channel: handles[1], path, directory, overflowed: false }),
+            None => {
+                let _ = taaj::close(handles[1]);
+            }
+        }
+        return Served::Answer(answer(handles[0], &reply[..length]));
+    }
     if count == 2 && message[0] == protocol::OPEN {
         let (length, opened) = nodes.open(store, node, &message[..n], reply);
         match opened {
@@ -347,7 +395,7 @@ fn close_stream(streams: &mut Vec<Open>, index: usize) {
 /// or the reader of an input stream gone. Every message already waiting
 /// (up to STREAM_TURN) is taken, and their bytes added to the file
 /// together: one commit. Returns whether the stream is still open.
-fn take_from(store: &mut impl Store, streams: &mut Vec<Open>, index: usize, message: &mut [u8; MESSAGE_MAX]) -> bool {
+fn take_from(store: &mut impl Store, nodes: &mut Nodes, streams: &mut Vec<Open>, index: usize, message: &mut [u8; MESSAGE_MAX]) -> bool {
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let mut gathered: Vec<u8> = Vec::new();
     let mut open = true;
@@ -374,7 +422,14 @@ fn take_from(store: &mut impl Store, streams: &mut Vec<Open>, index: usize, mess
     }
     // A file that cannot take more: the writer is told the only way a
     // stream can tell it, by nobody being there.
-    if streams[index].stream.add(store, &gathered).is_err() || !open {
+    let added = streams[index].stream.add(store, &gathered).is_ok();
+    // Bytes added to a file: a change, for the watches.
+    if added && !gathered.is_empty() {
+        if let Stream::Out { path } = &streams[index].stream {
+            nodes.note(Change::new(What::Changed, path));
+        }
+    }
+    if !added || !open {
         close_stream(streams, index);
         return false;
     }
@@ -382,7 +437,7 @@ fn take_from(store: &mut impl Store, streams: &mut Vec<Open>, index: usize, mess
 }
 
 /// Everything already sent on the output streams, into their files.
-fn empty_outputs(store: &mut impl Store, streams: &mut Vec<Open>, message: &mut [u8; MESSAGE_MAX]) {
+fn empty_outputs(store: &mut impl Store, nodes: &mut Nodes, streams: &mut Vec<Open>, message: &mut [u8; MESSAGE_MAX]) {
     let mut index = 0;
     while index < streams.len() {
         if !matches!(streams[index].stream, Stream::Out { .. }) {
@@ -395,7 +450,7 @@ fn empty_outputs(store: &mut impl Store, streams: &mut Vec<Open>, message: &mut 
         // a writer that keeps the channel full cannot hold the requests
         // back for ever.
         while open && turns < 4 && matches!(taaj::poll(&[streams[index].channel]), Ok(Some(_))) {
-            open = take_from(store, streams, index, message);
+            open = take_from(store, nodes, streams, index, message);
             turns += 1;
         }
         // A stream closed is out of the list: the next is at `index`.
@@ -446,5 +501,64 @@ fn send_inputs(store: &mut impl Store, streams: &mut Vec<Open>, message: &mut [u
         } else {
             close_stream(streams, index);
         }
+    }
+}
+
+/// Whether the client's end of `channel` is closed: the channel says it
+/// is ready, and has nothing but that to give. Anything a client sends
+/// on a watch's channel is not for the service: dropped.
+fn closed(channel: Handle) -> bool {
+    let mut message = [0u8; MESSAGE_MAX];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    while matches!(taaj::poll(&[channel]), Ok(Some(_))) {
+        match taaj::receive(channel, &mut message, &mut handles) {
+            Ok((_, count)) => {
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Every watch told of `changes`, in order (J69). A channel that is full
+/// loses the event, and the watch hears OVERFLOWED first once there is
+/// room; a channel whose client has gone ends its watch.
+fn tell_watchers(watchers: &mut Vec<Watcher>, changes: &[Change]) {
+    for change in changes {
+        let mut index = 0;
+        while index < watchers.len() {
+            let watcher = &mut watchers[index];
+            let keep = match watch::event(&watcher.path, watcher.directory, change) {
+                Some(event) => send_event(watcher, &event),
+                None => true,
+            };
+            if keep {
+                index += 1;
+            } else {
+                let _ = taaj::close(watchers.remove(index).channel);
+            }
+        }
+    }
+}
+
+/// Sends one event on a watch's channel; false if its client has gone.
+fn send_event(watcher: &mut Watcher, event: &[u8]) -> bool {
+    if watcher.overflowed {
+        match taaj::send(watcher.channel, &[protocol::event::OVERFLOWED], &[]) {
+            Ok(()) => watcher.overflowed = false,
+            Err(Error::QueueFull) => return true,
+            Err(_) => return false,
+        }
+    }
+    match taaj::send(watcher.channel, event, &[]) {
+        Ok(()) => true,
+        Err(Error::QueueFull) => {
+            watcher.overflowed = true;
+            true
+        }
+        Err(_) => false,
     }
 }

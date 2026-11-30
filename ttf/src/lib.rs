@@ -28,6 +28,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub mod embedded;
+pub mod layout;
+pub mod shape;
 
 /// The largest size drawn, in pixels per em: bigger is refused (a
 /// glyph's pixels are kept in memory).
@@ -46,6 +48,142 @@ fn i16_at(data: &[u8], at: usize) -> Option<i16> {
 
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes([*data.get(at)?, *data.get(at + 1)?, *data.get(at + 2)?, *data.get(at + 3)?]))
+}
+
+/// The character map a font's `cmap` table (at `cmap` in `data`) is read
+/// with: Unicode's full range (3, 10: format 12) if there is one, else
+/// its first plane (3, 1 or 0, x: format 4). Where it is, and its format.
+fn choose_cmap(data: &[u8], cmap: usize) -> Option<(usize, u16)> {
+    let subtables = u16_at(data, cmap + 2)? as usize;
+    let mut best: Option<(u8, usize, u16)> = None;
+    for n in 0..subtables {
+        let record = cmap + 4 + 8 * n;
+        let (platform, encoding) = (u16_at(data, record)?, u16_at(data, record + 2)?);
+        let at = cmap + u32_at(data, record + 4)? as usize;
+        let format = u16_at(data, at)?;
+        let rank = match (platform, encoding, format) {
+            (3, 10, 12) | (0, 4, 12) | (0, 6, 12) => 3,
+            (3, 1, 4) | (0, _, 4) => 2,
+            _ => continue,
+        };
+        if best.is_none_or(|(r, _, _)| rank > r) {
+            best = Some((rank, at, format));
+        }
+    }
+    best.map(|(_, at, format)| (at, format))
+}
+
+/// The glyph of `c` in the character map at `at`, of `format`; glyph 0
+/// (the missing box) is None.
+fn cmap_glyph(data: &[u8], at: usize, format: u16, c: char) -> Option<u16> {
+    let c = c as u32;
+    let glyph = match format {
+        4 => {
+            if c > 0xFFFF {
+                return None;
+            }
+            let segments = (u16_at(data, at + 6)? / 2) as usize;
+            let ends = at + 14;
+            let starts = ends + 2 * segments + 2;
+            let deltas = starts + 2 * segments;
+            let ranges = deltas + 2 * segments;
+            // The first segment whose end is at or past c: the ends are
+            // sorted, so a binary search (CJK's map has thousands).
+            let (mut lo, mut hi) = (0usize, segments);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if u32::from(u16_at(data, ends + 2 * mid)?) < c {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let n = lo;
+            if n >= segments {
+                return None;
+            }
+            let start = u32::from(u16_at(data, starts + 2 * n)?);
+            if c < start {
+                return None;
+            }
+            let delta = u16_at(data, deltas + 2 * n)?;
+            let range = u16_at(data, ranges + 2 * n)? as usize;
+            if range == 0 {
+                (c as u16).wrapping_add(delta)
+            } else {
+                let index = ranges + 2 * n + range + 2 * (c - start) as usize;
+                match u16_at(data, index)? {
+                    0 => 0,
+                    g => g.wrapping_add(delta),
+                }
+            }
+        }
+        12 => {
+            let groups = u32_at(data, at + 12)? as usize;
+            let (mut lo, mut hi) = (0usize, groups);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if u32_at(data, at + 16 + 12 * mid + 4)? < c {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo >= groups {
+                return None;
+            }
+            let group = at + 16 + 12 * lo;
+            let start = u32_at(data, group)?;
+            if c < start {
+                return None;
+            }
+            u16::try_from(u32_at(data, group + 8)?.checked_add(c - start)?).ok()?
+        }
+        _ => return None,
+    };
+    (glyph != 0).then_some(glyph)
+}
+
+/// Where a font file's table `tag` is, from its first bytes (the table
+/// directory: 12 bytes and 16 a table); None if it has none, or `head`
+/// is too short to say.
+pub fn table_in(head: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
+    let tables = u16_at(head, 4)? as usize;
+    (0..tables).find_map(|n| {
+        let record = 12 + 16 * n;
+        (head.get(record..record + 4)? == tag).then_some(())?;
+        Some((u32_at(head, record + 8)? as usize, u32_at(head, record + 12)? as usize))
+    })
+}
+
+/// How many bytes of a font file hold its table directory, from its
+/// first 12.
+pub fn directory_size(first: &[u8]) -> Option<usize> {
+    Some(12 + 16 * u16_at(first, 4)? as usize)
+}
+
+/// A font's character map alone, read from its file without the rest:
+/// what a program keeps of a font on the disk it has not loaded, to know
+/// whether it has a character (K117).
+#[derive(Clone)]
+pub struct CharMap {
+    table: Vec<u8>,
+    at: usize,
+    format: u16,
+}
+
+impl CharMap {
+    /// From the bytes of a `cmap` table; None if it has no Unicode map
+    /// this reads.
+    pub fn new(table: Vec<u8>) -> Option<CharMap> {
+        let (at, format) = choose_cmap(&table, 0)?;
+        Some(CharMap { table, at, format })
+    }
+
+    /// Whether the font has `c`.
+    pub fn has(&self, c: char) -> bool {
+        cmap_glyph(&self.table, self.at, self.format, c).is_some()
+    }
 }
 
 /// A point of an outline, in font units, and whether it is on the curve
@@ -81,6 +219,15 @@ pub struct Font<'a> {
     pub ascender: i16,
     pub descender: i16,
     pub line_gap: i16,
+    /// OS/2's typographic ascender and descender, or hhea's if it has
+    /// none: the box a line of it is meant to fit (K117: a font from the
+    /// disk is sized to put it in a cell).
+    pub typo_ascender: i16,
+    pub typo_descender: i16,
+    /// The layout tables, if it has them (K117's shaping).
+    gdef: Option<usize>,
+    gsub: Option<usize>,
+    gpos: Option<usize>,
 }
 
 impl<'a> Font<'a> {
@@ -114,25 +261,7 @@ impl<'a> Font<'a> {
         }
         let loca_long = i16_at(data, head + 50)? != 0;
         let glyphs = u16_at(data, maxp + 4)?;
-        // The character map: Unicode's full range (3, 10: format 12) if
-        // there is one, else its first plane (3, 1 or 0, x: format 4).
-        let subtables = u16_at(data, cmap + 2)? as usize;
-        let mut best: Option<(u8, usize, u16)> = None;
-        for n in 0..subtables {
-            let record = cmap + 4 + 8 * n;
-            let (platform, encoding) = (u16_at(data, record)?, u16_at(data, record + 2)?);
-            let at = cmap + u32_at(data, record + 4)? as usize;
-            let format = u16_at(data, at)?;
-            let rank = match (platform, encoding, format) {
-                (3, 10, 12) | (0, 4, 12) | (0, 6, 12) => 3,
-                (3, 1, 4) | (0, _, 4) => 2,
-                _ => continue,
-            };
-            if best.is_none_or(|(r, _, _)| rank > r) {
-                best = Some((rank, at, format));
-            }
-        }
-        let (_, cmap, cmap_format) = best?;
+        let (cmap, cmap_format) = choose_cmap(data, cmap)?;
         Some(Font {
             data,
             glyf,
@@ -148,55 +277,28 @@ impl<'a> Font<'a> {
             ascender: i16_at(data, hhea + 4)?,
             descender: i16_at(data, hhea + 6)?,
             line_gap: i16_at(data, hhea + 8)?,
+            typo_ascender: table(b"OS/2").and_then(|(at, _)| i16_at(data, at + 68)).unwrap_or(i16_at(data, hhea + 4)?),
+            typo_descender: table(b"OS/2").and_then(|(at, _)| i16_at(data, at + 70)).unwrap_or(i16_at(data, hhea + 6)?),
+            gdef: table(b"GDEF").map(|(at, _)| at),
+            gsub: table(b"GSUB").map(|(at, _)| at),
+            gpos: table(b"GPOS").map(|(at, _)| at),
         })
+    }
+
+    /// Its layout tables (GDEF, GSUB, GPOS): what shapes text.
+    pub fn layout(&self) -> layout::Layout<'a> {
+        layout::Layout::new(self.data, self.gdef, self.gsub, self.gpos)
+    }
+
+    /// How many glyphs it has.
+    pub fn glyph_count(&self) -> u16 {
+        self.glyphs
     }
 
     /// The glyph that draws `c`; None if the font has none (glyph 0, the
     /// "missing" box, is not taken as one).
     pub fn glyph(&self, c: char) -> Option<u16> {
-        let c = c as u32;
-        let data = self.data;
-        let at = self.cmap;
-        let glyph = match self.cmap_format {
-            4 => {
-                if c > 0xFFFF {
-                    return None;
-                }
-                let segments = (u16_at(data, at + 6)? / 2) as usize;
-                let ends = at + 14;
-                let starts = ends + 2 * segments + 2;
-                let deltas = starts + 2 * segments;
-                let ranges = deltas + 2 * segments;
-                // The first segment whose end is at or past c.
-                let n = (0..segments).find(|&n| u16_at(data, ends + 2 * n).is_some_and(|end| u32::from(end) >= c))?;
-                let start = u32::from(u16_at(data, starts + 2 * n)?);
-                if c < start {
-                    return None;
-                }
-                let delta = u16_at(data, deltas + 2 * n)?;
-                let range = u16_at(data, ranges + 2 * n)? as usize;
-                if range == 0 {
-                    (c as u16).wrapping_add(delta)
-                } else {
-                    let index = ranges + 2 * n + range + 2 * (c - start) as usize;
-                    match u16_at(data, index)? {
-                        0 => 0,
-                        g => g.wrapping_add(delta),
-                    }
-                }
-            }
-            12 => {
-                let groups = u32_at(data, at + 12)? as usize;
-                let group = (0..groups).map(|n| at + 16 + 12 * n).find(|&g| u32_at(data, g + 4).is_some_and(|end| end >= c))?;
-                let start = u32_at(data, group)?;
-                if c < start {
-                    return None;
-                }
-                u16::try_from(u32_at(data, group + 8)?.checked_add(c - start)?).ok()?
-            }
-            _ => return None,
-        };
-        (glyph != 0 && glyph < self.glyphs).then_some(glyph)
+        cmap_glyph(self.data, self.cmap, self.cmap_format, c)
     }
 
     /// How far the pen moves after `glyph`, in font units.
@@ -631,6 +733,19 @@ impl<'a> Fonts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_character_map_alone_and_the_table_directory() {
+        let data = embedded::SANS;
+        let size = directory_size(&data[..12]).unwrap();
+        let (at, length) = table_in(&data[..size], b"cmap").unwrap();
+        let map = CharMap::new(data[at..at + length].to_vec()).unwrap();
+        assert!(map.has('ש') && !map.has('中'));
+        assert!(table_in(&data[..size], b"XXXX").is_none());
+        assert!(CharMap::new(vec![0; 4]).is_none(), "no subtables");
+        let font = Font::parse(embedded::MONO).unwrap();
+        assert_eq!((font.typo_ascender, font.typo_descender), (1556, -492));
+    }
 
     fn mono() -> Font<'static> {
         Font::parse(embedded::MONO).expect("DejaVu Sans Mono")

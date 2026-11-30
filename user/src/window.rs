@@ -328,6 +328,16 @@ impl Window {
         }
     }
 
+    /// One of the user's settings (K121's `settings`): `kind` is the
+    /// display's message for it (`abi::display::ACCEL`...), `value` its
+    /// value.
+    pub fn setting(&self, kind: u8, value: u8) {
+        let mut message = [0u8; 4];
+        if let Some(n) = (Request::Setting { kind, value }).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
     /// Whether an event comes before tick `at`: waits until one does, or
     /// until then (a program with something to do at a time).
     pub fn event_by(&self, at: u64) -> bool {

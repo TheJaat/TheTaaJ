@@ -201,14 +201,16 @@ impl Discipline {
                 self.length = 0;
             }
             [BACKSPACE] | [DELETE] => {
-                if self.rub_out() && echoing {
-                    echo(b"\x08 \x08"); // back, blank, back
+                if let Some(gone) = self.rub_out() {
+                    if echoing {
+                        self.echo_erase(gone, echo);
+                    }
                 }
             }
             [CTRL_U] => {
-                while self.rub_out() {
+                while let Some(gone) = self.rub_out() {
                     if echoing {
-                        echo(b"\x08 \x08");
+                        self.echo_erase(gone, echo);
                     }
                 }
             }
@@ -268,15 +270,50 @@ impl Discipline {
 
     /// Takes the last character (however many bytes) off the line;
     /// false if there was none.
-    fn rub_out(&mut self) -> bool {
+    /// The last character taken off the line: which it was.
+    fn rub_out(&mut self) -> Option<char> {
         if self.length == 0 {
-            return false;
+            return None;
         }
+        let end = self.length;
         self.length -= 1;
         while self.length > 0 && self.line[self.length] & 0xC0 == 0x80 {
             self.length -= 1;
         }
-        true
+        Some(core::str::from_utf8(&self.line[self.length..end]).ok().and_then(|s| s.chars().next()).unwrap_or('?'))
+    }
+
+    /// What shows `gone` taken off the end of the line (K117): back over
+    /// its cells, blank them, back again - one cell, or two for a wide
+    /// character. A mark takes no cell of its own: it is in its letter's,
+    /// so the terminal is taken back to that letter and given it again
+    /// with the marks it still has.
+    fn echo_erase(&self, gone: char, echo: &mut impl FnMut(&[u8])) {
+        match script::cells(gone) {
+            2 => echo(b"\x08\x08  \x08\x08"),
+            0 => {
+                // The letter the mark was on: back over the marks before it.
+                let mut start = self.length;
+                let text = core::str::from_utf8(&self.line[..self.length]).unwrap_or("");
+                for (at, c) in text.char_indices().rev() {
+                    start = at;
+                    if script::cells(c) != 0 {
+                        break;
+                    }
+                }
+                let base = text[start..].chars().next();
+                match base {
+                    Some(base) => {
+                        for _ in 0..script::cells(base).max(1) {
+                            echo(b"\x08");
+                        }
+                        echo(&self.line[start..self.length]);
+                    }
+                    None => {} // a mark alone at the start: it had a cell
+                }
+            }
+            _ => echo(b"\x08 \x08"), // back, blank, back
+        }
     }
 }
 
@@ -380,6 +417,19 @@ mod tests {
         let (shown, sent) = typed(&[b"a", "\u{e9}".as_bytes(), b"\x08", b"b", b"\x7f", b"c", b"\n"]);
         assert_eq!(sent, vec![b"ac\n".to_vec()]);
         assert_eq!(shown, "a\u{e9}\x08 \x08b\x08 \x08c\n".as_bytes());
+    }
+
+    #[test]
+    fn backspace_takes_a_wide_character_or_a_mark_away() {
+        // 中 takes two cells: back two, blank two, back two.
+        let (shown, sent) = typed(&["\u{4E2D}".as_bytes(), b"\x08", b"\n"]);
+        assert_eq!(shown, "\u{4E2D}\x08\x08  \x08\x08\n".as_bytes());
+        assert_eq!(sent, vec![b"\n".to_vec()]);
+        // क् then Backspace: the virama is a mark in क's cell, so the
+        // terminal goes back to क and is given it again, bare.
+        let (shown, sent) = typed(&["\u{915}\u{94D}".as_bytes(), b"\x08", b"x", b"\n"]);
+        assert_eq!(shown, "\u{915}\u{94D}\x08\u{915}x\n".as_bytes());
+        assert_eq!(sent, vec!["\u{915}x\n".as_bytes().to_vec()]);
     }
 
     #[test]

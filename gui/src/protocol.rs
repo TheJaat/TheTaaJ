@@ -157,6 +157,7 @@ const PASTE: u8 = 10;
 const RESIZE: u8 = 11;
 const CUT: u8 = 12;
 const LAUNCH: u8 = 13;
+const CONTRAST: u8 = 14;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -218,6 +219,11 @@ pub enum Event<'a> {
     /// The window was dragged to this size by its corner (K40): draw at
     /// it - or near it - and answer `Request::Resized`.
     Resize { width: u32, height: u32 },
+    /// High contrast turned on or off (K127, `display contrast`): the
+    /// program draws in black, white and yellow (`Theme::high_contrast`),
+    /// or in its usual colours. Sent to every window when it changes,
+    /// and to a new one after `Opened` while it is on.
+    Contrast(bool),
 }
 
 impl<'a> Event<'a> {
@@ -279,6 +285,10 @@ impl<'a> Event<'a> {
                 writer.bytes(&width.to_le_bytes())?;
                 writer.bytes(&height.to_le_bytes())?;
             }
+            Event::Contrast(on) => {
+                writer.byte(CONTRAST)?;
+                writer.byte(u8::from(on))?;
+            }
         }
         Some(writer.length)
     }
@@ -314,6 +324,7 @@ impl<'a> Event<'a> {
             (COPY, 0) => Some(Event::Copy),
             (CUT, 0) => Some(Event::Cut),
             (LAUNCH, 1..=TITLE_MAX) => Some(Event::Launch(rest)),
+            (CONTRAST, 1) if rest[0] <= 1 => Some(Event::Contrast(rest[0] == 1)),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (RESIZE, 8) => Some(Event::Resize {
                 width: u32::from_le_bytes(rest[0..4].try_into().ok()?),
@@ -331,6 +342,7 @@ const WROTE: u8 = 3;
 const COPIED: u8 = 4;
 const RESIZED: u8 = 5;
 const ATTENTION: u8 = 6;
+const SETTING: u8 = 7;
 
 /// What a program asks of the server about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -359,6 +371,12 @@ pub enum Request<'a> {
     /// The window asks for the user's attention (K126) without taking
     /// the focus: its task bar button is marked until it has the focus.
     Attention,
+    /// One of the user's settings (K121's `settings`): `kind` is the
+    /// display's message for it (`abi::display::ACCEL`, `CONTRAST`,
+    /// `ZOOM`, `LAYOUT`) and `value` its value - for LAYOUT, the place
+    /// in `input::Layout::ALL`. What the shell's `display` commands do,
+    /// from a window: preferences, not powers - any window may ask.
+    Setting { kind: u8, value: u8 },
 }
 
 impl<'a> Request<'a> {
@@ -402,6 +420,11 @@ impl<'a> Request<'a> {
                 writer.bytes(&height.to_le_bytes())?;
             }
             Request::Attention => writer.byte(ATTENTION)?,
+            Request::Setting { kind, value } => {
+                writer.byte(SETTING)?;
+                writer.byte(kind)?;
+                writer.byte(value)?;
+            }
         }
         Some(writer.length)
     }
@@ -422,6 +445,7 @@ impl<'a> Request<'a> {
                 ((1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height)).then_some(Request::Resized { width, height })
             }
             (ATTENTION, 0) => Some(Request::Attention),
+            (SETTING, 2) => Some(Request::Setting { kind: rest[0], value: rest[1] }),
             _ => None,
         }
     }
@@ -514,6 +538,8 @@ mod tests {
             Event::Paste(0),
             Event::Paste(CLIPBOARD_MAX),
             Event::Resize { width: 480, height: 312 },
+            Event::Contrast(true),
+            Event::Contrast(false),
         ];
         let mut out = [0u8; 64];
         for event in events {
@@ -542,6 +568,8 @@ mod tests {
             b"\x08\x00\x00\x00\x00\x00\x00\x00\x00",     // WHEEL cut short
             b"\x09\x00",                         // COPY with something after it
             b"\x0a\x05\x00",                     // PASTE cut short
+            b"\x0e\x02",                         // contrast neither on nor off
+            b"\x0e",                             // CONTRAST cut short
             b"\x0b",                             // no such event
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");
@@ -551,7 +579,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }

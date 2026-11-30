@@ -205,6 +205,22 @@ impl Files {
     /// Opens the file or directory `name` names: a channel of its own to
     /// it (see `File`). `flags` are `open`'s: READ, WRITE, DIRECTORY,
     /// CREATE, EXCLUSIVE, TRUNCATE.
+    /// Watches `name` - a file or a directory - for changes (J69): what
+    /// changed comes on the `Watch`, once it is on the disk. A
+    /// directory's watch hears of the names in it; a file's, of itself.
+    /// Dropping the `Watch` ends it.
+    pub fn watch(&self, name: &str) -> Result<Watch, FileError> {
+        let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
+        let mut reply = [0u8; MESSAGE_MAX];
+        match self.call(protocol::WATCH, name, 0, &[theirs], &mut reply) {
+            Ok(_) => Ok(Watch { channel: ours }),
+            Err(error) => {
+                let _ = crate::close(ours);
+                Err(error)
+            }
+        }
+    }
+
     pub fn open(&self, name: &str, flags: u64) -> Result<File, FileError> {
         let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
         let mut reply = [0u8; MESSAGE_MAX];
@@ -731,6 +747,63 @@ impl File {
 }
 
 impl Drop for File {
+    fn drop(&mut self) {
+        let _ = crate::close(self.channel);
+    }
+}
+
+/// A watch on a file or a directory (J69, `Files::watch`): the file
+/// service says on it what changed.
+pub struct Watch {
+    channel: Handle,
+}
+
+/// What a watch hears. A name is of what changed in a watched directory;
+/// empty for the watched file or directory itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Made, or moved here.
+    Made(String),
+    /// A file's bytes or time changed.
+    Changed(String),
+    /// Removed, or moved away.
+    Removed(String),
+    /// Renamed from the first to the second. For the watched thing
+    /// itself: "" and its new path from the root.
+    Renamed(String, String),
+    /// Events were lost, the channel being full: anything may have
+    /// changed since the last one read.
+    Overflowed,
+}
+
+impl Watch {
+    /// The channel: to wait on it with others.
+    pub fn channel(&self) -> Handle {
+        self.channel
+    }
+
+    /// The next event, waiting up to `ticks` for one (100 a second):
+    /// None if none came - or the service is gone.
+    pub fn next(&self, ticks: u64) -> Option<Event> {
+        crate::object_wait_until(&[self.channel], crate::ticks() + ticks).ok()??;
+        let mut message = [0u8; MESSAGE_MAX];
+        let (n, _) = crate::receive(self.channel, &mut message, &mut []).ok()?;
+        let (&code, rest) = message[..n].split_first()?;
+        let text = String::from_utf8_lossy(rest).into_owned();
+        Some(match code {
+            protocol::event::MADE => Event::Made(text),
+            protocol::event::CHANGED => Event::Changed(text),
+            protocol::event::REMOVED => Event::Removed(text),
+            protocol::event::RENAMED => match text.split_once('\0') {
+                Some((from, to)) => Event::Renamed(String::from(from), String::from(to)),
+                None => Event::Renamed(text, String::new()),
+            },
+            _ => Event::Overflowed,
+        })
+    }
+}
+
+impl Drop for Watch {
     fn drop(&mut self) {
         let _ = crate::close(self.channel);
     }

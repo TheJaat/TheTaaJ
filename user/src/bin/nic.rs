@@ -98,15 +98,16 @@ impl Registers {
     /// registers and `offset` one of them.
     unsafe fn read(registers: *mut u32, offset: u32) -> u32 {
         // SAFETY: the caller's promise. Volatile: a read is a question
-        // put to the device, never to be skipped or repeated.
-        unsafe { registers.byte_add(offset as usize).read_volatile() }
+        // put to the device, never to be skipped or repeated. Little-
+        // endian, as every virtio-mmio register is (K163).
+        u32::from_le(unsafe { registers.byte_add(offset as usize).read_volatile() })
     }
 
     /// # Safety
     /// As for `read`.
     unsafe fn write(registers: *mut u32, offset: u32, value: u32) {
         // SAFETY: as for `read`.
-        unsafe { registers.byte_add(offset as usize).write_volatile(value) }
+        unsafe { registers.byte_add(offset as usize).write_volatile(value.to_le()) }
     }
 
     /// "Queue `queue` has new buffers."
@@ -120,7 +121,7 @@ impl Registers {
             // SAFETY: the queue's own notify register, inside the notify
             // area (checked in `start_modern`); told which queue by the
             // value.
-            Registers::Modern { notify, .. } => unsafe { notify[usize::from(queue) & 1].write_volatile(queue) },
+            Registers::Modern { notify, .. } => unsafe { notify[usize::from(queue) & 1].write_volatile(queue.to_le()) },
         }
     }
 
@@ -388,7 +389,7 @@ impl Card {
         }
         // SAFETY: each in its own QUEUE_AREA of the DMA memory, zeroed
         // before the card was given it.
-        let (receive, transmit) = unsafe { (Queue::new(memory.add(RECEIVE_QUEUE), given[0].layout), Queue::new(memory.add(TRANSMIT_QUEUE), given[1].layout)) };
+        let (receive, transmit) = unsafe { (Queue::modern(memory.add(RECEIVE_QUEUE), given[0].layout), Queue::modern(memory.add(TRANSMIT_QUEUE), given[1].layout)) };
         Ok((receive, transmit, accepted as u32))
     }
 
