@@ -1,6 +1,6 @@
 # sed, awk, tar and xargs
 
-*Journal entry #NNN · J91, the `libc` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "The everyday tools: J47 and J48, and `sed`, `awk`, `tar`, `xargs` - ported or our own". J47 was the tools entry; this is the rest but J48. Stacked on J47.*
+*Journal entry #238 · J91, the `libc` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "The everyday tools: J47 and J48, and `sed`, `awk`, `tar`, `xargs` - ported or our own". J47 was the tools entry; this is the rest but J48. Stacked on J47.*
 
 ## Why
 

@@ -245,6 +245,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 235 | [A virtio GPU for a screen: the gpu driver makes a 2D resource in its DMA memory and shows it on the scanout, as the framebuffer of a machine whose firmware gives none; the display tells it what changed, flushed and fenced at the host's pace (K123) (MaK-WSL/desktop)](235-virtio-gpu.md) | written | `4519b448` (TheKernel `6c0e373`) |
 | 236 | [GPT: TaajFS in a partition of its own type, as on a PC's own disk (TheJat-WSL/ci, merged after its night test)](236-gpt.md) | written | `48ecca38` (TheKernel `8154f79`) |
 | 237 | [The shell's words, second part: a case in $( ), and arithmetic expanded first (TheJat-WSL/ci, merged after its night test)](237-shell-words-2.md) | written | `d6d5467c` |
+| 238 | [sed, awk, tar and xargs (TheJat-WSL/ci, merged after its night test)](238-text-tools.md) | written | `0de8d4eb` (TheKernel `b8d4c17`) |
 
 ## How to run what the entries describe
 
