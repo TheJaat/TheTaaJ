@@ -1,6 +1,6 @@
 # A thread on its last CPU: not needed, and entry 129's unfairness explained
 
-*Journal entry #NNN · a finding, MaK-WSL/sched's K101 of 2026-11-30 - the scheduler unchanged; one host test added. Written on MaK-WSL/sched.*
+*Journal entry #244 · a finding, MaK-WSL/sched's K101 of 2026-11-30 - the scheduler unchanged; one host test added. Written on MaK-WSL/sched.*
 
 ## Why
 
