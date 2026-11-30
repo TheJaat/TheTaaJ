@@ -1,6 +1,6 @@
 # Pictures taken before, or during, the drawing
 
-*Journal entry #NNN · a test fix, MaK-WSL/desktop of 2026-11-30: `aarch64-gui-test`'s zoom check (K127, entry 229) and `aarch64-edit-test`'s pictures of the menu and the dialog (K118, K121, entry 239), written on MaK-WSL.*
+*Journal entry #242 · a test fix, MaK-WSL/desktop of 2026-11-30: `aarch64-gui-test`'s zoom check (K127, entry 229) and `aarch64-edit-test`'s pictures of the menu and the dialog (K118, K121, entry 239), written on MaK-WSL.*
 
 ## Why
 

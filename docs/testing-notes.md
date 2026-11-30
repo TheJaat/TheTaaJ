@@ -6300,3 +6300,20 @@ make kill64-test http64-test aarch64-http-test
 | `build/http64.log` | The same: 2085 of 4096 free |
 
 Automated: `make kill64-test`, `make http64-test`, `make test64`.
+
+---
+
+## 242 · Pictures taken before, or during, the drawing
+
+[The entry](journal/242-zoom-tear.md)
+
+```
+make aarch64-gui-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/gui.log.zoom.ppm`, `.zoom-b.ppm`, `.zoom-c.ppm` | The magnified desktop, three times |
+| the test's output | `aarch64-gui-test passed`; a torn picture, if one was taken, as `zoom: torn, and another picture whole: ...` |
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`.
