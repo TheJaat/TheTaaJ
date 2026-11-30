@@ -95,8 +95,6 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 
 | Item | Wave | Note |
 |---|---|---|
-| J58 | 1 | Sealed memory objects: J29 and `taajfs`' J79 wait for it |
-| J29 | 2 | Programs loaded page by page (Era 9's; after J58) |
 | K90 | 2 | A buddy allocator |
 | K69 | 2 | Per-CPU caches (Era 13; with K90) |
 | K91 | 2 | 2 MiB pages |
