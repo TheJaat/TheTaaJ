@@ -29,11 +29,23 @@ The kernel used at most 16 CPUs (`MAX_CPUS`) and left the rest asleep. Raising t
 
 ## Bugs
 
-None found. The `(1 << cpus) - 1` in the SMP self-test would have overflowed at 64 CPUs, and is fixed above (1).
+**2. A 20-CPU AArch64 machine ran 16 CPUs, and said "4 more than the 256".** Found by `aarch64-test`'s smp20 boot: `no line matching: [smp] 4 more CPU(s) than the 16 this kernel uses`. The log said `[smp] 4 more CPU(s) than the 256 this kernel uses: left asleep`.
+- **Cause:** the device tree's reader keeps the CPUs it lists in an array of `Machine::CPUS_MAX`, which was still 16. K74 raised `smp::MAX_CPUS` to 256 and missed it. The 4 CPUs past 16 were never listed, so they could not be started; the message counted them against the new limit.
+- **Fix:** `CPUS_MAX` is now `smp::MAX_CPUS`. The array is in its own type, `CpuIds`, only because Rust's `Default` stops at arrays of 32. A host test, `every_cpu_of_a_big_machine_is_kept`, reads a tree of 20 CPUs. `aarch64-test`'s smp20 now expects all 20 to run.
+- **Proof:** `aarch64-test` all passed (on `sched-wake-idle`, which has this commit under it).
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (KVM for the PC boots):
+
+| Test | Result |
+|---|---|
+| `kernel64-test` | passed (the host tests, `smp::CpuSet`'s among them) |
+| `smp64-test` | passed: 2, 4 and 20 CPUs (`[smp] 20 CPUs awake: CPU 1, ..., 19`) |
+| `boot64-test`, `boot64-uefi-test` | passed |
+| `aarch64-test` | failed at first: smp20 ran 16 of its 20 CPUs (bug 2). Passed after the fix |
+
+A full `make test64` has not been run on this branch.
 
 ## What is still missing
 
