@@ -6337,3 +6337,59 @@ make languages64-test aarch64-languages-test
 By hand: `make run64`, then `cat` a file in any of those languages, or `edit` it.
 
 Automated: `make languages64-test`, `make aarch64-languages-test`, `make test64`.
+
+---
+
+## 244 · A thread on its last CPU: not needed, and entry 129's unfairness explained
+
+[The entry](journal/244-k101-last-cpu.md)
+
+```
+make kernel64-test
+```
+
+| Look for | You should see |
+|---|---|
+| the output of `cargo test --lib` in kernel/kernel64 | `busy_threads_share_the_cpus_though_services_keep_one_queue_never_empty ... ok` |
+
+Automated: `make kernel64-test`, `make test64`.
+
+---
+
+## 245 · make install on TheTaaJ, and J45 closed
+
+[The entry](journal/245-make-install.md)
+
+| Do | You should see |
+|---|---|
+| `make libmake64-test` | `libmake64-test passed`; its line ends `... and installed them over /lib's and into /bin; all N files byte for byte the host's tcc's` |
+| In TheTaaJ's shell: `cd /src/libc/c`, `with programs make install`, then `with programs /bin/sh -c 'echo $((6 * 7))'` | `make` ends with code 0; `42` |
+
+Automated: `libmake64-test` and `aarch64-libmake-test` (part of `make test64`).
+
+---
+
+## 246 · C++: <filesystem>, std::random_device and wide characters
+
+[The entry](journal/246-cxx-files.md)
+
+| Do | You should see |
+|---|---|
+| `make cxx64-test` | `cxx64-test passed`; in its log, `c++ files: 35 checks, all passed` |
+| `make libc-test` | `format: 4154 checks, all the same as the host's printf`, `stdio: 132 checks, all passed`, `wide: 15 checks, all the same as the host's swprintf` |
+| In TheTaaJ's shell: `with files cxxfs` | `c++ files: 35 checks, all passed` |
+
+Automated: `cxx64-test` and `aarch64-cxx-test` (part of `make test64`); `make libc-test`.
+
+---
+
+## 247 · Interrupt controllers and timers behind one interface
+
+[The entry](journal/247-interrupt-controllers.md)
+
+| Do | You should see |
+|---|---|
+| `make boot64-test`, and its log | `[irq] the interrupt controller: local APIC; the timer: TSC and local APIC timer` |
+| `make aarch64-test`, and its log | `[irq] the interrupt controller: GICv3; the timer: generic timer` (or `GICv2`) |
+
+Automated: every boot test, as before (`make test64`).

@@ -53,7 +53,7 @@ The order matters here: each item is needed by the ones after it.
 | J37 | `getenv`/`setenv` with a real environment passed to children | S | **Done** before this list (`environ`, posix_spawn's envp; checked through exec in entry 100) |
 | J38 | `execvp`, `PATH` search; a `/bin` directory | S | **Done (entry 100)**: the exec family as spawn-and-wait with the exact exit code; PATH, or `/` then `/bin`. The `/bin` directory itself waits for step D |
 | J39 | `argv[0]` is the program's real name (not "program") | S | **Done**: argv[0] is the parent's (checked in entry 100) |
-| J40 | libc++ `<filesystem>`, `random_device` (after J2), wide streams | M | |
+| J40 | libc++ `<filesystem>`, `random_device` (after J2), wide streams | M | **Done (entry 246)**: all three on (random_device on arc4random); the C library's wcscoll, wcsxfrm, the wide printf family, `%lc`/`%ls`, fseeko, ftello, pathconf; `cxxfs` checks them on TheTaaJ. Time zones still off |
 | J41 | Double `free` and overrun detection in `malloc` (a debug mode) | S | **Done (entry 208, J88)** |
 | J42 | Host tests for `malloc`'s family | S | **Done (entry 208, J88)** |
 
@@ -63,8 +63,8 @@ The order matters here: each item is needed by the ones after it.
 |---|---|---|---|
 | J43 | Shell: variables, `if`, `for`, `&&`, `||`, `;`, wildcards | M | Build scripts need them. `sh` has them; Era 20's J82 brings them to the shell at the keyboard |
 | J44 | Shell: `2>`, `2>&1`, here-documents, `exec` for the last command | S | `sh` has them; Era 20's J82 |
-| J45 | Rebuild only what changed in `/src/build` (make with real dependencies) | S | |
-| J46 | Install the built libc and programs over `/lib` and the root | S | |
+| J45 | Rebuild only what changed in `/src/build` (make with real dependencies) | S | **Done (entries 083 and 245)**: make rebuilds only what is out of date (083); the hand-written header rules made whole (`u128.h`, 245). Generated ones need tcc's `-MT` |
+| J46 | Install the built libc and programs over `/lib` and the root | S | **Done (entry 245)**: `make install` in `/src/libc/c` puts libc.a over `/lib`'s and the 12 programs into `/bin`, each copied beside its place and renamed over it; `libmake64-test` checks it |
 | J47 | `cp -r`, `rm -r`, `mv`/`cp` with many names, `find`, `grep`, `diff`, `wc`, `sort`, `head`, `tail` | M | **Done (entry 234)**: `head`, `tail`, `sort`, `grep`, `find`, `diff` in C (`libc/programs`), held to GNU's by `make tools-check`; `cp -r`, `rm -r`, `cp`/`mv` with several names; `getline` in the C library. `wc` stays the Rust one |
 | J48 | A pager (`less`-like) and per-command help | S | `help` is at the screen's limit |
 | J49 | Editor: undo, selection, copy and paste, search, go to line, line wrap | M | **Done (entry 228)**, by MaK-WSL/desktop (its lane): every change through `gui::text`'s two primitives, kept to undo (Ctrl+Z, Ctrl+Y; a word typed is one change, a paste one, a selection typed over one); Shift with the moves, a drag, Ctrl+A select; Ctrl+Shift+C, X (new: `Event::Cut`), V; Ctrl+F, Ctrl+N find, round to the start; Ctrl+L go to line; Ctrl+W wrap, the view by rows |

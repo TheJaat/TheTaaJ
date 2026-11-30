@@ -125,8 +125,8 @@ Each machine has its own table and changes only its own, so two machines never e
 
 | Step | Branch |
 |---|---|
-| MaK-WSL/sched: K101, K194, K195 next; K192's findings merged (entry 181), its fix after K101 | |
-| MaK-WSL/desktop: K117, text for every language (the day's list, groups A-E, merged: entries 227-229, 231, 235) | `k117-scripts` |
+| MaK-WSL/sched: K101 merged (entry 244: not needed; findings and a test); next K194, K195, K192 | |
+| MaK-WSL/desktop: K117, text for every language, merged (entry 243; the day's list, groups A-E: entries 227-229, 231, 235); next not chosen | |
 
 ### Now: TheJat-WSL
 
