@@ -34,18 +34,23 @@ Every `make test64` today failed a part or two that then passed alone: K101's fo
 - **Fix:** init gives the services its watchdog asks - fs, the disk drivers (blk, nvme, ahci), the card drivers (nic, e1000) and net - priority -3: before programs, a step below the interactive services (-5, K20).
 - **Not reproduced.** `aarch64-bigmem-test` under load (14 busy loops on the host, inside the test lock), main's init and this one alternated three times each: all six passed, none with a silent blk. The change stands on the cause above - a service the watchdog times waits behind every busy program - not on a failure seen and then fixed.
 
+**7. gdb's patience** (not an item; the same family).
+- **Cause:** `gdb64-test` failed in entries 220, 228, 241, 242 and K194's runs (249), and in this branch's first `make test64`: "could not connect: Connection timed out" while the kernel waited for gdb. gdb gives a remote stub 2 s to answer a packet (`remotetimeout`); the kernel polls COM2, and on a busy host answers later.
+- **Fix:** `set remotetimeout 30` in `gdb-test.sh`, and the whole session 90 s instead of 60.
+- **Proof:** `gdb64-test` twice, then three times with 16 busy loops on the host: all passed.
+
 ## Bugs
 
 **1. A typed key came out twice under load** - above, 1.
 **2. My first QMP typer pressed Enter during a held key, and lost the next `a`** - above, 1.
 **3. A wrong pattern:** the wait after a held key matched `!sendkey,` followed by three commas; the token has two. `usb64-test` failed the same way again; fixed, it passed.
-**4-8.** The five limits above (2-6): evidence, cause and fix as given.
+**4-9.** The limits above (2-7): evidence, cause and fix as given.
 
 ## How I checked it
 
 - `usb64-test`, `boot64-test`, `gui64-test`, `aarch64-gui-test`, `aarch64-screen-test`, `aarch64-keys-test`: all passed with the new typing (the typers of both machines).
 - `aarch64-bigmem-test` under load: above, 6.
-- **`make test64`:** RESULTS
+- **`make test64`:** all passed but `gdb64-test` (above, 7). With 7's fix: RESULTS
 
 ## What is still missing
 
