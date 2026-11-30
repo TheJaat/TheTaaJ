@@ -254,6 +254,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 244 | [A thread on its last CPU (K101): not needed - main's rule already keeps threads on their CPUs; entry 129's unfairness explained (services woken on one CPU kept its queue from emptying) and kept as a host test; the rule written down for when a need is shown](244-k101-last-cpu.md) | written | `cdee560c` (TheKernel `4c02679`) |
 | 245 | [make install on TheTaaJ, and J45 closed (TheJat-WSL/ci, merged after its night test)](245-make-install.md) | written | `5a87aa09` (TheKernel `4120082`) |
 | 246 | [C++: <filesystem>, std::random_device and wide characters (TheJat-WSL/ci, merged after its night test)](246-cxx-files.md) | written | `bd3925e2` (TheKernel `ba40a1d`) |
+| 247 | [Interrupt controllers and timers behind one interface (TheJat-WSL/ci, merged after its night test)](247-interrupt-controllers.md) | written | `2db69bc1` (TheKernel `5896f3c`) |
 
 ## How to run what the entries describe
 

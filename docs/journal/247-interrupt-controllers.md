@@ -1,6 +1,6 @@
 # Interrupt controllers and timers behind one interface
 
-*Journal entry #NNN · K165, the `arch` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "Interrupt controllers and timers behind one interface in `arch/`, so a new one (PLIC/AIA, LoongArch's, XIVE) is one file".*
+*Journal entry #247 · K165, the `arch` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "Interrupt controllers and timers behind one interface in `arch/`, so a new one (PLIC/AIA, LoongArch's, XIVE) is one file".*
 
 ## Why
 

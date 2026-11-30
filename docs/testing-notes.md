@@ -6380,3 +6380,16 @@ Automated: `libmake64-test` and `aarch64-libmake-test` (part of `make test64`).
 | In TheTaaJ's shell: `with files cxxfs` | `c++ files: 35 checks, all passed` |
 
 Automated: `cxx64-test` and `aarch64-cxx-test` (part of `make test64`); `make libc-test`.
+
+---
+
+## 247 · Interrupt controllers and timers behind one interface
+
+[The entry](journal/247-interrupt-controllers.md)
+
+| Do | You should see |
+|---|---|
+| `make boot64-test`, and its log | `[irq] the interrupt controller: local APIC; the timer: TSC and local APIC timer` |
+| `make aarch64-test`, and its log | `[irq] the interrupt controller: GICv3; the timer: generic timer` (or `GICv2`) |
+
+Automated: every boot test, as before (`make test64`).
