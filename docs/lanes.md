@@ -210,7 +210,7 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 | K132 | 2 | Kernels A and B: `crypto`'s J102 waits for it |
 | K134 | 3 | Where kernels live, and their updates (with `devices`' K12) |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
-| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half) |
+| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half): on branch `boot-secure` |
 
 ### `devices` - MaK-WSL/devices · Era 15, the real PC, ACPI, then sound
 
