@@ -2066,7 +2066,7 @@ LIBMAKE64_LOG   = $(BUILD_DIR)/libmake64.log
 LIBMAKE_A64_LOG = $(BUILD_DIR)/aarch64/libmake.log
 libmake64-test: iso64 user64 tcc64 pdpmake64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/libc-make-test.sh x86_64 $(ISO64_IMG) $(LIBMAKE64_LOG).disk $(LIBMAKE64_LOG) $(TCC_X86_DIR) $(LIBC_A) $(C_BIN)/make
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append CP=$(USER_BIN)/cp MV=$(USER_BIN)/mv SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/libc-make-test.sh x86_64 $(ISO64_IMG) $(LIBMAKE64_LOG).disk $(LIBMAKE64_LOG) $(TCC_X86_DIR) $(LIBC_A) $(C_BIN)/make
 	@echo "libmake64-test passed"
 else
 	@echo "FAIL: make needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -2075,7 +2075,7 @@ endif
 aarch64-libmake-test: kernel-aarch64 user-aarch64 tcc-aarch64 pdpmake-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(A64_USER_BIN)/append SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/libc-make-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBMAKE_A64_LOG).disk $(LIBMAKE_A64_LOG) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a $(C_A64_BIN)/make
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(A64_USER_BIN)/append CP=$(A64_USER_BIN)/cp MV=$(A64_USER_BIN)/mv SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/libc-make-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBMAKE_A64_LOG).disk $(LIBMAKE_A64_LOG) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a $(C_A64_BIN)/make
 	@echo "aarch64-libmake-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 libc make boot is not run"

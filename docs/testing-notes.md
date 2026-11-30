@@ -6337,3 +6337,32 @@ make languages64-test aarch64-languages-test
 By hand: `make run64`, then `cat` a file in any of those languages, or `edit` it.
 
 Automated: `make languages64-test`, `make aarch64-languages-test`, `make test64`.
+
+---
+
+## 244 · A thread on its last CPU: not needed, and entry 129's unfairness explained
+
+[The entry](journal/244-k101-last-cpu.md)
+
+```
+make kernel64-test
+```
+
+| Look for | You should see |
+|---|---|
+| the output of `cargo test --lib` in kernel/kernel64 | `busy_threads_share_the_cpus_though_services_keep_one_queue_never_empty ... ok` |
+
+Automated: `make kernel64-test`, `make test64`.
+
+---
+
+## 245 · make install on TheTaaJ, and J45 closed
+
+[The entry](journal/245-make-install.md)
+
+| Do | You should see |
+|---|---|
+| `make libmake64-test` | `libmake64-test passed`; its line ends `... and installed them over /lib's and into /bin; all N files byte for byte the host's tcc's` |
+| In TheTaaJ's shell: `cd /src/libc/c`, `with programs make install`, then `with programs /bin/sh -c 'echo $((6 * 7))'` | `make` ends with code 0; `42` |
+
+Automated: `libmake64-test` and `aarch64-libmake-test` (part of `make test64`).
