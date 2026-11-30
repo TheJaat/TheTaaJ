@@ -26,7 +26,15 @@ stage2 is 21,989 bytes from clang, against 20,261 from gcc.
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (in TheTaaJ-night's built tree, `bootloader/build/stage2` deleted first; KVM):
+
+| Test | Result |
+|---|---|
+| the build | each of stage2's 8 C files compiled with `clang --target=i686-elf -march=i686 -mno-mmx -mno-sse -mno-sse2 -mno-80387` |
+| `boot64-test` | passed: the BIOS boot, through stage2 built by clang |
+| `boot64-uefi-test` | passed (the UEFI loader was clang's already) |
+
+A full `make test64` has not been run on this branch. `bootloader/build/stage2` was deleted again afterwards, so that the next build in that tree is the gcc one its branch expects.
 
 ## What is still missing
 
