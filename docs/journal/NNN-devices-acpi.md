@@ -46,6 +46,11 @@ All five other machines must say the button is armed, with the kernel's new line
 - **Fix:** init keeps up to `POWER_HANDLES`, which is all a message can carry (`MESSAGE_HANDLES_MAX`, 8, which is `handles()`'s largest: 3 + PM1b control + SMI + two event ports + the line).
 - **Proof:** `power64-test` (re-run below).
 
+**2. `power` ended as soon as it had armed the button, and was restarted for ever.** Found by `power64-test`'s second run: `pc-button: power did not see the button pressed`. The log repeated `[power] the power button: armed (PM1 events at 0x600, the SCI)`, then `"power" exited with code 0`, then `[init] power ended with code 0 - restarting it`.
+- **Cause:** init copies the power handles for `power` with no rights, except the DSDT's READ. Waiting on an interrupt line needs RECEIVE, as a driver's line is granted. So `object_wait(&[requests, line])` failed, and `power` took any failed wait to mean "init has gone" and ended, saying nothing.
+- **Fix:** init gives the SCI's line (the last handle, when there is an SCI) RECEIVE. And `power` now says when it cannot wait on the line, and goes on without the button: switching off and resetting still work.
+- **Proof:** `power64-test` (the third run, below).
+
 ## How I checked it
 
 CHECKS

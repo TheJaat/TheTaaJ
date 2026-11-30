@@ -1121,7 +1121,18 @@ fn main() -> i64 {
         if let (Some((info, handles, count)), "power") = (power, service.name) {
             let mut copies = [0u64; POWER_HANDLES];
             for (n, &handle) in handles[..count].iter().enumerate() {
-                let rights = if info.kind == abi::power::ACPI && n == 0 { READ } else { 0 };
+                // The DSDT to read; the SCI's line (K15), the last when
+                // there is one, to wait on - which needs RECEIVE: with
+                // none, power's wait failed and it ended at once
+                // (power64-test's pc-button). Ports need no rights.
+                let line = info.kind == abi::power::ACPI && info.sci != 0 && n == count - 1;
+                let rights = if info.kind == abi::power::ACPI && n == 0 {
+                    READ
+                } else if line {
+                    RECEIVE
+                } else {
+                    0
+                };
                 copies[n] = taaj::duplicate(handle, rights | TRANSFER)?;
             }
             if let Err(error) = taaj::send(power_info_tx, &info.to_bytes(), &copies[..count]) {

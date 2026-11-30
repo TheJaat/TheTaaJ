@@ -231,7 +231,7 @@ fn main() -> i64 {
         }
         Way::Psci(_) => println!("[power] PSCI: SYSTEM_OFF and SYSTEM_RESET; ready"),
     }
-    let button = match &way {
+    let mut button = match &way {
         Way::Acpi(_, _, Some((events, line))) => Some((*events, *line)),
         _ => None,
     };
@@ -251,7 +251,14 @@ fn main() -> i64 {
                     continue;
                 }
                 Ok(_) => {}
-                Err(_) => return 0,
+                // The line cannot be waited on: said, and on without the
+                // button - switching off and resetting still work. (It
+                // used to end here, silently, and be restarted for ever.)
+                Err(error) => {
+                    println!("[power] cannot wait for the power button ({error:?}): it is not watched");
+                    button = None;
+                    continue;
+                }
             }
         }
         let Ok((n, _)) = taaj::receive(requests, &mut message, &mut []) else {
