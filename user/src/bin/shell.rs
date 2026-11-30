@@ -159,6 +159,11 @@ const EDIT_PROGRAMS: &[&str] = &["edit", "fileman"];
 /// And these open windows on files they only read: the image viewer
 /// (K121).
 const VIEW_PROGRAMS: &[&str] = &["view"];
+/// The installer (K12): the second disk, to write all of, and the files
+/// to copy onto it - which it only reads: the files service alone, no
+/// /tmp, /dev or /proc mounted, so that only the files on the disk are
+/// copied.
+const INSTALL_PROGRAMS: &[&str] = &["install"];
 /// The shell's own commands - the words `run_words` knows, and must be
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
@@ -1808,6 +1813,7 @@ impl Shell {
             Grant::Usual if on_disk(WINDOW_PROGRAMS) => &[("windows", "windows")],
             Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual if on_disk(VIEW_PROGRAMS) => &[("windows", "windows"), ("files", "files.look"), ("tmp", "tmp.look")],
+            Grant::Usual if on_disk(INSTALL_PROGRAMS) => &[("install.disk", "install.disk"), ("files", "files.look")],
             Grant::Usual => &[],
         };
         // The registry makes a channel on which only those names exist,

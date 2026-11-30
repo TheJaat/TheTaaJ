@@ -132,6 +132,8 @@ enum DiskOrCard {
     Card,
     Usb,
     Gpu,
+    /// A second disk: where K12's installer puts TheTaaJ.
+    Target,
 }
 
 /// How many pages of DMA memory each driver's device gets (K75: the
@@ -343,6 +345,32 @@ fn start(launcher: Handle, name: &str, grants: &[&Grant], argument: u64) -> Resu
     })
 }
 
+/// Starts a driver for the second disk (K12): the same program as the
+/// system disk's kind would have, with its own device, DMA memory and
+/// request channel. Its description is sent first, as for the system's.
+fn start_target(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+    let (Ok((info_tx, info_rx)), Ok((look_in, look_out))) = (taaj::channel_create(), taaj::channel_create()) else { return };
+    let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+    let grants = [
+        Grant { handle: device, rights: 0 },
+        Grant { handle: dma, rights: READ | WRITE },
+        Grant { handle: info_rx, rights: RECEIVE },
+        Grant { handle: requests, rights: RECEIVE },
+        Grant { handle: look_in, rights: RECEIVE },
+    ];
+    if start(launcher, name, &grants.iter().collect::<alloc::vec::Vec<_>>(), 0).is_err() {
+        println!("[init] the second disk's driver ({name}) would not start");
+    } else {
+        println!("[init] the second disk ({name}, {:02x}:{:02x}.{}): for the installer, as \"install.disk\"", info.bus, info.device, info.function);
+    }
+    // The driver has its copies. `look_out` stays open, so that the
+    // driver's read-only channel is not closed under it.
+    for handle in [info_tx, info_rx, requests, look_in] {
+        let _ = taaj::close(handle);
+    }
+    let _ = look_out;
+}
+
 /// Starts the GPU's driver (K123) on its device, and waits for the
 /// screen it makes: its description, its memory, and the channel the
 /// display's flushes go to. None if it made none - then there is no
@@ -432,6 +460,9 @@ fn main() -> i64 {
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // A second disk (K12): its driver's name, its description and
+    // handles. Its driver is started once, for the installer.
+    let mut target_disk: Option<(&str, PciDeviceInfo, [Handle; 3])> = None;
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
@@ -459,12 +490,21 @@ fn main() -> i64 {
             let is_virtio = info.vendor_id == virtio::PCI_VENDOR;
             let virtio_disk = is_virtio && matches!(info.device_id, virtio::PCI_DEVICE_BLOCK | virtio::modern::PCI_DEVICE_BLOCK);
             let virtio_card = is_virtio && matches!(info.device_id, virtio::PCI_DEVICE_NETWORK | virtio::modern::PCI_DEVICE_NETWORK);
-            let driver = if virtio_disk && disk.is_none() {
-                Some(("blk", DiskOrCard::Disk))
-            } else if class == (ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) && disk.is_none() {
-                Some(("ahci", DiskOrCard::Disk))
-            } else if class == (nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) && disk.is_none() {
-                Some(("nvme", DiskOrCard::Disk))
+            // A disk's driver, by its kind. The first disk is the
+            // system's; a second is where K12's installer may put it.
+            let disk_kind = if virtio_disk {
+                Some("blk")
+            } else if class == (ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) {
+                Some("ahci")
+            } else if class == (nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) {
+                Some("nvme")
+            } else {
+                None
+            };
+            let driver = if let Some(name) = disk_kind.filter(|_| disk.is_none()) {
+                Some((name, DiskOrCard::Disk))
+            } else if let Some(name) = disk_kind.filter(|_| target_disk.is_none()) {
+                Some((name, DiskOrCard::Target))
             } else if virtio_card && card.is_none() {
                 Some(("nic", DiskOrCard::Card))
             } else if e1000::model(info.vendor_id, info.device_id).is_some() && card.is_none() {
@@ -487,6 +527,7 @@ fn main() -> i64 {
                             DiskOrCard::Card => card = Some((Device::Pci(info), kept, 2)),
                             DiskOrCard::Usb => usb_controller = Some((info, kept, 2)),
                             DiskOrCard::Gpu => gpu_device = Some((info, kept, 2)),
+                            DiskOrCard::Target => target_disk = Some((name, info, kept)),
                         }
                         used = true;
                     }
@@ -558,6 +599,18 @@ fn main() -> i64 {
             framebuffer = Some(fb);
             fb_memory = memory;
             gpu_flushes = flushes;
+        }
+    }
+    // The second disk's driver (K12), started once and not watched: only
+    // the installer uses it, by the name "install.disk", and nothing on
+    // it is the system's. Its read-only channel is kept here, unused (a
+    // driver serves both). No second disk: the channel is closed, and the
+    // installer is told at once.
+    let Ok((target_in, target_out)) = taaj::channel_create() else { return 2 };
+    match target_disk {
+        Some((name, info, [device, dma, _])) => start_target(launcher, name, &info, device, dma, target_in),
+        None => {
+            let _ = taaj::close(target_in);
         }
     }
     // The terminal: a serial port - keyboard and screen in one, driven
@@ -761,6 +814,7 @@ fn main() -> i64 {
         Grant { handle: wm_reports_rx, rights: RECEIVE },     // 63: reports, for the window manager
         Grant { handle: wm_decisions_tx, rights: SEND },      // 64: decisions, from the window manager
         Grant { handle: wm_decisions_rx, rights: RECEIVE },   // 65: decisions, for the display
+        Grant { handle: target_out, rights: SEND },           // 66: requests, to the second disk's driver (K12)
     ];
     // Only the shell's screen and the files (the disk's, /tmp's, /dev's
     // and /proc's) can be copied and passed on.
@@ -806,7 +860,7 @@ fn main() -> i64 {
     // services: a name, and which grant it means - the handle, and the
     // rights a client's copy gets. (The shell's old startup handles,
     // now asked for by name; and the disk, for fs.)
-    let registered: [(&str, usize); 17] = [
+    let registered: [(&str, usize); 18] = [
         // The keys come from the drivers straight to the shell where the
         // terminal is a serial port; from the window server where it is
         // a window.
@@ -827,6 +881,7 @@ fn main() -> i64 {
         ("windows", 43),
         ("trace", 58),
         ("trace.symbols", 59),
+        ("install.disk", 66),
     ];
     // And the namespaces: whose, the receiving end of its channel, and
     // the names that exist on it. This table is the system's policy,
@@ -834,7 +889,7 @@ fn main() -> i64 {
     let namespaces: [(&str, Handle, &[&str]); 3] = [
         // (The shell has the network card itself only for the program
         // that tests its driver. Everything else uses "net".)
-        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols"]),
+        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols", "install.disk"]),
         ("fs", fs_names_rx, &["disk"]),
         ("net", net_names_rx, &["nic"]),
     ];

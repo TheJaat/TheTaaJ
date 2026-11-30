@@ -566,6 +566,8 @@ endef
 # The desktop's programs (K126: notify), on a line of their own: the
 # list above is shared with the libc lane's tools (J47, J48).
 DISK_PROGRAMS += notify calc settings view fileman
+# The installer (K12), on a line of its own too.
+DISK_PROGRAMS += install
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -612,6 +614,17 @@ define make-test-disk-from
 	@$(TFSTOOL_RS) mkdir $(1) tools > /dev/null && $(TFSTOOL_RS) put $(1) tools/given $(2)/given > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(1) $(TZ_TEST_ZONES) > /dev/null
 endef
+# put-boot DISK (K12, K134): the UEFI loader and the kernel in /boot on
+# a disk, for `install` to put on the EFI system partition of the disk
+# it installs on - a system started from a CD cannot read the CD. 3.4
+# MiB: only the stick (an installer's medium), the installer's test
+# disk, and a run disk asked for with RUN_DISK_BOOT=yes have them.
+define put-boot
+	@$(TFSTOOL_RS) mkdir $(1) boot > /dev/null 2>&1; true
+	@for file in BOOTX64.EFI kernel.elf; do $(TFSTOOL_RS) rm $(1) boot/$$file > /dev/null 2>&1; done; true
+	@$(TFSTOOL_RS) put $(1) boot/BOOTX64.EFI $(UEFI_EFI) > /dev/null \
+	    && $(TFSTOOL_RS) put $(1) boot/kernel.elf $(ISO64_DIR)/kernel/kernel.elf > /dev/null
+endef
 define make-test-disk
 	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2))
 endef
@@ -655,7 +668,10 @@ RUN_USB      ?= no
 ifeq ($(RUN_USB),yes)
 RUN_USB_ARGS ?= $(if $(filter usb,$(RUN_DISK_BUS)),,-device qemu-xhci,id=xhci) -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
 endif
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 tfstool-rs
+# RUN_DISK_BOOT=yes (the stick sets it): /boot too (put-boot), the
+# loader and kernel `install` puts on a disk (K12). It needs iso64 built.
+RUN_DISK_BOOT ?= no
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 tfstool-rs $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@for program in $(DISK_PROGRAMS); do \
@@ -667,6 +683,9 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_DISK) $(TZ_RUN_ZONES)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_DISK)
 	$(call put-site,$(RUN_DISK))
+ifeq ($(RUN_DISK_BOOT),yes)
+	$(call put-boot,$(RUN_DISK))
+endif
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_DISK) $(TCC_X86_DIR) $(LIBC_A)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-sources.sh $(RUN_DISK) x86_64 $(TCC_X86_DIR)
@@ -861,7 +880,7 @@ stick64: iso64
 ifneq ($(HAVE_CLANG),yes)
 	@echo "ERROR: no UEFI loader - it needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
-	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(STICK_DISK)
+	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(STICK_DISK) RUN_DISK_BOOT=yes
 	$(call hybrid64,$(STICK64_IMG),-append_partition 3 0x7f $(STICK_DISK))
 	@echo "Made $(STICK64_IMG): write it to a USB stick (see the Makefile) or boot it with make run64-stick"
 
@@ -938,6 +957,22 @@ endif
 	$(call make-test-disk,$(NVME64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/nvme-test.sh $(ISO64_IMG) $(NVME64_LOG).disk $(NVME64_LOG)
 	@echo "nvme64-test passed"
+
+# The installer (K12) and where an installed system's kernel lives (K134,
+# the EFI system partition): a PC booted from the ISO with its test disk
+# (and /boot on it) and an empty NVMe disk of 64 MiB; `install` writes a
+# GPT, an EFI system partition with the loader and kernel, and TaajFS
+# with every file. Then a q35 with UEFI firmware and that disk alone -
+# no CD - must boot from it and find the files (scripts/install-test.sh).
+INSTALL64_LOG = $(BUILD_DIR)/install64.log
+install64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the installed disk boots with the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(INSTALL64_LOG).disk,4096)
+	$(call put-boot,$(INSTALL64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/install-test.sh $(ISO64_IMG) $(INSTALL64_LOG).disk $(INSTALL64_LOG)
+	@echo "install64-test passed"
 
 # Each disk driver killed in the middle of its I/O (K82, Era 15's
 # measure): four PCs at once - virtio, SATA, NVMe and USB disks - each
@@ -2715,6 +2750,7 @@ TEST64_PARTS = \
 	boot64-uefi-test \
 	ahci64-test \
 	nvme64-test \
+	install64-test \
 	kill64-test \
 	power64-test \
 	log64-test \
