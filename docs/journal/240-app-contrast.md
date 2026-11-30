@@ -1,6 +1,6 @@
 # High contrast inside the windows
 
-*Journal entry #NNN · a step, MaK-WSL/desktop of 2026-11-30: K127 (programs' own content in high contrast), written on MaK-WSL.*
+*Journal entry #240 · a step, MaK-WSL/desktop of 2026-11-30: K127 (programs' own content in high contrast), written on MaK-WSL.*
 
 ## Why
 

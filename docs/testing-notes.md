@@ -6263,3 +6263,23 @@ make gui64-test edit64-test
 By hand: in a window, Alt+F7, then the arrows, then Enter. `edit note`, then F10. `fileman /`.
 
 Automated: `make gui64-test`, `make edit64-test`, `make test64`.
+
+---
+
+## 240 · High contrast inside the windows
+
+[The entry](journal/240-app-contrast.md)
+
+```
+make gui64-test edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] high contrast told to 2 windows`, `[counter] high contrast on`, `[term] window 1: high contrast on`, and `off` for each after it |
+| `build/gui64.log.contrast.ppm` | The counter and the terminal black inside, not only their frames |
+| `build/edit64.log.calc.ppm` | `calc` in black, white and yellow |
+
+By hand: `display contrast on`, then open `calc` or `edit note`.
+
+Automated: `make gui64-test`, `make edit64-test`, `make test64`.
