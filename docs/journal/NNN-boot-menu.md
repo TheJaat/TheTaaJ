@@ -32,7 +32,14 @@ None found.
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (KVM):
+
+| Test | Result |
+|---|---|
+| `uefi-menu64-test` | passed: three boots - no key (the first entry), "2" (its command line `recovery` reached the kernel), "3" (`cannot read \kernel\nothere.elf`) |
+| `boot64-uefi-test` (with `smp64-test`) | passed: the UEFI boot with no menu file is as before |
+
+A full `make test64` has not been run on this branch.
 
 ## What is still missing
 
