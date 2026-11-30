@@ -1,6 +1,6 @@
 # The web-site test disks were full
 
-*Journal entry #NNN · a fix, MaK-WSL/desktop of 2026-11-30: `kill64-test` and `http64-test` broken on main since entry 239, written on MaK-WSL after TheJat-WSL's report.*
+*Journal entry #241 · a fix, MaK-WSL/desktop of 2026-11-30: `kill64-test` and `http64-test` broken on main since entry 239, written on MaK-WSL after TheJat-WSL's report.*
 
 ## Why
 

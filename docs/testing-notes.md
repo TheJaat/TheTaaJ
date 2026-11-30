@@ -6283,3 +6283,20 @@ make gui64-test edit64-test
 By hand: `display contrast on`, then open `calc` or `edit note`.
 
 Automated: `make gui64-test`, `make edit64-test`, `make test64`.
+
+---
+
+## 241 · The web-site test disks were full
+
+[The entry](journal/241-fix-kill64.md)
+
+```
+make kill64-test http64-test aarch64-http-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/kill64.log.net` | `[fs] ready: TaajFS on the disk, 2085 of 4096 blocks free`, and no `file system is full` |
+| `build/http64.log` | The same: 2085 of 4096 free |
+
+Automated: `make kill64-test`, `make http64-test`, `make test64`.
