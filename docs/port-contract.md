@@ -23,11 +23,11 @@ Each item below is re-exported by `arch/mod.rs` for both CPUs unless it says oth
 |---|---|
 | `disable_interrupts() -> bool`, `restore_interrupts(bool)`, `enable_interrupts()` | Mask this CPU's interrupts and say whether they were on; put them back. The kernel's locks (`IrqLock`) are built on these. |
 | `wait_for_interrupt()`, `halt_forever() -> !` | Sleep until an interrupt (`hlt`, `wfi`); stop for good. |
-| `clock() -> u64`, `clock_hz() -> u64` | A counter that only grows, the same on every CPU, and its rate (x86_64 the TSC, its rate from `platform::tsc_hz`; AArch64 the generic timer's `CNTVCT_EL0`). Everything timed in the kernel is in its ticks. |
-| `timer_wake_by(at)` | A one-shot interrupt on this CPU no later than clock `at` (x86_64 the local APIC's timer, `platform::timer_wake_by`; AArch64 `CNTV_CVAL_EL0`). The scheduler's tick and sleeps are built on it. |
-| `rearm_interrupt(source)` | A driver waits for its interrupt again: let a line that was switched off when it fired through again (AArch64 `gic::enable`; x86_64 nothing - every device on the PC interrupts by message, MSI-X, which needs no switching off). |
+| `interrupt_controller() -> &dyn InterruptController`, `timer() -> &dyn Timer` | The CPU's interrupt controller and timer, behind the two traits of `arch/irq.rs` (K165). A new controller (a PLIC, AIA, XIVE) or a new timer is one file that implements one: x86_64's are in `x86_64/controller.rs` (the local APIC; the TSC and the APIC's timer), AArch64's in `aarch64/controller.rs` (the GIC; the generic timer). The controller gives a device's line by its wired number (`wired`, the GIC's shared interrupts) or by message (`message`, MSI and MSI-X), lets a wired line through again when its driver waits (`rearm`: the GIC switches it off when it fires), and interrupts other CPUs (`send`: to reschedule, to flush the TLB). |
+| `clock() -> u64`, `clock_hz() -> u64` | The timer's counter, which only grows and is the same on every CPU, and its rate (x86_64 the TSC; AArch64 the generic timer's `CNTVCT_EL0`). Everything timed in the kernel is in its ticks. Free functions beside `timer()`, as they are called often. |
+| `timer_wake_by(at)` | A one-shot interrupt on this CPU no later than clock `at` (the timer's `wake_by`: x86_64 the local APIC's timer; AArch64 `CNTV_CVAL_EL0`). The scheduler's tick and sleeps are built on it. |
 | The interrupt entry (`idt.rs`; `vectors.rs`) | Save the registers, and call back into the kernel (section 2): `interrupts::timer_tick` for the timer, `interrupts::source_fired` for a device, `tlb::answer` and `interrupts::poked` for another CPU's request, the fault handlers for an exception. |
-| AArch64 only: `init_interrupts(&Machine)`, `device_interrupt(id, edge)`, `device_interrupts()`, `selftest_interrupts()` | The GIC found from the device tree, and a device's interrupt line by its number. x86_64 does the same through the I/O APIC and MSI inside `platform` and `device.rs` (section 3) - one interface for both is K165. |
+| AArch64 only: `init_interrupts(&Machine)`, `device_interrupts()`, `selftest_interrupts()` | The GIC found from the device tree and set up; how many device interrupts were passed on; its self-test. x86_64 sets its controller up inside `platform`. |
 
 ### Memory
 
@@ -95,10 +95,10 @@ Where the kernel still says `cfg(target_arch)` outside `arch/`, by file (counts 
 |---|---|---|
 | `main.rs` (25) | Two `kernel_main`s - from a TaajBootInfo, from a device tree - and the PC-only modules (`devices`, `lastwords`, ACPI) | The boot paths will stay two while the firmware differs; the PC's modules move as AArch64 gets their kind |
 | `programs.rs` (12) | Which programs are built into each kernel image | A list per CPU is right; it could be one table with a column |
-| `device.rs` (10) | A driver's interrupts, PCI configuration and BARs | K165 (one interface for interrupt controllers), K167 (PCIe on AArch64) |
+| `device.rs` (10) | Which bus a device is on: PCI configuration and BARs, or a place in memory | K167 (PCIe on AArch64). Its interrupts go through the controller's interface since K165: `devices.rs` asks `message()`, `mmio_devices.rs` `wired()` |
 | `power.rs` (6) | Off and reset: ACPI and port 0xCF9; PSCI | An `arch` function, `power(reset)` |
 | `tlb.rs` (3) | The shootdown (section 1) | Stays: it is generic code with one case |
-| `interrupts.rs` (2), `console.rs` (2) | The GIC's line numbers; the PC's last words to the screen | K165; the console with the framebuffer on both |
+| `console.rs` (2) | The PC's last words to the screen | The console with the framebuffer on both. (`interrupts.rs`'s two, the GIC's line numbers, went with K165: a wired line is any controller's) |
 | `elf.rs` (2), `paging.rs` (1) | Which ELF machine and which page-table format is native | Stays: one constant each |
 | `process.rs` (1) | The instruction cache after a debugger wrote a program's code: inline assembly | Should be `arch::mmu::code_written` - a leak found writing this |
 | `selftest.rs`, `selftest/user.rs`, `ipc.rs` | A disk self-test on AArch64; an unused variant | Small |
@@ -128,7 +128,7 @@ In order; each step has a test, and each test is one the two ports already pass 
 1. **The toolchain**: Rust's `no_std` target, `clang --target=...-unknown-none-elf`, `ld.lld`, QEMU for the machine (K166). *Test*: the kernel crate and `user/` build.
 2. **The entry and a console**: `entry`, `init_early_console`, `console_write`, `halt_forever`. *Test*: the kernel prints its first line and stops.
 3. **Memory**: `mmu::*` (section 1), the page-table format in `kernel64::paging::Format` with host tests, the linker script. *Test*: the frame allocator and the heap self-tests (`[selftest] memory: all passed`).
-4. **Interrupts and time**: the exception entry, `clock`, `clock_hz`, `timer_wake_by`, the interrupt controller. *Test*: the timer self-tests, a fault caught and reported (`fault64-page-test`).
+4. **Interrupts and time**: the exception entry, `clock`, `clock_hz`, `timer_wake_by`, and the two traits of `arch/irq.rs` - an `InterruptController` and a `Timer`, a file each. *Test*: the timer self-tests, a fault caught and reported (`fault64-page-test`), and the boot's `[irq] the interrupt controller: ...; the timer: ...`.
 5. **Threads**: `context::*`, `enable_fpu`. *Test*: threads that switch and sleep (the `threadcheck` program).
 6. **Programs**: `syscall::*`, the program-side `syscall6`, `user.ld`. *Test*: the built-in programs run (`aarch64-test`).
 7. **Devices**: the platform's discovery (ACPI, a device tree, ...), a disk and a keyboard or serial port. *Test*: the typed boot session (`boot64-test` [`aarch64-keys-test`]).

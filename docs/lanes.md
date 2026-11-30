@@ -267,7 +267,7 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | Item | Wave | Note |
 |---|---|---|
 | J67 | 2 | A second disk (with `devices`' K11) |
-| J68 | 3 | FAT32 as a service |
+| J68 | 3 | FAT32: the file system and its store done (the FAT entry); the service with J67 |
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
 
@@ -334,7 +334,6 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 |---|---|---|
 | K166 | 1 | The toolchain for every target |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
-| K165 | 2 | Interrupt controllers and timers behind one interface |
 | K161 | 2 | The page size a parameter (after `memory`'s K90/K91) |
 | K162 | 2 | Page tables of any shape (with K161) |
 | K164 | 2 | Non-coherent DMA (with `devices`' K80) |
