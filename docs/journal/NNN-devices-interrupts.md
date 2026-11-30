@@ -26,7 +26,15 @@ None found.
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (in TheTaaJ-night's built tree; KVM for the PC boots, AArch64 emulated):
+
+| Test | Result |
+|---|---|
+| `aarch64-test` | all passed: every AArch64 boot, its serial output now written while the transmitter is empty, not 32 bytes a tick |
+| `aarch64-keys-test` | passed: typing at the serial port, with a program computing |
+| `boot64-test` (with `smp64-test`) | passed: the PC unchanged (`console_empty` is false there) |
+
+A full `make test64` has not been run on this branch.
 
 ## What is still missing
 
