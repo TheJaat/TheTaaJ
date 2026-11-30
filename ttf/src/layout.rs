@@ -937,3 +937,149 @@ impl Buffer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The lookups the fonts TheTaaJ carries do not use (the shaping test,
+    //! `shape::tests`, covers the rest): each in a table made here, as
+    //! the OpenType specification lays it out.
+    use super::*;
+
+    fn be(values: &[u16]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    fn coverage1(glyphs: &[u16]) -> Vec<u8> {
+        let mut v = be(&[1, glyphs.len() as u16]);
+        v.extend(be(glyphs));
+        v
+    }
+
+    /// Subtables laid one after another behind a header of `fields`, each
+    /// field `None` taking the offset of the next part.
+    fn parts(fields: &[Option<u16>], parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut at = 2 * fields.len();
+        let mut offsets = parts.iter().map(|p| {
+            let here = at;
+            at += p.len();
+            here as u16
+        });
+        let mut out = be(&fields.iter().map(|f| f.unwrap_or_else(|| offsets.next().expect("a part for each offset"))).collect::<Vec<_>>());
+        for p in parts {
+            out.extend(p);
+        }
+        out
+    }
+
+    /// A GSUB or GPOS table: script `latn` (its default language), one
+    /// feature `test` with every lookup; each lookup (kind, flags, its
+    /// subtables).
+    fn table(lookups: &[(u16, u16, Vec<Vec<u8>>)]) -> Vec<u8> {
+        let n = lookups.len() as u16;
+        let mut scripts = be(&[1]);
+        scripts.extend(b"latn");
+        scripts.extend(be(&[8, 4, 0, 0, 0xFFFF, 1, 0]));
+        let mut features = be(&[1]);
+        features.extend(b"test");
+        features.extend(be(&[8, 0, n]));
+        features.extend(be(&(0..n).collect::<Vec<_>>()));
+        let tables: Vec<Vec<u8>> = lookups
+            .iter()
+            .map(|(kind, flags, subtables)| {
+                let mut fields = vec![Some(*kind), Some(*flags), Some(subtables.len() as u16)];
+                fields.extend(subtables.iter().map(|_| None));
+                parts(&fields, subtables)
+            })
+            .collect();
+        let mut fields = vec![Some(n)];
+        fields.extend(tables.iter().map(|_| None));
+        let list = parts(&fields, &tables);
+        parts(&[Some(1), Some(0), None, None, None], &[scripts, features, list])
+    }
+
+    fn buffer(glyphs: &[(u16, u8)]) -> Buffer {
+        Buffer {
+            info: glyphs.iter().map(|&(glyph, class)| Info { glyph, class, mask: 1, ..Info::default() }).collect(),
+            pos: vec![Position::default(); glyphs.len()],
+        }
+    }
+
+    fn glyphs(buffer: &Buffer) -> Vec<u16> {
+        buffer.info.iter().map(|i| i.glyph).collect()
+    }
+
+    fn all(n: u16) -> Vec<Step> {
+        (0..n).map(|lookup| Step { lookup, mask: 1 }).collect()
+    }
+
+    /// Single, format 1: `from` + `delta`.
+    fn single(from: u16, delta: u16) -> Vec<u8> {
+        parts(&[Some(1), None, Some(delta)], &[coverage1(&[from])])
+    }
+
+    #[test]
+    fn multiple_alternate_extension_and_context_format_3() {
+        let gsub = table(&[
+            // 0: multiple - 10 becomes 11 12.
+            (2, 0, vec![parts(&[Some(1), None, Some(1), None], &[coverage1(&[10]), be(&[2, 11, 12])])]),
+            // 1: alternate - 20's first alternate, 21.
+            (3, 0, vec![parts(&[Some(1), None, Some(1), None], &[coverage1(&[20]), be(&[2, 21, 22])])]),
+            // 2: an extension holding a single substitution, 30 to 31.
+            (7, 0, vec![[be(&[1, 1, 0, 8]), single(30, 1)].concat()]),
+            // 3: (only from 4) 41 to 42.
+            (1, 0, vec![single(41, 1)]),
+            // 4: context, format 3: 40 then 41 - the second by lookup 3.
+            // (Its record, sequence 1 by lookup 3, follows the two
+            // coverage offsets: they point past it, to 14 and 20.)
+            (5, 0, vec![[be(&[3, 2, 1, 14, 20, 1, 3]), coverage1(&[40]), coverage1(&[41])].concat()]),
+        ]);
+        let layout = Layout::new(&gsub, None, Some(0), None);
+        let mut b = buffer(&[(10, 0), (5, 0), (20, 0), (30, 0)]);
+        layout.apply(Table::Gsub, &all(3), &mut b);
+        assert_eq!(glyphs(&b), [11, 12, 5, 21, 31]);
+        assert_eq!(b.pos.len(), 5);
+        let mut b = buffer(&[(40, 0), (41, 0), (41, 0)]);
+        layout.apply(Table::Gsub, &[Step { lookup: 4, mask: 1 }], &mut b);
+        assert_eq!(glyphs(&b), [40, 42, 41], "only the 41 after a 40");
+        assert!(layout.would_substitute(&[0], &[10]) && !layout.would_substitute(&[0], &[11]));
+        // The script and the feature.
+        assert_eq!(layout.script(Table::Gsub, &[b"deva", b"latn"]), Some(*b"latn"));
+        assert_eq!(layout.script(Table::Gsub, &[b"deva"]), None);
+        assert_eq!(layout.feature_lookups(Table::Gsub, &[b"latn"], b"test"), [0, 1, 2, 3, 4]);
+        assert!(layout.feature_lookups(Table::Gsub, &[b"latn"], b"none").is_empty());
+        assert!(layout.has(Table::Gsub) && !layout.has(Table::Gpos));
+    }
+
+    #[test]
+    fn single_positions_an_extension_and_a_mark_on_a_ligature() {
+        // Single, format 1: x placement 10, x advance 20 for 50.
+        let one = parts(&[Some(1), None, Some(0b101), Some(10), Some(20)], &[coverage1(&[50])]);
+        // Single, format 2: x advance 7 for 51, 9 for 52.
+        let two = parts(&[Some(2), None, Some(0b100), Some(2), Some(7), Some(9)], &[coverage1(&[51, 52])]);
+        // Mark to ligature: mark 60 (anchor 5, 5) on ligature 61, whose
+        // two components' anchors are (100, 200) and (300, 400): a mark
+        // after the ligature goes on its last.
+        let marks = parts(&[Some(1), Some(0), None], &[be(&[1, 5, 5])]);
+        let attach = parts(&[Some(2), None, None], &[be(&[1, 100, 200]), be(&[1, 300, 400])]);
+        let ligatures = parts(&[Some(1), None], &[attach]);
+        let to_ligature = parts(&[Some(1), None, None, Some(1), None, None], &[coverage1(&[60]), coverage1(&[61]), marks, ligatures]);
+        let gpos = table(&[
+            (1, 0, vec![one]),
+            (1, 0, vec![two]),
+            (5, 0, vec![to_ligature]),
+            // An extension holding a single positioning: y advance 3 for 70.
+            (9, 0, vec![[be(&[1, 1, 0, 8]), parts(&[Some(1), None, Some(0b1000), Some(3)], &[coverage1(&[70])])].concat()]),
+        ]);
+        let layout = Layout::new(&gpos, None, None, Some(0));
+        let mut b = buffer(&[(50, BASE), (51, BASE), (52, BASE), (61, LIGATURE), (60, MARK), (70, BASE)]);
+        layout.apply(Table::Gpos, &all(4), &mut b);
+        assert_eq!((b.pos[0].x_offset, b.pos[0].x_advance), (10, 20));
+        assert_eq!((b.pos[1].x_advance, b.pos[2].x_advance), (7, 9));
+        assert_eq!((b.pos[4].x_offset, b.pos[4].y_offset, b.pos[4].attached), (295, 395, Some(3)));
+        assert_eq!(b.pos[5].y_advance, 3);
+        // A mark with no ligature before it: not placed.
+        let mut b = buffer(&[(60, MARK)]);
+        layout.apply(Table::Gpos, &all(4), &mut b);
+        assert_eq!(b.pos[0].attached, None);
+    }
+}

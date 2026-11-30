@@ -122,6 +122,8 @@ fn glyphs(scale: usize) -> Option<&'static mut Glyphs> {
         match glyphs.as_mut() {
             Some(fonts) => {
                 println!("[term] characters beyond ASCII: DejaVu Sans Mono, then DejaVu Sans, {} pixels per em", fonts.size());
+                // SAFETY: FONT_FILES is set once in main, before any
+                // drawing, and taken only here, once; one thread.
                 if let Some(files) = unsafe { (*(&raw mut FONT_FILES)).take() } {
                     fonts.set_files(alloc::boxed::Box::new(taaj::fonts::DiskFonts::new(files, "term")));
                 }

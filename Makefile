@@ -568,9 +568,13 @@ $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev
 endef
 # make-test-disk-from DISK USER_BIN C_BIN [BLOCKS]: the programs are those
 # compiled for one CPU or the other; everything else is the same. The
-# programs go in /bin (J55). 8 MiB, 2048 blocks: at 4 MiB the boot test's
+# programs go in /bin (J55). 12 MiB, 3072 blocks: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
-# journal entry), and every C program carries libc. BLOCKS, if given, is
+# journal entry), and every C program carries libc; at 8 MiB what is put
+# on it took 1931 of 2048 blocks, and after K117 (every program that
+# draws text carries the shaper and Unicode's tables: 1.2 MB more) the
+# boot test's session had no room left to write (bug 11 of K117's
+# entry). BLOCKS, if given, is
 # more: the disks that also hold the web site and its 1 MiB big.bin
 # (make-http-disk) are HTTP_DISK_BLOCKS - at 2048 they started with 37
 # blocks free, the crash reports and logs a test writes filled them, and
@@ -589,7 +593,7 @@ TZ_RUN_ZONES  = UTC Etc/UTC Europe/London Europe/Dublin Europe/Lisbon Europe/Par
                 America/Mexico_City America/Bogota America/Lima America/Santiago America/Sao_Paulo \
                 America/Argentina/Buenos_Aires Atlantic/Reykjavik Pacific/Chatham
 define make-test-disk-from
-	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) $(or $(4),2048) > /dev/null && truncate -s $$(( $(or $(4),2048) * 4096 )) $(1)
+	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) $(or $(4),3072) > /dev/null && truncate -s $$(( $(or $(4),3072) * 4096 )) $(1)
 	@printf 'Hello from the host\n' > $(1).welcome && $(TFSTOOL_RS) put $(1) welcome $(1).welcome > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) bin > /dev/null
 	@for program in $(DISK_PROGRAMS); do $(TFSTOOL_RS) put $(1) bin/$$program $(2)/$$program > /dev/null || exit 1; done
@@ -1030,8 +1034,10 @@ smp64-test: iso64
 	    || { echo "FAIL: 20 CPUs: the kernel did not say it left 4 asleep"; exit 1; }
 	@echo "smp64-test passed"
 
-# A kernel made too big on purpose: 512 KiB of ballast put its end well
-# above 2 MiB, where the BIOS loader used to refuse it. Booted both
+# A kernel made too big on purpose: 3 MiB of ballast (kernel64/build.rs)
+# put its end near 7 MiB - well above 2 MiB, where the BIOS loader used
+# to refuse it, and below 8 MiB, where OVMF keeps memory the UEFI loader
+# cannot place it in. Booted both
 # ways, it checks every byte of the ballast. The BIOS image also carries
 # a ramdisk, which for a 64-bit kernel must now land above the kernel -
 # at 3 MiB, where the kernel's file was staged - and not at 2 MiB,
@@ -1040,7 +1046,7 @@ BIG64_DIR = $(BUILD_DIR)/big64
 BIG64_ISO = $(BUILD_DIR)/big64.iso
 BIG64_ELF = $(KERNEL64_DIR)/target/big-image/x86_64-unknown-none/release/kernel64
 BIG64_LOG = $(BUILD_DIR)/big64
-BIG64_SAID = \[test\] big image: the kernel ends at 0x[0-9a-f]+, above 3 MiB; 4096 KiB of it at 0x[0-9a-f]+-0x[0-9a-f]+ is byte for byte what was built
+BIG64_SAID = \[test\] big image: the kernel ends at 0x[0-9a-f]+, above 3 MiB; 3072 KiB of it at 0x[0-9a-f]+-0x[0-9a-f]+ is byte for byte what was built
 big64-test: build-bootloader user64 uefi-loader
 	@echo "Building a kernel that ends above 2 MiB..."
 	cd $(KERNEL64_DIR) && cargo build --release --quiet --features big-image --target-dir target/big-image

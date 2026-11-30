@@ -140,12 +140,38 @@ The user chose on 2026-11-30 how the fonts come: Noto subsets on the disk, in `/
 - **Fix:** all four edges are painted again.
 - **Proof:** `languages-test.sh` checks the left edge after the menu closed: on the first run's picture the check fails (`e8a838, not 283044`); with the fix it passes.
 
+**11. The test disks were full** (found by the first full `make test64`: `boot64-test`, `boot64-uefi-test`, `kill64-test`, `aarch64-keys-test`).
+- **Evidence:** `build/serial64-uefi.log`: "[fs] cannot write the disk: the file system is full", "cat: bin/ls: the file system is full"; `build/kill64.log.blk`: "killcheck: b2: the file system is full - trying again", so blk died mid-write twice, not three times; `build/aarch64/keys.log`: the same, 15 times.
+- **Cause:** every program that draws text now carries the shaper and Unicode's tables: the programs on a test disk are 1.2 MB bigger (`term` 666 KB to 901 KB, `edit` 374 KB to 521 KB, `view` 78 KB to 369 KB; 5.0 MB to 6.2 MB in all). At 2048 blocks (8 MiB) they took 1931, and the tests' own files no longer fit.
+- **Fix:** the Makefile's test disk is 3072 blocks (12 MiB) unless a test asks for another size.
+- **Proof:** the second full test64: these four pass.
+
+**12. The big-image kernel no longer booted through UEFI** (found by `big64-test`).
+- **Evidence:** `build/big64-uefi.log`: "TheTaaJBoot: physical memory at 0x100000 is taken by the firmware", "cannot load the kernel (status 0x800000000000000e)".
+- **Cause:** `term` and `display` are built into the kernel's image, and are 370 KB bigger. With its 4 MiB of ballast (K130), the test's kernel ended at 0x825800 - past 8 MiB, where OVMF keeps memory of its own.
+- **Fix:** the ballast is 3 MiB (`kernel64/build.rs`). The kernel still ends near 7 MiB, far past the 3 MiB that test is about. The normal kernel ends at 0x424800, so there is still room.
+- **Proof:** `big64-test` passes, both ways.
+
+**13. Coverage fell below its floors** (found by `make coverage` in test64).
+- **Evidence:** `ttf` 86.2% (floor 90), `gui` 94.9% (floor 95).
+- **Cause:** the layout lookups no font TheTaaJ carries uses (GSUB 2, 3, 5 format 3, 7; GPOS 1, 5, 9), and `widgets::text_line`, had no tests.
+- **Fix:** `ttf::layout::tests` builds those tables by hand, as the specification lays them out, and checks each lookup; `a_line_beyond_ascii_is_laid_out_in_its_cells` in `gui`. `script` is measured too now, with its floor (85).
+- **Proof:** `ttf` 92.1%, `gui` 95.3%, `script` 85.4%.
+
+**14. The AArch64 test looked at the screen before the fonts were read** (found by `aarch64-languages-test` in test64; it had passed alone).
+- **Evidence:** `build/aarch64/languages.log`: "qmp-type: never saw 'loaded NotoSansThai-Regular.ttf'", then no rows on the screen. The log has the eleven loads for both programs, later.
+- **Cause:** `see:` waits ten seconds. Reading 4 MB of fonts on an emulated AArch64, while test64's other boots run, took longer.
+- **Fix:** `see~~:TEXT` waits up to ninety (`qemu-boot.sh`, `qmp-type.py`, like `~~`). The test waits that way for each program's last font.
+- **Proof:** the second full test64.
+
+Also in that run, and not this item's: `ipcbench64-test`'s x86 2-CPU boot panicked in the timer self-test ("10 timer interrupts took 420 ms, expected 100": the host was loaded), and `gdb64-test`'s gdb could not connect ("Connection timed out"), a flake seen before.
+
 ## How I checked it
 
 - **Host tests:**
   - `script`: 14 tests - cells, clusters, the bidirectional algorithm (the 2296 cases of Unicode's own), Arabic joining, the sides a form joins.
-  - `ttf`: 14 tests, with the 150 words equal to HarfBuzz's.
-  - `gui`: 125 tests:
+  - `ttf`: 16 tests, with the 150 words equal to HarfBuzz's, and each lookup no carried font uses, in a table made by hand.
+  - `gui`: 126 tests:
     - the fonts found on a disk, loaded when needed, retried;
     - lines laid out (bidi, Arabic, clusters, wide);
     - drawing;
@@ -159,6 +185,13 @@ The user chose on 2026-11-30 how the fonts come: Noto subsets on the disk, in `/
   - Every row of the terminal (7) and of the editor (6; its first has the cursor) is found on QEMU's picture of the screen, pixel for pixel, as `gui/examples/rows.rs` draws it on the host.
   - In the editor, Right twice on हिन्दी क्षत्रिय and an `x`: on the disk the `x` is after the whole word.
 - RESULTS
+
+## What is still missing
+
+- **Notifications in Chinese or an Indian script** show boxes: the display is given no file service (above). Giving it one would mean a display that can wait for the disk while it draws; that is the user's to decide.
+- **A mark typed first on a line**, with nothing before it in the line, goes with the prompt's last character in the terminal's grid (the grid cannot tell the shell's prompt from what is typed). Rubbing it out leaves it drawn there until the line is drawn again.
+- **Emoji** take two cells and come from no font TheTaaJ carries: a box.
+- **Scripts with no font here** - Sinhala, Tibetan, Khmer, Myanmar, Ethiopic and others - are boxes; each is a font added to `tools/make-fonts.py`'s list (and, for the Brahmic ones, a row in `ttf::shape`'s table).
 
 ## Testing note
 

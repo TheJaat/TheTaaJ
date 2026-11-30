@@ -1722,4 +1722,24 @@ mod tests {
         assert!(dialog.rect.contains(dialog.form.widgets[1].rect().x, dialog.form.widgets[1].rect().y));
     }
 
+
+    #[test]
+    fn a_line_beyond_ascii_is_laid_out_in_its_cells() {
+        let format = Format::XRGB8888;
+        let ink = |pixels: &[u32], from: u32, to: u32| (from..to).any(|x| (0..text_height()).any(|y| pixels[(y * 400 + x) as usize] != 0));
+        // Plain: a cell each; "é" is drawn by the TrueType fonts.
+        let mut pixels = vec![0u32; 400 * 40];
+        let mut surface = Surface::new(&mut pixels, 400, 40, 400).unwrap();
+        let mut glyphs = None;
+        assert_eq!(text_line(&mut surface, 0, 0, "aé\u{1}b", 10, 0xFFFFFF, &mut glyphs, &format), 4 * CELL_WIDTH);
+        assert!(glyphs.is_some(), "made for the é");
+        assert!(ink(&pixels, CELL_WIDTH, 2 * CELL_WIDTH));
+        // Laid out: a Chinese character takes two cells, and only as many
+        // cells as asked for are drawn.
+        let mut pixels = vec![0u32; 400 * 40];
+        let mut surface = Surface::new(&mut pixels, 400, 40, 400).unwrap();
+        assert_eq!(text_line(&mut surface, 0, 0, "a\u{301}中b", 3, 0xFFFFFF, &mut glyphs, &format), 3 * CELL_WIDTH);
+        assert!(ink(&pixels, 0, CELL_WIDTH));
+        assert!(!ink(&pixels, 3 * CELL_WIDTH, 4 * CELL_WIDTH), "the b is past the cells asked for");
+    }
 }
