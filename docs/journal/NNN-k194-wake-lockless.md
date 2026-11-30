@@ -39,6 +39,7 @@ A waker may outlive its thread: a wait queue drops it only when the waiter leave
   - It allows 5 ms of an emulated CPU's time, which a busy host can stretch. The load average was 7 when the run began. Not seen before in the journal.
   - `make aarch64-ground-test`, three times: all passed.
 - **`make test64` a third time, after merging main again (J40, entry 246):** all passed but `gdb64-test`. The kernel was waiting for gdb ("[gdb] waiting for gdb on COM2"); gdb on the host could not reach QEMU's port: "Could not connect: Connection timed out". The load average was 9 when it ended. `make gdb64-test`, three times: all passed.
+- **`make test64` a fourth time, after merging main again (K165, entry 247; J68, entry 248):** all passed but `gdb64-test` again, the same way. It is the flake entries 220, 228, 241 and 242 met on main before K194: the stub waits, gdb cannot connect under the load. `make gdb64-test`, three times: all passed.
 
 ## What is still missing
 
