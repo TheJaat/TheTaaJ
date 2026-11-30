@@ -183,7 +183,7 @@ fn main() -> i64 {
     //    channel 2, which channel 1 already holds an end of. Nobody could
     //    ever free the two.
     let (Ok((a1, b1)), Ok((a2, b2)), Ok((a3, b3))) = (taaj::channel_create(), taaj::channel_create(), taaj::channel_create()) else {
-        return 104;
+        return 107;
     };
     check!(taaj::send(a1, b"", &[a2]) == Ok(()), "an end into another channel");
     check!(taaj::send(b2, b"", &[b1]) == Err(Error::InvalidArgument), "a cycle of two channels was let form");
@@ -199,7 +199,27 @@ fn main() -> i64 {
     check!(n.map(|(n, _)| &buffer[..n]) == Ok(b"ONE CALL"), "channel_call's reply");
     println!("[echoc] a request and its reply in one call");
 
-    // 10. The service crashes. The kernel kills it and closes its handles;
+    // 10. Sealed memory (J58): read-only for good, and only once nobody
+    //     can write it.
+    let Ok(sealed) = taaj::memory_create(2 * 4096) else { return 108 };
+    let Ok(writing) = taaj::memory_map(sealed, true) else { return 109 };
+    // SAFETY: two pages, mapped writable just above.
+    unsafe { writing.write_volatile(b'J') };
+    check!(taaj::memory_seal(sealed) == Err(Error::AccessDenied), "sealed while mapped writable");
+    check!(taaj::memory_unmap(writing) == Ok(()), "unmap the writable mapping");
+    let Ok(read_only) = taaj::duplicate(sealed, rights::READ) else { return 110 };
+    check!(taaj::memory_seal(read_only) == Err(Error::AccessDenied), "sealed through a handle without WRITE");
+    check!(taaj::memory_seal(sealed) == Ok(()), "seal");
+    check!(taaj::memory_seal(sealed) == Ok(()), "a second seal");
+    check!(taaj::memory_map(sealed, true) == Err(Error::AccessDenied), "a sealed object mapped writable");
+    let Ok(reading) = taaj::memory_map(sealed, false) else { return 111 };
+    // SAFETY: mapped readable just above.
+    check!(unsafe { reading.read_volatile() } == b'J', "a sealed object keeps its bytes");
+    check!(taaj::memory_unmap(reading) == Ok(()), "unmap the sealed object");
+    check!(taaj::close(read_only) == Ok(()) && taaj::close(sealed) == Ok(()), "close the sealed object");
+    println!("[echoc] sealed memory: refused while writable, then never writable again");
+
+    // 11. The service crashes. The kernel kills it and closes its handles;
     //    this client gets PeerClosed - an error to handle, not a hang and
     //    not a crash of its own.
     check!(taaj::send(boot, b"crash", &[]) == Ok(()), "send crash");

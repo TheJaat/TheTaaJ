@@ -852,6 +852,12 @@ pub fn memory_pressure() -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_PRESSURE, 0, 0, 0))
 }
 
+/// Makes a memory object read-only for good (J58): nobody maps it
+/// writable again. AccessDenied while a writable mapping of it exists.
+pub fn memory_seal(memory: Handle) -> Result<(), Error> {
+    abi::decode(syscall(call::MEMORY_SEAL, memory, 0, 0)).map(|_| ())
+}
+
 /// A new memory object of at least `size` bytes, zeroed.
 pub fn memory_create(size: u64) -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_CREATE, size, 0, 0))

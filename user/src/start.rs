@@ -48,7 +48,12 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
     let path = [format!("/{name}"), format!("/bin/{name}")].into_iter().find(|path| files.size(path).is_ok()).unwrap_or_else(|| format!("/{name}"));
     let image = match files.size(&path) {
         Ok(size) if size > 0 && size <= abi::PROGRAM_IMAGE_MAX => match crate::memory_create(size) {
-            Ok(image) if files.read_into(&path, image) == Ok(size) => image,
+            Ok(image) if files.read_into(&path, image) == Ok(size) => {
+                // Read-only for good (J58); still mapped writable by the
+                // file service, it stays as it was.
+                let _ = crate::memory_seal(image);
+                image
+            }
             Ok(image) => {
                 let _ = crate::close(image);
                 close_given();
