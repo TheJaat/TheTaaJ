@@ -68,6 +68,14 @@ impl Bus for Registers {
 /// longest ring (32 pages) at the slowest rate is under 8 s.
 const DRAIN_WAIT: u64 = 1000;
 
+/// After the controller has read the last byte, the codec still has
+/// some of it to play: stopping then cuts it off. QEMU's `hda-output`
+/// keeps 8 KiB (its stream's buffer), which is 186 ms at 22.05 kHz
+/// mono - `audio64-test` heard the last 100 ms of a file go missing. A
+/// real codec's FIFO is far smaller. So a drain plays this much more
+/// silence before it stops.
+const CODEC_BUFFER: u64 = 8192;
+
 fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle) -> Result<Player<Registers>, i64> {
     let offset = (info.registers % 4096) as usize;
     let size = info.registers_size as usize;
@@ -141,6 +149,8 @@ fn main() -> i64 {
     let n = describe(&player, &mut text);
     println!("[audio] {}", core::str::from_utf8(&text[..n]).unwrap_or("?"));
     let mut started = false;
+    // Bytes a second of what is playing (for the drain's tail).
+    let mut per_second: u64 = 0;
     let mut played_total: u64 = 0;
     loop {
         // While the stream runs it is looked at every tick; otherwise the
@@ -178,6 +188,7 @@ fn main() -> i64 {
                     Some(format) => match player.start(format) {
                         Ok(()) => {
                             started = true;
+                            per_second = u64::from(rate) * u64::from(channels) * 2;
                             println!("[audio] playing: {rate} Hz, {channels} channel(s)");
                             audio::OK
                         }
@@ -209,6 +220,15 @@ fn main() -> i64 {
                     taaj::sleep(1);
                 }
                 let drained = player.pending() == 0;
+                if drained {
+                    // The codec's buffer played out, on silence: its
+                    // length in ticks, rounded up, and one more.
+                    let tail = (CODEC_BUFFER * 100).div_ceil(per_second.max(1)) + 1;
+                    let until = taaj::ticks() + tail;
+                    while taaj::ticks() < until && player.poll().is_ok() {
+                        taaj::sleep(1);
+                    }
+                }
                 let _ = player.stop();
                 started = false;
                 println!("[audio] played {played_total} bytes{}", if drained { "" } else { " (not all of them: the card stopped)" });

@@ -65,6 +65,11 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 - **Also:** `boot64-test` checks the shell's names (`EXPECT_NAMES`), which now end in "audio".
 - **Proof:** `audio64-test` and `boot64-test` (the third run, below).
 
+**5. The end of every sound was cut off.** Found by `audio64-test`'s recording, once everything else passed. The tones measured `488 ms, 446 Hz`, `311 ms, 982 Hz` and `147 ms, 734 Hz`, for 500, 300 and 250 ms. The file's tone, at 22.05 kHz mono, lost 100 ms.
+- **Cause:** a DRAIN stopped the stream as soon as the controller's position had passed the last byte fed. But the codec still holds what the controller handed it: QEMU's `hda-output` keeps an 8 KiB buffer per stream, and stopping the stream drops it. 8 KiB is 46 ms at 44.1 kHz stereo, which hid it in the beeps, and 186 ms at 22.05 kHz mono.
+- **Fix:** after the last byte is read, the driver keeps the stream running on silence for 8 KiB's worth of the stream's rate, rounded up to ticks, plus one, then stops. A real codec's FIFO is much smaller, so there it is only a short wait.
+- **Proof:** `audio64-test` (the next run, below).
+
 ## How I checked it
 
 CHECKS
