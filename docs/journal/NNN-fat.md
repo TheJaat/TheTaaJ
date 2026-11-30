@@ -71,7 +71,7 @@ The fileserver's tests have four more: the store as any store, stamps that only 
 ## Checked
 
 - **`make fatcheck`:** `fat-check: 40 checks, mtools and fsck.fat agree` (and the crate's 16 tests).
-- **`cd fileserver && cargo test`:** 60 tests, 4 of them new.
+- **`cd fileserver && cargo test`:** 61 tests, 5 of them new; the fileserver's coverage 89.5% (its floor 88: the first night run found it under, before the fifth).
 - The full `make test64` is for the night.
 
 ## Not done

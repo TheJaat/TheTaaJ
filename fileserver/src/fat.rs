@@ -337,6 +337,58 @@ mod tests {
     }
 
     #[test]
+    fn the_rest_of_the_store() {
+        let mut s = fresh(FatKind::Fat16, 40_000);
+        assert_eq!(s.kind(), FatKind::Fat16);
+        let total = s.total_bytes();
+        let free = s.free_bytes();
+        assert!(total > 0 && free <= total);
+        // Listing from an offset, and stopping early.
+        for name in ["a", "b", "c"] {
+            s.write(name, 0, b"x").unwrap();
+        }
+        let mut seen = Vec::new();
+        s.list("", 1, &mut |name, _, _| {
+            seen.push(String::from(name));
+            false
+        })
+        .unwrap();
+        assert_eq!(seen, ["b"]);
+        assert_eq!(s.list("nothing", 0, &mut |_, _, _| true), Err(Status::NotFound));
+        assert_eq!(s.list("bad:name", 0, &mut |_, _, _| true), Err(Status::NotFound));
+        assert_eq!(s.list("..", 0, &mut |_, _, _| true), Err(Status::BadName));
+        // Touch, time, and what is not there.
+        s.touch("a").unwrap();
+        assert!(s.stamp("a").unwrap() > 0);
+        assert_eq!(s.touch("missing"), Err(Status::NotFound));
+        assert_eq!(s.time(""), Ok(0));
+        assert_eq!(s.time("a"), Ok(1_709_210_096 / 2 * 2 * 1_000_000_000));
+        assert_eq!(s.stat("missing"), Err(Status::NotFound));
+        assert_eq!(s.read("missing", 0, &mut [0; 4]), Err(Status::NotFound));
+        assert_eq!(s.read("..", 0, &mut [0; 4]), Err(Status::BadName));
+        // Appending to a directory, or to nothing yet.
+        s.make_directory("d").unwrap();
+        assert_eq!(s.make_directory("d"), Err(Status::Exists));
+        assert_eq!(s.write("d", APPEND, b"x"), Err(Status::IsDirectory));
+        assert_eq!(s.write("new", APPEND, b"xy"), Ok(2));
+        assert_eq!(s.write("a/b", 0, b"x"), Err(Status::NotDirectory));
+        assert_eq!(s.truncate("missing/x", 1), Err(Status::NotFound));
+        // A directory moved takes the stamps of what is in it.
+        s.write("d/inner", 0, b"i").unwrap();
+        let stamp = s.stamp("d/inner").unwrap();
+        s.rename("d", "e").unwrap();
+        assert_eq!(s.stamp("e/inner"), Ok(stamp));
+        assert_eq!(s.rename("missing", "x"), Err(Status::NotFound));
+        s.remove("e/inner").unwrap();
+        assert_eq!(s.remove("e/inner"), Err(Status::NotFound));
+        // Full: no cluster left.
+        let mut tiny = fresh(FatKind::Fat12, 200);
+        let room = tiny.free_bytes() as usize;
+        assert_eq!(tiny.write("big", 0, &alloc::vec![1u8; room + 4096]), Err(Status::Full));
+        assert_eq!(tiny.write("huge", u64::from(u32::MAX), b"x"), Err(Status::TooBig));
+    }
+
+    #[test]
     fn the_protocol_works_over_fat() {
         let mut s = fresh(FatKind::Fat32, 140_000);
         let mut message = [0u8; MESSAGE_MAX];
