@@ -28,6 +28,7 @@ typedef unsigned int wint_t;
 #include <stdio.h> /* FILE, for the wide I/O */
 #include <time.h>  /* struct tm, for wcsftime's sake later */
 #include <locale.h>
+#include <stdarg.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -105,6 +106,21 @@ wint_t ungetwc(wint_t c, FILE *stream);
 wchar_t *fgetws(wchar_t *to, int size, FILE *stream);
 int fputws(const wchar_t *s, FILE *stream);
 int fwide(FILE *stream, int mode);
+
+/* In order, as the locale says: in the C locale, by their characters'
+ * numbers (J40). */
+int wcscoll(const wchar_t *a, const wchar_t *b);
+size_t wcsxfrm(wchar_t *to, const wchar_t *from, size_t size);
+
+/* printf's family, wide (J40): printed as the narrow ones print, as
+ * UTF-8, and made wide; a width or precision counts bytes, which for
+ * ASCII text is characters. swprintf gives -1 if all of it does not fit. */
+int swprintf(wchar_t *to, size_t size, const wchar_t *format, ...);
+int vswprintf(wchar_t *to, size_t size, const wchar_t *format, va_list arguments);
+int fwprintf(FILE *stream, const wchar_t *format, ...);
+int vfwprintf(FILE *stream, const wchar_t *format, va_list arguments);
+int wprintf(const wchar_t *format, ...);
+int vwprintf(const wchar_t *format, va_list arguments);
 
 #ifdef __cplusplus
 }

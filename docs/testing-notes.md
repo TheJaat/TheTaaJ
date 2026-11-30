@@ -6366,3 +6366,17 @@ Automated: `make kernel64-test`, `make test64`.
 | In TheTaaJ's shell: `cd /src/libc/c`, `with programs make install`, then `with programs /bin/sh -c 'echo $((6 * 7))'` | `make` ends with code 0; `42` |
 
 Automated: `libmake64-test` and `aarch64-libmake-test` (part of `make test64`).
+
+---
+
+## 246 · C++: <filesystem>, std::random_device and wide characters
+
+[The entry](journal/246-cxx-files.md)
+
+| Do | You should see |
+|---|---|
+| `make cxx64-test` | `cxx64-test passed`; in its log, `c++ files: 35 checks, all passed` |
+| `make libc-test` | `format: 4154 checks, all the same as the host's printf`, `stdio: 132 checks, all passed`, `wide: 15 checks, all the same as the host's swprintf` |
+| In TheTaaJ's shell: `with files cxxfs` | `c++ files: 35 checks, all passed` |
+
+Automated: `cxx64-test` and `aarch64-cxx-test` (part of `make test64`); `make libc-test`.

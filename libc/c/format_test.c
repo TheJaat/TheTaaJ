@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 int taaj_snprintf(char *to, size_t size, const char *format, ...);
 int taaj_sprintf(char *to, const char *format, ...);
@@ -54,8 +55,33 @@ static void expect(const char *what, const char *ours, const char *wanted)
     }
 }
 
+/* The wide conversions (J40), where the host's C locale cannot say:
+ * text past ASCII is UTF-8 on TheTaaJ. */
+static void wide_conversions(void)
+{
+    char out[64];
+    taaj_snprintf(out, sizeof out, "[%ls|%lc|%lc|%lc]", L"\u00fc\u20ac\U0001F600", (wint_t)0xFC, (wint_t)0x20AC, (wint_t)0x1F600);
+    expect("%ls and %lc past ASCII", out, "[\xc3\xbc\xe2\x82\xac\xf0\x9f\x98\x80|\xc3\xbc|\xe2\x82\xac|\xf0\x9f\x98\x80]");
+    /* A precision is bytes, and a character that does not fit whole is
+     * left out: of "ü€", 4 bytes hold only the ü. */
+    taaj_snprintf(out, sizeof out, "[%.4ls][%6ls]", L"\u00fc\u20ac", L"\u00fc");
+    expect("%.4ls and %6ls", out, "[\xc3\xbc][    \xc3\xbc]");
+    checks++;
+    if (taaj_snprintf(out, sizeof out, "%lc", (wint_t)0xD800) != -1) {
+        failures++;
+        printf("%%lc of a surrogate: not refused\n");
+    }
+}
+
 int main(void)
 {
+    wide_conversions();
+    /* Wide strings and characters, ASCII: as the host's. */
+    SAME("%ls", L"wide");
+    SAME("[%8ls][%-8ls][%.2ls]", L"wide", L"wide", L"wide");
+    SAME("%ls", L"");
+    SAME("[%lc][%3lc][%-3lc]", (wint_t)'w', (wint_t)'x', (wint_t)'y');
+
     /* Plain text, and the percent sign. */
     SAME("%s", "");
     SAME("hello");

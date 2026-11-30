@@ -306,6 +306,50 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
     }
 }
 
+// pathconf's questions, with Linux's numbers (unistd.h says the same).
+const PC_LINK_MAX: c_int = 0;
+const PC_MAX_CANON: c_int = 1;
+const PC_MAX_INPUT: c_int = 2;
+const PC_NAME_MAX: c_int = 3;
+const PC_PATH_MAX: c_int = 4;
+const PC_PIPE_BUF: c_int = 5;
+const PC_CHOWN_RESTRICTED: c_int = 6;
+const PC_NO_TRUNC: c_int = 7;
+const PC_VDISABLE: c_int = 8;
+
+/// What every file system TheTaaJ has allows (J40: libc++'s filesystem
+/// asks PATH_MAX). The same for any path: limits.h's. No links, so a
+/// file has one name. A name too long is refused, not cut (NO_TRUNC). A
+/// pipe's writes are whole up to a message's data.
+fn path_limit(name: c_int) -> c_long {
+    match name {
+        PC_LINK_MAX => 1,
+        PC_MAX_CANON | PC_MAX_INPUT => 255,
+        PC_NAME_MAX => 64,
+        PC_PATH_MAX => 4096,
+        // A write of up to one stream message's data is one message,
+        // so it is never split (POSIX's least is 512).
+        PC_PIPE_BUF => abi::stream::DATA_MAX as c_long,
+        PC_CHOWN_RESTRICTED | PC_NO_TRUNC => 1,
+        PC_VDISABLE => 0,
+        _ => crate::descriptors::fail(crate::errno::EINVAL),
+    }
+}
+
+/// `pathconf(path, name)`: a limit of the file system `path` is on.
+/// Every one TheTaaJ has gives the same answers (`path_limit`); the path
+/// itself is not looked at.
+#[no_mangle]
+pub extern "C" fn pathconf(_path: *const c_char, name: c_int) -> c_long {
+    path_limit(name)
+}
+
+/// `fpathconf(fd, name)`: the same, for an open file.
+#[no_mangle]
+pub extern "C" fn fpathconf(_fd: c_int, name: c_int) -> c_long {
+    path_limit(name)
+}
+
 /// `getpagesize()`: sysconf(_SC_PAGESIZE), the old way of asking.
 #[no_mangle]
 pub extern "C" fn getpagesize() -> c_int {

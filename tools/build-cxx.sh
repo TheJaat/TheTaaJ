@@ -29,9 +29,9 @@
 #     libc++      the standard library: strings, containers,
 #                 algorithms, iostreams, ...
 #
-# The parts of libc++ that need what TheTaaJ does not have yet -
-# directories, entropy, wide characters, time zones - are left out (see
-# ports/llvm/taaj/__config_site). Upstream's own build is CMake; the
+# The part of libc++ that needs what TheTaaJ does not have yet - time
+# zones - is left out (see ports/llvm/taaj/__config_site). <filesystem>,
+# std::random_device and wide characters came in with J40. Upstream's own build is CMake; the
 # lists of sources here follow its CMakeLists.txt for that configuration.
 # Threads are in, on the C library's pthreads (libc/include/pthread.h,
 # libc/src/threads.rs); thread_local variables need -femulated-tls in
@@ -128,7 +128,10 @@ for src in algorithm.cpp any.cpp bind.cpp call_once.cpp charconv.cpp chrono.cpp 
            variant.cpp vector.cpp verbose_abort.cpp \
            ios.cpp ios.instantiations.cpp iostream.cpp locale.cpp ostream.cpp regex.cpp strstream.cpp \
            atomic.cpp barrier.cpp condition_variable_destructor.cpp condition_variable.cpp future.cpp \
-           mutex_destructor.cpp mutex.cpp shared_mutex.cpp thread.cpp; do
+           mutex_destructor.cpp mutex.cpp shared_mutex.cpp thread.cpp \
+           random.cpp \
+           filesystem/directory_entry.cpp filesystem/directory_iterator.cpp filesystem/filesystem_clock.cpp \
+           filesystem/filesystem_error.cpp filesystem/operations.cpp filesystem/path.cpp; do
     compile "$OUT/obj/cxx" "$LLVM/libcxx/src/$src" \
         -I"$LLVM/libcxx/src" -I"$LLVM/libcxxabi/include" \
         -D_LIBCPP_BUILDING_LIBRARY -DLIBCXX_BUILDING_LIBCXXABI \

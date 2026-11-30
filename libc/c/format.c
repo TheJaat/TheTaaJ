@@ -29,9 +29,11 @@
 #include "format.h"
 #include "u128.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 /* Where the text is going, and how much has gone. */
 struct output {
@@ -85,6 +87,35 @@ static int number(const char **format)
 }
 
 /* A piece of text in a width: spaces before it, or after with `-`. */
+/* A wide character as UTF-8, TheTaaJ's only multibyte text (J11): its
+ * bytes' count, or -1 for what is no character (a surrogate, or past
+ * U+10FFFF) - which %lc and %ls must refuse (EILSEQ). */
+static int utf8(unsigned long c, char out[4])
+{
+    if (c < 0x80) {
+        out[0] = (char)c;
+        return 1;
+    }
+    if (c < 0x800) {
+        out[0] = (char)(0xC0 | c >> 6);
+        out[1] = (char)(0x80 | (c & 0x3F));
+        return 2;
+    }
+    if ((c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF)
+        return -1;
+    if (c < 0x10000) {
+        out[0] = (char)(0xE0 | c >> 12);
+        out[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (c & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | c >> 18);
+    out[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (c & 0x3F));
+    return 4;
+}
+
 static void put_padded(struct output *out, const struct spec *spec, const char *bytes, size_t count)
 {
     size_t padding = (size_t)spec->width > count ? (size_t)spec->width - count : 0;
@@ -802,11 +833,51 @@ int __taaj_format(emit_fn emit, void *context, const char *format, va_list argum
             break;
         }
         case 'c': {
+            if (length == LONG) {
+                /* %lc: a wide character, as its UTF-8. */
+                char bytes[4];
+                int count = utf8((unsigned long)va_arg(arguments, wint_t), bytes);
+                if (count < 0) {
+                    errno = EILSEQ;
+                    return -1;
+                }
+                put_padded(&out, &spec, bytes, (size_t)count);
+                break;
+            }
             char byte = (char)va_arg(arguments, int);
             put_padded(&out, &spec, &byte, 1);
             break;
         }
         case 's': {
+            if (length == LONG) {
+                /* %ls: a wide string, as UTF-8. A precision is the most
+                 * bytes, and a character that would not fit whole is
+                 * left out, as C says. Converted twice: once to count
+                 * (for the padding), once to put. */
+                const wchar_t *wide = va_arg(arguments, const wchar_t *);
+                if (wide == NULL)
+                    wide = L"(null)";
+                size_t bytes = 0, n = 0;
+                char piece[4];
+                for (; wide[n] != 0; n++) {
+                    int count = utf8((unsigned long)wide[n], piece);
+                    if (count < 0) {
+                        errno = EILSEQ;
+                        return -1;
+                    }
+                    if (spec.precision >= 0 && bytes + (size_t)count > (size_t)spec.precision)
+                        break;
+                    bytes += (size_t)count;
+                }
+                size_t padding = (size_t)spec.width > bytes ? (size_t)spec.width - bytes : 0;
+                if (!spec.left)
+                    fill(&out, ' ', padding);
+                for (size_t i = 0; i < n; i++)
+                    put(&out, piece, (size_t)utf8((unsigned long)wide[i], piece));
+                if (spec.left)
+                    fill(&out, ' ', padding);
+                break;
+            }
             const char *string = va_arg(arguments, const char *);
             if (string == NULL)
                 string = "(null)";

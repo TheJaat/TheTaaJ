@@ -53,7 +53,7 @@ The order matters here: each item is needed by the ones after it.
 | J37 | `getenv`/`setenv` with a real environment passed to children | S | **Done** before this list (`environ`, posix_spawn's envp; checked through exec in entry 100) |
 | J38 | `execvp`, `PATH` search; a `/bin` directory | S | **Done (entry 100)**: the exec family as spawn-and-wait with the exact exit code; PATH, or `/` then `/bin`. The `/bin` directory itself waits for step D |
 | J39 | `argv[0]` is the program's real name (not "program") | S | **Done**: argv[0] is the parent's (checked in entry 100) |
-| J40 | libc++ `<filesystem>`, `random_device` (after J2), wide streams | M | |
+| J40 | libc++ `<filesystem>`, `random_device` (after J2), wide streams | M | **Done (entry 246)**: all three on (random_device on arc4random); the C library's wcscoll, wcsxfrm, the wide printf family, `%lc`/`%ls`, fseeko, ftello, pathconf; `cxxfs` checks them on TheTaaJ. Time zones still off |
 | J41 | Double `free` and overrun detection in `malloc` (a debug mode) | S | **Done (entry 208, J88)** |
 | J42 | Host tests for `malloc`'s family | S | **Done (entry 208, J88)** |
 

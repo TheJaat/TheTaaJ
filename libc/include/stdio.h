@@ -156,6 +156,10 @@ size_t fwrite(const void *from, size_t size, size_t count, FILE *stream);
 #define SEEK_END 2
 int fseek(FILE *stream, long offset, int whence);
 long ftell(FILE *stream);
+/* The same with an off_t (POSIX), which is a long here: files of any
+ * size fit either way. */
+int fseeko(FILE *stream, long offset, int whence);
+long ftello(FILE *stream);
 void rewind(FILE *stream);
 
 /* Whether a read has met the end; whether anything has failed. Both
