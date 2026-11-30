@@ -1020,7 +1020,8 @@ endif
 
 # The other numbers of CPUs. The two boots above have 4, and do
 # everything; these only boot, with one CPU (nothing to start), with
-# two, and with more than the kernel uses (the rest are left asleep).
+# two, and with 20 - more than the 16 the kernel used until K74 (journal
+# entry NNN), when the rest were left asleep; now all 20 run.
 #
 # The 20-CPU boot needs 20 boot slots at once, and while it waits for
 # them it holds boot-slots.sh's gate, so no other boot can start. It once
@@ -1033,12 +1034,11 @@ smp64-test: iso64
 	@for cpus in 20 2 1; do \
 	    echo "Booting the 64-bit kernel with $$cpus CPU(s) (serial log: $(SMP64_LOG)-$$cpus.log)..."; \
 	    SMP=$$cpus $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(SMP64_LOG)-$$cpus.log 40; \
-	    used=$$cpus; [ $$cpus -le 16 ] || used=16; \
-	    SMP=$$used SCREEN_MAX_INK=700 $(KERNEL64_DIR)/scripts/check-boot.sh $(SMP64_LOG)-$$cpus.log BIOS > $(SMP64_LOG)-$$cpus.out \
+	    SMP=$$cpus SCREEN_MAX_INK=700 $(KERNEL64_DIR)/scripts/check-boot.sh $(SMP64_LOG)-$$cpus.log BIOS > $(SMP64_LOG)-$$cpus.out \
 	        || { tail -5 $(SMP64_LOG)-$$cpus.out; echo "FAIL: with $$cpus CPU(s) (all of it in $(SMP64_LOG)-$$cpus.out)"; exit 1; }; \
 	done
-	@grep -q "\[smp\] 4 more CPU(s) than the 16 this kernel uses: left asleep" $(SMP64_LOG)-20.log \
-	    || { echo "FAIL: 20 CPUs: the kernel did not say it left 4 asleep"; exit 1; }
+	@! grep -q "left asleep" $(SMP64_LOG)-20.log \
+	    || { echo "FAIL: 20 CPUs: the kernel left some asleep (it uses up to 256 since K74)"; exit 1; }
 	@echo "smp64-test passed"
 
 # A kernel made too big on purpose: 3 MiB of ballast (kernel64/build.rs)
