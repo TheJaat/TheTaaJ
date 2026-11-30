@@ -144,7 +144,7 @@ The user chose on 2026-11-30 how the fonts come: Noto subsets on the disk, in `/
 - **Evidence:** `build/serial64-uefi.log`: "[fs] cannot write the disk: the file system is full", "cat: bin/ls: the file system is full"; `build/kill64.log.blk`: "killcheck: b2: the file system is full - trying again", so blk died mid-write twice, not three times; `build/aarch64/keys.log`: the same, 15 times.
 - **Cause:** every program that draws text now carries the shaper and Unicode's tables: the programs on a test disk are 1.2 MB bigger (`term` 666 KB to 901 KB, `edit` 374 KB to 521 KB, `view` 78 KB to 369 KB; 5.0 MB to 6.2 MB in all). At 2048 blocks (8 MiB) they took 1931, and the tests' own files no longer fit.
 - **Fix:** the Makefile's test disk is 3072 blocks (12 MiB) unless a test asks for another size.
-- **Proof:** the second full test64: these four pass.
+- **Proof:** the second full test64: the disks were no longer full (no "file system is full" in any log); the size checks then needed bug 15.
 
 **12. The big-image kernel no longer booted through UEFI** (found by `big64-test`).
 - **Evidence:** `build/big64-uefi.log`: "TheTaaJBoot: physical memory at 0x100000 is taken by the firmware", "cannot load the kernel (status 0x800000000000000e)".
@@ -161,8 +161,14 @@ The user chose on 2026-11-30 how the fonts come: Noto subsets on the disk, in `/
 **14. The AArch64 test looked at the screen before the fonts were read** (found by `aarch64-languages-test` in test64; it had passed alone).
 - **Evidence:** `build/aarch64/languages.log`: "qmp-type: never saw 'loaded NotoSansThai-Regular.ttf'", then no rows on the screen. The log has the eleven loads for both programs, later.
 - **Cause:** `see:` waits ten seconds. Reading 4 MB of fonts on an emulated AArch64, while test64's other boots run, took longer.
-- **Fix:** `see~~:TEXT` waits up to ninety (`qemu-boot.sh`, `qmp-type.py`, like `~~`). The test waits that way for each program's last font.
-- **Proof:** the second full test64.
+- **Fix:** `see~~:TEXT` waits up to ninety (`qemu-boot.sh`, `qmp-type.py`, like `~~`). The test waits that way for each program's last font, and for the editor's "window 2 open": the editor says that after its first drawing, which reads the fonts (the second run's log: the CJK font at line 247, the window at 258, and that wait gave up once).
+- **Proof:** the second full test64 (passed, with the one wait given up); the third.
+
+**15. The disk tests expected 8 MiB** (found by the second full test64: `boot64-test`, `boot64-uefi-test`, `aarch64-keys-test`, `ahci64-test`, `nvme64-test`, `usb64-test`).
+- **Evidence:** "FAIL: no output matching "^disk: 16384 sectors of 512 bytes \(8192 KiB\)"", "the disk's size, from its IDENTIFY answer, is wrong", "the USB stick was not started".
+- **Cause:** bug 11's fix. These tests check that each driver reads the disk's size right, and that size was written in them.
+- **Fix:** 24576 sectors, 12288 KiB, 12 MiB in `EXPECT_DISK` and in `ahci-test.sh`, `nvme-test.sh`, `usb-test.sh`.
+- **Proof:** `make test64-again`.
 
 Also in that run, and not this item's: `ipcbench64-test`'s x86 2-CPU boot panicked in the timer self-test ("10 timer interrupts took 420 ms, expected 100": the host was loaded), and `gdb64-test`'s gdb could not connect ("Connection timed out"), a flake seen before.
 
