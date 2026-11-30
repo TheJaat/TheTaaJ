@@ -17,5 +17,7 @@ e1000 99
 usb 92
 net 97
 gfx 100
+ttf 90
 gui 95
 syslog 97
+script 85

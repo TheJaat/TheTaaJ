@@ -17,6 +17,13 @@ version = "0.1.0"
 [[package]]
 name = "console"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
+
+[[package]]
+name = "crypto"
+version = "0.1.0"
 
 [[package]]
 name = "e1000"
@@ -42,6 +49,8 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "script",
+ "ttf",
 ]
 
 [[package]]
@@ -49,8 +58,15 @@ name = "heap"
 version = "0.1.0"
 
 [[package]]
+name = "image"
+version = "0.1.0"
+
+[[package]]
 name = "input"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "net"
@@ -68,12 +84,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "script"
+version = "0.1.0"
+
+[[package]]
 name = "syslog"
 version = "0.1.0"
 
 [[package]]
 name = "taajfs"
 version = "0.1.0"
+
+[[package]]
+name = "ttf"
+version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "usb"
@@ -87,15 +114,18 @@ dependencies = [
  "acpi",
  "ahci",
  "console",
+ "crypto",
  "e1000",
  "fileserver",
  "gfx",
  "gui",
  "heap",
+ "image",
  "input",
  "net",
  "nvme",
  "registry",
+ "script",
  "syslog",
  "taajfs",
  "usb",

@@ -61,18 +61,25 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use abi::display::{Pointer as Report, ABSOLUTE_MAX};
 use abi::rights::{READ, TRANSFER};
 use abi::FramebufferInfo;
 use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
-use gui::protocol::{Event, Open, Request};
-use gui::wm::{Decision, Report as WmReport, MESSAGE_MAX as WM_MESSAGE_MAX};
-use gui::toolkit::{draw_frame, draw_grip, draw_task, Theme};
+use gui::glyphs::Glyphs;
+use gui::protocol::{Event, Notice, Open, Request};
+use gui::trusted::{Outcome as Trusted_, Screen as TrustedScreen, Trusted};
+use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
+use gui::toolkit::{draw_frame, draw_grip, draw_menu_entry, draw_notice_box, draw_task, Theme, GLYPH_WIDTH, TEXT_SCALE};
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
+use input::pointer::Acceleration;
 use input::Layout;
 use taaj::{println, Buffer, Error, Handle};
 
@@ -225,6 +232,13 @@ struct Screen {
     fb: FramebufferInfo,
     base: *mut u8,
     format: Format,
+    /// Each of the desktop's pixels a square this many pixels wide on the
+    /// screen (K124, `gui::screen`): 1 but on a screen of many pixels.
+    scale: u32,
+    /// A virtio GPU's screen (K123): where the flushes are told, and what
+    /// changed since the last one, in the screen's pixels.
+    gpu: Option<Handle>,
+    changed: Rect,
 }
 
 impl Screen {
@@ -237,6 +251,59 @@ impl Screen {
         // `self` is borrowed mutably.
         let pixels = unsafe { core::slice::from_raw_parts_mut(self.base.cast::<u32>(), stride * self.fb.height as usize) };
         Surface::new(pixels, self.fb.width, self.fb.height, stride).expect("the slice is exactly as big as the surface")
+    }
+
+    /// `rect` of the screen (its pixels) was drawn: for the GPU to show.
+    fn touch(&mut self, rect: Rect) {
+        if self.gpu.is_some() {
+            self.changed = if self.changed.is_empty() { rect } else { self.changed.union(&rect) };
+        }
+    }
+
+    /// What changed, told to the GPU's driver (K123): it copies it to the
+    /// host's screen and shows it.
+    fn flush(&mut self) {
+        let Some(gpu) = self.gpu else { return };
+        let changed = core::mem::take(&mut self.changed).clip(&Rect::new(0, 0, self.fb.width, self.fb.height));
+        if changed.is_empty() {
+            return;
+        }
+        let mut message = [0u8; 16];
+        for (n, field) in [changed.x as u32, changed.y as u32, changed.width, changed.height].iter().enumerate() {
+            message[4 * n..4 * n + 4].copy_from_slice(&field.to_le_bytes());
+        }
+        // A driver with no room: this flush joins the next.
+        if taaj::send(gpu, &message, &[]).is_err() {
+            self.changed = changed;
+        }
+    }
+
+    /// The desktop's size: the screen's, scaled down.
+    fn desktop(&self) -> (u32, u32) {
+        (self.fb.width / self.scale, self.fb.height / self.scale)
+    }
+
+    /// The arrow, its tip at (x, y) of the desktop: on the screen, where
+    /// that pixel's square starts, as big as the scale.
+    fn show_arrow(&mut self, arrow: &mut Pointer, x: i32, y: i32) {
+        let scale = self.scale as i32;
+        let (x, y) = (x.saturating_mul(scale), y.saturating_mul(scale));
+        arrow.show(&mut self.surface(), x, y);
+        self.touch_arrow(x, y);
+    }
+
+    fn hide_arrow(&mut self, arrow: &mut Pointer) {
+        if let Some((x, y)) = arrow.shown() {
+            self.touch_arrow(x, y);
+        }
+        arrow.hide(&mut self.surface());
+    }
+
+    /// The most an arrow at (x, y) covers: drawn as big as the biggest
+    /// scale (`gfx::SCALE_MAX`).
+    fn touch_arrow(&mut self, x: i32, y: i32) {
+        let most = gfx::SCALE_MAX;
+        self.touch(Rect::new(x, y, gfx::POINTER_WIDTH as u32 * most, gfx::POINTER_HEIGHT as u32 * most));
     }
 }
 
@@ -252,12 +319,16 @@ struct Backdrop {
     title_scale: u32,
     navy: u32,
     format: Format,
+    /// High contrast (K127): the desktop black, not a gradient.
+    contrast: bool,
 }
 
 impl Backdrop {
     fn colour(&self, y: u32) -> u32 {
         if y < self.band_end {
             self.band
+        } else if self.contrast {
+            self.navy
         } else {
             let t = (y * 255 / self.height) as u8;
             self.format.pixel(0x10, 0x18 + t / 6, 0x30 + t / 4)
@@ -292,6 +363,8 @@ struct Client {
     /// then is a `Request::Resized` taken - a program does not resize its
     /// window on its own.
     resize_asked: bool,
+    /// It asked for attention (K126) and has not had the focus since.
+    attention: bool,
 }
 
 /// Key events held for one window, at most; past it the program has
@@ -375,6 +448,8 @@ struct Mouse {
     y: i32,
     buttons: u8,
     arrow: Pointer,
+    /// What a mouse's moves are multiplied by when fast (K46).
+    acceleration: Acceleration,
 }
 
 impl Mouse {
@@ -388,8 +463,9 @@ impl Mouse {
             self.x = (i64::from(report.x) * i64::from(right) / i64::from(ABSOLUTE_MAX)) as i32;
             self.y = (i64::from(report.y) * i64::from(bottom) / i64::from(ABSOLUTE_MAX)) as i32;
         } else {
-            self.x = self.x.saturating_add(report.x).clamp(0, right);
-            self.y = self.y.saturating_add(report.y).clamp(0, bottom);
+            let (dx, dy) = self.acceleration.apply(report.x, report.y);
+            self.x = self.x.saturating_add(dx).clamp(0, right);
+            self.y = self.y.saturating_add(dy).clamp(0, bottom);
         }
         let pressed = report.buttons & !self.buttons;
         self.buttons = report.buttons;
@@ -439,6 +515,10 @@ struct Server {
     key_times: KeyTimes,
     /// The modifier keys held now, from the drivers' KEY messages (K42).
     modifiers: u8,
+    /// A window is being moved or resized by keys (K127, the window
+    /// manager's KeyMode): the arrows, Enter and Escape are its, not the
+    /// window's.
+    key_mode: bool,
     /// Every keyboard's keys, one state (K116): the layout, Shift and
     /// Caps Lock, the held key's repeat, the terminal's bytes.
     keyboard: Keyboard,
@@ -455,7 +535,52 @@ struct Server {
     /// Reports the manager had no room for yet, in order: a press or a
     /// release among the pointer's moves must not be lost.
     wm_held: Held<64, WM_MESSAGE_MAX>,
+    /// The trusted path (K125): Ctrl+Alt+Delete's screen, and the lock.
+    trusted: Trusted,
+    /// The notifications shown (K126): their text, and the tick each goes.
+    notices: Vec<(String, u64)>,
+    /// The TrueType fonts, for text beyond ASCII in the notifications.
+    glyphs: Option<Glyphs>,
+    /// The minute the clock shows (K119), from the realtime clock.
+    clock_minute: u64,
+    /// High contrast (K127), and the pixel format to make its colours in.
+    contrast: bool,
+    format: Format,
+    /// The magnifier (K127): 1, or the desktop round the pointer shown
+    /// this many times bigger; where the pointer is, for it.
+    zoom: u32,
+    pointer_at: (i32, i32),
+    /// Settings windows asked for (K121's `settings`), done after the
+    /// batch as the shell's `display` commands are.
+    settings: Vec<(u8, u8)>,
 }
+
+/// The panel's menu (K119): the programs it starts, in its order - the
+/// first terminal's shell starts them (`Event::Launch`).
+const LAUNCHERS: [&str; 5] = ["terminal", "counter", "calc", "fileman", "settings"];
+
+/// A notification shows this many ticks (K126), at most NOTICES at once.
+const NOTICE_TICKS: u64 = 500;
+const NOTICES: usize = 3;
+const NOTICE_WIDTH: u32 = 380;
+const NOTICE_HEIGHT: u32 = 36;
+
+/// The keys the server keeps for the system (K125, K127), by code.
+const KEY_ESCAPE: u16 = 1;
+const KEY_TAB: u16 = 15;
+const KEY_L: u16 = 38;
+const KEY_F4: u16 = 62;
+const KEY_F7: u16 = 65;
+const KEY_F8: u16 = 66;
+const KEY_F9: u16 = 67;
+const KEY_ENTER: u16 = 28;
+const KEY_KEYPAD_ENTER: u16 = 96;
+const KEY_UP: u16 = 103;
+const KEY_LEFT: u16 = 105;
+const KEY_RIGHT: u16 = 106;
+const KEY_DOWN: u16 = 108;
+const KEY_F10: u16 = 68;
+const KEY_DELETE: u16 = 111;
 
 /// Key codes followed: as `input::keyboard`'s.
 const KEY_CODES: usize = 0x300;
@@ -464,6 +589,7 @@ const KEY_CODES: usize = 0x300;
 /// paste (K120).
 const KEY_C: u16 = 46;
 const KEY_V: u16 = 47;
+const KEY_X: u16 = 45;
 
 impl Server {
     fn client(&self, id: Id) -> Option<&Client> {
@@ -497,6 +623,13 @@ impl Server {
             }
             if let Some(client) = self.client(to) {
                 client.send(Event::Focus(true));
+            }
+            // Asked for attention, and now has it (K126).
+            if let Some(client) = self.clients.iter_mut().flatten().find(|client| client.id == to && client.attention) {
+                client.attention = false;
+                let bar = self.desktop.task_bar();
+                self.damage.add(bar);
+                println!("[display] window {to}: its attention answered");
             }
             let title = self.title(to);
             println!("[display] focus: window {to} \"{}\"", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
@@ -550,15 +683,21 @@ impl Server {
         } else {
             self.modifiers &= !bit;
         }
+        // The system's keys (K125, K127), before any window is told.
+        if self.system_key(code, down, repeat, bytes.as_ref().map(|bytes| bytes.as_bytes())) {
+            return;
+        }
         let focus = self.desktop.focus().filter(|&id| self.client(id).is_some());
-        // Copy and paste (K120): Ctrl+Shift+C and Ctrl+Shift+V are the
-        // server's, never the window's - not their codes, not their
-        // bytes (Ctrl+C's 0x03 would stop the shell's program).
+        // Copy and paste (K120): Ctrl+Shift+C, Ctrl+Shift+X (cut, J49)
+        // and Ctrl+Shift+V are the server's, never the window's - not
+        // their codes, not their bytes (Ctrl+C's 0x03 would stop the
+        // shell's program).
         let both = gui::protocol::CONTROL | gui::protocol::SHIFT;
-        if self.modifiers & both == both && matches!(code, KEY_C | KEY_V) {
+        if self.modifiers & both == both && matches!(code, KEY_C | KEY_V | KEY_X) {
             if down && !repeat {
                 match (code, focus) {
-                    (KEY_C, Some(id)) => self.ask_copy(id),
+                    (KEY_C, Some(id)) => self.ask_copy(id, false),
+                    (KEY_X, Some(id)) => self.ask_copy(id, true),
                     (KEY_V, Some(id)) => self.paste(id),
                     _ => {}
                 }
@@ -607,13 +746,236 @@ impl Server {
         }
     }
 
-    /// Ctrl+Shift+C (K120): window `id` is asked for what is selected in it.
-    fn ask_copy(&mut self, id: Id) {
+    /// The keys the server keeps (K125, K127): true if this one was one
+    /// of them - no window hears it, its down or its up (its down set no
+    /// window to tell the up to). While the system's screen is up, every
+    /// key is its.
+    fn system_key(&mut self, code: u16, down: bool, repeat: bool, bytes: Option<&[u8]>) -> bool {
+        use gui::protocol::{ALT, CONTROL};
+        let pressed = down && !repeat;
+        let held = |bits: u8| self.modifiers & (CONTROL | ALT) == bits;
+        // Ctrl+Alt+Delete: always the system's, whatever has the focus.
+        if pressed && held(CONTROL | ALT) && code == KEY_DELETE {
+            println!("[display] Ctrl+Alt+Delete: the system's own screen");
+            let outcome = self.trusted.attention();
+            self.trusted_said(outcome);
+            return true;
+        }
+        if self.trusted.active() {
+            // Its keys: a key's one byte (an arrow's three are not one).
+            if let (true, Some(&[byte])) = (down, bytes) {
+                let outcome = self.trusted.key(byte);
+                self.trusted_said(outcome);
+            }
+            return true;
+        }
+        if pressed && held(CONTROL | ALT) && code == KEY_L {
+            let outcome = self.trusted.lock_now();
+            self.trusted_said(outcome);
+            return true;
+        }
+        if self.key_mode {
+            // Moving or resizing by keys (K127): the arrows step, held
+            // ones too; Enter and Escape end it; no other key reaches a
+            // window meanwhile.
+            let shortcut = match code {
+                KEY_LEFT => Some(Shortcut::Step(-1, 0)),
+                KEY_RIGHT => Some(Shortcut::Step(1, 0)),
+                KEY_UP => Some(Shortcut::Step(0, -1)),
+                KEY_DOWN => Some(Shortcut::Step(0, 1)),
+                KEY_ENTER | KEY_KEYPAD_ENTER => Some(Shortcut::EndKeys(true)),
+                KEY_ESCAPE => Some(Shortcut::EndKeys(false)),
+                _ => None,
+            };
+            if let Some(shortcut) = shortcut.filter(|s| down && (pressed || matches!(s, Shortcut::Step(..)))) {
+                println!("[display] key for the window manager: {shortcut:?}");
+                self.tell_wm(WmReport::Shortcut(shortcut));
+            }
+            return true;
+        }
+        let shortcut = match code {
+            KEY_TAB if held(ALT) => Some(Shortcut::Cycle),
+            KEY_F7 if held(ALT) => Some(Shortcut::KeyMove),
+            KEY_F8 if held(ALT) => Some(Shortcut::KeyResize),
+            KEY_F4 if held(ALT) => Some(Shortcut::Close),
+            KEY_F9 if held(ALT) => Some(Shortcut::Minimise),
+            KEY_F10 if held(ALT) => Some(Shortcut::Maximise),
+            KEY_ESCAPE if held(CONTROL) => Some(Shortcut::Menu),
+            2..=10 if self.desktop.menu_open() => Some(Shortcut::Choose((code - 2) as u8)),
+            KEY_ESCAPE if self.desktop.menu_open() => Some(Shortcut::Dismiss),
+            _ => None,
+        };
+        match shortcut {
+            Some(shortcut) => {
+                if pressed {
+                    println!("[display] key for the window manager: {shortcut:?}");
+                    self.tell_wm(WmReport::Shortcut(shortcut));
+                }
+                true
+            }
+            // The menu open: no other key reaches a window.
+            None => self.desktop.menu_open() && down,
+        }
+    }
+
+    /// What a key did to the system's screen: drawn again, and said.
+    fn trusted_said(&mut self, outcome: Trusted_) {
+        let said = match outcome {
+            Trusted_::Nothing => return,
+            Trusted_::Changed => match self.trusted.screen() {
+                TrustedScreen::Choosing { again: false } => "choose a passphrase",
+                TrustedScreen::Choosing { again: true } => "the passphrase again",
+                _ => "",
+            },
+            Trusted_::Gone => "back to the windows",
+            Trusted_::Locked => "the screen is locked",
+            Trusted_::Unlocked => "unlocked: back to the windows",
+            Trusted_::Set => "a passphrase chosen: the screen is locked",
+            Trusted_::Mismatch => "the two passphrases differ: choose again",
+            Trusted_::Wrong => "not the passphrase: still locked",
+        };
+        if !said.is_empty() {
+            println!("[display] the system's screen: {said}");
+        }
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// A notification (K126): shown at the top right, over everything,
+    /// for NOTICE_TICKS - the oldest goes if there are NOTICES already.
+    fn notice(&mut self, message: &[u8]) {
+        let Some(notice) = Notice::decode(message) else { return };
+        if self.notices.len() == NOTICES {
+            self.notices.remove(0);
+        }
+        self.notices.push((String::from(notice.text), taaj::ticks() + NOTICE_TICKS));
+        println!("[display] notification: {}", notice.text);
+        let area = self.notice_area();
+        self.damage.add(area);
+    }
+
+    /// Where notification `n` goes: under the panel, at the right.
+    fn notice_rect(&self, n: usize) -> Rect {
+        let screen = self.desktop.screen();
+        let y = self.desktop.panel_foot() as i32 + 8 + (n as i32) * (NOTICE_HEIGHT as i32 + 8);
+        Rect::new(screen.width as i32 - NOTICE_WIDTH as i32 - 8, y, NOTICE_WIDTH, NOTICE_HEIGHT)
+    }
+
+    /// Everything the notifications may cover.
+    fn notice_area(&self) -> Rect {
+        let first = self.notice_rect(0);
+        Rect::new(first.x, first.y, first.width, NOTICES as u32 * (NOTICE_HEIGHT + 8))
+    }
+
+    /// The clock's text (K119): the hour and minute, UTC - the realtime
+    /// clock's; the time zone is libc's (J103), and this is not libc.
+    fn clock_text(minute: u64) -> [u8; 5] {
+        let (hour, minute) = ((minute / 60) % 24, minute % 60);
+        [b'0' + (hour / 10) as u8, b'0' + (hour % 10) as u8, b':', b'0' + (minute / 10) as u8, b'0' + (minute % 10) as u8]
+    }
+
+    /// What time has done (K119, K126): a new minute for the clock, and
+    /// notifications whose time is up.
+    fn tick(&mut self, now: u64) {
+        let minute = taaj::realtime_ns() / 60_000_000_000;
+        if minute != self.clock_minute {
+            self.clock_minute = minute;
+            let clock = self.desktop.clock();
+            self.damage.add(clock);
+        }
+        let before = self.notices.len();
+        self.notices.retain(|(_, until)| *until > now);
+        if self.notices.len() != before {
+            let area = self.notice_area();
+            self.damage.add(area);
+        }
+    }
+
+    /// The next tick something is due (`tick`): a notification's end, or
+    /// the next minute.
+    fn next_due(&self) -> u64 {
+        let now = taaj::ticks();
+        let into_minute = taaj::realtime_ns() % 60_000_000_000;
+        let to_minute = (60_000_000_000 - into_minute) / 10_000_000 + 1;
+        let notice = self.notices.iter().map(|(_, until)| *until).min().unwrap_or(u64::MAX);
+        notice.min(now + to_minute)
+    }
+
+    /// `display contrast` (K127): the frames, the panel and the menu in
+    /// black, white and yellow, or as they were.
+    fn set_contrast(&mut self, on: bool) {
+        self.contrast = on;
+        let format = self.format;
+        self.theme = if on { Theme::high_contrast(format) } else { Theme::new(format) };
+        (self.backdrop.band, self.backdrop.navy) = if on { (format.pixel(0xFF, 0xFF, 0), format.pixel(0, 0, 0)) } else { (format.pixel(0xE8, 0xA8, 0x38), format.pixel(0x10, 0x18, 0x30)) };
+        self.backdrop.contrast = on;
+        println!("[display] high contrast {}", if on { "on" } else { "off" });
+        // Every window's program told (K127): their content in it too,
+        // not only the frames.
+        let mut told = 0;
+        for client in self.clients.iter().flatten() {
+            client.send(Event::Contrast(on));
+            told += 1;
+        }
+        println!("[display] high contrast told to {told} windows");
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// `display zoom N` (K127): the desktop round the pointer, N times
+    /// bigger - 1 is no magnifier. The arrow as big, up to the most an
+    /// arrow is drawn.
+    fn set_zoom(&mut self, zoom: u32, mouse: &mut Mouse) {
+        self.zoom = zoom.clamp(1, 3);
+        self.screen.hide_arrow(&mut mouse.arrow);
+        let format = self.format;
+        mouse.arrow = Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), self.screen.scale * self.zoom);
+        println!("[display] zoom {}", self.zoom);
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
+    /// The magnifier's view (K127): the part of the desktop round the
+    /// pointer, `zoom` times bigger, the whole screen - and the arrow on
+    /// it.
+    fn present_zoomed(&mut self, mouse: &mut Mouse) {
+        let screen = self.desktop.screen();
+        let zoom = self.zoom as i32;
+        let (width, height) = (screen.width as i32 / zoom, screen.height as i32 / zoom);
+        let (x, y) = self.pointer_at;
+        let left = (x - width / 2).clamp(0, screen.width as i32 - width);
+        let top = (y - height / 2).clamp(0, screen.height as i32 - height);
+        let scale = self.screen.scale * self.zoom;
+        let back = self.back.image();
+        self.screen.surface().copy_scaled_at(&back, Rect::new(left, top, width as u32, height as u32), scale, 0, 0);
+        let s = scale as i32;
+        mouse.arrow.show(&mut self.screen.surface(), (x - left) * s, (y - top) * s);
+        let whole = Rect::new(0, 0, self.screen.fb.width, self.screen.fb.height);
+        self.screen.touch(whole);
+    }
+
+    /// The panel's menu chose entry `entry` (K119): its program, started
+    /// by the first terminal's shell.
+    fn launch(&mut self, entry: u8) {
+        let Some(&name) = LAUNCHERS.get(usize::from(entry)) else { return };
+        match self.terminal.and_then(|id| self.client(id)) {
+            Some(terminal) => {
+                terminal.send(Event::Launch(name.as_bytes()));
+                println!("[display] menu: start {name}, asked of the terminal's shell");
+            }
+            None => println!("[display] menu: start {name} - but there is no terminal to ask"),
+        }
+    }
+
+    /// Ctrl+Shift+C (K120), or Ctrl+Shift+X (`cut`, J49): window `id` is
+    /// asked for what is selected in it.
+    fn ask_copy(&mut self, id: Id, cut: bool) {
         if let Some(client) = self.client(id) {
-            client.send(Event::Copy);
+            client.send(if cut { Event::Cut } else { Event::Copy });
             self.copy_asked = Some(id);
             let title = self.title(id);
-            println!("[display] copy: window {id} \"{}\" asked for its selection", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
+            let what = if cut { "cut" } else { "copy" };
+            println!("[display] {what}: window {id} \"{}\" asked for its selection", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
         }
     }
 
@@ -722,8 +1084,13 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false };
         client.send(Event::Opened { id, format: self.screen.format });
+        // High contrast already on: the new window's program draws in it
+        // from the start (K127).
+        if self.contrast {
+            client.send(Event::Contrast(true));
+        }
         self.clients[slot] = Some(client);
         if terminal {
             self.terminal = Some(id);
@@ -814,6 +1181,26 @@ impl Server {
                 }
             }
             Some(Request::Copied(_) | Request::Resized { .. }) => {} // above
+            // A window asking for attention (K126): its task bar button
+            // marked, until it has the focus - not if it has it now.
+            Some(Request::Attention) => {
+                if self.desktop.focus() != Some(id) {
+                    if let Some(client) = self.clients[slot].as_mut() {
+                        client.attention = true;
+                    }
+                    let bar = self.desktop.task_bar();
+                    self.damage.add(bar);
+                    let title = self.title(id);
+                    println!("[display] window {id} \"{}\" asks for attention", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
+                }
+            }
+            // One of the user's settings (K121): done after the batch,
+            // as the shell's `display` command would do it.
+            Some(Request::Setting { kind, value }) => {
+                if self.settings.len() < 8 {
+                    self.settings.push((kind, value));
+                }
+            }
             Some(Request::Title(title)) => {
                 if let Some(bar) = self.desktop.set_title(id, title) {
                     self.damage.add(bar);
@@ -907,7 +1294,7 @@ impl Server {
             // window bottom first, where it is, and the focus.
             Decision::Hello => {
                 let screen = self.desktop.screen();
-                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded() });
+                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded(), menu: LAUNCHERS.len() as u8 });
                 let mut windows = [None; WINDOWS_MAX];
                 for (slot, window) in windows.iter_mut().zip(self.desktop.stack()) {
                     let frame = window.frame();
@@ -939,6 +1326,20 @@ impl Server {
             Decision::Moved { id, x, y } => Response { moved: Some((id, x, y)), ..Response::default() },
             Decision::Minimise { id } => self.desktop.minimise(id),
             Decision::Restore { id } => self.desktop.restore(id),
+            // The panel's menu (K119).
+            Decision::Menu { open } => {
+                println!("[display] menu {}", if open { "opened" } else { "closed" });
+                self.desktop.set_menu(open)
+            }
+            Decision::Launch { entry } => {
+                self.launch(entry);
+                return;
+            }
+            Decision::KeyMode { on } => {
+                println!("[display] {}", if on { "moving or resizing by keys: arrows, Enter, Escape" } else { "moving or resizing by keys ended" });
+                self.key_mode = on;
+                return;
+            }
             // Its program is asked to draw at that size (K40); the window
             // takes it when the program answers (`resized`).
             Decision::Resize { id, width, height } => {
@@ -971,7 +1372,7 @@ impl Server {
     /// was; the arrow is put back.
     fn bench(&mut self, mouse: &mut Mouse) {
         let drawn = mouse.arrow.shown().is_some();
-        mouse.arrow.hide(&mut self.screen.surface());
+        self.screen.hide_arrow(&mut mouse.arrow);
 
         const TIMES: usize = 21;
         let mut took = [0u64; TIMES];
@@ -994,7 +1395,7 @@ impl Server {
         let Some(frame) = self.terminal.and_then(|id| self.desktop.window(id)).map(|window| window.frame()) else {
             println!("[display] no terminal's window to drag");
             if drawn {
-                mouse.arrow.show(&mut self.screen.surface(), mouse.x, mouse.y);
+                self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
             }
             return;
         };
@@ -1020,7 +1421,7 @@ impl Server {
         );
 
         if drawn {
-            mouse.arrow.show(&mut self.screen.surface(), mouse.x, mouse.y);
+            self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
         }
     }
 
@@ -1034,9 +1435,18 @@ impl Server {
         let focus = self.desktop.focus();
         // The top window that reaches into the area: if its content
         // covers all of it, nothing else can show there - copy just that.
-        let top = self.desktop.stack().rev().find(|window| !window.minimised && !window.frame().clip(&area).is_empty()).copied();
+        // Not where something lies over the windows: the menu, the
+        // notifications (K119, K126).
+        let over = (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
+            || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty());
+        let top = self.desktop.stack().rev().find(|window| !window.minimised && !window.frame().clip(&area).is_empty()).copied().filter(|_| !over);
+        let notice_rects: [Rect; NOTICES] = core::array::from_fn(|n| self.notice_rect(n));
+        if self.trusted.active() {
+            self.compose_trusted(area);
+            return;
+        }
         {
-            let Server { back, backdrop, theme, desktop, clients, .. } = self;
+            let Server { back, backdrop, theme, desktop, clients, notices, glyphs, format, clock_minute, .. } = self;
             let mut back = back.surface();
             let (mut region, area) = back.region(area);
             let content_of = |id: Id| content(clients, id);
@@ -1053,7 +1463,8 @@ impl Server {
                     if !desktop.task_bar().clip(&area).is_empty() {
                         for (id, button) in desktop.tasks() {
                             if let Some(window) = desktop.window(id).filter(|_| !button.clip(&area).is_empty()) {
-                                draw_task(&mut region, button, window.title(), focus == Some(id), window.minimised, theme, -area.x, -area.y);
+                                let attention = clients.iter().flatten().any(|client| client.id == id && client.attention);
+                                draw_task(&mut region, button, window.title(), focus == Some(id), window.minimised, attention, theme, -area.x, -area.y);
                             }
                         }
                     }
@@ -1068,12 +1479,94 @@ impl Server {
                         }
                         draw_grip(&mut region, window, theme, -area.x, -area.y);
                     }
+                    // The clock (K119), in the band: the hour and minute,
+                    // then "UTC" smaller.
+                    let clock = desktop.clock();
+                    if !clock.clip(&area).is_empty() {
+                        let text = Server::clock_text(*clock_minute);
+                        let y = clock.y + (clock.height as i32 - 8 * TEXT_SCALE as i32) / 2;
+                        let width = region.text(clock.x - area.x, y - area.y, &text, TEXT_SCALE, backdrop.navy);
+                        region.text(clock.x + width as i32 + 6 - area.x, y + 8 - area.y, b"UTC", 1, backdrop.navy);
+                    }
+                    // The menu (K119), over the windows.
+                    for (n, entry) in desktop.menu() {
+                        if !entry.clip(&area).is_empty() {
+                            draw_menu_entry(&mut region, entry, n, LAUNCHERS.get(n).map_or(&b""[..], |name| name.as_bytes()), theme, -area.x, -area.y);
+                        }
+                    }
+                    // The notifications (K126), over everything, newest
+                    // last - their text beyond ASCII too, in DejaVu.
+                    for ((text, _), rect) in notices.iter().zip(notice_rects) {
+                        if rect.clip(&area).is_empty() {
+                            continue;
+                        }
+                        draw_notice_box(&mut region, rect, theme, -area.x, -area.y);
+                        if glyphs.is_none() {
+                            *glyphs = Glyphs::new(TEXT_SCALE as usize);
+                        }
+                        let cell = (GLYPH_WIDTH + 1) * TEXT_SCALE;
+                        let fits = ((rect.width - 20) / cell) as usize;
+                        let (x, y) = (rect.x + 10 - area.x, rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2 - area.y);
+                        // Laid out by the toolkit (K117): accents, Hebrew,
+                        // Arabic as they are read. The built-in fonts only:
+                        // the display is given no file service, so it never
+                        // waits for the disk while it draws - a notice in
+                        // Chinese or an Indian script shows boxes.
+                        gui::widgets::text_line(&mut region, x, y, text, fits, theme.title_focused, glyphs, format);
+                    }
                 }
             }
         }
+        // The magnifier (K127) shows the screen another way: from the
+        // whole of `back`, after (`present_zoomed`).
+        if self.zoom > 1 {
+            return;
+        }
+        // To the screen: as it is, or each pixel a square (K124).
         let back = self.back.image();
-        self.screen.surface().copy(&back, area, area.x, area.y);
+        let scale = self.screen.scale;
+        self.screen.surface().copy_scaled(&back, area, scale);
+        self.screen.touch(Rect::new(area.x * scale as i32, area.y * scale as i32, area.width * scale, area.height * scale));
     }
+}
+
+impl Server {
+    /// The system's own screen (K125), over everything: no window shows
+    /// through - its heading and the line under it, in the middle.
+    fn compose_trusted(&mut self, area: Rect) {
+        let screen = self.desktop.screen();
+        let (heading, line) = self.trusted.lines();
+        {
+            let Server { back, backdrop, theme, .. } = self;
+            let mut back = back.surface();
+            let (mut region, area) = back.region(area);
+            region.fill(Rect::new(0, 0, area.width, area.height), backdrop.navy);
+            let band = Rect::new(0, 0, screen.width, backdrop.band_end);
+            if !band.clip(&area).is_empty() {
+                region.fill(band.offset(-area.x, -area.y), backdrop.band);
+                region.text(backdrop.title_x - area.x, backdrop.title_y - area.y, b"TheTaaJ", backdrop.title_scale, backdrop.navy);
+            }
+            let cell = ((GLYPH_WIDTH + 1) * TEXT_SCALE) as i32;
+            let middle = (screen.height / 2) as i32;
+            for (text, y) in [(heading.as_bytes(), middle - 30), (line.as_bytes(), middle + 10)] {
+                let x = (screen.width as i32 - text.len() as i32 * cell) / 2;
+                region.text(x - area.x, y - area.y, text, TEXT_SCALE, theme.title_focused);
+            }
+        }
+        let back = self.back.image();
+        let scale = self.screen.scale;
+        self.screen.surface().copy_scaled(&back, area, scale);
+        self.screen.touch(Rect::new(area.x * scale as i32, area.y * scale as i32, area.width * scale, area.height * scale));
+    }
+}
+
+/// The lock's salt (K125): the clocks when the display started - nothing
+/// a guess could know before.
+fn salt() -> [u8; 16] {
+    let mut salt = [0u8; 16];
+    salt[..8].copy_from_slice(&taaj::realtime_ns().to_le_bytes());
+    salt[8..].copy_from_slice(&taaj::monotonic_ns().to_le_bytes());
+    salt
 }
 
 /// The pixels of window `id`: its program's (the terminal's too).
@@ -1105,13 +1598,28 @@ fn main() -> i64 {
     // (K?-replaced-display-keys: until then a command typed while the
     // display stalled was lost with it).
     let mut early = EarlyKeys::default();
+    // (With it, on a machine whose screen is a virtio GPU's, the channel
+    // the screen's changes are told on: K123.)
+    let gpu;
     let fb = loop {
-        match receive(messages, &mut message) {
-            Ok(n) if n > 0 && message[0] == abi::display::INFO => match FramebufferInfo::from_bytes(&message[1..n]) {
-                Some(fb) => break fb,
-                None => return 2,
-            },
-            Ok(n) => early.keep(&message[..n]),
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::receive(messages, &mut message, &mut handles) {
+            Ok((n, count)) if n > 0 && message[0] == abi::display::INFO => {
+                gpu = (count == 1).then_some(handles[0]);
+                for &extra in handles.get(1..count).unwrap_or(&[]) {
+                    let _ = taaj::close(extra);
+                }
+                match FramebufferInfo::from_bytes(&message[1..n]) {
+                    Some(fb) => break fb,
+                    None => return 2,
+                }
+            }
+            Ok((n, count)) => {
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+                early.keep(&message[..n]);
+            }
             Err(_) => return 2,
         }
     };
@@ -1134,11 +1642,15 @@ fn main() -> i64 {
         blue_size: fb.blue_size,
         blue_shift: fb.blue_shift,
     };
-    let scale = if fb.width >= 800 { 2 } else { 1 };
-    let band_end = gui::terminal::band_end(fb.height);
+    // The desktop's size: the screen's, or on a screen of many pixels
+    // half or a third of it, each pixel drawn as a square (K124).
+    let screen_scale = gui::screen::scale(fb.width, fb.height);
+    let (width, height) = gui::screen::desktop(fb.width, fb.height);
+    let scale = if width >= 800 { 2 } else { 1 };
+    let band_end = gui::terminal::band_end(height);
     let title_scale = 2 * scale;
     let backdrop = Backdrop {
-        height: fb.height,
+        height,
         band_end,
         band: format.pixel(0xE8, 0xA8, 0x38),
         title_x: 16 * scale as i32,
@@ -1146,25 +1658,26 @@ fn main() -> i64 {
         title_scale,
         navy: format.pixel(0x10, 0x18, 0x30),
         format,
+        contrast: false,
     };
 
     // Where the terminal's window goes: worked out from the screen's
     // size as the terminal works out its window's size (K115). With
     // room for no terminal, its window goes in the corner - it will not
     // ask for one.
-    let terminal_at = gui::terminal::place(fb.width, fb.height, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS)
+    let terminal_at = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS)
         .map_or((0, 0), |place| (place.frame_x, place.frame_y));
 
-    let Some(back) = Pixels::new(fb.width, fb.height) else {
+    let Some(back) = Pixels::new(width, height) else {
         println!("[display] no memory for the screen's pixels");
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, format },
+        screen: Screen { fb, base, format, scale: screen_scale, gpu, changed: Rect::default() },
         back,
         backdrop,
         theme: Theme::new(format),
-        desktop: Desktop::new(fb.width, fb.height),
+        desktop: Desktop::new(width, height),
         clients: [const { None }; WINDOWS_MAX],
         terminal: None,
         terminal_at,
@@ -1176,16 +1689,30 @@ fn main() -> i64 {
         damage: Damage::default(),
         key_times: KeyTimes::new(),
         modifiers: 0,
+        key_mode: false,
         keyboard: Keyboard::new(),
         key_window: [0; KEY_CODES],
         wm,
         wm_held: Held::new(),
+        trusted: Trusted::new(salt(), |input| crypto::sha2::sha256(input)),
+        notices: Vec::new(),
+        glyphs: None,
+        clock_minute: taaj::realtime_ns() / 60_000_000_000,
+        contrast: false,
+        format,
+        zoom: 1,
+        pointer_at: (width as i32 / 2, height as i32 / 2),
+        settings: Vec::new(),
     };
+    server.desktop.set_menu_entries(LAUNCHERS.len());
     server.compose(server.desktop.screen());
     // A new screen, with no windows: the manager forgets those it knew.
     let screen = server.desktop.screen();
-    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0 });
+    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8 });
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
+    if screen_scale > 1 {
+        println!("[display] a screen of many pixels: the desktop is {width}x{height}, each of its pixels {screen_scale}x{screen_scale}");
+    }
     // The keys typed while there was no display, in the order typed:
     // kept for the terminal until its window opens again (`early_keys`).
     if early.count > 0 || early.lost > 0 {
@@ -1198,10 +1725,11 @@ fn main() -> i64 {
     // The pointer starts in the middle; it is drawn once something
     // moves it - a screen with no mouse shows no arrow.
     let mut mouse = Mouse {
-        x: fb.width as i32 / 2,
-        y: fb.height as i32 / 2,
+        x: width as i32 / 2,
+        y: height as i32 / 2,
         buttons: 0,
-        arrow: Pointer::new(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF)),
+        arrow: Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), screen_scale),
+        acceleration: Acceleration::default(),
     };
 
     /// What each handle waited on is.
@@ -1261,6 +1789,10 @@ fn main() -> i64 {
             (None, true) => Some(taaj::ticks() + 1),
             (at, false) => at,
         };
+        // And the clock's next minute, or a notification's end (K119,
+        // K126).
+        let due = server.next_due();
+        let next = Some(next.map_or(due, |at| at.min(due)));
         // Until something comes - or a held key's next repeat (K116).
         match next {
             Some(at) => {
@@ -1268,6 +1800,7 @@ fn main() -> i64 {
                     return 5;
                 }
                 server.repeat(taaj::ticks());
+                server.tick(taaj::ticks());
             }
             None => {
                 if taaj::object_wait(waited).is_err() {
@@ -1306,6 +1839,9 @@ fn main() -> i64 {
                         // the shell asked of the display, passed on by the
                         // terminal (K44).
                         Ok((n, 0)) if on_link => server.take(&message[..n], &mut mouse, &mut batch),
+                        // On the windows channel, with no handles: a
+                        // notification (K126).
+                        Ok((n, 0)) => server.notice(&message[..n]),
                         Ok((n, given)) => {
                             server.open(&message[..n], &handles[..given], on_link);
                             // A new window: wait again with its channel.
@@ -1337,19 +1873,45 @@ fn main() -> i64 {
                 }
             }
         }
+        // Settings windows asked for (K121): as the shell's commands.
+        for (kind, value) in core::mem::take(&mut server.settings) {
+            let mut message = [0u8; 40];
+            let length = match kind {
+                abi::display::LAYOUT => match Layout::ALL.get(usize::from(value)).and_then(|layout| abi::display::layout_message(layout.name().as_bytes())) {
+                    Some((layout, n)) => {
+                        message[..n].copy_from_slice(&layout[..n]);
+                        n
+                    }
+                    None => continue,
+                },
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM => {
+                    message[..2].copy_from_slice(&[kind, value]);
+                    2
+                }
+                _ => continue,
+            };
+            println!("[display] a window asked for a setting: {kind} {value}");
+            server.take(&message[..length], &mut mouse, &mut batch);
+        }
         // Everything damaged, to the screen - the arrow off while that
         // is drawn, back on after.
         let damage = core::mem::take(&mut server.damage);
         let drawn = mouse.arrow.shown().is_some();
         if !damage.is_empty() || batch.moved {
-            mouse.arrow.hide(&mut server.screen.surface());
+            server.screen.hide_arrow(&mut mouse.arrow);
             for rect in damage.rects() {
                 server.compose(*rect);
             }
-            if drawn || batch.moved {
-                mouse.arrow.show(&mut server.screen.surface(), mouse.x, mouse.y);
+            if server.zoom > 1 && !server.trusted.active() {
+                // The magnifier (K127): the whole view again, as the
+                // pointer moves it.
+                server.present_zoomed(&mut mouse);
+            } else if drawn || batch.moved {
+                server.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
             }
         }
+        // A virtio GPU's screen (K123): what was drawn, shown.
+        server.screen.flush();
         // What this batch drew is on the screen: keys whose echo the
         // terminal drew have reached it.
         server.key_times.shown(core::mem::take(&mut server.terminal_drew));
@@ -1442,10 +2004,15 @@ impl Server {
     /// comes along the link from the terminal (K44). Text does not come
     /// here: it goes straight to the terminal.
     fn take(&mut self, message: &[u8], mouse: &mut Mouse, batch: &mut Batch) {
-        let (width, height) = (self.screen.fb.width, self.screen.fb.height);
+        let (width, height) = self.screen.desktop();
         if let Some(report) = Report::from_message(message) {
             mouse.take(report, width, height);
             batch.moved = true;
+            self.pointer_at = (mouse.x, mouse.y);
+            // The system's screen up (K125): the pointer is nobody's.
+            if self.trusted.active() {
+                return;
+            }
             // What it does to the windows is the window manager's to say
             // (K?-window-manager); the arrow is drawn here, now.
             self.tell_wm(WmReport::Pointer { x: mouse.x, y: mouse.y, buttons: mouse.buttons });
@@ -1469,6 +2036,12 @@ impl Server {
             }
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
+            [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
+            [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
+            [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {
+                mouse.acceleration.set_level(level);
+                println!("[display] pointer acceleration {level}");
+            }
             // The test of a window manager that crashes: passed on to it.
             [abi::display::CRASH_WM] => {
                 println!("[display] asking the window manager to crash");

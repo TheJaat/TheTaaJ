@@ -22,7 +22,9 @@
 //!      here; SIZE, answered here; MODE and READ, the line discipline's;
 //!      CRASH_TERMINAL, a test; and those for the display (STALL, BENCH,
 //!      KEYS, LAYOUT), passed on to it along the link, in order.
-//!   4  memory init keeps for the text, if it had some
+//!   4  the file service, read-only (K117): the fonts in /fonts, read
+//!      the first time a character needs one (`taaj::fonts`)
+//!   5  memory init keeps for the text, if it had some
 //!
 //! The size of the window and of the cells comes from the screen's size
 //! alone (`gui::terminal::place`), which the display works out the same
@@ -46,9 +48,13 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use abi::FramebufferInfo;
-use console::{font, Grid, MAX_COLUMNS, MAX_ROWS};
+use alloc::vec::Vec;
+use console::{font, Cell, Grid, MAX_COLUMNS, MAX_ROWS};
 use gfx::{Format, Rect, Surface};
+use gui::glyphs::Glyphs;
 use gui::protocol::Event;
 use input::discipline::{Discipline, PIECE_MAX};
 use input::held::{Held, Sent};
@@ -66,16 +72,21 @@ static mut GRID: Grid = Grid::new(MAX_COLUMNS, MAX_ROWS);
 const _: () = assert!(core::mem::size_of::<Grid>() as u64 <= abi::display::KEPT_SIZE);
 
 /// What the window's pixels show now: the character drawn in each
-/// cell, and where the cursor is drawn. 0 is "nothing drawn yet", which
-/// no cell of the grid ever holds - so the first paint draws everything.
+/// cell (as its number), and where the cursor is drawn. 0 is "nothing
+/// drawn yet", which no cell of the grid ever holds - so the first paint
+/// draws everything.
 struct Shown {
-    cells: [[u8; MAX_COLUMNS]; MAX_ROWS],
+    cells: [[u32; MAX_COLUMNS]; MAX_ROWS],
     /// Whether each cell is drawn selected - inverted (K120).
     selected: [[bool; MAX_COLUMNS]; MAX_ROWS],
     cursor: (usize, usize),
+    /// A row drawn whole, as text beyond ASCII is (K117): a fingerprint
+    /// of what it showed - its characters and marks, its selection, the
+    /// cursor on it; 0 for a row drawn a cell at a time.
+    rows: [u64; MAX_ROWS],
 }
 
-static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[false; MAX_COLUMNS]; MAX_ROWS], cursor: (usize::MAX, usize::MAX) };
+static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[false; MAX_COLUMNS]; MAX_ROWS], cursor: (usize::MAX, usize::MAX), rows: [0; MAX_ROWS] };
 
 impl Shown {
     /// Nothing drawn: the next sync draws every cell (a new window).
@@ -83,7 +94,44 @@ impl Shown {
         self.cells = [[0; MAX_COLUMNS]; MAX_ROWS];
         self.selected = [[false; MAX_COLUMNS]; MAX_ROWS];
         self.cursor = (usize::MAX, usize::MAX);
+        self.rows = [0; MAX_ROWS];
     }
+}
+
+/// The TrueType fonts, for the characters beyond ASCII (K43, K117):
+/// made at the first such character, for the cells' scale.
+static mut GLYPHS: Option<Glyphs> = None;
+
+/// The file service the fonts on the disk are read through (K117): the
+/// read-only one init gives the terminal, taken by the first `glyphs`.
+static mut FONT_FILES: Option<taaj::files::Files> = None;
+
+/// How long the terminal waits for the file service to answer for a
+/// font, in ticks: not long - it must go on drawing if the service is
+/// the thing that is stuck. A font not read is a box, and is asked for
+/// again later.
+const FONT_PATIENCE: u64 = 200;
+
+/// The fonts, made the first time they are wanted.
+fn glyphs(scale: usize) -> Option<&'static mut Glyphs> {
+    // SAFETY: the only references to GLYPHS and FONT_FILES are here, one
+    // at a time; one thread.
+    let glyphs = unsafe { &mut *(&raw mut GLYPHS) };
+    if glyphs.is_none() {
+        *glyphs = Glyphs::new(scale);
+        match glyphs.as_mut() {
+            Some(fonts) => {
+                println!("[term] characters beyond ASCII: DejaVu Sans Mono, then DejaVu Sans, {} pixels per em", fonts.size());
+                // SAFETY: FONT_FILES is set once in main, before any
+                // drawing, and taken only here, once; one thread.
+                if let Some(files) = unsafe { (*(&raw mut FONT_FILES)).take() } {
+                    fonts.set_files(alloc::boxed::Box::new(taaj::fonts::DiskFonts::new(files, "term")));
+                }
+            }
+            None => println!("[term] characters beyond ASCII: the fonts cannot be read"),
+        }
+    }
+    glyphs.as_mut()
 }
 
 /// Text that came before the screen's description: the shell's, while
@@ -116,6 +164,8 @@ const OPEN_PATIENCE: u64 = 1000;
 struct Colours {
     text: u32,
     background: u32,
+    /// The window's pixels' format: a glyph's edges are mixed in it.
+    format: Format,
 }
 
 /// Text selected with the pointer (K120): from the cell the left button
@@ -184,21 +234,27 @@ impl Selection {
         for row in r0..=r1 {
             let from = if row == r0 { c0 } else { 0 };
             let to = if row == r1 { c1 } else { columns - 1 };
-            let mut line = [0u8; MAX_COLUMNS];
-            let mut length = 0;
-            for column in from..=to.min(columns - 1) {
-                let c = grid.at(column, row);
-                line[length] = if c == 0 { b' ' } else { c };
-                length += 1;
-            }
-            while length > 0 && line[length - 1] == b' ' {
-                length -= 1;
-            }
-            for &byte in line[..length].iter().chain(if row < r1 { &b"\n"[..] } else { &[][..] }) {
-                if n < out.len() {
-                    out[n] = byte;
-                    n += 1;
+            // The row's part, the blanks at its end left out, as UTF-8.
+            let last = (from..=to.min(columns - 1)).rev().find(|&column| grid.at(column, row) != ' ');
+            let mut put = |text: &[u8]| {
+                // A character whole, or not at all.
+                if n + text.len() <= out.len() {
+                    out[n..n + text.len()].copy_from_slice(text);
+                    n += text.len();
                 }
+            };
+            if let Some(last) = last {
+                for column in from..=last {
+                    // A character and its marks; nothing for the second
+                    // cell of a wide one (K117).
+                    for c in grid.cell(column, row).chars() {
+                        let mut utf8 = [0u8; 4];
+                        put(c.encode_utf8(&mut utf8).as_bytes());
+                    }
+                }
+            }
+            if row < r1 {
+                put(b"\n");
             }
         }
         n
@@ -216,11 +272,27 @@ fn cell_at(place: &Place, grid: &Grid, x: i32, y: i32) -> (usize, usize) {
 /// Redraws one cell, with the cursor's underline if it is there - and
 /// inverted if it is `selected`.
 #[allow(clippy::too_many_arguments)]
-fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, row: usize, c: u8, cursor: bool, selected: bool) {
+fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, row: usize, c: char, cursor: bool, selected: bool) {
     let (x0, y0) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
     let (ink, paper) = if selected { (colours.background, colours.text) } else { (colours.text, colours.background) };
     surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
-    let glyph = font::glyph(c);
+    // Beyond ASCII (K43): a TrueType glyph, and the bitmap font's loop
+    // below draws only the cursor's underline.
+    let ascii = if Glyphs::wanted(c) {
+        if let Some(glyphs) = glyphs(place.scale) {
+            glyphs.draw(surface, &colours.format, c, x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32, ink);
+        }
+        b' '
+    } else {
+        c as u8
+    };
+    bitmap(surface, place, x0, y0, ascii, cursor, ink);
+}
+
+/// The bitmap font's glyph for `ascii` at (x0, y0), in `ink` - and under
+/// it the cursor's line, if it is there.
+fn bitmap(surface: &mut Surface, place: &Place, x0: usize, y0: usize, ascii: u8, cursor: bool, ink: u32) {
+    let glyph = font::glyph(ascii);
     for dy in 0..place.cell_height {
         let font_row = dy / place.scale;
         // The glyph's rows, then one row of underline for the cursor.
@@ -249,15 +321,31 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, sh
     let cursor = grid.cursor();
     let mut changed = Rect::default();
     for row in 0..rows {
+        // Beyond ASCII (K117): the row drawn whole, if it is not as it
+        // was - its clusters shaped, in the order they are shown.
+        if !grid.row_is_plain(row) {
+            let print = fingerprint(grid, row, (cursor.1 == row).then_some(cursor.0), selection);
+            if shown.rows[row] != print {
+                draw_row(surface, place, colours, grid, row, (cursor.1 == row).then_some(cursor.0), selection);
+                shown.rows[row] = print;
+                // Not what a cell-at-a-time drawing would leave: when the
+                // row is plain again, every cell of it is drawn.
+                shown.cells[row] = [u32::MAX; MAX_COLUMNS];
+                let y = place.pad + row * place.cell_height;
+                changed = changed.union(&Rect::new(place.pad as i32, y as i32, (columns * place.cell_width) as u32, place.cell_height as u32));
+            }
+            continue;
+        }
+        shown.rows[row] = 0;
         for column in 0..columns {
             let c = grid.at(column, row);
             let here = (column, row);
             // A cell is stale if its character changed, or if the
             // cursor arrived or left, or the selection did (K120).
             let selected = selection.contains(column, row);
-            if shown.cells[row][column] != c || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != selected {
+            if shown.cells[row][column] != c as u32 || (here == cursor) != (here == shown.cursor) || shown.selected[row][column] != selected {
                 cell(surface, place, colours, column, row, c, here == cursor, selected);
-                shown.cells[row][column] = c;
+                shown.cells[row][column] = c as u32;
                 shown.selected[row][column] = selected;
                 let (x, y) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
                 changed = changed.union(&Rect::new(x as i32, y as i32, place.cell_width as u32, place.cell_height as u32));
@@ -266,6 +354,106 @@ fn sync(surface: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, sh
     }
     shown.cursor = cursor;
     changed
+}
+
+/// What a row beyond ASCII shows, as a number that changes when any of
+/// it does (FNV-1a): never 0, which is "drawn a cell at a time".
+fn fingerprint(grid: &Grid, row: usize, cursor: Option<usize>, selection: &Selection) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut add = |v: u64| {
+        hash ^= v;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    };
+    let (columns, _) = grid.size();
+    for column in 0..columns {
+        match grid.cell(column, row) {
+            Cell::WideTail => add(0x7FFF_FFFF),
+            cell => cell.chars().for_each(|c| add(c as u64)),
+        }
+        add(u64::from(selection.contains(column, row)) << 40 | 0x1_0000_0000);
+    }
+    add(cursor.map_or(u64::MAX, |c| c as u64));
+    hash | 1
+}
+
+/// A row with text beyond ASCII, drawn whole (K117): its characters and
+/// their marks laid out by `gui::glyphs::line` - clusters shaped across
+/// their cells, Hebrew and Arabic right to left - each cluster inverted
+/// if any of its cells is selected, and the cursor's line under the
+/// cluster it is on.
+fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, row: usize, cursor: Option<usize>, selection: &Selection) {
+    let (columns, _) = grid.size();
+    // Drawn through the row's own part of the window: a glyph taller than
+    // the cell (Arabic's lam and alef reach a pixel above it) is cut at
+    // the row's edge, not left on the row above, which is not drawn again
+    // (bug 9 of K117's entry). Coordinates from here are the row's.
+    let (mut part, _) = whole.region(Rect::new(place.pad as i32, (place.pad + row * place.cell_height) as i32, (columns * place.cell_width) as u32, place.cell_height as u32));
+    let surface = &mut part;
+    let y0 = 0;
+    let x_of = |cell: usize| cell * place.cell_width;
+    surface.fill(Rect::new(0, 0, (columns * place.cell_width) as u32, place.cell_height as u32), colours.background);
+    // The row's text up to its last cell that is not blank (the blanks
+    // after it are left where they are, whatever the text's direction);
+    // each character's cell.
+    let end = (0..columns).rev().find(|&c| !matches!(grid.cell(c, row), Cell::Char { c: ' ', count: 0, .. })).map_or(0, |c| c + 1);
+    let mut chars: Vec<char> = Vec::with_capacity(end + 8);
+    let mut cells: Vec<usize> = Vec::with_capacity(end + 8);
+    for column in 0..end {
+        if let Cell::Char { c, marks, count } = grid.cell(column, row) {
+            // A mark with nothing to go on, in a cell of its own: shown on
+            // a dotted circle, as fonts show one.
+            if script::cells(c) == 0 && !c.is_control() {
+                chars.push('\u{25CC}');
+                cells.push(column);
+            }
+            chars.push(c);
+            cells.push(column);
+            for &m in &marks[..count] {
+                chars.push(m);
+                cells.push(column);
+            }
+        }
+    }
+    let line = gui::glyphs::line(&chars);
+    let selected = |item: &gui::glyphs::Item| (0..item.cells).any(|k| selection.contains(cells[item.start] + k, row));
+    for item in &line.items {
+        if selected(item) {
+            surface.fill(Rect::new(x_of(item.cell) as i32, y0 as i32, (item.cells * place.cell_width) as u32, place.cell_height as u32), colours.text);
+        }
+    }
+    for column in line.cells..columns {
+        if selection.contains(column, row) {
+            surface.fill(Rect::new(x_of(column) as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), colours.text);
+        }
+    }
+    let ink = |item: &gui::glyphs::Item| if selected(item) { colours.background } else { colours.text };
+    if let Some(glyphs) = glyphs(place.scale) {
+        glyphs.draw_line(
+            surface,
+            &colours.format,
+            &line,
+            (0, y0 as i32),
+            (place.cell_width as u32, place.cell_height as u32),
+            columns,
+            &ink,
+            &mut |surface: &mut Surface, x: i32, byte: u8, ink: u32| bitmap(surface, place, x as usize, y0, byte, false, ink),
+        );
+    }
+    // The cursor: under the cluster of the character in its cell, or in
+    // its own cell past the text.
+    if let Some(column) = cursor {
+        let at = match cells.iter().position(|&c| c == column) {
+            Some(n) => line.item_of(n).map_or(column, |item| item.cell),
+            None => column,
+        };
+        let on = (at < columns).then(|| line.items.iter().find(|i| i.cell == at)).flatten();
+        let ink = match on {
+            Some(item) if selected(item) => colours.background,
+            _ if at >= line.cells && selection.contains(at, row) => colours.background,
+            _ => colours.text,
+        };
+        bitmap(surface, place, x_of(at.min(columns - 1)), y0, b' ', true, ink);
+    }
 }
 
 /// Opens the terminal's window on `link`, waiting as long as it takes:
@@ -406,8 +594,11 @@ fn main() -> i64 {
             Err(_) => return 2,
         }
     };
-    let Some(place) = gui::terminal::place(fb.width, fb.height, font::WIDTH, font::HEIGHT, MAX_COLUMNS, MAX_ROWS) else {
-        println!("[term] not one cell fits on a {}x{} screen", fb.width, fb.height);
+    // The desktop's size, which the display lays the windows out in: on
+    // a screen of many pixels, the screen's scaled down (K124).
+    let (width, height) = gui::screen::desktop(fb.width, fb.height);
+    let Some(place) = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, MAX_COLUMNS, MAX_ROWS) else {
+        println!("[term] not one cell fits on a {width}x{height} desktop");
         return 3;
     };
 
@@ -415,7 +606,14 @@ fn main() -> i64 {
     // memory is init's, and is still there when this process is not -
     // so a terminal that replaces one that crashed finds the text as it
     // was, and shows it again.
-    let kept = taaj::startup_handle(3)
+    // The file service, read-only, for the fonts on the disk (K117):
+    // handle 4 in the list above (startup handles count from 0).
+    if let Some(files) = taaj::startup_handle(3) {
+        // SAFETY: the only reference to FONT_FILES before `glyphs` takes
+        // it; one thread.
+        unsafe { *(&raw mut FONT_FILES) = Some(taaj::files::Files::with_patience(files, FONT_PATIENCE)) };
+    }
+    let kept = taaj::startup_handle(4)
         .filter(|&memory| taaj::memory_size(memory).is_ok_and(|size| size >= core::mem::size_of::<Grid>() as u64))
         .and_then(|memory| taaj::memory_map(memory, true).ok());
     let grid: &mut Grid = match kept {
@@ -446,14 +644,16 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
-    let colours = Colours { text: format.pixel(0xE0, 0xE8, 0xF0), background: format.pixel(0x10, 0x18, 0x30) };
+    let mut colours = Colours { text: format.pixel(0xE0, 0xE8, 0xF0), background: format.pixel(0x10, 0x18, 0x30), format };
     // SAFETY: the only reference to SHOWN, taken once; one thread.
     let shown = unsafe { (&raw mut SHOWN).as_mut() }.expect("a static is never null");
     // What the pointer has selected (K120): nothing at first.
     let mut selection = Selection::default();
     paint(&mut window, &place, &colours, grid, shown, &selection);
     let what = if link.is_some() { "console" } else { "another terminal" };
-    println!("[term] {what} {}x{}, in window {}", place.columns, place.rows, window.id());
+    // The cells' size and scale too: the languages test draws rows on the
+    // host as they are drawn here (K117), and looks for them on the screen.
+    println!("[term] {what} {}x{}, in window {}, cells {}x{}, scale {}", place.columns, place.rows, window.id(), place.cell_width, place.cell_height, place.scale);
 
     // What the shell is sent - lines, or keys in a raw mode - that found
     // its queue full (K?-lost-key): fewer than the display's 64 keys, as
@@ -573,8 +773,13 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             // Selecting with the pointer (K120).
                             Some(Event::Pointer { x, y, buttons }) => selection.pointer(cell_at(&place, grid, x, y), buttons),
                             // Ctrl+Shift+C: the selection, to the clipboard.
-                            Some(Event::Copy) => {
-                                let mut copied = [0u8; MAX_COLUMNS * MAX_ROWS + MAX_ROWS];
+                            // Ctrl+Shift+X (J49) the same: what a terminal
+                            // has shown can't be taken back out of it.
+                            Some(Event::Copy | Event::Cut) => {
+                                // Up to four bytes a character (K43): on the
+                                // heap, as it would not fit on the stack;
+                                // no more than the clipboard takes.
+                                let mut copied = alloc::vec![0u8; (MAX_COLUMNS * MAX_ROWS * 4 + MAX_ROWS).min(gui::protocol::CLIPBOARD_MAX as usize)];
                                 let n = selection.text(grid, &mut copied);
                                 if n == 0 {
                                     println!("[term] copy: nothing is selected");
@@ -618,6 +823,29 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 println!("[term] window {} closed: this terminal ends", window.id());
                                 return 0;
                             }
+                            // The panel's menu (K119): a program to start,
+                            // which the shell may do - passed on, after the
+                            // keys typed before it.
+                            Some(Event::Launch(name)) => {
+                                keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+                                let mut message = [0u8; 64];
+                                let length = abi::stream::LAUNCH.len() + name.len();
+                                if length <= message.len() {
+                                    message[..abi::stream::LAUNCH.len()].copy_from_slice(abi::stream::LAUNCH);
+                                    message[abi::stream::LAUNCH.len()..length].copy_from_slice(name);
+                                    let _ = taaj::send(shell_keys, &message[..length], &[]);
+                                    println!("[term] asked to start {}: passed to the shell", core::str::from_utf8(name).unwrap_or("?"));
+                                }
+                            }
+                            // High contrast (K127): the background black.
+                            // The text stays its pale grey-blue, 0xE0E8F0 -
+                            // next to black as strong as white is, and the
+                            // colour the boot tests count the text by.
+                            Some(Event::Contrast(on)) => {
+                                colours.background = if on { format.pixel(0, 0, 0) } else { format.pixel(0x10, 0x18, 0x30) };
+                                paint(&mut window, &place, &colours, grid, shown, &selection);
+                                println!("[term] window {}: high contrast {}", window.id(), if on { "on" } else { "off" });
+                            }
                             // Focus, key codes, the wheel: nothing for a
                             // terminal yet.
                             _ => {}
@@ -643,6 +871,9 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 Some(window) => window,
                 None => return 3,
             };
+            // A new display starts with high contrast off; it says so if
+            // it is turned on again.
+            colours.background = format.pixel(0x10, 0x18, 0x30);
             paint(&mut window, &place, &colours, grid, shown, &selection);
             println!("[term] the display was replaced: {} lines shown again in window {}", grid.rows_used(), window.id());
             continue;

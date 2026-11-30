@@ -53,6 +53,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::protocol::{self, open, Kind, Request, Status, MESSAGE_MAX};
+use crate::watch::{Change, What};
 use crate::{names, Access, Store, Stream};
 
 /// The directory removed-but-open files wait in, at the root of the
@@ -92,6 +93,12 @@ pub struct Nodes {
     slots: Vec<Option<Node>>,
     /// The name the next file moved into REMOVED takes.
     next_removed: u64,
+    /// Someone is watching (J69): the changes requests make are noted,
+    /// for the service to tell the watches once they are committed. Set
+    /// by the service; nothing is noted, and no extra question asked of
+    /// the store, while nobody watches.
+    pub watching: bool,
+    changes: Vec<Change>,
 }
 
 impl Nodes {
@@ -99,7 +106,7 @@ impl Nodes {
     /// whatever a service that stopped left in REMOVED, removed.
     pub fn new(store: &mut impl Store) -> Nodes {
         let root = |access| Some(Node { path: String::new(), kind: Kind::Directory, access, may_touch: access == Access::ReadWrite, removed: false, gone: false });
-        let nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0 };
+        let nodes = Nodes { slots: alloc::vec![root(Access::ReadWrite), root(Access::ReadOnly)], next_removed: 0, watching: false, changes: Vec::new() };
         let mut left: Vec<String> = Vec::new();
         let _ = store.list(REMOVED, 0, &mut |name, _, _| {
             left.push(format!("{REMOVED}/{name}"));
@@ -170,13 +177,38 @@ impl Nodes {
         if changes && access == Access::ReadOnly {
             return Err(Status::ReadOnly);
         }
-        match request.op {
-            protocol::REMOVE => self.remove(store, &path).map(|()| 0),
+        // Watched (J69): whether a WRITE or TRUNCATE makes the file, asked
+        // before it does.
+        let existed = self.watching && matches!(request.op, protocol::WRITE | protocol::TRUNCATE) && store.stat(&path).is_ok();
+        let renamed_to = match request.op {
             protocol::RENAME => {
                 let to = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
-                let (to, _) = self.resolve(id, to)?;
-                self.rename(store, &path, &to).map(|()| 0)
+                Some(self.resolve(id, to)?.0)
             }
+            _ => None,
+        };
+        let answered = self.dispatch(store, &path, access, &request, renamed_to.as_deref(), out);
+        if self.watching && answered.is_ok() {
+            let change = match request.op {
+                protocol::WRITE | protocol::TRUNCATE if !existed => Some(Change::new(What::Made, &path)),
+                protocol::WRITE | protocol::TRUNCATE | protocol::TOUCH => Some(Change::new(What::Changed, &path)),
+                protocol::MKDIR => Some(Change::new(What::Made, &path)),
+                protocol::REMOVE => Some(Change::new(What::Removed, &path)),
+                protocol::RENAME => renamed_to.as_deref().map(|to| Change::renamed(&path, to)),
+                _ => None,
+            };
+            self.changes.extend(change);
+        }
+        answered
+    }
+
+    /// The request on `path`, answered (`answer`'s second half).
+    fn dispatch(&mut self, store: &mut impl Store, path: &str, access: Access, request: &Request, renamed_to: Option<&str>, out: &mut [u8]) -> Result<usize, Status> {
+        let path = String::from(path);
+        let request = *request;
+        match request.op {
+            protocol::REMOVE => self.remove(store, &path).map(|()| 0),
+            protocol::RENAME => self.rename(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
             // alone: the bytes of REMOVED itself are not for listing.
             protocol::LIST if path.is_empty() => {
@@ -247,12 +279,18 @@ impl Nodes {
             Ok((Kind::File, _)) if flags & open::DIRECTORY != 0 => return Err(Status::NotDirectory),
             Ok((Kind::File, _)) if writes && flags & open::TRUNCATE != 0 => {
                 store.truncate(&path, 0)?;
+                if self.watching {
+                    self.changes.push(Change::new(What::Changed, &path));
+                }
                 Kind::File
             }
             Ok((kind, _)) => kind,
             Err(Status::NotFound) if flags & open::CREATE != 0 && flags & open::DIRECTORY == 0 => {
                 // Adding nothing to a file that is not there makes it.
                 store.write(&path, protocol::APPEND, &[])?;
+                if self.watching {
+                    self.changes.push(Change::new(What::Made, &path));
+                }
                 Kind::File
             }
             Err(status) => return Err(status),
@@ -273,6 +311,46 @@ impl Nodes {
             }
         };
         Ok((length, id))
+    }
+
+    /// A change made outside a request this table answered - the bytes
+    /// an output stream added - noted for the watches, if any.
+    pub fn note(&mut self, change: Change) {
+        if self.watching {
+            self.changes.push(change);
+        }
+    }
+
+    /// The changes noted since the last time: for the service to tell
+    /// the watches, once they are on the disk.
+    pub fn take_changes(&mut self) -> Vec<Change> {
+        core::mem::take(&mut self.changes)
+    }
+
+    /// A WATCH that came on node `id`'s channel (J69): what it watches - a
+    /// path from the root, and whether it is a directory - if it may.
+    /// Writes the reply (STAT's payload) and returns its length. Watching
+    /// changes nothing: a channel for reading may watch.
+    pub fn watch(&self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<(String, bool)>) {
+        let answer = Request::decode(message)
+            .filter(|request| request.op == protocol::WATCH)
+            .ok_or(Status::BadRequest)
+            .and_then(|request| self.resolve(id, request.name))
+            .and_then(|(path, access)| {
+                let directory = store.stat(&path)?.0 == Kind::Directory;
+                let length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &path, number: 0, data: &[] }, &mut reply[1..], None)?;
+                Ok((length, path, directory))
+            });
+        match answer {
+            Ok((length, path, directory)) => {
+                reply[0] = Status::Ok as u8;
+                (1 + length, Some((path, directory)))
+            }
+            Err(status) => {
+                reply[0] = status as u8;
+                (1, None)
+            }
+        }
     }
 
     /// Node `id`'s channel was closed: the node is let go - and if it was
@@ -303,10 +381,17 @@ impl Nodes {
     }
 
     /// A WRITE_FROM on node `id`'s channel: as `crate::serve_from`.
-    pub fn serve_from(&self, store: &mut impl Store, id: NodeId, message: &[u8], from: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+    pub fn serve_from(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], from: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
         let request = Request::decode(message).filter(|request| request.op == protocol::WRITE_FROM)?;
         Some(match self.resolve(id, request.name) {
-            Ok((path, access)) => crate::serve_from_request(store, access, &Request { name: &path, ..request }, from, reply),
+            Ok((path, access)) => {
+                let existed = self.watching && store.stat(&path).is_ok();
+                let length = crate::serve_from_request(store, access, &Request { name: &path, ..request }, from, reply);
+                if self.watching && reply[0] == Status::Ok as u8 {
+                    self.changes.push(Change::new(if existed { What::Changed } else { What::Made }, &path));
+                }
+                length
+            }
             Err(status) => {
                 reply[0] = status as u8;
                 1
@@ -316,12 +401,20 @@ impl Nodes {
 
     /// A STREAM_OUT or STREAM_IN on node `id`'s channel: as
     /// `crate::open_stream`.
-    pub fn open_stream(&self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Stream>) {
+    pub fn open_stream(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Stream>) {
         let resolved = Request::decode(message)
             .ok_or(Status::BadRequest)
             .and_then(|request| self.resolve(id, request.name).map(|(path, access)| (request, path, access)));
         match resolved {
-            Ok((request, path, access)) => crate::open_stream_request(store, access, &Request { name: &path, ..request }, reply),
+            Ok((request, path, access)) => {
+                let existed = self.watching && store.stat(&path).is_ok();
+                let opened = crate::open_stream_request(store, access, &Request { name: &path, ..request }, reply);
+                // An output stream's file is made or emptied as it opens.
+                if self.watching && matches!(opened.1, Some(Stream::Out { .. })) {
+                    self.changes.push(Change::new(if existed { What::Changed } else { What::Made }, &path));
+                }
+                opened
+            }
             Err(status) => {
                 reply[0] = status as u8;
                 (1, None)
@@ -643,4 +736,44 @@ mod tests {
         nodes.close(&mut store, ROOT);
         assert!(nodes.get(ROOT).is_some(), "the root channels are never closed");
     }
+    #[test]
+    fn changes_are_noted_while_someone_watches() {
+        let mut store = RamStore::new();
+        let mut nodes = Nodes::new(&mut store);
+        // Nobody watching: nothing noted.
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "quiet", b"x"), Status::Ok);
+        assert!(nodes.take_changes().is_empty());
+
+        nodes.watching = true;
+        let mut message = [0u8; MESSAGE_MAX];
+        let mut reply = [0u8; MESSAGE_MAX];
+        let length = Request::new(protocol::WATCH, "", 0).encode(&mut message).unwrap();
+        let (n, watched) = nodes.watch(&mut store, ROOT, &message[..length], &mut reply);
+        assert_eq!((Status::from_u8(reply[0]), n, watched), (Status::Ok, 1 + 25, Some((String::new(), true))));
+        let length = Request::new(protocol::WATCH, "nowhere", 0).encode(&mut message).unwrap();
+        assert_eq!(nodes.watch(&mut store, ROOT, &message[..length], &mut reply).1, None);
+        assert_eq!(Status::from_u8(reply[0]), Status::NotFound);
+
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "a", b"one"), Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "a", b"two"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::RENAME, "a", 0, b"d/b").0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "quiet", 0, &[]).0, Status::Ok);
+        // Refused: nothing changed, nothing noted.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "nowhere", 0, &[]).0, Status::NotFound);
+        assert!(open_node(&mut nodes, &mut store, ROOT, "made", open::CREATE | open::WRITE).is_ok());
+        assert_eq!(
+            nodes.take_changes(),
+            vec![
+                Change::new(What::Made, "a"),
+                Change::new(What::Changed, "a"),
+                Change::new(What::Made, "d"),
+                Change::renamed("a", "d/b"),
+                Change::new(What::Removed, "quiet"),
+                Change::new(What::Made, "made"),
+            ]
+        );
+        assert!(nodes.take_changes().is_empty(), "taken");
+    }
 }
+

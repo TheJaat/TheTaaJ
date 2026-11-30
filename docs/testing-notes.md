@@ -6053,3 +6053,287 @@ Automated: the night test (`make test64` builds libc++ and LLVM).
 | `cd taajfs && cargo test held` | the group-commit tests pass |
 
 Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`); `fsbench64-test`, `boot64-test` and the rest (part of `make test64`).
+
+---
+
+## 227 · A faster pointer, and the screen at its own size
+
+[The entry](journal/227-pointer-and-screen.md)
+
+```
+make screen64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/screen64.log` | `[display] pointer acceleration 2`, then the last click `left button at (819, 527)` |
+| `build/screen64.log.big` | `framebuffer    2560x1600`, `[display] a screen of many pixels: the desktop is 1280x800, each of its pixels 2x2` |
+
+By hand: `make run64`, then `display accel 3` and move the mouse fast; `display accel 0` for one pixel a count. A big screen: `make run64 RUN_SCREEN=2560x1600` (new: QEMU's screen says it is that size) - everything twice as big, and sharp; `RUN_SCREEN=1920x1080` is taken as it is.
+
+Automated: `make screen64-test`, `make test64`
+
+---
+
+## 228 · The editor grows up, and text beyond ASCII
+
+[The entry](journal/228-editor-and-text.md)
+
+```
+make edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/edit64.log` | `[edit] copied 26 bytes`, `[edit] undone: cursor at line 2, column 1`, `[edit] found: cursor at line 3, column 6`, `[edit] cut 10 bytes`, `[edit] saved utf8: 65 bytes, 3 lines` |
+| | `[term] characters beyond ASCII: DejaVu Sans Mono, then DejaVu Sans, 19 pixels per em` |
+
+By hand: `make run64`, `edit notes`; type, Shift and the arrows, Ctrl+Z; `cat` a file with accents in the terminal.
+
+Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
+
+---
+
+## 229 · The panel, notifications, and keys the system keeps
+
+[The entry](journal/229-panel-and-trusted-path.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] menu: start counter, asked of the terminal's shell`, `[shell] the panel asked for counter: "counter &"` |
+| | `[display] notification: hello from the panel`, `[display] window 5 "counter" asks for attention` |
+| | `[display] Ctrl+Alt+Delete: the system's own screen`, `... a passphrase chosen: the screen is locked`, `... unlocked` |
+
+By hand: `make run64`; click "TheTaaJ" in the band; Alt+Tab; `notify hello`; Ctrl+Alt+Delete, L (QEMU's own Ctrl+Alt is taken by its window: use its monitor's `sendkey ctrl-alt-delete`, or a real keyboard on a PC).
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 230 · TaajFS version 7: the free map on the disk, and hashed directories
+
+[The entry](journal/230-taajfs-7.md)
+
+| Do | You should see |
+|---|---|
+| `cd fileserver && cargo run --release --example blocks` | `Mounting ... 3` blocks read; a new name in a directory of 2000: about 6 blocks written |
+| `make boot64-test`, then `tfstool dump build/serial64.log.disk` | `format version 7`, `free map: index at block N, 0 chunks` |
+| `make fsbench64-test` | the mount of a full volume in about 2 ms under KVM |
+
+Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`), `make tfscheck`; the boot tests and `fsbench64-test` (part of `make test64`).
+
+---
+
+## 231 · A toolkit, pictures, and the first applications
+
+[The entry](journal/231-toolkit-and-applications.md)
+
+```
+make edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/edit64.log` | `[calc] 12+3*4 = 24`, `[view] pic.jpg: 37x29, shown at 37x29`, `[fileman] removed pics/pic.jpg`, `[display] a window asked for a setting: 15 0` |
+
+By hand: `make run64`, click "TheTaaJ" in the band, choose calc, fileman or settings; `view` a picture copied in with `tfstool put`.
+
+Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
+
+---
+
+## 232 · Byte order: every device's structures little-endian, and a big-endian CPU to prove it
+
+[The entry](journal/232-byte-order.md)
+
+| Do | You should see |
+|---|---|
+| `make -j12 bigendian-test` | `bigendian-test passed: every crate's tests as s390x` (or `skipped` without Miri) |
+| `cd nvme && MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target s390x-unknown-linux-gnu` | 14 passed |
+
+Automated: `make bigendian-test` (part of `make test64`).
+
+---
+
+## 233 · Change notification: a channel that is told what changed
+
+[The entry](journal/233-watch.md)
+
+| Do | You should see |
+|---|---|
+| `make watch64-test` | `change notification (x86_64): watchcheck: 17 checks passed`, and the same for aarch64 |
+| `with files watchcheck` in TheTaaJ's shell | `watchcheck: 17 checks passed` |
+
+Automated: `cargo test` in fileserver (in `make kernel64-test`); `watch64-test` (part of `make test64`).
+
+---
+
+## 234 · The everyday tools: grep, find, diff, sort, head, tail; cp -r, rm -r
+
+[The entry](journal/234-tools.md)
+
+| Do | You should see |
+|---|---|
+| `make tools-check` | `tools-check: 199 cases, all the same as GNU's` |
+| `make tools64-test` | `the everyday tools (x86_64): 9 commands as the host's build says, and cp -r, mv, rm -r`, and the same for aarch64 |
+| In TheTaaJ's shell: `with readonly grep -n apple docs/readme` | the lines with `apple`, numbered |
+
+Automated: `make tools-check` and `tools64-test` (part of `make test64`); `make libc-test` (getline).
+
+---
+
+## 235 · A virtio GPU for a screen
+
+[The entry](journal/235-virtio-gpu.md)
+
+```
+make screen64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/screen64.log.gpu` | `[gpu] virtio GPU at 00:..: a 800x600 screen`, `[display] painted the 800x600 screen from ring 3`, `[gpu] the display's first flush shown` |
+
+By hand: `qemu-system-x86_64 -cdrom build/image64.iso -vga none -device virtio-gpu-pci -serial stdio`.
+
+Automated: `make screen64-test`, `make test64`
+
+---
+
+## 236 · GPT: TaajFS in a partition of its own type, as on a PC's own disk
+
+[The entry](journal/236-gpt.md)
+
+| Do | You should see |
+|---|---|
+| `make tfscheck` | `gpt-check passed` (or a `skip` line without sgdisk) |
+| `make gpt64-test` | `GPT (x86_64): fs found the TaajFS partition at sectors 2048 to 18431 ...` and the same for aarch64 |
+| `tfstool gpt disk.img volume.img`, then `sgdisk -p disk.img` | one partition from 2048, code `63269D6B-...`, named TaajFS |
+
+Automated: `make tfscheck` (taajfs' tests in `make kernel64-test`); `gpt64-test` (part of `make test64`).
+
+---
+
+## 237 · The shell's words, second part: a case in $( ), and arithmetic expanded first
+
+[The entry](journal/237-shell-words-2.md)
+
+| Do | You should see |
+|---|---|
+| `make libc-test` | `test result: ok. 38 passed` for sh.rs |
+| In TheTaaJ's shell: `sh -c 'A=a; echo $(case $A in a) echo x;; *) echo y;; esac) $((1+$((2))))'` | `x 3` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `conformance64-test` (functional/wordexp) and `make64-test` (part of `make test64`).
+
+---
+
+## 238 · sed, awk, tar and xargs
+
+[The entry](journal/238-text-tools.md)
+
+| Do | You should see |
+|---|---|
+| `make tools-check` | `tools-check: 644 cases, all the same as GNU's` |
+| `make tools64-test` | `the everyday tools (x86_64): 18 commands as the host's build says, tar -x, and cp -r, mv, rm -r`, and the same for aarch64 |
+| In TheTaaJ's shell: `with readonly awk '{ n += $2 } END { print n }' docs/readme` | the sum of the second words |
+| In TheTaaJ's shell: `with files tar -cf all.tar docs`, then `with readonly tar -tf all.tar` | the archive made, then its names |
+
+Automated: `make tools-check` and `tools64-test` (part of `make test64`).
+
+---
+
+## 239 · Windows moved by keys, a menu bar and a tree, dialogs that ask, icons
+
+[The entry](journal/239-keys-and-toolkit.md)
+
+```
+make gui64-test edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] key for the window manager: KeyMove`, `[display] moving or resizing by keys: arrows, Enter, Escape`, `[display] window 1 moved to (551, 330)`, `[display] window 1: its program is asked to draw at 1000x648` |
+| `build/edit64.log` | `[edit] asked in a dialog: find`, `[edit] the dialog answered: third`, `[edit] the menu bar opened`, `[edit] menu: Search Go to line`, `[fileman] icons from PNGs: 3 decoded (16x16, 16x16, 16x16)` |
+| `build/edit64.log.menu.ppm`, `.dialog.ppm`, `.fileman.ppm` | The Search menu open, the go-to dialog, `fileman` with its icons |
+
+By hand: in a window, Alt+F7, then the arrows, then Enter. `edit note`, then F10. `fileman /`.
+
+Automated: `make gui64-test`, `make edit64-test`, `make test64`.
+
+---
+
+## 240 · High contrast inside the windows
+
+[The entry](journal/240-app-contrast.md)
+
+```
+make gui64-test edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] high contrast told to 2 windows`, `[counter] high contrast on`, `[term] window 1: high contrast on`, and `off` for each after it |
+| `build/gui64.log.contrast.ppm` | The counter and the terminal black inside, not only their frames |
+| `build/edit64.log.calc.ppm` | `calc` in black, white and yellow |
+
+By hand: `display contrast on`, then open `calc` or `edit note`.
+
+Automated: `make gui64-test`, `make edit64-test`, `make test64`.
+
+---
+
+## 241 · The web-site test disks were full
+
+[The entry](journal/241-fix-kill64.md)
+
+```
+make kill64-test http64-test aarch64-http-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/kill64.log.net` | `[fs] ready: TaajFS on the disk, 2085 of 4096 blocks free`, and no `file system is full` |
+| `build/http64.log` | The same: 2085 of 4096 free |
+
+Automated: `make kill64-test`, `make http64-test`, `make test64`.
+
+---
+
+## 242 · Pictures taken before, or during, the drawing
+
+[The entry](journal/242-zoom-tear.md)
+
+```
+make aarch64-gui-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/gui.log.zoom.ppm`, `.zoom-b.ppm`, `.zoom-c.ppm` | The magnified desktop, three times |
+| the test's output | `aarch64-gui-test passed`; a torn picture, if one was taken, as `zoom: torn, and another picture whole: ...` |
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`.
+
+---
+
+## 243 · Text in every language
+
+[The entry](journal/243-k117-scripts.md)
+
+```
+make languages64-test aarch64-languages-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/languages64.log` | `[term] loaded NotoSansCJK-Regular.ttf: 13155 glyphs`, and one line for each of the ten other fonts, for `term` and for `edit` |
+| the test's output | `terminal: term.1.ppm at (x, y)` for rows 1-7, `editor: edit.2.ppm at ...` for rows 2-7, `languages64-test passed` |
+| `build/languages64.log.term.ppm` | the terminal with the seven lines: CJK, Hindi, Tamil, Bengali, Punjabi, Gujarati, Oriya, Telugu, Kannada, Malayalam, Hebrew, Arabic, Thai |
+
+By hand: `make run64`, then `cat` a file in any of those languages, or `edit` it.
+
+Automated: `make languages64-test`, `make aarch64-languages-test`, `make test64`.

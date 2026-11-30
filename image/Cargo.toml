@@ -1,0 +1,8 @@
+[package]
+name = "image"
+version = "0.1.0"
+edition = "2021"
+description = "PNG and JPEG decoders (K122): files of untrusted bytes to RGBA pixels, with no machine in them - tested on the host, and fuzzed (fuzz/)"
+publish = false
+
+[dependencies]

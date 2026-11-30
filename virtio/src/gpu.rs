@@ -1,0 +1,233 @@
+//! The virtio GPU (virtio 1.2, section 5.7), 2D (K123): what its
+//! control queue's commands and answers are, as bytes.
+//!
+//! A driver asks for the displays' sizes (GET_DISPLAY_INFO), makes a
+//! 2D resource of a size and pixel format (RESOURCE_CREATE_2D), gives it
+//! the guest memory that holds its pixels (RESOURCE_ATTACH_BACKING: a
+//! list of pieces of physical memory), shows it on a scanout
+//! (SET_SCANOUT) - and then, each time pixels change, copies those to the
+//! host's copy of the resource (TRANSFER_TO_HOST_2D) and asks for them to
+//! be shown (RESOURCE_FLUSH). A command with the FENCE flag is answered
+//! only when the host has done it: one flush in flight at a time, each
+//! waited for, paces the screen as a vertical blank would.
+//!
+//! Every command starts with a header (type, flags, fence id, context,
+//! ring); every answer too, its type saying OK or which error. All
+//! little-endian.
+
+/// The header every command and answer begins with.
+pub const HEADER: usize = 24;
+
+pub const GET_DISPLAY_INFO: u32 = 0x0100;
+pub const RESOURCE_CREATE_2D: u32 = 0x0101;
+pub const SET_SCANOUT: u32 = 0x0103;
+pub const RESOURCE_FLUSH: u32 = 0x0104;
+pub const TRANSFER_TO_HOST_2D: u32 = 0x0105;
+pub const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+
+pub const OK_NODATA: u32 = 0x1100;
+pub const OK_DISPLAY_INFO: u32 = 0x1101;
+
+/// The header's flag: answer when done.
+pub const FLAG_FENCE: u32 = 1;
+
+/// Bytes B, G, R, X: in a little-endian u32, 0x00RRGGBB - the PC's own
+/// framebuffers' format (`gfx::Format::XRGB8888`).
+pub const FORMAT_B8G8R8X8: u32 = 2;
+
+/// How many scanouts GET_DISPLAY_INFO describes.
+pub const SCANOUTS_MAX: usize = 16;
+/// GET_DISPLAY_INFO's answer: the header, then each scanout's rectangle
+/// (x, y, width, height), whether it is enabled, and flags.
+pub const DISPLAY_INFO_SIZE: usize = HEADER + SCANOUTS_MAX * 24;
+
+/// A rectangle of a resource or a scanout.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A command, written into `out`; its length. None if `out` is too
+/// small.
+pub struct Writer<'a> {
+    out: &'a mut [u8],
+    at: usize,
+}
+
+impl<'a> Writer<'a> {
+    /// A command of `kind`, its header's fence id `fence` (and the FENCE
+    /// flag) if Some.
+    pub fn command(out: &'a mut [u8], kind: u32, fence: Option<u64>) -> Option<Writer<'a>> {
+        if out.len() < HEADER {
+            return None;
+        }
+        out[..HEADER].fill(0);
+        out[0..4].copy_from_slice(&kind.to_le_bytes());
+        if let Some(fence) = fence {
+            out[4..8].copy_from_slice(&FLAG_FENCE.to_le_bytes());
+            out[8..16].copy_from_slice(&fence.to_le_bytes());
+        }
+        Some(Writer { out, at: HEADER })
+    }
+
+    pub fn u32(mut self, value: u32) -> Option<Writer<'a>> {
+        self.out.get_mut(self.at..self.at + 4)?.copy_from_slice(&value.to_le_bytes());
+        self.at += 4;
+        Some(self)
+    }
+
+    pub fn u64(mut self, value: u64) -> Option<Writer<'a>> {
+        self.out.get_mut(self.at..self.at + 8)?.copy_from_slice(&value.to_le_bytes());
+        self.at += 8;
+        Some(self)
+    }
+
+    pub fn rect(self, r: Rect) -> Option<Writer<'a>> {
+        self.u32(r.x)?.u32(r.y)?.u32(r.width)?.u32(r.height)
+    }
+
+    pub fn length(&self) -> usize {
+        self.at
+    }
+}
+
+/// GET_DISPLAY_INFO.
+pub fn get_display_info(out: &mut [u8]) -> Option<usize> {
+    Some(Writer::command(out, GET_DISPLAY_INFO, None)?.length())
+}
+
+/// RESOURCE_CREATE_2D: resource `id`, `width` x `height` in `format`.
+pub fn create_2d(out: &mut [u8], id: u32, format: u32, width: u32, height: u32) -> Option<usize> {
+    Some(Writer::command(out, RESOURCE_CREATE_2D, None)?.u32(id)?.u32(format)?.u32(width)?.u32(height)?.length())
+}
+
+/// RESOURCE_ATTACH_BACKING: resource `id`'s pixels in one piece of
+/// physical memory, `length` bytes at `physical`.
+pub fn attach_backing(out: &mut [u8], id: u32, physical: u64, length: u32) -> Option<usize> {
+    Some(Writer::command(out, RESOURCE_ATTACH_BACKING, None)?.u32(id)?.u32(1)?.u64(physical)?.u32(length)?.u32(0)?.length())
+}
+
+/// SET_SCANOUT: scanout `scanout` shows `r` of resource `id`.
+pub fn set_scanout(out: &mut [u8], scanout: u32, id: u32, r: Rect) -> Option<usize> {
+    Some(Writer::command(out, SET_SCANOUT, None)?.rect(r)?.u32(scanout)?.u32(id)?.length())
+}
+
+/// TRANSFER_TO_HOST_2D: `r` of resource `id`, whose backing has rows of
+/// `stride` bytes - `r`'s first pixel `offset` bytes into it.
+pub fn transfer(out: &mut [u8], id: u32, r: Rect, stride: u32) -> Option<usize> {
+    let offset = u64::from(r.y) * u64::from(stride) + u64::from(r.x) * 4;
+    Some(Writer::command(out, TRANSFER_TO_HOST_2D, None)?.rect(r)?.u64(offset)?.u32(id)?.u32(0)?.length())
+}
+
+/// RESOURCE_FLUSH: `r` of resource `id` shown; answered when done
+/// (`fence`).
+pub fn flush(out: &mut [u8], id: u32, r: Rect, fence: u64) -> Option<usize> {
+    Some(Writer::command(out, RESOURCE_FLUSH, Some(fence))?.rect(r)?.u32(id)?.u32(0)?.length())
+}
+
+/// An answer's type: OK_NODATA, OK_DISPLAY_INFO or an error. None if it
+/// is shorter than a header.
+pub fn answer(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?))
+}
+
+/// GET_DISPLAY_INFO's answer: each enabled scanout's rectangle, in
+/// order. None if it is not that answer.
+pub fn displays(bytes: &[u8]) -> Option<[Option<Rect>; SCANOUTS_MAX]> {
+    if answer(bytes)? != OK_DISPLAY_INFO || bytes.len() < DISPLAY_INFO_SIZE {
+        return None;
+    }
+    let field = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let mut out = [None; SCANOUTS_MAX];
+    for (n, slot) in out.iter_mut().enumerate() {
+        let at = HEADER + n * 24;
+        let r = Rect { x: field(at), y: field(at + 4), width: field(at + 8), height: field(at + 12) };
+        if field(at + 16) != 0 && r.width > 0 && r.height > 0 {
+            *slot = Some(r);
+        }
+    }
+    Some(out)
+}
+
+/// The biggest of `sizes` (largest first) no wider and no taller than
+/// `screen` (the display's own size, if it said), whose pixels fit in
+/// `room` bytes - the DMA memory a driver has for them.
+pub fn mode(screen: Option<(u32, u32)>, sizes: &[(u32, u32)], room: u64) -> Option<(u32, u32)> {
+    let fits = |(w, h): (u32, u32)| u64::from(w) * u64::from(h) * 4 <= room;
+    if let Some(own) = screen.filter(|&own| fits(own)) {
+        return Some(own);
+    }
+    sizes.iter().copied().filter(|&(w, h)| screen.is_none_or(|(sw, sh)| w <= sw && h <= sh)).find(|&size| fits(size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn commands_are_laid_out_as_the_specification_has_them() {
+        let mut out = [0u8; 64];
+        assert_eq!(get_display_info(&mut out), Some(24));
+        assert_eq!(word(&out, 0), 0x0100);
+        // create_2d: header, id, format, width, height.
+        assert_eq!(create_2d(&mut out, 1, FORMAT_B8G8R8X8, 800, 600), Some(40));
+        assert_eq!((word(&out, 0), word(&out, 24), word(&out, 28), word(&out, 32), word(&out, 36)), (0x0101, 1, 2, 800, 600));
+        // attach_backing: id, one entry: address (u64), length, padding.
+        assert_eq!(attach_backing(&mut out, 1, 0x1234_5000, 1_920_000), Some(48));
+        assert_eq!((word(&out, 24), word(&out, 28), word(&out, 32), word(&out, 36), word(&out, 40)), (1, 1, 0x1234_5000, 0, 1_920_000));
+        // set_scanout: rectangle, scanout, resource.
+        let r = Rect { x: 0, y: 0, width: 800, height: 600 };
+        assert_eq!(set_scanout(&mut out, 0, 1, r), Some(48));
+        assert_eq!((word(&out, 32), word(&out, 40), word(&out, 44)), (800, 0, 1));
+        // transfer: the rectangle, its offset in the backing, the id.
+        let part = Rect { x: 10, y: 2, width: 5, height: 5 };
+        assert_eq!(transfer(&mut out, 1, part, 3200), Some(56));
+        assert_eq!(u64::from_le_bytes(out[40..48].try_into().unwrap()), 2 * 3200 + 40);
+        assert_eq!(word(&out, 48), 1);
+        // flush: fenced.
+        assert_eq!(flush(&mut out, 1, part, 7), Some(48));
+        assert_eq!((word(&out, 0), word(&out, 4), u64::from_le_bytes(out[8..16].try_into().unwrap())), (0x0104, FLAG_FENCE, 7));
+        // Too small a buffer: None.
+        assert_eq!(create_2d(&mut out[..30], 1, 2, 3, 4), None);
+        assert_eq!(get_display_info(&mut out[..10]), None);
+    }
+
+    #[test]
+    fn the_display_info_answer_gives_the_enabled_scanouts() {
+        let mut answer_bytes = [0u8; DISPLAY_INFO_SIZE];
+        answer_bytes[0..4].copy_from_slice(&OK_DISPLAY_INFO.to_le_bytes());
+        // Scanout 0: 1280x800, enabled.
+        for (k, v) in [0u32, 0, 1280, 800, 1].iter().enumerate() {
+            answer_bytes[HEADER + 4 * k..HEADER + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let found = displays(&answer_bytes).unwrap();
+        assert_eq!(found[0], Some(Rect { x: 0, y: 0, width: 1280, height: 800 }));
+        assert!(found[1..].iter().all(Option::is_none));
+        assert_eq!(displays(&answer_bytes[..100]), None);
+        assert_eq!(answer(&answer_bytes), Some(OK_DISPLAY_INFO));
+        assert_eq!(answer(&[1, 2]), None);
+        answer_bytes[0] = 0;
+        assert_eq!(displays(&answer_bytes), None);
+    }
+
+    #[test]
+    fn the_mode_is_the_biggest_that_fits() {
+        let sizes = [(1920, 1080), (1280, 800), (1024, 768), (800, 600), (640, 480)];
+        let two_mib = 2 << 20;
+        assert_eq!(mode(Some((1280, 800)), &sizes, 8 << 20), Some((1280, 800)), "the display's own");
+        assert_eq!(mode(Some((1280, 800)), &sizes, two_mib), Some((800, 600)), "the biggest in 2 MiB");
+        assert_eq!(mode(None, &sizes, two_mib), Some((800, 600)));
+        assert_eq!(mode(Some((700, 500)), &sizes, two_mib), Some((700, 500)), "its own, as it fits");
+        // Its own too big for the room: the biggest no wider or taller
+        // than it - not 1024x768, taller than 700.
+        assert_eq!(mode(Some((1100, 700)), &sizes, two_mib), Some((800, 600)));
+        assert_eq!(mode(None, &sizes, 1000), None);
+    }
+}
