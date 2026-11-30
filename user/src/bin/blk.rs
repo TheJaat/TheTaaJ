@@ -87,15 +87,16 @@ impl Transport {
     /// registers and `offset` one of them.
     unsafe fn read(registers: *mut u32, offset: u32) -> u32 {
         // SAFETY: the caller's promise. Volatile: a read is a question
-        // put to the device, never to be skipped or repeated.
-        unsafe { registers.byte_add(offset as usize).read_volatile() }
+        // put to the device, never to be skipped or repeated. Little-
+        // endian, as every virtio-mmio register is (K163).
+        u32::from_le(unsafe { registers.byte_add(offset as usize).read_volatile() })
     }
 
     /// # Safety
     /// As for `read`.
     unsafe fn write(registers: *mut u32, offset: u32, value: u32) {
         // SAFETY: as for `read`.
-        unsafe { registers.byte_add(offset as usize).write_volatile(value) }
+        unsafe { registers.byte_add(offset as usize).write_volatile(value.to_le()) }
     }
 
     /// "Queue 0 has a new request."
@@ -109,7 +110,7 @@ impl Transport {
             // SAFETY: the queue's notify register, inside the notify
             // area (checked in `start_modern`). A modern device is told
             // which queue by the value: 0.
-            Transport::Notify(at) => unsafe { at.write_volatile(0) },
+            Transport::Notify(at) => unsafe { at.write_volatile(0u16.to_le()) },
         }
     }
 
@@ -257,7 +258,7 @@ impl Disk {
                     let sectors = u64::from(read(mmio::CONFIG)) | u64::from(read(mmio::CONFIG + 4)) << 32;
                     return Ok(Disk {
                         transport: Transport::Memory(registers),
-                        queue: Queue::new(memory, given[0].layout),
+                        queue: Queue::modern(memory, given[0].layout),
                         memory,
                         physical: info.dma_physical,
                         interrupt,
@@ -354,7 +355,7 @@ impl Disk {
         let notify = unsafe { bar.add((u64::from(structures.notify.offset) + notify) as usize).cast::<u16>() };
         // SAFETY: as in `start` - the start of the DMA memory; the device
         // sees the same rings, zeroed, at the addresses it was given.
-        let queue = unsafe { Queue::new(memory, given[0].layout) };
+        let queue = unsafe { Queue::modern(memory, given[0].layout) };
         let sectors = u64::from(config.read32(0)) | u64::from(config.read32(4)) << 32;
         Ok(Disk {
             transport: Transport::Notify(notify),
@@ -409,7 +410,7 @@ impl Disk {
     /// One request to the device, start to finish: the header, the data
     /// buffer if there is one, the status byte. Returns a block status.
     fn request(&mut self, kind: u32, sector: u64, data: Option<Buffer>) -> u8 {
-        let header = virtio::block::header(kind, sector);
+        let header = virtio::block::header(kind, sector, self.modern);
         // SAFETY: inside the DMA memory, which this process mapped; the
         // device is not using these bytes between requests. Volatile:
         // the device reads them behind the compiler's back.

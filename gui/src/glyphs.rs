@@ -1,39 +1,231 @@
-//! Characters beyond ASCII in a grid of cells (K43, K117): the terminal
-//! and the editor draw ASCII in TheTaaJ's own 5x8 font, as before, and
-//! every other character with a TrueType glyph (`ttf`), sized and placed
-//! to sit among them - its capitals as tall as the bitmap font's, on the
-//! same baseline, in the middle of its cell. DejaVu Sans Mono draws first;
-//! what it has not, DejaVu Sans (Hebrew, more symbols). A character no
-//! font has is a box, as fonts show a missing glyph.
+//! Characters beyond ASCII in a grid of cells (K43, K117): the terminal,
+//! the editor and the toolkit draw ASCII in TheTaaJ's own 5x8 font, as
+//! before, and everything else with TrueType glyphs (`ttf`), sized and
+//! placed to sit among them.
+//!
+//! - **The fonts.** DejaVu Sans Mono draws first, then DejaVu Sans
+//!   (Hebrew, more Arabic): both built into the program. What neither has
+//!   - Chinese, Japanese, Korean, the Indian scripts, Thai - is in a font
+//!   on the disk (`/fonts`, `FontFiles`), loaded the first time a
+//!   character of it is drawn (the user's decision of 2026-11-30): until
+//!   then only its character map is read, to know what it has. A
+//!   character no font has is a box, as fonts show a missing glyph.
+//! - **The cells.** A character takes the cells `script::cells` says: a
+//!   Chinese character two, a mark none - drawn with the letter before
+//!   it. A cluster (a letter and its accents, an Indic syllable) is drawn
+//!   as one, shaped (`ttf::shape`), across the cells its characters take.
+//! - **The order.** `line` lays a line out: Arabic's letters joined,
+//!   Hebrew and Arabic run right to left (the bidirectional algorithm,
+//!   `script::bidi`), brackets mirrored there - the clusters in the order
+//!   they are shown, each at its first cell.
+//!
+//! The built-in fonts' capitals are as tall as the bitmap font's (9.6
+//! pixels per em for each font pixel), on its baseline. A font from the
+//! disk is sized to fit its own line - its typographic ascender to its
+//! descender - in the cell, on the same baseline.
 
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 use gfx::{Format, Rect, Surface};
-use ttf::{Font, Fonts};
+use script::{arabic, bidi, cluster, Bidi};
+use ttf::{rasterise, CharMap, Font, Glyph};
 
 /// Glyphs kept, drawn once each: a screen of text uses a few hundred.
 const KEEP: usize = 512;
 
+/// While the disk's fonts cannot be listed, how many characters go
+/// without before they are asked for again.
+const RETRY: u32 = 64;
+
+/// The largest font file read from the disk: Noto Sans CJK's subset is
+/// 3.4 MB (fonts/README.txt).
+const FILE_MAX: u64 = 8 << 20;
+
+/// Where a program's fonts come from (`/fonts` on the disk): implemented
+/// by the program, with its file service (`taaj::fonts`).
+pub trait FontFiles {
+    /// The names of the font files there are; None if they cannot be
+    /// asked for now (the file service is not up yet, or is being
+    /// replaced) - they are asked for again later.
+    fn names(&mut self) -> Option<Vec<String>>;
+    /// Bytes of `name` from `offset`, as many as fit in `out` (fewer at
+    /// its end); None if it cannot be read.
+    fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Option<usize>;
+    /// Its size in bytes.
+    fn size(&mut self, name: &str) -> Option<u64>;
+    /// A line for the program's log: a font loaded, or not.
+    fn note(&mut self, _line: &str) {}
+}
+
+/// A font on the disk: its character map, and the font once loaded.
+struct OnDisk {
+    name: String,
+    map: CharMap,
+    font: Option<Font<'static>>,
+    /// It is not a font this reads: not tried again.
+    broken: bool,
+    /// It could not be read (the file service did not answer in time):
+    /// how many more times it is wanted before it is read again - not
+    /// at every character, or a stuck service would stop the drawing
+    /// each time.
+    wait: u32,
+}
+
+struct Kept {
+    font: usize,
+    glyph: u16,
+    size: u32,
+    drawn: Option<Glyph>,
+}
+
 /// The fonts, and the size they are drawn at for cells of a scale.
 pub struct Glyphs {
-    fonts: Fonts<'static>,
-    /// Pixels per em: the bitmap font's capitals are 7 font pixels tall,
-    /// DejaVu's 0.729 em - so 9.6 pixels per em for each font pixel.
+    /// The built-in fonts: DejaVu Sans Mono, then DejaVu Sans.
+    built_in: Vec<Font<'static>>,
+    disk: Vec<OnDisk>,
+    files: Option<Box<dyn FontFiles>>,
+    /// The disk's fonts have been looked for.
+    looked: bool,
+    /// Characters no font had since the disk could not be asked: after
+    /// RETRY of them it is asked again.
+    misses: u32,
+    kept: Vec<Kept>,
+    /// Pixels per em of the built-in fonts: the bitmap font's capitals
+    /// are 7 font pixels tall, DejaVu's 0.729 em - so 9.6 pixels per em
+    /// for each font pixel.
     size: u32,
     /// The bitmap font's baseline, below a cell's top: under its seventh
     /// row, where ',' and 'g' go on into the eighth.
     baseline: i32,
 }
 
+/// One cluster of a line, as shown: characters `start..end` of the
+/// line's `chars`, at cell `cell` from its left, `cells` wide.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Item {
+    pub start: usize,
+    pub end: usize,
+    pub cell: usize,
+    pub cells: usize,
+    /// It runs right to left (its level is odd).
+    pub rtl: bool,
+}
+
+/// A line laid out: its characters as drawn (Arabic's in their joined
+/// forms, brackets mirrored where they run right to left), and its
+/// clusters in the order shown, left to right.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Line {
+    pub chars: Vec<char>,
+    pub items: Vec<Item>,
+    /// The cells it takes.
+    pub cells: usize,
+}
+
+impl Line {
+    /// The item that holds character `n` (of the text as given), if any.
+    pub fn item_of(&self, n: usize) -> Option<&Item> {
+        self.items.iter().find(|item| (item.start..item.end).contains(&n))
+    }
+
+    /// The cell character `n` is shown at: its cluster's first cell (or,
+    /// past the end, the cell after the line). Where a cursor before it
+    /// goes.
+    pub fn cell_of(&self, n: usize) -> usize {
+        match self.item_of(n) {
+            Some(item) => item.cell,
+            None => self.cells,
+        }
+    }
+
+    /// The character at cell `cell`: the first of the cluster shown
+    /// there; the text's length past the end.
+    pub fn at_cell(&self, cell: usize) -> usize {
+        self.items.iter().find(|item| (item.cell..item.cell + item.cells).contains(&cell)).map_or(self.chars.len(), |item| item.start)
+    }
+}
+
+/// Whether `c` needs nothing of `line`'s: one cell, not a mark, not
+/// right to left. Most text, so most lines take the short way.
+fn plain(c: char) -> bool {
+    (c as u32) < 0x0300
+}
+
+/// `text` laid out (see `Line`): its clusters, Arabic joined, in the
+/// order the bidirectional algorithm shows them.
+pub fn line(text: &[char]) -> Line {
+    if text.iter().all(|&c| plain(c)) {
+        let items = (0..text.len()).map(|n| Item { start: n, end: n + 1, cell: n, cells: 1, rtl: false }).collect();
+        return Line { chars: text.to_vec(), items, cells: text.len() };
+    }
+    let arabic_letters = text.iter().any(|&c| matches!(c as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF));
+    let shaped = if arabic_letters { arabic::shape(text) } else { text.iter().map(|&c| arabic::Shaped { c, joined: false }).collect() };
+    // An alef that went into a lam-alef is drawn by the ligature: here a
+    // zero-width space, which shapes to nothing.
+    let mut chars: Vec<char> = shaped.iter().map(|s| if s.joined { '\u{200B}' } else { s.c }).collect();
+    // Clusters; an alef that went into a lam-alef goes into its cluster.
+    let mut clusters: Vec<cluster::Cluster> = Vec::new();
+    for c in cluster::clusters(text) {
+        match clusters.last_mut() {
+            Some(last) if shaped[c.start].joined => {
+                last.end = c.end;
+                last.cells += c.cells;
+            }
+            _ => clusters.push(c),
+        }
+    }
+    // Their levels: all 0 unless something runs right to left.
+    let rtl = text.iter().any(|&c| {
+        matches!(script::bidi_class(c), Bidi::R | Bidi::AL | Bidi::AN | Bidi::RLE | Bidi::RLO | Bidi::RLI | Bidi::FSI | Bidi::LRE | Bidi::LRO | Bidi::LRI)
+    });
+    let levels: Vec<u8> = if rtl {
+        let levels = bidi::levels(text, None);
+        let line = levels.line(0, text.len());
+        clusters.iter().map(|c| line[c.start]).collect()
+    } else {
+        vec![0; clusters.len()]
+    };
+    let order = if rtl { bidi::reorder(&levels) } else { (0..clusters.len()).collect() };
+    let mut items = Vec::with_capacity(clusters.len());
+    let mut cell = 0;
+    for &k in &order {
+        let c = clusters[k];
+        let odd = levels[k] % 2 == 1;
+        if odd {
+            for ch in &mut chars[c.start..c.end] {
+                *ch = script::mirror(*ch);
+            }
+        }
+        items.push(Item { start: c.start, end: c.end, cell, cells: c.cells, rtl: odd });
+        cell += c.cells;
+    }
+    Line { chars, items, cells: cell }
+}
+
 impl Glyphs {
     /// For cells whose font pixels are `scale` x `scale`. None if the
     /// fonts TheTaaJ carries cannot be read (they always can: a test says).
     pub fn new(scale: usize) -> Option<Glyphs> {
-        let fonts = vec![Font::parse(ttf::embedded::MONO)?, Font::parse(ttf::embedded::SANS)?];
+        let built_in = vec![Font::parse(ttf::embedded::MONO)?, Font::parse(ttf::embedded::SANS)?];
         let scale = scale.max(1) as u32;
-        Some(Glyphs { fonts: Fonts::new(fonts, KEEP), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32 })
+        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32 })
     }
 
-    /// Pixels per em the glyphs are drawn at.
+    /// The fonts on the disk, from `files`: looked for at the first
+    /// character the built-in fonts have not.
+    pub fn set_files(&mut self, files: Box<dyn FontFiles>) {
+        self.files = Some(files);
+        self.looked = false;
+    }
+
+    /// Whether fonts from the disk can be loaded.
+    pub fn has_files(&self) -> bool {
+        self.files.is_some()
+    }
+
+    /// Pixels per em the built-in fonts are drawn at.
     pub fn size(&self) -> u32 {
         self.size
     }
@@ -44,44 +236,409 @@ impl Glyphs {
         !(c == ' ' || c.is_ascii_graphic())
     }
 
+    /// The names of the disk's fonts that have been loaded.
+    pub fn loaded(&self) -> Vec<&str> {
+        self.disk.iter().filter(|d| d.font.is_some()).map(|d| d.name.as_str()).collect()
+    }
+
+    /// The disk's fonts: each one's character map read (its table
+    /// directory, then its cmap table), nothing more.
+    fn look(&mut self) {
+        let Some(files) = self.files.as_mut() else {
+            self.looked = true;
+            return;
+        };
+        let Some(mut names) = files.names() else { return };
+        self.looked = true;
+        names.sort();
+        for name in names {
+            if !name.ends_with(".ttf") || self.disk.iter().any(|d| d.name == name) {
+                continue;
+            }
+            let map = read_exactly(files, &name, 0, 12)
+                .and_then(|first| ttf::directory_size(&first))
+                .filter(|&size| size <= 12 + 16 * 64)
+                .and_then(|size| read_exactly(files, &name, 0, size))
+                .and_then(|directory| ttf::table_in(&directory, b"cmap"))
+                .filter(|&(_, length)| length <= 1 << 20)
+                .and_then(|(at, length)| read_exactly(files, &name, at as u64, length))
+                .and_then(CharMap::new);
+            match map {
+                Some(map) => self.disk.push(OnDisk { name, map, font: None, broken: false, wait: 0 }),
+                None => files.note(&alloc::format!("[fonts] {name}: not a font this reads")),
+            }
+        }
+    }
+
+    /// Font `n` of the disk's, loaded whole.
+    fn load(&mut self, n: usize) -> bool {
+        if self.disk[n].font.is_some() {
+            return true;
+        }
+        if self.disk[n].broken {
+            return false;
+        }
+        if self.disk[n].wait > 0 {
+            self.disk[n].wait -= 1;
+            return false;
+        }
+        let Some(files) = self.files.as_mut() else { return false };
+        let name = self.disk[n].name.clone();
+        let Some(bytes) = files.size(&name).filter(|&s| s <= FILE_MAX).and_then(|size| read_exactly(files, &name, 0, size as usize)) else {
+            files.note(&alloc::format!("[fonts] {name} could not be read; asked for again later"));
+            self.disk[n].wait = RETRY;
+            return false;
+        };
+        // Kept for as long as the program runs: its glyphs are drawn from
+        // it, and a font is loaded once.
+        let bytes: &'static [u8] = Vec::leak(bytes);
+        match Font::parse(bytes) {
+            Some(font) => {
+                files.note(&alloc::format!("[fonts] loaded {name}: {} glyphs", font.glyph_count()));
+                self.disk[n].font = Some(font);
+                true
+            }
+            None => {
+                files.note(&alloc::format!("[fonts] {name}: not a font this reads"));
+                self.disk[n].broken = true;
+                false
+            }
+        }
+    }
+
+    /// Which font draws `c`: a built-in one (0, 1), else one of the disk's
+    /// (2 and on), loaded if it has not been.
+    fn font_for(&mut self, c: char) -> Option<usize> {
+        if let Some(n) = self.built_in.iter().position(|f| f.glyph(c).is_some()) {
+            return Some(n);
+        }
+        if !self.looked {
+            // Not too often while the disk cannot be asked: once for the
+            // first character, then after every RETRY.
+            if self.misses % RETRY == 0 {
+                self.look();
+            }
+            self.misses = self.misses.wrapping_add(1);
+        }
+        let n = self.disk.iter().position(|d| !d.broken && d.map.has(c))?;
+        self.load(n).then_some(self.built_in.len() + n)
+    }
+
+    fn font(&self, n: usize) -> Option<&Font<'static>> {
+        match n.checked_sub(self.built_in.len()) {
+            None => self.built_in.get(n),
+            Some(d) => self.disk.get(d)?.font.as_ref(),
+        }
+    }
+
+    /// Font `n`'s size and baseline (below the cell's top) in a cell
+    /// `height` high.
+    fn metrics(&self, n: usize, height: u32) -> (u32, i32) {
+        let Some(font) = self.font(n).filter(|_| n >= self.built_in.len()) else {
+            return (self.size, self.baseline);
+        };
+        let line = i32::from(font.typo_ascender) - i32::from(font.typo_descender);
+        if line <= 0 {
+            return (self.size, self.baseline);
+        }
+        let em = i32::from(font.units_per_em);
+        let size = ((height as i32 * em) / line).clamp(1, ttf::SIZE_MAX as i32) as u32;
+        // Its ascender above the bitmap font's baseline, if that fits;
+        // else as much as the cell's top allows.
+        let ascent = (i32::from(font.typo_ascender) * size as i32 + em / 2) / em;
+        (size, self.baseline.max(ascent.min(height as i32)))
+    }
+
+    /// Glyph `glyph` of font `n`, drawn at `size`: kept.
+    fn image(&mut self, n: usize, glyph: u16, size: u32) -> Option<&Glyph> {
+        let at = match self.kept.iter().position(|k| k.font == n && k.glyph == glyph && k.size == size) {
+            Some(at) => at,
+            None => {
+                let drawn = self.font(n).and_then(|font| rasterise(font, glyph, size));
+                if self.kept.len() >= KEEP {
+                    self.kept.remove(0);
+                }
+                self.kept.push(Kept { font: n, glyph, size, drawn });
+                self.kept.len() - 1
+            }
+        };
+        self.kept[at].drawn.as_ref()
+    }
+
     /// `c` in `colour`, in the cell whose top-left corner is (x, y) and
     /// `width` x `height` big - over what is there (the cell's paper,
     /// drawn first by the caller).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, surface: &mut Surface, format: &Format, c: char, x: i32, y: i32, width: u32, height: u32, colour: u32) {
-        let baseline = y + self.baseline;
-        match self.fonts.glyph(c, self.size) {
-            Some(glyph) => {
-                let left = x + (width as i32 - glyph.advance as i32) / 2 + glyph.left;
-                surface.coverage(left, baseline - glyph.top, glyph.width, &glyph.coverage, colour, format);
+        self.draw_cluster(surface, format, &[c], x, y, width, height, colour);
+    }
+
+    /// A cluster - a letter and its marks, an Indic syllable, a wide
+    /// character - shaped and drawn in the cells from (x, y), `width` x
+    /// `height` together, in the middle of them; smaller if it would be
+    /// wider than they are.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cluster(&mut self, surface: &mut Surface, format: &Format, chars: &[char], x: i32, y: i32, width: u32, height: u32, colour: u32) {
+        if chars.is_empty() {
+            return;
+        }
+        let base = base_of(chars);
+        let Some(n) = self.font_for(base) else {
+            missing(surface, x, y, width, height, self.baseline, colour);
+            return;
+        };
+        let (mut size, baseline) = self.metrics(n, height);
+        let Some(font) = self.font(n).copied() else { return };
+        let baseline = y + baseline;
+        // A lam-alef ligature is followed by the alef it took in, made a
+        // zero-width space (`line`): one glyph all the same.
+        let alone = chars.len() == 1 || chars[1..].iter().all(|&c| c == '\u{200B}');
+        if alone && n < self.built_in.len() {
+            // One character: its glyph, in the middle by its advance (as
+            // the terminal has drawn since K43).
+            let Some(glyph) = font.glyph(base) else { return };
+            let mut origin = x;
+            let mut advance = 0;
+            if let Some(image) = self.image(n, glyph, size) {
+                (origin, advance) = (x + (width as i32 - image.advance as i32) / 2, image.advance as i32);
+                surface.coverage(origin + image.left, baseline - image.top, image.width, &image.coverage, colour, format);
             }
-            None => {
-                // No font has it: an empty box, a cell's width less a
-                // pixel each side, from the capitals' top to the baseline.
-                let top = y + (height as i32 - 1).min(self.baseline) - self.baseline;
-                let boxed = Rect::new(x + 1, top.max(y), width.saturating_sub(2), (baseline - top.max(y)).max(1) as u32);
-                surface.fill(Rect::new(boxed.x, boxed.y, boxed.width, 1), colour);
-                surface.fill(Rect::new(boxed.x, boxed.y + boxed.height as i32 - 1, boxed.width, 1), colour);
-                surface.fill(Rect::new(boxed.x, boxed.y, 1, boxed.height), colour);
-                surface.fill(Rect::new(boxed.x + boxed.width as i32 - 1, boxed.y, 1, boxed.height), colour);
+            // A joined Arabic letter, narrower than its cell: the joining
+            // stroke (a tatweel's) across the gap on the sides it joins -
+            // the right for the letter before it, the left for the one
+            // after - so a word is joined as it is written.
+            if let (Some((before, after)), Some(tatweel)) = (script::joining_sides(base), font.glyph('\u{0640}')) {
+                let right = x + width as i32;
+                if let Some(image) = self.image(n, tatweel, size) {
+                    let top = baseline - image.top;
+                    // As many as the gap takes (a ligature's cells are
+                    // two): out from the letter to the cell's edge.
+                    let step = (image.advance as i32).max(1);
+                    let mut at = origin;
+                    while after && at > x {
+                        at -= step;
+                        clipped(surface, format, at + image.left, top, image, (x, origin), colour);
+                    }
+                    let mut at = origin + advance;
+                    while before && at < right {
+                        clipped(surface, format, at + image.left, top, image, (origin + advance, right), colour);
+                        at += step;
+                    }
+                }
+            }
+            return;
+        }
+        let shaped = ttf::shape::shape(&font, chars);
+        let em = i32::from(font.units_per_em).max(1);
+        let mut run = (shaped.advance * size as i32 + em / 2) / em;
+        if run > width as i32 && run > 0 {
+            size = (size * width / run as u32).max(1);
+            run = (shaped.advance * size as i32 + em / 2) / em;
+        }
+        let left = x + (width as i32 - run) / 2;
+        for placed in &shaped.glyphs {
+            let (gx, gy) = ((placed.x * size as i32 + em / 2) / em, (placed.y * size as i32 + em / 2) / em);
+            if let Some(image) = self.image(n, placed.glyph, size) {
+                surface.coverage(left + gx + image.left, baseline - gy - image.top, image.width, &image.coverage, colour, format);
+            }
+        }
+    }
+
+    /// A line laid out (`line`) drawn from (x, y): each cluster in its
+    /// cells, `cell_width` x `height` each, in `colour(item)`; the ASCII
+    /// ones by `ascii` (the bitmap font, drawn by the caller, given the
+    /// x, the byte and the colour; '?' for a control character). At most
+    /// `cells` cells.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line(
+        &mut self,
+        surface: &mut Surface,
+        format: &Format,
+        line: &Line,
+        (x, y): (i32, i32),
+        (cell_width, height): (u32, u32),
+        cells: usize,
+        colour: &impl Fn(&Item) -> u32,
+        ascii: &mut impl FnMut(&mut Surface, i32, u8, u32),
+    ) {
+        let items = &line.items;
+        let mut k = 0;
+        while k < items.len() {
+            let item = items[k];
+            k += 1;
+            if item.cell + item.cells > cells {
+                continue;
+            }
+            let at = x + (item.cell as u32 * cell_width) as i32;
+            let chars = &line.chars[item.start..item.end];
+            let ink = colour(&item);
+            if chars.len() == 1 && chars[0].is_control() {
+                ascii(surface, at, b'?', ink);
+                continue;
+            }
+            if chars.len() == 1 && !Glyphs::wanted(chars[0]) {
+                ascii(surface, at, chars[0] as u8, ink);
+                continue;
+            }
+            // A word of a font from the disk (Devanagari, Thai, ...): its
+            // clusters shaped and drawn together across their cells, so
+            // its letters join as they do in print - Devanagari's line
+            // along the top unbroken - rather than each alone in its
+            // cells. Left to right only: the scripts that run right to
+            // left are the built-in fonts', drawn a cluster at a time.
+            let font = self.font_for(base_of(chars));
+            let mut end = k;
+            if !item.rtl && font.is_some_and(|n| n >= self.built_in.len()) {
+                while end < items.len() {
+                    let next = items[end];
+                    let next_chars = &line.chars[next.start..next.end];
+                    let joins = !next.rtl
+                        && colour(&next) == ink
+                        && next.cell == items[end - 1].cell + items[end - 1].cells
+                        && next.cell + next.cells <= cells
+                        && next_chars.iter().all(|&c| Glyphs::wanted(c) && !c.is_control() && c != ' ')
+                        && self.font_for(base_of(next_chars)) == font;
+                    if !joins {
+                        break;
+                    }
+                    end += 1;
+                }
+            }
+            if end == k {
+                self.draw_cluster(surface, format, chars, at, y, cell_width * item.cells as u32, height, ink);
+            } else {
+                let word: Vec<char> = items[k - 1..end].iter().flat_map(|i| line.chars[i.start..i.end].iter().copied()).collect();
+                let width: usize = items[k - 1..end].iter().map(|i| i.cells).sum();
+                self.draw_cluster(surface, format, &word, at, y, cell_width * width as u32, height, ink);
+                k = end;
             }
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec::Vec;
+/// The character a cluster is drawn by the font of: its first that is
+/// not a mark.
+/// `image` drawn at (x, y), only its columns from `from` to `to`.
+fn clipped(surface: &mut Surface, format: &Format, x: i32, y: i32, image: &Glyph, (from, to): (i32, i32), colour: u32) {
+    let first = (from - x).clamp(0, image.width as i32) as usize;
+    let last = (to - x).clamp(0, image.width as i32) as usize;
+    if first >= last {
+        return;
+    }
+    let rows = image.coverage.len() / (image.width as usize).max(1);
+    let width = last - first;
+    let mut part = Vec::with_capacity(width * rows);
+    for row in image.coverage.chunks(image.width as usize).take(rows) {
+        part.extend_from_slice(&row[first..last]);
+    }
+    surface.coverage(x + first as i32, y, width as u32, &part, colour, format);
+}
 
-    /// A 12x20 cell (scale 2) with `c` drawn white on black: which pixels
-    /// it lit, as rows of '#' and '.'.
+fn base_of(chars: &[char]) -> char {
+    chars.iter().copied().find(|&c| !script::extends(c)).unwrap_or(chars[0])
+}
+
+/// `length` bytes of `name` from `offset`, read in as many pieces as the
+/// file service answers with; None if it has fewer.
+fn read_exactly(files: &mut Box<dyn FontFiles>, name: &str, offset: u64, length: usize) -> Option<Vec<u8>> {
+    let mut bytes = vec![0u8; length];
+    let mut got = 0;
+    while got < length {
+        let n = files.read(name, offset + got as u64, &mut bytes[got..])?;
+        if n == 0 {
+            return None;
+        }
+        got += n;
+    }
+    Some(bytes)
+}
+
+/// An empty box, for a character no font has: a cell's width less a
+/// pixel each side, from the capitals' top to the baseline.
+fn missing(surface: &mut Surface, x: i32, y: i32, width: u32, height: u32, baseline: i32, colour: u32) {
+    let top = y + (height as i32 - 1).min(baseline) - baseline;
+    let bottom = y + baseline;
+    let boxed = Rect::new(x + 1, top.max(y), width.saturating_sub(2), (bottom - top.max(y)).max(1) as u32);
+    surface.fill(Rect::new(boxed.x, boxed.y, boxed.width, 1), colour);
+    surface.fill(Rect::new(boxed.x, boxed.y + boxed.height as i32 - 1, boxed.width, 1), colour);
+    surface.fill(Rect::new(boxed.x, boxed.y, 1, boxed.height), colour);
+    surface.fill(Rect::new(boxed.x + boxed.width as i32 - 1, boxed.y, 1, boxed.height), colour);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use alloc::string::ToString;
+    use std::collections::HashMap;
+
+    /// The fonts of fonts/disk, as a program's file service gives them.
+    pub(crate) struct Disk {
+        files: HashMap<String, Vec<u8>>,
+        notes: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        /// Reads past the first MiB that fail, as a service that does not
+        /// answer in time: how many more. (The character maps are all in
+        /// the first MiB; the CJK font's glyphs go on to 3.4 MB.)
+        pub(crate) failing: std::rc::Rc<std::cell::Cell<u32>>,
+        /// Whether listing fails, as before the file service is up.
+        pub(crate) down: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl Disk {
+        pub(crate) fn new() -> (Disk, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+            let mut files = HashMap::new();
+            let dir = std::format!("{}/../fonts/disk", env!("CARGO_MANIFEST_DIR"));
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                files.insert(path.file_name().unwrap().to_str().unwrap().to_string(), std::fs::read(&path).unwrap());
+            }
+            files.insert("README.txt".to_string(), b"not a font".to_vec());
+            files.insert("broken.ttf".to_string(), b"not a font either".to_vec());
+            let notes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            (Disk { files, notes: notes.clone(), failing: Default::default(), down: Default::default() }, notes)
+        }
+    }
+
+    impl FontFiles for Disk {
+        fn names(&mut self) -> Option<Vec<String>> {
+            (!self.down.get()).then(|| self.files.keys().cloned().collect())
+        }
+        fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Option<usize> {
+            if offset >= 1 << 20 && self.failing.get() > 0 {
+                self.failing.set(self.failing.get() - 1);
+                return None;
+            }
+            let data = self.files.get(name)?;
+            let from = (offset as usize).min(data.len());
+            // A little at a time, as a file service answers.
+            let n = out.len().min(data.len() - from).min(4000);
+            out[..n].copy_from_slice(&data[from..from + n]);
+            Some(n)
+        }
+        fn size(&mut self, name: &str) -> Option<u64> {
+            self.files.get(name).map(|d| d.len() as u64)
+        }
+        fn note(&mut self, line: &str) {
+            self.notes.borrow_mut().push(line.to_string());
+        }
+    }
+
+    /// Cells `cells` x 1 at scale 2 (12x20 each) with `text` drawn white
+    /// on black: which pixels it lit, as rows of '#' and '.'.
+    fn drawn(glyphs: &mut Glyphs, text: &str, cells: usize) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let width = 12 * cells;
+        let mut pixels = vec![0u32; width * 20];
+        let mut surface = Surface::new(&mut pixels, width as u32, 20, width).unwrap();
+        glyphs.draw_cluster(&mut surface, &Format::XRGB8888, &chars, 0, 0, width as u32, 20, 0xFFFFFF);
+        pixels.chunks(width).map(|row| row.iter().map(|&p| if p & 0xFF > 128 { '#' } else { '.' }).collect()).collect()
+    }
+
     fn cell(c: char) -> Vec<String> {
-        let mut glyphs = Glyphs::new(2).unwrap();
-        let mut pixels = vec![0u32; 12 * 20];
-        let mut surface = Surface::new(&mut pixels, 12, 20, 12).unwrap();
-        glyphs.draw(&mut surface, &Format::XRGB8888, c, 0, 0, 12, 20, 0xFFFFFF);
-        pixels.chunks(12).map(|row| row.iter().map(|&p| if p & 0xFF > 128 { '#' } else { '.' }).collect()).collect()
+        drawn(&mut Glyphs::new(2).unwrap(), &c.to_string(), 1)
+    }
+
+    fn lit(rows: &[String]) -> usize {
+        rows.iter().map(|r| r.matches('#').count()).sum()
     }
 
     #[test]
@@ -90,6 +647,53 @@ mod tests {
         assert_eq!(Glyphs::new(2).unwrap().size(), 19, "9.6 a font pixel");
         assert_eq!(Glyphs::new(0).unwrap().size(), 10, "at least scale 1");
         assert!(Glyphs::wanted('é') && Glyphs::wanted('Ж') && Glyphs::wanted('中'));
+    }
+
+    #[test]
+    // Reads fonts/disk: not under Miri, whose isolation has no files.
+    #[cfg_attr(miri, ignore)]
+    fn a_disk_that_does_not_answer_is_asked_again_later() {
+        // The file service not up yet: no fonts, a box - and after RETRY
+        // more characters it is asked again, and is there.
+        let (disk, notes) = Disk::new();
+        let (down, failing) = (disk.down.clone(), disk.failing.clone());
+        down.set(true);
+        let mut glyphs = Glyphs::new(2).unwrap();
+        glyphs.set_files(alloc::boxed::Box::new(disk));
+        let boxed = drawn(&mut glyphs, "中", 2);
+        down.set(false);
+        for _ in 1..RETRY {
+            assert_eq!(drawn(&mut glyphs, "中", 2), boxed, "not asked again at once");
+        }
+        // The RETRYth: asked again, and the font found - but its read
+        // fails part way.
+        failing.set(1);
+        assert_eq!(drawn(&mut glyphs, "中", 2), boxed);
+        // Noted, a box still, and read again only after RETRY more.
+        assert!(notes.borrow().iter().any(|n| n.contains("NotoSansCJK-Regular.ttf could not be read")), "{:?}", notes.borrow());
+        for _ in 0..RETRY {
+            drawn(&mut glyphs, "中", 2);
+        }
+        assert_ne!(drawn(&mut glyphs, "中", 2), boxed, "read the second time");
+        assert_eq!(glyphs.loaded(), ["NotoSansCJK-Regular.ttf"]);
+    }
+
+    #[test]
+    fn joined_arabic_letters_touch_across_wide_cells() {
+        // Beh beh in two cells 18 wide (the terminal's at scale 2), shown
+        // right to left: the final form in the left cell, the initial in
+        // the right. One row of pixels lit from the final's tail (x 4) to
+        // the initial's end (x 26), across both gaps - the joining
+        // stroke. Without it, each letter is an 11-pixel glyph in the
+        // middle of its cell, 7 pixels from the next.
+        let chars: Vec<char> = "\u{628}\u{628}".chars().collect();
+        let laid = line(&chars);
+        let mut glyphs = Glyphs::new(2).unwrap();
+        let mut pixels = vec![0u32; 36 * 34];
+        let mut surface = Surface::new(&mut pixels, 36, 34, 36).unwrap();
+        glyphs.draw_line(&mut surface, &Format::XRGB8888, &laid, (0, 0), (18, 34), 2, &|_| 0xFFFFFF, &mut |_: &mut Surface, _, _, _| {});
+        let joined = (0..34).any(|row| (4..=26).all(|x| pixels[row * 36 + x] & 0xFF > 64));
+        assert!(joined, "no row joins the two letters");
     }
 
     #[test]
@@ -109,10 +713,89 @@ mod tests {
     fn the_second_font_and_a_box_for_what_none_has() {
         // Hebrew: only in DejaVu Sans.
         assert!(cell('ש').iter().any(|row| row.contains('#')));
-        // Chinese: in neither - a box, its corners lit.
+        // Chinese, with no disk: in neither - a box, its corners lit.
         let rows = cell('中');
         assert_eq!(&rows[0][1..3], "##");
         assert_eq!(rows[13].as_bytes()[10], b'#');
         assert!(!rows[16].contains('#'), "nothing below the baseline");
+    }
+
+    #[test]
+    // Reads fonts/disk: not under Miri, whose isolation has no files.
+    #[cfg_attr(miri, ignore)]
+    fn a_font_from_the_disk_is_loaded_when_first_needed() {
+        let (disk, notes) = Disk::new();
+        let mut glyphs = Glyphs::new(2).unwrap();
+        glyphs.set_files(Box::new(disk));
+        // Latin needs nothing from the disk.
+        drawn(&mut glyphs, "é", 1);
+        assert!(glyphs.loaded().is_empty());
+        // 中: the CJK font, loaded; across two cells, not a box.
+        let rows = drawn(&mut glyphs, "中", 2);
+        assert_eq!(glyphs.loaded(), vec!["NotoSansCJK-Regular.ttf"]);
+        assert!(lit(&rows) > 40, "{}", rows.join("\n"));
+        assert_ne!(&rows[0][1..3], "##", "not the box");
+        // Its middle stroke goes most of the way across both cells.
+        let widest = rows.iter().map(|r| r.matches('#').count()).max().unwrap();
+        assert!(widest >= 14, "{}", rows.join("\n"));
+        // Devanagari: its own font, a second load; the first is kept.
+        drawn(&mut glyphs, "क", 1);
+        assert_eq!(glyphs.loaded(), vec!["NotoSansCJK-Regular.ttf", "NotoSansDevanagari-Regular.ttf"]);
+        let notes = notes.borrow();
+        assert!(notes.iter().any(|n| n == "[fonts] loaded NotoSansCJK-Regular.ttf: 13155 glyphs"), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("broken.ttf: not a font")), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("README")), "only .ttf files are looked at");
+    }
+
+    #[test]
+    // Reads fonts/disk: not under Miri, whose isolation has no files.
+    #[cfg_attr(miri, ignore)]
+    fn a_syllable_is_shaped_into_its_cells() {
+        let (disk, _) = Disk::new();
+        let mut glyphs = Glyphs::new(2).unwrap();
+        glyphs.set_files(Box::new(disk));
+        // क्ष is one conjunct: drawn shaped it is not ka, a virama and ssa
+        // side by side - fewer columns lit than the three drawn alone.
+        let together = drawn(&mut glyphs, "क्ष", 2);
+        let columns = |rows: &[String]| (0..rows[0].len()).filter(|&c| rows.iter().any(|r| r.as_bytes()[c] == b'#')).count();
+        assert!(columns(&together) <= 20, "{}", together.join("\n"));
+        assert!(lit(&together) > 30);
+        // कि: the i sign before the ka - lit at the cluster's left edge.
+        let ki = drawn(&mut glyphs, "कि", 2);
+        assert!(ki.iter().any(|r| r.as_bytes()[..6].contains(&b'#')), "{}", ki.join("\n"));
+    }
+
+    fn shown(text: &str) -> (String, Vec<(usize, usize)>) {
+        let chars: Vec<char> = text.chars().collect();
+        let line = line(&chars);
+        let s = line.items.iter().flat_map(|i| line.chars[i.start..i.end].iter()).collect();
+        (s, line.items.iter().map(|i| (i.cell, i.cells)).collect())
+    }
+
+    #[test]
+    fn a_line_in_the_order_it_is_shown() {
+        // Plain text: as it is.
+        assert_eq!(shown("ab").0, "ab");
+        // Hebrew runs right to left; its brackets, reversed with it, are
+        // mirrored, so they still open towards what they hold.
+        assert_eq!(shown("ab אב(ג) cd").0, "ab (ג)בא cd");
+        // Wide characters take two cells each.
+        assert_eq!(shown("中a").1, vec![(0, 2), (2, 1)]);
+        // A syllable is one item of its cells; a mark goes with its letter.
+        assert_eq!(shown("क्षa").1, vec![(0, 2), (2, 1)]);
+        assert_eq!(shown("e\u{301}x").1, vec![(0, 1), (1, 1)]);
+        // Arabic: joined, right to left - beh beh shown final then
+        // initial (the second on the left); lam-alef one item of two cells.
+        assert_eq!(shown("بب").0, "\u{FE90}\u{FE91}");
+        assert_eq!(shown("لا").1, vec![(0, 2)]);
+    }
+
+    #[test]
+    fn cells_and_characters_found_both_ways() {
+        let chars: Vec<char> = "a中b".chars().collect();
+        let line = line(&chars);
+        assert_eq!((line.cell_of(0), line.cell_of(1), line.cell_of(2), line.cell_of(3)), (0, 1, 3, 4));
+        assert_eq!((line.at_cell(0), line.at_cell(1), line.at_cell(2), line.at_cell(3), line.at_cell(9)), (0, 1, 1, 2, 3));
+        assert_eq!(line.cells, 4);
     }
 }

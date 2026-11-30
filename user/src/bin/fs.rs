@@ -158,21 +158,21 @@ fn mount(disk: Handle) -> Option<DiskStore<Cache<DiskDevice>>> {
             return None;
         }
     };
-    // The volume: in a TaajFS partition if sector 0 is a partition table
-    // that lists one (taajfs::partition), else the whole disk.
+    // The volume: in a TaajFS partition if the disk has a partition
+    // table that lists one - an MBR's, or a GPT's (K11) - else the whole
+    // disk (taajfs::partition).
     let mut sector0 = [0u8; abi::block::SECTOR];
-    let (start, sectors) = match disk.read(0, &mut sector0) {
-        Ok(()) => match taajfs::partition::find_taajfs(&sector0, sectors) {
-            Some((first, count)) => {
-                println!("[fs] TaajFS partition: sectors {first} to {}", first + count - 1);
-                (first, count)
-            }
-            None => (0, sectors),
-        },
-        Err(error) => {
-            println!("[fs] cannot read the disk ({}): files in memory only", error.describe());
-            return None;
+    if let Err(error) = disk.read(0, &mut sector0) {
+        println!("[fs] cannot read the disk ({}): files in memory only", error.describe());
+        return None;
+    }
+    let found = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
+    let (start, sectors) = match found {
+        Some((first, count)) => {
+            println!("[fs] TaajFS partition: sectors {first} to {}", first + count - 1);
+            (first, count)
         }
+        None => (0, sectors),
     };
     let window = match Window::new(abi::block::SECTORS_MAX) {
         Ok(window) => window,

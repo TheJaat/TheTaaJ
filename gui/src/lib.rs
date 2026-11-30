@@ -2,6 +2,7 @@
 //!
 //! - `protocol`: what a program and the window server say to each other,
 //!   as bytes - opening a window, damage, keys, clicks, focus, closing.
+//! - `calc`: the calculator's arithmetic (K121).
 //! - `desktop`: the server's bookkeeping - where each window is, which
 //!   is on top, which has the keys, what a press, a drag or a click on
 //!   a close box means.
@@ -12,6 +13,8 @@
 //! - `terminal`: where the terminal goes on the screen, and its cells
 //!   (K115) - worked out the same by the terminal and the server.
 //! - `screen`: how much a screen of many pixels is scaled (K124).
+//! - `widgets`: the toolkit (K118) - layout, a text field, a list and its
+//!   scroll bar, a form that moves the focus, a dialog.
 //! - `trusted`: the key that always reaches the system, and the screen
 //!   lock (K125).
 //! - `text`: text being edited - lines, a cursor, the view onto them,
@@ -25,6 +28,7 @@
 
 extern crate alloc;
 
+pub mod calc;
 pub mod desktop;
 pub mod glyphs;
 pub mod protocol;
@@ -33,4 +37,5 @@ pub mod terminal;
 pub mod text;
 pub mod toolkit;
 pub mod trusted;
+pub mod widgets;
 pub mod wm;

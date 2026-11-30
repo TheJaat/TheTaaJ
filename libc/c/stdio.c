@@ -56,6 +56,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -623,6 +624,56 @@ char *fgets_unlocked(char *to, int size, FILE *stream)
     return to;
 }
 
+/* getdelim (POSIX 2008): a line of any length - up to and with `delim`,
+ * or to the end - into *line, which is made, or made bigger, with
+ * realloc; *size says how big it is. Returns the bytes read, the NUL
+ * after them not counted; -1 at the end with nothing read, or on an
+ * error (errno EINVAL with nowhere to put it, ENOMEM, EOVERFLOW past
+ * SSIZE_MAX). What fgets cannot do: a line longer than any buffer
+ * fixed before reading it (J47's tools read with it). */
+static ssize_t getdelim_unlocked(char **line, size_t *size, int delim, FILE *stream)
+{
+    if (!*line)
+        *size = 0;
+    size_t used = 0;
+    for (;;) {
+        int byte = fgetc_unlocked(stream);
+        if (byte == EOF) {
+            /* Half a line and then a failure is not a line. */
+            if (used == 0 || (stream->flags & FAILED))
+                return -1;
+            break;
+        }
+        /* Room for this byte and the NUL after the line. */
+        if (used + 2 > *size) {
+            if (*size > SIZE_MAX / 2) {
+                errno = EOVERFLOW;
+                stream->flags |= FAILED;
+                return -1;
+            }
+            size_t bigger = *size < 64 ? 64 : *size * 2;
+            char *grown = realloc(*line, bigger);
+            if (!grown) {
+                errno = ENOMEM;
+                stream->flags |= FAILED;
+                return -1;
+            }
+            *line = grown;
+            *size = bigger;
+        }
+        (*line)[used++] = (char)byte;
+        if (byte == delim)
+            break;
+        if (used >= SSIZE_MAX) {
+            errno = EOVERFLOW;
+            stream->flags |= FAILED;
+            return -1;
+        }
+    }
+    (*line)[used] = '\0';
+    return (ssize_t)used;
+}
+
 /* size times count into *total; false if it does not fit in a size_t
  * (then fread and fwrite do nothing). Plain C rather than clang's
  * __builtin_mul_overflow, so that TCC compiles this file too. */
@@ -897,6 +948,20 @@ int ungetc(int byte, FILE *stream)
 char *fgets(char *to, int size, FILE *stream)
 {
     LOCKED(stream, fgets_unlocked(to, size, stream));
+}
+
+ssize_t getdelim(char **line, size_t *size, int delim, FILE *stream)
+{
+    if (!line || !size || !stream) {
+        errno = EINVAL;
+        return -1;
+    }
+    LOCKED(stream, getdelim_unlocked(line, size, delim, stream));
+}
+
+ssize_t getline(char **line, size_t *size, FILE *stream)
+{
+    return getdelim(line, size, '\n', stream);
 }
 
 size_t fread(void *to, size_t size, size_t count, FILE *stream)

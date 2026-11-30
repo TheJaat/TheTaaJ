@@ -6,3 +6,4 @@ description = "TrueType fonts: tables read, outlines followed, glyphs rasterised
 publish = false
 
 [dependencies]
+script = { path = "../script" }

@@ -337,20 +337,22 @@ impl Dma {
     }
 
     /// Volatile, every access: the controller reads and writes this
-    /// memory behind the compiler's back.
+    /// memory behind the compiler's back. Little-endian, as NVMe's
+    /// commands, completions and lists all are: on a big-endian CPU each
+    /// word is swapped (K163).
     fn write_words(&mut self, offset: usize, words: &[u32]) {
         assert!(offset + 4 * words.len() <= self.size);
         for (n, &word) in words.iter().enumerate() {
             // SAFETY: inside the mapping (checked above), which is ours;
             // every offset used is a multiple of four.
-            unsafe { self.base.add(offset + 4 * n).cast::<u32>().write_volatile(word) };
+            unsafe { self.base.add(offset + 4 * n).cast::<u32>().write_volatile(word.to_le()) };
         }
     }
 
     fn read_words<const N: usize>(&self, offset: usize) -> [u32; N] {
         assert!(offset + 4 * N <= self.size);
         // SAFETY: as in `write_words`.
-        core::array::from_fn(|n| unsafe { self.base.add(offset + 4 * n).cast::<u32>().read_volatile() })
+        core::array::from_fn(|n| u32::from_le(unsafe { self.base.add(offset + 4 * n).cast::<u32>().read_volatile() }))
     }
 
     fn zero(&mut self, offset: usize, length: usize) {
