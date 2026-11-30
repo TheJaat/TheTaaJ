@@ -71,9 +71,12 @@ impl Layout {
     fn of(sectors: u64) -> Option<Layout> {
         let esp = (GPT_FIRST, ESP_SECTORS);
         let first = GPT_FIRST + ESP_SECTORS;
-        // To the last usable sector, in whole TaajFS blocks.
-        let count = sectors.checked_sub(GPT_TAIL + 1 + first)? / BLOCK_SECTORS * BLOCK_SECTORS;
-        (count >= TAAJFS_SECTORS_MIN && count / BLOCK_SECTORS <= u64::from(u32::MAX)).then_some(Layout { sectors, esp, taajfs: (first, count) })
+        // To the last usable sector, in whole TaajFS blocks - or as
+        // many as a TaajFS volume holds (4 GiB until J75): the rest of a
+        // bigger disk is left free, outside any partition.
+        let blocks = (sectors.checked_sub(GPT_TAIL + 1 + first)? / BLOCK_SECTORS).min(u64::from(taajfs::format::MAX_BLOCKS));
+        let count = blocks * BLOCK_SECTORS;
+        (count >= TAAJFS_SECTORS_MIN).then_some(Layout { sectors, esp, taajfs: (first, count) })
     }
 }
 

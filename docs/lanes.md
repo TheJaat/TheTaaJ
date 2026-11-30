@@ -208,7 +208,7 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 | K25 | 2 | ASLR (the kernel's half after K135) |
 | K133 | 2 | A boot menu |
 | K132 | 2 | Kernels A and B: `crypto`'s J102 waits for it |
-| K134 | 3 | Where kernels live, and their updates (with `devices`' K12) |
+| K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updates wait for J67 |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
 | J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half) |
 
@@ -240,7 +240,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K16 | 2 | A clean shutdown's driver half (`services`' K149 has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
-| K12 | 3 | The installer (with `boot`'s K134) |
+| K12 | 3 | The installer: `install` on branch `boot-install` |
 | K27 | 3 | An IOMMU |
 | K80 | 3 | DMA into a program's memory (with K27) |
 | K83 | 3 | Device power states |
