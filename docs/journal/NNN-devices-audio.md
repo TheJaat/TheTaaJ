@@ -78,7 +78,17 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (in TheTaaJ-night's built tree; KVM):
+
+| Test | Result |
+|---|---|
+| `hda`'s host tests | 9 passed |
+| the registry's host tests | 22 passed (with `NAMES_MAX` at 32) |
+| `audio64-test` | failed four times, on bugs 3 to 6 in turn. Passed on the fifth run. The recording measured `500 ms, 440 Hz`, `300 ms, 1002 Hz`, `250 ms, 734 Hz` (the file's) - each tone whole, at its rate. `beep 5` and `play welcome` were refused |
+| `boot64-test` (with `smp64-test`) | failed on the first run (bug 3: no names for the shell, on every boot). Passed after the fix (bug 4's run). The commits since touch only `audio`, `play` and `hda` |
+| `kernel64-test` | passed on the first run (`hda`'s tests among the crates') |
+
+A full `make test64` has not been run on this branch.
 
 ## What is still missing
 
