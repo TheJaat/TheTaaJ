@@ -6201,3 +6201,17 @@ make screen64-test
 By hand: `qemu-system-x86_64 -cdrom build/image64.iso -vga none -device virtio-gpu-pci -serial stdio`.
 
 Automated: `make screen64-test`, `make test64`
+
+---
+
+## 236 · GPT: TaajFS in a partition of its own type, as on a PC's own disk
+
+[The entry](journal/236-gpt.md)
+
+| Do | You should see |
+|---|---|
+| `make tfscheck` | `gpt-check passed` (or a `skip` line without sgdisk) |
+| `make gpt64-test` | `GPT (x86_64): fs found the TaajFS partition at sectors 2048 to 18431 ...` and the same for aarch64 |
+| `tfstool gpt disk.img volume.img`, then `sgdisk -p disk.img` | one partition from 2048, code `63269D6B-...`, named TaajFS |
+
+Automated: `make tfscheck` (taajfs' tests in `make kernel64-test`); `gpt64-test` (part of `make test64`).
