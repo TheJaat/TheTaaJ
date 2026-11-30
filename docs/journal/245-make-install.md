@@ -1,6 +1,6 @@
 # make install on TheTaaJ, and J45 closed
 
-*Journal entry #NNN · J46 and J45, the `libc` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The items: "Install the built libc and programs over `/lib` and the root" (J46) and "Rebuild only what changed in `/src/build` (make with real dependencies)" (J45).*
+*Journal entry #245 · J46 and J45, the `libc` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The items: "Install the built libc and programs over `/lib` and the root" (J46) and "Rebuild only what changed in `/src/build` (make with real dependencies)" (J45).*
 
 ## Why
 
