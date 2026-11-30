@@ -1,6 +1,6 @@
 # The everyday tools: grep, find, diff, sort, head, tail; cp -r, rm -r
 
-*Journal entry #NNN · J47, the `libc` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "`cp -r`, `rm -r`, `mv`/`cp` with many names, `find`, `grep`, `diff`, `wc`, `sort`, `head`, `tail`". Stacked on J69 (change notification), beside whose test its own goes in the Makefile.*
+*Journal entry #234 · J47, the `libc` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "`cp -r`, `rm -r`, `mv`/`cp` with many names, `find`, `grep`, `diff`, `wc`, `sort`, `head`, `tail`". Stacked on J69 (change notification), beside whose test its own goes in the Makefile.*
 
 ## Why
 
