@@ -41,7 +41,10 @@ All five other machines must say the button is armed, with the kernel's new line
 
 ## Bugs
 
-None found.
+**1. init started no `power` on a PC.** Found by `power64-test`: `build/power64.log.pc-off: init did not start power`. The log showed `[acpi] power: ... SCI on IRQ 9, PM1a events 0x600 - handed to init`, and then `[init] started: ... kbd; supervising`, without `power`.
+- **Cause:** the "power" message now carries the event port and the SCI's line too. QEMU's PC has six handles: the DSDT, PM1a control, reset, SMI command, PM1a events, and the line. init kept at most 5 (`[Handle; 5]`, `count <= 5`), so it took the message for a wrong one and dropped it. `PowerInfo::handles` said 6 correctly; only init's limit was old.
+- **Fix:** init keeps up to `POWER_HANDLES`, which is all a message can carry (`MESSAGE_HANDLES_MAX`, 8, which is `handles()`'s largest: 3 + PM1b control + SMI + two event ports + the line).
+- **Proof:** `power64-test` (re-run below).
 
 ## How I checked it
 

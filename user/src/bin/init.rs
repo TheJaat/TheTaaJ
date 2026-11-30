@@ -179,6 +179,10 @@ fn device_dma(device: Handle, driver: &str) -> Option<(Handle, u64, u64)> {
 /// stays where init put it.
 const DELEGABLE: u32 = DUPLICATE | TRANSFER;
 
+/// The most handles the kernel's "power" message carries
+/// (`PowerInfo::handles`): all a message can.
+const POWER_HANDLES: usize = abi::MESSAGE_HANDLES_MAX as usize;
+
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: u64 = 30 * 100; // 30 seconds of 100 Hz ticks
 /// How often a watched service is asked whether it is there, in ticks.
@@ -437,7 +441,10 @@ fn main() -> i64 {
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
     // How the machine is switched off: its description and handles
     // (abi::power), for `power`.
-    let mut power: Option<(PowerInfo, [Handle; 5], usize)> = None;
+    // (Up to 8 handles: with the power button, K15, the event ports and
+    // the SCI's line come too. It was 5, and a PC's 6 were refused - init
+    // started no `power`, found by power64-test.)
+    let mut power: Option<(PowerInfo, [Handle; POWER_HANDLES], usize)> = None;
     loop {
         let mut message = [0u8; 64];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -502,8 +509,8 @@ fn main() -> i64 {
             trace_symbols = if count == 2 { handles[1] } else { 0 };
             used = true;
         } else if let Some(info) = message.strip_prefix(b"power").and_then(PowerInfo::from_bytes) {
-            if power.is_none() && count == info.handles() && count <= 5 {
-                let mut kept = [0; 5];
+            if power.is_none() && count == info.handles() && count <= POWER_HANDLES {
+                let mut kept = [0; POWER_HANDLES];
                 kept[..count].copy_from_slice(&handles[..count]);
                 power = Some((info, kept, count));
                 used = true;
@@ -1112,7 +1119,7 @@ fn main() -> i64 {
         // handles - the ports, the DSDT to read (never write), or the
         // power handle - that it keeps for as long as it runs.
         if let (Some((info, handles, count)), "power") = (power, service.name) {
-            let mut copies = [0u64; 5];
+            let mut copies = [0u64; POWER_HANDLES];
             for (n, &handle) in handles[..count].iter().enumerate() {
                 let rights = if info.kind == abi::power::ACPI && n == 0 { READ } else { 0 };
                 copies[n] = taaj::duplicate(handle, rights | TRANSFER)?;
