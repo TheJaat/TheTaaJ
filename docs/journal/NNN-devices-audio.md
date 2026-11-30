@@ -53,6 +53,12 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 
 **2. `play` would have held back the last short piece of its data until the file ended** (mine, found on reading back, before it ran). The send loop compared the bytes it had (fixed) with the bytes left in the data chunk (falling as it sent), so the data chunk's last short piece only went out after the file was read to its end. That is harmless for a file that ends with its data, but wrong for one with chunks after it. The loop now compares what remains to be sent with what is left.
 
+**3. The shell found nothing, not even its keyboard, on every boot.** Found by `audio64-test` ("the steps did not all run") and by `smp64-test`'s 20-CPU boot, which hung until it was killed. After the first key typed, the log was `[shell] no keyboard`, then the shell ended and was restarted, again and again.
+- **Cause:** "audio" made the shell's namespace 17 names, and the registry takes at most 16 (`NAMES_MAX`). It refused the whole namespace, so every lookup the shell made failed, the keys among them. It was on every boot, card or no card: the name is in the list either way.
+- **Fix:** `NAMES_MAX` is now `SERVICES_MAX` (32). A namespace cannot usefully name more services than there can be, and 16 had no reason of its own.
+- **Proof:** the registry's 22 host tests pass (its "too many names" tests use `NAMES_MAX + 1`), and `audio64-test` and `boot64-test` (re-run below).
+- **Not done:** init does not say when the registry refuses something. It should; that would have shown this at once, not as a missing keyboard.
+
 ## How I checked it
 
 CHECKS
