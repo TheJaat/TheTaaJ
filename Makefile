@@ -566,8 +566,8 @@ endef
 # The desktop's programs (K126: notify), on a line of their own: the
 # list above is shared with the libc lane's tools (J47, J48).
 DISK_PROGRAMS += notify calc settings view fileman
-# The sound card's test tone (K47).
-DISK_PROGRAMS += beep
+# The sound card's test tone (K47), and WAV files played (K48).
+DISK_PROGRAMS += beep play
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -949,7 +949,7 @@ AUDIO64_LOG = $(BUILD_DIR)/audio64.log
 .PHONY: audio64-test
 audio64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(AUDIO64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/audio-test.sh $(ISO64_IMG) $(AUDIO64_LOG).disk $(AUDIO64_LOG)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/audio-test.sh $(ISO64_IMG) $(AUDIO64_LOG).disk $(AUDIO64_LOG)
 	@echo "audio64-test passed"
 
 # Each disk driver killed in the middle of its I/O (K82, Era 15's

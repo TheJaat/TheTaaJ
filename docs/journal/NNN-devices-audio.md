@@ -1,6 +1,6 @@
 # Sound: an Intel HD Audio driver
 
-*Journal entry #NNN · K47, its first part: sound out of a PC's HD Audio card, through a driver programs find by the name "audio" (MaK-WSL/devices). K48 (WAV files, a microphone) is not built: see the end. Built overnight on 2026-11-30 on MaK-WSL/sched's session (the user's order: build the lanes, nothing merged).*
+*Journal entry #NNN · K47, its first part: sound out of a PC's HD Audio card, through a driver programs find by the name "audio" (MaK-WSL/devices); and K48's first half, WAV files played. K48's microphone is not built: see the end. Built overnight on 2026-11-30 on MaK-WSL/sched's session (the user's order: build the lanes, nothing merged).*
 
 ## Why
 
@@ -32,15 +32,26 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 - Its requests channel is registered as "audio" (grant 66), in the shell's namespace.
 - No card: the channel is closed, and a program asking is told at once.
 
-**5. `beep [HZ [MS]]`** (a disk program): a square wave, 440 Hz for 500 ms by default, at 44.1 kHz stereo.
+**5. `taaj::audio`**, the client side in the user library: `Audio::find`, `start`, `samples` (in as many requests as they need), `drain`, `stop`, `info`.
 
-**6. `audio64-test`** (in `make test64`):
-- One PC with `-device intel-hda -device hda-output`, recording through QEMU's `wav` audiodev. It types `beep`, `beep 1000 300` and `beep 5` (refused).
-- `scripts/wav-tones.py` measures the recording on the host: two tones, 500 ms at 440 Hz and 300 ms at 1000 Hz, each within 5%.
+**6. `beep [HZ [MS]]`** (a disk program): a square wave, 440 Hz for 500 ms by default, at 44.1 kHz stereo.
+
+**7. `play FILE`** (K48's first half): a WAV file - 16-bit PCM, one or two channels, any rate the card takes.
+- The file is read in the pieces the file service sends. The header is gathered until its "data" chunk is found, stepping over any chunk on the way ("LIST" and others); the samples are sent on as they come, in whole frames.
+- It stops at the data chunk's length, even when the file goes on after it.
+- It refuses what it cannot play, and says why: not a WAV file; not 16-bit PCM; more than two channels; no "data" chunk.
+
+**8. `audio64-test`** (in `make test64`):
+- One PC with `-device intel-hda -device hda-output`, recording through QEMU's `wav` audiodev.
+- A WAV file is put on its disk first: 250 ms at 735 Hz, 22.05 kHz, one channel, a LIST chunk before the samples.
+- It types `beep`, `beep 1000 300`, `play tone.wav`, then two that must be refused: `beep 5` and `play welcome` (a text file).
+- `scripts/wav-tones.py` measures the recording on the host: three tones - 500 ms at 440 Hz, 300 ms at 1000 Hz, 250 ms at 735 Hz - each within 5%.
 
 ## Bugs
 
 **1. A drain that would never end** (mine, found on reading back, before anything ran). `Player` first counted "not yet played" as everything written to the ring less what was played. Once the stream runs, `poll` writes silence ahead of the card for ever, so that count never reaches 0, and a DRAIN would wait its whole limit every time. `Player` now keeps where the fed sound ends (`fed`). The playing test checks that `pending` stays 0 through the silence after the sound.
+
+**2. `play` would have held back the last short piece of its data until the file ended** (mine, found on reading back, before it ran). The send loop compared the bytes it had (fixed) with the bytes left in the data chunk (falling as it sent), so the data chunk's last short piece only went out after the file was read to its end. That is harmless for a file that ends with its data, but wrong for one with chunks after it. The loop now compares what remains to be sent with what is left.
 
 ## How I checked it
 
@@ -48,7 +59,7 @@ CHECKS
 
 ## What is still missing
 
-- **K48:** WAV files played from the disk (a `play` program reading a WAV header, any of the rates `hda::format` takes), and a microphone recorded to a file (an input stream: `hda-duplex`'s input pin, the same ring the other way).
+- **K48's second half:** a microphone recorded to a file. That needs an input stream: `hda-duplex`'s input pin, an ADC, and the same ring the other way. WAV files other than 16-bit PCM (8-bit, 24-bit, float, extensible headers) are refused.
 - **More than one program at a time:** a START ends whatever was playing. Mixing several is an audio service's job, on top of this driver: K47's "audio service", not built.
 - **Interrupts:** the driver polls every tick while it plays. A buffer-completion interrupt (MSI) would let it sleep between buffers.
 - **Volume:** every amplifier is at 0 dB. No request sets it yet.

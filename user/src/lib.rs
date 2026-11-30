@@ -13,6 +13,7 @@ mod allocator;
 pub mod block_service;
 pub mod device;
 pub mod disk;
+pub mod audio;
 pub mod files;
 pub mod fonts;
 pub mod keys;
