@@ -41,6 +41,7 @@
   - **The rerun:** the three again, alone (`make aarch64-keys-test http64-test kill64-test`): all passed, in 208 s. During the full run the load average was about 5 (`uptime`: 5.47 over five minutes); during the rerun, 0.7.
   - **Why it is not this branch:** the branch changes only the window protocol and the programs with windows. None of the three opens a window: `aarch64-keys-test` types at a serial port, and the others are the network and the disk drivers.
   - **Still open:** the download cut short under load is new to the testing notes. It is the network lane's to look into (TheJat-VM), and is written here so it can be found.
+  - **Corrected later (the fix-kill64 entry):** the cut downloads were not caused by load. The disks with the web site on them were full: they started with 37 blocks free, and the crash reports and logs the test writes filled them, so fs ended in the middle of the download. Entry 239 tipped them over by about 6 blocks; the reruns passed only because that time there was a little more room. TheJat-WSL bisected it to entry 239, and the fix gives those disks 4096 blocks. The aarch64-keys-test failure is not explained by this: its log was overwritten by the passing rerun.
 
 ## What is still missing
 

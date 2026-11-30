@@ -566,11 +566,15 @@ DISK_PROGRAMS += notify calc settings view fileman
 define put-program
 $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) bin/$(2) > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) bin/$(2) $(3) > /dev/null
 endef
-# make-test-disk-from DISK USER_BIN C_BIN: the programs are those
+# make-test-disk-from DISK USER_BIN C_BIN [BLOCKS]: the programs are those
 # compiled for one CPU or the other; everything else is the same. The
 # programs go in /bin (J55). 8 MiB, 2048 blocks: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
-# journal entry), and every C program carries libc.
+# journal entry), and every C program carries libc. BLOCKS, if given, is
+# more: the disks that also hold the web site and its 1 MiB big.bin
+# (make-http-disk) are HTTP_DISK_BLOCKS - at 2048 they started with 37
+# blocks free, the crash reports and logs a test writes filled them, and
+# fs ended in the middle of a download (the fix-kill64 journal entry).
 # The time zones a test disk has (J103), and a run disk: the zones in use,
 # one or more for every offset there is. tools/put-zoneinfo.sh DISK, with
 # no zones, puts the whole database (435 zones, 3.5 MiB).
@@ -585,7 +589,7 @@ TZ_RUN_ZONES  = UTC Etc/UTC Europe/London Europe/Dublin Europe/Lisbon Europe/Par
                 America/Mexico_City America/Bogota America/Lima America/Santiago America/Sao_Paulo \
                 America/Argentina/Buenos_Aires Atlantic/Reykjavik Pacific/Chatham
 define make-test-disk-from
-	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) 2048 > /dev/null && truncate -s 8M $(1)
+	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) $(or $(4),2048) > /dev/null && truncate -s $$(( $(or $(4),2048) * 4096 )) $(1)
 	@printf 'Hello from the host\n' > $(1).welcome && $(TFSTOOL_RS) put $(1) welcome $(1).welcome > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) bin > /dev/null
 	@for program in $(DISK_PROGRAMS); do $(TFSTOOL_RS) put $(1) bin/$$program $(2)/$$program > /dev/null || exit 1; done
@@ -598,8 +602,10 @@ define make-test-disk-from
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(1) $(TZ_TEST_ZONES) > /dev/null
 endef
 define make-test-disk
-	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN))
+	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2))
 endef
+# The disks with the web site on them (make-http-disk): 16 MiB.
+HTTP_DISK_BLOCKS = 4096
 
 # The disk `make run64` attaches: a 16 MiB TaajFS volume that is kept
 # from one run to the next, so files written in the OS are still there.
@@ -930,7 +936,7 @@ endif
 KILL64_LOG = $(BUILD_DIR)/kill64.log
 kill64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(KILL64_LOG).disk)
-	$(call make-test-disk,$(KILL64_LOG).net.disk)
+	$(call make-test-disk,$(KILL64_LOG).net.disk,$(HTTP_DISK_BLOCKS))
 	$(call make-http-disk,$(KILL64_LOG).net.disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/kill-test.sh $(ISO64_IMG) $(KILL64_LOG).disk $(KILL64_LOG) \
 	    $(KILL64_LOG).net.disk $(KILL64_LOG).net.disk.big
@@ -1862,7 +1868,7 @@ define make-http-disk
 	@head -c 1048576 /dev/urandom > $(1).big && $(TFSTOOL_RS) put $(1) www/big.bin $(1).big > /dev/null
 endef
 http64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(HTTP64_LOG).disk)
+	$(call make-test-disk,$(HTTP64_LOG).disk,$(HTTP_DISK_BLOCKS))
 	$(call make-http-disk,$(HTTP64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/http-test.sh x86_64 $(ISO64_IMG) $(HTTP64_LOG).disk $(HTTP64_LOG) $(SITE_DIR) $(HTTP64_LOG).disk.big
 	@echo "http64-test passed"
@@ -1870,7 +1876,7 @@ http64-test: iso64 cprogs64 tfstool-rs
 aarch64-http-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(HTTP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	$(call make-test-disk-from,$(HTTP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(HTTP_DISK_BLOCKS))
 	$(call make-http-disk,$(HTTP_A64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/http-test.sh aarch64 $(KERNEL_A64_IMAGE) $(HTTP_A64_LOG).disk $(HTTP_A64_LOG) $(SITE_DIR) $(HTTP_A64_LOG).disk.big
 	@echo "aarch64-http-test passed"
