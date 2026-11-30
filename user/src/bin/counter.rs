@@ -207,6 +207,13 @@ fn main() -> i64 {
                 Err(error) => log!("could not resize: {}", error.describe()),
             },
             // (Launch is for the terminal alone, K119.)
+            // High contrast (K127): its window drawn again in it.
+            Event::Contrast(on) => {
+                let format = counter.window.format();
+                counter.theme = if on { Theme::high_contrast(format) } else { Theme::new(format) };
+                counter.draw_all();
+                log!("high contrast {}", if on { "on" } else { "off" });
+            }
             Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) => {}
         }
     }

@@ -104,6 +104,7 @@ fn main() -> i64 {
         let step = 64;
         let (max_left, max_top) = (picture.width.saturating_sub(width), picture.height.saturating_sub(height));
         let before = actual;
+        let mut again = false;
         match app.next() {
             AppEvent::Key(Key::Char('+' | '=')) => actual = Some(actual.unwrap_or((max_left / 2, max_top / 2))),
             AppEvent::Key(Key::Char('-')) => actual = None,
@@ -122,16 +123,23 @@ fn main() -> i64 {
                 return 0;
             }
             AppEvent::Gone => return 2,
+            // High contrast (K127): drawn again round the picture in the
+            // new colours.
+            AppEvent::Theme => again = true,
             _ => {}
         }
-        if actual != before {
+        if actual != before || again {
             match actual {
                 Some((left, top)) => {
-                    log!("at its own size, from ({left}, {top})");
+                    if actual != before {
+                        log!("at its own size, from ({left}, {top})");
+                    }
                     draw(&mut app, &picture, left, top);
                 }
                 None => {
-                    log!("fitted again");
+                    if actual != before {
+                        log!("fitted again");
+                    }
                     draw(&mut app, &fitted, 0, 0);
                 }
             }

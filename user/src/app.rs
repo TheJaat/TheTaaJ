@@ -35,6 +35,9 @@ pub enum AppEvent {
     Copy,
     /// The window server is gone.
     Gone,
+    /// High contrast turned on or off (K127): `theme` is already the
+    /// new one - the application draws everything again.
+    Theme,
 }
 
 /// An application's window, its colours and fonts, and its keys.
@@ -98,6 +101,13 @@ impl App {
                     let n = self.window.pasted(length, &mut text).len();
                     text.truncate(n);
                     return AppEvent::Paste(text);
+                }
+                Event::Contrast(on) => {
+                    self.theme = if on { Theme::high_contrast(self.format) } else { Theme::new(self.format) };
+                    // For the record, in the kernel's log (its standard
+                    // output is a terminal a test does not read).
+                    let _ = crate::debug_write(if on { b"[app] high contrast on\n" } else { b"[app] high contrast off\n" });
+                    return AppEvent::Theme;
                 }
                 Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) => {}
             }

@@ -540,6 +540,15 @@ fn main() -> i64 {
             // laid out once (`gui::text`). Not answered: the window keeps
             // its size.
             Event::Resize { .. } => log!("resizing is not done here yet: the window keeps its size"),
+            // High contrast (K127): everything drawn again in it - the
+            // window's edges too, which no row covers.
+            Event::Contrast(on) => {
+                let format = edit.window.format();
+                edit.theme = if on { Theme::high_contrast(format) } else { Theme::new(format) };
+                edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), edit.theme.panel);
+                edit.whole = true;
+                log!("high contrast {}", if on { "on" } else { "off" });
+            }
             Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) => {}
         }
         if edit.editor.top() != top {

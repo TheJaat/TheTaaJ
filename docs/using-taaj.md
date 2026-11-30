@@ -119,7 +119,7 @@ Text is UTF-8 everywhere: the terminal and the editor show accented letters, Gre
 
 **Applications** (also in the panel's menu): `calc`, a calculator - type a sum and Enter, or press its buttons; `fileman [DIR]`, the files - Enter goes into a directory, Backspace back, a picture or a text shows beside the list, Delete (or the right button's menu) removes a file after asking, each entry with its icon (a folder, a picture, a file); `view FILE`, a PNG or JPEG picture - `+` at its own size and the arrows to move round it, `-` to fit it again; `settings`, the pointer's speed, high contrast, the magnifier and the keyboard's layout. Tab moves between their buttons and fields, Enter presses.
 
-`notify TEXT` shows a notification at the screen's top right for a few seconds. `display contrast on` (or `off`) draws the frames, the panel and the menu in black, white and yellow; `display zoom 2` (or `3`, `1` for none) magnifies the desktop round the pointer.
+`notify TEXT` shows a notification at the screen's top right for a few seconds. `display contrast on` (or `off`) draws the frames, the panel, the menu and the programs' windows in black, white and yellow (the terminal's text stays its pale grey-blue, on black); `display zoom 2` (or `3`, `1` for none) magnifies the desktop round the pointer.
 
 `terminal` opens another terminal, in a window of its own, with a shell of its own: run a program in one while you work in the other. Click a terminal to type in it. `exit`, or its close box, ends it.
 

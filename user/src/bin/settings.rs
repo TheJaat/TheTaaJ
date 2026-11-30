@@ -82,6 +82,8 @@ fn main() -> i64 {
                 return 0;
             }
             AppEvent::Gone => return 2,
+            // High contrast (K127): drawn again in the new colours.
+            AppEvent::Theme => FormEvent::Redraw,
             _ => FormEvent::Nothing,
         };
         match event {

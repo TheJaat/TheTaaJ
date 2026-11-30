@@ -157,6 +157,7 @@ const PASTE: u8 = 10;
 const RESIZE: u8 = 11;
 const CUT: u8 = 12;
 const LAUNCH: u8 = 13;
+const CONTRAST: u8 = 14;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -218,6 +219,11 @@ pub enum Event<'a> {
     /// The window was dragged to this size by its corner (K40): draw at
     /// it - or near it - and answer `Request::Resized`.
     Resize { width: u32, height: u32 },
+    /// High contrast turned on or off (K127, `display contrast`): the
+    /// program draws in black, white and yellow (`Theme::high_contrast`),
+    /// or in its usual colours. Sent to every window when it changes,
+    /// and to a new one after `Opened` while it is on.
+    Contrast(bool),
 }
 
 impl<'a> Event<'a> {
@@ -279,6 +285,10 @@ impl<'a> Event<'a> {
                 writer.bytes(&width.to_le_bytes())?;
                 writer.bytes(&height.to_le_bytes())?;
             }
+            Event::Contrast(on) => {
+                writer.byte(CONTRAST)?;
+                writer.byte(u8::from(on))?;
+            }
         }
         Some(writer.length)
     }
@@ -314,6 +324,7 @@ impl<'a> Event<'a> {
             (COPY, 0) => Some(Event::Copy),
             (CUT, 0) => Some(Event::Cut),
             (LAUNCH, 1..=TITLE_MAX) => Some(Event::Launch(rest)),
+            (CONTRAST, 1) if rest[0] <= 1 => Some(Event::Contrast(rest[0] == 1)),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (RESIZE, 8) => Some(Event::Resize {
                 width: u32::from_le_bytes(rest[0..4].try_into().ok()?),
@@ -527,6 +538,8 @@ mod tests {
             Event::Paste(0),
             Event::Paste(CLIPBOARD_MAX),
             Event::Resize { width: 480, height: 312 },
+            Event::Contrast(true),
+            Event::Contrast(false),
         ];
         let mut out = [0u8; 64];
         for event in events {
@@ -555,6 +568,8 @@ mod tests {
             b"\x08\x00\x00\x00\x00\x00\x00\x00\x00",     // WHEEL cut short
             b"\x09\x00",                         // COPY with something after it
             b"\x0a\x05\x00",                     // PASTE cut short
+            b"\x0e\x02",                         // contrast neither on nor off
+            b"\x0e",                             // CONTRAST cut short
             b"\x0b",                             // no such event
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");

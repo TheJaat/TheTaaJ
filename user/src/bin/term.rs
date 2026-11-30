@@ -481,7 +481,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
-    let colours = Colours { text: format.pixel(0xE0, 0xE8, 0xF0), background: format.pixel(0x10, 0x18, 0x30), format };
+    let mut colours = Colours { text: format.pixel(0xE0, 0xE8, 0xF0), background: format.pixel(0x10, 0x18, 0x30), format };
     // SAFETY: the only reference to SHOWN, taken once; one thread.
     let shown = unsafe { (&raw mut SHOWN).as_mut() }.expect("a static is never null");
     // What the pointer has selected (K120): nothing at first.
@@ -672,6 +672,15 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     println!("[term] asked to start {}: passed to the shell", core::str::from_utf8(name).unwrap_or("?"));
                                 }
                             }
+                            // High contrast (K127): the background black.
+                            // The text stays its pale grey-blue, 0xE0E8F0 -
+                            // next to black as strong as white is, and the
+                            // colour the boot tests count the text by.
+                            Some(Event::Contrast(on)) => {
+                                colours.background = if on { format.pixel(0, 0, 0) } else { format.pixel(0x10, 0x18, 0x30) };
+                                paint(&mut window, &place, &colours, grid, shown, &selection);
+                                println!("[term] window {}: high contrast {}", window.id(), if on { "on" } else { "off" });
+                            }
                             // Focus, key codes, the wheel: nothing for a
                             // terminal yet.
                             _ => {}
@@ -697,6 +706,9 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 Some(window) => window,
                 None => return 3,
             };
+            // A new display starts with high contrast off; it says so if
+            // it is turned on again.
+            colours.background = format.pixel(0x10, 0x18, 0x30);
             paint(&mut window, &place, &colours, grid, shown, &selection);
             println!("[term] the display was replaced: {} lines shown again in window {}", grid.rows_used(), window.id());
             continue;

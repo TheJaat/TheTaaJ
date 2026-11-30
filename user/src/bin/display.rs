@@ -910,6 +910,14 @@ impl Server {
         (self.backdrop.band, self.backdrop.navy) = if on { (format.pixel(0xFF, 0xFF, 0), format.pixel(0, 0, 0)) } else { (format.pixel(0xE8, 0xA8, 0x38), format.pixel(0x10, 0x18, 0x30)) };
         self.backdrop.contrast = on;
         println!("[display] high contrast {}", if on { "on" } else { "off" });
+        // Every window's program told (K127): their content in it too,
+        // not only the frames.
+        let mut told = 0;
+        for client in self.clients.iter().flatten() {
+            client.send(Event::Contrast(on));
+            told += 1;
+        }
+        println!("[display] high contrast told to {told} windows");
         let screen = self.desktop.screen();
         self.damage.add(screen);
     }
@@ -1078,6 +1086,11 @@ impl Server {
         };
         let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false };
         client.send(Event::Opened { id, format: self.screen.format });
+        // High contrast already on: the new window's program draws in it
+        // from the start (K127).
+        if self.contrast {
+            client.send(Event::Contrast(true));
+        }
         self.clients[slot] = Some(client);
         if terminal {
             self.terminal = Some(id);
