@@ -462,6 +462,12 @@ fn main() -> i64 {
 
     let mut top = edit.editor.top();
     let mut selected = None;
+    // What lies over the text, as last drawn: the open menu and its
+    // selected entry, and whether a dialog is up - said when it changes,
+    // after it is drawn, so a test's picture is taken of it, not before.
+    let mut over: (Option<usize>, Option<usize>, bool) = (None, None, false);
+    // Dialogs drawn so far: each one's line says which it is.
+    let mut dialogs = 0;
     let mut buffer = [0u8; MESSAGE];
     loop {
         let event = match edit.window.event(&mut buffer) {
@@ -570,5 +576,20 @@ fn main() -> i64 {
             }
         }
         edit.redraw();
+        let now = (edit.bar.open_menu(), edit.bar.open_entry(), edit.dialog.is_some());
+        if now != over {
+            over = now;
+            match now {
+                (_, _, true) => {
+                    dialogs += 1;
+                    log!("drawn: dialog {dialogs}");
+                }
+                (Some(menu), entry, false) => {
+                    let name = entry.and_then(|e| MENUS[menu].1.get(e)).map_or("", |e| e.split("  ").next().unwrap_or(""));
+                    log!("drawn: the {} menu with {name} selected", MENUS[menu].0);
+                }
+                (None, _, false) => log!("drawn: no menu or dialog"),
+            }
+        }
     }
 }

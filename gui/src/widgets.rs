@@ -904,6 +904,11 @@ impl MenuBar {
         self.open.as_ref().map(|(index, _)| *index)
     }
 
+    /// The open menu's selected entry, if a menu is open.
+    pub fn open_entry(&self) -> Option<usize> {
+        self.open.as_ref().and_then(|(_, menu)| menu.list.selected())
+    }
+
     /// The open menu's box, if one is: what to draw again when it closes.
     pub fn menu_rect(&self) -> Option<Rect> {
         self.open.as_ref().map(|(_, menu)| {
