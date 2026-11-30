@@ -1,6 +1,6 @@
 # The shell's words, second part: a case in $( ), and arithmetic expanded first
 
-*Journal entry #NNN · J107's second part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "The shell's words as POSIX has them, which libc-test's `functional/wordexp` checks". Entry 221 did the first part and left two things.*
+*Journal entry #237 · J107's second part (the `libc` lane, TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "The shell's words as POSIX has them, which libc-test's `functional/wordexp` checks". Entry 221 did the first part and left two things.*
 
 ## What was wrong
 
@@ -28,7 +28,7 @@
   - 5000 deep: the error, not a stack overflow.
   The existing arithmetic test (precedence, associativity, errors) passes unchanged: precedence climbing gives the same answers.
 - On TheTaaJ:
-  - **`make conformance64-test`:** every result as before (70.6%). `functional/wordexp` still fails, with **50 complaints where it had 82**; none is about a `case` in `$( )` or deep arithmetic. The 50 are a new item, J?-wordexp-rest: `printf`, which this shell doesn't build in; POSIX 2024's `$'...'` quoting; the error code libc-test wants where this check gives another (WRDE_SYNTAX for `(` alone, for `${X?x}`); arithmetic's odd forms (`X(+)1`, a `)` inside a default inside `$((...))`).
+  - **`make conformance64-test`:** every result as before (70.6%). `functional/wordexp` still fails, with **50 complaints where it had 82**; none is about a `case` in `$( )` or deep arithmetic. The 50 are a new item, J108: `printf`, which this shell doesn't build in; POSIX 2024's `$'...'` quoting; the error code libc-test wants where this check gives another (WRDE_SYNTAX for `(` alone, for `${X?x}`); arithmetic's odd forms (`X(+)1`, a `)` inside a default inside `$((...))`).
   - **`boot64-test`** (`sh -c`, `system`, clib's wordexp) and **`make64-test`** (every recipe run by this shell): pass.
 - The full `make test64` is for the night.
 

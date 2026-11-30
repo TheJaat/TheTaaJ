@@ -6215,3 +6215,16 @@ Automated: `make screen64-test`, `make test64`
 | `tfstool gpt disk.img volume.img`, then `sgdisk -p disk.img` | one partition from 2048, code `63269D6B-...`, named TaajFS |
 
 Automated: `make tfscheck` (taajfs' tests in `make kernel64-test`); `gpt64-test` (part of `make test64`).
+
+---
+
+## 237 · The shell's words, second part: a case in $( ), and arithmetic expanded first
+
+[The entry](journal/237-shell-words-2.md)
+
+| Do | You should see |
+|---|---|
+| `make libc-test` | `test result: ok. 38 passed` for sh.rs |
+| In TheTaaJ's shell: `sh -c 'A=a; echo $(case $A in a) echo x;; *) echo y;; esac) $((1+$((2))))'` | `x 3` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `conformance64-test` (functional/wordexp) and `make64-test` (part of `make test64`).
