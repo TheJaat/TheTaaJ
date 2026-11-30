@@ -35,7 +35,12 @@
 - **Host tests:** `gui`'s protocol test: `Contrast(true)` and `Contrast(false)` go there and back; a value other than 0 or 1, and a message cut short, are refused.
 - **`gui64-test`, `aarch64-gui-test`:** with the terminal and a counter open, `display contrast on`. The picture waits until both have drawn in it, then checks the counter's panel and the terminal's pad: both black. After `off`, a second picture finds both back: 0x283044 and 0x101830.
 - **`edit64-test`, `aarch64-edit-test`:** `calc` opened while contrast is on: told at once (`[app] high contrast on`), and its panel black in the picture. Then contrast is turned off again.
-- `make test64`: (see below).
+- `make test64`: everything passed but three parts, none of them the desktop's, and those three passed when run again:
+  - **`http64-test` and `kill64-test`:** both failed the same way. A 1 MiB download from TheTaaJ's web server was cut short (`curl: (18) end of response with 834769 bytes missing`; `host: FAIL: /big.bin is the 1 MiB, exactly`).
+  - **`aarch64-keys-test`:** said "running programs left processes, threads or channels behind". It counts them before and after: 38 channels before, 36 after - fewer, not more, so nothing leaked; something ended in between.
+  - **The rerun:** the three again, alone (`make aarch64-keys-test http64-test kill64-test`): all passed, in 208 s. During the full run the load average was about 5 (`uptime`: 5.47 over five minutes); during the rerun, 0.7.
+  - **Why it is not this branch:** the branch changes only the window protocol and the programs with windows. None of the three opens a window: `aarch64-keys-test` types at a serial port, and the others are the network and the disk drivers.
+  - **Still open:** the download cut short under load is new to the testing notes. It is the network lane's to look into (TheJat-VM), and is written here so it can be found.
 
 ## What is still missing
 
