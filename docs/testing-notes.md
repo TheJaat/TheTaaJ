@@ -6406,3 +6406,19 @@ Automated: every boot test, as before (`make test64`).
 | `cd fileserver && cargo test fat::` | 4 tests pass |
 
 Automated: `make fatcheck` (part of `make test64`).
+
+---
+
+## 249 · Wake-ups without the directory lock
+
+[The entry](journal/249-k194-wake-lockless.md)
+
+```
+make kernel64-test
+```
+
+| Look for | You should see |
+|---|---|
+| the output of `cargo test --lib` in kernel/kernel64 | `wakes_by_waker_and_by_the_clock_need_no_directory ... ok` and `a_waker_outliving_its_thread_wakes_nothing ... ok` |
+
+Automated: `make kernel64-test`, `make test64`.

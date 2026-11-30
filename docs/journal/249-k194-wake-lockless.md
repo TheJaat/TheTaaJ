@@ -1,6 +1,6 @@
 # Wake-ups without the directory lock
 
-*Journal entry #NNN · a step, MaK-WSL/sched's K194 (after K193, entry 153). Written on MaK-WSL/sched. Wait queues and the sleeper sets now keep each thread's scheduler record, not its number, so neither a wait-queue wake-up nor a timer wake-up looks the thread up in the scheduler's directory, the one lock every CPU's wake-ups shared.*
+*Journal entry #249 · a step, MaK-WSL/sched's K194 (after K193, entry 153). Written on MaK-WSL/sched. Wait queues and the sleeper sets now keep each thread's scheduler record, not its number, so neither a wait-queue wake-up nor a timer wake-up looks the thread up in the scheduler's directory, the one lock every CPU's wake-ups shared.*
 
 ## Why
 

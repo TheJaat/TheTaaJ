@@ -256,6 +256,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 246 | [C++: <filesystem>, std::random_device and wide characters (TheJat-WSL/ci, merged after its night test)](246-cxx-files.md) | written | `bd3925e2` (TheKernel `ba40a1d`) |
 | 247 | [Interrupt controllers and timers behind one interface (TheJat-WSL/ci, merged after its night test)](247-interrupt-controllers.md) | written | `2db69bc1` (TheKernel `5896f3c`) |
 | 248 | [FAT: USB sticks made elsewhere, and the EFI partition (TheJat-WSL/ci, merged after its night test)](248-fat.md) | written | `ae858e57` |
+| 249 | [Wake-ups without the directory lock (K194): wait queues keep each waiter's Waker (its scheduler record) and the sleeper sets keep records, so no wake-up by a queue or the clock looks in the scheduler's shared directory; waking by number stays for signals and kills; no speed difference measured on 1-8 CPUs](249-k194-wake-lockless.md) | written | `f28bef5a` (TheKernel `a76e651`) |
 
 ## How to run what the entries describe
 
