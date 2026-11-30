@@ -339,7 +339,6 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 |---|---|---|
 | K166 | 1 | The toolchain for every target |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
-| K165 | 2 | Done (the interrupt controllers entry): interrupt controllers and timers behind one interface |
 | K161 | 2 | The page size a parameter (after `memory`'s K90/K91) |
 | K162 | 2 | Page tables of any shape (with K161) |
 | K164 | 2 | Non-coherent DMA (with `devices`' K80) |
