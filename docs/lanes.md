@@ -95,13 +95,12 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 
 | Item | Wave | Note |
 |---|---|---|
-| K93 | 2 | Memory objects over 512 MiB |
-| K87 | 2 | Copy-on-write objects |
 | K92 | 3 | The shared zero page |
 | K71 | 3 | PCID and ASIDs (Era 13) |
 | K94 | 3 | Separate kernel tables |
 | K110 | 3 | Speculation mitigations (with K94) |
 | K88 | 3 | The generic pager |
+| K?-cowobjects | 3 | Copy-on-write objects and private file mappings (K87's other half) |
 | K?-heapcache | 3 | Per-CPU caches in the kernel heap (K69's other half; Era 13) |
 | K89 | 3 | Pages given back under pressure |
 | E5 | 3 | Swap to a disk file (with K89) |
