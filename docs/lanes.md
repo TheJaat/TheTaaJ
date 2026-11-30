@@ -191,11 +191,11 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K74 | 2 | More than 16 CPUs (with `devices`' K7) |
 | K102 | 2 | More than 64 CPUs |
 | J59 | 2 | The missing POSIX thread calls (semaphores, barriers, cancellation) |
-| K97 | 2 | Scheduling contexts as capabilities |
-| K99 | 3 | Classes |
+| K97 | 2 | Scheduling contexts as capabilities: budgets tested on branch `sched-contexts` |
+| K99 | 3 | Classes: tested on branch `sched-contexts` |
 | K98 | 3 | A server on its client's context (after `ipc`'s K61; replaces K65) |
 | K65 | 3 | Done by K98, or alone if K98 is far |
-| K100 | 3 | Fairness between processes |
+| K100 | 3 | Fairness between processes: tested on branch `sched-contexts` |
 | K157 | 3 | CPU idle states and frequency (Era 27) |
 
 ### `boot` - MaK-WSL/boot · Era 21, the bootloader (MaK-WSL's alone, rule 7)
