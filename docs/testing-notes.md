@@ -6393,3 +6393,16 @@ Automated: `cxx64-test` and `aarch64-cxx-test` (part of `make test64`); `make li
 | `make aarch64-test`, and its log | `[irq] the interrupt controller: GICv3; the timer: generic timer` (or `GICv2`) |
 
 Automated: every boot test, as before (`make test64`).
+
+---
+
+## 248 · FAT: USB sticks made elsewhere, and the EFI partition
+
+[The entry](journal/248-fat.md)
+
+| Do | You should see |
+|---|---|
+| `make fatcheck` | the crate's 16 tests pass, then `fat-check: 40 checks, mtools and fsck.fat agree` |
+| `cd fileserver && cargo test fat::` | 4 tests pass |
+
+Automated: `make fatcheck` (part of `make test64`).
