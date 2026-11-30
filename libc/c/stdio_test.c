@@ -60,6 +60,8 @@ int taaj_fprintf(taaj_FILE *stream, const char *format, ...);
 void taaj_perror(const char *doing);
 int taaj_fseek(taaj_FILE *stream, long offset, int whence);
 long taaj_ftell(taaj_FILE *stream);
+int taaj_fseeko(taaj_FILE *stream, long offset, int whence);
+long taaj_ftello(taaj_FILE *stream);
 void taaj_rewind(taaj_FILE *stream);
 int taaj_feof(taaj_FILE *stream);
 int taaj_ferror(taaj_FILE *stream);
@@ -452,6 +454,27 @@ int main(void)
         CHECK(taaj_fgetc(file) == EOF && reads == 0, "at the end, it does not ask again");
         taaj_clearerr(file);
         CHECK(!taaj_feof(file) && taaj_fgetc(file) == EOF && reads == 1, "until clearerr");
+        taaj_fclose(file);
+    }
+
+    /* Appending: what is waiting goes to the end, and ftell says so
+     * before and after it is written (libc-test's
+     * regression/ftello-unflushed-append, J40). */
+    {
+        taaj_FILE *file = taaj_fopen("thousand", "a");
+        CHECK(taaj_fputs("xyz", file) >= 0 && taaj_ftell(file) == 1003, "appending: ftell counts from the end");
+        CHECK(taaj_fflush(file) == 0 && taaj_ftell(file) == 1003, "and after it is written");
+        taaj_fclose(file);
+        CHECK(size_of("thousand") == 1003, "the file grew by what was appended");
+        truncate("thousand", 1000);
+    }
+
+    /* fseeko and ftello (J40): fseek and ftell with an off_t. */
+    {
+        taaj_FILE *file = taaj_fopen("thousand", "r");
+        CHECK(taaj_fseeko(file, 500, SEEK_SET) == 0 && taaj_ftello(file) == 500, "fseeko to 500, and ftello says so");
+        CHECK(taaj_fgetc(file) == pattern[500], "the byte there");
+        CHECK(taaj_fseeko(file, -1, SEEK_END) == 0 && taaj_fgetc(file) == pattern[999], "fseeko from the end");
         taaj_fclose(file);
     }
 

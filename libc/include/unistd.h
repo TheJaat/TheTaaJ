@@ -132,6 +132,22 @@ int getentropy(void *buffer, size_t length);
 /* The least room for a program's arguments POSIX lets a system give. */
 #define _POSIX_ARG_MAX 4096
 long sysconf(int name);
+
+/* A file system's limits (J40): the same on every one TheTaaJ has -
+ * limits.h's PATH_MAX and NAME_MAX, one name a file (no links), names
+ * too long refused (NO_TRUNC). -1 with EINVAL for anything else. The
+ * numbers are Linux's. */
+#define _PC_LINK_MAX 0
+#define _PC_MAX_CANON 1
+#define _PC_MAX_INPUT 2
+#define _PC_NAME_MAX 3
+#define _PC_PATH_MAX 4
+#define _PC_PIPE_BUF 5
+#define _PC_CHOWN_RESTRICTED 6
+#define _PC_NO_TRUNC 7
+#define _PC_VDISABLE 8
+long pathconf(const char *path, int name);
+long fpathconf(int fd, int name);
 int getpagesize(void);
 
 /* SIGALRM in `seconds` (to the tick, 10 ms), in place of any alarm set

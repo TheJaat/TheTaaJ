@@ -1243,6 +1243,9 @@ FORMAT_RENAMED = -Dvsnprintf=taaj_vsnprintf -Dsnprintf=taaj_snprintf -Dvsprintf=
 # calls to malloc, fprintf and the rest go to the host's).
 UNIX_NAMES = __errno_location basename dirname getopt optarg optind opterr optopt environ getenv setenv unsetenv putenv \
              fnmatch glob globfree popen pclose errno
+# wide.c's functions, renamed for the host (wide_test.c).
+WIDE_RENAMED = $(foreach f,swprintf vswprintf fwprintf vfwprintf wprintf vwprintf wcscoll wcsxfrm wcstol wcstoul wcstoll \
+                 wcstoull wcstod wcstof wcstold fgetwc getwc getwchar fputwc putwc putwchar ungetwc fgetws fputws fwide,-D$(f)=taaj_$(f))
 libc-test:
 	@mkdir -p $(LIBC_DIR)/target
 	rustc --edition 2021 --test $(LIBC_DIR)/src/string.rs -o $(LIBC_DIR)/target/string-test
@@ -1289,6 +1292,12 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/ctype.o $(LIBC_DIR)/target/host/stdlib.o \
 	    $(LIBC_DIR)/target/host/stdlib_test.o -o $(LIBC_DIR)/target/host/stdlib-test
 	$(LIBC_DIR)/target/host/stdlib-test
+	@# J40: the wide printf family against the host's, in its UTF-8 locale.
+	clang $(HOST_CFLAGS) -D_POSIX_C_SOURCE=200809L $(WIDE_RENAMED) -c $(LIBC_DIR)/c/wide.c -o $(LIBC_DIR)/target/host/wide.o
+	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/wide_test.c -o $(LIBC_DIR)/target/host/wide_test.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/wide.o $(LIBC_DIR)/target/host/wide_test.o \
+	    -o $(LIBC_DIR)/target/host/wide-test
+	$(LIBC_DIR)/target/host/wide-test
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
 	    -c $(LIBC_DIR)/c/unix.c -o $(LIBC_DIR)/target/host/unix.o
 	objcopy $(foreach name,$(UNIX_NAMES),--redefine-sym $(name)=taaj_$(name)) $(LIBC_DIR)/target/host/unix.o
@@ -2057,7 +2066,7 @@ LIBMAKE64_LOG   = $(BUILD_DIR)/libmake64.log
 LIBMAKE_A64_LOG = $(BUILD_DIR)/aarch64/libmake.log
 libmake64-test: iso64 user64 tcc64 pdpmake64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/libc-make-test.sh x86_64 $(ISO64_IMG) $(LIBMAKE64_LOG).disk $(LIBMAKE64_LOG) $(TCC_X86_DIR) $(LIBC_A) $(C_BIN)/make
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(USER_BIN)/append CP=$(USER_BIN)/cp MV=$(USER_BIN)/mv SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/libc-make-test.sh x86_64 $(ISO64_IMG) $(LIBMAKE64_LOG).disk $(LIBMAKE64_LOG) $(TCC_X86_DIR) $(LIBC_A) $(C_BIN)/make
 	@echo "libmake64-test passed"
 else
 	@echo "FAIL: make needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -2066,7 +2075,7 @@ endif
 aarch64-libmake-test: kernel-aarch64 user-aarch64 tcc-aarch64 pdpmake-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(A64_USER_BIN)/append SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/libc-make-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBMAKE_A64_LOG).disk $(LIBMAKE_A64_LOG) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a $(C_A64_BIN)/make
+	@TFSTOOL=$(TFSTOOL_RS) APPEND=$(A64_USER_BIN)/append CP=$(A64_USER_BIN)/cp MV=$(A64_USER_BIN)/mv SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/libc-make-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LIBMAKE_A64_LOG).disk $(LIBMAKE_A64_LOG) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a $(C_A64_BIN)/make
 	@echo "aarch64-libmake-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 libc make boot is not run"
@@ -2480,7 +2489,7 @@ endif
 # libc/programs/name.cpp); it is then build/cxx/x86_64/bin/name.
 CXX_X86_DIR   = $(BUILD_DIR)/cxx/x86_64
 CXX_A64_DIR   = $(BUILD_DIR)/cxx/aarch64
-CXX_PROGRAMS  = cxxhello cxxlib
+CXX_PROGRAMS  = cxxhello cxxlib cxxfs
 CXX64_LOG     = $(BUILD_DIR)/cxx64.log
 CXX_A64_LOG   = $(BUILD_DIR)/aarch64/cxx.log
 CXX_SOURCES  := $(shell find ports/llvm/libcxx ports/llvm/libcxxabi ports/llvm/libunwind $(LIBC_DIR)/include -type f 2>/dev/null) \
