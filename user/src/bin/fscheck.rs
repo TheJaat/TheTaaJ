@@ -161,22 +161,25 @@ fn main() -> i64 {
         Ok((unread, silent)) => {
             let deaf = Files::with_patience(silent, 10);
             // Not sooner than its patience: at least 10 ticks, strictly.
-            // And not never: within a second, ten times its patience. A
-            // tighter bound (13 ticks, measured up to three times, entry
-            // 105) still failed emulated on a busy host, three slow tries
-            // in a row; what this checks is that the client gives up, and
-            // a second is far from "never" (journal entry 116).
+            // And not never: within ten seconds. A tighter bound (13
+            // ticks, entry 105) failed emulated on a busy host; then a
+            // second (entry 116) did too, under `make test64`'s load
+            // (entries 213, 220, 227): ticks are the clock's, and count
+            // on while the host keeps this CPU from running at all. What
+            // this checks is that the client gives up, and ten seconds -
+            // the patience every client has (ANSWER_WAIT) - is far from
+            // "never" (K?-fscheck-under-load, journal entry NNN).
             let start = taaj::ticks();
             let answer = deaf.list("", |_, _, _| {});
             let waited = taaj::ticks() - start;
             let _ = taaj::close(silent);
             let _ = taaj::close(unread);
             check!(answer == Err(FileError::Unreachable(Error::TimedOut)), "a silent service: timed out");
-            if !(10..=100).contains(&waited) {
+            if !(10..=1000).contains(&waited) {
                 println!("[fscheck] a silent service: gave up after {waited} ticks");
             }
             check!(waited >= 10, "a silent service: gave up before 10 ticks");
-            check!(waited <= 100, "a silent service: gave up after over a second");
+            check!(waited <= 1000, "a silent service: gave up after over ten seconds");
         }
         Err(_) => check!(false, "a channel for the silent service"),
     }
@@ -205,8 +208,13 @@ fn main() -> i64 {
 
     // 9. A stall: answered at once, then the service is silent - a
     //    client without the patience gives up, one with it is served.
+    //    A second's stall against a patience of 5 ticks: with 20 ticks,
+    //    a client the busy host kept from running for 15 ticks between
+    //    the two requests found the stall over, and was answered
+    //    (K?-fscheck-under-load, journal entry NNN). A second is well
+    //    inside init's watchdog (4 s), which would replace a silent fs.
     let hasty = Files::with_patience(requests, 5);
-    check!(files.stall(20) == Ok(()), "the stall itself is answered");
+    check!(files.stall(100) == Ok(()), "the stall itself is answered");
     check!(hasty.size("guarded") == Err(FileError::Unreachable(Error::TimedOut)), "silent while stalled");
     check!(files.size("guarded") == Ok(3000), "and back afterwards");
     check!(files.stall(1_000_000) == refused(Status::BadRequest), "a stall has a limit");
