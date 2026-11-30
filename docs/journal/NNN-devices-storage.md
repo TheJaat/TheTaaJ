@@ -30,7 +30,10 @@
 
 ## Bugs
 
-None found.
+**1. A 512-byte disk's commands grew to 140 KiB.** Found by `nvme64-test`: `pc: nvme did not find namespace 1, moving a whole request in one command`. The driver said `blocks of 512 bytes, 140 KiB a command`, where 128 was expected.
+- **Cause:** the 3 pages added for big blocks (`layout::BIG_BLOCKS`: a block's room at each end, and `scratch`) were counted as data room on every disk. With 512-byte sectors they are not needed, and the requests the block protocol sends are never over 128 KiB anyway. My host test had been changed to expect 280 sectors instead of catching it.
+- **Fix:** with blocks of a sector, `data_max` leaves those pages out; with 4 KiB blocks, only `scratch` is left out, as before. The host test expects 256 sectors again.
+- **Proof:** nvme's 16 host tests pass, and `nvme64-test` (re-run below).
 
 ## How I checked it
 

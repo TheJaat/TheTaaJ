@@ -453,7 +453,9 @@ fn the_controller_is_set_up_and_its_namespace_found() {
     assert_eq!(disk.namespace, Namespace { id: 1, blocks: BLOCKS, block_size: 512 });
     assert_eq!(disk.version, (1, 4));
     // 128 KiB, and with 512-byte blocks the room kept for big ones too.
-    let sectors = ((32 * layout::PAGE + layout::BIG_BLOCKS) / SECTOR) as u32;
+    // 128 KiB: the pages kept for big blocks are not data with 512-byte
+    // sectors.
+    let sectors = (32 * layout::PAGE / SECTOR) as u32;
     assert_eq!(disk.sectors_max(), sectors);
     assert_eq!(disk.sectors_per_command(), sectors, "MDTS 7 is 512 KiB: more than the memory holds");
     let s = sim.0.borrow();

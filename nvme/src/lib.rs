@@ -524,6 +524,11 @@ impl<B: Bus> Disk<B> {
         disk.per_block = (block / SECTOR) as u32;
         if block > SECTOR {
             disk.data_max -= layout::PAGE; // the last page: `scratch`
+        } else {
+            // Sectors are blocks: the room kept for big blocks' edges and
+            // `scratch` is not data. (Counted as data, a request could be
+            // 140 KiB and the driver said so - `nvme64-test` caught it.)
+            disk.data_max -= layout::BIG_BLOCKS;
         }
         let limit = match disk.controller.transfer_max {
             Some(power) if power < 20 => (layout::PAGE << power) / block,
