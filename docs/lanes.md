@@ -98,9 +98,6 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 
 | Item | Wave | Note |
 |---|---|---|
-| K85 | 1 | No kernel panic for want of memory |
-| K103 | 1 | Kernel objects counted against their creator (Era 18's milestone; with K85) |
-| K86 | 1 | The memory-pressure signal |
 | J58 | 1 | Sealed memory objects: J29 and `taajfs`' J79 wait for it |
 | J29 | 2 | Programs loaded page by page (Era 9's; after J58) |
 | K90 | 2 | A buddy allocator |

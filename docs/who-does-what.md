@@ -119,7 +119,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | E: LLVM 23 - **paused**: a work-in-progress commit on `llvm-23` in TheTaaJ and TheKernel, to be finished later (what is left is in its commit message) | `llvm-23` |
-| TheJat-VM is unavailable (2026-11-28): its lanes run from TheJat-WSL. All it had queued is merged (the nights of 2026-11-28 and 29). TheJat-WSL/taajfs: J71, group commits, on `j71-group-commits` (quick checks passed; test64 at night) | `j71-group-commits` |
+| TheJat-VM is unavailable (2026-11-28): its lanes run from TheJat-WSL. All it had queued is merged (the nights of 2026-11-28 and 29). From 2026-11-30 TheJat-WSL/ci builds several items of one lane per branch: `memory-1` (K85, K103, K86) done, by hand; its night test when the user says | `memory-1` |
 
 ### Now: MaK-WSL
 
