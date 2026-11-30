@@ -61,7 +61,10 @@ httpd: 10.0.2.2 "GET /big.bin" 200 984126 bytes
 - **After:**
   - `make kill64-test` three times: passed 3 of 3, starting with `2085 of 4096 blocks free`, and no "file system is full" in its log.
   - `make http64-test aarch64-http-test`: both passed, starting with 2085 and 2133 of 4096 blocks free, and no "file system is full".
-- `make test64`: (see below).
+- `make test64`: everything passed but three parts. None of them uses the three disks this changes, and all three passed when run again alone (`make aarch64-conformance-test aarch64-gui-test gdb64-test`, 564 s). This time the logs were read for their causes:
+  - **`aarch64-conformance-test`:** "ctrun did not finish". On the emulated AArch64, libc-test's out-of-memory programs (`regression_malloc-oom`, `regression_pthread_create-oom`, `regression_setenv-oom`...) each ran until killed at their own timeout, and the whole run ran out of time (1058 s). There is no "file system is full" in its log. It is a slow part made slower while the other parts of the run were busy.
+  - **`aarch64-gui-test`:** "zoom 2 did not show every desktop pixel as a 2x2 square". Four pixels in a single row of the panel break the rule (row 16, x 306 to 674), and the row under it is the same. This is a picture taken while the display was copying the zoomed screen: in zoom, every change on the screen makes the display copy the whole screen again (`present_zoomed`), and on the emulated AArch64 that copy is slow enough for QEMU's `screendump` to catch it half done. The race has been there since the check went in (entry 229); it is fixed on its own branch, not here.
+  - **`gdb64-test`:** "gdb did not read the stopped kernel's rip". gdb, on the host, could not reach QEMU's second serial port: `could not connect: Connection timed out`. The kernel was waiting for it (`[gdb] waiting for gdb on COM2`). This is the host's connection to QEMU, not the kernel.
 
 ## What is still missing
 
