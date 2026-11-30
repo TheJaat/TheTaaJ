@@ -38,7 +38,12 @@ K76 is the `devices` lane's one first-wave item: a device manager, a table of dr
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (KVM for the PC boots):
+
+- **The full `make test64`:** every part passed but one, `gdb64-test` ("gdb did not read the stopped kernel's rip").
+- **`gdb64-test` run again by itself:** passed (11 s). This branch does not touch the debugger or COM2.
+- **Its cause, as far as can be told:** the failing log was overwritten by the passing run. Entry 241 saw the same message in a full run and read its logs: gdb, on the host, timed out connecting to QEMU's second serial port while the kernel waited for it. A host-side race under load, not this branch's.
+- **Not yet traced:** that race has not been looked into further.
 
 ## What is still missing
 
