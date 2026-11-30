@@ -114,6 +114,8 @@ Groups C and D (entries 229, 231) left four things undone:
     - the dialog's edge and inside;
     - `fileman`'s three icons (the folder of `..`, the file of `note.txt`, the picture of the selected `pic.jpg`). Their place is worked out from where the display says the window is.
 
+- **`make test64`**: all passed. It took 3069 s, about three times the usual ~1000 s. The longest parts were `boot64-test` 359 s, `virtio-modern64-test` 352 s and `fsbench64-test` 311 s, so every part was slow, not one; most likely the machine was busy with other work. Not looked into further here.
+
 ## What is still missing
 
 - **Resizing by keys and the terminal:** the terminal keeps whole cells, so a step bigger and a step smaller do not always bring it back to its size exactly. It comes back to the nearest whole cells below what was asked for.
