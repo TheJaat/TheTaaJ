@@ -45,7 +45,14 @@ K97, K99 and K100 replace that with three things:
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (in TheTaaJ-night's built tree; KVM):
+
+| Test | Result |
+|---|---|
+| `kernel64-test` | passed, with `policy`'s 6 host tests: budgets, the classes' order, EEVDF's weights, a late joiner, the wait bound, groups |
+| `boot64-test` (with `smp64-test`) | passed: the kernel builds and boots with the module (nothing calls it yet) |
+
+A full `make test64` has not been run on this branch.
 
 ## What is still missing
 
