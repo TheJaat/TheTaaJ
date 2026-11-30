@@ -59,6 +59,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hda"
+version = "0.1.0"
+
+[[package]]
 name = "heap"
 version = "0.1.0"
 
@@ -124,6 +128,7 @@ dependencies = [
  "fileserver",
  "gfx",
  "gui",
+ "hda",
  "heap",
  "image",
  "input",

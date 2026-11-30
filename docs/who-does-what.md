@@ -126,6 +126,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | MaK-WSL/sched: K194, wake-ups without the directory lock, on `k194-wake-lockless`; then K195, K192 | `k194-wake-lockless` |
+| MaK-WSL/devices, overnight 2026-11-30 (built on MaK-WSL/sched's session, not merged): K47, sound out - the `hda` crate, the `audio` driver, `beep` | `devices-audio` |
 | MaK-WSL/desktop: K117, text for every language, merged (entry 243; the day's list, groups A-E: entries 227-229, 231, 235); next not chosen | |
 
 ### Now: TheJat-WSL

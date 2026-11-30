@@ -584,6 +584,11 @@ pub struct Player<B: Bus> {
     pub path: Path,
     dma: Dma,
     ring: Ring,
+    /// Where the last byte fed ends, in the ring's count: what is
+    /// written past it is silence `poll` added, which need not be
+    /// waited for. (`ring.written` alone never stops growing once
+    /// the stream runs, so it cannot say when the sound has ended.)
+    fed: u64,
     running: bool,
 }
 
@@ -606,7 +611,7 @@ impl<B: Bus> Player<B> {
             let entry = bdl_entry(dma.physical + (RING + n * PAGE) as u64, PAGE as u32);
             dma.write_words(16 * n, &entry);
         }
-        Ok(Player { controller, path, dma, ring: Ring::new((buffers * PAGE) as u32), running: false })
+        Ok(Player { controller, path, dma, ring: Ring::new((buffers * PAGE) as u32), fed: 0, running: false })
     }
 
     /// Ready to play `format`: the ring silent, the stream set up and
@@ -617,6 +622,7 @@ impl<B: Bus> Player<B> {
         let size = self.ring.size;
         self.dma.zero(RING, size as usize);
         self.ring = Ring::new(size);
+        self.fed = 0;
         self.controller.open(&self.path, TAG, format)?;
         let buffers = (size as usize / PAGE) as u16;
         self.controller.stream_setup(TAG, self.dma.physical, buffers, size, format)
@@ -632,6 +638,9 @@ impl<B: Bus> Player<B> {
             self.dma.write_bytes(RING + at, &samples[done..done + piece]);
             self.ring.written += piece as u64;
             done += piece;
+        }
+        if n > 0 {
+            self.fed = self.ring.written;
         }
         n
     }
@@ -665,9 +674,15 @@ impl<B: Bus> Player<B> {
         Ok(())
     }
 
-    /// Bytes fed and not yet played.
+    /// Bytes fed and not yet played (the silence after them is not
+    /// counted).
     pub fn pending(&self) -> u64 {
-        self.ring.written.saturating_sub(self.ring.played)
+        self.fed.saturating_sub(self.ring.played)
+    }
+
+    /// Whether the stream is running.
+    pub fn running(&self) -> bool {
+        self.running
     }
 
     pub fn ring(&self) -> Ring {

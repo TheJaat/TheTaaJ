@@ -386,15 +386,19 @@ fn what_is_fed_is_played_in_order_then_silence() {
     let sound: Vec<u8> = (0..100_000u32).map(|i| (i * 7 + i / 300) as u8).collect();
     let mut fed = 0;
     let mut ticks = 0;
-    while fed < sound.len() || p.pending() > 0 && !p.ring().drained() {
+    while fed < sound.len() || p.pending() > 0 {
         fed += p.feed(&sound[fed..]);
         p.poll().unwrap();
         p.controller.bus().pause();
         ticks += 1;
         assert!(ticks < 1000, "it never finished");
-        if fed == sound.len() && p.ring().played >= sound.len() as u64 {
-            break;
-        }
+    }
+    assert!(p.ring().played >= sound.len() as u64, "nothing pending means all of it played");
+    // The silence after it is not waited for: pending stays 0.
+    for _ in 0..20 {
+        p.poll().unwrap();
+        p.controller.bus().pause();
+        assert_eq!(p.pending(), 0);
     }
     let played = sim.0.borrow().played.clone();
     assert!(played.len() >= sound.len());

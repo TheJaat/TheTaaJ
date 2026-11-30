@@ -246,7 +246,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K83 | 3 | Device power states |
 | K158 | 3 | Suspend and resume (is K18) |
 | K18 | 3 | Suspend to RAM |
-| K47 | 3 | HD Audio and an audio service (Era 10) |
+| K47 | 3 | HD Audio and an audio service (Era 10): the driver on branch `devices-audio` |
 | K48 | 3 | WAV playback and a microphone (Era 10) |
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control

@@ -566,6 +566,8 @@ endef
 # The desktop's programs (K126: notify), on a line of their own: the
 # list above is shared with the libc lane's tools (J47, J48).
 DISK_PROGRAMS += notify calc settings view fileman
+# The sound card's test tone (K47).
+DISK_PROGRAMS += beep
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -939,6 +941,17 @@ endif
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/nvme-test.sh $(ISO64_IMG) $(NVME64_LOG).disk $(NVME64_LOG)
 	@echo "nvme64-test passed"
 
+# The sound card (K47): a PC with QEMU's Intel HD Audio controller and
+# output codec, recording to a WAV file; `beep` plays two tones through
+# the `audio` driver, and the recording is measured on the host
+# (scripts/audio-test.sh, scripts/wav-tones.py).
+AUDIO64_LOG = $(BUILD_DIR)/audio64.log
+.PHONY: audio64-test
+audio64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(AUDIO64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/audio-test.sh $(ISO64_IMG) $(AUDIO64_LOG).disk $(AUDIO64_LOG)
+	@echo "audio64-test passed"
+
 # Each disk driver killed in the middle of its I/O (K82, Era 15's
 # measure): four PCs at once - virtio, SATA, NVMe and USB disks - each
 # driver made to die mid-write three times; every write acknowledged
@@ -1195,6 +1208,7 @@ kernel64-test:
 	cd nvme && cargo test
 	cd acpi && cargo test
 	cd e1000 && cargo test
+	cd hda && cargo test
 	cd usb && cargo test
 	cd net && cargo test
 	cd syslog && cargo test
@@ -2715,6 +2729,7 @@ TEST64_PARTS = \
 	boot64-uefi-test \
 	ahci64-test \
 	nvme64-test \
+	audio64-test \
 	kill64-test \
 	power64-test \
 	log64-test \

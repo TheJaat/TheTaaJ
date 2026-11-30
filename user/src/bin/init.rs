@@ -132,6 +132,7 @@ enum DiskOrCard {
     Card,
     Usb,
     Gpu,
+    Audio,
 }
 
 /// How many pages of DMA memory each driver's device gets (K75: the
@@ -161,6 +162,10 @@ const DRIVER_DMA_PAGES: &[(&str, u64)] = &[
     // The screen's pixels, then the control queue and a command page
     // (user/src/bin/gpu.rs): all a device may have, 2 MiB - 800x600.
     ("gpu", abi::device::DMA_PAGES_MAX),
+    // The sound card (K47): the buffer descriptor list (a page), then a
+    // ring of 16 pages - 64 KiB, a third of a second at 44.1 kHz stereo
+    // (hda/src/lib.rs, `Player`).
+    ("audio", 1 + 16),
 ];
 
 /// DMA memory for the device a handle names, as much as `driver` gets:
@@ -343,6 +348,26 @@ fn start(launcher: Handle, name: &str, grants: &[&Grant], argument: u64) -> Resu
     })
 }
 
+/// Starts the sound card's driver (K47) on its device: its description
+/// first, then the driver, which serves `requests` from then on.
+fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+    let Ok((info_tx, info_rx)) = taaj::channel_create() else { return };
+    let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+    let grants = [
+        Grant { handle: device, rights: 0 },
+        Grant { handle: dma, rights: READ | WRITE },
+        Grant { handle: info_rx, rights: RECEIVE },
+        Grant { handle: requests, rights: RECEIVE },
+    ];
+    if start(launcher, "audio", &grants.iter().collect::<alloc::vec::Vec<_>>(), 0).is_err() {
+        println!("[init] the sound card's driver would not start");
+    }
+    // The driver has its copies; init's are not needed.
+    for handle in [info_tx, info_rx, requests] {
+        let _ = taaj::close(handle);
+    }
+}
+
 /// Starts the GPU's driver (K123) on its device, and waits for the
 /// screen it makes: its description, its memory, and the channel the
 /// display's flushes go to. None if it made none - then there is no
@@ -432,6 +457,8 @@ fn main() -> i64 {
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // An HD Audio controller (K47): the first one.
+    let mut audio_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
@@ -473,6 +500,8 @@ fn main() -> i64 {
                 Some(("usb", DiskOrCard::Usb))
             } else if is_virtio && info.device_id == virtio::modern::PCI_DEVICE_GPU && gpu_device.is_none() {
                 Some(("gpu", DiskOrCard::Gpu))
+            } else if (info.class, info.subclass) == (hda::CLASS, hda::SUBCLASS) && audio_device.is_none() {
+                Some(("audio", DiskOrCard::Audio))
             } else {
                 None
             };
@@ -487,6 +516,7 @@ fn main() -> i64 {
                             DiskOrCard::Card => card = Some((Device::Pci(info), kept, 2)),
                             DiskOrCard::Usb => usb_controller = Some((info, kept, 2)),
                             DiskOrCard::Gpu => gpu_device = Some((info, kept, 2)),
+                            DiskOrCard::Audio => audio_device = Some((info, kept, 2)),
                         }
                         used = true;
                     }
@@ -558,6 +588,18 @@ fn main() -> i64 {
             framebuffer = Some(fb);
             fb_memory = memory;
             gpu_flushes = flushes;
+        }
+    }
+    // The sound card's driver (K47): started once, here, and not
+    // watched - like the GPU's, a driver nothing else waits on. Its
+    // requests come on `audio_in`; programs reach it by the name
+    // "audio". No card: the channel is closed, and a program asking is
+    // told at once.
+    let Ok((audio_in, audio_out)) = taaj::channel_create() else { return 2 };
+    match audio_device {
+        Some((info, [device, dma, _], _)) => start_audio(launcher, &info, device, dma, audio_in),
+        None => {
+            let _ = taaj::close(audio_in);
         }
     }
     // The terminal: a serial port - keyboard and screen in one, driven
@@ -761,6 +803,7 @@ fn main() -> i64 {
         Grant { handle: wm_reports_rx, rights: RECEIVE },     // 63: reports, for the window manager
         Grant { handle: wm_decisions_tx, rights: SEND },      // 64: decisions, from the window manager
         Grant { handle: wm_decisions_rx, rights: RECEIVE },   // 65: decisions, for the display
+        Grant { handle: audio_out, rights: SEND },            // 66: requests, to the sound card's driver (K47)
     ];
     // Only the shell's screen and the files (the disk's, /tmp's, /dev's
     // and /proc's) can be copied and passed on.
@@ -806,7 +849,7 @@ fn main() -> i64 {
     // services: a name, and which grant it means - the handle, and the
     // rights a client's copy gets. (The shell's old startup handles,
     // now asked for by name; and the disk, for fs.)
-    let registered: [(&str, usize); 17] = [
+    let registered: [(&str, usize); 18] = [
         // The keys come from the drivers straight to the shell where the
         // terminal is a serial port; from the window server where it is
         // a window.
@@ -827,6 +870,7 @@ fn main() -> i64 {
         ("windows", 43),
         ("trace", 58),
         ("trace.symbols", 59),
+        ("audio", 66),
     ];
     // And the namespaces: whose, the receiving end of its channel, and
     // the names that exist on it. This table is the system's policy,
@@ -834,7 +878,7 @@ fn main() -> i64 {
     let namespaces: [(&str, Handle, &[&str]); 3] = [
         // (The shell has the network card itself only for the program
         // that tests its driver. Everything else uses "net".)
-        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols"]),
+        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols", "audio"]),
         ("fs", fs_names_rx, &["disk"]),
         ("net", net_names_rx, &["nic"]),
     ];
