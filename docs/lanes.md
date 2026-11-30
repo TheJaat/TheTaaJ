@@ -226,8 +226,8 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
 | K10 | 2 | A queue per disk; `taajfs`' J78 waits for it |
-| K8 | 2 | NVMe |
-| K9 | 2 | AHCI |
+| K8 | 2 | NVMe: shutdown and 4K blocks on branch `devices-storage` |
+| K9 | 2 | AHCI: STANDBY IMMEDIATE on branch `devices-storage` |
 | K2 | 2 | USB hubs (with K78) |
 | K78 | 2 | USB as a bus |
 | K5 | 2 | Intel I219 |

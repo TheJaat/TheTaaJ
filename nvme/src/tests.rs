@@ -128,6 +128,8 @@ struct State {
     interrupts: u32,
     /// How many times CC.EN went from 0 to 1.
     enables: u32,
+    /// How many times CC.SHN asked for a normal shutdown (K8).
+    shutdowns: u32,
 }
 
 #[derive(Clone)]
@@ -365,6 +367,13 @@ impl Bus for Sim {
                     s.cqs = [None; 4];
                     s.csts = 0;
                 }
+                // A shutdown asked of a controller that is on: done at
+                // once (CSTS.SHST 10). The queues stay; the next command
+                // would be refused until it is reset (not simulated).
+                if enable && value & reg::CC_SHUTDOWN == reg::CC_SHUTDOWN_NORMAL && s.cc & reg::CC_SHUTDOWN == 0 {
+                    s.csts |= reg::CSTS_SHUTDOWN_DONE;
+                    s.shutdowns += 1;
+                }
                 s.cc = value;
             }
             _ if register >= reg::DOORBELLS => {
@@ -443,8 +452,10 @@ fn the_controller_is_set_up_and_its_namespace_found() {
     assert_eq!(disk.controller.model(), "QEMU NVMe Ctrl");
     assert_eq!(disk.namespace, Namespace { id: 1, blocks: BLOCKS, block_size: 512 });
     assert_eq!(disk.version, (1, 4));
-    assert_eq!(disk.sectors_max(), 256);
-    assert_eq!(disk.sectors_per_command(), 256, "MDTS 7 is 512 KiB: more than the memory holds");
+    // 128 KiB, and with 512-byte blocks the room kept for big ones too.
+    let sectors = ((32 * layout::PAGE + layout::BIG_BLOCKS) / SECTOR) as u32;
+    assert_eq!(disk.sectors_max(), sectors);
+    assert_eq!(disk.sectors_per_command(), sectors, "MDTS 7 is 512 KiB: more than the memory holds");
     let s = sim.0.borrow();
     assert_eq!((s.asq, s.acq), (PHYSICAL, PHYSICAL + 0x1000));
     assert_eq!(s.aqa, 15 << 16 | 15);
@@ -608,8 +619,8 @@ fn the_first_active_namespace_is_used() {
 #[test]
 fn what_cannot_be_driven_is_refused() {
     let sim = machine();
-    sim.0.borrow_mut().block_shift = 12;
-    assert_eq!(start(&sim, true).err(), Some("the namespace's blocks are not 512 bytes"));
+    sim.0.borrow_mut().block_shift = 13;
+    assert_eq!(start(&sim, true).err(), Some("the namespace's blocks are bigger than 4 KiB"));
     let sim = machine();
     sim.0.borrow_mut().cap &= !(1 << 37);
     assert_eq!(start(&sim, true).err(), Some("the controller does not speak the NVM command set"));
@@ -671,4 +682,74 @@ fn identify_answers_are_read() {
     assert!(identify_namespace(5, &ns).is_err());
     assert_eq!(identify_namespace(5, &[0; 4096]), Err("the namespace has no blocks"));
     assert_eq!(first_namespace(&[0; 4096]), None);
+}
+
+/// K8: a namespace of 4 KiB blocks, served as 512-byte sectors. Reads
+/// and writes that start and end inside blocks change exactly the
+/// sectors asked for, and nothing around them: the disk is compared
+/// with a copy changed the same way, after each of many requests.
+#[test]
+fn a_namespace_of_4k_blocks_is_served_in_sectors() {
+    let sim = machine();
+    sim.0.borrow_mut().block_shift = 12;
+    let mut disk = start(&sim, true).unwrap();
+    assert_eq!(disk.namespace.block_size, 4096);
+    assert_eq!(disk.sectors(), BLOCKS);
+    assert!(disk.sectors_max() >= 256, "a request of the protocol's most must fit: {}", disk.sectors_max());
+    let mut model = sim.0.borrow().disk.clone();
+    let mut seed = 7u64;
+    let mut next = |below: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % below
+    };
+    for round in 0..200u32 {
+        let count = 1 + next(u64::from(disk.sectors_max().min(40))) as u32;
+        let sector = next(BLOCKS - u64::from(count));
+        let length = count as usize * SECTOR;
+        let range = sector as usize * SECTOR..sector as usize * SECTOR + length;
+        if round % 2 == 0 {
+            let bytes: Vec<u8> = (0..length).map(|i| (i as u32 * 7 + round) as u8).collect();
+            data(&mut disk, length).copy_from_slice(&bytes);
+            disk.transfer(true, sector, count).unwrap();
+            model[range].copy_from_slice(&bytes);
+            assert!(sim.0.borrow().disk == model, "round {round}: writing {count} at {sector} changed other sectors");
+        } else {
+            disk.transfer(false, sector, count).unwrap();
+            assert_eq!(data(&mut disk, length), &model[range], "round {round}: reading {count} at {sector}");
+        }
+    }
+    // Every command named whole blocks of 4 KiB.
+    let blocks = (BLOCKS / 8) as u64;
+    assert!(sim.0.borrow().done.iter().all(|&(_, _, lba, n)| lba + u64::from(n) <= blocks));
+    // The most at once, from the middle of a block to the middle of one.
+    let most = disk.sectors_max();
+    let bytes: Vec<u8> = (0..most as usize * SECTOR).map(|i| (i % 251) as u8).collect();
+    data(&mut disk, bytes.len()).copy_from_slice(&bytes);
+    disk.transfer(true, 3, most).unwrap();
+    model[3 * SECTOR..3 * SECTOR + bytes.len()].copy_from_slice(&bytes);
+    assert!(sim.0.borrow().disk == model);
+}
+
+/// K8: before the power goes, a flush and CC.SHN; the controller says
+/// it is done. A request after that starts it again and works.
+#[test]
+fn shutting_down_flushes_tells_the_controller_and_can_be_undone() {
+    let sim = machine();
+    let mut disk = start(&sim, true).unwrap();
+    disk.shut_down().unwrap();
+    {
+        let s = sim.0.borrow();
+        assert_eq!(s.shutdowns, 1);
+        assert_eq!(s.csts & reg::CSTS_SHUTDOWN, reg::CSTS_SHUTDOWN_DONE);
+        assert_eq!(s.done.last().map(|d| d.0), Some(io::FLUSH), "the flush first");
+    }
+    disk.transfer(false, 5, 2).unwrap();
+    assert_eq!(data(&mut disk, 2 * SECTOR), &disk_bytes(&sim, 5, 2)[..]);
+    assert_eq!(sim.0.borrow().enables, 2, "started again after the shutdown");
+    // A controller that never says it is done: an error, after the wait.
+    let sim = machine();
+    let mut disk = start(&sim, true).unwrap();
+    // Already asked, so the simulator does nothing when asked again.
+    sim.0.borrow_mut().cc |= reg::CC_SHUTDOWN_NORMAL;
+    assert_eq!(disk.shut_down(), Err("the controller did not say its shutdown was done"));
 }
