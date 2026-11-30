@@ -193,6 +193,42 @@ impl Heap {
         self.insert(pointer as usize, size)
     }
 
+    /// Takes a free tail off the heap: if the last free block reaches
+    /// `end` (the heap's end), the whole pages of it that are not its
+    /// first page - or all of it, if it starts on a page - stop being the
+    /// heap's, when they are at least `at_least` bytes. Returns the new
+    /// end; what lies between it and `end` is no longer the heap's to
+    /// hand out, so the caller may unmap it (TheTaaJ K85, the kernel's
+    /// heap giving back what it does not use).
+    pub fn release_tail(&mut self, end: usize, page: usize, at_least: usize) -> Option<usize> {
+        // SAFETY: as for `allocate`: the list's blocks are valid FreeBlocks.
+        unsafe {
+            let mut link: *mut *mut FreeBlock = &mut self.head;
+            while !(*link).is_null() && !(**link).next.is_null() {
+                link = &mut (**link).next;
+            }
+            let last = *link;
+            if last.is_null() {
+                return None;
+            }
+            let start = last as usize;
+            if start + (*last).size != end {
+                return None;
+            }
+            let new_end = round_up(start, page);
+            if end <= new_end || end - new_end < at_least {
+                return None;
+            }
+            if new_end == start {
+                *link = ptr::null_mut();
+            } else {
+                (*last).size = new_end - start;
+            }
+            self.total -= end - new_end;
+            Some(new_end)
+        }
+    }
+
     /// Adds `start..start + size` to the free list, in address order,
     /// merging it with any neighbour it touches; the merged block.
     unsafe fn insert(&mut self, start: usize, size: usize) -> (usize, usize) {
@@ -265,6 +301,41 @@ mod tests {
         // SAFETY: `size` bytes, just allocated, used by nothing else.
         unsafe { heap.add_region(memory as usize, size) };
         (heap, memory as usize, Backing(memory, layout))
+    }
+
+    #[test]
+    fn a_free_tail_is_given_back() {
+        const P: usize = 4096;
+        let (mut h, start, _backing) = heap(16 * P);
+        let used = Layout::from_size_align(P, 8).unwrap();
+        let end = start + 16 * P;
+        let a = h.allocate(used).unwrap();
+        // Everything after the first page is free, from a page on: all
+        // 15 pages released.
+        assert_eq!(h.release_tail(end, P, P), Some(start + P));
+        assert_eq!(h.total(), P);
+        // Nothing free is left to give back.
+        assert_eq!(h.release_tail(start + P, P, P), None);
+        // Freed, the heap's one block starts on a page: all of it goes.
+        unsafe { h.deallocate(a, used) };
+        assert_eq!(h.release_tail(start + P, P, P), Some(start));
+        assert_eq!(h.total(), 0);
+        assert_eq!(h.free_blocks(), 0);
+        // Given more, it works as before.
+        unsafe { h.add_region(start, 4 * P) };
+        assert!(h.allocate(Layout::from_size_align(3 * P, 8).unwrap()).is_some());
+        // A block starting inside a page keeps that page (its header).
+        let (mut h, start, _backing) = heap(4 * P);
+        let small = Layout::from_size_align(64, 8).unwrap();
+        let _kept = h.allocate(small).unwrap();
+        assert_eq!(h.release_tail(start + 4 * P, P, P), Some(start + P), "the first page holds what is in use");
+        // A tail that does not reach the end is left alone.
+        let (mut h, start, _backing) = heap(8 * P);
+        let most = Layout::from_size_align(7 * P + 64, 8).unwrap();
+        let first = h.allocate(most).unwrap();
+        assert_eq!(h.release_tail(start + 8 * P, P, P), None, "only a part of a page is free");
+        unsafe { h.deallocate(first, most) };
+        assert_eq!(h.release_tail(start + 8 * P, P, 16 * P), None, "less than asked for");
     }
 
     fn layout(size: usize, align: usize) -> Layout {
