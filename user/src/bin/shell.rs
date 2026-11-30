@@ -159,6 +159,10 @@ const EDIT_PROGRAMS: &[&str] = &["edit", "fileman"];
 /// And these open windows on files they only read: the image viewer
 /// (K121).
 const VIEW_PROGRAMS: &[&str] = &["view"];
+/// The sound card (K47): `beep` reaches only it; `play` (K48) also
+/// reads the file it plays, and may not change any.
+const SOUND_PROGRAMS: &[&str] = &["beep"];
+const PLAY_PROGRAMS: &[&str] = &["play"];
 /// The shell's own commands - the words `run_words` knows, and must be
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
@@ -1808,6 +1812,8 @@ impl Shell {
             Grant::Usual if on_disk(WINDOW_PROGRAMS) => &[("windows", "windows")],
             Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual if on_disk(VIEW_PROGRAMS) => &[("windows", "windows"), ("files", "files.look"), ("tmp", "tmp.look")],
+            Grant::Usual if on_disk(SOUND_PROGRAMS) => &[("audio", "audio")],
+            Grant::Usual if on_disk(PLAY_PROGRAMS) => &[("audio", "audio"), ("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual => &[],
         };
         // The registry makes a channel on which only those names exist,

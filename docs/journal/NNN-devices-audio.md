@@ -59,6 +59,12 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 - **Proof:** the registry's 22 host tests pass (its "too many names" tests use `NAMES_MAX + 1`), and `audio64-test` and `boot64-test` (re-run below).
 - **Not done:** init does not say when the registry refuses something. It should; that would have shown this at once, not as a missing keyboard.
 
+**4. `beep` found no sound card, with the card and its driver running.** Found by `audio64-test`'s second run ("the driver did not start a stream"). The log had `[audio] Intel HD Audio 1.0: codec 0, DAC 2 to pin 3`, then `beep: there is no sound card`.
+- **Cause:** the shell does not hand its own names on. Each disk program gets only the ones its list says (`user/src/bin/shell.rs`, `Grant::Usual`), and `beep` and `play` were on none, so they got no names at all.
+- **Fix:** two lists. `SOUND_PROGRAMS` (`beep`) gets "audio". `PLAY_PROGRAMS` (`play`) gets "audio" and the files to read only, as `cat` has them.
+- **Also:** `boot64-test` checks the shell's names (`EXPECT_NAMES`), which now end in "audio".
+- **Proof:** `audio64-test` and `boot64-test` (the third run, below).
+
 ## How I checked it
 
 CHECKS
