@@ -799,6 +799,13 @@ pub fn signal_send(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNAL_SEND, process, signal, 0)).map(|_| ())
 }
 
+/// A handle that is ready, for `object_wait`, while memory is running
+/// low (K86): a program keeping a cache gives some back. It stays ready
+/// until there is room again.
+pub fn memory_pressure() -> Result<Handle, Error> {
+    abi::decode(syscall(call::MEMORY_PRESSURE, 0, 0, 0))
+}
+
 /// A new memory object of at least `size` bytes, zeroed.
 pub fn memory_create(size: u64) -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_CREATE, size, 0, 0))
