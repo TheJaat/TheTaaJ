@@ -317,6 +317,14 @@ fn player(sim: &Sim) -> Result<Player<Sim>, Failure> {
 }
 
 #[test]
+fn a_format_word_says_its_bytes_a_second() {
+    assert_eq!(bytes_per_second(format(44_100, 2).unwrap()), Some(176_400));
+    assert_eq!(bytes_per_second(format(22_050, 1).unwrap()), Some(44_100));
+    assert_eq!(bytes_per_second(format(96_000, 2).unwrap()), Some(384_000));
+    assert_eq!(bytes_per_second(format(8_000, 1).unwrap()), Some(16_000));
+}
+
+#[test]
 fn formats_are_the_words_the_standard_gives() {
     assert_eq!(format(48_000, 2), Some(0x0011));
     assert_eq!(format(44_100, 2), Some(0x4011));
@@ -411,16 +419,26 @@ fn what_is_fed_is_played_in_order_then_silence() {
 /// sound, and what comes later is played after it, whole.
 #[test]
 fn starved_it_plays_silence_and_then_what_comes() {
-    let sim = machine(qemu_output(), 1 + 4); // 16 KiB: under a tenth of a second
+    // 64 KiB, as the driver has: a quarter of it is 16 KiB of silence,
+    // which the old padding put in front of what came next.
+    let sim = machine(qemu_output(), 1 + 16);
     let mut p = player(&sim).unwrap();
     p.start(format(44_100, 2).unwrap()).unwrap();
     let first = vec![0x11u8; 3000];
     assert_eq!(p.feed(&first), 3000);
+    // Too little to start on its own: nothing plays until it is begun.
+    for _ in 0..3 {
+        p.poll().unwrap();
+        p.controller.bus().pause();
+    }
+    assert!(sim.0.borrow().played.is_empty(), "started with too little in the ring");
+    p.begin();
     for _ in 0..30 {
         p.poll().unwrap();
         p.controller.bus().pause();
     }
     let second = vec![0x22u8; 3000];
+    let fed_at = sim.0.borrow().played.len();
     assert_eq!(p.feed(&second), 3000);
     for _ in 0..30 {
         p.poll().unwrap();
@@ -433,6 +451,11 @@ fn starved_it_plays_silence_and_then_what_comes() {
     assert!(start > 0, "silence between them");
     assert!(gap[start..start + 3000].iter().all(|&b| b == 0x22), "the second sound whole");
     assert!(gap[start + 3000..].iter().all(|&b| b == 0), "then silence, not the ring again");
+    // Once fed, the second sound waits only for the few ticks of silence
+    // kept ahead (SILENCE_TICKS: 3 at 44.1 kHz stereo are 5292 bytes),
+    // not a quarter of the ring.
+    let waited = 3000 + start - fed_at;
+    assert!(waited <= 4 * 1764, "it was heard {waited} bytes after it was fed");
 }
 
 #[test]

@@ -215,6 +215,9 @@ fn main() -> i64 {
                 if failed { audio::DEVICE } else { audio::OK }
             }
             Some((&audio::DRAIN, [])) if started => {
+                // No more is coming: a sound shorter than the start's
+                // threshold (hda::START_TICKS) starts now.
+                player.begin();
                 let deadline = taaj::ticks() + DRAIN_WAIT;
                 while player.pending() > 0 && taaj::ticks() < deadline && player.poll().is_ok() {
                     taaj::sleep(1);

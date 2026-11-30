@@ -16,7 +16,8 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 - `stream_setup`, `stream_run`, `position`: the first output stream, round a buffer descriptor list.
 - `Player`: the ring, a page per buffer.
   - `feed` writes samples as far as there is room, never into what the card is reading.
-  - `poll` keeps a quarter of the ring of silence ahead of the card when the feeding falls behind. Without that, a slow program would hear the ring's old sound again.
+  - `poll` starts the stream once 10 ticks of sound are in the ring (`START_TICKS`), or at once when a drain says no more is coming (`begin`).
+  - When the feeding falls behind, `poll` keeps 3 ticks of silence ahead of the card (`SILENCE_TICKS`). Without that, a slow program would hear the ring's old sound again; with more, what comes next waits behind it.
   - `pending` counts only what was fed, not the silence, so a drain ends.
 - 8 host tests against a simulated controller and codec. The codec is either QEMU's tree or one with a selector and a mixer on the way. The tests cover: the formats; the reset; the paths; a codec that never answers (an error, not a hang); sound fed in pieces coming out whole, in order, at its rate; a starved stream playing silence and then what comes next, never the old ring.
 
@@ -69,6 +70,11 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 - **Cause:** a DRAIN stopped the stream as soon as the controller's position had passed the last byte fed. But the codec still holds what the controller handed it: QEMU's `hda-output` keeps an 8 KiB buffer per stream, and stopping the stream drops it. 8 KiB is 46 ms at 44.1 kHz stereo, which hid it in the beeps, and 186 ms at 22.05 kHz mono.
 - **Fix:** after the last byte is read, the driver keeps the stream running on silence for 8 KiB's worth of the stream's rate, rounded up to ticks, plus one, then stops. A real codec's FIFO is much smaller, so there it is only a short wait.
 - **Proof:** `audio64-test` (the next run, below).
+
+**6. A file's sound was broken by a third of a second of silence.** Found by `audio64-test`'s recording once the ends were right. The file's 250 ms tone came out as `23 ms, 713 Hz`, a gap of about 350 ms, then `227 ms, 734 Hz`. The beeps were whole.
+- **Cause:** two choices of mine together. The stream started on the first piece fed: `play` sends the file as the file service reads it, about a kilobyte at a time, and the first went in before the second was read. Then, on the next tick, the card had less than a quarter of the ring ahead of it, so `poll` padded a quarter ring of silence: 16 KiB, 371 ms at 22.05 kHz mono. The file's next pieces went in behind that. `beep` fills the whole ring at once, so it never showed.
+- **Fix:** the stream starts once 10 ticks of sound are in the ring, or when a drain says nothing more is coming. The silence kept ahead of a starved stream is 3 ticks, not a quarter ring: the driver looks every tick, so 3 are enough to keep the card off old sound.
+- **Proof:** the host test `starved_it_plays_silence_and_then_what_comes` now uses the driver's 64 KiB ring and checks that a sound fed after a starved stretch is heard within 4 ticks. With the old padding put back, it fails ("heard 14620 bytes after it was fed"); with the fix, it passes. A new test, `a_format_word_says_its_bytes_a_second`, checks the rate the ticks are counted from. Then `audio64-test` (the next run, below).
 
 ## How I checked it
 

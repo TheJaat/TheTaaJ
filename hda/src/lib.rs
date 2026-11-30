@@ -590,6 +590,34 @@ pub struct Player<B: Bus> {
     /// the stream runs, so it cannot say when the sound has ended.)
     fed: u64,
     running: bool,
+    /// A tick's worth of the stream's bytes (from its format).
+    per_tick: u32,
+    /// Asked to start whatever is fed so far (`begin`).
+    begun: bool,
+}
+
+/// How many ticks of sound the ring holds before the stream starts on
+/// its own (`poll`): enough that a program feeding at its pace stays
+/// ahead. A drain starts it sooner (`begin`).
+pub const START_TICKS: u32 = 10;
+/// How far ahead of the card silence is kept when the feeding falls
+/// behind, in ticks. The driver looks every tick, so a few are enough;
+/// and what is fed next comes after them, so they are a gap in the
+/// sound - it was a quarter of the ring, 371 ms at 22.05 kHz mono, and
+/// `audio64-test` heard a file's sound broken by it.
+pub const SILENCE_TICKS: u32 = 3;
+
+/// A format word's bytes a second (16-bit samples), and None for a word
+/// `format` would not make.
+pub fn bytes_per_second(format: u16) -> Option<u32> {
+    let base = if format & 1 << 14 != 0 { 44_100 } else { 48_000 };
+    let multiple = u32::from((format >> 11) & 7) + 1;
+    let divisor = u32::from((format >> 8) & 7) + 1;
+    if (format >> 4) & 7 != 1 {
+        return None;
+    }
+    let channels = u32::from(format & 0xF) + 1;
+    Some(base * multiple / divisor * channels * 2)
 }
 
 /// The stream tag the driver uses: any of 1 to 15, the same on both
@@ -611,7 +639,7 @@ impl<B: Bus> Player<B> {
             let entry = bdl_entry(dma.physical + (RING + n * PAGE) as u64, PAGE as u32);
             dma.write_words(16 * n, &entry);
         }
-        Ok(Player { controller, path, dma, ring: Ring::new((buffers * PAGE) as u32), fed: 0, running: false })
+        Ok(Player { controller, path, dma, ring: Ring::new((buffers * PAGE) as u32), fed: 0, running: false, per_tick: 1764, begun: false })
     }
 
     /// Ready to play `format`: the ring silent, the stream set up and
@@ -623,6 +651,9 @@ impl<B: Bus> Player<B> {
         self.dma.zero(RING, size as usize);
         self.ring = Ring::new(size);
         self.fed = 0;
+        self.begun = false;
+        // Whole frames (4 bytes at most), at least one.
+        self.per_tick = (bytes_per_second(format).unwrap_or(176_400) / 100 / 4 * 4).max(4);
         self.controller.open(&self.path, TAG, format)?;
         let buffers = (size as usize / PAGE) as u16;
         self.controller.stream_setup(TAG, self.dma.physical, buffers, size, format)
@@ -650,7 +681,10 @@ impl<B: Bus> Player<B> {
     /// feeding has fallen behind.
     pub fn poll(&mut self) -> Result<(), Failure> {
         if !self.running {
-            if self.ring.written == 0 {
+            // Started once there is enough to stay ahead, or when asked
+            // (a drain: no more is coming).
+            let enough = u64::from((START_TICKS * self.per_tick).min(self.ring.size / 2));
+            if self.ring.written == 0 || (self.ring.written < enough && !self.begun) {
                 return Ok(());
             }
             self.controller.stream_run(true)?;
@@ -658,7 +692,7 @@ impl<B: Bus> Player<B> {
         }
         let position = self.controller.position()?;
         self.ring.advance(position);
-        let floor = self.ring.played + u64::from(self.ring.size / 4);
+        let floor = self.ring.played + u64::from((SILENCE_TICKS * self.per_tick).min(self.ring.size / 4));
         if self.ring.written < floor {
             // Starved: what was written has all been played. Silence
             // from where the controller is, so that what comes next is
@@ -672,6 +706,12 @@ impl<B: Bus> Player<B> {
             }
         }
         Ok(())
+    }
+
+    /// Starts the stream at the next `poll`, however little is fed: no
+    /// more is coming (a drain).
+    pub fn begin(&mut self) {
+        self.begun = true;
     }
 
     /// Bytes fed and not yet played (the silence after them is not
