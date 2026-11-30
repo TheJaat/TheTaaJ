@@ -95,9 +95,6 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 
 | Item | Wave | Note |
 |---|---|---|
-| K90 | 2 | A buddy allocator |
-| K69 | 2 | Per-CPU caches (Era 13; with K90) |
-| K91 | 2 | 2 MiB pages |
 | K93 | 2 | Memory objects over 512 MiB |
 | K87 | 2 | Copy-on-write objects |
 | K92 | 3 | The shared zero page |
@@ -105,6 +102,7 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 | K94 | 3 | Separate kernel tables |
 | K110 | 3 | Speculation mitigations (with K94) |
 | K88 | 3 | The generic pager |
+| K?-heapcache | 3 | Per-CPU caches in the kernel heap (K69's other half; Era 13) |
 | K89 | 3 | Pages given back under pressure |
 | E5 | 3 | Swap to a disk file (with K89) |
 
