@@ -34,6 +34,10 @@ A waker may outlive its thread: a wait queue drops it only when the waiter leave
   - `usb64-test` alone, six times: all passed, 14 `a`s each.
   - Under load (12 busy loops on the host, inside the test lock), alternated four times each: **main failed once**, K194 passed all four. Main's log was overwritten by the next run, so which check failed there is not known.
   - The check depends on the host's timing (QEMU holds the key for a time of the host's), with K194 or without. It is not counted against K194.
+- **`make test64` again, after merging main (J46, entry 245):** all passed but `aarch64-ground-test`. Its second boot panicked in a self-test: "no timer interrupt came within 5 ms of unmasking" (kernel/kernel64/src/arch/aarch64/mod.rs, `selftest_interrupts`).
+  - That self-test runs before `threads::init`, with no thread, wait queue or sleeper yet: none of K194's code can run.
+  - It allows 5 ms of an emulated CPU's time, which a busy host can stretch. The load average was 7 when the run began. Not seen before in the journal.
+  - `make aarch64-ground-test`, three times: all passed.
 
 ## What is still missing
 
