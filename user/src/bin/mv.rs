@@ -1,7 +1,8 @@
-//! mv: moves or renames a file or a directory - a program on the disk,
-//! not part of the shell. `mv FROM TO`.
+//! mv: moves or renames files and directories - a program on the disk,
+//! not part of the shell. `mv FROM... TO`.
 //!
-//! If TO is a directory, FROM goes into it and keeps its name;
+//! If TO is a directory, each FROM goes into it and keeps its name (and
+//! with several, TO must be one);
 //! otherwise TO is its new path. Nothing is copied: the file service
 //! gives the same blocks another name, in one step that happens wholly
 //! or not at all - so a directory moves, with everything in it, as fast
@@ -18,7 +19,9 @@ extern crate alloc;
 #[path = "common/target.rs"]
 mod target;
 
+use fileserver::protocol::Status;
 use taaj::eprintln;
+use taaj::files::Kind;
 
 taaj::program!(main);
 
@@ -28,17 +31,22 @@ fn main() -> i64 {
         eprintln!("mv: started without the file service");
         return 2;
     };
-    // A slice pattern: exactly two arguments, and names for both.
-    let [from, to] = &arguments[..] else {
-        eprintln!("usage: mv FROM TO");
+    let Some((to, sources)) = arguments.split_last().filter(|(_, sources)| !sources.is_empty()) else {
+        eprintln!("usage: mv FROM... TO");
         return 2;
     };
-    let to = target::target(&files, from, to);
-    match files.rename(from, &to) {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("mv: {from} to {to}: {}", error.describe());
-            1
+    // Several: into a directory, each under its own name (J47).
+    if sources.len() > 1 && !matches!(files.stat(to), Ok((Kind::Directory, _))) {
+        eprintln!("mv: {to}: {}", Status::NotDirectory.describe());
+        return 1;
+    }
+    let mut failed = false;
+    for from in sources {
+        let destination = target::target(&files, from, to);
+        if let Err(error) = files.rename(from, &destination) {
+            eprintln!("mv: {from} to {destination}: {}", error.describe());
+            failed = true;
         }
     }
+    i64::from(failed)
 }

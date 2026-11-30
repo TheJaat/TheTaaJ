@@ -1,0 +1,146 @@
+//! watchcheck: change notification, checked through the file service
+//! (TheTaaJ J69) - every kind of event a watch hears, on a directory and
+//! on a file, what it does not hear, and what it hears when it is not
+//! read fast enough.
+//!
+//!   with files watchcheck
+//!
+//! Says `watchcheck: N checks passed`, or the first that did not, and
+//! leaves nothing behind (its directory, /wcheck, is removed).
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use taaj::files::{Event, FileError, Files, Watch};
+use taaj::{eprintln, println};
+
+taaj::program!(main);
+
+/// How long an event may take to come: the change is answered, then
+/// committed, then told - a moment, but on an emulated CPU a slow one.
+const PATIENCE: u64 = 300;
+
+struct Check<'a> {
+    files: &'a Files,
+    passed: usize,
+}
+
+impl Check<'_> {
+    fn ok<T>(&mut self, what: &str, result: Result<T, FileError>) -> Result<T, String> {
+        result.map_err(|e| format!("{what}: {}", e.describe()))
+    }
+
+    /// The next event on `watch` is `want`.
+    fn hears(&mut self, watch: &Watch, want: Event) -> Result<(), String> {
+        match watch.next(PATIENCE) {
+            Some(got) if got == want => {
+                self.passed += 1;
+                Ok(())
+            }
+            Some(got) => Err(format!("heard {got:?}, not {want:?}")),
+            None => Err(format!("heard nothing, not {want:?}")),
+        }
+    }
+
+    /// Nothing more is waiting on `watch`.
+    fn quiet(&mut self, watch: &Watch, after: &str) -> Result<(), String> {
+        match watch.next(20) {
+            None => {
+                self.passed += 1;
+                Ok(())
+            }
+            Some(got) => Err(format!("after {after}, heard {got:?}, which nothing made")),
+        }
+    }
+}
+
+fn run(files: &Files) -> Result<usize, String> {
+    let mut c = Check { files, passed: 0 };
+    let name = |s: &str| s.to_string();
+    c.ok("making wcheck", c.files.make_directory("wcheck"))?;
+    let dir = c.ok("watching wcheck", c.files.watch("wcheck"))?;
+
+    // A file made and written: TRUNCATE makes it, WRITE fills it.
+    c.ok("writing wcheck/a", c.files.write("wcheck/a", b"one"))?;
+    c.hears(&dir, Event::Made(name("a")))?;
+    c.hears(&dir, Event::Changed(name("a")))?;
+    // Renamed within it.
+    c.ok("renaming wcheck/a", c.files.rename("wcheck/a", "wcheck/b"))?;
+    c.hears(&dir, Event::Renamed(name("a"), name("b")))?;
+
+    // A file's own watch: written, then removed.
+    let file = c.ok("watching wcheck/b", c.files.watch("wcheck/b"))?;
+    c.ok("writing wcheck/b", c.files.write("wcheck/b", b"two"))?;
+    c.hears(&file, Event::Changed(String::new()))?;
+    c.hears(&file, Event::Changed(String::new()))?;
+    c.hears(&dir, Event::Changed(name("b")))?;
+    c.hears(&dir, Event::Changed(name("b")))?;
+    c.ok("removing wcheck/b", c.files.remove("wcheck/b"))?;
+    c.hears(&file, Event::Removed(String::new()))?;
+    c.hears(&dir, Event::Removed(name("b")))?;
+    drop(file);
+
+    // One level only: what happens inside a directory in it is not its;
+    // a name moved in from there is.
+    c.ok("making wcheck/sub", c.files.make_directory("wcheck/sub"))?;
+    c.hears(&dir, Event::Made(name("sub")))?;
+    c.ok("writing wcheck/sub/x", c.files.write("wcheck/sub/x", b"deep"))?;
+    c.ok("moving wcheck/sub/x up", c.files.rename("wcheck/sub/x", "wcheck/y"))?;
+    c.hears(&dir, Event::Made(name("y")))?;
+    c.quiet(&dir, "moving a file up")?;
+
+    // A watch on nothing is refused.
+    match c.files.watch("wcheck/nobody") {
+        Err(FileError::Refused(taaj::files::Status::NotFound)) => c.passed += 1,
+        Err(e) => return Err(format!("watching nothing: {}, not 'no such file'", e.describe())),
+        Ok(_) => return Err(String::from("watching nothing was not refused")),
+    }
+
+    // Not read: the channel fills (32 messages), events are lost, and
+    // the watch hears that they were - first, once there is room, before
+    // the next change's own event.
+    for n in 0..200 {
+        c.ok("writing wcheck/y again and again", c.files.write("wcheck/y", format!("{n}").as_bytes()))?;
+    }
+    let mut read = 0;
+    while dir.next(20).is_some() {
+        read += 1;
+    }
+    if read == 0 || read >= 400 {
+        return Err(format!("400 changes not read: {read} events waiting, not a full channel"));
+    }
+    c.passed += 1;
+    c.ok("writing wcheck/z", c.files.write("wcheck/z", b"after"))?;
+    c.hears(&dir, Event::Overflowed)?;
+    c.hears(&dir, Event::Made(name("z")))?;
+    c.hears(&dir, Event::Changed(name("z")))?;
+
+    // Closing a watch ends it: changes go on, and the service with them.
+    drop(dir);
+    for path in ["wcheck/y", "wcheck/z", "wcheck/sub", "wcheck"] {
+        c.ok("removing what was made", c.files.remove(path))?;
+    }
+    Ok(c.passed)
+}
+
+fn main() -> i64 {
+    let Some(files) = taaj::file_service() else {
+        eprintln!("watchcheck: this program was not given the files (with files watchcheck)");
+        return 2;
+    };
+    match run(&files) {
+        Ok(passed) => {
+            println!("watchcheck: {passed} checks passed");
+            0
+        }
+        Err(why) => {
+            eprintln!("watchcheck: FAILED - {why}");
+            let _ = files.remove("wcheck/y");
+            1
+        }
+    }
+}

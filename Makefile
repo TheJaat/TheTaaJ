@@ -131,10 +131,12 @@ tfstool-rs:
 	cd tools/tfstool-rs && cargo build --release
 
 # Unit tests for the Rust tool, then a cross-check of the two tools
-# against each other.
+# against each other, and of its GPT against gdisk's and util-linux's.
 tfscheck: tfstool tfstool-rs
 	cd tools/tfstool-rs && cargo test
 	sh tools/tfstool-rs/crosscheck.sh
+	@# K11: the GPT tfstool writes and reads, against sgdisk's and sfdisk's.
+	sh tools/tfstool-rs/gpt-check.sh
 
 TFS_IMG = $(BUILD_DIR)/tfs.img
 
@@ -315,7 +317,9 @@ TAAJ_LDFLAGS = -static -nostdlib --gc-sections -s -T user/user.ld
 # test is still typing, and the typed echo then comes first in the line -
 # as on any terminal. Under KVM this happens every time.
 ifeq ($(HAVE_CC),yes)
-C_PROGRAMS   = chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib ccrypto sh
+C_PROGRAMS   = chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib ccrypto sh $(C_TOOLS)
+# The everyday tools (J47), in C against this C library: on every disk.
+C_TOOLS      = head tail sort grep find diff
 ROOT_FILES   = 4
 C_KEYS       = c h e l l o ret c h e l l o spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c h e l l o spc f a i l ret c h e l l o spc e x i t ret c h e l l o spc f l o a t ret w i t h spc f i l e s spc c f i l e spc c h e c k ret c f i l e spc c a t spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc n o f i l e spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc w r i t e spc c n o spc x ret w i t h spc f i l e s spc c f i l e spc w r i t e spc c n o t e spc m a d e spc b y spc c ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc l o n g spc shift-dot spc c l o n g ret c f i l e spc c a t spc shift-comma spc l o n g spc shift-dot spc c l o n g 2 ret c f i l e ret c a s k ret a d a ret 4 0 ret x ret 2 ret ctrl-d c a s k spc o n e ret f i r s t ret e c h o spc a f t e r ret e c h o spc a d a spc shift-dot spc w h o ret c a s k spc o n e spc shift-comma spc w h o ret c a t spc l o n g spc shift-backslash spc c w o r d s spc minus n spc 3 ret w i t h spc r e a d o n l y spc c w o r d s spc minus n spc 2 5 spc slash b i n slash c w o r d s spc l o n g spc shift-dot spc c w 1 ret c w o r d s spc minus n spc 5 spc shift-comma spc l o n g spc shift-dot spc c w 2 ret c w o r d s spc l o n g ret c w o r d s spc minus n spc n o n e ret c w o r d s spc minus x ret w i t h spc f i l e s spc c s t d i o spc c h e c k ret c s t d i o spc l i n e s spc w e l c o m e ret c s t d i o spc l i n e s spc shift-comma spc w e l c o m e ret w i t h spc r e a d o n l y spc c s t d i o spc l i n e s spc l o n g spc shift-dot spc c n u m ret w i t h spc f i l e s spc c s t d i o spc c o p y spc l o n g spc c c o p y ret c s t d i o spc o r d e r ret c s t d i o spc e n d spc shift-dot spc c e n d ret c s t d i o spc l o s t spc shift-dot spc c l o s t ret c s t d i o spc e n d ret c s t d i o ret c p r i n t spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c p r i n t spc l o n g spc shift-backslash spc w c ret c p r i n t spc shift-dot spc p o u t ret c m e m ret c m e m spc s o r t spc p e a r spc a p p l e spc f i g spc a p p l e ret c m e m spc h u g e ret c m e m spc t w i c e ret c h e l l o spc e r r spc shift-dot spc c e r r ret c h e l l o spc a spc b spc shift-dot spc c o u t ret c h e l l o spc x spc shift-backslash spc w c ret w i t h spc p r o g r a m s spc c l i b ret c l i b spc a s s e r t ret c l i b spc s m a s h ret c c r y p t o ret c p r i m e s spc 1 0 0 ret ~ c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c f l o a t spc 1 spc shift-7 ret c f l o a t spc 2 spc shift-7 ret c f l o a t spc 3 spc shift-7 ret c f l o a t spc 4 spc shift-7 ret t i m e spc w a i t ret ~~
 EXPECT_C     = ;^Hello from C;^argc 1\s*$$;^argc 3\s*$$;^argv\[1\] one\s*$$;^argv\[2\] two words\s*$$;^chello exited with code 3;^chello exited with code 4;^7.0 / 2 \* 4 = 14\s*$$;^chello: this line is on standard error;^files: 48 checks, all passed;^cfile: welcome: this program was not given the files;^cfile: nofile: no such file or directory;^cno: the files are read-only here;^cnote: 10 bytes;^usage: cfile cat;^hello, ada \(typed\);^cask: not a number: x;^total: 42;^one line: first \(typed\);^after\s*$$;^one line: ada \(from a file or another program\);^ +301  300\s*$$;^ +300  line\s*$$;^1200 words, 302 different;^cwords: long: this program was not given the files;^0 words, 0 different;^cwords: -n needs a number from 1 up, not .none.;^usage: cwords \[-n COUNT\];^streams: 52 checks, all passed;^cstdio: welcome: this program was not given the files;^   1  Hello from the host;^ccopy: 4692 bytes;^write was called second - printf was called first\s*$$;^no new line, and still here;^usage: cstdio lines;^printf: 42 -7 ff 0X2A \[   hi\] \[hi   \] \[00042\] x 100.\s*$$;^sizes: 18446744073709551615 -9223372036854775808\s*$$;^printf returned 6\s*$$;^snprintf: wanted 12, kept <hello, >;^argument 2 of 2: two words\s*$$;^puts: a line of its own\s*$$;^fputs and putchar\s*$$;^cprint: 9 lines went to standard output;^cprint: 7 lines went to standard output;^1 line, 1 word, 601 bytes;^strings: 28 checks, all passed;^memory: 20 checks, all passed;^apple apple fig pear\s*$$;^cmem: no memory for a terabyte;^cmem exited with code 1;^malloc: free or realloc of a block already freed;^cmem was ended by signal 6 \(SIGABRT\);^3 lines, 7 words, 30 bytes;^library: [0-9]+ checks, all passed;^library: atexit ran its handlers, newest first;\[clib:[0-9]+\] error: syslog says: no such file or directory;^libc/programs/clib.c:[0-9]+: main: assertion failed: number == 2;^clib was ended by signal 6 \(SIGABRT\);^stack protector: a function's stack frame was overwritten \(stack smashing\);^crypto: [0-9]+ checks, all passed;^cprimes: 25 primes below 100\s*$$;^\[4\] cprimes $(CPRIMES_LIMIT);cfloat 1: 30000000 rounds, 0 wrong;cfloat 2: 30000000 rounds, 0 wrong;cfloat 3: 30000000 rounds, 0 wrong;cfloat 4: 30000000 rounds, 0 wrong;^took [0-9]+\.[0-9][0-9] s; the 4 CPUs worked for [0-9]+\.[0-9][0-9] s in all
@@ -463,7 +467,7 @@ EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: 16384 sectors of 512 bytes \(81
 EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
 EXPECT_CD    = ^/\s*$$;^/docs\s*$$;^here: 7 bytes;^1 directory, 2 files, 30 bytes;^/docs/deep\s*$$;^inside\s*$$;^/docs/here: 12 bytes;\[init\] started \./given for the shell, from a file;^given: started in /tools;^cd: /welcome: not a directory;^cd: nowhere: no such file or directory;^usage: cd \[DIR\];^ls: \.: no such file or directory;^rooted: 4 bytes;^home: 4 bytes
-EXPECT_MOVE  = ^yes\s*$$;^ +4  docs/house;^docs/welcome: 20 bytes;^docs/long2: [0-9]+ bytes;^nested\s*$$;^mv: docs to docs/docs: a directory cannot be moved into itself;^mv: docs to rooted: not a directory;^mv: none to x: no such file or directory;^cp: docs: is a directory;^cp: welcome: there is already something with that name;^usage: mv FROM TO;^mv: rooted to x: the files are read-only here
+EXPECT_MOVE  = ^yes\s*$$;^ +4  docs/house;^docs/welcome: 20 bytes;^docs/long2: [0-9]+ bytes;^nested\s*$$;^mv: docs to docs/docs: a directory cannot be moved into itself;^mv: docs to rooted: not a directory;^mv: none to x: no such file or directory;^cp: docs: is a directory;^cp: welcome: there is already something with that name;^usage: mv FROM... TO;^mv: rooted to x: the files are read-only here
 EXPECT_QUOTE = ^quoted: 11 bytes;^plain: 10 bytes;^my docs/a file: 2 bytes;^/my docs\s*$$;^ +2  a file;^given: arguments .a b. .c. ..\s*$$;^ab cd\s*$$;^the line has a . that is never closed;^the line ends in a . with nothing after it
 EXPECT_REDIR = ^first\s*$$;^second\s*$$;^6 lines, [0-9]+ words, [0-9]+ bytes;^long: 300 lines, 1200 words, 4692 bytes;^300 lines, 1200 words, 4692 bytes;^a > b\s*$$;^none: no such file or directory;^docs: is a directory;^there is a > with no file name after it;^unknown command: nosuch
 EXPECT_GIVEN = ^given: the screen, no files;^given: arguments .a. .b.\s*$$;^given: the screen, and the files \([0-9]+ of them\), to read and to change;^given: the screen, and the files \([0-9]+ of them\), to read only;^usage: with files COMMAND, with readonly COMMAND;^write: saved: the files are read-only here;^rm: saved: the files are read-only here;\[fs\] asked to stall;^fs: the file service will answer nothing for 6 s;\[init\] fs has not answered for 4 s - stopping it;\[process\] [0-9]+ .fs. stopped: killed by request;\[init\] fs ended with code -1001 - restarting it
@@ -1105,6 +1109,57 @@ FUZZ_SECONDS ?= 60
 fuzz:
 	tools/fuzz.sh run $(FUZZ_SECONDS)
 
+# J47: the everyday tools, built for the host from the same files, held
+# to GNU's - the same output and exit status for the same command on the
+# same input (diff: as short an edit as GNU's, and `patch` takes it).
+TOOLS_HOST = $(BUILD_DIR)/tools-host
+tools-check:
+	@mkdir -p $(TOOLS_HOST)
+	@for tool in $(C_TOOLS); do \
+	    clang -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -O1 -fsanitize=address,undefined \
+	        libc/programs/$$tool.c -o $(TOOLS_HOST)/$$tool || exit 1; \
+	done
+	@sh tools/tools-check.sh $(TOOLS_HOST)
+
+# K163: byte order. Every crate tested on the host is tested again as a
+# big-endian CPU - s390x, under Miri, the Rust interpreter, which needs
+# no cross compiler and no emulator - so a field read in the CPU's own
+# order where a format says little-endian fails here, not on the first
+# big-endian port. Miri's own checks (stacked borrows, validity) are
+# off: only the byte order is asked about, and they would make it ten
+# times slower. Where a crate's tests build big volumes (taajfs, the
+# disk store) or check thousands of vectors (crypto), the modules where
+# the bytes are: format, partition and cache; the protocol and stores in
+# memory; the standards' examples. Each crate is a part of its own, so
+# `make -j` runs them at once; nvme's, the longest, about 4 minutes.
+# Without a nightly Rust with Miri (`rustup +nightly component add
+# miri`) it says so and passes.
+BIGENDIAN_TARGET = s390x-unknown-linux-gnu
+BIGENDIAN_MIRI   = MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target $(BIGENDIAN_TARGET) -q
+BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme usb registry syslog acpi heap input console gfx gui
+BIGENDIAN_PARTS  = $(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE)) taajfs fileserver crypto)
+HAVE_MIRI       := $(shell cargo +nightly miri --version >/dev/null 2>&1 && echo yes)
+.PHONY: bigendian-test $(BIGENDIAN_PARTS)
+bigendian-test: $(BIGENDIAN_PARTS)
+ifeq ($(HAVE_MIRI),yes)
+	@echo "bigendian-test passed: every crate's tests as s390x"
+else
+	@echo "bigendian-test: skipped - no nightly Rust with Miri here"
+endif
+ifeq ($(HAVE_MIRI),yes)
+$(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE))): bigendian-%:
+	@cd $(filter %/$*,$(BIGENDIAN_WHOLE)) $(filter $*,$(BIGENDIAN_WHOLE)) && $(BIGENDIAN_MIRI)
+bigendian-taajfs:
+	@cd taajfs && $(BIGENDIAN_MIRI) -- format:: partition:: cache::
+bigendian-fileserver:
+	@cd fileserver && $(BIGENDIAN_MIRI) -- --skip disk::
+bigendian-crypto:
+	@cd crypto && $(BIGENDIAN_MIRI) -- the_standards_examples aes:: scalar25519:: ct::
+else
+$(BIGENDIAN_PARTS):
+	@true
+endif
+
 kernel64-test:
 	cd $(KERNEL64_DIR) && cargo test --lib --target $(HOST_TRIPLE)
 	cd kernel/abi && cargo test
@@ -1673,6 +1728,20 @@ stick64-test: iso64 cprogs64 tfstool-rs
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/stick-test.sh $(ISO64_IMG) $(STICK64_LOG).img $(STICK64_LOG).disk $(STICK64_LOG)
 	@echo "stick64-test passed"
 
+# K11: the file service finds its volume in a GPT partition, on both
+# CPUs - each one's test disk wrapped in a GUID partition table by
+# `tfstool gpt`, as a PC's own disk is laid out.
+GPT64_LOG = $(BUILD_DIR)/gpt64.log
+gpt64-test: iso64 cprogs64 tfstool-rs aarch64-test-disk kernel-aarch64
+	$(call make-test-disk,$(GPT64_LOG).volume)
+	@$(TFSTOOL_RS) gpt $(GPT64_LOG).disk $(GPT64_LOG).volume
+	@$(KERNEL64_DIR)/scripts/gpt-test.sh x86_64 $(ISO64_IMG) $(GPT64_LOG).disk $(GPT64_LOG)
+ifeq ($(HAVE_A64),yes)
+	@$(TFSTOOL_RS) gpt $(GPT64_LOG).aarch64.disk $(A64_TEST_DISK)
+	@$(KERNEL64_DIR)/scripts/gpt-test.sh aarch64 $(KERNEL_A64_IMAGE) $(GPT64_LOG).aarch64.disk $(GPT64_LOG).aarch64
+endif
+	@echo "gpt64-test passed"
+
 # Four boots, one part each (journal entry 159): one after another they
 # were the longest part of make test64 (377 s). The test disk is made
 # once; each boot has a copy of its own, as two QEMUs may not share one.
@@ -2052,6 +2121,27 @@ fsbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/fsbench-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(FSBENCH64_LOG).disk $(FSBENCH64_LOG) \
 	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench
 	@echo "fsbench64-test passed"
+
+# Change notification (J69): watchcheck - every event a watch on a
+# directory and on a file hears, and the overflow - on both CPUs
+# (scripts/watch-test.sh).
+WATCH64_LOG = $(BUILD_DIR)/watch64.log
+watch64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/watch-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(WATCH64_LOG).disk $(WATCH64_LOG) \
+	    $(USER_BIN)/watchcheck $(A64_USER_BIN)/watchcheck
+	@echo "watch64-test passed"
+
+# The everyday tools on TheTaaJ (J47): head, tail, sort, grep, find and
+# diff as their host build says (tools-check holds that to GNU's), and
+# cp -r, mv with several names, rm -r - on both CPUs, each on a copy of
+# its CPU's test disk (scripts/tools-test.sh).
+TOOLS64_LOG = $(BUILD_DIR)/tools64.log
+tools64-test: iso64 cprogs64 tfstool-rs aarch64-test-disk kernel-aarch64 tools-check
+	$(call make-test-disk,$(TOOLS64_LOG).disk)
+	@cp $(A64_TEST_DISK) $(TOOLS64_LOG).aarch64.disk
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/tools-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) \
+	    $(TOOLS64_LOG).disk $(TOOLS64_LOG).aarch64.disk $(TOOLS64_LOG) $(TOOLS_HOST)
+	@echo "tools64-test passed"
 
 schedbench64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
@@ -2589,6 +2679,7 @@ TEST64_PARTS = \
 	aarch64-libmake-test \
 	kernel64-test \
 	coverage \
+	$(BIGENDIAN_PARTS) \
 	unsafe-check \
 	crypto-ct-test \
 	fuzz64-test \
@@ -2607,6 +2698,7 @@ TEST64_PARTS = \
 	$(E1000_64_PARTS) \
 	usb64-test \
 	stick64-test \
+	gpt64-test \
 	aarch64-net-test \
 	ip64-test \
 	aarch64-ip-test \
@@ -2629,6 +2721,8 @@ TEST64_PARTS = \
 	schedbench64-test \
 	ipcbench64-test \
 	fsbench64-test \
+	tools64-test \
+	watch64-test \
 	conformance64-test \
 	aarch64-conformance-test \
 	aarch64-thread-test \

@@ -6143,3 +6143,75 @@ make edit64-test
 By hand: `make run64`, click "TheTaaJ" in the band, choose calc, fileman or settings; `view` a picture copied in with `tfstool put`.
 
 Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
+
+---
+
+## 232 · Byte order: every device's structures little-endian, and a big-endian CPU to prove it
+
+[The entry](journal/232-byte-order.md)
+
+| Do | You should see |
+|---|---|
+| `make -j12 bigendian-test` | `bigendian-test passed: every crate's tests as s390x` (or `skipped` without Miri) |
+| `cd nvme && MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target s390x-unknown-linux-gnu` | 14 passed |
+
+Automated: `make bigendian-test` (part of `make test64`).
+
+---
+
+## 233 · Change notification: a channel that is told what changed
+
+[The entry](journal/233-watch.md)
+
+| Do | You should see |
+|---|---|
+| `make watch64-test` | `change notification (x86_64): watchcheck: 17 checks passed`, and the same for aarch64 |
+| `with files watchcheck` in TheTaaJ's shell | `watchcheck: 17 checks passed` |
+
+Automated: `cargo test` in fileserver (in `make kernel64-test`); `watch64-test` (part of `make test64`).
+
+---
+
+## 234 · The everyday tools: grep, find, diff, sort, head, tail; cp -r, rm -r
+
+[The entry](journal/234-tools.md)
+
+| Do | You should see |
+|---|---|
+| `make tools-check` | `tools-check: 199 cases, all the same as GNU's` |
+| `make tools64-test` | `the everyday tools (x86_64): 9 commands as the host's build says, and cp -r, mv, rm -r`, and the same for aarch64 |
+| In TheTaaJ's shell: `with readonly grep -n apple docs/readme` | the lines with `apple`, numbered |
+
+Automated: `make tools-check` and `tools64-test` (part of `make test64`); `make libc-test` (getline).
+
+---
+
+## 235 · A virtio GPU for a screen
+
+[The entry](journal/235-virtio-gpu.md)
+
+```
+make screen64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/screen64.log.gpu` | `[gpu] virtio GPU at 00:..: a 800x600 screen`, `[display] painted the 800x600 screen from ring 3`, `[gpu] the display's first flush shown` |
+
+By hand: `qemu-system-x86_64 -cdrom build/image64.iso -vga none -device virtio-gpu-pci -serial stdio`.
+
+Automated: `make screen64-test`, `make test64`
+
+---
+
+## 236 · GPT: TaajFS in a partition of its own type, as on a PC's own disk
+
+[The entry](journal/236-gpt.md)
+
+| Do | You should see |
+|---|---|
+| `make tfscheck` | `gpt-check passed` (or a `skip` line without sgdisk) |
+| `make gpt64-test` | `GPT (x86_64): fs found the TaajFS partition at sectors 2048 to 18431 ...` and the same for aarch64 |
+| `tfstool gpt disk.img volume.img`, then `sgdisk -p disk.img` | one partition from 2048, code `63269D6B-...`, named TaajFS |
+
+Automated: `make tfscheck` (taajfs' tests in `make kernel64-test`); `gpt64-test` (part of `make test64`).
