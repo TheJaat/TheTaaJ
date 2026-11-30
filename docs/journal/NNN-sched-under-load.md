@@ -34,23 +34,25 @@ Every `make test64` today failed a part or two that then passed alone: K101's fo
 - **Fix:** init gives the services its watchdog asks - fs, the disk drivers (blk, nvme, ahci), the card drivers (nic, e1000) and net - priority -3: before programs, a step below the interactive services (-5, K20).
 - **Not reproduced.** `aarch64-bigmem-test` under load (14 busy loops on the host, inside the test lock), main's init and this one alternated three times each: all six passed, none with a silent blk. The change stands on the cause above - a service the watchdog times waits behind every busy program - not on a failure seen and then fixed.
 
-**7. gdb's patience** (not an item; the same family).
-- **Cause:** `gdb64-test` failed in entries 220, 228, 241, 242 and K194's runs (249), and in this branch's first `make test64`: "could not connect: Connection timed out" while the kernel waited for gdb. gdb gives a remote stub 2 s to answer a packet (`remotetimeout`); the kernel polls COM2, and on a busy host answers later.
-- **Fix:** `set remotetimeout 30` in `gdb-test.sh`, and the whole session 90 s instead of 60.
-- **Proof:** `gdb64-test` twice, then three times with 16 busy loops on the host: all passed.
+**7. gdb ran before QEMU was there** (not an item; the same family).
+- **Evidence:** `gdb64-test` failed in entries 220, 228, 241, 242 and K194's runs (249), and in both of this branch's `make test64` runs: "could not connect: Connection timed out". In the second, gdb's log was written at 18:45:39 and the kernel's "[gdb] waiting for gdb on COM2" at 18:46:36 - a minute after gdb had given up.
+- **Cause:** `gdb-test.sh` waited for that line in the serial log, at most a minute, then ran gdb. But `qemu-boot.sh` first waits for boot slots, and empties the log only once it has them: the wait found the *last* run's "[gdb] waiting" in the old log, at once, and gdb ran with no QEMU listening. Its connection retries last 15 s; it gave up. (Without an old log, the minute's limit would do the same when the slots are busy longer.) My first guess was gdb's 2 s packet timeout; with it raised to 30 s the full test failed the same way, and the logs' times showed the order.
+- **Fix:** the old logs are deleted before the boot, and the wait lasts as long as the boot does, not a minute. The 30 s packet timeout stays: the kernel polls COM2, and answers late on a busy host.
+- **Proof:** all 16 boot slots held for 80 s by `boot-slots.sh 16 sleep 80`, then `make gdb64-test`: the old script failed (reproduced); the fixed one passed twice, and once more unloaded.
 
 ## Bugs
 
 **1. A typed key came out twice under load** - above, 1.
 **2. My first QMP typer pressed Enter during a held key, and lost the next `a`** - above, 1.
 **3. A wrong pattern:** the wait after a held key matched `!sendkey,` followed by three commas; the token has two. `usb64-test` failed the same way again; fixed, it passed.
-**4-9.** The limits above (2-7): evidence, cause and fix as given.
+**4-8.** The limits above (2-6): evidence, cause and fix as given.
+**9. gdb ran before QEMU was there** - above, 7. My first fix (gdb's packet timeout) was not the cause.
 
 ## How I checked it
 
 - `usb64-test`, `boot64-test`, `gui64-test`, `aarch64-gui-test`, `aarch64-screen-test`, `aarch64-keys-test`: all passed with the new typing (the typers of both machines).
 - `aarch64-bigmem-test` under load: above, 6.
-- **`make test64`:** all passed but `gdb64-test` (above, 7). With 7's fix: RESULTS
+- **`make test64`, twice:** every part passed in both but `gdb64-test` (above, 7) - the first run with none of 7's fixes, the second with the packet timeout only. With the real fix, `make test64-again` (only `gdb64-test`, the only part the fix touched): all passed. None of the parts this branch's other changes are for failed in either run: the typed boots (`usb64-test`, `llvm64-test`, `boot64-test`), `fscheck`'s, the kill and disk self-tests, the AArch64 timer self-test, `aarch64-bigmem-test`.
 
 ## What is still missing
 
