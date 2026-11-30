@@ -6228,3 +6228,18 @@ Automated: `make tfscheck` (taajfs' tests in `make kernel64-test`); `gpt64-test`
 | In TheTaaJ's shell: `sh -c 'A=a; echo $(case $A in a) echo x;; *) echo y;; esac) $((1+$((2))))'` | `x 3` |
 
 Automated: `make libc-test` (in `make kernel64-test`); `conformance64-test` (functional/wordexp) and `make64-test` (part of `make test64`).
+
+---
+
+## 238 · sed, awk, tar and xargs
+
+[The entry](journal/238-text-tools.md)
+
+| Do | You should see |
+|---|---|
+| `make tools-check` | `tools-check: 644 cases, all the same as GNU's` |
+| `make tools64-test` | `the everyday tools (x86_64): 18 commands as the host's build says, tar -x, and cp -r, mv, rm -r`, and the same for aarch64 |
+| In TheTaaJ's shell: `with readonly awk '{ n += $2 } END { print n }' docs/readme` | the sum of the second words |
+| In TheTaaJ's shell: `with files tar -cf all.tar docs`, then `with readonly tar -tf all.tar` | the archive made, then its names |
+
+Automated: `make tools-check` and `tools64-test` (part of `make test64`).
