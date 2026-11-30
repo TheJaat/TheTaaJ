@@ -9,7 +9,10 @@ extern "C" {
 #include <stddef.h>
 
 /* A size that can also say "it failed": -1. */
+#ifndef __TAAJ_SSIZE_T /* stdio.h has it too (getline) */
+#define __TAAJ_SSIZE_T
 typedef long ssize_t;
+#endif
 
 /* A place in a file, or a distance between two: bytes, with a sign. */
 typedef long off_t;

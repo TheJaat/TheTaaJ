@@ -14,6 +14,7 @@ pub mod block_service;
 pub mod device;
 pub mod disk;
 pub mod files;
+pub mod fonts;
 pub mod keys;
 pub mod net;
 pub mod nic;
@@ -23,6 +24,8 @@ pub mod start;
 pub mod sync;
 pub mod thread;
 pub mod window;
+/// What every application with a window does (K121).
+pub mod app;
 
 use core::arch::asm;
 use core::fmt::{self, Write};

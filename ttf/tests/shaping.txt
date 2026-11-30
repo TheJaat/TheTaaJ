@@ -1,0 +1,151 @@
+# Written by tools/shaping-reference.py with HarfBuzz 15.0.0 (uharfbuzz 0.57.0).
+NotoSansDevanagari-Regular.ttf	नमस्ते	42@0,0 48@555,0 212@1153,0 38@1542,0 73@2112,0	2112
+NotoSansDevanagari-Regular.ttf	हिन्दी	604@0,0 59@259,0 199@790,0 40@1099,0 650@1619,0	1878
+NotoSansDevanagari-Regular.ttf	क्षत्रिय	176@0,0 604@712,0 266@971,0 49@1523,0	2103
+NotoSansDevanagari-Regular.ttf	र्क	23@0,0 178@541,0	762
+NotoSansDevanagari-Regular.ttf	र्कि	628@0,0 23@259,0 649@1021,0	1021
+NotoSansDevanagari-Regular.ttf	र्का	23@0,0 64@762,0 178@1021,0	1021
+NotoSansDevanagari-Regular.ttf	कृष्ण	23@0,0 69@541,0 211@762,0 37@1084,0	1807
+NotoSansDevanagari-Regular.ttf	प्रेम	271@0,0 73@568,0 48@568,0	1166
+NotoSansDevanagari-Regular.ttf	श्री	281@0,0 66@707,0	966
+NotoSansDevanagari-Regular.ttf	द्वार	526@0,0 64@620,0 50@879,0	1288
+NotoSansDevanagari-Regular.ttf	स्थिति	601@0,0 565@259,0 604@1281,0 38@1540,0	2110
+NotoSansDevanagari-Regular.ttf	अर्थ	7@0,0 39@764,0 178@1406,0	1406
+NotoSansDevanagari-Regular.ttf	धर्म	41@0,0 48@615,0 178@1213,0	1213
+NotoSansDevanagari-Regular.ttf	की	23@0,0 652@762,0	1021
+NotoSansDevanagari-Regular.ttf	क्त्व	180@0,0 195@530,0 55@820,0	1376
+NotoSansDevanagari-Regular.ttf	ज्ञान	177@0,0 64@641,0 42@900,0	1455
+NotoSansDevanagari-Regular.ttf	ट्र	261@0,0	504
+NotoSansDevanagari-Regular.ttf	द्ध	528@0,0	791
+NotoSansDevanagari-Regular.ttf	पढ़ाई	44@0,0 95@568,0 64@1131,0 10@1390,0	1881
+NotoSansDevanagari-Regular.ttf	कर्म्य	23@0,0 204@762,0 49@1087,0 178@1667,0	1667
+NotoSansDevanagari-Regular.ttf	हिं	616@0,0 59@259,0 649@790,0	790
+NotoSansDevanagari-Regular.ttf	सूर्य	58@0,0 68@676,0 49@676,0 178@1256,0	1256
+NotoSansDevanagari-Regular.ttf	दर्शन	40@0,0 56@520,0 178@1200,0 42@1200,0	1755
+NotoSansDevanagari-Regular.ttf	विद्या	604@0,0 55@259,0 533@815,0 64@1499,0	1758
+NotoSansDevanagari-Regular.ttf	क़िला	604@0,0 90@259,0 52@1021,0 64@1699,0	1958
+NotoSansDevanagari-Regular.ttf	ज़्यादा	225@0,0 49@499,0 64@1079,0 40@1338,0 64@1858,0	2117
+NotoSansDevanagari-Regular.ttf	क्‍ष	180@0,0 1@603,0 57@603,0	1181
+NotoSansDevanagari-Regular.ttf	क्‌ष	23@0,0 79@541,0 1@762,0 57@762,0	1340
+NotoSansDevanagari-Regular.ttf	र्‍क	206@0,0 23@399,0	1161
+NotoSansDevanagari-Regular.ttf	उत्तर्प्रदेश	11@0,0 518@548,0 271@1229,0 178@1797,0 40@1797,0 73@2262,0 56@2317,0	2997
+NotoSansDevanagari-Regular.ttf	पुष्प्र्य	44@0,0 67@568,0 211@568,0 349@944,0 49@1252,0	1832
+NotoSansDevanagari-Regular.ttf	ि	65@0,0 132@259,0	769
+NotoSansDevanagari-Regular.ttf	क्	23@0,0 79@541,0	762
+NotoSansDevanagari-Regular.ttf	राष्ट्र	50@0,0 64@409,0 561@668,0	1252
+NotoSansDevanagari-Regular.ttf	संस्कृत	58@0,0 4@676,0 212@676,0 23@1065,0 69@1606,0 38@1827,0	2397
+NotoSansDevanagari-Regular.ttf	भारत	47@0,0 64@703,0 50@962,0 38@1371,0	1941
+NotoSansDevanagari-Regular.ttf	आत्मा	8@0,0 195@1023,0 48@1324,0 64@1922,0	2181
+NotoSansDevanagari-Regular.ttf	श्रृंगार	281@0,0 69@707,0 4@707,0 25@707,0 64@1270,0 50@1529,0	1938
+NotoSansDevanagari-Regular.ttf	ह्न	572@0,0	665
+NotoSansDevanagari-Regular.ttf	ह्य	574@0,0	787
+NotoSansDevanagari-Regular.ttf	ङ्क्ष	27@0,0 79@500,0 176@647,0	1359
+NotoSansBengali-Regular.ttf	বাংলা	40@0,0 52@596,0 4@862,0 45@1300,0 52@2031,0	2297
+NotoSansBengali-Regular.ttf	কি	53@0,0 18@266,0	1073
+NotoSansBengali-Regular.ttf	কো	448@0,0 18@346,0 52@1153,0	1419
+NotoSansBengali-Regular.ttf	কৌ	448@0,0 18@346,0 65@1153,0	1419
+NotoSansBengali-Regular.ttf	র্ক	18@0,0 129@587,0	807
+NotoSansBengali-Regular.ttf	ক্ষ	127@0,0	919
+NotoSansBengali-Regular.ttf	স্ত্র	442@0,0	728
+NotoSansBengali-Regular.ttf	বৌদ্ধ	448@0,0 40@346,0 65@942,0 348@1208,0	1987
+NotoSansBengali-Regular.ttf	আমার	7@0,0 42@1158,0 52@1780,0 44@2046,0	2642
+NotoSansBengali-Regular.ttf	সোনার	448@0,0 48@346,0 52@1028,0 37@1294,0 52@1898,0 44@2164,0	2760
+NotoSansBengali-Regular.ttf	ভাষা	41@0,0 52@721,0 47@987,0 52@1620,0	1886
+NotoSansBengali-Regular.ttf	প্রেম	448@0,0 222@346,0 42@1101,0	1723
+NotoSansBengali-Regular.ttf	কর্ম	18@0,0 42@807,0 129@1429,0	1429
+NotoSansBengali-Regular.ttf	ৎ	64@0,0	525
+NotoSansBengali-Regular.ttf	উৎসব	10@0,0 64@712,0 48@1237,0 40@1919,0	2515
+NotoSansBengali-Regular.ttf	শ্রী	230@0,0 54@692,0	958
+NotoSansBengali-Regular.ttf	রবীন্দ্রনাথ	44@0,0 40@596,0 54@1192,0 370@1458,0 37@2354,0 52@2958,0 34@3224,0	3869
+NotoSansBengali-Regular.ttf	ক্ত	285@0,0	930
+NotoSansBengali-Regular.ttf	জ্ঞান	128@0,0 52@974,0 37@1240,0	1844
+NotoSansBengali-Regular.ttf	য়ে	448@0,0 68@346,0	972
+NotoSansBengali-Regular.ttf	র‍্যা	44@0,0 1@596,0 200@596,0 52@851,0	1117
+NotoSansBengali-Regular.ttf	ব্যাংক	40@0,0 200@596,0 52@851,0 4@1117,0 18@1555,0	2362
+NotoSansGurmukhi-Regular.ttf	ਪੰਜਾਬੀ	35@0,0 75@593,0 22@593,0 49@1205,0 37@1440,0 51@2048,0	2307
+NotoSansGurmukhi-Regular.ttf	ਕਿ	50@0,0 15@259,0	881
+NotoSansGurmukhi-Regular.ttf	ਪ੍ਰ	35@0,0 108@593,0	593
+NotoSansGurmukhi-Regular.ttf	ਸ੍ਵ	46@0,0 110@596,0	596
+NotoSansGurmukhi-Regular.ttf	ਗੁਰਮੁਖੀ	17@0,0 52@750,0 41@750,0 39@1329,0 52@1925,0 16@1925,0 51@2523,0	2782
+NotoSansGurmukhi-Regular.ttf	ਸਤਿ	46@0,0 50@596,0 30@855,0	1397
+NotoSansGurmukhi-Regular.ttf	ਸ਼੍ਰੀ	45@0,0 108@603,0 51@603,0	862
+NotoSansGurmukhi-Regular.ttf	ਧੰਨਵਾਦ	33@0,0 75@593,0 34@593,0 44@1241,0 49@1808,0 32@2043,0	2660
+NotoSansGurmukhi-Regular.ttf	ਪੱਕਾ	35@0,0 76@593,0 15@593,0 49@1215,0	1450
+NotoSansGurmukhi-Regular.ttf	ਖ਼ਾਲਸਾ	60@0,0 49@598,0 42@833,0 46@1507,0 49@2103,0	2338
+NotoSansGurmukhi-Regular.ttf	ਦ੍ਰਿ	50@0,0 32@259,0 190@876,0	876
+NotoSansGujarati-Regular.ttf	ગુજરાતી	463@0,0 58@654,0 26@654,0 45@1476,0 55@1921,0 34@2186,0 57@2758,0	3023
+NotoSansGujarati-Regular.ttf	કિ	625@0,0 19@265,0	776
+NotoSansGujarati-Regular.ttf	ર્ક	19@0,0 674@389,0	511
+NotoSansGujarati-Regular.ttf	ક્ષ	127@0,0	717
+NotoSansGujarati-Regular.ttf	પ્ર	222@0,0	568
+NotoSansGujarati-Regular.ttf	ધર્મ	37@0,0 43@606,0 129@1200,0	1200
+NotoSansGujarati-Regular.ttf	સ્ત્રી	395@0,0 57@1038,0	1303
+NotoSansGujarati-Regular.ttf	નમસ્તે	38@0,0 43@546,0 163@1140,0 34@1569,0 63@2141,0	2141
+NotoSansGujarati-Regular.ttf	શ્રી	232@0,0 57@720,0	985
+NotoSansGujarati-Regular.ttf	દ્રષ્ટિ	219@0,0 627@490,0 391@755,0	1498
+NotoSansGujarati-Regular.ttf	ત્ર	217@0,0	582
+NotoSansOriya-Regular.ttf	ଓଡ଼ିଆ	16@0,0 77@700,0 58@764,0 7@1434,0	2328
+NotoSansOriya-Regular.ttf	କି	18@0,0 58@67,0	752
+NotoSansOriya-Regular.ttf	ର୍କ	18@0,0 79@266,0	752
+NotoSansOriya-Regular.ttf	କ୍ଷ	256@0,0	784
+NotoSansOriya-Regular.ttf	କୋ	67@0,0 18@534,0 57@1286,0	1487
+NotoSansOriya-Regular.ttf	ଭାଷା	41@0,0 57@833,0 49@1034,0 57@1775,0	1976
+NotoSansOriya-Regular.ttf	ପ୍ରେମ	67@0,0 38@534,0 203@767,0 42@1275,0	2016
+NotoSansOriya-Regular.ttf	କ୍ତ	250@0,0	820
+NotoSansOriya-Regular.ttf	ଶ୍ରୀ	48@0,0 203@233,0 60@741,0	1053
+NotoSansTamil-Regular.ttf	தமிழ்	23@0,0 27@825,0 40@1683,0 92@1945,0	2803
+NotoSansTamil-Regular.ttf	கொ	44@0,0 16@901,0 39@1726,0	2366
+NotoSansTamil-Regular.ttf	கோ	45@0,0 16@720,0 39@1545,0	2185
+NotoSansTamil-Regular.ttf	கௌ	44@0,0 16@901,0 52@1726,0	2796
+NotoSansTamil-Regular.ttf	க்ஷ	74@0,0	1851
+NotoSansTamil-Regular.ttf	ஸ்ரீ	161@0,0	1514
+NotoSansTamil-Regular.ttf	தெ	44@0,0 23@901,0	1726
+NotoSansTamil-Regular.ttf	வணக்கம்	34@0,0 22@1044,0 75@2647,0 16@3472,0 86@4297,0	5155
+NotoSansTamil-Regular.ttf	ஸ்ரீ	161@0,0	1514
+NotoSansTamil-Regular.ttf	க்ஷ்	98@0,0	1851
+NotoSansTamil-Regular.ttf	ஸ்ரீநிவாசன்	161@0,0 24@1514,0 164@2303,0 34@2565,0 39@3609,0 18@4204,0 84@4927,0	6161
+NotoSansTamil-Regular.ttf	பொன்னியின்	44@0,0 26@901,0 39@1679,0 84@2288,0 25@3491,0 40@4725,0 28@4987,0 163@5950,0 84@6212,0	7446
+NotoSansTamil-Regular.ttf	செல்வன்	44@0,0 18@901,0 90@1624,0 34@2637,0 84@3681,0	4915
+NotoSansTamil-Regular.ttf	கை	46@0,0 16@1160,0	1985
+NotoSansTelugu-Regular.ttf	తెలుగు	268@0,0 49@778,0 61@1487,0 23@1833,0 61@2416,0	2762
+NotoSansTelugu-Regular.ttf	కి	173@0,0	522
+NotoSansTelugu-Regular.ttf	క్ష	100@0,0	522
+NotoSansTelugu-Regular.ttf	ర్క	47@0,0 469@580,0	1063
+NotoSansTelugu-Regular.ttf	క్ర	21@0,0 550@522,0	522
+NotoSansTelugu-Regular.ttf	శ్రీ	240@0,0 581@550,0	550
+NotoSansTelugu-Regular.ttf	భాష	160@0,0 54@1041,0	1754
+NotoSansTelugu-Regular.ttf	స్త్రీ	242@0,0 605@701,0	702
+NotoSansTelugu-Regular.ttf	ర్కి	199@0,0 469@580,0	1063
+NotoSansTelugu-Regular.ttf	క్కొ	361@0,0 469@772,0	1255
+NotoSansTelugu-Regular.ttf	నమస్కారం	40@0,0 45@702,0 170@1760,0 469@2784,0 47@3243,0 4@3836,0	4343
+NotoSansKannada-Regular.ttf	ಕನ್ನಡ	21@0,0 40@574,0 113@1285,0 33@1390,0	2158
+NotoSansKannada-Regular.ttf	ಕಿ	204@0,0	574
+NotoSansKannada-Regular.ttf	ಕ್ಷ	283@0,0	574
+NotoSansKannada-Regular.ttf	ರ್ಕ	21@0,0 91@574,0	1141
+NotoSansKannada-Regular.ttf	ಕೊ	238@0,0 62@574,0	1320
+NotoSansKannada-Regular.ttf	ಶ್ರೀ	232@0,0 120@630,0 72@720,0	1128
+NotoSansKannada-Regular.ttf	ಕರ್ನಾಟಕ	21@0,0 149@574,0 58@1285,0 91@1734,0 31@2301,0 21@3116,0	3690
+NotoSansKannada-Regular.ttf	ಸ್ತ್ರೀ	234@0,0 297@705,0 72@810,0	1218
+NotoSansKannada-Regular.ttf	ಕೈ	238@0,0 73@574,0	757
+NotoSansKannada-Regular.ttf	ರ್ಕಿ	204@0,0 91@574,0	1141
+NotoSansMalayalam-Regular.ttf	മലയാളം	46@0,0 50@723,0 47@1582,0 62@2617,0 51@3121,0 4@3845,0	4298
+NotoSansMalayalam-Regular.ttf	കി	21@0,0 63@1033,0	1261
+NotoSansMalayalam-Regular.ttf	ക്ഷ	165@0,0	1696
+NotoSansMalayalam-Regular.ttf	കൊ	69@0,0 21@715,0 62@1753,0	2257
+NotoSansMalayalam-Regular.ttf	ക്ര	160@0,0 21@200,0	1238
+NotoSansMalayalam-Regular.ttf	ന്റ	203@0,0	1061
+NotoSansMalayalam-Regular.ttf	ന്‍	115@0,0	1062
+NotoSansMalayalam-Regular.ttf	ര്‍	116@0,0	736
+NotoSansMalayalam-Regular.ttf	ക്ക	161@0,0	1506
+NotoSansMalayalam-Regular.ttf	ത്ര	160@0,0 36@232,0	1246
+NotoSansMalayalam-Regular.ttf	സ്ത്രീ	56@0,0 75@1223,0 160@1223,0 36@1455,0 64@2469,0	2697
+NotoSansMalayalam-Regular.ttf	കൈ	71@0,0 21@1430,0	2468
+NotoSansMalayalam-Regular.ttf	കൌ	69@0,0 21@715,0 81@1753,0	2512
+NotoSansThai-Regular.ttf	ภาษาไทย	73@0,0 80@603,0 101@1009,0 80@1649,0 82@2055,0 111@2359,0 127@2968,0	3562
+NotoSansThai-Regular.ttf	กี่	25@0,0 88@598,0 38@598,0	600
+NotoSansThai-Regular.ttf	ที่	111@0,0 88@606,0 38@606,0	609
+NotoSansThai-Regular.ttf	น้ำ	65@0,0 53@613,0 43@584,0 80@613,0	1019
+NotoSansThai-Regular.ttf	สวัสดี	104@0,0 125@572,0 39@1074,0 104@1064,0 10@1636,0 88@2252,0	2252
+NotoSansThai-Regular.ttf	ปู่	74@0,0 97@591,0 37@606,0	605
+NotoSansThai-Regular.ttf	ญี่ปุ่น	128@0,0 88@909,0 38@909,0 74@909,0 91@1500,0 37@1515,0 65@1514,0	2127
+NotoSansThai-Regular.ttf	ก่ำ	25@0,0 53@598,0 38@569,0 80@600,0	1006

@@ -235,6 +235,10 @@ struct Screen {
     /// Each of the desktop's pixels a square this many pixels wide on the
     /// screen (K124, `gui::screen`): 1 but on a screen of many pixels.
     scale: u32,
+    /// A virtio GPU's screen (K123): where the flushes are told, and what
+    /// changed since the last one, in the screen's pixels.
+    gpu: Option<Handle>,
+    changed: Rect,
 }
 
 impl Screen {
@@ -249,6 +253,31 @@ impl Screen {
         Surface::new(pixels, self.fb.width, self.fb.height, stride).expect("the slice is exactly as big as the surface")
     }
 
+    /// `rect` of the screen (its pixels) was drawn: for the GPU to show.
+    fn touch(&mut self, rect: Rect) {
+        if self.gpu.is_some() {
+            self.changed = if self.changed.is_empty() { rect } else { self.changed.union(&rect) };
+        }
+    }
+
+    /// What changed, told to the GPU's driver (K123): it copies it to the
+    /// host's screen and shows it.
+    fn flush(&mut self) {
+        let Some(gpu) = self.gpu else { return };
+        let changed = core::mem::take(&mut self.changed).clip(&Rect::new(0, 0, self.fb.width, self.fb.height));
+        if changed.is_empty() {
+            return;
+        }
+        let mut message = [0u8; 16];
+        for (n, field) in [changed.x as u32, changed.y as u32, changed.width, changed.height].iter().enumerate() {
+            message[4 * n..4 * n + 4].copy_from_slice(&field.to_le_bytes());
+        }
+        // A driver with no room: this flush joins the next.
+        if taaj::send(gpu, &message, &[]).is_err() {
+            self.changed = changed;
+        }
+    }
+
     /// The desktop's size: the screen's, scaled down.
     fn desktop(&self) -> (u32, u32) {
         (self.fb.width / self.scale, self.fb.height / self.scale)
@@ -258,11 +287,23 @@ impl Screen {
     /// that pixel's square starts, as big as the scale.
     fn show_arrow(&mut self, arrow: &mut Pointer, x: i32, y: i32) {
         let scale = self.scale as i32;
-        arrow.show(&mut self.surface(), x.saturating_mul(scale), y.saturating_mul(scale));
+        let (x, y) = (x.saturating_mul(scale), y.saturating_mul(scale));
+        arrow.show(&mut self.surface(), x, y);
+        self.touch_arrow(x, y);
     }
 
     fn hide_arrow(&mut self, arrow: &mut Pointer) {
+        if let Some((x, y)) = arrow.shown() {
+            self.touch_arrow(x, y);
+        }
         arrow.hide(&mut self.surface());
+    }
+
+    /// The most an arrow at (x, y) covers: drawn as big as the biggest
+    /// scale (`gfx::SCALE_MAX`).
+    fn touch_arrow(&mut self, x: i32, y: i32) {
+        let most = gfx::SCALE_MAX;
+        self.touch(Rect::new(x, y, gfx::POINTER_WIDTH as u32 * most, gfx::POINTER_HEIGHT as u32 * most));
     }
 }
 
@@ -474,6 +515,10 @@ struct Server {
     key_times: KeyTimes,
     /// The modifier keys held now, from the drivers' KEY messages (K42).
     modifiers: u8,
+    /// A window is being moved or resized by keys (K127, the window
+    /// manager's KeyMode): the arrows, Enter and Escape are its, not the
+    /// window's.
+    key_mode: bool,
     /// Every keyboard's keys, one state (K116): the layout, Shift and
     /// Caps Lock, the held key's repeat, the terminal's bytes.
     keyboard: Keyboard,
@@ -505,11 +550,14 @@ struct Server {
     /// this many times bigger; where the pointer is, for it.
     zoom: u32,
     pointer_at: (i32, i32),
+    /// Settings windows asked for (K121's `settings`), done after the
+    /// batch as the shell's `display` commands are.
+    settings: Vec<(u8, u8)>,
 }
 
 /// The panel's menu (K119): the programs it starts, in its order - the
 /// first terminal's shell starts them (`Event::Launch`).
-const LAUNCHERS: [&str; 2] = ["terminal", "counter"];
+const LAUNCHERS: [&str; 5] = ["terminal", "counter", "calc", "fileman", "settings"];
 
 /// A notification shows this many ticks (K126), at most NOTICES at once.
 const NOTICE_TICKS: u64 = 500;
@@ -522,7 +570,15 @@ const KEY_ESCAPE: u16 = 1;
 const KEY_TAB: u16 = 15;
 const KEY_L: u16 = 38;
 const KEY_F4: u16 = 62;
+const KEY_F7: u16 = 65;
+const KEY_F8: u16 = 66;
 const KEY_F9: u16 = 67;
+const KEY_ENTER: u16 = 28;
+const KEY_KEYPAD_ENTER: u16 = 96;
+const KEY_UP: u16 = 103;
+const KEY_LEFT: u16 = 105;
+const KEY_RIGHT: u16 = 106;
+const KEY_DOWN: u16 = 108;
 const KEY_F10: u16 = 68;
 const KEY_DELETE: u16 = 111;
 
@@ -718,8 +774,29 @@ impl Server {
             self.trusted_said(outcome);
             return true;
         }
+        if self.key_mode {
+            // Moving or resizing by keys (K127): the arrows step, held
+            // ones too; Enter and Escape end it; no other key reaches a
+            // window meanwhile.
+            let shortcut = match code {
+                KEY_LEFT => Some(Shortcut::Step(-1, 0)),
+                KEY_RIGHT => Some(Shortcut::Step(1, 0)),
+                KEY_UP => Some(Shortcut::Step(0, -1)),
+                KEY_DOWN => Some(Shortcut::Step(0, 1)),
+                KEY_ENTER | KEY_KEYPAD_ENTER => Some(Shortcut::EndKeys(true)),
+                KEY_ESCAPE => Some(Shortcut::EndKeys(false)),
+                _ => None,
+            };
+            if let Some(shortcut) = shortcut.filter(|s| down && (pressed || matches!(s, Shortcut::Step(..)))) {
+                println!("[display] key for the window manager: {shortcut:?}");
+                self.tell_wm(WmReport::Shortcut(shortcut));
+            }
+            return true;
+        }
         let shortcut = match code {
             KEY_TAB if held(ALT) => Some(Shortcut::Cycle),
+            KEY_F7 if held(ALT) => Some(Shortcut::KeyMove),
+            KEY_F8 if held(ALT) => Some(Shortcut::KeyResize),
             KEY_F4 if held(ALT) => Some(Shortcut::Close),
             KEY_F9 if held(ALT) => Some(Shortcut::Minimise),
             KEY_F10 if held(ALT) => Some(Shortcut::Maximise),
@@ -833,6 +910,14 @@ impl Server {
         (self.backdrop.band, self.backdrop.navy) = if on { (format.pixel(0xFF, 0xFF, 0), format.pixel(0, 0, 0)) } else { (format.pixel(0xE8, 0xA8, 0x38), format.pixel(0x10, 0x18, 0x30)) };
         self.backdrop.contrast = on;
         println!("[display] high contrast {}", if on { "on" } else { "off" });
+        // Every window's program told (K127): their content in it too,
+        // not only the frames.
+        let mut told = 0;
+        for client in self.clients.iter().flatten() {
+            client.send(Event::Contrast(on));
+            told += 1;
+        }
+        println!("[display] high contrast told to {told} windows");
         let screen = self.desktop.screen();
         self.damage.add(screen);
     }
@@ -865,6 +950,8 @@ impl Server {
         self.screen.surface().copy_scaled_at(&back, Rect::new(left, top, width as u32, height as u32), scale, 0, 0);
         let s = scale as i32;
         mouse.arrow.show(&mut self.screen.surface(), (x - left) * s, (y - top) * s);
+        let whole = Rect::new(0, 0, self.screen.fb.width, self.screen.fb.height);
+        self.screen.touch(whole);
     }
 
     /// The panel's menu chose entry `entry` (K119): its program, started
@@ -999,6 +1086,11 @@ impl Server {
         };
         let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false };
         client.send(Event::Opened { id, format: self.screen.format });
+        // High contrast already on: the new window's program draws in it
+        // from the start (K127).
+        if self.contrast {
+            client.send(Event::Contrast(true));
+        }
         self.clients[slot] = Some(client);
         if terminal {
             self.terminal = Some(id);
@@ -1100,6 +1192,13 @@ impl Server {
                     self.damage.add(bar);
                     let title = self.title(id);
                     println!("[display] window {id} \"{}\" asks for attention", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
+                }
+            }
+            // One of the user's settings (K121): done after the batch,
+            // as the shell's `display` command would do it.
+            Some(Request::Setting { kind, value }) => {
+                if self.settings.len() < 8 {
+                    self.settings.push((kind, value));
                 }
             }
             Some(Request::Title(title)) => {
@@ -1234,6 +1333,11 @@ impl Server {
             }
             Decision::Launch { entry } => {
                 self.launch(entry);
+                return;
+            }
+            Decision::KeyMode { on } => {
+                println!("[display] {}", if on { "moving or resizing by keys: arrows, Enter, Escape" } else { "moving or resizing by keys ended" });
+                self.key_mode = on;
                 return;
             }
             // Its program is asked to draw at that size (K40); the window
@@ -1402,17 +1506,13 @@ impl Server {
                         }
                         let cell = (GLYPH_WIDTH + 1) * TEXT_SCALE;
                         let fits = ((rect.width - 20) / cell) as usize;
-                        let (mut x, y) = (rect.x + 10 - area.x, rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2 - area.y);
-                        for c in text.chars().take(fits) {
-                            if Glyphs::wanted(c) {
-                                if let Some(glyphs) = glyphs.as_mut() {
-                                    glyphs.draw(&mut region, format, c, x, y, cell, 8 * TEXT_SCALE, theme.title_focused);
-                                }
-                            } else {
-                                region.text(x, y, &[c as u8], TEXT_SCALE, theme.title_focused);
-                            }
-                            x += cell as i32;
-                        }
+                        let (x, y) = (rect.x + 10 - area.x, rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2 - area.y);
+                        // Laid out by the toolkit (K117): accents, Hebrew,
+                        // Arabic as they are read. The built-in fonts only:
+                        // the display is given no file service, so it never
+                        // waits for the disk while it draws - a notice in
+                        // Chinese or an Indian script shows boxes.
+                        gui::widgets::text_line(&mut region, x, y, text, fits, theme.title_focused, glyphs, format);
                     }
                 }
             }
@@ -1426,6 +1526,7 @@ impl Server {
         let back = self.back.image();
         let scale = self.screen.scale;
         self.screen.surface().copy_scaled(&back, area, scale);
+        self.screen.touch(Rect::new(area.x * scale as i32, area.y * scale as i32, area.width * scale, area.height * scale));
     }
 }
 
@@ -1455,6 +1556,7 @@ impl Server {
         let back = self.back.image();
         let scale = self.screen.scale;
         self.screen.surface().copy_scaled(&back, area, scale);
+        self.screen.touch(Rect::new(area.x * scale as i32, area.y * scale as i32, area.width * scale, area.height * scale));
     }
 }
 
@@ -1496,13 +1598,28 @@ fn main() -> i64 {
     // (K?-replaced-display-keys: until then a command typed while the
     // display stalled was lost with it).
     let mut early = EarlyKeys::default();
+    // (With it, on a machine whose screen is a virtio GPU's, the channel
+    // the screen's changes are told on: K123.)
+    let gpu;
     let fb = loop {
-        match receive(messages, &mut message) {
-            Ok(n) if n > 0 && message[0] == abi::display::INFO => match FramebufferInfo::from_bytes(&message[1..n]) {
-                Some(fb) => break fb,
-                None => return 2,
-            },
-            Ok(n) => early.keep(&message[..n]),
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        match taaj::receive(messages, &mut message, &mut handles) {
+            Ok((n, count)) if n > 0 && message[0] == abi::display::INFO => {
+                gpu = (count == 1).then_some(handles[0]);
+                for &extra in handles.get(1..count).unwrap_or(&[]) {
+                    let _ = taaj::close(extra);
+                }
+                match FramebufferInfo::from_bytes(&message[1..n]) {
+                    Some(fb) => break fb,
+                    None => return 2,
+                }
+            }
+            Ok((n, count)) => {
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+                early.keep(&message[..n]);
+            }
             Err(_) => return 2,
         }
     };
@@ -1556,7 +1673,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, format, scale: screen_scale },
+        screen: Screen { fb, base, format, scale: screen_scale, gpu, changed: Rect::default() },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -1572,6 +1689,7 @@ fn main() -> i64 {
         damage: Damage::default(),
         key_times: KeyTimes::new(),
         modifiers: 0,
+        key_mode: false,
         keyboard: Keyboard::new(),
         key_window: [0; KEY_CODES],
         wm,
@@ -1584,6 +1702,7 @@ fn main() -> i64 {
         format,
         zoom: 1,
         pointer_at: (width as i32 / 2, height as i32 / 2),
+        settings: Vec::new(),
     };
     server.desktop.set_menu_entries(LAUNCHERS.len());
     server.compose(server.desktop.screen());
@@ -1754,6 +1873,26 @@ fn main() -> i64 {
                 }
             }
         }
+        // Settings windows asked for (K121): as the shell's commands.
+        for (kind, value) in core::mem::take(&mut server.settings) {
+            let mut message = [0u8; 40];
+            let length = match kind {
+                abi::display::LAYOUT => match Layout::ALL.get(usize::from(value)).and_then(|layout| abi::display::layout_message(layout.name().as_bytes())) {
+                    Some((layout, n)) => {
+                        message[..n].copy_from_slice(&layout[..n]);
+                        n
+                    }
+                    None => continue,
+                },
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM => {
+                    message[..2].copy_from_slice(&[kind, value]);
+                    2
+                }
+                _ => continue,
+            };
+            println!("[display] a window asked for a setting: {kind} {value}");
+            server.take(&message[..length], &mut mouse, &mut batch);
+        }
         // Everything damaged, to the screen - the arrow off while that
         // is drawn, back on after.
         let damage = core::mem::take(&mut server.damage);
@@ -1771,6 +1910,8 @@ fn main() -> i64 {
                 server.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
             }
         }
+        // A virtio GPU's screen (K123): what was drawn, shown.
+        server.screen.flush();
         // What this batch drew is on the screen: keys whose echo the
         // terminal drew have reached it.
         server.key_times.shown(core::mem::take(&mut server.terminal_drew));

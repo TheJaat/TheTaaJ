@@ -17,7 +17,7 @@
 | K8 | NVMe: shutdown notification (CC.SHN), more than one command at a time, 4K blocks | M | |
 | K9 | AHCI: NCQ, more than one disk, 4Kn disks | M | |
 | K10 | Only one disk request in flight → a queue per disk | M | Speed on real disks |
-| K11 | GPT partitions, and finding the TaajFS partition on a real disk | S | |
+| K11 | GPT partitions, and finding the TaajFS partition on a real disk | S | **Done (entry 236)**, in QEMU: `fs` and tfstool find TaajFS in a GPT partition of its own type GUID (both CRCs checked, the copy used if the primary is damaged); `tfstool gpt` makes such disks; `gpt64-test` on both CPUs; held to sgdisk and sfdisk (`make tfscheck`). On the real PC's own disk (and a disk of 4096-byte sectors) with K3 |
 | K12 | Install TheTaaJ onto the internal disk (an installer program) | M | After K11 |
 
 ### ACPI and power

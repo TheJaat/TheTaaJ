@@ -1,0 +1,8 @@
+[package]
+name = "script"
+version = "0.1.0"
+edition = "2021"
+description = "Writing systems: a character's cells and cluster, the bidirectional algorithm, Arabic joining, Indic categories - from the Unicode Character Database, with no machine in it (K117)"
+publish = false
+
+[dependencies]

@@ -179,8 +179,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | Item | Wave | Note |
 |---|---|---|
 | K191 | 2 | More POSIX timers, fine timeouts (after K24) |
-| K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs (with K101) - next, count where wakes run |
-| K101 | 2 | A thread prefers its last CPU |
+| K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
 | K70 | 2 | Futexes without one shared list |
 | K194 | 2 | Wake-ups without the directory lock (after K193) |
 | K195 | 2 | The join counter per CPU (after K193) |
@@ -224,7 +223,6 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 |---|---|---|
 | K76 | 1 | The device manager |
 | K1 | real PC | R7: boot from a USB stick |
-| K11 | real PC | GPT |
 | K7 | real PC | x2APIC |
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
@@ -260,13 +258,8 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 |---|---|---|
 | K?-boot-console | 2 | The boot console as a program of its own: K?-window-manager's rest (entry 210 made the window manager one) - what it covers is to be agreed with the user first |
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
-| K117 | 2 | Text for every language: the fonts and scripts left (its first part, and K43, entry 228) |
-| K118 | 3 | The toolkit |
-| K122 | 3 | PNG and JPEG |
-| K121 | 3 | The first applications |
-| K123 | 3 | virtio-gpu (`devices`' K81, the modern interface it needs, done: entry 180) |
 | K125 | 3 | A trusted path: a window limit per program, after a channel per program (`services`), and the lock's passphrase the user's after K108 (its first part, entry 229) |
-| K127 | 3 | Accessibility: the screen reader (Era 11's voice), programs' content in high contrast, keys to move and resize (its first part, entry 229) |
+| K127 | 3 | Accessibility: the screen reader (Era 11's voice) (its first part, entry 229; keys to move and resize, entry 239; programs' content in high contrast, entry 240) |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 
@@ -275,7 +268,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | Item | Wave | Note |
 |---|---|---|
 | J67 | 2 | A second disk (with `devices`' K11) |
-| J69 | 2 | Change notification |
 | J68 | 3 | FAT32 as a service |
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
@@ -286,10 +278,8 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| J73 | 1 | Version 7: the free map on disk |
-| J72 | 1 | Version 7: hashed directories |
-| J74 | 1 | Version 7: checksums |
-| J75 | 1 | Version 7: 64-bit sizes and block numbers |
+| J74 | 1 | Version 8: checksums |
+| J75 | 1 | Version 8: 64-bit sizes and block numbers |
 | J76 | 2 | Version 7: owners, permissions, times (the protocol after `files`' J61) |
 | J77 | 2 | Version 7: symbolic and hard links |
 | E1 | 2 | `fsck` for version 7 |
@@ -305,7 +295,7 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J107 | 2 | The shell's words as POSIX has them (wordexp's test) |
+| J108 | 2 | The rest of libc-test's wordexp |
 | J106 | 2 | AArch64's long double functions in 113 bits |
 | J82 | 2 | One shell language (supersedes J43, J44) |
 | J43 | 2 | Done by J82 |
@@ -313,9 +303,8 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J83 | 2 | Line editing |
 | J85 | 2 | `termios` (after `desktop`'s K44) |
 | J84 | 2 | `&` and job control (with `desktop`'s K45) |
-| J91 | 3 | The everyday tools (covers J47, J48) |
-| J47 | 3 | Done by J91 |
-| J48 | 3 | Done by J91 |
+| J91 | 3 | The everyday tools: J47 done (the tools entry), sed, awk, tar, xargs done (the text tools entry); J48 left |
+| J48 | 3 | The pager and help for each command: after J85 (the terminal's raw mode) and the desktop lane's shell work |
 | J40 | 3 | libc++'s `<filesystem>`, `random_device` |
 | J57 | 3 | exec without the go-between |
 | J56 | 3 | zlib on TheTaaJ's disk |
@@ -346,7 +335,6 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 | Item | Wave | Note |
 |---|---|---|
 | K166 | 1 | The toolchain for every target |
-| K163 | 1 | Byte-order clean, with host tests |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
 | K165 | 2 | Interrupt controllers and timers behind one interface |
 | K161 | 2 | The page size a parameter (after `memory`'s K90/K91) |
