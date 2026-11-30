@@ -236,13 +236,14 @@ fn main() -> i64 {
         return 1;
     };
     let start = arguments.first().map_or_else(|| String::from(files.directory()), |dir| files.resolve(dir));
-    let app = match App::open(b"fileman", WIDTH, HEIGHT) {
+    let mut app = match App::open(b"fileman", WIDTH, HEIGHT) {
         Ok(app) => app,
         Err(error) => {
             eprintln!("fileman: no window: {}", error.describe());
             return 1;
         }
     };
+    app.glyphs = taaj::fonts::toolkit_glyphs(&files, "fileman");
     let parts = column(inset(app.bounds(), 12), &[Size::Fixed(24), Size::Fill(1)], 8);
     let halves = row(parts[1], &[Size::Fill(5), Size::Fill(4)], 12);
     let right = column(halves[1], &[Size::Fixed(24), Size::Fill(1)], 8);

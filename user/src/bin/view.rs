@@ -96,6 +96,7 @@ fn main() -> i64 {
             return 1;
         }
     };
+    app.glyphs = taaj::fonts::toolkit_glyphs(&files, "view");
     log!("{name}: {}x{}, shown at {}x{} in window {}", picture.width, picture.height, fitted.width, fitted.height, app.window.id());
     // Fitted, or at its own size from (left, top).
     let mut actual: Option<(u32, u32)> = None;

@@ -44,7 +44,7 @@ use gfx::Rect;
 use gui::protocol::{Event, TITLE_MAX};
 use gui::glyphs::Glyphs;
 use gui::text::{Damage, Editor, Keys, Outcome, Prompt, FILE_MAX};
-use gui::widgets::{text_line, BarOutcome, Dialog, MenuBar};
+use gui::widgets::{text_laid_out, text_line, BarOutcome, Dialog, MenuBar};
 use gui::toolkit::Theme;
 use taaj::files::{FileError, Files, Kind, Status};
 use taaj::window::{Window, MESSAGE};
@@ -120,8 +120,9 @@ macro_rules! log {
 struct Edit {
     window: Window,
     theme: Theme,
-    /// The TrueType fonts, for characters beyond ASCII (K43): made by the
-    /// toolkit's `text_line` at the first such character.
+    /// The TrueType fonts, for characters beyond ASCII (K43), with the
+    /// disk's (K117: `taaj::fonts`), read the first time a character
+    /// needs one.
     glyphs: Option<Glyphs>,
     editor: Editor,
     files: Files,
@@ -152,39 +153,84 @@ impl Edit {
     fn draw_row(&mut self, row: usize) -> Rect {
         let rect = Self::row_rect(row);
         let theme = self.theme;
-        // The row's characters, drawn by the toolkit (K121): ASCII in the
-        // bitmap font, the rest from DejaVu (K43), control characters as
-        // '?' - one cell each.
+        // The row's characters, laid out by the toolkit (K121, K117):
+        // ASCII in the bitmap font, the rest from DejaVu (K43) or the
+        // disk's fonts, clusters shaped across their cells, right to left
+        // where the text is; control characters as '?'.
         let visible: Vec<char> = self.editor.visible(row).to_vec();
-        let count = visible.len();
-        let part = |from: usize, to: usize| -> String { visible[from.min(count)..to.min(count)].iter().collect() };
-        let (cursor_column, cursor_row) = self.editor.screen_cursor();
+        let line = gui::glyphs::line(&visible);
+        let (_, cursor_row) = self.editor.screen_cursor();
+        // The selection, as characters of the row; past them, the line's
+        // end (its cell after the text).
         let selected = self.editor.selected(row);
+        let in_selection = |n: usize| selected.is_some_and(|(first, last)| (first..last).contains(&n));
         let format = self.window.format();
+        // Drawn through the row's own part of the window, so that a glyph
+        // taller than the row is cut at its edge, not left on the next
+        // row (bug 9 of K117's entry). Coordinates from here are the row's.
+        let mut whole = self.window.surface();
+        let (mut surface, _) = whole.region(rect);
+        let rect = Rect::new(0, 0, rect.width, rect.height);
         let y = rect.y + 2;
-        let mut surface = self.window.surface();
+        let x_of = |cell: usize| rect.x + (cell as u32 * CELL_WIDTH) as i32;
         surface.fill(rect, theme.panel);
-        text_line(&mut surface, rect.x, y, &part(0, count), COLUMNS, theme.text, &mut self.glyphs, &format);
         // The selection (J49): amber, as the title of the window with
         // the keys, its characters drawn out of it.
-        if let Some((first, last)) = selected {
-            let last = last.min(COLUMNS);
-            let x = rect.x + (first as u32 * CELL_WIDTH) as i32;
-            surface.fill(Rect::new(x, rect.y, (last - first) as u32 * CELL_WIDTH, CELL_HEIGHT), theme.title_focused);
-            text_line(&mut surface, x, y, &part(first, last), COLUMNS, theme.title_text, &mut self.glyphs, &format);
-        }
-        if cursor_row == row {
-            let x = rect.x + (cursor_column as u32 * CELL_WIDTH) as i32;
-            if self.focused {
-                // A block, with the character under it drawn out of it.
-                surface.fill(Rect::new(x, rect.y, CELL_WIDTH - 2, CELL_HEIGHT), theme.text);
-                text_line(&mut surface, x, y, &part(cursor_column, cursor_column + 1), 1, theme.panel, &mut self.glyphs, &format);
-            } else {
-                // Without the keys, only a line under where it is.
-                surface.fill(Rect::new(x, rect.y + CELL_HEIGHT as i32 - 3, CELL_WIDTH - 2, 2), theme.text);
+        for item in &line.items {
+            if in_selection(item.start) {
+                surface.fill(Rect::new(x_of(item.cell), rect.y, item.cells as u32 * CELL_WIDTH, CELL_HEIGHT), theme.title_focused);
             }
         }
-        rect
+        if in_selection(visible.len()) && line.cells < COLUMNS {
+            surface.fill(Rect::new(x_of(line.cells), rect.y, CELL_WIDTH, CELL_HEIGHT), theme.title_focused);
+        }
+        // The cursor, where the character after it is shown; past the
+        // row's text, in the cell after it.
+        let cursor = match self.editor.shown_at(row) {
+            Some((on, start, end)) if cursor_row == row && self.editor.cursor().0 == on => {
+                let n = self.editor.cursor().1.clamp(start, end) - start;
+                let item = line.item_of(n).copied();
+                Some((line.cell_of(n), item.map_or(1, |i| i.cells), item.map(|i| i.start)))
+            }
+            _ => None,
+        };
+        let block = cursor.filter(|_| self.focused);
+        if let Some((cell, cells, _)) = block {
+            // A block, with the cluster under it drawn out of it.
+            surface.fill(Rect::new(x_of(cell), rect.y, cells as u32 * CELL_WIDTH - 2, CELL_HEIGHT), theme.text);
+        }
+        let under_cursor = block.and_then(|(_, _, start)| start);
+        let colour = |item: &gui::glyphs::Item| {
+            if Some(item.start) == under_cursor {
+                theme.panel
+            } else if in_selection(item.start) {
+                theme.title_text
+            } else {
+                theme.text
+            }
+        };
+        text_laid_out(&mut surface, rect.x, y, &line, COLUMNS, &colour, &mut self.glyphs, &format);
+        if let Some((cell, cells, _)) = cursor.filter(|_| !self.focused) {
+            // Without the keys, only a line under where it is.
+            surface.fill(Rect::new(x_of(cell), rect.y + CELL_HEIGHT as i32 - 3, cells as u32 * CELL_WIDTH - 2, 2), theme.text);
+        }
+        Self::row_rect(row)
+    }
+
+    /// The cell `column` of view row `row`, as the editor counts it - in
+    /// the order the text is read: where a click there goes. The same
+    /// cell but for right-to-left text, which is shown the other way.
+    fn logical_cell(&self, column: usize, row: usize) -> usize {
+        let visible = self.editor.visible(row);
+        if visible.iter().all(|&c| (c as u32) < 0x0300) {
+            return column;
+        }
+        let line = gui::glyphs::line(visible);
+        if column >= line.cells {
+            return column;
+        }
+        let n = line.at_cell(column);
+        line.items.iter().filter(|item| item.start < n).map(|item| item.cells).sum()
     }
 
     /// The status line: the file, where the cursor is, whether there
@@ -231,8 +277,14 @@ impl Edit {
             let theme = self.theme;
             let format = self.window.format();
             let mut surface = self.window.surface();
-            // The edges round the text, which no row covers.
+            // The edges round the text, which no row covers: all four. A
+            // menu or a dialog that lay over them is gone from them too
+            // (bug 10 of K117's entry: the File menu's chosen entry was
+            // left in the left edge after Esc).
             surface.fill(Rect::new(0, BAR as i32, WIDTH, PAD), theme.panel);
+            surface.fill(Rect::new(0, BAR as i32, PAD, HEIGHT - BAR), theme.panel);
+            surface.fill(Rect::new((WIDTH - PAD) as i32, BAR as i32, PAD, HEIGHT - BAR), theme.panel);
+            surface.fill(Rect::new(0, (HEIGHT - PAD) as i32, WIDTH, PAD), theme.panel);
             self.bar.draw(&mut surface, &theme, &mut self.glyphs, &format);
             if let Some(dialog) = &self.dialog {
                 dialog.draw(&mut surface, &theme, &mut self.glyphs, &format);
@@ -369,6 +421,7 @@ impl Edit {
         // taken to its nearest cell.
         let column = ((x - text.x).max(0) as u32 / CELL_WIDTH).min(COLUMNS as u32 - 1) as usize;
         let row = ((y - text.y).max(0) as u32 / CELL_HEIGHT).min(ROWS as u32 - 1) as usize;
+        let column = self.logical_cell(column, row);
         if pressed && text.contains(x, y) {
             self.editor.click(column, row);
         } else if held {
@@ -455,7 +508,8 @@ fn main() -> i64 {
     let theme = Theme::new(window.format());
     let bounds = Rect::new(0, 0, WIDTH, HEIGHT);
     let bar = MenuBar::new(Rect::new(0, 0, WIDTH, BAR), bounds, MENUS);
-    let mut edit = Edit { window, theme, glyphs: None, editor, files, name: name.clone(), path, focused: true, buttons: 0, bar, dialog: None, keys: Keys::new(), shift: false, whole: true };
+    let glyphs = taaj::fonts::toolkit_glyphs(&files, "edit");
+    let mut edit = Edit { window, theme, glyphs, editor, files, name: name.clone(), path, focused: true, buttons: 0, bar, dialog: None, keys: Keys::new(), shift: false, whole: true };
     edit.window.surface().fill(bounds, theme.panel);
     edit.redraw();
     log!("window {} open, {}x{}: {} x {} characters", edit.window.id(), WIDTH, HEIGHT, COLUMNS, ROWS);

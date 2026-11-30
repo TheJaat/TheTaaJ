@@ -80,25 +80,60 @@ pub fn inset(area: Rect, margin: u32) -> Rect {
 
 /// `text` in a row of cells from (x, y): ASCII in the bitmap font,
 /// anything else from the TrueType fonts if `glyphs` has them. At most
-/// `cells` characters. The width drawn.
+/// `cells` cells. The width drawn.
+///
+/// Text with more than one-cell characters in it (K117) - accents, a
+/// Chinese character's two cells, an Indic syllable, Hebrew or Arabic -
+/// is laid out first (`glyphs::line`): its clusters shaped across their
+/// cells, in the order they are read.
 #[allow(clippy::too_many_arguments)]
 pub fn text_line(surface: &mut Surface, x: i32, y: i32, text: &str, cells: usize, colour: u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32 {
-    let mut at = x;
-    for c in text.chars().take(cells) {
-        if Glyphs::wanted(c) && !c.is_control() {
-            if glyphs.is_none() {
-                *glyphs = Glyphs::new(TEXT_SCALE as usize);
+    if text.chars().all(|c| (c as u32) < 0x0300) {
+        let mut at = x;
+        for c in text.chars().take(cells) {
+            if Glyphs::wanted(c) && !c.is_control() {
+                if glyphs.is_none() {
+                    *glyphs = Glyphs::new(TEXT_SCALE as usize);
+                }
+                if let Some(glyphs) = glyphs.as_mut() {
+                    glyphs.draw(surface, format, c, at, y, CELL_WIDTH, text_height(), colour);
+                }
+            } else {
+                let byte = if c.is_ascii_graphic() || c == ' ' { c as u8 } else { b'?' };
+                surface.text(at, y, &[byte], TEXT_SCALE, colour);
             }
-            if let Some(glyphs) = glyphs.as_mut() {
-                glyphs.draw(surface, format, c, at, y, CELL_WIDTH, text_height(), colour);
-            }
-        } else {
-            let byte = if c.is_ascii_graphic() || c == ' ' { c as u8 } else { b'?' };
-            surface.text(at, y, &[byte], TEXT_SCALE, colour);
+            at += CELL_WIDTH as i32;
         }
-        at += CELL_WIDTH as i32;
+        return (at - x) as u32;
     }
-    (at - x) as u32
+    let chars: Vec<char> = text.chars().collect();
+    let line = crate::glyphs::line(&chars);
+    text_laid_out(surface, x, y, &line, cells, &|_| colour, glyphs, format)
+}
+
+/// A line laid out (`glyphs::line`) from (x, y), each cluster in
+/// `colour(item)`: for text drawn with more than one colour, as the
+/// editor draws a selection. At most `cells` cells; the width drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn text_laid_out(surface: &mut Surface, x: i32, y: i32, line: &crate::glyphs::Line, cells: usize, colour: &impl Fn(&crate::glyphs::Item) -> u32, glyphs: &mut Option<Glyphs>, format: &Format) -> u32 {
+    if glyphs.is_none() {
+        *glyphs = Glyphs::new(TEXT_SCALE as usize);
+    }
+    let mut ascii = |surface: &mut Surface, at: i32, byte: u8, ink: u32| {
+        surface.text(at, y, &[byte], TEXT_SCALE, ink);
+    };
+    match glyphs.as_mut() {
+        Some(glyphs) => glyphs.draw_line(surface, format, line, (x, y), (CELL_WIDTH, text_height()), cells, colour, &mut ascii),
+        // No TrueType fonts: the ASCII at least.
+        None => {
+            for item in &line.items {
+                if item.cell < cells && item.end - item.start == 1 && line.chars[item.start].is_ascii() {
+                    ascii(surface, x + (item.cell as u32 * CELL_WIDTH) as i32, crate::text::glyph(line.chars[item.start]), colour(item));
+                }
+            }
+        }
+    }
+    (line.cells.min(cells) as u32) * CELL_WIDTH
 }
 
 // ---- a text field ----------------------------------------------------------

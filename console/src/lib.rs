@@ -9,6 +9,10 @@
 //!     wrap at the right edge, scroll at the bottom, and the control
 //!     codes a shell sends: newline, carriage return, backspace (move
 //!     left, no erasing - "\x08 \x08" erases), tab, form feed (clear).
+//!     Characters take the cells `script::cells` says (K117): a Chinese
+//!     character two, the second cell marked as its; a mark, a joiner, a
+//!     variation selector none - it goes with the character before it,
+//!     kept beside it in the grid's table of marks.
 //!
 //! The grid reports what changed through a callback, so the screen is
 //! redrawn only where it must be.
@@ -84,6 +88,44 @@ pub enum Damage {
 /// A blank cell.
 const BLANK: u32 = b' ' as u32;
 
+/// The second cell of a wide character (K117): past Unicode, so never a
+/// character itself.
+const WIDE: u32 = 0x7FFF_FFFF;
+
+/// A cell whose character has marks: this bit, and in the low bits the
+/// place of its entry in the grid's `marks` (K117).
+const MARKED: u32 = 0x8000_0000;
+
+/// How many characters can have marks at once: a screen of Devanagari
+/// is a few hundred - each consonant with a vowel sign or a virama.
+pub const MARK_ENTRIES: usize = 4096;
+
+/// Marks kept on one character; more are dropped. Three is a consonant,
+/// its nukta, its virama and a joiner after it - all most text has.
+pub const MARKS_EACH: usize = 3;
+
+/// No cell: `last` before anything is put.
+const NOWHERE: u32 = u32::MAX;
+
+/// One cell, read: its character and its marks, or the second half of
+/// the wide character before it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cell {
+    Char { c: char, marks: [char; MARKS_EACH], count: usize },
+    WideTail,
+}
+
+impl Cell {
+    /// The characters it holds, in order.
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        let (first, marks): (Option<char>, &[char]) = match self {
+            Cell::Char { c, marks, count } => (Some(*c), &marks[..*count]),
+            Cell::WideTail => (None, &[]),
+        };
+        first.into_iter().chain(marks.iter().copied())
+    }
+}
+
 #[repr(C)]
 pub struct Grid {
     /// Each cell a character (K43), as its number: a plain integer, so
@@ -98,6 +140,15 @@ pub struct Grid {
     /// the character's bits so far.
     continuation: u8,
     partial: u32,
+    /// Where the last character was put (column, row), for a mark that
+    /// follows it; NOWHERE after a control code.
+    last: (u32, u32),
+    /// The characters with marks: each entry the character, then its
+    /// marks (0 where there is none); an entry whose character is 0 is
+    /// free.
+    marks: [[u32; 1 + MARKS_EACH]; MARK_ENTRIES],
+    /// Where to look for a free entry first.
+    next_entry: u32,
 }
 
 impl Grid {
@@ -105,7 +156,18 @@ impl Grid {
     pub const fn new(columns: usize, rows: usize) -> Grid {
         let columns = if columns > MAX_COLUMNS { MAX_COLUMNS } else if columns == 0 { 1 } else { columns };
         let rows = if rows > MAX_ROWS { MAX_ROWS } else if rows == 0 { 1 } else { rows };
-        Grid { cells: [[BLANK; MAX_COLUMNS]; MAX_ROWS], columns, rows, column: 0, row: 0, continuation: 0, partial: 0 }
+        Grid {
+            cells: [[BLANK; MAX_COLUMNS]; MAX_ROWS],
+            columns,
+            rows,
+            column: 0,
+            row: 0,
+            continuation: 0,
+            partial: 0,
+            last: (NOWHERE, NOWHERE),
+            marks: [[0; 1 + MARKS_EACH]; MARK_ENTRIES],
+            next_entry: 0,
+        }
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -129,13 +191,36 @@ impl Grid {
             && (1..=MAX_ROWS).contains(&rows)
             && self.column <= self.columns // == columns: about to wrap
             && self.row < self.rows
-            && self.continuation <= 3;
+            && self.continuation <= 3
+            && (self.next_entry as usize) < MARK_ENTRIES
+            && (self.last == (NOWHERE, NOWHERE) || ((self.last.0 as usize) < self.columns && (self.last.1 as usize) < self.rows));
         if sound {
+            let printable = |v: u32| char::from_u32(v).is_some_and(|c| !c.is_control());
+            // The marks: a character that is not one frees its entry; a
+            // mark that is not one goes.
+            for entry in self.marks.iter_mut() {
+                if !printable(entry[0]) {
+                    *entry = [0; 1 + MARKS_EACH];
+                }
+                for mark in &mut entry[1..] {
+                    if !printable(*mark) {
+                        *mark = 0;
+                    }
+                }
+            }
+            let marks = &self.marks;
             for cell in self.cells.iter_mut().flatten() {
-                if char::from_u32(*cell).is_none_or(char::is_control) {
+                let sound = match *cell {
+                    WIDE => true,
+                    v if v & MARKED != 0 => ((v & !MARKED) as usize) < MARK_ENTRIES && marks[(v & !MARKED) as usize][0] != 0,
+                    v => printable(v),
+                };
+                if !sound {
                     *cell = BLANK;
                 }
             }
+            // Entries no cell holds are free.
+            self.collect();
         }
         sound
     }
@@ -151,6 +236,9 @@ impl Grid {
         let rows = rows.clamp(1, MAX_ROWS);
         if self.row >= rows {
             let up = self.row + 1 - rows;
+            for row in 0..up {
+                self.free_row(row);
+            }
             self.cells.copy_within(up..self.rows, 0);
             for row in &mut self.cells[self.rows - up..self.rows] {
                 *row = [BLANK; MAX_COLUMNS];
@@ -169,6 +257,7 @@ impl Grid {
         }
         self.column = self.column.min(columns);
         (self.columns, self.rows) = (columns, rows);
+        self.last = (NOWHERE, NOWHERE);
     }
 
     /// How many rows hold any text.
@@ -180,8 +269,40 @@ impl Grid {
         (self.column, self.row)
     }
 
+    /// The character in a cell (without its marks); a space for the
+    /// second cell of a wide character.
     pub fn at(&self, column: usize, row: usize) -> char {
-        char::from_u32(self.cells[row][column]).unwrap_or(' ')
+        match self.cells[row][column] {
+            v if v & MARKED != 0 => char::from_u32(self.marks[((v & !MARKED) as usize) % MARK_ENTRIES][0]).unwrap_or(' '),
+            v => char::from_u32(v).unwrap_or(' '),
+        }
+    }
+
+    /// A cell: its character and marks, or a wide character's second half.
+    pub fn cell(&self, column: usize, row: usize) -> Cell {
+        let mut marks = [' '; MARKS_EACH];
+        let mut count = 0;
+        match self.cells[row][column] {
+            WIDE => return Cell::WideTail,
+            v if v & MARKED != 0 => {
+                let entry = &self.marks[((v & !MARKED) as usize) % MARK_ENTRIES];
+                for &m in &entry[1..] {
+                    if let Some(m) = char::from_u32(m).filter(|_| m != 0) {
+                        marks[count] = m;
+                        count += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Cell::Char { c: self.at(column, row), marks, count }
+    }
+
+    /// Whether a row holds anything but printable ASCII: the terminal
+    /// draws such a row whole (`gui::glyphs::line`), its clusters
+    /// shaped and in the order they are shown.
+    pub fn row_is_plain(&self, row: usize) -> bool {
+        self.cells[row][..self.columns].iter().all(|&v| (0x20..0x7F).contains(&v))
     }
 
     /// One byte of a terminal stream.
@@ -204,6 +325,9 @@ impl Grid {
             self.continuation = 0;
             self.put('\u{FFFD}', damage);
         }
+        if byte < 0x20 || byte == 0x7F {
+            self.last = (NOWHERE, NOWHERE);
+        }
         match byte {
             b'\n' => self.newline(damage),
             b'\r' => self.column = 0,
@@ -212,6 +336,7 @@ impl Grid {
                 for row in &mut self.cells[..self.rows] {
                     *row = [BLANK; MAX_COLUMNS];
                 }
+                self.collect();
                 (self.column, self.row) = (0, 0);
                 damage(Damage::Scrolled);
             }
@@ -244,12 +369,122 @@ impl Grid {
     }
 
     fn put(&mut self, c: char, damage: &mut impl FnMut(Damage)) {
+        let width = script::cells(c);
+        // A mark, a joiner: with the character before it, in its cell.
+        if width == 0 {
+            let (column, row) = (self.last.0 as usize, self.last.1 as usize);
+            if self.last.0 != NOWHERE && column < self.columns && row < self.rows {
+                self.add_mark(column, row, c);
+                damage(Damage::Cell { column, row, character: self.at(column, row) });
+                return;
+            }
+            // Nothing to go with: a cell of its own.
+        }
+        // A wide character that would not fit: on the next line.
+        if width == 2 && self.column + 1 >= self.columns && self.columns >= 2 {
+            while self.column < self.columns {
+                self.clear(self.column, self.row);
+                self.cells[self.row][self.column] = BLANK;
+                damage(Damage::Cell { column: self.column, row: self.row, character: ' ' });
+                self.column += 1;
+            }
+        }
         if self.column == self.columns {
             self.newline(damage); // wrap
         }
-        self.cells[self.row][self.column] = c as u32;
-        damage(Damage::Cell { column: self.column, row: self.row, character: c });
+        let (column, row) = (self.column, self.row);
+        self.clear(column, row);
+        self.cells[row][column] = c as u32;
+        damage(Damage::Cell { column, row, character: c });
         self.column += 1;
+        if width == 2 && self.column < self.columns {
+            self.clear(self.column, row);
+            self.cells[row][self.column] = WIDE;
+            damage(Damage::Cell { column: self.column, row, character: ' ' });
+            self.column += 1;
+        }
+        self.last = (column as u32, row as u32);
+    }
+
+    /// A cell about to be written over: its entry freed, and the other
+    /// half of a wide character it was part of made blank.
+    fn clear(&mut self, column: usize, row: usize) {
+        let v = self.cells[row][column];
+        if v & MARKED != 0 && v != WIDE {
+            self.marks[((v & !MARKED) as usize) % MARK_ENTRIES] = [0; 1 + MARKS_EACH];
+        }
+        if v == WIDE && column > 0 {
+            let head = self.cells[row][column - 1];
+            if head != WIDE {
+                if head & MARKED != 0 {
+                    self.marks[((head & !MARKED) as usize) % MARK_ENTRIES] = [0; 1 + MARKS_EACH];
+                }
+                self.cells[row][column - 1] = BLANK;
+            }
+        } else if column + 1 < MAX_COLUMNS && self.cells[row][column + 1] == WIDE {
+            self.cells[row][column + 1] = BLANK;
+        }
+    }
+
+    /// `mark` on the character at (column, row).
+    fn add_mark(&mut self, column: usize, row: usize, mark: char) {
+        let v = self.cells[row][column];
+        if v == WIDE {
+            return;
+        }
+        let entry = if v & MARKED != 0 {
+            ((v & !MARKED) as usize) % MARK_ENTRIES
+        } else {
+            let Some(entry) = self.free_entry() else { return };
+            self.marks[entry] = [v, 0, 0, 0];
+            self.cells[row][column] = MARKED | entry as u32;
+            entry
+        };
+        if let Some(slot) = self.marks[entry][1..].iter_mut().find(|m| **m == 0) {
+            *slot = mark as u32;
+        }
+    }
+
+    /// A free entry of `marks`; if none, the ones no cell holds any more
+    /// are freed first.
+    fn free_entry(&mut self) -> Option<usize> {
+        for pass in 0..2 {
+            let start = self.next_entry as usize % MARK_ENTRIES;
+            if let Some(found) = (0..MARK_ENTRIES).map(|k| (start + k) % MARK_ENTRIES).find(|&e| self.marks[e][0] == 0) {
+                self.next_entry = ((found + 1) % MARK_ENTRIES) as u32;
+                return Some(found);
+            }
+            if pass == 0 {
+                self.collect();
+            }
+        }
+        None
+    }
+
+    /// Every entry no cell holds, freed (cells hidden by a narrower
+    /// grid count: they come back if it widens).
+    fn collect(&mut self) {
+        let mut used = [false; MARK_ENTRIES];
+        for &v in self.cells.iter().flatten() {
+            if v & MARKED != 0 && v != WIDE {
+                used[((v & !MARKED) as usize) % MARK_ENTRIES] = true;
+            }
+        }
+        for (entry, used) in self.marks.iter_mut().zip(used) {
+            if !used {
+                *entry = [0; 1 + MARKS_EACH];
+            }
+        }
+    }
+
+    /// A row about to go (scrolled off the top): its entries freed.
+    fn free_row(&mut self, row: usize) {
+        for column in 0..MAX_COLUMNS {
+            let v = self.cells[row][column];
+            if v & MARKED != 0 && v != WIDE {
+                self.marks[((v & !MARKED) as usize) % MARK_ENTRIES] = [0; 1 + MARKS_EACH];
+            }
+        }
     }
 
     fn newline(&mut self, damage: &mut impl FnMut(Damage)) {
@@ -259,6 +494,10 @@ impl Grid {
             return;
         }
         // At the bottom: everything up one line, a blank line below.
+        self.free_row(0);
+        if self.last.1 != NOWHERE {
+            self.last.1 = self.last.1.wrapping_sub(1);
+        }
         self.cells.copy_within(1..self.rows, 0);
         self.cells[self.rows - 1] = [BLANK; MAX_COLUMNS];
         damage(Damage::Scrolled);
@@ -451,7 +690,8 @@ mod tests {
         assert_eq!(g.at(8, 0), 'b');
         let mut g = Grid::new(20, 2);
         let damage = write(&mut g, "é€😀!\x07\x1b");
-        assert_eq!(row_text(&g, 0), "é€😀!", "a cell each; bell and escape ignored");
+        // The emoji is wide: its second cell reads as a space.
+        assert_eq!(row_text(&g, 0), "é€😀 !", "a cell each, the emoji two; bell and escape ignored");
         assert_eq!(damage[1], Damage::Cell { column: 1, row: 0, character: '€' }, "drawn when whole");
         // Broken: cut short, a lone continuation, an overlong form, a
         // surrogate, a byte UTF-8 never has - each one U+FFFD, and the
@@ -459,6 +699,98 @@ mod tests {
         let mut g = Grid::new(20, 2);
         g.write_all(b"\xE2\x82a\x80\xC0\xAF\xED\xA0\x80\xFFz", &mut |_| {});
         assert_eq!(row_text(&g, 0), "\u{FFFD}a\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}z");
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells() {
+        let mut g = Grid::new(5, 3);
+        write(&mut g, "a中b");
+        assert_eq!(g.cell(1, 0), Cell::Char { c: '中', marks: [' '; MARKS_EACH], count: 0 });
+        assert_eq!(g.cell(2, 0), Cell::WideTail);
+        assert_eq!((g.at(3, 0), g.cursor()), ('b', (4, 0)));
+        // One that would not fit in the last cell goes to the next line,
+        // the cell it leaves blank.
+        write(&mut g, "文");
+        assert_eq!((g.at(4, 0), g.at(0, 1), g.cell(1, 1)), (' ', '文', Cell::WideTail));
+        // Writing over half of one blanks the other half.
+        write(&mut g, "\r\nx中\r");
+        write(&mut g, "\x08");
+        let mut g = Grid::new(6, 2);
+        write(&mut g, "中文\rx");
+        assert_eq!((g.at(0, 0), g.cell(1, 0)), ('x', Cell::Char { c: ' ', marks: [' '; MARKS_EACH], count: 0 }));
+        write(&mut g, "\x08\x08\x08y");
+        let mut g = Grid::new(6, 2);
+        write(&mut g, "中文\r\x1b");
+        g.write_all(b" ", &mut |_| {});
+        write(&mut g, "z");
+        assert_eq!((g.at(1, 0), g.at(2, 0), g.cell(3, 0)), ('z', '文', Cell::WideTail), "the tail of 中 written over: its head blank");
+        assert!(!g.row_is_plain(0));
+    }
+
+    #[test]
+    fn marks_go_with_the_character_before_them() {
+        let mut g = Grid::new(10, 2);
+        // e and a combining acute: one cell. क्ष: ka with its virama, then ssa.
+        write(&mut g, "e\u{301}xक्ष");
+        let chars = |g: &Grid, column: usize| g.cell(column, 0).chars().collect::<String>();
+        assert_eq!((chars(&g, 0), chars(&g, 1), chars(&g, 2), chars(&g, 3)), ("e\u{301}".into(), "x".into(), "क\u{94D}".into(), "ष".into()));
+        assert_eq!(g.cursor(), (4, 0));
+        // At most MARKS_EACH; the rest dropped.
+        write(&mut g, "\ra\u{300}\u{301}\u{302}\u{303}");
+        assert_eq!(chars(&g, 0), "a\u{300}\u{301}\u{302}");
+        // Written over: the entry is free again.
+        let used = |g: &Grid| g.marks.iter().filter(|e| e[0] != 0).count();
+        let before = used(&g);
+        write(&mut g, "\rq");
+        assert_eq!((used(&g), chars(&g, 0)), (before - 1, "q".into()));
+        // A mark with nothing before it (after a control code): its own cell.
+        write(&mut g, "\n\u{301}");
+        assert_eq!((g.cell(0, 1).chars().collect::<String>(), g.cursor()), ("\u{301}".into(), (1, 1)));
+        // Scrolled away: freed.
+        let mut g = Grid::new(4, 1);
+        write(&mut g, "e\u{301}");
+        assert_eq!(used(&g), 1);
+        write(&mut g, "\nz");
+        assert_eq!(used(&g), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // 19200 characters written: too slow there
+    fn the_marks_are_never_used_up() {
+        // Far more marked characters than entries (19200, 4096): the ones
+        // scrolled away are freed, so a mark always has room.
+        let mut g = Grid::new(MAX_COLUMNS, MAX_ROWS);
+        for _ in 0..MAX_ROWS {
+            for _ in 0..MAX_COLUMNS / 2 {
+                write(&mut g, "क\u{94D}");
+            }
+            write(&mut g, "\n");
+        }
+        write(&mut g, "e\u{301}");
+        assert_eq!(g.cell(0, MAX_ROWS - 1).chars().count(), 2);
+    }
+
+    #[test]
+    fn a_kept_grid_with_marks_is_checked() {
+        let mut g = Grid::new(20, 4);
+        write(&mut g, "e\u{301}中");
+        assert!(g.adopt(20, 4));
+        assert_eq!((g.cell(0, 0).chars().count(), g.cell(2, 0)), (2, Cell::WideTail));
+        // A cell pointing past the table, or at a free entry: a space.
+        let mut g = Grid::new(20, 4);
+        write(&mut g, "e\u{301}");
+        g.cells[1][0] = MARKED | MARK_ENTRIES as u32;
+        g.cells[1][1] = MARKED | 7;
+        g.marks[0][2] = 0xD800; // a surrogate for a mark
+        assert!(g.adopt(20, 4));
+        assert_eq!((g.at(0, 1), g.at(1, 1)), (' ', ' '));
+        assert_eq!(g.cell(0, 0).chars().collect::<String>(), "e\u{301}");
+        let mut g = Grid::new(20, 4);
+        g.next_entry = MARK_ENTRIES as u32;
+        assert!(!g.adopt(20, 4));
+        let mut g = Grid::new(20, 4);
+        g.last = (20, 0);
+        assert!(!g.adopt(20, 4));
     }
 
     #[test]

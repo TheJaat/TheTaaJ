@@ -898,9 +898,10 @@ fn main() -> i64 {
         // would wait behind the text.
         Service {
             name: "term",
-            // The link, the shell's keys, its own channel (K44) - and its
+            // The link, the shell's keys, its own channel (K44), the file
+            // service read-only for the fonts on the disk (K117) - and its
             // text, kept, if there was memory for it.
-            grants: if screen_text != 0 { &[33, 41, 50, 24] } else { &[33, 41, 50] },
+            grants: if screen_text != 0 { &[33, 41, 50, 21, 24] } else { &[33, 41, 50, 21] },
             process: 0,
             restarts: [0; MAX_RESTARTS],
             restart_count: 0,

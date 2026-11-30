@@ -1506,17 +1506,13 @@ impl Server {
                         }
                         let cell = (GLYPH_WIDTH + 1) * TEXT_SCALE;
                         let fits = ((rect.width - 20) / cell) as usize;
-                        let (mut x, y) = (rect.x + 10 - area.x, rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2 - area.y);
-                        for c in text.chars().take(fits) {
-                            if Glyphs::wanted(c) {
-                                if let Some(glyphs) = glyphs.as_mut() {
-                                    glyphs.draw(&mut region, format, c, x, y, cell, 8 * TEXT_SCALE, theme.title_focused);
-                                }
-                            } else {
-                                region.text(x, y, &[c as u8], TEXT_SCALE, theme.title_focused);
-                            }
-                            x += cell as i32;
-                        }
+                        let (x, y) = (rect.x + 10 - area.x, rect.y + (rect.height as i32 - 8 * TEXT_SCALE as i32) / 2 - area.y);
+                        // Laid out by the toolkit (K117): accents, Hebrew,
+                        // Arabic as they are read. The built-in fonts only:
+                        // the display is given no file service, so it never
+                        // waits for the disk while it draws - a notice in
+                        // Chinese or an Indian script shows boxes.
+                        gui::widgets::text_line(&mut region, x, y, text, fits, theme.title_focused, glyphs, format);
                     }
                 }
             }

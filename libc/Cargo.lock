@@ -17,6 +17,9 @@ version = "0.1.0"
 [[package]]
 name = "console"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "crypto"
@@ -46,6 +49,7 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "script",
  "ttf",
 ]
 
@@ -60,6 +64,9 @@ version = "0.1.0"
 [[package]]
 name = "input"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "net"
@@ -75,6 +82,10 @@ version = "0.1.0"
 dependencies = [
  "abi",
 ]
+
+[[package]]
+name = "script"
+version = "0.1.0"
 
 [[package]]
 name = "syslog"
@@ -97,6 +108,9 @@ version = "0.1.0"
 [[package]]
 name = "ttf"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "usb"
@@ -121,6 +135,7 @@ dependencies = [
  "net",
  "nvme",
  "registry",
+ "script",
  "syslog",
  "taajfs",
  "usb",

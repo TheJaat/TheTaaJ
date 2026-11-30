@@ -13,6 +13,16 @@
 //! inserting into it is cheap; and a column is an index, not a walk
 //! along UTF-8 bytes. A file is the lines joined by '\n' - so the bytes
 //! read are exactly the bytes written back, a final newline or not.
+//!
+//! On the screen a character is not always one cell (K117): a Chinese
+//! one takes two, an accent or a vowel sign none - it is drawn with the
+//! letter before it, as one cluster (`script::cluster`). So the cursor
+//! moves by clusters, wrapped lines break between them, and the view's
+//! columns (`left`, `wanted`, a click) are cells. The cursor's column is
+//! still an index in the line, always where a cluster starts; Backspace
+//! takes off one character (a vowel sign, then its consonant), Delete a
+//! whole cluster. A line of characters below U+0300 - most text - takes
+//! the short way: one character, one cell.
 
 use alloc::string::String;
 use alloc::vec;
@@ -219,11 +229,12 @@ pub struct Editor {
     /// character, `len` = after the last).
     row: usize,
     column: usize,
-    /// The column Up and Down try to keep: going through a short line
-    /// does not lose it. With wrapping, the column on the screen's row.
+    /// The column Up and Down try to keep, in cells: going through a
+    /// short line does not lose it. With wrapping, the column on the
+    /// screen's row.
     wanted: usize,
-    /// The view's first line and first column; with wrapping, the first
-    /// line and which of its rows on the screen (`top_part`).
+    /// The view's first line and first column (a cell); with wrapping,
+    /// the first line and which of its rows on the screen (`top_part`).
     top: usize,
     top_part: usize,
     left: usize,
@@ -356,17 +367,27 @@ impl Editor {
     /// The cursor in the view: (column, row). After every key the view
     /// has moved to keep the cursor in it.
     pub fn screen_cursor(&self) -> (usize, usize) {
+        let line = &self.lines[self.row];
         if self.wrap {
-            let part = self.column / self.columns;
-            (self.column - part * self.columns, self.rows_between((self.top, self.top_part), (self.row, part)))
+            let part = self.part_of(self.row, self.column);
+            let start = self.starts(self.row)[part];
+            (cells(line, start, self.column), self.rows_between((self.top, self.top_part), (self.row, part)))
         } else {
-            (self.column - self.left, self.row - self.top)
+            let start = first_at(line, self.left);
+            (cells(line, start, self.column.max(start)), self.row - self.top)
         }
     }
 
-    /// What row `row` of the view shows: at most `columns` characters,
-    /// from the view's first column (or, wrapped, the part of its line
-    /// on that row). Below the last line, nothing.
+    /// What row `row` of the view shows: its line, and the characters
+    /// of it there (start, end). None below the last line. For drawing a
+    /// row whose clusters take more or less than a cell (K117).
+    pub fn shown_at(&self, row: usize) -> Option<(usize, usize, usize)> {
+        self.shown_or_empty(row)
+    }
+
+    /// What row `row` of the view shows: as many characters as fit in
+    /// `columns` cells, from the view's first column (or, wrapped, the
+    /// part of its line on that row). Below the last line, nothing.
     pub fn visible(&self, row: usize) -> &[char] {
         match self.shown(row) {
             Some((line, start, end)) => &self.lines[line][start..end],
@@ -374,9 +395,10 @@ impl Editor {
         }
     }
 
-    /// The columns of view row `row` that are selected, as a range of
-    /// the view's columns; a selection that goes on past the line's end
-    /// takes one more cell, for the line's end. None if none.
+    /// The characters of view row `row` that are selected, as a range
+    /// of `visible(row)`; a selection that goes on past the line's end
+    /// takes one more, past the row's text, for the line's end. None if
+    /// none. (For a line of one-cell characters, the view's columns.)
     pub fn selected(&self, row: usize) -> Option<(usize, usize)> {
         let (from, to) = self.selection()?;
         let (line, start, end) = self.shown_or_empty(row)?;
@@ -390,7 +412,7 @@ impl Editor {
             return None;
         };
         // The row's own end: the line's end shows on its last row only.
-        let last_row_of_line = end == self.lines[line].len() && (!self.wrap || end - start < self.columns || end == start);
+        let last_row_of_line = end == self.lines[line].len() && (!self.wrap || self.starts(line).last() == Some(&start));
         let extra = usize::from(line_end_selected && last_row_of_line);
         let (first, last) = (first.max(start), last + extra);
         (first < last).then(|| (first - start, last - start))
@@ -469,12 +491,12 @@ impl Editor {
             Some((line, start, _)) => (line, start),
             None => {
                 let last = self.lines.len() - 1;
-                (last, if self.wrap { self.lines[last].len() / self.columns * self.columns } else { self.left })
+                (last, if self.wrap { *self.starts(last).last().expect("a part at least") } else { first_at(&self.lines[last], self.left) })
             }
         };
         self.row = line;
-        self.column = (start + column).min(self.lines[self.row].len());
-        self.wanted = if self.wrap { self.column % self.columns } else { self.column };
+        self.column = if self.wrap { self.in_part(line, start, column) } else { index_at(&self.lines[line], start, column) };
+        self.wanted = self.wanted_here();
         self.follow(before);
     }
 
@@ -557,7 +579,7 @@ impl Editor {
             Key::Char(c) => self.type_char(c, typing),
             Key::Tab => {
                 let joined = self.delete_selection();
-                let spaces = vec![' '; TAB - self.column % TAB];
+                let spaces = vec![' '; TAB - cells(&self.lines[self.row], 0, self.column) % TAB];
                 self.put(&spaces, joined);
             }
             Key::Enter => {
@@ -578,14 +600,16 @@ impl Editor {
                 if self.selection().is_some() {
                     self.delete_selection();
                 } else if self.column < self.lines[self.row].len() {
-                    self.remove((self.row, self.column), (self.row, self.column + 1), false);
+                    // The whole cluster: a letter with its accents.
+                    let end = cluster_after(&self.lines[self.row], self.column);
+                    self.remove((self.row, self.column), (self.row, end), false);
                 } else if self.row + 1 < self.lines.len() {
                     self.remove((self.row, self.column), (self.row + 1, 0), false);
                 }
             }
             Key::Left => {
                 if self.column > 0 {
-                    self.column -= 1;
+                    self.column = cluster_before(&self.lines[self.row], self.column);
                 } else if self.row > 0 {
                     self.row -= 1;
                     self.column = self.lines[self.row].len();
@@ -593,7 +617,7 @@ impl Editor {
             }
             Key::Right => {
                 if self.column < self.lines[self.row].len() {
-                    self.column += 1;
+                    self.column = cluster_after(&self.lines[self.row], self.column);
                 } else if self.row + 1 < self.lines.len() {
                     self.row += 1;
                     self.column = 0;
@@ -662,7 +686,7 @@ impl Editor {
         // Up, Down and the pages keep the column they were trying for;
         // everything else sets it to where the cursor now is.
         if !matches!(key, Key::Up | Key::Down | Key::PageUp | Key::PageDown) {
-            self.wanted = if self.wrap { self.column % self.columns } else { self.column };
+            self.wanted = self.wanted_here();
         }
         if moving && self.anchor.is_some() {
             self.damage = Damage::All;
@@ -971,13 +995,14 @@ impl Editor {
 
     fn up(&mut self) {
         if self.wrap {
-            let part = self.column / self.columns;
+            let part = self.part_of(self.row, self.column);
             if part > 0 {
-                self.column = ((part - 1) * self.columns + self.wanted).min(self.lines[self.row].len());
+                let start = self.starts(self.row)[part - 1];
+                self.column = self.in_part(self.row, start, self.wanted);
             } else if self.row > 0 {
                 self.row -= 1;
-                let last = self.lines[self.row].len() / self.columns;
-                self.column = (last * self.columns + self.wanted).min(self.lines[self.row].len());
+                let start = *self.starts(self.row).last().expect("a part at least");
+                self.column = self.in_part(self.row, start, self.wanted);
             }
         } else {
             self.go_to(self.row.saturating_sub(1));
@@ -986,13 +1011,13 @@ impl Editor {
 
     fn down(&mut self) {
         if self.wrap {
-            let part = self.column / self.columns;
-            let len = self.lines[self.row].len();
-            if part < len / self.columns {
-                self.column = ((part + 1) * self.columns + self.wanted).min(len);
+            let part = self.part_of(self.row, self.column);
+            let starts = self.starts(self.row);
+            if part + 1 < starts.len() {
+                self.column = self.in_part(self.row, starts[part + 1], self.wanted);
             } else if self.row + 1 < self.lines.len() {
                 self.row += 1;
-                self.column = self.wanted.min(self.lines[self.row].len());
+                self.column = self.in_part(self.row, 0, self.wanted);
             }
         } else {
             self.go_to(self.row + 1);
@@ -1002,7 +1027,67 @@ impl Editor {
     /// To line `row` (or the last), as near the wanted column as it has.
     fn go_to(&mut self, row: usize) {
         self.row = row.min(self.lines.len() - 1);
-        self.column = self.wanted.min(self.lines[self.row].len());
+        self.column = index_at(&self.lines[self.row], 0, self.wanted);
+    }
+
+    /// The column, in cells, the cursor is at: on its row of the screen
+    /// when wrapping, in its line when not.
+    fn wanted_here(&self) -> usize {
+        let line = &self.lines[self.row];
+        if self.wrap {
+            let start = self.starts(self.row)[self.part_of(self.row, self.column)];
+            cells(line, start, self.column)
+        } else {
+            cells(line, 0, self.column)
+        }
+    }
+
+    /// Wrapped, where line `line`'s rows on the screen start: the first
+    /// at 0, each next where the one before has no room for the next
+    /// cluster - and one more, empty, after a line that fills its last
+    /// row exactly, for the cursor at its end.
+    fn starts(&self, line: usize) -> Vec<usize> {
+        let text = &self.lines[line];
+        if plain(text) {
+            return (0..=text.len() / self.columns).map(|part| part * self.columns).collect();
+        }
+        let mut starts = vec![0];
+        let mut used = 0;
+        let mut start = 0;
+        while start < text.len() {
+            let end = script::cluster::end(text, start);
+            let width = script::cluster::width(&text[start..end]);
+            if used + width > self.columns && used > 0 {
+                starts.push(start);
+                used = 0;
+            }
+            used += width;
+            start = end;
+        }
+        if used >= self.columns {
+            starts.push(text.len());
+        }
+        starts
+    }
+
+    /// Wrapped, which of line `line`'s rows `column` is on.
+    fn part_of(&self, line: usize, column: usize) -> usize {
+        self.starts(line).iter().rposition(|&start| start <= column).unwrap_or(0)
+    }
+
+    /// Wrapped, the place on line `line`'s row that starts at `start`
+    /// nearest `cell` cells in: never past the row (its end is the next
+    /// row's start), unless it is the line's last.
+    fn in_part(&self, line: usize, start: usize, cell: usize) -> usize {
+        let text = &self.lines[line];
+        let starts = self.starts(line);
+        let end = starts.iter().copied().find(|&s| s > start).unwrap_or(text.len());
+        let at = index_at(text, start, cell).min(end);
+        if at == end && end < text.len() && at > start {
+            cluster_before(text, end)
+        } else {
+            at
+        }
     }
 
     fn page(&self) -> usize {
@@ -1016,7 +1101,7 @@ impl Editor {
     /// line that fills its last row exactly.
     fn parts(&self, line: usize) -> usize {
         if self.wrap {
-            self.lines[line].len() / self.columns + 1
+            self.starts(line).len()
         } else {
             1
         }
@@ -1060,14 +1145,15 @@ impl Editor {
                     return None;
                 }
             }
-            let len = self.lines.get(line)?.len();
-            let start = (part * self.columns).min(len);
-            Some((line, start, (start + self.columns).min(len)))
+            let text = self.lines.get(line)?;
+            let starts = self.starts(line);
+            let start = starts.get(part).copied().unwrap_or(text.len());
+            Some((line, start, starts.get(part + 1).copied().unwrap_or(text.len())))
         } else {
             let line = self.top + row;
-            let len = self.lines.get(line)?.len();
-            let start = self.left.min(len);
-            Some((line, start, len.min(self.left + self.columns)))
+            let text = self.lines.get(line)?;
+            let start = first_at(text, self.left);
+            Some((line, start, fit(text, start, self.columns)))
         }
     }
 
@@ -1076,7 +1162,7 @@ impl Editor {
     /// left and the row it is on.
     fn follow(&mut self, (row, top, left): (usize, usize, usize)) {
         if self.wrap {
-            let here = (self.row, self.column / self.columns);
+            let here = (self.row, self.part_of(self.row, self.column));
             let view = (self.top, self.top_part);
             if here < view {
                 (self.top, self.top_part) = here;
@@ -1108,10 +1194,15 @@ impl Editor {
         } else if self.row >= self.top + self.rows {
             self.top = self.row + 1 - self.rows;
         }
-        if self.column < self.left {
-            self.left = self.column;
-        } else if self.column >= self.left + self.columns {
-            self.left = self.column + 1 - self.columns;
+        // In cells: the cursor's, and the cluster's under it (one past
+        // the end).
+        let text = &self.lines[self.row];
+        let at = cells(text, 0, self.column);
+        let width = if self.column < text.len() { cells(text, self.column, cluster_after(text, self.column)) } else { 1 };
+        if at < self.left {
+            self.left = at;
+        } else if at + width > self.left + self.columns {
+            self.left = at + width - self.columns; // past the edge, so at + width > columns
         }
         if (self.top, self.left) != (top, left) {
             self.damage = Damage::All;
@@ -1162,6 +1253,106 @@ fn end_of(at: Place, text: &[char]) -> Place {
     }
 }
 
+// ---- cells and clusters (K117) ---------------------------------------------
+
+/// Whether every character of `line` is one cell and a cluster of its
+/// own: all below U+0300, where the combining marks start.
+fn plain(line: &[char]) -> bool {
+    line.iter().all(|&c| (c as u32) < 0x0300)
+}
+
+/// Where the cluster before place `at` starts.
+fn cluster_before(line: &[char], at: usize) -> usize {
+    if plain(line) {
+        return at.saturating_sub(1);
+    }
+    let mut start = 0;
+    loop {
+        let end = script::cluster::end(line, start);
+        if end >= at || end >= line.len() {
+            return start;
+        }
+        start = end;
+    }
+}
+
+/// Where the cluster at place `at` ends.
+fn cluster_after(line: &[char], at: usize) -> usize {
+    if plain(line) || at >= line.len() {
+        return (at + 1).min(line.len());
+    }
+    script::cluster::end(line, at)
+}
+
+/// The cells `line[from..to]` takes on the screen (`from` where a
+/// cluster starts).
+fn cells(line: &[char], from: usize, to: usize) -> usize {
+    if plain(line) {
+        return to.saturating_sub(from);
+    }
+    let mut total = 0;
+    let mut start = from;
+    while start < to.min(line.len()) {
+        let end = script::cluster::end(line, start);
+        total += script::cluster::width(&line[start..end]);
+        start = end;
+    }
+    total
+}
+
+/// The place `cell` cells after `from`: the start of the cluster in
+/// that cell, or the line's end.
+fn index_at(line: &[char], from: usize, cell: usize) -> usize {
+    if plain(line) {
+        return (from + cell).min(line.len());
+    }
+    let (mut used, mut start) = (0, from);
+    while start < line.len() {
+        let end = script::cluster::end(line, start);
+        let width = script::cluster::width(&line[start..end]);
+        if used + width > cell {
+            return start;
+        }
+        used += width;
+        start = end;
+    }
+    line.len()
+}
+
+/// The first cluster at least `cell` cells into the line: where a view
+/// scrolled sideways starts (a wide character cut by its edge is left
+/// out).
+fn first_at(line: &[char], cell: usize) -> usize {
+    if plain(line) {
+        return cell.min(line.len());
+    }
+    let (mut used, mut start) = (0, 0);
+    while start < line.len() && used < cell {
+        let end = script::cluster::end(line, start);
+        used += script::cluster::width(&line[start..end]);
+        start = end;
+    }
+    start
+}
+
+/// How far from `from` the clusters fit in `columns` cells.
+fn fit(line: &[char], from: usize, columns: usize) -> usize {
+    if plain(line) {
+        return line.len().min(from + columns).max(from.min(line.len()));
+    }
+    let (mut used, mut start) = (0, from);
+    while start < line.len() {
+        let end = script::cluster::end(line, start);
+        let width = script::cluster::width(&line[start..end]);
+        if used + width > columns {
+            break;
+        }
+        used += width;
+        start = end;
+    }
+    start
+}
+
 /// The byte TheTaaJ's bitmap font draws for `c`: itself if it is
 /// printable ASCII; a blank for any other character, which a TrueType
 /// glyph is drawn over (`glyphs`, K43); '?' for a control character (a
@@ -1195,6 +1386,69 @@ mod tests {
     fn keys(bytes: &[u8]) -> Vec<Key> {
         let mut keys = Keys::new();
         bytes.iter().filter_map(|&b| keys.feed(b)).collect()
+    }
+
+    #[test]
+    fn wide_characters_and_clusters_take_their_cells() {
+        // 中文 is four cells; e and its accent one; क्ष - a conjunct, one
+        // cluster - two, a cell for each consonant, as the terminal has it.
+        let mut e = editor("中文e\u{301}क्षz");
+        assert_eq!(e.screen_cursor(), (0, 0));
+        type_bytes(&mut e, b"\x1b[C");
+        assert_eq!((e.cursor(), e.screen_cursor()), ((0, 1), (2, 0)), "Right: over 中, two cells");
+        type_bytes(&mut e, b"\x1b[C\x1b[C");
+        assert_eq!((e.cursor(), e.screen_cursor()), ((0, 4), (5, 0)), "over 文, then e with its accent");
+        type_bytes(&mut e, b"\x1b[C");
+        assert_eq!((e.cursor(), e.screen_cursor()), ((0, 7), (7, 0)), "over the whole conjunct");
+        type_bytes(&mut e, b"\x1b[D");
+        assert_eq!(e.cursor(), (0, 4), "Left: back over it");
+        // Delete takes the cluster, Backspace one character.
+        type_bytes(&mut e, b"\x1b[3~");
+        assert_eq!(e.text(), "中文e\u{301}z");
+        type_bytes(&mut e, b"\x7f");
+        assert_eq!((e.text(), e.cursor()), ("中文ez".into(), (0, 3)), "the accent goes, not the e");
+    }
+
+    #[test]
+    fn a_wrapped_line_breaks_between_clusters() {
+        // Ten columns: four wide characters fill eight; the fifth does
+        // not fit in the two left, so it starts the next row.
+        let mut e = editor("一二三四五六");
+        type_bytes(&mut e, b"\x17"); // Ctrl+W: wrap
+        assert_eq!(e.visible(0), &['一', '二', '三', '四', '五']);
+        assert_eq!(e.visible(1), &['六']);
+        type_bytes(&mut e, b"\x1b[F"); // End
+        assert_eq!(e.screen_cursor(), (2, 1));
+        // Up keeps the cell column: two cells in is 二.
+        type_bytes(&mut e, b"\x1b[A");
+        assert_eq!(e.cursor(), (0, 1));
+        // Exactly full, a row more for the cursor at the end.
+        let mut e = editor("一二三四五");
+        type_bytes(&mut e, b"\x17\x1b[F");
+        assert_eq!(e.screen_cursor(), (0, 1));
+        // A click on the second cell of 三 (cells 4, 5) is before 三.
+        e.click(5, 0);
+        assert_eq!(e.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn the_view_scrolls_sideways_in_cells() {
+        // Not wrapped: the cursor at cell 12 of a 10-column view.
+        let mut e = editor("一二三四五六七八");
+        for _ in 0..6 {
+            type_bytes(&mut e, b"\x1b[C");
+        }
+        let (column, _) = e.screen_cursor();
+        assert!(column < 10, "the cursor in the view: {column}");
+        assert_eq!(e.visible(0).iter().map(|&c| script::cells(c)).sum::<usize>(), 10);
+        // Down to a line of one-cell characters keeps the cell column.
+        let mut e = editor("一二三\nabcdefgh");
+        type_bytes(&mut e, b"\x1b[F\x1b[B");
+        assert_eq!(e.cursor(), (1, 6));
+        // Tab counts cells: after 一 (two) to four.
+        let mut e = editor("一");
+        type_bytes(&mut e, b"\x1b[F\t");
+        assert_eq!(e.text(), "一  ");
     }
 
     #[test]

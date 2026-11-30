@@ -6,3 +6,4 @@ description = "A text console: TheTaaJ's own bitmap font and a terminal-style te
 publish = false
 
 [dependencies]
+script = { path = "../script" }

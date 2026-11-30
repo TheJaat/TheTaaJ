@@ -654,6 +654,7 @@ run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 tfstool-rs
 	    $(call put-program,$(RUN_DISK),$$program,$(C_BIN)/$$program) || exit 1; \
 	done
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_DISK) $(TZ_RUN_ZONES)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_DISK)
 	$(call put-site,$(RUN_DISK))
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_DISK) $(TCC_X86_DIR) $(LIBC_A)
@@ -1142,7 +1143,7 @@ tools-check:
 # miri`) it says so and passes.
 BIGENDIAN_TARGET = s390x-unknown-linux-gnu
 BIGENDIAN_MIRI   = MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target $(BIGENDIAN_TARGET) -q
-BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme usb registry syslog acpi heap input console gfx gui
+BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme usb registry syslog acpi heap input console gfx gui script
 BIGENDIAN_PARTS  = $(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE)) taajfs fileserver crypto)
 HAVE_MIRI       := $(shell cargo +nightly miri --version >/dev/null 2>&1 && echo yes)
 .PHONY: bigendian-test $(BIGENDIAN_PARTS)
@@ -1171,6 +1172,7 @@ kernel64-test:
 	cd kernel/abi && cargo test
 	cd input && cargo test
 	cd console && cargo test
+	cd script && cargo test
 	cd heap && cargo test
 	cd fileserver && cargo test
 	cd registry && cargo test
@@ -1542,6 +1544,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	    $(call put-program,$(RUN_A64_DISK),$$program,$(C_A64_BIN)/$$program) || exit 1; \
 	done
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(RUN_A64_DISK) $(TZ_RUN_ZONES)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(RUN_A64_DISK)
 	$(call put-site,$(RUN_A64_DISK))
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_A64_DISK) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a
@@ -1955,6 +1958,32 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(EDIT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/edit-test.sh aarch64 $(KERNEL_A64_IMAGE) $(EDIT_A64_LOG).disk $(EDIT_A64_LOG)
 	@echo "aarch64-edit-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# Text in every language (K117): the terminal and the editor show
+# Chinese, Japanese, Korean, nine Indian scripts, Hebrew, Arabic and Thai
+# from the fonts in /fonts, and the screen is searched for each row as
+# the same code draws it on the host (languages-test.sh). 16 MiB: the
+# fonts are 4.1 MB, 1010 blocks more than a test disk's 2048 hold.
+LANGUAGES64_LOG     = $(BUILD_DIR)/languages64.log
+LANGUAGES_A64_LOG   = $(BUILD_DIR)/aarch64/languages.log
+LANGUAGES_DISK_BLOCKS = 4096
+
+languages64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(LANGUAGES64_LOG).disk,$(LANGUAGES_DISK_BLOCKS))
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(LANGUAGES64_LOG).disk > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/languages-test.sh x86_64 $(ISO64_IMG) $(LANGUAGES64_LOG).disk $(LANGUAGES64_LOG)
+	@echo "languages64-test passed"
+
+aarch64-languages-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LANGUAGES_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(LANGUAGES_DISK_BLOCKS))
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-fonts.sh $(LANGUAGES_A64_LOG).disk > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/languages-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LANGUAGES_A64_LOG).disk $(LANGUAGES_A64_LOG)
+	@echo "aarch64-languages-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -2719,6 +2748,8 @@ TEST64_PARTS = \
 	deskbench64-test \
 	edit64-test \
 	aarch64-edit-test \
+	languages64-test \
+	aarch64-languages-test \
 	cxx64-test \
 	aarch64-cxx-test \
 	pipe64-test \

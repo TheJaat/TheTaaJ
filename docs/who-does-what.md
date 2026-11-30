@@ -126,7 +126,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | MaK-WSL/sched: K101, K194, K195 next; K192's findings merged (entry 181), its fix after K101 | |
-| MaK-WSL/desktop: group E of the day's list - K123 (virtio-gpu, 2D); groups A-C merged (entries 227-229), D on `toolkit-apps` | `virtio-gpu` |
+| MaK-WSL/desktop: K117, text for every language (the day's list, groups A-E, merged: entries 227-229, 231, 235) | `k117-scripts` |
 
 ### Now: TheJat-WSL
 

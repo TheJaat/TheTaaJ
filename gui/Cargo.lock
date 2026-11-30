@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "console"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "gfx"
@@ -18,9 +21,17 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "script",
  "ttf",
 ]
 
 [[package]]
+name = "script"
+version = "0.1.0"
+
+[[package]]
 name = "ttf"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
