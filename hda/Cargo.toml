@@ -1,0 +1,8 @@
+[package]
+name = "hda"
+version = "0.1.0"
+edition = "2021"
+description = "Intel High Definition Audio: the controller, its codecs, and playing sound through an output stream"
+publish = false
+
+[dependencies]

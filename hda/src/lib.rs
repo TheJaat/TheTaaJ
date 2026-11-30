@@ -1,0 +1,685 @@
+//! Intel High Definition Audio: how a PC plays sound (TheTaaJ K47).
+//!
+//! Since 2004 nearly every PC's sound is "HD Audio": a *controller* on
+//! PCI (class 04, subclass 03), and behind it, on a serial link, one or
+//! more *codecs* - the chips that turn numbers into a voltage on the
+//! headphone socket and back. QEMU has both (`-device intel-hda` and
+//! `-device hda-output` or `hda-duplex`).
+//!
+//! How it works:
+//!
+//!   - **The controller** has registers in memory (BAR 0): global
+//!     control (GCTL: reset), which codecs answered (STATESTS), a way to
+//!     send a codec a command and read its answer, and *stream
+//!     descriptors*: one per DMA stream, input ones first, then output.
+//!   - **A codec** is a tree of numbered *nodes*. Node 0 is the root;
+//!     under it are *function groups* (the audio one); under that are
+//!     *widgets*: DACs (numbers to sound), ADCs, mixers, selectors and
+//!     *pins* (the sockets). Each widget lists what it is connected to.
+//!     Sound goes DAC -> (mixer, selector...) -> pin.
+//!   - **Commands** ("verbs") are 32 bits: codec, node, verb, payload.
+//!     The answer is 32 bits. They go through the CORB/RIRB rings, or one
+//!     at a time through the *immediate command* registers, which this
+//!     crate uses: three registers and no DMA. (Most controllers have
+//!     them; QEMU's does.)
+//!   - **A stream** plays from a ring of buffers in memory, listed in a
+//!     *buffer descriptor list* (BDL). The controller reads round the
+//!     ring for ever, and says where it is (LPIB). Its *tag* (a stream
+//!     number, 1 to 15) is also given to the DAC: the link carries
+//!     samples by tag, and the DAC takes those with its own.
+//!   - **The format** (rate, bits, channels) is one 16-bit word, given to
+//!     both the stream and the DAC.
+//!
+//! This crate is everything that is not a system call - written against
+//! `Bus`, so it is tested on the host against a simulated controller
+//! and codec (`tests.rs`). The program that drives a real one is
+//! `user/src/bin/audio.rs`.
+
+#![cfg_attr(not(test), no_std)]
+
+use core::sync::atomic::{fence, Ordering};
+
+#[cfg(test)]
+mod tests;
+
+/// The PCI class of an HD Audio controller: multimedia (04), HD audio
+/// (03). Any vendor's, any interface.
+pub const CLASS: u8 = 0x04;
+pub const SUBCLASS: u8 = 0x03;
+
+/// The controller's registers: offsets into BAR 0.
+pub mod reg {
+    /// Global capabilities (16 bits): output streams in 15:12, input
+    /// streams in 11:8, bidirectional in 7:3, 64-bit addresses in 0.
+    pub const GCAP: usize = 0x00;
+    pub const VMIN: usize = 0x02;
+    pub const VMAJ: usize = 0x03;
+    /// Global control: CRST (bit 0) - 0 holds the link in reset.
+    pub const GCTL: usize = 0x08;
+    pub const GCTL_RUN: u32 = 1 << 0;
+    /// Which codecs answered after the reset: bit n for codec n.
+    pub const STATESTS: usize = 0x0E;
+    /// The immediate command interface: the command out, the answer in,
+    /// and its status - busy (ICB, bit 0) and an answer waiting (IRV,
+    /// bit 1, cleared by writing 1).
+    pub const ICOI: usize = 0x60;
+    pub const ICII: usize = 0x64;
+    pub const ICIS: usize = 0x68;
+    pub const ICIS_BUSY: u16 = 1 << 0;
+    pub const ICIS_VALID: u16 = 1 << 1;
+    /// Stream descriptor n's registers begin here, 0x20 apart: the
+    /// input streams' first, then the output streams'.
+    pub const STREAMS: usize = 0x80;
+    pub const STREAM_SIZE: usize = 0x20;
+
+    /// A stream descriptor's registers, from its start.
+    pub mod sd {
+        /// Control (24 bits) and status (the byte after it).
+        pub const CTL: usize = 0x00;
+        pub const CTL_RESET: u32 = 1 << 0;
+        pub const CTL_RUN: u32 = 1 << 1;
+        /// The stream's tag, 1 to 15, in bits 23:20.
+        pub const CTL_TAG_SHIFT: u32 = 20;
+        pub const STS: usize = 0x03;
+        /// Where in the ring the controller is, in bytes.
+        pub const LPIB: usize = 0x04;
+        /// The ring's length in bytes, and its last BDL entry.
+        pub const CBL: usize = 0x08;
+        pub const LVI: usize = 0x0C;
+        pub const FMT: usize = 0x12;
+        pub const BDPL: usize = 0x18;
+        pub const BDPU: usize = 0x1C;
+    }
+
+    pub const fn streams(gcap: u16) -> (usize, usize) {
+        (((gcap >> 8) & 0xF) as usize, ((gcap >> 12) & 0xF) as usize)
+    }
+}
+
+/// Verbs: what a command asks a node to do.
+pub mod verb {
+    /// Read a parameter (payload: which).
+    pub const GET_PARAMETER: u32 = 0xF00;
+    pub const GET_CONNECTIONS: u32 = 0xF02;
+    pub const GET_CONFIG_DEFAULT: u32 = 0xF1C;
+    pub const SET_CONNECTION: u32 = 0x701;
+    pub const SET_POWER: u32 = 0x705;
+    /// The stream tag (7:4) and first channel (3:0) a DAC takes.
+    pub const SET_STREAM: u32 = 0x706;
+    pub const SET_PIN_CONTROL: u32 = 0x707;
+    pub const PIN_OUT: u32 = 0x40;
+    pub const SET_EAPD: u32 = 0x70C;
+    /// The 4-bit verbs, with a 16-bit payload.
+    pub const SET_FORMAT: u32 = 0x2;
+    pub const SET_AMP: u32 = 0x3;
+
+    /// Parameters.
+    pub const NODE_COUNT: u32 = 0x04;
+    pub const GROUP_TYPE: u32 = 0x05;
+    pub const WIDGET_CAPS: u32 = 0x09;
+    pub const PIN_CAPS: u32 = 0x0C;
+    pub const CONNECTION_COUNT: u32 = 0x0E;
+    pub const OUT_AMP_CAPS: u32 = 0x12;
+
+    /// A command: codec, node, a 12-bit verb and an 8-bit payload.
+    pub const fn command(codec: u8, node: u8, verb: u32, payload: u8) -> u32 {
+        (codec as u32) << 28 | (node as u32) << 20 | verb << 8 | payload as u32
+    }
+
+    /// A command with a 4-bit verb and a 16-bit payload.
+    pub const fn command16(codec: u8, node: u8, verb: u32, payload: u16) -> u32 {
+        (codec as u32) << 28 | (node as u32) << 20 | verb << 16 | payload as u32
+    }
+}
+
+/// A widget's type: WIDGET_CAPS bits 23:20.
+pub mod widget {
+    pub const OUTPUT: u32 = 0x0;
+    pub const MIXER: u32 = 0x2;
+    pub const SELECTOR: u32 = 0x3;
+    pub const PIN: u32 = 0x4;
+
+    pub const fn kind(caps: u32) -> u32 {
+        (caps >> 20) & 0xF
+    }
+    pub const fn has_out_amp(caps: u32) -> bool {
+        caps & (1 << 2) != 0
+    }
+    pub const fn has_in_amp(caps: u32) -> bool {
+        caps & (1 << 1) != 0
+    }
+}
+
+/// The controller's registers, and time: what the crate needs from
+/// whoever runs it. Every access is the size the register is.
+pub trait Bus {
+    fn read8(&mut self, register: usize) -> u8;
+    fn read16(&mut self, register: usize) -> u16;
+    fn read32(&mut self, register: usize) -> u32;
+    fn write8(&mut self, register: usize, value: u8);
+    fn write16(&mut self, register: usize, value: u16);
+    fn write32(&mut self, register: usize, value: u32);
+    /// Time, in ticks (10 ms), and a short wait.
+    fn ticks(&mut self) -> u64;
+    fn pause(&mut self);
+}
+
+/// How long the controller may take to come out of reset, and a codec
+/// to answer a command, in ticks.
+pub const RESET_WAIT: u64 = 50;
+pub const COMMAND_WAIT: u64 = 10;
+
+/// The format word for `rate` Hz, 16 bits, `channels` (1 or 2): the
+/// rates a 48 kHz or 44.1 kHz base gives whole. None for any other.
+pub fn format(rate: u32, channels: u8) -> Option<u16> {
+    // Base (bit 14: 44.1 kHz), multiple (13:11), divisor (10:8).
+    let rate_bits: u16 = match rate {
+        48_000 => 0,
+        44_100 => 1 << 14,
+        96_000 => 1 << 11,
+        24_000 => 1 << 8,
+        22_050 => 1 << 14 | 1 << 8,
+        16_000 => 2 << 8,
+        8_000 => 5 << 8,
+        _ => return None,
+    };
+    if !(1..=2).contains(&channels) {
+        return None;
+    }
+    // Bits per sample (6:4): 001 is 16. Channels - 1 (3:0).
+    Some(rate_bits | 1 << 4 | u16::from(channels - 1))
+}
+
+/// Why something failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// The controller did not come out of reset.
+    Reset,
+    /// No codec answered after the reset.
+    NoCodec,
+    /// A codec did not answer a command in time.
+    NoAnswer,
+    /// No output pin with a DAC behind it.
+    NoOutput,
+    /// The controller has no output stream.
+    NoStream,
+}
+
+/// The way out to the sockets: the codec, its audio function group, a
+/// DAC, the pin, and what is between them (mixers, selectors), pin
+/// first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Path {
+    pub codec: u8,
+    pub group: u8,
+    pub dac: u8,
+    pub pin: u8,
+    /// (node, which of its connections leads on), pin first, the DAC
+    /// not among them.
+    pub between: [(u8, u8); 4],
+    pub between_count: usize,
+}
+
+/// The controller, reset and with its codecs found.
+pub struct Controller<B: Bus> {
+    bus: B,
+    pub codecs: u16,
+    pub version: (u8, u8),
+    inputs: usize,
+    outputs: usize,
+}
+
+impl<B: Bus> Controller<B> {
+    /// Resets the controller and its link: CRST 0, then 1, then a wait
+    /// for the codecs to say they are there (STATESTS).
+    pub fn start(bus: B) -> Result<Controller<B>, Failure> {
+        let mut c = Controller { bus, codecs: 0, version: (0, 0), inputs: 0, outputs: 0 };
+        let gctl = c.bus.read32(reg::GCTL);
+        c.bus.write32(reg::GCTL, gctl & !reg::GCTL_RUN);
+        if !c.wait(RESET_WAIT, |bus| bus.read32(reg::GCTL) & reg::GCTL_RUN == 0) {
+            return Err(Failure::Reset);
+        }
+        c.bus.write32(reg::GCTL, gctl | reg::GCTL_RUN);
+        if !c.wait(RESET_WAIT, |bus| bus.read32(reg::GCTL) & reg::GCTL_RUN != 0) {
+            return Err(Failure::Reset);
+        }
+        // Codecs announce themselves within 521 us of the reset's end;
+        // a tick or two is plenty.
+        let mut waited = 0;
+        while c.bus.read16(reg::STATESTS) & 0x7FFF == 0 && waited < 10 {
+            c.bus.pause();
+            waited += 1;
+        }
+        c.codecs = c.bus.read16(reg::STATESTS) & 0x7FFF;
+        if c.codecs == 0 {
+            return Err(Failure::NoCodec);
+        }
+        c.version = (c.bus.read8(reg::VMAJ), c.bus.read8(reg::VMIN));
+        (c.inputs, c.outputs) = reg::streams(c.bus.read16(reg::GCAP));
+        Ok(c)
+    }
+
+    fn wait(&mut self, limit: u64, mut done: impl FnMut(&mut B) -> bool) -> bool {
+        let deadline = self.bus.ticks() + limit;
+        loop {
+            if done(&mut self.bus) {
+                return true;
+            }
+            if self.bus.ticks() >= deadline {
+                return false;
+            }
+            self.bus.pause();
+        }
+    }
+
+    /// Sends one command through the immediate interface and returns
+    /// the codec's answer.
+    pub fn command(&mut self, command: u32) -> Result<u32, Failure> {
+        if !self.wait(COMMAND_WAIT, |bus| bus.read16(reg::ICIS) & reg::ICIS_BUSY == 0) {
+            return Err(Failure::NoAnswer);
+        }
+        // An old answer cleared, then the command, then "send it".
+        self.bus.write16(reg::ICIS, reg::ICIS_VALID);
+        self.bus.write32(reg::ICOI, command);
+        self.bus.write16(reg::ICIS, reg::ICIS_BUSY);
+        if !self.wait(COMMAND_WAIT, |bus| bus.read16(reg::ICIS) & (reg::ICIS_BUSY | reg::ICIS_VALID) == reg::ICIS_VALID) {
+            return Err(Failure::NoAnswer);
+        }
+        let answer = self.bus.read32(reg::ICII);
+        self.bus.write16(reg::ICIS, reg::ICIS_VALID);
+        Ok(answer)
+    }
+
+    fn parameter(&mut self, codec: u8, node: u8, which: u32) -> Result<u32, Failure> {
+        self.command(verb::command(codec, node, verb::GET_PARAMETER, which as u8))
+    }
+
+    /// A node's children: (first, how many).
+    fn children(&mut self, codec: u8, node: u8) -> Result<(u8, u8), Failure> {
+        let count = self.parameter(codec, node, verb::NODE_COUNT)?;
+        Ok(((count >> 16) as u8, count as u8))
+    }
+
+    /// What a widget is connected to (short-form lists only: up to 4 a
+    /// command, 8 bits each), at most 16.
+    fn connections(&mut self, codec: u8, node: u8) -> Result<([u8; 16], usize), Failure> {
+        let mut list = [0u8; 16];
+        let length = self.parameter(codec, node, verb::CONNECTION_COUNT)?;
+        if length & 0x80 != 0 {
+            return Ok((list, 0)); // long form (16-bit entries): not followed
+        }
+        let count = ((length & 0x7F) as usize).min(16);
+        let mut n = 0;
+        while n < count {
+            let four = self.command(verb::command(codec, node, verb::GET_CONNECTIONS, n as u8))?;
+            for k in 0..4 {
+                if n + k < count {
+                    list[n + k] = (four >> (8 * k)) as u8;
+                }
+            }
+            n += 4;
+        }
+        Ok((list, count))
+    }
+
+    /// Finds a way out: on the first codec with an audio function group,
+    /// an output-capable pin that is connected to something (its
+    /// default configuration says so), and a DAC behind it - directly,
+    /// or through up to three mixers or selectors.
+    pub fn find_output(&mut self) -> Result<Path, Failure> {
+        for codec in 0..15u8 {
+            if self.codecs & (1 << codec) == 0 {
+                continue;
+            }
+            let (first, count) = self.children(codec, 0)?;
+            for group in first..first.saturating_add(count) {
+                if self.parameter(codec, group, verb::GROUP_TYPE)? & 0xFF != 1 {
+                    continue; // not the audio function group
+                }
+                if let Some(path) = self.find_in_group(codec, group)? {
+                    return Ok(path);
+                }
+            }
+        }
+        Err(Failure::NoOutput)
+    }
+
+    fn find_in_group(&mut self, codec: u8, group: u8) -> Result<Option<Path>, Failure> {
+        let (first, count) = self.children(codec, group)?;
+        for pin in first..first.saturating_add(count) {
+            let caps = self.parameter(codec, pin, verb::WIDGET_CAPS)?;
+            if widget::kind(caps) != widget::PIN || self.parameter(codec, pin, verb::PIN_CAPS)? & (1 << 4) == 0 {
+                continue;
+            }
+            // Port connectivity (31:30): 01 is "nothing is connected".
+            let config = self.command(verb::command(codec, pin, verb::GET_CONFIG_DEFAULT, 0))?;
+            if config >> 30 == 1 {
+                continue;
+            }
+            let mut path = Path { codec, group, dac: 0, pin, between: [(0, 0); 4], between_count: 0 };
+            if self.find_dac(codec, pin, 0, &mut path)? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Depth-first from `node` towards a DAC, noting each step in `path`.
+    fn find_dac(&mut self, codec: u8, node: u8, depth: usize, path: &mut Path) -> Result<bool, Failure> {
+        if depth == 4 {
+            return Ok(false);
+        }
+        let (list, count) = self.connections(codec, node)?;
+        for (index, &next) in list[..count].iter().enumerate() {
+            let kind = widget::kind(self.parameter(codec, next, verb::WIDGET_CAPS)?);
+            path.between[depth] = (node, index as u8);
+            path.between_count = depth + 1;
+            if kind == widget::OUTPUT {
+                path.dac = next;
+                return Ok(true);
+            }
+            if (kind == widget::MIXER || kind == widget::SELECTOR) && self.find_dac(codec, next, depth + 1, path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Sets the path up to play stream `tag` in `format`: everything
+    /// powered (D0), the DAC told the tag and the format, each node on
+    /// the way choosing the connection that leads to the DAC, every
+    /// amplifier unmuted at 0 dB, the pin's output and its external
+    /// amplifier (EAPD) on.
+    pub fn open(&mut self, path: &Path, tag: u8, format: u16) -> Result<(), Failure> {
+        let c = path.codec;
+        self.command(verb::command(c, path.group, verb::SET_POWER, 0))?;
+        self.command(verb::command(c, path.dac, verb::SET_POWER, 0))?;
+        self.command(verb::command(c, path.dac, verb::SET_STREAM, tag << 4))?;
+        self.command(verb::command16(c, path.dac, verb::SET_FORMAT, format))?;
+        self.unmute(c, path.dac, 0)?;
+        for &(node, index) in &path.between[..path.between_count] {
+            self.command(verb::command(c, node, verb::SET_POWER, 0))?;
+            // A selector (and a pin with several) plays what is chosen;
+            // a mixer adds them all, and its input amps say which.
+            self.command(verb::command(c, node, verb::SET_CONNECTION, index))?;
+            self.unmute(c, node, index)?;
+        }
+        self.command(verb::command(c, path.pin, verb::SET_PIN_CONTROL, verb::PIN_OUT as u8))?;
+        self.command(verb::command(c, path.pin, verb::SET_EAPD, 0x02))?;
+        Ok(())
+    }
+
+    /// A node's amplifiers on, at 0 dB: its output amp, and the input
+    /// amp of connection `index`.
+    fn unmute(&mut self, codec: u8, node: u8, index: u8) -> Result<(), Failure> {
+        let caps = self.parameter(codec, node, verb::WIDGET_CAPS)?;
+        if widget::has_out_amp(caps) {
+            // 0 dB is the "offset" step (6:0); output (15), left and
+            // right (13, 12); bit 7 clear: not muted.
+            let gain = (self.parameter(codec, node, verb::OUT_AMP_CAPS)? & 0x7F) as u16;
+            self.command(verb::command16(codec, node, verb::SET_AMP, 1 << 15 | 3 << 12 | gain))?;
+        }
+        if widget::has_in_amp(caps) {
+            self.command(verb::command16(codec, node, verb::SET_AMP, 1 << 14 | 3 << 12 | u16::from(index) << 8))?;
+        }
+        Ok(())
+    }
+
+    /// The first output stream's registers.
+    fn stream(&self) -> Result<usize, Failure> {
+        if self.outputs == 0 {
+            return Err(Failure::NoStream);
+        }
+        Ok(reg::STREAMS + reg::STREAM_SIZE * self.inputs)
+    }
+
+    /// Sets the first output stream up: reset, then `tag`, the BDL at
+    /// `bdl` with `entries` buffers making `length` bytes, the format.
+    /// Not yet running.
+    pub fn stream_setup(&mut self, tag: u8, bdl: u64, entries: u16, length: u32, format: u16) -> Result<(), Failure> {
+        let sd = self.stream()?;
+        self.bus.write32(sd + reg::sd::CTL, reg::sd::CTL_RESET);
+        if !self.wait(RESET_WAIT, |bus| bus.read32(sd + reg::sd::CTL) & reg::sd::CTL_RESET != 0) {
+            return Err(Failure::Reset);
+        }
+        self.bus.write32(sd + reg::sd::CTL, 0);
+        if !self.wait(RESET_WAIT, |bus| bus.read32(sd + reg::sd::CTL) & reg::sd::CTL_RESET == 0) {
+            return Err(Failure::Reset);
+        }
+        self.bus.write32(sd + reg::sd::CTL, u32::from(tag) << reg::sd::CTL_TAG_SHIFT);
+        self.bus.write8(sd + reg::sd::STS, 0x1C); // old statuses cleared
+        self.bus.write32(sd + reg::sd::BDPL, bdl as u32);
+        self.bus.write32(sd + reg::sd::BDPU, (bdl >> 32) as u32);
+        self.bus.write32(sd + reg::sd::CBL, length);
+        self.bus.write16(sd + reg::sd::LVI, entries - 1);
+        self.bus.write16(sd + reg::sd::FMT, format);
+        Ok(())
+    }
+
+    /// The stream running (true) or stopped.
+    pub fn stream_run(&mut self, run: bool) -> Result<(), Failure> {
+        let sd = self.stream()?;
+        let ctl = self.bus.read32(sd + reg::sd::CTL) & 0x00FF_FFFF;
+        fence(Ordering::SeqCst); // the buffers are in memory first
+        self.bus.write32(sd + reg::sd::CTL, if run { ctl | reg::sd::CTL_RUN } else { ctl & !reg::sd::CTL_RUN });
+        Ok(())
+    }
+
+    /// Where the controller is in the ring, in bytes.
+    pub fn position(&mut self) -> Result<u32, Failure> {
+        let sd = self.stream()?;
+        Ok(self.bus.read32(sd + reg::sd::LPIB))
+    }
+
+    pub fn bus(&mut self) -> &mut B {
+        &mut self.bus
+    }
+}
+
+/// The ring of buffers a stream plays round, from the player's side:
+/// how much has been written into it and how much played, in bytes
+/// since the start - so that the writer never overtakes the player by
+/// more than the ring, nor falls behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ring {
+    pub size: u32,
+    /// Bytes written (data or silence) since the start.
+    pub written: u64,
+    /// Bytes the controller has played since the start.
+    pub played: u64,
+    /// The last position read, to see the ring wrap.
+    last: u32,
+}
+
+impl Ring {
+    pub fn new(size: u32) -> Ring {
+        Ring { size, written: 0, played: 0, last: 0 }
+    }
+
+    /// The controller is at `position`: what it played since the last
+    /// look. A position lower than the last means it went round.
+    pub fn advance(&mut self, position: u32) {
+        let position = position % self.size;
+        let moved = if position >= self.last { position - self.last } else { self.size - self.last + position };
+        self.played += u64::from(moved);
+        self.last = position;
+    }
+
+    /// How many bytes may be written now: the ring less what is written
+    /// and not yet played. Kept a little short of the whole, so that the
+    /// buffer the controller is reading is never written into.
+    pub fn room(&self) -> u32 {
+        let ahead = self.written.saturating_sub(self.played) as u32;
+        (self.size - self.size / 8).saturating_sub(ahead)
+    }
+
+    /// Where in the ring the next byte written goes.
+    pub fn at(&self) -> u32 {
+        (self.written % u64::from(self.size)) as u32
+    }
+
+    /// Whether everything written has been played.
+    pub fn drained(&self) -> bool {
+        self.played >= self.written
+    }
+}
+
+/// A buffer descriptor list entry: the buffer's address and length,
+/// and whether to interrupt when it is done (not used: this crate
+/// polls).
+pub fn bdl_entry(address: u64, length: u32) -> [u32; 4] {
+    [address as u32, (address >> 32) as u32, length, 0]
+}
+
+/// The driver's DMA memory: physically contiguous, its address known.
+/// Its first page is the BDL; the ring's buffers follow, a page each.
+pub struct Dma {
+    base: *mut u8,
+    physical: u64,
+    size: usize,
+}
+
+/// The layout: the BDL in the first page, the ring after it.
+pub const PAGE: usize = 4096;
+pub const RING: usize = PAGE;
+
+impl Dma {
+    /// # Safety
+    /// `base` must be `size` bytes of memory that are this Dma's alone,
+    /// mapped, at physical `physical` for the device.
+    pub unsafe fn new(base: *mut u8, physical: u64, size: usize) -> Dma {
+        Dma { base, physical, size }
+    }
+
+    fn write_words(&mut self, offset: usize, words: &[u32]) {
+        assert!(offset + 4 * words.len() <= self.size);
+        for (n, &word) in words.iter().enumerate() {
+            // SAFETY: inside the memory (checked above), which is ours;
+            // every offset used is a multiple of four.
+            unsafe { self.base.add(offset + 4 * n).cast::<u32>().write_volatile(word.to_le()) };
+        }
+    }
+
+    fn write_bytes(&mut self, offset: usize, bytes: &[u8]) {
+        assert!(offset + bytes.len() <= self.size);
+        // SAFETY: inside the memory, which is ours; the controller reads
+        // it, and only behind the play position (`Ring::room`).
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(offset), bytes.len()) };
+    }
+
+    fn zero(&mut self, offset: usize, length: usize) {
+        assert!(offset + length <= self.size);
+        // SAFETY: as for `write_bytes`.
+        unsafe { core::ptr::write_bytes(self.base.add(offset), 0, length) };
+    }
+}
+
+/// Sound out of the first output stream: the controller, its path, the
+/// DMA memory and the ring. `feed` writes samples as far as there is
+/// room; `poll` keeps the ring ahead of the controller - with silence
+/// when nothing is fed, so that it never plays what it played a ring
+/// ago.
+pub struct Player<B: Bus> {
+    pub controller: Controller<B>,
+    pub path: Path,
+    dma: Dma,
+    ring: Ring,
+    running: bool,
+}
+
+/// The stream tag the driver uses: any of 1 to 15, the same on both
+/// sides of the link.
+pub const TAG: u8 = 1;
+
+impl<B: Bus> Player<B> {
+    /// The controller started, a way out found, the BDL written: as many
+    /// buffers of a page as the memory holds after it (at least 2, at
+    /// most 32).
+    pub fn new(bus: B, mut dma: Dma) -> Result<Player<B>, Failure> {
+        let mut controller = Controller::start(bus)?;
+        let path = controller.find_output()?;
+        let buffers = ((dma.size - RING) / PAGE).min(32);
+        if buffers < 2 {
+            return Err(Failure::NoStream);
+        }
+        for n in 0..buffers {
+            let entry = bdl_entry(dma.physical + (RING + n * PAGE) as u64, PAGE as u32);
+            dma.write_words(16 * n, &entry);
+        }
+        Ok(Player { controller, path, dma, ring: Ring::new((buffers * PAGE) as u32), running: false })
+    }
+
+    /// Ready to play `format`: the ring silent, the stream set up and
+    /// the path opened. Not running until the first `poll` after a
+    /// `feed`.
+    pub fn start(&mut self, format: u16) -> Result<(), Failure> {
+        self.stop()?;
+        let size = self.ring.size;
+        self.dma.zero(RING, size as usize);
+        self.ring = Ring::new(size);
+        self.controller.open(&self.path, TAG, format)?;
+        let buffers = (size as usize / PAGE) as u16;
+        self.controller.stream_setup(TAG, self.dma.physical, buffers, size, format)
+    }
+
+    /// Writes as much of `samples` as there is room for; how much.
+    pub fn feed(&mut self, samples: &[u8]) -> usize {
+        let n = (self.ring.room() as usize).min(samples.len());
+        let mut done = 0;
+        while done < n {
+            let at = self.ring.at() as usize;
+            let piece = (n - done).min(self.ring.size as usize - at);
+            self.dma.write_bytes(RING + at, &samples[done..done + piece]);
+            self.ring.written += piece as u64;
+            done += piece;
+        }
+        n
+    }
+
+    /// Reads where the controller is; starts it once something is fed;
+    /// and keeps a quarter of the ring of silence ahead of it if the
+    /// feeding has fallen behind.
+    pub fn poll(&mut self) -> Result<(), Failure> {
+        if !self.running {
+            if self.ring.written == 0 {
+                return Ok(());
+            }
+            self.controller.stream_run(true)?;
+            self.running = true;
+        }
+        let position = self.controller.position()?;
+        self.ring.advance(position);
+        let floor = self.ring.played + u64::from(self.ring.size / 4);
+        if self.ring.written < floor {
+            // Starved: what was written has all been played. Silence
+            // from where the controller is, so that what comes next is
+            // not behind it.
+            self.ring.written = self.ring.written.max(self.ring.played);
+            while self.ring.written < floor {
+                let at = self.ring.at() as usize;
+                let piece = ((floor - self.ring.written) as usize).min(self.ring.size as usize - at);
+                self.dma.zero(RING + at, piece);
+                self.ring.written += piece as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes fed and not yet played.
+    pub fn pending(&self) -> u64 {
+        self.ring.written.saturating_sub(self.ring.played)
+    }
+
+    pub fn ring(&self) -> Ring {
+        self.ring
+    }
+
+    /// The stream stopped.
+    pub fn stop(&mut self) -> Result<(), Failure> {
+        if self.running {
+            self.controller.stream_run(false)?;
+            self.running = false;
+        }
+        Ok(())
+    }
+}

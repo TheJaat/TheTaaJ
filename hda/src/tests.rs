@@ -1,0 +1,445 @@
+//! The crate against a simulated HD Audio controller and codec.
+//!
+//! The controller: GCTL's reset, STATESTS, the immediate command
+//! registers, and one input and one output stream descriptor. A running
+//! output stream reads its ring, through its BDL, at the format's rate:
+//! a tick's worth of bytes each `pause` (a tick), into `played`. The
+//! codec: a tree of nodes as QEMU's `hda-output` has them, or one with a
+//! mixer between DAC and pin, a pin with nothing connected and an input
+//! pin - to find the way out through.
+
+use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::vec::Vec;
+
+const PHYSICAL: u64 = 0x10_0000;
+
+#[derive(Clone, Copy, Default)]
+struct Node {
+    caps: u32,
+    pin_caps: u32,
+    config: u32,
+    connections: [u8; 4],
+    connection_count: u8,
+    children: (u8, u8),
+    group_type: u32,
+    out_amp_caps: u32,
+    // Set by commands.
+    power: Option<u8>,
+    stream: Option<u8>,
+    format: Option<u16>,
+    chosen: Option<u8>,
+    pin_control: u8,
+    eapd: u8,
+    out_amp: Option<u16>,
+    in_amp: Option<u16>,
+}
+
+struct State {
+    gctl: u32,
+    /// Ticks until the link comes out of reset once GCTL.CRST is set.
+    reset_delay: u64,
+    reset_at: Option<u64>,
+    statests: u16,
+    icoi: u32,
+    icii: u32,
+    icis: u16,
+    nodes: Vec<Node>,
+    commands: Vec<u32>,
+    /// The output stream's registers.
+    ctl: u32,
+    lpib: u32,
+    cbl: u32,
+    lvi: u16,
+    fmt: u16,
+    bdl: u64,
+    memory: Vec<u8>,
+    played: Vec<u8>,
+    time: u64,
+    /// No codec answers commands.
+    mute_codec: bool,
+}
+
+#[derive(Clone)]
+struct Sim(Rc<RefCell<State>>);
+
+const OUTPUT_SD: usize = reg::STREAMS + reg::STREAM_SIZE; // after one input stream
+
+impl State {
+    fn answer(&mut self, command: u32) -> u32 {
+        let node = ((command >> 20) & 0x7F) as usize;
+        let n = self.nodes.get_mut(node).unwrap_or_else(|| panic!("a command for node {node}, which is not there"));
+        let verb12 = (command >> 8) & 0xFFF;
+        let verb4 = (command >> 16) & 0xF;
+        let payload = command & 0xFF;
+        match verb12 {
+            verb::GET_PARAMETER => {
+                return match payload {
+                    verb::NODE_COUNT => u32::from(n.children.0) << 16 | u32::from(n.children.1),
+                    verb::GROUP_TYPE => n.group_type,
+                    verb::WIDGET_CAPS => n.caps,
+                    verb::PIN_CAPS => n.pin_caps,
+                    verb::CONNECTION_COUNT => u32::from(n.connection_count),
+                    verb::OUT_AMP_CAPS => n.out_amp_caps,
+                    other => panic!("parameter {other:#x}"),
+                };
+            }
+            verb::GET_CONNECTIONS => {
+                assert_eq!(payload % 4, 0, "connections are asked for four at a time");
+                return u32::from_le_bytes(n.connections);
+            }
+            verb::GET_CONFIG_DEFAULT => return n.config,
+            verb::SET_CONNECTION => n.chosen = Some(payload as u8),
+            verb::SET_POWER => n.power = Some(payload as u8),
+            verb::SET_STREAM => n.stream = Some((payload >> 4) as u8),
+            verb::SET_PIN_CONTROL => n.pin_control = payload as u8,
+            verb::SET_EAPD => n.eapd = payload as u8,
+            _ => match verb4 {
+                verb::SET_FORMAT => n.format = Some(command as u16),
+                verb::SET_AMP => {
+                    let value = command as u16;
+                    if value & 1 << 15 != 0 {
+                        n.out_amp = Some(value);
+                    }
+                    if value & 1 << 14 != 0 {
+                        n.in_amp = Some(value);
+                    }
+                }
+                _ => panic!("command {command:#010x}"),
+            },
+        }
+        0
+    }
+
+    /// One tick of playing: the format's bytes a tick, read round the
+    /// ring through the BDL.
+    fn play(&mut self) {
+        if self.ctl & reg::sd::CTL_RUN == 0 {
+            return;
+        }
+        let rate = if self.fmt & 1 << 14 != 0 { 44_100 } else { 48_000 };
+        let channels = u32::from(self.fmt & 0xF) + 1;
+        let bytes = rate * channels * 2 / 100;
+        for _ in 0..bytes {
+            // Which buffer the position is in, by the BDL.
+            let mut at = self.lpib;
+            let mut entry = 0;
+            loop {
+                let e = (self.bdl - PHYSICAL) as usize + 16 * entry;
+                let length = u32::from_le_bytes(self.memory[e + 8..e + 12].try_into().unwrap());
+                if at < length {
+                    let address = u64::from_le_bytes(self.memory[e..e + 8].try_into().unwrap());
+                    let byte = self.memory[(address - PHYSICAL) as usize + at as usize];
+                    self.played.push(byte);
+                    break;
+                }
+                at -= length;
+                entry += 1;
+                assert!(entry <= usize::from(self.lvi), "the BDL is shorter than CBL");
+            }
+            self.lpib = (self.lpib + 1) % self.cbl;
+        }
+    }
+}
+
+impl Bus for Sim {
+    fn read8(&mut self, register: usize) -> u8 {
+        match register {
+            reg::VMAJ => 1,
+            reg::VMIN => 0,
+            _ => panic!("an 8-bit read of {register:#x}"),
+        }
+    }
+
+    fn read16(&mut self, register: usize) -> u16 {
+        let s = self.0.borrow();
+        match register {
+            reg::GCAP => 1 << 12 | 1 << 8 | 1, // one output, one input, 64-bit
+            reg::STATESTS => s.statests,
+            reg::ICIS => s.icis,
+            _ => panic!("a 16-bit read of {register:#x}"),
+        }
+    }
+
+    fn read32(&mut self, register: usize) -> u32 {
+        let s = self.0.borrow();
+        match register {
+            reg::GCTL => s.gctl,
+            reg::ICII => s.icii,
+            r if r == OUTPUT_SD + reg::sd::CTL => s.ctl,
+            r if r == OUTPUT_SD + reg::sd::LPIB => s.lpib,
+            _ => panic!("a 32-bit read of {register:#x}"),
+        }
+    }
+
+    fn write8(&mut self, register: usize, _value: u8) {
+        assert_eq!(register, OUTPUT_SD + reg::sd::STS, "an 8-bit write of {register:#x}");
+    }
+
+    fn write16(&mut self, register: usize, value: u16) {
+        let mut s = self.0.borrow_mut();
+        match register {
+            reg::ICIS => {
+                if value & reg::ICIS_VALID != 0 {
+                    s.icis &= !reg::ICIS_VALID;
+                }
+                if value & reg::ICIS_BUSY != 0 && !s.mute_codec {
+                    let command = s.icoi;
+                    s.commands.push(command);
+                    s.icii = s.answer(command);
+                    s.icis |= reg::ICIS_VALID;
+                }
+            }
+            r if r == OUTPUT_SD + reg::sd::LVI => s.lvi = value,
+            r if r == OUTPUT_SD + reg::sd::FMT => s.fmt = value,
+            _ => panic!("a 16-bit write of {register:#x}"),
+        }
+    }
+
+    fn write32(&mut self, register: usize, value: u32) {
+        let mut s = self.0.borrow_mut();
+        match register {
+            reg::GCTL => {
+                if value & reg::GCTL_RUN == 0 {
+                    s.gctl = 0;
+                    s.statests = 0;
+                    s.reset_at = None;
+                } else if s.gctl & reg::GCTL_RUN == 0 {
+                    let at = s.time + s.reset_delay;
+                    s.reset_at = Some(at);
+                }
+            }
+            reg::ICOI => s.icoi = value,
+            r if r == OUTPUT_SD + reg::sd::CTL => {
+                if value & reg::sd::CTL_RESET != 0 {
+                    s.lpib = 0;
+                }
+                if value & reg::sd::CTL_RUN != 0 && s.ctl & reg::sd::CTL_RUN == 0 {
+                    // The link carries the stream by tag: the DAC must
+                    // have the same, and the same format.
+                    let tag = (value >> reg::sd::CTL_TAG_SHIFT) as u8 & 0xF;
+                    let fmt = s.fmt;
+                    assert!(s.nodes.iter().any(|n| n.stream == Some(tag) && n.format == Some(fmt)), "no DAC on tag {tag} in format {fmt:#x}");
+                }
+                s.ctl = value;
+            }
+            r if r == OUTPUT_SD + reg::sd::CBL => s.cbl = value,
+            r if r == OUTPUT_SD + reg::sd::BDPL => s.bdl = s.bdl & !0xFFFF_FFFF | u64::from(value),
+            r if r == OUTPUT_SD + reg::sd::BDPU => s.bdl = s.bdl & 0xFFFF_FFFF | u64::from(value) << 32,
+            _ => panic!("a 32-bit write of {register:#x}"),
+        }
+    }
+
+    fn ticks(&mut self) -> u64 {
+        self.0.borrow().time
+    }
+
+    fn pause(&mut self) {
+        let mut s = self.0.borrow_mut();
+        s.time += 1;
+        if s.reset_at.is_some_and(|at| s.time >= at) {
+            s.reset_at = None;
+            s.gctl = reg::GCTL_RUN;
+            s.statests = 1; // codec 0
+        }
+        s.play();
+    }
+}
+
+fn caps(kind: u32, extra: u32) -> u32 {
+    kind << 20 | extra
+}
+
+/// QEMU's hda-output: the root (0), the audio function group (1), a
+/// DAC with an output amp (2), a line-out pin connected to it (3).
+fn qemu_output() -> Vec<Node> {
+    vec![
+        Node { children: (1, 1), ..Node::default() },
+        Node { children: (2, 2), group_type: 1, ..Node::default() },
+        Node { caps: caps(widget::OUTPUT, 1 | 4), out_amp_caps: 0x4A, ..Node::default() },
+        Node { caps: caps(widget::PIN, 1 << 8), pin_caps: 1 << 4, connections: [2, 0, 0, 0], connection_count: 1, ..Node::default() },
+    ]
+}
+
+/// A codec with more on the way: a modem group first (skipped), then
+/// in the audio group an input pin (5), a pin with nothing connected
+/// (6), and a headphone pin (7) through a selector (8) to a mixer (9)
+/// whose second input is the DAC (4).
+fn mixer_codec() -> Vec<Node> {
+    let mut nodes = vec![Node::default(); 10];
+    nodes[0].children = (1, 2);
+    nodes[1].group_type = 2; // modem
+    nodes[2].group_type = 1;
+    nodes[2].children = (4, 6);
+    nodes[4].caps = caps(widget::OUTPUT, 1);
+    nodes[5] = Node { caps: caps(widget::PIN, 1 << 8), pin_caps: 1 << 5, ..Node::default() };
+    nodes[6] = Node { caps: caps(widget::PIN, 1 << 8), pin_caps: 1 << 4, config: 1 << 30, connections: [4, 0, 0, 0], connection_count: 1, ..Node::default() };
+    nodes[7] = Node { caps: caps(widget::PIN, 1 << 8 | 4), pin_caps: 1 << 4, out_amp_caps: 0x1F, connections: [8, 0, 0, 0], connection_count: 1, ..Node::default() };
+    nodes[8] = Node { caps: caps(widget::SELECTOR, 1 << 8), connections: [9, 0, 0, 0], connection_count: 1, ..Node::default() };
+    nodes[9] = Node { caps: caps(widget::MIXER, 1 << 8 | 2), connections: [5, 4, 0, 0], connection_count: 2, ..Node::default() };
+    nodes
+}
+
+fn machine(nodes: Vec<Node>, pages: usize) -> Sim {
+    Sim(Rc::new(RefCell::new(State {
+        gctl: reg::GCTL_RUN,
+        reset_delay: 3,
+        reset_at: None,
+        statests: 1,
+        icoi: 0,
+        icii: 0,
+        icis: 0,
+        nodes,
+        commands: Vec::new(),
+        ctl: 0,
+        lpib: 0,
+        cbl: 1,
+        lvi: 0,
+        fmt: 0,
+        bdl: PHYSICAL,
+        memory: vec![0; pages * PAGE],
+        played: Vec::new(),
+        time: 0,
+        mute_codec: false,
+    })))
+}
+
+fn player(sim: &Sim) -> Result<Player<Sim>, Failure> {
+    let (base, size) = {
+        let mut s = sim.0.borrow_mut();
+        (s.memory.as_mut_ptr(), s.memory.len())
+    };
+    // SAFETY: the Vec stays alive (never resized) as long as the Sim,
+    // which the Player holds.
+    let dma = unsafe { Dma::new(base, PHYSICAL, size) };
+    Player::new(sim.clone(), dma)
+}
+
+#[test]
+fn formats_are_the_words_the_standard_gives() {
+    assert_eq!(format(48_000, 2), Some(0x0011));
+    assert_eq!(format(44_100, 2), Some(0x4011));
+    assert_eq!(format(44_100, 1), Some(0x4010));
+    assert_eq!(format(8_000, 1), Some(0x0510));
+    assert_eq!(format(11_025, 2), None);
+    assert_eq!(format(48_000, 3), None);
+}
+
+#[test]
+fn the_controller_is_reset_and_its_codec_found() {
+    let sim = machine(qemu_output(), 8);
+    let c = Controller::start(sim.clone()).unwrap();
+    assert_eq!(c.codecs, 1);
+    assert_eq!(c.version, (1, 0));
+    assert!(sim.0.borrow().time >= 3, "it waited for the link");
+    // No codec: said so.
+    let sim = machine(qemu_output(), 8);
+    sim.0.borrow_mut().reset_delay = 1000;
+    assert_eq!(Controller::start(sim).err(), Some(Failure::Reset));
+}
+
+#[test]
+fn the_way_out_on_qemu_s_codec_is_dac_2_to_pin_3() {
+    let sim = machine(qemu_output(), 8);
+    let mut c = Controller::start(sim.clone()).unwrap();
+    let path = c.find_output().unwrap();
+    assert_eq!((path.codec, path.group, path.dac, path.pin), (0, 1, 2, 3));
+    assert_eq!(&path.between[..path.between_count], &[(3, 0)]);
+    c.open(&path, 1, 0x4011).unwrap();
+    let s = sim.0.borrow();
+    let dac = s.nodes[2];
+    assert_eq!((dac.stream, dac.format, dac.power), (Some(1), Some(0x4011), Some(0)));
+    assert_eq!(dac.out_amp, Some(1 << 15 | 3 << 12 | 0x4A), "unmuted, at 0 dB");
+    assert_eq!((s.nodes[3].pin_control, s.nodes[3].eapd), (0x40, 0x02));
+}
+
+#[test]
+fn the_way_out_is_found_through_a_selector_and_a_mixer() {
+    let sim = machine(mixer_codec(), 8);
+    let mut c = Controller::start(sim.clone()).unwrap();
+    let path = c.find_output().unwrap();
+    assert_eq!((path.group, path.dac, path.pin), (2, 4, 7), "the input pin and the unconnected one passed over");
+    assert_eq!(&path.between[..path.between_count], &[(7, 0), (8, 0), (9, 1)]);
+    c.open(&path, 1, 0x0011).unwrap();
+    let s = sim.0.borrow();
+    assert_eq!(s.nodes[9].chosen, Some(1));
+    assert_eq!(s.nodes[9].in_amp, Some(1 << 14 | 3 << 12 | 1 << 8), "the mixer's input from the DAC unmuted");
+    assert_eq!(s.nodes[7].out_amp, Some(1 << 15 | 3 << 12 | 0x1F));
+}
+
+#[test]
+fn a_codec_that_does_not_answer_is_an_error_not_a_hang() {
+    let sim = machine(qemu_output(), 8);
+    let mut c = Controller::start(sim.clone()).unwrap();
+    sim.0.borrow_mut().mute_codec = true;
+    assert_eq!(c.find_output(), Err(Failure::NoAnswer));
+}
+
+/// Samples fed in pieces as room allows come out of the controller in
+/// order, whole, at the rate; then silence.
+#[test]
+fn what_is_fed_is_played_in_order_then_silence() {
+    let sim = machine(qemu_output(), 1 + 8); // the BDL and 8 buffers: 32 KiB
+    let mut p = player(&sim).unwrap();
+    p.start(format(44_100, 2).unwrap()).unwrap();
+    let sound: Vec<u8> = (0..100_000u32).map(|i| (i * 7 + i / 300) as u8).collect();
+    let mut fed = 0;
+    let mut ticks = 0;
+    while fed < sound.len() || p.pending() > 0 && !p.ring().drained() {
+        fed += p.feed(&sound[fed..]);
+        p.poll().unwrap();
+        p.controller.bus().pause();
+        ticks += 1;
+        assert!(ticks < 1000, "it never finished");
+        if fed == sound.len() && p.ring().played >= sound.len() as u64 {
+            break;
+        }
+    }
+    let played = sim.0.borrow().played.clone();
+    assert!(played.len() >= sound.len());
+    assert!(played[..sound.len()] == sound[..], "the samples came out as they went in");
+    // 100000 bytes at 176400 a second: 57 ticks, a few more to start.
+    assert!((57..70).contains(&ticks), "{ticks} ticks");
+}
+
+/// Fed too slowly: the controller plays silence, never a ring-old
+/// sound, and what comes later is played after it, whole.
+#[test]
+fn starved_it_plays_silence_and_then_what_comes() {
+    let sim = machine(qemu_output(), 1 + 4); // 16 KiB: under a tenth of a second
+    let mut p = player(&sim).unwrap();
+    p.start(format(44_100, 2).unwrap()).unwrap();
+    let first = vec![0x11u8; 3000];
+    assert_eq!(p.feed(&first), 3000);
+    for _ in 0..30 {
+        p.poll().unwrap();
+        p.controller.bus().pause();
+    }
+    let second = vec![0x22u8; 3000];
+    assert_eq!(p.feed(&second), 3000);
+    for _ in 0..30 {
+        p.poll().unwrap();
+        p.controller.bus().pause();
+    }
+    let played = sim.0.borrow().played.clone();
+    assert!(played[..3000].iter().all(|&b| b == 0x11));
+    let gap = &played[3000..];
+    let start = gap.iter().position(|&b| b != 0).expect("the second sound was played");
+    assert!(start > 0, "silence between them");
+    assert!(gap[start..start + 3000].iter().all(|&b| b == 0x22), "the second sound whole");
+    assert!(gap[start + 3000..].iter().all(|&b| b == 0), "then silence, not the ring again");
+}
+
+#[test]
+fn the_ring_counts_what_is_played_round_its_end() {
+    let mut ring = Ring::new(1000);
+    ring.written = 900;
+    assert_eq!(ring.room(), 875 - 900_u32.min(875));
+    ring.advance(600);
+    assert_eq!(ring.played, 600);
+    ring.advance(100); // round the end
+    assert_eq!(ring.played, 1100);
+    assert!(ring.drained());
+    assert_eq!(ring.at(), 900);
+}
