@@ -192,6 +192,7 @@ fn main() -> i64 {
     }
     let f = format.expect("samples were played, so a format was found");
     let frames = f.length / (2 * u64::from(f.channels));
-    println!("play: {name}: {} ms at {} Hz, {} channel(s), played", frames * 1000 / u64::from(f.rate), f.rate, f.channels);
+    // Rounded: 5512 frames at 22050 Hz are 249.97 ms, which is 250.
+    println!("play: {name}: {} ms at {} Hz, {} channel(s), played", (frames * 1000 + u64::from(f.rate) / 2) / u64::from(f.rate), f.rate, f.channels);
     0
 }
