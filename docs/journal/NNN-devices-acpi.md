@@ -53,7 +53,17 @@ All five other machines must say the button is armed, with the kernel's new line
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (in TheTaaJ-night's built tree; KVM for the PC, AArch64 emulated):
+
+| Test | Result |
+|---|---|
+| the host tests | the acpi crate's 10 (the power button armed and read), the kernel's FADT reading, the ABI's `PowerInfo` |
+| `power64-test` | failed twice (bugs 1 and 2). Passed on the third run: the pc-button boot pressed QEMU's power button (`system_powerdown`), and the log has `[power] the power button: armed (PM1 events at 0x600, the SCI)`, `[power] the power button was pressed - telling init`, `[init] the power button was pressed: switching off` |
+| `aarch64-power-test` | passed |
+| `aarch64-test` | all passed |
+| `boot64-test` (with `smp64-test`) | passed (on the first run; bug 1 and 2's fixes touch only init's power handles) |
+
+A full `make test64` has not been run on this branch.
 
 ## What is still missing
 
