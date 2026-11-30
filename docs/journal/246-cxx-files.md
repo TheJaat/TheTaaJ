@@ -1,6 +1,6 @@
 # C++: <filesystem>, std::random_device and wide characters
 
-*Journal entry #NNN · J40, the `libc` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "libc++ `<filesystem>`, `random_device` (after J2), wide streams".*
+*Journal entry #246 · J40, the `libc` lane (TheJat-VM's, run from TheJat-WSL while TheJat-VM is away). Written by night, with quick checks only. The item: "libc++ `<filesystem>`, `random_device` (after J2), wide streams".*
 
 ## Why
 

@@ -253,6 +253,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 243 | [Text in every language: CJK in two-cell characters, the Indian scripts shaped, Hebrew and Arabic right to left and joined, accents as marks - in the terminal, the editor and the toolkit; eleven Noto fonts on TaajFS (/fonts), loaded when a character needs them; the test disks 12 MiB, the big-image ballast 3 MiB (K117) (MaK-WSL/desktop)](243-k117-scripts.md) | written | `6070fc9d` (TheKernel `5a2dcd1`) |
 | 244 | [A thread on its last CPU (K101): not needed - main's rule already keeps threads on their CPUs; entry 129's unfairness explained (services woken on one CPU kept its queue from emptying) and kept as a host test; the rule written down for when a need is shown](244-k101-last-cpu.md) | written | `cdee560c` (TheKernel `4c02679`) |
 | 245 | [make install on TheTaaJ, and J45 closed (TheJat-WSL/ci, merged after its night test)](245-make-install.md) | written | `5a87aa09` (TheKernel `4120082`) |
+| 246 | [C++: <filesystem>, std::random_device and wide characters (TheJat-WSL/ci, merged after its night test)](246-cxx-files.md) | written | `bd3925e2` (TheKernel `ba40a1d`) |
 
 ## How to run what the entries describe
 
