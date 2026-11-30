@@ -37,7 +37,16 @@
 
 ## How I checked it
 
-CHECKS
+On MaK-WSL, under the test lock, on 2026-11-30 (in TheTaaJ-night's built tree; KVM):
+
+| Test | Result |
+|---|---|
+| nvme's and ahci's host tests | 16 and 19 passed: a namespace of 4 KiB blocks served in sectors (reads and partial writes); shutdown flushes, then tells the controller and waits for it; STANDBY IMMEDIATE after a flush |
+| `nvme64-test` | failed at first (bug 1). Passed after the fix: the q35's disk of 4096-byte blocks (`blocks of 4096 bytes, 16 KiB a command`) used as a disk of sectors, files read and written; at poweroff `[nvme] shut down: the controller has saved its state` and `[init] the disk: shut down`. The PC's 512-byte disk at 128 KiB a command, as before |
+| `ahci64-test` | passed |
+| `power64-test` | passed (on the first run, before bug 1's fix, which does not touch it): `[init] the disk: shut down` before the PC is switched off |
+
+A full `make test64` has not been run on this branch.
 
 ## What is still missing
 
