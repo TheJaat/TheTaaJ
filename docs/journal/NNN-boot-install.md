@@ -60,11 +60,32 @@ BIOS: an installed disk does not boot from BIOS. The BIOS loader (stage2) reads 
 
 ## Bugs
 
-CHECKS_BUGS
+1. **`boot64-test` and `boot64-uefi-test`: the shell's names were not what the test expected.**
+   - *Evidence:* both failed with `FAIL: no output matching "^keys display init system files files.look tmp tmp.look dev proc disk.look nic net windows trace trace.symbols\s*$"`. Every other check of both boots passed.
+   - *Cause:* the shell's namespace now has `install.disk`, the name the shell gives `install`. The test lists every name in that namespace (EXPECT_NAMES, Makefile), and was not told.
+   - *Fix:* `install.disk` added at the end of that line, where init registers it.
+   - *Proof:* the rerun below.
+2. **Found while writing, before any test: a TaajFS of more than 4 GiB.**
+   - *Evidence:* the first `Layout::of` refused only a disk whose TaajFS needed more than 2^32 blocks. A TaajFS volume holds at most 2^20 (`taajfs::format::MAX_BLOCKS`, until J75).
+   - *Cause:* `format` refuses more (`BadSize`). So any disk bigger than about 4 GiB, which means every real one, would have had its table and EFI partition written, and then failed at "making TaajFS".
+   - *Fix:* the partition stops at MAX_BLOCKS; the rest of the disk stays free.
+   - *Proof:* the 64 MiB test disk is laid out as before (the same sizes in the log). The cap itself is not run in a test: a disk of more than 4 GiB would have to be filled.
+3. **Found while writing: the registry's 16 names per namespace.** As in `devices-audio`: one more name for the shell would have been a 17th. The registry refuses a whole namespace that is too long, and the shell would have had no names at all. `NAMES_MAX` is now `SERVICES_MAX` (32), so it went in before any boot was tried.
 
 ## How I checked it
 
-CHECKS
+- **Host tests:** `cargo test partition` in taajfs passes 10 of 10. Two are new: an installed disk's table (TaajFS found as the second entry, the EFI entry in its place, the copy at the end enough alone), and overlapping or oversized partitions refused. `gpt_sectors` gives exactly the sectors `gpt_table` gives for one TaajFS partition.
+- **`install64-test`, run in a built tree (TheTaaJ-night) under the test lock, passed on its first run:**
+  - The live PC started `nvme` for the second disk ("for the installer, as "install.disk"") and kept virtio as the system's.
+  - `install` alone wrote nothing.
+  - `install --erase-target` wrote the table and a FAT16 EFI system partition, and copied 83 files in 12 directories (10838 KiB).
+  - On the host, `sgdisk -v` found no problems, with partition 1 `EF00` at 2048-67583 and partition 2 TaajFS from 67584. mtools read the loader and kernel back byte for byte, and tfstool read `long` and `bin/wc`.
+  - The q35 with OVMF and no CD booted from the NVMe disk. Its fs said "TaajFS partition: sectors 67584 to 131031", and read, ran and wrote files there.
+- **The tests this touches**, on the same branch:
+  - first run: `nvme64-test`, `ahci64-test`, `kill64-test` and `power64-test` passed (fs now uses `taaj::disk::Region`, and init sees a second disk on machines that have two);
+  - `boot64-test` and `boot64-uefi-test` failed on the shell's names (bug 1);
+  - after the fix, `install64-test`, `boot64-test`, `boot64-uefi-test` and `aarch64-test` all passed (rerun 23:39-23:49).
+- **Not run:** the full `make test64`.
 
 ## What is still missing
 
