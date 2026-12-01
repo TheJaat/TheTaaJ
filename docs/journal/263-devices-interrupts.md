@@ -1,6 +1,6 @@
 # Programs' output on a busy AArch64 machine, no longer 3200 bytes a second
 
-*Journal entry #NNN · a step, MaK-WSL/devices' K22 (its part that needs no interrupt). K79, K27 and K80, planned for the same branch, are not built: see the end. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #263 · a step, MaK-WSL/devices' K22 (its part that needs no interrupt). K79, K27 and K80, planned for the same branch, are not built: see the end. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 
