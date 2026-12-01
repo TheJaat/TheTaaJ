@@ -13,9 +13,9 @@
 
 Three calls:
 
-- **`PORT_CREATE` (54)** makes a port.
-- **`PORT_BIND` (55)** binds a channel end to a port under a key: tell me when it has a message (`wait::READY`) or room to send (`wait::WRITABLE`). `port::UNBIND` forgets a key.
-- **`PORT_WAIT` (56)** waits until a bound key is ready, and returns the ready keys.
+- **`PORT_CREATE` (56)** makes a port.
+- **`PORT_BIND` (57)** binds a channel end to a port under a key: tell me when it has a message (`wait::READY`) or room to send (`wait::WRITABLE`). `port::UNBIND` forgets a key.
+- **`PORT_WAIT` (58)** waits until a bound key is ready, and returns the ready keys.
 
 What a wait costs grows with the keys that are ready, not with those bound. A port holds up to 4096 keys.
 
