@@ -6854,3 +6854,17 @@ Automated: `make fsbench64-test`, `make test64`.
 | In TheTaaJ's shell: `sh -c 'printf "%s-%03d\n" a 7'` | `a-007` |
 
 Automated: `make libc-test`; `make conformance64-test`, `make aarch64-conformance-test`, `make test64`.
+
+---
+
+## 278 · Loopback, UDP and non-blocking sockets from C, poll on sockets, more sockets
+
+[The entry](journal/278-net-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `cnet self` | `cnet: self: 28 checks, all passed` |
+
+Automated: `make tcp64-test`, `make test64`.

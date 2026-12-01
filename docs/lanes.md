@@ -80,7 +80,7 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 |---|---|---|
 | K62 | 1 | One copy per message |
 | K111 | 2 | `DEBUG_WRITE` behind a capability |
-| K?-netpool | 3 | The network service with a pool of threads (K73's other half; on a port since net-1) |
+| K203 | 3 | The network service with a pool of threads (K73's other half; on a port since net-1) |
 | K151 | 2 | The IDL |
 | K153 | 3 | Versions |
 | K155 | 3 | Protocols documented from the IDL |
