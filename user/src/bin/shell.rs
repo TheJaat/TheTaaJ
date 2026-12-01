@@ -2459,13 +2459,18 @@ fn main() -> i64 {
         // Last: the lookups above borrow it, and this moves it.
         services,
     };
+    // The greeting and the prompt first, then "ready" in the log: the
+    // tests start typing when they see "ready", and the terminal shows
+    // what is typed at once. Said the other way round, a key could reach
+    // the screen before the greeting - "cWelcome to TheTaaJ" on its
+    // first row, which gui-test.sh selects (sched-wake-idle's bug 3).
+    shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
+    shell.prompt();
     if extra {
         println!("[shell] ready in another terminal (process {})", taaj::process_id());
     } else {
         println!("[shell] ready - type a command (try help)");
     }
-    shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
-    shell.prompt();
 
     // What the terminal sends: a line, ending in "\n", is run. Ctrl+C
     // (the terminal dropped the line and showed "^C") gives a new
