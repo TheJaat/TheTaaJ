@@ -66,13 +66,11 @@ fn refused<T>(status: Status) -> Result<T, FileError> {
 fn main() -> i64 {
     let requests = taaj::bootstrap();
     let files = Files::new(requests);
-    let mut data = [0u8; 5000];
-    for (n, byte) in data.iter_mut().enumerate() {
-        *byte = pattern(n);
-    }
+    // Enough for two reads' worth, whatever a message holds (K63: 16 KiB).
+    let data: alloc::vec::Vec<u8> = (0..2 * READ_MAX + 4096).map(pattern).collect();
 
-    // 1. A file five messages long, written and read back in pieces.
-    check!(files.write("big", &data) == Ok(5000), "write a long file");
+    // 1. A long file, written and read back.
+    check!(files.write("big", &data[..5000]) == Ok(5000), "write a long file");
     check!(files.size("big") == Ok(5000), "its size");
     check!(matches(&files, "big", 5000), "read it back");
     // Shorter again: write replaces the contents, it does not overlay.
