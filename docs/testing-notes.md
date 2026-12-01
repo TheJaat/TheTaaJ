@@ -6422,3 +6422,73 @@ make kernel64-test
 | the output of `cargo test --lib` in kernel/kernel64 | `wakes_by_waker_and_by_the_clock_need_no_directory ... ok` and `a_waker_outliving_its_thread_wakes_nothing ... ok` |
 
 Automated: `make kernel64-test`, `make test64`.
+
+---
+
+## 250 · Tests that pass under load: typing, fscheck, kills, the disk's interrupts, blk
+
+[The entry](journal/250-sched-under-load.md)
+
+```
+make usb64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/usb-64.pc`, the shell's lines | `echo aaaaaaaaaaaaaa` (the held key, repeated) and `display accel 0` whole |
+
+Automated: `make test64`.
+
+---
+
+## 251 · More CPUs: 256, sets of any size, and the x2APIC
+
+[The entry](journal/251-sched-cpus.md)
+
+```
+make smp64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/smp64-20.log` | `[smp] CPU 19 awake`, and no "left asleep" |
+
+Automated: `make kernel64-test` (`smp`, `sched`, `acpi` tests), `make smp64-test`, `make test64`.
+
+---
+
+## 252 · Idle CPUs stop ticking
+
+[The entry](journal/252-sched-wake-idle.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/boot64.log` | `[selftest] idle CPUs: at most N timer interrupts each in 50 ticks (K72)`, N well under 25 |
+
+```
+make aarch64-gui-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/gui.log` | `[shell] line: "echo Welcome"`: the terminal's first row is the greeting, with nothing typed in front of it (bug 2) |
+
+---
+
+## 253 · Futexes by bucket, a broadcast that moves waiters, semaphores and barriers, and timed waits to the nanosecond
+
+[The entry](journal/253-sched-posix.md)
+
+```
+make thread64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/thread64.log` | `threads: N checks, all passed`, among them "500 broadcasts to 8 waiters" and the J59 checks |
+
+Automated: `make thread64-test` (x86 and AArch64 `threads.c`), `make test64`.
