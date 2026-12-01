@@ -6492,3 +6492,33 @@ make thread64-test
 | `build/thread64.log` | `threads: N checks, all passed`, among them "500 broadcasts to 8 waiters" and the J59 checks |
 
 Automated: `make thread64-test` (x86 and AArch64 `threads.c`), `make test64`.
+
+---
+
+## 254 · Budgets, classes and fair shares, tested before they schedule anything
+
+[The entry](journal/254-sched-contexts.md)
+
+```
+cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu policy
+```
+
+| Look for | You should see |
+|---|---|
+| the test output | 6 tests, all ok |
+
+---
+
+## 255 · ASLR: a program's stack and memory at random places
+
+[The entry](journal/255-boot-aslr.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/boot64.log` | `[selftest] aslr: one program loaded 8 times: 8 stack tops, 8 memory bases` (7 is possible, rarely) |
+
+Automated: `make kernel64-test` (`regions`), the boot tests (the self-test), `make test64`.
