@@ -532,10 +532,34 @@ impl<B: Bus> Card<B> {
     /// has no room.
     pub fn send_offloaded(&mut self, frame: &[u8], offload: Offload) -> bool {
         let segmenting = offload.segment != 0;
-        // Not padded here: the card pads a short frame (TCTL.PSP), after
-        // the checksum. Padded before it, QEMU's 82574L takes the
-        // padding for TCP data - its sum then counts 2 bytes too many
-        // (a SYN of 58 bytes, K58).
+        // A frame shorter than the wire allows: its sum finished here,
+        // and sent padded, as any other. Padded before the card's sum,
+        // QEMU's 82574L takes the padding for TCP data (a SYN of 58
+        // bytes came out 2 off); not padded, QEMU's 82540EM sends it
+        // short - neither pads it for the driver (K58).
+        if !segmenting && frame.len() < WIRE_MIN {
+            let start = offload.checksum_start;
+            let at = start + offload.checksum_offset;
+            if at + 2 > frame.len() {
+                return false;
+            }
+            let mut short = [0u8; WIRE_MIN];
+            let short = &mut short[..frame.len()];
+            short.copy_from_slice(frame);
+            let mut sum = 0u32;
+            for pair in short[start..].chunks(2) {
+                sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+            }
+            while sum > 0xFFFF {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            let sum = match !(sum as u16) {
+                0 if offload.checksum_offset != 16 => 0xFFFF,
+                sum => sum,
+            };
+            short[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+            return self.send(short);
+        }
         let length = frame.len();
         let buffers = length.div_ceil(BUFFER);
         let start = offload.checksum_start;

@@ -601,7 +601,7 @@ fn the_card_finishes_a_checksum() {
 }
 
 #[test]
-fn a_short_frame_is_padded_by_the_card_after_its_sum() {
+fn a_short_frame_is_summed_here_and_padded() {
     let sim = sim();
     let mut card = start(&sim).unwrap();
     // A SYN with its MSS option: 24 bytes of TCP, a frame of 58.
@@ -614,6 +614,8 @@ fn a_short_frame_is_padded_by_the_card_after_its_sum() {
     let s = sim.0.borrow();
     assert_eq!(s.wire[0].len(), WIRE_MIN);
     assert_eq!(sums_right(&s.wire[0]), Some(true));
+    // Sent the ordinary way: no context descriptor for it.
+    assert_eq!(s.context, [0; 16]);
 }
 
 #[test]
