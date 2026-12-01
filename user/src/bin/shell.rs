@@ -522,7 +522,7 @@ impl Shell {
                 return false;
             };
             match files.stat(&path) {
-                Ok((Kind::File, _)) => {}
+                Ok((Kind::File | Kind::Symlink, _)) => {}
                 Ok((Kind::Directory, _)) => {
                     tell!(self, "{name}: is a directory\n");
                     return false;
@@ -581,7 +581,7 @@ impl Shell {
         };
         match files.stat(&wanted) {
             Ok((Kind::Directory, _)) => return *self.directory.borrow_mut() = wanted,
-            Ok((Kind::File, _)) => say!(self, "cd: {argument}: not a directory\n"),
+            Ok((Kind::File | Kind::Symlink, _)) => say!(self, "cd: {argument}: not a directory\n"),
             Err(error) => say!(self, "cd: {argument}: {}\n", error.describe()),
         }
         self.failed.set(true);
@@ -603,7 +603,7 @@ impl Shell {
             return tell!(self, "source: no file service\n");
         };
         let size = match files.stat(&path) {
-            Ok((Kind::File, size)) => size,
+            Ok((Kind::File | Kind::Symlink, size)) => size,
             Ok((Kind::Directory, _)) => {
                 self.failed.set(true);
                 return tell!(self, "source: {name}: is a directory\n");

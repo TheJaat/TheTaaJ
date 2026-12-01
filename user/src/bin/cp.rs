@@ -115,6 +115,15 @@ fn copy_tree(files: &Files, from: &str, to: &str) -> bool {
         ok &= match kind {
             Kind::File => copy_file(files, &inner_from, &inner_to),
             Kind::Directory => copy_tree(files, &inner_from, &inner_to),
+            // A symbolic link inside a tree: copied as a link (as cp -R
+            // does), pointing where it pointed (J77).
+            Kind::Symlink => match files.read_link(&inner_from).and_then(|target| files.symlink(&target, &inner_to)) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("cp: {inner_from}: {}", error.describe());
+                    false
+                }
+            },
         };
     }
     ok
@@ -153,7 +162,8 @@ fn main() -> i64 {
     for from in sources {
         let destination = target::target(&files, from, to);
         let ok = match files.stat(from) {
-            Ok((Kind::File, _)) => copy_file(&files, from, &destination),
+            // (A link is followed by stat: what it names is copied.)
+            Ok((Kind::File | Kind::Symlink, _)) => copy_file(&files, from, &destination),
             Ok((Kind::Directory, _)) if !recursive => {
                 eprintln!("cp: {from}: is a directory (with -r, it and all in it)");
                 false

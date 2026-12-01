@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_uint};
 use core::ptr;
 
-use taaj::files::Kind;
+use taaj::files::{Kind, Metadata};
 
 use crate::at::AT_FDCWD;
 use crate::descriptors::{fail, reason, text, with, Open};
@@ -23,6 +23,7 @@ const S_IFREG: c_uint = 0o100000;
 const S_IFDIR: c_uint = 0o040000;
 const S_IFCHR: c_uint = 0o020000;
 const S_IFIFO: c_uint = 0o010000;
+const S_IFLNK: c_uint = 0o120000;
 
 /// sys/stat.h's `struct timespec` fields: seconds and nanoseconds.
 #[repr(C)]
@@ -85,19 +86,30 @@ fn time_of(stamp: u64, time: u64) -> Time {
     Time { seconds: c_long::try_from(stamp.max(1)).unwrap_or(c_long::MAX), nanoseconds: 0 }
 }
 
-fn describe(path: &str, kind: Kind, size: u64, stamp: u64, time: u64) -> Stat {
-    let size = i64::try_from(size).unwrap_or(i64::MAX);
+/// What STAT said of the file at `path` (J76: its owner, mode and
+/// times too, where the store keeps them - TaajFS version 8; else the
+/// defaults, as before).
+fn describe(path: &str, found: &Metadata) -> Stat {
+    let size = i64::try_from(found.size).unwrap_or(i64::MAX);
+    let meta = found.meta;
+    let modified = time_of(found.stamp, found.modified);
+    // A time not kept (0) is the time it last changed.
+    let or_modified = |time: u64| if time == 0 { modified } else { time_of(found.stamp, time) };
     Stat {
-        st_atim: time_of(stamp, time),
-        st_mtim: time_of(stamp, time),
-        st_ctim: time_of(stamp, time),
+        st_atim: or_modified(meta.accessed),
+        st_mtim: modified,
+        st_ctim: or_modified(meta.changed),
         st_dev: 1,
         st_ino: inode(path),
-        st_nlink: 1,
-        st_mode: match kind {
-            Kind::File => S_IFREG | 0o644,
-            Kind::Directory => S_IFDIR | 0o755,
-        },
+        st_nlink: u64::from(meta.links.max(1)),
+        st_mode: meta.mode & 0o7777
+            | match found.kind {
+                Kind::File => S_IFREG,
+                Kind::Directory => S_IFDIR,
+                Kind::Symlink => S_IFLNK,
+            },
+        st_uid: meta.owner,
+        st_gid: meta.group,
         st_size: size,
         st_blksize: 4096,
         st_blocks: (size + 511) / 512,
@@ -118,8 +130,8 @@ pub unsafe extern "C" fn stat(path: *const c_char, out: *mut Stat) -> c_int {
 
 /// `fstatat(dirfd, path, out, flags)`: stat, with `path` taken from the
 /// directory `dirfd` is open on (at.rs); with AT_EMPTY_PATH and an
-/// empty `path`, fstat of `dirfd` itself. AT_SYMLINK_NOFOLLOW changes
-/// nothing: there are no links.
+/// empty `path`, fstat of `dirfd` itself. AT_SYMLINK_NOFOLLOW: a
+/// symbolic link the path ends in is said as itself (lstat, J77).
 ///
 /// # Safety
 /// As for `stat`.
@@ -139,8 +151,8 @@ pub unsafe extern "C" fn fstatat(dirfd: c_int, path: *const c_char, out: *mut St
         return unsafe { fstat(dirfd, out) };
     }
     let found = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
-        let (kind, size, stamp, time) = place.files.stat_timed(&place.name).map_err(reason)?;
-        Ok(describe(&place.shown, kind, size, stamp, time))
+        let found = place.files.metadata(&place.name, flags & AT_SYMLINK_NOFOLLOW == 0).map_err(reason)?;
+        Ok(describe(&place.shown, &found))
     });
     match found {
         Ok(status) => {
@@ -152,14 +164,15 @@ pub unsafe extern "C" fn fstatat(dirfd: c_int, path: *const c_char, out: *mut St
     }
 }
 
-/// `lstat(path, out)`: stat; there are no symbolic links to tell apart.
+/// `lstat(path, out)`: stat, but a symbolic link the path ends in is
+/// said as itself (J77).
 ///
 /// # Safety
 /// As for `stat`.
 #[no_mangle]
 pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut Stat) -> c_int {
     // SAFETY: the caller's promise, passed on.
-    unsafe { stat(path, out) }
+    unsafe { fstatat(AT_FDCWD, path, out, crate::at::AT_SYMLINK_NOFOLLOW) }
 }
 
 /// `fstat(fd, out)`: what an open descriptor is. A file is asked about
@@ -192,8 +205,8 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
         Ok(status) => Ok(status),
         Err(file) => {
             let file = file.lock();
-            let (kind, size, stamp, time) = file.file.stat_timed().map_err(reason)?;
-            Ok(describe(&file.path, kind, size, stamp, time))
+            let found = file.file.metadata().map_err(reason)?;
+            Ok(describe(&file.path, &found))
         }
     });
     match found {
@@ -222,13 +235,22 @@ pub unsafe extern "C" fn mkdir(path: *const c_char, mode: c_uint) -> c_int {
 /// # Safety
 /// `path` must be null or a string ending in a zero byte.
 #[no_mangle]
-pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, _mode: c_uint) -> c_int {
+pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint) -> c_int {
     // SAFETY: the caller's promise.
     let name = match unsafe { text(path) } {
         Ok(name) => name,
         Err(code) => return fail(code),
     };
-    let made = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| place.files.make_directory(&place.name).map_err(reason));
+    // With its mode, less umask's 022, where modes are kept (J76) - and
+    // not a second commit for the default.
+    let made = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| {
+        place.files.make_directory(&place.name).map_err(reason)?;
+        let mode = mode & 0o7777 & !0o022;
+        if mode != 0o755 {
+            place.files.set_mode(&place.name, mode).map_err(reason)?;
+        }
+        Ok(())
+    });
     match made {
         Ok(()) => 0,
         Err(code) => fail(code),
@@ -294,15 +316,47 @@ pub unsafe extern "C" fn faccessat(dirfd: c_int, path: *const c_char, mode: c_in
     }
 }
 
-/// `chmod(path, mode)`: files have no permissions to change. 0 if the
-/// file is there, so that a program setting them carries on.
+/// Runs `change` on the file `path` names, from `dirfd` (at.rs): 0, or
+/// -1 with errno.
+///
+/// # Safety
+/// `path` must be null or a string ending in a zero byte.
+unsafe fn change_at(dirfd: c_int, path: *const c_char, change: impl FnOnce(&taaj::files::Files, &str) -> Result<(), taaj::files::FileError>) -> c_int {
+    // SAFETY: the caller's promise.
+    let name = match unsafe { text(path) } {
+        Ok(name) => name,
+        Err(code) => return fail(code),
+    };
+    match with(|state| crate::at::place(state, dirfd, name)).and_then(|place| change(&place.files, &place.name).map_err(reason)) {
+        Ok(()) => 0,
+        Err(code) => fail(code),
+    }
+}
+
+/// Runs `change` on the file open as `fd`, on its own channel: 0, or -1
+/// with errno.
+fn change_fd(fd: c_int, change: impl FnOnce(&taaj::files::File) -> Result<(), taaj::files::FileError>) -> c_int {
+    let file = with(|state| match usize::try_from(fd).ok().and_then(|fd| state.table.get(fd)).and_then(Option::as_ref) {
+        Some(Open::File(file)) => Ok(file.clone()),
+        Some(_) => Err(EINVAL),
+        None => Err(EBADF),
+    });
+    match file.and_then(|file| change(&file.lock().file).map_err(reason)) {
+        Ok(()) => 0,
+        Err(code) => fail(code),
+    }
+}
+
+/// `chmod(path, mode)`: the file's permission bits (J76: kept by TaajFS
+/// version 8, not yet enforced - that waits for users; a store with no
+/// modes, as /tmp, says yes and forgets).
 ///
 /// # Safety
 /// `path` must be null or a string ending in a zero byte.
 #[no_mangle]
-pub unsafe extern "C" fn chmod(path: *const c_char, _mode: c_uint) -> c_int {
-    // SAFETY: the caller's promise.
-    unsafe { access(path, 0) }
+pub unsafe extern "C" fn chmod(path: *const c_char, mode: c_uint) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { fchmodat(AT_FDCWD, path, mode, 0) }
 }
 
 /// `fchmodat(dirfd, path, mode, flags)`: as chmod, from `dirfd`.
@@ -310,17 +364,15 @@ pub unsafe extern "C" fn chmod(path: *const c_char, _mode: c_uint) -> c_int {
 /// # Safety
 /// `path` must be null or a string ending in a zero byte.
 #[no_mangle]
-pub unsafe extern "C" fn fchmodat(dirfd: c_int, path: *const c_char, _mode: c_uint, _flags: c_int) -> c_int {
+pub unsafe extern "C" fn fchmodat(dirfd: c_int, path: *const c_char, mode: c_uint, _flags: c_int) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { faccessat(dirfd, path, 0, 0) }
+    unsafe { change_at(dirfd, path, |files, name| files.set_mode(name, mode & 0o7777)) }
 }
 
 /// `fchmod(fd, mode)`: as chmod, for an open descriptor.
 #[no_mangle]
-pub extern "C" fn fchmod(fd: c_int, _mode: c_uint) -> c_int {
-    let mut status = Stat::default();
-    // SAFETY: `status` is writable.
-    unsafe { fstat(fd, &mut status) }
+pub extern "C" fn fchmod(fd: c_int, mode: c_uint) -> c_int {
+    change_fd(fd, |file| file.set_mode(mode & 0o7777))
 }
 
 /// `umask(mask)`: the permissions new files do not get. There are none
@@ -378,7 +430,7 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
         let name = own.as_deref().unwrap_or(name);
         match files.stat(name).map_err(reason)? {
             (Kind::Directory, _) => {}
-            (Kind::File, _) => return Err(ENOTDIR),
+            (Kind::File | Kind::Symlink, _) => return Err(ENOTDIR),
         }
         let mut entries = Vec::from([(String::from("."), DT_DIR), (String::from(".."), DT_DIR)]);
         files
@@ -526,24 +578,32 @@ pub extern "C" fn fchdir(fd: c_int) -> c_int {
 const UTIME_NOW: c_long = (1 << 30) - 1;
 const UTIME_OMIT: c_long = (1 << 30) - 2;
 
-/// What to do with a file's times, given `times[0]` (access) and
-/// `times[1]` (change), or none: Ok(true) touch, Ok(false) nothing.
-/// Only the change time is kept, as a stamp, and a stamp can be made
-/// newer but not set to a time: a given one is refused (EPERM).
+/// One of `utimensat`'s times as the file service takes it (J76): None
+/// for UTIME_OMIT; nanoseconds since 1970 - the clock's for UTIME_NOW.
+fn when(time: &Time) -> Result<Option<u64>, c_int> {
+    match time.nanoseconds {
+        UTIME_OMIT => Ok(None),
+        UTIME_NOW => Ok(Some(taaj::realtime_ns())),
+        nanoseconds if (0..1_000_000_000).contains(&nanoseconds) && time.seconds >= 0 => {
+            Ok(Some(time.seconds as u64 * 1_000_000_000 + nanoseconds as u64))
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+/// The two times `times` says (null: both now). A change time of now is
+/// a touch - its stamp moved, as `make` reads it - and None here.
 ///
 /// # Safety
 /// `times` null or valid for reading two.
-unsafe fn what_to_do(times: *const Time) -> Result<bool, c_int> {
+unsafe fn times_of(times: *const Time) -> Result<(Option<u64>, Option<u64>, bool), c_int> {
     if times.is_null() {
-        return Ok(true);
+        return Ok((None, None, true));
     }
     // SAFETY: the caller's promise.
-    let change = unsafe { &*times.add(1) };
-    match change.nanoseconds {
-        UTIME_NOW => Ok(true),
-        UTIME_OMIT => Ok(false),
-        _ => Err(EPERM),
-    }
+    let (read, changed) = unsafe { (&*times, &*times.add(1)) };
+    let touch = changed.nanoseconds == UTIME_NOW;
+    Ok((when(read)?, if touch { None } else { when(changed)? }, touch))
 }
 
 /// Touches the file `name`, from `dirfd` (at.rs).
@@ -552,11 +612,11 @@ fn touch(dirfd: c_int, name: &str) -> Result<(), c_int> {
     place.files.touch(&place.name).map_err(reason)
 }
 
-/// `utimensat(dirfd, path, times, flags)`: marks the file changed now
-/// (times null, or `times[1]` UTIME_NOW), with `path` taken from the
-/// directory `dirfd` is open on (at.rs). 0, or -1 with errno: EPERM for
-/// a change time given as a time, which TheTaaJ cannot keep. `flags`
-/// (AT_SYMLINK_NOFOLLOW) means nothing: there are no links.
+/// `utimensat(dirfd, path, times, flags)`: the file's times (J76): the
+/// time it was last read, and the time it last changed - now (null, or
+/// UTIME_NOW: a touch, its stamp moved too), a time, or left
+/// (UTIME_OMIT). `path` is taken from the directory `dirfd` is open on
+/// (at.rs). A store that keeps no times keeps only the touch.
 ///
 /// # Safety
 /// `path` null or a string ending in a zero byte; `times` null or valid
@@ -569,7 +629,17 @@ pub unsafe extern "C" fn utimensat(dirfd: c_int, path: *const c_char, times: *co
         Err(code) => return fail(code),
     };
     // SAFETY: the caller's promise.
-    match unsafe { what_to_do(times) }.and_then(|now| if now { touch(dirfd, name) } else { Ok(()) }) {
+    let set = unsafe { times_of(times) }.and_then(|(read, changed, now)| {
+        if now {
+            touch(dirfd, name)?;
+        }
+        if read.is_some() || changed.is_some() {
+            let place = with(|state| crate::at::place(state, dirfd, name))?;
+            place.files.set_times(&place.name, read, changed).map_err(reason)?;
+        }
+        Ok(())
+    });
+    match set {
         Ok(()) => 0,
         Err(code) => fail(code),
     }
@@ -587,9 +657,18 @@ pub unsafe extern "C" fn futimens(fd: c_int, times: *const Time) -> c_int {
         None => Err(EBADF),
     });
     // The file itself, on its own channel: wherever its name went.
-    let touch_it = |file: crate::descriptors::SharedFile| file.lock().file.touch().map_err(reason);
     // SAFETY: the caller's promise.
-    let done = file.and_then(|file| unsafe { what_to_do(times) }.and_then(|now| if now { touch_it(file) } else { Ok(()) }));
+    let done = file.and_then(|file| {
+        let (read, changed, now) = unsafe { times_of(times) }?;
+        let file = file.lock();
+        if now {
+            file.file.touch().map_err(reason)?;
+        }
+        if read.is_some() || changed.is_some() {
+            file.file.set_times(read, changed).map_err(reason)?;
+        }
+        Ok(())
+    });
     match done {
         Ok(()) => 0,
         Err(code) => fail(code),
@@ -609,23 +688,43 @@ pub unsafe extern "C" fn utime(path: *const c_char, times: *const core::ffi::c_v
         Ok(name) => name,
         Err(code) => return fail(code),
     };
-    if !times.is_null() {
-        return fail(EPERM);
+    if times.is_null() {
+        return match touch(AT_FDCWD, name) {
+            Ok(()) => 0,
+            Err(code) => fail(code),
+        };
     }
-    match touch(AT_FDCWD, name) {
-        Ok(()) => 0,
-        Err(code) => fail(code),
-    }
+    // struct utimbuf: the time read, the time changed, whole seconds.
+    // SAFETY: the caller's promise.
+    let (read, changed) = unsafe { (*times.cast::<c_long>(), *times.cast::<c_long>().add(1)) };
+    let seconds = |s: c_long| Time { seconds: s, nanoseconds: 0 };
+    let both = [seconds(read), seconds(changed)];
+    // SAFETY: `both` is two times.
+    unsafe { utimensat(AT_FDCWD, path, both.as_ptr(), 0) }
 }
 
-/// `utimes(path, times)`: as utime.
+/// `utimes(path, times)`: as utime, its times two `struct timeval`s
+/// (seconds and microseconds).
 ///
 /// # Safety
-/// As for utime.
+/// `path` null or a string ending in a zero byte; `times` null or valid
+/// for reading two timevals.
 #[no_mangle]
 pub unsafe extern "C" fn utimes(path: *const c_char, times: *const core::ffi::c_void) -> c_int {
-    // SAFETY: the caller's promise, passed on.
-    unsafe { utime(path, times) }
+    if times.is_null() {
+        // SAFETY: the caller's promise, passed on.
+        return unsafe { utime(path, times) };
+    }
+    let words = times.cast::<c_long>();
+    // SAFETY: the caller's promise: two (seconds, microseconds) pairs.
+    let both = unsafe {
+        [
+            Time { seconds: *words, nanoseconds: *words.add(1) * 1000 },
+            Time { seconds: *words.add(2), nanoseconds: *words.add(3) * 1000 },
+        ]
+    };
+    // SAFETY: `both` is two times.
+    unsafe { utimensat(AT_FDCWD, path, both.as_ptr(), 0) }
 }
 
 fn fail_null<T>(code: c_int) -> *mut T {
@@ -678,7 +777,7 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
         let Some(files) = state.files() else { return fail(EACCES) };
         match files.stat(name) {
             Ok((Kind::Directory, _)) => {}
-            Ok((Kind::File, _)) => return fail(ENOTDIR),
+            Ok((Kind::File | Kind::Symlink, _)) => return fail(ENOTDIR),
             Err(error) => return fail(reason(error)),
         }
         // The same namespace, with names taken from there.
@@ -696,6 +795,8 @@ fn cut_to(files: &taaj::files::Files, path: &str, length: u64) -> Result<(), c_i
     let size = match files.stat(path).map_err(reason)? {
         (Kind::File, size) => size,
         (Kind::Directory, _) => return Err(EISDIR),
+        // (stat follows links: one left leads nowhere.)
+        (Kind::Symlink, _) => return Err(ELOOP),
     };
     if length > size {
         // One zero at the new end: a write past the end leaves zeros in
@@ -767,10 +868,36 @@ pub extern "C" fn link(_from: *const c_char, _to: *const c_char) -> c_int {
     fail(EPERM)
 }
 
-/// `symlink(target, path)`: no symbolic links either: EPERM.
+/// `symlink(target, path)`: a symbolic link at `path` to `target`
+/// (J77: TaajFS version 8). EPERM where the store has none (/tmp).
+///
+/// # Safety
+/// Both null or strings ending in a zero byte.
 #[no_mangle]
-pub extern "C" fn symlink(_target: *const c_char, _path: *const c_char) -> c_int {
-    fail(EPERM)
+pub unsafe extern "C" fn symlink(target: *const c_char, path: *const c_char) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { symlinkat(target, AT_FDCWD, path) }
+}
+
+/// `symlinkat(target, dirfd, path)`: symlink, `path` from `dirfd`.
+///
+/// # Safety
+/// As for symlink.
+#[no_mangle]
+pub unsafe extern "C" fn symlinkat(target: *const c_char, dirfd: c_int, path: *const c_char) -> c_int {
+    // SAFETY: the caller's promise.
+    let target = match unsafe { text(target) } {
+        Ok("") => return fail(ENOENT),
+        Ok(target) => alloc::string::String::from(target),
+        Err(code) => return fail(code),
+    };
+    // SAFETY: the caller's promise.
+    unsafe {
+        change_at(dirfd, path, |files, name| match files.symlink(&target, name) {
+            Err(taaj::files::FileError::Refused(taaj::files::Status::BadRequest)) => Err(taaj::files::FileError::Refused(taaj::files::Status::ReadOnly)),
+            done => done,
+        })
+    }
 }
 
 /// `readlink(path, buffer, size)`: what a symbolic link points at. There
@@ -808,21 +935,55 @@ pub unsafe extern "C" fn readlinkat(dirfd: c_int, path: *const c_char, buffer: *
         return n as isize;
     }
     // SAFETY: the caller's promise.
-    match unsafe { faccessat(dirfd, path, 0, 0) } {
-        0 => fail(EINVAL),
-        _ => -1, // faccessat said why
+    let name = match unsafe { text(path) } {
+        Ok(name) => name,
+        Err(code) => return fail(code),
+    };
+    let target = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| match place.files.read_link(&place.name) {
+        Ok(target) => Ok(target),
+        // Not a link: EINVAL, as POSIX says.
+        Err(taaj::files::FileError::Refused(taaj::files::Status::BadRequest)) => Err(EINVAL),
+        Err(error) => Err(reason(error)),
+    });
+    match target {
+        Ok(target) => {
+            let n = target.len().min(size);
+            if n > 0 && buffer.is_null() {
+                return fail(EFAULT);
+            }
+            // SAFETY: the caller's promise: `size` bytes at `buffer`.
+            unsafe { ptr::copy_nonoverlapping(target.as_ptr(), buffer.cast::<u8>(), n) };
+            n as isize
+        }
+        Err(code) => fail::<isize>(code),
     }
 }
 
-/// `chown(path, owner, group)`: files have no owners. 0 if it is there,
-/// changing nothing, as chmod.
+/// `chown(path, owner, group)`: the file's owner and group (J76: kept,
+/// not enforced). -1 (as an unsigned, (uid_t)-1) for either leaves it.
 ///
 /// # Safety
 /// `path` must be null or a string ending in a zero byte.
 #[no_mangle]
-pub unsafe extern "C" fn chown(path: *const c_char, _owner: c_uint, _group: c_uint) -> c_int {
-    // SAFETY: the caller's promise.
-    unsafe { access(path, 0) }
+pub unsafe extern "C" fn chown(path: *const c_char, owner: c_uint, group: c_uint) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { fchownat(AT_FDCWD, path, owner, group, 0) }
+}
+
+/// `lchown(path, owner, group)`: chown of a symbolic link itself - which
+/// TaajFS's CHOWN is, of any name: it does not follow the last.
+///
+/// # Safety
+/// As for chown.
+#[no_mangle]
+pub unsafe extern "C" fn lchown(path: *const c_char, owner: c_uint, group: c_uint) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { fchownat(AT_FDCWD, path, owner, group, crate::at::AT_SYMLINK_NOFOLLOW) }
+}
+
+/// The owner and group to set: what is there for a -1.
+fn owners(meta: &taaj::files::Metadata, owner: c_uint, group: c_uint) -> (u32, u32) {
+    (if owner == c_uint::MAX { meta.meta.owner } else { owner }, if group == c_uint::MAX { meta.meta.group } else { group })
 }
 
 /// `fchownat(dirfd, path, owner, group, flags)`: as chown, from `dirfd`.
@@ -830,13 +991,22 @@ pub unsafe extern "C" fn chown(path: *const c_char, _owner: c_uint, _group: c_ui
 /// # Safety
 /// `path` must be null or a string ending in a zero byte.
 #[no_mangle]
-pub unsafe extern "C" fn fchownat(dirfd: c_int, path: *const c_char, _owner: c_uint, _group: c_uint, _flags: c_int) -> c_int {
+pub unsafe extern "C" fn fchownat(dirfd: c_int, path: *const c_char, owner: c_uint, group: c_uint, flags: c_int) -> c_int {
+    let follow = flags & crate::at::AT_SYMLINK_NOFOLLOW == 0;
     // SAFETY: the caller's promise.
-    unsafe { faccessat(dirfd, path, 0, 0) }
+    unsafe {
+        change_at(dirfd, path, |files, name| {
+            let (owner, group) = owners(&files.metadata(name, follow)?, owner, group);
+            files.set_owner(name, owner, group)
+        })
+    }
 }
 
 /// `fchown(fd, owner, group)`: the same, for an open descriptor.
 #[no_mangle]
-pub extern "C" fn fchown(fd: c_int, _owner: c_uint, _group: c_uint) -> c_int {
-    fchmod(fd, 0)
+pub extern "C" fn fchown(fd: c_int, owner: c_uint, group: c_uint) -> c_int {
+    change_fd(fd, |file| {
+        let (owner, group) = owners(&file.metadata()?, owner, group);
+        file.set_owner(owner, group)
+    })
 }

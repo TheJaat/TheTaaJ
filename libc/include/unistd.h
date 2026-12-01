@@ -71,17 +71,21 @@ int fchdir(int fd);
 int truncate(const char *path, off_t length);
 int ftruncate(int fd, off_t length);
 
-/* Links: TheTaaJ's files have one name each and there are no symbolic
- * links. link and symlink fail with EPERM; readlink with EINVAL ("not
- * a link") for anything that is there. */
+/* Links: TheTaaJ's files have one name each - link fails with EPERM -
+ * but there are symbolic links (TaajFS version 8, J77; not on /tmp,
+ * where symlink fails with EPERM). readlink gives EINVAL ("not a link")
+ * for anything else that is there. */
 int link(const char *from, const char *to);
 int symlink(const char *target, const char *path);
+int symlinkat(const char *target, int dirfd, const char *path);
 ssize_t readlink(const char *path, char *buffer, size_t size);
 ssize_t readlinkat(int dirfd, const char *path, char *buffer, size_t size);
 
-/* Files have no owners: these change nothing, and succeed for what is
- * there. */
+/* Owners and groups (TaajFS version 8, J76): kept, not yet enforced -
+ * that waits for users. A store with none (/tmp) says yes and forgets.
+ * lchown of a symbolic link sets the link's own. */
 int chown(const char *path, uid_t owner, gid_t group);
+int lchown(const char *path, uid_t owner, gid_t group);
 int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags);
 int fchown(int fd, uid_t owner, gid_t group);
 

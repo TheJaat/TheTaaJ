@@ -334,6 +334,8 @@ pub(crate) fn reason(error: FileError) -> c_int {
         FileError::Refused(No::Busy) => ENFILE,
         FileError::Refused(No::CrossMount) => crate::errno::EXDEV,
         FileError::Refused(No::MountPoint) => crate::errno::EBUSY,
+        // Still a link after LINKS_MAX of them were followed (J77).
+        FileError::Refused(No::Link) => crate::errno::ELOOP,
         FileError::Refused(No::BadRequest | No::DiskError | No::Ok) => EIO,
         FileError::Unreachable(Error::TimedOut) => ETIMEDOUT,
         FileError::Unreachable(_) => EIO,

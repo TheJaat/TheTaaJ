@@ -333,6 +333,7 @@ impl System for TheTaaJ {
         crate::descriptors::with(|state| match state.files()?.stat(path).ok()? {
             (taaj::files::Kind::Directory, _) => Some(Kind::Directory),
             (taaj::files::Kind::File, size) => Some(Kind::File { size }),
+            (taaj::files::Kind::Symlink, _) => None,
         })
     }
 
