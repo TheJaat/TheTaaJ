@@ -559,7 +559,7 @@ TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(E
 # and what must not run, or must not write.
 USER_BIN     = user/target/x86_64-unknown-none/release
 TFSTOOL_RS   = tools/tfstool-rs/target/release/tfstool
-DISK_PROGRAMS = ls cat write append rm mkdir mv cp wc yes primes forever given niccheck ping netinfo udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
+DISK_PROGRAMS = ls cat write append rm mkdir mv cp wc yes primes forever given niccheck ping netinfo netbench udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -1921,6 +1921,26 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# The network benchmark (K53, kernel64/scripts/netbench-test.sh): TCP
+# both ways, connections a second, a ping, and loopback - on the PC with
+# virtio and with e1000e (KVM where there is one), and on AArch64
+# (emulated, 4 MiB each way: TCG moves a few megabytes a second). Each
+# measurement is checked to have been made, not how fast; the numbers
+# are printed, and kept in the journal.
+NETBENCH64_LOG  = $(BUILD_DIR)/netbench64.log
+NETBENCH_A64_LOG = $(BUILD_DIR)/aarch64/netbench.log
+netbench64-test: iso64 cprogs64 tfstool-rs kernel-aarch64 user-aarch64 cprogs-aarch64
+	$(call make-test-disk,$(NETBENCH64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/netbench-test.sh x86_64 $(ISO64_IMG) $(NETBENCH64_LOG).disk $(NETBENCH64_LOG).virtio
+	@cp $(NETBENCH64_LOG).disk $(NETBENCH64_LOG).e1000e.disk
+	@NIC=e1000e $(KERNEL64_DIR)/scripts/netbench-test.sh x86_64 $(ISO64_IMG) $(NETBENCH64_LOG).e1000e.disk $(NETBENCH64_LOG).e1000e
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(NETBENCH_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/netbench-test.sh aarch64 $(KERNEL_A64_IMAGE) $(NETBENCH_A64_LOG).disk $(NETBENCH_A64_LOG) 4
+endif
+	@echo "netbench64-test passed"
+
 # The web server: httpd on the machine, curl and sockets on this host
 # (kernel64/scripts/http-test.sh). The test disk has the site, and a
 # file of 1 MiB to be fetched and compared byte for byte.
@@ -2798,6 +2818,7 @@ TEST64_PARTS = \
 	aarch64-ip-test \
 	tcp64-test \
 	aarch64-tcp-test \
+	netbench64-test \
 	http64-test \
 	aarch64-http-test \
 	screen64-test \

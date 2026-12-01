@@ -146,7 +146,7 @@ const CHANGE_PROGRAMS: &[&str] = &["write", "append", "rm", "mkdir", "mv", "cp",
 /// The one program given the network card: the check of its driver.
 const CARD_PROGRAMS: &[&str] = &["niccheck"];
 /// And these are given the network.
-const NET_PROGRAMS: &[&str] = &["ping", "netinfo", "udpecho", "udpsend", "tcpecho", "tcpsend", "cnet"];
+const NET_PROGRAMS: &[&str] = &["ping", "netinfo", "udpecho", "udpsend", "tcpecho", "tcpsend", "cnet", "netbench"];
 /// And these are given both: the network, and the files to read only -
 /// a web server, which gives files out and must never change one.
 const WEB_PROGRAMS: &[&str] = &["httpd"];
