@@ -1633,7 +1633,7 @@ mod tests {
     #[test]
     fn a_closure_is_a_wire_and_what_loops_back_is_said_to_wait() {
         let mut stack = stack();
-        stack.seed(0x1234_5678);
+        stack.seed([7; SECRET]);
         let mut frames = 0;
         let mut wire = |_: &[u8]| frames += 1;
         assert!(!stack.has_looped());
