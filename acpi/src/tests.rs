@@ -217,3 +217,57 @@ fn reset_writes_the_reset_value() {
     assert_eq!(chipset.reset_with, Some(0x06));
     assert_eq!(chipset.writes, std::vec![(RESET, 0x06)]);
 }
+
+/// PM1 event registers (K15): status at 0x600 (write 1 to clear), enable
+/// at 0x602, a press from a button.
+#[derive(Default)]
+struct Button {
+    status: u16,
+    enable: u16,
+    writes: Vec<(u16, u16)>,
+}
+
+impl Ports for Button {
+    fn read16(&mut self, port: u16) -> u16 {
+        match port {
+            0x600 => self.status,
+            0x602 => self.enable,
+            _ => panic!("a read of port {port:#x}"),
+        }
+    }
+
+    fn write16(&mut self, port: u16, value: u16) {
+        self.writes.push((port, value));
+        match port {
+            0x600 => self.status &= !value,
+            0x602 => self.enable = value,
+            _ => panic!("a write of port {port:#x}"),
+        }
+    }
+
+    fn write8(&mut self, port: u16, _value: u8) {
+        panic!("an 8-bit write of port {port:#x}");
+    }
+
+    fn pause(&mut self) {}
+
+    fn ticks(&mut self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn the_power_button_is_armed_and_its_press_taken_alone() {
+    let events = Events { pm1a: 0x600, pm1b: 0, length: 4 };
+    // An old press, and the timer's enable (bit 0) already set.
+    let mut b = Button { status: pm1::POWER_BUTTON | 1, enable: 1, ..Button::default() };
+    arm_power_button(&mut b, &events);
+    assert_eq!(b.enable, 1 | pm1::POWER_BUTTON, "its enable set, the other kept");
+    assert_eq!(b.status, 1, "the old press forgotten, the timer's event left");
+    assert!(!power_button_pressed(&mut b, &events));
+    b.status |= pm1::POWER_BUTTON;
+    assert!(power_button_pressed(&mut b, &events));
+    assert_eq!(b.status, 1, "the press cleared, nothing else");
+    assert_eq!(b.writes.last(), Some(&(0x600, pm1::POWER_BUTTON)));
+    assert!(!power_button_pressed(&mut b, &events), "one press, one answer");
+}

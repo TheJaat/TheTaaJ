@@ -37,7 +37,7 @@
   - MONOTONIC doesn't move; REALTIME jumps.
   - The kernel also writes the new time to the real-time clock, so it holds across a power-off: the CMOS clock (in BCD or binary, 12 or 24 hours, whatever its status B says) or the PL031's load register. It reads the RTC back and logs what it says.
 - **`net::ntp`**: SNTP's question and answer as bytes. An answer is taken only if it is to this question: its origin timestamp, a server's mode, a stratum of 1 to 15, and a server whose own clock is set. The offset is NTP's average of the two legs, and timestamps are read in the era nearest 2036's turn.
-- **The network service** holds the system with WRITE (init's grant 69).
+- **The network service** holds the system with WRITE (init's grant 70).
   - It asks a time server from port 123 and sets the clock.
   - It does this at boot, if DHCP named a time server (option 42, which it now asks for).
   - It also does it when a program with `net.admin` asks (TIME_SYNC): two tries, a second each.
@@ -111,7 +111,7 @@ netbench (net-2's K53) on this machine, KVM, QEMU's user network; TCP in MB/s, 1
 - **Receiving large segments** (LRO/GRO, the card or the stack putting frames back together).
 - **Slewing the clock**, a time server chosen by name, several servers compared, and keeping the clock set over time (asking again every so often).
 - **Which program may set the clock** is only "whoever holds the system with WRITE": init and the network service.
-- **init.rs and shell.rs** (MaK's files) gained one grant (69: the system with WRITE, for net), one handle in the network service's grants, and `timesync` in the shell's list of `net.admin` programs.
+- **init.rs and shell.rs** (MaK's files) gained one grant (70: the system with WRITE, for net), one handle in the network service's grants, and `timesync` in the shell's list of `net.admin` programs.
 
 ## What I learned
 
