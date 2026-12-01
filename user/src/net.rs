@@ -186,7 +186,13 @@ impl Net {
             }
         };
         let socket = self.udp_bind(0).map_err(|_| Lookup::Failed)?;
-        let id = (crate::ticks() as u16) ^ (crate::process_id() as u16).rotate_left(8);
+        // Random (K29): an answer with the wrong id is not taken, so one
+        // forged by someone who cannot see the question must guess it.
+        let mut random = [0u8; 2];
+        let id = match crate::random(&mut random) {
+            Ok(()) => u16::from_le_bytes(random),
+            Err(_) => (crate::ticks() as u16) ^ (crate::process_id() as u16).rotate_left(8),
+        };
         let mut question = [0u8; dns::MESSAGE_MAX];
         let length = dns::query(&mut question, id, name).ok_or(Lookup::NoSuchName)?;
         let mut data = [0u8; net::DATAGRAM_MAX];

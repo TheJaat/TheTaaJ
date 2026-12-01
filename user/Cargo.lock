@@ -76,6 +76,9 @@ dependencies = [
 [[package]]
 name = "net"
 version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "nvme"

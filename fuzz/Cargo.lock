@@ -13,12 +13,24 @@ version = "0.1.0"
 [[package]]
 name = "console"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
+
+[[package]]
+name = "crypto"
+version = "0.1.0"
+
+[[package]]
+name = "fat"
+version = "0.1.0"
 
 [[package]]
 name = "fileserver"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "fat",
  "taajfs",
 ]
 
@@ -28,6 +40,7 @@ version = "0.1.0"
 dependencies = [
  "acpi",
  "fileserver",
+ "image",
  "kernel64",
  "net",
  "taajfs",
@@ -36,6 +49,10 @@ dependencies = [
 
 [[package]]
 name = "heap"
+version = "0.1.0"
+
+[[package]]
+name = "image"
 version = "0.1.0"
 
 [[package]]
@@ -50,6 +67,13 @@ dependencies = [
 
 [[package]]
 name = "net"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "script"
 version = "0.1.0"
 
 [[package]]

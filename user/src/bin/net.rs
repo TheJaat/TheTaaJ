@@ -303,7 +303,13 @@ impl Service {
     /// driver went.
     fn ask_dhcp(&mut self, card: &mut Nic, frames: &mut Frames) -> Option<dhcp::Lease> {
         let mac = self.stack.config().mac;
-        let xid = (taaj::ticks() as u32).wrapping_mul(0x9E37_79B9) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]);
+        // Random (K29), so that another machine cannot answer first with
+        // a lease of its own; else the clock and the card.
+        let mut random = [0u8; 4];
+        let xid = match taaj::random(&mut random) {
+            Ok(()) => u32::from_le_bytes(random),
+            Err(_) => (taaj::ticks() as u32).wrapping_mul(0x9E37_79B9) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]),
+        };
         let mut out = [0u8; dhcp::MESSAGE_MAX];
         let mut frame = [0u8; abi::nic::FRAME_MAX];
         let mut offered: Option<(Ipv4, Ipv4)> = None;
@@ -837,11 +843,17 @@ fn main() -> i64 {
         stuck: false,
     };
 
-    // Where the connections' numbering starts should be a secret. This
-    // machine has nothing random to make one from: the clock, the
-    // card's address and this process's number are the best there is,
-    // and anyone on the same wire can guess all three.
-    service.stack.seed((taaj::ticks() as u32).wrapping_mul(0x9E37_79B9) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ (taaj::process_id() as u32) << 20);
+    // Where the connections' numbering starts is a secret (K29): a key
+    // from the kernel's random numbers, which nobody on the wire can
+    // guess. Without them, the clock and the card - which anyone on the
+    // wire can - and it is said.
+    let mut secret = [0u8; net::stack::SECRET];
+    if taaj::random(&mut secret).is_err() {
+        println!("[net] no random numbers from the kernel: connections' first numbers can be guessed");
+        secret[..8].copy_from_slice(&taaj::ticks().to_le_bytes());
+        secret[8..14].copy_from_slice(&mac);
+    }
+    service.stack.seed(secret);
 
     // An address (K30): the network's, or the fixed one.
     let lease = service.ask_dhcp(&mut card, &mut frames);

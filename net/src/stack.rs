@@ -38,6 +38,9 @@ const INNER_AT: usize = IP_AT + ipv4::HEADER;
 /// way (which nothing here does).
 pub const UDP_PAYLOAD_MAX: usize = FRAME_MAX - INNER_AT - udp::HEADER;
 /// And one ping.
+/// The size of the key the connections' first numbers are made with
+/// (`Stack::seed`, K29).
+pub const SECRET: usize = 32;
 pub const ECHO_DATA_MAX: usize = FRAME_MAX - INNER_AT - icmp::HEADER;
 
 /// How often "who has this address?" is asked before giving up, and
@@ -220,8 +223,9 @@ pub struct Stack {
     connections: Vec<Option<Slot>>,
     /// The ports listened on; 0 is a free place.
     listening: [u16; TCP_LISTENERS],
-    /// What the connections' first numbers are made from (`seed`).
-    secret: u32,
+    /// What the connections' first numbers are made from (`seed`): a
+    /// BLAKE2s key.
+    secret: [u8; SECRET],
 }
 
 impl Stack {
@@ -236,13 +240,14 @@ impl Stack {
             counters: Counters::default(),
             connections: (0..TCP_CONNECTIONS).map(|_| None).collect(),
             listening: [0; TCP_LISTENERS],
-            secret: 0,
+            secret: [0; SECRET],
         }
     }
 
-    /// A number nobody outside should know: where each connection's
-    /// numbering starts is worked out from it.
-    pub fn seed(&mut self, secret: u32) {
+    /// A key nobody outside should know (K29: from the kernel's random
+    /// numbers): where each connection's numbering starts is worked out
+    /// from it.
+    pub fn seed(&mut self, secret: [u8; SECRET]) {
         self.secret = secret;
     }
 
@@ -676,19 +681,20 @@ impl Stack {
     /// pair of ends, moving on with the clock (so that a connection
     /// made again between the same ends does not take the old one's
     /// late segments for its own), and not to be guessed without
-    /// `secret`. (RFC 6528 asks for a real cryptographic hash here;
-    /// this is a small mixing function, and the secret is only as
-    /// secret as whoever calls `seed` can make it.)
+    /// `secret`. RFC 6528's way (K29): a keyed hash of the two ends -
+    /// BLAKE2s here - plus the clock. Seeing one connection's number
+    /// says nothing of another's.
     fn first_number(&self, local_port: u16, remote: Ipv4, remote_port: u16, now: u64) -> u32 {
-        let mut mixed = self.secret ^ 0x9E37_79B9;
-        for word in [remote.to_u32(), self.config.address.to_u32(), u32::from(local_port) << 16 | u32::from(remote_port)] {
-            mixed = (mixed ^ word).wrapping_mul(0x85EB_CA6B);
-            mixed ^= mixed >> 13;
-            mixed = mixed.wrapping_mul(0xC2B2_AE35);
-            mixed ^= mixed >> 16;
-        }
+        let mut ends = [0u8; 12];
+        ends[..4].copy_from_slice(&self.config.address.0);
+        ends[4..8].copy_from_slice(&remote.0);
+        ends[8..10].copy_from_slice(&local_port.to_be_bytes());
+        ends[10..].copy_from_slice(&remote_port.to_be_bytes());
+        let mut hash = [0u8; 4];
+        // (Only fails for a key or an output of a size BLAKE2s has not.)
+        let _ = crypto::blake2::blake2s(&mut hash, &self.secret, &ends);
         // One step every four microseconds, as the standard has it.
-        mixed.wrapping_add((now as u32).wrapping_mul(250))
+        u32::from_le_bytes(hash).wrapping_add((now as u32).wrapping_mul(250))
     }
 
     fn is_listening(&self, port: u16) -> bool {
@@ -1658,7 +1664,7 @@ mod tests {
     #[test]
     fn a_connection_out_waits_for_the_card_and_then_for_the_answer() {
         let (mut stack, mut wire) = (stack(), Sink::default());
-        stack.seed(0x1234_5678);
+        stack.seed([0x5a; SECRET]);
         let n = stack.tcp_connect(49152, PEER, 80, 0, &mut wire).unwrap();
         // First, who has that address? The SYN waits.
         assert_eq!(wire.0.len(), 1);
@@ -1688,7 +1694,7 @@ mod tests {
             assert!(!numbers[..n].contains(number), "{numbers:x?}");
         }
         assert_eq!(numbers[1].wrapping_sub(numbers[0]), 250_000);
-        stack.seed(1);
+        stack.seed([1; SECRET]);
         assert_ne!(stack.first_number(49152, PEER, 80, 0), numbers[0]);
 
         // Refused: the program can ask why, until it lets go.
