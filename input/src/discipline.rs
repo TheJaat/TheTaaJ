@@ -38,8 +38,10 @@
 //! program's lines (`rtlibrary: 156 checks`, the boot tests' first run
 //! with this, K?-line-discipline's bug 1). Ctrl+C, with signals, is not
 //! kept: it is taken at once, and drops what was kept with the line.
-//! A terminal starts as if asked - whoever reads may have asked the one
-//! before it, which ended.
+//! A terminal that replaces one that ended starts as if asked - whoever
+//! reads may have asked the one before it (`new`); a first terminal
+//! does not, so keys typed early show after its reader's greeting
+//! (`not_asked`, term-first-keys).
 //!
 //! What is shown and what is sent are the caller's to do (`echo` and
 //! `send`): pure logic, so it is tested on the host.
@@ -93,6 +95,19 @@ impl Default for Discipline {
 impl Discipline {
     pub const fn new() -> Self {
         Discipline { mode: DEFAULT, line: [0; PIECE_MAX], length: 0, waited: true, kept: [0; KEPT_MAX], kept_length: 0, dropped: 0 }
+    }
+
+    /// A terminal whose reader is new and has not asked yet: keys typed
+    /// before it does are kept, and shown when it asks - after whatever
+    /// it shows first. The shell's greeting and prompt come before its
+    /// first READ, in the same channel, so they are on the screen before
+    /// any key is. Starting as if asked (`new`) is for a terminal that
+    /// replaces one that crashed, whose reader asked the one before;
+    /// a first terminal that did so showed keys typed at once ahead of
+    /// the greeting - "countWe" selected where "Welcome" was
+    /// (`aarch64-gui-test` under load, term-first-keys' bug 1).
+    pub const fn not_asked() -> Self {
+        Discipline { waited: false, ..Self::new() }
     }
 
     /// Whether a key of `size` bytes would be kept, if nobody waits.
@@ -347,6 +362,21 @@ mod tests {
         let (mut shown, mut sent) = (Vec::new(), Vec::new());
         discipline.read(&mut |b: &[u8]| shown.extend_from_slice(b), &mut |b: &[u8]| sent.push(b.to_vec()));
         (shown, sent)
+    }
+
+    #[test]
+    fn a_new_reader_sees_keys_typed_before_it_asked_after_its_own_text() {
+        let mut discipline = Discipline::not_asked();
+        let (shown, sent) = typed_to(&mut discipline, &[b"c", b"o"]);
+        assert!(shown.is_empty() && sent.is_empty(), "nothing shown before the reader asks");
+        assert!(!discipline.waited());
+        // The reader shows its greeting (not this logic's), then asks.
+        let (shown, sent) = read(&mut discipline);
+        assert_eq!(shown, b"co");
+        assert!(sent.is_empty());
+        assert!(discipline.waited());
+        let (shown, sent) = typed_to(&mut discipline, &[b"\n"]);
+        assert_eq!((shown, sent), (b"\n".to_vec(), vec![b"co\n".to_vec()]));
     }
 
     #[test]

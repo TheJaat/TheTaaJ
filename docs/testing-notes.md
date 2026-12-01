@@ -6670,3 +6670,19 @@ make audio64-test
 | `build/audio64.log.wav` | play it on the host: two beeps |
 
 To hear it: run QEMU with `-audiodev pa,id=snd0 -device intel-hda -device hda-output,audiodev=snd0` (or `sdl`) added, and type `beep`.
+
+---
+
+## 266 · Keys typed before the shell's greeting
+
+[The entry](journal/266-term-first-keys.md)
+
+```
+cd input && cargo test
+make aarch64-gui-test gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `cargo test` | `a_new_reader_sees_keys_typed_before_it_asked_after_its_own_text` passes |
+| `build/aarch64/gui.log`, `build/gui64.log` | `[shell] line: "echo Welcome"`, never with letters of `counter` in front |
