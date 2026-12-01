@@ -1,6 +1,6 @@
 # Futexes by bucket, a broadcast that moves waiters, semaphores and barriers, and timed waits to the nanosecond
 
-*Journal entry #NNN · a step, MaK-WSL/sched's K70 (futexes without one shared list), J59 (the POSIX thread calls still missing; most of it) and K191's fine timeouts. Written on MaK-WSL/sched, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #253 · a step, MaK-WSL/sched's K70 (futexes without one shared list), J59 (the POSIX thread calls still missing; most of it) and K191's fine timeouts. Written on MaK-WSL/sched, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 

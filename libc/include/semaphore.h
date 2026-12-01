@@ -1,4 +1,4 @@
-/* semaphore.h - unnamed semaphores (J59, journal entry NNN).
+/* semaphore.h - unnamed semaphores (J59, journal entry 253).
  * sem_open, sem_close and sem_unlink are there, and fail with ENOSYS:
  * TheTaaJ keeps no names every process can find yet. */
 #ifndef _SEMAPHORE_H

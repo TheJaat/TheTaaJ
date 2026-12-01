@@ -1,4 +1,4 @@
-//! J59's POSIX synchronisation (journal entry NNN): unnamed semaphores
+//! J59's POSIX synchronisation (journal entry 253): unnamed semaphores
 //! (`semaphore.h`), barriers and spin locks - all in user mode on the
 //! futex calls, as the mutexes and conditions in threads.rs are.
 //!

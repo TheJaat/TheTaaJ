@@ -260,6 +260,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 250 | [Tests that pass under load: typing, fscheck, kills, the disk's interrupts, blk (MaK-WSL/sched, merged after its night test)](250-sched-under-load.md) | written | `ab74f982` (TheKernel `4c6bc77`) |
 | 251 | [More CPUs: 256, sets of any size, and the x2APIC (MaK-WSL/sched, merged after its night test)](251-sched-cpus.md) | written | `89a5435c` (TheKernel `84e3328`) |
 | 252 | [Idle CPUs stop ticking (MaK-WSL/sched, merged after its night test)](252-sched-wake-idle.md) | written | `e91405e6` (TheKernel `d3f788f`) |
+| 253 | [Futexes by bucket, a broadcast that moves waiters, semaphores and barriers, and timed waits to the nanosecond (MaK-WSL/sched, merged after its night test)](253-sched-posix.md) | written | `081d942a` (TheKernel `1050560`) |
 
 ## How to run what the entries describe
 

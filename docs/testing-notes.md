@@ -6476,3 +6476,19 @@ make aarch64-gui-test
 | Look for | You should see |
 |---|---|
 | `build/aarch64/gui.log` | `[shell] line: "echo Welcome"`: the terminal's first row is the greeting, with nothing typed in front of it (bug 2) |
+
+---
+
+## 253 · Futexes by bucket, a broadcast that moves waiters, semaphores and barriers, and timed waits to the nanosecond
+
+[The entry](journal/253-sched-posix.md)
+
+```
+make thread64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/thread64.log` | `threads: N checks, all passed`, among them "500 broadcasts to 8 waiters" and the J59 checks |
+
+Automated: `make thread64-test` (x86 and AArch64 `threads.c`), `make test64`.
