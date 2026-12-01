@@ -1,6 +1,6 @@
 # Sealed memory, and programs that share their code with their file
 
-*Journal entry #NNN · J58 and J29, in one branch (`memory-2`), stacked on `ipc-1`. Written on TheJat-WSL/ci. J29 is Era 9's; entry 103 said why it waited for J58.*
+*Journal entry #270 · J58 and J29, in one branch (`memory-2`), stacked on `ipc-1`. Written on TheJat-WSL/ci. J29 is Era 9's; entry 103 said why it waited for J58.*
 
 ## Why
 

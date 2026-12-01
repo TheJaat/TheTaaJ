@@ -1,6 +1,6 @@
 # The shared zero page, and a TLB that survives a switch
 
-*Journal entry #NNN · K92 and K71, in one branch (`memory-5`), stacked on `memory-4`. Written on TheJat-WSL/ci. K92 is Era 16's; K71 is Era 13's.*
+*Journal entry #273 · K92 and K71, in one branch (`memory-5`), stacked on `memory-4`. Written on TheJat-WSL/ci. K92 is Era 16's; K71 is Era 13's.*
 
 ## Why
 
