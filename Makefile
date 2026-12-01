@@ -1021,7 +1021,7 @@ endif
 # The other numbers of CPUs. The two boots above have 4, and do
 # everything; these only boot, with one CPU (nothing to start), with
 # two, and with 20 - more than the 16 the kernel used until K74 (journal
-# entry NNN), when the rest were left asleep; now all 20 run.
+# entry 251), when the rest were left asleep; now all 20 run.
 #
 # The 20-CPU boot needs 20 boot slots at once, and while it waits for
 # them it holds boot-slots.sh's gate, so no other boot can start. It once

@@ -257,6 +257,8 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 247 | [Interrupt controllers and timers behind one interface (TheJat-WSL/ci, merged after its night test)](247-interrupt-controllers.md) | written | `2db69bc1` (TheKernel `5896f3c`) |
 | 248 | [FAT: USB sticks made elsewhere, and the EFI partition (TheJat-WSL/ci, merged after its night test)](248-fat.md) | written | `ae858e57` |
 | 249 | [Wake-ups without the directory lock (K194): wait queues keep each waiter's Waker (its scheduler record) and the sleeper sets keep records, so no wake-up by a queue or the clock looks in the scheduler's shared directory; waking by number stays for signals and kills; no speed difference measured on 1-8 CPUs](249-k194-wake-lockless.md) | written | `f28bef5a` (TheKernel `a76e651`) |
+| 250 | [Tests that pass under load: typing, fscheck, kills, the disk's interrupts, blk (MaK-WSL/sched, merged after its night test)](250-sched-under-load.md) | written | `ab74f982` (TheKernel `4c6bc77`) |
+| 251 | [More CPUs: 256, sets of any size, and the x2APIC (MaK-WSL/sched, merged after its night test)](251-sched-cpus.md) | written | `89a5435c` (TheKernel `84e3328`) |
 
 ## How to run what the entries describe
 

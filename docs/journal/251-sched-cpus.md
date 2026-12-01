@@ -1,6 +1,6 @@
 # More CPUs: 256, sets of any size, and the x2APIC
 
-*Journal entry #NNN · a step, MaK-WSL/sched's K74 (more than 16 CPUs), K102 (more than 64) and K7 (x2APIC, APIC ids above 255; a `devices` item, taken with them). Written on MaK-WSL/sched, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #251 · a step, MaK-WSL/sched's K74 (more than 16 CPUs), K102 (more than 64) and K7 (x2APIC, APIC ids above 255; a `devices` item, taken with them). Written on MaK-WSL/sched, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 
