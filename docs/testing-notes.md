@@ -6717,3 +6717,20 @@ Start: `make run64`.
 Host checks: `cd kernel/kernel64 && cargo test --lib`; `cd heap && cargo test`.
 
 Automated: `make test64`.
+
+---
+
+## 269 · Channels: a call in one step, a wait for room, and no cycles
+
+[The entry](journal/269-ipc-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] cycles of two and three channels refused; a chain let through` and `[echoc] a request and its reply in one call` |
+| `with programs ipcbench all` | `ipcbench: round trip, two programs, one channel: send and receive median ... ns, ...; channel_call median ... ns, ...` - the two about the same |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`.
+
+Automated: `make test64`.
