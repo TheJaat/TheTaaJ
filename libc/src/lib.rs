@@ -115,6 +115,7 @@ pub mod pipes;
 pub mod poll;
 pub mod random;
 pub mod sched;
+pub mod semaphores;
 pub mod spawn;
 pub mod status;
 pub mod string;
