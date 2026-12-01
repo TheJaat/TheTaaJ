@@ -6636,3 +6636,19 @@ make aarch64-test
 | `build/aarch64/*.log` | the same output as before; on a busy machine it comes out sooner |
 
 Automated: the AArch64 boot tests (`make test64`).
+
+---
+
+## 264 · The power button
+
+[The entry](journal/264-devices-acpi.md)
+
+```
+make power64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/power64.log.pc-button` | `[power] the power button: armed (PM1 events at 0x600, the SCI)`, then `[power] the power button was pressed - telling init`, `[init] the power button was pressed: switching off`, and last `[power] switching off: ...` |
+
+To try it by hand: `make run64`, and in QEMU's monitor (Ctrl-A C on the serial console) `system_powerdown`.

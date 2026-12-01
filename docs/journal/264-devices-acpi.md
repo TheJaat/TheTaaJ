@@ -1,6 +1,6 @@
 # The power button
 
-*Journal entry #NNN · a step, MaK-WSL/devices' K15 (the power button shuts down cleanly), with the x86 kernel's first wired interrupt lines. The other items planned for the branch (K13, K14, K16-K18, K159, K83, K158) are not built: see the end. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #264 · a step, MaK-WSL/devices' K15 (the power button shuts down cleanly), with the x86 kernel's first wired interrupt lines. The other items planned for the branch (K13, K14, K16-K18, K159, K83, K158) are not built: see the end. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 
