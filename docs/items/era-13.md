@@ -31,9 +31,9 @@ TheTaaJ runs on up to 16 CPUs (`smp.rs`), on both architectures, and a program's
 | K69 | **Per-CPU caches** in the kernel heap and the frame allocator, so most allocations take no shared lock | M | After K67 |
 | K70 | **Futexes without one shared list**: a lock per bucket, a wake that touches only its own address's waiters, `FUTEX_REQUEUE` (so `pthread_cond_broadcast` doesn't wake everyone to fight for the mutex) | M | Today a wake wakes its whole queue and those whose flag is clear sleep again **Built on branch `sched-posix` (journal entry NNN), not merged**: 64 buckets, a queue per waiter, FUTEX_REQUEUE; broadcasts move waiters to the mutex |
 | K71 | **Cheaper shootdowns**: PCID on x86 (ASIDs on AArch64) so a switch keeps the TLB, and only the pages taken away invalidated rather than the whole address space | M | |
-| K72 | **Idle CPUs that sleep** until they are needed, not woken by every 10 ms tick | S | With K24 (the one-shot timer) |
+| K72 | **Idle CPUs that sleep** until they are needed, not woken by every 10 ms tick | S | With K24 (the one-shot timer) **Built on branch `sched-wake-idle` (journal entry 252; on `sched-cpus`), not merged**: idle CPUs but 0 stop their ticks |
 | K73 | **Services with several threads**: the file and network services serve more than one request at a time | M | With J78; after K61 |
-| K74 | **More than 16 CPUs** (`MAX_CPUS`) | S | With K7 (x2APIC) |
+| K74 | **More than 16 CPUs** (`MAX_CPUS`) | S | With K7 (x2APIC) **Built on branch `sched-cpus` (journal entry 251), not merged**: 256 |
 | J59 | The POSIX thread calls still missing: semaphores (`sem_*`, `semaphore.h`), barriers, spin locks, `pthread_kill`, `pthread_cancel`, `sched_setaffinity` (after K20), robust mutexes | M | Ports ask for them; Rust's std needs none of them **Most of it on branch `sched-posix` (entry NNN), not merged**: semaphores, barriers, spin locks, deferred `pthread_cancel`, `pthread_kill` (to the process). Left: robust mutexes, cancelling inside a wait, named semaphores |
 
 Processes: TheTaaJ starts programs with `posix_spawn`, not `fork` (on purpose: a microkernel copies nothing it isn't asked to), and `fork` says so with `ENOSYS`. What is missing for processes is on the list already: process groups and job control (K44, K45), CPU time per process (K21), priorities (K20).

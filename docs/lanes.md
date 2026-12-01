@@ -182,14 +182,9 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
 | K70 | 2 | Futexes without one shared list: branch `sched-posix` |
 | K195 | 2 | The join counter per CPU (after K193) |
-| K?-blk-stall | 2 | blk not answering for 2 s while `aarch64-bigmem-test` starts its 60 threads, beside other boots: 3 times in K75's runs, never alone (K75's entry, bug 5); again in K?-replaced-display-keys' second run (entry 202) |
-| K?-slow-kill | 2 | The self-test's kill that takes too long, three times in one boot: entry 153's bug 10 (x86, one CPU, a race hunt), again in K82's `make test64` (AArch64, emulated, 12 ticks) |
-| K?-disk-interrupts | 2 | The AArch64 disk self-test counting too few of the disk's interrupts ("the disk interrupted 9 and 101 times", 20 each wanted): K75's entry bug 8, K82's run (34 and 10), K44's run - three times, always under `make test64`'s load |
-| K?-fscheck-under-load | 2 | The kernel's boot self-test of the file service failing under `make test64`'s load: `[fscheck] FAILED: a silent service: gave up after over a second` or `silent while stalled`, then a panic, before any program of the step runs - entry 213's `tcp64-test`, entry 220's three AArch64 boots, entry 227's `aarch64-make-test`. Its time limits are ticks, counted while the CPUs are shared with every other part's QEMU. Each passed alone |
-| K?-repeat-under-load | 2 | A typed key repeated under `make test64`'s load (`withh` in `llvm64-test`): its up reached the machine more than the repeat delay after its down; the display repeats it, as it should for a key really held. The tests could type with a longer delay set, or QEMU's key timing be made less loose |
-| K72 | 2 | Idle CPUs that sleep |
-| K74 | 2 | More than 16 CPUs (with `devices`' K7) |
-| K102 | 2 | More than 64 CPUs |
+| K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
+| K74 | 2 | More than 16 CPUs (with `devices`' K7): branch `sched-cpus` |
+| K102 | 2 | More than 64 CPUs: branch `sched-cpus` |
 | J59 | 2 | The missing POSIX thread calls (semaphores, barriers, cancellation): most on branch `sched-posix` |
 | K97 | 2 | Scheduling contexts as capabilities |
 | K99 | 3 | Classes |
@@ -222,7 +217,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 |---|---|---|
 | K76 | 1 | The device manager |
 | K1 | real PC | R7: boot from a USB stick |
-| K7 | real PC | x2APIC |
+| K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
 | K10 | 2 | A queue per disk; `taajfs`' J78 waits for it |
