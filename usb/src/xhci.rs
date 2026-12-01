@@ -519,7 +519,16 @@ pub enum Failure {
 /// What the driver keeps for each slot.
 #[derive(Clone, Copy)]
 struct Slot {
+    /// The root port the device is under, directly or through hubs.
     port: u8,
+    /// Its route string below that port: a nibble per hub (K2); 0 on
+    /// the root port itself.
+    route: u32,
+    /// A low- or full-speed device behind a high-speed hub: that hub's
+    /// slot and port, whose transaction translator carries its traffic.
+    translator: Option<(u8, u8)>,
+    /// A hub: its number of ports (0 for any other device).
+    hub_ports: u8,
     speed: Speed,
     ep0_packet: u16,
     control: Ring,
@@ -825,6 +834,15 @@ impl<B: Bus> Controller<B> {
     }
 
     /// A command that does nothing: is the controller listening?
+    /// Waits `ticks` of the bus's clock: a hub port's power-up, or its
+    /// device's recovery after a reset.
+    pub fn pause_for(&mut self, ticks: u64) {
+        let until = self.bus.ticks() + ticks;
+        while self.bus.ticks() < until {
+            self.bus.pause();
+        }
+    }
+
     pub fn noop(&mut self) -> Result<(), Failure> {
         self.command(0, trb::NOOP_COMMAND << 10).map(|_| ())
     }
@@ -866,8 +884,12 @@ impl<B: Bus> Controller<B> {
         self.dma.zero(base, layout::PAGE);
         self.dma.write32(base + 4, add);
         let ctx = self.input(slot, 1);
-        self.dma.write32(ctx, u32::from(s.speed.id()) << 20 | u32::from(s.last_dci) << 27);
-        self.dma.write32(ctx + 4, u32::from(s.port) << 16);
+        let hub = u32::from(s.hub_ports > 0) << 26;
+        self.dma.write32(ctx, s.route & 0xF_FFFF | u32::from(s.speed.id()) << 20 | hub | u32::from(s.last_dci) << 27);
+        self.dma.write32(ctx + 4, u32::from(s.port) << 16 | u32::from(s.hub_ports) << 24);
+        if let Some((hub_slot, hub_port)) = s.translator {
+            self.dma.write32(ctx + 8, u32::from(hub_slot) | u32::from(hub_port) << 8);
+        }
         let ep0 = self.input(slot, 2);
         // Three retries on error; a control endpoint; its packet size.
         self.dma.write32(ep0 + 4, 3 << 1 | ep::CONTROL << 3 | u32::from(s.ep0_packet) << 16);
@@ -879,10 +901,27 @@ impl<B: Bus> Controller<B> {
     /// Gives the device in `slot` (on `port`, at `speed`) its address,
     /// with endpoint 0 ready for control transfers.
     pub fn address_device(&mut self, slot: u8, port: u8, speed: Speed) -> Result<(), &'static str> {
+        self.address_device_behind(slot, port, 0, None, speed)
+    }
+
+    /// `address_device` for a device behind hubs (K2): under root port
+    /// `port`, at `route` below it, and - a low- or full-speed device
+    /// behind a high-speed hub - through that hub's `translator`.
+    pub fn address_device_behind(&mut self, slot: u8, port: u8, route: u32, translator: Option<(u8, u8)>, speed: Speed) -> Result<(), &'static str> {
         let index = usize::from(slot) - 1;
         let control = Ring::new(layout::device(slot) + 2 * layout::PAGE, RING_PAGE);
-        self.slots[index] =
-            Some(Slot { port, speed, ep0_packet: speed.default_packet(), control, endpoints: [None; 2], last_dci: 1, halted: 0 });
+        self.slots[index] = Some(Slot {
+            port,
+            route,
+            translator,
+            hub_ports: 0,
+            speed,
+            ep0_packet: speed.default_packet(),
+            control,
+            endpoints: [None; 2],
+            last_dci: 1,
+            halted: 0,
+        });
         self.dma.zero(layout::device(slot), layout::DEVICE_PAGES * layout::PAGE);
         let output = self.dma.physical(layout::device(slot));
         self.dma.write64(layout::DCBAA + 8 * usize::from(slot), output);
@@ -891,6 +930,26 @@ impl<B: Bus> Controller<B> {
         self.command(input, trb::ADDRESS_DEVICE << 10 | u32::from(slot) << 24)
             .map(|_| ())
             .map_err(|_| "the device would not take an address")
+    }
+
+    /// The route string and root port of the device in `slot`.
+    pub fn place(&self, slot: u8) -> Option<(u8, u32)> {
+        self.slot(slot).map(|s| (s.port, s.route))
+    }
+
+    /// The device in `slot` is a hub with `ports` ports: the controller
+    /// is told (Hub and Number of Ports, in the slot context), so that
+    /// it knows the hub's place in the tree (xHCI 4.6.6).
+    pub fn make_hub(&mut self, slot: u8, ports: u8) -> Result<(), &'static str> {
+        let Some(s) = self.slots.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else {
+            return Err("no such slot");
+        };
+        s.hub_ports = ports;
+        self.input_slot_and_ep0(slot, 0b1);
+        let input = self.dma.physical(self.input(slot, 0));
+        self.command(input, trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)
+            .map(|_| ())
+            .map_err(|_| "the controller would not take the hub")
     }
 
     /// Endpoint 0's real packet size, once the device has said it.
