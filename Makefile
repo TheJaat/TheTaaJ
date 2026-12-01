@@ -491,7 +491,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^there is a . with no command on one side of it;^cd is one of the shell.s own commands;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^echo is one of the shell.s own commands: it cannot run in the background;^a & can only end the line;^x & y\s*$$
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look dev proc disk.look;^keys display init system files files.look tmp tmp.look dev proc disk.look nic net windows trace trace.symbols install.disk boot.disk\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look dev proc disk.look;^keys display init system files files.look tmp tmp.look dev proc disk.look nic net windows trace trace.symbols install.disk boot.disk audio\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look dev proc;\[registry\] shell gave write: files tmp dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc;^given: it may ask for: files tmp dev proc\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
@@ -575,6 +575,8 @@ endef
 # The desktop's programs (K126: notify), on a line of their own: the
 # list above is shared with the libc lane's tools (J47, J48).
 DISK_PROGRAMS += notify calc settings view fileman
+# The sound card's test tone (K47), and WAV files played (K48).
+DISK_PROGRAMS += beep play
 # The installer (K12), on a line of its own too, and the kernels' A and
 # B (K132).
 DISK_PROGRAMS += install kernels
@@ -1004,6 +1006,17 @@ endif
 	    $(KERNEL64_DIR)/scripts/ab-test.sh $(AB64_LOG).disk $(AB64_LOG)
 	@echo "ab64-test passed"
 
+# The sound card (K47): a PC with QEMU's Intel HD Audio controller and
+# output codec, recording to a WAV file; `beep` plays two tones through
+# the `audio` driver, and the recording is measured on the host
+# (scripts/audio-test.sh, scripts/wav-tones.py).
+AUDIO64_LOG = $(BUILD_DIR)/audio64.log
+.PHONY: audio64-test
+audio64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(AUDIO64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/audio-test.sh $(ISO64_IMG) $(AUDIO64_LOG).disk $(AUDIO64_LOG)
+	@echo "audio64-test passed"
+
 # Each disk driver killed in the middle of its I/O (K82, Era 15's
 # measure): four PCs at once - virtio, SATA, NVMe and USB disks - each
 # driver made to die mid-write three times; every write acknowledged
@@ -1271,6 +1284,7 @@ kernel64-test:
 	cd nvme && cargo test
 	cd acpi && cargo test
 	cd e1000 && cargo test
+	cd hda && cargo test
 	cd usb && cargo test
 	cd devices && cargo test
 	cd net && cargo test
@@ -2837,6 +2851,7 @@ TEST64_PARTS = \
 	nvme64-test \
 	install64-test \
 	ab64-test \
+	audio64-test \
 	kill64-test \
 	power64-test \
 	log64-test \
