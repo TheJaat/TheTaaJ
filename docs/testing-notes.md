@@ -6620,3 +6620,53 @@ make nvme64-test power64-test
 | `build/power64.log.pc-off` | `[init] the disk: shut down` before `[init] stopped blk` |
 
 Automated: `cargo test` in `nvme/` (`a_namespace_of_4k_blocks_is_served_in_sectors`: 200 reads and writes at random sectors, the disk compared with a copy; `shutting_down_flushes_tells_the_controller_and_can_be_undone`) and in `ahci/` (`shutting_down_flushes_then_stands_the_disk_by`), `make nvme64-test`, `make power64-test`, `make test64`.
+
+---
+
+## 263 · Programs' output on a busy AArch64 machine, no longer 3200 bytes a second
+
+[The entry](journal/263-devices-interrupts.md)
+
+```
+make aarch64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/*.log` | the same output as before; on a busy machine it comes out sooner |
+
+Automated: the AArch64 boot tests (`make test64`).
+
+---
+
+## 264 · The power button
+
+[The entry](journal/264-devices-acpi.md)
+
+```
+make power64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/power64.log.pc-button` | `[power] the power button: armed (PM1 events at 0x600, the SCI)`, then `[power] the power button was pressed - telling init`, `[init] the power button was pressed: switching off`, and last `[power] switching off: ...` |
+
+To try it by hand: `make run64`, and in QEMU's monitor (Ctrl-A C on the serial console) `system_powerdown`.
+
+---
+
+## 265 · Sound: an Intel HD Audio driver
+
+[The entry](journal/265-devices-audio.md)
+
+```
+make audio64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/audio64.log` | `[audio] Intel HD Audio 1.0: codec 0, DAC N to pin N, a ring of 64 KiB`, then `beep: 440 Hz for 500 ms, played` |
+| `build/audio64.log.tones` | `tone at ... ms: 500 ms, 440 Hz` and `tone at ... ms: 300 ms, 1000 Hz` |
+| `build/audio64.log.wav` | play it on the host: two beeps |
+
+To hear it: run QEMU with `-audiodev pa,id=snd0 -device intel-hda -device hda-output,audiodev=snd0` (or `sdl`) added, and type `beep`.
