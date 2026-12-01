@@ -892,7 +892,7 @@ impl Lexer {
     }
 
     /// After `$'`: up to the closing `'`, its escapes made what they
-    /// stand for (\n, \t, \\, \', \xHH, \NNN in octal, \cX, ...).
+    /// stand for (\n, \t, \\, \', \xHH, \277 in octal, \cX, ...).
     fn dollar_single_quoted(&mut self) -> Result<String, Refused> {
         let open = || Refused::Syntax(String::from("a $' with no ' after it"));
         let mut text = String::new();
