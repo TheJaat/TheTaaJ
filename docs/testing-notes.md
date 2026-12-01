@@ -6811,3 +6811,18 @@ Start: `make run64`.
 | (the boot, `make run64 TAAJ_CPU=max`) | `[memory] separate tables for programs: not needed (the CPU does not leak kernel memory)`, and `[selftest] speculation: branch guesses dropped N times between programs (K110)` |
 
 Automated: `make test64`; `make KERNEL64_FEATURES=separate-tables TAAJ_CPU=max boot64-test`.
+
+---
+
+## 275 · Ports, and services with several threads
+
+[The entry](journal/275-ipc-2.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] a port: 300 channels in one wait; a key handed out once, again when bound again` |
+| `with programs ipcbench all` | `ipcbench: 4 clients, 50 us of work a request: a server with 1 thread N requests/s, with 4 threads M requests/s; every reply its own request's, no client served by two threads at once: yes` |
+
+Automated: `make ipcbench64-test`, `make test64`.

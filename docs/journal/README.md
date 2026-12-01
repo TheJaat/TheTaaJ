@@ -282,6 +282,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 272 | [Memory objects up to 4 GiB, and a program's data copied only when written (TheJat-WSL/ci, merged after its night test)](272-memory-4.md) | written | `7d7f53c6` (TheKernel `9d2f294`) |
 | 273 | [The shared zero page, and a TLB that survives a switch (TheJat-WSL/ci, merged after its night test)](273-memory-5.md) | written | `4cb650c5` (TheKernel `8e6cbf7`) |
 | 274 | [Speculation mitigations, and separate tables for programs (TheJat-WSL/ci, merged after its night test)](274-memory-6.md) | written | `92085e8a` (TheKernel `79dd39d`) |
+| 275 | [Ports, and services with several threads (TheJat-WSL/ci, merged after its night test)](275-ipc-2.md) | written | `0f8cf826` (TheKernel `aeb84f2`) |
 
 ## How to run what the entries describe
 
