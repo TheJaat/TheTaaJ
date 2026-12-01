@@ -1,0 +1,282 @@
+//! The device manager's table (K76, journal entry 260): which driver
+//! takes which device, how much DMA memory its device gets, and how many
+//! devices of a kind are driven.
+//!
+//! Until K76 these were three things in init: a chain of `if`s for PCI
+//! devices, another `match` for virtio devices in memory (AArch64), and
+//! `DRIVER_DMA_PAGES`. Now they are this one table, which init asks, and
+//! which the host tests check: adding a driver is a row here.
+//!
+//! What a row matches:
+//! - a PCI function by its vendor and device numbers (virtio's ids, an
+//!   Intel card's model), or by its class, subclass and interface (any
+//!   AHCI, NVMe or xHCI controller);
+//! - a virtio device in memory by its kind (AArch64's, from the device
+//!   tree), of either interface - legacy (version 1) or modern (2).
+//!
+//! The first row that matches wins, so the more particular rows come
+//! first. A device no row matches gets no driver, and init gives its
+//! handles back.
+
+#![no_std]
+
+/// What a driver is to the rest of the system: the service it stands
+/// in for. init wires each kind to its clients (fs to the disk, net to
+/// the card, display to the inputs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A disk: blk (virtio), ahci (SATA), nvme. The first is the
+    /// system's; a second (on PCI) is where K12's installer puts TheTaaJ.
+    Disk,
+    /// The network card: nic (virtio), e1000 (Intel).
+    Card,
+    /// An xHCI controller, and the keyboards, mice and sticks on it.
+    Usb,
+    /// A virtio GPU, for a machine whose firmware gave no screen.
+    Gpu,
+    /// A virtio keyboard, mouse or tablet (AArch64's).
+    Input,
+}
+
+impl Kind {
+    /// How many devices of this kind are driven: the first ones found.
+    /// Two disks: fs takes the first, and the second is the installer's
+    /// target (K12, `install.disk`; more are `files`' J67). One card,
+    /// because net takes one; one USB controller and one GPU; up to
+    /// four inputs, which one `hid` drives together.
+    pub const fn most(self) -> usize {
+        match self {
+            Kind::Input => 4,
+            Kind::Disk => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// How a row matches a device.
+#[derive(Debug, Clone, Copy)]
+pub enum Match {
+    /// A PCI function with this vendor, and one of these device numbers.
+    PciIds(u16, &'static [u16]),
+    /// A PCI function of this class, subclass and interface.
+    PciClass(u8, u8, u8),
+    /// An Intel network card of a model the e1000 driver knows.
+    IntelCard,
+    /// A virtio device in memory of this kind, version 1 or 2.
+    Mmio(u32),
+}
+
+/// One row: a driver and what it takes.
+#[derive(Debug, Clone, Copy)]
+pub struct Driver {
+    /// The program, by name.
+    pub name: &'static str,
+    pub kind: Kind,
+    /// How many pages of DMA memory its device gets. Each driver says in
+    /// its source where in them its queues and buffers lie.
+    pub dma_pages: u64,
+    pub matches: Match,
+}
+
+/// A PCI function, as the kernel describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pci {
+    pub vendor: u16,
+    pub device: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub interface: u8,
+}
+
+/// The most DMA memory a device may have: what the GPU's driver gets,
+/// for the screen's pixels.
+pub const GPU_DMA_PAGES: u64 = abi::device::DMA_PAGES_MAX;
+
+/// The drivers, the more particular first.
+pub const DRIVERS: &[Driver] = &[
+    // The virtqueue and request buffers - 36 KiB - then room for
+    // abi::block::SECTORS_MAX sectors (128 KiB; user/src/bin/blk.rs).
+    // A transitional disk (the legacy ids, which also speaks the modern
+    // interface) or a modern-only one (K81): blk speaks both.
+    Driver {
+        name: "blk",
+        kind: Kind::Disk,
+        dma_pages: 48,
+        matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::PCI_DEVICE_BLOCK, virtio::modern::PCI_DEVICE_BLOCK]),
+    },
+    Driver { name: "blk", kind: Kind::Disk, dma_pages: 48, matches: Match::Mmio(virtio::mmio::DEVICE_BLOCK) },
+    // A page for one port's command list, received FISes and a command
+    // table, then 128 KiB of data (ahci/src/lib.rs, `layout`).
+    Driver { name: "ahci", kind: Kind::Disk, dma_pages: 1 + 32, matches: Match::PciClass(ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) },
+    // A page each for the admin queues and one I/O queue pair, one for a
+    // PRP list, then 128 KiB of data (nvme/src/lib.rs, `layout`).
+    Driver { name: "nvme", kind: Kind::Disk, dma_pages: 5 + 32, matches: Match::PciClass(nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) },
+    // Two queues, and forty buffers of a frame each (user/src/bin/nic.rs).
+    Driver {
+        name: "nic",
+        kind: Kind::Card,
+        dma_pages: 40,
+        matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::PCI_DEVICE_NETWORK, virtio::modern::PCI_DEVICE_NETWORK]),
+    },
+    Driver { name: "nic", kind: Kind::Card, dma_pages: 40, matches: Match::Mmio(virtio::mmio::DEVICE_NETWORK) },
+    // Two descriptor rings (a page each), 32 receive and 16 transmit
+    // buffers of 2048 bytes (e1000/src/lib.rs, `layout`).
+    Driver { name: "e1000", kind: Kind::Card, dma_pages: 2 + (32 + 16) / 2, matches: Match::IntelCard },
+    // Five pages of the controller's own, four for each of 8 devices, up
+    // to 32 scratchpad pages, then a USB stick's: a page for its
+    // commands and statuses, 32 for its data (usb/src/xhci.rs, `layout`).
+    Driver {
+        name: "usb",
+        kind: Kind::Usb,
+        dma_pages: 5 + 8 * 4 + 32 + 1 + 32,
+        matches: Match::PciClass(usb::xhci::CLASS, usb::xhci::SUBCLASS, usb::xhci::INTERFACE),
+    },
+    // The screen's pixels, then the control queue and a command page
+    // (user/src/bin/gpu.rs): all a device may have, 2 MiB - 800x600.
+    Driver { name: "gpu", kind: Kind::Gpu, dma_pages: GPU_DMA_PAGES, matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::modern::PCI_DEVICE_GPU]) },
+    // One small queue of events (two pages), and the events (one).
+    Driver { name: "hid", kind: Kind::Input, dma_pages: 3, matches: Match::Mmio(virtio::mmio::DEVICE_INPUT) },
+];
+
+impl Match {
+    fn pci(&self, pci: &Pci) -> bool {
+        match *self {
+            Match::PciIds(vendor, ids) => pci.vendor == vendor && ids.contains(&pci.device),
+            Match::PciClass(class, subclass, interface) => (pci.class, pci.subclass, pci.interface) == (class, subclass, interface),
+            Match::IntelCard => e1000::model(pci.vendor, pci.device).is_some(),
+            Match::Mmio(_) => false,
+        }
+    }
+
+    fn mmio(&self, kind: u32, version: u32) -> bool {
+        matches!(*self, Match::Mmio(k) if k == kind) && matches!(version, 1 | 2)
+    }
+}
+
+/// The driver for a PCI function, if there is one.
+pub fn for_pci(pci: &Pci) -> Option<&'static Driver> {
+    DRIVERS.iter().find(|driver| driver.matches.pci(pci))
+}
+
+/// The driver for a virtio device in memory of `kind`, speaking
+/// `version` of the interface, if there is one.
+pub fn for_mmio(kind: u32, version: u32) -> Option<&'static Driver> {
+    DRIVERS.iter().find(|driver| driver.matches.mmio(kind, version))
+}
+
+/// How many pages of DMA memory `driver`'s device gets: the same for
+/// every row of that driver.
+pub fn dma_pages(driver: &str) -> Option<u64> {
+    DRIVERS.iter().find(|row| row.name == driver).map(|row| row.dma_pages)
+}
+
+/// Which devices are taken, as they are found: no more of a kind than
+/// `Kind::most`.
+#[derive(Debug, Default)]
+pub struct Taken {
+    counts: [usize; 5],
+}
+
+impl Taken {
+    pub const fn new() -> Taken {
+        Taken { counts: [0; 5] }
+    }
+
+    /// Takes one device of `kind`: its number among those of its kind
+    /// (0 for the first), or None if there are as many as are driven.
+    pub fn take(&mut self, kind: Kind) -> Option<usize> {
+        let count = &mut self.counts[kind as usize];
+        if *count >= kind.most() {
+            return None;
+        }
+        *count += 1;
+        Some(*count - 1)
+    }
+
+    /// Gives back what `take` took: the driver could not be given its
+    /// device after all (no DMA memory).
+    pub fn give_back(&mut self, kind: Kind) {
+        let count = &mut self.counts[kind as usize];
+        *count = count.saturating_sub(1);
+    }
+
+    pub fn count(&self, kind: Kind) -> usize {
+        self.counts[kind as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pci(vendor: u16, device: u16, class: (u8, u8, u8)) -> Pci {
+        Pci { vendor, device, class: class.0, subclass: class.1, interface: class.2 }
+    }
+
+    fn name(driver: Option<&Driver>) -> Option<&'static str> {
+        driver.map(|driver| driver.name)
+    }
+
+    #[test]
+    fn every_kind_of_device_in_the_tests_gets_its_driver() {
+        // QEMU's: a transitional and a modern virtio disk and card, a
+        // virtio GPU, an ICH9 AHCI controller, an NVMe one, qemu-xhci and
+        // nec-usb-xhci, the 82540EM and 82574L.
+        assert_eq!(name(for_pci(&pci(0x1af4, 0x1001, (1, 0, 0)))), Some("blk"));
+        assert_eq!(name(for_pci(&pci(0x1af4, 0x1042, (1, 0, 0)))), Some("blk"));
+        assert_eq!(name(for_pci(&pci(0x1af4, 0x1000, (2, 0, 0)))), Some("nic"));
+        assert_eq!(name(for_pci(&pci(0x1af4, 0x1041, (2, 0, 0)))), Some("nic"));
+        assert_eq!(name(for_pci(&pci(0x1af4, 0x1050, (3, 0x80, 0)))), Some("gpu"));
+        assert_eq!(name(for_pci(&pci(0x8086, 0x2922, (1, 6, 1)))), Some("ahci"));
+        assert_eq!(name(for_pci(&pci(0x1b36, 0x0010, (1, 8, 2)))), Some("nvme"));
+        assert_eq!(name(for_pci(&pci(0x1b36, 0x000d, (0x0c, 3, 0x30)))), Some("usb"));
+        assert_eq!(name(for_pci(&pci(0x1033, 0x0194, (0x0c, 3, 0x30)))), Some("usb"));
+        assert_eq!(name(for_pci(&pci(0x8086, 0x100e, (2, 0, 0)))), Some("e1000"));
+        assert_eq!(name(for_pci(&pci(0x8086, 0x10d3, (2, 0, 0)))), Some("e1000"));
+        assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 1)), Some("blk"));
+        assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 2)), Some("blk"));
+        assert_eq!(name(for_mmio(virtio::mmio::DEVICE_NETWORK, 2)), Some("nic"));
+        assert_eq!(name(for_mmio(virtio::mmio::DEVICE_INPUT, 1)), Some("hid"));
+    }
+
+    #[test]
+    fn what_has_no_driver_gets_none() {
+        // The host bridge, a VGA card, a virtio console, an unknown
+        // interface version, an xHCI's class with another interface
+        // (an EHCI controller), an Intel card the driver does not know.
+        assert_eq!(name(for_pci(&pci(0x8086, 0x1237, (6, 0, 0)))), None);
+        assert_eq!(name(for_pci(&pci(0x1234, 0x1111, (3, 0, 0)))), None);
+        assert_eq!(name(for_pci(&pci(0x1af4, 0x1003, (7, 0x80, 0)))), None);
+        assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 3)), None);
+        assert_eq!(name(for_mmio(3, 2)), None);
+        assert_eq!(name(for_pci(&pci(0x8086, 0x24cd, (0x0c, 3, 0x20)))), None);
+        assert_eq!(name(for_pci(&pci(0x8086, 0xffff, (2, 0, 0)))), None);
+    }
+
+    #[test]
+    fn dma_is_per_driver_and_the_same_on_every_row() {
+        for row in DRIVERS {
+            assert_eq!(dma_pages(row.name), Some(row.dma_pages), "{}'s rows disagree", row.name);
+            assert!(row.dma_pages >= 1 && row.dma_pages <= GPU_DMA_PAGES, "{}: {} pages", row.name, row.dma_pages);
+        }
+        assert_eq!(dma_pages("blk"), Some(48));
+        assert_eq!(dma_pages("usb"), Some(102));
+        assert_eq!(dma_pages("shell"), None);
+    }
+
+    #[test]
+    fn the_first_of_a_kind_is_driven_and_inputs_up_to_four() {
+        let mut taken = Taken::new();
+        assert_eq!(taken.take(Kind::Disk), Some(0));
+        assert_eq!(taken.take(Kind::Disk), Some(1), "a second disk: the installer's (K12)");
+        assert_eq!(taken.take(Kind::Disk), None, "a third: fs takes one, install one");
+        assert_eq!(taken.take(Kind::Card), Some(0));
+        for n in 0..4 {
+            assert_eq!(taken.take(Kind::Input), Some(n));
+        }
+        assert_eq!(taken.take(Kind::Input), None);
+        taken.give_back(Kind::Disk);
+        assert_eq!(taken.take(Kind::Disk), Some(1), "a disk given back is free again");
+        assert_eq!(taken.count(Kind::Input), 4);
+    }
+}
