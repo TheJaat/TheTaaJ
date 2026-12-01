@@ -272,17 +272,20 @@ pub mod protocol {
 
     /// A Link answer's payload (`Status::Link`): how many bytes of the
     /// name the request sent lead to the link - the link's own name
-    /// included - then its target. The client goes on from the target,
-    /// with the rest of its path after it.
+    /// included - then the target's length and the target (u16 LE
+    /// each, then the bytes). The client goes on from the target, with
+    /// the rest of its path after it.
     pub fn link_encode(out: &mut [u8], consumed: usize, target: &[u8]) -> usize {
         out[..2].copy_from_slice(&(consumed as u16).to_le_bytes());
-        out[2..2 + target.len()].copy_from_slice(target);
-        2 + target.len()
+        out[2..4].copy_from_slice(&(target.len() as u16).to_le_bytes());
+        out[4..4 + target.len()].copy_from_slice(target);
+        4 + target.len()
     }
 
     pub fn link(payload: &[u8]) -> Option<(usize, &[u8])> {
         let consumed = u16::from_le_bytes(payload.get(..2)?.try_into().ok()?);
-        Some((usize::from(consumed), &payload[2..]))
+        let length = u16::from_le_bytes(payload.get(2..4)?.try_into().ok()?);
+        Some((usize::from(consumed), payload.get(4..4 + usize::from(length))?))
     }
 
     /// Whether `op` with `number` acts on what a symbolic link the path
