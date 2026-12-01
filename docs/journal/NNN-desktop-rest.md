@@ -27,3 +27,9 @@ None: nothing was built.
 ## What is still missing
 
 All three, after what each waits for (above).
+
+## Testing note
+
+Nothing to test: nothing was built. This entry only records what K45, K125's rest and K127's rest wait for.
+
+(The entry had no testing note at first. The night test of 2026-12-01 passed it, and then merge-item stopped: `tools/testing-notes.py` takes every entry's "Testing note", and found none here.)
