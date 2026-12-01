@@ -36,6 +36,8 @@ pub enum Kind {
     Gpu,
     /// A virtio keyboard, mouse or tablet (AArch64's).
     Input,
+    /// An Intel HD Audio controller: the sound card (K47).
+    Audio,
 }
 
 impl Kind {
@@ -60,6 +62,9 @@ pub enum Match {
     PciIds(u16, &'static [u16]),
     /// A PCI function of this class, subclass and interface.
     PciClass(u8, u8, u8),
+    /// A PCI function of this class and subclass, any interface: HD
+    /// Audio controllers say 0, or 0x80 for a vendor's own (K47).
+    PciSubclass(u8, u8),
     /// An Intel network card of a model the e1000 driver knows.
     IntelCard,
     /// A virtio device in memory of this kind, version 1 or 2.
@@ -137,6 +142,10 @@ pub const DRIVERS: &[Driver] = &[
     Driver { name: "gpu", kind: Kind::Gpu, dma_pages: GPU_DMA_PAGES, matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::modern::PCI_DEVICE_GPU]) },
     // One small queue of events (two pages), and the events (one).
     Driver { name: "hid", kind: Kind::Input, dma_pages: 3, matches: Match::Mmio(virtio::mmio::DEVICE_INPUT) },
+    // The sound card (K47): the buffer descriptor list (a page), then a
+    // ring of 16 pages - 64 KiB, a third of a second at 44.1 kHz stereo
+    // (hda/src/lib.rs, `Player`).
+    Driver { name: "audio", kind: Kind::Audio, dma_pages: 1 + 16, matches: Match::PciSubclass(hda::CLASS, hda::SUBCLASS) },
 ];
 
 impl Match {
@@ -144,6 +153,7 @@ impl Match {
         match *self {
             Match::PciIds(vendor, ids) => pci.vendor == vendor && ids.contains(&pci.device),
             Match::PciClass(class, subclass, interface) => (pci.class, pci.subclass, pci.interface) == (class, subclass, interface),
+            Match::PciSubclass(class, subclass) => (pci.class, pci.subclass) == (class, subclass),
             Match::IntelCard => e1000::model(pci.vendor, pci.device).is_some(),
             Match::Mmio(_) => false,
         }
@@ -175,12 +185,12 @@ pub fn dma_pages(driver: &str) -> Option<u64> {
 /// `Kind::most`.
 #[derive(Debug, Default)]
 pub struct Taken {
-    counts: [usize; 5],
+    counts: [usize; 6],
 }
 
 impl Taken {
     pub const fn new() -> Taken {
-        Taken { counts: [0; 5] }
+        Taken { counts: [0; 6] }
     }
 
     /// Takes one device of `kind`: its number among those of its kind
@@ -228,6 +238,9 @@ mod tests {
         assert_eq!(name(for_pci(&pci(0x1af4, 0x1000, (2, 0, 0)))), Some("nic"));
         assert_eq!(name(for_pci(&pci(0x1af4, 0x1041, (2, 0, 0)))), Some("nic"));
         assert_eq!(name(for_pci(&pci(0x1af4, 0x1050, (3, 0x80, 0)))), Some("gpu"));
+        // QEMU's intel-hda, and one with a vendor's own interface (K47).
+        assert_eq!(name(for_pci(&pci(0x8086, 0x2668, (4, 3, 0)))), Some("audio"));
+        assert_eq!(name(for_pci(&pci(0x8086, 0x2668, (4, 3, 0x80)))), Some("audio"));
         assert_eq!(name(for_pci(&pci(0x8086, 0x2922, (1, 6, 1)))), Some("ahci"));
         assert_eq!(name(for_pci(&pci(0x1b36, 0x0010, (1, 8, 2)))), Some("nvme"));
         assert_eq!(name(for_pci(&pci(0x1b36, 0x000d, (0x0c, 3, 0x30)))), Some("usb"));
@@ -262,6 +275,7 @@ mod tests {
         }
         assert_eq!(dma_pages("blk"), Some(48));
         assert_eq!(dma_pages("usb"), Some(102));
+        assert_eq!(dma_pages("audio"), Some(17));
         assert_eq!(dma_pages("shell"), None);
     }
 
