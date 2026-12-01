@@ -192,7 +192,7 @@ impl Store for RamStore {
 
     fn stamp(&mut self, path: &str) -> Result<u64, Status> {
         match self.stat(path)? {
-            (Kind::Directory, _) => Ok(0),
+            (Kind::Directory | Kind::Symlink, _) => Ok(0),
             (Kind::File, _) => Ok(self.stamps.get(&key(path)).copied().unwrap_or(0)),
         }
     }

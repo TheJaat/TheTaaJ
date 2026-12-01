@@ -42,9 +42,11 @@ fn status(error: Error) -> Status {
         Error::NotEmpty => Status::NotEmpty,
         Error::IntoItself => Status::IntoItself,
         Error::BadSize => Status::BadRequest,
-        // Symbolic links (TaajFS version 8) are not in the protocol yet:
-        // one made by the host's tools reads as a file that refuses.
-        Error::IsLink | Error::NotLink => Status::BadRequest,
+        // A request that reached a symbolic link (J77) where it wanted
+        // what the link points to: the client follows it (`find_link`).
+        // READLINK of something that is not one: EINVAL.
+        Error::IsLink => Status::Link,
+        Error::NotLink => Status::BadRequest,
         // A block that is not what was written (J74) is the disk's fault
         // too: an error, never wrong data.
         Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
@@ -66,7 +68,15 @@ fn check_directory(path: &str) -> Result<&str, Status> {
 }
 
 fn kind(file: &taajfs::FileInfo) -> Kind {
-    if file.kind == taajfs::format::TYPE_DIR { Kind::Directory } else { Kind::File }
+    kind_of(file.kind)
+}
+
+fn kind_of(kind: u32) -> Kind {
+    match kind {
+        taajfs::format::TYPE_DIR => Kind::Directory,
+        taajfs::format::TYPE_SYMLINK => Kind::Symlink,
+        _ => Kind::File,
+    }
 }
 
 impl<D: BlockDevice> DiskStore<D> {
@@ -158,6 +168,62 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn touch(&mut self, name: &str) -> Result<(), Status> {
         self.volume.touch(check(name)?).map_err(status)
+    }
+
+    /// TaajFS keeps them (version 8, J76); an older layout reads as
+    /// the volume's defaults.
+    fn metadata(&mut self, path: &str) -> Result<protocol::FileMeta, Status> {
+        let meta = self.volume.metadata(check_directory(path)?).map_err(status)?;
+        Ok(protocol::FileMeta {
+            owner: meta.owner,
+            group: meta.group,
+            mode: u32::from(meta.mode),
+            changed: meta.changed,
+            accessed: meta.accessed,
+            links: u32::from(meta.links),
+        })
+    }
+
+    fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), Status> {
+        self.volume.set_mode(check_directory(path)?, mode).map_err(status)
+    }
+
+    fn set_owner(&mut self, path: &str, owner: u32, group: u32) -> Result<(), Status> {
+        self.volume.set_owner(check_directory(path)?, owner, group).map_err(status)
+    }
+
+    fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
+        self.volume.set_times(check_directory(path)?, accessed, modified).map_err(status)
+    }
+
+    fn symlink(&mut self, path: &str, target: &[u8]) -> Result<(), Status> {
+        self.volume.symlink(check(path)?, target).map_err(status)
+    }
+
+    fn read_link(&mut self, path: &str) -> Result<alloc::vec::Vec<u8>, Status> {
+        self.volume.read_link(check(path)?).map_err(status)
+    }
+
+    /// Each name on the way down, looked up in turn, until one is a
+    /// link: asked only after a request failed, so a path with none
+    /// costs nothing more.
+    fn find_link(&mut self, path: &str, last: bool) -> Option<(usize, alloc::vec::Vec<u8>)> {
+        let parts: alloc::vec::Vec<&str> = names(path).collect();
+        for at in 1..=parts.len() {
+            if at == parts.len() && !last {
+                return None;
+            }
+            let prefix = parts[..at].join("/");
+            let file = self.volume.lookup(&prefix).ok()?;
+            if file.kind == taajfs::format::TYPE_SYMLINK {
+                let target = self.volume.read_link(&prefix).ok()?;
+                return Some((prefix.len(), target));
+            }
+            if file.kind != taajfs::format::TYPE_DIR {
+                return None;
+            }
+        }
+        None
     }
 
     fn make_directory(&mut self, path: &str) -> Result<(), Status> {

@@ -191,6 +191,109 @@ pub mod protocol {
     pub const WATCH: u8 = 17;
     /// Most watches one service keeps at once.
     pub const WATCHES_MAX: usize = 16;
+
+    /// Sets what may be done with what the path names: `number` is the
+    /// mode (0o7777 at most; TaajFS version 8, J76). Kept, not enforced:
+    /// that waits for users (K108). A store that keeps no modes (memory,
+    /// /dev) says yes and forgets.
+    pub const CHMOD: u8 = 18;
+    /// Sets who owns it: `number` is the owner, and the group above 32
+    /// bits.
+    pub const CHOWN: u8 = 19;
+    /// Sets its times: the data is the time it was last read, then the
+    /// time it last changed, u64 LE each, nanoseconds since 1970;
+    /// TIME_LEAVE for one not to change.
+    pub const UTIMES: u8 = 20;
+    pub const TIME_LEAVE: u64 = u64::MAX;
+    /// Makes a symbolic link (J77): the path names the link, the data is
+    /// what it points to - any bytes, 1 to SYMLINK_MAX of them, looked
+    /// at only when the link is followed.
+    pub const SYMLINK: u8 = 21;
+    pub const SYMLINK_MAX: usize = 1024;
+    /// What the symbolic link the path names points to. Payload: those
+    /// bytes. BadRequest if it is not a link.
+    pub const READLINK: u8 = 22;
+    /// STAT's `number`: follow a symbolic link the path ends in, and say
+    /// what it points to (as `stat`); 0 says what the path names itself
+    /// (as `lstat`).
+    pub const STAT_FOLLOW: u64 = 1;
+
+    /// A file's owner, mode and times beyond STAT's first 25 bytes
+    /// (TaajFS version 8, J76): owner, group, mode (u32 each), then the
+    /// times its metadata last changed and it was last read (u64 each),
+    /// then how many names it has (u32). 57 bytes in all; an older
+    /// service sends 25, and then these are what `FileMeta::default_for`
+    /// says.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FileMeta {
+        pub owner: u32,
+        pub group: u32,
+        pub mode: u32,
+        pub changed: u64,
+        pub accessed: u64,
+        pub links: u32,
+    }
+
+    pub const STAT_SIZE: usize = 57;
+
+    impl FileMeta {
+        /// What a store that keeps none says: owner 0, a file 0o644, a
+        /// directory 0o755, a link 0o777, the times not known.
+        pub const fn default_for(kind: Kind) -> FileMeta {
+            let mode = match kind {
+                Kind::File => 0o644,
+                Kind::Directory => 0o755,
+                Kind::Symlink => 0o777,
+            };
+            let links = if matches!(kind, Kind::Directory) { 2 } else { 1 };
+            FileMeta { owner: 0, group: 0, mode, changed: 0, accessed: 0, links }
+        }
+
+        /// Its 32 bytes, at STAT's 25.
+        pub fn write(&self, out: &mut [u8]) {
+            out[..4].copy_from_slice(&self.owner.to_le_bytes());
+            out[4..8].copy_from_slice(&self.group.to_le_bytes());
+            out[8..12].copy_from_slice(&self.mode.to_le_bytes());
+            out[12..20].copy_from_slice(&self.changed.to_le_bytes());
+            out[20..28].copy_from_slice(&self.accessed.to_le_bytes());
+            out[28..32].copy_from_slice(&self.links.to_le_bytes());
+        }
+    }
+
+    /// A STAT payload's metadata; what `default_for` says if the service
+    /// sent none.
+    pub fn meta(payload: &[u8]) -> FileMeta {
+        let kind = stat(payload).map_or(Kind::File, |(kind, _)| kind);
+        let Some(more) = payload.get(25..STAT_SIZE) else { return FileMeta::default_for(kind) };
+        let word = |at: usize| u32::from_le_bytes(more[at..at + 4].try_into().expect("4 bytes"));
+        let long = |at: usize| u64::from_le_bytes(more[at..at + 8].try_into().expect("8 bytes"));
+        FileMeta { owner: word(0), group: word(4), mode: word(8), changed: long(12), accessed: long(20), links: word(28) }
+    }
+
+    /// A Link answer's payload (`Status::Link`): how many bytes of the
+    /// name the request sent lead to the link - the link's own name
+    /// included - then its target. The client goes on from the target,
+    /// with the rest of its path after it.
+    pub fn link_encode(out: &mut [u8], consumed: usize, target: &[u8]) -> usize {
+        out[..2].copy_from_slice(&(consumed as u16).to_le_bytes());
+        out[2..2 + target.len()].copy_from_slice(target);
+        2 + target.len()
+    }
+
+    pub fn link(payload: &[u8]) -> Option<(usize, &[u8])> {
+        let consumed = u16::from_le_bytes(payload.get(..2)?.try_into().ok()?);
+        Some((usize::from(consumed), &payload[2..]))
+    }
+
+    /// Whether `op` with `number` acts on what a symbolic link the path
+    /// ends in points to (true), or on the link itself.
+    pub fn follows_last(op: u8, number: u64) -> bool {
+        match op {
+            REMOVE | RENAME | READLINK | SYMLINK | MKDIR => false,
+            STAT => number == STAT_FOLLOW,
+            _ => true,
+        }
+    }
     /// What comes on a watch's channel: an event's code, then a name -
     /// in a watched directory, of what changed in it; empty for the
     /// watched thing itself.
@@ -229,11 +332,17 @@ pub mod protocol {
     pub enum Kind {
         File = 0,
         Directory = 1,
+        /// A symbolic link (J77): an older client takes it for a file.
+        Symlink = 2,
     }
 
     impl Kind {
         pub fn from_u8(byte: u8) -> Kind {
-            if byte == 1 { Kind::Directory } else { Kind::File }
+            match byte {
+                1 => Kind::Directory,
+                2 => Kind::Symlink,
+                _ => Kind::File,
+            }
         }
     }
 
@@ -287,6 +396,11 @@ pub mod protocol {
         /// is mounted in the client's namespace, and can't be removed
         /// or renamed (C's EBUSY).
         MountPoint = 15,
+        /// The path goes through a symbolic link (J77): the payload says
+        /// where in the name it was, and what it points to
+        /// (`protocol::link`). The client goes on from there - through
+        /// its own mounts, which the service does not know.
+        Link = 16,
     }
 
     impl Status {
@@ -307,6 +421,7 @@ pub mod protocol {
                 13 => Status::Busy,
                 14 => Status::CrossMount,
                 15 => Status::MountPoint,
+                16 => Status::Link,
                 _ => Status::BadRequest,
             }
         }
@@ -329,6 +444,7 @@ pub mod protocol {
                 Status::Busy => "the file service has too many streams or files open",
                 Status::CrossMount => "not under the same mount",
                 Status::MountPoint => "something is mounted there",
+                Status::Link => "a symbolic link",
             }
         }
     }
@@ -480,10 +596,49 @@ pub trait Store {
         match self.stat(path)? {
             (Kind::File, size) => Ok(size),
             (Kind::Directory, _) => Err(Status::IsDirectory),
+            // Followed by the client (J77).
+            (Kind::Symlink, _) => Err(Status::Link),
         }
     }
     /// Makes an empty directory, in a directory that exists.
     fn make_directory(&mut self, path: &str) -> Result<(), Status>;
+    /// Who owns what `path` names, its mode and times beyond `time`, and
+    /// how many names it has (J76). A store that keeps none says what
+    /// `FileMeta::default_for` its kind does.
+    fn metadata(&mut self, path: &str) -> Result<protocol::FileMeta, Status> {
+        Ok(protocol::FileMeta::default_for(self.stat(path)?.0))
+    }
+    /// Sets the mode (CHMOD). A store that keeps none: yes, forgotten -
+    /// a program that sets a mode on /tmp should not fail for it.
+    fn set_mode(&mut self, path: &str, _mode: u16) -> Result<(), Status> {
+        self.stat(path).map(|_| ())
+    }
+    /// Sets the owner and group (CHOWN), as `set_mode`.
+    fn set_owner(&mut self, path: &str, _owner: u32, _group: u32) -> Result<(), Status> {
+        self.stat(path).map(|_| ())
+    }
+    /// Sets the times last read and last changed (UTIMES; None: leave
+    /// it), as `set_mode`.
+    fn set_times(&mut self, path: &str, _accessed: Option<u64>, _modified: Option<u64>) -> Result<(), Status> {
+        self.stat(path).map(|_| ())
+    }
+    /// Makes a symbolic link at `path` to `target` (J77). A store that
+    /// has none: BadRequest.
+    fn symlink(&mut self, _path: &str, _target: &[u8]) -> Result<(), Status> {
+        Err(Status::BadRequest)
+    }
+    /// What the symbolic link at `path` points to. BadRequest if it is
+    /// not one (EINVAL, as readlink says of a file).
+    fn read_link(&mut self, _path: &str) -> Result<alloc::vec::Vec<u8>, Status> {
+        Err(Status::BadRequest)
+    }
+    /// The first symbolic link on the way down `path` - its last name
+    /// too if `last` - if there is one: how many bytes of `path` lead to
+    /// it, its name included, and what it points to. Asked after a
+    /// request failed, to tell a path through a link from a wrong one.
+    fn find_link(&mut self, _path: &str, _last: bool) -> Option<(usize, alloc::vec::Vec<u8>)> {
+        None
+    }
     /// Bytes from `offset` into `out`; how many. Past the end: none.
     fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Result<usize, Status>;
     /// Writes at `offset` (or protocol::APPEND), creating the file if
@@ -639,6 +794,7 @@ pub(crate) fn open_stream_request(store: &mut impl Store, access: Access, reques
             (protocol::STREAM_OUT, keep @ (0 | 1)) => {
                 match store.stat(request.name) {
                     Ok((Kind::Directory, _)) => return Err(Status::IsDirectory),
+                    Ok((Kind::Symlink, _)) => return Err(Status::Link),
                     Ok((Kind::File, _)) if keep == 0 => store.truncate(request.name, 0)?,
                     Ok((Kind::File, _)) => {}
                     Err(Status::NotFound) => {
@@ -650,6 +806,7 @@ pub(crate) fn open_stream_request(store: &mut impl Store, access: Access, reques
             }
             (protocol::STREAM_IN, offset) => match store.stat(request.name)? {
                 (Kind::Directory, _) => Err(Status::IsDirectory),
+                (Kind::Symlink, _) => Err(Status::Link),
                 (Kind::File, _) => Ok(Stream::In { path, offset }),
             },
             _ => Err(Status::BadRequest),
@@ -743,6 +900,10 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::MKDIR
             | protocol::RENAME
             | protocol::TOUCH
+            | protocol::CHMOD
+            | protocol::CHOWN
+            | protocol::UTIMES
+            | protocol::SYMLINK
     );
     if changes && access == Access::ReadOnly {
         return Err(Status::ReadOnly);
@@ -784,12 +945,32 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
         protocol::REMOVE => store.remove(name).map(|()| 0),
         protocol::STAT => {
             let (kind, size) = store.stat(name)?;
+            // `stat`, not `lstat`: the client follows the link (J77).
+            if kind == Kind::Symlink && request.number == protocol::STAT_FOLLOW {
+                return Err(Status::Link);
+            }
             let stamp = store.stamp(name)?;
             let time = store.time(name)?;
             out[8] = kind as u8;
             out[9..17].copy_from_slice(&stamp.to_le_bytes());
             out[17..25].copy_from_slice(&time.to_le_bytes());
-            Ok(put_number(out, size) + 1 + 8 + 8)
+            store.metadata(name)?.write(&mut out[25..protocol::STAT_SIZE]);
+            put_number(out, size);
+            Ok(protocol::STAT_SIZE)
+        }
+        protocol::CHMOD if request.number <= 0o7777 => store.set_mode(name, request.number as u16).map(|()| 0),
+        protocol::CHOWN => store.set_owner(name, request.number as u32, (request.number >> 32) as u32).map(|()| 0),
+        protocol::UTIMES => {
+            let time = |at: usize| request.data.get(at..at + 8).map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")));
+            let (Some(accessed), Some(modified)) = (time(0), time(8)) else { return Err(Status::BadRequest) };
+            let given = |time: u64| (time != protocol::TIME_LEAVE).then_some(time);
+            store.set_times(name, given(accessed), given(modified)).map(|()| 0)
+        }
+        protocol::SYMLINK if (1..=protocol::SYMLINK_MAX).contains(&request.data.len()) => store.symlink(name, request.data).map(|()| 0),
+        protocol::READLINK => {
+            let target = store.read_link(name)?;
+            out[..target.len()].copy_from_slice(&target);
+            Ok(target.len())
         }
         protocol::TOUCH => store.touch(name).map(|()| 0),
         protocol::MKDIR => store.make_directory(name).map(|()| 0),
@@ -824,7 +1005,7 @@ mod tests {
     fn stamp(store: &mut impl Store, name: &str) -> u64 {
         let (status, payload) = ask(store, Access::ReadOnly, STAT, name, &[]);
         assert_eq!(status, Status::Ok, "{name}");
-        assert_eq!(payload.len(), 25, "size, kind, stamp, time");
+        assert_eq!(payload.len(), protocol::STAT_SIZE, "size, kind, stamp, time, and the metadata");
         protocol::stamp(&payload)
     }
 
