@@ -80,7 +80,7 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 |---|---|---|
 | K62 | 1 | One copy per message |
 | K111 | 2 | `DEBUG_WRITE` behind a capability |
-| K?-netpool | 3 | The network service with a pool of threads (K73's other half; on a port since net-1) |
+| K203 | 3 | The network service with a pool of threads (K73's other half; on a port since net-1) |
 | K151 | 2 | The IDL |
 | K153 | 3 | Versions |
 | K155 | 3 | Protocols documented from the IDL |
@@ -94,8 +94,8 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 | Item | Wave | Note |
 |---|---|---|
 | K88 | 3 | The generic pager |
-| K?-cowobjects | 3 | Copy-on-write objects and private file mappings (K87's other half) |
-| K?-heapcache | 3 | Per-CPU caches in the kernel heap (K69's other half; Era 13) |
+| K201 | 3 | Copy-on-write objects and private file mappings (K87's other half) |
+| K200 | 3 | Per-CPU caches in the kernel heap (K69's other half; Era 13) |
 | K89 | 3 | Pages given back under pressure |
 | E5 | 3 | Swap to a disk file (with K89) |
 
@@ -156,7 +156,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | Item | Wave | Note |
 |---|---|---|
 | K191 | 2 | More POSIX timers, fine timeouts (after K24): fine timeouts on branch `sched-posix` |
-| K?-handoff | 2 | A call switches straight to the server's thread and back (after `ipc`'s K61) |
+| K199 | 2 | A call switches straight to the server's thread and back (after `ipc`'s K61) |
 | K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
 | K70 | 2 | Futexes without one shared list: branch `sched-posix` |
 | K195 | 2 | The join counter per CPU (after K193) |

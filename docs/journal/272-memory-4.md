@@ -1,6 +1,6 @@
 # Memory objects up to 4 GiB, and a program's data copied only when written
 
-*Journal entry #NNN · K93 and K87, in one branch (`memory-4`), stacked on `memory-3`. Written on TheJat-WSL/ci. Both are Era 16's.*
+*Journal entry #272 · K93 and K87, in one branch (`memory-4`), stacked on `memory-3`. Written on TheJat-WSL/ci. Both are Era 16's.*
 
 ## Why
 
@@ -76,7 +76,7 @@ K93's object is still a list of its frames, one a page, but they now come 512 at
 
 ## Not done
 
-- **Copy-on-write objects** (a child object over its parent's pages) and **private file mappings**: K?-cowobjects, in the `memory` lane.
+- **Copy-on-write objects** (a child object over its parent's pages) and **private file mappings**: K201, in the `memory` lane.
 - **Objects over 4 GiB.**
 - **Paging an object in from its file** (the weights read as they are touched): K88's pager.
 
