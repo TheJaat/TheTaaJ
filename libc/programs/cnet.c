@@ -10,6 +10,11 @@
  *                                    it was sent, in upper case what
  *                                    they were, and closes. After
  *                                    COUNT connections it ends.
+ *   cnet resolve NAME [SERVER:PORT]  NAME's addresses, by getaddrinfo
+ *                                    (K31) - from the name server
+ *                                    SERVER:PORT if given (set as
+ *                                    TAAJ_NAMESERVER), else the one the
+ *                                    network named
  *   cnet self                        this machine talking to itself
  *                                    (K33, K49, K55): UDP and TCP to
  *                                    127.0.0.1, non-blocking calls,
@@ -24,6 +29,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <poll.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -283,6 +289,28 @@ static void many(void)
     close(listener);
 }
 
+/* NAME's addresses, as getaddrinfo gives them, one a line. */
+static int resolve(const char *name, const char *server)
+{
+    if (server && setenv("TAAJ_NAMESERVER", server, 1) != 0)
+        return 1;
+    struct addrinfo hints, *found;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int code = getaddrinfo(name, "80", &hints, &found);
+    if (code != 0) {
+        printf("cnet: %s: %s\n", name, gai_strerror(code));
+        return 1;
+    }
+    for (struct addrinfo *at = found; at; at = at->ai_next) {
+        struct sockaddr_in *address = (struct sockaddr_in *)at->ai_addr;
+        printf("cnet: %s is %s, port %d\n", name, inet_ntoa(address->sin_addr), ntohs(address->sin_port));
+    }
+    freeaddrinfo(found);
+    return 0;
+}
+
 static int self(void)
 {
     datagrams();
@@ -300,6 +328,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "self") == 0)
         return self();
+    if ((argc == 3 || argc == 4) && strcmp(argv[1], "resolve") == 0)
+        return resolve(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc >= 5 && strcmp(argv[1], "send") == 0) {
         int port = atoi(argv[3]);
         if (port <= 0 || port > 65535)

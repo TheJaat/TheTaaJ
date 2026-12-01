@@ -294,7 +294,7 @@ fn net_in(state: &mut State) -> Result<Arc<taaj::net::Net>, c_int> {
     state.net.get_or_insert_with(|| taaj::net::Net::find().map(Arc::new)).clone().ok_or(EACCES)
 }
 
-fn net() -> Result<Arc<taaj::net::Net>, c_int> {
+pub(crate) fn net() -> Result<Arc<taaj::net::Net>, c_int> {
     with(net_in)
 }
 

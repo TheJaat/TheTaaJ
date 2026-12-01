@@ -34,6 +34,19 @@ impl NetError {
     }
 }
 
+/// Why a name has no address (`Net::resolve`, K31).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The name server says there is no such name (or it is not a name).
+    NoSuchName,
+    /// The name has no IPv4 address.
+    NoAddress,
+    /// No answer came.
+    NoAnswer,
+    /// The server failed, or the network service could not be asked.
+    Failed,
+}
+
 /// A ping's answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pong {
@@ -150,6 +163,53 @@ impl Net {
                 Err(outcome.err().unwrap_or(NetError::Refused(net::BAD_REQUEST)))
             }
         }
+    }
+
+    /// `name`'s IPv4 addresses (K31): an address written as one is
+    /// itself, "localhost" is 127.0.0.1, and anything else is asked of a
+    /// name server - `server` if given, else the one DHCP named (K30),
+    /// else QEMU's (10.0.2.3) - over UDP, twice at most, two seconds
+    /// each.
+    pub fn resolve(&self, name: &str, server: Option<(Ipv4, u16)>) -> Result<alloc::vec::Vec<Ipv4>, Lookup> {
+        use ::net::dns;
+        if let Some(address) = Ipv4::parse(name) {
+            return Ok(alloc::vec![address]);
+        }
+        if name.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+            return Ok(alloc::vec![Ipv4([127, 0, 0, 1])]);
+        }
+        let (to, port) = match server {
+            Some(server) => server,
+            None => {
+                let named = self.info().map_or(Ipv4::NONE, |info| Ipv4(info.dns));
+                (if named == Ipv4::NONE { Ipv4([10, 0, 2, 3]) } else { named }, dns::PORT)
+            }
+        };
+        let socket = self.udp_bind(0).map_err(|_| Lookup::Failed)?;
+        let id = (crate::ticks() as u16) ^ (crate::process_id() as u16).rotate_left(8);
+        let mut question = [0u8; dns::MESSAGE_MAX];
+        let length = dns::query(&mut question, id, name).ok_or(Lookup::NoSuchName)?;
+        let mut data = [0u8; net::DATAGRAM_MAX];
+        for _ in 0..2 {
+            socket.send_to(to, port, &question[..length]).map_err(|_| Lookup::Failed)?;
+            let deadline = crate::ticks() + 2 * abi::TICKS_PER_SECOND;
+            loop {
+                match socket.receive_until(&mut data, deadline) {
+                    Ok(Some((from, from_port, count))) if from == to && from_port == port => match dns::answer(&data[..count], id, name) {
+                        Ok(addresses) => return Ok(addresses),
+                        // Not the answer to this question: another may come.
+                        Err(dns::Failure::Malformed) => {}
+                        Err(dns::Failure::NoSuchName) => return Err(Lookup::NoSuchName),
+                        Err(dns::Failure::NoAddress) => return Err(Lookup::NoAddress),
+                        Err(dns::Failure::Server) => return Err(Lookup::Failed),
+                    },
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return Err(Lookup::Failed),
+                }
+            }
+        }
+        Err(Lookup::NoAnswer)
     }
 }
 
