@@ -206,7 +206,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts` |
 | K13 | 2 | The AML interpreter |
 | K14 | 2 | `_PRT` |
-| K15 | 2 | The power button |
+| K15 | 2 | The power button: on branch `devices-acpi` |
 | K16 | 2 | A clean shutdown's driver half (`services`' K149 has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
@@ -216,8 +216,8 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K83 | 3 | Device power states |
 | K158 | 3 | Suspend and resume (is K18) |
 | K18 | 3 | Suspend to RAM |
-| K47 | 3 | HD Audio and an audio service (Era 10) |
-| K48 | 3 | WAV playback and a microphone (Era 10) |
+| K47 | 3 | HD Audio and an audio service (Era 10): the driver on branch `devices-audio` |
+| K48 | 3 | WAV playback and a microphone (Era 10): playback on branch `devices-audio` |
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
 

@@ -32,6 +32,7 @@ dependencies = [
  "abi",
  "ahci",
  "e1000",
+ "hda",
  "nvme",
  "usb",
  "virtio",
@@ -69,6 +70,10 @@ dependencies = [
  "script",
  "ttf",
 ]
+
+[[package]]
+name = "hda"
+version = "0.1.0"
 
 [[package]]
 name = "heap"
@@ -141,6 +146,7 @@ dependencies = [
  "fileserver",
  "gfx",
  "gui",
+ "hda",
  "heap",
  "image",
  "input",

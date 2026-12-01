@@ -44,7 +44,7 @@
 
 ### K56: who may listen where, and a packet filter
 
-- **A second name for the network service, `net.admin`.** init makes it a channel of its own (grants 67 and 68) and registers it. The service answers both channels the same way, except:
+- **A second name for the network service, `net.admin`.** init makes it a channel of its own (grants 68 and 69) and registers it. The service answers both channels the same way, except:
   - binding or listening on a port below 1024 (`PORTS_FOR_ALL`) is only allowed through `net.admin`; through `net` it is NOT_ALLOWED, which libc turns into EACCES;
   - the packet filter's rules can only be set through `net.admin`. Anyone can read them.
 - **Who gets `net.admin`**: the shell's grant lists decide. `udpecho`, `tcpecho` (port 7), `httpd` (port 80) and `netfilter` are given `net.admin` under the name "net", the way `files.look` is given as "files". Their code is unchanged. `ping`, `netinfo`, `udpsend`, `tcpsend`, `netbench` and `cnet` have `net`.
@@ -111,7 +111,7 @@
 - **A program with `net` cannot change the filter.** The service refuses it, but no boot test tries, because no program with `net` has a way to ask. The host tests and the service's code are all that check it.
 - **The filter's rules are not kept**: they are gone when the service restarts. Rules from a file at boot need the service to read files.
 - **Ports for users** (K108): which user may use which port, once there are users.
-- **init.rs and shell.rs** are MaK's files (the desktop lane). The user agreed to these small edits: grants 67 and 68, one registered name, one name in the shell's namespace and in the network service's grants; in the shell, a list of `net.admin` programs and two grant lines. MaK's lane adds grants too: by the time this was merged, main had taken 66 for the second disk's driver (K12), so these became 67 and 68.
+- **init.rs and shell.rs** are MaK's files (the desktop lane). The user agreed to these small edits: grants 68 and 69, one registered name, one name in the shell's namespace and in the network service's grants; in the shell, a list of `net.admin` programs and two grant lines. MaK's lane adds grants too: by the time this was merged, main had taken 66 for the second disk's driver (K12), so these became 67 and 68.
 
 ## What I learned
 

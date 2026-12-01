@@ -15,6 +15,14 @@
 //! On AArch64: a power handle, and the POWER system call - the kernel
 //! makes PSCI's SYSTEM_OFF or SYSTEM_RESET call, which only it can.
 //!
+//! The power button (K15), on a PC whose FADT names the PM1 event
+//! registers: the kernel also hands on those ports and the SCI, ACPI's
+//! interrupt. This program switches the chipset into ACPI mode at
+//! start (else the firmware takes the button), lets the button raise
+//! the SCI, and waits for it beside its requests. A press is told to
+//! init (abi::power::BUTTON), which switches off as for `poweroff`:
+//! the services stopped in order, the disk told, then OFF back here.
+//!
 //! Startup handles, from init:
 //!   1  the request channel: one byte, abi::power::OFF or RESET. An
 //!      answer comes back only if it did not work: why, as text.
@@ -32,8 +40,9 @@ taaj::program!(main);
 /// What this machine is switched off with.
 enum Way {
     /// ACPI: the ports, and the sleep type for S5 - or why there is
-    /// none (resetting still works).
-    Acpi(acpi::Controls, Result<(u8, u8), &'static str>),
+    /// none (resetting still works); and the power button's event
+    /// registers and the SCI's line, if it has one (K15).
+    Acpi(acpi::Controls, Result<(u8, u8), &'static str>, Option<(acpi::Events, Handle)>),
     Psci(Handle),
 }
 
@@ -86,8 +95,13 @@ fn start(described: Handle) -> Result<Way, &'static str> {
 }
 
 fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<Way, &'static str> {
-    // The ports: every handle after the DSDT's.
-    for &ports in &handles[1..] {
+    // The ports: every handle after the DSDT's - but the SCI's line,
+    // the last, if it came.
+    let (ports, sci) = match info.sci {
+        0 => (&handles[1..], None),
+        _ => (&handles[1..handles.len() - 1], handles.last().copied()),
+    };
+    for &ports in ports {
         taaj::ioports_enable(ports).map_err(|_| "the kernel would not enable the ports")?;
     }
     let controls = acpi::Controls {
@@ -111,7 +125,38 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<Way, &'static str>
         }
         _ => Err("the DSDT could not be read"),
     };
-    Ok(Way::Acpi(controls, types))
+    let button = sci.and_then(|line| arm_button(info, &controls).map(|events| (events, line)));
+    Ok(Way::Acpi(controls, types, button))
+}
+
+/// K15: ACPI mode, so that the button raises the SCI and does not go
+/// to the firmware; then the button let through. None if either fails:
+/// there is then no button, and switching off still works.
+#[cfg(target_arch = "x86_64")]
+fn arm_button(info: &PowerInfo, controls: &acpi::Controls) -> Option<acpi::Events> {
+    let events = acpi::Events { pm1a: info.pm1a_event, pm1b: info.pm1b_event, length: info.pm1_event_length };
+    if let Err(why) = acpi::enable_acpi_mode(&mut Ports, controls) {
+        println!("[power] the power button: {why}");
+        return None;
+    }
+    acpi::arm_power_button(&mut Ports, &events);
+    Some(events)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn arm_button(_info: &PowerInfo, _controls: &acpi::Controls) -> Option<acpi::Events> {
+    None
+}
+
+/// After an SCI: was it the button? (Its press is cleared if so.)
+#[cfg(target_arch = "x86_64")]
+fn pressed(events: &acpi::Events) -> bool {
+    acpi::power_button_pressed(&mut Ports, events)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn pressed(_events: &acpi::Events) -> bool {
+    false
 }
 
 /// What a program prints is queued, and written to the serial line
@@ -124,14 +169,14 @@ const SAID: u64 = 20;
 fn act(way: &Way, request: u8) -> &'static str {
     match (way, request) {
         #[cfg(target_arch = "x86_64")]
-        (Way::Acpi(controls, Ok(types)), power::OFF) => {
+        (Way::Acpi(controls, Ok(types), _), power::OFF) => {
             println!("[power] switching off: sleep type {}/{} into PM1 control (ACPI S5)", types.0, types.1);
             taaj::sleep(SAID);
             acpi::switch_off(&mut Ports, controls, *types)
         }
-        (Way::Acpi(_, Err(why)), power::OFF) => why,
+        (Way::Acpi(_, Err(why), _), power::OFF) => why,
         #[cfg(target_arch = "x86_64")]
-        (Way::Acpi(controls, _), power::RESET) => {
+        (Way::Acpi(controls, _, _), power::RESET) => {
             println!("[power] resetting: {:#x} into port {:#x}", controls.reset_value, controls.reset_port);
             taaj::sleep(SAID);
             acpi::reset(&mut Ports, controls)
@@ -160,7 +205,7 @@ fn main() -> i64 {
         }
     };
     match &way {
-        Way::Acpi(controls, types) => {
+        Way::Acpi(controls, types, button) => {
             let off = match types {
                 Ok((a, b)) => {
                     let mut text = taaj::Buffer::<48>::new();
@@ -180,11 +225,42 @@ fn main() -> i64 {
                 controls.reset_value,
                 controls.reset_port
             );
+            if let Some((events, _)) = button {
+                println!("[power] the power button: armed (PM1 events at {:#x}, the SCI)", events.pm1a);
+            }
         }
         Way::Psci(_) => println!("[power] PSCI: SYSTEM_OFF and SYSTEM_RESET; ready"),
     }
+    let mut button = match &way {
+        Way::Acpi(_, _, Some((events, line))) => Some((*events, *line)),
+        _ => None,
+    };
+    // Told init of a press: once is enough - it is switching off.
+    let mut told = false;
     let mut message = [0u8; 8];
     loop {
+        if let Some((events, line)) = button {
+            // The SCI as well as requests: whichever comes.
+            match taaj::object_wait(&[requests, line]) {
+                Ok(1) => {
+                    let _ = taaj::interrupt_wait(line); // taken: it fired
+                    if pressed(&events) && !told {
+                        println!("[power] the power button was pressed - telling init");
+                        told = taaj::send(requests, &[power::BUTTON], &[]).is_ok();
+                    }
+                    continue;
+                }
+                Ok(_) => {}
+                // The line cannot be waited on: said, and on without the
+                // button - switching off and resetting still work. (It
+                // used to end here, silently, and be restarted for ever.)
+                Err(error) => {
+                    println!("[power] cannot wait for the power button ({error:?}): it is not watched");
+                    button = None;
+                    continue;
+                }
+            }
+        }
         let Ok((n, _)) = taaj::receive(requests, &mut message, &mut []) else {
             return 0; // init has gone: nobody can ask any more
         };
