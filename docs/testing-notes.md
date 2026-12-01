@@ -6826,3 +6826,17 @@ Start: `make run64`.
 | `with programs ipcbench all` | `ipcbench: 4 clients, 50 us of work a request: a server with 1 thread N requests/s, with 4 threads M requests/s; every reply its own request's, no client served by two threads at once: yes` |
 
 Automated: `make ipcbench64-test`, `make test64`.
+
+---
+
+## 276 · Messages of 16 KiB
+
+[The entry](journal/276-ipc-3.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `with programs fsbench` | its rates, against the entry before's |
+
+Automated: `make fsbench64-test`, `make test64`.
