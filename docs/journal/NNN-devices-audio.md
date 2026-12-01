@@ -51,6 +51,7 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 **Merged with main on 2026-12-01** (the night test), by hand:
 - `devices-manager` (entry 260) moved init's table of drivers into the `devices` crate. The sound card is a row there now: `Kind::Audio`, `audio` with 1 + 16 pages, matched by a new `Match::PciSubclass` (class 0x04, subclass 0x03, any interface, as this branch's test in init was). Its crate test names QEMU's `intel-hda` and one with interface 0x80.
 - `boot-install` (entry 257) had taken init's startup grant 66 for `install.disk`, which this branch had given `audio`. `audio` is grant 67 now.
+- `libc/Cargo.lock` lists `hda` under `devices` now: libc's build reads the `devices` crate, and the first night test of the merge passed but could not be merged, with the lock file changed by the build.
 - The shell's grants, `DISK_PROGRAMS` and the test list keep both sides: beep and play beside install and kernels; `audio64-test` after `ab64-test`.
 
 ## Bugs

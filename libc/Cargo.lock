@@ -32,6 +32,7 @@ dependencies = [
  "abi",
  "ahci",
  "e1000",
+ "hda",
  "nvme",
  "usb",
  "virtio",
