@@ -609,6 +609,14 @@ impl<B: Bus> Card<B> {
             for at in real..size {
                 self.dma.write8(buffer + at, 0);
             }
+            // A segment's IP sum is the card's, for each frame, over the
+            // header as it finds it: the field must be zero (as Linux
+            // leaves it). The stack's sum for the whole segment, left
+            // in, made every frame's wrong on QEMU's 82540EM.
+            if segmenting && piece == 0 {
+                self.dma.write8(buffer + 24, 0);
+                self.dma.write8(buffer + 25, 0);
+            }
             let at = layout::TX_RING + n * desc::SIZE;
             let physical = self.dma.physical(buffer);
             self.dma.write_bytes(at, &physical.to_le_bytes());

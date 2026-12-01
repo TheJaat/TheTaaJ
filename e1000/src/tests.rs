@@ -224,7 +224,8 @@ impl State {
             let ip_length = (f.len() - 14) as u16;
             f[16..18].copy_from_slice(&ip_length.to_be_bytes());
             f[18..20].copy_from_slice(&identification.wrapping_add(n as u16).to_be_bytes());
-            f[24..26].copy_from_slice(&[0, 0]);
+            // As the card does: the sum over the header as it is - a
+            // field the driver did not zero is summed in, and wrong.
             let ip = sum(&f[14..tucss]);
             f[24..26].copy_from_slice(&ip.to_be_bytes());
             f[tucss + 4..tucss + 8].copy_from_slice(&sequence.wrapping_add((n * mss) as u32).to_be_bytes());
