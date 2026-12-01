@@ -100,7 +100,7 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             writeln!(out, "\nfree map: block {} is not its index - a mount walks the tree instead", live.free_map())?;
         }
     }
-    let reachable = walk.blocks.saturating_add(2).saturating_add(map_blocks); // plus the two superblocks, and the map
+    let reachable = walk.blocks.saturating_add(2).saturating_add(u64::from(map_blocks)); // plus the two superblocks, and the map
     if walk.directories > 0 {
         write!(out, "\n{} directories, ", walk.directories)?;
     } else {
@@ -110,7 +110,7 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
         out,
         "{} files, {reachable} blocks reachable, {} of {} free",
         walk.files,
-        live.total_blocks.saturating_sub(reachable),
+        u64::from(live.total_blocks).saturating_sub(reachable),
         live.total_blocks
     )?;
     Ok(true)
@@ -120,7 +120,7 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
 struct Walk {
     files: u32,
     directories: u32,
-    blocks: u32,
+    blocks: u64,
     /// Directory blocks already visited: one seen twice is a loop, or
     /// two names for one directory.
     seen: BTreeSet<u32>,

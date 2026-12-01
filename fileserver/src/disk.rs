@@ -44,7 +44,9 @@ fn status(error: Error) -> Status {
         Error::NotEmpty => Status::NotEmpty,
         Error::IntoItself => Status::IntoItself,
         Error::BadSize => Status::BadRequest,
-        Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) => Status::DiskError,
+        // A block that is not what was written (J74) is the disk's fault
+        // too: an error, never wrong data.
+        Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
     }
 }
 
@@ -75,13 +77,17 @@ impl<D: BlockDevice> DiskStore<D> {
     /// version 4), so that `make` can tell what changed last and `ls -l`
     /// when - and one that keeps its free map on the disk (version 7,
     /// `Volume::allow_free_map`, J73), so that the next mount reads the
-    /// map, not the whole tree. If that cannot be written the volume is
+    /// map, not the whole tree - and one whose every pointer carries
+    /// its block's checksum (version 8, `Volume::allow_checksums`, J74),
+    /// so that a disk returning wrong bytes is an error, never wrong
+    /// data. If that cannot be written the volume is
     /// used as it is: the disk is then refusing writes anyway, and a cut
     /// partway leaves it as safe to use as before (see `raise_version`).
     pub fn mount(device: D) -> Result<DiskStore<D>, Error> {
         let mut volume = Volume::mount(device)?;
         let _ = volume.allow_times();
         let _ = volume.allow_free_map();
+        let _ = volume.allow_checksums();
         Ok(DiskStore { volume })
     }
 
