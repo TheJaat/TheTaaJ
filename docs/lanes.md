@@ -206,7 +206,7 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 |---|---|---|
 | K135 | 2 | A relocatable kernel |
 | K25 | 2 | ASLR (the kernel's half after K135) |
-| K133 | 2 | A boot menu |
+| K133 | 2 | A boot menu: UEFI part on branch `boot-menu` |
 | K132 | 2 | Kernels A and B: `crypto`'s J102 waits for it |
 | K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updates wait for J67 |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
