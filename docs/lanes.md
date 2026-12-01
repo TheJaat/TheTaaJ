@@ -42,7 +42,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - E6-E8, J50, J97, which come later or wait for the user.
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
-- K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): for the `devices` lane to take into its table.
+- K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
 
 ## Across lanes
 
@@ -186,11 +186,11 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K74 | 2 | More than 16 CPUs (with `devices`' K7): branch `sched-cpus` |
 | K102 | 2 | More than 64 CPUs: branch `sched-cpus` |
 | J59 | 2 | The missing POSIX thread calls (semaphores, barriers, cancellation): most on branch `sched-posix` |
-| K97 | 2 | Scheduling contexts as capabilities |
-| K99 | 3 | Classes |
+| K97 | 2 | Scheduling contexts as capabilities: budgets tested on branch `sched-contexts` |
+| K99 | 3 | Classes: tested on branch `sched-contexts` |
 | K98 | 3 | A server on its client's context (after `ipc`'s K61; replaces K65) |
 | K65 | 3 | Done by K98, or alone if K98 is far |
-| K100 | 3 | Fairness between processes |
+| K100 | 3 | Fairness between processes: tested on branch `sched-contexts` |
 | K157 | 3 | CPU idle states and frequency (Era 27) |
 
 ### `boot` - MaK-WSL/boot · Era 21, the bootloader (MaK-WSL's alone, rule 7)
@@ -200,12 +200,12 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 | Item | Wave | Note |
 |---|---|---|
 | K135 | 2 | A relocatable kernel |
-| K25 | 2 | ASLR (the kernel's half after K135) |
-| K133 | 2 | A boot menu |
-| K132 | 2 | Kernels A and B: `crypto`'s J102 waits for it |
-| K134 | 3 | Where kernels live, and their updates (with `devices`' K12) |
+| K25 | 2 | ASLR (the kernel's half after K135): stack and memory on branch `boot-aslr` |
+| K133 | 2 | A boot menu: UEFI part on branch `boot-menu`; editing and recovery on `boot-ab` |
+| K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it |
+| K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab` |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
-| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half) |
+| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half): on branch `boot-secure` |
 
 ### `devices` - MaK-WSL/devices · Era 15, the real PC, ACPI, then sound
 
@@ -215,15 +215,15 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 | Item | Wave | Note |
 |---|---|---|
-| K76 | 1 | The device manager |
+| K76 | 1 | The device manager (its table: branch `devices-manager`) |
 | K1 | real PC | R7: boot from a USB stick |
 | K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
 | K10 | 2 | A queue per disk; `taajfs`' J78 waits for it |
-| K8 | 2 | NVMe |
-| K9 | 2 | AHCI |
-| K2 | 2 | USB hubs (with K78) |
+| K8 | 2 | NVMe: shutdown and 4K blocks on branch `devices-storage` |
+| K9 | 2 | AHCI: STANDBY IMMEDIATE on branch `devices-storage` |
+| K2 | 2 | USB hubs (with K78): branch `devices-manager`; plugging in later on `devices-usb-hub` |
 | K78 | 2 | USB as a bus |
 | K5 | 2 | Intel I219 |
 | K6 | 2 | Realtek |
@@ -235,7 +235,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K16 | 2 | A clean shutdown's driver half (`services`' K149 has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
-| K12 | 3 | The installer (with `boot`'s K134) |
+| K12 | 3 | The installer: `install` on branch `boot-install` |
 | K27 | 3 | An IOMMU |
 | K80 | 3 | DMA into a program's memory (with K27) |
 | K83 | 3 | Device power states |

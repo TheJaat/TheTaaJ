@@ -198,3 +198,126 @@ impl Disk {
         self.call(&request, &mut reply).map(|_| ())
     }
 }
+
+/// A stretch of a disk - the whole of it, or a partition - as the file
+/// systems' code sees a device: TaajFS's 4 KiB blocks (`fs`), and FAT's
+/// sectors (K12's installer, writing an EFI system partition). Each
+/// request goes through `window`: one request to the driver for a
+/// block, or for a run of them as long as the window.
+pub struct Region {
+    pub disk: Disk,
+    window: Window,
+    /// Where it is: from sector `start`, `sectors` long.
+    pub start: u64,
+    pub sectors: u64,
+}
+
+const BLOCK_SECTORS: u64 = (taajfs::format::BLOCK_SIZE / block::SECTOR) as u64;
+
+fn device_error(what: &'static str) -> impl Fn(DiskError) -> taajfs::DeviceError {
+    move |error| taajfs::DeviceError {
+        what,
+        code: match error {
+            DiskError::Refused(status) => Some(i64::from(status)),
+            DiskError::Unreachable(_) => None,
+        },
+    }
+}
+
+impl Region {
+    pub fn new(disk: Disk, window: Window, start: u64, sectors: u64) -> Region {
+        Region { disk, window, start, sectors }
+    }
+
+    fn first_sector(&self, number: u32) -> Result<u64, taajfs::DeviceError> {
+        let first = u64::from(number) * BLOCK_SECTORS;
+        if first + BLOCK_SECTORS > self.sectors {
+            return Err(taajfs::DeviceError::new("block past the end of the disk"));
+        }
+        Ok(self.start + first)
+    }
+
+    /// Sectors `first...` of the region, to or from `buffer` (a whole
+    /// number of sectors), as many requests as the window needs.
+    fn sectors_io(&mut self, write: bool, first: u64, buffer: &mut [u8]) -> Result<(), DiskError> {
+        let count = (buffer.len() / block::SECTOR) as u64;
+        if buffer.len() % block::SECTOR != 0 || first.checked_add(count).is_none_or(|end| end > self.sectors) {
+            return Err(DiskError::Refused(block::BAD_REQUEST));
+        }
+        let per = self.window.sectors() as usize * block::SECTOR;
+        for (n, part) in buffer.chunks_mut(per).enumerate() {
+            let at = self.start + first + (n * per / block::SECTOR) as u64;
+            let sectors = (part.len() / block::SECTOR) as u32;
+            if write {
+                self.window.bytes()[..part.len()].copy_from_slice(part);
+                self.disk.write_many(&mut self.window, at, sectors)?;
+            } else {
+                self.disk.read_many(&mut self.window, at, sectors)?;
+                part.copy_from_slice(&self.window.bytes()[..part.len()]);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl taajfs::BlockDevice for Region {
+    fn read_block(&mut self, number: u32, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        let first = self.first_sector(number)?;
+        self.disk.read_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk read"))?;
+        buffer.copy_from_slice(&self.window.bytes()[..taajfs::format::BLOCK_SIZE]);
+        Ok(())
+    }
+
+    fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), taajfs::DeviceError> {
+        const BLOCK: usize = taajfs::format::BLOCK_SIZE;
+        let per_request = (self.window.sectors() as usize * block::SECTOR / BLOCK).max(1);
+        for (n, part) in buffer.chunks_mut(per_request * BLOCK).enumerate() {
+            let blocks = (part.len() / BLOCK) as u32;
+            let start = self.first_sector(first + (n * per_request) as u32)?;
+            if start + u64::from(blocks) * BLOCK_SECTORS > self.start + self.sectors {
+                return Err(taajfs::DeviceError::new("block past the end of the disk"));
+            }
+            let sectors = blocks * BLOCK_SECTORS as u32;
+            self.disk.read_many(&mut self.window, start, sectors).map_err(device_error("disk read"))?;
+            part.copy_from_slice(&self.window.bytes()[..part.len()]);
+        }
+        Ok(())
+    }
+
+    fn write_block(&mut self, number: u32, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        let first = self.first_sector(number)?;
+        self.window.bytes()[..taajfs::format::BLOCK_SIZE].copy_from_slice(buffer);
+        self.disk.write_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk write"))
+    }
+
+    fn flush(&mut self) -> Result<(), taajfs::DeviceError> {
+        self.disk.flush().map_err(device_error("disk flush"))
+    }
+}
+
+impl fat::device::Sectors for Region {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), fat::device::DeviceError> {
+        self.sectors_io(false, first, buffer).map_err(|_| fat::device::DeviceError::new("disk read"))
+    }
+
+    fn write(&mut self, first: u64, buffer: &[u8]) -> Result<(), fat::device::DeviceError> {
+        // `sectors_io` takes the buffer mutably (it reads into it too):
+        // a write goes through a copy, a window's length at a time.
+        let per = self.window.sectors() as usize * block::SECTOR;
+        let mut copy = alloc::vec![0u8; per.min(buffer.len())];
+        for (n, part) in buffer.chunks(per).enumerate() {
+            copy[..part.len()].copy_from_slice(part);
+            let at = first + (n * per / block::SECTOR) as u64;
+            self.sectors_io(true, at, &mut copy[..part.len()]).map_err(|_| fat::device::DeviceError::new("disk write"))?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), fat::device::DeviceError> {
+        self.disk.flush().map_err(|_| fat::device::DeviceError::new("disk flush"))
+    }
+}

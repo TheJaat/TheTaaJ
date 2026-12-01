@@ -8,17 +8,17 @@
 | # | Item | Size | Notes |
 |---|---|---|---|
 | K1 | **R7: boot from a USB stick on the real PC** (BIOS and UEFI), write down every failure | M | Needs you at the machine; the flushes and clock from entry 097 make it safer |
-| K2 | **USB hubs** (xHCI behind a hub: ports, power, reset through the hub) | M | On real PCs keyboards and sticks are often behind one |
+| K2 | **USB hubs** (xHCI behind a hub: ports, power, reset through the hub) | M | On real PCs keyboards and sticks are often behind one **Built on branch `devices-manager` (journal entry 261), not merged**: a hub is configured, told to the controller and its ports powered; each device behind it is reset through the hub and set up with its route string (and the hub's translator behind a high-speed hub). Devices plugged in or out later (the hub's status-change endpoint) on branch `devices-usb-hub` (entry 261), built on `devices-manager`, not merged. Left: USB 3 hubs (their own descriptor and port speeds), and a hub behind a hub in a boot test |
 | K3 | **Use TheTaaJ for a day** on the real PC (Era 7's "done when"), noting what hurts | L | |
 | K4 | Fix whatever K1-K3 find (likely: ACPI tables, interrupt routing, the screen mode, the disk controller) | L | |
 | K5 | **Intel I219 and later onboard network cards** (e1000e) | M | The common onboard card |
 | K6 | **Realtek RTL8111/8168** network card | M | The other common one |
 | K7 | **x2APIC** and APIC ids above 255 | S | Bigger real machines **Built on branch `sched-cpus` (entry 251), not merged**: x2APIC mode when needed or chosen by the firmware; MADT type 9 entries |
-| K8 | NVMe: shutdown notification (CC.SHN), more than one command at a time, 4K blocks | M | |
-| K9 | AHCI: NCQ, more than one disk, 4Kn disks | M | |
-| K10 | Only one disk request in flight → a queue per disk | M | Speed on real disks |
+| K8 | NVMe: shutdown notification (CC.SHN), more than one command at a time, 4K blocks | M | **Shutdown notification and 4K blocks on branch `devices-storage` (journal entry 262), not merged**. Left: several commands at once (with K10) |
+| K9 | AHCI: NCQ, more than one disk, 4Kn disks | M | STANDBY IMMEDIATE before power-off on branch `devices-storage` (entry 262); NCQ, more disks, 4Kn not built (why there) |
+| K10 | Only one disk request in flight → a queue per disk | M | Speed on real disks Not built overnight: a protocol change for the user to agree (entry 262) |
 | K11 | GPT partitions, and finding the TaajFS partition on a real disk | S | **Done (entry 236)**, in QEMU: `fs` and tfstool find TaajFS in a GPT partition of its own type GUID (both CRCs checked, the copy used if the primary is damaged); `tfstool gpt` makes such disks; `gpt64-test` on both CPUs; held to sgdisk and sfdisk (`make tfscheck`). On the real PC's own disk (and a disk of 4096-byte sectors) with K3 |
-| K12 | Install TheTaaJ onto the internal disk (an installer program) | M | After K11 |
+| K12 | Install TheTaaJ onto the internal disk (an installer program) | M | After K11. **`install --erase-target` on branch `boot-install` (journal entry 257), not merged**: the second disk made a GPT disk with an EFI system partition (loader, kernel) and TaajFS (every file), booted alone under UEFI. Left: choosing among several disks, BIOS boot of it, a real PC |
 
 ### ACPI and power
 
@@ -54,7 +54,7 @@ K27 (the IOMMU) is in Era 15. Era 18 (Security: hardening, trust and people) has
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K25 | **ASLR**: random program, stack and mmap addresses (after J2) | M | |
+| K25 | **ASLR**: random program, stack and mmap addresses (after J2) | M | **Stack and memory on branch `boot-aslr` (journal entry 255), not merged**: a random stack top and memory base per process. Left: PIE programs, the kernel's half (K135) |
 | K26 | Stack protector and stack probes in C programs | S | **Done (entry 211)**: done in the `libc` lane (docs/lanes.md), from TheJat-WSL |
 | K28 | Only a chosen program may switch the machine off (not anyone with init's channel) | S | |
 | K29 | A random TCP initial sequence number (after J2) | S | |
