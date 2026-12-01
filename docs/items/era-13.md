@@ -32,7 +32,7 @@ TheTaaJ runs on up to 16 CPUs (`smp.rs`), on both architectures, and a program's
 | K69 | **Per-CPU caches** in the kernel heap and the frame allocator, so most allocations take no shared lock | M | After K67. **Done (entry NNN)** for frames: 16 a CPU for programs' pages, filled 16 at a time; a fault zeroes outside the lock. The heap's half is K?-heapcache |
 | K?-heapcache | **Per-CPU caches in the kernel heap**: the other half of K69 (entry NNN did the frames) - small allocations from a CPU's own free lists, no shared lock | M | After K69 |
 | K70 | **Futexes without one shared list**: a lock per bucket, a wake that touches only its own address's waiters, `FUTEX_REQUEUE` (so `pthread_cond_broadcast` doesn't wake everyone to fight for the mutex) | M | Today a wake wakes its whole queue and those whose flag is clear sleep again |
-| K71 | **Cheaper shootdowns**: PCID on x86 (ASIDs on AArch64) so a switch keeps the TLB, and only the pages taken away invalidated rather than the whole address space | M | |
+| K71 | **Cheaper shootdowns**: PCID on x86 (ASIDs on AArch64) so a switch keeps the TLB, and only the pages taken away invalidated rather than the whole address space | M | **Done (entry NNN)**: a tag per process from a pool of 255 (PCID, ASID); a switch forgets a tag only when its record changed; x86 shootdowns move a generation and forget only the pages taken out, up to 32 |
 | K72 | **Idle CPUs that sleep** until they are needed, not woken by every 10 ms tick | S | With K24 (the one-shot timer) |
 | K73 | **Services with several threads**: the file and network services serve more than one request at a time | M | With J78; after K61 |
 | K74 | **More than 16 CPUs** (`MAX_CPUS`) | S | With K7 (x2APIC) |

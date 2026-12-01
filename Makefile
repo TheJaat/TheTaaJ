@@ -867,6 +867,7 @@ endif
 
 # How many CPUs `make run64` gives the machine: `make run64 RUN_CPUS=1`.
 RUN_CPUS ?= 4
+# `make run64 TAAJ_CPU=max`: a CPU model with PCIDs (K71), as the tests take it.
 
 # How much memory `make run64` and `make run-aarch64` give it: `make
 # run64 RUN_MEMORY=4G` for programs that want a lot (bigmem big).
@@ -878,7 +879,7 @@ RUN_MEMORY ?= 512M
 RUN_ACCEL ?= $(TAAJ_ACCEL)
 
 run64: iso64 run-disk
-	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS)
+	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(if $(TAAJ_CPU),-cpu $(TAAJ_CPU))
 
 run64-uefi: iso64 run-disk
 ifneq ($(HAVE_CLANG),yes)

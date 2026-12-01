@@ -95,8 +95,6 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 
 | Item | Wave | Note |
 |---|---|---|
-| K92 | 3 | The shared zero page |
-| K71 | 3 | PCID and ASIDs (Era 13) |
 | K94 | 3 | Separate kernel tables |
 | K110 | 3 | Speculation mitigations (with K94) |
 | K88 | 3 | The generic pager |
