@@ -1,0 +1,14 @@
+[package]
+name = "devices"
+version = "0.1.0"
+edition = "2021"
+description = "The device manager's table: which driver takes which device, how much DMA memory it gets, and how many of a kind are driven"
+publish = false
+
+[dependencies]
+abi = { path = "../kernel/abi" }
+virtio = { path = "../virtio" }
+ahci = { path = "../ahci" }
+nvme = { path = "../nvme" }
+e1000 = { path = "../e1000" }
+usb = { path = "../usb" }

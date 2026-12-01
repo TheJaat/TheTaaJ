@@ -28,6 +28,8 @@
 - Blocks bigger than 4 KiB are refused: `scratch` is one page.
 - The driver's first line says the block size: "blocks of 4096 bytes".
 
+**Merged with main on 2026-12-01** (the night test): `devices-manager` (entry 260) moved init's table of drivers and their DMA memory into the `devices` crate. This branch's three pages more for NVMe are there now (`devices/src/lib.rs`), not in init.
+
 ## Bugs
 
 **1. A 512-byte disk's commands grew to 140 KiB.** Found by `nvme64-test`: `pc: nvme did not find namespace 1, moving a whole request in one command`. The driver said `blocks of 512 bytes, 140 KiB a command`, where 128 was expected.
