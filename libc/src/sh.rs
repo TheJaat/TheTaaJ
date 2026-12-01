@@ -332,6 +332,11 @@ fn skip_braced(chars: &[char], start: usize) -> Option<usize> {
             '\\' => i += 1,
             '\'' | '"' => i = skip_quote(chars, i)? - 1,
             '$' if chars.get(i + 1) == Some(&'{') => i = skip_braced(chars, i + 2)? - 1,
+            // Arithmetic inside: its `}`s are its own (`${X-$((}))}`).
+            '$' if chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') => match arithmetic_scan(chars, i + 3) {
+                Scanned::End(end) => i = end - 1,
+                _ => return None,
+            },
             '}' => return Some(i + 1),
             _ => {}
         }
@@ -364,6 +369,9 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
     let mut double: Option<usize> = None;
     // How deep in $( ... ) parentheses, and in ${ ... } braces.
     let (mut parens, mut braces) = (0usize, 0usize);
+    // For each ${ open: whether it was opened inside double quotes, and
+    // whether its word is a pattern (`%` or `#`), where quotes quote.
+    let mut opened: Vec<(bool, bool)> = Vec::new();
     let mut i = 0;
     while i < text.len() {
         let c = text[i];
@@ -410,6 +418,16 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
                 return Err(Unwordable::Syntax);
             }
             '\'' if double.is_none() => single = true,
+            // Inside double quotes, in a `${...}` opened inside them: in a
+            // pattern a `'` quotes; in a word (`-`, `=`, ...) shells differ
+            // on it, and it is refused.
+            '\'' if double.is_some_and(|level| level < braces) => {
+                let pattern = opened.iter().skip(double.unwrap_or(0)).any(|&(_, pattern)| pattern);
+                if !pattern {
+                    return Err(Unwordable::Syntax);
+                }
+                single = true;
+            }
             '"' => double = if double.is_some() { None } else { Some(braces) },
             '`' => {
                 if nocmd {
@@ -423,8 +441,12 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
                 if text.get(i + 2) == Some(&'(') {
                     match arithmetic_scan(&text, i + 3) {
                         Scanned::End(end) => {
-                            let inside = &text[i + 3..end];
+                            let inside = &text[i + 3..end - 2];
                             if (0..inside.len()).any(|j| inside[j] == '$' && inside.get(j + 1) == Some(&'\'')) {
+                                return Err(Unwordable::Syntax);
+                            }
+                            // A `#` in arithmetic: not one of its operators.
+                            if arithmetic_has_hash(inside) {
                                 return Err(Unwordable::Syntax);
                             }
                             if nocmd && command_in_arithmetic(inside) {
@@ -455,6 +477,16 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
             }
             '$' if text.get(i + 1) == Some(&'{') => {
                 braces += 1;
+                // Its name, then the operator: a pattern after % or #.
+                let mut j = i + 2;
+                if text.get(j) == Some(&'#') {
+                    j += 1;
+                }
+                while text.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                    j += 1;
+                }
+                let pattern = matches!(text.get(j), Some('%' | '#'));
+                opened.push((double.is_some(), pattern));
                 i += 2;
                 continue;
             }
@@ -464,10 +496,14 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
             '(' | ')' if braces > 0 => {}
             // Inside ${...} braces are the word's: they nest - but with
             // nocmd only `${` does, as libc-test has it.
-            '{' if braces > 0 && parens == 0 && !nocmd => braces += 1,
+            '{' if braces > 0 && parens == 0 && (!nocmd || opened.last().is_some_and(|&(quoted, _)| quoted)) => {
+                braces += 1;
+                opened.push((true, false));
+            }
             '{' if braces > 0 && parens == 0 => {}
             '}' if braces > 0 && parens == 0 => {
                 braces -= 1;
+                opened.pop();
                 if double.is_some_and(|level| level > braces) {
                     // A quote opened inside the braces just closed is
                     // left open: the expansion refuses it.
@@ -487,15 +523,41 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
     Ok(())
 }
 
+/// Whether arithmetic's expression `inside` has a `#` outside quotes and
+/// `${...}`.
+fn arithmetic_has_hash(inside: &[char]) -> bool {
+    let mut j = 0;
+    while j < inside.len() {
+        match inside[j] {
+            '\\' => j += 1,
+            '\'' | '"' => match skip_quote(inside, j) {
+                Some(after) => j = after - 1,
+                None => return false,
+            },
+            '$' if inside.get(j + 1) == Some(&'{') => match skip_braced(inside, j + 2) {
+                Some(after) => j = after - 1,
+                None => return false,
+            },
+            '#' => return true,
+            _ => {}
+        }
+        j += 1;
+    }
+    false
+}
+
 /// Whether arithmetic's expression `inside` holds a command
 /// substitution: a `` ` ``, or a `$(` that is not `$((`, outside single
 /// quotes.
 fn command_in_arithmetic(inside: &[char]) -> bool {
     let mut j = 0;
+    let mut double = false;
     while j < inside.len() {
         match inside[j] {
             '\\' => j += 1,
-            '\'' => {
+            // Inside double quotes a `'` is a character: `"'$(cmd)'"` runs it.
+            '"' => double = !double,
+            '\'' if !double => {
                 if let Some(after) = skip_quote(inside, j) {
                     j = after - 1;
                 }
@@ -3618,6 +3680,12 @@ mod tests {
         assert_eq!(wordexp_check("${X=2} $((${X-))}+1))", true), Ok(()));
         assert_eq!(wordexp_check("${X=2} $((${X-')'}+1))", true), Ok(()));
         assert_eq!(wordexp_check("${X=1} $((${X-'}))", true), Err(Syntax));
+        assert_eq!(wordexp_check("\"${X-\"$\"{A}B}\"", true), Ok(()), "inside double quotes a {{ nests");
+        assert_eq!(wordexp_check("${X=12} $((${X%\"'$(cmd)'\"}))", true), Err(CommandSubstitution), "' is a character in \"...\"");
+        assert_eq!(wordexp_check("\"${AB%${X-'$(echo b)'}}\"", true), Ok(()), "in a pattern ' quotes");
+        assert_eq!(wordexp_check("\"${X-'$'A}\"", true), Err(Syntax), "in a quoted word ' is refused");
+        assert_eq!(wordexp_check("${X=2} \"$((${X-$((}))}+1))\"", true), Ok(()));
+        assert_eq!(wordexp_check("$((1 + #x))\n1))", true), Err(Syntax), "a # in arithmetic");
         let mut shell = shell();
         let mut all = |words: &str| shell.fields_of_checked(words, false, false);
         assert_eq!(all("$'x' $'$' $'a\\tb'"), Ok(vec![String::from("x"), String::from("$"), String::from("a\tb")]));
