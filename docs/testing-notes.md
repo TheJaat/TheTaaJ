@@ -6620,3 +6620,19 @@ make nvme64-test power64-test
 | `build/power64.log.pc-off` | `[init] the disk: shut down` before `[init] stopped blk` |
 
 Automated: `cargo test` in `nvme/` (`a_namespace_of_4k_blocks_is_served_in_sectors`: 200 reads and writes at random sectors, the disk compared with a copy; `shutting_down_flushes_tells_the_controller_and_can_be_undone`) and in `ahci/` (`shutting_down_flushes_then_stands_the_disk_by`), `make nvme64-test`, `make power64-test`, `make test64`.
+
+---
+
+## 263 · Programs' output on a busy AArch64 machine, no longer 3200 bytes a second
+
+[The entry](journal/263-devices-interrupts.md)
+
+```
+make aarch64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/*.log` | the same output as before; on a busy machine it comes out sooner |
+
+Automated: the AArch64 boot tests (`make test64`).
