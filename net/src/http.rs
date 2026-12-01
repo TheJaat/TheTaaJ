@@ -339,6 +339,7 @@ mod tests {
             (b"GET / HTTP/1.1 extra\r\nHost: x\r\n\r\n", Status::BadRequest),
             (b"GET /\r\n\r\n", Status::BadRequest),
             (b"GET / HTTP/2.0\r\nHost: x\r\n\r\n", Status::VersionNotSupported),
+            (b"GET / FTP/1.0\r\nHost: x\r\n\r\n", Status::BadRequest),
             (b"GET / HTTP/1.1\r\nHost x\r\n\r\n", Status::BadRequest),
             (b"GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n", Status::BadRequest),
             (b"GET / HTTP/1.1\r\nBad Name: x\r\nHost: x\r\n\r\n", Status::BadRequest),
@@ -409,6 +410,18 @@ mod tests {
         assert_eq!(content_type("a.tar.gz"), "application/octet-stream");
         assert_eq!(content_type("README"), "application/octet-stream");
         assert_eq!(content_type(".css"), "text/css; charset=utf-8");
+        for (name, kind) in [
+            ("app.js", "text/javascript; charset=utf-8"),
+            ("data.json", "application/json"),
+            ("icon.svg", "image/svg+xml"),
+            ("photo.JPG", "image/jpeg"),
+            ("photo.jpeg", "image/jpeg"),
+            ("moving.gif", "image/gif"),
+            ("favicon.ico", "image/x-icon"),
+            ("paper.pdf", "application/pdf"),
+        ] {
+            assert_eq!(content_type(name), kind, "{name}");
+        }
     }
 
     #[test]

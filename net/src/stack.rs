@@ -1177,6 +1177,22 @@ mod tests {
     }
 
     #[test]
+    fn a_closure_is_a_wire_and_what_loops_back_is_said_to_wait() {
+        let mut stack = stack();
+        stack.seed(0x1234_5678);
+        let mut frames = 0;
+        let mut wire = |_: &[u8]| frames += 1;
+        assert!(!stack.has_looped());
+        assert_eq!(stack.send_udp(4000, LOOPBACK, 7, b"to myself", 0, &mut wire), Sent::Sent);
+        assert!(stack.has_looped(), "a datagram to itself waits to be received");
+        assert!(stack.take_looped().is_some());
+        assert!(!stack.has_looped());
+        // One to the gateway: asked for on the closure.
+        assert_eq!(stack.send_udp(4000, FAR, 7, b"far", 0, &mut wire), Sent::Waiting);
+        assert_eq!(frames, 1, "the question went out on the closure");
+    }
+
+    #[test]
     fn a_question_is_asked_three_times_and_then_given_up() {
         let (mut stack, mut wire) = (stack(), Sink::default());
         let mut gone = Vec::new();
