@@ -275,6 +275,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 265 | [Sound: an Intel HD Audio driver (MaK-WSL/sched, merged after its night test)](265-devices-audio.md) | written | `9ee2d8c8` (TheKernel `208bb2d`) |
 | 266 | [Keys typed before the shell's greeting (MaK-WSL/sched, merged after its night test)](266-term-first-keys.md) | written | `875c58a9` |
 | 267 | [ab64-test and uefi-menu64-test under load: a boot's time counted from QEMU's start (MaK-WSL/sched, merged after its night test)](267-ab-test-slots.md) | written | `f7ad7604` (TheKernel `c9303c7`) |
+| 268 | [Memory: no panic for want of it, objects counted, and a signal before it runs out (TheJat-WSL/ci, merged after its night test)](268-memory-1.md) | written | `0a1a4edc` (TheKernel `b37a9c4`) |
 
 ## How to run what the entries describe
 

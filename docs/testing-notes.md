@@ -6700,3 +6700,20 @@ make ab64-test uefi-menu64-test
 | Look for | You should see |
 |---|---|
 | `ab64-test passed` | also during a full `make test64`; each `build/ab64.log.*.text` is from this run (its time) |
+
+---
+
+## 268 · Memory: no panic for want of it, objects counted, and a signal before it runs out
+
+[The entry](journal/268-memory-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[memory] the kernel's reserve: ... frames (... KiB) programs cannot take` and `[selftest] memory pressure: a waiter woken when memory ran low, and the signal gone when it came back` |
+| `make bigmem64-test`, its log's `== exhaust ==` part | `bigmem: hold: memory is running low - the signal came`, `bigmem: exhaust: memory low after ... MiB`, `"bigmem" killed: out of memory - the machine has none left`, then the next steps |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`; `cd heap && cargo test`.
+
+Automated: `make test64`.
