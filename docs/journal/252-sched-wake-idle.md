@@ -1,6 +1,6 @@
 # Idle CPUs stop ticking
 
-*Journal entry #NNN · a step, MaK-WSL/sched's K72 (idle CPUs that sleep). K192 and K157, planned for the same branch, are not built: see the end. **Built on branch `sched-cpus`** (entry NNN, K74/K102/K7), which it needs merged first. Written on MaK-WSL/sched, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #252 · a step, MaK-WSL/sched's K72 (idle CPUs that sleep). K192 and K157, planned for the same branch, are not built: see the end. **Built on branch `sched-cpus`** (entry 252, K74/K102/K7), which it needs merged first. Written on MaK-WSL/sched, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 

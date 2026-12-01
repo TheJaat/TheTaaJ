@@ -259,6 +259,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 249 | [Wake-ups without the directory lock (K194): wait queues keep each waiter's Waker (its scheduler record) and the sleeper sets keep records, so no wake-up by a queue or the clock looks in the scheduler's shared directory; waking by number stays for signals and kills; no speed difference measured on 1-8 CPUs](249-k194-wake-lockless.md) | written | `f28bef5a` (TheKernel `a76e651`) |
 | 250 | [Tests that pass under load: typing, fscheck, kills, the disk's interrupts, blk (MaK-WSL/sched, merged after its night test)](250-sched-under-load.md) | written | `ab74f982` (TheKernel `4c6bc77`) |
 | 251 | [More CPUs: 256, sets of any size, and the x2APIC (MaK-WSL/sched, merged after its night test)](251-sched-cpus.md) | written | `89a5435c` (TheKernel `84e3328`) |
+| 252 | [Idle CPUs stop ticking (MaK-WSL/sched, merged after its night test)](252-sched-wake-idle.md) | written | `e91405e6` (TheKernel `d3f788f`) |
 
 ## How to run what the entries describe
 

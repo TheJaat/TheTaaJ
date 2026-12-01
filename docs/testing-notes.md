@@ -6454,3 +6454,25 @@ make smp64-test
 | `build/smp64-20.log` | `[smp] CPU 19 awake`, and no "left asleep" |
 
 Automated: `make kernel64-test` (`smp`, `sched`, `acpi` tests), `make smp64-test`, `make test64`.
+
+---
+
+## 252 · Idle CPUs stop ticking
+
+[The entry](journal/252-sched-wake-idle.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/boot64.log` | `[selftest] idle CPUs: at most N timer interrupts each in 50 ticks (K72)`, N well under 25 |
+
+```
+make aarch64-gui-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/gui.log` | `[shell] line: "echo Welcome"`: the terminal's first row is the greeting, with nothing typed in front of it (bug 2) |
