@@ -6780,3 +6780,19 @@ Start: `make run64`.
 | `with programs pages` | `pages: cow: a written page of the file's data cost 4 KiB; every byte as written` and `pages: 82 checks, all passed` |
 
 Automated: `make bigmem64-test` (`bigobj: all passed`), `make pages64-test`, `make test64`.
+
+---
+
+## 273 · The shared zero page, and a TLB that survives a switch
+
+[The entry](journal/273-memory-5.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[selftest] spaces: every TLB tag given back; N switches kept what the TLB held, M forgot it` - with ` (no PCIDs on this CPU: every switch forgets)` on QEMU's own CPU |
+| (the boot, `make run64 TAAJ_CPU=max`) | `[memory] PCIDs on: a switch between programs keeps what the TLB remembers of each` |
+| `with programs pages` | `pages: 91 checks, all passed` |
+
+Automated: `make pages64-test`, `TAAJ_CPU=max make smp64-test`, `make test64`.
