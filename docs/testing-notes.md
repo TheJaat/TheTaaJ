@@ -6686,3 +6686,17 @@ make aarch64-gui-test gui64-test
 |---|---|
 | `cargo test` | `a_new_reader_sees_keys_typed_before_it_asked_after_its_own_text` passes |
 | `build/aarch64/gui.log`, `build/gui64.log` | `[shell] line: "echo Welcome"`, never with letters of `counter` in front |
+
+---
+
+## 267 · ab64-test and uefi-menu64-test under load: a boot's time counted from QEMU's start
+
+[The entry](journal/267-ab-test-slots.md)
+
+```
+make ab64-test uefi-menu64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `ab64-test passed` | also during a full `make test64`; each `build/ab64.log.*.text` is from this run (its time) |
