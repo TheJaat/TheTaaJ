@@ -61,7 +61,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
 | `arch` K161/K162 (page size, page-table shape) | `memory`'s K90/K91 merged (both change `paging.rs`) | `memory` |
 | `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
-| `network` K156 NTP | K30 DHCP, K33 UDP (its own) | - |
+| `network` K156 NTP | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`) |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), J76 owners | `taajfs` |
 | ~~`ci` K141 `top`~~ | ~~K21 CPU time per process~~ | `sched` - done (entry 114); K141 done (entry 167) |
@@ -115,9 +115,6 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 
 | Item | Wave | Note |
 |---|---|---|
-| K53 | 1 | The network benchmark: first |
-| K30 | 1 | DHCP |
-| K31 | 2 | DNS |
 | K32 | 2 | Link state |
 | K34 | 2 | IP fragments, ICMP errors |
 | K29 | 2 | A random initial sequence number |
