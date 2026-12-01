@@ -269,6 +269,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 259 | [The BIOS loader built with clang (MaK-WSL/sched, merged after its night test)](259-boot-secure.md) | written | `5e0be5d4` |
 | 260 | [The device manager's table, USB hubs, and two of the fuzzer's finds (MaK-WSL/sched, merged after its night test)](260-devices-manager.md) | written | `8c359a8b` (TheKernel `88f106e`) |
 | 261 | [Devices plugged into a USB hub while the system runs (MaK-WSL/sched, merged after its night test)](261-devices-usb-hub.md) | written | `860af171` (TheKernel `1636004`) |
+| 262 | [Disks told before the power goes, and NVMe disks of 4 KiB blocks (MaK-WSL/sched, merged after its night test)](262-devices-storage.md) | written | `0ba65612` (TheKernel `a1f8000`) |
 
 ## How to run what the entries describe
 

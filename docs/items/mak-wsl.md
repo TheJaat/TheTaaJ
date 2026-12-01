@@ -14,9 +14,9 @@
 | K5 | **Intel I219 and later onboard network cards** (e1000e) | M | The common onboard card |
 | K6 | **Realtek RTL8111/8168** network card | M | The other common one |
 | K7 | **x2APIC** and APIC ids above 255 | S | Bigger real machines **Built on branch `sched-cpus` (entry 251), not merged**: x2APIC mode when needed or chosen by the firmware; MADT type 9 entries |
-| K8 | NVMe: shutdown notification (CC.SHN), more than one command at a time, 4K blocks | M | **Shutdown notification and 4K blocks on branch `devices-storage` (journal entry NNN), not merged**. Left: several commands at once (with K10) |
-| K9 | AHCI: NCQ, more than one disk, 4Kn disks | M | STANDBY IMMEDIATE before power-off on branch `devices-storage` (entry NNN); NCQ, more disks, 4Kn not built (why there) |
-| K10 | Only one disk request in flight → a queue per disk | M | Speed on real disks Not built overnight: a protocol change for the user to agree (entry NNN) |
+| K8 | NVMe: shutdown notification (CC.SHN), more than one command at a time, 4K blocks | M | **Shutdown notification and 4K blocks on branch `devices-storage` (journal entry 262), not merged**. Left: several commands at once (with K10) |
+| K9 | AHCI: NCQ, more than one disk, 4Kn disks | M | STANDBY IMMEDIATE before power-off on branch `devices-storage` (entry 262); NCQ, more disks, 4Kn not built (why there) |
+| K10 | Only one disk request in flight → a queue per disk | M | Speed on real disks Not built overnight: a protocol change for the user to agree (entry 262) |
 | K11 | GPT partitions, and finding the TaajFS partition on a real disk | S | **Done (entry 236)**, in QEMU: `fs` and tfstool find TaajFS in a GPT partition of its own type GUID (both CRCs checked, the copy used if the primary is damaged); `tfstool gpt` makes such disks; `gpt64-test` on both CPUs; held to sgdisk and sfdisk (`make tfscheck`). On the real PC's own disk (and a disk of 4096-byte sectors) with K3 |
 | K12 | Install TheTaaJ onto the internal disk (an installer program) | M | After K11. **`install --erase-target` on branch `boot-install` (journal entry 257), not merged**: the second disk made a GPT disk with an EFI system partition (loader, kernel) and TaajFS (every file), booted alone under UEFI. Left: choosing among several disks, BIOS boot of it, a real PC |
 

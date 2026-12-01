@@ -1,6 +1,6 @@
 # Disks told before the power goes, and NVMe disks of 4 KiB blocks
 
-*Journal entry #NNN · a step, MaK-WSL/devices' K8 (NVMe: the shutdown notification and 4K blocks; not more than one command at a time). K9 and K10, planned for the same branch, are not built: see the end. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #262 · a step, MaK-WSL/devices' K8 (NVMe: the shutdown notification and 4K blocks; not more than one command at a time). K9 and K10, planned for the same branch, are not built: see the end. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 
