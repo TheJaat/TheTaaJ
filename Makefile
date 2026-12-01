@@ -482,7 +482,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^there is a . with no command on one side of it;^cd is one of the shell.s own commands;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^echo is one of the shell.s own commands: it cannot run in the background;^a & can only end the line;^x & y\s*$$
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look dev proc disk.look;^keys display init system files files.look tmp tmp.look dev proc disk.look nic net windows trace trace.symbols install.disk\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look dev proc disk.look;^keys display init system files files.look tmp tmp.look dev proc disk.look nic net windows trace trace.symbols install.disk boot.disk\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look dev proc;\[registry\] shell gave write: files tmp dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc;^given: it may ask for: files tmp dev proc\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
@@ -566,8 +566,9 @@ endef
 # The desktop's programs (K126: notify), on a line of their own: the
 # list above is shared with the libc lane's tools (J47, J48).
 DISK_PROGRAMS += notify calc settings view fileman
-# The installer (K12), on a line of its own too.
-DISK_PROGRAMS += install
+# The installer (K12), on a line of its own too, and the kernels' A and
+# B (K132).
+DISK_PROGRAMS += install kernels
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -973,6 +974,21 @@ endif
 	$(call put-boot,$(INSTALL64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/install-test.sh $(ISO64_IMG) $(INSTALL64_LOG).disk $(INSTALL64_LOG)
 	@echo "install64-test passed"
+
+# Two kernels, A and B (K132), and a recovery start (K133): a disk laid
+# out as `install` makes one, booted by itself four times - B tried and
+# marked good, a new A put there by `kernels try`, A broken and given up
+# on after one try, a recovery start (scripts/ab-test.sh).
+AB64_LOG = $(BUILD_DIR)/ab64.log
+ab64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the A/B kernels are the UEFI loader's, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(AB64_LOG).disk,4096)
+	$(call put-boot,$(AB64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) \
+	    $(KERNEL64_DIR)/scripts/ab-test.sh $(AB64_LOG).disk $(AB64_LOG)
+	@echo "ab64-test passed"
 
 # Each disk driver killed in the middle of its I/O (K82, Era 15's
 # measure): four PCs at once - virtio, SATA, NVMe and USB disks - each
@@ -2763,6 +2779,7 @@ TEST64_PARTS = \
 	ahci64-test \
 	nvme64-test \
 	install64-test \
+	ab64-test \
 	kill64-test \
 	power64-test \
 	log64-test \

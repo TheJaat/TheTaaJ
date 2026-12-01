@@ -164,6 +164,9 @@ const VIEW_PROGRAMS: &[&str] = &["view"];
 /// /tmp, /dev or /proc mounted, so that only the files on the disk are
 /// copied.
 const INSTALL_PROGRAMS: &[&str] = &["install"];
+/// The system disk's kernels (K132): the disk, for its EFI system
+/// partition only, and the files, to read a new kernel from.
+const KERNEL_PROGRAMS: &[&str] = &["kernels"];
 /// The shell's own commands - the words `run_words` knows, and must be
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
@@ -1814,6 +1817,7 @@ impl Shell {
             Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual if on_disk(VIEW_PROGRAMS) => &[("windows", "windows"), ("files", "files.look"), ("tmp", "tmp.look")],
             Grant::Usual if on_disk(INSTALL_PROGRAMS) => &[("install.disk", "install.disk"), ("files", "files.look")],
+            Grant::Usual if on_disk(KERNEL_PROGRAMS) => &[("boot.disk", "boot.disk"), ("files", "files.look")],
             Grant::Usual => &[],
         };
         // The registry makes a channel on which only those names exist,

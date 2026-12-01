@@ -10,6 +10,7 @@
 //!          \EFI\BOOT\BOOTX64.EFI   the loader (the path firmware starts)
 //!          \kernel\kernel.elf      the kernel, which the loader reads
 //!          \kernel\menu.cfg        the boot menu, if /boot has one
+//!          \kernel\boot.state      which kernel boots: A, good (K132)
 //!     2  TaajFS, the rest: every file of the running system
 //! ```
 //!
@@ -142,6 +143,12 @@ fn install(files: &Files, disk: Disk, layout: &Layout, boot: &[(Vec<u8>, &str)])
     for (data, to) in boot {
         volume.write(to, 0, data).map_err(|e| alloc::format!("the EFI partition's {to}: {e}"))?;
     }
+    // Kernel A, good, nothing being tried (K132): `kernels try` adds a B.
+    // 32 bytes, the size the loader rewrites in place (its ab.h).
+    let mut state = [b' '; 32];
+    state[..19].copy_from_slice(b"good=a try=- left=0");
+    state[31] = b'\n';
+    volume.write("kernel/boot.state", 0, &state).map_err(|e| alloc::format!("the EFI partition's kernel/boot.state: {e}"))?;
     let mut region = volume.into_device();
     fat::Sectors::flush(&mut region).map_err(|e| alloc::format!("the EFI partition: {e}"))?;
     let names: Vec<&str> = boot.iter().map(|(_, to)| *to).collect();
