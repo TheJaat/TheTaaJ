@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""tools/ready-check.py [--full] - is this branch ready for its night test?
+
+The checks that merge-item.py, or the full make test64, would otherwise
+make only at the end: on 2026-12-01 four full runs (about 95 minutes)
+were lost to them, each found after its 25-minute test (entry NNN):
+  - the journal entry: exactly one docs/journal/NNN-*.md, with its
+    "## Bugs" and "## Testing note" (tools/testing-notes.py stops on an
+    entry without the note, and merge-item.py with it - desktop-rest);
+  - tools/lanes-check.py, which merge-item.py runs before merging;
+  - every Cargo.lock in step with its Cargo.toml: a build that has to
+    write one leaves the tree changed, and merge-item.py merges nothing
+    (devices-audio: a new dependency of `devices`, libc/Cargo.lock);
+  - with --full, make unsafe-check: an `unsafe` block without its
+    `// SAFETY:` comment (devices-audio's driver). It builds with
+    clippy - minutes, not seconds - so run it under the test64 lock:
+        flock /tmp/taaj-test64.lock python3 tools/ready-check.py --full
+
+The rest take about a second. Run it before pushing a branch for its
+night test; the night runner runs it too, before make test64, and a
+branch that is not ready waits for its fix without the 25 minutes.
+Prints each problem; exit status 1 if there is any.
+"""
+import glob
+import os
+import subprocess
+import sys
+
+ROOT = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                      check=True).stdout.strip()
+FULL = "--full" in sys.argv[1:]
+MARK = "NN" + "N"  # written so, or the numbering at merge would rename this word too
+problems = []
+
+
+def entry():
+    entries = sorted(glob.glob(os.path.join(ROOT, "docs/journal", MARK + "-*.md")))
+    if len(entries) != 1:
+        names = ", ".join(os.path.basename(e) for e in entries) or "none"
+        problems.append(f"journal: want exactly one docs/journal/{MARK}-*.md, found {names}")
+        return
+    text = open(entries[0]).read()
+    name = os.path.relpath(entries[0], ROOT)
+    # What testing-notes.py takes: the text after this exact line.
+    if "\n## Testing note\n" not in text:
+        problems.append(f"journal: {name} has no '## Testing note' section (testing-notes.py and merge-item.py need it)")
+    if "\n## Bugs" not in text:
+        problems.append(f"journal: {name} has no '## Bugs' section (every bug found, with evidence, cause, fix and proof)")
+
+
+def lanes():
+    done = subprocess.run(["python3", "tools/lanes-check.py"], cwd=ROOT, capture_output=True, text=True)
+    if done.returncode != 0:
+        said = (done.stdout + done.stderr).strip().splitlines()
+        problems.append("lanes-check: " + " / ".join(said[-3:]))
+
+
+def locks():
+    files = subprocess.run(["git", "ls-files", "--recurse-submodules", "*Cargo.lock"], cwd=ROOT,
+                           capture_output=True, text=True, check=True).stdout.split()
+    for lock in files:
+        crate = os.path.join(ROOT, os.path.dirname(lock))
+        if not os.path.exists(os.path.join(crate, "Cargo.toml")):
+            continue
+        # --locked: an error instead of writing the file; --offline: every
+        # dependency is a path in the tree, nothing is fetched.
+        done = subprocess.run(["cargo", "metadata", "--format-version", "1", "--locked", "--offline"],
+                              cwd=crate, capture_output=True, text=True)
+        if done.returncode != 0:
+            said = [l for l in done.stderr.splitlines() if l.startswith("error")][:1]
+            problems.append(f"Cargo.lock: {lock} is not in step with its Cargo.toml - run "
+                            f"`cargo metadata --offline >/dev/null` in {os.path.dirname(lock)} and commit it"
+                            + (f" ({said[0][:120]})" if said else ""))
+
+
+def unsafe():
+    done = subprocess.run(["make", "--no-print-directory", "unsafe-check"], cwd=ROOT, capture_output=True, text=True)
+    if done.returncode != 0:
+        said = [l for l in (done.stdout + done.stderr).splitlines() if l.strip()]
+        problems.append("unsafe-check: " + " / ".join(said[-6:]))
+
+
+entry()
+lanes()
+locks()
+if FULL:
+    unsafe()
+for problem in problems:
+    print(f"ready-check: {problem}")
+if problems:
+    sys.exit(1)
+print(f"ready-check: ready{' (with unsafe-check)' if FULL else ' (without unsafe-check: --full)'}")
