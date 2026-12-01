@@ -790,9 +790,13 @@ ifeq ($(HAVE_CC),yes)
 	@ld.lld $(TAAJ_LDFLAGS) $(addprefix $(C_BIN)/pdpmake/,$(addsuffix .o,$(PDPMAKE_PARTS))) $(LIBC_A) -o $(C_BIN)/make
 endif
 
+# Features for the kernel every target builds: `make
+# KERNEL64_FEATURES=separate-tables boot64-test` boots with separate
+# tables for programs (K94) on a CPU that does not need them.
+KERNEL64_FEATURES ?=
 kernel64: user64
 	@echo "Building the 64-bit kernel..."
-	cd $(KERNEL64_DIR) && cargo build --release
+	cd $(KERNEL64_DIR) && cargo build --release $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES))
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL64_DIR)/target/x86_64-unknown-none/release/kernel64
 
 uefi-loader:
