@@ -325,6 +325,47 @@ fn start(launcher: Handle, name: &str, grants: &[&Grant], argument: u64) -> Resu
     })
 }
 
+/// Starts `kernels good a|b` (K132), once: its arguments on a channel of
+/// their own, as the shell gives a program its command line, and its
+/// namespace - the system disk, "boot.disk", only.
+fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
+    let Ok((arguments_tx, arguments_rx)) = taaj::channel_create() else { return };
+    let _ = taaj::send(arguments_tx, &[b'g', b'o', b'o', b'd', 0, slot, 0], &[]);
+    let _ = taaj::close(arguments_tx);
+    let grants = [Grant { handle: arguments_rx, rights: RECEIVE }, Grant { handle: names, rights: SEND }];
+    let flags = abi::startup::ARGUMENTS | abi::startup::SERVICES;
+    if let Err(error) = start(launcher, "kernels", &grants.iter().collect::<alloc::vec::Vec<_>>(), flags) {
+        println!("[init] could not start kernels to mark this kernel good: {error:?}");
+    }
+    let _ = taaj::close(arguments_rx);
+}
+
+/// Starts a driver for the second disk (K12): the same program as the
+/// system disk's kind would have, with its own device, DMA memory and
+/// request channel. Its description is sent first, as for the system's.
+fn start_target(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+    let (Ok((info_tx, info_rx)), Ok((look_in, look_out))) = (taaj::channel_create(), taaj::channel_create()) else { return };
+    let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+    let grants = [
+        Grant { handle: device, rights: 0 },
+        Grant { handle: dma, rights: READ | WRITE },
+        Grant { handle: info_rx, rights: RECEIVE },
+        Grant { handle: requests, rights: RECEIVE },
+        Grant { handle: look_in, rights: RECEIVE },
+    ];
+    if start(launcher, name, &grants.iter().collect::<alloc::vec::Vec<_>>(), 0).is_err() {
+        println!("[init] the second disk's driver ({name}) would not start");
+    } else {
+        println!("[init] the second disk ({name}, {:02x}:{:02x}.{}): for the installer, as \"install.disk\"", info.bus, info.device, info.function);
+    }
+    // The driver has its copies. `look_out` stays open, so that the
+    // driver's read-only channel is not closed under it.
+    for handle in [info_tx, info_rx, requests, look_in] {
+        let _ = taaj::close(handle);
+    }
+    let _ = look_out;
+}
+
 /// Starts the GPU's driver (K123) on its device, and waits for the
 /// screen it makes: its description, its memory, and the channel the
 /// display's flushes go to. None if it made none - then there is no
@@ -414,6 +455,9 @@ fn main() -> i64 {
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // A second disk (K12): its driver's name, its description and
+    // handles. Its driver is started once, for the installer.
+    let mut target_disk: Option<(&str, PciDeviceInfo, [Handle; 3])> = None;
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
@@ -423,8 +467,14 @@ fn main() -> i64 {
     // How many devices of each kind have a driver so far: the first of
     // each, as the device manager's table says (K76).
     let mut taken = devices::Taken::new();
+    // The command line the loader gave the kernel (K132, K133): "recovery"
+    // starts the system without what it can do without; "slot=a" or
+    // "slot=b" names the kernel running, for `kernels` to mark it good.
+    let mut command_line = [0u8; abi::COMMAND_LINE_MAX];
+    let mut command_line_len = 0;
     loop {
-        let mut message = [0u8; 64];
+        // Room for the longest message: "cmdline" and a command line.
+        let mut message = [0u8; 8 + abi::COMMAND_LINE_MAX];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let Ok((n, count)) = taaj::receive(devices, &mut message, &mut handles) else { break };
         let message = &message[..n];
@@ -432,6 +482,10 @@ fn main() -> i64 {
         if let (Some(rest), 1) = (message.strip_prefix(b"framebuffer"), count) {
             framebuffer = FramebufferInfo::from_bytes(rest);
             fb_memory = handles[0];
+            used = true;
+        } else if let (Some(line), 0) = (message.strip_prefix(b"cmdline"), count) {
+            command_line_len = line.len().min(command_line.len());
+            command_line[..command_line_len].copy_from_slice(&line[..command_line_len]);
             used = true;
         } else if let Some(mut info) = message.strip_prefix(b"pci").and_then(PciDeviceInfo::from_bytes) {
             // Every PCI function comes here (K75), with its device handle:
@@ -445,20 +499,24 @@ fn main() -> i64 {
                 subclass: info.subclass,
                 interface: info.interface,
             };
-            let driver = devices::for_pci(&pci).filter(|driver| taken.take(driver.kind).is_some()).map(|driver| (driver.name, driver.kind));
+            // Its number among those of its kind: a second disk is the
+            // installer's target (K12).
+            let driver = devices::for_pci(&pci).and_then(|driver| taken.take(driver.kind).map(|number| (driver.name, driver.kind, number)));
             match (driver, count) {
-                (Some((name, kind)), 1) => match device_dma(handles[0], name) {
+                (Some((name, kind, number)), 1) => match device_dma(handles[0], name) {
                     Some((dma, physical, size)) => {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
-                        match kind {
-                            devices::Kind::Disk => disk = Some((Device::Pci(info), kept, 2)),
-                            devices::Kind::Card => card = Some((Device::Pci(info), kept, 2)),
-                            devices::Kind::Usb => usb_controller = Some((info, kept, 2)),
-                            devices::Kind::Gpu => gpu_device = Some((info, kept, 2)),
+                        match (kind, number) {
+                            (devices::Kind::Disk, 0) => disk = Some((Device::Pci(info), kept, 2)),
+                            // A second disk: the installer's (K12).
+                            (devices::Kind::Disk, _) => target_disk = Some((name, info, kept)),
+                            (devices::Kind::Card, _) => card = Some((Device::Pci(info), kept, 2)),
+                            (devices::Kind::Usb, _) => usb_controller = Some((info, kept, 2)),
+                            (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
                             // Inputs arrive in memory (AArch64), not on PCI.
-                            devices::Kind::Input => {}
+                            (devices::Kind::Input, _) => {}
                         }
                         used = true;
                     }
@@ -467,7 +525,7 @@ fn main() -> i64 {
                         println!("[init] no DMA memory for {name}'s device {:04x}:{:04x}", info.vendor_id, info.device_id)
                     }
                 },
-                (Some((_, kind)), _) => taken.give_back(kind),
+                (Some((_, kind, _)), _) => taken.give_back(kind),
                 _ => {}
             }
         } else if (message, count) == (&b"log"[..], 1) {
@@ -490,7 +548,15 @@ fn main() -> i64 {
             // legacy (version 1) or modern (2, K81) - the first of each
             // (up to INPUTS_MAX inputs).
             let found = devices::for_mmio(info.device, info.version);
-            let slot = found.and_then(|driver| taken.take(driver.kind));
+            let mut slot = found.and_then(|driver| taken.take(driver.kind));
+            // A second disk is driven on PCI only, for the installer
+            // (K12): not here, where it would replace the system's.
+            if let (Some(driver), Some(number)) = (found, slot) {
+                if driver.kind == devices::Kind::Disk && number > 0 {
+                    taken.give_back(driver.kind);
+                    slot = None;
+                }
+            }
             let driver = found.filter(|_| slot.is_some());
             match (driver, count) {
                 (Some(driver), 1) => match device_dma(handles[0], driver.name) {
@@ -526,6 +592,17 @@ fn main() -> i64 {
         }
     }
     let _ = taaj::close(devices);
+    // The command line's words (K132, K133).
+    let line = core::str::from_utf8(&command_line[..command_line_len]).unwrap_or("");
+    let recovery = line.split(' ').any(|word| word == "recovery");
+    let boot_slot = line.split(' ').find_map(|word| match word {
+        "slot=a" => Some(b'a'),
+        "slot=b" => Some(b'b'),
+        _ => None,
+    });
+    if recovery {
+        println!("[init] a recovery start: no network, and the kernel is not marked good");
+    }
     // A virtio GPU, where the firmware gave no screen (K123): its driver
     // makes one, and gives it here as the kernel would have.
     let mut gpu_flushes = 0;
@@ -534,6 +611,18 @@ fn main() -> i64 {
             framebuffer = Some(fb);
             fb_memory = memory;
             gpu_flushes = flushes;
+        }
+    }
+    // The second disk's driver (K12), started once and not watched: only
+    // the installer uses it, by the name "install.disk", and nothing on
+    // it is the system's. Its read-only channel is kept here, unused (a
+    // driver serves both). No second disk: the channel is closed, and the
+    // installer is told at once.
+    let Ok((target_in, target_out)) = taaj::channel_create() else { return 2 };
+    match target_disk {
+        Some((name, info, [device, dma, _])) => start_target(launcher, name, &info, device, dma, target_in),
+        None => {
+            let _ = taaj::close(target_in);
         }
     }
     // The terminal: a serial port - keyboard and screen in one, driven
@@ -659,6 +748,8 @@ fn main() -> i64 {
     // over the same queues, and clients keep the channel they have.
     let Ok((admin_tx, admin_rx)) = taaj::channel_create() else { return 2 };
     let Ok((shell_names_tx, shell_names_rx)) = taaj::channel_create() else { return 2 };
+    // kernels' (K132), when init starts it to mark this kernel good.
+    let Ok((kernels_names_tx, kernels_names_rx)) = taaj::channel_create() else { return 2 };
     let Ok((fs_names_tx, fs_names_rx)) = taaj::channel_create() else { return 2 };
 
     // Everything a service may be given, and the rights it gets.
@@ -737,6 +828,7 @@ fn main() -> i64 {
         Grant { handle: wm_reports_rx, rights: RECEIVE },     // 63: reports, for the window manager
         Grant { handle: wm_decisions_tx, rights: SEND },      // 64: decisions, from the window manager
         Grant { handle: wm_decisions_rx, rights: RECEIVE },   // 65: decisions, for the display
+        Grant { handle: target_out, rights: SEND },           // 66: requests, to the second disk's driver (K12)
     ];
     // Only the shell's screen and the files (the disk's, /tmp's, /dev's
     // and /proc's) can be copied and passed on.
@@ -782,7 +874,7 @@ fn main() -> i64 {
     // services: a name, and which grant it means - the handle, and the
     // rights a client's copy gets. (The shell's old startup handles,
     // now asked for by name; and the disk, for fs.)
-    let registered: [(&str, usize); 17] = [
+    let registered: [(&str, usize); 19] = [
         // The keys come from the drivers straight to the shell where the
         // terminal is a serial port; from the window server where it is
         // a window.
@@ -803,16 +895,21 @@ fn main() -> i64 {
         ("windows", 43),
         ("trace", 58),
         ("trace.symbols", 59),
+        ("install.disk", 66),
+        // The system disk once more, for `kernels` (K132): the EFI system
+        // partition, beside fs's TaajFS. Only `kernels` is given it.
+        ("boot.disk", 16),
     ];
     // And the namespaces: whose, the receiving end of its channel, and
     // the names that exist on it. This table is the system's policy,
     // in one place: who may reach what.
-    let namespaces: [(&str, Handle, &[&str]); 3] = [
+    let namespaces: [(&str, Handle, &[&str]); 4] = [
         // (The shell has the network card itself only for the program
         // that tests its driver. Everything else uses "net".)
-        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols"]),
+        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols", "install.disk", "boot.disk"]),
         ("fs", fs_names_rx, &["disk"]),
         ("net", net_names_rx, &["nic"]),
+        ("kernels", kernels_names_rx, &["boot.disk"]),
     ];
     // Sends one message to the registry, with a copy of `handle` that
     // carries `rights` and can be copied and passed on from there. The
@@ -914,7 +1011,8 @@ fn main() -> i64 {
             process: 0,
             restarts: [0; MAX_RESTARTS],
             restart_count: 0,
-            given_up: card.is_none(),
+            // Not in a recovery start (K133): the least that works.
+            given_up: card.is_none() || recovery,
             watch: nic_watch,
         },
         Service {
@@ -923,7 +1021,8 @@ fn main() -> i64 {
             process: 0,
             restarts: [0; MAX_RESTARTS],
             restart_count: 0,
-            given_up: card.is_none(),
+            // Not in a recovery start (K133): the least that works.
+            given_up: card.is_none() || recovery,
             watch: net_watch,
         },
         Service { name: "shell", grants: &[26], process: 0, restarts: [0; MAX_RESTARTS], restart_count: 0, given_up: false, watch: None },
@@ -1143,6 +1242,12 @@ fn main() -> i64 {
         let _ = write!(line, " {}", service.name);
     }
     println!("{}; supervising", core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
+    // Everything has started: this kernel came up (K132). If the loader
+    // said which it is, `kernels` marks it good - the one being tried
+    // becomes the one booted from now on. Not in a recovery start.
+    if let (Some(slot), false) = (boot_slot, recovery) {
+        start_kernels(launcher, slot, kernels_names_tx);
+    }
 
     loop {
         // Watch every service still running, and the request channel.

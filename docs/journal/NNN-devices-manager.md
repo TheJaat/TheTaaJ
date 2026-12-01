@@ -31,6 +31,8 @@ K76 is the `devices` lane's one first-wave item: a device manager, a table of dr
 - `devicetree::gic_interrupt` added 16 or 32 to the tree's number unchecked: `interrupts = <0 0xffffffff 4>` wrapped round to interrupt 31 in the kernel's build.
 - The GIC numbers interrupts below 1020, so a private one must be under 16 and a shared one under 988. Anything else is None: the device gets no interrupt (a timer slot stays empty, a virtio device polls, the serial port has none). A host test; the old code's overflow panics in the host build.
 
+**Merged with main on 2026-12-01** (the night test): `boot-install` (entry 257) had added a second disk to init's old table, for the installer (K12), while this branch replaced that table with the `devices` crate. The two now meet in the crate: `Kind::Disk` drives two, and `Taken::take` gives each its number among its kind. Number 0 is the system's disk (fs's), number 1 the installer's target (`install.disk`). On AArch64's virtio-mmio a second disk is given back at once: it has no target there, and would have replaced the system's disk.
+
 ## Bugs
 
 **1. K197** - above, 3: evidence the fuzzer's input; cause the unchecked length; fix and proof the test.
