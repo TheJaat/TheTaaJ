@@ -6492,3 +6492,17 @@ make thread64-test
 | `build/thread64.log` | `threads: N checks, all passed`, among them "500 broadcasts to 8 waiters" and the J59 checks |
 
 Automated: `make thread64-test` (x86 and AArch64 `threads.c`), `make test64`.
+
+---
+
+## 254 · Budgets, classes and fair shares, tested before they schedule anything
+
+[The entry](journal/254-sched-contexts.md)
+
+```
+cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu policy
+```
+
+| Look for | You should see |
+|---|---|
+| the test output | 6 tests, all ok |
