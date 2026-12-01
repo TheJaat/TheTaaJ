@@ -6884,3 +6884,22 @@ Start: `make run64`.
 | `cnet resolve localhost` | `cnet: localhost is 127.0.0.1, port 80` |
 
 Automated: `make tcp64-test` (DHCP and getaddrinfo), `make netbench64-test` (the numbers), `make test64`.
+
+---
+
+## 280 · Random first numbers, IP fragments and ICMP errors, and who may listen where
+
+[The entry](journal/280-net-3.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `udpsend 10.0.2.2 9 hello` | `udpsend: 10.0.2.2:9: nothing is listening on that port there` |
+| `cnet serve 80 1` | `cnet: port 80: this program was not given that (the files, or a port below 1024)` |
+| `netfilter drop 10.0.2.2 icmp` | `netfilter: 1 rules` |
+| `ping 10.0.2.2 1` | `no answer from 10.0.2.2: seq=1` |
+| `netfilter clear`, then `ping 10.0.2.2 1` | the ping answered |
+| `netinfo` | `pieces` and `filtered` lines |
+
+Automated: `make ip64-test`, `make tcp64-test`, `make test64`.
