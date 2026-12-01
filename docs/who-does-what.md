@@ -125,8 +125,7 @@ Each machine has its own table and changes only its own, so two machines never e
 
 | Step | Branch |
 |---|---|
-| MaK-WSL/sched: K194, wake-ups without the directory lock, on `k194-wake-lockless`; then K195, K192 | `k194-wake-lockless` |
-| MaK-WSL/devices and boot (built on MaK-WSL/sched's session, 2026-11-30, not merged): K12, the installer, and K134, the kernel on the EFI system partition. Replaces `devices-install` | `boot-install` |
+| MaK-WSL/sched (overnight, the user's order of 2026-11-30: the four lanes built in branches, nothing merged): `sched-under-load` (the five under-load items), then `devices-manager`, `sched-cpus`, ... | `sched-under-load` |
 | MaK-WSL/desktop: K117, text for every language, merged (entry 243; the day's list, groups A-E: entries 227-229, 231, 235); next not chosen | |
 
 ### Now: TheJat-WSL
