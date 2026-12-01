@@ -170,6 +170,16 @@ impl UdpSocket {
         self.channel
     }
 
+    /// Whether a datagram waits: a receive would not wait (K49).
+    pub fn readable(&self) -> bool {
+        matches!(crate::poll(&[self.channel]), Ok(Some(_)))
+    }
+
+    /// Whether a send would not find the service's queue full (K49).
+    pub fn writable(&self) -> bool {
+        crate::wait_writable(self.channel, Some(0)).unwrap_or(true)
+    }
+
     /// Sends `data` to `port` on `to`. No answer comes, and none means
     /// nothing: a datagram may be lost anywhere on the way. An error
     /// is only what was noticed here - too much data (InvalidArgument),
@@ -224,6 +234,17 @@ impl TcpListener {
     /// (which is what asks for one).
     pub fn channel(&self) -> Handle {
         self.channel
+    }
+
+    /// Whether a connection waits to be taken (K49): asks the service
+    /// for one if that has not been asked yet, and looks whether it has
+    /// come.
+    pub fn acceptable(&mut self) -> Result<bool, NetError> {
+        if !self.asked {
+            crate::send(self.channel, &[net::LISTENER_ACCEPT], &[]).map_err(NetError::Unreachable)?;
+            self.asked = true;
+        }
+        Ok(matches!(crate::poll(&[self.channel]), Ok(Some(_))))
     }
 
     /// The next connection made to the port. None if none has been by
@@ -306,7 +327,6 @@ impl TcpStream {
     /// is the end: the other side has no more to send. None if nothing
     /// has come by tick `deadline`.
     pub fn read_until(&mut self, out: &mut [u8], deadline: u64) -> Result<Option<usize>, NetError> {
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
         loop {
             if self.start < self.end {
                 let count = out.len().min(self.end - self.start);
@@ -320,8 +340,20 @@ impl TcpStream {
             if let Some(status) = self.failed {
                 return Err(NetError::Refused(status));
             }
-            match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
-                Ok((length, _)) => match &message[..length] {
+            if !self.take(deadline)? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// One message from the service, if one comes by tick `deadline`:
+    /// its bytes held, or the end or the failure noted. False if none
+    /// came.
+    fn take(&mut self, deadline: u64) -> Result<bool, NetError> {
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
+            Ok((length, _)) => {
+                match &message[..length] {
                     [net::STREAM_DATA, data @ ..] => {
                         self.held[..data.len()].copy_from_slice(data);
                         (self.start, self.end) = (0, data.len());
@@ -329,12 +361,50 @@ impl TcpStream {
                     [net::STREAM_END] => self.ended = true,
                     [net::STREAM_FAILED, status] => self.failed = Some(*status),
                     _ => {}
-                },
-                Err(Error::TimedOut) => return Ok(None),
-                // Closed without a word: the service itself is gone.
+                }
+                Ok(true)
+            }
+            Err(Error::TimedOut) => Ok(false),
+            // Closed without a word: the service itself is gone.
+            Err(error) => Err(NetError::Unreachable(error)),
+        }
+    }
+
+    /// Whether a read would not wait (K49): bytes held or come, the end,
+    /// or a failure to report. Takes in a message that has come.
+    pub fn readable(&mut self) -> bool {
+        while self.start >= self.end && !self.ended && self.failed.is_none() {
+            match self.take(0) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(_) => return true,
+            }
+        }
+        true
+    }
+
+    /// Whether a write of one message would not wait (K49).
+    pub fn writable(&self) -> bool {
+        crate::wait_writable(self.channel, Some(0)).unwrap_or(true)
+    }
+
+    /// Writes what can be written without waiting (K33's non-blocking
+    /// sockets): whole messages while the service has room for them.
+    /// How many bytes; 0 if none could be.
+    pub fn try_write(&mut self, data: &[u8]) -> Result<usize, NetError> {
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        message[0] = net::STREAM_DATA;
+        let mut written = 0;
+        for piece in data.chunks(net::STREAM_DATA_MAX) {
+            message[1..1 + piece.len()].copy_from_slice(piece);
+            match crate::send(self.channel, &message[..1 + piece.len()], &[]) {
+                Ok(()) => written += piece.len(),
+                Err(Error::QueueFull) => break,
+                Err(Error::PeerClosed) => return Err(NetError::Refused(self.failed.unwrap_or(net::RESET))),
                 Err(error) => return Err(NetError::Unreachable(error)),
             }
         }
+        Ok(written)
     }
 
     /// As `read_until`, for as long as it takes. 0 is the end.
@@ -349,7 +419,10 @@ impl TcpStream {
         loop {
             match crate::send(self.channel, message, &[]) {
                 Ok(()) => return Ok(()),
-                Err(Error::QueueFull) => crate::sleep(1),
+                // Until there is room (K64), not a tick at a time.
+                Err(Error::QueueFull) => {
+                    let _ = crate::wait_writable(self.channel, None);
+                }
                 // The service closed the connection's channel: the
                 // connection is over. Why is in a message this side
                 // may not have read yet; "cut off" is true in any case.

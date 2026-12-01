@@ -10,6 +10,12 @@
  *                                    it was sent, in upper case what
  *                                    they were, and closes. After
  *                                    COUNT connections it ends.
+ *   cnet self                        this machine talking to itself
+ *                                    (K33, K49, K55): UDP and TCP to
+ *                                    127.0.0.1, non-blocking calls,
+ *                                    poll, and more sockets than the
+ *                                    service had: "cnet: self: N
+ *                                    checks, all passed"
  *
  * The same source compiles on Linux unchanged (try `cc cnet.c`): that
  * is the point of these calls. A program is given the network only by
@@ -17,6 +23,8 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -156,8 +164,141 @@ static int serve(int port, long count)
     return 0;
 }
 
+static int checks, failures;
+
+static void check(int held, const char *what)
+{
+    checks++;
+    if (!held) {
+        failures++;
+        printf("cnet: self: failed: %s (errno %d)\n", what, errno);
+    }
+}
+
+/* 127.0.0.1, at `port`. */
+static struct sockaddr_in loopback(int port)
+{
+    struct sockaddr_in at;
+    memset(&at, 0, sizeof at);
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    at.sin_port = htons(port);
+    return at;
+}
+
+#define ADDRESS(a) ((struct sockaddr *)&(a))
+
+/* Datagrams to itself (K33), and what does not wait (K33, K49). */
+static void datagrams(void)
+{
+    char buffer[64];
+    struct sockaddr_in to = loopback(9001), from;
+    socklen_t length = sizeof from;
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    check(a >= 0 && b >= 0, "two datagram sockets");
+    check(bind(a, ADDRESS(to), sizeof to) == 0, "one bound to port 9001");
+    check(sendto(b, "ping", 4, 0, ADDRESS(to), sizeof to) == 4, "sendto 127.0.0.1:9001");
+    ssize_t n = recvfrom(a, buffer, sizeof buffer, 0, ADDRESS(from), &length);
+    check(n == 4 && memcmp(buffer, "ping", 4) == 0 && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK), "recvfrom: it, from 127.0.0.1");
+    check(connect(a, ADDRESS(from), sizeof from) == 0 && send(a, "pong", 4, 0) == 4, "connect and send back");
+    n = recv(b, buffer, sizeof buffer, 0);
+    check(n == 4 && memcmp(buffer, "pong", 4) == 0, "the answer");
+    errno = 0;
+    check(recv(b, buffer, sizeof buffer, MSG_DONTWAIT) == -1 && errno == EAGAIN, "MSG_DONTWAIT with nothing: EAGAIN");
+    check(fcntl(b, F_SETFL, O_NONBLOCK) == 0 && (fcntl(b, F_GETFL) & O_NONBLOCK), "O_NONBLOCK set");
+    errno = 0;
+    check(recvfrom(b, buffer, sizeof buffer, 0, NULL, NULL) == -1 && errno == EAGAIN, "O_NONBLOCK with nothing: EAGAIN");
+    struct pollfd waiting = {b, POLLIN, 0};
+    check(poll(&waiting, 1, 0) == 0, "poll: nothing come");
+    check(send(a, "x", 1, 0) == 1, "one more");
+    check(poll(&waiting, 1, 2000) == 1 && (waiting.revents & POLLIN), "poll: a datagram come");
+    struct pollfd out = {a, POLLOUT, 0};
+    check(poll(&out, 1, 0) == 1 && (out.revents & POLLOUT), "poll: room to send");
+    close(a);
+    close(b);
+}
+
+/* A TCP connection to itself, its listener non-blocking (K33, K49). */
+static void streams(void)
+{
+    char buffer[64];
+    struct sockaddr_in at = loopback(9002);
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    check(listener >= 0 && bind(listener, ADDRESS(at), sizeof at) == 0 && listen(listener, 16) == 0, "listen on 9002");
+    errno = 0;
+    check(accept(listener, NULL, NULL) == -1 && errno == EAGAIN, "accept with nobody: EAGAIN");
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(client, ADDRESS(at), sizeof at) == 0, "connect to 127.0.0.1:9002");
+    struct pollfd come = {listener, POLLIN, 0};
+    check(poll(&come, 1, 2000) == 1 && (come.revents & POLLIN), "poll: a connection to accept");
+    int server = accept(listener, NULL, NULL);
+    check(server >= 0, "accept it");
+    check(write(client, "hello", 5) == 5, "write");
+    struct pollfd bytes = {server, POLLIN, 0};
+    check(poll(&bytes, 1, 2000) == 1 && (bytes.revents & POLLIN), "poll: bytes come");
+    check(read(server, buffer, sizeof buffer) == 5 && memcmp(buffer, "hello", 5) == 0, "read them");
+    check(fcntl(server, F_SETFL, O_NONBLOCK) == 0, "O_NONBLOCK on the connection");
+    errno = 0;
+    check(read(server, buffer, sizeof buffer) == -1 && errno == EAGAIN, "read with nothing: EAGAIN");
+    struct pollfd room = {server, POLLOUT, 0};
+    check(poll(&room, 1, 0) == 1 && (room.revents & POLLOUT), "poll: room to write");
+    close(client);
+    check(poll(&bytes, 1, 2000) == 1 && read(server, buffer, sizeof buffer) == 0, "the end, when the other side closes");
+    close(server);
+    close(listener);
+}
+
+/* More than the service had room for (K55): 10 datagram sockets and 16
+ * connections at most before. */
+static void many(void)
+{
+    enum { SOCKETS = 40, CONNECTIONS = 20 };
+    int sockets[SOCKETS], made = 0;
+    struct sockaddr_in any = loopback(0);
+    for (int n = 0; n < SOCKETS; n++) {
+        sockets[n] = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sockets[n] >= 0 && bind(sockets[n], ADDRESS(any), sizeof any) == 0)
+            made++;
+    }
+    check(made == SOCKETS, "40 datagram sockets at once");
+    for (int n = 0; n < SOCKETS; n++)
+        close(sockets[n]);
+    struct sockaddr_in at = loopback(9003);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    check(listener >= 0 && bind(listener, ADDRESS(at), sizeof at) == 0 && listen(listener, 16) == 0, "listen on 9003");
+    int clients[CONNECTIONS], servers[CONNECTIONS], connected = 0;
+    for (int n = 0; n < CONNECTIONS; n++) {
+        clients[n] = socket(AF_INET, SOCK_STREAM, 0);
+        servers[n] = -1;
+        if (connect(clients[n], ADDRESS(at), sizeof at) == 0 && (servers[n] = accept(listener, NULL, NULL)) >= 0)
+            connected++;
+    }
+    check(connected == CONNECTIONS, "20 connections at once, 40 to the service");
+    for (int n = 0; n < CONNECTIONS; n++) {
+        close(clients[n]);
+        if (servers[n] >= 0)
+            close(servers[n]);
+    }
+    close(listener);
+}
+
+static int self(void)
+{
+    datagrams();
+    streams();
+    many();
+    if (failures) {
+        printf("cnet: self: %d of %d checks failed\n", failures, checks);
+        return 1;
+    }
+    printf("cnet: self: %d checks, all passed\n", checks);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "self") == 0)
+        return self();
     if (argc >= 5 && strcmp(argv[1], "send") == 0) {
         int port = atoi(argv[3]);
         if (port <= 0 || port > 65535)

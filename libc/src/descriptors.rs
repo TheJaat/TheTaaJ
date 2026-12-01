@@ -1017,7 +1017,7 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             (F_GETFL, Open::File(file)) => file.lock().flags,
             (F_GETFL, Open::Input) => O_RDONLY,
             (F_GETFL, Open::Output | Open::Error) => O_WRONLY,
-            (F_GETFL, Open::Socket(_)) => 2, // O_RDWR
+            (F_GETFL, Open::Socket(socket)) => 2 | if socket.lock().nonblocking { O_NONBLOCK } else { 0 }, // O_RDWR
             // A pipe's ends: one way each. O_NONBLOCK is not kept for
             // them (pipes.rs: they wait), so it is never said.
             (F_GETFL, Open::PipeRead(_)) => O_RDONLY,
@@ -1026,6 +1026,12 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
                 let mut file = file.lock();
                 let changeable = O_APPEND | O_NONBLOCK;
                 file.flags = (file.flags & !changeable) | (argument as c_int & changeable);
+                0
+            }
+            // A socket's reads, writes and accepts fail with EAGAIN
+            // rather than wait (K33).
+            (F_SETFL, Open::Socket(socket)) => {
+                socket.lock().nonblocking = argument as c_int & O_NONBLOCK != 0;
                 0
             }
             (F_SETFL, _) => 0,

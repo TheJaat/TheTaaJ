@@ -783,6 +783,18 @@ pub fn object_wait_or_signal(handles: &[Handle], deadline: Option<u64>) -> Resul
     }
 }
 
+/// As `object_wait_for` (K64: each entry a handle and what to wait for),
+/// but a signal's handler ends the wait (Interrupted) instead of being
+/// waited through: for poll and select (libc, K49).
+pub fn object_wait_for_or_signal(entries: &[[Handle; 2]], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    let deadline = deadline.unwrap_or(abi::wait::FOREVER);
+    match abi::decode(syscall(call::OBJECT_WAIT_FOR, entries.as_ptr() as u64, entries.len() as u64, deadline)) {
+        Ok(index) => Ok(Some(index as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Which of `handles` is ready right now, if any - without waiting.
 pub fn poll(handles: &[Handle]) -> Result<Option<usize>, Error> {
     object_wait_until(handles, 0)
