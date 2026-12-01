@@ -404,24 +404,24 @@ fn chunk_count(eight: bool, total: u32) -> usize {
 /// bytes. One byte a block (a `Vec<bool>`) was 8 MiB for the largest
 /// volume of version 8; this is 1 MiB.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Bitmap {
-    bytes: Vec<u8>,
+pub(crate) struct Bitmap {
+    pub(crate) bytes: Vec<u8>,
     len: usize,
 }
 
 impl Bitmap {
-    fn new(len: usize) -> Bitmap {
+    pub(crate) fn new(len: usize) -> Bitmap {
         Bitmap { bytes: vec![0; len.div_ceil(8)], len }
     }
 
     /// Whether block `n` is in use; None past the end.
-    fn get(&self, n: usize) -> Option<bool> {
+    pub(crate) fn get(&self, n: usize) -> Option<bool> {
         (n < self.len).then(|| self.bytes[n / 8] & (1 << (n % 8)) != 0)
     }
 
     /// Marks block `n` used or free; whether that changed it (never past
     /// the end).
-    fn set(&mut self, n: usize, value: bool) -> bool {
+    pub(crate) fn set(&mut self, n: usize, value: bool) -> bool {
         if self.get(n) != Some(!value) {
             return false;
         }
@@ -431,7 +431,7 @@ impl Bitmap {
 
     /// The lowest free block from `from` on: whole bytes of used blocks
     /// are passed over eight at a time.
-    fn first_free(&self, from: usize) -> Option<usize> {
+    pub(crate) fn first_free(&self, from: usize) -> Option<usize> {
         let mut n = from;
         while n < self.len {
             if n % 8 == 0 {
@@ -450,13 +450,13 @@ impl Bitmap {
     }
 
     /// How many blocks are in use.
-    fn count(&self) -> u32 {
+    pub(crate) fn count(&self) -> u32 {
         self.bytes.iter().map(|b| b.count_ones()).sum()
     }
 
     /// The bits of the blocks a chunk covers (`chunk_range`: always
     /// whole bytes), into `out`: 1 if in use, 0 past the end.
-    fn bits_of(&self, (first, count): (usize, usize), out: &mut [u8]) {
+    pub(crate) fn bits_of(&self, (first, count): (usize, usize), out: &mut [u8]) {
         debug_assert!(first % 8 == 0 && count % 8 == 0);
         out.fill(0);
         let start = (first / 8).min(self.bytes.len());
@@ -466,7 +466,7 @@ impl Bitmap {
 
     /// Marks used the blocks whose bits in a chunk are 1. Err if one is
     /// past the end of the volume.
-    fn read_bits(&mut self, (first, count): (usize, usize), bits: &[u8]) -> core::result::Result<(), ()> {
+    pub(crate) fn read_bits(&mut self, (first, count): (usize, usize), bits: &[u8]) -> core::result::Result<(), ()> {
         debug_assert!(first % 8 == 0 && count % 8 == 0);
         for (i, &byte) in bits[..count / 8].iter().enumerate().filter(|(_, &b)| b != 0) {
             let at = first / 8 + i;
@@ -589,6 +589,10 @@ pub struct Volume<D: BlockDevice> {
     written: BTreeMap<u32, u32>,
     /// Whether reading a file keeps when it was read (`keep_access_times`).
     access_times: bool,
+    /// Repairing (`check::repair`): the tree committed may not be read
+    /// whole, so a commit's free map is the new tree's, walked - not the
+    /// old one's changed (`changed_blocks` would read the damage).
+    repairing: bool,
     /// The most data blocks a version-8 inode names itself, and through
     /// one level of index blocks; more take two (`depth8`). The format's
     /// numbers, but tests lower them, to reach two levels without
@@ -602,53 +606,8 @@ impl<D: BlockDevice> Volume<D> {
     ///
     /// Takes the device by value: the volume owns it from now on, so
     /// nothing else can write to the disk behind the volume's back.
-    pub fn mount(mut device: D) -> Result<Volume<D>> {
-        let mut best: Option<(u32, Superblock)> = None;
-        let mut lowest = VERSION_NEWEST;
-        let mut block = empty_block();
-
-        for slot in [SUPER_A, SUPER_B] {
-            // A slot that cannot be read is treated like an invalid one.
-            if device.read_block(slot, &mut block).is_err() {
-                continue;
-            }
-            // Version 8's 36 more bytes are checked too.
-            if !Superblock::block_is_valid(&block) {
-                continue;
-            }
-            let sb = Superblock::parse(&block);
-            lowest = lowest.min(sb.version);
-            // Strictly greater: on a tie, slot A wins, as in C.
-            let newer = match best {
-                None => true,
-                Some((_, current)) => sb.generation > current.generation,
-            };
-            if newer {
-                best = Some((slot, sb));
-            }
-        }
-
-        let (slot, sb) = best.ok_or(Error::NoSuper)?;
-        let mut volume = Volume {
-            device,
-            sb,
-            slot,
-            lowest,
-            used: Bitmap::new(0),
-            used_count: 0,
-            fresh: Vec::new(),
-            holding: false,
-            pending: None,
-            lost: None,
-            map: None,
-            stale_map: Vec::new(),
-            clock: None,
-            newest: 0,
-            written: BTreeMap::new(),
-            access_times: false,
-            #[cfg(test)]
-            depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
-        };
+    pub fn mount(device: D) -> Result<Volume<D>> {
+        let mut volume = Self::open(device, None).map_err(|(_, error)| error)?;
         // Version 7: the map on the disk, if it reads as a sound one;
         // else - or below version 7 - the walk of the whole tree.
         if volume.sb.free_map() == 0 || volume.read_free_map().is_err() {
@@ -669,12 +628,80 @@ impl<D: BlockDevice> Volume<D> {
         Ok(volume)
     }
 
+    /// The volume, its superblocks read but no free map yet: the newest
+    /// valid slot's - or, given, the slot `slot` (which must be valid:
+    /// `check::repair` takes the older tree when the newer one's root
+    /// cannot be read).
+    fn open(mut device: D, slot: Option<u32>) -> core::result::Result<Volume<D>, (D, Error)> {
+        let mut best: Option<(u32, Superblock)> = None;
+        let mut lowest = VERSION_NEWEST;
+        let mut block = empty_block();
+
+        let wanted = slot;
+        let mut chosen = None;
+        for slot in [SUPER_A, SUPER_B] {
+            // A slot that cannot be read is treated like an invalid one.
+            if device.read_block(slot, &mut block).is_err() {
+                continue;
+            }
+            // Version 8's 36 more bytes are checked too.
+            if !Superblock::block_is_valid(&block) {
+                continue;
+            }
+            let sb = Superblock::parse(&block);
+            lowest = lowest.min(sb.version);
+            // Strictly greater: on a tie, slot A wins, as in C.
+            let newer = match best {
+                None => true,
+                Some((_, current)) => sb.generation > current.generation,
+            };
+            if newer {
+                best = Some((slot, sb));
+            }
+            if wanted == Some(slot) {
+                chosen = Some((slot, sb));
+            }
+        }
+        let picked = if wanted.is_some() { chosen } else { best };
+        let Some((slot, sb)) = picked else {
+            return Err((device, Error::NoSuper));
+        };
+        let volume = Volume {
+            device,
+            sb,
+            slot,
+            lowest,
+            used: Bitmap::new(0),
+            used_count: 0,
+            fresh: Vec::new(),
+            holding: false,
+            pending: None,
+            lost: None,
+            map: None,
+            stale_map: Vec::new(),
+            clock: None,
+            newest: 0,
+            written: BTreeMap::new(),
+            access_times: false,
+            repairing: false,
+            #[cfg(test)]
+            depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
+        };
+        Ok(volume)
+    }
+
     pub fn superblock(&self) -> &Superblock {
         &self.sb
     }
 
     pub fn free_blocks(&self) -> u32 {
         self.sb.total_blocks - self.used_count
+    }
+
+    /// The device, for a test to damage what is on it behind the volume.
+    #[cfg(test)]
+    pub(crate) fn device_mut(&mut self) -> &mut D {
+        &mut self.device
     }
 
     /// Unmounts and hands the device back.
@@ -1246,6 +1273,18 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
+    /// The blocks the tree at `root` reaches, and the superblocks: a free
+    /// map walked from nothing (repairing: the map before is not
+    /// believed), and how many it marks.
+    fn walked(&mut self, root: Ptr) -> Result<(Bitmap, u32)> {
+        let saved = core::mem::replace(&mut self.used, Bitmap::new(self.sb.total_blocks as usize));
+        let saved_count = core::mem::replace(&mut self.used_count, 0);
+        let result = self.mark_used(SUPER_A).and_then(|()| self.mark_used(SUPER_B)).and_then(|()| self.mark_tree(root));
+        let walked = core::mem::replace(&mut self.used, saved);
+        let count = core::mem::replace(&mut self.used_count, saved_count);
+        result.map(|()| (walked, count))
+    }
+
     /// Blocks were passed over as damaged (`subtree_blocks`): the test
     /// build then allows the map to mark more than the tree reaches.
     fn lost_blocks(&mut self) {
@@ -1424,6 +1463,12 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(());
         }
 
+        // Repairing, below version 7: the new tree's blocks, walked.
+        if self.repairing {
+            (self.used, self.used_count) = self.walked((new_root.0, root_check))?;
+            self.fresh.clear();
+            return Ok(());
+        }
         // The old tree is unreachable now: what only it reached is free.
         // A tree that cannot be compared is rebuilt from, which also
         // says what is wrong with it.
@@ -1455,9 +1500,15 @@ impl<D: BlockDevice> Volume<D> {
     /// of the older layout, has every chunk new: the old ones cover other
     /// blocks, and are all free once it is committed.
     fn write_free_map(&mut self, new_root: Ptr) -> Result<WrittenMap> {
-        let (gone, came) = self.changed_blocks(self.committed_root(), new_root)?;
-        let mut used = self.used.clone();
-        let mut count = self.used_count;
+        // Repairing: the new tree, walked - the old one may not be read.
+        let (gone, came, mut used, mut count) = if self.repairing {
+            let (used, count) = self.walked(new_root)?;
+            (Vec::new(), Vec::new(), used, count)
+        } else {
+            let (gone, came) = self.changed_blocks(self.committed_root(), new_root)?;
+            (gone, came, self.used.clone(), self.used_count)
+        };
+        let fresh = if self.repairing { Vec::new() } else { self.fresh.clone() };
         let mut set = |used: &mut Bitmap, number: u32, value: bool| {
             if used.set(number as usize, value) {
                 if value {
@@ -1467,7 +1518,7 @@ impl<D: BlockDevice> Volume<D> {
                 }
             }
         };
-        for &number in gone.iter().chain(self.fresh.clone().iter()) {
+        for &number in gone.iter().chain(fresh.iter()) {
             set(&mut used, number, false);
         }
         for &number in &came {
@@ -2951,6 +3002,152 @@ impl<D: BlockDevice> Volume<D> {
             v.commit(root)
         })
     }
+
+    // ---- repair (E1, `check::repair`) ----------------------------------
+
+    /// The volume to repair: the slot `slot`'s superblock live, nothing
+    /// walked. The blocks in use until the first commit are those the
+    /// check found the tree reaches (`reached`), the superblocks, and
+    /// what the map on the disk marks, if it can be read - so nothing a
+    /// damaged file may still have is given out before the commit that
+    /// lets it go. Every commit then writes a map walked from its new
+    /// tree (`repairing`).
+    pub(crate) fn open_for_repair(device: D, slot: u32, reached: &Bitmap, newest: u64) -> core::result::Result<Volume<D>, (D, Error)> {
+        let mut volume = Self::open(device, Some(slot))?;
+        if volume.sb.free_map() == 0 || volume.read_free_map().is_err() {
+            volume.map = None;
+            volume.used = Bitmap::new(volume.sb.total_blocks as usize);
+        }
+        volume.stale_map = volume.named_by_map();
+        for number in [SUPER_A, SUPER_B].into_iter().chain(volume.stale_map.clone()) {
+            volume.used.set(number as usize, true);
+        }
+        for (i, &byte) in reached.bytes.iter().enumerate() {
+            if let Some(mine) = volume.used.bytes.get_mut(i) {
+                *mine |= byte;
+            }
+        }
+        volume.used_count = volume.used.count();
+        volume.newest = volume.newest.max(newest);
+        volume.repairing = true;
+        volume.hold();
+        Ok(volume)
+    }
+
+    /// The entries of the directory at `first` that can still be read: a
+    /// chain, or each bucket's, followed until a block that cannot be -
+    /// the names in it and after it are lost.
+    fn salvage_entries(&mut self, first: Ptr) -> Result<Vec<DirEntry>> {
+        let chains = self.hashed_index(first)?.unwrap_or_else(|| vec![first]);
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+        for start in chains.into_iter().filter(|c| c.0 != 0) {
+            let mut chain = Vec::new();
+            match self.follow_chain(start, &mut seen, &mut chain) {
+                Err(error) if !damage(&error) => return Err(error),
+                _ => {}
+            }
+            entries.extend(chain.into_iter().flat_map(|(_, dir)| dir.entries).filter(|e| e.inode != 0));
+        }
+        Ok(entries)
+    }
+
+    /// Writes the directory `dirs` leads to again, with what of it can be
+    /// read, without the entries named in `remove`, and with the sizes in
+    /// `sizes` - held, for `finish_repair` to commit.
+    pub(crate) fn repair_directory(&mut self, dirs: &[&str], remove: &[Vec<u8>], sizes: &[(Vec<u8>, u64)]) -> Result<()> {
+        let firsts = self.descend(dirs)?;
+        let first = firsts[dirs.len()];
+        let block = self.first_block(first)?;
+        let meta = dir_meta(&block).or(Some((Meta::new(MODE_DIR), 0)));
+        let hashed = self.index_of(first.0, &block)?.is_some();
+        let mut entries = self.salvage_entries(first)?;
+        entries.retain(|e| !remove.iter().any(|name| name.as_slice() == e.name_bytes()));
+        for entry in entries.iter_mut() {
+            if let Some((_, size)) = sizes.iter().find(|(name, _)| name.as_slice() == entry.name_bytes()) {
+                entry.size = *size;
+            }
+        }
+        let eight = self.checksumming();
+        let new = if hashed || (pack_as(&entries, eight).len() > HASH_FROM_BLOCKS && self.lowest >= VERSION_FREE_MAP) {
+            self.write_hashed(entries, HASH_BUCKETS_MIN, meta)?
+        } else {
+            self.write_chain(&entries, meta)?
+        };
+        let root = match dirs.split_last() {
+            None => new,
+            Some((leaf, above)) => {
+                let entry = self.find(above, leaf)?.ok_or(Error::NotFound)?;
+                self.rewrite_path(above, leaf, Some(DirEntry { inode: new.0, check: new.1, ..entry }))?
+            }
+        };
+        self.commit(root)
+    }
+
+    /// Commits what the repair held - or, if nothing, the tree as it is:
+    /// either way with a free map walked from the tree (the leaked blocks
+    /// free again). Returns how many blocks the map marks in use.
+    pub(crate) fn finish_repair(&mut self) -> Result<u32> {
+        if self.pending.is_none() {
+            let root = self.committed_root();
+            self.pending = Some(root);
+        }
+        self.commit_held()?;
+        self.repairing = false;
+        Ok(self.used_count)
+    }
+
+    /// Writes every block of the tree again in the newest layout (E1's
+    /// `--upgrade`): a volume raised from an older version keeps its old
+    /// blocks, unchecked, until a change writes them; this writes them
+    /// all, data blocks read once to be summed, so every pointer carries
+    /// its block's check. One commit. The data blocks themselves stay
+    /// where they are: a block of data has no layout.
+    pub fn upgrade(&mut self) -> Result<()> {
+        self.allow_checksums()?;
+        self.change(|v| {
+            let root = v.root();
+            let new = v.upgrade_directory(root, 0)?;
+            v.commit(new)
+        })
+    }
+
+    fn upgrade_directory(&mut self, first: Ptr, depth: usize) -> Result<Ptr> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
+        }
+        let block = self.first_block(first)?;
+        let meta = dir_meta(&block).or(Some((Meta::new(MODE_DIR), 0)));
+        let hashed = self.index_of(first.0, &block)?.is_some();
+        let mut entries = self.entries(first)?;
+        for entry in entries.iter_mut() {
+            let new = match entry.kind {
+                TYPE_DIR => self.upgrade_directory((entry.inode, entry.check), depth + 1)?,
+                TYPE_FILE => {
+                    let inode = self.read_inode((entry.inode, entry.check))?;
+                    let mut blocks = self.file_blocks(&inode)?;
+                    for block in blocks.iter_mut().filter(|b| b.0 != 0 && b.1 == 0) {
+                        block.1 = block_check(&self.read(block.0)?);
+                    }
+                    let meta = if inode.is_v8() { inode.meta } else { Meta { changed: inode.time, ..Meta::new(MODE_FILE) } };
+                    self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time)?
+                }
+                // A symbolic link is of version 8 already; its check is
+                // known, or summed when its entry is written.
+                _ => (entry.inode, entry.check),
+            };
+            (entry.inode, entry.check) = new;
+            if entry.check == 0 {
+                entry.check = block_check(&self.read(entry.inode)?);
+            }
+        }
+        if hashed || pack_as(&entries, true).len() > HASH_FROM_BLOCKS {
+            self.write_hashed(entries, HASH_BUCKETS_MIN, meta)
+        } else {
+            self.write_chain(&entries, meta)
+        }
+    }
+
 }
 
 // ---- tests ----------------------------------------------------------
