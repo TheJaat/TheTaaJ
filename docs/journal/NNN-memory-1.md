@@ -37,7 +37,7 @@ At the limit the call is refused with `OutOfMemory`. Threads and handles were bo
 
 ### K86: the memory-pressure signal
 
-A new call, `MEMORY_PRESSURE` (50), gives any program a handle. `OBJECT_WAIT` finds it ready while free frames are under twice the kernel's reserve, before the calls that allocate are refused (at half of it). It stays ready, as a channel with a message does, until there is room again. The timer tick on the boot CPU looks; the waiters are woken when it turns ready, not on every tick after. For Rust programs, `taaj::memory_pressure()`; for C, `__taaj_memory_low(ms)` in the libc.
+A new call, `MEMORY_PRESSURE` (52), gives any program a handle. `OBJECT_WAIT` finds it ready while free frames are under twice the kernel's reserve, before the calls that allocate are refused (at half of it). It stays ready, as a channel with a message does, until there is room again. The timer tick on the boot CPU looks; the waiters are woken when it turns ready, not on every tick after. For Rust programs, `taaj::memory_pressure()`; for C, `__taaj_memory_low(ms)` in the libc.
 
 ```
 free frames

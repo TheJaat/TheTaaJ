@@ -58,7 +58,7 @@ use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use taaj::sync::Mutex;
 
@@ -108,6 +108,11 @@ pub struct Thread {
     kernel: AtomicU64,
     /// What its start function returned, or pthread_exit was given.
     result: *mut c_void,
+    /// pthread_cancel asked it to end (J59): it does at its next
+    /// cancellation point, unless it said it may not be cancelled.
+    cancel_asked: AtomicU32,
+    /// pthread_setcancelstate: PTHREAD_CANCEL_ENABLE (0) or DISABLE.
+    cancel_state: AtomicU32,
     start: Option<Start>,
     argument: *mut c_void,
     /// Its stack, a mapping of its own; null for the main thread, whose
@@ -141,6 +146,8 @@ impl Thread {
             running: AtomicU32::new(1),
             kernel: AtomicU64::new(0),
             result: ptr::null_mut(),
+            cancel_asked: AtomicU32::new(0),
+            cancel_state: AtomicU32::new(0),
             start: None,
             argument: ptr::null_mut(),
             stack: ptr::null_mut(),
@@ -563,9 +570,19 @@ pub unsafe extern "C" fn pthread_attr_getguardsize(attr: *const Attributes, size
     0
 }
 
-/// The main thread's stack, (lowest address, size): it ends at
-/// abi::stack::TOP, and is as big as the program's PT_GNU_STACK asked
-/// (the kernel's rule, abi::stack::size).
+/// Where the main thread's stack ends: a page boundary at most a page
+/// above an address in `_start`'s frame (K25: the kernel lowers it by a
+/// random number of pages). 0 until `_start` says.
+static STACK_TOP: AtomicUsize = AtomicUsize::new(0);
+
+/// `_start`: an address in its own frame, near the stack's top.
+pub(crate) fn stack_top_near(address: usize) {
+    STACK_TOP.store((address + 4095) & !4095, Ordering::Relaxed);
+}
+
+/// The main thread's stack, (lowest address, size): it ends where
+/// `_start` found (K25; abi::stack::TOP if it did not), and is as big as
+/// the program's PT_GNU_STACK asked (the kernel's rule, abi::stack::size).
 fn main_stack() -> (usize, usize) {
     let mut headers = [0u8; 56 * 32];
     let total = taaj::program_headers(&mut headers).unwrap_or(0).min(headers.len());
@@ -576,7 +593,11 @@ fn main_stack() -> (usize, usize) {
         }
     }
     let size = abi::stack::size(wanted).unwrap_or(abi::stack::DEFAULT);
-    ((abi::stack::TOP - size) as usize, size as usize)
+    let top = match STACK_TOP.load(Ordering::Relaxed) {
+        0 => abi::stack::TOP as usize,
+        top => top,
+    };
+    (top - size as usize, size as usize)
 }
 
 /// `pthread_getattr_np(thread, attr)`: `thread`'s attributes as they
@@ -723,6 +744,7 @@ pub unsafe extern "C" fn pthread_exit(result: *mut c_void) -> ! {
 /// `thread` must be a `pthread_t` this program got from `pthread_create` (or `pthread_self`), not yet joined or detached; `result` null or writable.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_join(thread: usize, result: *mut *mut c_void) -> c_int {
+    pthread_testcancel();
     let record = thread as *mut Thread;
     if record == current() {
         return EDEADLK;
@@ -778,6 +800,86 @@ pub extern "C" fn pthread_self() -> usize {
     current() as usize
 }
 
+// ---- cancelling, and signals to a thread (J59) ------------------------
+
+/// What a cancelled thread ends with: PTHREAD_CANCELED, (void *)-1.
+pub const PTHREAD_CANCELED: *mut c_void = usize::MAX as *mut c_void;
+const CANCEL_DISABLE: c_int = 1;
+
+/// pthread_cancel: asks `thread` to end. Deferred, the only kind here:
+/// it ends at its next cancellation point - pthread_testcancel, and the
+/// start of pthread_cond_wait, pthread_join, sem_wait. Not inside a
+/// wait already begun: TheTaaJ cannot yet interrupt one thread's wait
+/// without a signal to the whole process (the journal says what is
+/// left).
+#[no_mangle]
+pub extern "C" fn pthread_cancel(thread: usize) -> c_int {
+    let thread = thread as *mut Thread;
+    // SAFETY: a thread from pthread_create or pthread_self, which the
+    // caller has not joined: its record is live.
+    unsafe { (*thread).cancel_asked.store(1, Ordering::Release) };
+    0
+}
+
+/// A cancellation point: ends the thread if it was cancelled and may be.
+#[no_mangle]
+pub extern "C" fn pthread_testcancel() {
+    let thread = current();
+    // SAFETY: the running thread's own record.
+    let (asked, state) = unsafe { ((*thread).cancel_asked.load(Ordering::Acquire), (*thread).cancel_state.load(Ordering::Relaxed)) };
+    if asked != 0 && state == 0 {
+        // SAFETY: ends this thread, as POSIX has a cancelled one end.
+        unsafe { pthread_exit(PTHREAD_CANCELED) }
+    }
+}
+
+/// # Safety
+/// `old` must be null or point to a writable int.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_setcancelstate(state: c_int, old: *mut c_int) -> c_int {
+    if state != 0 && state != CANCEL_DISABLE {
+        return EINVAL;
+    }
+    // SAFETY: the running thread's own record.
+    let before = unsafe { (*current()).cancel_state.swap(state as u32, Ordering::Relaxed) };
+    if !old.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { *old = before as c_int };
+    }
+    0
+}
+
+/// Deferred (0) is the only type; asynchronous (1) is refused, rather
+/// than said yes to and not done.
+///
+/// # Safety
+/// `old` must be null or point to a writable int.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_setcanceltype(kind: c_int, old: *mut c_int) -> c_int {
+    if !old.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { *old = 0 };
+    }
+    if kind == 0 { 0 } else { EINVAL }
+}
+
+/// pthread_kill: signal 0 asks whether `thread` still runs (ESRCH if
+/// not). Any other signal goes to the process - TheTaaJ's signals are a
+/// process's, taken by whichever of its threads next heads for user
+/// mode - so a handler may run on another thread than the one named.
+#[no_mangle]
+pub extern "C" fn pthread_kill(thread: usize, signal: c_int) -> c_int {
+    let thread = thread as *mut Thread;
+    // SAFETY: as for pthread_cancel.
+    if unsafe { (*thread).running.load(Ordering::Acquire) } == 0 {
+        return ESRCH;
+    }
+    if signal == 0 {
+        return 0;
+    }
+    if crate::signals::__taaj_signal_self(signal) == 0 { 0 } else { EINVAL }
+}
+
 #[no_mangle]
 pub extern "C" fn pthread_equal(a: usize, b: usize) -> c_int {
     c_int::from(a == b)
@@ -826,6 +928,15 @@ impl PthreadMutex {
         if self.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
             return;
         }
+        self.acquire_waited(me);
+    }
+
+    /// Takes it as one that others wait for: its release wakes one.
+    /// After a condition variable's wait, which may have been moved to
+    /// this mutex with others behind it (K70's requeue): taken without
+    /// the mark, the release would wake none of them, and they would
+    /// sleep for ever.
+    fn acquire_waited(&self, me: u32) {
         loop {
             let state = self.state.load(Ordering::Relaxed);
             if state == 0 {
@@ -982,6 +1093,9 @@ pub unsafe extern "C" fn pthread_mutex_unlock(mutex: *mut PthreadMutex) -> c_int
 #[repr(C)]
 pub struct Condition {
     sequence: AtomicU32,
+    /// The mutex its waiters last gave back (K70): where a broadcast
+    /// moves them. Null until one waits.
+    mutex: AtomicPtr<PthreadMutex>,
 }
 
 #[no_mangle]
@@ -999,7 +1113,7 @@ pub extern "C" fn pthread_condattr_destroy(_attr: *mut c_int) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_init(cond: *mut Condition, _attr: *const c_int) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { cond.write(Condition { sequence: AtomicU32::new(0) }) };
+    unsafe { cond.write(Condition { sequence: AtomicU32::new(0), mutex: AtomicPtr::new(ptr::null_mut()) }) };
     0
 }
 
@@ -1025,24 +1139,38 @@ pub unsafe extern "C" fn pthread_cond_signal(cond: *mut Condition) -> c_int {
 pub unsafe extern "C" fn pthread_cond_broadcast(cond: *mut Condition) -> c_int {
     // SAFETY: the caller's promise.
     let cond = unsafe { &*cond };
-    cond.sequence.fetch_add(1, Ordering::Release);
-    taaj::futex_wake(&cond.sequence, u32::MAX);
+    let sequence = cond.sequence.fetch_add(1, Ordering::Release).wrapping_add(1);
+    // One woken; the rest moved to the mutex, each woken by the unlock
+    // before it (K70) - not all woken at once to fight for the mutex,
+    // all but one to sleep again on it. If the sequence moved on
+    // meanwhile, or no one has waited yet, everyone is woken.
+    let mutex = cond.mutex.load(Ordering::Acquire);
+    // SAFETY: a mutex a waiter of this condition held; POSIX has it
+    // live while anyone waits with it.
+    let moved = !mutex.is_null()
+        && taaj::futex_requeue(&cond.sequence, 1, u32::MAX, unsafe { &(*mutex).state }, sequence).is_ok();
+    if !moved {
+        taaj::futex_wake(&cond.sequence, u32::MAX);
+    }
     0
 }
 
-/// The wait itself: `deadline` in ticks, 0 for none. The mutex is let
+/// The wait itself: `deadline` in the monotonic clock's nanoseconds
+/// (K191; ticks until then), 0 for none. The mutex is let
 /// go however deep a recursive one is held, and taken back as deep.
 fn wait(cond: &Condition, mutex: &mut PthreadMutex, deadline: u64) -> c_int {
+    pthread_testcancel();
     let me = me();
     if mutex.owner() != me {
         return EPERM;
     }
     let sequence = cond.sequence.load(Ordering::Acquire);
+    cond.mutex.store(mutex as *mut PthreadMutex, Ordering::Release);
     let depth = mutex.depth();
     mutex.set_depth(0);
     mutex.release();
-    let waited = taaj::futex_wait(&cond.sequence, sequence, deadline);
-    mutex.acquire(me);
+    let waited = taaj::futex_wait_ns(&cond.sequence, sequence, deadline);
+    mutex.acquire_waited(me);
     mutex.set_depth(depth);
     match waited {
         Err(taaj::Error::TimedOut) => ETIMEDOUT,
@@ -1064,18 +1192,23 @@ pub struct Timespec {
     tv_nsec: c_long,
 }
 
-/// A CLOCK_REALTIME time as the kernel's tick count, which counts from
-/// boot: `boot` is the time of day boot was at, in nanoseconds since
-/// 1970. Tick n is when the time since boot reaches n ticks, so the
-/// deadline is rounded up - never early. At least 1: 0 is "no deadline"
-/// to the kernel.
-fn ticks_at(time: &Timespec, boot: u64) -> Option<u64> {
+/// A CLOCK_REALTIME time as the monotonic clock's nanoseconds, which
+/// count from boot: `boot` is the time of day boot was at, in
+/// nanoseconds since 1970. To the nanosecond (K191): until then it was
+/// a tick, the deadline rounded up to the next 10 ms. At least 1: 0 is
+/// "no deadline" to the kernel.
+fn ns_at(time: &Timespec, boot: u64) -> Option<u64> {
     if !(0..1_000_000_000).contains(&time.tv_nsec) {
         return None;
     }
     let at = u64::try_from(time.tv_sec).unwrap_or(0).saturating_mul(1_000_000_000).saturating_add(time.tv_nsec as u64);
-    let tick = 1_000_000_000 / abi::TICKS_PER_SECOND;
-    Some(at.saturating_sub(boot).div_ceil(tick).max(1))
+    Some(at.saturating_sub(boot).max(1))
+}
+
+/// A CLOCK_REALTIME deadline as the monotonic clock's nanoseconds (for
+/// futex_wait_ns), from now's time of boot.
+pub(crate) fn ns_at_realtime(time: &Timespec) -> Option<u64> {
+    ns_at(time, boot_time())
 }
 
 /// The time of day at boot, in nanoseconds since 1970. Read as the time
@@ -1096,13 +1229,13 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
     deadline: *const Timespec,
 ) -> c_int {
     // SAFETY: the caller's promise.
-    let Some(ticks) = ticks_at(unsafe { &*deadline }, boot_time()) else { return EINVAL };
-    if ticks <= taaj::ticks() {
+    let Some(at) = ns_at(unsafe { &*deadline }, boot_time()) else { return EINVAL };
+    if at <= taaj::monotonic_ns() {
         // SAFETY: the caller's promise.
         return if unsafe { (*mutex).owner() } == me() { ETIMEDOUT } else { EPERM };
     }
     // SAFETY: the caller's promise.
-    unsafe { wait(&*cond, &mut *mutex, ticks) }
+    unsafe { wait(&*cond, &mut *mutex, at) }
 }
 
 // ---- read-write locks ---------------------------------------------------
@@ -1381,11 +1514,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deadlines_round_up_to_ticks() {
-        let at = |s, ns| ticks_at(&Timespec { tv_sec: s, tv_nsec: ns }, 0);
-        assert_eq!(at(2, 0), Some(200));
-        assert_eq!(at(2, 1), Some(201), "never early");
-        assert_eq!(at(2, 10_000_000), Some(201));
+    fn deadlines_are_kept_to_the_nanosecond() {
+        let at = |s, ns| ns_at(&Timespec { tv_sec: s, tv_nsec: ns }, 0);
+        assert_eq!(at(2, 0), Some(2_000_000_000));
+        assert_eq!(at(2, 1), Some(2_000_000_001), "not rounded to a tick (K191)");
         assert_eq!(at(0, 0), Some(1), "0 means no deadline to the kernel");
         assert_eq!(at(1, 1_000_000_000), None);
         assert_eq!(at(1, -1), None);
@@ -1395,9 +1527,9 @@ mod tests {
     fn deadlines_count_from_boot() {
         // Booted at 2026-11-25 13:45:30.25 UTC.
         let boot = 1_795_614_330 * 1_000_000_000 + 250_000_000;
-        let at = |s, ns| ticks_at(&Timespec { tv_sec: s, tv_nsec: ns }, boot);
-        assert_eq!(at(1_795_614_331, 250_000_000), Some(100), "a second after boot");
-        assert_eq!(at(1_795_614_331, 250_000_001), Some(101));
+        let at = |s, ns| ns_at(&Timespec { tv_sec: s, tv_nsec: ns }, boot);
+        assert_eq!(at(1_795_614_331, 250_000_000), Some(1_000_000_000), "a second after boot");
+        assert_eq!(at(1_795_614_331, 250_000_001), Some(1_000_000_001));
         assert_eq!(at(1_795_614_330, 0), Some(1), "before boot: due at once");
         assert_eq!(at(0, 0), Some(1));
     }
@@ -1407,7 +1539,7 @@ mod tests {
 fn _sizes() {
     // The sizes pthread.h gives these types.
     const _: () = assert!(core::mem::size_of::<PthreadMutex>() == 8);
-    const _: () = assert!(core::mem::size_of::<Condition>() == 4);
+    const _: () = assert!(core::mem::size_of::<Condition>() == 16); // with its mutex (K70)
     const _: () = assert!(core::mem::size_of::<ReadWriteLock>() == 8);
     const _: () = assert!(core::mem::size_of::<Attributes>() == 56);
 }

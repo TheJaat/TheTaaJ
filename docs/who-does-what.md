@@ -125,7 +125,7 @@ Each machine has its own table and changes only its own, so two machines never e
 
 | Step | Branch |
 |---|---|
-| MaK-WSL/sched: K101 merged (entry 244: not needed; findings and a test); next K194, K195, K192 | |
+| MaK-WSL/sched (overnight, the user's order of 2026-11-30: the four lanes built in branches, nothing merged): `sched-under-load` (the five under-load items), then `devices-manager`, `sched-cpus`, ... | `sched-under-load` |
 | MaK-WSL/desktop: K117, text for every language, merged (entry 243; the day's list, groups A-E: entries 227-229, 231, 235); next not chosen | |
 
 ### Now: TheJat-WSL

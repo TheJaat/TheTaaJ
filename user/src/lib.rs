@@ -929,9 +929,29 @@ pub fn futex_wait(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), 
     restarting(|| syscall(call::FUTEX_WAIT, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
 }
 
+/// futex_wait with the deadline in nanoseconds of the monotonic clock
+/// (`monotonic_ns`; 0: none), exact to the one-shot timer (K191).
+pub fn futex_wait_ns(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
+    restarting(|| syscall(call::FUTEX_WAIT_NS, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
+}
+
 /// Wakes up to `count` threads waiting on `word`; how many it woke.
 pub fn futex_wake(word: &AtomicU32, count: u32) -> u64 {
     abi::decode(syscall(call::FUTEX_WAKE, word as *const AtomicU32 as u64, u64::from(count), 0)).unwrap_or(0)
+}
+
+/// If `word` still holds `expected`: wakes up to `wake` threads waiting
+/// on it and moves up to `more` of the rest to wait on `to` (K70); how
+/// many it woke and moved. Err(Changed) if `word` changed.
+pub fn futex_requeue(word: &AtomicU32, wake: u32, more: u32, to: &AtomicU32, expected: u32) -> Result<u64, Error> {
+    abi::decode(syscall5(
+        call::FUTEX_REQUEUE,
+        word as *const AtomicU32 as u64,
+        u64::from(wake),
+        u64::from(more),
+        to as *const AtomicU32 as u64,
+        u64::from(expected),
+    ))
 }
 
 pub fn power(handle: Handle, action: u8) -> Result<(), Error> {
