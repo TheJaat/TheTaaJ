@@ -42,7 +42,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - E6-E8, J50, J97, which come later or wait for the user.
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
-- K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): for the `devices` lane to take into its table.
+- K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
 
 ## Across lanes
 
@@ -168,26 +168,20 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 
 | Item | Wave | Note |
 |---|---|---|
-| K191 | 2 | More POSIX timers, fine timeouts (after K24) |
+| K191 | 2 | More POSIX timers, fine timeouts (after K24): fine timeouts on branch `sched-posix` |
 | K?-handoff | 2 | A call switches straight to the server's thread and back (after `ipc`'s K61) |
 | K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
-| K70 | 2 | Futexes without one shared list |
-| K194 | 2 | Wake-ups without the directory lock (after K193) |
+| K70 | 2 | Futexes without one shared list: branch `sched-posix` |
 | K195 | 2 | The join counter per CPU (after K193) |
-| K?-blk-stall | 2 | blk not answering for 2 s while `aarch64-bigmem-test` starts its 60 threads, beside other boots: 3 times in K75's runs, never alone (K75's entry, bug 5); again in K?-replaced-display-keys' second run (entry 202) |
-| K?-slow-kill | 2 | The self-test's kill that takes too long, three times in one boot: entry 153's bug 10 (x86, one CPU, a race hunt), again in K82's `make test64` (AArch64, emulated, 12 ticks) |
-| K?-disk-interrupts | 2 | The AArch64 disk self-test counting too few of the disk's interrupts ("the disk interrupted 9 and 101 times", 20 each wanted): K75's entry bug 8, K82's run (34 and 10), K44's run - three times, always under `make test64`'s load |
-| K?-fscheck-under-load | 2 | The kernel's boot self-test of the file service failing under `make test64`'s load: `[fscheck] FAILED: a silent service: gave up after over a second` or `silent while stalled`, then a panic, before any program of the step runs - entry 213's `tcp64-test`, entry 220's three AArch64 boots, entry 227's `aarch64-make-test`. Its time limits are ticks, counted while the CPUs are shared with every other part's QEMU. Each passed alone |
-| K?-repeat-under-load | 2 | A typed key repeated under `make test64`'s load (`withh` in `llvm64-test`): its up reached the machine more than the repeat delay after its down; the display repeats it, as it should for a key really held. The tests could type with a longer delay set, or QEMU's key timing be made less loose |
-| K72 | 2 | Idle CPUs that sleep |
-| K74 | 2 | More than 16 CPUs (with `devices`' K7) |
-| K102 | 2 | More than 64 CPUs |
-| J59 | 2 | The missing POSIX thread calls (semaphores, barriers, cancellation) |
-| K97 | 2 | Scheduling contexts as capabilities |
-| K99 | 3 | Classes |
+| K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
+| K74 | 2 | More than 16 CPUs (with `devices`' K7): branch `sched-cpus` |
+| K102 | 2 | More than 64 CPUs: branch `sched-cpus` |
+| J59 | 2 | The missing POSIX thread calls (semaphores, barriers, cancellation): most on branch `sched-posix` |
+| K97 | 2 | Scheduling contexts as capabilities: budgets tested on branch `sched-contexts` |
+| K99 | 3 | Classes: tested on branch `sched-contexts` |
 | K98 | 3 | A server on its client's context (after `ipc`'s K61; replaces K65) |
 | K65 | 3 | Done by K98, or alone if K98 is far |
-| K100 | 3 | Fairness between processes |
+| K100 | 3 | Fairness between processes: tested on branch `sched-contexts` |
 | K157 | 3 | CPU idle states and frequency (Era 27) |
 
 ### `boot` - MaK-WSL/boot · Era 21, the bootloader (MaK-WSL's alone, rule 7)
@@ -197,12 +191,12 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 | Item | Wave | Note |
 |---|---|---|
 | K135 | 2 | A relocatable kernel |
-| K25 | 2 | ASLR (the kernel's half after K135) |
-| K133 | 2 | A boot menu |
-| K132 | 2 | Kernels A and B: `crypto`'s J102 waits for it |
-| K134 | 3 | Where kernels live, and their updates (with `devices`' K12) |
+| K25 | 2 | ASLR (the kernel's half after K135): stack and memory on branch `boot-aslr` |
+| K133 | 2 | A boot menu: UEFI part on branch `boot-menu`; editing and recovery on `boot-ab` |
+| K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it |
+| K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab` |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
-| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half) |
+| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half): on branch `boot-secure` |
 
 ### `devices` - MaK-WSL/devices · Era 15, the real PC, ACPI, then sound
 
@@ -212,15 +206,15 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 | Item | Wave | Note |
 |---|---|---|
-| K76 | 1 | The device manager |
+| K76 | 1 | The device manager (its table: branch `devices-manager`) |
 | K1 | real PC | R7: boot from a USB stick |
-| K7 | real PC | x2APIC |
+| K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
 | K10 | 2 | A queue per disk; `taajfs`' J78 waits for it |
-| K8 | 2 | NVMe |
-| K9 | 2 | AHCI |
-| K2 | 2 | USB hubs (with K78) |
+| K8 | 2 | NVMe: shutdown and 4K blocks on branch `devices-storage` |
+| K9 | 2 | AHCI: STANDBY IMMEDIATE on branch `devices-storage` |
+| K2 | 2 | USB hubs (with K78): branch `devices-manager`; plugging in later on `devices-usb-hub` |
 | K78 | 2 | USB as a bus |
 | K5 | 2 | Intel I219 |
 | K6 | 2 | Realtek |
@@ -232,7 +226,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K16 | 2 | A clean shutdown's driver half (`services`' K149 has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
-| K12 | 3 | The installer (with `boot`'s K134) |
+| K12 | 3 | The installer: `install` on branch `boot-install` |
 | K27 | 3 | An IOMMU |
 | K80 | 3 | DMA into a program's memory (with K27) |
 | K83 | 3 | Device power states |
