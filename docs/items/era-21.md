@@ -28,5 +28,5 @@ What is missing:
 | K132 | **Two kernels, A and B**: a new one is tried once, TheTaaJ marks it good after it has booted, and the loader goes back to the other one if it was not marked | M | The era's milestone. With K134 |
 | K133 | **A boot menu** with a timeout: which kernel, the command line edited, a recovery entry (a shell with nothing started but what is needed) | M | The protocol's `CommandLine` already exists |
 | K134 | **Where kernels live and how they are updated**: on the EFI partition (written from TheTaaJ through Era 14's J68), or a loader that reads TaajFS; one answer for BIOS and UEFI | M | With K12 (the installer) |
-| K135 | **A relocatable kernel**, placed by the loader where there is RAM, at a random place when asked | M | For K25's kernel half; machines with odd memory maps Not built overnight (entry NNN says why): three loaders to change, untested |
+| K135 | **A relocatable kernel**, placed by the loader where there is RAM, at a random place when asked | M | For K25's kernel half; machines with odd memory maps Not built overnight (entry 255 says why): three loaders to change, untested |
 | K107 | Secure Boot and measured boot | L | In Era 18; listed here because it is the same code |

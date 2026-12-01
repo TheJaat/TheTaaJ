@@ -262,6 +262,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 252 | [Idle CPUs stop ticking (MaK-WSL/sched, merged after its night test)](252-sched-wake-idle.md) | written | `e91405e6` (TheKernel `d3f788f`) |
 | 253 | [Futexes by bucket, a broadcast that moves waiters, semaphores and barriers, and timed waits to the nanosecond (MaK-WSL/sched, merged after its night test)](253-sched-posix.md) | written | `081d942a` (TheKernel `1050560`) |
 | 254 | [Budgets, classes and fair shares, tested before they schedule anything (MaK-WSL/sched, merged after its night test)](254-sched-contexts.md) | written | `fda51b17` (TheKernel `14d8c2a`) |
+| 255 | [ASLR: a program's stack and memory at random places (MaK-WSL/sched, merged after its night test)](255-boot-aslr.md) | written | `6d03e440` (TheKernel `69d36eb`) |
 
 ## How to run what the entries describe
 

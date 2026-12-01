@@ -6506,3 +6506,19 @@ cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu policy
 | Look for | You should see |
 |---|---|
 | the test output | 6 tests, all ok |
+
+---
+
+## 255 · ASLR: a program's stack and memory at random places
+
+[The entry](journal/255-boot-aslr.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/boot64.log` | `[selftest] aslr: one program loaded 8 times: 8 stack tops, 8 memory bases` (7 is possible, rarely) |
+
+Automated: `make kernel64-test` (`regions`), the boot tests (the self-test), `make test64`.

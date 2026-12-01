@@ -1,6 +1,6 @@
 # ASLR: a program's stack and memory at random places
 
-*Journal entry #NNN · a step, MaK-WSL/boot's K25 (ASLR; its stack and memory part). K135 (a relocatable kernel), planned for the same branch, is not built: see the end. The branch is `boot-aslr`, not the `boot-relocatable` the overnight plan named, since it holds only K25. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #255 · a step, MaK-WSL/boot's K25 (ASLR; its stack and memory part). K135 (a relocatable kernel), planned for the same branch, is not built: see the end. The branch is `boot-aslr`, not the `boot-relocatable` the overnight plan named, since it holds only K25. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 
