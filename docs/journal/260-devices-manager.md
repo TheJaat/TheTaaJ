@@ -1,6 +1,6 @@
 # The device manager's table, USB hubs, and two of the fuzzer's finds
 
-*Journal entry #NNN · a step, MaK-WSL/devices: K76's table (its first part), K2 (USB hubs), K196 and K197 (found by `ci`'s fuzzing, entry 162). Written on MaK-WSL/sched's session in the devices tree, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #260 · a step, MaK-WSL/devices: K76's table (its first part), K2 (USB hubs), K196 and K197 (found by `ci`'s fuzzing, entry 162). Written on MaK-WSL/sched's session in the devices tree, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 
@@ -30,6 +30,8 @@ K76 is the `devices` lane's one first-wave item: a device manager, a table of dr
 **4. An interrupt number the GIC cannot have** (K196).
 - `devicetree::gic_interrupt` added 16 or 32 to the tree's number unchecked: `interrupts = <0 0xffffffff 4>` wrapped round to interrupt 31 in the kernel's build.
 - The GIC numbers interrupts below 1020, so a private one must be under 16 and a shared one under 988. Anything else is None: the device gets no interrupt (a timer slot stays empty, a virtio device polls, the serial port has none). A host test; the old code's overflow panics in the host build.
+
+**Merged with main on 2026-12-01** (the night test): `boot-install` (entry 257) had added a second disk to init's old table, for the installer (K12), while this branch replaced that table with the `devices` crate. The two now meet in the crate: `Kind::Disk` drives two, and `Taken::take` gives each its number among its kind. Number 0 is the system's disk (fs's), number 1 the installer's target (`install.disk`). On AArch64's virtio-mmio a second disk is given back at once: it has no target there, and would have replaced the system's disk.
 
 ## Bugs
 

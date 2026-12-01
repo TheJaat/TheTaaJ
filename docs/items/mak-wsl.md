@@ -18,7 +18,7 @@
 | K9 | AHCI: NCQ, more than one disk, 4Kn disks | M | |
 | K10 | Only one disk request in flight → a queue per disk | M | Speed on real disks |
 | K11 | GPT partitions, and finding the TaajFS partition on a real disk | S | **Done (entry 236)**, in QEMU: `fs` and tfstool find TaajFS in a GPT partition of its own type GUID (both CRCs checked, the copy used if the primary is damaged); `tfstool gpt` makes such disks; `gpt64-test` on both CPUs; held to sgdisk and sfdisk (`make tfscheck`). On the real PC's own disk (and a disk of 4096-byte sectors) with K3 |
-| K12 | Install TheTaaJ onto the internal disk (an installer program) | M | After K11 |
+| K12 | Install TheTaaJ onto the internal disk (an installer program) | M | After K11. **`install --erase-target` on branch `boot-install` (journal entry 257), not merged**: the second disk made a GPT disk with an EFI system partition (loader, kernel) and TaajFS (every file), booted alone under UEFI. Left: choosing among several disks, BIOS boot of it, a real PC |
 
 ### ACPI and power
 
@@ -54,7 +54,7 @@ K27 (the IOMMU) is in Era 15. Era 18 (Security: hardening, trust and people) has
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K25 | **ASLR**: random program, stack and mmap addresses (after J2) | M | |
+| K25 | **ASLR**: random program, stack and mmap addresses (after J2) | M | **Stack and memory on branch `boot-aslr` (journal entry 255), not merged**: a random stack top and memory base per process. Left: PIE programs, the kernel's half (K135) |
 | K26 | Stack protector and stack probes in C programs | S | **Done (entry 211)**: done in the `libc` lane (docs/lanes.md), from TheJat-WSL |
 | K28 | Only a chosen program may switch the machine off (not anyone with init's channel) | S | |
 | K29 | A random TCP initial sequence number (after J2) | S | |

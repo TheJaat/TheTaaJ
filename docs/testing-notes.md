@@ -6492,3 +6492,106 @@ make thread64-test
 | `build/thread64.log` | `threads: N checks, all passed`, among them "500 broadcasts to 8 waiters" and the J59 checks |
 
 Automated: `make thread64-test` (x86 and AArch64 `threads.c`), `make test64`.
+
+---
+
+## 254 · Budgets, classes and fair shares, tested before they schedule anything
+
+[The entry](journal/254-sched-contexts.md)
+
+```
+cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu policy
+```
+
+| Look for | You should see |
+|---|---|
+| the test output | 6 tests, all ok |
+
+---
+
+## 255 · ASLR: a program's stack and memory at random places
+
+[The entry](journal/255-boot-aslr.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/boot64.log` | `[selftest] aslr: one program loaded 8 times: 8 stack tops, 8 memory bases` (7 is possible, rarely) |
+
+Automated: `make kernel64-test` (`regions`), the boot tests (the self-test), `make test64`.
+
+---
+
+## 256 · A boot menu in the UEFI loader
+
+[The entry](journal/256-boot-menu.md)
+
+```
+make uefi-menu64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/uefi-menu64/boot-2.log` | the menu's three lines, `booting Recovery`, and the kernel's `command line   recovery` |
+
+To try it by hand: put a `menu.cfg` in the ESP's `\kernel\` and `make run64-uefi`.
+
+---
+
+## 257 · The installer, and the kernel on the EFI system partition
+
+[The entry](journal/257-boot-install.md)
+
+`make install64-test` (part of test64) boots two machines in turn:
+1. QEMU's PC from the ISO, with the test disk (`/boot` on it) and an empty 64 MiB NVMe disk. `install`, then `install --erase-target`.
+2. The host reads that disk: `sgdisk -v` (if installed) finds the table whole; mtools reads the loader and kernel back byte for byte; tfstool reads TaajFS's files.
+3. A q35 with OVMF boots from the NVMe disk alone, with no CD. fs finds TaajFS in the second partition, files written by the installer are read, and a file written there is read back by the host.
+
+---
+
+## 258 · Two kernels, A and B, and the rest of the boot menu
+
+[The entry](journal/258-boot-ab.md)
+
+`make ab64-test` (part of test64): a disk made on the host (`tfstool gpt` with a 16 MiB EFI system partition: the loader, kernel A, kernel B, `boot.state` "good=a try=b left=1"), booted alone on a q35 with OVMF, four times:
+1. B is tried, comes up and is marked good. `kernels` lists A and B, and `kernels try boot/kernel.elf` puts a new A to be tried.
+2. The host makes A junk. The loader takes the try first ("left=0") and cannot load it.
+3. The next start gives up on A and boots B by itself.
+4. A menu entry `default | recovery`: no network, nothing marked.
+
+After each, the host reads `boot.state` with mtools. `uefi-menu64-test` gained a fourth boot that edits a command line at the menu.
+
+---
+
+## 259 · The BIOS loader built with clang
+
+[The entry](journal/259-boot-secure.md)
+
+```
+rm -rf bootloader/build/stage2 && make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| the build's output | `clang ... --target=i686-elf ...` for each of stage2's C files |
+| `build/boot64.log` | the BIOS boot as before |
+
+---
+
+## 260 · The device manager's table, USB hubs, and two of the fuzzer's finds
+
+[The entry](journal/260-devices-manager.md)
+
+```
+make usb64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/usb-64.pc` | `[usb] port N: a hub (0409:55aa, full speed), 8 ports` |
+| `build/usb-64.q35` | `[usb] port N.1: disk "QEMU QEMU HARDDISK" (46f4:0001, full speed), 24576 sectors (12 MiB) ready` |
+
+Automated: `make kernel64-test` (the `devices` and `usb` crates' tests), `make usb64-test`, `make test64`.

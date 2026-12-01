@@ -134,6 +134,7 @@ dependencies = [
  "crypto",
  "devices",
  "e1000",
+ "fat",
  "fileserver",
  "gfx",
  "gui",

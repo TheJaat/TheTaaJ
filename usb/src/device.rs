@@ -250,7 +250,7 @@ fn set_up_storage<B: Bus>(
     Storage::start(controller, slot, interface.number, (out_dci, out.0), (in_dci, inward.0))
 }
 
-/// A hub (K2, journal entry NNN): configured, the controller told it is
+/// A hub (K2, journal entry 260): configured, the controller told it is
 /// one, and every port powered. Returns its number of ports, and its
 /// status-change endpoint's DCI (0 if it has none), asked for its first
 /// report. What is on the ports is enumerated by `attach_below`, a port

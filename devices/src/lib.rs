@@ -1,4 +1,4 @@
-//! The device manager's table (K76, journal entry NNN): which driver
+//! The device manager's table (K76, journal entry 260): which driver
 //! takes which device, how much DMA memory its device gets, and how many
 //! devices of a kind are driven.
 //!
@@ -25,7 +25,8 @@
 /// the card, display to the inputs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// The system's disk: blk (virtio), ahci (SATA), nvme.
+    /// A disk: blk (virtio), ahci (SATA), nvme. The first is the
+    /// system's; a second (on PCI) is where K12's installer puts TheTaaJ.
     Disk,
     /// The network card: nic (virtio), e1000 (Intel).
     Card,
@@ -39,12 +40,14 @@ pub enum Kind {
 
 impl Kind {
     /// How many devices of this kind are driven: the first ones found.
-    /// One disk and one card, because fs and net each take one (a
-    /// second disk is `files`' J67); one USB controller and one GPU;
-    /// up to four inputs, which one `hid` drives together.
+    /// Two disks: fs takes the first, and the second is the installer's
+    /// target (K12, `install.disk`; more are `files`' J67). One card,
+    /// because net takes one; one USB controller and one GPU; up to
+    /// four inputs, which one `hid` drives together.
     pub const fn most(self) -> usize {
         match self {
             Kind::Input => 4,
+            Kind::Disk => 2,
             _ => 1,
         }
     }
@@ -265,14 +268,15 @@ mod tests {
     fn the_first_of_a_kind_is_driven_and_inputs_up_to_four() {
         let mut taken = Taken::new();
         assert_eq!(taken.take(Kind::Disk), Some(0));
-        assert_eq!(taken.take(Kind::Disk), None, "a second disk: fs takes one");
+        assert_eq!(taken.take(Kind::Disk), Some(1), "a second disk: the installer's (K12)");
+        assert_eq!(taken.take(Kind::Disk), None, "a third: fs takes one, install one");
         assert_eq!(taken.take(Kind::Card), Some(0));
         for n in 0..4 {
             assert_eq!(taken.take(Kind::Input), Some(n));
         }
         assert_eq!(taken.take(Kind::Input), None);
         taken.give_back(Kind::Disk);
-        assert_eq!(taken.take(Kind::Disk), Some(0), "a disk given back is free again");
+        assert_eq!(taken.take(Kind::Disk), Some(1), "a disk given back is free again");
         assert_eq!(taken.count(Kind::Input), 4);
     }
 }

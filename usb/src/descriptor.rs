@@ -66,7 +66,7 @@ pub const fn set_idle(interface: u8) -> Setup {
     Setup { request_type: 0x21, request: HID_SET_IDLE, value: 0, index: interface as u16, length: 0 }
 }
 
-/// Hubs (K2, journal entry NNN): the hub descriptor's kind, the class
+/// Hubs (K2, journal entry 260): the hub descriptor's kind, the class
 /// requests to a hub's ports, and the port features they name (USB 2.0,
 /// chapter 11.24).
 pub const HUB_DESCRIPTOR: u8 = 0x29;
@@ -188,7 +188,7 @@ pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
     // is refused: cut to it, byte 5 below was out of range, and the
     // driver panicked - again at every restart, for as long as the
     // device stayed plugged in (K197, found by `ci`'s fuzzing, entry
-    // 162; journal entry NNN).
+    // 162; journal entry 260).
     if total < 9 {
         return None;
     }
