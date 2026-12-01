@@ -6796,3 +6796,18 @@ Start: `make run64`.
 | `with programs pages` | `pages: 91 checks, all passed` |
 
 Automated: `make pages64-test`, `TAAJ_CPU=max make smp64-test`, `make test64`.
+
+---
+
+## 274 · Speculation mitigations, and separate tables for programs
+
+[The entry](journal/274-memory-6.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[cpu] speculation: ...`, and on QEMU's own PC CPU `[memory] separate tables for programs (K94): this CPU leaks kernel memory (Meltdown)` |
+| (the boot, `make run64 TAAJ_CPU=max`) | `[memory] separate tables for programs: not needed (the CPU does not leak kernel memory)`, and `[selftest] speculation: branch guesses dropped N times between programs (K110)` |
+
+Automated: `make test64`; `make KERNEL64_FEATURES=separate-tables TAAJ_CPU=max boot64-test`.
