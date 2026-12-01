@@ -6734,3 +6734,18 @@ Start: `make run64`.
 Host checks: `cd kernel/kernel64 && cargo test --lib`.
 
 Automated: `make test64`.
+
+---
+
+## 270 · Sealed memory, and programs that share their code with their file
+
+[The entry](journal/270-memory-2.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] sealed memory: refused while writable, then never writable again` |
+| `with programs pages` | `pages: held at the start of main: ... KiB started by the shell, ... KiB by posix_spawn` - the second smaller - and `pages: N checks, all passed` |
+
+Automated: `make test64`.
