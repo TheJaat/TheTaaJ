@@ -153,6 +153,10 @@ pub struct FileInfo {
     /// Bytes: past 4 GiB on a volume of version 8 (J75).
     pub size: u64,
     pub kind: u32,
+    /// The whole path it was found by, from the root, its names joined
+    /// by '/' ("" for the root): what `read_at` names when it keeps the
+    /// time a file was read (`keep_access_times`).
+    pub path: String,
 }
 
 impl From<&DirEntry> for FileInfo {
@@ -163,6 +167,66 @@ impl From<&DirEntry> for FileInfo {
             check: entry.check,
             size: entry.size,
             kind: entry.kind,
+            path: entry.name_lossy(),
+        }
+    }
+}
+
+impl FileInfo {
+    /// The same, found in the directory the names `dirs` lead to.
+    fn in_directory(mut self, dirs: &[&str]) -> FileInfo {
+        if !dirs.is_empty() {
+            self.path = format!("{}/{}", dirs.join("/"), self.path);
+        }
+        self
+    }
+}
+
+/// What a file, a directory or a symbolic link is, as `Volume::metadata`
+/// tells it (J76): what `stat` asks. Times are nanoseconds since 1970.
+/// From a block of a layout before version 8, which keeps none of it:
+/// owner and group 0, a file's or a directory's mode (MODE_FILE,
+/// MODE_DIR), and every time the one the inode has (0 for a directory).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metadata {
+    pub kind: u32,
+    pub size: u64,
+    pub owner: u32,
+    pub group: u32,
+    /// The permission bits, 0o7777 at most.
+    pub mode: u16,
+    /// When its contents last changed (`mtime`): a file's data, the
+    /// names in a directory.
+    pub modified: u64,
+    /// When it last changed in any way, metadata too (`ctime`).
+    pub changed: u64,
+    /// When it was last read (`atime`): kept only when asked for
+    /// (`keep_access_times`); never kept, it is `modified`.
+    pub accessed: u64,
+    /// The generation of the commit that last changed its contents (a
+    /// file's; 0 for a directory): see `Volume::stamp`.
+    pub stamp: u64,
+    /// How many names it has: 1 for a file (no hard links yet), 2 for a
+    /// directory (its name, and "." in it).
+    pub links: u16,
+}
+
+impl Metadata {
+    fn new(kind: u32, size: u64, meta: Meta, modified: u64, stamp: u64, links: u16) -> Metadata {
+        // A time never kept (0) is the newest one known: a file never
+        // read since it was written was last read then, at the latest.
+        let or_modified = |time: u64| if time == 0 { modified } else { time };
+        Metadata {
+            kind,
+            size,
+            owner: meta.owner,
+            group: meta.group,
+            mode: meta.mode,
+            modified,
+            changed: or_modified(meta.changed),
+            accessed: or_modified(meta.accessed),
+            stamp,
+            links,
         }
     }
 }
@@ -208,19 +272,28 @@ fn split_leaf(path: &str) -> Result<(Vec<&str>, &str)> {
 /// short names this is `chunks(DIR_ENTRIES)`, the blocks C writes.
 /// One entry of a directory's list replaced, added (`replacement` named
 /// something new) or removed (`replacement` None).
-fn change_entries(entries: &mut Vec<DirEntry>, name: &str, replacement: Option<DirEntry>) -> Result<()> {
-    let position = entries.iter().position(|e| e.is_named(name));
+/// Whether the names in the directory changed: something added or
+/// removed, or a name given to another (not an entry replaced by one of
+/// the same name) - what makes a directory's own time move (POSIX).
+fn change_entries(entries: &mut Vec<DirEntry>, name: &[u8], replacement: Option<DirEntry>) -> Result<bool> {
+    let position = entries.iter().position(|e| e.name_bytes() == name);
     // Matching on a pair covers all four cases, and the compiler checks
     // none was forgotten.
     match (position, replacement) {
-        (Some(i), Some(entry)) => entries[i] = entry,
+        (Some(i), Some(entry)) => {
+            entries[i] = entry;
+            Ok(entry.name_bytes() != name)
+        }
         (Some(i), None) => {
             entries.remove(i);
+            Ok(true)
         }
-        (None, Some(entry)) => entries.push(entry),
-        (None, None) => return Err(Error::NotFound),
+        (None, Some(entry)) => {
+            entries.push(entry);
+            Ok(true)
+        }
+        (None, None) => Err(Error::NotFound),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -494,6 +567,8 @@ pub struct Volume<D: BlockDevice> {
     /// (`check_of`). Only ever a shortcut: each entry is what the block
     /// holds, since a block is summed as it is written.
     written: BTreeMap<u32, u32>,
+    /// Whether reading a file keeps when it was read (`keep_access_times`).
+    access_times: bool,
     /// The most data blocks a version-8 inode names itself, and through
     /// one level of index blocks; more take two (`depth8`). The format's
     /// numbers, but tests lower them, to reach two levels without
@@ -550,6 +625,7 @@ impl<D: BlockDevice> Volume<D> {
             clock: None,
             newest: 0,
             written: BTreeMap::new(),
+            access_times: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
         };
@@ -1497,6 +1573,17 @@ impl<D: BlockDevice> Volume<D> {
         time
     }
 
+    /// The time now for a directory's own times: the clock's, but never
+    /// older than the newest time on the volume - and, unlike
+    /// `time_now`, not moved on past it: a directory's time orders
+    /// nothing (stamps and files' times do), and a name added takes the
+    /// same time as the file it names.
+    fn time_seen(&mut self) -> u64 {
+        let now = self.clock.map_or(0, |clock| clock()).max(self.newest);
+        self.newest = now;
+        now
+    }
+
     /// Whether inodes written now are stamped: only when no slot says
     /// less than version 4, as with every other version (see
     /// `raise_version`).
@@ -1755,6 +1842,11 @@ impl<D: BlockDevice> Volume<D> {
         let stamp = self.next_stamp();
         let mut meta = old.filter(|inode| inode.is_v8()).map_or(Meta::new(MODE_FILE), |inode| inode.meta);
         meta.changed = time;
+        self.write_inode8_as(size, kind, blocks, meta, stamp, time)
+    }
+
+    /// The same, with the metadata, stamp and time given.
+    fn write_inode8_as(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64) -> Result<Ptr> {
         let count = blocks.len();
         let mut level = Vec::with_capacity(count);
         for (number, known) in blocks {
@@ -1862,6 +1954,7 @@ impl<D: BlockDevice> Volume<D> {
         let block = self.first_block(first)?;
         let meta = dir_meta(&block).or(Some((Meta::new(MODE_DIR), 0)));
         let most = if eight { HASH8_BUCKETS_MAX } else { HASH_BUCKETS_MAX };
+        let key = name.as_bytes();
         // A hashed directory: only the bucket the name is in changes, and
         // the index that points to it (J72) - unless the bucket would
         // need a second block, and then it has twice the buckets.
@@ -1873,31 +1966,52 @@ impl<D: BlockDevice> Volume<D> {
                 for &chain in buckets.iter().filter(|b| b.0 != 0) {
                     all.extend(self.chain_entries(chain)?);
                 }
-                change_entries(&mut all, name, replacement)?;
+                let changed = change_entries(&mut all, key, replacement)?;
+                let meta = self.touched(meta, changed);
                 return self.write_hashed(all, HASH_BUCKETS_MIN, meta);
             }
-            let bucket = bucket_of(name.as_bytes(), buckets.len());
-            let mut entries = match buckets[bucket] {
-                (0, _) => Vec::new(),
-                chain => self.chain_entries(chain)?,
-            };
-            change_entries(&mut entries, name, replacement)?;
-            if pack_as(&entries, eight).len() > 1 && buckets.len() < most {
-                let mut all = Vec::new();
-                for (other, &chain) in buckets.iter().enumerate() {
-                    if other != bucket && chain.0 != 0 {
-                        all.extend(self.chain_entries(chain)?);
-                    }
+            // A new name for an entry is the old one taken out of its
+            // bucket and the new one put into its own: in another bucket,
+            // as often as not. (Replaced where it stood, the entry was in
+            // a bucket its name does not lead to, and could not be found.)
+            let mut edits: Vec<(&[u8], Option<DirEntry>)> = vec![(key, replacement)];
+            let renamed = replacement.filter(|e| !e.is_named(name));
+            if let Some(entry) = &renamed {
+                if bucket_of(entry.name_bytes(), buckets.len()) != bucket_of(key, buckets.len()) {
+                    edits = vec![(key, None), (entry.name_bytes(), renamed)];
                 }
-                all.extend(entries);
-                return self.write_hashed(all, buckets.len() * 2, meta);
             }
-            buckets[bucket] = if entries.is_empty() { (0, 0) } else { self.write_chain(&entries, None)? };
+            let mut changed = false;
+            for (i, &(key, edit)) in edits.iter().enumerate() {
+                let bucket = bucket_of(key, buckets.len());
+                let mut entries = match buckets[bucket] {
+                    (0, _) => Vec::new(),
+                    chain => self.chain_entries(chain)?,
+                };
+                changed |= change_entries(&mut entries, key, edit)?;
+                if pack_as(&entries, eight).len() > 1 && buckets.len() < most {
+                    let mut all = Vec::new();
+                    for (other, &chain) in buckets.iter().enumerate() {
+                        if other != bucket && chain.0 != 0 {
+                            all.extend(self.chain_entries(chain)?);
+                        }
+                    }
+                    all.extend(entries);
+                    for &(key, edit) in &edits[i + 1..] {
+                        changed |= change_entries(&mut all, key, edit)?;
+                    }
+                    let meta = self.touched(meta, changed);
+                    return self.write_hashed(all, buckets.len() * 2, meta);
+                }
+                buckets[bucket] = if entries.is_empty() { (0, 0) } else { self.write_chain(&entries, None)? };
+            }
+            let meta = self.touched(meta, changed);
             return self.write_hash_index(&buckets, meta);
         }
 
         let mut entries = self.chain_entries(first)?;
-        change_entries(&mut entries, name, replacement)?;
+        let changed = change_entries(&mut entries, key, replacement)?;
+        let meta = self.touched(meta, changed);
 
         // Big enough to hash, on a volume that may hold hashed
         // directories (version 7 in both slots).
@@ -1905,6 +2019,21 @@ impl<D: BlockDevice> Volume<D> {
             return self.write_hashed(entries, HASH_BUCKETS_MIN, meta);
         }
         self.write_chain(&entries, meta)
+    }
+
+    /// A directory's metadata after a change to it: if names in it came
+    /// or went (`changed`), on a volume of version 8, it was modified and
+    /// changed now (POSIX's directory times); else as it was - a new copy
+    /// of a directory because something below it changed is no change to
+    /// it.
+    fn touched(&mut self, meta: Option<(Meta, u64)>, changed: bool) -> Option<(Meta, u64)> {
+        match meta {
+            Some((meta, _)) if changed && self.checksumming() => {
+                let now = self.time_seen();
+                Some((Meta { changed: now, ..meta }, now))
+            }
+            other => other,
+        }
     }
 
     /// Writes `entries` as a hashed directory of at least `buckets`
@@ -2024,7 +2153,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn list_in(&mut self, path: &str) -> Result<Vec<FileInfo>> {
         let dirs = components(path)?;
         let firsts = self.descend(&dirs)?;
-        Ok(self.entries(firsts[dirs.len()])?.iter().map(FileInfo::from).collect())
+        Ok(self.entries(firsts[dirs.len()])?.iter().map(|e| FileInfo::from(e).in_directory(&dirs)).collect())
     }
 
     /// The file or directory `path` names. The root itself is a
@@ -2033,9 +2162,144 @@ impl<D: BlockDevice> Volume<D> {
         let mut dirs = components(path)?;
         let Some(leaf) = dirs.pop() else {
             let (inode, check) = self.root();
-            return Ok(FileInfo { name: String::new(), inode, check, size: 0, kind: TYPE_DIR });
+            return Ok(FileInfo { name: String::new(), inode, check, size: 0, kind: TYPE_DIR, path: String::new() });
         };
-        self.find(&dirs, leaf)?.as_ref().map(FileInfo::from).ok_or(Error::NotFound)
+        self.find(&dirs, leaf)?.as_ref().map(|e| FileInfo::from(e).in_directory(&dirs)).ok_or(Error::NotFound)
+    }
+
+    /// What `path` is (J76): its kind, size, owner, group, mode, times,
+    /// stamp and links - from its inode, or a directory's first block.
+    pub fn metadata(&mut self, path: &str) -> Result<Metadata> {
+        let names = components(path)?;
+        let (pointer, kind) = match names.split_last() {
+            None => (self.root(), TYPE_DIR),
+            Some((leaf, dirs)) => {
+                let entry = self.find(dirs, leaf)?.ok_or(Error::NotFound)?;
+                ((entry.inode, entry.check), entry.kind)
+            }
+        };
+        if kind == TYPE_DIR {
+            let block = self.first_block(pointer)?;
+            let (meta, modified) = dir_meta(&block).unwrap_or((Meta::new(MODE_DIR), 0));
+            return Ok(Metadata::new(kind, 0, meta, modified, 0, 2));
+        }
+        let inode = self.read_inode(pointer)?;
+        let (meta, links) = if inode.is_v8() { (inode.meta, inode.links) } else { (Meta::new(MODE_FILE), 1) };
+        Ok(Metadata::new(kind, inode.size, meta, inode.time, inode.stamp, links))
+    }
+
+    /// Sets the permission bits of `path` (`chmod`; 0o7777 at most, the
+    /// rest ignored) - a file, a directory or the root - in one commit.
+    /// Metadata is version 8's: an older volume is raised to it first,
+    /// as `allow_checksums` does. It changed now.
+    pub fn set_mode(&mut self, path: &str, mode: u16) -> Result<()> {
+        self.set_meta(path, true, |meta, _, _| meta.mode = mode & 0o7777)
+    }
+
+    /// Sets who `path` belongs to (`chown`), in one commit, as `set_mode`.
+    pub fn set_owner(&mut self, path: &str, owner: u32, group: u32) -> Result<()> {
+        self.set_meta(path, true, |meta, _, _| {
+            meta.owner = owner;
+            meta.group = group;
+        })
+    }
+
+    /// Sets when `path` was last read and last modified (`utimensat`):
+    /// each one given, the rest as they are - in one commit, as
+    /// `set_mode`.
+    pub fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<()> {
+        self.set_meta(path, true, |meta, time, _| {
+            if let Some(accessed) = accessed {
+                meta.accessed = accessed;
+            }
+            if let Some(modified) = modified {
+                *time = modified;
+            }
+        })
+    }
+
+    /// Whether reading a file keeps the time it was read (`atime`): off
+    /// unless asked, since every read then costs a commit.
+    pub fn keep_access_times(&mut self, on: bool) {
+        self.access_times = on;
+    }
+
+    /// Changes the metadata of `path` with `change` - given its metadata,
+    /// its modified time and the time now - and, if `changes`, makes it
+    /// changed now (`ctime`): one commit, the new inode or first block,
+    /// and the directories above it.
+    fn set_meta(&mut self, path: &str, changes: bool, change: impl FnOnce(&mut Meta, &mut u64, u64)) -> Result<()> {
+        let names = components(path)?;
+        if let Some((leaf, dirs)) = names.split_last() {
+            self.find(dirs, leaf)?.ok_or(Error::NotFound)?;
+        }
+        self.allow_checksums()?;
+        self.change(|v| {
+            let now = v.time_now();
+            let change = |meta: &mut Meta, time: &mut u64| {
+                change(meta, time, now);
+                if changes {
+                    meta.changed = now;
+                }
+            };
+            let root = match names.split_last() {
+                None => {
+                    let root = v.root();
+                    v.dir_with_meta(root, change)?
+                }
+                Some((leaf, dirs)) => {
+                    let entry = v.find(dirs, leaf)?.ok_or(Error::NotFound)?;
+                    let pointer = (entry.inode, entry.check);
+                    let new = if entry.kind == TYPE_DIR { v.dir_with_meta(pointer, change)? } else { v.inode_with_meta(pointer, change)? };
+                    // The same name, the same place in its directory: no
+                    // change to the directory's own times.
+                    let replaced = DirEntry { inode: new.0, check: new.1, ..entry };
+                    v.rewrite_path(dirs, leaf, Some(replaced))?
+                }
+            };
+            v.commit(root)
+        })
+    }
+
+    /// A new copy of the first block of the directory at `first` - or of
+    /// its hashed index - with its metadata changed; the rest of it is
+    /// shared. A directory of an older layout is written again whole, in
+    /// version 8's.
+    fn dir_with_meta(&mut self, first: Ptr, change: impl FnOnce(&mut Meta, &mut u64)) -> Result<Ptr> {
+        let mut block = self.first_block(first)?;
+        let (mut meta, mut modified) = dir_meta(&block).unwrap_or((Meta::new(MODE_DIR), 0));
+        change(&mut meta, &mut modified);
+        self.newest = self.newest.max(modified);
+        let magic = get_u32(&block, 0);
+        if magic == MAGIC_DIR8 || magic == HASH_MAGIC8 {
+            put_dir_meta(&mut block, &meta, modified);
+            return self.write_new(&block);
+        }
+        match self.index_of(first.0, &block)? {
+            Some(buckets) => self.write_hash_index(&buckets, Some((meta, modified))),
+            None => {
+                let entries = self.chain_entries(first)?;
+                self.write_chain(&entries, Some((meta, modified)))
+            }
+        }
+    }
+
+    /// A new copy of the inode at `pointer` with its metadata changed:
+    /// a version-8 inode, its blocks shared; one of an older layout is
+    /// written again in version 8's, its blocks and stamp kept.
+    fn inode_with_meta(&mut self, pointer: Ptr, change: impl FnOnce(&mut Meta, &mut u64)) -> Result<Ptr> {
+        let inode = self.read_inode(pointer)?;
+        let mut meta = if inode.is_v8() { inode.meta } else { Meta { changed: inode.time, ..Meta::new(MODE_FILE) } };
+        let mut modified = inode.time;
+        change(&mut meta, &mut modified);
+        // The volume's times only grow (`time_now`): a time set later
+        // than any is the newest one now.
+        self.newest = self.newest.max(modified);
+        if inode.is_v8() {
+            return self.write_new(&Inode { meta, time: modified, ..inode }.to_block());
+        }
+        let blocks = self.file_blocks(&inode)?;
+        self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, modified)
     }
 
     /// When the file last changed: the generation of the commit that
@@ -2059,7 +2323,18 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Reads from `offset` into `buffer`; returns how many bytes it got.
+    /// If the volume keeps access times (`keep_access_times`), the file
+    /// was read now: a commit of its own (or held with the rest, while
+    /// holding). That it could not be kept does not undo the read.
     pub fn read_at(&mut self, file: &FileInfo, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        let done = self.read_file(file, offset, buffer)?;
+        if self.access_times && self.checksumming() {
+            let _ = self.set_meta(&file.path, false, |meta, _, now| meta.accessed = now);
+        }
+        Ok(done)
+    }
+
+    fn read_file(&mut self, file: &FileInfo, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         if file.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
         }
@@ -2195,7 +2470,7 @@ impl<D: BlockDevice> Volume<D> {
             // block holds the directory's metadata too: a directory's
             // mode, and made now.
             let block = if v.checksumming() {
-                let time = v.time_now();
+                let time = v.time_seen();
                 let meta = Meta { changed: time, ..Meta::new(MODE_DIR) };
                 DirBlock::new8(Vec::new(), 0, 0, Some((meta, time)))
             } else {
@@ -4575,9 +4850,11 @@ mod tests {
         let h = v.lookup("h").unwrap().inode;
         assert_eq!(magic_of(&mut v, h), HASH_MAGIC8);
         // A directory written again at 8 for the first time: a
-        // directory's mode, its times not known.
+        // directory's mode; a name came into it, so modified then.
         let d = v.lookup("d").unwrap().inode;
-        assert_eq!(dir_meta(&v.read(d).unwrap()), Some((Meta::new(MODE_DIR), 0)));
+        let (meta, modified) = dir_meta(&v.read(d).unwrap()).unwrap();
+        assert_eq!((meta.mode, meta.owner), (MODE_DIR, 0));
+        assert!(modified > 5000 && meta.changed == modified);
         // The entries under a v8 directory carry their checks; under an
         // old one, none.
         assert_ne!(v.lookup("old-small").unwrap().check, 0);
@@ -4853,7 +5130,8 @@ mod tests {
         let (meta, modified) = dir_meta(&v.read(first).unwrap()).unwrap();
         assert_eq!(meta.mode, MODE_DIR);
         assert!(modified >= 5000 && meta.changed == modified, "made now: {meta:?} {modified}");
-        // Written again, and hashed: the same metadata, now in the index.
+        // Written again, and hashed: the same metadata, now in the index,
+        // modified when the last name came.
         v.put("d/f", b"x").unwrap();
         for n in 0..300 {
             v.create(&format!("d/n{n}")).unwrap();
@@ -4861,7 +5139,13 @@ mod tests {
         assert!(is_hashed(&mut v, "d"));
         let first = v.lookup("d").unwrap().inode;
         assert_eq!(magic_of(&mut v, first), HASH_MAGIC8);
-        assert_eq!(dir_meta(&v.read(first).unwrap()), Some((meta, modified)));
+        let (after, later) = dir_meta(&v.read(first).unwrap()).unwrap();
+        assert_eq!(after, Meta { changed: later, ..meta });
+        assert!(later > modified);
+        // A file in it written again: no name came or went - the same.
+        v.put("d/f", b"y").unwrap();
+        let first = v.lookup("d").unwrap().inode;
+        assert_eq!(dir_meta(&v.read(first).unwrap()), Some((after, later)));
 
         // A file's inode: a file's mode, changed when written.
         let inode = inode_of(&mut v, "d/f");
@@ -5157,5 +5441,181 @@ mod tests {
         back.read_bits((0, 64), &bits).unwrap();
         assert_eq!(back, map);
         assert!(back.read_bits((0, 64), &[0, 0, 0x20, 0, 0, 0, 0, 0]).is_err(), "block 21 is past the end");
+    }
+
+    #[test]
+    fn a_rename_within_a_hashed_directory_can_be_found() {
+        // The entry renamed in place stayed in the bucket of its old name
+        // (J72's hashing, version 7 too): found by listing, not by name.
+        for eight in [false, true] {
+            let mut v = if eight { checked() } else { mapped() };
+            v.make_directory("h").unwrap();
+            for n in 0..500 {
+                v.put(&format!("h/n{n}"), &[n as u8]).unwrap();
+            }
+            assert!(is_hashed(&mut v, "h"));
+            for n in 0..40 {
+                v.rename(&format!("h/n{n}"), &format!("h/renamed-{n}")).unwrap();
+            }
+            let mut v = remount(v);
+            for n in 0..40 {
+                assert_eq!(read(&mut v, &format!("h/renamed-{n}")), [n as u8], "version 8: {eight}");
+                assert!(v.lookup(&format!("h/n{n}")).is_err());
+            }
+            assert_eq!(v.list_in("h").unwrap().len(), 500);
+        }
+    }
+
+    // ---- metadata (version 8, J76) --------------------------------------
+
+    #[test]
+    fn metadata_says_what_a_path_is() {
+        let mut v = checked();
+        v.put("f", &pattern(3 * BLOCK_SIZE + 1, 1)).unwrap();
+        v.make_directory("d").unwrap();
+        let f = v.metadata("f").unwrap();
+        let inode = inode_of(&mut v, "f");
+        assert_eq!((f.kind, f.size, f.mode, f.owner, f.group, f.links), (TYPE_FILE, 3 * BLOCK_SIZE as u64 + 1, MODE_FILE, 0, 0, 1));
+        assert_eq!((f.modified, f.changed, f.accessed, f.stamp), (inode.time, inode.time, inode.time, inode.stamp));
+        let d = v.metadata("d").unwrap();
+        assert_eq!((d.kind, d.size, d.mode, d.links), (TYPE_DIR, 0, MODE_DIR, 2));
+        assert!(d.modified >= 5000 && d.changed == d.modified);
+        let root = v.metadata("/").unwrap();
+        assert_eq!((root.kind, root.mode), (TYPE_DIR, MODE_DIR));
+        assert!(root.modified >= d.modified, "d came into it");
+        assert!(matches!(v.metadata("nothing"), Err(Error::NotFound)));
+        assert!(matches!(v.metadata("f/x"), Err(Error::NotDirectory)));
+    }
+
+    #[test]
+    fn metadata_of_older_layouts_has_defaults() {
+        let mut v = fresh_big();
+        v.put("plain", b"x").unwrap();
+        v.make_directory("d").unwrap();
+        let plain = v.metadata("plain").unwrap();
+        assert_eq!((plain.mode, plain.owner, plain.modified, plain.stamp), (MODE_FILE, 0, 0, 0));
+        assert_eq!(v.metadata("d").unwrap().mode, MODE_DIR);
+        v.set_clock(clock_at_5000);
+        v.allow_times().unwrap();
+        v.put("timed", b"y").unwrap();
+        let timed = v.metadata("timed").unwrap();
+        assert_eq!((timed.modified, timed.changed, timed.accessed), (5000, 5000, 5000));
+        assert_eq!(v.superblock().version, VERSION_TIMES, "reading metadata raises nothing");
+    }
+
+    #[test]
+    fn setting_metadata_is_one_commit_and_survives_everything() {
+        let mut v = mapped();
+        let data = pattern(2 * BLOCK_SIZE, 2);
+        v.put("f", &data).unwrap();
+        v.make_directory("d").unwrap();
+        v.put("d/inner", b"in").unwrap();
+        // Below version 8: raised first, as allow_checksums does.
+        v.set_mode("f", 0o10600).unwrap();
+        assert_eq!(v.superblock().version, VERSION_CHECKSUMS);
+        let generation = v.superblock().generation;
+        v.set_owner("f", 1000, 100).unwrap();
+        assert_eq!(v.superblock().generation, generation + 1, "one commit");
+        let before = v.metadata("f").unwrap();
+        assert_eq!((before.mode, before.owner, before.group), (0o600, 1000, 100), "only the permission bits");
+        assert!(before.changed > before.modified, "changed now, not modified");
+        v.set_mode("d", 0o700).unwrap();
+        v.set_owner("/", 5, 6).unwrap();
+        v.set_times("d/inner", Some(1_000), Some(2_000)).unwrap();
+        let inner = v.metadata("d/inner").unwrap();
+        assert_eq!((inner.accessed, inner.modified), (1_000, 2_000));
+        assert!(inner.changed > 2_000);
+        v.set_times("d/inner", None, Some(3_000)).unwrap();
+        assert_eq!(v.metadata("d/inner").unwrap().accessed, 1_000, "what is not given stays");
+        let d = v.metadata("d").unwrap();
+        // Other changes: the parent rewritten, a rename, a write, a move.
+        v.put("d/another", b"a").unwrap();
+        v.rename("f", "g").unwrap();
+        v.write_at("g", 5, b"written").unwrap();
+        v.rename("d", "e").unwrap();
+        let mut v = remount(v);
+        let g = v.metadata("g").unwrap();
+        assert_eq!((g.mode, g.owner, g.group), (0o600, 1000, 100));
+        assert!(g.modified > before.modified, "written");
+        let e = v.metadata("e").unwrap();
+        assert_eq!(e.mode, 0o700);
+        assert!(e.modified > d.modified, "a name came into it");
+        assert_eq!(v.metadata("/").unwrap().owner, 5);
+        assert_eq!(v.metadata("/").unwrap().mode, MODE_DIR);
+        assert_eq!(v.metadata("e/inner").unwrap().accessed, 1_000);
+        assert_eq!(read(&mut v, "e/inner"), b"in");
+        assert!(matches!(v.set_mode("nothing", 0o777), Err(Error::NotFound)));
+    }
+
+    /// A clock that moves on a microsecond each time it is read.
+    fn ticking() -> u64 {
+        static NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1_000_000);
+        NOW.fetch_add(1000, core::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn metadata_on_a_hashed_directory_and_an_older_one() {
+        let mut v = mapped();
+        v.set_clock(ticking);
+        v.make_directory("h").unwrap();
+        for n in 0..500 {
+            v.create(&format!("h/n{n}")).unwrap();
+        }
+        v.make_directory("old").unwrap();
+        v.put("old/f", b"old").unwrap();
+        v.put("big", &pattern((TIMED_BLOCKS + 3) * BLOCK_SIZE, 5)).unwrap();
+        assert!(is_hashed(&mut v, "h"));
+        // A JAH index of version 7, a chain of JAF blocks, an old inode
+        // with index blocks: each written again in version 8's layout.
+        v.set_mode("h", 0o711).unwrap();
+        v.set_mode("old", 0o750).unwrap();
+        v.set_owner("big", 9, 9).unwrap();
+        let mut v = remount(v);
+        v.set_clock(ticking);
+        assert_eq!(v.metadata("h").unwrap().mode, 0o711);
+        let h = v.lookup("h").unwrap().inode;
+        assert_eq!(magic_of(&mut v, h), HASH_MAGIC8);
+        assert_eq!(v.list_in("h").unwrap().len(), 500);
+        assert_eq!(v.metadata("old").unwrap().mode, 0o750);
+        assert_eq!(read(&mut v, "old/f"), b"old");
+        assert_eq!(v.metadata("big").unwrap().owner, 9);
+        assert_eq!(read(&mut v, "big"), pattern((TIMED_BLOCKS + 3) * BLOCK_SIZE, 5));
+        // A directory's times move with the names in it, not with what is
+        // below them.
+        let before = v.metadata("h").unwrap();
+        v.put("h/n7", b"rewritten").unwrap();
+        assert_eq!(v.metadata("h").unwrap(), before, "a file in it written");
+        v.rename("h/n8", "h/eight").unwrap();
+        let renamed = v.metadata("h").unwrap();
+        assert!(renamed.modified > before.modified && renamed.changed == renamed.modified);
+        v.delete("h/n9").unwrap();
+        assert!(v.metadata("h").unwrap().modified > renamed.modified);
+    }
+
+    #[test]
+    fn access_times_are_kept_only_when_asked() {
+        let mut v = checked();
+        v.make_directory("d").unwrap();
+        v.put("d/f", b"read me").unwrap();
+        let written = v.metadata("d/f").unwrap();
+        let generation = v.superblock().generation;
+        assert_eq!(read(&mut v, "d/f"), b"read me");
+        assert_eq!(v.superblock().generation, generation, "a read writes nothing");
+        assert_eq!(v.metadata("d/f").unwrap(), written);
+        v.keep_access_times(true);
+        assert_eq!(read(&mut v, "d/f"), b"read me");
+        assert_eq!(v.superblock().generation, generation + 1, "a read is a commit");
+        let read_now = v.metadata("d/f").unwrap();
+        assert!(read_now.accessed > written.modified);
+        assert_eq!((read_now.modified, read_now.changed), (written.modified, written.changed), "reading changes nothing else");
+        // Held: with the rest.
+        v.hold();
+        for _ in 0..3 {
+            read(&mut v, "d/f");
+        }
+        v.commit_held().unwrap();
+        assert_eq!(v.superblock().generation, generation + 2);
+        let mut v = remount(v);
+        assert!(v.metadata("d/f").unwrap().accessed > read_now.accessed);
     }
 }
