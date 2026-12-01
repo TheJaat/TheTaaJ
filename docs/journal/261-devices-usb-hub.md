@@ -1,6 +1,6 @@
 # Devices plugged into a USB hub while the system runs
 
-*Journal entry #NNN · a step, the rest of MaK-WSL/devices' K2 (USB hubs). The user's order of 2026-12-01: "build K132, then K133's rest and K2". Written on MaK-WSL/sched's session, branch `devices-usb-hub`, not merged. It is built on `devices-manager` (K2's first part, hubs driven at start), which is to be merged first.*
+*Journal entry #261 · a step, the rest of MaK-WSL/devices' K2 (USB hubs). The user's order of 2026-12-01: "build K132, then K133's rest and K2". Written on MaK-WSL/sched's session, branch `devices-usb-hub`, not merged. It is built on `devices-manager` (K2's first part, hubs driven at start), which is to be merged first.*
 
 ## Why
 
