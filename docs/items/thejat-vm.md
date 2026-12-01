@@ -31,7 +31,7 @@ The order matters here: each item is needed by the ones after it.
 | J16 | **R3b unwinding**, if rustc needs it (libunwind for TheTaaJ, `.eh_frame_hdr`) | M | |
 | J21 | **R4 rustc runs on TheTaaJ**, cross-built with `x.py`; `taajfs.rlib` byte for byte as the host's | L | |
 | J22 | **R5 a Makefile driving rustc without cargo**, checked against cargo on the host | L | |
-| J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | The bootloader change itself is MaK-WSL's (rule 5); TheJat-VM ports nasm |
+| J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | The bootloader change itself is MaK-WSL's (rule 5); TheJat-VM ports nasm The bootloader half (stage2 built with clang) on MaK-WSL's branch `boot-secure` (journal entry 259), not merged |
 | J24 | **R6 our own ISO 9660 / El Torito writer** (a Rust program) | M | |
 | J25 | **R6 the milestone**: `make` on TheTaaJ builds everything, the image boots and passes test64, and builds itself again to the same bytes | L | |
 
@@ -40,7 +40,7 @@ The order matters here: each item is needed by the ones after it.
 | # | Item | Size | Notes |
 |---|---|---|---|
 | J29 | **Programs loaded page by page from their file** (not whole, not twice in memory) | M | A 182 MB rustc. Needs J58: sharing the program object's frames as code is only safe once nobody can write them (entry 103). **Done (entry NNN)**: a sealed image's read-only pages are its object's own frames; `taaj::start` and `posix_spawn` seal (the shell not yet); paging from the file waits for K88 |
-| J58 | **Sealed memory objects**: an object made read-only for good - no writable mapping or handle left - checked by the kernel before it shares the frames | M | For J29; maybe for real shared file mappings later. **Done (entry NNN)**: `MEMORY_SEAL` (53), `taaj::memory_seal`; refused while a writable mapping exists |
+| J58 | **Sealed memory objects**: an object made read-only for good - no writable mapping or handle left - checked by the kernel before it shares the frames | M | For J29; maybe for real shared file mappings later. **Done (entry NNN)**: `MEMORY_SEAL` (55), `taaj::memory_seal`; refused while a writable mapping exists |
 
 ### C and C++ library, left over from Era 6
 

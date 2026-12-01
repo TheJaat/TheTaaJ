@@ -14,11 +14,11 @@ Three things about channels had been waiting since Era 13:
 
 ### K61: `channel_call`
 
-A new call, `CHANNEL_CALL` (52): send a request on a channel end, then wait for the next message at the same end, the reply. The handle needs SEND and RECEIVE. Nine words in memory say the rest: the request and its handles, as `channel_send` takes them; the reply's buffers, as `channel_receive` takes them; and a deadline. A send that fails waits for nothing; a reply that does not come by the deadline is `TimedOut`, and the request stays sent. For programs, `taaj::call`.
+A new call, `CHANNEL_CALL` (54): send a request on a channel end, then wait for the next message at the same end, the reply. The handle needs SEND and RECEIVE. Nine words in memory say the rest: the request and its handles, as `channel_send` takes them; the reply's buffers, as `channel_receive` takes them; and a deadline. A send that fails waits for nothing; a reply that does not come by the deadline is `TimedOut`, and the request stays sent. For programs, `taaj::call`.
 
 ### K64: waiting for room
 
-A new call, `OBJECT_WAIT_FOR` (51), is `object_wait_until` with a word per handle saying what to wait for: `wait::READY` (what `object_wait` always waited for) or `wait::WRITABLE`, a channel a send would not find full - there is room, or the peer has closed (and the send would fail at once). The channel's other end wakes the waiting senders when it takes a message, or closes. For programs, `taaj::object_wait_for` and `taaj::wait_writable`.
+A new call, `OBJECT_WAIT_FOR` (53), is `object_wait_until` with a word per handle saying what to wait for: `wait::READY` (what `object_wait` always waited for) or `wait::WRITABLE`, a channel a send would not find full - there is room, or the peer has closed (and the send would fail at once). The channel's other end wakes the waiting senders when it takes a message, or closes. For programs, `taaj::object_wait_for` and `taaj::wait_writable`.
 
 The user library's two writers use it:
 
