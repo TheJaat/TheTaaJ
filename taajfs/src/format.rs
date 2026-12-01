@@ -121,9 +121,36 @@ pub const TYPE_SYMLINK: u32 = 4;
 
 /// The CRC32 a version-8 pointer carries of the block it points to (the
 /// one partition.rs already has: CRC-32/ISO-HDLC, zlib's).
+///
+/// The same function as `partition::crc32`, a byte at a time through a
+/// table instead of a bit at a time: every block read through a
+/// version-8 pointer is checked, and every block written is summed, so
+/// this is on the path of every read and write - partition.rs sums a
+/// few sectors once, at boot.
 pub fn block_check(block: &[u8]) -> u32 {
-    crate::partition::crc32(block)
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in block {
+        crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
 }
+
+/// The CRC of each byte value, worked out by the compiler.
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
 
 /// A version-8 pointer on the disk: the block's number (u64), then the
 /// CRC32 of what is in it.
@@ -1548,6 +1575,14 @@ mod tests {
         let back = Inode::parse(&link.to_block());
         assert_eq!((back.kind, back.target.as_slice(), back.size), (TYPE_SYMLINK, &b"../somewhere/else"[..], 17));
         assert!(back.is_valid() && back.is_timed() && back.is_stamped());
+    }
+
+    #[test]
+    fn the_block_check_is_partitions_crc32() {
+        assert_eq!(block_check(b"123456789"), 0xCBF4_3926);
+        let block: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i * 7 + i / 13) as u8).collect();
+        assert_eq!(block_check(&block), crate::partition::crc32(&block));
+        assert_eq!(block_check(&empty_block()), crate::partition::crc32(&empty_block()));
     }
 
     #[test]

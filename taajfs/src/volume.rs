@@ -25,8 +25,18 @@
 //! after the commit (journal entry 226). Not holding - every call that
 //! changes something commits before it returns - is what the C tool
 //! does, and what `crosscheck.sh` compares.
+//!
+//! Checksums (version 8, J74): every pointer of version 8's layouts
+//! carries the CRC32 of the block it points to, and every read through
+//! one checks it (`Ptr`, `read_checked`) - a disk that returns wrong
+//! bytes gives `Error::Checksum`, never wrong data. Copy-on-write is what
+//! makes this cheap: a parent is always written after its children, so
+//! it knows their checks as it is written (`written`), and a block never
+//! changes while anything points to it, so a check once written stays
+//! true. A pointer of an older layout carries none (0), and its block is
+//! read unchecked until a change writes its parent again.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -35,12 +45,21 @@ use core::fmt;
 
 use crate::device::{BlockDevice, DeviceError};
 use crate::format::{
-    empty_block, get_u32, put_u32, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
+    empty_block, get_u32, get_u64, put_u32, put_u64, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, DIR_ENTRIES,
     FIRST_DATA, INDEX_BLOCKS, INODE_BLOCKS, MAGIC, MAX_BLOCKS, MAX_FILE_SIZE, LONG_NAME_MAX, NAME_MAX, SUPER_A, SUPER_B,
-    TYPE_DIR, TYPE_FILE, VERSION_BIG_FILES, VERSION_DIRECTORIES, VERSION_LONG_NAMES, VERSION_NEWEST, VERSION_STAMPS,
+    TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, VERSION_BIG_FILES, VERSION_DIRECTORIES, VERSION_LONG_NAMES, VERSION_NEWEST, VERSION_STAMPS,
     VERSION_TIMES, STAMPED_BLOCKS, TIMED_BLOCKS, VERSION_FREE_MAP, MAP_MAGIC, MAP_HEADER, map_chunks, map_range, bucket_of, valid_buckets,
     HASH_BUCKETS_MAX, HASH_BUCKETS_MIN, HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
+    block_check, dir_meta, get_pointer, put_dir_meta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
+    HASH8_HEADER, HASH_MAGIC8, INDEX8_POINTERS, INODE8_POINTERS, MAGIC_DIR8, MAP8_HEADER, MAP_MAGIC8, MODE_DIR, MODE_FILE,
+    POINTER, VERSION_CHECKSUMS,
 };
+
+/// A pointer to a block as the volume passes it around: the block's
+/// number, and the CRC32 its parent says it has (version 8) - or 0, not
+/// known: a parent of an older layout carries none, and then the block
+/// is read unchecked.
+type Ptr = (u32, u32);
 
 /// The most blocks `read_at` asks the device for at once: 256 KiB.
 const READ_RUN_MAX: usize = 64;
@@ -80,6 +99,10 @@ pub enum Error {
     /// The tree is damaged in a way that would make blind trust
     /// dangerous: a loop, or a block number outside the volume.
     Corrupt(String),
+    /// A block read through a version-8 pointer is not what was written
+    /// there: its CRC32 is not the one the pointer carries (J74). The
+    /// disk returned wrong bytes, and they are not handed on as data.
+    Checksum(u32),
 }
 
 impl fmt::Display for Error {
@@ -99,6 +122,7 @@ impl fmt::Display for Error {
             Error::NotEmpty => f.write_str("directory is not empty"),
             Error::IntoItself => f.write_str("a directory cannot be moved into itself"),
             Error::Corrupt(what) => write!(f, "volume is damaged: {what}"),
+            Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
         }
     }
 }
@@ -122,6 +146,10 @@ pub type Result<T> = core::result::Result<T, Error>;
 pub struct FileInfo {
     pub name: String,
     pub inode: u32,
+    /// The CRC32 of the block `inode` names, as the directory says
+    /// (version 8): reading the file checks its inode against it. 0 from
+    /// a directory of an older layout: not checked.
+    pub check: u32,
     pub size: u32,
     pub kind: u32,
 }
@@ -131,6 +159,7 @@ impl From<&DirEntry> for FileInfo {
         FileInfo {
             name: entry.name_lossy(),
             inode: entry.inode,
+            check: entry.check,
             size: entry.size as u32,
             kind: entry.kind,
         }
@@ -193,15 +222,24 @@ fn change_entries(entries: &mut Vec<DirEntry>, name: &str, replacement: Option<D
     Ok(())
 }
 
+#[cfg(test)]
 fn pack(entries: &[DirEntry]) -> Vec<&[DirEntry]> {
+    pack_as(entries, false)
+}
+
+/// The same, into version-8 blocks (`eight`: DIR8_ENTRIES slots of 64
+/// bytes, a name of 40 bytes or more taking two) or the older ones.
+fn pack_as(entries: &[DirEntry], eight: bool) -> Vec<&[DirEntry]> {
+    let (capacity, slots): (usize, fn(&DirEntry) -> usize) =
+        if eight { (DIR8_ENTRIES, DirEntry::slots8) } else { (DIR_ENTRIES, DirEntry::slots) };
     let mut blocks = Vec::new();
     let (mut start, mut used) = (0, 0);
     for (i, entry) in entries.iter().enumerate() {
-        if used + entry.slots() > DIR_ENTRIES {
+        if used + slots(entry) > capacity {
             blocks.push(&entries[start..i]);
             (start, used) = (i, 0);
         }
-        used += entry.slots();
+        used += slots(entry);
     }
     blocks.push(&entries[start..]);
     blocks
@@ -236,15 +274,32 @@ pub fn format<D: BlockDevice>(device: &mut D, total_blocks: u32) -> Result<()> {
 /// The free map as the last commit left it on the disk (version 7):
 /// the index, and the chunks after it (chunk 1 first) - each its block
 /// and its bits.
+///
+/// Version 8 keeps it in its own layout (`format::MAP_MAGIC8`: more
+/// chunks, each named by a pointer with its CRC32), `eight`; each chunk
+/// here is its block, its CRC32 (version 8's; 0 in the older layout),
+/// and its bits.
 struct FreeMap {
     index: u32,
-    chunks: Vec<(u32, Block)>,
+    eight: bool,
+    chunks: Vec<(u32, u32, Block)>,
 }
 
-/// The bits of chunk `chunk` of a map whose blocks are `used` (see
-/// `format::MAP_MAGIC`), into `out`: one bit a block, 1 if in use.
-fn map_bits(used: &[bool], chunk: usize, out: &mut [u8]) {
-    let (first, count) = map_range(chunk);
+/// The blocks chunk `chunk` of a map covers: the first, and how many -
+/// in version 8's layout (`eight`) or the older one.
+fn chunk_range(eight: bool, chunk: usize) -> (usize, usize) {
+    if eight { map8_range(chunk) } else { map_range(chunk) }
+}
+
+/// How many chunks after the index a map of `total` blocks has.
+fn chunk_count(eight: bool, total: u32) -> usize {
+    if eight { map8_chunks(total) } else { map_chunks(total) }
+}
+
+/// The bits of the blocks a chunk covers (`chunk_range`) of a map whose
+/// blocks are `used` (see `format::MAP_MAGIC`), into `out`: one bit a
+/// block, 1 if in use.
+fn map_bits(used: &[bool], (first, count): (usize, usize), out: &mut [u8]) {
     out.fill(0);
     for (n, &in_use) in used.iter().enumerate().skip(first).take(count) {
         if in_use {
@@ -254,16 +309,55 @@ fn map_bits(used: &[bool], chunk: usize, out: &mut [u8]) {
     }
 }
 
-/// Marks in `used` the blocks whose bits in chunk `chunk` are 1. Err if
+/// Marks in `used` the blocks whose bits in a chunk are 1. Err if
 /// one is past the end of the volume.
-fn read_bits(used: &mut [bool], chunk: usize, bits: &[u8]) -> core::result::Result<(), ()> {
-    let (first, count) = map_range(chunk);
+fn read_bits(used: &mut [bool], (first, count): (usize, usize), bits: &[u8]) -> core::result::Result<(), ()> {
     for bit in 0..count {
         if bits[bit / 8] & (1 << (bit % 8)) != 0 {
             *used.get_mut(first + bit).ok_or(())? = true;
         }
     }
     Ok(())
+}
+
+/// Whether `block`, read from `number`, is what its pointer says was
+/// written there: a check of 0 is none, nothing to hold it to.
+fn verify(number: u32, check: u32, block: &[u8]) -> Result<()> {
+    if check != 0 && block_check(block) != check {
+        return Err(Error::Checksum(number));
+    }
+    Ok(())
+}
+
+/// The version-8 index block holding `pointers` (at most
+/// INDEX8_POINTERS), the rest zero.
+fn index8_block(pointers: &[Ptr]) -> Block {
+    let mut block = empty_block();
+    for (i, &(number, check)) in pointers.iter().enumerate() {
+        put_pointer(&mut block, i * POINTER, number, check);
+    }
+    block
+}
+
+/// The first `count` pointers of a version-8 index block. One past
+/// what a volume reaches is damage.
+fn index8_pointers(number: u32, block: &Block, count: usize) -> Result<Vec<Ptr>> {
+    (0..count)
+        .map(|i| {
+            get_pointer(block, i * POINTER).ok_or_else(|| Error::Corrupt(format!("index block {number} names a block past the volume")))
+        })
+        .collect()
+}
+
+/// A free map `write_free_map` wrote, for the volume to take once the
+/// superblock naming it has landed.
+struct WrittenMap {
+    index: u32,
+    check: u32,
+    eight: bool,
+    chunks: Vec<(u32, u32, Block)>,
+    used: Vec<bool>,
+    count: u32,
 }
 
 // ---- the mounted volume ---------------------------------------------
@@ -287,7 +381,7 @@ pub struct Volume<D: BlockDevice> {
     holding: bool,
     /// While holding: the root of the newest tree, changed and not yet
     /// committed - what the volume reads as. None: nothing changed yet.
-    pending: Option<u32>,
+    pending: Option<Ptr>,
     /// While holding: why changes held earlier could not be committed,
     /// when a version had to be raised in the middle (`raise_version`).
     /// `commit_held` says so: they were answered as done, and are not.
@@ -310,6 +404,20 @@ pub struct Volume<D: BlockDevice> {
     /// The newest time any inode on the volume holds: found at mount,
     /// raised by every timed inode written since.
     newest: u64,
+    /// The CRC32 of every block written since the last commit (version
+    /// 8): a parent written now names its new children with their checks
+    /// from here, not by reading them back. A child it shares with the
+    /// tree before has its check in the parent it was read from; one of
+    /// an older layout has none anywhere, and is read and summed
+    /// (`check_of`). Only ever a shortcut: each entry is what the block
+    /// holds, since a block is summed as it is written.
+    written: BTreeMap<u32, u32>,
+    /// The most data blocks a version-8 inode names itself, and through
+    /// one level of index blocks; more take two (`depth8`). The format's
+    /// numbers, but tests lower them, to reach two levels without
+    /// writing half a gigabyte.
+    #[cfg(test)]
+    depths: (usize, usize),
 }
 
 impl<D: BlockDevice> Volume<D> {
@@ -327,10 +435,11 @@ impl<D: BlockDevice> Volume<D> {
             if device.read_block(slot, &mut block).is_err() {
                 continue;
             }
-            let sb = Superblock::parse(&block);
-            if !sb.is_valid() {
+            // Version 8's 36 more bytes are checked too.
+            if !Superblock::block_is_valid(&block) {
                 continue;
             }
+            let sb = Superblock::parse(&block);
             lowest = lowest.min(sb.version);
             // Strictly greater: on a tie, slot A wins, as in C.
             let newer = match best {
@@ -358,6 +467,9 @@ impl<D: BlockDevice> Volume<D> {
             stale_map: Vec::new(),
             clock: None,
             newest: 0,
+            written: BTreeMap::new(),
+            #[cfg(test)]
+            depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
         };
         // Version 7: the map on the disk, if it reads as a sound one;
         // else - or below version 7 - the walk of the whole tree.
@@ -401,25 +513,76 @@ impl<D: BlockDevice> Volume<D> {
         Ok(block)
     }
 
-    fn write(&mut self, number: u32, block: &Block) -> Result<()> {
-        Ok(self.device.write_block(number, block)?)
+    /// A block read through a pointer: checked against the CRC32 the
+    /// pointer carries, if it carries one (J74).
+    fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
+        let block = self.read(number)?;
+        verify(number, check, &block)?;
+        Ok(block)
+    }
+
+    /// Writes a block. On a volume of version 8 it is summed, for the
+    /// parent that will point to it (`written`); returns the sum, or 0
+    /// below version 8, where no parent carries one.
+    fn write(&mut self, number: u32, block: &Block) -> Result<u32> {
+        self.device.write_block(number, block)?;
+        if self.sb.version < VERSION_CHECKSUMS {
+            return Ok(0);
+        }
+        let check = block_check(block);
+        self.written.insert(number, check);
+        Ok(check)
+    }
+
+    /// A new block holding `block`: its number and its check.
+    fn write_new(&mut self, block: &Block) -> Result<Ptr> {
+        let number = self.allocate()?;
+        let check = self.write(number, block)?;
+        Ok((number, check))
+    }
+
+    /// The CRC32 of block `number`, for a pointer to it written now:
+    /// from `written` if it was written since the last commit, else the
+    /// check its parent carried (`known`), else - a block of an older
+    /// layout, under a parent with no checks - read and summed.
+    fn check_of(&mut self, number: u32, known: u32) -> Result<u32> {
+        if let Some(&check) = self.written.get(&number) {
+            return Ok(check);
+        }
+        if known != 0 || number == 0 {
+            return Ok(known);
+        }
+        Ok(block_check(&self.read(number)?))
+    }
+
+    /// Whether what is written now is written in version 8's layouts:
+    /// no slot says less (see `raise_version`).
+    fn checksumming(&self) -> bool {
+        self.lowest >= VERSION_CHECKSUMS
+    }
+
+    /// The committed tree's root, with the check the superblock carries.
+    fn committed_root(&self) -> Ptr {
+        (self.sb.root_dir, self.sb.root_check)
     }
 
     fn flush(&mut self) -> Result<()> {
         Ok(self.device.flush()?)
     }
 
-    fn read_dir_block(&mut self, number: u32) -> Result<DirBlock> {
-        let dir = DirBlock::parse(&self.read(number)?);
-        if dir.magic != MAGIC {
+    fn read_dir_block(&mut self, pointer: Ptr) -> Result<DirBlock> {
+        let dir = DirBlock::parse(&self.read_checked(pointer)?);
+        // Version 8's directory blocks only on a volume that may hold
+        // them.
+        if dir.magic != MAGIC && !(dir.magic == MAGIC_DIR8 && self.sb.version >= VERSION_CHECKSUMS) {
             return Err(Error::Magic);
         }
         Ok(dir)
     }
 
-    fn read_inode(&mut self, number: u32) -> Result<Inode> {
-        let inode = Inode::parse(&self.read(number)?);
-        if !inode.is_valid() {
+    fn read_inode(&mut self, pointer: Ptr) -> Result<Inode> {
+        let inode = Inode::parse(&self.read_checked(pointer)?);
+        if !inode.is_valid() || (inode.is_v8() && self.sb.version < VERSION_CHECKSUMS) {
             return Err(Error::Magic);
         }
         Ok(inode)
@@ -431,15 +594,15 @@ impl<D: BlockDevice> Volume<D> {
     /// C guards against a looping chain with a counter. A set of the
     /// blocks already visited catches a loop on its first repeat, and
     /// says exactly where.
-    fn directory_chain(&mut self, first: u32) -> Result<Vec<(u32, DirBlock)>> {
+    fn directory_chain(&mut self, first: Ptr) -> Result<Vec<(u32, DirBlock)>> {
         let mut chain = Vec::new();
         let mut seen = BTreeSet::new();
         // A hashed directory (version 7): its index - a block with no
         // entries, as far as the callers go - then each bucket's chain.
         if let Some(buckets) = self.hashed_index(first)? {
-            seen.insert(first);
-            chain.push((first, DirBlock { magic: HASH_MAGIC, count: 0, next: 0, next_check: 0, meta: None, entries: Vec::new() }));
-            for bucket in buckets.into_iter().filter(|&b| b != 0) {
+            seen.insert(first.0);
+            chain.push((first.0, DirBlock { magic: HASH_MAGIC, count: 0, next: 0, next_check: 0, meta: None, entries: Vec::new() }));
+            for bucket in buckets.into_iter().filter(|b| b.0 != 0) {
                 self.follow_chain(bucket, &mut seen, &mut chain)?;
             }
             return Ok(chain);
@@ -449,61 +612,90 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The directory blocks of the chain that starts at `next`, onto
-    /// `chain`; `seen` holds those already visited.
-    fn follow_chain(&mut self, mut next: u32, seen: &mut BTreeSet<u32>, chain: &mut Vec<(u32, DirBlock)>) -> Result<()> {
-        while next != 0 {
-            if next >= self.sb.total_blocks {
+    /// `chain`; `seen` holds those already visited. Each block is read
+    /// through the pointer before it: the version-8 block before names
+    /// its next with its check.
+    fn follow_chain(&mut self, mut next: Ptr, seen: &mut BTreeSet<u32>, chain: &mut Vec<(u32, DirBlock)>) -> Result<()> {
+        while next.0 != 0 {
+            let number = next.0;
+            if number >= self.sb.total_blocks {
                 return Err(Error::Corrupt(format!(
-                    "directory block {next} is outside the volume"
+                    "directory block {number} is outside the volume"
                 )));
             }
             // `insert` returns false if the value was already there.
-            if !seen.insert(next) {
+            if !seen.insert(number) {
                 return Err(Error::Corrupt(format!(
-                    "directory chain loops at block {next}"
+                    "directory chain loops at block {number}"
                 )));
             }
             let dir = self.read_dir_block(next)?;
-            let following = dir.next;
-            chain.push((next, dir));
+            let following = (dir.next, dir.next_check);
+            chain.push((number, dir));
             next = following;
         }
         Ok(())
     }
 
+    /// The first block of the directory `first` points to: checked to be
+    /// inside the volume, and against its check.
+    fn first_block(&mut self, first: Ptr) -> Result<Block> {
+        if first.0 >= self.sb.total_blocks {
+            return Err(Error::Corrupt(format!("directory block {} is outside the volume", first.0)));
+        }
+        self.read_checked(first)
+    }
+
     /// If the directory that starts at `first` is hashed (version 7), the
     /// first block of each of its buckets (0 for an empty one).
-    fn hashed_index(&mut self, first: u32) -> Result<Option<Vec<u32>>> {
-        if first >= self.sb.total_blocks {
-            return Err(Error::Corrupt(format!("directory block {first} is outside the volume")));
+    fn hashed_index(&mut self, first: Ptr) -> Result<Option<Vec<Ptr>>> {
+        let block = self.first_block(first)?;
+        self.index_of(first.0, &block)
+    }
+
+    /// The same, of a directory's first block already read: the bucket
+    /// pointers of a hashed index - version 7's numbers alone, version
+    /// 8's with their checks - or None for a plain directory block.
+    fn index_of(&self, first: u32, block: &Block) -> Result<Option<Vec<Ptr>>> {
+        let magic = get_u32(block, 0);
+        let buckets = get_u32(block, 4) as usize;
+        let refuse = || Err(Error::Corrupt(format!("block {first} is a hashed directory this volume cannot hold")));
+        match magic {
+            HASH_MAGIC => {
+                if self.sb.version < VERSION_FREE_MAP || !valid_buckets(buckets) {
+                    return refuse();
+                }
+                Ok(Some((0..buckets).map(|b| (get_u32(block, HASH_HEADER + 4 * b), 0)).collect()))
+            }
+            HASH_MAGIC8 => {
+                if self.sb.version < VERSION_CHECKSUMS || !valid_buckets(buckets) || buckets > HASH8_BUCKETS_MAX {
+                    return refuse();
+                }
+                // A pointer past what a volume reaches is outside it:
+                // following it says so.
+                let at = |b: usize| get_pointer(block, HASH8_HEADER + POINTER * b).unwrap_or((u32::MAX, 0));
+                Ok(Some((0..buckets).map(at).collect()))
+            }
+            _ => Ok(None),
         }
-        let block = self.read(first)?;
-        if get_u32(&block, 0) != HASH_MAGIC {
-            return Ok(None);
-        }
-        let buckets = get_u32(&block, 4) as usize;
-        if self.sb.version < VERSION_FREE_MAP || !valid_buckets(buckets) {
-            return Err(Error::Corrupt(format!("block {first} is a hashed directory this volume cannot hold")));
-        }
-        Ok(Some((0..buckets).map(|b| get_u32(&block, HASH_HEADER + 4 * b)).collect()))
     }
 
     /// The entry called `name` in the directory that starts at `first`,
     /// if there is one: in a hashed directory, from its one bucket.
-    fn find_in(&mut self, first: u32, name: &str) -> Result<Option<DirEntry>> {
+    fn find_in(&mut self, first: Ptr, name: &str) -> Result<Option<DirEntry>> {
         let entries = match self.hashed_index(first)? {
             Some(buckets) => match buckets[bucket_of(name.as_bytes(), buckets.len())] {
-                0 => return Ok(None),
+                (0, _) => return Ok(None),
                 bucket => self.chain_entries(bucket)?,
             },
-            None => self.entries(first)?,
+            None => self.chain_entries(first)?,
         };
         Ok(entries.into_iter().find(|e| e.is_named(name)))
     }
 
     /// Every live entry of the one chain of directory blocks that starts
     /// at `first` (a plain directory, or one bucket of a hashed one).
-    fn chain_entries(&mut self, first: u32) -> Result<Vec<DirEntry>> {
+    fn chain_entries(&mut self, first: Ptr) -> Result<Vec<DirEntry>> {
         let mut chain = Vec::new();
         self.follow_chain(first, &mut BTreeSet::new(), &mut chain)?;
         Ok(chain.into_iter().flat_map(|(_, dir)| dir.entries).filter(|entry| entry.inode != 0).collect())
@@ -511,7 +703,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Every live entry of the directory that starts at block `first`
     /// (unused slots skipped).
-    fn entries(&mut self, first: u32) -> Result<Vec<DirEntry>> {
+    fn entries(&mut self, first: Ptr) -> Result<Vec<DirEntry>> {
         Ok(self
             .directory_chain(first)?
             .into_iter()
@@ -565,10 +757,10 @@ impl<D: BlockDevice> Volume<D> {
         for number in map_blocks {
             self.mark_used(number)?;
         }
-        self.mark_tree(self.sb.root_dir)?;
+        self.mark_tree(self.committed_root())?;
         if let Some(pending) = self.pending {
             self.mark_tree(pending)?;
-            let (_, uncommitted) = self.changed_blocks(self.sb.root_dir, pending)?;
+            let (_, uncommitted) = self.changed_blocks(self.committed_root(), pending)?;
             self.fresh = uncommitted;
         }
         Ok(())
@@ -579,7 +771,8 @@ impl<D: BlockDevice> Volume<D> {
     /// then its chunks. A map that does not hold together - the wrong
     /// magic or number of chunks, a chunk outside the volume, a block
     /// past the end marked, the superblocks or the map's own blocks not
-    /// marked - is an error, and mounting walks the tree instead.
+    /// marked - is an error, and mounting walks the tree instead. So is
+    /// a block of it whose check is not its pointer's (version 8).
     fn read_free_map(&mut self) -> Result<()> {
         let total = self.sb.total_blocks;
         let bad = |what: &str| Error::Corrupt(format!("the free map: {what}"));
@@ -588,23 +781,33 @@ impl<D: BlockDevice> Volume<D> {
         if !in_volume(index_number) {
             return Err(bad("its index is outside the volume"));
         }
-        let index = self.read(index_number)?;
-        let chunks = map_chunks(total);
-        if get_u32(&index, 0) != MAP_MAGIC || get_u32(&index, 4) as usize != chunks {
+        let index = self.read_checked((index_number, self.sb.map_check))?;
+        // Version 8's layout, or the one before: a volume raised to 8
+        // keeps its map in the old layout until the next commit.
+        let eight = get_u32(&index, 0) == MAP_MAGIC8 && self.sb.version >= VERSION_CHECKSUMS;
+        let chunks = chunk_count(eight, total);
+        if !(eight || get_u32(&index, 0) == MAP_MAGIC) || get_u32(&index, 4) as usize != chunks {
             return Err(bad("its index is not one"));
         }
-        let newest = u64::from(get_u32(&index, 8)) | u64::from(get_u32(&index, 12)) << 32;
+        let newest = get_u64(&index, 8);
         let mut used = vec![false; total as usize];
-        read_bits(&mut used, 0, &index[MAP_HEADER..]).map_err(|()| bad("a block past the end is marked"))?;
+        let header = if eight { MAP8_HEADER } else { MAP_HEADER };
+        read_bits(&mut used, chunk_range(eight, 0), &index[header..]).map_err(|()| bad("a block past the end is marked"))?;
         let mut read_chunks = Vec::with_capacity(chunks);
         for chunk in 1..=chunks {
-            let number = get_u32(&index, 16 + 4 * (chunk - 1));
+            let (number, check) = match eight {
+                true => get_pointer(&index, 16 + POINTER * (chunk - 1)).unwrap_or((u32::MAX, 0)),
+                false => (get_u32(&index, 16 + 4 * (chunk - 1)), 0),
+            };
             if !in_volume(number) {
                 return Err(bad("a chunk is outside the volume"));
             }
-            let block = self.read(number)?;
-            read_bits(&mut used, chunk, &block).map_err(|()| bad("a block past the end is marked"))?;
-            read_chunks.push((number, block));
+            let block = self.read_checked((number, check))?;
+            read_bits(&mut used, chunk_range(eight, chunk), &block).map_err(|()| bad("a block past the end is marked"))?;
+            // A check kept for the next index that names the chunk
+            // unchanged: the one read, or (none carried) the block's own.
+            let check = if eight && check == 0 { block_check(&block) } else { check };
+            read_chunks.push((number, check, block));
         }
         let own = [SUPER_A, SUPER_B, index_number].into_iter().chain(read_chunks.iter().map(|c| c.0));
         if own.into_iter().any(|n| !used[n as usize]) {
@@ -614,7 +817,7 @@ impl<D: BlockDevice> Volume<D> {
         self.used = used;
         self.fresh.clear();
         self.newest = newest;
-        self.map = Some(FreeMap { index: index_number, chunks: read_chunks });
+        self.map = Some(FreeMap { index: index_number, eight, chunks: read_chunks });
         Ok(())
     }
 
@@ -629,8 +832,12 @@ impl<D: BlockDevice> Volume<D> {
         }
         let mut named = vec![index];
         if let Ok(block) = self.read(index) {
-            for chunk in 1..=map_chunks(total) {
-                let number = get_u32(&block, 16 + 4 * (chunk - 1));
+            let eight = get_u32(&block, 0) == MAP_MAGIC8;
+            for chunk in 1..=chunk_count(eight, total) {
+                let number = match eight {
+                    true => get_pointer(&block, 16 + POINTER * (chunk - 1)).map_or(0, |p| p.0),
+                    false => get_u32(&block, 16 + 4 * (chunk - 1)),
+                };
                 if (FIRST_DATA..total).contains(&number) && number != index {
                     named.push(number);
                 }
@@ -644,7 +851,7 @@ impl<D: BlockDevice> Volume<D> {
     /// did not change with the committed one - so a block already
     /// marked is no fault; a directory block reached twice within one
     /// tree is.
-    fn mark_tree(&mut self, root: u32) -> Result<()> {
+    fn mark_tree(&mut self, root: Ptr) -> Result<()> {
         let mut seen = BTreeSet::new();
 
         // `directory_chain` returns an owned Vec, so the loop below owns
@@ -672,18 +879,14 @@ impl<D: BlockDevice> Volume<D> {
                 self.mark_used(number)?;
                 for entry in dir.entries.iter().filter(|e| e.inode != 0) {
                     if entry.kind == TYPE_DIR {
-                        to_visit.push((entry.inode, depth + 1));
+                        to_visit.push(((entry.inode, entry.check), depth + 1));
                         continue;
                     }
                     self.mark_used(entry.inode)?;
-                    let inode = self.read_inode(entry.inode)?;
+                    let inode = self.read_inode((entry.inode, entry.check))?;
                     self.newest = self.newest.max(inode.time);
-                    if inode.is_big() {
-                        for &index in &inode.blocks {
-                            self.mark_used(index)?;
-                        }
-                    }
-                    for block in self.file_blocks(&inode)?.into_iter().filter(|&b| b != 0) {
+                    let (index, data) = self.file_layout(&inode)?;
+                    for block in index.into_iter().chain(data.into_iter().map(|p| p.0)).filter(|&b| b != 0) {
                         self.mark_used(block)?;
                     }
                 }
@@ -732,7 +935,7 @@ impl<D: BlockDevice> Volume<D> {
     /// directories whose first block changed, down to the entries that
     /// did. The tests check the result against a rebuild at every
     /// commit.
-    fn update_free_map(&mut self, old_root: u32, new_root: u32) -> Result<()> {
+    fn update_free_map(&mut self, old_root: Ptr, new_root: Ptr) -> Result<()> {
         let (gone, came) = self.changed_blocks(old_root, new_root)?;
         let fresh = core::mem::take(&mut self.fresh);
         for number in gone.into_iter().chain(fresh) {
@@ -752,12 +955,12 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The blocks only the old tree reaches, and those only the new one
     /// does, of two trees that share every block they both reach.
-    fn changed_blocks(&mut self, old_root: u32, new_root: u32) -> Result<(Vec<u32>, Vec<u32>)> {
+    fn changed_blocks(&mut self, old_root: Ptr, new_root: Ptr) -> Result<(Vec<u32>, Vec<u32>)> {
         let mut gone = Vec::new();
         let mut came = Vec::new();
         let mut pairs = vec![(old_root, new_root, 0usize)];
         while let Some((old, new, depth)) = pairs.pop() {
-            if old == new {
+            if old.0 == new.0 {
                 continue;
             }
             if depth > MAX_DEPTH {
@@ -769,20 +972,20 @@ impl<D: BlockDevice> Volume<D> {
             // same blocks, with the same names, in both trees.
             let (old_chains, new_chains) = match (self.hashed_index(old)?, self.hashed_index(new)?) {
                 (Some(old_buckets), Some(new_buckets)) if old_buckets.len() == new_buckets.len() => {
-                    gone.push(old);
-                    came.push(new);
-                    let differ = |(&a, &b): (&u32, &u32)| (a != b).then_some((a, b));
-                    let pairs: Vec<(u32, u32)> = old_buckets.iter().zip(new_buckets.iter()).filter_map(differ).collect();
+                    gone.push(old.0);
+                    came.push(new.0);
+                    let differ = |(&a, &b): (&Ptr, &Ptr)| (a.0 != b.0).then_some((a, b));
+                    let pairs: Vec<(Ptr, Ptr)> = old_buckets.iter().zip(new_buckets.iter()).filter_map(differ).collect();
                     (
-                        pairs.iter().map(|p| p.0).filter(|&b| b != 0).collect::<Vec<u32>>(),
-                        pairs.iter().map(|p| p.1).filter(|&b| b != 0).collect::<Vec<u32>>(),
+                        pairs.iter().map(|p| p.0).filter(|b| b.0 != 0).collect::<Vec<Ptr>>(),
+                        pairs.iter().map(|p| p.1).filter(|b| b.0 != 0).collect::<Vec<Ptr>>(),
                     )
                 }
                 (old_hash, new_hash) => {
-                    let chains = |first: u32, buckets: Option<Vec<u32>>, list: &mut Vec<u32>| match buckets {
+                    let chains = |first: Ptr, buckets: Option<Vec<Ptr>>, list: &mut Vec<u32>| match buckets {
                         Some(buckets) => {
-                            list.push(first);
-                            buckets.into_iter().filter(|&b| b != 0).collect::<Vec<u32>>()
+                            list.push(first.0);
+                            buckets.into_iter().filter(|b| b.0 != 0).collect::<Vec<Ptr>>()
                         }
                         None => vec![first],
                     };
@@ -813,7 +1016,7 @@ impl<D: BlockDevice> Volume<D> {
                 match before.remove(&entry.name) {
                     Some(old) if old.inode == entry.inode && old.kind == entry.kind => {}
                     Some(old) if old.kind == TYPE_DIR && entry.kind == TYPE_DIR => {
-                        pairs.push((old.inode, entry.inode, depth + 1))
+                        pairs.push(((old.inode, old.check), (entry.inode, entry.check), depth + 1))
                     }
                     Some(old) => {
                         self.subtree_blocks(&old, depth, &mut gone)?;
@@ -838,18 +1041,17 @@ impl<D: BlockDevice> Volume<D> {
                 if depth > MAX_DEPTH {
                     return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
                 }
-                for (number, dir) in self.directory_chain(entry.inode)? {
+                for (number, dir) in self.directory_chain((entry.inode, entry.check))? {
                     out.push(number);
                     to_visit.extend(dir.entries.into_iter().filter(|e| e.inode != 0).map(|e| (e, depth + 1)));
                 }
                 continue;
             }
             out.push(entry.inode);
-            let inode = self.read_inode(entry.inode)?;
-            if inode.is_big() {
-                out.extend_from_slice(&inode.blocks);
-            }
-            out.extend(self.file_blocks(&inode)?.into_iter().filter(|&b| b != 0));
+            let inode = self.read_inode((entry.inode, entry.check))?;
+            let (index, data) = self.file_layout(&inode)?;
+            out.extend(index);
+            out.extend(data.into_iter().map(|p| p.0).filter(|&b| b != 0));
         }
         Ok(())
     }
@@ -862,7 +1064,7 @@ impl<D: BlockDevice> Volume<D> {
     ///
     /// While holding, nothing is written: the new root is the pending
     /// one, which the next change builds on and `commit_held` publishes.
-    fn commit(&mut self, new_root: u32) -> Result<()> {
+    fn commit(&mut self, new_root: Ptr) -> Result<()> {
         if self.holding {
             self.pending = Some(new_root);
             return Ok(());
@@ -872,8 +1074,8 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The root of the tree the volume reads as: the pending one while
     /// changes are held, else the committed one.
-    fn root(&self) -> u32 {
-        self.pending.unwrap_or(self.sb.root_dir)
+    fn root(&self) -> Ptr {
+        self.pending.unwrap_or(self.committed_root())
     }
 
     /// From now until `commit_held`, changes are not committed one by
@@ -919,7 +1121,7 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The same, saying which version of the format the volume now is.
-    fn commit_as(&mut self, new_root: u32, version: u32) -> Result<()> {
+    fn commit_as(&mut self, new_root: Ptr, version: u32) -> Result<()> {
         let target = if self.slot == SUPER_A {
             SUPER_B
         } else {
@@ -934,23 +1136,34 @@ impl<D: BlockDevice> Volume<D> {
             .checked_add(1)
             .ok_or_else(|| Error::Corrupt("generation counter exhausted".to_string()))?;
 
+        // Version 8: the superblock carries the root's check - written
+        // since the last commit, or carried by the superblock before, or
+        // (a root from before version 8) summed now.
+        let root_check = if version >= VERSION_CHECKSUMS { self.check_of(new_root.0, new_root.1)? } else { 0 };
+
         // Version 7: the free map as it will be once this commits, on the
         // disk before the superblock that points to it.
         let mut written_map = None;
         if version >= VERSION_FREE_MAP {
-            written_map = Some(self.write_free_map(new_root)?);
+            written_map = Some(self.write_free_map((new_root.0, root_check))?);
         }
         let mut reserved = self.sb.reserved;
-        if let Some((index, _, _, _)) = &written_map {
-            reserved[0] = *index;
+        let mut map_check = 0;
+        if let Some(map) = &written_map {
+            reserved[0] = map.index;
+            if version >= VERSION_CHECKSUMS {
+                map_check = map.check;
+            }
         }
 
         // `..self.sb` copies every field not named - struct update syntax.
         let sb = Superblock {
-            root_dir: new_root,
+            root_dir: new_root.0,
             generation,
             version,
             reserved,
+            root_check,
+            map_check,
             ..self.sb
         }
         .sealed();
@@ -964,18 +1177,21 @@ impl<D: BlockDevice> Volume<D> {
         // would survive the power going, not when the disk has it.
         self.flush()?;
 
-        let old_root = self.sb.root_dir;
+        let old_root = self.committed_root();
         self.sb = sb;
         self.slot = target;
+        // What was written is committed: from now on its checks are in
+        // the parents that point to it.
+        self.written.clear();
 
         // With a map written, the volume's is that map: worked out before
         // the superblock, it already frees what the old tree and the old
         // map alone used.
-        if let Some((index, chunks, used, count)) = written_map {
-            self.used = used;
-            self.used_count = count;
+        if let Some(map) = written_map {
+            self.used = map.used;
+            self.used_count = map.count;
             self.fresh.clear();
-            self.map = Some(FreeMap { index, chunks });
+            self.map = Some(FreeMap { index: map.index, eight: map.eight, chunks: map.chunks });
             self.stale_map.clear();
             #[cfg(test)]
             {
@@ -989,7 +1205,7 @@ impl<D: BlockDevice> Volume<D> {
         // The old tree is unreachable now: what only it reached is free.
         // A tree that cannot be compared is rebuilt from, which also
         // says what is wrong with it.
-        if self.update_free_map(old_root, new_root).is_err() {
+        if self.update_free_map(old_root, (new_root.0, root_check)).is_err() {
             return self.rebuild_free_map();
         }
         Ok(())
@@ -997,9 +1213,10 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Writes the free map as it will be once the tree at `new_root` is
     /// committed: the chunks that differ from the map on the disk, each
-    /// to a new block, and a new index. Returns the index's block, the
-    /// chunks (block and contents), and the map itself and how many it
-    /// marks - for the volume to take once the superblock has landed.
+    /// to a new block, and a new index. Returns the index's block and
+    /// check, the chunks (block, check and contents), and the map itself
+    /// and how many it marks - for the volume to take once the
+    /// superblock has landed.
     ///
     /// The map is the one `update_free_map` would make after the commit:
     /// what only the old tree reached, and what was handed out since the
@@ -1010,8 +1227,13 @@ impl<D: BlockDevice> Volume<D> {
     /// again until no chunk not yet moved differs from the disk's. Every
     /// new block is one the volume holds free now, and that stays used in
     /// the map: nothing committed is written over.
-    fn write_free_map(&mut self, new_root: u32) -> Result<(u32, Vec<(u32, Block)>, Vec<bool>, u32)> {
-        let (gone, came) = self.changed_blocks(self.sb.root_dir, new_root)?;
+    ///
+    /// On a volume of version 8 the map is written in its layout (each
+    /// chunk named with its check). The first map written so, after a map
+    /// of the older layout, has every chunk new: the old ones cover other
+    /// blocks, and are all free once it is committed.
+    fn write_free_map(&mut self, new_root: Ptr) -> Result<WrittenMap> {
+        let (gone, came) = self.changed_blocks(self.committed_root(), new_root)?;
         let mut used = self.used.clone();
         let mut count = self.used_count;
         let mut set = |used: &mut Vec<bool>, number: u32, value: bool| {
@@ -1032,15 +1254,23 @@ impl<D: BlockDevice> Volume<D> {
         for &number in &came {
             set(&mut used, number, true);
         }
-        let chunks = map_chunks(self.sb.total_blocks);
-        let old: Option<(u32, Vec<(u32, Block)>)> = self.map.as_ref().map(|m| (m.index, m.chunks.clone()));
+        let eight = self.checksumming();
+        let chunks = chunk_count(eight, self.sb.total_blocks);
+        let on_disk: Option<(u32, bool, Vec<(u32, u32, Block)>)> = self.map.as_ref().map(|m| (m.index, m.eight, m.chunks.clone()));
         // A new index, always: the change is nearly always in its bits,
         // and it holds the chunk numbers.
         let index = self.allocate()?;
         set(&mut used, index, true);
-        if let Some((old_index, _)) = &old {
+        if let Some((old_index, old_eight, old_chunks)) = &on_disk {
             set(&mut used, *old_index, false);
+            // A map of the other layout: none of its chunks is kept.
+            if *old_eight != eight {
+                for chunk in old_chunks {
+                    set(&mut used, chunk.0, false);
+                }
+            }
         }
+        let old: Option<Vec<(u32, u32, Block)>> = on_disk.filter(|m| m.1 == eight).map(|m| m.2);
         // A map that was not believed: replaced by this one.
         for &number in &self.stale_map.clone() {
             set(&mut used, number, false);
@@ -1055,13 +1285,13 @@ impl<D: BlockDevice> Volume<D> {
                 if moved[chunk - 1].is_some() {
                     continue;
                 }
-                map_bits(&used, chunk, &mut bits);
-                if old.as_ref().is_some_and(|(_, on_disk)| on_disk[chunk - 1].1 == bits) {
+                map_bits(&used, chunk_range(eight, chunk), &mut bits);
+                if old.as_ref().is_some_and(|on_disk| on_disk[chunk - 1].2 == bits) {
                     continue;
                 }
                 let block = self.allocate()?;
                 set(&mut used, block, true);
-                if let Some((_, on_disk)) = &old {
+                if let Some(on_disk) = &old {
                     set(&mut used, on_disk[chunk - 1].0, false);
                 }
                 moved[chunk - 1] = Some(block);
@@ -1073,25 +1303,32 @@ impl<D: BlockDevice> Volume<D> {
         }
         let mut written = Vec::with_capacity(chunks);
         let mut index_block = empty_block();
-        put_u32(&mut index_block, 0, MAP_MAGIC);
+        put_u32(&mut index_block, 0, if eight { MAP_MAGIC8 } else { MAP_MAGIC });
         put_u32(&mut index_block, 4, chunks as u32);
-        put_u32(&mut index_block, 8, self.newest as u32);
-        put_u32(&mut index_block, 12, (self.newest >> 32) as u32);
+        put_u64(&mut index_block, 8, self.newest);
         for chunk in 1..=chunks {
-            map_bits(&used, chunk, &mut bits);
-            let number = match moved[chunk - 1] {
+            map_bits(&used, chunk_range(eight, chunk), &mut bits);
+            let (number, check) = match moved[chunk - 1] {
                 Some(number) => {
                     self.write(number, &bits)?;
-                    number
+                    (number, if eight { block_check(&bits) } else { 0 })
                 }
-                None => old.as_ref().map(|(_, on_disk)| on_disk[chunk - 1].0).expect("an unmoved chunk is on the disk"),
+                None => old.as_ref().map(|on_disk| (on_disk[chunk - 1].0, on_disk[chunk - 1].1)).expect("an unmoved chunk is on the disk"),
             };
-            put_u32(&mut index_block, 16 + 4 * (chunk - 1), number);
-            written.push((number, bits));
+            if eight {
+                put_pointer(&mut index_block, 16 + POINTER * (chunk - 1), number, check);
+            } else {
+                put_u32(&mut index_block, 16 + 4 * (chunk - 1), number);
+            }
+            written.push((number, check, bits));
         }
-        map_bits(&used, 0, &mut index_block[MAP_HEADER..]);
+        let header = if eight { MAP8_HEADER } else { MAP_HEADER };
+        map_bits(&used, chunk_range(eight, 0), &mut index_block[header..]);
         self.write(index, &index_block)?;
-        Ok((index, written, used, count))
+        // The superblock's check of it: wanted from the first commit of
+        // version 8, which may still write the older layout.
+        let check = block_check(&index_block);
+        Ok(WrittenMap { index, check, eight, chunks: written, used, count })
     }
 
     /// Makes the volume one that keeps its free map on the disk (version
@@ -1101,6 +1338,18 @@ impl<D: BlockDevice> Volume<D> {
     /// stays what the C tool writes.
     pub fn allow_free_map(&mut self) -> Result<()> {
         self.raise_version(VERSION_FREE_MAP)
+    }
+
+    /// Makes the volume one of version 8 (J74-J76): both slots, and from
+    /// then on every block a change writes is written in version 8's
+    /// layouts - each pointer carrying the CRC32 of the block it points
+    /// to, checked whenever that block is read; sizes and block numbers
+    /// of 64 bits; a file's and a directory's owner, group, mode and
+    /// times. Blocks written before stay as they are, read as before,
+    /// until a change writes them again. Version 8 holds everything the
+    /// versions before it do. Asked for, like `allow_free_map`.
+    pub fn allow_checksums(&mut self) -> Result<()> {
+        self.raise_version(VERSION_CHECKSUMS)
     }
 
     /// Makes the volume one that may hold directories: version 2 in
@@ -1178,7 +1427,9 @@ impl<D: BlockDevice> Volume<D> {
 
     /// How many blocks an inode written now names itself.
     fn direct_slots(&self) -> usize {
-        if self.timing() {
+        if self.checksumming() {
+            INODE8_POINTERS
+        } else if self.timing() {
             TIMED_BLOCKS
         } else if self.stamping() {
             STAMPED_BLOCKS
@@ -1231,19 +1482,30 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         let version = version.max(self.sb.version);
-        self.commit_as(self.sb.root_dir, version)?;
-        self.commit_as(self.sb.root_dir, version)?;
+        self.commit_as(self.committed_root(), version)?;
+        self.commit_as(self.committed_root(), version)?;
         self.lowest = version;
         Ok(())
     }
 
     // ---- a file's blocks --------------------------------------------
 
-    /// Every data block of a file, in order: the inode's own list for a
-    /// small file, or what its index blocks hold for a big one.
-    fn file_blocks(&mut self, inode: &Inode) -> Result<Vec<u32>> {
+    /// Every data block of a file, in order, with its check (0 where
+    /// the layout carries none): the inode's own list for a small file,
+    /// or what its index blocks hold for a big one.
+    fn file_blocks(&mut self, inode: &Inode) -> Result<Vec<Ptr>> {
+        Ok(self.file_layout(inode)?.1)
+    }
+
+    /// The blocks of a file: its index blocks (every level), and its
+    /// data blocks in order, each with its check.
+    fn file_layout(&mut self, inode: &Inode) -> Result<(Vec<u32>, Vec<Ptr>)> {
+        if inode.is_v8() {
+            return self.file_layout8(inode);
+        }
+        let unchecked = |blocks: &[u32]| blocks.iter().map(|&b| (b, 0)).collect::<Vec<Ptr>>();
         if !inode.is_big() {
-            return Ok(inode.blocks.clone());
+            return Ok((Vec::new(), unchecked(&inode.blocks)));
         }
         let count = inode.block_count as usize;
         if count > inode.slots() * INDEX_BLOCKS || inode.blocks.len() != count.div_ceil(INDEX_BLOCKS) {
@@ -1251,28 +1513,126 @@ impl<D: BlockDevice> Volume<D> {
         }
         let mut blocks = Vec::with_capacity(count);
         for &index in &inode.blocks {
-            let block = self.read_index(index)?;
+            let block = self.read_index((index, 0))?;
             let here = (count - blocks.len()).min(INDEX_BLOCKS);
-            blocks.extend((0..here).map(|i| get_u32(&block, i * 4)));
+            blocks.extend((0..here).map(|i| (get_u32(&block, i * 4), 0)));
         }
-        Ok(blocks)
+        Ok((inode.blocks.clone(), blocks))
     }
 
-    /// An index block, checked to be inside the volume.
-    fn read_index(&mut self, number: u32) -> Result<Block> {
+    /// The same for a version-8 inode: its pointers lead through `depth`
+    /// levels of index blocks, each read through its pointer's check. A
+    /// symbolic link has no blocks: its target is in the inode.
+    fn file_layout8(&mut self, inode: &Inode) -> Result<(Vec<u32>, Vec<Ptr>)> {
+        if inode.kind == TYPE_SYMLINK {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let count = inode.block_count;
+        let depth = u32::from(inode.depth);
+        let per = INDEX8_POINTERS as u64;
+        if depth > 2 || count > INODE8_POINTERS as u64 * per.pow(depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) {
+            return Err(Error::Corrupt(format!("a file says it has {count} blocks under {depth} levels of index")));
+        }
+        let mut level: Vec<Ptr> = inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect();
+        let mut index = Vec::new();
+        // Down a level at a time: the pointers of the level below are as
+        // many as the blocks under each of them divide the file into.
+        for below in (0..depth).rev() {
+            let wanted = count.div_ceil(per.pow(below)) as usize;
+            let mut next = Vec::with_capacity(wanted);
+            for &pointer in &level {
+                index.push(pointer.0);
+                let block = self.read_index(pointer)?;
+                let here = (wanted - next.len()).min(INDEX8_POINTERS);
+                next.extend(index8_pointers(pointer.0, &block, here)?);
+            }
+            level = next;
+        }
+        Ok((index, level))
+    }
+
+    /// Data block `n` of a file, with its check, without reading every
+    /// index block: None past its end. `cache` keeps the index block last
+    /// read at each level, so a run of blocks reads each one once.
+    fn data_pointer(&mut self, inode: &Inode, n: usize, cache: &mut [Option<(u32, Block)>; 2]) -> Result<Option<Ptr>> {
+        if !inode.is_big() {
+            return Ok(inode.blocks.get(n).map(|&b| (b, inode.checks.get(n).copied().unwrap_or(0))));
+        }
+        if n >= inode.block_count as usize {
+            return Ok(None);
+        }
+        if !inode.is_v8() {
+            let Some(&index) = inode.blocks.get(n / INDEX_BLOCKS) else { return Ok(None) };
+            let block = self.cached_index(&mut cache[0], (index, 0))?;
+            return Ok(Some((get_u32(block, (n % INDEX_BLOCKS) * 4), 0)));
+        }
+        let depth = u32::from(inode.depth);
+        if depth > 2 {
+            return Err(Error::Corrupt(format!("a file has {depth} levels of index")));
+        }
+        let slot = n / INDEX8_POINTERS.pow(depth);
+        let Some(&number) = inode.blocks.get(slot) else { return Ok(None) };
+        let mut pointer = (number, inode.checks.get(slot).copied().unwrap_or(0));
+        for level in 0..depth {
+            // How many data blocks each pointer in this index block covers.
+            let span = INDEX8_POINTERS.pow(depth - 1 - level);
+            let block = self.cached_index(&mut cache[level as usize], pointer)?;
+            pointer = get_pointer(block, (n / span % INDEX8_POINTERS) * POINTER)
+                .ok_or_else(|| Error::Corrupt(format!("index block {} names a block past the volume", pointer.0)))?;
+        }
+        Ok(Some(pointer))
+    }
+
+    /// The index block `pointer` points to: from `slot` if it is the one
+    /// last read there, else read (and checked) into it.
+    fn cached_index<'a>(&mut self, slot: &'a mut Option<(u32, Block)>, pointer: Ptr) -> Result<&'a Block> {
+        if slot.as_ref().is_none_or(|(number, _)| *number != pointer.0) {
+            *slot = Some((pointer.0, self.read_index(pointer)?));
+        }
+        Ok(&slot.as_ref().expect("just read").1)
+    }
+
+    /// An index block, checked to be inside the volume, and against its
+    /// pointer's check.
+    fn read_index(&mut self, pointer: Ptr) -> Result<Block> {
+        let number = pointer.0;
         if number < FIRST_DATA || number >= self.sb.total_blocks {
             return Err(Error::Corrupt(format!("index block {number} is outside the volume")));
         }
-        self.read(number)
+        self.read_checked(pointer)
     }
 
-    /// Writes a new inode for a file of `size` bytes in `blocks`: the
-    /// blocks named in it, or - more than it holds - index blocks, new
-    /// ones, written first. Returns the inode's block. A big file needs
-    /// a version-3 volume: the caller made sure (`allow_big_files`). On a
+    /// How many levels of index blocks a version-8 inode of `count` data
+    /// blocks has: none while its own pointers name them all, one while
+    /// its pointers to index blocks do, else two.
+    fn depth8(&self, count: usize) -> u16 {
+        #[cfg(test)]
+        let (one, two) = self.depths;
+        #[cfg(not(test))]
+        let (one, two) = (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS);
+        if count <= one {
+            0
+        } else if count <= two {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Writes a new inode for a file of `size` bytes in `blocks` (each
+    /// with the check its old parent carried, or 0): the blocks named in
+    /// it, or - more than it holds - index blocks, new ones, written
+    /// first. Returns the inode's block and check. A big file needs a
+    /// version-3 volume: the caller made sure (`allow_big_files`). On a
     /// version-4 volume the inode is stamped with the coming commit's
-    /// generation, and names two blocks fewer itself.
-    fn write_inode(&mut self, size: u32, kind: u32, blocks: Vec<u32>) -> Result<u32> {
+    /// generation, and names two blocks fewer itself. On a version-8
+    /// volume it is a version-8 inode (`write_inode8`); `old`, the inode
+    /// it replaces, gives it its owner, group and mode.
+    fn write_inode(&mut self, size: u32, kind: u32, blocks: Vec<Ptr>, old: Option<&Inode>) -> Result<Ptr> {
+        if self.checksumming() {
+            return self.write_inode8(size, kind, blocks, old);
+        }
+        let blocks: Vec<u32> = blocks.into_iter().map(|p| p.0).collect();
         let inode = if blocks.len() <= self.direct_slots() {
             Inode::new(u64::from(size), kind, blocks)
         } else {
@@ -1283,9 +1643,7 @@ impl<D: BlockDevice> Volume<D> {
                 for (i, &number) in chunk.iter().enumerate() {
                     put_u32(&mut block, i * 4, number);
                 }
-                let number = self.allocate()?;
-                self.write(number, &block)?;
-                index.push(number);
+                index.push(self.write_new(&block)?.0);
             }
             Inode::big(u64::from(size), kind, blocks.len() as u64, index)
         };
@@ -1297,9 +1655,34 @@ impl<D: BlockDevice> Volume<D> {
         } else {
             inode
         };
-        let number = self.allocate()?;
-        self.write(number, &inode.to_block())?;
-        Ok(number)
+        self.write_new(&inode.to_block())
+    }
+
+    /// A version-8 inode: each data block named with its check, through
+    /// as many levels of index blocks as it needs (`depth8`), written
+    /// from the bottom up so each knows the checks of the level below.
+    /// It keeps the owner, group and mode of the inode it replaces, if
+    /// that was one of version 8; and it changed now.
+    fn write_inode8(&mut self, size: u32, kind: u32, blocks: Vec<Ptr>, old: Option<&Inode>) -> Result<Ptr> {
+        let time = self.time_now();
+        let stamp = self.next_stamp();
+        let mut meta = old.filter(|inode| inode.is_v8()).map_or(Meta::new(MODE_FILE), |inode| inode.meta);
+        meta.changed = time;
+        let count = blocks.len();
+        let mut level = Vec::with_capacity(count);
+        for (number, known) in blocks {
+            level.push((number, self.check_of(number, known)?));
+        }
+        let depth = self.depth8(count);
+        for _ in 0..depth {
+            let mut up = Vec::with_capacity(level.len().div_ceil(INDEX8_POINTERS));
+            for chunk in level.chunks(INDEX8_POINTERS) {
+                up.push(self.write_new(&index8_block(chunk))?);
+            }
+            level = up;
+        }
+        let inode = Inode::new8(u64::from(size), kind, count as u64, depth, level, meta, stamp, time);
+        self.write_new(&inode.to_block())
     }
 
     /// Runs a change. If it fails partway, the blocks it allocated were
@@ -1320,14 +1703,14 @@ impl<D: BlockDevice> Volume<D> {
     /// The first block of each directory on the way down `dirs`: the
     /// root's, then one per name. Fails if a name is missing, or is a
     /// file.
-    fn descend(&mut self, dirs: &[&str]) -> Result<Vec<u32>> {
+    fn descend(&mut self, dirs: &[&str]) -> Result<Vec<Ptr>> {
         self.descend_from(self.root(), dirs)
     }
 
     /// The same, down a tree whose root directory starts at `root` -
     /// which need not be the committed one: a change made of two steps
     /// walks, for its second, the tree its first step wrote.
-    fn descend_from(&mut self, root: u32, dirs: &[&str]) -> Result<Vec<u32>> {
+    fn descend_from(&mut self, root: Ptr, dirs: &[&str]) -> Result<Vec<Ptr>> {
         let mut firsts = vec![root];
         for name in dirs {
             let here = firsts[firsts.len() - 1];
@@ -1335,7 +1718,7 @@ impl<D: BlockDevice> Volume<D> {
             if entry.kind != TYPE_DIR {
                 return Err(Error::NotDirectory);
             }
-            firsts.push(entry.inode);
+            firsts.push((entry.inode, entry.check));
         }
         Ok(firsts)
     }
@@ -1357,18 +1740,18 @@ impl<D: BlockDevice> Volume<D> {
     /// new path from the top of the tree down to the change, with
     /// everything off that path shared, untouched, with the old tree.
     /// Committing that root publishes the whole change at once.
-    fn rewrite_path(&mut self, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<u32> {
+    fn rewrite_path(&mut self, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
         self.rewrite_path_from(self.root(), dirs, leaf, replacement)
     }
 
     /// The same, starting from the tree whose root directory starts at
     /// `root`. Nothing of that tree is written over either, committed
     /// or not: the result is one more new root.
-    fn rewrite_path_from(&mut self, root: u32, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<u32> {
+    fn rewrite_path_from(&mut self, root: Ptr, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
         let firsts = self.descend_from(root, dirs)?;
         let mut new = self.rewrite_directory(firsts[dirs.len()], leaf, replacement)?;
         for depth in (0..dirs.len()).rev() {
-            let entry = DirEntry::new(dirs[depth], new, 0, TYPE_DIR);
+            let entry = DirEntry::new(dirs[depth], new.0, 0, TYPE_DIR).checked(new.1);
             new = self.rewrite_directory(firsts[depth], dirs[depth], Some(entry))?;
         }
         Ok(new)
@@ -1378,46 +1761,66 @@ impl<D: BlockDevice> Volume<D> {
     /// `first` with one entry replaced, added (`replacement` named
     /// something new) or removed (`replacement` None), and returns the
     /// copy's first block.
-    fn rewrite_directory(&mut self, first: u32, name: &str, replacement: Option<DirEntry>) -> Result<u32> {
+    ///
+    /// On a volume of version 8 the copy is written in its layouts, with
+    /// the directory's metadata from its first block (or, from a block of
+    /// an older layout, which has none, a directory's defaults).
+    fn rewrite_directory(&mut self, first: Ptr, name: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
+        let eight = self.checksumming();
+        let block = self.first_block(first)?;
+        let meta = dir_meta(&block).or(Some((Meta::new(MODE_DIR), 0)));
+        let most = if eight { HASH8_BUCKETS_MAX } else { HASH_BUCKETS_MAX };
         // A hashed directory: only the bucket the name is in changes, and
         // the index that points to it (J72) - unless the bucket would
         // need a second block, and then it has twice the buckets.
-        if let Some(mut buckets) = self.hashed_index(first)? {
+        if let Some(mut buckets) = self.index_of(first.0, &block)? {
+            // More buckets than version 8's index holds (version 7's
+            // most): hashed again, all of it.
+            if buckets.len() > most {
+                let mut all = Vec::new();
+                for &chain in buckets.iter().filter(|b| b.0 != 0) {
+                    all.extend(self.chain_entries(chain)?);
+                }
+                change_entries(&mut all, name, replacement)?;
+                return self.write_hashed(all, HASH_BUCKETS_MIN, meta);
+            }
             let bucket = bucket_of(name.as_bytes(), buckets.len());
             let mut entries = match buckets[bucket] {
-                0 => Vec::new(),
+                (0, _) => Vec::new(),
                 chain => self.chain_entries(chain)?,
             };
             change_entries(&mut entries, name, replacement)?;
-            if pack(&entries).len() > 1 && buckets.len() < HASH_BUCKETS_MAX {
+            if pack_as(&entries, eight).len() > 1 && buckets.len() < most {
                 let mut all = Vec::new();
                 for (other, &chain) in buckets.iter().enumerate() {
-                    if other != bucket && chain != 0 {
+                    if other != bucket && chain.0 != 0 {
                         all.extend(self.chain_entries(chain)?);
                     }
                 }
                 all.extend(entries);
-                return self.write_hashed(all, buckets.len() * 2);
+                return self.write_hashed(all, buckets.len() * 2, meta);
             }
-            buckets[bucket] = if entries.is_empty() { 0 } else { self.write_chain(&entries)? };
-            return self.write_hash_index(&buckets);
+            buckets[bucket] = if entries.is_empty() { (0, 0) } else { self.write_chain(&entries, None)? };
+            return self.write_hash_index(&buckets, meta);
         }
 
-        let mut entries = self.entries(first)?;
+        let mut entries = self.chain_entries(first)?;
         change_entries(&mut entries, name, replacement)?;
 
         // Big enough to hash, on a volume that may hold hashed
         // directories (version 7 in both slots).
-        if pack(&entries).len() > HASH_FROM_BLOCKS && self.lowest >= VERSION_FREE_MAP {
-            return self.write_hashed(entries, HASH_BUCKETS_MIN);
+        if pack_as(&entries, eight).len() > HASH_FROM_BLOCKS && self.lowest >= VERSION_FREE_MAP {
+            return self.write_hashed(entries, HASH_BUCKETS_MIN, meta);
         }
-        self.write_chain(&entries)
+        self.write_chain(&entries, meta)
     }
 
     /// Writes `entries` as a hashed directory of at least `buckets`
     /// buckets - doubled until each holds one block of names, or there
-    /// are HASH_BUCKETS_MAX - and returns its index's block.
-    fn write_hashed(&mut self, entries: Vec<DirEntry>, mut buckets: usize) -> Result<u32> {
+    /// are as many as its index holds - and returns its index's block.
+    fn write_hashed(&mut self, entries: Vec<DirEntry>, mut buckets: usize, meta: Option<(Meta, u64)>) -> Result<Ptr> {
+        let eight = self.checksumming();
+        let most = if eight { HASH8_BUCKETS_MAX } else { HASH_BUCKETS_MAX };
         let split = |buckets: usize| {
             let mut split: Vec<Vec<DirEntry>> = vec![Vec::new(); buckets];
             for entry in &entries {
@@ -1426,24 +1829,36 @@ impl<D: BlockDevice> Volume<D> {
             split
         };
         let mut names = split(buckets);
-        while buckets < HASH_BUCKETS_MAX && names.iter().any(|bucket| pack(bucket).len() > 1) {
+        while buckets < most && names.iter().any(|bucket| pack_as(bucket, eight).len() > 1) {
             buckets *= 2;
             names = split(buckets);
         }
-        let mut firsts = vec![0u32; buckets];
+        let mut firsts = vec![(0, 0); buckets];
         for (bucket, list) in names.iter().enumerate() {
             if !list.is_empty() {
-                firsts[bucket] = self.write_chain(list)?;
+                firsts[bucket] = self.write_chain(list, None)?;
             }
         }
-        self.write_hash_index(&firsts)
+        self.write_hash_index(&firsts, meta)
     }
 
     /// Writes `entries` as a new chain of directory blocks, and returns
     /// its first block. A directory, or a bucket, of more than
     /// MAX_DIR_BLOCKS blocks is refused.
-    fn write_chain(&mut self, entries: &[DirEntry]) -> Result<u32> {
-        let chunks = pack(entries);
+    ///
+    /// On a volume of version 8: JAF8 blocks, each entry with the check
+    /// of what it names, and `meta` - the directory's metadata - in the
+    /// first (a bucket of a hashed directory has none: its index keeps
+    /// it).
+    fn write_chain(&mut self, entries: &[DirEntry], meta: Option<(Meta, u64)>) -> Result<Ptr> {
+        let eight = self.checksumming();
+        let mut entries = entries.to_vec();
+        if eight {
+            for entry in entries.iter_mut().filter(|e| e.inode != 0) {
+                entry.check = self.check_of(entry.inode, entry.check)?;
+            }
+        }
+        let chunks = pack_as(&entries, eight);
         if chunks.len() > MAX_DIR_BLOCKS {
             return Err(Error::Full);
         }
@@ -1458,26 +1873,52 @@ impl<D: BlockDevice> Volume<D> {
             numbers.push(self.allocate()?);
         }
 
-        for (i, chunk) in chunks.iter().enumerate() {
-            let next = numbers.get(i + 1).copied().unwrap_or(0);
-            let block = DirBlock::new(chunk.to_vec(), next).to_block();
-            self.write(numbers[i], &block)?;
+        if !eight {
+            let mut check = 0;
+            for (i, chunk) in chunks.iter().enumerate() {
+                let next = numbers.get(i + 1).copied().unwrap_or(0);
+                let block = DirBlock::new(chunk.to_vec(), next).to_block();
+                let written = self.write(numbers[i], &block)?;
+                if i == 0 {
+                    check = written;
+                }
+            }
+            return Ok((numbers[0], check));
         }
-        Ok(numbers[0])
+        // Version 8: the last block first, so that each block, written
+        // once, carries the check of the one after it.
+        let mut next = (0, 0);
+        for (i, chunk) in chunks.iter().enumerate().rev() {
+            let block = DirBlock::new8(chunk.to_vec(), next.0, next.1, if i == 0 { meta } else { None }).to_block();
+            next = (numbers[i], self.write(numbers[i], &block)?);
+        }
+        Ok(next)
     }
 
     /// Writes a new index of a hashed directory, its buckets starting
-    /// at `buckets`, and returns its block: the directory's first.
-    fn write_hash_index(&mut self, buckets: &[u32]) -> Result<u32> {
+    /// at `buckets`, and returns its block: the directory's first. On a
+    /// volume of version 8 it is a JAH8 index: each bucket with its
+    /// check, and the directory's metadata.
+    fn write_hash_index(&mut self, buckets: &[Ptr], meta: Option<(Meta, u64)>) -> Result<Ptr> {
         let mut block = empty_block();
-        put_u32(&mut block, 0, HASH_MAGIC);
-        put_u32(&mut block, 4, buckets.len() as u32);
-        for (bucket, &first) in buckets.iter().enumerate() {
-            put_u32(&mut block, HASH_HEADER + 4 * bucket, first);
+        if self.checksumming() {
+            put_u32(&mut block, 0, HASH_MAGIC8);
+            put_u32(&mut block, 4, buckets.len() as u32);
+            if let Some((meta, modified)) = &meta {
+                put_dir_meta(&mut block, meta, *modified);
+            }
+            for (bucket, &(first, known)) in buckets.iter().enumerate() {
+                let check = self.check_of(first, known)?;
+                put_pointer(&mut block, HASH8_HEADER + POINTER * bucket, first, check);
+            }
+        } else {
+            put_u32(&mut block, 0, HASH_MAGIC);
+            put_u32(&mut block, 4, buckets.len() as u32);
+            for (bucket, &(first, _)) in buckets.iter().enumerate() {
+                put_u32(&mut block, HASH_HEADER + 4 * bucket, first);
+            }
         }
-        let number = self.allocate()?;
-        self.write(number, &block)?;
-        Ok(number)
+        self.write_new(&block)
     }
 
     // ---- reading ----------------------------------------------------
@@ -1499,7 +1940,8 @@ impl<D: BlockDevice> Volume<D> {
     pub fn lookup(&mut self, path: &str) -> Result<FileInfo> {
         let mut dirs = components(path)?;
         let Some(leaf) = dirs.pop() else {
-            return Ok(FileInfo { name: String::new(), inode: self.root(), size: 0, kind: TYPE_DIR });
+            let (inode, check) = self.root();
+            return Ok(FileInfo { name: String::new(), inode, check, size: 0, kind: TYPE_DIR });
         };
         self.find(&dirs, leaf)?.as_ref().map(FileInfo::from).ok_or(Error::NotFound)
     }
@@ -1511,7 +1953,7 @@ impl<D: BlockDevice> Volume<D> {
         if file.kind == TYPE_DIR {
             return Ok(0);
         }
-        Ok(self.read_inode(file.inode)?.stamp)
+        Ok(self.read_inode((file.inode, file.check))?.stamp)
     }
 
     /// The time the file last changed, in nanoseconds since 1970: 0 for
@@ -1521,7 +1963,7 @@ impl<D: BlockDevice> Volume<D> {
         if file.kind == TYPE_DIR {
             return Ok(0);
         }
-        Ok(self.read_inode(file.inode)?.time)
+        Ok(self.read_inode((file.inode, file.check))?.time)
     }
 
     /// Reads from `offset` into `buffer`; returns how many bytes it got.
@@ -1533,14 +1975,14 @@ impl<D: BlockDevice> Volume<D> {
             return Ok(0);
         }
         let length = buffer.len().min((file.size - offset) as usize);
-        let inode = self.read_inode(file.inode)?;
-        // A big file's index block, read once for every block it names.
-        let mut index: Option<(usize, Block)> = None;
+        let inode = self.read_inode((file.inode, file.check))?;
+        // A big file's index blocks, read once for every block they name.
+        let mut cache = [None, None];
         let mut done = 0;
         // Which block each piece of the buffer comes from, gathered
         // first: then a run of neighbouring blocks - a file written in
         // one go is mostly one - is read from the device in one go.
-        let mut pieces: Vec<(u32, usize, usize)> = Vec::new();
+        let mut pieces: Vec<(Ptr, usize, usize)> = Vec::new();
 
         while done < length {
             let at = offset as usize + done;
@@ -1549,28 +1991,12 @@ impl<D: BlockDevice> Volume<D> {
             let chunk = (BLOCK_SIZE - within).min(length - done);
 
             // A file shorter than its size claims ends early rather
-            // than reading garbage.
-            let number = if inode.is_big() {
-                if block_index >= inode.block_count as usize {
-                    break;
-                }
-                let slot = block_index / INDEX_BLOCKS;
-                if index.as_ref().is_none_or(|(at, _)| *at != slot) {
-                    let Some(&number) = inode.blocks.get(slot) else { break };
-                    index = Some((slot, self.read_index(number)?));
-                }
-                let (_, block) = index.as_ref().expect("just read");
-                get_u32(block, (block_index % INDEX_BLOCKS) * 4)
-            } else {
-                // `let ... else`: take the block number if there is one,
-                // otherwise leave the loop.
-                let Some(&number) = inode.blocks.get(block_index) else {
-                    break;
-                };
-                number
+            // than reading garbage. `let ... else`: take the block if
+            // there is one, otherwise leave the loop.
+            let Some(pointer) = self.data_pointer(&inode, block_index, &mut cache)? else {
+                break;
             };
-
-            pieces.push((number, within, chunk));
+            pieces.push((pointer, within, chunk));
             done += chunk;
         }
 
@@ -1578,16 +2004,20 @@ impl<D: BlockDevice> Volume<D> {
         let mut run = Vec::new();
         let mut piece = 0;
         while piece < pieces.len() {
-            let first = pieces[piece].0;
+            let first = pieces[piece].0 .0;
             let mut end = piece + 1;
-            while end < pieces.len() && end - piece < READ_RUN_MAX && pieces[end].0 == first + (end - piece) as u32 {
+            while end < pieces.len() && end - piece < READ_RUN_MAX && pieces[end].0 .0 == first + (end - piece) as u32 {
                 end += 1;
             }
             run.resize((end - piece) * BLOCK_SIZE, 0);
             self.device.read_blocks(first, &mut run)?;
-            for (n, &(_, within, chunk)) in pieces[piece..end].iter().enumerate() {
-                let from = n * BLOCK_SIZE + within;
-                buffer[at..at + chunk].copy_from_slice(&run[from..from + chunk]);
+            for (n, &((number, check), within, chunk)) in pieces[piece..end].iter().enumerate() {
+                // Each block of the run is checked whole, though only a
+                // piece of it may be wanted: a block that is not what was
+                // written is not read from at all.
+                let whole = &run[n * BLOCK_SIZE..(n + 1) * BLOCK_SIZE];
+                verify(number, check, whole)?;
+                buffer[at..at + chunk].copy_from_slice(&whole[within..within + chunk]);
                 at += chunk;
             }
             piece = end;
@@ -1617,8 +2047,8 @@ impl<D: BlockDevice> Volume<D> {
 
         self.allow_name(name)?;
         self.change(|v| {
-            let inode = v.write_inode(0, TYPE_FILE, Vec::new())?;
-            let root = v.rewrite_path(&dirs, name, Some(DirEntry::new(name, inode, 0, TYPE_FILE)))?;
+            let inode = v.write_inode(0, TYPE_FILE, Vec::new(), None)?;
+            let root = v.rewrite_path(&dirs, name, Some(DirEntry::new(name, inode.0, 0, TYPE_FILE).checked(inode.1)))?;
             v.commit(root)
         })
     }
@@ -1633,14 +2063,14 @@ impl<D: BlockDevice> Volume<D> {
         if file.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
         }
-        let inode = self.read_inode(file.inode)?;
+        let inode = self.read_inode((file.inode, file.check))?;
         let blocks = self.file_blocks(&inode)?;
         if blocks.len() > self.direct_slots() {
             self.allow_big_files()?;
         }
         self.change(|v| {
-            let new_inode = v.write_inode(file.size, inode.kind, blocks)?;
-            let entry = DirEntry::new(&file.name, new_inode, u64::from(file.size), TYPE_FILE);
+            let new_inode = v.write_inode(file.size, inode.kind, blocks, Some(&inode))?;
+            let entry = DirEntry::new(&file.name, new_inode.0, u64::from(file.size), TYPE_FILE).checked(new_inode.1);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)
         })
@@ -1661,10 +2091,18 @@ impl<D: BlockDevice> Volume<D> {
         self.allow_name(name)?;
         self.change(|v| {
             // An empty directory is one block with no entries - as the
-            // root of a fresh volume is.
-            let first = v.allocate()?;
-            v.write(first, &DirBlock::new(Vec::new(), 0).to_block())?;
-            let root = v.rewrite_path(&dirs, name, Some(DirEntry::new(name, first, 0, TYPE_DIR)))?;
+            // root of a fresh volume is. On a volume of version 8 that
+            // block holds the directory's metadata too: a directory's
+            // mode, and made now.
+            let block = if v.checksumming() {
+                let time = v.time_now();
+                let meta = Meta { changed: time, ..Meta::new(MODE_DIR) };
+                DirBlock::new8(Vec::new(), 0, 0, Some((meta, time)))
+            } else {
+                DirBlock::new(Vec::new(), 0)
+            };
+            let first = v.write_new(&block.to_block())?;
+            let root = v.rewrite_path(&dirs, name, Some(DirEntry::new(name, first.0, 0, TYPE_DIR).checked(first.1)))?;
             v.commit(root)
         })
     }
@@ -1686,7 +2124,7 @@ impl<D: BlockDevice> Volume<D> {
         }
 
         self.change(|v| {
-            let inode = v.read_inode(file.inode)?;
+            let inode = v.read_inode((file.inode, file.check))?;
             let mut blocks = v.file_blocks(&inode)?;
             let new_size = file.size.max(end as u32);
             let mut done = 0;
@@ -1700,15 +2138,14 @@ impl<D: BlockDevice> Volume<D> {
                 // Start from the old contents, so the bytes of the block
                 // this write does not touch survive...
                 let mut block = match blocks.get(index) {
-                    Some(&old) if old != 0 => v.read(old)?,
+                    Some(&old) if old.0 != 0 => v.read_checked(old)?,
                     _ => empty_block(),
                 };
                 block[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
 
                 // ...and write the result somewhere NEW. The old block is
                 // untouched: the committed tree still points at it.
-                let new = v.allocate()?;
-                v.write(new, &block)?;
+                let new = v.write_new(&block)?;
 
                 if index < blocks.len() {
                     blocks[index] = new;
@@ -1717,26 +2154,24 @@ impl<D: BlockDevice> Volume<D> {
                     // real zeroed blocks, never holes: a hole read as a
                     // stale number would return another file's data.
                     let gap_start = blocks.len();
-                    blocks.resize(index + 1, 0);
+                    blocks.resize(index + 1, (0, 0));
                     blocks[index] = new;
                     // `&mut` over a range of the Vec: each `slot` is a
                     // mutable reference to one entry, written in place.
                     for slot in &mut blocks[gap_start..index] {
-                        let fill = v.allocate()?;
-                        v.write(fill, &empty_block())?;
-                        *slot = fill;
+                        *slot = v.write_new(&empty_block())?;
                     }
                 }
                 done += chunk;
             }
 
-            let new_inode = v.write_inode(new_size, inode.kind, blocks)?;
+            let new_inode = v.write_inode(new_size, inode.kind, blocks, Some(&inode))?;
 
             // `file.name` came from the disk, so it is already in its
             // stored form. (C passes the caller's name here, and a
             // leading '/' would make it add a second entry instead of
             // replacing the first.)
-            let entry = DirEntry::new(&file.name, new_inode, u64::from(new_size), TYPE_FILE);
+            let entry = DirEntry::new(&file.name, new_inode.0, u64::from(new_size), TYPE_FILE).checked(new_inode.1);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)?;
             Ok(done)
@@ -1758,9 +2193,16 @@ impl<D: BlockDevice> Volume<D> {
         // A file may replace a file. Replacing a directory would drop
         // everything in it in passing: that takes `delete`, and an empty
         // directory.
-        if self.find(&dirs, name)?.is_some_and(|entry| entry.kind == TYPE_DIR) {
+        let existing = self.find(&dirs, name)?;
+        if existing.is_some_and(|entry| entry.kind == TYPE_DIR) {
             return Err(Error::IsDirectory);
         }
+        // A file replaced keeps its owner, group and mode (version 8), as
+        // a file opened to be written from the start does.
+        let old = match existing {
+            Some(entry) if self.checksumming() => Some(self.read_inode((entry.inode, entry.check))?),
+            _ => None,
+        };
         if data.len().div_ceil(BLOCK_SIZE) > self.direct_slots() {
             self.allow_big_files()?;
         }
@@ -1771,15 +2213,13 @@ impl<D: BlockDevice> Volume<D> {
             for piece in data.chunks(BLOCK_SIZE) {
                 let mut block = empty_block();
                 block[..piece.len()].copy_from_slice(piece);
-                let number = v.allocate()?;
-                v.write(number, &block)?;
-                blocks.push(number);
+                blocks.push(v.write_new(&block)?);
             }
 
             let size = data.len() as u32;
-            let inode = v.write_inode(size, TYPE_FILE, blocks)?;
-            let root =
-                v.rewrite_path(&dirs, name, Some(DirEntry::new(name, inode, u64::from(size), TYPE_FILE)))?;
+            let inode = v.write_inode(size, TYPE_FILE, blocks, old.as_ref())?;
+            let entry = DirEntry::new(name, inode.0, u64::from(size), TYPE_FILE).checked(inode.1);
+            let root = v.rewrite_path(&dirs, name, Some(entry))?;
             v.commit(root)
         })
     }
@@ -1796,7 +2236,7 @@ impl<D: BlockDevice> Volume<D> {
     pub fn delete(&mut self, path: &str) -> Result<()> {
         let (dirs, name) = split_leaf(path)?;
         let entry = self.find(&dirs, name)?.ok_or(Error::NotFound)?;
-        if entry.kind == TYPE_DIR && !self.entries(entry.inode)?.is_empty() {
+        if entry.kind == TYPE_DIR && !self.entries((entry.inode, entry.check))?.is_empty() {
             return Err(Error::NotEmpty);
         }
         self.change(|v| {
@@ -1809,7 +2249,7 @@ impl<D: BlockDevice> Volume<D> {
     /// at `first` goes: 0 if it holds no directories, 1 if it holds
     /// some that hold none, and so on. Walked with a list, not by a
     /// function calling itself, and with the same limit as the mount.
-    fn height(&mut self, first: u32) -> Result<usize> {
+    fn height(&mut self, first: Ptr) -> Result<usize> {
         let mut highest = 0;
         let mut to_visit = vec![(first, 0usize)];
         while let Some((first, depth)) = to_visit.pop() {
@@ -1819,7 +2259,7 @@ impl<D: BlockDevice> Volume<D> {
             highest = highest.max(depth);
             for entry in self.entries(first)? {
                 if entry.kind == TYPE_DIR {
-                    to_visit.push((entry.inode, depth + 1));
+                    to_visit.push(((entry.inode, entry.check), depth + 1));
                 }
             }
         }
@@ -1860,7 +2300,7 @@ impl<D: BlockDevice> Volume<D> {
             if to_dirs.len() >= through && to_dirs[..through - 1] == from_dirs[..] && to_dirs[through - 1] == from_name {
                 return Err(Error::IntoItself);
             }
-            if to_dirs.len() + 1 + self.height(entry.inode)? > MAX_DEPTH {
+            if to_dirs.len() + 1 + self.height((entry.inode, entry.check))? > MAX_DEPTH {
                 return Err(Error::Name);
             }
         }
@@ -1876,14 +2316,14 @@ impl<D: BlockDevice> Volume<D> {
             match (entry.kind == TYPE_DIR, target.kind == TYPE_DIR) {
                 (false, true) => return Err(Error::IsDirectory),
                 (true, false) => return Err(Error::NotDirectory),
-                (true, true) if !self.entries(target.inode)?.is_empty() => return Err(Error::NotEmpty),
+                (true, true) if !self.entries((target.inode, target.check))?.is_empty() => return Err(Error::NotEmpty),
                 _ => {}
             }
         }
 
         self.allow_name(to_name)?;
         self.change(|v| {
-            let moved = DirEntry::new(to_name, entry.inode, entry.size, entry.kind);
+            let moved = DirEntry::new(to_name, entry.inode, entry.size, entry.kind).checked(entry.check);
             let root = if same_directory {
                 // One directory changes: the entry is replaced, where
                 // it stands, by itself under the new name - after the
@@ -2544,12 +2984,12 @@ mod tests {
         let mut v = remount(v);
         assert_eq!(contents(&mut v, "big"), pattern(size, 4));
         let file = v.lookup("big").unwrap();
-        let inode = v.read_inode(file.inode).unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
         assert!(inode.is_timed() && inode.is_big());
         // Exactly what a timed inode holds itself: a small one.
         v.put("edge", &pattern(TIMED_BLOCKS * BLOCK_SIZE, 5)).unwrap();
         let file = v.lookup("edge").unwrap();
-        assert!(!v.read_inode(file.inode).unwrap().is_big());
+        assert!(!v.read_inode((file.inode, file.check)).unwrap().is_big());
         assert_eq!(contents(&mut v, "edge"), pattern(TIMED_BLOCKS * BLOCK_SIZE, 5));
     }
 
@@ -2608,20 +3048,30 @@ mod tests {
     /// new state - never anything in between, never a damaged volume.
     #[test]
     fn a_power_cut_at_any_write_leaves_old_or_new_state() {
-        power_cuts(false);
+        power_cuts(VERSION);
     }
 
     #[test]
     fn a_power_cut_at_any_write_leaves_old_or_new_state_with_stamps_too() {
-        power_cuts(true);
+        power_cuts(VERSION_STAMPS);
     }
 
-    fn power_cuts(stamping: bool) {
+    #[test]
+    fn a_power_cut_at_any_write_leaves_old_or_new_state_at_version_8() {
+        power_cuts(crate::format::VERSION_CHECKSUMS);
+    }
+
+    /// The power-cut property on a volume raised to `version` first: as
+    /// made (1), stamping (4), or with checksums (8).
+    fn power_cuts(version: u32) {
+        let stamping = version >= VERSION_STAMPS;
         let mut base = MemDevice::new(TOTAL);
         format(&mut base, TOTAL).unwrap();
         let mut v = Volume::mount(base).unwrap();
-        if stamping {
-            v.allow_stamps().unwrap();
+        match version {
+            VERSION => {}
+            VERSION_STAMPS => v.allow_stamps().unwrap(),
+            _ => v.allow_checksums().unwrap(),
         }
         v.put("old", b"before").unwrap();
         let base = v.into_device();
@@ -2686,9 +3136,21 @@ mod tests {
     /// state or the new; and a change that returned Ok must be there.
     #[test]
     fn a_disk_that_reorders_its_cache_still_leaves_old_or_new_state() {
+        reordering_cuts(false);
+    }
+
+    #[test]
+    fn a_disk_that_reorders_its_cache_still_leaves_old_or_new_state_at_version_8() {
+        reordering_cuts(true);
+    }
+
+    fn reordering_cuts(checksums: bool) {
         let mut base = MemDevice::new(TOTAL);
         format(&mut base, TOTAL).unwrap();
         let mut v = Volume::mount(base).unwrap();
+        if checksums {
+            v.allow_checksums().unwrap();
+        }
         v.put("old", b"before").unwrap();
         let base = v.into_device();
         let new_data = pattern(3 * BLOCK_SIZE + 7, 9);
@@ -3580,14 +4042,28 @@ mod tests {
         assert_eq!(v.free_blocks(), free);
         assert_eq!(read(&mut v, "past"), b"in the chunk after the index");
         v.delete("big").unwrap();
-        let v = remount(v);
+        let mut v = remount(v);
         assert!(v.map.is_some());
+        // Raised to version 8, the next commit writes the map in its
+        // layout, and every block of the old one - index and chunk - is
+        // free (the test build checks it against a walk).
+        v.allow_checksums().unwrap();
+        v.put("eight", b"8").unwrap();
+        assert!(v.map.as_ref().is_some_and(|m| m.eight && m.chunks.len() == crate::format::map8_chunks(total)));
+        let mut v = remount(v);
+        assert!(v.map.as_ref().is_some_and(|m| m.eight), "mounted from the map of version 8");
+        assert_eq!(read(&mut v, "past"), b"in the chunk after the index");
     }
 
     // ---- hashed directories (version 7, J72) ---------------------------
 
     fn is_hashed(v: &mut Volume<MemDevice>, path: &str) -> bool {
-        let first = if path.is_empty() { v.root() } else { v.lookup(path).unwrap().inode };
+        let first = if path.is_empty() {
+            v.root()
+        } else {
+            let file = v.lookup(path).unwrap();
+            (file.inode, file.check)
+        };
         v.hashed_index(first).unwrap().is_some()
     }
 
@@ -3713,16 +4189,555 @@ mod tests {
         for n in 0..2000 {
             v.put(&format!("many/n{n:04}"), b"").unwrap();
         }
-        let first = v.lookup("many").unwrap().inode;
-        let buckets = v.hashed_index(first).unwrap().unwrap();
+        let file = v.lookup("many").unwrap();
+        let buckets = v.hashed_index((file.inode, file.check)).unwrap().unwrap();
         // 2000 names are 20 blocks as a chain: a few times that many
         // buckets, each one block - not 512, nearly all empty.
         assert!((32..=128).contains(&buckets.len()), "{} buckets", buckets.len());
-        for &bucket in buckets.iter().filter(|&&b| b != 0) {
+        for &bucket in buckets.iter().filter(|b| b.0 != 0) {
             let mut chain = Vec::new();
             v.follow_chain(bucket, &mut BTreeSet::new(), &mut chain).unwrap();
             assert_eq!(chain.len(), 1, "a bucket of one block");
         }
         assert_eq!(v.list_in("many").unwrap().len(), 2000);
+    }
+
+    // ---- checksums, metadata (version 8, J74-J76) ----------------------
+
+    use crate::format::{Superblock as Super, MAGIC_INODE8, MAGIC_TIMED, MODE_SYMLINK};
+
+    /// A 16 MiB volume raised to version 8, with a clock.
+    fn checked() -> Volume<MemDevice> {
+        let mut v = fresh_big();
+        v.set_clock(clock_at_5000);
+        v.allow_checksums().unwrap();
+        assert_eq!(v.superblock().version, VERSION_CHECKSUMS);
+        v
+    }
+
+    fn magic_of(v: &mut Volume<MemDevice>, number: u32) -> u32 {
+        get_u32(&v.read(number).unwrap(), 0)
+    }
+
+    fn inode_of(v: &mut Volume<MemDevice>, path: &str) -> Inode {
+        let file = v.lookup(path).unwrap();
+        v.read_inode((file.inode, file.check)).unwrap()
+    }
+
+    /// A mounted copy of `device`, as it is.
+    fn mounted(device: &MemDevice) -> Volume<MemDevice> {
+        Volume::mount(MemDevice { blocks: device.blocks.clone(), writes_left: None }).unwrap()
+    }
+
+    /// One byte of block `number` changed behind the volume's back: what
+    /// a disk returning wrong data looks like.
+    fn flip(v: &mut Volume<MemDevice>, number: u32) {
+        v.device.blocks[number as usize][100] ^= 0x40;
+    }
+
+    fn says_checksum<T: core::fmt::Debug>(result: Result<T>, number: u32) {
+        match result {
+            Err(Error::Checksum(n)) if n == number => {}
+            other => panic!("block {number}: expected a checksum error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_volume_raised_to_8_reads_back_exactly() {
+        let mut v = checked();
+        let free = v.free_blocks();
+        let mut small = pattern(3 * BLOCK_SIZE + 5, 1);
+        // Past what the inode's own pointers name: one level of index.
+        let mut big = pattern((INODE8_POINTERS + 40) * BLOCK_SIZE + 9, 2);
+        v.put("small", &small).unwrap();
+        v.put("big", &big).unwrap();
+        v.make_directory("d").unwrap();
+        v.make_directory("d/e").unwrap();
+        v.put("d/e/deep", b"deep").unwrap();
+        v.create("empty").unwrap();
+        v.put(&long_name(1, LONG_NAME_MAX), b"a long name, two slots").unwrap();
+        // Across the end of the first index block, and in a small file.
+        let at = INDEX8_POINTERS * BLOCK_SIZE - 3;
+        v.write_at("big", at as u32, b"straddles").unwrap();
+        big[at..at + 9].copy_from_slice(b"straddles");
+        v.write_at("small", 10, b"changed").unwrap();
+        small[10..17].copy_from_slice(b"changed");
+        v.rename("small", "d/moved").unwrap();
+        v.delete("empty").unwrap();
+        v.make_directory("h").unwrap();
+        for n in 0..400 {
+            v.put(&format!("h/name{n:04}"), &[n as u8; 3]).unwrap();
+        }
+        let used = v.free_blocks();
+        let device = v.into_device();
+        assert_eq!(slot_versions(&device), [VERSION_CHECKSUMS, VERSION_CHECKSUMS]);
+
+        let mut v = Volume::mount(device).unwrap();
+        assert!(v.map.is_some(), "mounted from the map");
+        assert_eq!(v.free_blocks(), used);
+        assert_eq!(contents(&mut v, "d/moved"), small);
+        assert_eq!(contents(&mut v, "big"), big);
+        assert_eq!(contents(&mut v, "d/e/deep"), b"deep");
+        assert_eq!(contents(&mut v, &long_name(1, LONG_NAME_MAX)), b"a long name, two slots");
+        assert!(v.lookup("small").is_err() && v.lookup("empty").is_err());
+        assert_eq!(names(&mut v, "d"), ["e/", "moved"]);
+        for n in 0..400 {
+            assert_eq!(read(&mut v, &format!("h/name{n:04}")), [n as u8; 3]);
+        }
+        // Everything is in version 8's layouts, and each pointer's check
+        // is its block's.
+        let root = v.root();
+        assert_eq!(magic_of(&mut v, root.0), MAGIC_DIR8);
+        assert_eq!(root.1, block_check(&v.read(root.0).unwrap()));
+        let (map, map_check) = (v.superblock().free_map(), v.superblock().map_check);
+        assert_eq!(magic_of(&mut v, map), MAP_MAGIC8);
+        assert_eq!(map_check, block_check(&v.read(map).unwrap()));
+        assert!(is_hashed(&mut v, "h"));
+        let h = v.lookup("h").unwrap().inode;
+        assert_eq!(magic_of(&mut v, h), HASH_MAGIC8);
+        let inode = inode_of(&mut v, "big");
+        assert_eq!((inode.magic, inode.depth, inode.blocks.len()), (MAGIC_INODE8, 1, 2));
+        assert_eq!(inode.meta.mode, MODE_FILE);
+        assert_eq!(inode.meta.changed, inode.time);
+        assert_eq!(inode_of(&mut v, "d/moved").depth, 0);
+
+        // Emptied, every block is free again.
+        for n in 0..400 {
+            v.delete(&format!("h/name{n:04}")).unwrap();
+        }
+        for path in ["h", "big", "d/moved", "d/e/deep", "d/e", "d", &long_name(1, LONG_NAME_MAX)] {
+            v.delete(path).unwrap();
+        }
+        assert_eq!(v.free_blocks(), free);
+        assert_eq!(remount(v).free_blocks(), free);
+    }
+
+    #[test]
+    fn a_file_through_two_levels_of_index_reads_back() {
+        // Two levels are for files past 445 MiB: the test lowers where
+        // each level begins, and the layout is the same.
+        let mut v = checked();
+        v.depths = (4, 12);
+        let free = v.free_blocks();
+        let mut data = pattern(40 * BLOCK_SIZE + 11, 3);
+        v.put("two", &data).unwrap();
+        v.put("one", &pattern(10 * BLOCK_SIZE, 4)).unwrap();
+        v.put("none", &pattern(4 * BLOCK_SIZE, 5)).unwrap();
+        assert_eq!(inode_of(&mut v, "two").depth, 2);
+        assert_eq!(inode_of(&mut v, "one").depth, 1);
+        assert_eq!(inode_of(&mut v, "none").depth, 0);
+        // In the middle, and past the end.
+        v.write_at("two", 17 * BLOCK_SIZE as u32 - 2, b"middle").unwrap();
+        data[17 * BLOCK_SIZE - 2..17 * BLOCK_SIZE + 4].copy_from_slice(b"middle");
+        let far = 60 * BLOCK_SIZE + 5;
+        v.write_at("two", far as u32, b"far").unwrap();
+        data.resize(far, 0);
+        data.extend_from_slice(b"far");
+        let mut v = remount(v);
+        assert_eq!(contents(&mut v, "two"), data);
+        assert_eq!(contents(&mut v, "one"), pattern(10 * BLOCK_SIZE, 4));
+        // A piece at a time, as the file service reads.
+        let file = v.lookup("two").unwrap();
+        for at in [0, 3 * BLOCK_SIZE + 100, 17 * BLOCK_SIZE - 4, 59 * BLOCK_SIZE] {
+            let mut buffer = [0u8; 10];
+            assert_eq!(v.read_at(&file, at as u32, &mut buffer).unwrap(), 10);
+            assert_eq!(&buffer, &data[at..at + 10], "at {at}");
+        }
+        for path in ["two", "one", "none"] {
+            v.delete(path).unwrap();
+        }
+        assert_eq!(v.free_blocks(), free);
+    }
+
+    #[test]
+    fn a_volume_of_version_7_raised_to_8_reads_old_and_new() {
+        let mut v = mapped();
+        let small = pattern(2 * BLOCK_SIZE + 1, 6);
+        let mut big = pattern((TIMED_BLOCKS + 30) * BLOCK_SIZE, 7);
+        v.put("old-small", &small).unwrap();
+        v.put("old-big", &big).unwrap();
+        v.make_directory("d").unwrap();
+        v.put("d/f", b"in d").unwrap();
+        v.make_directory("h").unwrap();
+        for n in 0..500 {
+            v.put(&format!("h/name{n:04}"), &[n as u8]).unwrap();
+        }
+        assert!(is_hashed(&mut v, "h"));
+        v.allow_checksums().unwrap();
+        // Some changed at version 8, some not.
+        v.write_at("old-big", 5 * BLOCK_SIZE as u32, b"changed at 8").unwrap();
+        big[5 * BLOCK_SIZE..5 * BLOCK_SIZE + 12].copy_from_slice(b"changed at 8");
+        v.put("h/new-at-8", b"new").unwrap();
+        v.rename("h/name0003", "d/from-h").unwrap();
+        v.put("new", b"eight").unwrap();
+        v.touch("old-small").unwrap();
+        let free = v.free_blocks();
+
+        let mut v = remount(v);
+        assert_eq!(v.free_blocks(), free);
+        assert_eq!(contents(&mut v, "old-small"), small);
+        assert_eq!(contents(&mut v, "old-big"), big);
+        assert_eq!(contents(&mut v, "d/f"), b"in d");
+        assert_eq!(contents(&mut v, "d/from-h"), [3]);
+        assert_eq!(contents(&mut v, "h/new-at-8"), b"new");
+        assert_eq!(contents(&mut v, "new"), b"eight");
+        for n in (0..500).filter(|&n| n != 3) {
+            assert_eq!(read(&mut v, &format!("h/name{n:04}")), [n as u8]);
+        }
+        assert_eq!(v.list_in("h").unwrap().len(), 500);
+        // Written again at 8: in its layouts; not: as it was.
+        assert_eq!(inode_of(&mut v, "old-small").magic, MAGIC_INODE8);
+        assert_eq!(inode_of(&mut v, "old-big").magic, MAGIC_INODE8);
+        assert_eq!(inode_of(&mut v, "d/f").magic, MAGIC_TIMED);
+        let h = v.lookup("h").unwrap().inode;
+        assert_eq!(magic_of(&mut v, h), HASH_MAGIC8);
+        // A directory written again at 8 for the first time: a
+        // directory's mode, its times not known.
+        let d = v.lookup("d").unwrap().inode;
+        assert_eq!(dir_meta(&v.read(d).unwrap()), Some((Meta::new(MODE_DIR), 0)));
+        // The entries under a v8 directory carry their checks; under an
+        // old one, none.
+        assert_ne!(v.lookup("old-small").unwrap().check, 0);
+        v.delete("old-big").unwrap();
+        v.delete("d/f").unwrap();
+        assert_eq!(remount(v).list_in("d").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wrong_bytes_from_the_disk_are_an_error_never_data() {
+        let mut v = checked();
+        v.put("f", &pattern(3 * BLOCK_SIZE, 8)).unwrap();
+        v.make_directory("d").unwrap();
+        v.put("d/g", b"inside").unwrap();
+        v.put("big", &pattern((INODE8_POINTERS + 10) * BLOCK_SIZE, 9)).unwrap();
+        v.make_directory("h").unwrap();
+        for n in 0..300 {
+            v.put(&format!("h/n{n}"), b"x").unwrap();
+        }
+        assert!(is_hashed(&mut v, "h"));
+        let base = v.into_device();
+
+        // A data block.
+        let mut v = mounted(&base);
+        let data = inode_of(&mut v, "f").blocks[1];
+        let file = v.lookup("f").unwrap();
+        flip(&mut v, data);
+        says_checksum(v.read_all(&file), data);
+        // Also when only one byte of the block is wanted.
+        says_checksum(v.read_at(&file, (BLOCK_SIZE + 4000) as u32, &mut [0u8; 2]), data);
+        assert_eq!(v.read_at(&file, 4, &mut [0u8; 2]).unwrap(), 2, "the blocks around it are fine");
+        // And a write that keeps the rest of that block.
+        says_checksum(v.write_at("f", BLOCK_SIZE as u32 + 1, b"x"), data);
+
+        // The inode.
+        let mut v = mounted(&base);
+        let file = v.lookup("f").unwrap();
+        flip(&mut v, file.inode);
+        says_checksum(v.read_all(&file), file.inode);
+        says_checksum(v.stamp(&file), file.inode);
+
+        // An index block.
+        let mut v = mounted(&base);
+        let index = inode_of(&mut v, "big").blocks[0];
+        let file = v.lookup("big").unwrap();
+        flip(&mut v, index);
+        says_checksum(v.read_at(&file, 0, &mut [0u8; 10]), index);
+        says_checksum(v.touch("big"), index);
+
+        // A directory's block, and the root's.
+        let mut v = mounted(&base);
+        let d = v.lookup("d").unwrap().inode;
+        flip(&mut v, d);
+        says_checksum(v.lookup("d/g"), d);
+        says_checksum(v.put("d/new", b""), d);
+        let root = v.root().0;
+        flip(&mut v, root);
+        says_checksum(v.list(), root);
+
+        // A hashed directory's index, and one of its buckets.
+        let mut v = mounted(&base);
+        let h = v.lookup("h").unwrap();
+        let buckets = v.hashed_index((h.inode, h.check)).unwrap().unwrap();
+        let name = "n7";
+        let bucket = buckets[bucket_of(name.as_bytes(), buckets.len())].0;
+        flip(&mut v, bucket);
+        says_checksum(v.lookup("h/n7"), bucket);
+        flip(&mut v, h.inode);
+        says_checksum(v.lookup("h/n7"), h.inode);
+
+        // A mount of a damaged volume refuses the tree, not just a file:
+        // the walk of the test build reads every directory and inode.
+        let mut device = MemDevice { blocks: base.blocks.clone(), writes_left: None };
+        device.blocks[d as usize][200] ^= 1;
+        says_checksum(Volume::mount(device).map(|_| ()), d);
+    }
+
+    #[test]
+    fn a_damaged_map_of_version_8_is_passed_over_for_the_walk() {
+        // Big enough for a chunk after the index.
+        let total = (crate::format::INLINE8_BITS + 200) as u32;
+        let mut device = MemDevice::new(total);
+        format(&mut device, total).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.allow_checksums().unwrap();
+        v.put("f", b"one").unwrap();
+        let index = v.superblock().free_map();
+        assert_eq!(magic_of(&mut v, index), MAP_MAGIC8);
+        let chunk = v.map.as_ref().unwrap().chunks[0].0;
+        let free = v.free_blocks();
+        let base = v.into_device();
+
+        for damaged in [chunk, index] {
+            let mut device = MemDevice { blocks: base.blocks.clone(), writes_left: None };
+            device.blocks[damaged as usize][7] ^= 0x10;
+            let mut v = Volume::mount(device).unwrap();
+            assert!(v.map.is_none(), "not believed");
+            assert_eq!(v.free_blocks(), free, "the walk finds the same");
+            says_checksum(v.read_free_map(), damaged);
+            v.map = None;
+            // The next commit writes a whole new map, believed again.
+            v.put("g", b"two").unwrap();
+            let mut v = remount(v);
+            assert!(v.map.is_some());
+            assert_eq!(read(&mut v, "f"), b"one");
+        }
+    }
+
+    #[test]
+    fn a_superblock_whose_version_8_part_is_damaged_is_passed_over() {
+        let mut v = checked();
+        v.put("f", b"one").unwrap();
+        v.put("f", b"two").unwrap();
+        let live = v.slot;
+        let mut device = v.into_device();
+        // A byte of the 36 more, past the old superblock's.
+        device.blocks[live as usize][crate::format::SUPER_SIZE + 3] ^= 1;
+        assert!(Super::parse(&device.blocks[live as usize]).is_valid(), "the old 36 bytes still hold");
+        let mut v = Volume::mount(device).unwrap();
+        assert_ne!(v.slot, live);
+        assert_eq!(read(&mut v, "f"), b"one", "the slot before it");
+    }
+
+    #[test]
+    fn a_power_cut_while_raising_to_8_leaves_a_volume_that_mounts() {
+        let mut v = mapped();
+        v.put("keep", &pattern(2 * BLOCK_SIZE, 1)).unwrap();
+        v.make_directory("d").unwrap();
+        v.put("d/f", b"x").unwrap();
+        let base = v.into_device();
+        let mut changed = pattern(2 * BLOCK_SIZE, 1);
+        changed[3..5].copy_from_slice(b"!!");
+        let mut cuts = 0;
+        for writes in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.allow_checksums().is_ok() && v.put("new", b"eight").is_ok() && v.write_at("keep", 3, b"!!").is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let versions = slot_versions(&device);
+            let mut v = Volume::mount(device).expect("volume must always mount");
+            let at = format!("after {writes} writes");
+            let keep = read(&mut v, "keep");
+            assert!(keep == pattern(2 * BLOCK_SIZE, 1) || keep == changed, "{at}");
+            assert_eq!(read(&mut v, "d/f"), b"x", "{at}");
+            if v.lookup("new").is_ok() {
+                assert_eq!(versions, [VERSION_CHECKSUMS, VERSION_CHECKSUMS], "{at}");
+            }
+            if done {
+                assert_eq!(keep, changed);
+                break;
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 5, "only {cuts} cuts");
+    }
+
+    #[test]
+    fn a_power_cut_during_a_nested_change_at_version_8_leaves_old_or_new_state() {
+        let mut v = checked();
+        v.make_directory("docs").unwrap();
+        v.make_directory("docs/notes").unwrap();
+        v.put("docs/notes/old", b"before").unwrap();
+        v.put("big", &pattern((INODE8_POINTERS + 3) * BLOCK_SIZE, 2)).unwrap();
+        let base = v.into_device();
+        let mut cuts = 0;
+        for writes in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes) };
+            let mut v = Volume::mount(device).unwrap();
+            let first = v.put("docs/notes/old", b"after").is_ok();
+            let second = first && v.write_at("big", 7, b"seven").is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let mut v = Volume::mount(device).expect("volume must always mount");
+            let at = format!("after {writes} writes");
+            assert_eq!(read(&mut v, "docs/notes/old"), if first { &b"after"[..] } else { &b"before"[..] }, "{at}");
+            let big = read(&mut v, "big");
+            assert_eq!(&big[7..12] == b"seven", second, "{at}");
+            if second {
+                break;
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 8, "only {cuts} cuts");
+    }
+
+    #[test]
+    fn held_changes_at_version_8_are_one_commit_and_the_same_tree() {
+        let make = || {
+            let mut v = checked();
+            v.put("old", b"before").unwrap();
+            v.put("gone", b"soon").unwrap();
+            v
+        };
+        let mut held = make();
+        let generation = held.superblock().generation;
+        held.hold();
+        some_changes(&mut held);
+        assert_eq!(read(&mut held, "new"), b"written", "the pending tree reads, its checks with it");
+        held.commit_held().unwrap();
+        assert_eq!(held.superblock().generation, generation + 1);
+        let mut one_by_one = make();
+        some_changes(&mut one_by_one);
+        let mut held = remount(held);
+        for path in ["new", "old", "moved"] {
+            assert_eq!(read(&mut held, path), read(&mut one_by_one, path), "{path}");
+        }
+        assert_eq!(held.free_blocks(), one_by_one.free_blocks());
+    }
+
+    #[test]
+    fn many_changes_at_version_8_keep_the_map_and_the_checks_true() {
+        // As on version 7: the test build checks the map against a walk -
+        // which reads every directory, inode and index block through its
+        // check - at every commit and every mount.
+        let mut v = checked();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        v.make_directory("d").unwrap();
+        let mut expected = alloc::collections::BTreeMap::new();
+        for round in 0..300 {
+            let name = format!("{}f{}", if next(2) == 0 { "d/" } else { "" }, next(30));
+            match next(5) {
+                0 | 1 => {
+                    let data = vec![round as u8; next(3 * BLOCK_SIZE as u64) as usize];
+                    v.put(&name, &data).unwrap();
+                    expected.insert(name, data);
+                }
+                2 => {
+                    if let Some(data) = expected.get_mut(&name) {
+                        let at = next(2 * BLOCK_SIZE as u64) as usize;
+                        v.write_at(&name, at as u32, b"in the middle").unwrap();
+                        if data.len() < at + 13 {
+                            data.resize(at + 13, 0);
+                        }
+                        data[at..at + 13].copy_from_slice(b"in the middle");
+                    }
+                }
+                3 => {
+                    if expected.remove(&name).is_some() {
+                        v.delete(&name).unwrap();
+                    }
+                }
+                _ => {
+                    let to = format!("d/r{}", next(30));
+                    if expected.contains_key(&name) && name != to {
+                        v.rename(&name, &to).unwrap();
+                        let data = expected.remove(&name).unwrap();
+                        expected.insert(to, data);
+                    }
+                }
+            }
+            if round % 50 == 49 {
+                v = remount(v);
+                assert!(v.map.is_some());
+                for (path, data) in &expected {
+                    assert_eq!(&read(&mut v, path), data, "{path}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_directory_keeps_its_metadata_and_a_file_gets_its_own() {
+        let mut v = checked();
+        v.make_directory("d").unwrap();
+        let first = v.lookup("d").unwrap().inode;
+        let (meta, modified) = dir_meta(&v.read(first).unwrap()).unwrap();
+        assert_eq!(meta.mode, MODE_DIR);
+        assert!(modified >= 5000 && meta.changed == modified, "made now: {meta:?} {modified}");
+        // Written again, and hashed: the same metadata, now in the index.
+        v.put("d/f", b"x").unwrap();
+        for n in 0..300 {
+            v.create(&format!("d/n{n}")).unwrap();
+        }
+        assert!(is_hashed(&mut v, "d"));
+        let first = v.lookup("d").unwrap().inode;
+        assert_eq!(magic_of(&mut v, first), HASH_MAGIC8);
+        assert_eq!(dir_meta(&v.read(first).unwrap()), Some((meta, modified)));
+
+        // A file's inode: a file's mode, changed when written.
+        let inode = inode_of(&mut v, "d/f");
+        assert_eq!((inode.meta.mode, inode.meta.changed), (MODE_FILE, inode.time));
+        // An inode written again keeps the owner, group and mode of the
+        // one it replaces (no call sets them yet: set here by hand).
+        let mut old = inode.clone();
+        old.meta = Meta { owner: 7, group: 8, mode: 0o600, changed: 1, accessed: 2 };
+        let blocks = v.file_blocks(&old).unwrap();
+        let new = v.write_inode(1, TYPE_FILE, blocks, Some(&old)).unwrap();
+        let again = v.read_inode(new).unwrap();
+        assert_eq!((again.meta.owner, again.meta.group, again.meta.mode, again.meta.accessed), (7, 8, 0o600, 2));
+        assert_eq!(again.meta.changed, again.time);
+        assert!(again.time > inode.time);
+    }
+
+    #[test]
+    fn a_symbolic_link_in_the_tree_is_walked_past() {
+        // No call makes one yet: made here by hand, as a later one will.
+        let mut v = checked();
+        let free = v.free_blocks();
+        v.put("f", b"file").unwrap();
+        let link = Inode::symlink(b"f", Meta::new(MODE_SYMLINK), 1, 2);
+        let inode = v.write_new(&link.to_block()).unwrap();
+        let entry = DirEntry::new("link", inode.0, 1, TYPE_SYMLINK).checked(inode.1);
+        let root = v.rewrite_path(&[], "link", Some(entry)).unwrap();
+        v.commit(root).unwrap();
+        // Mounting walks it (the test build compares the map with the walk).
+        let mut v = remount(v);
+        assert_eq!(v.lookup("link").unwrap().kind, TYPE_SYMLINK);
+        let found = inode_of(&mut v, "link");
+        assert_eq!(found.target, b"f");
+        v.delete("link").unwrap();
+        v.delete("f").unwrap();
+        assert_eq!(v.free_blocks(), free);
+    }
+
+    #[test]
+    fn a_hashed_directory_of_more_buckets_than_version_8_holds_is_hashed_again() {
+        // Version 7's index holds 512 buckets, version 8's 256. Reaching
+        // 512 takes tens of thousands of names: made here directly.
+        let mut v = mapped();
+        let mut entries = Vec::new();
+        for n in 0..20 {
+            let inode = v.write_inode(0, TYPE_FILE, Vec::new(), None).unwrap();
+            entries.push(DirEntry::new(&format!("n{n}"), inode.0, 0, TYPE_FILE));
+        }
+        let index = v.write_hashed(entries, HASH_BUCKETS_MAX, None).unwrap();
+        let root = v.rewrite_path(&[], "h", Some(DirEntry::new("h", index.0, 0, TYPE_DIR))).unwrap();
+        v.commit(root).unwrap();
+        let h = v.lookup("h").unwrap();
+        assert_eq!(v.hashed_index((h.inode, h.check)).unwrap().unwrap().len(), HASH_BUCKETS_MAX);
+        v.allow_checksums().unwrap();
+        v.create("h/one-more").unwrap();
+        let mut v = remount(v);
+        let h = v.lookup("h").unwrap();
+        assert_eq!(magic_of(&mut v, h.inode), HASH_MAGIC8);
+        assert_eq!(v.hashed_index((h.inode, h.check)).unwrap().unwrap().len(), HASH_BUCKETS_MIN);
+        assert_eq!(v.list_in("h").unwrap().len(), 21);
+        assert!(v.lookup("h/n13").is_ok() && v.lookup("h/one-more").is_ok());
     }
 }
