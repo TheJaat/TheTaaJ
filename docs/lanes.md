@@ -80,7 +80,7 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 |---|---|---|
 | K62 | 1 | One copy per message |
 | K111 | 2 | `DEBUG_WRITE` behind a capability |
-| K?-netpool | 3 | The network service on a port and a pool (K73's other half) |
+| K?-netpool | 3 | The network service with a pool of threads (K73's other half; on a port since net-1) |
 | K151 | 2 | The IDL |
 | K153 | 3 | Versions |
 | K155 | 3 | Protocols documented from the IDL |
@@ -116,9 +116,6 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 | Item | Wave | Note |
 |---|---|---|
 | K53 | 1 | The network benchmark: first |
-| K33 | 1 | Loopback, UDP and non-blocking sockets from C |
-| K49 | 1 | Socket readiness for `poll` |
-| K55 | 1 | More sockets |
 | K30 | 1 | DHCP |
 | K31 | 2 | DNS |
 | K32 | 2 | Link state |
