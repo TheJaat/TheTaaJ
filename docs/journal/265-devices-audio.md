@@ -1,6 +1,6 @@
 # Sound: an Intel HD Audio driver
 
-*Journal entry #NNN · K47, its first part: sound out of a PC's HD Audio card, through a driver programs find by the name "audio" (MaK-WSL/devices); and K48's first half, WAV files played. K48's microphone is not built: see the end. Built overnight on 2026-11-30 on MaK-WSL/sched's session (the user's order: build the lanes, nothing merged).*
+*Journal entry #265 · K47, its first part: sound out of a PC's HD Audio card, through a driver programs find by the name "audio" (MaK-WSL/devices); and K48's first half, WAV files played. K48's microphone is not built: see the end. Built overnight on 2026-11-30 on MaK-WSL/sched's session (the user's order: build the lanes, nothing merged).*
 
 ## Why
 

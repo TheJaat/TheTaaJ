@@ -6652,3 +6652,21 @@ make power64-test
 | `build/power64.log.pc-button` | `[power] the power button: armed (PM1 events at 0x600, the SCI)`, then `[power] the power button was pressed - telling init`, `[init] the power button was pressed: switching off`, and last `[power] switching off: ...` |
 
 To try it by hand: `make run64`, and in QEMU's monitor (Ctrl-A C on the serial console) `system_powerdown`.
+
+---
+
+## 265 · Sound: an Intel HD Audio driver
+
+[The entry](journal/265-devices-audio.md)
+
+```
+make audio64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/audio64.log` | `[audio] Intel HD Audio 1.0: codec 0, DAC N to pin N, a ring of 64 KiB`, then `beep: 440 Hz for 500 ms, played` |
+| `build/audio64.log.tones` | `tone at ... ms: 500 ms, 440 Hz` and `tone at ... ms: 300 ms, 1000 Hz` |
+| `build/audio64.log.wav` | play it on the host: two beeps |
+
+To hear it: run QEMU with `-audiodev pa,id=snd0 -device intel-hda -device hda-output,audiodev=snd0` (or `sdl`) added, and type `beep`.
