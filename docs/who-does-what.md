@@ -119,7 +119,7 @@ Each machine has its own table and changes only its own, so two machines never e
 | Step | Branch |
 |---|---|
 | E: LLVM 23 - **paused**: a work-in-progress commit on `llvm-23` in TheTaaJ and TheKernel, to be finished later (what is left is in its commit message) | `llvm-23` |
-| TheJat-VM is unavailable (2026-11-28): its lanes run from TheJat-WSL. All it had queued is merged (the nights of 2026-11-28 and 29). From 2026-11-30 TheJat-WSL/ci builds several items of one lane per branch: `memory-1` (K85, K103, K86), `ipc-1` (K61, K64, K66) `memory-2` (J58, J29) `memory-3` (K90, K69, K91) `memory-4` (K93, K87) `memory-5` (K92, K71) `memory-6` (K110, K94) `ipc-2` (K?-port, K73) `ipc-3` (K63) `libc-1` (J108, J106) `net-1` (K33, K49, K55) `net-2` (K30, K31, K53) and `net-3` (K29, K34, K56) done, by hand, each stacked on the one before; their night test when the user says | `net-3` |
+| TheJat-VM is unavailable (2026-11-28): its lanes run from TheJat-WSL. All it had queued is merged (the nights of 2026-11-28 and 29). From 2026-11-30 TheJat-WSL/ci builds several items of one lane per branch: `memory-1` (K85, K103, K86), `ipc-1` (K61, K64, K66) `memory-2` (J58, J29) `memory-3` (K90, K69, K91) `memory-4` (K93, K87) `memory-5` (K92, K71) `memory-6` (K110, K94) `ipc-2` (K?-port, K73) `ipc-3` (K63) `libc-1` (J108, J106) `net-1` (K33, K49, K55) `net-2` (K30, K31, K53) `net-3` (K29, K34, K56) and `net-4` (K58, K156) done, by hand, each stacked on the one before; their night test when the user says | `net-4` |
 
 ### Now: MaK-WSL
 

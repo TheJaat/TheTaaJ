@@ -61,7 +61,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
 | `arch` K161/K162 (page size, page-table shape) | `memory`'s K90/K91 merged (both change `paging.rs`) | `memory` |
 | `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
-| `network` K156 NTP | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`) |
+| ~~`network` K156 NTP~~ | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`); K156 itself done (`net-4`) |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), J76 owners | `taajfs` |
 | ~~`ci` K141 `top`~~ | ~~K21 CPU time per process~~ | `sched` - done (entry 114); K141 done (entry 167) |
@@ -116,8 +116,6 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 | Item | Wave | Note |
 |---|---|---|
 | K32 | 2 | Link state |
-| K58 | 2 | Checksum and segmentation offload |
-| K156 | 2 | Network time (after K30, K33) |
 | K54 | 3 | Frames through shared rings (after `ipc`'s K63) |
 | K35 | 3 | TCP's extensions |
 | K59 | 3 | Sockets that survive a restart (with `services`' K146) |

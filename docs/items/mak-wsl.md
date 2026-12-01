@@ -80,7 +80,7 @@ The protocols are careful and tested on the host (the `net` crate: ARP, IPv4, IC
 | K55 | **More sockets**: 16 connections, 10 sockets, 4 listeners and a backlog of 4 are fixed because the service waits on all of them in one `object_wait` (`WAIT_HANDLES_MAX`); a wait over a set that grows, or one channel per program, lifts it | M | A web server or a parallel download needs more **Done (entry NNN)**: the service waits on one port (ipc-2): 64 connections, 16 listeners with a backlog of 16, 64 UDP sockets |
 | K56 | **Which programs may listen on which ports**, and a simple packet filter | S | Today ports are first come **Done (entry NNN)**: `net.admin`, a second name for the service, for ports below 1024 and the filter (given by the shell to udpecho, tcpecho, httpd, netfilter); the filter drops by source network, protocol and port; `netfilter` |
 | K57 | **A routing table**: more than one card and network | M | Later |
-| K58 | **Checksum and segmentation offload** on virtio and e1000 | M | After K53 |
+| K58 | **Checksum and segmentation offload** on virtio and e1000 | M | After K53 **Done (entry NNN)**: the card finishes and checks TCP/UDP sums and cuts segments of up to 16 KiB (TSO) - on the e1000 family by context descriptors and RXCSUM; on virtio CSUM, GUEST_CSUM and HOST_TSO4, which QEMU offers only with a tap backend, so not run. The numbers in the entry |
 | K59 | **Sockets that survive a restart of the network service**, or at least a clear "the network went away" to every program | M | Today they are all gone, and programs learn it by their channels closing |
 
 ### Desktop
