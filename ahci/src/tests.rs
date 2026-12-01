@@ -202,6 +202,10 @@ impl State {
                 self.flushes += 1;
                 None
             }
+            ata::STANDBY_IMMEDIATE => {
+                assert!(!write && bytes == 0, "STANDBY IMMEDIATE moves no data");
+                None
+            }
             ata::IDENTIFY => {
                 assert!(!write && bytes == SECTOR);
                 let identify = self.identify.clone();
@@ -700,4 +704,16 @@ fn identify_answers_are_read_and_checked() {
     let mut data = identify_data(1000, true, "X");
     data[54] = 0x01;
     assert_eq!(answer(data), Err("the disk's name is not text"));
+}
+
+/// K8: before power-off, a flush and then STANDBY IMMEDIATE, in that
+/// order; the disk still answers afterwards.
+#[test]
+fn shutting_down_flushes_then_stands_the_disk_by() {
+    let sim = machine(Some(0));
+    let mut disk = start(&sim, true).unwrap();
+    disk.shut_down().unwrap();
+    let done = sim.0.borrow().done.clone();
+    assert_eq!(&done[done.len() - 2..], &[(ata::FLUSH_CACHE_EXT, 0, 0), (ata::STANDBY_IMMEDIATE, 0, 0)]);
+    disk.transfer(false, 1, 1).unwrap();
 }

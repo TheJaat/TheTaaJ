@@ -39,6 +39,8 @@ It then waits for the SCI beside its requests. On one it reads the status (`acpi
 
 All five other machines must say the button is armed, with the kernel's new line.
 
+**Merged with main on 2026-12-01** (the night test): with `devices-storage` merged first (entry 262), this branch's power button did not build. `devices-storage` gave init's `shut_down` the disk as well as the files, so that the disk is told to finish its writes before the machine is switched off (K8). The button's call was written against the old `shut_down`; it now passes the disk too, and is switched off as `poweroff` is. Git saw no conflict: the night test's build found it (`error[E0308]: mismatched types`, init.rs).
+
 ## Bugs
 
 **1. init started no `power` on a PC.** Found by `power64-test`: `build/power64.log.pc-off: init did not start power`. The log showed `[acpi] power: ... SCI on IRQ 9, PM1a events 0x600 - handed to init`, and then `[init] started: ... kbd; supervising`, without `power`.

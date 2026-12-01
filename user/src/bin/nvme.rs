@@ -84,7 +84,7 @@ struct Nvme {
 
 impl Device for Nvme {
     fn sectors(&self) -> u64 {
-        self.disk.namespace.blocks
+        self.disk.sectors() // 512 bytes each, whatever the blocks (K8)
     }
 
     fn read_only(&self) -> bool {
@@ -123,6 +123,20 @@ impl Device for Nvme {
             }
             Err(Failure::TimedOut | Failure::Fatal) => {
                 println!("[nvme] flush: no answer - the controller was reset");
+                block::IO_ERROR
+            }
+        }
+    }
+
+    /// K8: a flush, then the controller told the power is going.
+    fn shut_down(&mut self) -> u8 {
+        match self.disk.shut_down() {
+            Ok(()) => {
+                println!("[nvme] shut down: the controller has saved its state");
+                block::OK
+            }
+            Err(why) => {
+                println!("[nvme] shutting down: {why}");
                 block::IO_ERROR
             }
         }
@@ -182,9 +196,9 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         return Err(5);
     }
     let (major, minor) = disk.version;
-    let sectors = disk.namespace.blocks;
+    let sectors = disk.sectors();
     println!(
-        "[nvme] NVMe {major}.{minor} controller at {:02x}:{:02x}.{}: {}; namespace {}, {} sectors ({} MiB), {} KiB a command, {}",
+        "[nvme] NVMe {major}.{minor} controller at {:02x}:{:02x}.{}: {}; namespace {}, {} sectors ({} MiB), blocks of {} bytes, {} KiB a command, {}",
         info.bus,
         info.device,
         info.function,
@@ -192,6 +206,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         disk.namespace.id,
         sectors,
         sectors / 2048,
+        disk.namespace.block_size,
         disk.sectors_per_command() / 2,
         match (info.msix, info.msi) {
             (true, _) => "MSI-X interrupts",
