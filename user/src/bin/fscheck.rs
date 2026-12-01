@@ -168,7 +168,7 @@ fn main() -> i64 {
             // on while the host keeps this CPU from running at all. What
             // this checks is that the client gives up, and ten seconds -
             // the patience every client has (ANSWER_WAIT) - is far from
-            // "never" (K?-fscheck-under-load, journal entry NNN).
+            // "never" (K?-fscheck-under-load, journal entry 250).
             let start = taaj::ticks();
             let answer = deaf.list("", |_, _, _| {});
             let waited = taaj::ticks() - start;
@@ -211,7 +211,7 @@ fn main() -> i64 {
     //    A second's stall against a patience of 5 ticks: with 20 ticks,
     //    a client the busy host kept from running for 15 ticks between
     //    the two requests found the stall over, and was answered
-    //    (K?-fscheck-under-load, journal entry NNN). A second is well
+    //    (K?-fscheck-under-load, journal entry 250). A second is well
     //    inside init's watchdog (4 s), which would replace a silent fs.
     let hasty = Files::with_patience(requests, 5);
     check!(files.stall(100) == Ok(()), "the stall itself is answered");

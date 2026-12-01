@@ -6422,3 +6422,19 @@ make kernel64-test
 | the output of `cargo test --lib` in kernel/kernel64 | `wakes_by_waker_and_by_the_clock_need_no_directory ... ok` and `a_waker_outliving_its_thread_wakes_nothing ... ok` |
 
 Automated: `make kernel64-test`, `make test64`.
+
+---
+
+## 250 · Tests that pass under load: typing, fscheck, kills, the disk's interrupts, blk
+
+[The entry](journal/250-sched-under-load.md)
+
+```
+make usb64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/usb-64.pc`, the shell's lines | `echo aaaaaaaaaaaaaa` (the held key, repeated) and `display accel 0` whole |
+
+Automated: `make test64`.

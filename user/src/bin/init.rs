@@ -316,7 +316,7 @@ const INTERACTIVE_PRIORITY: i64 = -5;
 /// threads starting at once (`aarch64-bigmem-test`) left blk a turn
 /// about once a second, emulated, and a busy host stretched that past
 /// the watchdog's 2 s - blk was replaced though nothing was wrong with
-/// it (K?-blk-stall, journal entry NNN). What they do is short work for
+/// it (K?-blk-stall, journal entry 250). What they do is short work for
 /// a client; a program that keeps one busy waits for it as before.
 const WATCHED: &[&str] = &["fs", "blk", "nvme", "ahci", "nic", "e1000", "net"];
 const WATCHED_PRIORITY: i64 = -3;

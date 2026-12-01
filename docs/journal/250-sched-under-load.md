@@ -1,6 +1,6 @@
 # Tests that pass under load: typing, fscheck, kills, the disk's interrupts, blk
 
-*Journal entry #NNN · a step, MaK-WSL/sched's five under-load items: K?-repeat-under-load, K?-fscheck-under-load, K?-slow-kill, K?-disk-interrupts, K?-blk-stall, and the AArch64 timer self-test that failed in K194's run. Written on MaK-WSL/sched, overnight (the user's order of 2026-11-30: build the lane, nothing merged).*
+*Journal entry #250 · a step, MaK-WSL/sched's five under-load items: K?-repeat-under-load, K?-fscheck-under-load, K?-slow-kill, K?-disk-interrupts, K?-blk-stall, and the AArch64 timer self-test that failed in K194's run. Written on MaK-WSL/sched, overnight (the user's order of 2026-11-30: build the lane, nothing merged).*
 
 ## Why
 
