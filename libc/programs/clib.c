@@ -799,27 +799,37 @@ static void complex_numbers(void)
 #endif
 
     /* Long double's own functions: on AArch64 these did not link before
-     * (the J86 journal entry). There musl computes logl, expl, powl and
-     * twelve others in double for the 128-bit long double (its "TODO:
-     * broken implementation"): right to a double's precision, not to
-     * 113 bits. atan2l, sqrtl and hypotl are its own. */
+     * (the J86 journal entry). There logl, expl, powl and thirteen others
+     * are FreeBSD's and Arm's 113-bit code since J106 (musl computed
+     * them in double); atan2l, sqrtl and hypotl are musl's own. */
     /* The constants in hexadecimal - the x87's nearest to ln 2, e, pi and
      * the square root of 2 - and the tolerances powers of two: exact in
      * both long doubles. A decimal one is read by the compiler with its
      * own long double, and TCC's cross compiler on the host (80 bits)
      * would write other bytes than TCC on AArch64 (128): the TCC test
      * holds the two to the same bytes. */
-#if LDBL_MANT_DIG == 113
-    const long double as_double = 0x1p-49L; /* 1.8e-15 */
-#else
+    /* Against the x87's constants: they are right to 64 bits only. */
     const long double as_double = 0x1p-59L; /* 1.7e-18 */
-#endif
     volatile long double two = 2.0L, one = 1.0L;
     check(logl(one) == 0.0L && close_to(logl(two), 0xb.17217f7d1cf79acp-4L, as_double), "logl");
     check(close_to(expl(one), 0xa.df85458a2bb4a9bp-2L, as_double), "expl");
     check(close_to(atan2l(one, one) * 4.0L, 0xc.90fdaa22168c235p-2L, 0x1p-59L), "atan2l");
     check(sqrtl(two * two) == 2.0L && hypotl(3.0L, 4.0L) == 5.0L, "sqrtl, hypotl");
     check(close_to(powl(two, 0.5L), 0xb.504f333f9de6484p-3L, as_double), "powl");
+#if LDBL_MANT_DIG == 113
+    /* To 113 bits (J106): what holds only if each is right to its last
+     * bits - in double they were out by 2^-53 of the answer. No constant
+     * past the x87's 64 bits: TCC's cross compiler on the host reads them
+     * in 80 bits (above). */
+    volatile long double three = 3.0L;
+    const long double to113 = 0x1p-106L;
+    check(close_to(expl(logl(three)), three, 3 * to113), "expl(logl(3)) to 113 bits");
+    check(close_to(powl(two, 0.5L) * powl(two, 0.5L), two, 2 * to113), "powl to 113 bits");
+    check(close_to(coshl(one) + sinhl(one), expl(one), 3 * to113), "coshl + sinhl = expl to 113 bits");
+    check(close_to(log2l(expl(one)) * logl(two), one, to113), "log2l and logl to 113 bits");
+    check(close_to(tgammal(three + one), 6.0L, 6 * to113) && close_to(expl(lgammal(three + one)), 6.0L, 6 * to113), "tgammal, lgammal to 113 bits");
+    check(close_to(erfl(one / 1024) + erfcl(one / 1024), one, to113), "erfl + erfcl to 113 bits");
+#endif
 }
 
 extern char **environ;

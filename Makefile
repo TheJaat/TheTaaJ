@@ -279,7 +279,16 @@ LIBM_LD_X86  = __rem_pio2l __sinl __cosl __tanl __polevll __invtrigl __math_inva
                nearbyintl modfl lroundl lrintl logl logbl log2l log1pl log10l llroundl llrintl lgammal ilogbl hypotl \
                frexpl fmodl fminl fmaxl fmal floorl fdiml expm1l expl exp2l erfl cosl coshl ceill cbrtl atanl atanhl \
                atan2l asinl asinhl acosl acoshl
-LIBM_LD_A64  = $(LIBM_LD_X86)
+# AArch64's 128-bit long double (J106): musl computes 16 of its functions
+# in double ("TODO: broken implementation"); there they are FreeBSD's
+# msun ld128 code instead, in 113 bits, and tgammal Arm's tgamma128
+# (libc/c/libm/ld128, its COPYRIGHT and LICENSE files; checked on the host
+# against libquadmath by make ld128-test).
+LIBM_LD_MUSL_DOUBLE = logl log2l log10l log1pl expl expm1l powl erfl lgammal tgammal \
+               sinhl coshl tanhl asinhl acoshl atanhl
+LIBM_LD128   = ld128/s_logl ld128/s_expl ld128/e_powl ld128/s_erfl ld128/e_lgammal_r ld128/e_lgammal \
+               ld128/e_coshl ld128/e_sinhl ld128/s_tanhl ld128/s_asinhl ld128/e_acoshl ld128/e_atanhl ld128/b_tgammal
+LIBM_LD_A64  = $(filter-out $(LIBM_LD_MUSL_DOUBLE),$(LIBM_LD_X86)) $(LIBM_LD128)
 # The Rust half is built for targets without floating-point registers,
 # and its support library's floating-point helpers (__multf3 and the
 # like, for AArch64's 128-bit long double) and the few maths functions
@@ -1409,8 +1418,30 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/time.o $(LIBC_DIR)/target/host/time_test.o \
 	    -o $(LIBC_DIR)/target/host/time-test
 	$(LIBC_DIR)/target/host/time-test
+	@$(MAKE) --no-print-directory ld128-test
 else
 	@echo "Clang not found: the printf comparison and the stream tests are not run (sudo apt install clang lld)"
+endif
+
+# AArch64's long double functions (J106), on the host: libc/c/libm/ld128
+# built with gcc -mlong-double-128 - long double then IEEE's 128-bit format,
+# as on AArch64 - their names given a t_ (ld128_rename.map), and checked
+# against GCC's libquadmath (libc/c/ld128_test.c). Skipped without them.
+LD128_FILES = $(patsubst ld128/%,%,$(LIBM_LD128))
+HAVE_QUADMATH := $(shell printf '\043include <quadmath.h>\nint main(void){return (int)sqrtq(4);}\n' | gcc -x c - -mlong-double-128 -lquadmath -o /dev/null 2>/dev/null && echo yes)
+.PHONY: ld128-test
+ld128-test:
+ifeq ($(HAVE_QUADMATH),yes)
+	@mkdir -p $(LIBC_DIR)/target/host/ld128
+	@for f in $(LD128_FILES); do \
+	    gcc -DTAAJ_LD128_HOST_TEST -mlong-double-128 -O2 -std=gnu11 -w -c $(LIBC_DIR)/c/libm/ld128/$$f.c -o $(LIBC_DIR)/target/host/ld128/$$f.o && \
+	    objcopy --redefine-syms=$(LIBC_DIR)/c/ld128_rename.map $(LIBC_DIR)/target/host/ld128/$$f.o || exit 1; \
+	done
+	gcc -O2 -c $(LIBC_DIR)/c/ld128_test.c -o $(LIBC_DIR)/target/host/ld128/test.o
+	gcc -no-pie $(LIBC_DIR)/target/host/ld128/*.o -lquadmath -lm -o $(LIBC_DIR)/target/host/ld128-test
+	$(LIBC_DIR)/target/host/ld128-test
+else
+	@echo "ld128-test: skipped - gcc with -mlong-double-128 and libquadmath are needed"
 endif
 
 # One boot per deliberate fault: unmapped read, double fault, write to
@@ -1512,9 +1543,9 @@ cprogs-aarch64:
 ifeq ($(HAVE_CC),yes)
 	cd $(LIBC_DIR) && cargo build --release --target $(KERNEL_A64_TARGET)
 	@if $(call libc-stale,$(C_A64_BIN)/libc.a,$(LIBC_A64_RUST)); then \
-	    mkdir -p $(C_A64_BIN)/lib/libm $(C_A64_BIN)/lib/musl && \
+	    mkdir -p $(C_A64_BIN)/lib/libm/ld128 $(C_A64_BIN)/lib/musl && \
 	    for part in $(LIBC_C_A64); do \
-	        clang $(TAAJ_A64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_A64_CFLAGS) -ffp-contract=off -ffp-exception-behavior=strict -Wno-shift-op-parentheses $$(case $$part in musl/*) echo -Wno-sign-compare -Wno-unused-parameter -Wno-missing-braces -Wno-bitwise-op-parentheses -Wno-logical-op-parentheses -Wno-string-plus-int;; libm/ld128/*) echo -Wno-missing-braces -Wno-unused-variable;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_A64_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_A64_RUST) $(C_A64_BIN)/libc.a.new && \
 	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_A64_BIN)/libc.a.new && \
