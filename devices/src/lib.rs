@@ -114,8 +114,9 @@ pub const DRIVERS: &[Driver] = &[
     // table, then 128 KiB of data (ahci/src/lib.rs, `layout`).
     Driver { name: "ahci", kind: Kind::Disk, dma_pages: 1 + 32, matches: Match::PciClass(ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) },
     // A page each for the admin queues and one I/O queue pair, one for a
-    // PRP list, then 128 KiB of data (nvme/src/lib.rs, `layout`).
-    Driver { name: "nvme", kind: Kind::Disk, dma_pages: 5 + 32, matches: Match::PciClass(nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) },
+    // PRP list, then 128 KiB of data, and three pages more for disks of
+    // 4 KiB blocks (nvme/src/lib.rs, `layout`; K8).
+    Driver { name: "nvme", kind: Kind::Disk, dma_pages: 5 + 32 + 3, matches: Match::PciClass(nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) },
     // Two queues, and forty buffers of a frame each (user/src/bin/nic.rs).
     Driver {
         name: "nic",

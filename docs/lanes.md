@@ -221,17 +221,17 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
 | K10 | 2 | A queue per disk; `taajfs`' J78 waits for it |
-| K8 | 2 | NVMe |
-| K9 | 2 | AHCI |
+| K8 | 2 | NVMe: shutdown and 4K blocks on branch `devices-storage` |
+| K9 | 2 | AHCI: STANDBY IMMEDIATE on branch `devices-storage` |
 | K2 | 2 | USB hubs (with K78): branch `devices-manager`; plugging in later on `devices-usb-hub` |
 | K78 | 2 | USB as a bus |
 | K5 | 2 | Intel I219 |
 | K6 | 2 | Realtek |
 | K79 | 2 | MSI-X queues (K68 done, entry 129) |
-| K22 | 2 | A transmit-interrupt serial writer |
+| K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts` |
 | K13 | 2 | The AML interpreter |
 | K14 | 2 | `_PRT` |
-| K15 | 2 | The power button |
+| K15 | 2 | The power button: on branch `devices-acpi` |
 | K16 | 2 | A clean shutdown's driver half (`services`' K149 has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |

@@ -14,9 +14,9 @@
 | K5 | **Intel I219 and later onboard network cards** (e1000e) | M | The common onboard card |
 | K6 | **Realtek RTL8111/8168** network card | M | The other common one |
 | K7 | **x2APIC** and APIC ids above 255 | S | Bigger real machines **Built on branch `sched-cpus` (entry 251), not merged**: x2APIC mode when needed or chosen by the firmware; MADT type 9 entries |
-| K8 | NVMe: shutdown notification (CC.SHN), more than one command at a time, 4K blocks | M | |
-| K9 | AHCI: NCQ, more than one disk, 4Kn disks | M | |
-| K10 | Only one disk request in flight → a queue per disk | M | Speed on real disks |
+| K8 | NVMe: shutdown notification (CC.SHN), more than one command at a time, 4K blocks | M | **Shutdown notification and 4K blocks on branch `devices-storage` (journal entry 262), not merged**. Left: several commands at once (with K10) |
+| K9 | AHCI: NCQ, more than one disk, 4Kn disks | M | STANDBY IMMEDIATE before power-off on branch `devices-storage` (entry 262); NCQ, more disks, 4Kn not built (why there) |
+| K10 | Only one disk request in flight → a queue per disk | M | Speed on real disks Not built overnight: a protocol change for the user to agree (entry 262) |
 | K11 | GPT partitions, and finding the TaajFS partition on a real disk | S | **Done (entry 236)**, in QEMU: `fs` and tfstool find TaajFS in a GPT partition of its own type GUID (both CRCs checked, the copy used if the primary is damaged); `tfstool gpt` makes such disks; `gpt64-test` on both CPUs; held to sgdisk and sfdisk (`make tfscheck`). On the real PC's own disk (and a disk of 4096-byte sectors) with K3 |
 | K12 | Install TheTaaJ onto the internal disk (an installer program) | M | After K11. **`install --erase-target` on branch `boot-install` (journal entry 257), not merged**: the second disk made a GPT disk with an EFI system partition (loader, kernel) and TaajFS (every file), booted alone under UEFI. Left: choosing among several disks, BIOS boot of it, a real PC |
 
@@ -24,12 +24,12 @@
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K13 | **An AML interpreter** (a small one, enough for `_S5`, `_PTS`, `_PRT`) | L | |
-| K14 | **Interrupt routing from `_PRT`** for PCI cards | M | After K13 |
-| K15 | **The power button** shuts down cleanly (services asked, disks flushed) | S | After K13 |
-| K16 | Shutdown asks services to finish instead of killing them; NVMe and AHCI flushed | S | |
-| K17 | Battery level (laptops), lid switch | M | Later |
-| K18 | Suspend to RAM (S3) | L | Later |
+| K13 | **An AML interpreter** (a small one, enough for `_S5`, `_PTS`, `_PRT`) | L | Not built overnight (entry 264) |
+| K14 | **Interrupt routing from `_PRT`** for PCI cards | M | After K13 Not built overnight: after K13; x86 wired lines are ready (entry 264) |
+| K15 | **The power button** shuts down cleanly (services asked, disks flushed) | S | After K13 **Built on branch `devices-acpi` (journal entry 264), not merged**: the fixed-event button, the SCI on an x86 wired line, `power64-test`'s pc-button |
+| K16 | Shutdown asks services to finish instead of killing them; NVMe and AHCI flushed | S | The disks' part on branch `devices-storage` (entry 264) |
+| K17 | Battery level (laptops), lid switch | M | Later Not built overnight (entry 264) |
+| K18 | Suspend to RAM (S3) | L | Later Not built overnight (entry 264) |
 
 ### Speed and timing (KVM shows these first)
 
@@ -44,7 +44,7 @@
 | K193 | **A lock per CPU's run queue** instead of one for all (K68's other half): a switch takes only its CPU's lock, a thread moving between CPUs takes two, in order; rule 1 of threads.rs (the lock held across a switch) rewritten for it | M | **Done (entry 153)**: a lock per CPU, a settings lock per thread, the table lock off the switch path; "peek, then lock one" (the user's choice): FIFO across queues stays exact; rule 1 is a `leaving` flag per thread. Yield on 2 and 4 CPUs about half of `main`'s. Left: K194, K195, K101's other half |
 | K194 | **Wake-ups without the directory lock**: `WaitQueue` and the sleeper sets name threads by number, so each wake-up looks the thread up under the policy's one directory lock (short, but shared by every CPU). Holding the records instead removes the last lock every CPU takes | S | **Done (entry 249)**: wait queues and the sleeper sets keep each thread's record (a `Waker`), so no wake-up by a queue or the clock looks in the directory; waking by number stays for signals and kills. No difference measured on up to 8 CPUs (KVM) |
 | K195 | **The join counter per CPU**: every queueing CPU adds to one atomic (FIFO order across queues, entry 153): one cache line all CPUs write. A per-CPU clock reading (TSC, CNTVCT) compared across CPUs would do, if they are in step | S | After K193; measure first, with more than 4 CPUs Not built on the overnight branch `sched-cpus`: measure first (entry 251) |
-| K22 | A transmit-interrupt serial writer (AArch64 output capped at ~3200 bytes/s) | S | |
+| K22 | A transmit-interrupt serial writer (AArch64 output capped at ~3200 bytes/s) | S | **The tick writes while the port is empty, on branch `devices-interrupts` (journal entry 263), not merged**. Left: the transmit interrupt (the line is shared with the serial driver) |
 | K23 | The faster boots: measure boot time on KVM and on the real PC, cut the slow parts | S | **Done (entry 144)**, with K131: measured step by step (`tools/boot-timeline.py`, stage 2's steps on the serial port); the loader's byte-at-a-time copying and its screen chatter cut. To the kernel 13.73 s -> 0.34 s emulated, 1.29 -> 0.50 s KVM; to the shell 17.8 -> 3.9 s emulated. Left: the real PC (K1); the kernel's boot self-tests are most of a boot now - running them only in tests is the user's to decide |
 | K24 | Timer: alarms and sleeps finer than a 10 ms tick (one-shot timer, `setitimer`, `timer_create`) | M | **Done (entry 128)**, with K96 and J53: one-shot timers (each CPU's set for its next tick or its first sleeper), deadlines in nanoseconds, SLEEP_UNTIL, ALARM's interval; `nanosleep` to the nanosecond, `clock_nanosleep`, `setitimer`/`getitimer`, `timer_*` (one timer). Left: K191, K192 |
 

@@ -144,6 +144,10 @@ fn device_dma(device: Handle, driver: &str) -> Option<(Handle, u64, u64)> {
 /// stays where init put it.
 const DELEGABLE: u32 = DUPLICATE | TRANSFER;
 
+/// The most handles the kernel's "power" message carries
+/// (`PowerInfo::handles`): all a message can.
+const POWER_HANDLES: usize = abi::MESSAGE_HANDLES_MAX as usize;
+
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: u64 = 30 * 100; // 30 seconds of 100 Hz ticks
 /// How often a watched service is asked whether it is there, in ticks.
@@ -485,7 +489,10 @@ fn main() -> i64 {
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
     // How the machine is switched off: its description and handles
     // (abi::power), for `power`.
-    let mut power: Option<(PowerInfo, [Handle; 5], usize)> = None;
+    // (Up to 8 handles: with the power button, K15, the event ports and
+    // the SCI's line come too. It was 5, and a PC's 6 were refused - init
+    // started no `power`, found by power64-test.)
+    let mut power: Option<(PowerInfo, [Handle; POWER_HANDLES], usize)> = None;
     // How many devices of each kind have a driver so far: the first of
     // each, as the device manager's table says (K76).
     let mut taken = devices::Taken::new();
@@ -559,8 +566,8 @@ fn main() -> i64 {
             trace_symbols = if count == 2 { handles[1] } else { 0 };
             used = true;
         } else if let Some(info) = message.strip_prefix(b"power").and_then(PowerInfo::from_bytes) {
-            if power.is_none() && count == info.handles() && count <= 5 {
-                let mut kept = [0; 5];
+            if power.is_none() && count == info.handles() && count <= POWER_HANDLES {
+                let mut kept = [0; POWER_HANDLES];
                 kept[..count].copy_from_slice(&handles[..count]);
                 power = Some((info, kept, count));
                 used = true;
@@ -1224,9 +1231,20 @@ fn main() -> i64 {
         // handles - the ports, the DSDT to read (never write), or the
         // power handle - that it keeps for as long as it runs.
         if let (Some((info, handles, count)), "power") = (power, service.name) {
-            let mut copies = [0u64; 5];
+            let mut copies = [0u64; POWER_HANDLES];
             for (n, &handle) in handles[..count].iter().enumerate() {
-                let rights = if info.kind == abi::power::ACPI && n == 0 { READ } else { 0 };
+                // The DSDT to read; the SCI's line (K15), the last when
+                // there is one, to wait on - which needs RECEIVE: with
+                // none, power's wait failed and it ended at once
+                // (power64-test's pc-button). Ports need no rights.
+                let line = info.kind == abi::power::ACPI && info.sci != 0 && n == count - 1;
+                let rights = if info.kind == abi::power::ACPI && n == 0 {
+                    READ
+                } else if line {
+                    RECEIVE
+                } else {
+                    0
+                };
                 copies[n] = taaj::duplicate(handle, rights | TRANSFER)?;
             }
             if let Err(error) = taaj::send(power_info_tx, &info.to_bytes(), &copies[..count]) {
@@ -1288,8 +1306,8 @@ fn main() -> i64 {
 
     loop {
         // Watch every service still running, and the request channel.
-        let mut watched = [0u64; 24];
-        let mut which = [0usize; 24];
+        let mut watched = [0u64; 32];
+        let mut which = [0usize; 32];
         let mut count = 0;
         for (n, service) in services.iter().enumerate() {
             if !service.given_up {
@@ -1323,6 +1341,11 @@ fn main() -> i64 {
             which[count] = n;
         }
 
+        // And power, which says when the power button is pressed (K15).
+        count += 1;
+        watched[count] = power_ask;
+        let power_index = count;
+
         let index = match taaj::object_wait_until(&watched[..=count], wake) {
             Ok(Some(index)) => index,
             Ok(None) => continue, // time for the watchdog
@@ -1335,7 +1358,21 @@ fn main() -> i64 {
         if index == processes {
             let power_ready = services.iter().any(|s| s.name == "power" && !s.given_up);
             if let Some(action) = serve_request(launcher, requests, power_ready) {
-                shut_down(&mut services, action, power_ask, files_look_out, [disk_driver, card_driver]);
+                shut_down(&mut services, action, power_ask, [files_look_out, disk_out], [disk_driver, card_driver]);
+            }
+            continue;
+        }
+        if index == power_index {
+            // Unasked, power says only one thing: the button (K15). It is
+            // switched off as `poweroff` would - if power is there to
+            // finish it.
+            let mut said = [0u8; 16];
+            let pressed = matches!(taaj::receive(power_ask, &mut said, &mut []), Ok((1, _)) if said[0] == abi::power::BUTTON);
+            if pressed {
+                println!("[init] the power button was pressed: switching off");
+                // As `poweroff` does, the disk told to finish its writes
+                // first (K8, `devices-storage`).
+                shut_down(&mut services, abi::power::OFF, power_ask, [files_look_out, disk_out], [disk_driver, card_driver]);
             }
             continue;
         }
@@ -1618,7 +1655,7 @@ fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Optio
 /// stop slips a request in after that, TaajFS's commits are whole or
 /// not at all. Then the disk driver, with nothing left to do; then the
 /// rest. `power` last: it is the one that does the switching.
-fn shut_down(services: &mut [Service], action: u8, power: Handle, files_look: Handle, [disk_driver, card_driver]: [&str; 2]) {
+fn shut_down(services: &mut [Service], action: u8, power: Handle, [files_look, disk]: [Handle; 2], [disk_driver, card_driver]: [&str; 2]) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
     println!("[init] {what}: stopping the services");
     // The terminal first (K115): it only passes keys to the shell and
@@ -1638,6 +1675,13 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, files_look: Ha
     for name in order {
         let Some(service) = services.iter_mut().find(|s| s.name == name && !s.given_up) else { continue };
         let between = name != "fs" || between_requests(files_look);
+        // The disk's driver, before it is stopped, tells the disk the
+        // power is going (K8): NVMe's shutdown notification, ATA's
+        // STANDBY IMMEDIATE - after a flush, so that what fs wrote last
+        // is on the medium, not only in the disk's cache.
+        if name == disk_driver && !disk_driver.is_empty() {
+            println!("[init] the disk: {}", disk_shut_down(disk));
+        }
         let _ = taaj::kill(service.process);
         let ended = matches!(taaj::object_wait_until(&[service.process], taaj::ticks() + 200), Ok(Some(_)));
         let _ = taaj::close(service.process);
@@ -1662,6 +1706,28 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, files_look: Ha
     loop {
         taaj::sleep(60 * 100);
     }
+}
+
+/// Sends the disk's driver block::SHUT_DOWN and waits up to 11 s for
+/// its answer (NVMe may take 10): what to say about it.
+fn disk_shut_down(disk: Handle) -> &'static str {
+    let Ok((answers_tx, answers_rx)) = taaj::channel_create() else { return "no channel for its answer" };
+    if taaj::send(disk, &[abi::block::SHUT_DOWN], &[answers_tx]).is_err() {
+        let _ = taaj::close(answers_tx);
+        let _ = taaj::close(answers_rx);
+        return "its driver could not be asked to shut it down";
+    }
+    let mut answer = [0u8; 16];
+    let said = match taaj::object_wait_until(&[answers_rx], taaj::ticks() + 1100) {
+        Ok(Some(_)) => match taaj::receive(answers_rx, &mut answer, &mut []) {
+            Ok((n, _)) if n >= 1 && answer[0] == abi::block::OK => "shut down",
+            Ok((n, _)) if n >= 1 && answer[0] == abi::block::BAD_REQUEST => "its driver does not know SHUT_DOWN",
+            _ => "its driver could not shut it down",
+        },
+        _ => "no answer from its driver within 11 s",
+    };
+    let _ = taaj::close(answers_rx);
+    said
 }
 
 /// Asks the file service something any client may, and waits up to
