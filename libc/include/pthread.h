@@ -53,6 +53,7 @@ typedef struct {
 
 typedef struct {
     int sequence; /* moved on by every signal */
+    void *mutex;  /* where a broadcast moves the waiters (K70) */
 } pthread_cond_t;
 
 typedef struct {
@@ -76,6 +77,26 @@ typedef struct {
 typedef struct {
     int unused;
 } pthread_rwlockattr_t;
+
+/* Barriers and spin locks (J59). */
+typedef struct {
+    unsigned count; /* how many it waits for */
+    unsigned here;  /* how many are here */
+    unsigned round; /* moved on as each round is let go */
+} pthread_barrier_t;
+typedef int pthread_barrierattr_t;
+typedef int pthread_spinlock_t;
+#define PTHREAD_BARRIER_SERIAL_THREAD (-1)
+#define PTHREAD_PROCESS_PRIVATE 0
+#define PTHREAD_PROCESS_SHARED 1
+
+/* Cancelling (J59): deferred only - at pthread_testcancel and the start
+ * of pthread_cond_wait, pthread_join and sem_wait. */
+#define PTHREAD_CANCELED ((void *)-1)
+#define PTHREAD_CANCEL_ENABLE 0
+#define PTHREAD_CANCEL_DISABLE 1
+#define PTHREAD_CANCEL_DEFERRED 0
+#define PTHREAD_CANCEL_ASYNCHRONOUS 1
 
 typedef int pthread_once_t;
 typedef unsigned pthread_key_t;
@@ -165,6 +186,24 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)
 int pthread_join(pthread_t thread, void **result);
 int pthread_detach(pthread_t thread);
 _Noreturn void pthread_exit(void *result);
+
+int pthread_barrier_init(pthread_barrier_t *barrier, const pthread_barrierattr_t *attr, unsigned count);
+int pthread_barrier_destroy(pthread_barrier_t *barrier);
+int pthread_barrier_wait(pthread_barrier_t *barrier);
+int pthread_barrierattr_init(pthread_barrierattr_t *attr);
+int pthread_barrierattr_destroy(pthread_barrierattr_t *attr);
+int pthread_spin_init(pthread_spinlock_t *lock, int shared);
+int pthread_spin_destroy(pthread_spinlock_t *lock);
+int pthread_spin_lock(pthread_spinlock_t *lock);
+int pthread_spin_trylock(pthread_spinlock_t *lock);
+int pthread_spin_unlock(pthread_spinlock_t *lock);
+int pthread_cancel(pthread_t thread);
+void pthread_testcancel(void);
+int pthread_setcancelstate(int state, int *old);
+int pthread_setcanceltype(int type, int *old);
+/* Signal 0: is the thread there? Others go to the process (TheTaaJ's
+ * signals are a process's). Declared in signal.h too, as POSIX has it. */
+int pthread_kill(pthread_t thread, int signal);
 
 #ifdef __cplusplus
 }
