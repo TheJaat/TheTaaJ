@@ -16,7 +16,7 @@ The design - channels, handles with rights, bounded inboxes, handles carried in 
 | K62 | One copy per message: straight from the sender into a receiver that is already waiting, and no kernel allocation for each message | M | After K60 |
 | K63 | Bigger messages (today 1 KiB; 4 to 64 KiB) or shared rings for streams - fs and net cut streams into 1023-byte pieces | M | After K60; changes the `abi` with the services and libc in step |
 | K64 | Waiting until a channel can be sent to (`object_wait` for "writable"), instead of each sender retrying on `QueueFull` | S | |
-| K65 | Priority inheritance across a call: a server works at the priority of the client it answers | M | After K20 and K61; done by Era 17's K98 if that comes first |
+| K65 | Priority inheritance across a call: a server works at the priority of the client it answers | M | After K20 and K61; done by Era 17's K98 if that comes first Not built overnight: needs K61 (entry 254) |
 | K?-port | **A port**: one wait queue for many channels' readiness, so a service with hundreds of open files (J60) or sockets waits at a cost that does not grow with them; then `WAIT_HANDLES_MAX` (256 since entry 115) stops being a limit on open files | M | Generic: it knows channels, never files |
 | K66 | **Channel cycles leak**: end A in B's inbox and B in A's keep both alive once their owners close every handle (`ipc.rs` says so; only the one-step cycle is refused) - a cycle collector, or a rule that stops cycles forming | M | A process can make kernel memory it can't give back |
 

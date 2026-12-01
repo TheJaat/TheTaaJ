@@ -186,11 +186,11 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K74 | 2 | More than 16 CPUs (with `devices`' K7): branch `sched-cpus` |
 | K102 | 2 | More than 64 CPUs: branch `sched-cpus` |
 | J59 | 2 | The missing POSIX thread calls (semaphores, barriers, cancellation): most on branch `sched-posix` |
-| K97 | 2 | Scheduling contexts as capabilities |
-| K99 | 3 | Classes |
+| K97 | 2 | Scheduling contexts as capabilities: budgets tested on branch `sched-contexts` |
+| K99 | 3 | Classes: tested on branch `sched-contexts` |
 | K98 | 3 | A server on its client's context (after `ipc`'s K61; replaces K65) |
 | K65 | 3 | Done by K98, or alone if K98 is far |
-| K100 | 3 | Fairness between processes |
+| K100 | 3 | Fairness between processes: tested on branch `sched-contexts` |
 | K157 | 3 | CPU idle states and frequency (Era 27) |
 
 ### `boot` - MaK-WSL/boot · Era 21, the bootloader (MaK-WSL's alone, rule 7)
@@ -200,8 +200,8 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 | Item | Wave | Note |
 |---|---|---|
 | K135 | 2 | A relocatable kernel |
-| K25 | 2 | ASLR (the kernel's half after K135) |
-| K133 | 2 | A boot menu |
+| K25 | 2 | ASLR (the kernel's half after K135): stack and memory on branch `boot-aslr` |
+| K133 | 2 | A boot menu: UEFI part on branch `boot-menu` |
 | K132 | 2 | Kernels A and B: `crypto`'s J102 waits for it |
 | K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updates wait for J67 |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
