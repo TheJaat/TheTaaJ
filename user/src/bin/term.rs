@@ -566,7 +566,7 @@ fn main() -> i64 {
         // SAFETY: the only reference to GRID, taken once; one thread.
         let grid = unsafe { (&raw mut GRID).as_mut() }.expect("a static is never null");
         *grid = Grid::new(place.columns, place.rows);
-        return run(None, shell_keys, text, place, grid);
+        return run(None, shell_keys, text, place, grid, false);
     }
     let (Some(link), Some(shell_keys), Some(text)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[term] started without its handles");
@@ -616,6 +616,13 @@ fn main() -> i64 {
     let kept = taaj::startup_handle(4)
         .filter(|&memory| taaj::memory_size(memory).is_ok_and(|size| size >= core::mem::size_of::<Grid>() as u64))
         .and_then(|memory| taaj::memory_map(memory, true).ok());
+    // Init's memory is blank the first time; a terminal that ran in it
+    // and crashed left its text there, even text `adopt` cannot carry
+    // on with. That is what says this one is a restart, whose shell
+    // asked the one before for keys and will not ask again.
+    // SAFETY: `base` maps at least a Grid's bytes (checked above), read
+    // as plain bytes before `grid` refers to it.
+    let restarted = kept.is_some_and(|base| unsafe { core::slice::from_raw_parts(base.cast::<u8>().cast_const(), core::mem::size_of::<Grid>()) }.iter().any(|&b| b != 0));
     let grid: &mut Grid = match kept {
         // SAFETY: a mapping at least as big as a Grid, page-aligned,
         // this process's alone while it runs; and every field of Grid is
@@ -634,13 +641,13 @@ fn main() -> i64 {
     if kept_lines > 0 {
         println!("[term] the text on the screen was kept: {kept_lines} lines shown again");
     }
-    run(Some(link), shell_keys, text, place, grid)
+    run(Some(link), shell_keys, text, place, grid, restarted)
 }
 
 /// The terminal at work: its window opened, and then the shell's text
 /// drawn and the keys passed on, for as long as it runs. `link` is the
 /// first terminal's to the display; an extra one has none.
-fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &mut Grid) -> i64 {
+fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &mut Grid, restarted: bool) -> i64 {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
@@ -662,7 +669,9 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // The line being typed, and the mode (K?-line-discipline). A new
     // terminal starts in the default mode, whatever the one it replaces
     // was in: a program that wanted raw keys asks again.
-    let mut discipline = Discipline::new();
+    // A first terminal waits for its shell to ask before showing keys:
+    // the shell's greeting comes first (term-first-keys' bug 1).
+    let mut discipline = if restarted { Discipline::new() } else { Discipline::not_asked() };
     loop {
         // Keys the shell had no room for, again first (K?-lost-key); while
         // any are held, the next tick is looked at too.
