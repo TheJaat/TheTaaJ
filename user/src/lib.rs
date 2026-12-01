@@ -177,9 +177,14 @@ pub fn output_is_screen() -> bool {
 }
 
 /// Writes raw bytes to the kernel's debug log, whatever standard
-/// output is.
+/// output is: in pieces of DEBUG_WRITE_MAX, the most the kernel takes at
+/// once. (A file's 16 KiB read, K63, is more than that; a write of it to
+/// the screen was refused whole from the log, until this cut it.)
 pub fn debug_write(bytes: &[u8]) -> Result<u64, Error> {
-    abi::decode(syscall(call::DEBUG_WRITE, bytes.as_ptr() as u64, bytes.len() as u64, 0))
+    for piece in bytes.chunks(abi::DEBUG_WRITE_MAX as usize) {
+        abi::decode(syscall(call::DEBUG_WRITE, piece.as_ptr() as u64, piece.len() as u64, 0))?;
+    }
+    Ok(bytes.len() as u64)
 }
 
 /// Sends `bytes` on `channel` as a stream (abi::stream): every byte, in
