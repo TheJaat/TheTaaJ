@@ -6492,3 +6492,163 @@ make thread64-test
 | `build/thread64.log` | `threads: N checks, all passed`, among them "500 broadcasts to 8 waiters" and the J59 checks |
 
 Automated: `make thread64-test` (x86 and AArch64 `threads.c`), `make test64`.
+
+---
+
+## 254 · Budgets, classes and fair shares, tested before they schedule anything
+
+[The entry](journal/254-sched-contexts.md)
+
+```
+cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu policy
+```
+
+| Look for | You should see |
+|---|---|
+| the test output | 6 tests, all ok |
+
+---
+
+## 255 · ASLR: a program's stack and memory at random places
+
+[The entry](journal/255-boot-aslr.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/boot64.log` | `[selftest] aslr: one program loaded 8 times: 8 stack tops, 8 memory bases` (7 is possible, rarely) |
+
+Automated: `make kernel64-test` (`regions`), the boot tests (the self-test), `make test64`.
+
+---
+
+## 256 · A boot menu in the UEFI loader
+
+[The entry](journal/256-boot-menu.md)
+
+```
+make uefi-menu64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/uefi-menu64/boot-2.log` | the menu's three lines, `booting Recovery`, and the kernel's `command line   recovery` |
+
+To try it by hand: put a `menu.cfg` in the ESP's `\kernel\` and `make run64-uefi`.
+
+---
+
+## 257 · The installer, and the kernel on the EFI system partition
+
+[The entry](journal/257-boot-install.md)
+
+`make install64-test` (part of test64) boots two machines in turn:
+1. QEMU's PC from the ISO, with the test disk (`/boot` on it) and an empty 64 MiB NVMe disk. `install`, then `install --erase-target`.
+2. The host reads that disk: `sgdisk -v` (if installed) finds the table whole; mtools reads the loader and kernel back byte for byte; tfstool reads TaajFS's files.
+3. A q35 with OVMF boots from the NVMe disk alone, with no CD. fs finds TaajFS in the second partition, files written by the installer are read, and a file written there is read back by the host.
+
+---
+
+## 258 · Two kernels, A and B, and the rest of the boot menu
+
+[The entry](journal/258-boot-ab.md)
+
+`make ab64-test` (part of test64): a disk made on the host (`tfstool gpt` with a 16 MiB EFI system partition: the loader, kernel A, kernel B, `boot.state` "good=a try=b left=1"), booted alone on a q35 with OVMF, four times:
+1. B is tried, comes up and is marked good. `kernels` lists A and B, and `kernels try boot/kernel.elf` puts a new A to be tried.
+2. The host makes A junk. The loader takes the try first ("left=0") and cannot load it.
+3. The next start gives up on A and boots B by itself.
+4. A menu entry `default | recovery`: no network, nothing marked.
+
+After each, the host reads `boot.state` with mtools. `uefi-menu64-test` gained a fourth boot that edits a command line at the menu.
+
+---
+
+## 259 · The BIOS loader built with clang
+
+[The entry](journal/259-boot-secure.md)
+
+```
+rm -rf bootloader/build/stage2 && make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| the build's output | `clang ... --target=i686-elf ...` for each of stage2's C files |
+| `build/boot64.log` | the BIOS boot as before |
+
+---
+
+## 260 · The device manager's table, USB hubs, and two of the fuzzer's finds
+
+[The entry](journal/260-devices-manager.md)
+
+```
+make usb64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/usb-64.pc` | `[usb] port N: a hub (0409:55aa, full speed), 8 ports` |
+| `build/usb-64.q35` | `[usb] port N.1: disk "QEMU QEMU HARDDISK" (46f4:0001, full speed), 24576 sectors (12 MiB) ready` |
+
+Automated: `make kernel64-test` (the `devices` and `usb` crates' tests), `make usb64-test`, `make test64`.
+
+---
+
+## 261 · Devices plugged into a USB hub while the system runs
+
+[The entry](journal/261-devices-usb-hub.md)
+
+`usb64-test` gained a sixth machine, `hothub`: an xHCI controller with a hub on port 1 and nothing else. Once the hub is driven, the monitor adds a keyboard on its third port (`device_add usb-kbd,bus=xhci.0,port=1.3`). It must be enumerated as "port N.3", typed on, removed (`device_del`), seen to go, and the PS/2 keyboard must type again.
+
+---
+
+## 262 · Disks told before the power goes, and NVMe disks of 4 KiB blocks
+
+[The entry](journal/262-devices-storage.md)
+
+```
+make nvme64-test power64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/nvme64.log.q35` | `blocks of 4096 bytes`, `disk check: all 9 checks passed`, and at the end `[nvme] shut down: the controller has saved its state`, `[init] the disk: shut down` |
+| `build/power64.log.pc-off` | `[init] the disk: shut down` before `[init] stopped blk` |
+
+Automated: `cargo test` in `nvme/` (`a_namespace_of_4k_blocks_is_served_in_sectors`: 200 reads and writes at random sectors, the disk compared with a copy; `shutting_down_flushes_tells_the_controller_and_can_be_undone`) and in `ahci/` (`shutting_down_flushes_then_stands_the_disk_by`), `make nvme64-test`, `make power64-test`, `make test64`.
+
+---
+
+## 263 · Programs' output on a busy AArch64 machine, no longer 3200 bytes a second
+
+[The entry](journal/263-devices-interrupts.md)
+
+```
+make aarch64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/*.log` | the same output as before; on a busy machine it comes out sooner |
+
+Automated: the AArch64 boot tests (`make test64`).
+
+---
+
+## 264 · The power button
+
+[The entry](journal/264-devices-acpi.md)
+
+```
+make power64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/power64.log.pc-button` | `[power] the power button: armed (PM1 events at 0x600, the SCI)`, then `[power] the power button was pressed - telling init`, `[init] the power button was pressed: switching off`, and last `[power] switching off: ...` |
+
+To try it by hand: `make run64`, and in QEMU's monitor (Ctrl-A C on the serial console) `system_powerdown`.
