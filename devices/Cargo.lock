@@ -17,6 +17,7 @@ dependencies = [
  "abi",
  "ahci",
  "e1000",
+ "hda",
  "nvme",
  "usb",
  "virtio",
@@ -24,6 +25,10 @@ dependencies = [
 
 [[package]]
 name = "e1000"
+version = "0.1.0"
+
+[[package]]
+name = "hda"
 version = "0.1.0"
 
 [[package]]
