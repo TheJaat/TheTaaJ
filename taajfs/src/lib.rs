@@ -5,6 +5,8 @@
 //!   device  - where blocks come from: the BlockDevice trait, and a disk
 //!             in memory for tests (which can pretend to lose power)
 //!   volume  - mount, read, and copy-on-write changes
+//!   check   - the whole volume checked block by block, and repaired
+//!             (E1: fsck); its walk is what `tfstool dump` prints
 //!   partition - where the volume is on a disk: from sector 0, or in an
 //!             MBR partition of type 0x7F (a USB stick to boot from)
 //!
@@ -19,6 +21,7 @@
 extern crate alloc;
 
 pub mod cache;
+pub mod check;
 pub mod device;
 pub mod format;
 pub mod partition;
