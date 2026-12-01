@@ -1,10 +1,10 @@
-# ab64-test under load: a boot's time counted from QEMU's start
+# ab64-test and uefi-menu64-test under load: a boot's time counted from QEMU's start
 
 *Journal entry #NNN · a fix found by the night test of 2026-12-01. Written on MaK-WSL/sched's session, branch `ab-test-slots`.*
 
 ## Why
 
-`boot-ab`'s full `make test64` in the night test (entry 258, try 2) failed `ab64-test`:
+`boot-ab`'s full `make test64` in the night test (entry 258, try 2) failed `ab64-test`, and `boot-secure`'s failed `uefi-menu64-test` (bug 3):
 
 ```
 FAIL: broken: boot.state is "good=b try=a left=1", not "good=b try=a left=0" - the try was not taken off first
@@ -23,6 +23,10 @@ FAIL: broken: boot.state is "good=b try=a left=1", not "good=b try=a left=0" - t
    - *Cause:* `boot` removed the log, but not the `.text` copy made from it, and `tr` fails on a missing log without touching the old copy.
    - *Fix:* the `.text` is removed with the log.
 
+3. **`uefi-menu64-test` had both.** I wrote its `boot` the same way, for `boot-menu` (entry 256).
+   - *Evidence:* `boot-secure`'s night test, the same day: `kernel/kernel64/scripts/uefi-menu-test.sh: 64: cannot open build/uefi-menu64/boot-1.log: No such file`, and an empty `boot-1.qemu`.
+   - *Fix:* the same two changes in `uefi-menu-test.sh`.
+
 *Proof:* PROOF
 
 ## How I checked it
@@ -32,7 +36,7 @@ CHECKS
 ## Testing note
 
 ```
-make ab64-test
+make ab64-test uefi-menu64-test
 ```
 
 | Look for | You should see |
