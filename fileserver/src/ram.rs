@@ -556,11 +556,12 @@ mod tests {
     #[test]
     fn list_pages_through_every_file() {
         let mut files = RamStore::new();
-        for n in 0..200 {
-            write(&mut files, &format!("file-with-a-long-name-{n:03}"), 0, &vec![1; n]);
+        // Long names: 250 of them do not fit in one reply of 16 KiB.
+        let name = |n: usize| format!("{}-{n:03}", "x".repeat(protocol::COMPONENT_MAX - 4));
+        for n in 0..250 {
+            write(&mut files, &name(n), 0, &vec![1; n]);
         }
-        // One reply cannot hold 200 entries: ask again from where it
-        // stopped until a reply is empty.
+        // Ask again from where a reply stopped until one is empty.
         let mut seen = Vec::new();
         loop {
             let (status, payload) = call(&mut files, Request::new(LIST, "", seen.len() as u64));
@@ -569,11 +570,11 @@ mod tests {
             if page.is_empty() {
                 break;
             }
-            assert!(page.len() < 200, "it really did page");
+            assert!(page.len() < 250, "it really did page");
             seen.extend(page);
         }
-        assert_eq!(seen.len(), 200);
-        assert_eq!(seen[7], ("file-with-a-long-name-007".to_string(), 7), "in name order, with sizes");
+        assert_eq!(seen.len(), 250);
+        assert_eq!(seen[7], (name(7), 7), "in name order, with sizes");
     }
 
     #[test]

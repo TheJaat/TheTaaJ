@@ -900,7 +900,9 @@ mod tests {
         assert!(contents(store, "made").is_empty(), "a missing file is made");
 
         // Reading: big enough for three messages.
-        let big: Vec<u8> = (0..2500u32).map(|n| b'a' + (n % 26) as u8).collect();
+        // Two and a half messages' worth: three messages.
+        let piece = MESSAGE_MAX - 1;
+        let big: Vec<u8> = (0..(piece * 5 / 2) as u32).map(|n| b'a' + (n % 26) as u8).collect();
         store.write("big", 0, &big).unwrap();
         let (status, stream) = open(store, Access::ReadOnly, STREAM_IN, "big", 0);
         assert_eq!(status, Status::Ok, "reading is allowed on the read-only channel");
@@ -923,9 +925,9 @@ mod tests {
         }
         assert_eq!(got, big);
         assert_eq!(messages, 3);
-        let (_, stream) = open(store, Access::ReadOnly, STREAM_IN, "big", 2490);
+        let (_, stream) = open(store, Access::ReadOnly, STREAM_IN, "big", big.len() as u64 - 10);
         let n = stream.unwrap().next(store, &mut message).unwrap();
-        assert_eq!(&message[1..n], &big[2490..], "from an offset");
+        assert_eq!(&message[1..n], &big[big.len() - 10..], "from an offset");
 
         assert_eq!(open(store, Access::ReadOnly, STREAM_OUT, "out", 0).0, Status::ReadOnly);
         assert_eq!(contents(store, "out"), b"hello world\nmore\n", "a refused > empties nothing");
