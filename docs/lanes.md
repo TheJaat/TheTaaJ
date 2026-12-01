@@ -116,9 +116,6 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 | Item | Wave | Note |
 |---|---|---|
 | K32 | 2 | Link state |
-| K34 | 2 | IP fragments, ICMP errors |
-| K29 | 2 | A random initial sequence number |
-| K56 | 2 | Who may listen on which port |
 | K58 | 2 | Checksum and segmentation offload |
 | K156 | 2 | Network time (after K30, K33) |
 | K54 | 3 | Frames through shared rings (after `ipc`'s K63) |

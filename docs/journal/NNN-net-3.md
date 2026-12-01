@@ -69,7 +69,9 @@
 - **`ip-test` counted the deliberate bad piece in the wrong place.** wire-ip sends a 28-byte piece with "more to follow". Before K34 it was "not spoken here"; now it is damaged, since every piece but the last is a multiple of 8. The machine still says nothing back, and the count was updated.
 - **A 1200-byte datagram was expected to be dropped** (by `wire-ip.py` and `udp-host.py`), because a program was handed 1018 bytes at most. It is a program's now. Those checks became fragment checks: 1200 and 5000 bytes come back, 17000 do not.
 - **QEMU's user network answers a closed host port with "port unreachable"**, which I had not been sure of. So the ICMP error check runs on both of ip-test's boots, not only the hand-made one.
-- **With `net.admin`, nothing the shell ran could reach any service.** The shell's namespace became 17 names, and the registry takes 16 at most (`NAMES_MAX`). It dropped the whole namespace, with one line in the log ("no room, or a bad name"), and every program started from the shell found no services. Every network test failed in the same way at once, which pointed away from the network. `NAMES_MAX` is 24 now.
+- **With `net.admin`, nothing the shell ran could reach any service.** The shell's namespace became 17 names, and the registry takes 16 at most (`NAMES_MAX`). It dropped the whole namespace, with one line in the log ("no room, or a bad name"), and every program started from the shell found no services. Every network test failed in the same way at once, which pointed away from the network. `NAMES_MAX` is 24 now. And `boot64-test`, which lists the shell's names, expects `net.admin` among them.
+- **libc's EACCES text was written for files only** ("this program was not given the files"); a port refused now gives EACCES too. It says "this program was not given that (the files, or a port below 1024)", and the three C programs' checks in `boot64-test` that quoted it were changed with it.
+- **`tcpecho 7 1`, typed to check a port in use, listened.** Typed late in the test, it found the first tcpecho gone, its five connections served. It is typed just before `cnet serve 7 1` now: the host waits for cnet's refusal before its last connection, so the first tcpecho is still there.
 - **The stack's counters test** counted the bad piece as unsupported. It is now damaged, and a packet from 255.255.255.255 is damaged too.
 
 ## How I checked it
@@ -94,7 +96,11 @@
   - `tcpecho 7` is refused, because port 7 is taken;
   - `netfilter drop 10.0.2.2 icmp` is listed, and `ping 10.0.2.2` gets no answer;
   - after `netfilter clear` the ping is answered, and `netinfo` counts what was filtered.
-- **Boot tests by hand, all passed:** TESTS
+- **Boot tests by hand, all passed:**
+  - the network's: `ip64-test`, `aarch64-ip-test`, `tcp64-test`, `aarch64-tcp-test`, `e1000-64-test` (with its tcp part), `net64-test`, `aarch64-net-test`, `http64-test`, `aarch64-http-test`, `virtio-modern64-test` and `netbench64-test`;
+  - since init's grants changed: `boot64-test`, `aarch64-test`, `smp64-test`, `debug64-test` and `kill64-test`.
+
+  `kill64-test` failed once, in its AHCI boot, while the second tree ran ten others: a line typed did not run in time. Run on its own, it passed. Nothing in it touches the network.
 - The full `make test64` is for the night.
 
 ## Not done
