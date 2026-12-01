@@ -286,6 +286,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 276 | [Messages of 16 KiB (TheJat-WSL/ci, merged after its night test)](276-ipc-3.md) | written | `072a0cf8` (TheKernel `ab4273d`) |
 | 277 | [The rest of wordexp, and AArch64's long double to its last bits (TheJat-WSL/ci, merged after its night test)](277-libc-1.md) | written | `428c7b11` |
 | 278 | [Loopback, UDP and non-blocking sockets from C, poll on sockets, more sockets (TheJat-WSL/ci, merged after its night test)](278-net-1.md) | written | `3c508902` (TheKernel `1f923b0`) |
+| 279 | [DHCP, DNS, and the network measured (TheJat-WSL/ci, merged after its night test)](279-net-2.md) | written | `99945866` (TheKernel `fb98ea7`) |
 
 ## How to run what the entries describe
 

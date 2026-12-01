@@ -6868,3 +6868,19 @@ Start: `make run64`.
 | `cnet self` | `cnet: self: 28 checks, all passed` |
 
 Automated: `make tcp64-test`, `make test64`.
+
+---
+
+## 279 · DHCP, DNS, and the network measured
+
+[The entry](journal/279-net-2.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (nothing; in the log) | `[net] the address is DHCP's, from 10.0.2.2, for 86400 s; the name server is 10.0.2.3` |
+| `netinfo` | a `dns      10.0.2.3` line |
+| `cnet resolve localhost` | `cnet: localhost is 127.0.0.1, port 80` |
+
+Automated: `make tcp64-test` (DHCP and getaddrinfo), `make netbench64-test` (the numbers), `make test64`.
