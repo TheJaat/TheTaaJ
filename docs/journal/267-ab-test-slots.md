@@ -1,6 +1,6 @@
 # ab64-test and uefi-menu64-test under load: a boot's time counted from QEMU's start
 
-*Journal entry #NNN · a fix found by the night test of 2026-12-01. Written on MaK-WSL/sched's session, branch `ab-test-slots`.*
+*Journal entry #267 · a fix found by the night test of 2026-12-01. Written on MaK-WSL/sched's session, branch `ab-test-slots`.*
 
 ## Why
 
