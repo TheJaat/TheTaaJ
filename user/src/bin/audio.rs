@@ -34,26 +34,32 @@ impl Registers {
     }
 }
 
-// SAFETY, for each access: the address is inside the registers' mapping
-// (`at` checks), and aligned to the register's size, as HD Audio's
-// registers all are.
+// Each access: the address is inside the registers' mapping (`at`
+// checks), and aligned to the register's size, as HD Audio's registers
+// all are.
 impl Bus for Registers {
     fn read8(&mut self, register: usize) -> u8 {
+        // SAFETY: inside the registers' mapping (`at` checks), aligned to the register's size.
         unsafe { self.at::<u8>(register).read_volatile() }
     }
     fn read16(&mut self, register: usize) -> u16 {
+        // SAFETY: inside the registers' mapping (`at` checks), aligned to the register's size.
         u16::from_le(unsafe { self.at::<u16>(register).read_volatile() })
     }
     fn read32(&mut self, register: usize) -> u32 {
+        // SAFETY: inside the registers' mapping (`at` checks), aligned to the register's size.
         u32::from_le(unsafe { self.at::<u32>(register).read_volatile() })
     }
     fn write8(&mut self, register: usize, value: u8) {
+        // SAFETY: inside the registers' mapping (`at` checks), aligned to the register's size.
         unsafe { self.at::<u8>(register).write_volatile(value) }
     }
     fn write16(&mut self, register: usize, value: u16) {
+        // SAFETY: inside the registers' mapping (`at` checks), aligned to the register's size.
         unsafe { self.at::<u16>(register).write_volatile(value.to_le()) }
     }
     fn write32(&mut self, register: usize, value: u32) {
+        // SAFETY: inside the registers' mapping (`at` checks), aligned to the register's size.
         unsafe { self.at::<u32>(register).write_volatile(value.to_le()) }
     }
     fn ticks(&mut self) -> u64 {
@@ -89,9 +95,10 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle) -> Result<Player<
         return Err(4);
     };
     // SAFETY: the registers' page is mapped, and `offset + size` fits in
-    // it (checked above); the DMA memory is this driver's alone, mapped,
-    // at the physical address init asked for and told us.
+    // it (checked above).
     let base = unsafe { page.add(offset) };
+    // SAFETY: the DMA memory is this driver's alone, mapped, at the
+    // physical address init asked for and told us.
     let dma = unsafe { Dma::new(memory, info.dma_physical, info.dma_size as usize) };
     let player = Player::new(Registers { base, size }, dma).map_err(|why| {
         println!("[audio] the controller would not start: {why:?}");

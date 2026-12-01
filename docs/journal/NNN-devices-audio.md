@@ -81,6 +81,11 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 - **Fix:** the stream starts once 10 ticks of sound are in the ring, or when a drain says nothing more is coming. The silence kept ahead of a starved stream is 3 ticks, not a quarter ring: the driver looks every tick, so 3 are enough to keep the card off old sound.
 - **Proof:** the host test `starved_it_plays_silence_and_then_what_comes` now uses the driver's 64 KiB ring and checks that a sound fed after a starved stretch is heard within 4 ticks. With the old padding put back, it fails ("heard 14620 bytes after it was fed"); with the fix, it passes. A new test, `a_format_word_says_its_bytes_a_second`, checks the rate the ticks are counted from. Then `audio64-test` (the next run, below).
 
+**7. The driver's `unsafe` blocks had no `// SAFETY:` comment each** (mine). Found by the night test of 2026-12-01: `unsafe-check` failed with `unsafe block missing a safety comment` at `user/src/bin/audio.rs` 42, 45, 48, 51, 54, 57 and 95.
+- **Cause:** the reasons were written once, above `impl Bus for Registers`, and once for two blocks together. The rule (and clippy's `undocumented_unsafe_blocks`) wants one at each block. I never ran `make unsafe-check` on this branch.
+- **Fix:** a `// SAFETY:` comment at each of the seven blocks.
+- **Proof:** clippy with `unsafe-check`'s lints on `--bin audio`, clean; then this branch's night test.
+
 ## How I checked it
 
 On MaK-WSL, under the test lock, on 2026-11-30 (in TheTaaJ-night's built tree; KVM):
