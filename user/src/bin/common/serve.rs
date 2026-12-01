@@ -22,7 +22,13 @@ use taaj::{println, Error, Handle};
 /// worth sending: the client sees its reply channel closed).
 fn read_into(store: &mut impl Store, nodes: &Nodes, node: NodeId, message: &[u8], memory: Handle, reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
     let size = usize::try_from(taaj::memory_size(memory).ok()?).ok()?;
-    let base = taaj::memory_map(memory, true).ok()?;
+    let base = match taaj::memory_map(memory, true) {
+        Ok(base) => base,
+        Err(error) => {
+            println!("[fs] a READ_INTO's {size} bytes could not be mapped: {error:?}");
+            return None;
+        }
+    };
     // SAFETY: the mapping is `size` bytes long, writable, and ours until
     // it is unmapped below; nothing else in this program touches it.
     let into = unsafe { core::slice::from_raw_parts_mut(base, size) };
