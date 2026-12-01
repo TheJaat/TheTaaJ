@@ -657,8 +657,8 @@ pub unsafe extern "C" fn futimens(fd: c_int, times: *const Time) -> c_int {
         None => Err(EBADF),
     });
     // The file itself, on its own channel: wherever its name went.
-    // SAFETY: the caller's promise.
     let done = file.and_then(|file| {
+        // SAFETY: the caller's promise.
         let (read, changed, now) = unsafe { times_of(times) }?;
         let file = file.lock();
         if now {
