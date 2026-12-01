@@ -26,6 +26,18 @@ name = "crypto"
 version = "0.1.0"
 
 [[package]]
+name = "devices"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "ahci",
+ "e1000",
+ "nvme",
+ "usb",
+ "virtio",
+]
+
+[[package]]
 name = "e1000"
 version = "0.1.0"
 
@@ -120,7 +132,9 @@ dependencies = [
  "ahci",
  "console",
  "crypto",
+ "devices",
  "e1000",
+ "fat",
  "fileserver",
  "gfx",
  "gui",

@@ -66,6 +66,59 @@ pub const fn set_idle(interface: u8) -> Setup {
     Setup { request_type: 0x21, request: HID_SET_IDLE, value: 0, index: interface as u16, length: 0 }
 }
 
+/// Hubs (K2, journal entry 260): the hub descriptor's kind, the class
+/// requests to a hub's ports, and the port features they name (USB 2.0,
+/// chapter 11.24).
+pub const HUB_DESCRIPTOR: u8 = 0x29;
+pub const GET_STATUS: u8 = 0;
+pub const SET_FEATURE: u8 = 3;
+pub const PORT_RESET: u16 = 4;
+pub const PORT_POWER: u16 = 8;
+pub const C_PORT_CONNECTION: u16 = 16;
+/// The other change bits a hub port keeps (USB 2.0, 11.24.2.7.2): each
+/// is cleared once seen, or the hub reports the port again and again.
+pub const C_PORT_ENABLE: u16 = 17;
+pub const C_PORT_SUSPEND: u16 = 18;
+pub const C_PORT_OVER_CURRENT: u16 = 19;
+pub const C_PORT_RESET: u16 = 20;
+/// The bits of a hub port's status (wPortStatus).
+pub const PORT_CONNECTED: u16 = 1 << 0;
+pub const PORT_ENABLED: u16 = 1 << 1;
+pub const PORT_IN_RESET: u16 = 1 << 4;
+pub const PORT_LOW_SPEED: u16 = 1 << 9;
+pub const PORT_HIGH_SPEED: u16 = 1 << 10;
+
+/// "Give me your hub descriptor, `length` bytes of it" (a class request
+/// to the device).
+pub const fn get_hub_descriptor(length: u16) -> Setup {
+    Setup { request_type: 0xA0, request: GET_DESCRIPTOR, value: (HUB_DESCRIPTOR as u16) << 8, index: 0, length }
+}
+
+/// Sets (or clears) `feature` of the hub's port `port` (from 1).
+pub const fn hub_port_feature(set: bool, port: u8, feature: u16) -> Setup {
+    Setup { request_type: 0x23, request: if set { SET_FEATURE } else { CLEAR_FEATURE }, value: feature, index: port as u16, length: 0 }
+}
+
+/// The status of the hub's port `port`: four bytes, the status then
+/// what changed.
+pub const fn hub_port_status(port: u8) -> Setup {
+    Setup { request_type: 0xA3, request: GET_STATUS, value: 0, index: port as u16, length: 4 }
+}
+
+/// A hub descriptor's port count and how long a port takes to power up
+/// (in 2 ms units): None if it is not one.
+pub fn hub(bytes: &[u8]) -> Option<(u8, u8)> {
+    (bytes.len() >= 7 && bytes[1] == HUB_DESCRIPTOR).then(|| (bytes[2], bytes[5]))
+}
+
+/// The route string of the device on port `port` of a hub whose own
+/// route is `route`: a nibble per hub tier below the root port, the
+/// first tier in the lowest (xHCI 8.9). A port above 15 is 15.
+pub fn route_below(route: u32, port: u8) -> Option<u32> {
+    let depth = (0..5).find(|tier| route >> (4 * tier) & 0xF == 0)?;
+    Some(route | u32::from(port.min(15)) << (4 * depth))
+}
+
 /// "Endpoint `address` is no longer stalled": to the endpoint itself
 /// (recipient 2), which also starts its packet sequence (DATA0/DATA1)
 /// again.
@@ -131,6 +184,14 @@ pub fn configuration_length(bytes: &[u8]) -> Option<u16> {
 /// must not become a loop or a read past the buffer.
 pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
     let total = configuration_length(bytes)?;
+    // A total shorter than the configuration's own descriptor (9 bytes)
+    // is refused: cut to it, byte 5 below was out of range, and the
+    // driver panicked - again at every restart, for as long as the
+    // device stayed plugged in (K197, found by `ci`'s fuzzing, entry
+    // 162; journal entry 260).
+    if total < 9 {
+        return None;
+    }
     let bytes = &bytes[..usize::from(total).min(bytes.len())];
     let mut config = Configuration { value: bytes[5], total, interfaces: [None; 8] };
     let mut current: Option<usize> = None;

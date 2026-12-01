@@ -205,6 +205,9 @@ pub mod ata {
     /// in its 48-bit form and the older one.
     pub const FLUSH_CACHE_EXT: u8 = 0xEA;
     pub const FLUSH_CACHE: u8 = 0xE7;
+    /// The disk to standby now: its cache written, a spinning disk's
+    /// heads parked and its platters stopped (K8, before power-off).
+    pub const STANDBY_IMMEDIATE: u8 = 0xE0;
 
     /// FIS type: register, host to device - a command.
     pub const FIS_H2D: u8 = 0x27;
@@ -610,6 +613,15 @@ impl<H: Hba> Disk<H> {
     pub fn flush(&mut self) -> Result<(), Failure> {
         let command = if self.identity.lba48 { ata::FLUSH_CACHE_EXT } else { ata::FLUSH_CACHE };
         self.issue(command, 0, 0, 0, false)
+    }
+
+    /// Before the power goes (K8): FLUSH CACHE, then STANDBY IMMEDIATE.
+    /// A spinning disk switched off with its heads out lands them where
+    /// they are ("emergency unload": counted by SMART, and wearing); an
+    /// SSD writes out its own tables. The next command wakes the disk.
+    pub fn shut_down(&mut self) -> Result<(), Failure> {
+        self.flush()?;
+        self.issue(ata::STANDBY_IMMEDIATE, 0, 0, 0, false)
     }
 
     /// Puts one command in slot 0, issues it and waits for its end.
