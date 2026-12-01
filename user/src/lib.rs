@@ -22,6 +22,7 @@ pub mod nic_service;
 pub mod services;
 pub mod start;
 pub mod sync;
+pub mod pool;
 pub mod thread;
 pub mod window;
 /// What every application with a window does (K121).
