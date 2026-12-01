@@ -146,7 +146,7 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
 
         ["write", image, name, offset, source] => {
             let offset = offset
-                .parse::<u32>()
+                .parse::<u64>()
                 .map_err(|_| format!("write: '{offset}' is not an offset"))?;
             let data = fs::read(source).map_err(|e| format!("cannot read {source}: {e}"))?;
             let written = open(image)?

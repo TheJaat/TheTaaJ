@@ -52,7 +52,7 @@ use crate::format::{
     HASH_BUCKETS_MAX, HASH_BUCKETS_MIN, HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
     block_check, dir_meta, get_pointer, put_dir_meta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_MAGIC8, INDEX8_POINTERS, INODE8_POINTERS, MAGIC_DIR8, MAP8_HEADER, MAP_MAGIC8, MODE_DIR, MODE_FILE,
-    POINTER, VERSION_CHECKSUMS,
+    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8,
 };
 
 /// A pointer to a block as the volume passes it around: the block's
@@ -116,7 +116,7 @@ impl fmt::Display for Error {
             Error::Exists => f.write_str("already exists"),
             Error::Name => write!(f, "each name in a path must be 1 to {LONG_NAME_MAX} bytes, and not . or ..; at most {MAX_DEPTH} deep"),
             Error::TooBig => f.write_str("file would exceed the maximum size"),
-            Error::BadSize => write!(f, "a volume must be 8 to {MAX_BLOCKS} blocks"),
+            Error::BadSize => write!(f, "a volume must be 8 to {MAX_BLOCKS} blocks ({MAX_BLOCKS8} at version 8)"),
             Error::NotDirectory => f.write_str("not a directory"),
             Error::IsDirectory => f.write_str("is a directory"),
             Error::NotEmpty => f.write_str("directory is not empty"),
@@ -150,7 +150,8 @@ pub struct FileInfo {
     /// (version 8): reading the file checks its inode against it. 0 from
     /// a directory of an older layout: not checked.
     pub check: u32,
-    pub size: u32,
+    /// Bytes: past 4 GiB on a volume of version 8 (J75).
+    pub size: u64,
     pub kind: u32,
 }
 
@@ -160,7 +161,7 @@ impl From<&DirEntry> for FileInfo {
             name: entry.name_lossy(),
             inode: entry.inode,
             check: entry.check,
-            size: entry.size as u32,
+            size: entry.size,
             kind: entry.kind,
         }
     }
@@ -269,6 +270,27 @@ pub fn format<D: BlockDevice>(device: &mut D, total_blocks: u32) -> Result<()> {
     Ok(())
 }
 
+/// Writes an empty volume of version 8 (J74-J76): what `format` and then
+/// `Volume::allow_checksums` make, in one go - and it may be bigger,
+/// up to MAX_BLOCKS8 (about 32 GiB), which a volume that was ever of an
+/// older version cannot be. Its root is an empty JAF8 block, with a
+/// directory's mode and no time (there is no clock here); the superblock
+/// names no free map, so the first mount walks the tree (a block) and
+/// the first commit writes a map.
+pub fn format8<D: BlockDevice>(device: &mut D, total_blocks: u32) -> Result<()> {
+    if !(8..=MAX_BLOCKS8).contains(&total_blocks) {
+        return Err(Error::BadSize);
+    }
+    let root = DirBlock::new8(Vec::new(), 0, 0, Some((Meta::new(MODE_DIR), 0))).to_block();
+    device.write_block(FIRST_DATA, &root)?;
+    device.flush()?;
+    let sb = Superblock { version: VERSION_CHECKSUMS, root_check: block_check(&root), ..Superblock::new(total_blocks, 1, FIRST_DATA) };
+    device.write_block(SUPER_A, &sb.sealed().to_block())?;
+    device.write_block(SUPER_B, &empty_block())?;
+    device.flush()?;
+    Ok(())
+}
+
 // ---- the mounted volume ---------------------------------------------
 
 /// The free map as the last commit left it on the disk (version 7):
@@ -296,28 +318,88 @@ fn chunk_count(eight: bool, total: u32) -> usize {
     if eight { map8_chunks(total) } else { map_chunks(total) }
 }
 
-/// The bits of the blocks a chunk covers (`chunk_range`) of a map whose
-/// blocks are `used` (see `format::MAP_MAGIC`), into `out`: one bit a
-/// block, 1 if in use.
-fn map_bits(used: &[bool], (first, count): (usize, usize), out: &mut [u8]) {
-    out.fill(0);
-    for (n, &in_use) in used.iter().enumerate().skip(first).take(count) {
-        if in_use {
-            let bit = n - first;
-            out[bit / 8] |= 1 << (bit % 8);
-        }
-    }
+/// Which blocks are in use: a bit a block, laid out as the map on the
+/// disk lays them out (bit n % 8 of byte n / 8, see
+/// `format::MAP_MAGIC`), so a chunk of the map is a copy of a range of
+/// bytes. One byte a block (a `Vec<bool>`) was 8 MiB for the largest
+/// volume of version 8; this is 1 MiB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Bitmap {
+    bytes: Vec<u8>,
+    len: usize,
 }
 
-/// Marks in `used` the blocks whose bits in a chunk are 1. Err if
-/// one is past the end of the volume.
-fn read_bits(used: &mut [bool], (first, count): (usize, usize), bits: &[u8]) -> core::result::Result<(), ()> {
-    for bit in 0..count {
-        if bits[bit / 8] & (1 << (bit % 8)) != 0 {
-            *used.get_mut(first + bit).ok_or(())? = true;
-        }
+impl Bitmap {
+    fn new(len: usize) -> Bitmap {
+        Bitmap { bytes: vec![0; len.div_ceil(8)], len }
     }
-    Ok(())
+
+    /// Whether block `n` is in use; None past the end.
+    fn get(&self, n: usize) -> Option<bool> {
+        (n < self.len).then(|| self.bytes[n / 8] & (1 << (n % 8)) != 0)
+    }
+
+    /// Marks block `n` used or free; whether that changed it (never past
+    /// the end).
+    fn set(&mut self, n: usize, value: bool) -> bool {
+        if self.get(n) != Some(!value) {
+            return false;
+        }
+        self.bytes[n / 8] ^= 1 << (n % 8);
+        true
+    }
+
+    /// The lowest free block from `from` on: whole bytes of used blocks
+    /// are passed over eight at a time.
+    fn first_free(&self, from: usize) -> Option<usize> {
+        let mut n = from;
+        while n < self.len {
+            if n % 8 == 0 {
+                let full = self.bytes[n / 8..].iter().take_while(|&&b| b == 0xFF).count();
+                n += 8 * full;
+                if n >= self.len {
+                    break;
+                }
+            }
+            if self.get(n) == Some(false) {
+                return Some(n);
+            }
+            n += 1;
+        }
+        None
+    }
+
+    /// How many blocks are in use.
+    fn count(&self) -> u32 {
+        self.bytes.iter().map(|b| b.count_ones()).sum()
+    }
+
+    /// The bits of the blocks a chunk covers (`chunk_range`: always
+    /// whole bytes), into `out`: 1 if in use, 0 past the end.
+    fn bits_of(&self, (first, count): (usize, usize), out: &mut [u8]) {
+        debug_assert!(first % 8 == 0 && count % 8 == 0);
+        out.fill(0);
+        let start = (first / 8).min(self.bytes.len());
+        let length = (count / 8).min(self.bytes.len() - start);
+        out[..length].copy_from_slice(&self.bytes[start..start + length]);
+    }
+
+    /// Marks used the blocks whose bits in a chunk are 1. Err if one is
+    /// past the end of the volume.
+    fn read_bits(&mut self, (first, count): (usize, usize), bits: &[u8]) -> core::result::Result<(), ()> {
+        debug_assert!(first % 8 == 0 && count % 8 == 0);
+        for (i, &byte) in bits[..count / 8].iter().enumerate().filter(|(_, &b)| b != 0) {
+            let at = first / 8 + i;
+            // The volume's last byte may be partly past its end; a byte
+            // wholly past it has no bits to set.
+            let past = (0..8).any(|bit| byte & (1 << bit) != 0 && at * 8 + bit >= self.len);
+            if past {
+                return Err(());
+            }
+            self.bytes[at] |= byte;
+        }
+        Ok(())
+    }
 }
 
 /// Whether `block`, read from `number`, is what its pointer says was
@@ -356,7 +438,7 @@ struct WrittenMap {
     check: u32,
     eight: bool,
     chunks: Vec<(u32, u32, Block)>,
-    used: Vec<bool>,
+    used: Bitmap,
     count: u32,
 }
 
@@ -372,7 +454,7 @@ pub struct Volume<D: BlockDevice> {
     /// `raise_version`).
     lowest: u32,
     /// Which blocks the committed tree uses. Derived, never stored.
-    used: Vec<bool>,
+    used: Bitmap,
     used_count: u32,
     /// Blocks handed out since the last commit: the ones the new tree
     /// does not use are free again once it is committed.
@@ -457,7 +539,7 @@ impl<D: BlockDevice> Volume<D> {
             sb,
             slot,
             lowest,
-            used: Vec::new(),
+            used: Bitmap::new(0),
             used_count: 0,
             fresh: Vec::new(),
             holding: false,
@@ -719,12 +801,11 @@ impl<D: BlockDevice> Volume<D> {
     // ---- the free map -----------------------------------------------
 
     fn mark_used(&mut self, number: u32) -> Result<()> {
-        // `get_mut` returns None for an index past the end, instead of
+        // `get` returns None for a block past the end, instead of
         // writing past the array as an unchecked C index would.
-        match self.used.get_mut(number as usize) {
-            Some(slot) => {
-                if !*slot {
-                    *slot = true;
+        match self.used.get(number as usize) {
+            Some(_) => {
+                if self.used.set(number as usize, true) {
                     self.used_count += 1;
                 }
                 Ok(())
@@ -745,7 +826,7 @@ impl<D: BlockDevice> Volume<D> {
     /// that those a later held change replaces are freed by the commit,
     /// as they would have been without the rebuild.
     fn rebuild_free_map(&mut self) -> Result<()> {
-        self.used = vec![false; self.sb.total_blocks as usize];
+        self.used = Bitmap::new(self.sb.total_blocks as usize);
         self.used_count = 0;
         self.fresh.clear();
         self.mark_used(SUPER_A)?;
@@ -794,9 +875,9 @@ impl<D: BlockDevice> Volume<D> {
             return Err(bad("its index is not one"));
         }
         let newest = get_u64(&index, 8);
-        let mut used = vec![false; total as usize];
+        let mut used = Bitmap::new(total as usize);
         let header = if eight { MAP8_HEADER } else { MAP_HEADER };
-        read_bits(&mut used, chunk_range(eight, 0), &index[header..]).map_err(|()| bad("a block past the end is marked"))?;
+        used.read_bits(chunk_range(eight, 0), &index[header..]).map_err(|()| bad("a block past the end is marked"))?;
         let mut read_chunks = Vec::with_capacity(chunks);
         for chunk in 1..=chunks {
             let (number, check) = match eight {
@@ -807,17 +888,17 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(bad("a chunk is outside the volume"));
             }
             let block = self.read_checked((number, check))?;
-            read_bits(&mut used, chunk_range(eight, chunk), &block).map_err(|()| bad("a block past the end is marked"))?;
+            used.read_bits(chunk_range(eight, chunk), &block).map_err(|()| bad("a block past the end is marked"))?;
             // A check kept for the next index that names the chunk
             // unchanged: the one read, or (none carried) the block's own.
             let check = if eight && check == 0 { block_check(&block) } else { check };
             read_chunks.push((number, check, block));
         }
         let own = [SUPER_A, SUPER_B, index_number].into_iter().chain(read_chunks.iter().map(|c| c.0));
-        if own.into_iter().any(|n| !used[n as usize]) {
+        if own.into_iter().any(|n| used.get(n as usize) != Some(true)) {
             return Err(bad("it does not mark the superblocks and its own blocks"));
         }
-        self.used_count = used.iter().filter(|&&u| u).count() as u32;
+        self.used_count = used.count();
         self.used = used;
         self.fresh.clear();
         self.newest = newest;
@@ -903,25 +984,16 @@ impl<D: BlockDevice> Volume<D> {
     /// allocated and then not committed is free again at the next
     /// rebuild, because the committed tree does not reach it.
     fn allocate(&mut self) -> Result<u32> {
-        let start = FIRST_DATA as usize;
-        let index = self.used[start..]
-            .iter()
-            .position(|&used| !used)
-            .map(|i| i + start)
-            .ok_or(Error::Full)?;
-
-        self.used[index] = true;
+        let index = self.used.first_free(FIRST_DATA as usize).ok_or(Error::Full)?;
+        self.used.set(index, true);
         self.used_count += 1;
         self.fresh.push(index as u32);
         Ok(index as u32)
     }
 
     fn mark_free(&mut self, number: u32) {
-        if let Some(slot) = self.used.get_mut(number as usize) {
-            if *slot {
-                *slot = false;
-                self.used_count -= 1;
-            }
+        if self.used.set(number as usize, false) {
+            self.used_count -= 1;
         }
     }
 
@@ -1246,15 +1318,12 @@ impl<D: BlockDevice> Volume<D> {
         let (gone, came) = self.changed_blocks(self.committed_root(), new_root)?;
         let mut used = self.used.clone();
         let mut count = self.used_count;
-        let mut set = |used: &mut Vec<bool>, number: u32, value: bool| {
-            if let Some(slot) = used.get_mut(number as usize) {
-                if *slot != value {
-                    *slot = value;
-                    if value {
-                        count += 1;
-                    } else {
-                        count -= 1;
-                    }
+        let mut set = |used: &mut Bitmap, number: u32, value: bool| {
+            if used.set(number as usize, value) {
+                if value {
+                    count += 1;
+                } else {
+                    count -= 1;
                 }
             }
         };
@@ -1295,7 +1364,7 @@ impl<D: BlockDevice> Volume<D> {
                 if moved[chunk - 1].is_some() {
                     continue;
                 }
-                map_bits(&used, chunk_range(eight, chunk), &mut bits);
+                used.bits_of(chunk_range(eight, chunk), &mut bits);
                 if old.as_ref().is_some_and(|on_disk| on_disk[chunk - 1].2 == bits) {
                     continue;
                 }
@@ -1317,7 +1386,7 @@ impl<D: BlockDevice> Volume<D> {
         put_u32(&mut index_block, 4, chunks as u32);
         put_u64(&mut index_block, 8, self.newest);
         for chunk in 1..=chunks {
-            map_bits(&used, chunk_range(eight, chunk), &mut bits);
+            used.bits_of(chunk_range(eight, chunk), &mut bits);
             let (number, check) = match moved[chunk - 1] {
                 Some(number) => {
                     self.write(number, &bits)?;
@@ -1333,7 +1402,7 @@ impl<D: BlockDevice> Volume<D> {
             written.push((number, check, bits));
         }
         let header = if eight { MAP8_HEADER } else { MAP_HEADER };
-        map_bits(&used, chunk_range(eight, 0), &mut index_block[header..]);
+        used.bits_of(chunk_range(eight, 0), &mut index_block[header..]);
         self.write(index, &index_block)?;
         // The superblock's check of it: wanted from the first commit of
         // version 8, which may still write the older layout.
@@ -1551,9 +1620,14 @@ impl<D: BlockDevice> Volume<D> {
             let wanted = count.div_ceil(per.pow(below)) as usize;
             let mut next = Vec::with_capacity(wanted);
             for &pointer in &level {
+                let here = (wanted - next.len()).min(INDEX8_POINTERS);
+                // A hole: every block under it is one too.
+                if pointer.0 == 0 {
+                    next.resize(next.len() + here, (0, 0));
+                    continue;
+                }
                 index.push(pointer.0);
                 let block = self.read_index(pointer)?;
-                let here = (wanted - next.len()).min(INDEX8_POINTERS);
                 next.extend(index8_pointers(pointer.0, &block, here)?);
             }
             level = next;
@@ -1584,6 +1658,9 @@ impl<D: BlockDevice> Volume<D> {
         let Some(&number) = inode.blocks.get(slot) else { return Ok(None) };
         let mut pointer = (number, inode.checks.get(slot).copied().unwrap_or(0));
         for level in 0..depth {
+            if pointer.0 == 0 {
+                return Ok(Some((0, 0))); // under a hole, a hole
+            }
             // How many data blocks each pointer in this index block covers.
             let span = INDEX8_POINTERS.pow(depth - 1 - level);
             let block = self.cached_index(&mut cache[level as usize], pointer)?;
@@ -1638,13 +1715,13 @@ impl<D: BlockDevice> Volume<D> {
     /// generation, and names two blocks fewer itself. On a version-8
     /// volume it is a version-8 inode (`write_inode8`); `old`, the inode
     /// it replaces, gives it its owner, group and mode.
-    fn write_inode(&mut self, size: u32, kind: u32, blocks: Vec<Ptr>, old: Option<&Inode>) -> Result<Ptr> {
+    fn write_inode(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, old: Option<&Inode>) -> Result<Ptr> {
         if self.checksumming() {
             return self.write_inode8(size, kind, blocks, old);
         }
         let blocks: Vec<u32> = blocks.into_iter().map(|p| p.0).collect();
         let inode = if blocks.len() <= self.direct_slots() {
-            Inode::new(u64::from(size), kind, blocks)
+            Inode::new(size, kind, blocks)
         } else {
             debug_assert!(self.sb.version >= VERSION_BIG_FILES);
             let mut index = Vec::with_capacity(blocks.len().div_ceil(INDEX_BLOCKS));
@@ -1655,7 +1732,7 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 index.push(self.write_new(&block)?.0);
             }
-            Inode::big(u64::from(size), kind, blocks.len() as u64, index)
+            Inode::big(size, kind, blocks.len() as u64, index)
         };
         let inode = if self.timing() {
             let time = self.time_now();
@@ -1673,7 +1750,7 @@ impl<D: BlockDevice> Volume<D> {
     /// from the bottom up so each knows the checks of the level below.
     /// It keeps the owner, group and mode of the inode it replaces, if
     /// that was one of version 8; and it changed now.
-    fn write_inode8(&mut self, size: u32, kind: u32, blocks: Vec<Ptr>, old: Option<&Inode>) -> Result<Ptr> {
+    fn write_inode8(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, old: Option<&Inode>) -> Result<Ptr> {
         let time = self.time_now();
         let stamp = self.next_stamp();
         let mut meta = old.filter(|inode| inode.is_v8()).map_or(Meta::new(MODE_FILE), |inode| inode.meta);
@@ -1687,11 +1764,16 @@ impl<D: BlockDevice> Volume<D> {
         for _ in 0..depth {
             let mut up = Vec::with_capacity(level.len().div_ceil(INDEX8_POINTERS));
             for chunk in level.chunks(INDEX8_POINTERS) {
-                up.push(self.write_new(&index8_block(chunk))?);
+                // An index block of nothing but holes is a hole itself.
+                if chunk.iter().all(|p| p.0 == 0) {
+                    up.push((0, 0));
+                } else {
+                    up.push(self.write_new(&index8_block(chunk))?);
+                }
             }
             level = up;
         }
-        let inode = Inode::new8(u64::from(size), kind, count as u64, depth, level, meta, stamp, time);
+        let inode = Inode::new8(size, kind, count as u64, depth, level, meta, stamp, time);
         self.write_new(&inode.to_block())
     }
 
@@ -1977,14 +2059,14 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Reads from `offset` into `buffer`; returns how many bytes it got.
-    pub fn read_at(&mut self, file: &FileInfo, offset: u32, buffer: &mut [u8]) -> Result<usize> {
+    pub fn read_at(&mut self, file: &FileInfo, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         if file.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
         }
         if offset >= file.size {
             return Ok(0);
         }
-        let length = buffer.len().min((file.size - offset) as usize);
+        let length = (file.size - offset).min(buffer.len() as u64) as usize;
         let inode = self.read_inode((file.inode, file.check))?;
         // A big file's index blocks, read once for every block they name.
         let mut cache = [None, None];
@@ -1995,9 +2077,9 @@ impl<D: BlockDevice> Volume<D> {
         let mut pieces: Vec<(Ptr, usize, usize)> = Vec::new();
 
         while done < length {
-            let at = offset as usize + done;
-            let block_index = at / BLOCK_SIZE;
-            let within = at % BLOCK_SIZE;
+            let at = offset + done as u64;
+            let block_index = (at / BLOCK_SIZE as u64) as usize;
+            let within = (at % BLOCK_SIZE as u64) as usize;
             let chunk = (BLOCK_SIZE - within).min(length - done);
 
             // A file shorter than its size claims ends early rather
@@ -2015,6 +2097,14 @@ impl<D: BlockDevice> Volume<D> {
         let mut piece = 0;
         while piece < pieces.len() {
             let first = pieces[piece].0 .0;
+            // A hole (version 8): zeros, read from nowhere.
+            if first == 0 {
+                let chunk = pieces[piece].2;
+                buffer[at..at + chunk].fill(0);
+                at += chunk;
+                piece += 1;
+                continue;
+            }
             let mut end = piece + 1;
             while end < pieces.len() && end - piece < READ_RUN_MAX && pieces[end].0 .0 == first + (end - piece) as u32 {
                 end += 1;
@@ -2080,7 +2170,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         self.change(|v| {
             let new_inode = v.write_inode(file.size, inode.kind, blocks, Some(&inode))?;
-            let entry = DirEntry::new(&file.name, new_inode.0, u64::from(file.size), TYPE_FILE).checked(new_inode.1);
+            let entry = DirEntry::new(&file.name, new_inode.0, file.size, TYPE_FILE).checked(new_inode.1);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)
         })
@@ -2117,32 +2207,60 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
+    /// The biggest file the volume holds: on a volume of version 8, what
+    /// two levels of index blocks reach (MAX_FILE_SIZE8, J75), but no
+    /// more than the volume itself; below, just under 4 GiB, what a
+    /// 32-bit size says (MAX_FILE_SIZE).
+    pub fn max_file_size(&self) -> u64 {
+        if self.checksumming() {
+            MAX_FILE_SIZE8.min(u64::from(self.sb.total_blocks) * BLOCK_SIZE as u64)
+        } else {
+            MAX_FILE_SIZE as u64
+        }
+    }
+
+    /// Where a write of `length` bytes at `offset` ends: TooBig past what
+    /// a file may reach (`max_file_size`).
+    fn end_of(&self, offset: u64, length: usize) -> Result<u64> {
+        offset.checked_add(length as u64).filter(|&end| end <= self.max_file_size()).ok_or(Error::TooBig)
+    }
+
+    /// What a block of a file no data was ever written to holds: on a
+    /// volume of version 8, nothing - a hole, the pointer (0, 0), read as
+    /// zeros (block 0 is a superblock, never a file's) - so a file may
+    /// have a gap far bigger than the volume; below version 8, where
+    /// older code would read block 0, a real block of zeros.
+    fn gap_block(&mut self) -> Result<Ptr> {
+        if self.checksumming() {
+            Ok((0, 0))
+        } else {
+            self.write_new(&empty_block())
+        }
+    }
+
     /// Writes `data` at `offset` into an existing file, growing it if
     /// needed. The same as `TfsWriteFile`, block for block.
-    pub fn write_at(&mut self, path: &str, offset: u32, data: &[u8]) -> Result<usize> {
-        let end = offset as usize + data.len();
-        if end > MAX_FILE_SIZE {
-            return Err(Error::TooBig);
-        }
+    pub fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<usize> {
+        let end = self.end_of(offset, data.len())?;
         let (dirs, name) = split_leaf(path)?;
         let file = self.find(&dirs, name)?.as_ref().map(FileInfo::from).ok_or(Error::NotFound)?;
         if file.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
         }
-        if end.div_ceil(BLOCK_SIZE) > self.direct_slots() {
+        if end.div_ceil(BLOCK_SIZE as u64) > self.direct_slots() as u64 {
             self.allow_big_files()?;
         }
 
         self.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
             let mut blocks = v.file_blocks(&inode)?;
-            let new_size = file.size.max(end as u32);
+            let new_size = file.size.max(end);
             let mut done = 0;
 
             while done < data.len() {
-                let at = offset as usize + done;
-                let index = at / BLOCK_SIZE;
-                let within = at % BLOCK_SIZE;
+                let at = offset + done as u64;
+                let index = (at / BLOCK_SIZE as u64) as usize;
+                let within = (at % BLOCK_SIZE as u64) as usize;
                 let chunk = (BLOCK_SIZE - within).min(data.len() - done);
 
                 // Start from the old contents, so the bytes of the block
@@ -2160,16 +2278,14 @@ impl<D: BlockDevice> Volume<D> {
                 if index < blocks.len() {
                     blocks[index] = new;
                 } else {
-                    // A write past the end can leave a gap. Fill it with
-                    // real zeroed blocks, never holes: a hole read as a
-                    // stale number would return another file's data.
+                    // A write past the end can leave a gap: holes on a
+                    // volume of version 8, else real zeroed blocks
+                    // (`gap_block`).
                     let gap_start = blocks.len();
                     blocks.resize(index + 1, (0, 0));
                     blocks[index] = new;
-                    // `&mut` over a range of the Vec: each `slot` is a
-                    // mutable reference to one entry, written in place.
-                    for slot in &mut blocks[gap_start..index] {
-                        *slot = v.write_new(&empty_block())?;
+                    for slot in gap_start..index {
+                        blocks[slot] = v.gap_block()?;
                     }
                 }
                 done += chunk;
@@ -2181,7 +2297,7 @@ impl<D: BlockDevice> Volume<D> {
             // stored form. (C passes the caller's name here, and a
             // leading '/' would make it add a second entry instead of
             // replacing the first.)
-            let entry = DirEntry::new(&file.name, new_inode.0, u64::from(new_size), TYPE_FILE).checked(new_inode.1);
+            let entry = DirEntry::new(&file.name, new_inode.0, new_size, TYPE_FILE).checked(new_inode.1);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)?;
             Ok(done)
@@ -2196,10 +2312,17 @@ impl<D: BlockDevice> Volume<D> {
     /// at offset 0 never shrinks a file. Building a fresh inode instead
     /// makes `put` both atomic and exact.
     pub fn put(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.put_at(path, 0, data)
+    }
+
+    /// The same, the file's contents `offset` zero bytes and then `data`:
+    /// a file made and written past its start in one commit (the file
+    /// service's write to a file that is not there yet). The zeros are
+    /// holes on a volume of version 8 (`gap_block`), so `offset` may be
+    /// far bigger than the volume's free space.
+    pub fn put_at(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<()> {
         let (dirs, name) = split_leaf(path)?;
-        if data.len() > MAX_FILE_SIZE {
-            return Err(Error::TooBig);
-        }
+        let end = self.end_of(offset, data.len())?;
         // A file may replace a file. Replacing a directory would drop
         // everything in it in passing: that takes `delete`, and an empty
         // directory.
@@ -2213,23 +2336,73 @@ impl<D: BlockDevice> Volume<D> {
             Some(entry) if self.checksumming() => Some(self.read_inode((entry.inode, entry.check))?),
             _ => None,
         };
-        if data.len().div_ceil(BLOCK_SIZE) > self.direct_slots() {
+        let count = end.div_ceil(BLOCK_SIZE as u64);
+        if count > self.direct_slots() as u64 {
             self.allow_big_files()?;
         }
         self.allow_name(name)?;
 
         self.change(|v| {
-            let mut blocks = Vec::with_capacity(data.len().div_ceil(BLOCK_SIZE));
-            for piece in data.chunks(BLOCK_SIZE) {
+            let mut blocks = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let (from, to) = (i * BLOCK_SIZE as u64, (i + 1) * BLOCK_SIZE as u64);
+                if to <= offset {
+                    blocks.push(v.gap_block()?);
+                    continue;
+                }
+                // The part of `data` in this block.
+                let (start, stop) = (from.max(offset), to.min(end));
                 let mut block = empty_block();
-                block[..piece.len()].copy_from_slice(piece);
+                block[(start - from) as usize..(stop - from) as usize].copy_from_slice(&data[(start - offset) as usize..(stop - offset) as usize]);
                 blocks.push(v.write_new(&block)?);
             }
 
-            let size = data.len() as u32;
-            let inode = v.write_inode(size, TYPE_FILE, blocks, old.as_ref())?;
-            let entry = DirEntry::new(name, inode.0, u64::from(size), TYPE_FILE).checked(inode.1);
+            let inode = v.write_inode(end, TYPE_FILE, blocks, old.as_ref())?;
+            let entry = DirEntry::new(name, inode.0, end, TYPE_FILE).checked(inode.1);
             let root = v.rewrite_path(&dirs, name, Some(entry))?;
+            v.commit(root)
+        })
+    }
+
+    /// Makes a file `length` bytes long, in one commit: cut short, or
+    /// grown with zeros (holes, on a volume of version 8). What it keeps
+    /// is not read or copied - only the inode, and the last block if the
+    /// cut falls inside it, are written.
+    pub fn truncate(&mut self, path: &str, length: u64) -> Result<()> {
+        if length > self.max_file_size() {
+            return Err(Error::TooBig);
+        }
+        let (dirs, name) = split_leaf(path)?;
+        let file = self.find(&dirs, name)?.as_ref().map(FileInfo::from).ok_or(Error::NotFound)?;
+        if file.kind == TYPE_DIR {
+            return Err(Error::IsDirectory);
+        }
+        let count = length.div_ceil(BLOCK_SIZE as u64) as usize;
+        if count > self.direct_slots() {
+            self.allow_big_files()?;
+        }
+        self.change(|v| {
+            let inode = v.read_inode((file.inode, file.check))?;
+            let mut blocks = v.file_blocks(&inode)?;
+            blocks.truncate(count);
+            // A cut inside a block: the bytes after it are zeroed, in a
+            // new copy of the block - past a file's end there are only
+            // zeros, which a file grown again later reads.
+            let tail = (length % BLOCK_SIZE as u64) as usize;
+            if length < file.size && tail != 0 {
+                if let Some(&last) = blocks.get(count - 1).filter(|p| p.0 != 0) {
+                    let mut block = v.read_checked(last)?;
+                    block[tail..].fill(0);
+                    blocks[count - 1] = v.write_new(&block)?;
+                }
+            }
+            while blocks.len() < count {
+                let gap = v.gap_block()?;
+                blocks.push(gap);
+            }
+            let new_inode = v.write_inode(length, inode.kind, blocks, Some(&inode))?;
+            let entry = DirEntry::new(&file.name, new_inode.0, length, TYPE_FILE).checked(new_inode.1);
+            let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)
         })
     }
@@ -2546,7 +2719,7 @@ mod tests {
                     continue;
                 }
                 let mut buffer = [0u8; 10];
-                assert_eq!(v.read_at(&file, at as u32, &mut buffer).unwrap(), 10);
+                assert_eq!(v.read_at(&file, at as u64, &mut buffer).unwrap(), 10);
                 assert_eq!(&buffer, &data[at..at + 10], "{blocks} blocks, at {at}");
             }
         }
@@ -2739,12 +2912,12 @@ mod tests {
         v.put("f", &expected).unwrap();
         // Past the end, beyond what an inode holds: the gap is zeros.
         let far = 1500 * BLOCK_SIZE + 123;
-        v.write_at("f", far as u32, b"far out").unwrap();
+        v.write_at("f", far as u64, b"far out").unwrap();
         expected.resize(far, 0);
         expected.extend_from_slice(b"far out");
         // Across the boundary between the first two index blocks.
         let middle = INDEX_BLOCKS * BLOCK_SIZE - 4;
-        v.write_at("f", middle as u32, b"straddles").unwrap();
+        v.write_at("f", middle as u64, b"straddles").unwrap();
         expected[middle..middle + 9].copy_from_slice(b"straddles");
         let mut v = remount(v);
         assert_eq!(contents(&mut v, "f"), expected);
@@ -2867,7 +3040,7 @@ mod tests {
         v.put("f", &expected).unwrap();
 
         // Straddles the boundary between block 0 and block 1.
-        v.write_at("f", BLOCK_SIZE as u32 - 2, b"XYZW").unwrap();
+        v.write_at("f", BLOCK_SIZE as u64 - 2, b"XYZW").unwrap();
         expected[BLOCK_SIZE - 2..BLOCK_SIZE + 2].copy_from_slice(b"XYZW");
 
         assert_eq!(contents(&mut v, "f"), expected);
@@ -2877,7 +3050,7 @@ mod tests {
     fn writing_past_the_end_fills_the_gap_with_zeros() {
         let mut v = fresh();
         v.create("f").unwrap();
-        v.write_at("f", 3 * BLOCK_SIZE as u32, b"end").unwrap();
+        v.write_at("f", 3 * BLOCK_SIZE as u64, b"end").unwrap();
 
         let data = contents(&mut v, "f");
         assert_eq!(data.len(), 3 * BLOCK_SIZE + 3);
@@ -3959,7 +4132,7 @@ mod tests {
             let name = format!("{}f{}", if next(2) == 0 { "d/" } else { "" }, next(40));
             let _ = match next(6) {
                 0 | 1 => v.put(&name, &vec![round as u8; next(3 * BLOCK_SIZE as u64) as usize]),
-                2 => v.write_at(&name, next(2 * BLOCK_SIZE as u64) as u32, b"in the middle").map(|_| ()),
+                2 => v.write_at(&name, next(2 * BLOCK_SIZE as u64) as u64, b"in the middle").map(|_| ()),
                 3 => v.delete(&name),
                 4 => v.rename(&name, &format!("d/r{}", next(40))),
                 _ => v.touch(&name),
@@ -4268,7 +4441,7 @@ mod tests {
         v.put(&long_name(1, LONG_NAME_MAX), b"a long name, two slots").unwrap();
         // Across the end of the first index block, and in a small file.
         let at = INDEX8_POINTERS * BLOCK_SIZE - 3;
-        v.write_at("big", at as u32, b"straddles").unwrap();
+        v.write_at("big", at as u64, b"straddles").unwrap();
         big[at..at + 9].copy_from_slice(b"straddles");
         v.write_at("small", 10, b"changed").unwrap();
         small[10..17].copy_from_slice(b"changed");
@@ -4337,10 +4510,10 @@ mod tests {
         assert_eq!(inode_of(&mut v, "one").depth, 1);
         assert_eq!(inode_of(&mut v, "none").depth, 0);
         // In the middle, and past the end.
-        v.write_at("two", 17 * BLOCK_SIZE as u32 - 2, b"middle").unwrap();
+        v.write_at("two", 17 * BLOCK_SIZE as u64 - 2, b"middle").unwrap();
         data[17 * BLOCK_SIZE - 2..17 * BLOCK_SIZE + 4].copy_from_slice(b"middle");
         let far = 60 * BLOCK_SIZE + 5;
-        v.write_at("two", far as u32, b"far").unwrap();
+        v.write_at("two", far as u64, b"far").unwrap();
         data.resize(far, 0);
         data.extend_from_slice(b"far");
         let mut v = remount(v);
@@ -4350,7 +4523,7 @@ mod tests {
         let file = v.lookup("two").unwrap();
         for at in [0, 3 * BLOCK_SIZE + 100, 17 * BLOCK_SIZE - 4, 59 * BLOCK_SIZE] {
             let mut buffer = [0u8; 10];
-            assert_eq!(v.read_at(&file, at as u32, &mut buffer).unwrap(), 10);
+            assert_eq!(v.read_at(&file, at as u64, &mut buffer).unwrap(), 10);
             assert_eq!(&buffer, &data[at..at + 10], "at {at}");
         }
         for path in ["two", "one", "none"] {
@@ -4375,7 +4548,7 @@ mod tests {
         assert!(is_hashed(&mut v, "h"));
         v.allow_checksums().unwrap();
         // Some changed at version 8, some not.
-        v.write_at("old-big", 5 * BLOCK_SIZE as u32, b"changed at 8").unwrap();
+        v.write_at("old-big", 5 * BLOCK_SIZE as u64, b"changed at 8").unwrap();
         big[5 * BLOCK_SIZE..5 * BLOCK_SIZE + 12].copy_from_slice(b"changed at 8");
         v.put("h/new-at-8", b"new").unwrap();
         v.rename("h/name0003", "d/from-h").unwrap();
@@ -4434,10 +4607,10 @@ mod tests {
         flip(&mut v, data);
         says_checksum(v.read_all(&file), data);
         // Also when only one byte of the block is wanted.
-        says_checksum(v.read_at(&file, (BLOCK_SIZE + 4000) as u32, &mut [0u8; 2]), data);
+        says_checksum(v.read_at(&file, (BLOCK_SIZE + 4000) as u64, &mut [0u8; 2]), data);
         assert_eq!(v.read_at(&file, 4, &mut [0u8; 2]).unwrap(), 2, "the blocks around it are fine");
         // And a write that keeps the rest of that block.
-        says_checksum(v.write_at("f", BLOCK_SIZE as u32 + 1, b"x"), data);
+        says_checksum(v.write_at("f", BLOCK_SIZE as u64 + 1, b"x"), data);
 
         // The inode.
         let mut v = mounted(&base);
@@ -4641,7 +4814,7 @@ mod tests {
                 2 => {
                     if let Some(data) = expected.get_mut(&name) {
                         let at = next(2 * BLOCK_SIZE as u64) as usize;
-                        v.write_at(&name, at as u32, b"in the middle").unwrap();
+                        v.write_at(&name, at as u64, b"in the middle").unwrap();
                         if data.len() < at + 13 {
                             data.resize(at + 13, 0);
                         }
@@ -4789,7 +4962,7 @@ mod tests {
         v.allow_checksums().unwrap();
         let at = 2000 * BLOCK_SIZE + 100;
         v.device.reads = 0;
-        v.write_at("big", at as u32, b"written at version 8").unwrap();
+        v.write_at("big", at as u64, b"written at version 8").unwrap();
         // Its three index blocks, the block written into, the root - and
         // in the test build the walks that check the free map, which read
         // directories, inodes and index blocks, never data.
@@ -4809,5 +4982,180 @@ mod tests {
     fn inode_of_counting(v: &mut Volume<Counting>, path: &str) -> Inode {
         let file = v.lookup(path).unwrap();
         v.read_inode((file.inode, file.check)).unwrap()
+    }
+
+    // ---- 64-bit sizes (version 8, J75) ---------------------------------
+
+    /// A disk that keeps only the blocks written to it that are not all
+    /// zeros: a volume of many gigabytes, in a few megabytes of memory.
+    struct Sparse {
+        blocks: alloc::collections::BTreeMap<u32, Block>,
+        total: u32,
+    }
+
+    impl BlockDevice for Sparse {
+        fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+            if number >= self.total {
+                return Err(DeviceError::new("past the end"));
+            }
+            *buffer = self.blocks.get(&number).copied().unwrap_or_else(empty_block);
+            Ok(())
+        }
+        fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+            if number >= self.total {
+                return Err(DeviceError::new("past the end"));
+            }
+            if buffer.iter().all(|&b| b == 0) {
+                self.blocks.remove(&number);
+            } else {
+                self.blocks.insert(number, *buffer);
+            }
+            Ok(())
+        }
+        fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_volume_of_8_gib_holds_a_file_past_4_gib() {
+        // 8 GiB: twice what a volume of version 7 may be, made straight
+        // as version 8.
+        let total = 2 << 20;
+        assert!(total > MAX_BLOCKS);
+        let mut device = Sparse { blocks: Default::default(), total };
+        assert!(matches!(format(&mut device, total), Err(Error::BadSize)), "not as version 1");
+        assert!(matches!(format8(&mut device, MAX_BLOCKS8 + 1), Err(Error::BadSize)));
+        format8(&mut device, total).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!((v.superblock().version, v.lowest), (VERSION_CHECKSUMS, VERSION_CHECKSUMS));
+        assert_eq!(v.free_blocks(), total - 3);
+        assert_eq!(v.max_file_size(), u64::from(total) * BLOCK_SIZE as u64);
+        let free = v.free_blocks();
+        let far: u64 = 5 << 30;
+        v.create("huge").unwrap();
+        assert_eq!(v.write_at("huge", far, b"past 4 GiB").unwrap(), 10);
+        // A hole before it: a data block, an inode, a few index blocks -
+        // and the free map's index and chunks, the directory.
+        assert!(free - v.free_blocks() < 80, "{} blocks for a sparse file", free - v.free_blocks());
+        let mut v = remount_sparse(v);
+        let file = v.lookup("huge").unwrap();
+        assert_eq!(file.size, far + 10);
+        let mut buffer = [0xAAu8; 14];
+        assert_eq!(v.read_at(&file, far - 4, &mut buffer).unwrap(), 14);
+        assert_eq!(&buffer, b"\0\0\0\0past 4 GiB");
+        assert_eq!(v.read_at(&file, 3 << 30, &mut buffer).unwrap(), 14);
+        assert_eq!(buffer, [0; 14], "the hole reads as zeros");
+        assert_eq!(v.read_at(&file, far + 10, &mut buffer).unwrap(), 0, "nothing past its end");
+        let inode = inode_of_sparse(&mut v, "huge");
+        assert_eq!(inode.depth, 2);
+        // Made in one go, at an offset, and cut and grown.
+        v.put_at("made", (4 << 30) + 1, b"x").unwrap();
+        assert_eq!(v.lookup("made").unwrap().size, (4 << 30) + 2);
+        v.truncate("huge", far + 4).unwrap();
+        v.truncate("huge", far + 8).unwrap();
+        let file = v.lookup("huge").unwrap();
+        assert_eq!(v.read_at(&file, far, &mut buffer).unwrap(), 8);
+        assert_eq!(&buffer[..8], b"past\0\0\0\0", "cut, then grown: zeros, not the old bytes");
+        v.delete("huge").unwrap();
+        v.delete("made").unwrap();
+        let used_by_map = free - v.free_blocks();
+        assert!(used_by_map < 70, "only the map's blocks remain: {used_by_map}");
+        // Past the volume, or two levels of index: too big.
+        assert!(matches!(v.put_at("x", u64::from(total) * BLOCK_SIZE as u64, b"x"), Err(Error::TooBig)));
+    }
+
+    fn remount_sparse(v: Volume<Sparse>) -> Volume<Sparse> {
+        Volume::mount(v.into_device()).unwrap()
+    }
+
+    fn inode_of_sparse(v: &mut Volume<Sparse>, path: &str) -> Inode {
+        let file = v.lookup(path).unwrap();
+        v.read_inode((file.inode, file.check)).unwrap()
+    }
+
+    #[test]
+    fn below_version_8_a_file_stays_under_4_gib() {
+        let mut v = mapped();
+        v.create("f").unwrap();
+        assert_eq!(v.max_file_size(), MAX_FILE_SIZE as u64);
+        assert!(matches!(v.write_at("f", 1 << 32, b"x"), Err(Error::TooBig)));
+        assert!(matches!(v.write_at("f", MAX_FILE_SIZE as u64 - 1, b"xy"), Err(Error::TooBig)));
+        assert!(matches!(v.put_at("g", 1 << 32, b""), Err(Error::TooBig)));
+        assert!(matches!(v.truncate("f", MAX_FILE_SIZE as u64 + 1), Err(Error::TooBig)));
+        assert!(v.lookup("g").is_err());
+        // A gap there is real blocks of zeros, as older code reads it.
+        let free = v.free_blocks();
+        v.write_at("f", 3 * BLOCK_SIZE as u64, b"end").unwrap();
+        assert_eq!(free - v.free_blocks(), 4, "three zero blocks and the one written (a new inode for the old)");
+        // At version 8, on a volume of 16 MiB: no further than the volume.
+        let mut v = checked();
+        v.create("f").unwrap();
+        assert!(matches!(v.write_at("f", 16 << 20, b"x"), Err(Error::TooBig)));
+        v.write_at("f", (16 << 20) - 1, b"x").unwrap();
+        assert_eq!(v.lookup("f").unwrap().size, 16 << 20);
+    }
+
+    #[test]
+    fn truncate_cuts_and_grows_in_one_commit() {
+        for eight in [false, true] {
+            let mut v = if eight { checked() } else { fresh_big() };
+            let data = pattern(5 * BLOCK_SIZE + 300, 4);
+            v.put("f", &data).unwrap();
+            let free = v.free_blocks();
+            let generation = v.superblock().generation;
+            v.truncate("f", 2 * BLOCK_SIZE as u64 + 10).unwrap();
+            assert_eq!(v.superblock().generation, generation + 1);
+            assert_eq!(contents(&mut v, "f"), &data[..2 * BLOCK_SIZE + 10]);
+            assert!(v.free_blocks() > free, "the blocks cut off are free");
+            v.truncate("f", 4 * BLOCK_SIZE as u64).unwrap();
+            let mut expected = data[..2 * BLOCK_SIZE + 10].to_vec();
+            expected.resize(4 * BLOCK_SIZE, 0);
+            let mut v = remount(v);
+            assert_eq!(contents(&mut v, "f"), expected, "grown with zeros, version 8: {eight}");
+            v.truncate("f", 0).unwrap();
+            assert_eq!(v.lookup("f").unwrap().size, 0);
+            assert!(matches!(v.truncate("nothing", 3), Err(Error::NotFound)));
+            v.make_directory("d").unwrap();
+            assert!(matches!(v.truncate("d", 3), Err(Error::IsDirectory)));
+        }
+    }
+
+    #[test]
+    fn a_gap_at_version_8_is_a_hole() {
+        let mut v = checked();
+        v.create("f").unwrap();
+        let free = v.free_blocks();
+        v.write_at("f", 100 * BLOCK_SIZE as u64, b"end").unwrap();
+        assert_eq!(free - v.free_blocks(), 1, "the block written (a new inode for the old): no zeros");
+        // Written into the hole later: just that block.
+        v.write_at("f", 50 * BLOCK_SIZE as u64 + 5, b"middle").unwrap();
+        let data = contents(&mut v, "f");
+        assert_eq!(data.len(), 100 * BLOCK_SIZE + 3);
+        assert_eq!(&data[50 * BLOCK_SIZE + 5..50 * BLOCK_SIZE + 11], b"middle");
+        assert!(data[..50 * BLOCK_SIZE + 5].iter().all(|&b| b == 0));
+        assert_eq!(&data[100 * BLOCK_SIZE..], b"end");
+        v.delete("f").unwrap();
+        assert_eq!(remount(v).free_blocks(), free + 1, "the inode of the empty file too");
+    }
+
+    #[test]
+    fn the_bitmap_counts_and_finds() {
+        let mut map = Bitmap::new(21);
+        for n in 0..17 {
+            assert!(map.set(n, true));
+        }
+        assert!(!map.set(3, true), "already");
+        assert!(!map.set(21, true), "past the end");
+        assert_eq!((map.count(), map.first_free(0), map.first_free(18)), (17, Some(17), Some(18)));
+        assert!(map.set(5, false));
+        assert_eq!(map.first_free(2), Some(5));
+        let mut bits = [0u8; 8];
+        map.bits_of((0, 64), &mut bits);
+        assert_eq!(bits[..3], [0xDF, 0xFF, 0x01]);
+        let mut back = Bitmap::new(21);
+        back.read_bits((0, 64), &bits).unwrap();
+        assert_eq!(back, map);
+        assert!(back.read_bits((0, 64), &[0, 0, 0x20, 0, 0, 0, 0, 0]).is_err(), "block 21 is past the end");
     }
 }

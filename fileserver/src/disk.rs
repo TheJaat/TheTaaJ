@@ -10,18 +10,16 @@
 //! each request still has to be one commit, so that a refused or
 //! interrupted request changes nothing:
 //!
-//!   - writing a file that does not exist yet: `put` of its whole
-//!     contents (zeros, then the data) - create and fill in one commit,
-//!     instead of create, then write
-//!   - truncate: `put` of the shortened (or zero-extended) contents
+//!   - writing a file that does not exist yet: `put_at`, its contents
+//!     zeros and then the data - create and fill in one commit, instead
+//!     of create, then write
+//!   - truncate of a file that does not exist yet: `put_at` of nothing
+//!     at the length
 //!
 //! Each name in a path is shorter on TaajFS than the protocol allows:
 //! 27 bytes. Directories are TaajFS's own; a path is handed to it whole.
 
-use alloc::vec;
-use alloc::vec::Vec;
-
-use taajfs::format::{LONG_NAME_MAX as TAAJFS_NAME_MAX, MAX_FILE_SIZE};
+use taajfs::format::LONG_NAME_MAX as TAAJFS_NAME_MAX;
 use taajfs::{BlockDevice, Error, Volume};
 
 use crate::protocol::{self, Kind, Status};
@@ -114,7 +112,7 @@ impl<D: BlockDevice> DiskStore<D> {
     fn existing(&mut self, name: &str) -> Result<Option<u64>, Status> {
         match self.volume.lookup(name) {
             Ok(file) if kind(&file) == Kind::Directory => Err(Status::IsDirectory),
-            Ok(file) => Ok(Some(u64::from(file.size))),
+            Ok(file) => Ok(Some(file.size)),
             Err(Error::NotFound) => Ok(None),
             Err(error) => Err(status(error)),
         }
@@ -133,7 +131,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         let mut files = self.volume.list_in(check_directory(directory)?).map_err(status)?;
         files.sort_by(|a, b| a.name.cmp(&b.name));
         for file in files.iter().skip(from) {
-            if !each(&file.name, kind(file), u64::from(file.size)) {
+            if !each(&file.name, kind(file), file.size) {
                 break;
             }
         }
@@ -142,7 +140,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn stat(&mut self, path: &str) -> Result<(Kind, u64), Status> {
         let file = self.volume.lookup(check_directory(path)?).map_err(status)?;
-        Ok((kind(&file), u64::from(file.size)))
+        Ok((kind(&file), file.size))
     }
 
     fn stamp(&mut self, path: &str) -> Result<u64, Status> {
@@ -165,7 +163,6 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
         let file = self.volume.lookup(check(name)?).map_err(status)?;
-        let Ok(offset) = u32::try_from(offset) else { return Ok(0) }; // far past the end
         self.volume.read_at(&file, offset, out).map_err(status)
     }
 
@@ -173,20 +170,17 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         let name = check(name)?;
         let size = self.existing(name)?;
         let start = if offset == protocol::APPEND { size.unwrap_or(0) } else { offset };
-        let end = start.checked_add(data.len() as u64).filter(|&end| end <= MAX_FILE_SIZE as u64);
-        let (Some(end), Ok(start32)) = (end, u32::try_from(start)) else {
-            return Err(Status::TooBig);
-        };
+        // Past what a file may reach (just under 4 GiB below version 8;
+        // the volume's size at 8): refused before anything is done.
+        let end = start.checked_add(data.len() as u64).filter(|&end| end <= self.volume.max_file_size()).ok_or(Status::TooBig)?;
         match size {
             Some(size) => {
-                self.volume.write_at(name, start32, data).map_err(status)?;
+                self.volume.write_at(name, start, data).map_err(status)?;
                 Ok(size.max(end))
             }
             None => {
                 // New: made and filled in one commit.
-                let mut contents = vec![0u8; start32 as usize];
-                contents.extend_from_slice(data);
-                self.volume.put(name, &contents).map_err(status)?;
+                self.volume.put_at(name, start, data).map_err(status)?;
                 Ok(end)
             }
         }
@@ -194,16 +188,12 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
         let name = check(name)?;
-        let length = usize::try_from(length).ok().filter(|&n| n <= MAX_FILE_SIZE).ok_or(Status::TooBig)?;
-        let mut contents = match self.existing(name)? {
-            Some(_) if length > 0 => {
-                let file = self.volume.lookup(name).map_err(status)?;
-                self.volume.read_all(&file).map_err(status)?
-            }
-            _ => Vec::new(),
-        };
-        contents.resize(length, 0);
-        self.volume.put(name, &contents).map_err(status)
+        // Cut or grown in place - what it keeps is not read - or, not
+        // there yet, made that long.
+        match self.existing(name)? {
+            Some(_) => self.volume.truncate(name, length).map_err(status),
+            None => self.volume.put_at(name, length, &[]).map_err(status),
+        }
     }
 
     fn remove(&mut self, name: &str) -> Result<(), Status> {
@@ -314,7 +304,8 @@ mod tests {
         assert_eq!(s.write("a/b", 0, b"x"), Err(Status::NotFound), "no directory a");
         assert_eq!(s.write("keep/b", 0, b"x"), Err(Status::NotDirectory));
         assert_eq!(s.write("a/..", 0, b"x"), Err(Status::BadName));
-        assert_eq!(s.write("big", 0, &vec![0; MAX_FILE_SIZE + 1]), Err(Status::TooBig));
+        let most = s.volume.max_file_size() as usize;
+        assert_eq!(s.write("big", 0, &vec![0; most + 1]), Err(Status::TooBig));
         assert_eq!(s.write("big", u64::from(u32::MAX) + 1, b"x"), Err(Status::TooBig));
         // A disk of 256 blocks cannot hold a megabyte: full, and the
         // half-written file is not there.

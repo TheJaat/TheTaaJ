@@ -986,7 +986,10 @@ impl DirBlock {
 /// of index blocks its pointers lead through is said outright
 /// (`depth`: 0 data, 1 index blocks, 2 index blocks of index blocks,
 /// INDEX8_POINTERS pointers each). A symbolic link's inode holds its
-/// target (`target`) where a file's holds pointers.
+/// target (`target`) where a file's holds pointers. A pointer to block 0
+/// (a superblock, never a file's) is a hole: the bytes there are zeros,
+/// written nowhere - and an index pointer of 0, every block under it -
+/// so a file may be far bigger than the blocks it uses (J75).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inode {
     pub magic: u32,
