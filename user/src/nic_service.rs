@@ -105,8 +105,8 @@ impl Service {
         }
     }
 
-    /// Sends `frame` to whoever listens for frames of its type - after
-    /// a CHECKED, if the card checked it (K58).
+    /// Sends `frame` to whoever listens for frames of its type - its
+    /// last piece CHECKED, if the card checked it (K58).
     fn pass_on(&mut self, frame: &[u8], checked: bool) {
         let Some(listener) = nic::frame_type(frame).and_then(|kind| self.listeners.find(kind)) else {
             self.stats.dropped += 1;
@@ -124,11 +124,10 @@ impl Service {
             outcome = send(nic::DROP, &[]);
             listener.torn = outcome.is_err();
         }
-        if outcome.is_ok() && checked {
-            outcome = send(nic::CHECKED, &[]);
-        }
         if outcome.is_ok() {
             for (n, (op, piece)) in nic::split(frame).enumerate() {
+                // The card checked it (K58): said by the last piece.
+                let op = if op == nic::LAST && checked { nic::CHECKED } else { op };
                 outcome = send(op, piece);
                 if outcome.is_err() {
                     listener.torn = n > 0;
