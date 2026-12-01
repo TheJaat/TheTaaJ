@@ -266,6 +266,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 256 | [A boot menu in the UEFI loader (MaK-WSL/sched, merged after its night test)](256-boot-menu.md) | written | `2fc26c75` (TheKernel `9b171b0`) |
 | 257 | [The installer, and the kernel on the EFI system partition (MaK-WSL/sched, merged after its night test)](257-boot-install.md) | written | `a4c796fe` (TheKernel `4f1701c`) |
 | 258 | [Two kernels, A and B, and the rest of the boot menu (MaK-WSL/sched, merged after its night test)](258-boot-ab.md) | written | `24bad0cc` (TheKernel `bf1b610`) |
+| 259 | [The BIOS loader built with clang (MaK-WSL/sched, merged after its night test)](259-boot-secure.md) | written | `5e0be5d4` |
 
 ## How to run what the entries describe
 

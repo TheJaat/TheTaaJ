@@ -1,6 +1,6 @@
 # The BIOS loader built with clang
 
-*Journal entry #NNN · a step, J23's bootloader half (the BIOS loader's C built with `clang --target=i686-elf`; MaK-WSL's, rule 5). nasm's port (J23's other half) is TheJat-VM's. K107 (Secure Boot and measured boot), planned for the same branch, is not built: see the end. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #259 · a step, J23's bootloader half (the BIOS loader's C built with `clang --target=i686-elf`; MaK-WSL's, rule 5). nasm's port (J23's other half) is TheJat-VM's. K107 (Secure Boot and measured boot), planned for the same branch, is not built: see the end. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 

@@ -6563,3 +6563,18 @@ To try it by hand: put a `menu.cfg` in the ESP's `\kernel\` and `make run64-uefi
 4. A menu entry `default | recovery`: no network, nothing marked.
 
 After each, the host reads `boot.state` with mtools. `uefi-menu64-test` gained a fourth boot that edits a command line at the menu.
+
+---
+
+## 259 · The BIOS loader built with clang
+
+[The entry](journal/259-boot-secure.md)
+
+```
+rm -rf bootloader/build/stage2 && make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| the build's output | `clang ... --target=i686-elf ...` for each of stage2's C files |
+| `build/boot64.log` | the BIOS boot as before |
