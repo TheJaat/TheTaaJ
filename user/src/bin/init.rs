@@ -344,6 +344,26 @@ fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
     let _ = taaj::close(arguments_rx);
 }
 
+/// Starts the sound card's driver (K47) on its device: its description
+/// first, then the driver, which serves `requests` from then on.
+fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+    let Ok((info_tx, info_rx)) = taaj::channel_create() else { return };
+    let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+    let grants = [
+        Grant { handle: device, rights: 0 },
+        Grant { handle: dma, rights: READ | WRITE },
+        Grant { handle: info_rx, rights: RECEIVE },
+        Grant { handle: requests, rights: RECEIVE },
+    ];
+    if start(launcher, "audio", &grants.iter().collect::<alloc::vec::Vec<_>>(), 0).is_err() {
+        println!("[init] the sound card's driver would not start");
+    }
+    // The driver has its copies; init's are not needed.
+    for handle in [info_tx, info_rx, requests] {
+        let _ = taaj::close(handle);
+    }
+}
+
 /// Starts a driver for the second disk (K12): the same program as the
 /// system disk's kind would have, with its own device, DMA memory and
 /// request channel. Its description is sent first, as for the system's.
@@ -462,6 +482,8 @@ fn main() -> i64 {
     // A second disk (K12): its driver's name, its description and
     // handles. Its driver is started once, for the installer.
     let mut target_disk: Option<(&str, PciDeviceInfo, [Handle; 3])> = None;
+    // An HD Audio controller (K47): the first one.
+    let mut audio_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
@@ -522,6 +544,7 @@ fn main() -> i64 {
                             (devices::Kind::Card, _) => card = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Usb, _) => usb_controller = Some((info, kept, 2)),
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
+                            (devices::Kind::Audio, _) => audio_device = Some((info, kept, 2)),
                             // Inputs arrive in memory (AArch64), not on PCI.
                             (devices::Kind::Input, _) => {}
                         }
@@ -630,6 +653,18 @@ fn main() -> i64 {
         Some((name, info, [device, dma, _])) => start_target(launcher, name, &info, device, dma, target_in),
         None => {
             let _ = taaj::close(target_in);
+        }
+    }
+    // The sound card's driver (K47): started once, here, and not
+    // watched - like the GPU's, a driver nothing else waits on. Its
+    // requests come on `audio_in`; programs reach it by the name
+    // "audio". No card: the channel is closed, and a program asking is
+    // told at once.
+    let Ok((audio_in, audio_out)) = taaj::channel_create() else { return 2 };
+    match audio_device {
+        Some((info, [device, dma, _], _)) => start_audio(launcher, &info, device, dma, audio_in),
+        None => {
+            let _ = taaj::close(audio_in);
         }
     }
     // The terminal: a serial port - keyboard and screen in one, driven
@@ -836,6 +871,7 @@ fn main() -> i64 {
         Grant { handle: wm_decisions_tx, rights: SEND },      // 64: decisions, from the window manager
         Grant { handle: wm_decisions_rx, rights: RECEIVE },   // 65: decisions, for the display
         Grant { handle: target_out, rights: SEND },           // 66: requests, to the second disk's driver (K12)
+        Grant { handle: audio_out, rights: SEND },            // 67: requests, to the sound card's driver (K47)
     ];
     // Only the shell's screen and the files (the disk's, /tmp's, /dev's
     // and /proc's) can be copied and passed on.
@@ -881,7 +917,7 @@ fn main() -> i64 {
     // services: a name, and which grant it means - the handle, and the
     // rights a client's copy gets. (The shell's old startup handles,
     // now asked for by name; and the disk, for fs.)
-    let registered: [(&str, usize); 19] = [
+    let registered: [(&str, usize); 20] = [
         // The keys come from the drivers straight to the shell where the
         // terminal is a serial port; from the window server where it is
         // a window.
@@ -903,6 +939,7 @@ fn main() -> i64 {
         ("trace", 58),
         ("trace.symbols", 59),
         ("install.disk", 66),
+        ("audio", 67),
         // The system disk once more, for `kernels` (K132): the EFI system
         // partition, beside fs's TaajFS. Only `kernels` is given it.
         ("boot.disk", 16),
@@ -913,7 +950,7 @@ fn main() -> i64 {
     let namespaces: [(&str, Handle, &[&str]); 4] = [
         // (The shell has the network card itself only for the program
         // that tests its driver. Everything else uses "net".)
-        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols", "install.disk", "boot.disk"]),
+        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols", "install.disk", "boot.disk", "audio"]),
         ("fs", fs_names_rx, &["disk"]),
         ("net", net_names_rx, &["nic"]),
         ("kernels", kernels_names_rx, &["boot.disk"]),
