@@ -1,6 +1,6 @@
 # Keys typed before the shell's greeting
 
-*Journal entry #NNN · a fix found by the night test of 2026-12-01 (the 17 branches of the overnight lanes, the user's yes to merge them). Written on MaK-WSL/sched's session, branch `term-first-keys`.*
+*Journal entry #266 · a fix found by the night test of 2026-12-01 (the 17 branches of the overnight lanes, the user's yes to merge them). Written on MaK-WSL/sched's session, branch `term-first-keys`.*
 
 ## Why
 
