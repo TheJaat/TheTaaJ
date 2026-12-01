@@ -268,19 +268,71 @@ fn command_end(chars: &[char], start: usize) -> Option<usize> {
     first
 }
 
-/// Where the arithmetic expansion whose expression starts at `start` -
-/// just after its `$((` - ends: the index just past its `))`. None if
-/// a `)` with no `)` right after it closes it instead: then `$((` was a
-/// command substitution whose script starts with a subshell, as in
-/// `$((echo a); (echo b))`.
-fn arithmetic_end(chars: &[char], start: usize) -> Option<usize> {
+/// What `arithmetic_scan` found.
+enum Scanned {
+    /// The index just past the `))`.
+    End(usize),
+    /// A `)` alone closed it: a command substitution.
+    Command,
+    /// A quote or a `${` left open.
+    Open,
+}
+
+fn arithmetic_scan(chars: &[char], start: usize) -> Scanned {
     let mut depth = 0;
     let mut i = start;
     while i < chars.len() {
         match chars[i] {
+            '\\' => i += 1,
+            '\'' => match skip_quote(chars, i) {
+                Some(after) => i = after - 1,
+                None => return Scanned::Open,
+            },
+            '"' => match skip_quote(chars, i) {
+                Some(after) => i = after - 1,
+                None => return Scanned::Open,
+            },
+            '$' if chars.get(i + 1) == Some(&'{') => match skip_braced(chars, i + 2) {
+                Some(after) => i = after - 1,
+                None => return Scanned::Open,
+            },
             '(' => depth += 1,
             ')' if depth > 0 => depth -= 1,
-            ')' => return (chars.get(i + 1) == Some(&')')).then_some(i + 2),
+            ')' if chars.get(i + 1) == Some(&')') => return Scanned::End(i + 2),
+            ')' => return Scanned::Command,
+            _ => {}
+        }
+        i += 1;
+    }
+    Scanned::Open
+}
+
+/// The index just past the quote that opens at `at` (`'` or `"`), or
+/// None if it does not close.
+fn skip_quote(chars: &[char], at: usize) -> Option<usize> {
+    let quote = chars[at];
+    let mut i = at + 1;
+    while i < chars.len() {
+        match chars[i] {
+            c if c == quote => return Some(i + 1),
+            '\\' if quote == '"' => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The index just past the `}` closing a `${` whose name starts at
+/// `start`, quotes and inner `${`s skipped; None if none does.
+fn skip_braced(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '\'' | '"' => i = skip_quote(chars, i)? - 1,
+            '$' if chars.get(i + 1) == Some(&'{') => i = skip_braced(chars, i + 2)? - 1,
+            '}' => return Some(i + 1),
             _ => {}
         }
         i += 1;
@@ -293,9 +345,23 @@ fn arithmetic_end(chars: &[char], start: usize) -> Option<usize> {
 /// and `$((`, and `{` `}` of `${NAME}` and inside it, are words' own. With `nocmd`,
 /// any command substitution. Quotes left open are the expansion's to
 /// refuse.
+///
+/// J108 (TheTaaJ libc-1), as libc-test's functional/wordexp has it:
+/// - a `(` or `)` alone is a syntax error, or with `nocmd` a bad
+///   character; inside `${...}` it is a word's own;
+/// - a `#` starting a word starts a comment, to the end of its line;
+/// - POSIX 2024's `$'...'`, with its backslash escapes; inside a
+///   `${...}` that is not quoted within it, a syntax error (shells
+///   differ on it);
+/// - with `nocmd`, a bare `{` inside `${...}` is a character, not a
+///   brace that nests: only `${` nests (`${X-"$"{A}B}` ends at `A}`);
+/// - arithmetic with a quote or `${` left open in it is a syntax error,
+///   and one with `$'` in it.
 pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
     let text: Vec<char> = words.chars().collect();
-    let (mut single, mut double) = (false, false);
+    let mut single = false;
+    // Inside double quotes: the brace depth they were opened at.
+    let mut double: Option<usize> = None;
     // How deep in $( ... ) parentheses, and in ${ ... } braces.
     let (mut parens, mut braces) = (0usize, 0usize);
     let mut i = 0;
@@ -308,7 +374,14 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
             i += 1;
             continue;
         }
+        let word_start = i == 0 || matches!(text[i - 1], ' ' | '\t' | '\n');
         match c {
+            '#' if word_start && double.is_none() && braces == 0 && parens == 0 => {
+                while i < text.len() && text[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
             '\\' => {
                 if i + 1 >= text.len() {
                     return Err(Unwordable::Syntax);
@@ -316,8 +389,28 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
                 i += 2;
                 continue;
             }
-            '\'' if !double => single = true,
-            '"' => double = !double,
+            '$' if text.get(i + 1) == Some(&'\'') && double.is_none() => {
+                if braces > 0 {
+                    return Err(Unwordable::Syntax);
+                }
+                // To its closing `'`, past escaped ones.
+                let mut j = i + 2;
+                loop {
+                    match text.get(j) {
+                        None => return Err(Unwordable::Syntax),
+                        Some('\\') => j += 2,
+                        Some('\'') => break,
+                        Some(_) => j += 1,
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+            '$' if text.get(i + 1) == Some(&'\'') && double.is_some_and(|level| level < braces) => {
+                return Err(Unwordable::Syntax);
+            }
+            '\'' if double.is_none() => single = true,
+            '"' => double = if double.is_some() { None } else { Some(braces) },
             '`' => {
                 if nocmd {
                     return Err(Unwordable::CommandSubstitution);
@@ -328,12 +421,20 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
                 // and `|` are operators - but a command substitution in
                 // it is still one.
                 if text.get(i + 2) == Some(&'(') {
-                    if let Some(end) = arithmetic_end(&text, i + 3) {
-                        if nocmd && (i + 3..end).any(|j| text[j] == '`' || (text[j] == '$' && text.get(j + 1) == Some(&'(') && text.get(j + 2) != Some(&'('))) {
-                            return Err(Unwordable::CommandSubstitution);
+                    match arithmetic_scan(&text, i + 3) {
+                        Scanned::End(end) => {
+                            let inside = &text[i + 3..end];
+                            if (0..inside.len()).any(|j| inside[j] == '$' && inside.get(j + 1) == Some(&'\'')) {
+                                return Err(Unwordable::Syntax);
+                            }
+                            if nocmd && command_in_arithmetic(inside) {
+                                return Err(Unwordable::CommandSubstitution);
+                            }
+                            i = end;
+                            continue;
                         }
-                        i = end;
-                        continue;
+                        Scanned::Open if nocmd => return Err(Unwordable::Syntax),
+                        _ => {}
                     }
                 }
                 if nocmd {
@@ -359,10 +460,24 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
             }
             '(' if parens > 0 => parens += 1,
             ')' if parens > 0 => parens -= 1,
-            // Inside ${...} braces are the word's: they nest.
-            '{' if braces > 0 && parens == 0 => braces += 1,
-            '}' if braces > 0 && parens == 0 => braces -= 1,
-            '|' | '&' | ';' | '<' | '>' | '(' | ')' | '{' | '}' | '\n' if !double && parens == 0 => {
+            // Inside ${...} a parenthesis is the word's.
+            '(' | ')' if braces > 0 => {}
+            // Inside ${...} braces are the word's: they nest - but with
+            // nocmd only `${` does, as libc-test has it.
+            '{' if braces > 0 && parens == 0 && !nocmd => braces += 1,
+            '{' if braces > 0 && parens == 0 => {}
+            '}' if braces > 0 && parens == 0 => {
+                braces -= 1;
+                if double.is_some_and(|level| level > braces) {
+                    // A quote opened inside the braces just closed is
+                    // left open: the expansion refuses it.
+                    double = None;
+                }
+            }
+            '(' | ')' if double.is_none() && parens == 0 => {
+                return Err(if nocmd { Unwordable::BadCharacter } else { Unwordable::Syntax });
+            }
+            '|' | '&' | ';' | '<' | '>' | '{' | '}' | '\n' if double.is_none() && parens == 0 => {
                 return Err(Unwordable::BadCharacter);
             }
             _ => {}
@@ -372,6 +487,28 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
     Ok(())
 }
 
+/// Whether arithmetic's expression `inside` holds a command
+/// substitution: a `` ` ``, or a `$(` that is not `$((`, outside single
+/// quotes.
+fn command_in_arithmetic(inside: &[char]) -> bool {
+    let mut j = 0;
+    while j < inside.len() {
+        match inside[j] {
+            '\\' => j += 1,
+            '\'' => {
+                if let Some(after) = skip_quote(inside, j) {
+                    j = after - 1;
+                }
+            }
+            '`' => return true,
+            '$' if inside.get(j + 1) == Some(&'(') && inside.get(j + 2) != Some(&'(') => return true,
+            _ => {}
+        }
+        j += 1;
+    }
+    false
+}
+
 /// Why `fields_of_checked` gave no fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unexpanded {
@@ -379,6 +516,9 @@ pub enum Unexpanded {
     Refused(Refused),
     /// A variable used that is not set, with `nounset`.
     Unset(String),
+    /// The expansion failed: `${NAME?word}` on a variable not set, or
+    /// arithmetic that is not arithmetic (wordexp's WRDE_SYNTAX).
+    Failed,
 }
 
 impl Refused {
@@ -677,8 +817,67 @@ impl Lexer {
                 self.at += 1;
                 Ok(Part::Parameter { name: c.to_string(), op: Op::Value, quoted })
             }
+            // POSIX 2024's $'...': quoted, with C's backslash escapes.
+            // Inside double quotes it is a `$` and a `'`.
+            Some('\'') if !quoted => {
+                self.at += 1;
+                Ok(Part::Quoted(self.dollar_single_quoted()?))
+            }
             // A `$` before anything else is itself.
             _ => Ok(if quoted { Part::Quoted(String::from("$")) } else { Part::Plain(String::from("$")) }),
+        }
+    }
+
+    /// After `$'`: up to the closing `'`, its escapes made what they
+    /// stand for (\n, \t, \\, \', \xHH, \NNN in octal, \cX, ...).
+    fn dollar_single_quoted(&mut self) -> Result<String, Refused> {
+        let open = || Refused::Syntax(String::from("a $' with no ' after it"));
+        let mut text = String::new();
+        loop {
+            match self.next().ok_or_else(open)? {
+                '\'' => return Ok(text),
+                '\\' => {
+                    let c = self.next().ok_or_else(open)?;
+                    match c {
+                        'n' => text.push('\n'),
+                        't' => text.push('\t'),
+                        'r' => text.push('\r'),
+                        'a' => text.push('\u{7}'),
+                        'b' => text.push('\u{8}'),
+                        'e' | 'E' => text.push('\u{1b}'),
+                        'f' => text.push('\u{c}'),
+                        'v' => text.push('\u{b}'),
+                        '\\' | '\'' | '"' | '?' => text.push(c),
+                        'c' => {
+                            let x = self.next().ok_or_else(open)?;
+                            text.push(char::from((x as u8) & 0x1f));
+                        }
+                        'x' => {
+                            let mut value = 0u32;
+                            let mut digits = 0;
+                            while digits < 2 && self.peek().is_some_and(|d| d.is_ascii_hexdigit()) {
+                                value = value * 16 + self.next().and_then(|d| d.to_digit(16)).unwrap_or(0);
+                                digits += 1;
+                            }
+                            text.push(char::from_u32(value).unwrap_or('?'));
+                        }
+                        '0'..='7' => {
+                            let mut value = c.to_digit(8).unwrap_or(0);
+                            let mut digits = 1;
+                            while digits < 3 && self.peek().is_some_and(|d| ('0'..='7').contains(&d)) {
+                                value = value * 8 + self.next().and_then(|d| d.to_digit(8)).unwrap_or(0);
+                                digits += 1;
+                            }
+                            text.push(char::from_u32(value & 0xff).unwrap_or('?'));
+                        }
+                        other => {
+                            text.push('\\');
+                            text.push(other);
+                        }
+                    }
+                }
+                c => text.push(c),
+            }
         }
     }
 
@@ -797,20 +996,16 @@ impl Lexer {
 
     /// After `$((`: the expression, up to the `))` that closes it.
     fn arithmetic(&mut self) -> Result<String, Refused> {
-        let start = self.at;
-        let mut depth = 0;
-        loop {
-            match self.next() {
-                None => return Err(Refused::Syntax(String::from("a $(( with no )) after it"))),
-                Some('(') => depth += 1,
-                Some(')') if depth > 0 => depth -= 1,
-                Some(')') if self.peek() == Some(')') => {
-                    self.at += 1;
-                    return Ok(self.chars[start..self.at - 2].iter().collect());
-                }
-                Some(')') => return Err(Refused::Syntax(String::from("a $(( closed by one ) only"))),
-                Some(_) => {}
+        // Where it ends as wordexp's check finds it: a parenthesis in
+        // quotes or in a `${...}` is not one of its own (J108).
+        match arithmetic_scan(&self.chars, self.at) {
+            Scanned::End(end) => {
+                let expression = self.chars[self.at..end - 2].iter().collect();
+                self.at = end;
+                Ok(expression)
             }
+            Scanned::Command => Err(Refused::Syntax(String::from("a $(( closed by one ) only"))),
+            Scanned::Open => Err(Refused::Syntax(String::from("a $(( with no )) after it"))),
         }
     }
 
@@ -1682,6 +1877,10 @@ pub struct Shell<S: System> {
     unset_used: Option<String>,
     /// For wordexp: a variable not set is reported, not said.
     quiet_unset: bool,
+    /// For wordexp without WRDE_SHOWERR: no error is said at all.
+    quiet: bool,
+    /// `${NAME?word}` failed (wordexp's WRDE_SYNTAX, not WRDE_BADVAL).
+    error_said: bool,
     /// `set -x`: each command said on standard error before it runs.
     xtrace: bool,
     /// Set by `exit`, or by `set -e` stopping: the shell's status.
@@ -1703,11 +1902,145 @@ pub struct Shell<S: System> {
 const SPECIAL: [&str; 13] = ["cd", "exit", "export", "unset", "set", "shift", "read", "eval", "return", "break", "continue", ".", "exec"];
 /// The builtins that only say something: run here when alone or with
 /// redirections, and by another copy of the shell in a pipeline.
-const REGULAR: [&str; 7] = [":", "true", "false", "echo", "pwd", "test", "["];
+const REGULAR: [&str; 8] = [":", "true", "false", "echo", "printf", "pwd", "test", "["];
 
 /// Whether `name` is one of this shell's builtins.
 pub fn is_builtin(name: &str) -> bool {
     SPECIAL.contains(&name) || REGULAR.contains(&name)
+}
+
+/// The `printf` builtin's work: `format` with its escapes and
+/// conversions (%s %b %c %d %i %u %o %x %X %%, with flags, width and
+/// precision), used again while values are left, as POSIX has it. False
+/// if a number was not one.
+fn printf(format: &str, values: &[String]) -> (String, bool) {
+    let mut out = String::new();
+    let mut ok = true;
+    let mut next = 0;
+    let chars: Vec<char> = format.chars().collect();
+    loop {
+        let mut used = false;
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' => {
+                    i += 1;
+                    match chars.get(i) {
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some('r') => out.push('\r'),
+                        Some('\\') => out.push('\\'),
+                        Some('a') => out.push('\u{7}'),
+                        Some('b') => out.push('\u{8}'),
+                        Some('f') => out.push('\u{c}'),
+                        Some('v') => out.push('\u{b}'),
+                        Some(&c) if c.is_digit(8) => {
+                            let mut value = 0;
+                            let mut n = 0;
+                            while n < 3 && chars.get(i).is_some_and(|d| d.is_digit(8)) {
+                                value = value * 8 + chars[i].to_digit(8).unwrap_or(0);
+                                i += 1;
+                                n += 1;
+                            }
+                            i -= 1;
+                            out.push(char::from_u32(value).unwrap_or('?'));
+                        }
+                        Some(&c) => {
+                            out.push('\\');
+                            out.push(c);
+                        }
+                        None => out.push('\\'),
+                    }
+                    i += 1;
+                }
+                '%' if chars.get(i + 1) == Some(&'%') => {
+                    out.push('%');
+                    i += 2;
+                }
+                '%' => {
+                    let start = i;
+                    i += 1;
+                    while chars.get(i).is_some_and(|c| "-+ #0".contains(*c)) {
+                        i += 1;
+                    }
+                    while chars.get(i).is_some_and(char::is_ascii_digit) {
+                        i += 1;
+                    }
+                    if chars.get(i) == Some(&'.') {
+                        i += 1;
+                        while chars.get(i).is_some_and(char::is_ascii_digit) {
+                            i += 1;
+                        }
+                    }
+                    let Some(&conversion) = chars.get(i) else {
+                        out.extend(&chars[start..]);
+                        break;
+                    };
+                    i += 1;
+                    let spec: String = chars[start + 1..i - 1].iter().collect();
+                    let value = values.get(next).map_or("", String::as_str);
+                    if next < values.len() {
+                        next += 1;
+                    }
+                    used = true;
+                    let (left, zero, rest) = (spec.contains('-'), spec.starts_with('0') || spec.contains("+0") || spec.contains(" 0"), spec.trim_start_matches(['-', '+', ' ', '#', '0']));
+                    let (width, precision) = match rest.split_once('.') {
+                        Some((w, p)) => (w.parse::<usize>().unwrap_or(0), Some(p.parse::<usize>().unwrap_or(0))),
+                        None => (rest.parse::<usize>().unwrap_or(0), None),
+                    };
+                    let body = match conversion {
+                        's' => precision.map_or(String::from(value), |p| value.chars().take(p).collect()),
+                        'b' => printf(value, &[]).0,
+                        'c' => value.chars().next().map(String::from).unwrap_or_default(),
+                        'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
+                            let number = if value.is_empty() {
+                                Some(0)
+                            } else if let Some(c) = value.strip_prefix(['\'', '"']).and_then(|v| v.chars().next()) {
+                                Some(c as i64)
+                            } else {
+                                number(value)
+                            };
+                            let number = number.unwrap_or_else(|| {
+                                ok = false;
+                                0
+                            });
+                            match conversion {
+                                'o' => format!("{:o}", number),
+                                'x' => format!("{:x}", number),
+                                'X' => format!("{:X}", number),
+                                _ if spec.contains('+') && number >= 0 => format!("+{number}"),
+                                _ => number.to_string(),
+                            }
+                        }
+                        _ => {
+                            out.extend(&chars[start..i]);
+                            continue;
+                        }
+                    };
+                    let pad = width.saturating_sub(body.chars().count());
+                    if left {
+                        out.push_str(&body);
+                        out.extend(core::iter::repeat_n(' ', pad));
+                    } else if zero && conversion != 's' && conversion != 'c' {
+                        let (sign, digits) = body.strip_prefix(['-', '+']).map_or(("", body.as_str()), |d| (&body[..1], d));
+                        out.push_str(sign);
+                        out.extend(core::iter::repeat_n('0', pad));
+                        out.push_str(digits);
+                    } else {
+                        out.extend(core::iter::repeat_n(' ', pad));
+                        out.push_str(&body);
+                    }
+                }
+                c => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        if !used || next >= values.len() {
+            return (out, ok);
+        }
+    }
 }
 
 /// Splits on these, if IFS is not set.
@@ -1738,6 +2071,8 @@ impl<S: System> Shell<S> {
             nounset: false,
             unset_used: None,
             quiet_unset: false,
+            quiet: false,
+            error_said: false,
             xtrace: false,
             exited: None,
             control: None,
@@ -1783,7 +2118,9 @@ impl<S: System> Shell<S> {
     }
 
     fn complain(&mut self, text: &str) {
-        self.system.write(2, &format!("sh: {text}\n"));
+        if !self.quiet {
+            self.system.write(2, &format!("sh: {text}\n"));
+        }
     }
 
     /// Whether the commands that follow are not to run: the shell
@@ -2261,18 +2598,27 @@ impl<S: System> Shell<S> {
 
     /// As `fields_of`, and with `nounset` (wordexp's WRDE_UNDEF): a
     /// variable used that is not set fails it, naming the variable.
-    pub fn fields_of_checked(&mut self, script_words: &str, nounset: bool) -> Result<Vec<String>, Unexpanded> {
+    /// `fields_of` for wordexp: `nounset` its WRDE_UNDEF; `show_errors`
+    /// its WRDE_SHOWERR (else nothing is said on standard error).
+    pub fn fields_of_checked(&mut self, script_words: &str, nounset: bool, show_errors: bool) -> Result<Vec<String>, Unexpanded> {
         let before = self.nounset;
         self.nounset = nounset;
         self.quiet_unset = true;
+        self.quiet = !show_errors;
         self.unset_used = None;
+        self.error_said = false;
+        self.failed = false;
         let fields = self.fields_of(script_words);
         self.nounset = before;
         self.quiet_unset = false;
-        self.failed = false;
+        self.quiet = false;
+        let failed = core::mem::take(&mut self.failed);
+        let error_said = core::mem::take(&mut self.error_said);
         match (fields, self.unset_used.take()) {
             (Err(refused), _) => Err(Unexpanded::Refused(refused)),
+            (Ok(_), _) if error_said => Err(Unexpanded::Failed),
             (Ok(_), Some(name)) => Err(Unexpanded::Unset(name)),
+            (Ok(_), None) if failed => Err(Unexpanded::Failed),
             (Ok(fields), None) => Ok(fields),
         }
     }
@@ -2445,6 +2791,7 @@ impl<S: System> Shell<S> {
                                 }
                                 self.complain(&format!("{name}: {message}"));
                                 self.failed = true;
+                                self.error_said = true;
                                 if self.unset_used.is_none() {
                                     self.unset_used = Some(name.clone());
                                 }
@@ -2510,6 +2857,17 @@ impl<S: System> Shell<S> {
                 self.system.write(1, &line);
                 0
             }
+            "printf" => match arguments.split_first() {
+                Some((format, values)) => {
+                    let (text, ok) = printf(format, values);
+                    self.system.write(1, &text);
+                    i32::from(!ok)
+                }
+                None => {
+                    self.complain("printf: usage: printf FORMAT [ARGUMENT...]");
+                    2
+                }
+            },
             "pwd" => {
                 let cwd = self.system.cwd();
                 self.system.write(1, &format!("{cwd}\n"));
@@ -3228,13 +3586,50 @@ mod tests {
         for fine in ["a b", "'a|b' \"c;d\" e\\&f", "$(ls | wc) $((1+(2*3)))", "${HOME} ${X:-a b}", "~/x *.c", "`date`", "${X-{}", "${X-\"$\"{A}B}"] {
             assert_eq!(wordexp_check(fine, false), Ok(()), "{fine}");
         }
-        for bad in ["a|b", "a;b", "a&", "a>b", "<x", "(a)", "{ a; }", "a\nb", "a}"] {
+        for bad in ["a|b", "a;b", "a&", "a>b", "<x", "{ a; }", "a\nb", "a}"] {
             assert_eq!(wordexp_check(bad, false), Err(BadCharacter), "{bad}");
         }
+        // A parenthesis alone: libc-test's WRDE_SYNTAX, or with nocmd
+        // WRDE_BADCHAR (J108).
+        assert_eq!(wordexp_check("(a)", false), Err(Syntax));
+        assert_eq!(wordexp_check("(a)", true), Err(BadCharacter));
         assert_eq!(wordexp_check("$(ls)", true), Err(CommandSubstitution));
         assert_eq!(wordexp_check("`ls`", true), Err(CommandSubstitution));
         assert_eq!(wordexp_check("'$(ls)' \\`ls\\` $((1+2))", true), Ok(()), "quoted, escaped, or arithmetic");
         assert_eq!(wordexp_check("a\\", false), Err(Syntax));
+    }
+
+    #[test]
+    fn the_rest_of_libc_tests_wordexp() {
+        use Unwordable::*;
+        // J108: comments, $'...', parentheses and braces inside ${...},
+        // arithmetic with quotes and ${...} in it.
+        assert_eq!(wordexp_check("#!@$^%&*(_+=<<-0>[{`${", true), Ok(()), "a comment");
+        assert_eq!(wordexp_check("#'\necho x\\'", true), Err(BadCharacter), "a comment ends at its line");
+        assert_eq!(wordexp_check("$'\\''$(echo bad)\\'", true), Err(CommandSubstitution));
+        assert_eq!(wordexp_check("$'\\'$(echo bad)'\\'", true), Ok(()), "inside $'...'");
+        assert_eq!(wordexp_check("$'\\'", true), Err(Syntax), "open");
+        assert_eq!(wordexp_check("${X-$''}", true), Err(Syntax));
+        assert_eq!(wordexp_check("${X-\"$'$(cmd)'y\"}", true), Err(CommandSubstitution));
+        assert_eq!(wordexp_check("\"${X-$'$(cmd)'y}\"", true), Err(Syntax));
+        assert_eq!(wordexp_check("$((${X-$'$(cmd)'y}))", true), Err(Syntax));
+        assert_eq!(wordexp_check("${X-\"$\"(echo x)}", true), Ok(()));
+        assert_eq!(wordexp_check("${X-\"$\"{A}B}", true), Err(BadCharacter));
+        assert_eq!(wordexp_check("${X=2} $((${X-))}+1))", true), Ok(()));
+        assert_eq!(wordexp_check("${X=2} $((${X-')'}+1))", true), Ok(()));
+        assert_eq!(wordexp_check("${X=1} $((${X-'}))", true), Err(Syntax));
+        let mut shell = shell();
+        let mut all = |words: &str| shell.fields_of_checked(words, false, false);
+        assert_eq!(all("$'x' $'$' $'a\\tb'"), Ok(vec![String::from("x"), String::from("$"), String::from("a\tb")]));
+        assert_eq!(all("\"$'x'\""), Ok(vec![String::from("$'x'")]), "not inside double quotes");
+        assert_eq!(all("${X=2} $((${X-))}+1))"), Ok(vec![String::from("2"), String::from("3")]));
+        assert_eq!(all("$((X(+)1))"), Err(Unexpanded::Failed), "not arithmetic");
+        assert_eq!(all("$((\"1\"))"), Err(Unexpanded::Failed));
+        assert_eq!(all("${NO?no}"), Err(Unexpanded::Failed));
+        assert_eq!(shell.system.err, "", "nothing said without WRDE_SHOWERR");
+        // printf, built in.
+        let shell = run("printf 'a\\nb\\n'; printf '%s-%d|%5s|%-3d|%03d\\n' x 7 r 4 9; printf '%s\\n' one two");
+        assert_eq!(shell.system.out, "a\nb\nx-7|    r|4  |009\none\ntwo\n");
     }
 
     #[test]
@@ -3251,9 +3646,9 @@ mod tests {
         assert_eq!(one(&mut shell, "${X-'a  b'}"), vec![String::from("a  b")]);
         // ${NAME?word}: the value if set; if not, an error that names it.
         assert_eq!(one(&mut shell, "${CC?unset} ${CC:?}"), vec![String::from("tcc"), String::from("tcc")]);
-        assert_eq!(shell.fields_of_checked("${NO?not here}", false), Err(Unexpanded::Unset(String::from("NO"))));
+        assert_eq!(shell.fields_of_checked("${NO?not here}", false, true), Err(Unexpanded::Failed));
         assert!(shell.system.err.contains("NO: not here"), "{}", shell.system.err);
-        assert_eq!(shell.fields_of_checked("${NO:?}", false), Err(Unexpanded::Unset(String::from("NO"))));
+        assert_eq!(shell.fields_of_checked("${NO:?}", false, true), Err(Unexpanded::Failed));
         assert!(shell.system.err.contains("NO: parameter null or not set"));
         // In a script: the error ends it, before the command runs.
         let shell = run("echo before; echo ${NO?gone} never; echo after");
@@ -3276,12 +3671,12 @@ mod tests {
     #[test]
     fn fields_checked_for_unset_variables() {
         let mut shell = shell();
-        assert_eq!(shell.fields_of_checked("a $CC 'b c'", true), Ok(vec![String::from("a"), String::from("tcc"), String::from("b c")]));
-        assert_eq!(shell.fields_of_checked("x $NO y", false), Ok(vec![String::from("x"), String::from("y")]));
-        assert_eq!(shell.fields_of_checked("x $NO y", true), Err(Unexpanded::Unset(String::from("NO"))));
-        assert_eq!(shell.fields_of_checked("${#NO}", true), Err(Unexpanded::Unset(String::from("NO"))));
-        assert_eq!(shell.fields_of_checked("${NO-default} ${NO:+alt}", true), Ok(vec![String::from("default")]));
-        assert!(matches!(shell.fields_of_checked("'open", true), Err(Unexpanded::Refused(_))));
+        assert_eq!(shell.fields_of_checked("a $CC 'b c'", true, false), Ok(vec![String::from("a"), String::from("tcc"), String::from("b c")]));
+        assert_eq!(shell.fields_of_checked("x $NO y", false, false), Ok(vec![String::from("x"), String::from("y")]));
+        assert_eq!(shell.fields_of_checked("x $NO y", true, false), Err(Unexpanded::Unset(String::from("NO"))));
+        assert_eq!(shell.fields_of_checked("${#NO}", true, false), Err(Unexpanded::Unset(String::from("NO"))));
+        assert_eq!(shell.fields_of_checked("${NO-default} ${NO:+alt}", true, false), Ok(vec![String::from("default")]));
+        assert!(matches!(shell.fields_of_checked("'open", true, false), Err(Unexpanded::Refused(_))));
         // And the setting does not stay: the next expansion is plain.
         assert_eq!(shell.fields_of("$NO z").unwrap(), vec![String::from("z")]);
     }
