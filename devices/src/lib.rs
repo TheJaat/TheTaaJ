@@ -1,4 +1,4 @@
-//! The device manager's table (K76, journal entry NNN): which driver
+//! The device manager's table (K76, journal entry 260): which driver
 //! takes which device, how much DMA memory its device gets, and how many
 //! devices of a kind are driven.
 //!

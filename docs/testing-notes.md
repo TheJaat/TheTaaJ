@@ -6578,3 +6578,20 @@ rm -rf bootloader/build/stage2 && make boot64-test
 |---|---|
 | the build's output | `clang ... --target=i686-elf ...` for each of stage2's C files |
 | `build/boot64.log` | the BIOS boot as before |
+
+---
+
+## 260 · The device manager's table, USB hubs, and two of the fuzzer's finds
+
+[The entry](journal/260-devices-manager.md)
+
+```
+make usb64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/usb-64.pc` | `[usb] port N: a hub (0409:55aa, full speed), 8 ports` |
+| `build/usb-64.q35` | `[usb] port N.1: disk "QEMU QEMU HARDDISK" (46f4:0001, full speed), 24576 sectors (12 MiB) ready` |
+
+Automated: `make kernel64-test` (the `devices` and `usb` crates' tests), `make usb64-test`, `make test64`.

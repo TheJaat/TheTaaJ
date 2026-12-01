@@ -1,6 +1,6 @@
 # The device manager's table, USB hubs, and two of the fuzzer's finds
 
-*Journal entry #NNN · a step, MaK-WSL/devices: K76's table (its first part), K2 (USB hubs), K196 and K197 (found by `ci`'s fuzzing, entry 162). Written on MaK-WSL/sched's session in the devices tree, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #260 · a step, MaK-WSL/devices: K76's table (its first part), K2 (USB hubs), K196 and K197 (found by `ci`'s fuzzing, entry 162). Written on MaK-WSL/sched's session in the devices tree, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 

@@ -198,7 +198,7 @@ impl Driver {
 
     /// Says what an enumerated device is, and keeps it if it is driven.
     /// A hub is kept, and each device on its ports enumerated and
-    /// adopted in turn (K2, journal entry NNN).
+    /// adopted in turn (K2, journal entry 260).
     fn adopt(&mut self, attached: Attached) {
         let port = Place(attached.port, attached.route);
         let (vendor, product, speed) = (attached.vendor, attached.product, attached.speed.name());

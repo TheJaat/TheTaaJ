@@ -244,7 +244,7 @@ fn set_up_storage<B: Bus>(
     Storage::start(controller, slot, interface.number, (out_dci, out.0), (in_dci, inward.0))
 }
 
-/// A hub (K2, journal entry NNN): configured, the controller told it is
+/// A hub (K2, journal entry 260): configured, the controller told it is
 /// one, and every port powered. Returns its number of ports. What is on
 /// them is enumerated by `attach_below`, a port at a time.
 fn set_up_hub<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8) -> Result<u8, &'static str> {
