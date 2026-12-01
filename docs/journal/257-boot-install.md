@@ -1,6 +1,6 @@
 # The installer, and the kernel on the EFI system partition
 
-*Journal entry #NNN · a step, MaK-WSL/devices' K12 (the installer) and MaK-WSL/boot's K134 (where kernels live). The user's decision on 2026-11-30: "go with the EFI partition, build K134 and K12". Written on MaK-WSL/sched's session, branch `boot-install`, not merged. It replaces branch `devices-install` (whose only entry said K12 waited for K134).*
+*Journal entry #257 · a step, MaK-WSL/devices' K12 (the installer) and MaK-WSL/boot's K134 (where kernels live). The user's decision on 2026-11-30: "go with the EFI partition, build K134 and K12". Written on MaK-WSL/sched's session, branch `boot-install`, not merged. It replaces branch `devices-install` (whose only entry said K12 waited for K134).*
 
 ## Why
 

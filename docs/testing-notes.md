@@ -6538,3 +6538,14 @@ make uefi-menu64-test
 | `build/uefi-menu64/boot-2.log` | the menu's three lines, `booting Recovery`, and the kernel's `command line   recovery` |
 
 To try it by hand: put a `menu.cfg` in the ESP's `\kernel\` and `make run64-uefi`.
+
+---
+
+## 257 · The installer, and the kernel on the EFI system partition
+
+[The entry](journal/257-boot-install.md)
+
+`make install64-test` (part of test64) boots two machines in turn:
+1. QEMU's PC from the ISO, with the test disk (`/boot` on it) and an empty 64 MiB NVMe disk. `install`, then `install --erase-target`.
+2. The host reads that disk: `sgdisk -v` (if installed) finds the table whole; mtools reads the loader and kernel back byte for byte; tfstool reads TaajFS's files.
+3. A q35 with OVMF boots from the NVMe disk alone, with no CD. fs finds TaajFS in the second partition, files written by the installer are read, and a file written there is read back by the host.
