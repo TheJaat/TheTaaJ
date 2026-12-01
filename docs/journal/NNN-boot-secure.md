@@ -24,6 +24,12 @@ stage2 is 21,989 bytes from clang, against 20,261 from gcc.
 
 **1. A missing `memset`** (above, 2): found at the first link with clang, fixed before anything booted.
 
+**2. Stage 2's host tests did not link: `cannot find -lgcc`.**
+- *Evidence:* the night test of 2026-12-01 (this branch with main merged in), twice, the full run and `make test64-again`: `FAIL: stage 2's host tests`, with `x86_64-linux-gnu-ld.bfd: cannot find -lgcc` in `build/stage2-test.log`.
+- *Cause:* `bootloader/tests/Makefile` links the tests with `$(CC) -m32 ... -lgcc`. With `i686-elf-gcc`, that is its own 32-bit libgcc. With clang, now the default, it is the host's linker looking for the host's 32-bit libgcc, which only gcc-multilib installs: MaK-WSL's Ubuntu 26.04 has none. My checks above built stage 2 and booted it, but never ran `stage2-test`.
+- *Fix:* with clang, the tests link with clang's own runtime for i386 (`clang -m32 --rtlib=compiler-rt -print-libgcc-file-name`: `libclang_rt.builtins` from the LLVM 18.1.3 in use); with `BOOT_CC=gcc`, `-lgcc` as before (`bootloader/tests/Makefile`, with a comment saying why).
+- *Proof:* `make stage2-test` in the night test's tree, under the test lock: `stage2 host tests: 181 checks, 0 failed`; then this branch's night test.
+
 ## How I checked it
 
 On MaK-WSL, under the test lock, on 2026-11-30 (in TheTaaJ-night's built tree, `bootloader/build/stage2` deleted first; KVM):
