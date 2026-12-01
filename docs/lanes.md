@@ -56,14 +56,14 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `taajfs` J79 a shared page cache | K88 a generic pager, J58 sealed objects | `memory` |
 | `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
 | `files` J63-J67, `services` K105, `crypto` J99 | J62 a namespace per process | `files` |
-| `taajfs` J76/J77 (owners, links) | the file protocol's new operations (J61) | `files` |
+| ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
 | `arch` K161/K162 (page size, page-table shape) | `memory`'s K90/K91 merged (both change `paging.rs`) | `memory` |
 | `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | ~~`network` K156 NTP~~ | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`); K156 itself done (`net-4`) |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
-| `files` K108 users | J62 (its own), J76 owners | `taajfs` |
+| `files` K108 users | J62 (its own), ~~J76 owners~~ | `taajfs` - J76 done (`taajfs-8`) |
 | ~~`ci` K141 `top`~~ | ~~K21 CPU time per process~~ | `sched` - done (entry 114); K141 done (entry 167) |
 | `desktop` K45 job control, `libc` J84/J85 | ~~K?-line-discipline (K44's rest: entry 176 did the terminal's own channel)~~ | `desktop` - done (entry 203): abi::display::MODE and READ for J85's `tcsetattr` |
 | **Every lane that adds kernel tests** | ~~J51 test programs out of the kernel image, or K130 a kernel of any size~~ - K130 (entry 146) ended the 3 MiB wall: the BIOS loader takes a kernel up to 1 GiB | `boot` - done; J51 is `ci`'s to order |
@@ -245,16 +245,12 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| J74 | 1 | Version 8: checksums |
-| J75 | 1 | Version 8: 64-bit sizes and block numbers |
-| J76 | 2 | Version 7: owners, permissions, times (the protocol after `files`' J61) |
-| J77 | 2 | Version 7: symbolic and hard links |
-| E1 | 2 | `fsck` for version 7 |
+| J109 | 3 | Hard links: an inode table (version 9) |
 | K184 | 3 | Per-file encryption (after `crypto`'s K176/K177) |
 | J78 | 3 | Several requests at a time (after J71, `devices`' K10, `ipc`'s K73) |
 | J79 | 3 | A shared page cache (after `memory`'s K88 and J58) |
 
-Version 7 is one format change: J72-J77 are one or two branches (the fewer-bigger-steps rule), with one version number and one upgrade path from version 6.
+Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109) are version 9.
 
 ### `libc` - TheJat-VM/libc · Era 20, and the libc items of Era 9's list
 

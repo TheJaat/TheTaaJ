@@ -110,6 +110,9 @@ It reports each problem with its path and goes on past damage.
 - **Opening a symbolic link opened the link.** The file service's OPEN looked up the path, found a symlink, and opened it as a file, so reads on the handle answered Link and libc said ELOOP. Opening or watching a link now answers Link, and the client follows it.
 - **The tests that read the disk image** (`make`, `pipe`, `kill`, `boot`) failed: tfstool's dump read raw blocks in the old layouts only. It now reads all of them through fsck's walker.
 - **clib expected `utimensat` with a time to refuse.** It now sets the time, and the check was turned round.
+- **fsbench: "the file service stopped before answering"** on a big READ_INTO. The kernel said OutOfMemory when the file service mapped the 8 MiB the client sent. It came from memory-4's K93: a 2 MiB-aligned mapping is made of big pages, but an earlier mapping of 4 KiB pages in the same window leaves its emptied page table behind, and a big page there failed AlreadyMapped. Version 8 only moved the file service's mappings to where this happens. A big page is now used only where the window is empty; elsewhere the 4 KiB pages go into the table that's there. Freeing that table instead could leave stale paging-structure caches pointing at a reused frame.
+- **ground: "a stack overflow is caught on the signal stack" failed**, from ipc-3 (K63) on, not from this branch. A handler's first `write` built libc's descriptor table on the signal stack. That nests three calls with a message's room each, and a message is 16 KiB since K63, so building it took more than the 16 KiB signal stack. libc now builds the table when a handler is set, and SIGSTKSZ is 64 KiB so a handler can do I/O. Both fixes were made on `ipc-3` and merged up through every branch above it.
+- **`times-test.sh` looked for the time at the end of the dump's line.** At version 8 the mode and owner come after it.
 
 ## How I checked it
 
@@ -128,7 +131,9 @@ It reports each problem with its path and goes on past damage.
     - a path through a link, or ending in one, answered with the link;
     - opening a link.
 - **Boot tests by hand:**
-  - TESTS
+  - all passed: `times64-test` and `aarch64-times-test` (73 checks; the host reads TheTaaJ's writes and writes the newest file), `make64-test`, `aarch64-make-test`, `pipe64-test`, `kill64-test`, `boot64-test` (each dumps the disk clean at version 8 afterwards), `fsbench64-test` (both machines), `ground64-test`, `tcc64-test` (clib's 206 checks), `aarch64-test`, `install64-test`, `watch64-test`, `conformance64-test`, `aarch64-conformance-test`, `basics64-test`, `stick64-test`, `cxx64-test`, `http64-test`, `tcp64-test`, `languages64-test`, `ab64-test`, `crash64-test`, `power64-test`;
+  - ipc-3, with its fix: `ground64-test`, `aarch64-ground-test`, `conformance64-test`, `aarch64-test`, `pipes64-test`.
+- The full `make test64` is for the night.
 - **times.c** gained 30 checks (73 in all):
   - modes, owners and times kept, and forgotten on /tmp;
   - links followed by libc: relative, absolute, through a directory;
@@ -154,11 +159,12 @@ Symbolic links came down to the same question as K56's namespaces: whose view of
 
 ## Testing note
 
-Start: `make run64`
+Start: `make run64`. There's no `ln` program yet, so links are made by programs (libc's `symlink`), as times.c does.
 
 | Type | You should see |
 |---|---|
-| `echo hi > /a` then `ln -s /a /b`, then `cat /b` | `hi` |
-| `ls -l /` | `b -> /a`, and modes and owners |
+| `ls -l /` | the names, sizes and times as before (the disk was raised to version 8 at mount) |
 
-Automated: `make times64-test`, `make fsbench64-test`, `make test64`. On the host: `tfstool fsck build/disk64.img`.
+On the host, after a run: `tools/tfstool-rs/target/release/tfstool fsck build/taaj-disk.img` should say the volume is clean (exit 0); `tfstool dump` shows `format version 8` and each file's mode and owner.
+
+Automated: `make times64-test` (links, modes, owners and times, 73 checks), `make fsbench64-test`, `make test64`.
