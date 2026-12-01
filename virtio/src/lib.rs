@@ -991,9 +991,13 @@ mod tests {
     #[test]
     fn a_network_card_is_asked_for_its_address_and_its_link_and_nothing_more() {
         // QEMU offers a long list (checksums, merged buffers, a control
-        // queue...): only two of them are taken.
+        // queue...): the address, the link and the offloads (K58) are
+        // taken, nothing else.
         let offered = 0x79bf_ffe7;
-        assert_eq!(net::accepted(offered), net::FEATURE_MAC | net::FEATURE_STATUS);
+        let offloads = net::FEATURE_CSUM | net::FEATURE_GUEST_CSUM | net::FEATURE_HOST_TSO4;
+        assert_eq!(net::accepted(offered), net::FEATURE_MAC | net::FEATURE_STATUS | offloads);
+        // Cutting segments without finishing checksums is not allowed.
+        assert_eq!(net::accepted(net::FEATURE_MAC | net::FEATURE_HOST_TSO4), net::FEATURE_MAC);
         assert_eq!(net::accepted(net::FEATURE_MAC), net::FEATURE_MAC);
         assert_eq!(net::accepted(0), 0);
         // The link: what the status says, if the card says at all.
