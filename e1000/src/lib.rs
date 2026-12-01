@@ -532,7 +532,11 @@ impl<B: Bus> Card<B> {
     /// has no room.
     pub fn send_offloaded(&mut self, frame: &[u8], offload: Offload) -> bool {
         let segmenting = offload.segment != 0;
-        let length = frame.len().max(WIRE_MIN);
+        // Not padded here: the card pads a short frame (TCTL.PSP), after
+        // the checksum. Padded before it, QEMU's 82574L takes the
+        // padding for TCP data - its sum then counts 2 bytes too many
+        // (a SYN of 58 bytes, K58).
+        let length = frame.len();
         let buffers = length.div_ceil(BUFFER);
         let start = offload.checksum_start;
         let tcp = offload.checksum_offset == 16;

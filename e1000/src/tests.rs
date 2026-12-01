@@ -168,7 +168,14 @@ impl State {
                 self.wire.push(frame);
                 continue;
             }
-            let frames = self.offloaded(frame);
+            // The card pads a short frame after the sums (TCTL.PSP).
+            let pad = self.register(reg::TCTL) & reg::TCTL_PSP != 0;
+            let frames = self.offloaded(frame).into_iter().map(|mut f| {
+                if pad && f.len() < WIRE_MIN {
+                    f.resize(WIRE_MIN, 0);
+                }
+                f
+            });
             self.wire.extend(frames);
         }
         self.registers.insert(reg::TDH, head as u32);
@@ -194,7 +201,7 @@ impl State {
         };
         if !self.segmenting {
             assert!(self.options & desc::POPTS_TXSM != 0, "an extended frame with no sum to finish");
-            assert!((WIRE_MIN..=1514).contains(&frame.len()), "a frame of {} bytes on the wire", frame.len());
+            assert!((14..=1514).contains(&frame.len()), "a frame of {} bytes on the wire", frame.len());
             let mut frame = frame;
             finish(&mut frame);
             return std::vec![frame];
@@ -591,6 +598,22 @@ fn the_card_finishes_a_checksum() {
     drop(s);
     // A segment to cut up, before the driver said there may be: refused.
     assert!(!card.send_offloaded(&frame, Offload { checksum_start: 34, checksum_offset: 16, segment: 1460 }));
+}
+
+#[test]
+fn a_short_frame_is_padded_by_the_card_after_its_sum() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    // A SYN with its MSS option: 24 bytes of TCP, a frame of 58.
+    let mut tcp = std::vec![0xC0, 0x00, 0, 80, 0, 0, 0x10, 0, 0, 0, 0, 0, 0x60, 0x02, 0x20, 0, 0, 0, 0, 0, 2, 4, 0x05, 0xB4];
+    tcp[16..18].copy_from_slice(&pseudo(6, 24));
+    let frame = ip_frame(6, &tcp);
+    assert_eq!(frame.len(), 58);
+    assert!(card.send_offloaded(&frame, Offload { checksum_start: 34, checksum_offset: 16, segment: 0 }));
+    sim.0.borrow_mut().transmit();
+    let s = sim.0.borrow();
+    assert_eq!(s.wire[0].len(), WIRE_MIN);
+    assert_eq!(sums_right(&s.wire[0]), Some(true));
 }
 
 #[test]
