@@ -78,6 +78,8 @@ fn reason(error: NetError) -> c_int {
         NetError::Refused(status::UNREACHABLE) => EHOSTUNREACH,
         NetError::Refused(status::NO_ROUTE) => ENETUNREACH,
         NetError::Refused(status::IN_USE) => EADDRINUSE,
+        // A port below 1024 without "net.admin" (K56): as on Unix.
+        NetError::Refused(status::NOT_ALLOWED) => EACCES,
         NetError::Refused(status::NO_ROOM) => ENOBUFS,
         NetError::Refused(_) => EIO,
         NetError::Unreachable(Error::TimedOut) => ETIMEDOUT,

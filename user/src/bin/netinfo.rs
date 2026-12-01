@@ -58,5 +58,6 @@ fn main() -> i64 {
         counted[protocol::PIECES_DROPPED],
         counted[protocol::ICMP_ERRORS]
     );
+    println!("filtered {} packets dropped by the filter's rules", counted[protocol::FILTERED]);
     0
 }

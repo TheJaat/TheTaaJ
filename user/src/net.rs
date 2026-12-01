@@ -61,7 +61,8 @@ pub struct Net {
     requests: Handle,
 }
 
-const REPLY_MAX: usize = 1 + Info::SIZE;
+const REPLY_MAX: usize = 1 + if Info::SIZE > FILTER_MAX { Info::SIZE } else { FILTER_MAX };
+const FILTER_MAX: usize = net::FILTER_RULES_MAX * net::FilterRule::SIZE;
 
 impl Net {
     pub fn new(requests: Handle) -> Net {
@@ -106,6 +107,29 @@ impl Net {
         let mut reply = [0u8; REPLY_MAX];
         let length = self.call(&[net::INFO], None, 0, &mut reply)?;
         Info::from_bytes(&reply[1..1 + length]).ok_or(NetError::Refused(net::BAD_REQUEST))
+    }
+
+    /// The packet filter's rules (K56).
+    pub fn filter(&self) -> Result<alloc::vec::Vec<net::FilterRule>, NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let length = self.call(&[net::FILTER_GET], None, 0, &mut reply)?;
+        reply[1..1 + length].chunks(net::FilterRule::SIZE).map(|bytes| net::FilterRule::from_bytes(bytes).ok_or(NetError::Refused(net::BAD_REQUEST))).collect()
+    }
+
+    /// The packet filter's rules from now on (K56): only for a program
+    /// given "net.admin" (NOT_ALLOWED otherwise), FILTER_RULES_MAX at
+    /// most (NO_ROOM).
+    pub fn set_filter(&self, rules: &[net::FilterRule]) -> Result<(), NetError> {
+        if rules.len() > net::FILTER_RULES_MAX {
+            return Err(NetError::Refused(net::NO_ROOM));
+        }
+        let mut request = [0u8; 1 + FILTER_MAX];
+        request[0] = net::FILTER_SET;
+        for (n, rule) in rules.iter().enumerate() {
+            request[1 + n * net::FilterRule::SIZE..][..net::FilterRule::SIZE].copy_from_slice(&rule.to_bytes());
+        }
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&request[..1 + rules.len() * net::FilterRule::SIZE], None, 0, &mut reply).map(|_| ())
     }
 
     /// Asks `to` to answer, with `length` bytes of data sent and

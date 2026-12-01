@@ -51,7 +51,7 @@ extern crate alloc;
 
 use abi::net::{self as protocol, Info, Ping};
 use net::dhcp;
-use net::stack::{Config, Received, Sent, Stack, Wire, TCP_CONNECTIONS};
+use net::stack::{Config, Received, Rule, Sent, Stack, Wire, TCP_CONNECTIONS};
 use net::tcp::{Failure, State};
 use net::wire::ethernet;
 use net::Ipv4;
@@ -130,6 +130,8 @@ enum Watched {
 // of slot in its own range.
 const KEY_FRAMES: u64 = 0;
 const KEY_REQUESTS: u64 = 1;
+/// "net.admin"'s requests (K56): the same, and more allowed.
+const KEY_ADMIN: u64 = 2;
 const KEY_SOCKET: u64 = 1 << 16;
 const KEY_LISTENER: u64 = 2 << 16;
 const KEY_STREAM: u64 = 3 << 16;
@@ -291,6 +293,7 @@ impl Service {
         counters[protocol::REASSEMBLED] = counted.reassembled;
         counters[protocol::PIECES_DROPPED] = counted.pieces_dropped;
         counters[protocol::ICMP_ERRORS] = counted.icmp_errors;
+        counters[protocol::FILTERED] = counted.filtered;
         Info { mac: config.mac, address: config.address.0, prefix: config.prefix, gateway: config.gateway.0, counters, dns: self.dns.0 }
     }
 
@@ -509,11 +512,14 @@ impl Service {
         }
     }
 
-    fn listen(&mut self, asked: u16, reply: Handle, channel: Handle) {
+    fn listen(&mut self, asked: u16, reply: Handle, channel: Handle, admin: bool) {
         let refuse = |status: u8| {
             let _ = taaj::close(channel);
             answer(reply, &[status]);
         };
+        if !may_use(asked, admin) {
+            return refuse(protocol::NOT_ALLOWED);
+        }
         let Some(slot) = self.listeners.iter().position(|listener| listener.is_none()) else {
             return refuse(protocol::NO_ROOM);
         };
@@ -718,12 +724,15 @@ impl Service {
         wanted.extend(sockets.chain(listeners).chain(streams).map(|(handle, what)| (what.key(), handle)));
     }
 
-    fn bind(&mut self, asked: u16, reply: Handle, channel: Handle) {
+    fn bind(&mut self, asked: u16, reply: Handle, channel: Handle, admin: bool) {
         let taken = |sockets: &[Option<Socket>; SOCKETS], port: u16| sockets.iter().flatten().any(|socket| socket.port == port);
         let refuse = |status: u8| {
             let _ = taaj::close(channel);
             answer(reply, &[status]);
         };
+        if !may_use(asked, admin) {
+            return refuse(protocol::NOT_ALLOWED);
+        }
         let Some(slot) = self.sockets.iter().position(|socket| socket.is_none()) else {
             return refuse(protocol::NO_ROOM);
         };
@@ -747,9 +756,35 @@ impl Service {
         answer(reply, &[protocol::OK, low, high]);
     }
 
-    /// One message on the request channel.
-    fn request(&mut self, request: &[u8], handles: &[Handle], card: &mut Nic, now: u64) {
+    /// One message on a request channel: "net"'s, or "net.admin"'s
+    /// (`admin`, K56).
+    fn request(&mut self, request: &[u8], handles: &[Handle], card: &mut Nic, now: u64, admin: bool) {
         match (request, handles) {
+            ([protocol::FILTER_GET], &[reply]) => {
+                let mut message = [0u8; 1 + protocol::FILTER_RULES_MAX * protocol::FilterRule::SIZE];
+                let rules = self.stack.filter();
+                for (n, rule) in rules.iter().enumerate() {
+                    let rule = protocol::FilterRule { address: rule.from.0, prefix: rule.prefix, protocol: rule.protocol, port: rule.port };
+                    message[1 + n * protocol::FilterRule::SIZE..][..protocol::FilterRule::SIZE].copy_from_slice(&rule.to_bytes());
+                }
+                answer(reply, &message[..1 + rules.len() * protocol::FilterRule::SIZE]);
+            }
+            ([protocol::FILTER_SET, rules @ ..], &[reply]) => {
+                let decoded: Option<alloc::vec::Vec<Rule>> = rules
+                    .chunks(protocol::FilterRule::SIZE)
+                    .map(|bytes| protocol::FilterRule::from_bytes(bytes).map(|rule| Rule { from: Ipv4(rule.address), prefix: rule.prefix, protocol: rule.protocol, port: rule.port }))
+                    .collect();
+                let status = match decoded {
+                    _ if !admin => protocol::NOT_ALLOWED,
+                    None => protocol::BAD_REQUEST,
+                    Some(rules) if self.stack.set_filter(&rules) => {
+                        println!("[net] the filter has {} rules now", rules.len());
+                        protocol::OK
+                    }
+                    Some(_) => protocol::NO_ROOM,
+                };
+                answer(reply, &[status]);
+            }
             ([protocol::INFO], &[reply]) => {
                 let mut message = [0u8; 1 + Info::SIZE];
                 message[0] = protocol::OK;
@@ -760,8 +795,8 @@ impl Service {
                 Some(ping) => self.ping(ping, reply, card, now),
                 None => answer(reply, &[protocol::BAD_REQUEST]),
             },
-            (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel),
-            (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel),
+            (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin),
+            (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, admin),
             ([protocol::TCP_CONNECT, ..], &[reply, channel]) => match protocol::connect_decode(request) {
                 Some((to, port)) => self.connect(Ipv4(to), port, reply, channel, card, now),
                 None => {
@@ -806,6 +841,13 @@ impl Service {
     }
 }
 
+/// Whether a program may bind or listen on port `asked` (K56): any
+/// port above the first 1024 (0 is "any free one", which is), and
+/// those only with "net.admin".
+fn may_use(asked: u16, admin: bool) -> bool {
+    admin || asked == 0 || asked >= protocol::PORTS_FOR_ALL
+}
+
 /// Asks the card's driver for this service's frames, for as long as it
 /// takes: a driver being replaced answers when the new one runs.
 fn listen(card: &Nic) -> Frames {
@@ -822,6 +864,8 @@ fn main() -> i64 {
         println!("[net] started without its channels");
         return 1;
     };
+    // "net.admin"'s requests (K56), if init gave them.
+    let mut admin_requests = taaj::startup_handle(2);
     let Ok(driver) = Services::new(registry).lookup("nic") else {
         println!("[net] no network card's driver to be found");
         return 2;
@@ -928,6 +972,9 @@ fn main() -> i64 {
         wanted.clear();
         wanted.push((KEY_FRAMES, frames.channel()));
         wanted.push((KEY_REQUESTS, requests));
+        if let Some(admin) = admin_requests {
+            wanted.push((KEY_ADMIN, admin));
+        }
         service.watched(&mut wanted);
         bindings.update(&wanted);
         let mut keys = [0u64; 1];
@@ -967,8 +1014,21 @@ fn main() -> i64 {
             KEY_REQUESTS => {
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
                 match taaj::receive(requests, &mut message, &mut handles) {
-                    Ok((length, handed)) => service.request(&message[..length], &handles[..handed], &mut card, now),
+                    Ok((length, handed)) => service.request(&message[..length], &handles[..handed], &mut card, now, false),
                     Err(Error::PeerClosed) => return 0, // no clients left, and none can come
+                    Err(error) => {
+                        println!("[net] cannot receive: {error:?}");
+                        return 4;
+                    }
+                }
+            }
+            KEY_ADMIN => {
+                let Some(admin) = admin_requests else { continue };
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                match taaj::receive(admin, &mut message, &mut handles) {
+                    Ok((length, handed)) => service.request(&message[..length], &handles[..handed], &mut card, now, true),
+                    // Nobody can send on it any more: not waited on.
+                    Err(Error::PeerClosed) => admin_requests = None,
                     Err(error) => {
                         println!("[net] cannot receive: {error:?}");
                         return 4;

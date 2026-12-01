@@ -74,6 +74,33 @@ const NEIGHBOURS: usize = 16;
 /// the pieces of a datagram of UDP_PAYLOAD_MAX (K34), and some.
 const HELD: usize = 16;
 
+/// A rule of the packet filter (K56): packets from `from`/`prefix`
+/// (prefix 0: from anywhere), of `protocol` (0: any), to `port` on
+/// this machine (0: any; a rule with a port never matches ICMP) are
+/// dropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rule {
+    pub from: Ipv4,
+    pub prefix: u8,
+    pub protocol: u8,
+    pub port: u16,
+}
+
+/// How many rules the filter has room for.
+pub const RULES_MAX: usize = 16;
+
+impl Rule {
+    /// Whether a packet from `source`, of `protocol`, whose payload is
+    /// `payload`, is this rule's.
+    fn matches(&self, source: Ipv4, protocol: u8, payload: &[u8]) -> bool {
+        let from = self.prefix == 0 || self.from.same_network(source, self.prefix.min(32));
+        let of = self.protocol == 0 || self.protocol == protocol;
+        let to = self.port == 0
+            || (matches!(protocol, ipv4::PROTOCOL_TCP | ipv4::PROTOCOL_UDP) && payload.len() >= 4 && u16::from_be_bytes([payload[2], payload[3]]) == self.port);
+        from && of && to
+    }
+}
+
 /// Who this machine is on its network.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Config {
@@ -131,6 +158,8 @@ pub enum Why {
     Fragment,
     /// A protocol, or a kind of message, nothing here speaks.
     Unsupported,
+    /// A rule of the packet filter says so (K56).
+    Filtered,
 }
 
 /// What became of something to send.
@@ -177,6 +206,8 @@ pub struct Counters {
     pub pieces_dropped: u64,
     /// ICMP errors about what was sent from here, believed (K34).
     pub icmp_errors: u64,
+    /// Packets the filter dropped (K56).
+    pub filtered: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -282,6 +313,8 @@ pub struct Stack {
     secret: [u8; SECRET],
     /// Packets being put together from their pieces (K34).
     wholes: Vec<Option<Whole>>,
+    /// The packet filter's rules (K56).
+    rules: Vec<Rule>,
 }
 
 impl Stack {
@@ -298,6 +331,7 @@ impl Stack {
             listening: [0; TCP_LISTENERS],
             secret: [0; SECRET],
             wholes: (0..WHOLES).map(|_| None).collect(),
+            rules: Vec::new(),
         }
     }
 
@@ -306,6 +340,22 @@ impl Stack {
     /// from it.
     pub fn seed(&mut self, secret: [u8; SECRET]) {
         self.secret = secret;
+    }
+
+    /// The packet filter's rules from now on, in place of the old
+    /// (K56). False, and nothing changed, if there are more than
+    /// RULES_MAX.
+    pub fn set_filter(&mut self, rules: &[Rule]) -> bool {
+        if rules.len() > RULES_MAX {
+            return false;
+        }
+        self.rules = rules.to_vec();
+        true
+    }
+
+    /// The packet filter's rules.
+    pub fn filter(&self) -> &[Rule] {
+        &self.rules
     }
 
     /// A new address, network and router (K30: what DHCP gave).
@@ -463,6 +513,7 @@ impl Stack {
             Received::Dropped(Why::NotForUs) => self.counters.not_for_us += 1,
             Received::Dropped(Why::Fragment) => self.counters.pieces_dropped += 1,
             Received::Dropped(Why::Unsupported) => self.counters.unsupported += 1,
+            Received::Dropped(Why::Filtered) => self.counters.filtered += 1,
             _ => {}
         }
         received
@@ -517,6 +568,11 @@ impl Stack {
         }
         if header.fragment {
             return self.piece(&header, payload, &packet[..header.header_length], now);
+        }
+        // The filter (K56): on whole packets only - a piece has no
+        // ports but the first, and comes back whole when put together.
+        if self.rules.iter().any(|rule| rule.matches(header.source, header.protocol, payload)) {
+            return Received::Dropped(Why::Filtered);
         }
         let packet = &packet[..header.header_length + payload.len()];
         match header.protocol {
@@ -1770,6 +1826,46 @@ mod tests {
         }
         assert_eq!(whole, Some(data));
         assert_eq!(stack.counters().reassembled, 1);
+    }
+
+    #[test]
+    fn the_filter_drops_what_its_rules_say() {
+        let (mut stack, mut wire) = (stack(), Sink::default());
+        let to_port = |port: u16| ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_UDP, &datagram(PEER, OURS, 1000, port, b"x"));
+        let ping = ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_ICMP, &echo(icmp::ECHO_REQUEST, 1, 1, b"hm"));
+        let from_far = ip_frame(GATEWAY_MAC, FAR, OURS, ipv4::PROTOCOL_UDP, &datagram(FAR, OURS, 1000, 53, b"x"));
+        assert!(matches!(stack.receive(&to_port(53), 0, &mut wire), Received::Udp { .. }));
+
+        let rules = [
+            // UDP to port 53, from anyone.
+            Rule { from: Ipv4::NONE, prefix: 0, protocol: ipv4::PROTOCOL_UDP, port: 53 },
+            // Everything from 10.0.2.0/24 that is ICMP.
+            Rule { from: Ipv4([10, 0, 2, 0]), prefix: 24, protocol: ipv4::PROTOCOL_ICMP, port: 0 },
+        ];
+        assert!(stack.set_filter(&rules));
+        assert_eq!(stack.filter(), &rules);
+        assert_eq!(stack.receive(&to_port(53), 0, &mut wire), Received::Dropped(Why::Filtered));
+        assert!(matches!(stack.receive(&to_port(54), 0, &mut wire), Received::Udp { .. }));
+        assert_eq!(stack.receive(&from_far, 0, &mut wire), Received::Dropped(Why::Filtered));
+        wire.0.clear();
+        assert_eq!(stack.receive(&ping, 0, &mut wire), Received::Dropped(Why::Filtered));
+        assert!(wire.0.is_empty(), "a filtered ping is not answered");
+        assert_eq!(stack.counters().filtered, 3);
+
+        // A rule with a port never matches ICMP; one from another
+        // network not this one's.
+        assert!(stack.set_filter(&[
+            Rule { from: Ipv4::NONE, prefix: 0, protocol: 0, port: 7 },
+            Rule { from: Ipv4([192, 168, 0, 0]), prefix: 16, protocol: 0, port: 0 },
+        ]));
+        assert_eq!(stack.receive(&ping, 0, &mut wire), Received::Handled);
+        assert!(matches!(stack.receive(&to_port(53), 0, &mut wire), Received::Udp { .. }));
+        assert_eq!(stack.receive(&to_port(7), 0, &mut wire), Received::Dropped(Why::Filtered));
+        // Too many: nothing changed.
+        assert!(!stack.set_filter(&[rules[0]; RULES_MAX + 1]));
+        assert_eq!(stack.filter().len(), 2);
+        assert!(stack.set_filter(&[]));
+        assert!(matches!(stack.receive(&to_port(7), 0, &mut wire), Received::Udp { .. }));
     }
 
     /// An ICMP error from `from` about `packet`, a frame this stack sent.
