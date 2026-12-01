@@ -87,6 +87,8 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 - **Fix:** a `// SAFETY:` comment at each of the seven blocks.
 - **Proof:** clippy with `unsafe-check`'s lints on `--bin audio`, clean; then this branch's night test.
 
+**Not this branch's: K?-blk-stall, measured on a quiet machine.** The second night test of 2026-12-01 failed `aarch64-bigmem-test` on this branch twice (the full run and `make test64-again`): `[init] blk has not answered for 2 s - stopping it` while the test starts its 60 threads - the open K?-blk-stall (entries 171, 172, 174, 202, 235). Run alone, under the test lock, three times each on the same tree: this branch failed 1 of 3 (2 stalls), and main as it was (entry 264) failed 1 of 3 too (2 stalls). So it is main's, about one run in three even without load, not only under it as earlier entries thought; this branch touches nothing of `blk` or AArch64's start.
+
 ## How I checked it
 
 On MaK-WSL, under the test lock, on 2026-11-30 (in TheTaaJ-night's built tree; KVM):
