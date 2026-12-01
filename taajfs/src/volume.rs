@@ -34,7 +34,7 @@
 //! it knows their checks as it is written (`written`), and a block never
 //! changes while anything points to it, so a check once written stays
 //! true. A pointer of an older layout carries none (0), and its block is
-//! read unchecked until a change writes its parent again.
+//! read unchecked until a change writes it again.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -408,7 +408,7 @@ pub struct Volume<D: BlockDevice> {
     /// 8): a parent written now names its new children with their checks
     /// from here, not by reading them back. A child it shares with the
     /// tree before has its check in the parent it was read from; one of
-    /// an older layout has none anywhere, and is read and summed
+    /// an older layout has none anywhere, and stays unchecked
     /// (`check_of`). Only ever a shortcut: each entry is what the block
     /// holds, since a block is summed as it is written.
     written: BTreeMap<u32, u32>,
@@ -543,16 +543,20 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The CRC32 of block `number`, for a pointer to it written now:
     /// from `written` if it was written since the last commit, else the
-    /// check its parent carried (`known`), else - a block of an older
-    /// layout, under a parent with no checks - read and summed.
-    fn check_of(&mut self, number: u32, known: u32) -> Result<u32> {
-        if let Some(&check) = self.written.get(&number) {
-            return Ok(check);
-        }
-        if known != 0 || number == 0 {
-            return Ok(known);
-        }
-        Ok(block_check(&self.read(number)?))
+    /// check its parent carried (`known`) - which for a block of an older
+    /// layout, under a parent with no checks, is 0: not known, and the
+    /// new pointer leaves it unchecked too, until the block itself is
+    /// written again.
+    ///
+    /// Such a block is deliberately not read to be summed. It was, at
+    /// first: and the first change at version 8 to a file of an older
+    /// layout then read every one of its data blocks - 77,000 of them,
+    /// one request each, for 18 bytes written into a 300 MiB file - which
+    /// on TheTaaJ took longer than init waits for the file service to
+    /// answer, so it was stopped and the write failed (times.c, J74). A
+    /// change must cost what it changes, not what the file holds.
+    fn check_of(&self, number: u32, known: u32) -> u32 {
+        self.written.get(&number).copied().unwrap_or(known)
     }
 
     /// Whether what is written now is written in version 8's layouts:
@@ -1139,7 +1143,13 @@ impl<D: BlockDevice> Volume<D> {
         // Version 8: the superblock carries the root's check - written
         // since the last commit, or carried by the superblock before, or
         // (a root from before version 8) summed now.
-        let root_check = if version >= VERSION_CHECKSUMS { self.check_of(new_root.0, new_root.1)? } else { 0 };
+        // One block, read once: worth it, unlike the many below a file
+        // (`check_of`).
+        let root_check = match self.check_of(new_root.0, new_root.1) {
+            _ if version < VERSION_CHECKSUMS => 0,
+            0 => block_check(&self.read(new_root.0)?),
+            check => check,
+        };
 
         // Version 7: the free map as it will be once this commits, on the
         // disk before the superblock that points to it.
@@ -1671,7 +1681,7 @@ impl<D: BlockDevice> Volume<D> {
         let count = blocks.len();
         let mut level = Vec::with_capacity(count);
         for (number, known) in blocks {
-            level.push((number, self.check_of(number, known)?));
+            level.push((number, self.check_of(number, known)));
         }
         let depth = self.depth8(count);
         for _ in 0..depth {
@@ -1855,7 +1865,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut entries = entries.to_vec();
         if eight {
             for entry in entries.iter_mut().filter(|e| e.inode != 0) {
-                entry.check = self.check_of(entry.inode, entry.check)?;
+                entry.check = self.check_of(entry.inode, entry.check);
             }
         }
         let chunks = pack_as(&entries, eight);
@@ -1908,7 +1918,7 @@ impl<D: BlockDevice> Volume<D> {
                 put_dir_meta(&mut block, meta, *modified);
             }
             for (bucket, &(first, known)) in buckets.iter().enumerate() {
-                let check = self.check_of(first, known)?;
+                let check = self.check_of(first, known);
                 put_pointer(&mut block, HASH8_HEADER + POINTER * bucket, first, check);
             }
         } else {
@@ -4739,5 +4749,65 @@ mod tests {
         assert_eq!(v.hashed_index((h.inode, h.check)).unwrap().unwrap().len(), HASH_BUCKETS_MIN);
         assert_eq!(v.list_in("h").unwrap().len(), 21);
         assert!(v.lookup("h/n13").is_ok() && v.lookup("h/one-more").is_ok());
+    }
+
+    /// A disk in memory that counts the blocks read from it.
+    struct Counting {
+        inner: MemDevice,
+        reads: usize,
+    }
+
+    impl BlockDevice for Counting {
+        fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), DeviceError> {
+            self.reads += 1;
+            self.inner.read_block(number, buffer)
+        }
+        fn write_block(&mut self, number: u32, buffer: &Block) -> core::result::Result<(), DeviceError> {
+            self.inner.write_block(number, buffer)
+        }
+        fn flush(&mut self) -> core::result::Result<(), DeviceError> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn the_first_write_at_version_8_to_an_old_big_file_reads_only_what_it_changes() {
+        // times.c on TheTaaJ (J74): 18 bytes written into a 300 MiB file
+        // put by the host's tool, on a volume raised to 8 at mount, read
+        // all 77,000 of its data blocks to sum them - longer than init
+        // lets the file service go unanswered, and the write failed. The
+        // same here, smaller: a file of an older layout, raised, written.
+        let mut device = Counting { inner: MemDevice::new(BIG_TOTAL), reads: 0 };
+        format(&mut device, BIG_TOTAL).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        let blocks = 2500;
+        let mut data = pattern(blocks * BLOCK_SIZE, 3);
+        v.put("big", &data).unwrap();
+        v.set_clock(clock_at_5000);
+        v.allow_times().unwrap();
+        v.allow_free_map().unwrap();
+        v.allow_checksums().unwrap();
+        let at = 2000 * BLOCK_SIZE + 100;
+        v.device.reads = 0;
+        v.write_at("big", at as u32, b"written at version 8").unwrap();
+        // Its three index blocks, the block written into, the root - and
+        // in the test build the walks that check the free map, which read
+        // directories, inodes and index blocks, never data.
+        assert!(v.device.reads < 100, "{} blocks read for one write", v.device.reads);
+        data[at..at + 20].copy_from_slice(b"written at version 8");
+        // Its old blocks are named unchecked (0), the new one checked.
+        let inode = inode_of_counting(&mut v, "big");
+        assert_eq!(inode.depth, 1);
+        let all = v.file_blocks(&inode).unwrap();
+        assert_eq!(all[0].1, 0, "an old block: its check not known");
+        assert_eq!(all[2000].1, block_check(&v.read(all[2000].0).unwrap()), "the block written: checked");
+        let mut v = Volume::mount(v.into_device()).unwrap();
+        let file = v.lookup("big").unwrap();
+        assert_eq!(v.read_all(&file).unwrap(), data);
+    }
+
+    fn inode_of_counting(v: &mut Volume<Counting>, path: &str) -> Inode {
+        let file = v.lookup(path).unwrap();
+        v.read_inode((file.inode, file.check)).unwrap()
     }
 }
