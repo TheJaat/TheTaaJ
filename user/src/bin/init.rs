@@ -274,15 +274,32 @@ struct Service {
 const INTERACTIVE: &[&str] = &["kbd", "serial", "usb", "hid", "display", "wm", "term", "shell"];
 const INTERACTIVE_PRIORITY: i64 = -5;
 
-/// Gives a service its priority, if it is one of INTERACTIVE. init may:
-/// its ceiling is the highest, and it started the service (KILL).
+/// The services init's watchdog asks "are you there?" and replaces when
+/// they do not answer in time: the file service and the disk and network
+/// drivers. They run before programs too, a step below the interactive
+/// ones. At the default they waited behind every busy program: 60
+/// threads starting at once (`aarch64-bigmem-test`) left blk a turn
+/// about once a second, emulated, and a busy host stretched that past
+/// the watchdog's 2 s - blk was replaced though nothing was wrong with
+/// it (K?-blk-stall, journal entry 250). What they do is short work for
+/// a client; a program that keeps one busy waits for it as before.
+const WATCHED: &[&str] = &["fs", "blk", "nvme", "ahci", "nic", "e1000", "net"];
+const WATCHED_PRIORITY: i64 = -3;
+
+/// Gives a service its priority, if it is one of INTERACTIVE or WATCHED.
+/// init may: its ceiling is the highest, and it started the service
+/// (KILL).
 fn prioritize(name: &str, process: Handle) {
-    if !INTERACTIVE.contains(&name) {
+    let priority = if INTERACTIVE.contains(&name) {
+        INTERACTIVE_PRIORITY
+    } else if WATCHED.contains(&name) {
+        WATCHED_PRIORITY
+    } else {
         return;
-    }
-    let level = abi::sched::level(INTERACTIVE_PRIORITY);
+    };
+    let level = abi::sched::level(priority);
     if let Err(error) = taaj::sched_set(abi::sched::PROCESS, process, abi::sched::PRIORITY, level) {
-        println!("[init] could not give {name} priority {INTERACTIVE_PRIORITY}: {error:?}");
+        println!("[init] could not give {name} priority {priority}: {error:?}");
     }
 }
 
