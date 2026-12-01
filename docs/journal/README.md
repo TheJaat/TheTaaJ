@@ -266,6 +266,13 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 256 | [A boot menu in the UEFI loader (MaK-WSL/sched, merged after its night test)](256-boot-menu.md) | written | `2fc26c75` (TheKernel `9b171b0`) |
 | 257 | [The installer, and the kernel on the EFI system partition (MaK-WSL/sched, merged after its night test)](257-boot-install.md) | written | `a4c796fe` (TheKernel `4f1701c`) |
 | 258 | [Two kernels, A and B, and the rest of the boot menu (MaK-WSL/sched, merged after its night test)](258-boot-ab.md) | written | `24bad0cc` (TheKernel `bf1b610`) |
+| 259 | [The BIOS loader built with clang (MaK-WSL/sched, merged after its night test)](259-boot-secure.md) | written | `5e0be5d4` |
+| 260 | [The device manager's table, USB hubs, and two of the fuzzer's finds (MaK-WSL/sched, merged after its night test)](260-devices-manager.md) | written | `8c359a8b` (TheKernel `88f106e`) |
+| 261 | [Devices plugged into a USB hub while the system runs (MaK-WSL/sched, merged after its night test)](261-devices-usb-hub.md) | written | `860af171` (TheKernel `1636004`) |
+| 262 | [Disks told before the power goes, and NVMe disks of 4 KiB blocks (MaK-WSL/sched, merged after its night test)](262-devices-storage.md) | written | `0ba65612` (TheKernel `a1f8000`) |
+| 263 | [Programs' output on a busy AArch64 machine, no longer 3200 bytes a second (MaK-WSL/sched, merged after its night test)](263-devices-interrupts.md) | written | `52242f61` (TheKernel `88d8723`) |
+| 264 | [The power button (MaK-WSL/sched, merged after its night test)](264-devices-acpi.md) | written | `2ad9558c` (TheKernel `54b38c8`) |
+| 265 | [Sound: an Intel HD Audio driver (MaK-WSL/sched, merged after its night test)](265-devices-audio.md) | written | `9ee2d8c8` (TheKernel `208bb2d`) |
 
 ## How to run what the entries describe
 

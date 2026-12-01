@@ -30,7 +30,10 @@ virtio = { path = "../virtio" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 e1000 = { path = "../e1000" }
+hda = { path = "../hda" }
 usb = { path = "../usb" }
+# The device manager's table: which driver takes which device (K76).
+devices = { path = "../devices" }
 acpi = { path = "../acpi" }
 net = { path = "../net" }
 syslog = { path = "../syslog" }

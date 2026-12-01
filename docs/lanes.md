@@ -42,7 +42,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - E6-E8, J50, J97, which come later or wait for the user.
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
-- K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): for the `devices` lane to take into its table.
+- K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
 
 ## Across lanes
 
@@ -205,7 +205,7 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 | K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it |
 | K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab` |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
-| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half) |
+| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half): on branch `boot-secure` |
 
 ### `devices` - MaK-WSL/devices · Era 15, the real PC, ACPI, then sound
 
@@ -215,23 +215,23 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 | Item | Wave | Note |
 |---|---|---|
-| K76 | 1 | The device manager |
+| K76 | 1 | The device manager (its table: branch `devices-manager`) |
 | K1 | real PC | R7: boot from a USB stick |
 | K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
 | K10 | 2 | A queue per disk; `taajfs`' J78 waits for it |
-| K8 | 2 | NVMe |
-| K9 | 2 | AHCI |
-| K2 | 2 | USB hubs (with K78) |
+| K8 | 2 | NVMe: shutdown and 4K blocks on branch `devices-storage` |
+| K9 | 2 | AHCI: STANDBY IMMEDIATE on branch `devices-storage` |
+| K2 | 2 | USB hubs (with K78): branch `devices-manager`; plugging in later on `devices-usb-hub` |
 | K78 | 2 | USB as a bus |
 | K5 | 2 | Intel I219 |
 | K6 | 2 | Realtek |
 | K79 | 2 | MSI-X queues (K68 done, entry 129) |
-| K22 | 2 | A transmit-interrupt serial writer |
+| K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts` |
 | K13 | 2 | The AML interpreter |
 | K14 | 2 | `_PRT` |
-| K15 | 2 | The power button |
+| K15 | 2 | The power button: on branch `devices-acpi` |
 | K16 | 2 | A clean shutdown's driver half (`services`' K149 has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
@@ -241,8 +241,8 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K83 | 3 | Device power states |
 | K158 | 3 | Suspend and resume (is K18) |
 | K18 | 3 | Suspend to RAM |
-| K47 | 3 | HD Audio and an audio service (Era 10) |
-| K48 | 3 | WAV playback and a microphone (Era 10) |
+| K47 | 3 | HD Audio and an audio service (Era 10): the driver on branch `devices-audio` |
+| K48 | 3 | WAV playback and a microphone (Era 10): playback on branch `devices-audio` |
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
 

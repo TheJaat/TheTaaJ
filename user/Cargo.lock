@@ -26,6 +26,19 @@ name = "crypto"
 version = "0.1.0"
 
 [[package]]
+name = "devices"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "ahci",
+ "e1000",
+ "hda",
+ "nvme",
+ "usb",
+ "virtio",
+]
+
+[[package]]
 name = "e1000"
 version = "0.1.0"
 
@@ -57,6 +70,10 @@ dependencies = [
  "script",
  "ttf",
 ]
+
+[[package]]
+name = "hda"
+version = "0.1.0"
 
 [[package]]
 name = "heap"
@@ -120,11 +137,13 @@ dependencies = [
  "ahci",
  "console",
  "crypto",
+ "devices",
  "e1000",
  "fat",
  "fileserver",
  "gfx",
  "gui",
+ "hda",
  "heap",
  "image",
  "input",

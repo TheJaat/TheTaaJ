@@ -40,7 +40,15 @@
 //!
 //! One I/O queue pair, one command at a time: fs sends one request at a
 //! time anyway. Many queues - one per CPU, many commands in each - are
-//! what NVMe is for; later.
+//! what NVMe is for; later (K8, K10, K79).
+//!
+//! Namespaces of 4 KiB blocks (K8) are served as 512-byte sectors, like
+//! every other disk: a request that does not cover whole blocks reads
+//! the blocks at its ends first, and keeps the bytes it was not asked
+//! to write (`transfer`). Before the machine is switched off the driver
+//! tells the controller (`shut_down`, K8): it then writes out what it
+//! keeps in its own memory - the mapping tables of its flash - and an
+//! SSD that was told needs no long check at the next power-on.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -81,6 +89,12 @@ pub mod reg {
     pub const CC_ENTRY_SIZES: u32 = 6 << 16 | 4 << 20;
     pub const CSTS_READY: u32 = 1 << 0;
     pub const CSTS_FATAL: u32 = 1 << 1;
+    /// CC.SHN (bits 15:14), 01: "a normal shutdown is coming" (K8).
+    pub const CC_SHUTDOWN_NORMAL: u32 = 1 << 14;
+    pub const CC_SHUTDOWN: u32 = 3 << 14;
+    /// CSTS.SHST (bits 3:2): 10 when the shutdown is done.
+    pub const CSTS_SHUTDOWN: u32 = 3 << 2;
+    pub const CSTS_SHUTDOWN_DONE: u32 = 2 << 2;
 
     /// The most entries a queue may have (MQES is that, minus one).
     pub const fn queue_entries_max(cap: u64) -> u32 {
@@ -148,10 +162,14 @@ pub mod layout {
     /// The data: what a read brings, what a write sends. Also where
     /// IDENTIFY answers land (4 KiB each).
     pub const DATA: usize = 0x5000;
+    /// More than `data_max`, for a namespace of blocks bigger than a
+    /// sector (K8): room for a block's worth more at each end of a
+    /// request, and a page for the block whose bytes a write keeps.
+    pub const BIG_BLOCKS: usize = 3 * PAGE;
 
     /// How much DMA memory moving `data_max` bytes at once needs.
     pub const fn needed(data_max: usize) -> usize {
-        DATA + data_max
+        DATA + data_max + BIG_BLOCKS
     }
 }
 
@@ -312,6 +330,8 @@ pub trait Bus {
 
 /// How long a command may take, in ticks.
 pub const COMMAND_WAIT: u64 = 500;
+/// How long a shutdown may take, in ticks: 10 s (K8).
+pub const SHUTDOWN_WAIT: u64 = 1000;
 
 /// Memory both the driver and the controller use: where it is mapped
 /// here, and where it is for the controller.
@@ -417,10 +437,17 @@ pub struct Disk<B: Bus> {
     interrupts: bool,
     pub controller: Controller,
     pub namespace: Namespace,
-    /// The most sectors one command moves: what the DMA memory holds,
+    /// The most blocks one command moves: what the DMA memory holds,
     /// and the controller's own limit.
-    sectors_per_command: u32,
+    blocks_per_command: u32,
+    /// The data's bytes; for big blocks, the page after them is the
+    /// one block a write keeps bytes of (`scratch`).
     data_max: usize,
+    /// Sectors (512 bytes) per block: 1, or 8 for 4 KiB blocks.
+    per_block: u32,
+    /// Told it is going off (`shut_down`): it must be started again
+    /// before the next command.
+    shut: bool,
     pub version: (u32, u32),
 }
 
@@ -470,8 +497,10 @@ impl<B: Bus> Disk<B> {
             interrupts,
             controller: unknown_controller,
             namespace: Namespace { id: 0, blocks: 0, block_size: 0 },
-            sectors_per_command: 1,
+            blocks_per_command: 1,
             data_max: data_pages * layout::PAGE,
+            per_block: 1,
+            shut: false,
             version: (vs >> 16, (vs >> 8) & 0xFF),
         };
         disk.enable()?;
@@ -486,14 +515,26 @@ impl<B: Bus> Disk<B> {
         };
         let page = disk.identify(admin::CNS_NAMESPACE, id)?;
         disk.namespace = identify_namespace(id, &page)?;
-        if disk.namespace.block_size as usize != SECTOR {
-            return Err("the namespace's blocks are not 512 bytes");
+        // 512 bytes or 4 KiB (K8); bigger blocks would need more than a
+        // page to keep a block's bytes in.
+        let block = disk.namespace.block_size as usize;
+        if !(SECTOR..=layout::PAGE).contains(&block) {
+            return Err("the namespace's blocks are bigger than 4 KiB");
+        }
+        disk.per_block = (block / SECTOR) as u32;
+        if block > SECTOR {
+            disk.data_max -= layout::PAGE; // the last page: `scratch`
+        } else {
+            // Sectors are blocks: the room kept for big blocks' edges and
+            // `scratch` is not data. (Counted as data, a request could be
+            // 140 KiB and the driver said so - `nvme64-test` caught it.)
+            disk.data_max -= layout::BIG_BLOCKS;
         }
         let limit = match disk.controller.transfer_max {
-            Some(power) if power < 20 => (layout::PAGE << power) / SECTOR,
+            Some(power) if power < 20 => (layout::PAGE << power) / block,
             _ => usize::MAX,
         };
-        disk.sectors_per_command = (disk.data_max / SECTOR).min(limit) as u32;
+        disk.blocks_per_command = (disk.data_max / block).min(limit).max(1) as u32;
         disk.create_io_queues()?;
         Ok(disk)
     }
@@ -611,37 +652,97 @@ impl<B: Bus> Disk<B> {
     /// what a write is to send. The controller's only during `transfer`.
     pub fn data(&mut self) -> (*mut u8, usize) {
         // SAFETY: DATA is inside the memory, `new`'s promise.
-        (unsafe { self.dma.base.add(layout::DATA) }, self.data_max)
+        (unsafe { self.dma.base.add(layout::DATA) }, self.sectors_max() as usize * SECTOR)
     }
 
-    /// The most sectors one `transfer` moves.
+    /// The disk's size in sectors of 512 bytes.
+    pub fn sectors(&self) -> u64 {
+        self.namespace.blocks * u64::from(self.per_block)
+    }
+
+    /// The most sectors one `transfer` moves. With big blocks, a block
+    /// less at each end: a request's first and last may be partly
+    /// outside it (K8).
     pub fn sectors_max(&self) -> u32 {
-        (self.data_max / SECTOR) as u32
+        let edges = 2 * (self.per_block as usize - 1) * SECTOR;
+        ((self.data_max - edges) / SECTOR) as u32
     }
 
-    /// The most one command moves; `transfer` uses as many as it needs.
+    /// The most one command moves, in sectors; `transfer` uses as many
+    /// as it needs.
     pub fn sectors_per_command(&self) -> u32 {
-        self.sectors_per_command
+        self.blocks_per_command * self.per_block
     }
 
     /// `count` sectors from `sector` on, between the disk and the data
     /// buffer - in as many commands as the controller's limit needs. The
-    /// caller checks the range against `namespace.blocks`.
+    /// caller checks the range against `sectors()`.
+    ///
+    /// With big blocks (K8), the request covers blocks `first..=last`.
+    /// A read reads them all, then moves what was asked for to the
+    /// buffer's start. A write moves the data up by its offset in the
+    /// first block, fills the bytes before and after it from the disk's
+    /// own blocks (read into `scratch`), and writes the whole blocks.
     ///
     /// After a timeout or a fatal error the controller is reset and its
     /// queues made again, so that the next request has a chance.
     pub fn transfer(&mut self, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
+        self.awake()?;
+        let per = u64::from(self.per_block);
+        let (first, last) = (sector / per, (sector + u64::from(count) - 1) / per);
+        let blocks = (last - first + 1) as u32;
+        let block = self.namespace.block_size as usize;
+        let head = (sector % per) as usize * SECTOR;
+        let length = count as usize * SECTOR;
+        let tail = head + length; // where the data ends in the blocks
+        let whole = blocks as usize * block;
+        if write && (head != 0 || tail != whole) {
+            // SAFETY: DATA is inside the memory (`new`'s promise).
+            let data = unsafe { self.dma.base.add(layout::DATA) };
+            // SAFETY: `head + length` is at most `data_max` (`sectors_max`
+            // leaves a block's room at each end); `copy` allows overlap.
+            unsafe { core::ptr::copy(data, data.add(head), length) };
+            let scratch = layout::DATA + self.data_max;
+            if head != 0 {
+                self.blocks(false, first, 1, scratch)?;
+                // SAFETY: `scratch` holds a block, and `head` is less.
+                unsafe { core::ptr::copy_nonoverlapping(self.dma.base.add(scratch), data, head) };
+            }
+            if tail != whole {
+                self.blocks(false, last, 1, scratch)?;
+                let at = tail - (blocks as usize - 1) * block; // in the last block
+                // SAFETY: `at..block` of `scratch`, to `tail..whole` of
+                // the data: both inside, and apart.
+                unsafe { core::ptr::copy_nonoverlapping(self.dma.base.add(scratch + at), data.add(tail), whole - tail) };
+            }
+        }
+        self.blocks(write, first, blocks, layout::DATA)?;
+        if !write && head != 0 {
+            // SAFETY: DATA is inside the memory (`new`'s promise).
+            let data = unsafe { self.dma.base.add(layout::DATA) };
+            // SAFETY: `head + length` is inside the data, as above.
+            unsafe { core::ptr::copy(data.add(head), data, length) };
+        }
+        Ok(())
+    }
+
+    /// `count` blocks from `lba` on, between the disk and the DMA
+    /// memory at `offset` (the data, or `scratch`), in commands of at
+    /// most `blocks_per_command`.
+    fn blocks(&mut self, write: bool, lba: u64, count: u32, offset: usize) -> Result<(), Failure> {
+        let block = self.namespace.block_size as usize;
         let mut done = 0;
         while done < count {
-            let n = (count - done).min(self.sectors_per_command);
-            let offset = layout::DATA + done as usize * SECTOR;
-            let first = self.dma.physical(offset);
-            // The list entry for the page after `first`.
-            let list = self.dma.physical(layout::PRP_LIST + 8 * (done as usize * SECTOR / layout::PAGE));
-            let prps = prps(first, list, n as usize * SECTOR);
-            let lba = sector + u64::from(done);
-            let own = [lba as u32, (lba >> 32) as u32, n - 1, 0, 0, 0];
+            let n = (count - done).min(self.blocks_per_command);
+            let at = offset + done as usize * block;
+            let first = self.dma.physical(at);
+            // The list entry for the page after `first`'s (the data's
+            // only; `scratch` is one page and needs none).
+            let list = self.dma.physical(layout::PRP_LIST + 8 * ((at - layout::DATA) / layout::PAGE).min(511));
+            let prps = prps(first, list, n as usize * block);
+            let start = lba + u64::from(done);
+            let own = [start as u32, (start >> 32) as u32, n - 1, 0, 0, 0];
             let opcode = if write { io::WRITE } else { io::READ };
             let mut pair = self.io;
             let result = self.run(&mut pair, opcode, self.namespace.id, prps, own);
@@ -662,6 +763,7 @@ impl<B: Bus> Disk<B> {
     /// Everything written onto the medium: one FLUSH command for the
     /// namespace. Reset after a timeout or fatal error, as `transfer`.
     pub fn flush(&mut self) -> Result<(), Failure> {
+        self.awake()?;
         let mut pair = self.io;
         let result = self.run(&mut pair, io::FLUSH, self.namespace.id, (0, 0), [0; 6]);
         self.io = pair;
@@ -670,6 +772,31 @@ impl<B: Bus> Disk<B> {
                 let _ = self.reset();
             }
             return Err(failure);
+        }
+        Ok(())
+    }
+
+    /// Before the power goes (K8): a flush, then CC.SHN "normal
+    /// shutdown", and a wait until CSTS.SHST says it is done - the
+    /// controller has saved what it keeps in its own memory. The
+    /// standard gives no limit but RTD3E; ten seconds, as Linux's
+    /// default. A request after this starts the controller again.
+    pub fn shut_down(&mut self) -> Result<(), &'static str> {
+        self.flush().map_err(|_| "the flush before shutting down failed")?;
+        let config = self.bus.read(reg::CC);
+        self.bus.write(reg::CC, (config & !reg::CC_SHUTDOWN) | reg::CC_SHUTDOWN_NORMAL);
+        self.shut = true;
+        if !self.wait(SHUTDOWN_WAIT, |bus| bus.read(reg::CSTS) & reg::CSTS_SHUTDOWN == reg::CSTS_SHUTDOWN_DONE) {
+            return Err("the controller did not say its shutdown was done");
+        }
+        Ok(())
+    }
+
+    /// After `shut_down`, started again for the next request.
+    fn awake(&mut self) -> Result<(), Failure> {
+        if self.shut {
+            self.reset().map_err(|_| Failure::Fatal)?;
+            self.shut = false;
         }
         Ok(())
     }

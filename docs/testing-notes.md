@@ -6563,3 +6563,110 @@ To try it by hand: put a `menu.cfg` in the ESP's `\kernel\` and `make run64-uefi
 4. A menu entry `default | recovery`: no network, nothing marked.
 
 After each, the host reads `boot.state` with mtools. `uefi-menu64-test` gained a fourth boot that edits a command line at the menu.
+
+---
+
+## 259 · The BIOS loader built with clang
+
+[The entry](journal/259-boot-secure.md)
+
+```
+rm -rf bootloader/build/stage2 && make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| the build's output | `clang ... --target=i686-elf ...` for each of stage2's C files |
+| `build/boot64.log` | the BIOS boot as before |
+
+---
+
+## 260 · The device manager's table, USB hubs, and two of the fuzzer's finds
+
+[The entry](journal/260-devices-manager.md)
+
+```
+make usb64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/usb-64.pc` | `[usb] port N: a hub (0409:55aa, full speed), 8 ports` |
+| `build/usb-64.q35` | `[usb] port N.1: disk "QEMU QEMU HARDDISK" (46f4:0001, full speed), 24576 sectors (12 MiB) ready` |
+
+Automated: `make kernel64-test` (the `devices` and `usb` crates' tests), `make usb64-test`, `make test64`.
+
+---
+
+## 261 · Devices plugged into a USB hub while the system runs
+
+[The entry](journal/261-devices-usb-hub.md)
+
+`usb64-test` gained a sixth machine, `hothub`: an xHCI controller with a hub on port 1 and nothing else. Once the hub is driven, the monitor adds a keyboard on its third port (`device_add usb-kbd,bus=xhci.0,port=1.3`). It must be enumerated as "port N.3", typed on, removed (`device_del`), seen to go, and the PS/2 keyboard must type again.
+
+---
+
+## 262 · Disks told before the power goes, and NVMe disks of 4 KiB blocks
+
+[The entry](journal/262-devices-storage.md)
+
+```
+make nvme64-test power64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/nvme64.log.q35` | `blocks of 4096 bytes`, `disk check: all 9 checks passed`, and at the end `[nvme] shut down: the controller has saved its state`, `[init] the disk: shut down` |
+| `build/power64.log.pc-off` | `[init] the disk: shut down` before `[init] stopped blk` |
+
+Automated: `cargo test` in `nvme/` (`a_namespace_of_4k_blocks_is_served_in_sectors`: 200 reads and writes at random sectors, the disk compared with a copy; `shutting_down_flushes_tells_the_controller_and_can_be_undone`) and in `ahci/` (`shutting_down_flushes_then_stands_the_disk_by`), `make nvme64-test`, `make power64-test`, `make test64`.
+
+---
+
+## 263 · Programs' output on a busy AArch64 machine, no longer 3200 bytes a second
+
+[The entry](journal/263-devices-interrupts.md)
+
+```
+make aarch64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/*.log` | the same output as before; on a busy machine it comes out sooner |
+
+Automated: the AArch64 boot tests (`make test64`).
+
+---
+
+## 264 · The power button
+
+[The entry](journal/264-devices-acpi.md)
+
+```
+make power64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/power64.log.pc-button` | `[power] the power button: armed (PM1 events at 0x600, the SCI)`, then `[power] the power button was pressed - telling init`, `[init] the power button was pressed: switching off`, and last `[power] switching off: ...` |
+
+To try it by hand: `make run64`, and in QEMU's monitor (Ctrl-A C on the serial console) `system_powerdown`.
+
+---
+
+## 265 · Sound: an Intel HD Audio driver
+
+[The entry](journal/265-devices-audio.md)
+
+```
+make audio64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/audio64.log` | `[audio] Intel HD Audio 1.0: codec 0, DAC N to pin N, a ring of 64 KiB`, then `beep: 440 Hz for 500 ms, played` |
+| `build/audio64.log.tones` | `tone at ... ms: 500 ms, 440 Hz` and `tone at ... ms: 300 ms, 1000 Hz` |
+| `build/audio64.log.wav` | play it on the host: two beeps |
+
+To hear it: run QEMU with `-audiodev pa,id=snd0 -device intel-hda -device hda-output,audiodev=snd0` (or `sdl`) added, and type `beep`.

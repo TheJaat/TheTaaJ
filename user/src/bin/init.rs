@@ -115,7 +115,7 @@ const RUNNABLE: &[&str] = &["hello", "peek", "term", "shell"];
 const PS2_KEYBOARD: bool = cfg!(target_arch = "x86_64");
 
 /// The most input devices passed on to `hid`.
-const INPUTS_MAX: usize = 4;
+const INPUTS_MAX: usize = devices::Kind::Input.most();
 
 /// A device the kernel found (a disk, a network card), as it described
 /// it: on a PCI bus, or at a place in memory. Each kind's driver is the
@@ -126,52 +126,15 @@ enum Device {
     Mmio(MmioDeviceInfo),
 }
 
-/// Which of init's device slots a PCI device is taken for.
-enum DiskOrCard {
-    Disk,
-    Card,
-    Usb,
-    Gpu,
-    /// A second disk: where K12's installer puts TheTaaJ.
-    Target,
-}
-
-/// How many pages of DMA memory each driver's device gets (K75: the
-/// kernel's own table until then). Each says in its source where in
-/// them its queues and buffers lie.
-const DRIVER_DMA_PAGES: &[(&str, u64)] = &[
-    // The virtqueue and request buffers - 36 KiB - then room for
-    // abi::block::SECTORS_MAX sectors (128 KiB; user/src/bin/blk.rs).
-    ("blk", 48),
-    // Two queues, and forty buffers of a frame each (user/src/bin/nic.rs).
-    ("nic", 40),
-    // A page for one port's command list, received FISes and a command
-    // table, then 128 KiB of data (ahci/src/lib.rs, `layout`).
-    ("ahci", 1 + 32),
-    // A page each for the admin queues and one I/O queue pair, one for
-    // a PRP list, then 128 KiB of data (nvme/src/lib.rs, `layout`).
-    ("nvme", 5 + 32),
-    // Two descriptor rings (a page each), 32 receive and 16 transmit
-    // buffers of 2048 bytes (e1000/src/lib.rs, `layout`).
-    ("e1000", 2 + (32 + 16) / 2),
-    // Five pages of the controller's own, four for each of 8 devices, up
-    // to 32 scratchpad pages, then a USB stick's: a page for its
-    // commands and statuses, 32 for its data (usb/src/xhci.rs, `layout`).
-    ("usb", 5 + 8 * 4 + 32 + 1 + 32),
-    // One small queue of events (two pages), and the events (one).
-    ("hid", 3),
-    // The screen's pixels, then the control queue and a command page
-    // (user/src/bin/gpu.rs): all a device may have, 2 MiB - 800x600.
-    ("gpu", abi::device::DMA_PAGES_MAX),
-];
-
 /// DMA memory for the device a handle names, as much as `driver` gets:
 /// the memory's handle, its physical address and its size. Kept by
 /// init, so that a restarted driver is given the same memory, and the
 /// device - which may still be writing it - never writes memory that
 /// went back to the system.
 fn device_dma(device: Handle, driver: &str) -> Option<(Handle, u64, u64)> {
-    let pages = DRIVER_DMA_PAGES.iter().find(|(name, _)| *name == driver)?.1;
+    // How much each driver's device gets is the device manager's table
+    // (the `devices` crate, K76), as which driver takes it is.
+    let pages = devices::dma_pages(driver)?;
     let (memory, physical) = taaj::device::dma(device, pages).ok()?;
     Some((memory, physical, pages * abi::PAGE_SIZE))
 }
@@ -180,6 +143,10 @@ fn device_dma(device: Handle, driver: &str) -> Option<(Handle, u64, u64)> {
 /// the programs it has init start. Without these two rights a handle
 /// stays where init put it.
 const DELEGABLE: u32 = DUPLICATE | TRANSFER;
+
+/// The most handles the kernel's "power" message carries
+/// (`PowerInfo::handles`): all a message can.
+const POWER_HANDLES: usize = abi::MESSAGE_HANDLES_MAX as usize;
 
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: u64 = 30 * 100; // 30 seconds of 100 Hz ticks
@@ -377,6 +344,26 @@ fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
     let _ = taaj::close(arguments_rx);
 }
 
+/// Starts the sound card's driver (K47) on its device: its description
+/// first, then the driver, which serves `requests` from then on.
+fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+    let Ok((info_tx, info_rx)) = taaj::channel_create() else { return };
+    let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+    let grants = [
+        Grant { handle: device, rights: 0 },
+        Grant { handle: dma, rights: READ | WRITE },
+        Grant { handle: info_rx, rights: RECEIVE },
+        Grant { handle: requests, rights: RECEIVE },
+    ];
+    if start(launcher, "audio", &grants.iter().collect::<alloc::vec::Vec<_>>(), 0).is_err() {
+        println!("[init] the sound card's driver would not start");
+    }
+    // The driver has its copies; init's are not needed.
+    for handle in [info_tx, info_rx, requests] {
+        let _ = taaj::close(handle);
+    }
+}
+
 /// Starts a driver for the second disk (K12): the same program as the
 /// system disk's kind would have, with its own device, DMA memory and
 /// request channel. Its description is sent first, as for the system's.
@@ -495,12 +482,20 @@ fn main() -> i64 {
     // A second disk (K12): its driver's name, its description and
     // handles. Its driver is started once, for the installer.
     let mut target_disk: Option<(&str, PciDeviceInfo, [Handle; 3])> = None;
+    // An HD Audio controller (K47): the first one.
+    let mut audio_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
     // How the machine is switched off: its description and handles
     // (abi::power), for `power`.
-    let mut power: Option<(PowerInfo, [Handle; 5], usize)> = None;
+    // (Up to 8 handles: with the power button, K15, the event ports and
+    // the SCI's line come too. It was 5, and a PC's 6 were refused - init
+    // started no `power`, found by power64-test.)
+    let mut power: Option<(PowerInfo, [Handle; POWER_HANDLES], usize)> = None;
+    // How many devices of each kind have a driver so far: the first of
+    // each, as the device manager's table says (K76).
+    let mut taken = devices::Taken::new();
     // The command line the loader gave the kernel (K132, K133): "recovery"
     // starts the system without what it can do without; "slot=a" or
     // "slot=b" names the kernel running, for `kernels` to mark it good.
@@ -523,58 +518,44 @@ fn main() -> i64 {
             used = true;
         } else if let Some(mut info) = message.strip_prefix(b"pci").and_then(PciDeviceInfo::from_bytes) {
             // Every PCI function comes here (K75), with its device handle:
-            // which ones get a driver is this table's choice, not the
-            // kernel's. The first of each kind wins.
-            let class = (info.class, info.subclass, info.interface);
-            // A virtio disk or card: a transitional one (the legacy ids,
-            // which also speaks the modern interface) or a modern-only
-            // one (K81); their drivers speak both.
-            let is_virtio = info.vendor_id == virtio::PCI_VENDOR;
-            let virtio_disk = is_virtio && matches!(info.device_id, virtio::PCI_DEVICE_BLOCK | virtio::modern::PCI_DEVICE_BLOCK);
-            let virtio_card = is_virtio && matches!(info.device_id, virtio::PCI_DEVICE_NETWORK | virtio::modern::PCI_DEVICE_NETWORK);
-            // A disk's driver, by its kind. The first disk is the
-            // system's; a second is where K12's installer may put it.
-            let disk_kind = if virtio_disk {
-                Some("blk")
-            } else if class == (ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) {
-                Some("ahci")
-            } else if class == (nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) {
-                Some("nvme")
-            } else {
-                None
+            // which ones get a driver is the device manager's table (K76,
+            // the `devices` crate), not the kernel's - nor, since K76,
+            // a chain of tests here. The first of each kind wins.
+            let pci = devices::Pci {
+                vendor: info.vendor_id,
+                device: info.device_id,
+                class: info.class,
+                subclass: info.subclass,
+                interface: info.interface,
             };
-            let driver = if let Some(name) = disk_kind.filter(|_| disk.is_none()) {
-                Some((name, DiskOrCard::Disk))
-            } else if let Some(name) = disk_kind.filter(|_| target_disk.is_none()) {
-                Some((name, DiskOrCard::Target))
-            } else if virtio_card && card.is_none() {
-                Some(("nic", DiskOrCard::Card))
-            } else if e1000::model(info.vendor_id, info.device_id).is_some() && card.is_none() {
-                Some(("e1000", DiskOrCard::Card))
-            } else if class == (usb::xhci::CLASS, usb::xhci::SUBCLASS, usb::xhci::INTERFACE) && usb_controller.is_none() {
-                Some(("usb", DiskOrCard::Usb))
-            } else if is_virtio && info.device_id == virtio::modern::PCI_DEVICE_GPU && gpu_device.is_none() {
-                Some(("gpu", DiskOrCard::Gpu))
-            } else {
-                None
-            };
+            // Its number among those of its kind: a second disk is the
+            // installer's target (K12).
+            let driver = devices::for_pci(&pci).and_then(|driver| taken.take(driver.kind).map(|number| (driver.name, driver.kind, number)));
             match (driver, count) {
-                (Some((name, what)), 1) => match device_dma(handles[0], name) {
+                (Some((name, kind, number)), 1) => match device_dma(handles[0], name) {
                     Some((dma, physical, size)) => {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
-                        match what {
-                            DiskOrCard::Disk => disk = Some((Device::Pci(info), kept, 2)),
-                            DiskOrCard::Card => card = Some((Device::Pci(info), kept, 2)),
-                            DiskOrCard::Usb => usb_controller = Some((info, kept, 2)),
-                            DiskOrCard::Gpu => gpu_device = Some((info, kept, 2)),
-                            DiskOrCard::Target => target_disk = Some((name, info, kept)),
+                        match (kind, number) {
+                            (devices::Kind::Disk, 0) => disk = Some((Device::Pci(info), kept, 2)),
+                            // A second disk: the installer's (K12).
+                            (devices::Kind::Disk, _) => target_disk = Some((name, info, kept)),
+                            (devices::Kind::Card, _) => card = Some((Device::Pci(info), kept, 2)),
+                            (devices::Kind::Usb, _) => usb_controller = Some((info, kept, 2)),
+                            (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
+                            (devices::Kind::Audio, _) => audio_device = Some((info, kept, 2)),
+                            // Inputs arrive in memory (AArch64), not on PCI.
+                            (devices::Kind::Input, _) => {}
                         }
                         used = true;
                     }
-                    None => println!("[init] no DMA memory for {name}'s device {:04x}:{:04x}", info.vendor_id, info.device_id),
+                    None => {
+                        taken.give_back(kind);
+                        println!("[init] no DMA memory for {name}'s device {:04x}:{:04x}", info.vendor_id, info.device_id)
+                    }
                 },
+                (Some((_, kind, _)), _) => taken.give_back(kind),
                 _ => {}
             }
         } else if (message, count) == (&b"log"[..], 1) {
@@ -585,8 +566,8 @@ fn main() -> i64 {
             trace_symbols = if count == 2 { handles[1] } else { 0 };
             used = true;
         } else if let Some(info) = message.strip_prefix(b"power").and_then(PowerInfo::from_bytes) {
-            if power.is_none() && count == info.handles() && count <= 5 {
-                let mut kept = [0; 5];
+            if power.is_none() && count == info.handles() && count <= POWER_HANDLES {
+                let mut kept = [0; POWER_HANDLES];
                 kept[..count].copy_from_slice(&handles[..count]);
                 power = Some((info, kept, count));
                 used = true;
@@ -596,29 +577,37 @@ fn main() -> i64 {
             // kinds this system has a driver for, of either interface -
             // legacy (version 1) or modern (2, K81) - the first of each
             // (up to INPUTS_MAX inputs).
-            let input_slot = inputs.iter().position(Option::is_none);
-            let driver = match (info.device, info.version) {
-                (virtio::mmio::DEVICE_BLOCK, 1 | 2) if disk.is_none() => Some("blk"),
-                (virtio::mmio::DEVICE_NETWORK, 1 | 2) if card.is_none() => Some("nic"),
-                (virtio::mmio::DEVICE_INPUT, 1 | 2) if input_slot.is_some() => Some("hid"),
-                _ => None,
-            };
+            let found = devices::for_mmio(info.device, info.version);
+            let mut slot = found.and_then(|driver| taken.take(driver.kind));
+            // A second disk is driven on PCI only, for the installer
+            // (K12): not here, where it would replace the system's.
+            if let (Some(driver), Some(number)) = (found, slot) {
+                if driver.kind == devices::Kind::Disk && number > 0 {
+                    taken.give_back(driver.kind);
+                    slot = None;
+                }
+            }
+            let driver = found.filter(|_| slot.is_some());
             match (driver, count) {
-                (Some(name), 1) => match device_dma(handles[0], name) {
+                (Some(driver), 1) => match device_dma(handles[0], driver.name) {
                     Some((dma, physical, size)) => {
                         info.dma_physical = physical;
                         info.dma_size = size;
                         let kept = [handles[0], dma, 0];
-                        match (name, input_slot) {
-                            ("blk", _) => disk = Some((Device::Mmio(info), kept, 2)),
-                            ("nic", _) => card = Some((Device::Mmio(info), kept, 2)),
-                            (_, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
+                        match (driver.kind, slot) {
+                            (devices::Kind::Disk, _) => disk = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Card, _) => card = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Input, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
                             _ => {}
                         }
                         used = true;
                     }
-                    None => println!("[init] no DMA memory for {name}'s device at {:#x}", info.registers),
+                    None => {
+                        taken.give_back(driver.kind);
+                        println!("[init] no DMA memory for {}'s device at {:#x}", driver.name, info.registers)
+                    }
                 },
+                (Some(driver), _) => taken.give_back(driver.kind),
                 _ if !matches!(info.version, 1 | 2) => println!(
                     "[init] no driver for the device at {:#x} (virtio kind {}): version {} of the interface, not known here",
                     info.registers, info.device, info.version
@@ -664,6 +653,18 @@ fn main() -> i64 {
         Some((name, info, [device, dma, _])) => start_target(launcher, name, &info, device, dma, target_in),
         None => {
             let _ = taaj::close(target_in);
+        }
+    }
+    // The sound card's driver (K47): started once, here, and not
+    // watched - like the GPU's, a driver nothing else waits on. Its
+    // requests come on `audio_in`; programs reach it by the name
+    // "audio". No card: the channel is closed, and a program asking is
+    // told at once.
+    let Ok((audio_in, audio_out)) = taaj::channel_create() else { return 2 };
+    match audio_device {
+        Some((info, [device, dma, _], _)) => start_audio(launcher, &info, device, dma, audio_in),
+        None => {
+            let _ = taaj::close(audio_in);
         }
     }
     // The terminal: a serial port - keyboard and screen in one, driven
@@ -870,6 +871,7 @@ fn main() -> i64 {
         Grant { handle: wm_decisions_tx, rights: SEND },      // 64: decisions, from the window manager
         Grant { handle: wm_decisions_rx, rights: RECEIVE },   // 65: decisions, for the display
         Grant { handle: target_out, rights: SEND },           // 66: requests, to the second disk's driver (K12)
+        Grant { handle: audio_out, rights: SEND },            // 67: requests, to the sound card's driver (K47)
     ];
     // Only the shell's screen and the files (the disk's, /tmp's, /dev's
     // and /proc's) can be copied and passed on.
@@ -915,7 +917,7 @@ fn main() -> i64 {
     // services: a name, and which grant it means - the handle, and the
     // rights a client's copy gets. (The shell's old startup handles,
     // now asked for by name; and the disk, for fs.)
-    let registered: [(&str, usize); 19] = [
+    let registered: [(&str, usize); 20] = [
         // The keys come from the drivers straight to the shell where the
         // terminal is a serial port; from the window server where it is
         // a window.
@@ -937,6 +939,7 @@ fn main() -> i64 {
         ("trace", 58),
         ("trace.symbols", 59),
         ("install.disk", 66),
+        ("audio", 67),
         // The system disk once more, for `kernels` (K132): the EFI system
         // partition, beside fs's TaajFS. Only `kernels` is given it.
         ("boot.disk", 16),
@@ -947,7 +950,7 @@ fn main() -> i64 {
     let namespaces: [(&str, Handle, &[&str]); 4] = [
         // (The shell has the network card itself only for the program
         // that tests its driver. Everything else uses "net".)
-        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols", "install.disk", "boot.disk"]),
+        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols", "install.disk", "boot.disk", "audio"]),
         ("fs", fs_names_rx, &["disk"]),
         ("net", net_names_rx, &["nic"]),
         ("kernels", kernels_names_rx, &["boot.disk"]),
@@ -1228,9 +1231,20 @@ fn main() -> i64 {
         // handles - the ports, the DSDT to read (never write), or the
         // power handle - that it keeps for as long as it runs.
         if let (Some((info, handles, count)), "power") = (power, service.name) {
-            let mut copies = [0u64; 5];
+            let mut copies = [0u64; POWER_HANDLES];
             for (n, &handle) in handles[..count].iter().enumerate() {
-                let rights = if info.kind == abi::power::ACPI && n == 0 { READ } else { 0 };
+                // The DSDT to read; the SCI's line (K15), the last when
+                // there is one, to wait on - which needs RECEIVE: with
+                // none, power's wait failed and it ended at once
+                // (power64-test's pc-button). Ports need no rights.
+                let line = info.kind == abi::power::ACPI && info.sci != 0 && n == count - 1;
+                let rights = if info.kind == abi::power::ACPI && n == 0 {
+                    READ
+                } else if line {
+                    RECEIVE
+                } else {
+                    0
+                };
                 copies[n] = taaj::duplicate(handle, rights | TRANSFER)?;
             }
             if let Err(error) = taaj::send(power_info_tx, &info.to_bytes(), &copies[..count]) {
@@ -1292,8 +1306,8 @@ fn main() -> i64 {
 
     loop {
         // Watch every service still running, and the request channel.
-        let mut watched = [0u64; 24];
-        let mut which = [0usize; 24];
+        let mut watched = [0u64; 32];
+        let mut which = [0usize; 32];
         let mut count = 0;
         for (n, service) in services.iter().enumerate() {
             if !service.given_up {
@@ -1327,6 +1341,11 @@ fn main() -> i64 {
             which[count] = n;
         }
 
+        // And power, which says when the power button is pressed (K15).
+        count += 1;
+        watched[count] = power_ask;
+        let power_index = count;
+
         let index = match taaj::object_wait_until(&watched[..=count], wake) {
             Ok(Some(index)) => index,
             Ok(None) => continue, // time for the watchdog
@@ -1339,7 +1358,21 @@ fn main() -> i64 {
         if index == processes {
             let power_ready = services.iter().any(|s| s.name == "power" && !s.given_up);
             if let Some(action) = serve_request(launcher, requests, power_ready) {
-                shut_down(&mut services, action, power_ask, files_look_out, [disk_driver, card_driver]);
+                shut_down(&mut services, action, power_ask, [files_look_out, disk_out], [disk_driver, card_driver]);
+            }
+            continue;
+        }
+        if index == power_index {
+            // Unasked, power says only one thing: the button (K15). It is
+            // switched off as `poweroff` would - if power is there to
+            // finish it.
+            let mut said = [0u8; 16];
+            let pressed = matches!(taaj::receive(power_ask, &mut said, &mut []), Ok((1, _)) if said[0] == abi::power::BUTTON);
+            if pressed {
+                println!("[init] the power button was pressed: switching off");
+                // As `poweroff` does, the disk told to finish its writes
+                // first (K8, `devices-storage`).
+                shut_down(&mut services, abi::power::OFF, power_ask, [files_look_out, disk_out], [disk_driver, card_driver]);
             }
             continue;
         }
@@ -1622,7 +1655,7 @@ fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Optio
 /// stop slips a request in after that, TaajFS's commits are whole or
 /// not at all. Then the disk driver, with nothing left to do; then the
 /// rest. `power` last: it is the one that does the switching.
-fn shut_down(services: &mut [Service], action: u8, power: Handle, files_look: Handle, [disk_driver, card_driver]: [&str; 2]) {
+fn shut_down(services: &mut [Service], action: u8, power: Handle, [files_look, disk]: [Handle; 2], [disk_driver, card_driver]: [&str; 2]) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
     println!("[init] {what}: stopping the services");
     // The terminal first (K115): it only passes keys to the shell and
@@ -1642,6 +1675,13 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, files_look: Ha
     for name in order {
         let Some(service) = services.iter_mut().find(|s| s.name == name && !s.given_up) else { continue };
         let between = name != "fs" || between_requests(files_look);
+        // The disk's driver, before it is stopped, tells the disk the
+        // power is going (K8): NVMe's shutdown notification, ATA's
+        // STANDBY IMMEDIATE - after a flush, so that what fs wrote last
+        // is on the medium, not only in the disk's cache.
+        if name == disk_driver && !disk_driver.is_empty() {
+            println!("[init] the disk: {}", disk_shut_down(disk));
+        }
         let _ = taaj::kill(service.process);
         let ended = matches!(taaj::object_wait_until(&[service.process], taaj::ticks() + 200), Ok(Some(_)));
         let _ = taaj::close(service.process);
@@ -1666,6 +1706,28 @@ fn shut_down(services: &mut [Service], action: u8, power: Handle, files_look: Ha
     loop {
         taaj::sleep(60 * 100);
     }
+}
+
+/// Sends the disk's driver block::SHUT_DOWN and waits up to 11 s for
+/// its answer (NVMe may take 10): what to say about it.
+fn disk_shut_down(disk: Handle) -> &'static str {
+    let Ok((answers_tx, answers_rx)) = taaj::channel_create() else { return "no channel for its answer" };
+    if taaj::send(disk, &[abi::block::SHUT_DOWN], &[answers_tx]).is_err() {
+        let _ = taaj::close(answers_tx);
+        let _ = taaj::close(answers_rx);
+        return "its driver could not be asked to shut it down";
+    }
+    let mut answer = [0u8; 16];
+    let said = match taaj::object_wait_until(&[answers_rx], taaj::ticks() + 1100) {
+        Ok(Some(_)) => match taaj::receive(answers_rx, &mut answer, &mut []) {
+            Ok((n, _)) if n >= 1 && answer[0] == abi::block::OK => "shut down",
+            Ok((n, _)) if n >= 1 && answer[0] == abi::block::BAD_REQUEST => "its driver does not know SHUT_DOWN",
+            _ => "its driver could not shut it down",
+        },
+        _ => "no answer from its driver within 11 s",
+    };
+    let _ = taaj::close(answers_rx);
+    said
 }
 
 /// Asks the file service something any client may, and waits up to
