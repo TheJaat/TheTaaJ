@@ -228,7 +228,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K10 | 2 | A queue per disk; `taajfs`' J78 waits for it |
 | K8 | 2 | NVMe |
 | K9 | 2 | AHCI |
-| K2 | 2 | USB hubs (with K78): branch `devices-manager` |
+| K2 | 2 | USB hubs (with K78): branch `devices-manager`; plugging in later on `devices-usb-hub` |
 | K78 | 2 | USB as a bus |
 | K5 | 2 | Intel I219 |
 | K6 | 2 | Realtek |

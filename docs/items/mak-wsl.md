@@ -8,7 +8,7 @@
 | # | Item | Size | Notes |
 |---|---|---|---|
 | K1 | **R7: boot from a USB stick on the real PC** (BIOS and UEFI), write down every failure | M | Needs you at the machine; the flushes and clock from entry 097 make it safer |
-| K2 | **USB hubs** (xHCI behind a hub: ports, power, reset through the hub) | M | On real PCs keyboards and sticks are often behind one **Built on branch `devices-manager` (journal entry NNN), not merged**: a hub is configured, told to the controller and its ports powered; each device behind it is reset through the hub and set up with its route string (and the hub's translator behind a high-speed hub). Left: devices plugged in later (the hub's status-change endpoint) |
+| K2 | **USB hubs** (xHCI behind a hub: ports, power, reset through the hub) | M | On real PCs keyboards and sticks are often behind one **Built on branch `devices-manager` (journal entry NNN), not merged**: a hub is configured, told to the controller and its ports powered; each device behind it is reset through the hub and set up with its route string (and the hub's translator behind a high-speed hub). Devices plugged in or out later (the hub's status-change endpoint) on branch `devices-usb-hub` (entry NNN), built on `devices-manager`, not merged. Left: USB 3 hubs (their own descriptor and port speeds), and a hub behind a hub in a boot test |
 | K3 | **Use TheTaaJ for a day** on the real PC (Era 7's "done when"), noting what hurts | L | |
 | K4 | Fix whatever K1-K3 find (likely: ACPI tables, interrupt routing, the screen mode, the disk controller) | L | |
 | K5 | **Intel I219 and later onboard network cards** (e1000e) | M | The common onboard card |

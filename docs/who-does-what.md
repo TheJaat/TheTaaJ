@@ -127,6 +127,7 @@ Each machine has its own table and changes only its own, so two machines never e
 |---|---|
 | MaK-WSL/sched: K194, wake-ups without the directory lock, on `k194-wake-lockless`; then K195, K192 | `k194-wake-lockless` |
 | MaK-WSL/devices, overnight 2026-11-30 (built on MaK-WSL/sched's session, not merged): K76's table, K2 (USB hubs), K196, K197 | `devices-manager` |
+| MaK-WSL/devices (built on MaK-WSL/sched's session, 2026-12-01, not merged; holds `devices-manager`): K2's rest, devices plugged into a hub while running | `devices-usb-hub` |
 | MaK-WSL/desktop: K117, text for every language, merged (entry 243; the day's list, groups A-E: entries 227-229, 231, 235); next not chosen | |
 
 ### Now: TheJat-WSL
