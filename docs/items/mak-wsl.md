@@ -24,12 +24,12 @@
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K13 | **An AML interpreter** (a small one, enough for `_S5`, `_PTS`, `_PRT`) | L | |
-| K14 | **Interrupt routing from `_PRT`** for PCI cards | M | After K13 |
-| K15 | **The power button** shuts down cleanly (services asked, disks flushed) | S | After K13 |
-| K16 | Shutdown asks services to finish instead of killing them; NVMe and AHCI flushed | S | |
-| K17 | Battery level (laptops), lid switch | M | Later |
-| K18 | Suspend to RAM (S3) | L | Later |
+| K13 | **An AML interpreter** (a small one, enough for `_S5`, `_PTS`, `_PRT`) | L | Not built overnight (entry 264) |
+| K14 | **Interrupt routing from `_PRT`** for PCI cards | M | After K13 Not built overnight: after K13; x86 wired lines are ready (entry 264) |
+| K15 | **The power button** shuts down cleanly (services asked, disks flushed) | S | After K13 **Built on branch `devices-acpi` (journal entry 264), not merged**: the fixed-event button, the SCI on an x86 wired line, `power64-test`'s pc-button |
+| K16 | Shutdown asks services to finish instead of killing them; NVMe and AHCI flushed | S | The disks' part on branch `devices-storage` (entry 264) |
+| K17 | Battery level (laptops), lid switch | M | Later Not built overnight (entry 264) |
+| K18 | Suspend to RAM (S3) | L | Later Not built overnight (entry 264) |
 
 ### Speed and timing (KVM shows these first)
 
@@ -102,8 +102,8 @@ Era 19 (Desktop: applications people can use daily) builds on these, and points 
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K47 | Intel HD Audio driver and an audio service | L | Testable in QEMU (`-device intel-hda`) |
-| K48 | WAV playback, then a microphone recorded to a file | M | |
+| K47 | Intel HD Audio driver and an audio service | L | Testable in QEMU (`-device intel-hda`) Sound out built on branch `devices-audio` (entry 265): the `hda` crate, the `audio` driver, `beep`, `audio64-test`; not merged. The audio service (several programs at once) not yet |
+| K48 | WAV playback, then a microphone recorded to a file | M | WAV playback (`play`) built on branch `devices-audio` (entry 265), not merged; the microphone not yet |
 | K50 | **`bigmem64-test` once did not finish its steps** under KVM (race hunt round 6 of 20, entry 105); not seen in 5 runs under full CPU load; its log was lost | S | Likeliest: host memory and CPU both short with 12 test machines on 11 GiB. `tools/race-hunt.sh` now keeps a failed round's files, so run it again and read them |
 | K51 | **The BIOS loader is slow emulated**: 14 of an 18 s boot pass before the kernel's first byte (idle host, TCG; under KVM well under a second) - stage2 reads the kernel through `int 13h`, back to real mode and out again for each read | S | Measured in entry 105. Read more per `int 13h` call, or stay in real mode for the whole read. The bootloader is MaK-WSL's (rule 7) **Done by K131 (entry 143)** |
 | K52 | **`aarch64-tcp-test` expects no segment for a closed connection**: once, in a full emulated `test64` on a busy host, `netinfo` counted 1 answered "no such connection" (41 segments sent again; alone, 0 of 3 runs, with 1-4 sent again) | S | Likely a late retransmission from the host after TheTaaJ closed passively (correct TCP answers it). Check what segment it was, then either allow it or keep the connection longer (entry 105) |
