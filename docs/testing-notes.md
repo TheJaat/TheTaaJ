@@ -6549,3 +6549,17 @@ To try it by hand: put a `menu.cfg` in the ESP's `\kernel\` and `make run64-uefi
 1. QEMU's PC from the ISO, with the test disk (`/boot` on it) and an empty 64 MiB NVMe disk. `install`, then `install --erase-target`.
 2. The host reads that disk: `sgdisk -v` (if installed) finds the table whole; mtools reads the loader and kernel back byte for byte; tfstool reads TaajFS's files.
 3. A q35 with OVMF boots from the NVMe disk alone, with no CD. fs finds TaajFS in the second partition, files written by the installer are read, and a file written there is read back by the host.
+
+---
+
+## 258 · Two kernels, A and B, and the rest of the boot menu
+
+[The entry](journal/258-boot-ab.md)
+
+`make ab64-test` (part of test64): a disk made on the host (`tfstool gpt` with a 16 MiB EFI system partition: the loader, kernel A, kernel B, `boot.state` "good=a try=b left=1"), booted alone on a q35 with OVMF, four times:
+1. B is tried, comes up and is marked good. `kernels` lists A and B, and `kernels try boot/kernel.elf` puts a new A to be tried.
+2. The host makes A junk. The loader takes the try first ("left=0") and cannot load it.
+3. The next start gives up on A and boots B by itself.
+4. A menu entry `default | recovery`: no network, nothing marked.
+
+After each, the host reads `boot.state` with mtools. `uefi-menu64-test` gained a fourth boot that edits a command line at the menu.

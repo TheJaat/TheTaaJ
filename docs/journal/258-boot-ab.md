@@ -1,6 +1,6 @@
 # Two kernels, A and B, and the rest of the boot menu
 
-*Journal entry #NNN · a step, MaK-WSL/boot's K132 (two kernels, A and B) and the rest of K133 (the boot menu: a recovery start that is one, and command lines edited at the menu). The user's order of 2026-12-01: "build K132, then K133's rest and K2". Written on MaK-WSL/sched's session, branch `boot-ab`, not merged. It is built on two other unmerged branches, `boot-install` (K12, K134: the EFI system partition) and `boot-menu` (K133's menu), merged into it; it is to be merged after them.*
+*Journal entry #258 · a step, MaK-WSL/boot's K132 (two kernels, A and B) and the rest of K133 (the boot menu: a recovery start that is one, and command lines edited at the menu). The user's order of 2026-12-01: "build K132, then K133's rest and K2". Written on MaK-WSL/sched's session, branch `boot-ab`, not merged. It is built on two other unmerged branches, `boot-install` (K12, K134: the EFI system partition) and `boot-menu` (K133's menu), merged into it; it is to be merged after them.*
 
 ## Why
 
