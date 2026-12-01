@@ -131,7 +131,7 @@ impl From<&DirEntry> for FileInfo {
         FileInfo {
             name: entry.name_lossy(),
             inode: entry.inode,
-            size: entry.size,
+            size: entry.size as u32,
             kind: entry.kind,
         }
     }
@@ -438,7 +438,7 @@ impl<D: BlockDevice> Volume<D> {
         // entries, as far as the callers go - then each bucket's chain.
         if let Some(buckets) = self.hashed_index(first)? {
             seen.insert(first);
-            chain.push((first, DirBlock { magic: HASH_MAGIC, count: 0, next: 0, entries: Vec::new() }));
+            chain.push((first, DirBlock { magic: HASH_MAGIC, count: 0, next: 0, next_check: 0, meta: None, entries: Vec::new() }));
             for bucket in buckets.into_iter().filter(|&b| b != 0) {
                 self.follow_chain(bucket, &mut seen, &mut chain)?;
             }
@@ -1274,7 +1274,7 @@ impl<D: BlockDevice> Volume<D> {
     /// generation, and names two blocks fewer itself.
     fn write_inode(&mut self, size: u32, kind: u32, blocks: Vec<u32>) -> Result<u32> {
         let inode = if blocks.len() <= self.direct_slots() {
-            Inode::new(size, kind, blocks)
+            Inode::new(u64::from(size), kind, blocks)
         } else {
             debug_assert!(self.sb.version >= VERSION_BIG_FILES);
             let mut index = Vec::with_capacity(blocks.len().div_ceil(INDEX_BLOCKS));
@@ -1287,7 +1287,7 @@ impl<D: BlockDevice> Volume<D> {
                 self.write(number, &block)?;
                 index.push(number);
             }
-            Inode::big(size, kind, blocks.len() as u32, index)
+            Inode::big(u64::from(size), kind, blocks.len() as u64, index)
         };
         let inode = if self.timing() {
             let time = self.time_now();
@@ -1640,7 +1640,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         self.change(|v| {
             let new_inode = v.write_inode(file.size, inode.kind, blocks)?;
-            let entry = DirEntry::new(&file.name, new_inode, file.size, TYPE_FILE);
+            let entry = DirEntry::new(&file.name, new_inode, u64::from(file.size), TYPE_FILE);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)
         })
@@ -1736,7 +1736,7 @@ impl<D: BlockDevice> Volume<D> {
             // stored form. (C passes the caller's name here, and a
             // leading '/' would make it add a second entry instead of
             // replacing the first.)
-            let entry = DirEntry::new(&file.name, new_inode, new_size, TYPE_FILE);
+            let entry = DirEntry::new(&file.name, new_inode, u64::from(new_size), TYPE_FILE);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)?;
             Ok(done)
@@ -1779,7 +1779,7 @@ impl<D: BlockDevice> Volume<D> {
             let size = data.len() as u32;
             let inode = v.write_inode(size, TYPE_FILE, blocks)?;
             let root =
-                v.rewrite_path(&dirs, name, Some(DirEntry::new(name, inode, size, TYPE_FILE)))?;
+                v.rewrite_path(&dirs, name, Some(DirEntry::new(name, inode, u64::from(size), TYPE_FILE)))?;
             v.commit(root)
         })
     }
