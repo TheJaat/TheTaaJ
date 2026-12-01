@@ -418,10 +418,11 @@ pub fn wordexp_check(words: &str, nocmd: bool) -> Result<(), Unwordable> {
                 return Err(Unwordable::Syntax);
             }
             '\'' if double.is_none() => single = true,
-            // Inside double quotes, in a `${...}` opened inside them: in a
-            // pattern a `'` quotes; in a word (`-`, `=`, ...) shells differ
-            // on it, and it is refused.
-            '\'' if double.is_some_and(|level| level < braces) => {
+            // Inside double quotes, in a `${...}` opened inside them, with
+            // nocmd: in a pattern a `'` quotes; in a word (`-`, `=`, ...)
+            // shells differ on it, and it is refused. (Without nocmd it
+            // is a character, as it always was here.)
+            '\'' if nocmd && double.is_some_and(|level| level < braces) => {
                 let pattern = opened.iter().skip(double.unwrap_or(0)).any(|&(_, pattern)| pattern);
                 if !pattern {
                     return Err(Unwordable::Syntax);
@@ -3684,6 +3685,7 @@ mod tests {
         assert_eq!(wordexp_check("${X=12} $((${X%\"'$(cmd)'\"}))", true), Err(CommandSubstitution), "' is a character in \"...\"");
         assert_eq!(wordexp_check("\"${AB%${X-'$(echo b)'}}\"", true), Ok(()), "in a pattern ' quotes");
         assert_eq!(wordexp_check("\"${X-'$'A}\"", true), Err(Syntax), "in a quoted word ' is refused");
+        assert_eq!(wordexp_check("\"${X-'\"'}\"}\"\"'$(echo bad)'\"'\"\\'", false), Ok(()), "but not without nocmd");
         assert_eq!(wordexp_check("${X=2} \"$((${X-$((}))}+1))\"", true), Ok(()));
         assert_eq!(wordexp_check("$((1 + #x))\n1))", true), Err(Syntax), "a # in arithmetic");
         let mut shell = shell();
