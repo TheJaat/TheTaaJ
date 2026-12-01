@@ -278,6 +278,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 268 | [Memory: no panic for want of it, objects counted, and a signal before it runs out (TheJat-WSL/ci, merged after its night test)](268-memory-1.md) | written | `0a1a4edc` (TheKernel `b37a9c4`) |
 | 269 | [Channels: a call in one step, a wait for room, and no cycles (TheJat-WSL/ci, merged after its night test)](269-ipc-1.md) | written | `3a1f5e00` (TheKernel `1da4a3a`) |
 | 270 | [Sealed memory, and programs that share their code with their file (TheJat-WSL/ci, merged after its night test)](270-memory-2.md) | written | `4492a08f` (TheKernel `b277b23`) |
+| 271 | [A buddy allocator, each CPU's own frames, and 2 MiB pages (TheJat-WSL/ci, merged after its night test)](271-memory-3.md) | written | `47320572` (TheKernel `3b3129a`) |
 
 ## How to run what the entries describe
 

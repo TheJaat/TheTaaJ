@@ -6749,3 +6749,20 @@ Start: `make run64`.
 | `with programs pages` | `pages: held at the start of main: ... KiB started by the shell, ... KiB by posix_spawn` - the second smaller - and `pages: N checks, all passed` |
 
 Automated: `make test64`.
+
+---
+
+## 271 · A buddy allocator, each CPU's own frames, and 2 MiB pages
+
+[The entry](journal/271-memory-3.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free` |
+| `with programs pages` | `pages: N checks, all passed` |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`.
+
+Automated: `make bigmem64-test`, `make test64`.
