@@ -541,6 +541,16 @@ pub mod tcp {
         segment[16..18].copy_from_slice(&sum.to_be_bytes());
         length
     }
+
+    /// As `write_with`, partial, for a segment the card cuts into frames
+    /// (K58): the pseudo-header's sum without the length, which the
+    /// card adds for each frame (as every TSO card wants).
+    pub fn write_segmented(segment: &mut [u8], source: Ipv4, destination: Ipv4, described: &Segment<'_>, payload: usize) -> usize {
+        let length = write_with(segment, source, destination, described, payload, true);
+        let sum = !checksum::finish(pseudo(source, destination, 0));
+        segment[16..18].copy_from_slice(&sum.to_be_bytes());
+        length
+    }
 }
 
 #[cfg(test)]

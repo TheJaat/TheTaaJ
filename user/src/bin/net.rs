@@ -926,7 +926,8 @@ fn main() -> i64 {
     }
     service.stack.seed(secret);
     // What the card does, the stack leaves to it (K58).
-    service.stack.set_offloads(Offloads { checksum: offloads & abi::nic::OFFLOAD_CHECKSUM != 0 });
+    let checksum = offloads & abi::nic::OFFLOAD_CHECKSUM != 0;
+    service.stack.set_offloads(Offloads { checksum, segment: checksum && offloads & abi::nic::OFFLOAD_SEGMENT != 0 });
     if offloads != 0 {
         let does = [(abi::nic::OFFLOAD_CHECKSUM, "finishes checksums"), (abi::nic::OFFLOAD_CHECKED, "checks them"), (abi::nic::OFFLOAD_SEGMENT, "cuts segments")];
         let said: alloc::vec::Vec<&str> = does.iter().filter(|(bit, _)| offloads & bit != 0).map(|(_, what)| *what).collect();

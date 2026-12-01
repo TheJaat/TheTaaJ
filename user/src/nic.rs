@@ -158,7 +158,9 @@ impl Nic {
             crate::send(self.requests, &hint.to_message(), &[])?;
         }
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        for (n, (op, piece)) in nic::split(frame).enumerate() {
+        // A segment the card cuts up, in pieces as big as a message (K58).
+        let most = if frame.len() > nic::FRAME_MAX { abi::MESSAGE_MAX as usize - 1 } else { nic::PIECE_MAX };
+        for (n, (op, piece)) in nic::split_by(frame, most).enumerate() {
             message[0] = op;
             message[1..=piece.len()].copy_from_slice(piece);
             if let Err(error) = crate::send(self.requests, &message[..=piece.len()], &[]) {
