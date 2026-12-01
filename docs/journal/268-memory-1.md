@@ -1,6 +1,6 @@
 # Memory: no panic for want of it, objects counted, and a signal before it runs out
 
-*Journal entry #NNN · K85, K103 and K86, the `memory` lane's first three, in one branch (`memory-1`). Written on TheJat-WSL/ci. K85 is Era 16's milestone, K103 Era 18's; K86 follows K85.*
+*Journal entry #268 · K85, K103 and K86, the `memory` lane's first three, in one branch (`memory-1`). Written on TheJat-WSL/ci. K85 is Era 16's milestone, K103 Era 18's; K86 follows K85.*
 
 ## Why
 
