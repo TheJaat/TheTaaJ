@@ -6686,3 +6686,83 @@ make aarch64-gui-test gui64-test
 |---|---|
 | `cargo test` | `a_new_reader_sees_keys_typed_before_it_asked_after_its_own_text` passes |
 | `build/aarch64/gui.log`, `build/gui64.log` | `[shell] line: "echo Welcome"`, never with letters of `counter` in front |
+
+---
+
+## 267 · ab64-test and uefi-menu64-test under load: a boot's time counted from QEMU's start
+
+[The entry](journal/267-ab-test-slots.md)
+
+```
+make ab64-test uefi-menu64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `ab64-test passed` | also during a full `make test64`; each `build/ab64.log.*.text` is from this run (its time) |
+
+---
+
+## 268 · Memory: no panic for want of it, objects counted, and a signal before it runs out
+
+[The entry](journal/268-memory-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[memory] the kernel's reserve: ... frames (... KiB) programs cannot take` and `[selftest] memory pressure: a waiter woken when memory ran low, and the signal gone when it came back` |
+| `make bigmem64-test`, its log's `== exhaust ==` part | `bigmem: hold: memory is running low - the signal came`, `bigmem: exhaust: memory low after ... MiB`, `"bigmem" killed: out of memory - the machine has none left`, then the next steps |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`; `cd heap && cargo test`.
+
+Automated: `make test64`.
+
+---
+
+## 269 · Channels: a call in one step, a wait for room, and no cycles
+
+[The entry](journal/269-ipc-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] cycles of two and three channels refused; a chain let through` and `[echoc] a request and its reply in one call` |
+| `with programs ipcbench all` | `ipcbench: round trip, two programs, one channel: send and receive median ... ns, ...; channel_call median ... ns, ...` - the two about the same |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`.
+
+Automated: `make test64`.
+
+---
+
+## 270 · Sealed memory, and programs that share their code with their file
+
+[The entry](journal/270-memory-2.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] sealed memory: refused while writable, then never writable again` |
+| `with programs pages` | `pages: held at the start of main: ... KiB started by the shell, ... KiB by posix_spawn` - the second smaller - and `pages: N checks, all passed` |
+
+Automated: `make test64`.
+
+---
+
+## 271 · A buddy allocator, each CPU's own frames, and 2 MiB pages
+
+[The entry](journal/271-memory-3.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free` |
+| `with programs pages` | `pages: N checks, all passed` |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`.
+
+Automated: `make bigmem64-test`, `make test64`.
