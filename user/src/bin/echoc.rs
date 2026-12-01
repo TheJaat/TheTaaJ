@@ -219,7 +219,54 @@ fn main() -> i64 {
     check!(taaj::close(read_only) == Ok(()) && taaj::close(sealed) == Ok(()), "close the sealed object");
     println!("[echoc] sealed memory: refused while writable, then never writable again");
 
-    // 11. The service crashes. The kernel kills it and closes its handles;
+    // 11. A port (K?-port): one wait for more channels than object_wait
+    //     takes (WAIT_HANDLES_MAX), each key handed out once until bound
+    //     again.
+    const PORTED: usize = abi::WAIT_HANDLES_MAX as usize + 44;
+    let Ok(port) = taaj::port_create() else { return 112 };
+    let mut senders = [0 as Handle; PORTED];
+    let mut receivers = [0 as Handle; PORTED];
+    for n in 0..PORTED {
+        let Ok((a, b)) = taaj::channel_create() else { return 113 };
+        senders[n] = a;
+        receivers[n] = b;
+        check!(taaj::port_bind(port, b, n as u64, abi::wait::READY) == Ok(()), "bind a channel to the port");
+    }
+    let mut keys = [0u64; 8];
+    let now = || Some(taaj::ticks());
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(None), "a port with nothing ready");
+    check!(taaj::send(senders[297], b"port", &[]) == Ok(()), "send on the 298th channel");
+    check!(taaj::port_wait(port, &mut keys, None) == Ok(Some(1)) && keys[0] == 297, "the port named the ready channel");
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(None), "a key handed out twice without being bound again");
+    check!(taaj::port_bind(port, receivers[297], 297, abi::wait::READY) == Ok(()), "bind again");
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(Some(1)) && keys[0] == 297, "bound again, still ready, named again");
+    check!(taaj::receive(receivers[297], &mut buffer, &mut []) == Ok((4, 0)), "take the message");
+    check!(taaj::port_bind(port, receivers[297], 297, abi::wait::READY) == Ok(()), "bind again once more");
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(None), "an empty channel named");
+    check!(taaj::send(senders[5], b"a", &[]) == Ok(()) && taaj::send(senders[250], b"b", &[]) == Ok(()), "two sends");
+    let two = taaj::port_wait(port, &mut keys, None);
+    check!(two == Ok(Some(2)) && keys[..2].contains(&5) && keys[..2].contains(&250), "two ready keys in one wait");
+    check!(taaj::port_bind(port, senders[0], 1000, abi::wait::WRITABLE) == Ok(()), "bind for room to send");
+    check!(taaj::port_wait(port, &mut keys, None) == Ok(Some(1)) && keys[0] == 1000, "room to send named");
+    check!(taaj::port_bind(port, receivers[250], 250, abi::wait::READY) == Ok(()), "bind again a channel with a message");
+    check!(taaj::close(receivers[250]) == Ok(()), "close a bound end");
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(None), "a closed end named");
+    check!(taaj::send(senders[7], b"w", &[]) == Ok(()), "send for object_wait");
+    check!(taaj::object_wait_until(&[port], taaj::ticks() + 500) == Ok(Some(0)), "object_wait on a port");
+    check!(taaj::port_unbind(port, 7) == Ok(()), "unbind");
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(None), "an unbound key named");
+    check!(taaj::port_bind(port, port, 9, abi::wait::READY) == Err(Error::WrongType), "a port bound to a port");
+    check!(taaj::port_bind(port, senders[1], 9, 7) == Err(Error::InvalidArgument), "an unknown what");
+    for n in 0..PORTED {
+        let _ = taaj::close(senders[n]);
+        if n != 250 {
+            let _ = taaj::close(receivers[n]);
+        }
+    }
+    check!(taaj::close(port) == Ok(()), "close the port");
+    println!("[echoc] a port: {PORTED} channels in one wait; a key handed out once, again when bound again");
+
+    // 12. The service crashes. The kernel kills it and closes its handles;
     //    this client gets PeerClosed - an error to handle, not a hang and
     //    not a crash of its own.
     check!(taaj::send(boot, b"crash", &[]) == Ok(()), "send crash");

@@ -705,6 +705,36 @@ pub fn wait_writable(channel: Handle, deadline: Option<u64>) -> Result<bool, Err
     object_wait_for(&[[channel, abi::wait::WRITABLE]], deadline).map(|ready| ready.is_some())
 }
 
+/// A port (K?-port): one wait for any number of channels, which costs
+/// as many as are ready, not as many as are bound.
+pub fn port_create() -> Result<Handle, Error> {
+    abi::decode(syscall(call::PORT_CREATE, 0, 0, 0))
+}
+
+/// The port hands out `key` when `channel` is ready for `what`
+/// (`abi::wait::READY` or `WRITABLE`). Once handed out, a key sleeps
+/// until bound again: call this again to hear of it again.
+pub fn port_bind(port: Handle, channel: Handle, key: u64, what: u64) -> Result<(), Error> {
+    abi::decode(syscall5(call::PORT_BIND, port, channel, key, what, 0)).map(|_| ())
+}
+
+/// The port forgets `key`.
+pub fn port_unbind(port: Handle, key: u64) -> Result<(), Error> {
+    abi::decode(syscall5(call::PORT_BIND, port, 0, key, abi::port::UNBIND, 0)).map(|_| ())
+}
+
+/// Waits until a bound key is ready; writes the ready keys into `keys`
+/// and returns how many, each now asleep until bound again. None if
+/// `deadline` passed first.
+pub fn port_wait(port: Handle, keys: &mut [u64], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    let deadline = deadline.unwrap_or(abi::wait::FOREVER);
+    match restarting(|| syscall5(call::PORT_WAIT, port, keys.as_mut_ptr() as u64, keys.len() as u64, deadline, 0)) {
+        Ok(count) => Ok(Some(count as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Sends a request on `channel` and waits for the next message at the
 /// same end, its reply, in one call (K61): as `send`, then `receive`.
 /// Until `deadline`, if there is one (TimedOut, the request sent).
