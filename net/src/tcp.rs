@@ -522,6 +522,24 @@ impl Connection {
         }
     }
 
+    /// The stack's: an ICMP error came back about a segment of this
+    /// connection (K34), quoting its first number. Believed only if
+    /// that is a number sent and not yet acknowledged (RFC 5927): one
+    /// forged by someone off the path would have to guess it. While the
+    /// connection is being made, the error ends it, as Linux does -
+    /// `refused` for "no such port" or "no such protocol", else
+    /// unreachable. Once made, it changes nothing (RFC 1122's soft
+    /// errors): TCP's own timeouts decide. Whether it ended the
+    /// connection.
+    pub fn icmp_error(&mut self, sequence: u32, refused: bool) -> bool {
+        let sent = !before(sequence, self.unacknowledged) && before(sequence, self.highest);
+        if !sent || self.state != State::SynSent {
+            return false;
+        }
+        self.fail(if refused { Failure::Refused } else { Failure::Unreachable });
+        true
+    }
+
     fn end(&mut self) {
         self.state = State::Closed;
         self.timer = None;

@@ -200,8 +200,11 @@ impl Net {
             socket.send_to(to, port, &question[..length]).map_err(|_| Lookup::Failed)?;
             let deadline = crate::ticks() + 2 * abi::TICKS_PER_SECOND;
             loop {
-                match socket.receive_until(&mut data, deadline) {
-                    Ok(Some((from, from_port, count))) if from == to && from_port == port => match dns::answer(&data[..count], id, name) {
+                match socket.arrival_until(&mut data, deadline) {
+                    // Nobody there has the port, or the server cannot be
+                    // reached (K34): no use waiting for its answer.
+                    Ok(Some(Arrival::Undelivered { to: there, port: their_port, .. })) if there == to && their_port == port => return Err(Lookup::NoAnswer),
+                    Ok(Some(Arrival::Datagram { from, port: from_port, length: count })) if from == to && from_port == port => match dns::answer(&data[..count], id, name) {
                         Ok(addresses) => return Ok(addresses),
                         // Not the answer to this question: another may come.
                         Err(dns::Failure::Malformed) => {}
@@ -223,6 +226,17 @@ impl Net {
 pub struct UdpSocket {
     channel: Handle,
     port: u16,
+}
+
+/// What came to a UDP socket (`UdpSocket::arrival_until`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    /// A datagram: who from, from which port, and how many bytes.
+    Datagram { from: Ipv4, port: u16, length: usize },
+    /// A datagram sent from here to `port` on `to` could not be
+    /// delivered (K34): `status` is abi::net's REFUSED (nothing there
+    /// has the port) or UNREACHABLE.
+    Undelivered { to: Ipv4, port: u16, status: u8 },
 }
 
 impl UdpSocket {
@@ -259,7 +273,21 @@ impl UdpSocket {
     /// The next datagram: its data copied to the start of `data`, and
     /// who sent it, from which port, and how many bytes. None if none
     /// has come by tick `deadline`. PeerClosed: the service stopped.
+    /// Errors about datagrams sent from here (K34) are passed over:
+    /// `arrival_until` has them.
     pub fn receive_until(&self, data: &mut [u8; net::DATAGRAM_MAX], deadline: u64) -> Result<Option<(Ipv4, u16, usize)>, Error> {
+        loop {
+            match self.arrival_until(data, deadline)? {
+                Some(Arrival::Datagram { from, port, length }) => return Ok(Some((from, port, length))),
+                Some(Arrival::Undelivered { .. }) => continue,
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// The next datagram, as `receive_until` - or the next error about
+    /// one sent from here (K34): an ICMP error came back.
+    pub fn arrival_until(&self, data: &mut [u8; net::DATAGRAM_MAX], deadline: u64) -> Result<Option<Arrival>, Error> {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         loop {
             let n = match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
@@ -267,9 +295,12 @@ impl UdpSocket {
                 Err(Error::TimedOut) => return Ok(None),
                 Err(error) => return Err(error),
             };
+            if let Some((status, to, port)) = net::datagram_error_decode(&message[..n]) {
+                return Ok(Some(Arrival::Undelivered { to: Ipv4(to), port, status }));
+            }
             if let Some((from, port, payload)) = net::datagram_decode(&message[..n]) {
                 data[..payload.len()].copy_from_slice(payload);
-                return Ok(Some((Ipv4(from), port, payload.len())));
+                return Ok(Some(Arrival::Datagram { from: Ipv4(from), port, length: payload.len() }));
             }
         }
     }

@@ -52,5 +52,11 @@ fn main() -> i64 {
         counted[protocol::SEGMENTS_AGAIN],
         counted[protocol::SEGMENTS_REFUSED]
     );
+    println!(
+        "pieces   {} packets put together, {} dropped; {} ICMP errors about what was sent",
+        counted[protocol::REASSEMBLED],
+        counted[protocol::PIECES_DROPPED],
+        counted[protocol::ICMP_ERRORS]
+    );
     0
 }

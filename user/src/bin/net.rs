@@ -288,6 +288,9 @@ impl Service {
         counters[protocol::SEGMENTS_IN] = counted.segments_in;
         counters[protocol::SEGMENTS_AGAIN] = counted.segments_again;
         counters[protocol::SEGMENTS_REFUSED] = counted.refused;
+        counters[protocol::REASSEMBLED] = counted.reassembled;
+        counters[protocol::PIECES_DROPPED] = counted.pieces_dropped;
+        counters[protocol::ICMP_ERRORS] = counted.icmp_errors;
         Info { mac: config.mac, address: config.address.0, prefix: config.prefix, gateway: config.gateway.0, counters, dns: self.dns.0 }
     }
 
@@ -400,7 +403,16 @@ impl Service {
                     }
                 }
             }
-            Received::Handled | Received::Dropped(_) => {}
+            // An ICMP error about a datagram (K34): its program is told,
+            // on its socket's channel. Not a datagram, so not counted as
+            // one if it cannot be taken.
+            Received::UdpError { from_port, to, to_port, refused } => {
+                if let Some(socket) = self.sockets.iter().flatten().find(|socket| socket.port == from_port) {
+                    let status = if refused { protocol::REFUSED } else { protocol::UNREACHABLE };
+                    let _ = taaj::send(socket.channel, &protocol::datagram_error_encode(status, to.0, to_port), &[]);
+                }
+            }
+            Received::Handled | Received::Piece | Received::Dropped(_) => {}
         }
     }
 

@@ -34,13 +34,23 @@ use crate::{Ipv4, Mac, EVERYONE};
 pub const FRAME_MAX: usize = 1514;
 const IP_AT: usize = ethernet::HEADER;
 const INNER_AT: usize = IP_AT + ipv4::HEADER;
-/// The most data one UDP datagram carries without being cut up on the
-/// way (which nothing here does).
-pub const UDP_PAYLOAD_MAX: usize = FRAME_MAX - INNER_AT - udp::HEADER;
-/// And one ping.
+/// The most payload one frame carries: more is sent in pieces (K34).
+pub const PIECE_MAX: usize = FRAME_MAX - INNER_AT;
+/// The most data one UDP datagram carries: in one frame if it fits,
+/// else in pieces (K34). 16 KiB, as a message to a program does.
+pub const UDP_PAYLOAD_MAX: usize = 16 * 1024;
+/// The longest packet put together from pieces here: a UDP datagram
+/// of UDP_PAYLOAD_MAX. A longer one is not wanted.
+pub const WHOLE_MAX: usize = udp::HEADER + UDP_PAYLOAD_MAX;
+/// How many packets can be being put together at once, and how long
+/// the pieces of one are kept waiting for the rest (RFC 791's 15
+/// seconds at least; Linux keeps them 30).
+const WHOLES: usize = 4;
+pub const PIECES_KEEP_MS: u64 = 30_000;
 /// The size of the key the connections' first numbers are made with
 /// (`Stack::seed`, K29).
 pub const SECRET: usize = 32;
+/// The most data in one ping.
 pub const ECHO_DATA_MAX: usize = FRAME_MAX - INNER_AT - icmp::HEADER;
 
 /// How often "who has this address?" is asked before giving up, and
@@ -60,8 +70,9 @@ pub const TCP_BACKLOG: usize = 16;
 
 /// How many other machines' card addresses are remembered at once.
 const NEIGHBOURS: usize = 16;
-/// How many packets are held back, waiting for a card's address.
-const HELD: usize = 4;
+/// How many frames are held back, waiting for a card's address: all
+/// the pieces of a datagram of UDP_PAYLOAD_MAX (K34), and some.
+const HELD: usize = 16;
 
 /// Who this machine is on its network.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +108,13 @@ pub enum Received<'a> {
     Udp { from: Ipv4, from_port: u16, to_port: u16, payload: &'a [u8], packet: &'a [u8] },
     /// The answer to a ping sent from here.
     EchoReply { from: Ipv4, identifier: u16, sequence: u16, ttl: u8, data: &'a [u8] },
+    /// An ICMP error about a datagram sent from `from_port` here to
+    /// `to_port` on `to` (K34): `refused` if no program there has the
+    /// port (or the machine has no UDP), else it could not be reached.
+    /// For the program with `from_port`.
+    UdpError { from_port: u16, to: Ipv4, to_port: u16, refused: bool },
+    /// A piece of a packet (K34), kept until the rest come.
+    Piece,
     Dropped(Why),
 }
 
@@ -107,7 +125,9 @@ pub enum Why {
     BadChecksum,
     /// For another machine.
     NotForUs,
-    /// A piece of a packet cut up on the way: not put together here.
+    /// A piece of a packet cut up on the way that cannot be put
+    /// together (K34): pieces that overlap, a packet longer than
+    /// WHOLE_MAX, or no room for another.
     Fragment,
     /// A protocol, or a kind of message, nothing here speaks.
     Unsupported,
@@ -122,7 +142,7 @@ pub enum Sent {
     Waiting,
     /// Too many packets are being held back already: dropped.
     NoRoom,
-    /// More than a frame carries.
+    /// More than UDP_PAYLOAD_MAX (or, for a ping, a frame) carries.
     TooBig,
     /// Not on this network, and there is no gateway; or to 0.0.0.0.
     NoRoute,
@@ -150,6 +170,13 @@ pub struct Counters {
     pub segments_again: u64,
     /// Segments answered "no such connection here".
     pub refused: u64,
+    /// Packets put together from pieces (K34).
+    pub reassembled: u64,
+    /// Packets whose pieces were dropped: never all came, overlapped,
+    /// or too long (K34).
+    pub pieces_dropped: u64,
+    /// ICMP errors about what was sent from here, believed (K34).
+    pub icmp_errors: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -190,6 +217,33 @@ enum Route {
 /// at most this many.
 const LOOPED_MAX: usize = 256;
 
+/// A packet being put together from its pieces (K34).
+struct Whole {
+    /// Which packet: its two ends, its protocol and its number.
+    source: Ipv4,
+    destination: Ipv4,
+    protocol: u8,
+    identification: u16,
+    /// Its pieces are dropped at this time if they are not all here.
+    until: u64,
+    /// The payload so far, WHOLE_MAX bytes.
+    data: Vec<u8>,
+    /// Which of its 8-byte blocks have come.
+    have: Vec<bool>,
+    /// Its length, once the last piece has come.
+    length: Option<usize>,
+    /// The first piece's IP header, for the whole packet's.
+    header: [u8; ipv4::HEADER],
+}
+
+impl Whole {
+    /// Whether every block up to the end has come.
+    fn complete(&self) -> Option<usize> {
+        let length = self.length?;
+        self.have[..length.div_ceil(8)].iter().all(|&have| have).then_some(length)
+    }
+}
+
 /// 127.0.0.1: the address a packet to 127.0.0.0/8 comes from.
 pub const LOOPBACK: Ipv4 = Ipv4([127, 0, 0, 1]);
 
@@ -226,6 +280,8 @@ pub struct Stack {
     /// What the connections' first numbers are made from (`seed`): a
     /// BLAKE2s key.
     secret: [u8; SECRET],
+    /// Packets being put together from their pieces (K34).
+    wholes: Vec<Option<Whole>>,
 }
 
 impl Stack {
@@ -241,6 +297,7 @@ impl Stack {
             connections: (0..TCP_CONNECTIONS).map(|_| None).collect(),
             listening: [0; TCP_LISTENERS],
             secret: [0; SECRET],
+            wholes: (0..WHOLES).map(|_| None).collect(),
         }
     }
 
@@ -404,7 +461,8 @@ impl Stack {
         match received {
             Received::Dropped(Why::Malformed | Why::BadChecksum) => self.counters.bad += 1,
             Received::Dropped(Why::NotForUs) => self.counters.not_for_us += 1,
-            Received::Dropped(Why::Fragment | Why::Unsupported) => self.counters.unsupported += 1,
+            Received::Dropped(Why::Fragment) => self.counters.pieces_dropped += 1,
+            Received::Dropped(Why::Unsupported) => self.counters.unsupported += 1,
             _ => {}
         }
         received
@@ -451,8 +509,14 @@ impl Stack {
         if !self.is_mine(header.destination) && !to_everyone {
             return Received::Dropped(Why::NotForUs);
         }
+        // From everyone, or from nobody in particular: no packet is.
+        // (So a socket's message from 255.255.255.255 is never a
+        // datagram: abi::net's errors use it, K34.)
+        if header.source == Ipv4::BROADCAST || header.source.0[0] >= 224 {
+            return Received::Dropped(Why::Malformed);
+        }
         if header.fragment {
-            return Received::Dropped(Why::Fragment);
+            return self.piece(&header, payload, &packet[..header.header_length], now);
         }
         let packet = &packet[..header.header_length + payload.len()];
         match header.protocol {
@@ -479,6 +543,7 @@ impl Stack {
                         ttl: header.ttl,
                         data: message.data,
                     },
+                    icmp::UNREACHABLE | icmp::TIME_EXCEEDED if !to_everyone => self.icmp_error(&message),
                     _ => Received::Dropped(Why::Unsupported),
                 }
             }
@@ -511,10 +576,16 @@ impl Stack {
     /// either puts the frame on the wire or holds it back and asks who
     /// has the address.
     fn dispatch(&mut self, to: Ipv4, protocol: u8, inner: usize, now: u64, wire: &mut dyn Wire) -> Sent {
-        let length = INNER_AT + inner;
         self.identification = self.identification.wrapping_add(1);
         let source = self.source_for(to);
         ipv4::write(&mut self.out[IP_AT..], protocol, source, to, self.identification, inner);
+        self.dispatch_written(to, inner, now, wire)
+    }
+
+    /// Sends the frame in `self.out`, its IP header written, `inner`
+    /// bytes after it: to the card, back in, or held back.
+    fn dispatch_written(&mut self, to: Ipv4, inner: usize, now: u64, wire: &mut dyn Wire) -> Sent {
+        let length = INNER_AT + inner;
         ethernet::write(&mut self.out, [0; 6], self.config.mac, ethernet::TYPE_IPV4);
         let next_hop = match self.route(to) {
             // To this machine itself (K33): not to the card, but back in.
@@ -596,10 +667,38 @@ impl Stack {
         if payload.len() > UDP_PAYLOAD_MAX {
             return Sent::TooBig;
         }
-        self.out[INNER_AT + udp::HEADER..][..payload.len()].copy_from_slice(payload);
         let source = self.source_for(to);
-        let length = udp::write(&mut self.out[INNER_AT..], source, to, from_port, to_port, payload.len());
-        self.dispatch(to, ipv4::PROTOCOL_UDP, length, now, wire)
+        if udp::HEADER + payload.len() <= PIECE_MAX {
+            self.out[INNER_AT + udp::HEADER..][..payload.len()].copy_from_slice(payload);
+            let length = udp::write(&mut self.out[INNER_AT..], source, to, from_port, to_port, payload.len());
+            return self.dispatch(to, ipv4::PROTOCOL_UDP, length, now, wire);
+        }
+        // Too big for one frame (K34): the datagram whole, then in
+        // pieces of PIECE_MAX (a multiple of 8), each a packet with the
+        // same number and where its piece belongs. Never to everyone:
+        // pieces sent to the whole network are a way to fill every
+        // machine's memory.
+        if matches!(self.route(to), Route::Everyone) {
+            return Sent::TooBig;
+        }
+        let mut whole = alloc::vec![0u8; udp::HEADER + payload.len()];
+        whole[udp::HEADER..].copy_from_slice(payload);
+        udp::write(&mut whole, source, to, from_port, to_port, payload.len());
+        self.identification = self.identification.wrapping_add(1);
+        let mut result = Sent::Sent;
+        for (n, piece) in whole.chunks(PIECE_MAX).enumerate() {
+            let offset = n * PIECE_MAX;
+            self.out[INNER_AT..][..piece.len()].copy_from_slice(piece);
+            let more = offset + piece.len() < whole.len();
+            ipv4::write_piece(&mut self.out[IP_AT..], ipv4::PROTOCOL_UDP, source, to, self.identification, piece.len(), offset, more);
+            match self.dispatch_written(to, piece.len(), now, wire) {
+                Sent::Sent => {}
+                Sent::Waiting => result = Sent::Waiting,
+                // One piece lost is the datagram lost: no more sent.
+                other => return other,
+            }
+        }
+        result
     }
 
     /// A ping: `to` should send `data` back, with the same two numbers.
@@ -630,6 +729,128 @@ impl Stack {
         self.out[INNER_AT + icmp::HEADER..][..quoted].copy_from_slice(&packet[..quoted]);
         let length = icmp::write(&mut self.out[INNER_AT..], icmp::UNREACHABLE, icmp::CODE_PORT, [0; 4], quoted);
         self.dispatch(header.source, ipv4::PROTOCOL_ICMP, length, now, wire);
+    }
+
+    /// A piece of a packet (K34): kept with the others of its packet,
+    /// and once all have come, the packet whole is queued to be
+    /// received (`take_looped`), as one that came in one frame.
+    /// Pieces that overlap drop the whole packet: two different
+    /// answers for the same bytes is how a firewall is got past (RFC
+    /// 5722 says so for IPv6, and it holds here).
+    fn piece<'a>(&mut self, header: &ipv4::Header, payload: &[u8], ip_header: &[u8], now: u64) -> Received<'a> {
+        let end = header.offset + payload.len();
+        // Every piece but the last a multiple of 8 bytes, and none empty.
+        if payload.is_empty() || (header.more && payload.len() % 8 != 0) {
+            return Received::Dropped(Why::Malformed);
+        }
+        let same = |whole: &Whole| {
+            whole.source == header.source && whole.destination == header.destination && whole.protocol == header.protocol && whole.identification == header.identification
+        };
+        let n = match self.wholes.iter().position(|whole| whole.as_ref().is_some_and(same)) {
+            Some(n) => n,
+            None => {
+                // A free place, or the place of the one that has waited
+                // longest: its pieces are lost.
+                let n = match self.wholes.iter().position(Option::is_none) {
+                    Some(n) => n,
+                    None => {
+                        let oldest = (0..WHOLES).min_by_key(|&n| self.wholes[n].as_ref().map_or(0, |whole| whole.until)).unwrap_or(0);
+                        self.counters.pieces_dropped += 1;
+                        oldest
+                    }
+                };
+                self.wholes[n] = Some(Whole {
+                    source: header.source,
+                    destination: header.destination,
+                    protocol: header.protocol,
+                    identification: header.identification,
+                    until: now + PIECES_KEEP_MS,
+                    data: alloc::vec![0; WHOLE_MAX],
+                    have: alloc::vec![false; WHOLE_MAX.div_ceil(8)],
+                    length: None,
+                    header: [0; ipv4::HEADER],
+                });
+                n
+            }
+        };
+        let Some(whole) = self.wholes[n].as_mut() else { return Received::Dropped(Why::Fragment) };
+        let blocks = header.offset / 8..end.div_ceil(8);
+        let wrong = end > WHOLE_MAX
+            || whole.have[blocks.clone()].iter().any(|&have| have)
+            || whole.length.is_some_and(|length| end > length || !header.more)
+            || (!header.more && whole.have[end.div_ceil(8)..].iter().any(|&have| have));
+        if wrong {
+            self.wholes[n] = None;
+            return Received::Dropped(Why::Fragment);
+        }
+        whole.data[header.offset..end].copy_from_slice(payload);
+        whole.have[blocks].fill(true);
+        if header.offset == 0 {
+            whole.header.copy_from_slice(&ip_header[..ipv4::HEADER]);
+        }
+        if !header.more {
+            whole.length = Some(end);
+        }
+        let Some(length) = whole.complete() else { return Received::Piece };
+        // The packet whole: the first piece's header, with no options,
+        // its new length, and not a piece any more.
+        let mut frame = alloc::vec![0u8; INNER_AT + length];
+        ethernet::write(&mut frame, self.config.mac, self.config.mac, ethernet::TYPE_IPV4);
+        frame[IP_AT..INNER_AT].copy_from_slice(&whole.header);
+        frame[IP_AT] = 0x45;
+        frame[IP_AT + 2..IP_AT + 4].copy_from_slice(&((ipv4::HEADER + length) as u16).to_be_bytes());
+        frame[IP_AT + 6..IP_AT + 8].copy_from_slice(&[0, 0]);
+        frame[IP_AT + 10..IP_AT + 12].copy_from_slice(&[0, 0]);
+        let sum = crate::checksum::of(&frame[IP_AT..INNER_AT]);
+        frame[IP_AT + 10..IP_AT + 12].copy_from_slice(&sum.to_be_bytes());
+        frame[INNER_AT..].copy_from_slice(&whole.data[..length]);
+        self.wholes[n] = None;
+        if self.looped.len() >= LOOPED_MAX {
+            return Received::Dropped(Why::Fragment);
+        }
+        self.counters.reassembled += 1;
+        self.looped.push_back(frame);
+        Received::Piece
+    }
+
+    /// An ICMP error (K34): "unreachable" or "time exceeded", quoting
+    /// the start of a packet from here. A TCP connection being made
+    /// ends (`Connection::icmp_error` says when it is believed); for a
+    /// UDP datagram, its program is to be told.
+    fn icmp_error<'a>(&mut self, message: &icmp::Message<'_>) -> Received<'a> {
+        let Some((protocol, source, destination, first)) = ipv4::quoted(message.data) else {
+            return Received::Dropped(Why::Malformed);
+        };
+        // About a packet this machine sent, or nothing to do with it.
+        if !self.is_mine(source) {
+            return Received::Dropped(Why::NotForUs);
+        }
+        // "Too big, and not to be cut up": Path MTU discovery, which is
+        // not done here - nothing sent from here is that big.
+        if message.kind == icmp::UNREACHABLE && message.code == icmp::CODE_TOO_BIG {
+            return Received::Dropped(Why::Unsupported);
+        }
+        let refused = message.kind == icmp::UNREACHABLE && matches!(message.code, icmp::CODE_PORT | icmp::CODE_PROTOCOL);
+        let from_port = u16::from_be_bytes([first[0], first[1]]);
+        let to_port = u16::from_be_bytes([first[2], first[3]]);
+        match protocol {
+            ipv4::PROTOCOL_UDP => {
+                self.counters.icmp_errors += 1;
+                Received::UdpError { from_port, to: destination, to_port, refused }
+            }
+            ipv4::PROTOCOL_TCP => {
+                let sequence = u32::from_be_bytes([first[4], first[5], first[6], first[7]]);
+                let ended = self
+                    .tcp_find(from_port, destination, to_port)
+                    .and_then(|n| self.connections[n].as_mut())
+                    .is_some_and(|slot| slot.connection.icmp_error(sequence, refused));
+                if ended {
+                    self.counters.icmp_errors += 1;
+                }
+                Received::Handled
+            }
+            _ => Received::Dropped(Why::Unsupported),
+        }
     }
 
     /// The clock. Asks again for addresses nobody has answered for,
@@ -671,6 +892,13 @@ impl Stack {
             if let Some(slot) = self.connections[n].as_mut() {
                 slot.connection.tick(now);
                 self.tcp_flush(n, now, wire);
+            }
+        }
+        // Packets whose pieces never all came (K34).
+        for whole in self.wholes.iter_mut() {
+            if whole.as_ref().is_some_and(|whole| now >= whole.until) {
+                *whole = None;
+                self.counters.pieces_dropped += 1;
             }
         }
     }
@@ -1315,13 +1543,19 @@ mod tests {
         let frame = ip_frame(PEER_MAC, PEER, other, ipv4::PROTOCOL_UDP, &datagram(PEER, other, 1, 2, b"x"));
         assert_eq!(stack.receive(&frame, 0, &mut wire), Received::Dropped(Why::NotForUs));
 
-        // A piece of a bigger packet.
+        // A piece of a bigger packet that cannot be one: more follow,
+        // and it is not a multiple of 8 bytes (K34).
         let mut piece = ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_UDP, &segment);
         piece[20] = 0x20; // "more fragments"
         piece[24..26].copy_from_slice(&[0, 0]);
         let sum = crate::checksum::of(&piece[14..34]);
         piece[24..26].copy_from_slice(&sum.to_be_bytes());
-        assert_eq!(stack.receive(&piece, 0, &mut wire), Received::Dropped(Why::Fragment));
+        assert_eq!(segment.len() % 8 == 0, false);
+        assert_eq!(stack.receive(&piece, 0, &mut wire), Received::Dropped(Why::Malformed));
+
+        // From everyone: no packet is.
+        let frame = ip_frame(PEER_MAC, Ipv4::BROADCAST, OURS, ipv4::PROTOCOL_UDP, &datagram(Ipv4::BROADCAST, OURS, 1, 2, b"x"));
+        assert_eq!(stack.receive(&frame, 0, &mut wire), Received::Dropped(Why::Malformed));
 
         // Protocols nothing here speaks: GRE (47), and IPv6 as a frame type.
         let frame = ip_frame(PEER_MAC, PEER, OURS, 47, &[0; 20]);
@@ -1332,8 +1566,8 @@ mod tests {
 
         assert!(wire.0.is_empty());
         let counters = stack.counters();
-        assert_eq!((counters.datagrams_in, counters.bad, counters.not_for_us, counters.unsupported), (3, 2, 1, 3));
-        assert_eq!(counters.frames_in, 9);
+        assert_eq!((counters.datagrams_in, counters.bad, counters.not_for_us, counters.unsupported), (3, 4, 1, 2));
+        assert_eq!(counters.frames_in, 10);
     }
 
     #[test]
@@ -1384,12 +1618,13 @@ mod tests {
         assert_eq!(stack.send_udp(68, Ipv4([10, 0, 2, 255]), 67, b"x", 0, &mut wire), Sent::Sent);
         assert_eq!(ethernet::parse(&wire.0[1]).unwrap().to, EVERYONE);
 
-        // The longest, and one byte more.
+        // The longest in one frame; and more than the longest of all.
         stack.receive(&arp_frame(arp::REQUEST, PEER_MAC, PEER, [0; 6], OURS), 0, &mut wire);
         wire.0.clear();
-        let most = vec![0x5A; UDP_PAYLOAD_MAX];
+        let most = vec![0x5A; PIECE_MAX - udp::HEADER];
         assert_eq!(stack.send_udp(1, PEER, 2, &most, 0, &mut wire), Sent::Sent);
         assert_eq!(wire.0[0].len(), FRAME_MAX);
+        assert!(!read(&wire.0[0]).1.fragment);
         assert_eq!(udp::parse(OURS, PEER, read(&wire.0[0]).2).unwrap().payload, &most[..]);
         assert_eq!(stack.send_udp(1, PEER, 2, &vec![0; UDP_PAYLOAD_MAX + 1], 0, &mut wire), Sent::TooBig);
         assert_eq!(stack.send_echo(PEER, 1, 1, &vec![0; ECHO_DATA_MAX + 1], 0, &mut wire), Sent::TooBig);
@@ -1450,6 +1685,138 @@ mod tests {
     // TCP. The other machine's segments are written by hand here; what
     // the stack sends is read back with `tcp::parse`, which checks its
     // checksum.
+
+    /// The frames `stack` sent, as another machine (PEER) receives
+    /// them: what its stack makes of each, and what it put together.
+    fn peer_receives(frames: &[Vec<u8>], now: u64) -> (Vec<Received<'static>>, Vec<Vec<u8>>) {
+        let mut peer = Stack::new(Config { mac: PEER_MAC, address: PEER, prefix: 24, gateway: GATEWAY });
+        let mut sink = Sink::default();
+        let results = frames
+            .iter()
+            .map(|frame| match peer.receive(frame, now, &mut sink) {
+                Received::Piece => Received::Piece,
+                Received::Dropped(why) => Received::Dropped(why),
+                Received::Handled => Received::Handled,
+                _ => panic!("a piece came out as something else"),
+            })
+            .collect();
+        let mut wholes = Vec::new();
+        while let Some(frame) = peer.take_looped() {
+            let mut payload = Vec::new();
+            if let Received::Udp { payload: data, .. } = peer.receive(&frame, now, &mut sink) {
+                payload.extend_from_slice(data);
+            }
+            wholes.push(payload);
+        }
+        (results, wholes)
+    }
+
+    #[test]
+    fn a_big_datagram_goes_in_pieces_and_comes_back_whole() {
+        let (mut stack, mut wire) = (stack(), Sink::default());
+        stack.receive(&arp_frame(arp::REQUEST, PEER_MAC, PEER, [0; 6], OURS), 0, &mut wire);
+        wire.0.clear();
+        let data: Vec<u8> = (0..5000u32).map(|n| (n * 7 % 251) as u8).collect();
+        assert_eq!(stack.send_udp(4000, PEER, 53, &data, 0, &mut wire), Sent::Sent);
+        // 5008 bytes of UDP: three pieces of 1480 and one of 568.
+        assert_eq!(wire.0.len(), 4);
+        let headers: Vec<ipv4::Header> = wire.0.iter().map(|frame| read(frame).1).collect();
+        assert!(headers.iter().all(|header| header.fragment && header.identification == headers[0].identification));
+        assert_eq!(headers.iter().map(|header| (header.offset, header.more)).collect::<Vec<_>>(), [(0, true), (1480, true), (2960, true), (4440, false)]);
+
+        // In any order: whole, once the last has come.
+        let mut frames = wire.0.clone();
+        frames.reverse();
+        frames.swap(1, 2);
+        let (results, wholes) = peer_receives(&frames, 0);
+        assert_eq!(results, [Received::Piece; 4]);
+        assert_eq!(wholes, [data.clone()]);
+
+        // One piece twice: the packet is dropped, not guessed at.
+        let mut twice = wire.0.clone();
+        twice.insert(2, wire.0[1].clone());
+        let (results, wholes) = peer_receives(&twice, 0);
+        assert_eq!(results[2], Received::Dropped(Why::Fragment));
+        assert!(wholes.is_empty());
+
+        // A piece missing: nothing, and after PIECES_KEEP_MS the others
+        // are let go.
+        let mut peer = Stack::new(Config { mac: PEER_MAC, address: PEER, prefix: 24, gateway: GATEWAY });
+        let mut sink = Sink::default();
+        for frame in &wire.0[..3] {
+            assert_eq!(peer.receive(frame, 0, &mut sink), Received::Piece);
+        }
+        peer.tick(PIECES_KEEP_MS - 1, &mut sink, &mut |_| {});
+        assert_eq!(peer.counters().pieces_dropped, 0);
+        peer.tick(PIECES_KEEP_MS, &mut sink, &mut |_| {});
+        assert_eq!(peer.counters().pieces_dropped, 1);
+        assert_eq!(peer.receive(&wire.0[3], PIECES_KEEP_MS, &mut sink), Received::Piece);
+        assert!(peer.take_looped().is_none());
+
+        // The longest datagram goes, and comes back whole; never in
+        // pieces to everyone.
+        wire.0.clear();
+        let most = vec![0xA5; UDP_PAYLOAD_MAX];
+        assert_eq!(stack.send_udp(4000, PEER, 53, &most, 0, &mut wire), Sent::Sent);
+        assert_eq!(peer_receives(&wire.0, 0).1, [most]);
+        assert_eq!(stack.send_udp(4000, Ipv4::BROADCAST, 53, &data, 0, &mut wire), Sent::TooBig);
+        // And to this machine itself (K33): in pieces, and whole again.
+        assert_eq!(stack.send_udp(4000, LOOPBACK, 53, &data, 0, &mut wire), Sent::Sent);
+        let mut whole = None;
+        while let Some(frame) = stack.take_looped() {
+            if let Received::Udp { payload, .. } = stack.receive(&frame, 0, &mut wire) {
+                whole = Some(payload.to_vec());
+            }
+        }
+        assert_eq!(whole, Some(data));
+        assert_eq!(stack.counters().reassembled, 1);
+    }
+
+    /// An ICMP error from `from` about `packet`, a frame this stack sent.
+    fn icmp_error_about(packet: &[u8], kind: u8, code: u8) -> Vec<u8> {
+        let quoted = &packet[14..14 + 28];
+        let mut message = vec![0u8; icmp::HEADER + quoted.len()];
+        message[icmp::HEADER..].copy_from_slice(quoted);
+        icmp::write(&mut message, kind, code, [0; 4], quoted.len());
+        ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_ICMP, &message)
+    }
+
+    #[test]
+    fn icmp_errors_reach_whom_they_are_about() {
+        let (mut stack, mut wire) = (stack(), Sink::default());
+        stack.receive(&arp_frame(arp::REQUEST, PEER_MAC, PEER, [0; 6], OURS), 0, &mut wire);
+        wire.0.clear();
+        // A datagram, and "nobody has that port": for its program.
+        stack.send_udp(5000, PEER, 9, b"anyone?", 0, &mut wire);
+        let error = icmp_error_about(&wire.0[0], icmp::UNREACHABLE, icmp::CODE_PORT);
+        assert_eq!(stack.receive(&error, 0, &mut wire), Received::UdpError { from_port: 5000, to: PEER, to_port: 9, refused: true });
+        let error = icmp_error_about(&wire.0[0], icmp::UNREACHABLE, 1);
+        assert_eq!(stack.receive(&error, 0, &mut wire), Received::UdpError { from_port: 5000, to: PEER, to_port: 9, refused: false });
+        // About a packet that was not this machine's: not believed.
+        let mut other = wire.0[0].clone();
+        other[14 + 12..14 + 16].copy_from_slice(&[10, 0, 2, 99]);
+        assert_eq!(stack.receive(&icmp_error_about(&other, icmp::UNREACHABLE, icmp::CODE_PORT), 0, &mut wire), Received::Dropped(Why::NotForUs));
+        wire.0.clear();
+
+        // A connection being made: a forged error (the wrong number) is
+        // not believed; the real one ends it, refused.
+        stack.seed([3; SECRET]);
+        let n = stack.tcp_connect(49152, PEER, 80, 0, &mut wire).unwrap();
+        let syn = wire.0[0].clone();
+        let mut forged = syn.clone();
+        forged[14 + 20 + 4] ^= 0x40; // the sequence number's top bits
+        assert_eq!(stack.receive(&icmp_error_about(&forged, icmp::UNREACHABLE, icmp::CODE_PORT), 0, &mut wire), Received::Handled);
+        assert_eq!(stack.tcp(n).map(|connection| connection.state()), Some(State::SynSent));
+        assert_eq!(stack.receive(&icmp_error_about(&syn, icmp::UNREACHABLE, icmp::CODE_PORT), 0, &mut wire), Received::Handled);
+        assert_eq!(stack.tcp(n).and_then(|connection| connection.failure()), Some(crate::tcp::Failure::Refused));
+        stack.tcp_close(n, 0, &mut wire);
+        // "Host unreachable": unreachable.
+        let m = stack.tcp_connect(49153, PEER, 80, 0, &mut wire).unwrap();
+        let syn = wire.0.last().unwrap().clone();
+        stack.receive(&icmp_error_about(&syn, icmp::UNREACHABLE, 1), 0, &mut wire);
+        assert_eq!(stack.tcp(m).and_then(|connection| connection.failure()), Some(crate::tcp::Failure::Unreachable));
+        assert_eq!(stack.counters().icmp_errors, 4);
+    }
 
     fn segment(from_port: u16, to_port: u16, sequence: u32, acknowledgment: u32, flags: u8, data: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0u8; 20 + data.len()];

@@ -27,7 +27,7 @@ use core::ffi::{c_int, c_uint, c_void};
 
 use alloc::sync::Arc;
 
-use taaj::net::{Ipv4, NetError, TcpListener, TcpStream, UdpSocket};
+use taaj::net::{Arrival, Ipv4, NetError, TcpListener, TcpStream, UdpSocket};
 use taaj::{Error, Handle};
 
 use crate::descriptors::{fail, shared, with, Open, Shared, State};
@@ -121,8 +121,16 @@ impl Socket {
             Is::Datagram { socket, peer } => {
                 let mut datagram = [0u8; abi::net::DATAGRAM_MAX];
                 loop {
-                    match socket.receive_until(&mut datagram, deadline) {
-                        Ok(Some((from, port, length))) => {
+                    match socket.arrival_until(&mut datagram, deadline) {
+                        // An ICMP error about a datagram to the peer (K34):
+                        // the next receive says so, as on Linux. A socket
+                        // with no peer is not told: it sends anywhere.
+                        Ok(Some(Arrival::Undelivered { to, port, status })) => {
+                            if *peer == Some((to, port)) {
+                                return Err(if status == abi::net::REFUSED { ECONNREFUSED } else { EHOSTUNREACH });
+                            }
+                        }
+                        Ok(Some(Arrival::Datagram { from, port, length })) => {
                             // Connected: only from the peer.
                             if peer.is_some_and(|peer| peer != (from, port)) {
                                 continue;

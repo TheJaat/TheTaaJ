@@ -137,6 +137,11 @@ pub mod ipv4 {
         /// A piece of a packet that was cut up on the way: more pieces
         /// follow, or this one does not begin at the beginning.
         pub fragment: bool,
+        /// Where a piece's payload belongs in the whole packet's, in
+        /// bytes (a multiple of 8); 0 for a packet not cut up.
+        pub offset: usize,
+        /// More pieces follow this one.
+        pub more: bool,
         pub ttl: u8,
         pub protocol: u8,
         pub source: Ipv4,
@@ -168,6 +173,8 @@ pub mod ipv4 {
             // Bit 13 is "more fragments"; the low 13 bits are where
             // this piece belongs.
             fragment: flags_and_offset & 0x3FFF != 0,
+            offset: usize::from(flags_and_offset & 0x1FFF) * 8,
+            more: flags_and_offset & 0x2000 != 0,
             ttl: packet[8],
             protocol: packet[9],
             source: ip(packet, 12),
@@ -179,12 +186,26 @@ pub mod ipv4 {
     /// Writes a header at the start of `packet`, for a payload of
     /// `payload` bytes after it.
     pub fn write(packet: &mut [u8], protocol: u8, source: Ipv4, destination: Ipv4, identification: u16, payload: usize) {
+        // "Do not fragment": a packet that fits the wire here is sent
+        // whole, and one too big for a router's should come back as an
+        // error rather than in pieces.
+        write_flags(packet, protocol, source, destination, identification, payload, 0x4000);
+    }
+
+    /// Writes the header of one piece (K34) of a packet too big for a
+    /// frame: its payload, `payload` bytes, is the whole packet's from
+    /// `offset` (a multiple of 8) on; `more` if more pieces follow.
+    pub fn write_piece(packet: &mut [u8], protocol: u8, source: Ipv4, destination: Ipv4, identification: u16, payload: usize, offset: usize, more: bool) {
+        let flags = if more { 0x2000 } else { 0 } | (offset / 8) as u16;
+        write_flags(packet, protocol, source, destination, identification, payload, flags);
+    }
+
+    fn write_flags(packet: &mut [u8], protocol: u8, source: Ipv4, destination: Ipv4, identification: u16, payload: usize, flags_and_offset: u16) {
         packet[0] = 0x45; // version 4, a header of 5 words
         packet[1] = 0;
         packet[2..4].copy_from_slice(&((HEADER + payload) as u16).to_be_bytes());
         packet[4..6].copy_from_slice(&identification.to_be_bytes());
-        // "Do not fragment": nothing here could put the pieces together.
-        packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        packet[6..8].copy_from_slice(&flags_and_offset.to_be_bytes());
         packet[8] = TTL;
         packet[9] = protocol;
         packet[10..12].copy_from_slice(&[0, 0]);
@@ -192,6 +213,19 @@ pub mod ipv4 {
         packet[16..20].copy_from_slice(&destination.0);
         let sum = checksum::of(&packet[..HEADER]);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    }
+
+    /// What an ICMP error quotes (K34): the start of a packet this
+    /// machine sent - its header and at least the first 8 bytes of its
+    /// payload, which for UDP and TCP are the ports (and TCP's first
+    /// number). The protocol, both addresses, and those bytes.
+    pub fn quoted(data: &[u8]) -> Option<(u8, Ipv4, Ipv4, &[u8])> {
+        let header_length = usize::from(*data.first()? & 0xF) * 4;
+        if data[0] >> 4 != 4 || header_length < HEADER {
+            return None;
+        }
+        let first = data.get(header_length..header_length + 8)?;
+        Some((data[9], ip(data, 12), ip(data, 16), first))
     }
 }
 
@@ -204,6 +238,14 @@ pub mod icmp {
     pub const UNREACHABLE: u8 = 3;
     /// With UNREACHABLE: the machine is there, no program has the port.
     pub const CODE_PORT: u8 = 3;
+    /// With UNREACHABLE: the machine does not speak the protocol.
+    pub const CODE_PROTOCOL: u8 = 2;
+    /// With UNREACHABLE: the packet was too big for a router, which was
+    /// told not to cut it up (Path MTU discovery: not done here).
+    pub const CODE_TOO_BIG: u8 = 4;
+    /// A packet's time to live ran out on the way, or its pieces were
+    /// never all put together.
+    pub const TIME_EXCEEDED: u8 = 11;
     pub const ECHO_REQUEST: u8 = 8;
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]

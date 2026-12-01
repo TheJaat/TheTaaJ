@@ -224,6 +224,27 @@ static void datagrams(void)
     close(b);
 }
 
+/* K34: a datagram bigger than a frame, in pieces and put together; and
+ * the ICMP error a datagram to a port nobody has brings back, which a
+ * connected socket's next receive reports. */
+static void pieces(void)
+{
+    static char big[5000], back[6000];
+    struct sockaddr_in to = loopback(9004), closed = loopback(9005);
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    for (size_t i = 0; i < sizeof big; i++)
+        big[i] = (char)(i * 7 + 3);
+    check(a >= 0 && b >= 0 && bind(a, ADDRESS(to), sizeof to) == 0, "a datagram socket on 9004");
+    check(sendto(b, big, sizeof big, 0, ADDRESS(to), sizeof to) == (ssize_t)sizeof big, "5000 bytes to it in one datagram");
+    ssize_t n = recv(a, back, sizeof back, 0);
+    check(n == (ssize_t)sizeof big && memcmp(back, big, sizeof big) == 0, "the 5000 bytes, whole");
+    check(connect(b, ADDRESS(closed), sizeof closed) == 0 && send(b, "anyone?", 7, 0) == 7, "a datagram to 9005, which nobody has");
+    errno = 0;
+    check(recv(b, back, sizeof back, 0) == -1 && errno == ECONNREFUSED, "the next receive: ECONNREFUSED");
+    close(a);
+    close(b);
+}
+
 /* A TCP connection to itself, its listener non-blocking (K33, K49). */
 static void streams(void)
 {
@@ -314,6 +335,7 @@ static int resolve(const char *name, const char *server)
 static int self(void)
 {
     datagrams();
+    pieces();
     streams();
     many();
     if (failures) {
