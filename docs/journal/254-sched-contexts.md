@@ -1,6 +1,6 @@
 # Budgets, classes and fair shares, tested before they schedule anything
 
-*Journal entry #NNN · a first step for MaK-WSL/sched's K97 (scheduling contexts), K99 (classes) and K100 (fairness between groups): their rules as host-tested bookkeeping, not yet what `sched` does. K65 is not built: see the end. Written on MaK-WSL/sched, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #254 · a first step for MaK-WSL/sched's K97 (scheduling contexts), K99 (classes) and K100 (fairness between groups): their rules as host-tested bookkeeping, not yet what `sched` does. K65 is not built: see the end. Written on MaK-WSL/sched, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 
