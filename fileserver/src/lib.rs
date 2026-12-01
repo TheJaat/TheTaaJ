@@ -171,9 +171,12 @@ pub mod protocol {
         pub const ALL: u64 = READ | WRITE | DIRECTORY | CREATE | EXCLUSIVE | TRUNCATE;
     }
     /// Most files and directories one service keeps open at once, for all
-    /// its clients together. Each is a channel the service waits on, with
-    /// its two request channels and its streams, in one object_wait.
-    pub const OPEN_MAX: usize = 200;
+    /// its clients together. Each is a channel the service waits on,
+    /// through one port (K?-port, TheTaaJ ipc-2): the limit is the
+    /// service's handles (abi::HANDLES_MAX, 1024), with room left for its
+    /// streams, watches and the rest. 200 until then, all in one
+    /// object_wait.
+    pub const OPEN_MAX: usize = 768;
 
     /// WATCH name: tell me when `name` changes (J69). The request carries,
     /// after its reply channel, one end of a new channel: the service

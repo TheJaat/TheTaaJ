@@ -13,6 +13,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use core::fmt::Write;
 
 use fileserver::protocol::{Status, MESSAGE_MAX, NAME_MAX, READ_MAX};
@@ -310,6 +312,23 @@ fn main() -> i64 {
     check!(files.stat_stamped("").map(|(_, _, stamp)| stamp) == Ok(0), "a directory has no stamp");
     check!(files.remove("t.c") == Ok(()) && files.remove("s.o") == Ok(()), "removed");
 
+    // 13b. More open files than one object_wait takes (K?-port): the
+    //      service waits on them through a port.
+    const MANY: usize = abi::WAIT_HANDLES_MAX as usize + 44;
+    check!(files.write("many", b"open me") == Ok(7), "a file to open many times");
+    let mut held = alloc::vec::Vec::new();
+    for _ in 0..MANY {
+        match files.open("many", fileserver::protocol::open::READ) {
+            Ok(file) => held.push(file),
+            Err(_) => break,
+        }
+    }
+    check!(held.len() == MANY, "300 files open at once");
+    let mut bytes = [0u8; 7];
+    check!(held.last().map(|file| file.read_at(0, &mut bytes)) == Some(Ok(7)) && &bytes == b"open me", "the last of them read");
+    drop(held);
+    check!(files.remove("many") == Ok(()), "removed");
+
     // 14. Clean up: an empty file system.
     let mut names = [[0u8; NAME_MAX]; 4];
     let mut lengths = [0usize; 4];
@@ -332,6 +351,6 @@ fn main() -> i64 {
     }
     check!(files.list("", |_, _, _| {}) == Ok(0), "nothing left");
 
-    println!("[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps: all passed");
+    println!("[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed");
     0
 }
