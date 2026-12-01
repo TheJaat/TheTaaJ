@@ -59,7 +59,7 @@ netbench (net-2's K53) on this machine, KVM, QEMU's user network; TCP in MB/s, 1
 | virtio, out / in | 31 / 39 | 33 / 40 | nothing (see above): the same as before |
 | AArch64 virtio, emulated, 4 MiB | 6 / 9 | 6 / 9 | nothing |
 
-- **Going out, the Intel cards are 50 to 70% faster.** A 16 KiB segment is one trip through the stack, two messages to the driver and ten descriptors, where it used to be eleven of each.
+- **Going out, the Intel cards are 50 to 70% faster.** A 16 KiB segment is one trip through the stack, two messages to the driver and ten descriptors. The same data used to be eleven segments, twenty-two messages and eleven descriptors.
 - **Coming in, the e1000e is slower.** net-3 measured the same way that day gave 20 MB/s, so net-2's 26 was partly noise; the cost is about 15%. With RXCSUM on, QEMU checks every frame's sum in software on the host, which a real card does for nothing. The 82540EM's emulation does no such work and is as before.
 - The connection rate on the Intel cards is still QEMU's slirp, as net-2 found (500 ms SYN-ACKs).
 
