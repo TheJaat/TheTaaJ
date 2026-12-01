@@ -12,7 +12,7 @@ Entry 103 explained why the obvious fix was not safe. The kernel could map the o
 
 ### J58: sealed memory objects
 
-- A new call, **`MEMORY_SEAL` (53)**. It makes a memory object read-only for good: from then on nobody maps it writable, whatever their handle's rights.
+- A new call, **`MEMORY_SEAL` (55)**. It makes a memory object read-only for good: from then on nobody maps it writable, whatever their handle's rights.
 - The handle needs WRITE.
 - It is refused (`AccessDenied`) while any writable mapping of the object exists, in any process.
 - Only plain memory can be sealed (`InvalidArgument` otherwise). A device's memory, and DMA memory a device or the kernel may write, can change whatever the mappings say.

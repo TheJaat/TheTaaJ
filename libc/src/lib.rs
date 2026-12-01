@@ -116,6 +116,7 @@ pub mod pipes;
 pub mod poll;
 pub mod random;
 pub mod sched;
+pub mod semaphores;
 pub mod spawn;
 pub mod status;
 pub mod string;
@@ -226,6 +227,11 @@ pub(crate) fn executable() -> Option<&'static str> {
 /// that each end in a zero byte, with a null pointer after the last.
 #[no_mangle]
 pub extern "C" fn _start(startup_handles: u64, argument: u64) -> ! {
+    // Where the stack ends (K25): no longer abi::stack::TOP, but a
+    // random page below it. This frame is a few hundred bytes under the
+    // top, which the kernel keeps page-aligned.
+    let here = 0u8;
+    threads::stack_top_near(core::ptr::addr_of!(here) as usize);
     // First: the main thread's record and thread pointer, which errno
     // and the locks need (threads.rs).
     threads::init();
