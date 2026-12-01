@@ -164,6 +164,14 @@ const EDIT_PROGRAMS: &[&str] = &["edit", "fileman"];
 /// And these open windows on files they only read: the image viewer
 /// (K121).
 const VIEW_PROGRAMS: &[&str] = &["view"];
+/// The installer (K12): the second disk, to write all of, and the files
+/// to copy onto it - which it only reads: the files service alone, no
+/// /tmp, /dev or /proc mounted, so that only the files on the disk are
+/// copied.
+const INSTALL_PROGRAMS: &[&str] = &["install"];
+/// The system disk's kernels (K132): the disk, for its EFI system
+/// partition only, and the files, to read a new kernel from.
+const KERNEL_PROGRAMS: &[&str] = &["kernels"];
 /// The shell's own commands - the words `run_words` knows, and must be
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
@@ -1814,6 +1822,8 @@ impl Shell {
             Grant::Usual if on_disk(WINDOW_PROGRAMS) => &[("windows", "windows")],
             Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual if on_disk(VIEW_PROGRAMS) => &[("windows", "windows"), ("files", "files.look"), ("tmp", "tmp.look")],
+            Grant::Usual if on_disk(INSTALL_PROGRAMS) => &[("install.disk", "install.disk"), ("files", "files.look")],
+            Grant::Usual if on_disk(KERNEL_PROGRAMS) => &[("boot.disk", "boot.disk"), ("files", "files.look")],
             Grant::Usual => &[],
         };
         // The registry makes a channel on which only those names exist,
@@ -2455,13 +2465,18 @@ fn main() -> i64 {
         // Last: the lookups above borrow it, and this moves it.
         services,
     };
+    // The greeting and the prompt first, then "ready" in the log: the
+    // tests start typing when they see "ready", and the terminal shows
+    // what is typed at once. Said the other way round, a key could reach
+    // the screen before the greeting - "cWelcome to TheTaaJ" on its
+    // first row, which gui-test.sh selects (sched-wake-idle's bug 3).
+    shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
+    shell.prompt();
     if extra {
         println!("[shell] ready in another terminal (process {})", taaj::process_id());
     } else {
         println!("[shell] ready - type a command (try help)");
     }
-    shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
-    shell.prompt();
 
     // What the terminal sends: a line, ending in "\n", is run. Ctrl+C
     // (the terminal dropped the line and showed "^C") gives a new

@@ -121,6 +121,24 @@ impl Device for Sata {
         }
     }
 
+    /// K8: a flush, then STANDBY IMMEDIATE.
+    fn shut_down(&mut self) -> u8 {
+        match self.disk.shut_down() {
+            Ok(()) => {
+                println!("[ahci] shut down: the disk is in standby");
+                block::OK
+            }
+            Err(Failure::Disk { status, error, .. }) => {
+                println!("[ahci] shutting down failed: status {status:#04x}, error {error:#04x}");
+                block::IO_ERROR
+            }
+            Err(Failure::TimedOut) => {
+                println!("[ahci] shutting down: no answer");
+                block::IO_ERROR
+            }
+        }
+    }
+
     fn data(&mut self, length: usize) -> &mut [u8] {
         let (base, size) = self.disk.data();
         // SAFETY: the data buffer, inside the DMA memory; the controller

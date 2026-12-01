@@ -44,7 +44,7 @@
 
 ### K56: who may listen where, and a packet filter
 
-- **A second name for the network service, `net.admin`.** init makes it a channel of its own (grants 66 and 67) and registers it. The service answers both channels the same way, except:
+- **A second name for the network service, `net.admin`.** init makes it a channel of its own (grants 67 and 68) and registers it. The service answers both channels the same way, except:
   - binding or listening on a port below 1024 (`PORTS_FOR_ALL`) is only allowed through `net.admin`; through `net` it is NOT_ALLOWED, which libc turns into EACCES;
   - the packet filter's rules can only be set through `net.admin`. Anyone can read them.
 - **Who gets `net.admin`**: the shell's grant lists decide. `udpecho`, `tcpecho` (port 7), `httpd` (port 80) and `netfilter` are given `net.admin` under the name "net", the way `files.look` is given as "files". Their code is unchanged. `ping`, `netinfo`, `udpsend`, `tcpsend`, `netbench` and `cnet` have `net`.
@@ -69,7 +69,7 @@
 - **`ip-test` counted the deliberate bad piece in the wrong place.** wire-ip sends a 28-byte piece with "more to follow". Before K34 it was "not spoken here"; now it is damaged, since every piece but the last is a multiple of 8. The machine still says nothing back, and the count was updated.
 - **A 1200-byte datagram was expected to be dropped** (by `wire-ip.py` and `udp-host.py`), because a program was handed 1018 bytes at most. It is a program's now. Those checks became fragment checks: 1200 and 5000 bytes come back, 17000 do not.
 - **QEMU's user network answers a closed host port with "port unreachable"**, which I had not been sure of. So the ICMP error check runs on both of ip-test's boots, not only the hand-made one.
-- **With `net.admin`, nothing the shell ran could reach any service.** The shell's namespace became 17 names, and the registry takes 16 at most (`NAMES_MAX`). It dropped the whole namespace, with one line in the log ("no room, or a bad name"), and every program started from the shell found no services. Every network test failed in the same way at once, which pointed away from the network. `NAMES_MAX` is 24 now. And `boot64-test`, which lists the shell's names, expects `net.admin` among them.
+- **With `net.admin`, nothing the shell ran could reach any service.** The shell's namespace became 17 names, and the registry takes 16 at most (`NAMES_MAX`). It dropped the whole namespace, with one line in the log ("no room, or a bad name"), and every program started from the shell found no services. Every network test failed in the same way at once, which pointed away from the network. `NAMES_MAX` was 24 here; main had meanwhile met the same wall with "audio" (K47) and made it SERVICES_MAX, which the merge kept. And `boot64-test`, which lists the shell's names, expects `net.admin` among them.
 - **libc's EACCES text was written for files only** ("this program was not given the files"); a port refused now gives EACCES too. It says "this program was not given that (the files, or a port below 1024)", and the three C programs' checks in `boot64-test` that quoted it were changed with it.
 - **`tcpecho 7 1`, typed to check a port in use, listened.** Typed late in the test, it found the first tcpecho gone, its five connections served. It is typed just before `cnet serve 7 1` now: the host waits for cnet's refusal before its last connection, so the first tcpecho is still there.
 - **The stack's counters test** counted the bad piece as unsupported. It is now damaged, and a packet from 255.255.255.255 is damaged too.
@@ -111,7 +111,7 @@
 - **A program with `net` cannot change the filter.** The service refuses it, but no boot test tries, because no program with `net` has a way to ask. The host tests and the service's code are all that check it.
 - **The filter's rules are not kept**: they are gone when the service restarts. Rules from a file at boot need the service to read files.
 - **Ports for users** (K108): which user may use which port, once there are users.
-- **init.rs and shell.rs** are MaK's files (the desktop lane). The user agreed to these small edits: grants 66 and 67, one registered name, one name in the shell's namespace and in the network service's grants; in the shell, a list of `net.admin` programs and two grant lines. MaK's lane adds grants too, so a merge may have to renumber 66 and 67.
+- **init.rs and shell.rs** are MaK's files (the desktop lane). The user agreed to these small edits: grants 67 and 68, one registered name, one name in the shell's namespace and in the network service's grants; in the shell, a list of `net.admin` programs and two grant lines. MaK's lane adds grants too: by the time this was merged, main had taken 66 for the second disk's driver (K12), so these became 67 and 68.
 
 ## What I learned
 
