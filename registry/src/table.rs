@@ -15,8 +15,9 @@ pub const SERVICES_MAX: usize = 32;
 /// Most namespaces. The program waits on every client channel and the
 /// admin channel at once, and the kernel waits on 32 things at most.
 pub const NAMESPACES_MAX: usize = 30;
-/// Most names in one namespace.
-pub const NAMES_MAX: usize = 16;
+/// Most names in one namespace. (The shell's has 17 since K56 added
+/// "net.admin".)
+pub const NAMES_MAX: usize = 24;
 
 struct Service<H> {
     name: String,
