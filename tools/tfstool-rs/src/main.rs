@@ -13,7 +13,7 @@
 //!   tfstool rm    <image> <name>
 //!   tfstool touch <image> <name>              an empty file, or a newer stamp for one that is there
 //!   tfstool write <image> <name> <offset> <file>
-//!   tfstool gpt   <disk> <image>              a GPT disk whose TaajFS partition holds the volume
+//!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
 //!
 //! A name is a path from the root: `docs/notes`. The C tool knows no
 //! directories; a volume that has had one made on it is marked (format
@@ -40,7 +40,7 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool mv    <image> <from> <to>
        tfstool touch <image> <name>
        tfstool write <image> <name> <offset> <file>
-       tfstool gpt   <disk> <image>";
+       tfstool gpt   <disk> <image> [esp]";
 
 fn main() -> ExitCode {
     let owned: Vec<String> = env::args().skip(1).collect();
@@ -64,7 +64,8 @@ fn main() -> ExitCode {
 fn run(args: &[&str]) -> Result<ExitCode, String> {
     match args {
         ["mkfs", image] => mkfs(image, 4096),
-        ["gpt", disk, image] => gpt(disk, image),
+        ["gpt", disk, image] => gpt(disk, image, None),
+        ["gpt", disk, image, esp] => gpt(disk, image, Some(esp)),
         ["mkfs", image, blocks] => {
             let blocks = blocks
                 .parse::<u32>()
@@ -187,13 +188,23 @@ fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
 /// the first one. TheTaaJ's file service finds the volume there, and so
 /// do this tool's other commands (`taajfs::partition`). Its GUIDs - the
 /// disk's and the partition's - are random, as every tool makes them.
-fn gpt(disk: &str, image: &str) -> Result<ExitCode, String> {
-    use taajfs::partition::{gpt_sectors, GPT_FIRST, SECTOR};
+///
+/// With `esp`, an EFI system partition holding that FAT image comes
+/// first, and TaajFS after it (at a whole MiB): the disk K12's installer
+/// makes, made on the host - for K132's test of A and B kernels.
+fn gpt(disk: &str, image: &str, esp: Option<&str>) -> Result<ExitCode, String> {
+    use taajfs::partition::{gpt_table, Partition, ESP_GUID, GPT_FIRST, SECTOR, TAAJFS_GUID};
     let volume = fs::read(image).map_err(|e| format!("gpt: cannot read {image}: {e}"))?;
+    let esp_image = match esp {
+        Some(path) => Some(fs::read(path).map_err(|e| format!("gpt: cannot read {path}: {e}"))?),
+        None => None,
+    };
+    let esp_count = esp_image.as_ref().map_or(0, |bytes| (bytes.len() as u64).div_ceil(SECTOR as u64));
+    let first = if esp_image.is_some() { (GPT_FIRST + esp_count).div_ceil(GPT_FIRST) * GPT_FIRST } else { GPT_FIRST };
     let count = (volume.len() as u64).div_ceil(SECTOR as u64);
-    // The partition, then the copy of the table: 33 sectors at the end.
-    let total = GPT_FIRST + count + 33;
-    let mut random = [0u8; 32];
+    // The partitions, then the copy of the table: 33 sectors at the end.
+    let total = first + count + 33;
+    let mut random = [0u8; 48];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut random))
         .map_err(|e| format!("gpt: no random numbers for the GUIDs: {e}"))?;
@@ -206,7 +217,12 @@ fn gpt(disk: &str, image: &str) -> Result<ExitCode, String> {
         g[8] = (g[8] & 0x3F) | 0x80;
         g
     };
-    let sectors = gpt_sectors(total, GPT_FIRST, count, guid(&random[..16]), guid(&random[16..]))
+    let mut partitions = Vec::new();
+    if esp_image.is_some() {
+        partitions.push(Partition { kind: ESP_GUID, guid: guid(&random[32..]), first: GPT_FIRST, count: esp_count, name: "EFI system partition" });
+    }
+    partitions.push(Partition { kind: TAAJFS_GUID, guid: guid(&random[16..32]), first, count, name: "TaajFS" });
+    let sectors = gpt_table(total, guid(&random[..16]), &partitions)
         .ok_or_else(|| format!("gpt: {image} does not fit a disk of {total} sectors"))?;
     let mut file = File::create(disk).map_err(|e| format!("gpt: cannot create {disk}: {e}"))?;
     file.set_len(total * SECTOR as u64).map_err(|e| format!("gpt: {e}"))?;
@@ -214,7 +230,10 @@ fn gpt(disk: &str, image: &str) -> Result<ExitCode, String> {
     for (lba, sector) in &sectors {
         write_at(lba * SECTOR as u64, sector).map_err(|e| format!("gpt: {e}"))?;
     }
-    write_at(GPT_FIRST * SECTOR as u64, &volume).map_err(|e| format!("gpt: {e}"))?;
+    if let Some(bytes) = &esp_image {
+        write_at(GPT_FIRST * SECTOR as u64, bytes).map_err(|e| format!("gpt: {e}"))?;
+    }
+    write_at(first * SECTOR as u64, &volume).map_err(|e| format!("gpt: {e}"))?;
     Ok(ExitCode::SUCCESS)
 }
 

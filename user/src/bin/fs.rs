@@ -59,11 +59,11 @@
 extern crate alloc;
 
 use fileserver::{DiskStore, RamStore};
-use taaj::disk::{Disk, Window};
+use taaj::disk::{Disk, Region, Window};
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
-use taajfs::format::{Block, BLOCK_SIZE};
-use taajfs::{BlockDevice, Cache, DeviceError};
+use taajfs::format::BLOCK_SIZE;
+use taajfs::Cache;
 
 // The request loop, shared with dev (J65).
 #[path = "common/serve.rs"]
@@ -80,69 +80,9 @@ const CACHE_BLOCKS: usize = 256;
 /// The disk as TaajFS sees it: 4 KiB blocks, each one request to the
 /// block driver for eight sectors, through a window of shared memory -
 /// or a run of neighbouring blocks, a file's data, as few requests as
-/// the window allows (32 blocks each).
-struct DiskDevice {
-    disk: Disk,
-    window: Window,
-    /// Where the volume is: from sector `start`, `sectors` long - the
-    /// whole disk, or a partition (a USB stick made to boot from).
-    start: u64,
-    sectors: u64,
-}
-
-fn device_error(what: &'static str) -> impl Fn(taaj::disk::DiskError) -> DeviceError {
-    move |error| DeviceError {
-        what,
-        code: match error {
-            taaj::disk::DiskError::Refused(status) => Some(i64::from(status)),
-            taaj::disk::DiskError::Unreachable(_) => None,
-        },
-    }
-}
-
-impl DiskDevice {
-    fn first_sector(&self, number: u32) -> Result<u64, DeviceError> {
-        let first = u64::from(number) * SECTORS_PER_BLOCK;
-        if first + SECTORS_PER_BLOCK > self.sectors {
-            return Err(DeviceError::new("block past the end of the disk"));
-        }
-        Ok(self.start + first)
-    }
-}
-
-impl BlockDevice for DiskDevice {
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
-        let first = self.first_sector(number)?;
-        self.disk.read_many(&mut self.window, first, SECTORS_PER_BLOCK as u32).map_err(device_error("disk read"))?;
-        buffer.copy_from_slice(&self.window.bytes()[..BLOCK_SIZE]);
-        Ok(())
-    }
-
-    fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
-        let per_request = (self.window.sectors() as usize * SECTOR / BLOCK_SIZE).max(1);
-        for (n, part) in buffer.chunks_mut(per_request * BLOCK_SIZE).enumerate() {
-            let blocks = (part.len() / BLOCK_SIZE) as u32;
-            let start = self.first_sector(first + (n * per_request) as u32)?;
-            if start + u64::from(blocks) * SECTORS_PER_BLOCK > self.start + self.sectors {
-                return Err(DeviceError::new("block past the end of the disk"));
-            }
-            let sectors = blocks * SECTORS_PER_BLOCK as u32;
-            self.disk.read_many(&mut self.window, start, sectors).map_err(device_error("disk read"))?;
-            part.copy_from_slice(&self.window.bytes()[..part.len()]);
-        }
-        Ok(())
-    }
-
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
-        let first = self.first_sector(number)?;
-        self.window.bytes()[..BLOCK_SIZE].copy_from_slice(buffer);
-        self.disk.write_many(&mut self.window, first, SECTORS_PER_BLOCK as u32).map_err(device_error("disk write"))
-    }
-
-    fn flush(&mut self) -> Result<(), DeviceError> {
-        self.disk.flush().map_err(device_error("disk flush"))
-    }
-}
+/// the window allows (32 blocks each). `taaj::disk::Region` (K12's
+/// installer uses it too).
+type DiskDevice = Region;
 
 /// The volume on the disk, if there is one this service can use.
 fn mount(disk: Handle) -> Option<DiskStore<Cache<DiskDevice>>> {
@@ -181,7 +121,7 @@ fn mount(disk: Handle) -> Option<DiskStore<Cache<DiskDevice>>> {
             return None;
         }
     };
-    match DiskStore::mount(Cache::new(DiskDevice { disk, window, start, sectors }, CACHE_BLOCKS)) {
+    match DiskStore::mount(Cache::new(Region::new(disk, window, start, sectors), CACHE_BLOCKS)) {
         Ok(mut store) if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK <= sectors => {
             // A file's time is the machine's (TaajFS version 6): the
             // real-time clock at boot, and the counter since.

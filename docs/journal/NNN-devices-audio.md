@@ -48,6 +48,11 @@ TheTaaJ had no sound. Nearly every PC since 2004 has an Intel High Definition Au
 - It types `beep`, `beep 1000 300`, `play tone.wav`, then two that must be refused: `beep 5` and `play welcome` (a text file).
 - `scripts/wav-tones.py` measures the recording on the host: three tones - 500 ms at 440 Hz, 300 ms at 1000 Hz, 250 ms at 735 Hz - each within 5%.
 
+**Merged with main on 2026-12-01** (the night test), by hand:
+- `devices-manager` (entry 260) moved init's table of drivers into the `devices` crate. The sound card is a row there now: `Kind::Audio`, `audio` with 1 + 16 pages, matched by a new `Match::PciSubclass` (class 0x04, subclass 0x03, any interface, as this branch's test in init was). Its crate test names QEMU's `intel-hda` and one with interface 0x80.
+- `boot-install` (entry 257) had taken init's startup grant 66 for `install.disk`, which this branch had given `audio`. `audio` is grant 67 now.
+- The shell's grants, `DISK_PROGRAMS` and the test list keep both sides: beep and play beside install and kernels; `audio64-test` after `ab64-test`.
+
 ## Bugs
 
 **1. A drain that would never end** (mine, found on reading back, before anything ran). `Player` first counted "not yet played" as everything written to the ring less what was played. Once the stream runs, `poll` writes silence ahead of the card for ever, so that count never reaches 0, and a DRAIN would wait its whole limit every time. `Player` now keeps where the fed sound ends (`fed`). The playing test checks that `pending` stays 0 through the silence after the sound.

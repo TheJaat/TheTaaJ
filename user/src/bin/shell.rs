@@ -159,6 +159,14 @@ const EDIT_PROGRAMS: &[&str] = &["edit", "fileman"];
 /// And these open windows on files they only read: the image viewer
 /// (K121).
 const VIEW_PROGRAMS: &[&str] = &["view"];
+/// The installer (K12): the second disk, to write all of, and the files
+/// to copy onto it - which it only reads: the files service alone, no
+/// /tmp, /dev or /proc mounted, so that only the files on the disk are
+/// copied.
+const INSTALL_PROGRAMS: &[&str] = &["install"];
+/// The system disk's kernels (K132): the disk, for its EFI system
+/// partition only, and the files, to read a new kernel from.
+const KERNEL_PROGRAMS: &[&str] = &["kernels"];
 /// The sound card (K47): `beep` reaches only it; `play` (K48) also
 /// reads the file it plays, and may not change any.
 const SOUND_PROGRAMS: &[&str] = &["beep"];
@@ -1812,6 +1820,8 @@ impl Shell {
             Grant::Usual if on_disk(WINDOW_PROGRAMS) => &[("windows", "windows")],
             Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual if on_disk(VIEW_PROGRAMS) => &[("windows", "windows"), ("files", "files.look"), ("tmp", "tmp.look")],
+            Grant::Usual if on_disk(INSTALL_PROGRAMS) => &[("install.disk", "install.disk"), ("files", "files.look")],
+            Grant::Usual if on_disk(KERNEL_PROGRAMS) => &[("boot.disk", "boot.disk"), ("files", "files.look")],
             Grant::Usual if on_disk(SOUND_PROGRAMS) => &[("audio", "audio")],
             Grant::Usual if on_disk(PLAY_PROGRAMS) => &[("audio", "audio"), ("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual => &[],

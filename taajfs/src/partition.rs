@@ -53,6 +53,29 @@ pub const TAAJFS_GUID: [u8; 16] = [
 /// The same, as tools write it (sgdisk's `-t 1:...`).
 pub const TAAJFS_GUID_TEXT: &str = "63269D6B-DB35-4854-9CD8-787AF848B87B";
 
+/// An EFI system partition's type (C12A7328-F81F-11D2-BA4B-00A0C93EC93B),
+/// as it is stored: where UEFI firmware looks for a loader, and where an
+/// installed TheTaaJ keeps its loader and kernels (K134).
+pub const ESP_GUID: [u8; 16] = [
+    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+];
+
+/// One partition of a table `gpt_table` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Partition<'a> {
+    /// Its type: `TAAJFS_GUID`, `ESP_GUID`.
+    pub kind: [u8; 16],
+    /// Its own GUID.
+    pub guid: [u8; 16],
+    pub first: u64,
+    pub count: u64,
+    /// Its name, for partitioning tools (at most 36 UTF-16 units).
+    pub name: &'a str,
+}
+
+/// An EFI system partition's type in an MBR (a USB stick's).
+pub const ESP_TYPE: u8 = 0xEF;
+
 /// The MBR type of a GPT disk's one protective entry.
 pub const PROTECTIVE_TYPE: u8 = 0xEE;
 
@@ -102,11 +125,23 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 /// it - an MBR partition of type 0x7F, or a GPT partition of type
 /// TAAJFS_GUID - or None, and then the volume is the whole disk.
 pub fn find_volume(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
+    find_partition(disk_sectors, TAAJFS_TYPE, TAAJFS_GUID, read)
+}
+
+/// The EFI system partition (K132: where the kernels and their state
+/// are): an MBR partition of type 0xEF, or a GPT one of `ESP_GUID`.
+pub fn find_esp(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
+    find_partition(disk_sectors, ESP_TYPE, ESP_GUID, read)
+}
+
+/// The first partition of MBR type `mbr_type`, or of GPT type `gpt_type`
+/// (the MBR's own entries first): (first sector, sector count).
+pub fn find_partition(disk_sectors: u64, mbr_type: u8, gpt_type: [u8; 16], read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
     let mut sector0 = [0u8; SECTOR];
     if !read(0, &mut sector0) {
         return None;
     }
-    if let Some(found) = find_taajfs(&sector0, disk_sectors) {
+    if let Some(found) = find_mbr(&sector0, disk_sectors, mbr_type) {
         return Some(found);
     }
     // A GPT disk says so in its MBR: an entry of type 0xEE.
@@ -115,15 +150,15 @@ pub fn find_volume(disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR
         return None;
     }
     // The primary table, or - if it is damaged - the copy at the end.
-    match gpt_at(1, disk_sectors, read) {
+    match gpt_at(1, disk_sectors, gpt_type, read) {
         Some(found) => found,
-        None => gpt_at(disk_sectors - 1, disk_sectors, read).flatten(),
+        None => gpt_at(disk_sectors - 1, disk_sectors, gpt_type, read).flatten(),
     }
 }
 
 /// The GPT whose header is in sector `lba`: None if it is not a whole,
-/// consistent table; Some(the TaajFS partition it lists, if any).
-fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<Option<(u64, u64)>> {
+/// consistent table; Some(the partition of type `kind` it lists, if any).
+fn gpt_at(lba: u64, disk_sectors: u64, kind: [u8; 16], read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<Option<(u64, u64)>> {
     let mut header = [0u8; SECTOR];
     if !read(lba, &mut header) || &header[..8] != b"EFI PART" {
         return None;
@@ -158,7 +193,7 @@ fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTO
         return None;
     }
     // The entries, a sector at a time: their CRC over exactly `bytes`,
-    // and the first of TaajFS's type that lies where partitions may.
+    // and the first of the type asked for that lies where partitions may.
     let mut crc = 0xFFFF_FFFF;
     let mut found = None;
     let mut entry = [0u8; 512];
@@ -177,7 +212,7 @@ fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTO
             }
             filled += 1;
             if filled as u64 == entry_size {
-                if found.is_none() && entry[..16] == TAAJFS_GUID {
+                if found.is_none() && entry[..16] == kind {
                     let (first, last) = (u64_at(&entry, 32), u64_at(&entry, 40));
                     if first >= first_usable && first <= last && last <= last_usable {
                         found = Some((first, last - first + 1));
@@ -196,11 +231,28 @@ fn gpt_at(lba: u64, disk_sectors: u64, read: &mut dyn FnMut(u64, &mut [u8; SECTO
 /// partition's own contents. `disk` and `partition` are their GUIDs.
 /// None if the partition does not fit between the two tables.
 pub fn gpt_sectors(disk_sectors: u64, first: u64, count: u64, disk: [u8; 16], partition: [u8; 16]) -> Option<alloc::vec::Vec<(u64, [u8; SECTOR])>> {
+    gpt_table(disk_sectors, disk, &[Partition { kind: TAAJFS_GUID, guid: partition, first, count, name: "TaajFS" }])
+}
+
+/// The same with any partitions, in this order (K12's installer: the
+/// EFI system partition, then TaajFS). None if one is empty, does not
+/// fit between the two tables, overlaps another, or has a name too long
+/// - or if there are none, or more than a table holds.
+pub fn gpt_table(disk_sectors: u64, disk: [u8; 16], partitions: &[Partition<'_>]) -> Option<alloc::vec::Vec<(u64, [u8; SECTOR])>> {
     let first_usable = 2 + GPT_ENTRY_SECTORS;
     let last_usable = disk_sectors.checked_sub(2 + GPT_ENTRY_SECTORS)?;
-    let last = first.checked_add(count)?.checked_sub(1)?;
-    if count == 0 || first < first_usable || last > last_usable {
+    if partitions.is_empty() || partitions.len() > GPT_ENTRIES as usize {
         return None;
+    }
+    for (n, p) in partitions.iter().enumerate() {
+        let last = p.first.checked_add(p.count)?.checked_sub(1)?;
+        if p.count == 0 || p.first < first_usable || last > last_usable || p.name.encode_utf16().count() > 36 {
+            return None;
+        }
+        let apart = |q: &Partition<'_>| last < q.first || q.first + q.count - 1 < p.first;
+        if !partitions[..n].iter().all(apart) {
+            return None;
+        }
     }
     let mut out = alloc::vec::Vec::new();
 
@@ -217,14 +269,16 @@ pub fn gpt_sectors(disk_sectors: u64, first: u64, count: u64, disk: [u8; 16], pa
     mbr[511] = 0xAA;
     out.push((0, mbr));
 
-    // The entries: TaajFS's, then 127 empty ones.
+    // The entries given, then empty ones to 128.
     let mut entries = alloc::vec![0u8; (GPT_ENTRIES * GPT_ENTRY_SIZE) as usize];
-    entries[..16].copy_from_slice(&TAAJFS_GUID);
-    entries[16..32].copy_from_slice(&partition);
-    entries[32..40].copy_from_slice(&first.to_le_bytes());
-    entries[40..48].copy_from_slice(&last.to_le_bytes());
-    for (n, unit) in "TaajFS".encode_utf16().enumerate() {
-        entries[56 + 2 * n..58 + 2 * n].copy_from_slice(&unit.to_le_bytes());
+    for (p, entry) in partitions.iter().zip(entries.chunks_mut(GPT_ENTRY_SIZE as usize)) {
+        entry[..16].copy_from_slice(&p.kind);
+        entry[16..32].copy_from_slice(&p.guid);
+        entry[32..40].copy_from_slice(&p.first.to_le_bytes());
+        entry[40..48].copy_from_slice(&(p.first + p.count - 1).to_le_bytes());
+        for (n, unit) in p.name.encode_utf16().enumerate() {
+            entry[56 + 2 * n..58 + 2 * n].copy_from_slice(&unit.to_le_bytes());
+        }
     }
     let entries_crc = crc32(&entries);
 
@@ -265,6 +319,11 @@ pub fn gpt_sectors(disk_sectors: u64, first: u64, count: u64, disk: [u8; 16], pa
 /// lists no partition of type 0x7F, or lists one that does not fit on a
 /// disk of `disk_sectors` sectors.
 pub fn find_taajfs(sector0: &[u8; SECTOR], disk_sectors: u64) -> Option<(u64, u64)> {
+    find_mbr(sector0, disk_sectors, TAAJFS_TYPE)
+}
+
+/// The first partition of type `kind` in a master boot record.
+fn find_mbr(sector0: &[u8; SECTOR], disk_sectors: u64, kind: u8) -> Option<(u64, u64)> {
     if sector0[510] != 0x55 || sector0[511] != 0xAA {
         return None;
     }
@@ -273,7 +332,7 @@ pub fn find_taajfs(sector0: &[u8; SECTOR], disk_sectors: u64) -> Option<(u64, u6
         let first = u64::from(u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]));
         let count = u64::from(u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]));
         let fits = first > 0 && count > 0 && first + count <= disk_sectors;
-        (entry[4] == TAAJFS_TYPE && fits).then_some((first, count))
+        (entry[4] == kind && fits).then_some((first, count))
     })
 }
 
@@ -300,6 +359,12 @@ mod tests {
         // system partition, TaajFS.
         let s = mbr(&[(0x17, 64, 4032), (0xEF, 4096, 8192), (TAAJFS_TYPE, 12288, 32768)]);
         assert_eq!(find_taajfs(&s, 12288 + 32768), Some((12288, 32768)));
+        // And its EFI system partition (K132).
+        let found = find_esp(12288 + 32768, &mut |lba, out| {
+            *out = if lba == 0 { s } else { [0; SECTOR] };
+            true
+        });
+        assert_eq!(found, Some((4096, 8192)));
     }
 
     #[test]
@@ -445,6 +510,49 @@ mod tests {
             reseal(&mut disk[lba as usize]);
         }
         assert_eq!(find_on(&disk), None);
+    }
+
+    #[test]
+    fn an_installed_disk_has_its_efi_partition_then_taajfs() {
+        // As K12's installer lays a disk out: 32 MiB of EFI system
+        // partition at 1 MiB, TaajFS after it to the end.
+        let sectors = 1 << 17;
+        let esp = Partition { kind: ESP_GUID, guid: [3; 16], first: GPT_FIRST, count: 65536, name: "EFI system partition" };
+        let taajfs = Partition { kind: TAAJFS_GUID, guid: [4; 16], first: GPT_FIRST + 65536, count: sectors - 34 - (GPT_FIRST + 65536), name: "TaajFS" };
+        let mut disk = vec![[0u8; SECTOR]; sectors as usize];
+        for (lba, sector) in gpt_table(sectors, [1; 16], &[esp, taajfs]).unwrap() {
+            disk[lba as usize] = sector;
+        }
+        // TaajFS is found though it is the second entry, and the EFI
+        // partition by its own type (K132).
+        assert_eq!(find_on(&disk), Some((taajfs.first, taajfs.count)));
+        let esp_found = find_esp(sectors, &mut |lba, out| {
+            *out = disk[lba as usize];
+            true
+        });
+        assert_eq!(esp_found, Some((esp.first, esp.count)));
+        // The first entry is the EFI partition's, by its type and place.
+        assert_eq!(disk[2][..16], ESP_GUID);
+        assert_eq!(u64_at(&disk[2], 32), GPT_FIRST);
+        assert_eq!(u64_at(&disk[2], 40), GPT_FIRST + 65535);
+        // Both copies of the entries, and the copy alone is enough.
+        let mut copy_only = disk.clone();
+        copy_only[1] = [0; SECTOR];
+        assert_eq!(find_on(&copy_only), Some((taajfs.first, taajfs.count)));
+    }
+
+    #[test]
+    fn partitions_that_overlap_or_do_not_fit_make_no_table() {
+        let sectors = 1 << 16;
+        let p = |first, count| Partition { kind: TAAJFS_GUID, guid: [2; 16], first, count, name: "x" };
+        assert!(gpt_table(sectors, [1; 16], &[p(2048, 100), p(2147, 10)]).is_none(), "one sector shared");
+        assert!(gpt_table(sectors, [1; 16], &[p(4096, 100), p(2048, 2049)]).is_none(), "the second before, reaching into the first");
+        assert!(gpt_table(sectors, [1; 16], &[p(2048, 100), p(2148, 10)]).is_some(), "end to end");
+        assert!(gpt_table(sectors, [1; 16], &[]).is_none());
+        let long = Partition { name: "a name of thirty-seven characters, too", ..p(2048, 10) };
+        assert!(gpt_table(sectors, [1; 16], &[long]).is_none());
+        // gpt_sectors is the one-partition case, unchanged.
+        assert_eq!(gpt_sectors(sectors, 2048, 100, [1; 16], [2; 16]), gpt_table(sectors, [1; 16], &[Partition { name: "TaajFS", ..p(2048, 100) }]));
     }
 
     #[test]
