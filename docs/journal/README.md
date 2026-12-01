@@ -261,6 +261,10 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 251 | [More CPUs: 256, sets of any size, and the x2APIC (MaK-WSL/sched, merged after its night test)](251-sched-cpus.md) | written | `89a5435c` (TheKernel `84e3328`) |
 | 252 | [Idle CPUs stop ticking (MaK-WSL/sched, merged after its night test)](252-sched-wake-idle.md) | written | `e91405e6` (TheKernel `d3f788f`) |
 | 253 | [Futexes by bucket, a broadcast that moves waiters, semaphores and barriers, and timed waits to the nanosecond (MaK-WSL/sched, merged after its night test)](253-sched-posix.md) | written | `081d942a` (TheKernel `1050560`) |
+| 254 | [Budgets, classes and fair shares, tested before they schedule anything (MaK-WSL/sched, merged after its night test)](254-sched-contexts.md) | written | `fda51b17` (TheKernel `14d8c2a`) |
+| 255 | [ASLR: a program's stack and memory at random places (MaK-WSL/sched, merged after its night test)](255-boot-aslr.md) | written | `6d03e440` (TheKernel `69d36eb`) |
+| 256 | [A boot menu in the UEFI loader (MaK-WSL/sched, merged after its night test)](256-boot-menu.md) | written | `2fc26c75` (TheKernel `9b171b0`) |
+| 257 | [The installer, and the kernel on the EFI system partition (MaK-WSL/sched, merged after its night test)](257-boot-install.md) | written | `a4c796fe` (TheKernel `4f1701c`) |
 
 ## How to run what the entries describe
 
