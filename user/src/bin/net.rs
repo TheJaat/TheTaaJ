@@ -45,6 +45,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use abi::net::{self as protocol, Info, Ping};
 use net::stack::{Config, Received, Sent, Stack, Wire, TCP_CONNECTIONS};
 use net::tcp::{Failure, State};
@@ -67,9 +69,12 @@ const TYPES: [u16; 2] = [ethernet::TYPE_IPV4, ethernet::TYPE_ARP];
 /// be at once. (With the connections, the card and the requests they
 /// are everything this service waits on, and one wait takes at most
 /// `abi::WAIT_HANDLES_MAX` things.)
-const SOCKETS: usize = 10;
-const LISTENERS: usize = 4;
-const _: () = assert!(2 + SOCKETS + LISTENERS + TCP_CONNECTIONS <= abi::WAIT_HANDLES_MAX as usize);
+const SOCKETS: usize = 64;
+const LISTENERS: usize = 16;
+// Every channel is waited on through one port (K55, TheTaaJ net-1): not
+// WAIT_HANDLES_MAX at most, as in one object_wait (10 sockets, 4
+// listeners and 16 connections before), but the service's handles.
+const _: () = assert!(2 + SOCKETS + LISTENERS + TCP_CONNECTIONS + 64 <= abi::HANDLES_MAX);
 const PINGS: usize = 8;
 /// Where ports given out to programs that asked for "any" begin (the
 /// range set aside for that: 49152 to 65535).
@@ -116,6 +121,58 @@ enum Watched {
     Socket(usize),
     Listener(usize),
     Stream(usize),
+}
+
+// The port's keys (K55): the card's frames, the requests, then each kind
+// of slot in its own range.
+const KEY_FRAMES: u64 = 0;
+const KEY_REQUESTS: u64 = 1;
+const KEY_SOCKET: u64 = 1 << 16;
+const KEY_LISTENER: u64 = 2 << 16;
+const KEY_STREAM: u64 = 3 << 16;
+
+impl Watched {
+    fn key(self) -> u64 {
+        match self {
+            Watched::Socket(n) => KEY_SOCKET | n as u64,
+            Watched::Listener(n) => KEY_LISTENER | n as u64,
+            Watched::Stream(n) => KEY_STREAM | n as u64,
+        }
+    }
+
+    fn of(key: u64) -> Option<Watched> {
+        let n = (key & 0xFFFF) as usize;
+        match key & !0xFFFF {
+            KEY_SOCKET => Some(Watched::Socket(n)),
+            KEY_LISTENER => Some(Watched::Listener(n)),
+            KEY_STREAM => Some(Watched::Stream(n)),
+            _ => None,
+        }
+    }
+}
+
+/// The port's bindings: each key bound and armed now, with its channel.
+/// Each turn of the loop brings them to what is to be waited on: a key
+/// handed out, or whose channel changed, is bound again; one no longer
+/// waited on is unbound.
+struct Bindings {
+    port: Handle,
+    armed: alloc::collections::BTreeMap<u64, Handle>,
+}
+
+impl Bindings {
+    fn update(&mut self, wanted: &[(u64, Handle)]) {
+        for &(key, channel) in wanted {
+            if self.armed.get(&key) != Some(&channel) && taaj::port_bind(self.port, channel, key, abi::wait::READY).is_ok() {
+                self.armed.insert(key, channel);
+            }
+        }
+        let gone: alloc::vec::Vec<u64> = self.armed.keys().copied().filter(|key| !wanted.iter().any(|(k, _)| k == key)).collect();
+        for key in gone {
+            let _ = taaj::port_unbind(self.port, key);
+            self.armed.remove(&key);
+        }
+    }
 }
 
 /// A ping on its way: who to tell, and what its answer must look like.
@@ -572,7 +629,7 @@ impl Service {
     /// message (or expects none: then it is watched for its program
     /// going away) - that is what makes a program wait when the
     /// network is slower than it is.
-    fn watched(&self, handles: &mut [Handle], which: &mut [Watched]) -> usize {
+    fn watched(&self, wanted: &mut alloc::vec::Vec<(u64, Handle)>) {
         let sockets = self.sockets.iter().enumerate().filter_map(|(n, socket)| Some((socket.as_ref()?.channel, Watched::Socket(n))));
         let listeners = self.listeners.iter().enumerate().filter_map(|(n, listener)| Some((listener.as_ref()?.channel, Watched::Listener(n))));
         let streams = self.streams.iter().enumerate().filter_map(|(n, stream)| {
@@ -580,13 +637,7 @@ impl Service {
             let room = self.stack.tcp(n).map_or(0, |connection| connection.writable());
             (stream.connecting.is_none() && (stream.shut || room >= protocol::STREAM_DATA_MAX)).then_some((stream.channel, Watched::Stream(n)))
         });
-        let mut count = 0;
-        for (handle, what) in sockets.chain(listeners).chain(streams) {
-            handles[count] = handle;
-            which[count] = what;
-            count += 1;
-        }
-        count
+        wanted.extend(sockets.chain(listeners).chain(streams).map(|(handle, what)| (what.key(), handle)));
     }
 
     fn bind(&mut self, asked: u16, reply: Handle, channel: Handle) {
@@ -742,29 +793,38 @@ fn main() -> i64 {
 
     let mut frame = [0u8; abi::nic::FRAME_MAX];
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    let Ok(port) = taaj::port_create() else {
+        println!("[net] no port to wait on");
+        return 4;
+    };
+    let mut bindings = Bindings { port, armed: alloc::collections::BTreeMap::new() };
+    let mut wanted: alloc::vec::Vec<(u64, Handle)> = alloc::vec::Vec::new();
     loop {
         let now = taaj::ticks();
         service.tick(&mut card, now);
         service.pump(&mut card, now);
 
         // The card, a request, a socket, a listener or a stream - or
-        // the clock.
-        let mut watched = [0u64; abi::WAIT_HANDLES_MAX as usize];
-        let mut which = [Watched::Socket(0); abi::WAIT_HANDLES_MAX as usize];
-        watched[0] = frames.channel();
-        watched[1] = requests;
-        let count = 2 + service.watched(&mut watched[2..], &mut which[2..]);
-        let ready = match taaj::object_wait_until(&watched[..count], service.next_timer()) {
-            Ok(Some(ready)) => ready,
+        // the clock: through the port (K55).
+        wanted.clear();
+        wanted.push((KEY_FRAMES, frames.channel()));
+        wanted.push((KEY_REQUESTS, requests));
+        service.watched(&mut wanted);
+        bindings.update(&wanted);
+        let mut keys = [0u64; 1];
+        let key = match taaj::port_wait(port, &mut keys, Some(service.next_timer())) {
+            Ok(Some(_)) => keys[0],
             Ok(None) => continue,
             Err(error) => {
                 println!("[net] cannot wait: {error:?}");
                 return 4;
             }
         };
+        // Handed out: asleep until bound again, next turn.
+        bindings.armed.remove(&key);
         let now = taaj::ticks();
-        match ready {
-            0 => {
+        match key {
+            KEY_FRAMES => {
                 for _ in 0..FRAMES_AT_ONCE {
                     if !matches!(taaj::poll(&[frames.channel()]), Ok(Some(_))) {
                         break;
@@ -784,7 +844,7 @@ fn main() -> i64 {
                     }
                 }
             }
-            1 => {
+            KEY_REQUESTS => {
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
                 match taaj::receive(requests, &mut message, &mut handles) {
                     Ok((length, handed)) => service.request(&message[..length], &handles[..handed], &mut card, now),
@@ -795,10 +855,11 @@ fn main() -> i64 {
                     }
                 }
             }
-            n => match which[n] {
-                Watched::Socket(n) => service.socket(n, &mut card, now),
-                Watched::Listener(n) => service.listener(n, &mut card, now),
-                Watched::Stream(n) => service.stream(n, &mut card, now),
+            key => match Watched::of(key) {
+                Some(Watched::Socket(n)) => service.socket(n, &mut card, now),
+                Some(Watched::Listener(n)) => service.listener(n, &mut card, now),
+                Some(Watched::Stream(n)) => service.stream(n, &mut card, now),
+                None => {}
             },
         }
     }

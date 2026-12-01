@@ -51,9 +51,9 @@ pub const ARP_KEEP_MS: u64 = 60_000;
 /// How many TCP connections there can be at once, how many ports can
 /// be listened on, and how many connections to one such port may be
 /// waiting - half made, or made and not yet taken by its program.
-pub const TCP_CONNECTIONS: usize = 16;
-pub const TCP_LISTENERS: usize = 8;
-pub const TCP_BACKLOG: usize = 4;
+pub const TCP_CONNECTIONS: usize = 64;
+pub const TCP_LISTENERS: usize = 16;
+pub const TCP_BACKLOG: usize = 16;
 
 /// How many other machines' card addresses are remembered at once.
 const NEIGHBOURS: usize = 16;
