@@ -52,7 +52,7 @@ use crate::format::{
     HASH_BUCKETS_MAX, HASH_BUCKETS_MIN, HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
     block_check, dir_meta, get_pointer, put_dir_meta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_MAGIC8, INDEX8_POINTERS, INODE8_POINTERS, MAGIC_DIR8, MAP8_HEADER, MAP_MAGIC8, MODE_DIR, MODE_FILE,
-    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8,
+    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MODE_SYMLINK, SYMLINK_MAX,
 };
 
 /// A pointer to a block as the volume passes it around: the block's
@@ -103,6 +103,11 @@ pub enum Error {
     /// there: its CRC32 is not the one the pointer carries (J74). The
     /// disk returned wrong bytes, and they are not handed on as data.
     Checksum(u32),
+    /// A symbolic link, where only a file will do: the volume does not
+    /// follow links (version 8) - whoever resolves paths does.
+    IsLink,
+    /// Not a symbolic link, where only one will do (`read_link`).
+    NotLink,
 }
 
 impl fmt::Display for Error {
@@ -122,6 +127,8 @@ impl fmt::Display for Error {
             Error::NotEmpty => f.write_str("directory is not empty"),
             Error::IntoItself => f.write_str("a directory cannot be moved into itself"),
             Error::Corrupt(what) => write!(f, "volume is damaged: {what}"),
+            Error::IsLink => f.write_str("is a symbolic link"),
+            Error::NotLink => f.write_str("not a symbolic link"),
             Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
         }
     }
@@ -475,6 +482,19 @@ impl Bitmap {
     }
 }
 
+/// Whether an error says the disk holds something damaged - not a
+/// failure to reach it.
+fn damage(error: &Error) -> bool {
+    matches!(error, Error::Checksum(_) | Error::Magic | Error::Corrupt(_))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Whether a test let damaged blocks be passed over (`lost_blocks`):
+    /// each test runs on a thread of its own.
+    static LEAKS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 /// Whether `block`, read from `number`, is what its pointer says was
 /// written there: a check of 0 is none, nothing to hold it to.
 fn verify(number: u32, check: u32, block: &[u8]) -> Result<()> {
@@ -640,10 +660,9 @@ impl<D: BlockDevice> Volume<D> {
         if volume.map.is_some() {
             // The map read is what the walk finds - and the newest time
             // it keeps is at least the newest any inode holds.
-            let (used, count, newest) = (volume.used.clone(), volume.used_count, volume.newest);
+            let newest = volume.newest;
             volume.newest = 0;
-            volume.rebuild_free_map()?;
-            assert!(used == volume.used && count == volume.used_count, "the free map on the disk is not the tree's");
+            volume.check_against_walk("the free map on the disk is not the tree's")?;
             assert!(newest >= volume.newest, "the map's newest time is older than an inode's");
             volume.newest = newest;
         }
@@ -1097,11 +1116,7 @@ impl<D: BlockDevice> Volume<D> {
             self.mark_used(number)?;
         }
         #[cfg(test)]
-        {
-            let (used, count) = (self.used.clone(), self.used_count);
-            self.rebuild_free_map()?;
-            assert!(used == self.used && count == self.used_count, "the free map kept up to date is not the rebuilt one");
-        }
+        self.check_against_walk("the free map kept up to date is not the rebuilt one")?;
         Ok(())
     }
 
@@ -1186,6 +1201,16 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Every block `entry` reaches - a file's inode, index and data
     /// blocks; a directory's own, and all below it - onto `out`.
+    ///
+    /// What cannot be read because it is damaged - a block that is not
+    /// what was written (version 8), not a block of its kind, a count
+    /// past what it could hold - is passed over, and the blocks it names
+    /// are not in `out`: so a damaged file can still be removed or
+    /// replaced, and its blocks, which nobody can say for sure, stay
+    /// marked used - lost until a check of the whole volume (fsck, to
+    /// come) finds no tree reaching them. Before, the change could not
+    /// be committed at all, the damaged file there for good. A block
+    /// the device could not read is an error still: that may pass.
     fn subtree_blocks(&mut self, entry: &DirEntry, depth: usize, out: &mut Vec<u32>) -> Result<()> {
         let mut to_visit = vec![(*entry, depth)];
         while let Some((entry, depth)) = to_visit.pop() {
@@ -1193,17 +1218,60 @@ impl<D: BlockDevice> Volume<D> {
                 if depth > MAX_DEPTH {
                     return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
                 }
-                for (number, dir) in self.directory_chain((entry.inode, entry.check))? {
+                let chain = match self.directory_chain((entry.inode, entry.check)) {
+                    Err(error) if damage(&error) => {
+                        self.lost_blocks();
+                        continue;
+                    }
+                    chain => chain?,
+                };
+                for (number, dir) in chain {
                     out.push(number);
                     to_visit.extend(dir.entries.into_iter().filter(|e| e.inode != 0).map(|e| (e, depth + 1)));
                 }
                 continue;
             }
             out.push(entry.inode);
-            let inode = self.read_inode((entry.inode, entry.check))?;
-            let (index, data) = self.file_layout(&inode)?;
+            let layout = self.read_inode((entry.inode, entry.check)).and_then(|inode| self.file_layout(&inode));
+            let (index, data) = match layout {
+                Err(error) if damage(&error) => {
+                    self.lost_blocks();
+                    continue;
+                }
+                layout => layout?,
+            };
             out.extend(index);
             out.extend(data.into_iter().map(|p| p.0).filter(|&b| b != 0));
+        }
+        Ok(())
+    }
+
+    /// Blocks were passed over as damaged (`subtree_blocks`): the test
+    /// build then allows the map to mark more than the tree reaches.
+    fn lost_blocks(&mut self) {
+        #[cfg(test)]
+        LEAKS.with(|leaks| leaks.set(true));
+    }
+
+    /// The test build's check that the free map in memory is what a walk
+    /// of the tree finds - or, once damaged blocks were passed over
+    /// (`lost_blocks`), at least that.
+    #[cfg(test)]
+    fn check_against_walk(&mut self, what: &str) -> Result<()> {
+        let (used, count, fresh) = (self.used.clone(), self.used_count, self.fresh.clone());
+        let walked = self.rebuild_free_map();
+        if LEAKS.with(|leaks| leaks.get()) {
+            // Damage still in the tree stops the walk: nothing to check.
+            if walked.as_ref().is_err_and(damage) {
+                (self.used, self.used_count, self.fresh) = (used, count, fresh);
+                return Ok(());
+            }
+            walked?;
+            assert!(self.used.bytes.iter().zip(&used.bytes).all(|(walk, map)| walk & !map == 0), "{what}");
+            (self.used, self.used_count) = (used, count);
+        } else {
+            walked?;
+            assert!(used == self.used && count == self.used_count, "{what}");
         }
         Ok(())
     }
@@ -1352,11 +1420,7 @@ impl<D: BlockDevice> Volume<D> {
             self.map = Some(FreeMap { index: map.index, eight: map.eight, chunks: map.chunks });
             self.stale_map.clear();
             #[cfg(test)]
-            {
-                let (used, count) = (self.used.clone(), self.used_count);
-                self.rebuild_free_map()?;
-                assert!(used == self.used && count == self.used_count, "the free map written is not the rebuilt one");
-            }
+            self.check_against_walk("the free map written is not the rebuilt one")?;
             return Ok(());
         }
 
@@ -1870,16 +1934,32 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Runs a change. If it fails partway, the blocks it allocated were
-    /// never committed, so the free map is rebuilt to return them.
+    /// never committed, so the free map goes back to what it was before
+    /// it - kept aside first, a copy of a bit a block.
+    ///
+    /// (It was rebuilt by walking the whole tree. That cost a read of
+    /// every directory and inode for each failed request, and on a
+    /// volume holding one damaged file anywhere the walk stopped at it,
+    /// with the map half built: the next change could have been given a
+    /// block in use.)
     ///
     /// `impl FnOnce(&mut Self) -> Result<T>` accepts any closure that
     /// takes the volume. The change itself is written inline at each
     /// call site; this wrapper supplies the cleanup, once.
     fn change<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = (self.used.clone(), self.used_count, self.fresh.len(), self.sb.generation);
         let result = operation(self);
         if result.is_err() {
-            // The original error is the one worth reporting.
-            let _ = self.rebuild_free_map();
+            if self.sb.generation == before.3 {
+                // Nothing committed: what it took is given back.
+                (self.used, self.used_count) = (before.0, before.1);
+                self.fresh.truncate(before.2);
+            } else {
+                // A commit landed and something after it failed: the map
+                // is that commit's; walk to be sure. (The original error
+                // is the one worth reporting.)
+                let _ = self.rebuild_free_map();
+            }
         }
         result
     }
@@ -2338,6 +2418,10 @@ impl<D: BlockDevice> Volume<D> {
         if file.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
         }
+        // The volume does not follow a symbolic link: it has no data.
+        if file.kind == TYPE_SYMLINK {
+            return Err(Error::IsLink);
+        }
         if offset >= file.size {
             return Ok(0);
         }
@@ -2438,6 +2522,10 @@ impl<D: BlockDevice> Volume<D> {
         if file.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
         }
+        // The volume does not follow a symbolic link: it has no data.
+        if file.kind == TYPE_SYMLINK {
+            return Err(Error::IsLink);
+        }
         let inode = self.read_inode((file.inode, file.check))?;
         let blocks = self.file_blocks(&inode)?;
         if blocks.len() > self.direct_slots() {
@@ -2513,6 +2601,51 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
+    /// A symbolic link at `path` to `target` (half of J77): an inode of
+    /// TYPE_SYMLINK holding the target - 1 to SYMLINK_MAX bytes, taken
+    /// as they are - under an entry of that kind, in one commit. Version
+    /// 8's: an older volume is raised first. The volume never follows a
+    /// link: a path through one is NotDirectory, reading or writing one
+    /// IsLink; whoever resolves paths reads it (`read_link`) and follows
+    /// it.
+    pub fn symlink(&mut self, path: &str, target: &[u8]) -> Result<()> {
+        let (dirs, name) = split_leaf(path)?;
+        if target.is_empty() {
+            return Err(Error::Name);
+        }
+        if target.len() > SYMLINK_MAX {
+            return Err(Error::TooBig);
+        }
+        if self.find(&dirs, name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        self.allow_checksums()?;
+        self.allow_name(name)?;
+        self.change(|v| {
+            let time = v.time_now();
+            let meta = Meta { changed: time, ..Meta::new(MODE_SYMLINK) };
+            let inode = Inode::symlink(target, meta, v.next_stamp(), time);
+            let inode = v.write_new(&inode.to_block())?;
+            let entry = DirEntry::new(name, inode.0, target.len() as u64, TYPE_SYMLINK).checked(inode.1);
+            let root = v.rewrite_path(&dirs, name, Some(entry))?;
+            v.commit(root)
+        })
+    }
+
+    /// What the symbolic link at `path` points to, as it was given.
+    pub fn read_link(&mut self, path: &str) -> Result<Vec<u8>> {
+        let (dirs, name) = split_leaf(path)?;
+        let entry = self.find(&dirs, name)?.ok_or(Error::NotFound)?;
+        if entry.kind != TYPE_SYMLINK {
+            return Err(Error::NotLink);
+        }
+        let inode = self.read_inode((entry.inode, entry.check))?;
+        if inode.kind != TYPE_SYMLINK {
+            return Err(Error::Corrupt(format!("block {} is named a symbolic link and is not one", entry.inode)));
+        }
+        Ok(inode.target)
+    }
+
     /// Writes `data` at `offset` into an existing file, growing it if
     /// needed. The same as `TfsWriteFile`, block for block.
     pub fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<usize> {
@@ -2521,6 +2654,10 @@ impl<D: BlockDevice> Volume<D> {
         let file = self.find(&dirs, name)?.as_ref().map(FileInfo::from).ok_or(Error::NotFound)?;
         if file.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
+        }
+        // The volume does not follow a symbolic link: it has no data.
+        if file.kind == TYPE_SYMLINK {
+            return Err(Error::IsLink);
         }
         if end.div_ceil(BLOCK_SIZE as u64) > self.direct_slots() as u64 {
             self.allow_big_files()?;
@@ -2605,10 +2742,20 @@ impl<D: BlockDevice> Volume<D> {
         if existing.is_some_and(|entry| entry.kind == TYPE_DIR) {
             return Err(Error::IsDirectory);
         }
+        // Nor is a symbolic link replaced by a file in passing: what it
+        // names is not followed, and the link would just be gone.
+        if existing.is_some_and(|entry| entry.kind == TYPE_SYMLINK) {
+            return Err(Error::IsLink);
+        }
         // A file replaced keeps its owner, group and mode (version 8), as
         // a file opened to be written from the start does.
         let old = match existing {
-            Some(entry) if self.checksumming() => Some(self.read_inode((entry.inode, entry.check))?),
+            // A damaged one is replaced all the same: with defaults.
+            Some(entry) if self.checksumming() => match self.read_inode((entry.inode, entry.check)) {
+                Ok(inode) => Some(inode),
+                Err(error) if damage(&error) => None,
+                Err(error) => return Err(error),
+            },
             _ => None,
         };
         let count = end.div_ceil(BLOCK_SIZE as u64);
@@ -2651,6 +2798,10 @@ impl<D: BlockDevice> Volume<D> {
         let file = self.find(&dirs, name)?.as_ref().map(FileInfo::from).ok_or(Error::NotFound)?;
         if file.kind == TYPE_DIR {
             return Err(Error::IsDirectory);
+        }
+        // The volume does not follow a symbolic link: it has no data.
+        if file.kind == TYPE_SYMLINK {
+            return Err(Error::IsLink);
         }
         let count = length.div_ceil(BLOCK_SIZE as u64) as usize;
         if count > self.direct_slots() {
@@ -5617,5 +5768,139 @@ mod tests {
         assert_eq!(v.superblock().generation, generation + 2);
         let mut v = remount(v);
         assert!(v.metadata("d/f").unwrap().accessed > read_now.accessed);
+    }
+
+    // ---- symbolic links (version 8, half of J77) ------------------------
+
+    #[test]
+    fn a_symbolic_link_is_a_name_of_its_own_kind() {
+        let mut v = mapped();
+        v.make_directory("d").unwrap();
+        v.put("d/f", b"the file").unwrap();
+        let free = v.free_blocks();
+        // Version 8's: raised first.
+        v.symlink("link", b"d/f").unwrap();
+        assert_eq!(v.superblock().version, VERSION_CHECKSUMS);
+        v.symlink("d/up", b"../link").unwrap();
+        v.symlink("dir-link", b"/d").unwrap();
+        let long = vec![b'x'; SYMLINK_MAX];
+        v.symlink("longest", &long).unwrap();
+        let mut v = remount(v);
+        assert_eq!(v.read_link("link").unwrap(), b"d/f");
+        assert_eq!(v.read_link("d/up").unwrap(), b"../link");
+        assert_eq!(v.read_link("longest").unwrap(), long);
+        let link = v.lookup("link").unwrap();
+        assert_eq!((link.kind, link.size), (TYPE_SYMLINK, 3));
+        assert_eq!(names(&mut v, "d"), ["f", "up"]);
+        assert!(v.list().unwrap().iter().any(|f| f.name == "dir-link" && f.kind == TYPE_SYMLINK));
+        let meta = v.metadata("link").unwrap();
+        assert_eq!((meta.kind, meta.size, meta.mode, meta.links), (TYPE_SYMLINK, 3, MODE_SYMLINK, 1));
+        // Not followed: not a directory to go through, no data.
+        assert!(matches!(v.lookup("dir-link/f"), Err(Error::NotDirectory)));
+        assert!(matches!(v.put("dir-link/new", b""), Err(Error::NotDirectory)));
+        assert!(matches!(v.read_at(&link, 0, &mut [0u8; 4]), Err(Error::IsLink)));
+        assert!(matches!(v.write_at("link", 0, b"x"), Err(Error::IsLink)));
+        assert!(matches!(v.put("link", b"x"), Err(Error::IsLink)));
+        assert!(matches!(v.truncate("link", 0), Err(Error::IsLink)));
+        assert!(matches!(v.touch("link"), Err(Error::IsLink)));
+        assert!(matches!(v.read_link("d/f"), Err(Error::NotLink)));
+        assert!(matches!(v.read_link("d"), Err(Error::NotLink)));
+        assert!(matches!(v.read_link("nothing"), Err(Error::NotFound)));
+        // Refused: there already, empty, too long.
+        assert!(matches!(v.symlink("link", b"x"), Err(Error::Exists)));
+        assert!(matches!(v.symlink("d/f", b"x"), Err(Error::Exists)));
+        assert!(matches!(v.symlink("empty", b""), Err(Error::Name)));
+        assert!(matches!(v.symlink("long", &[b'y'; SYMLINK_MAX + 1]), Err(Error::TooBig)));
+        // Metadata, renames and removal work on the link itself.
+        v.set_mode("link", 0o755).unwrap();
+        v.set_owner("link", 3, 4).unwrap();
+        v.rename("link", "d/moved").unwrap();
+        v.rename("d/moved", "renamed").unwrap();
+        v.put("over", b"a file").unwrap();
+        v.rename("over", "longest").unwrap();
+        assert_eq!(read(&mut v, "longest"), b"a file", "a file renamed onto a link replaces it");
+        let mut v = remount(v);
+        let meta = v.metadata("renamed").unwrap();
+        assert_eq!((meta.mode, meta.owner, meta.group), (0o755, 3, 4));
+        assert_eq!(v.read_link("renamed").unwrap(), b"d/f");
+        assert_eq!(read(&mut v, "d/f"), b"the file", "what it names is untouched");
+        for path in ["renamed", "d/up", "dir-link", "longest"] {
+            v.delete(path).unwrap();
+        }
+        assert_eq!(v.free_blocks(), free, "every block back (the map's own count the same)");
+    }
+
+    #[test]
+    fn symbolic_links_in_a_hashed_directory() {
+        let mut v = checked();
+        v.make_directory("h").unwrap();
+        for n in 0..400 {
+            v.symlink(&format!("h/l{n}"), format!("target-{n}").as_bytes()).unwrap();
+        }
+        assert!(is_hashed(&mut v, "h"));
+        let mut v = remount(v);
+        for n in (0..400).step_by(37) {
+            assert_eq!(v.read_link(&format!("h/l{n}")).unwrap(), format!("target-{n}").as_bytes());
+        }
+        assert_eq!(v.list_in("h").unwrap().len(), 400);
+    }
+
+    // ---- damaged files can go -----------------------------------------
+
+    #[test]
+    fn a_damaged_file_can_be_removed_or_replaced() {
+        let build = || {
+            let mut v = checked();
+            v.put("keep", b"safe").unwrap();
+            v.put("inode", &pattern(5 * BLOCK_SIZE, 1)).unwrap();
+            v.put("index", &pattern((INODE8_POINTERS + 5) * BLOCK_SIZE, 2)).unwrap();
+            v.put("replaced", &pattern(3 * BLOCK_SIZE, 3)).unwrap();
+            v.put("renamed-over", &pattern(3 * BLOCK_SIZE, 4)).unwrap();
+            v.put("mover", b"moves").unwrap();
+            v
+        };
+        let changes = |v: &mut Volume<MemDevice>| {
+            v.delete("inode").unwrap();
+            v.delete("index").unwrap();
+            v.put("replaced", b"new contents").unwrap();
+            v.rename("mover", "renamed-over").unwrap();
+        };
+        let mut healthy = build();
+        changes(&mut healthy);
+
+        let mut v = build();
+        // Four files, each with a block that is not what was written: an
+        // inode, an index block, an inode, an inode.
+        let damaged = [
+            v.lookup("inode").unwrap().inode,
+            inode_of(&mut v, "index").blocks[0],
+            v.lookup("replaced").unwrap().inode,
+            v.lookup("renamed-over").unwrap().inode,
+        ];
+        for &block in &damaged {
+            flip(&mut v, block);
+        }
+        let file = v.lookup("inode").unwrap();
+        assert!(matches!(v.read_all(&file), Err(Error::Checksum(_))));
+        // A change that fails on the volume keeps the map whole: nothing
+        // is lost, nothing given out twice (a walk would stop at the
+        // damage).
+        let free = v.free_blocks();
+        assert!(matches!(v.put("too-big", &vec![1u8; (free as usize + 1) * BLOCK_SIZE]), Err(Error::Full)));
+        assert_eq!(v.free_blocks(), free);
+        // Each change commits.
+        changes(&mut v);
+        let mut v = remount(v);
+        assert_eq!(read(&mut v, "keep"), b"safe");
+        assert_eq!(read(&mut v, "replaced"), b"new contents");
+        assert_eq!(read(&mut v, "renamed-over"), b"moves");
+        assert!(v.lookup("inode").is_err() && v.lookup("index").is_err());
+        // What the damaged blocks named stays marked used, for a check of
+        // the whole volume to reclaim one day: the data blocks under the
+        // three damaged inodes, and all the index file's blocks under its
+        // damaged index block, with it. (The damaged inodes themselves
+        // are freed: their directory names them.)
+        let lost = 5 + 3 + 3 + (1 + INODE8_POINTERS + 5);
+        assert_eq!(healthy.free_blocks() - v.free_blocks(), lost as u32);
     }
 }
