@@ -79,10 +79,9 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 | Item | Wave | Note |
 |---|---|---|
 | K62 | 1 | One copy per message |
-| K?-port | 2 | A port: one wait for many channels (the file service's open files need it, entry 115) |
 | K63 | 2 | Bigger messages or rings; `network`'s K54 waits for it |
 | K111 | 2 | `DEBUG_WRITE` behind a capability |
-| K73 | 2 | Services with several threads |
+| K?-netpool | 3 | The network service on a port and a pool (K73's other half) |
 | K151 | 2 | The IDL |
 | K153 | 3 | Versions |
 | K155 | 3 | Protocols documented from the IDL |
