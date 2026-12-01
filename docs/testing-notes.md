@@ -6766,3 +6766,17 @@ Start: `make run64`.
 Host checks: `cd kernel/kernel64 && cargo test --lib`.
 
 Automated: `make bigmem64-test`, `make test64`.
+
+---
+
+## 272 · Memory objects up to 4 GiB, and a program's data copied only when written
+
+[The entry](journal/272-memory-4.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `with programs pages` | `pages: cow: a written page of the file's data cost 4 KiB; every byte as written` and `pages: 82 checks, all passed` |
+
+Automated: `make bigmem64-test` (`bigobj: all passed`), `make pages64-test`, `make test64`.
