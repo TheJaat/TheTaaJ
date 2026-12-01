@@ -249,10 +249,11 @@ static void streams(void)
 }
 
 /* More than the service had room for (K55): 10 datagram sockets and 16
- * connections at most before. */
+ * connections at most before. (Within the 32 descriptors a program has
+ * here: 24 sockets; 12 connections, each two to the service.) */
 static void many(void)
 {
-    enum { SOCKETS = 40, CONNECTIONS = 20 };
+    enum { SOCKETS = 24, CONNECTIONS = 12 };
     int sockets[SOCKETS], made = 0;
     struct sockaddr_in any = loopback(0);
     for (int n = 0; n < SOCKETS; n++) {
@@ -260,7 +261,7 @@ static void many(void)
         if (sockets[n] >= 0 && bind(sockets[n], ADDRESS(any), sizeof any) == 0)
             made++;
     }
-    check(made == SOCKETS, "40 datagram sockets at once");
+    check(made == SOCKETS, "24 datagram sockets at once");
     for (int n = 0; n < SOCKETS; n++)
         close(sockets[n]);
     struct sockaddr_in at = loopback(9003);
@@ -273,7 +274,7 @@ static void many(void)
         if (connect(clients[n], ADDRESS(at), sizeof at) == 0 && (servers[n] = accept(listener, NULL, NULL)) >= 0)
             connected++;
     }
-    check(connected == CONNECTIONS, "20 connections at once, 40 to the service");
+    check(connected == CONNECTIONS, "12 connections at once, 24 to the service");
     for (int n = 0; n < CONNECTIONS; n++) {
         close(clients[n]);
         if (servers[n] >= 0)
