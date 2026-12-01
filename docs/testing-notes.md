@@ -6438,3 +6438,19 @@ make usb64-test
 | `build/usb-64.pc`, the shell's lines | `echo aaaaaaaaaaaaaa` (the held key, repeated) and `display accel 0` whole |
 
 Automated: `make test64`.
+
+---
+
+## 251 · More CPUs: 256, sets of any size, and the x2APIC
+
+[The entry](journal/251-sched-cpus.md)
+
+```
+make smp64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/smp64-20.log` | `[smp] CPU 19 awake`, and no "left asleep" |
+
+Automated: `make kernel64-test` (`smp`, `sched`, `acpi` tests), `make smp64-test`, `make test64`.

@@ -33,7 +33,7 @@ TheTaaJ runs on up to 16 CPUs (`smp.rs`), on both architectures, and a program's
 | K71 | **Cheaper shootdowns**: PCID on x86 (ASIDs on AArch64) so a switch keeps the TLB, and only the pages taken away invalidated rather than the whole address space | M | |
 | K72 | **Idle CPUs that sleep** until they are needed, not woken by every 10 ms tick | S | With K24 (the one-shot timer) |
 | K73 | **Services with several threads**: the file and network services serve more than one request at a time | M | With J78; after K61 |
-| K74 | **More than 16 CPUs** (`MAX_CPUS`) | S | With K7 (x2APIC) **Built on branch `sched-cpus` (journal entry NNN), not merged**: 256 |
+| K74 | **More than 16 CPUs** (`MAX_CPUS`) | S | With K7 (x2APIC) **Built on branch `sched-cpus` (journal entry 251), not merged**: 256 |
 | J59 | The POSIX thread calls still missing: semaphores (`sem_*`, `semaphore.h`), barriers, spin locks, `pthread_kill`, `pthread_cancel`, `sched_setaffinity` (after K20), robust mutexes | M | Ports ask for them; Rust's std needs none of them |
 
 Processes: TheTaaJ starts programs with `posix_spawn`, not `fork` (on purpose: a microkernel copies nothing it isn't asked to), and `fork` says so with `ENOSYS`. What is missing for processes is on the list already: process groups and job control (K44, K45), CPU time per process (K21), priorities (K20).
