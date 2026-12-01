@@ -1018,7 +1018,7 @@ endif
 	    $(KERNEL64_DIR)/scripts/check-boot.sh $(UEFI64_LOG) UEFI
 	@echo "boot64-uefi-test passed"
 
-# The UEFI loader's boot menu (K133, journal entry NNN): an ESP with a
+# The UEFI loader's boot menu (K133, journal entry 256): an ESP with a
 # menu.cfg, booted three times, as far as the kernel's first lines -
 # the first entry after the timeout, "2" typed for one with a command
 # line, "3" for a kernel that is not there (scripts/uefi-menu-test.sh).

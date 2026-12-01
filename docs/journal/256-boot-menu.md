@@ -1,6 +1,6 @@
 # A boot menu in the UEFI loader
 
-*Journal entry #NNN · a step, MaK-WSL/boot's K133 (a boot menu; its UEFI part). K132 (two kernels, A and B) and K134 (where kernels live), planned for the same branch, are not built: see the end. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
+*Journal entry #256 · a step, MaK-WSL/boot's K133 (a boot menu; its UEFI part). K132 (two kernels, A and B) and K134 (where kernels live), planned for the same branch, are not built: see the end. Written on MaK-WSL/sched's session, overnight (the user's order of 2026-11-30: build the lanes, nothing merged).*
 
 ## Why
 
