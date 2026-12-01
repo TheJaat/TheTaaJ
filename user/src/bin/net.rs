@@ -803,6 +803,21 @@ fn main() -> i64 {
         let now = taaj::ticks();
         service.tick(&mut card, now);
         service.pump(&mut card, now);
+        // What this machine sent itself (K33): received as from the card,
+        // and its programs given what came - which may send more to
+        // itself, an answer or an acknowledgment: a few rounds of it,
+        // and the rest after the next wait, which is then no wait.
+        for _ in 0..8 {
+            let mut any = false;
+            while let Some(looped) = service.stack.take_looped() {
+                service.frame(&looped, &mut card, now);
+                any = true;
+            }
+            if !any {
+                break;
+            }
+            service.pump(&mut card, now);
+        }
 
         // The card, a request, a socket, a listener or a stream - or
         // the clock: through the port (K55).
@@ -812,7 +827,8 @@ fn main() -> i64 {
         service.watched(&mut wanted);
         bindings.update(&wanted);
         let mut keys = [0u64; 1];
-        let key = match taaj::port_wait(port, &mut keys, Some(service.next_timer())) {
+        let deadline = if service.stack.has_looped() { now } else { service.next_timer() };
+        let key = match taaj::port_wait(port, &mut keys, Some(deadline)) {
             Ok(Some(_)) => keys[0],
             Ok(None) => continue,
             Err(error) => {

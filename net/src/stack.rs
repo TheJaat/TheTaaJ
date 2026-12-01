@@ -121,8 +121,7 @@ pub enum Sent {
     NoRoom,
     /// More than a frame carries.
     TooBig,
-    /// Not on this network, and there is no gateway. (Or this machine
-    /// itself: nothing here delivers to itself.)
+    /// Not on this network, and there is no gateway; or to 0.0.0.0.
     NoRoute,
 }
 
@@ -179,8 +178,17 @@ struct Held {
 enum Route {
     Everyone,
     Via(Ipv4),
+    /// This machine itself (K33): 127.0.0.0/8, or its own address.
+    Local,
     None,
 }
+
+/// Packets this machine sent to itself and has not yet taken (K33),
+/// at most this many.
+const LOOPED_MAX: usize = 256;
+
+/// 127.0.0.1: the address a packet to 127.0.0.0/8 comes from.
+pub const LOOPBACK: Ipv4 = Ipv4([127, 0, 0, 1]);
 
 /// A connection, and whose it is.
 struct Slot {
@@ -201,6 +209,9 @@ pub struct Stack {
     held: [Held; HELD],
     /// The frame being built.
     out: [u8; FRAME_MAX],
+    /// Frames sent to this machine itself (K33), to be received as if
+    /// from the card: `take_looped`.
+    looped: alloc::collections::VecDeque<Vec<u8>>,
     /// A number for each packet sent (for putting fragments together,
     /// which matters to others even if not here).
     identification: u16,
@@ -220,6 +231,7 @@ impl Stack {
             neighbours: [Neighbour::Free; NEIGHBOURS],
             held: core::array::from_fn(|_| Held { used: false, next_hop: Ipv4::NONE, length: 0, frame: [0; FRAME_MAX] }),
             out: [0; FRAME_MAX],
+            looped: alloc::collections::VecDeque::new(),
             identification: 0,
             counters: Counters::default(),
             connections: (0..TCP_CONNECTIONS).map(|_| None).collect(),
@@ -246,8 +258,33 @@ impl Stack {
         address == Ipv4::BROADCAST || (self.config.prefix < 31 && address == self.config.address.network_broadcast(self.config.prefix))
     }
 
+    /// Whether `ip` is this machine: its address, or 127.0.0.0/8 (K33).
+    pub fn is_mine(&self, ip: Ipv4) -> bool {
+        ip == self.config.address || ip.0[0] == 127
+    }
+
+    /// The address a packet to `to` comes from: 127.0.0.1 to 127.0.0.0/8,
+    /// so that the answer is to the address that was asked; else this
+    /// machine's.
+    fn source_for(&self, to: Ipv4) -> Ipv4 {
+        if to.0[0] == 127 { LOOPBACK } else { self.config.address }
+    }
+
+    /// The next frame this machine sent to itself (K33), to be given to
+    /// `receive` as one from the card.
+    pub fn take_looped(&mut self) -> Option<Vec<u8>> {
+        self.looped.pop_front()
+    }
+
+    /// Whether frames this machine sent itself wait to be received.
+    pub fn has_looped(&self) -> bool {
+        !self.looped.is_empty()
+    }
+
     fn route(&self, to: Ipv4) -> Route {
-        if to == Ipv4::NONE || to == self.config.address {
+        if self.is_mine(to) {
+            Route::Local
+        } else if to == Ipv4::NONE {
             Route::None
         } else if self.is_broadcast(to) {
             Route::Everyone
@@ -401,7 +438,7 @@ impl Stack {
             Err(_) => return Received::Dropped(Why::Malformed),
         };
         let to_everyone = self.is_broadcast(header.destination);
-        if header.destination != self.config.address && !to_everyone {
+        if !self.is_mine(header.destination) && !to_everyone {
             return Received::Dropped(Why::NotForUs);
         }
         if header.fragment {
@@ -466,9 +503,20 @@ impl Stack {
     fn dispatch(&mut self, to: Ipv4, protocol: u8, inner: usize, now: u64, wire: &mut dyn Wire) -> Sent {
         let length = INNER_AT + inner;
         self.identification = self.identification.wrapping_add(1);
-        ipv4::write(&mut self.out[IP_AT..], protocol, self.config.address, to, self.identification, inner);
+        let source = self.source_for(to);
+        ipv4::write(&mut self.out[IP_AT..], protocol, source, to, self.identification, inner);
         ethernet::write(&mut self.out, [0; 6], self.config.mac, ethernet::TYPE_IPV4);
         let next_hop = match self.route(to) {
+            // To this machine itself (K33): not to the card, but back in.
+            Route::Local => {
+                if self.looped.len() >= LOOPED_MAX {
+                    self.counters.undelivered += 1;
+                    return Sent::NoRoom;
+                }
+                self.out[..6].copy_from_slice(&self.config.mac);
+                self.looped.push_back(self.out[..length].to_vec());
+                return Sent::Sent;
+            }
             Route::Everyone => {
                 self.out[..6].copy_from_slice(&EVERYONE);
                 self.counters.frames_out += 1;
@@ -539,7 +587,8 @@ impl Stack {
             return Sent::TooBig;
         }
         self.out[INNER_AT + udp::HEADER..][..payload.len()].copy_from_slice(payload);
-        let length = udp::write(&mut self.out[INNER_AT..], self.config.address, to, from_port, to_port, payload.len());
+        let source = self.source_for(to);
+        let length = udp::write(&mut self.out[INNER_AT..], source, to, from_port, to_port, payload.len());
         self.dispatch(to, ipv4::PROTOCOL_UDP, length, now, wire)
     }
 
@@ -564,7 +613,7 @@ impl Stack {
         let Ok((header, payload)) = ipv4::parse(packet) else { return };
         // Only what was sent to this machine alone: an answer to a
         // broadcast would be one from every machine on the wire.
-        if header.destination != self.config.address {
+        if !self.is_mine(header.destination) {
             return;
         }
         let quoted = header.header_length + payload.len().min(8);
@@ -705,7 +754,7 @@ impl Stack {
     /// ask about with `tcp`. `NoRoute` if no packet can be sent there,
     /// `NoRoom` if there are too many connections already.
     pub fn tcp_connect(&mut self, local_port: u16, remote: Ipv4, remote_port: u16, now: u64, wire: &mut dyn Wire) -> Result<usize, Sent> {
-        if self.next_hop(remote).is_none() || remote_port == 0 {
+        if (self.next_hop(remote).is_none() && !self.is_mine(remote)) || remote_port == 0 {
             return Err(Sent::NoRoute);
         }
         let n = self.connections.iter().position(Option::is_none).ok_or(Sent::NoRoom)?;
@@ -801,7 +850,8 @@ impl Stack {
                     payload: &[],
                 },
             );
-            let length = tcp::write(&mut self.out[INNER_AT..], self.config.address, remote, &described, out.payload);
+            let source = self.source_for(remote);
+            let length = tcp::write(&mut self.out[INNER_AT..], source, remote, &described, out.payload);
             // Not sent - held back for an address, or dropped for want
             // of room - is the same as lost on the way: the connection
             // sends it again.
@@ -865,7 +915,8 @@ impl Stack {
             mss: None,
             payload: &[],
         };
-        let length = tcp::write(&mut self.out[INNER_AT..], self.config.address, from, &answer, 0);
+        let source = self.source_for(from);
+        let length = tcp::write(&mut self.out[INNER_AT..], source, from, &answer, 0);
         self.counters.refused += 1;
         self.dispatch(from, ipv4::PROTOCOL_TCP, length, now, wire);
     }
@@ -1067,14 +1118,57 @@ mod tests {
     }
 
     #[test]
-    fn without_a_gateway_far_is_nowhere_and_so_is_this_machine() {
+    fn without_a_gateway_far_is_nowhere() {
         let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
         let mut wire = Sink::default();
         assert_eq!(stack.send_udp(1, FAR, 2, b"x", 0, &mut wire), Sent::NoRoute);
-        assert_eq!(stack.send_udp(1, OURS, 2, b"x", 0, &mut wire), Sent::NoRoute);
         assert_eq!(stack.send_udp(1, Ipv4::NONE, 2, b"x", 0, &mut wire), Sent::NoRoute);
         assert!(wire.0.is_empty());
-        assert_eq!(stack.counters().undelivered, 3);
+        assert_eq!(stack.counters().undelivered, 2);
+    }
+
+    /// Every frame this machine sent itself, received, until none is
+    /// left (K33): what the service does between turns.
+    fn drain(stack: &mut Stack, now: u64, wire: &mut Sink) -> Vec<(Ipv4, u16, u16, Vec<u8>)> {
+        let mut datagrams = Vec::new();
+        while let Some(frame) = stack.take_looped() {
+            if let Received::Udp { from, from_port, to_port, payload, .. } = stack.receive(&frame, now, wire) {
+                datagrams.push((from, from_port, to_port, payload.to_vec()));
+            }
+        }
+        datagrams
+    }
+
+    #[test]
+    fn this_machine_reaches_itself() {
+        // K33: 127.0.0.0/8 and its own address, never on the wire.
+        let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
+        let mut wire = Sink::default();
+        assert_eq!(stack.send_udp(4000, LOOPBACK, 7, b"to myself", 0, &mut wire), Sent::Sent);
+        assert_eq!(stack.send_udp(4001, OURS, 8, b"to my address", 0, &mut wire), Sent::Sent);
+        assert_eq!(stack.send_udp(4002, Ipv4([127, 1, 2, 3]), 9, b"anywhere in 127", 0, &mut wire), Sent::Sent);
+        let got = drain(&mut stack, 0, &mut wire);
+        assert_eq!(got, vec![
+            (LOOPBACK, 4000, 7, b"to myself".to_vec()),
+            (OURS, 4001, 8, b"to my address".to_vec()),
+            (LOOPBACK, 4002, 9, b"anywhere in 127".to_vec()),
+        ]);
+        assert!(wire.0.is_empty(), "nothing on the wire");
+
+        // A TCP connection to itself: made, and bytes through it.
+        assert!(stack.tcp_listen(80));
+        let client = stack.tcp_connect(5000, LOOPBACK, 80, 1, &mut wire).unwrap();
+        drain(&mut stack, 1, &mut wire);
+        let (server, from, from_port) = stack.tcp_accept(80).expect("the connection came");
+        assert_eq!((from, from_port), (LOOPBACK, 5000));
+        drain(&mut stack, 2, &mut wire);
+        assert_eq!(stack.tcp(client).map(|c| c.state()), Some(State::Established));
+        assert_eq!(stack.tcp_write(client, b"hello, me", 3, &mut wire), 9);
+        drain(&mut stack, 3, &mut wire);
+        let mut out = [0u8; 16];
+        let n = stack.tcp_peek(server, &mut out);
+        assert_eq!(&out[..n], b"hello, me");
+        assert!(wire.0.is_empty(), "still nothing on the wire");
     }
 
     #[test]
@@ -1614,9 +1708,9 @@ mod tests {
         assert_eq!(stack.tcp(n).and_then(|connection| connection.failure()), Some(crate::tcp::Failure::Unreachable));
         assert_eq!(told, [(nobody, 3000)], "as soon as the question is given up");
         assert!(wire.0.iter().all(|frame| is_question(frame, nobody)), "no SYN ever left");
-        // To this machine itself, to port 0, or - without a gateway -
-        // to another network: not even tried.
-        assert_eq!(stack.tcp_connect(49153, OURS, 80, 0, &mut wire), Err(Sent::NoRoute));
+        // To port 0, or - without a gateway - to another network: not
+        // even tried. (To this machine itself, since K33, it is tried:
+        // this_machine_reaches_itself.)
         assert_eq!(stack.tcp_connect(49153, PEER, 0, 0, &mut wire), Err(Sent::NoRoute));
         let mut alone = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
         assert_eq!(alone.tcp_connect(49153, FAR, 80, 0, &mut wire), Err(Sent::NoRoute));
