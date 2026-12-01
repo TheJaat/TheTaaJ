@@ -284,6 +284,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 274 | [Speculation mitigations, and separate tables for programs (TheJat-WSL/ci, merged after its night test)](274-memory-6.md) | written | `92085e8a` (TheKernel `79dd39d`) |
 | 275 | [Ports, and services with several threads (TheJat-WSL/ci, merged after its night test)](275-ipc-2.md) | written | `0f8cf826` (TheKernel `aeb84f2`) |
 | 276 | [Messages of 16 KiB (TheJat-WSL/ci, merged after its night test)](276-ipc-3.md) | written | `072a0cf8` (TheKernel `ab4273d`) |
+| 277 | [The rest of wordexp, and AArch64's long double to its last bits (TheJat-WSL/ci, merged after its night test)](277-libc-1.md) | written | `428c7b11` |
 
 ## How to run what the entries describe
 

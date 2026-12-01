@@ -6840,3 +6840,17 @@ Start: `make run64`.
 | `with programs fsbench` | its rates, against the entry before's |
 
 Automated: `make fsbench64-test`, `make test64`.
+
+---
+
+## 277 · The rest of wordexp, and AArch64's long double to its last bits
+
+[The entry](journal/277-libc-1.md)
+
+| Do | You should see |
+|---|---|
+| `make libc-test` | `ld128: 17 functions within their bounds of libquadmath's (2 ulps, more for 4), and their special values` |
+| `make aarch64-keys-test` | `library: N checks, all passed` |
+| In TheTaaJ's shell: `sh -c 'printf "%s-%03d\n" a 7'` | `a-007` |
+
+Automated: `make libc-test`; `make conformance64-test`, `make aarch64-conformance-test`, `make test64`.
