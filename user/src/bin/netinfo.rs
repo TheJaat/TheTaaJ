@@ -25,6 +25,7 @@ fn main() -> i64 {
     let (mac, counted) = (info.mac, info.counters);
     println!("address  {}/{}", Ipv4(info.address), info.prefix);
     println!("router   {}", Ipv4(info.gateway));
+    println!("dns      {}", Ipv4(info.dns));
     println!("card     {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     println!("frames   {} in, {} out", counted[protocol::FRAMES_IN], counted[protocol::FRAMES_OUT]);
     println!(

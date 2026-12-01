@@ -246,6 +246,11 @@ impl Stack {
         self.secret = secret;
     }
 
+    /// A new address, network and router (K30: what DHCP gave).
+    pub fn set_config(&mut self, config: Config) {
+        self.config = config;
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }

@@ -33,9 +33,11 @@
 //!     other machine shrinks to nothing: the sender across the network
 //!     has to wait. The program's slowness travels all the way back.
 //!
-//! The address is fixed, for now: 10.0.2.15 in the network 10.0.2.0/24
-//! with its router at 10.0.2.2 - what QEMU's own little network gives a
-//! machine. Asking the network for an address (DHCP) is not written.
+//! The address is asked of the network first (K30, DHCP): what its
+//! server gives - address, network, router, name server - is taken. If
+//! no server answers in a second and a half, the fixed one: 10.0.2.15
+//! in the network 10.0.2.0/24 with its router at 10.0.2.2, what QEMU's
+//! own little network gives a machine.
 //!
 //! When the card's driver is replaced, the frames stop coming (the
 //! channel they came on closes): this service asks the new driver for
@@ -48,6 +50,7 @@
 extern crate alloc;
 
 use abi::net::{self as protocol, Info, Ping};
+use net::dhcp;
 use net::stack::{Config, Received, Sent, Stack, Wire, TCP_CONNECTIONS};
 use net::tcp::{Failure, State};
 use net::wire::ethernet;
@@ -238,6 +241,8 @@ impl Wire for Card<'_> {
 
 struct Service {
     stack: Stack,
+    /// The name server DHCP named (K30, for K31's lookups); NONE if none.
+    dns: Ipv4,
     sockets: [Option<Socket>; SOCKETS],
     listeners: [Option<Listener>; LISTENERS],
     streams: [Option<Stream>; TCP_CONNECTIONS],
@@ -283,13 +288,68 @@ impl Service {
         counters[protocol::SEGMENTS_IN] = counted.segments_in;
         counters[protocol::SEGMENTS_AGAIN] = counted.segments_again;
         counters[protocol::SEGMENTS_REFUSED] = counted.refused;
-        Info { mac: config.mac, address: config.address.0, prefix: config.prefix, gateway: config.gateway.0, counters }
+        Info { mac: config.mac, address: config.address.0, prefix: config.prefix, gateway: config.gateway.0, counters, dns: self.dns.0 }
     }
 
     fn close_socket(&mut self, n: usize) {
         if let Some(socket) = self.sockets[n].take() {
             let _ = taaj::close(socket.channel);
         }
+    }
+
+    /// Asks the network for an address (K30): DISCOVER, up to three
+    /// times half a second apart, until a server offers one; REQUEST it,
+    /// and its ACK is the lease. None if no server answered, or the
+    /// driver went.
+    fn ask_dhcp(&mut self, card: &mut Nic, frames: &mut Frames) -> Option<dhcp::Lease> {
+        let mac = self.stack.config().mac;
+        let xid = (taaj::ticks() as u32).wrapping_mul(0x9E37_79B9) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]);
+        let mut out = [0u8; dhcp::MESSAGE_MAX];
+        let mut frame = [0u8; abi::nic::FRAME_MAX];
+        let mut offered: Option<(Ipv4, Ipv4)> = None;
+        let mut discovers = 0;
+        for _ in 0..6 {
+            let length = match offered {
+                None => {
+                    if discovers == 3 {
+                        return None;
+                    }
+                    discovers += 1;
+                    dhcp::discover(&mut out, mac, xid)
+                }
+                Some((address, server)) => dhcp::request(&mut out, mac, xid, address, server),
+            };
+            let now = taaj::ticks();
+            {
+                let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
+                self.stack.send_udp(dhcp::CLIENT_PORT, Ipv4::BROADCAST, dhcp::SERVER_PORT, &out[..length], now * MS_PER_TICK, &mut wire);
+            }
+            let until = now + 500 / MS_PER_TICK;
+            loop {
+                let length = match frames.next_until(&mut frame, until) {
+                    Ok(Some(length)) => length,
+                    Ok(None) => break,
+                    Err(_) => return None,
+                };
+                let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
+                let Received::Udp { to_port: dhcp::CLIENT_PORT, payload, .. } = self.stack.receive(&frame[..length], taaj::ticks() * MS_PER_TICK, &mut wire) else {
+                    continue;
+                };
+                match (dhcp::parse(payload, mac, xid), offered) {
+                    (Some(dhcp::Reply::Offer { address, server }), None) => {
+                        offered = Some((address, server));
+                        break;
+                    }
+                    (Some(dhcp::Reply::Ack(lease)), Some(_)) => return Some(lease),
+                    (Some(dhcp::Reply::Nak), Some(_)) => {
+                        offered = None;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
     }
 
     /// One frame from the card, through the stack; what comes out for
@@ -758,19 +818,11 @@ fn main() -> i64 {
     };
     let mut frames = listen(&card);
     let mac = described.address;
-    println!(
-        "[net] this machine is {ADDRESS}/{PREFIX} on card {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, with its router at {GATEWAY}{}",
-        mac[0],
-        mac[1],
-        mac[2],
-        mac[3],
-        mac[4],
-        mac[5],
-        if described.link_up { "" } else { " - the link is down" }
-    );
 
     let mut service = Service {
-        stack: Stack::new(Config { mac, address: ADDRESS, prefix: PREFIX, gateway: GATEWAY }),
+        // No address until DHCP has said (K30): asked from 0.0.0.0.
+        stack: Stack::new(Config { mac, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE }),
+        dns: Ipv4::NONE,
         sockets: [None; SOCKETS],
         listeners: [None; LISTENERS],
         streams: [None; TCP_CONNECTIONS],
@@ -790,6 +842,34 @@ fn main() -> i64 {
     // card's address and this process's number are the best there is,
     // and anyone on the same wire can guess all three.
     service.stack.seed((taaj::ticks() as u32).wrapping_mul(0x9E37_79B9) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ (taaj::process_id() as u32) << 20);
+
+    // An address (K30): the network's, or the fixed one.
+    let lease = service.ask_dhcp(&mut card, &mut frames);
+    let (address, prefix, gateway) = match lease {
+        Some(lease) => (lease.address, lease.prefix, lease.router.unwrap_or(Ipv4::NONE)),
+        None => (ADDRESS, PREFIX, GATEWAY),
+    };
+    service.stack.set_config(Config { mac, address, prefix, gateway });
+    service.dns = lease.and_then(|lease| lease.dns).unwrap_or(Ipv4::NONE);
+    println!(
+        "[net] this machine is {address}/{prefix} on card {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, with its router at {gateway}{}",
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5],
+        if described.link_up { "" } else { " - the link is down" }
+    );
+    match lease {
+        Some(lease) => println!(
+            "[net] the address is DHCP's, from {}, for {} s; the name server is {}",
+            lease.server,
+            lease.seconds,
+            lease.dns.map_or(alloc::string::String::from("not named"), |dns| alloc::format!("{dns}"))
+        ),
+        None => println!("[net] no DHCP server answered: the address is the fixed one"),
+    }
 
     let mut frame = [0u8; abi::nic::FRAME_MAX];
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
