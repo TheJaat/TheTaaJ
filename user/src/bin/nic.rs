@@ -65,7 +65,12 @@ const RECEIVE_QUEUE: usize = 0;
 const TRANSMIT_QUEUE: usize = QUEUE_AREA;
 const BUFFER: usize = 2048;
 const RECEIVE_BUFFERS: usize = 32;
-const TRANSMIT_BUFFERS: usize = 8;
+/// 16 (K58): a segment the card cuts up (TSO) takes up to 9 of them,
+/// chained - and 40 pages of DMA memory hold exactly this many.
+const TRANSMIT_BUFFERS: usize = 16;
+/// The most buffers one frame to send takes: a HINT's segment of up
+/// to SEGMENTED_MAX bytes, with the header in front.
+const BUFFERS_PER_FRAME: usize = (HEADER_SIZE_MODERN + nic::SEGMENTED_MAX).div_ceil(BUFFER);
 const RECEIVE_AREA: usize = 2 * QUEUE_AREA;
 const TRANSMIT_AREA: usize = RECEIVE_AREA + RECEIVE_BUFFERS * BUFFER;
 const DMA_NEEDED: u64 = (TRANSMIT_AREA + TRANSMIT_BUFFERS * BUFFER) as u64;
@@ -176,12 +181,19 @@ impl Carried {
     }
 }
 
+/// Which transmit buffers each chain sent holds, by its first
+/// descriptor: a bit each (K58: a frame may take several).
+struct Sent([u32; DESCRIPTORS_MAX]);
+
 struct Card {
     registers: Registers,
     receive: Queue,
     transmit: Queue,
     received_in: Carried,
-    sent_in: Carried,
+    sent_in: Sent,
+    /// The features the card and this driver agreed on (K58: which
+    /// offloads).
+    accepted: u32,
     /// Transmit buffers not in the card's hands: a bit each.
     transmit_free: u32,
     /// Where the DMA memory is mapped here, and where it is for the card.
@@ -218,7 +230,8 @@ impl Card {
             receive,
             transmit,
             received_in: Carried([0; DESCRIPTORS_MAX]),
-            sent_in: Carried([0; DESCRIPTORS_MAX]),
+            sent_in: Sent([0; DESCRIPTORS_MAX]),
+            accepted,
             transmit_free: (1 << TRANSMIT_BUFFERS) - 1,
             memory,
             physical,
@@ -377,7 +390,8 @@ impl Card {
         physical: u64,
         vector: Option<u16>,
     ) -> Result<(Queue, Queue, u32), &'static str> {
-        let wanted = u64::from(net::FEATURE_MAC | net::FEATURE_STATUS);
+        // Every feature `accepted` would take (K58: checksums and TSO).
+        let wanted = u64::from(net::accepted(u32::MAX));
         let queues = [
             Wanted { index: QUEUE_RECEIVE, physical: physical + RECEIVE_QUEUE as u64, room: QUEUE_AREA, vector },
             Wanted { index: QUEUE_TRANSMIT, physical: physical + TRANSMIT_QUEUE as u64, room: QUEUE_AREA, vector },
@@ -450,7 +464,7 @@ impl Card {
 
     /// Every frame the card has handed over, to `pass`; its buffer
     /// offered again.
-    fn take_received(&mut self, pass: &mut dyn FnMut(Option<&[u8]>)) {
+    fn take_received(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
         let mut offered = false;
         while let Some((descriptor, length)) = self.receive.take_used() {
             let buffer = self.received_in.get(descriptor);
@@ -458,9 +472,19 @@ impl Card {
             // SAFETY: a receive buffer, inside the DMA memory; the card
             // handed it back and does not touch it until it is offered
             // again, below.
-            let filled = unsafe { core::slice::from_raw_parts(self.memory.add(RECEIVE_AREA + buffer * BUFFER), length) };
+            let filled = unsafe { core::slice::from_raw_parts_mut(self.memory.add(RECEIVE_AREA + buffer * BUFFER), length) };
+            // The note's flags (K58): checked by the card, or - from
+            // another guest of the same host - its checksum still to be
+            // finished, here, which makes it checked too.
+            let flags = filled.first().copied().unwrap_or(0);
+            let mut checked = self.accepted & net::FEATURE_GUEST_CSUM != 0 && flags & net::FLAG_DATA_VALID != 0;
+            if self.accepted & net::FEATURE_GUEST_CSUM != 0 && flags & net::FLAG_NEEDS_CSUM != 0 && length >= self.header {
+                let field = |at: usize| u16::from_le_bytes([filled[at], filled[at + 1]]);
+                let hint = nic::Hint { checksum_start: field(net::HEADER_CSUM_START), checksum_offset: field(net::HEADER_CSUM_OFFSET), segment: 0 };
+                checked = hint.finish(&mut filled[self.header..]);
+            }
             // After virtio's note; shorter than the note is no frame.
-            pass(filled.get(self.header..));
+            pass(filled.get(self.header..).map(|frame| &*frame), checked);
             self.offer(buffer);
             offered = true;
         }
@@ -474,58 +498,106 @@ impl Card {
     /// (Asked first and looked at after: a buffer handed back between
     /// the two would otherwise be one nobody is told about.)
     fn transmit_full(&mut self) -> bool {
-        if self.transmit_free != 0 {
+        if self.room() {
             return false;
         }
         self.transmit.quiet(false);
         self.take_sent();
-        if self.transmit_free != 0 {
+        if self.room() {
             self.transmit.quiet(true);
             return false;
         }
         true
     }
 
+    /// Whether the next frame, whatever it is, has the buffers it needs:
+    /// one, or with TSO (K58) as many as the longest segment takes.
+    fn room(&self) -> bool {
+        let needed = if self.accepted & net::FEATURE_HOST_TSO4 != 0 { BUFFERS_PER_FRAME } else { 1 };
+        self.transmit_free.count_ones() as usize >= needed
+    }
+
     /// Takes back the transmit buffers the card has finished with.
     fn take_sent(&mut self) {
-        let was_full = self.transmit_free == 0;
+        let was_full = !self.room();
         while let Some((descriptor, _)) = self.transmit.take_used() {
-            self.transmit_free |= 1 << self.sent_in.get(descriptor);
+            if let Some(held) = self.sent_in.0.get_mut(descriptor as usize) {
+                self.transmit_free |= core::mem::take(held);
+            }
         }
-        if was_full && self.transmit_free != 0 {
+        if was_full && self.room() {
             self.transmit.quiet(true);
         }
     }
 
-    /// Puts `frame` on the wire. False if the card has no room.
-    fn send(&mut self, frame: &[u8]) -> bool {
+    /// Puts `frame` on the wire, with a HINT for the card (K58) if
+    /// there is one. False if the card has no room.
+    fn send(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> bool {
         self.take_sent();
-        if self.transmit_free == 0 {
-            return false;
-        }
-        let buffer = self.transmit_free.trailing_zeros() as usize;
         // On the wire a frame is at least WIRE_MIN bytes: a shorter one
         // is filled up with zeroes.
         let length = frame.len().max(nic::WIRE_MIN);
         let header = self.header;
-        // SAFETY: a transmit buffer, inside the DMA memory, not in the
-        // card's hands (its bit is set). Volatile is not needed: the
-        // card reads it only after the notify below.
-        unsafe {
-            let at = self.memory.add(TRANSMIT_AREA + buffer * BUFFER);
-            at.write_bytes(0, header + length);
-            at.add(header).copy_from_nonoverlapping(frame.as_ptr(), frame.len());
+        let total = header + length;
+        let needed = total.div_ceil(BUFFER);
+        if (self.transmit_free.count_ones() as usize) < needed || needed > BUFFERS_PER_FRAME {
+            return false;
         }
-        let out = Buffer {
-            physical: self.physical + (TRANSMIT_AREA + buffer * BUFFER) as u64,
-            length: (header + length) as u32,
-            device_writes: false,
-        };
-        let Some(descriptor) = self.transmit.submit(&[out]) else {
+        // The note in front (K58): the checksum the card is to finish,
+        // and the segment it is to cut up - TCP over IPv4, its headers
+        // ending where its data begins (`checksum_start` and the TCP
+        // header's length).
+        let mut note = [0u8; HEADER_SIZE_MODERN];
+        if let Some(hint) = hint {
+            note[net::HEADER_FLAGS] = net::FLAG_NEEDS_CSUM;
+            note[net::HEADER_CSUM_START..][..2].copy_from_slice(&hint.checksum_start.to_le_bytes());
+            note[net::HEADER_CSUM_OFFSET..][..2].copy_from_slice(&hint.checksum_offset.to_le_bytes());
+            if hint.segment != 0 {
+                let start = usize::from(hint.checksum_start);
+                let tcp_header = frame.get(start + 12).map_or(0, |&byte| usize::from(byte >> 4) * 4);
+                note[net::HEADER_GSO_TYPE] = net::GSO_TCPV4;
+                note[net::HEADER_HDR_LEN..][..2].copy_from_slice(&((start + tcp_header) as u16).to_le_bytes());
+                note[net::HEADER_GSO_SIZE..][..2].copy_from_slice(&hint.segment.to_le_bytes());
+            }
+        }
+        // The note and the frame, across as many buffers as it takes,
+        // chained.
+        let mut buffers = [Buffer { physical: 0, length: 0, device_writes: false }; BUFFERS_PER_FRAME];
+        let mut free = self.transmit_free;
+        let mut held = 0u32;
+        for (n, chunk) in buffers.iter_mut().enumerate().take(needed) {
+            let buffer = free.trailing_zeros() as usize;
+            free &= !(1 << buffer);
+            held |= 1 << buffer;
+            let from = n * BUFFER;
+            let size = BUFFER.min(total - from);
+            // SAFETY: a transmit buffer, inside the DMA memory, not in the
+            // card's hands (its bit is set). Volatile is not needed: the
+            // card reads it only after the notify below.
+            unsafe {
+                let at = self.memory.add(TRANSMIT_AREA + buffer * BUFFER);
+                at.write_bytes(0, size);
+                let end = from + size;
+                // The note's part of this buffer...
+                if from < header {
+                    let count = header.min(end) - from;
+                    at.copy_from_nonoverlapping(note[from..].as_ptr(), count);
+                }
+                // ...and the frame's (what is past it is padding: zeroes).
+                let (first, last) = (from.max(header) - header, end.saturating_sub(header).min(frame.len()));
+                if last > first {
+                    at.add(header + first - from).copy_from_nonoverlapping(frame[first..].as_ptr(), last - first);
+                }
+            }
+            *chunk = Buffer { physical: self.physical + (TRANSMIT_AREA + buffer * BUFFER) as u64, length: size as u32, device_writes: false };
+        }
+        let Some(descriptor) = self.transmit.submit(&buffers[..needed]) else {
             return false;
         };
-        self.sent_in.set(descriptor, buffer);
-        self.transmit_free &= !(1 << buffer);
+        if let Some(slot) = self.sent_in.0.get_mut(descriptor as usize) {
+            *slot = held;
+        }
+        self.transmit_free = free;
         self.registers.notify(QUEUE_TRANSMIT);
         true
     }
@@ -541,12 +613,38 @@ impl nic_service::Card for Card {
         self.link_up
     }
 
-    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>)) {
+    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
         self.take_received(pass);
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
-        Card::send(self, frame)
+        Card::send(self, frame, None)
+    }
+
+    fn offloads(&self) -> u8 {
+        let mut offloads = 0;
+        if self.accepted & net::FEATURE_CSUM != 0 {
+            offloads |= nic::OFFLOAD_CHECKSUM;
+        }
+        if self.accepted & net::FEATURE_GUEST_CSUM != 0 {
+            offloads |= nic::OFFLOAD_CHECKED;
+        }
+        if self.accepted & net::FEATURE_HOST_TSO4 != 0 {
+            offloads |= nic::OFFLOAD_SEGMENT;
+        }
+        offloads
+    }
+
+    /// The card does it (K58) - as far as it was agreed to.
+    fn send_hinted(&mut self, frame: &[u8], hint: nic::Hint) -> bool {
+        let segmenting = hint.segment != 0;
+        if self.accepted & net::FEATURE_CSUM == 0 || (segmenting && self.accepted & net::FEATURE_HOST_TSO4 == 0) {
+            return false;
+        }
+        if !segmenting && frame.len() > nic::FRAME_MAX {
+            return false;
+        }
+        Card::send(self, frame, Some(hint))
     }
 
     fn take_sent(&mut self) {

@@ -51,7 +51,7 @@ extern crate alloc;
 
 use abi::net::{self as protocol, Info, Ping};
 use net::dhcp;
-use net::stack::{Config, Received, Rule, Sent, Stack, Wire, TCP_CONNECTIONS};
+use net::stack::{Config, Hint, Offloads, Received, Rule, Sent, Stack, Wire, TCP_CONNECTIONS};
 use net::tcp::{Failure, State};
 use net::wire::ethernet;
 use net::Ipv4;
@@ -222,9 +222,21 @@ const CARD_WAIT: u64 = 2;
 
 impl Wire for Card<'_> {
     fn send(&mut self, frame: &[u8]) {
+        self.send_with(frame, None);
+    }
+
+    /// The card finishes the checksum (K58).
+    fn send_hinted(&mut self, frame: &[u8], hint: Hint) {
+        let hint = abi::nic::Hint { checksum_start: hint.checksum_start, checksum_offset: hint.checksum_offset, segment: hint.segment };
+        self.send_with(frame, Some(hint));
+    }
+}
+
+impl Card<'_> {
+    fn send_with(&mut self, frame: &[u8], hint: Option<abi::nic::Hint>) {
         let deadline = taaj::ticks() + CARD_WAIT;
         loop {
-            match self.card.send(frame) {
+            match self.card.send_hinted(frame, hint) {
                 Ok(()) => {
                     *self.stuck = false;
                     return;
@@ -338,13 +350,13 @@ impl Service {
             }
             let until = now + 500 / MS_PER_TICK;
             loop {
-                let length = match frames.next_until(&mut frame, until) {
-                    Ok(Some(length)) => length,
+                let (length, checked) = match frames.next_checked_until(&mut frame, until) {
+                    Ok(Some(arrived)) => arrived,
                     Ok(None) => break,
                     Err(_) => return None,
                 };
                 let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
-                let Received::Udp { to_port: dhcp::CLIENT_PORT, payload, .. } = self.stack.receive(&frame[..length], taaj::ticks() * MS_PER_TICK, &mut wire) else {
+                let Received::Udp { to_port: dhcp::CLIENT_PORT, payload, .. } = self.stack.receive_checked(&frame[..length], checked, taaj::ticks() * MS_PER_TICK, &mut wire) else {
                     continue;
                 };
                 match (dhcp::parse(payload, mac, xid), offered) {
@@ -366,9 +378,10 @@ impl Service {
 
     /// One frame from the card, through the stack; what comes out for
     /// a program is passed on.
-    fn frame(&mut self, frame: &[u8], card: &mut Nic, now: u64) {
+    /// `checked`: the card checked its checksums (K58).
+    fn frame(&mut self, frame: &[u8], checked: bool, card: &mut Nic, now: u64) {
         let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
-        match self.stack.receive(frame, now * MS_PER_TICK, &mut wire) {
+        match self.stack.receive_checked(frame, checked, now * MS_PER_TICK, &mut wire) {
             Received::Udp { from, from_port, to_port, payload, packet } => {
                 let Some(n) = self.sockets.iter().position(|socket| socket.is_some_and(|socket| socket.port == to_port)) else {
                     self.no_such_port += 1;
@@ -880,6 +893,8 @@ fn main() -> i64 {
     };
     let mut frames = listen(&card);
     let mac = described.address;
+    // What the card does itself (K58).
+    let offloads = described.offloads;
 
     let mut service = Service {
         // No address until DHCP has said (K30): asked from 0.0.0.0.
@@ -910,6 +925,13 @@ fn main() -> i64 {
         secret[8..14].copy_from_slice(&mac);
     }
     service.stack.seed(secret);
+    // What the card does, the stack leaves to it (K58).
+    service.stack.set_offloads(Offloads { checksum: offloads & abi::nic::OFFLOAD_CHECKSUM != 0 });
+    if offloads != 0 {
+        let does = [(abi::nic::OFFLOAD_CHECKSUM, "finishes checksums"), (abi::nic::OFFLOAD_CHECKED, "checks them"), (abi::nic::OFFLOAD_SEGMENT, "cuts segments")];
+        let said: alloc::vec::Vec<&str> = does.iter().filter(|(bit, _)| offloads & bit != 0).map(|(_, what)| *what).collect();
+        println!("[net] the card {}", said.join(", "));
+    }
 
     // An address (K30): the network's, or the fixed one.
     let lease = service.ask_dhcp(&mut card, &mut frames);
@@ -958,7 +980,7 @@ fn main() -> i64 {
         for _ in 0..8 {
             let mut any = false;
             while let Some(looped) = service.stack.take_looped() {
-                service.frame(&looped, &mut card, now);
+                service.frame(&looped, false, &mut card, now);
                 any = true;
             }
             if !any {
@@ -998,8 +1020,8 @@ fn main() -> i64 {
                     }
                     // (A long frame is two messages: the second is on
                     // its way if it is not there yet.)
-                    match frames.next_until(&mut frame, now + 2) {
-                        Ok(Some(length)) => service.frame(&frame[..length], &mut card, now),
+                    match frames.next_checked_until(&mut frame, now + 2) {
+                        Ok(Some((length, checked))) => service.frame(&frame[..length], checked, &mut card, now),
                         Ok(None) => {}
                         // The driver has gone, and init is starting
                         // another: ask that one.

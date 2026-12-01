@@ -114,9 +114,49 @@ pub struct Config {
     pub gateway: Ipv4,
 }
 
+/// What the card is to do with a frame (K58), as abi::nic's HINT:
+/// finish its checksum - the TCP or UDP header at `checksum_start`
+/// from the frame's start, its checksum `checksum_offset` into it - and
+/// perhaps cut a TCP segment into frames of `segment` bytes of data.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Hint {
+    pub checksum_start: u16,
+    pub checksum_offset: u16,
+    pub segment: u16,
+}
+
+impl Hint {
+    /// The checksum finished here, as a card would.
+    pub fn finish(&self, frame: &mut [u8]) {
+        let (start, at) = (usize::from(self.checksum_start), usize::from(self.checksum_start + self.checksum_offset));
+        if at + 2 <= frame.len() {
+            let mut sum = crate::checksum::of(&frame[start..]);
+            if sum == 0 {
+                sum = 0xFFFF;
+            }
+            frame[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+        }
+    }
+}
+
+/// What the card does itself (K58): `Stack::set_offloads`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Offloads {
+    /// It finishes the TCP and UDP checksums of what is sent.
+    pub checksum: bool,
+}
+
 /// Where frames go out.
 pub trait Wire {
     fn send(&mut self, frame: &[u8]);
+
+    /// A frame with a HINT for the card (K58). Without a card that does
+    /// it, the checksum is finished here.
+    fn send_hinted(&mut self, frame: &[u8], hint: Hint) {
+        let mut copy = frame.to_vec();
+        hint.finish(&mut copy);
+        self.send(&copy);
+    }
 }
 
 impl<F: FnMut(&[u8])> Wire for F {
@@ -234,6 +274,8 @@ struct Held {
     next_hop: Ipv4,
     length: usize,
     frame: [u8; FRAME_MAX],
+    /// Its HINT for the card (K58).
+    hint: Option<Hint>,
 }
 
 enum Route {
@@ -315,6 +357,11 @@ pub struct Stack {
     wholes: Vec<Option<Whole>>,
     /// The packet filter's rules (K56).
     rules: Vec<Rule>,
+    /// What the card does itself (K58).
+    offloads: Offloads,
+    /// The HINT for the frame being sent (in `out`), if the card is to
+    /// finish its checksum.
+    hint: Option<Hint>,
 }
 
 impl Stack {
@@ -322,7 +369,7 @@ impl Stack {
         Stack {
             config,
             neighbours: [Neighbour::Free; NEIGHBOURS],
-            held: core::array::from_fn(|_| Held { used: false, next_hop: Ipv4::NONE, length: 0, frame: [0; FRAME_MAX] }),
+            held: core::array::from_fn(|_| Held { used: false, next_hop: Ipv4::NONE, length: 0, frame: [0; FRAME_MAX], hint: None }),
             out: [0; FRAME_MAX],
             looped: alloc::collections::VecDeque::new(),
             identification: 0,
@@ -332,6 +379,8 @@ impl Stack {
             secret: [0; SECRET],
             wholes: (0..WHOLES).map(|_| None).collect(),
             rules: Vec::new(),
+            offloads: Offloads::default(),
+            hint: None,
         }
     }
 
@@ -340,6 +389,19 @@ impl Stack {
     /// from it.
     pub fn seed(&mut self, secret: [u8; SECRET]) {
         self.secret = secret;
+    }
+
+    /// What the card does itself, from now on (K58): what it does, the
+    /// stack leaves to it.
+    pub fn set_offloads(&mut self, offloads: Offloads) {
+        self.offloads = offloads;
+    }
+
+    /// Whether a TCP or UDP packet to `to` may leave its checksum to
+    /// the card (K58): the card does it, and the packet goes to the
+    /// card - not back in to this machine.
+    fn card_sums(&self, to: Ipv4) -> bool {
+        self.offloads.checksum && !matches!(self.route(to), Route::Local | Route::None)
     }
 
     /// The packet filter's rules from now on, in place of the old
@@ -494,17 +556,27 @@ impl Stack {
                 self.held[n].used = false;
                 self.held[n].frame[..6].copy_from_slice(&mac);
                 self.counters.frames_out += 1;
-                wire.send(&self.held[n].frame[..self.held[n].length]);
+                let frame = &self.held[n].frame[..self.held[n].length];
+                match self.held[n].hint {
+                    Some(hint) => wire.send_hinted(frame, hint),
+                    None => wire.send(frame),
+                }
             }
         }
     }
 
     /// One frame from the card.
     pub fn receive<'a>(&mut self, frame: &'a [u8], now: u64, wire: &mut dyn Wire) -> Received<'a> {
+        self.receive_checked(frame, false, now, wire)
+    }
+
+    /// As `receive`; `checked`: the card checked the frame's TCP or UDP
+    /// checksum, and it was right (K58) - it is not added up again.
+    pub fn receive_checked<'a>(&mut self, frame: &'a [u8], checked: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         self.counters.frames_in += 1;
         let received = match ethernet::parse(frame) {
             Some(frame) if frame.kind == ethernet::TYPE_ARP => self.receive_arp(frame.payload, now, wire),
-            Some(frame) if frame.kind == ethernet::TYPE_IPV4 => self.receive_ip(frame.payload, now, wire),
+            Some(frame) if frame.kind == ethernet::TYPE_IPV4 => self.receive_ip(frame.payload, checked, now, wire),
             Some(_) => Received::Dropped(Why::Unsupported),
             None => Received::Dropped(Why::Malformed),
         };
@@ -550,7 +622,7 @@ impl Stack {
         Received::Handled
     }
 
-    fn receive_ip<'a>(&mut self, packet: &'a [u8], now: u64, wire: &mut dyn Wire) -> Received<'a> {
+    fn receive_ip<'a>(&mut self, packet: &'a [u8], checked: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         let (header, payload) = match ipv4::parse(packet) {
             Ok(parsed) => parsed,
             Err(Bad::Checksum) => return Received::Dropped(Why::BadChecksum),
@@ -603,7 +675,7 @@ impl Stack {
                     _ => Received::Dropped(Why::Unsupported),
                 }
             }
-            ipv4::PROTOCOL_TCP => match tcp::parse(header.source, header.destination, payload) {
+            ipv4::PROTOCOL_TCP => match tcp::parse_checked(header.source, header.destination, payload, checked) {
                 // (A connection is between two machines: nothing sent
                 // to everyone can belong to one.)
                 Ok(_) if to_everyone => Received::Dropped(Why::NotForUs),
@@ -615,7 +687,7 @@ impl Stack {
                 Err(Bad::Checksum) => Received::Dropped(Why::BadChecksum),
                 Err(_) => Received::Dropped(Why::Malformed),
             },
-            ipv4::PROTOCOL_UDP => match udp::parse(header.source, header.destination, payload) {
+            ipv4::PROTOCOL_UDP => match udp::parse_checked(header.source, header.destination, payload, checked) {
                 Ok(datagram) => {
                     self.counters.datagrams_in += 1;
                     Received::Udp { from: header.source, from_port: datagram.source_port, to_port: datagram.destination_port, payload: datagram.payload, packet }
@@ -642,6 +714,8 @@ impl Stack {
     /// bytes after it: to the card, back in, or held back.
     fn dispatch_written(&mut self, to: Ipv4, inner: usize, now: u64, wire: &mut dyn Wire) -> Sent {
         let length = INNER_AT + inner;
+        // The card is to finish the checksum (K58) - only this frame's.
+        let hint = self.hint.take();
         ethernet::write(&mut self.out, [0; 6], self.config.mac, ethernet::TYPE_IPV4);
         let next_hop = match self.route(to) {
             // To this machine itself (K33): not to the card, but back in.
@@ -651,13 +725,20 @@ impl Stack {
                     return Sent::NoRoom;
                 }
                 self.out[..6].copy_from_slice(&self.config.mac);
-                self.looped.push_back(self.out[..length].to_vec());
+                let mut frame = self.out[..length].to_vec();
+                if let Some(hint) = hint {
+                    hint.finish(&mut frame);
+                }
+                self.looped.push_back(frame);
                 return Sent::Sent;
             }
             Route::Everyone => {
                 self.out[..6].copy_from_slice(&EVERYONE);
                 self.counters.frames_out += 1;
-                wire.send(&self.out[..length]);
+                match hint {
+                    Some(hint) => wire.send_hinted(&self.out[..length], hint),
+                    None => wire.send(&self.out[..length]),
+                }
                 return Sent::Sent;
             }
             Route::Via(hop) => hop,
@@ -669,7 +750,10 @@ impl Stack {
         if let Some(mac) = self.neighbour(next_hop, now) {
             self.out[..6].copy_from_slice(&mac);
             self.counters.frames_out += 1;
-            wire.send(&self.out[..length]);
+            match hint {
+                Some(hint) => wire.send_hinted(&self.out[..length], hint),
+                None => wire.send(&self.out[..length]),
+            }
             return Sent::Sent;
         }
         let Some(place) = self.held.iter().position(|held| !held.used) else {
@@ -681,6 +765,7 @@ impl Stack {
         held.next_hop = next_hop;
         held.length = length;
         held.frame[..length].copy_from_slice(&self.out[..length]);
+        held.hint = hint;
         // Already being asked for? Then the answer will release this
         // one too. Otherwise ask now - in the place of what was known
         // of it and is no longer believed, or in a free one.
@@ -726,7 +811,11 @@ impl Stack {
         let source = self.source_for(to);
         if udp::HEADER + payload.len() <= PIECE_MAX {
             self.out[INNER_AT + udp::HEADER..][..payload.len()].copy_from_slice(payload);
-            let length = udp::write(&mut self.out[INNER_AT..], source, to, from_port, to_port, payload.len());
+            let partial = self.card_sums(to);
+            let length = udp::write_with(&mut self.out[INNER_AT..], source, to, from_port, to_port, payload.len(), partial);
+            if partial {
+                self.hint = Some(Hint { checksum_start: INNER_AT as u16, checksum_offset: udp::CHECKSUM_AT as u16, segment: 0 });
+            }
             return self.dispatch(to, ipv4::PROTOCOL_UDP, length, now, wire);
         }
         // Too big for one frame (K34): the datagram whole, then in
@@ -1146,7 +1235,11 @@ impl Stack {
                 },
             );
             let source = self.source_for(remote);
-            let length = tcp::write(&mut self.out[INNER_AT..], source, remote, &described, out.payload);
+            let partial = self.card_sums(remote);
+            let length = tcp::write_with(&mut self.out[INNER_AT..], source, remote, &described, out.payload, partial);
+            if partial {
+                self.hint = Some(Hint { checksum_start: INNER_AT as u16, checksum_offset: tcp::CHECKSUM_AT as u16, segment: 0 });
+            }
             // Not sent - held back for an address, or dropped for want
             // of room - is the same as lost on the way: the connection
             // sends it again.
@@ -1866,6 +1959,63 @@ mod tests {
         assert_eq!(stack.filter().len(), 2);
         assert!(stack.set_filter(&[]));
         assert!(matches!(stack.receive(&to_port(7), 0, &mut wire), Received::Udp { .. }));
+    }
+
+    /// The wire as a card that finishes checksums sees it: each frame,
+    /// and its hint.
+    #[derive(Default)]
+    struct Card(Vec<(Vec<u8>, Option<Hint>)>);
+
+    impl Wire for Card {
+        fn send(&mut self, frame: &[u8]) {
+            self.0.push((frame.to_vec(), None));
+        }
+
+        fn send_hinted(&mut self, frame: &[u8], hint: Hint) {
+            self.0.push((frame.to_vec(), Some(hint)));
+        }
+    }
+
+    #[test]
+    fn the_card_finishes_checksums_and_checks_them() {
+        let (mut stack, mut card) = (stack(), Card::default());
+        stack.set_offloads(Offloads { checksum: true });
+        stack.receive(&arp_frame(arp::REQUEST, PEER_MAC, PEER, [0; 6], OURS), 0, &mut card);
+        card.0.clear();
+        // A datagram, and a segment: each with only the pseudo-header's
+        // sum, and a hint that says where the rest goes.
+        stack.send_udp(5000, PEER, 53, b"question", 0, &mut card);
+        stack.tcp_connect(49152, PEER, 80, 0, &mut card).unwrap();
+        assert_eq!(card.0.len(), 2);
+        let expected = [(udp::CHECKSUM_AT, ipv4::PROTOCOL_UDP), (tcp::CHECKSUM_AT, ipv4::PROTOCOL_TCP)];
+        for ((frame, hint), (at, protocol)) in card.0.iter().zip(expected) {
+            let hint = hint.expect("a hint");
+            assert_eq!((hint.checksum_start, hint.checksum_offset, hint.segment), (34, at as u16, 0));
+            let (_, header, payload) = read(frame);
+            assert_eq!(header.protocol, protocol);
+            // As sent: not a whole checksum. Finished as the card would:
+            // a right one.
+            let whole = |frame: &[u8]| {
+                let (_, _, payload) = read(frame);
+                if protocol == ipv4::PROTOCOL_UDP { udp::parse(OURS, PEER, payload).is_ok() } else { tcp::parse(OURS, PEER, payload).is_ok() }
+            };
+            assert!(!whole(frame), "{payload:?}");
+            let mut finished = frame.clone();
+            hint.finish(&mut finished);
+            assert!(whole(&finished));
+        }
+        // To this machine itself: finished here - there is no card.
+        card.0.clear();
+        stack.send_udp(5000, LOOPBACK, 53, b"me", 0, &mut card);
+        assert!(card.0.is_empty());
+        let looped = stack.take_looped().unwrap();
+        assert!(matches!(stack.receive(&looped, 0, &mut card), Received::Udp { .. }));
+
+        // What the card checked is not checked again; what it did not is.
+        let mut bad = ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_UDP, &datagram(PEER, OURS, 53, 5000, b"answer"));
+        bad[34 + 6] ^= 1;
+        assert_eq!(stack.receive(&bad, 0, &mut card), Received::Dropped(Why::BadChecksum));
+        assert!(matches!(stack.receive_checked(&bad, true, 0, &mut card), Received::Udp { .. }));
     }
 
     /// An ICMP error from `from` about `packet`, a frame this stack sent.

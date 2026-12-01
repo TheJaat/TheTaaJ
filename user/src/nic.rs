@@ -38,6 +38,8 @@ impl NicError {
 pub struct Info {
     pub address: [u8; nic::ADDRESS],
     pub link_up: bool,
+    /// What the card does itself: abi::nic's OFFLOAD_ bits (K58).
+    pub offloads: u8,
 }
 
 pub struct Nic {
@@ -77,7 +79,7 @@ impl Nic {
             nic::INFO_SIZE => {
                 let mut address = [0u8; nic::ADDRESS];
                 address.copy_from_slice(&reply[1..=nic::ADDRESS]);
-                Ok(Info { address, link_up: reply[1 + nic::ADDRESS] != 0 })
+                Ok(Info { address, link_up: reply[1 + nic::ADDRESS] != 0, offloads: reply[2 + nic::ADDRESS] })
             }
             _ => Err(NicError::Refused(nic::BAD_REQUEST)),
         }
@@ -140,17 +142,29 @@ impl Nic {
     /// 1514 bytes. No answer comes. QueueFull if the driver is not
     /// keeping up: the frame was not sent, and may be offered again.
     pub fn send(&mut self, frame: &[u8]) -> Result<(), Error> {
+        self.send_hinted(frame, None)
+    }
+
+    /// As `send`, with a HINT for the card (K58): its checksum is the
+    /// card's to finish, and perhaps the segment (up to SEGMENTED_MAX
+    /// bytes then) the card's to cut up - only what `info` says the card
+    /// does.
+    pub fn send_hinted(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> Result<(), Error> {
         if self.torn {
             crate::send(self.requests, &[nic::DROP], &[])?;
             self.torn = false;
+        }
+        if let Some(hint) = hint {
+            crate::send(self.requests, &hint.to_message(), &[])?;
         }
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         for (n, (op, piece)) in nic::split(frame).enumerate() {
             message[0] = op;
             message[1..=piece.len()].copy_from_slice(piece);
             if let Err(error) = crate::send(self.requests, &message[..=piece.len()], &[]) {
-                // Pieces already gone are no frame without this one.
-                self.torn = n > 0;
+                // Pieces already gone (the hint among them) are no frame
+                // without this one.
+                self.torn = n > 0 || hint.is_some();
                 return Err(error);
             }
         }
@@ -175,6 +189,12 @@ impl Frames {
     /// if none has come by tick `deadline`. PeerClosed: the driver has
     /// stopped, or someone else listens now.
     pub fn next_until(&mut self, frame: &mut [u8; nic::FRAME_MAX], deadline: u64) -> Result<Option<usize>, Error> {
+        Ok(self.next_checked_until(frame, deadline)?.map(|(length, _)| length))
+    }
+
+    /// As `next_until`, and whether the card checked the frame's
+    /// checksums and found them right (K58: CHECKED).
+    pub fn next_checked_until(&mut self, frame: &mut [u8; nic::FRAME_MAX], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         loop {
             let n = match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
@@ -183,9 +203,11 @@ impl Frames {
                 Err(error) => return Err(error),
             };
             // (A frame too long is the driver's mistake, not a frame.)
-            if let Fed::Frame(whole) = self.assembler.feed(&message[..n]) {
-                frame[..whole.len()].copy_from_slice(whole);
-                return Ok(Some(whole.len()));
+            if let (Fed::Frame(whole), _, checked) = self.assembler.feed_with(&message[..n]) {
+                if whole.len() <= nic::FRAME_MAX {
+                    frame[..whole.len()].copy_from_slice(whole);
+                    return Ok(Some((whole.len(), checked)));
+                }
             }
         }
     }

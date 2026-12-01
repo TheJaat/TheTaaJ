@@ -31,7 +31,7 @@
 //! full the client is told so (QueueFull) - the client that sends
 //! faster than the wire takes is the one that waits.
 
-use abi::nic::{self, Assembler, Fed, Listeners, Stats};
+use abi::nic::{self, Assembler, Fed, Hint, Listeners, Stats};
 
 use crate::{println, Error, Handle};
 
@@ -43,13 +43,31 @@ pub trait Card {
     fn link_up(&mut self) -> bool;
     /// Every frame the card has received since the last call, in order,
     /// to `pass` - the frame (without anything the card puts in front
-    /// of it), or None for one that could not be used. Each buffer goes
-    /// back to the card after `pass` has seen it.
-    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>));
+    /// of it), or None for one that could not be used, and whether the
+    /// card checked its checksums and found them right (K58). Each
+    /// buffer goes back to the card after `pass` has seen it.
+    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool));
     /// Puts `frame` (FRAME_MIN to FRAME_MAX bytes: checked before this
     /// is called) on the wire, filled up to WIRE_MIN. False if the card
     /// has no room.
     fn send(&mut self, frame: &[u8]) -> bool;
+    /// What the card does itself (abi::nic's OFFLOAD_ bits, K58).
+    fn offloads(&self) -> u8 {
+        0
+    }
+    /// As `send`, with a HINT (K58): the checksum the card is to finish,
+    /// and perhaps the segment it is to cut up (a frame of up to
+    /// SEGMENTED_MAX then). A card that cannot: the checksum finished
+    /// here, in software, and a segment refused - the client was told
+    /// what the card does, and should not have sent one.
+    fn send_hinted(&mut self, frame: &[u8], hint: Hint) -> bool {
+        if hint.segment != 0 || frame.len() > nic::FRAME_MAX {
+            return false;
+        }
+        let mut copy = [0u8; nic::FRAME_MAX];
+        copy[..frame.len()].copy_from_slice(frame);
+        hint.finish(&mut copy[..frame.len()]) && self.send(&copy[..frame.len()])
+    }
     /// Takes back what the card has finished sending.
     fn take_sent(&mut self);
     /// True if the card has no room for another frame - and then, if it
@@ -72,12 +90,12 @@ struct Service {
 
 impl Service {
     /// One frame from the card: passed on, or dropped and counted.
-    fn arrived(&mut self, frame: Option<&[u8]>, address: &[u8; nic::ADDRESS]) {
+    fn arrived(&mut self, frame: Option<&[u8]>, checked: bool, address: &[u8; nic::ADDRESS]) {
         self.stats.received += 1;
         match frame {
             Some(frame) if (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()) => {
                 if nic::for_us(frame, address) {
-                    self.pass_on(frame);
+                    self.pass_on(frame, checked);
                 } else {
                     self.stats.not_ours += 1;
                 }
@@ -87,8 +105,9 @@ impl Service {
         }
     }
 
-    /// Sends `frame` to whoever listens for frames of its type.
-    fn pass_on(&mut self, frame: &[u8]) {
+    /// Sends `frame` to whoever listens for frames of its type - after
+    /// a CHECKED, if the card checked it (K58).
+    fn pass_on(&mut self, frame: &[u8], checked: bool) {
         let Some(listener) = nic::frame_type(frame).and_then(|kind| self.listeners.find(kind)) else {
             self.stats.dropped += 1;
             return;
@@ -104,6 +123,9 @@ impl Service {
         if listener.torn {
             outcome = send(nic::DROP, &[]);
             listener.torn = outcome.is_err();
+        }
+        if outcome.is_ok() && checked {
+            outcome = send(nic::CHECKED, &[]);
         }
         if outcome.is_ok() {
             for (n, (op, piece)) in nic::split(frame).enumerate() {
@@ -131,7 +153,8 @@ impl Service {
     /// that made the frame the driver is to die in (K82, CRASH): it is
     /// not sent, and the caller dies.
     fn piece(&mut self, card: &mut impl Card, message: &[u8]) -> bool {
-        let frame = match self.outgoing.feed(message) {
+        let (fed, hint, _) = self.outgoing.feed_with(message);
+        let frame = match fed {
             Fed::Frame(whole) => {
                 // The frame the driver is to die in (K82): not sent.
                 if self.crash_in > 0 {
@@ -148,7 +171,11 @@ impl Service {
                 return false;
             }
         };
-        if (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()) && card.send(frame) {
+        let sent = match hint {
+            Some(hint) => frame.len() >= nic::FRAME_MIN && card.send_hinted(frame, hint),
+            None => (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()) && card.send(frame),
+        };
+        if sent {
             self.stats.sent += 1;
         } else {
             self.stats.refused += 1;
@@ -164,6 +191,7 @@ impl Service {
                 reply[0] = nic::OK;
                 reply[1..=nic::ADDRESS].copy_from_slice(&card.address());
                 reply[1 + nic::ADDRESS] = u8::from(card.link_up());
+                reply[2 + nic::ADDRESS] = card.offloads();
                 1 + nic::INFO_SIZE
             }
             [nic::STATS] => {
@@ -202,7 +230,7 @@ pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Opti
         // What the card has done since the last look, first: frames in,
         // send buffers back. Before waiting again the card must have
         // been looked at *after* the interrupt was answered.
-        card.receive(&mut |frame| service.arrived(frame, &address));
+        card.receive(&mut |frame, checked| service.arrived(frame, checked, &address));
         card.take_sent();
 
         // The card, or a client - or the card alone, while it has no

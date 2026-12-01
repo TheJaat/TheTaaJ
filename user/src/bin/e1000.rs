@@ -77,8 +77,8 @@ impl nic_service::Card for Intel {
         self.0.link_up()
     }
 
-    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>)) {
-        self.0.receive(pass);
+    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
+        self.0.receive(&mut |frame: Option<&[u8]>| pass(frame, false));
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {

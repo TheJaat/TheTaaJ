@@ -247,17 +247,51 @@ pub mod net {
     pub const QUEUE_RECEIVE: u16 = 0;
     pub const QUEUE_TRANSMIT: u16 = 1;
 
+    /// Feature bit: the card finishes a frame's checksum, as the
+    /// header's NEEDS_CSUM says (K58).
+    pub const FEATURE_CSUM: u32 = 1 << 0;
+    /// Feature bit: the card checks what it receives, and says so in
+    /// the header's DATA_VALID (K58).
+    pub const FEATURE_GUEST_CSUM: u32 = 1 << 1;
     /// Feature bit: the card has an address of its own, in its
     /// configuration.
     pub const FEATURE_MAC: u32 = 1 << 5;
+    /// Feature bit: the card cuts TCP segments over IPv4 into frames
+    /// (TSO, K58). Needs FEATURE_CSUM.
+    pub const FEATURE_HOST_TSO4: u32 = 1 << 11;
     /// Feature bit: the configuration says whether the link is up.
     pub const FEATURE_STATUS: u32 = 1 << 16;
-    /// What this driver asks for, of what a card offers. Nothing else:
-    /// no checksums left to the card, no frames merged or split - each
-    /// buffer is one whole frame, exactly as it is on the wire.
+    /// What this driver asks for, of what a card offers: its address,
+    /// its link, checksums both ways and TSO (K58). Never frames merged
+    /// on receive: each receive buffer is one whole frame.
     pub const fn accepted(offered: u32) -> u32 {
-        offered & (FEATURE_MAC | FEATURE_STATUS)
+        let wanted = offered & (FEATURE_MAC | FEATURE_STATUS | FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_HOST_TSO4);
+        // TSO without the checksum is not allowed.
+        if wanted & FEATURE_CSUM == 0 {
+            wanted & !FEATURE_HOST_TSO4
+        } else {
+            wanted
+        }
     }
+
+    /// The header's fields (K58): flags, then what kind of segment it
+    /// is, the headers' length, the segment's data in each frame, where
+    /// the checksum starts and where it goes from there - each little-
+    /// endian, from the header's start.
+    pub const HEADER_FLAGS: usize = 0;
+    pub const HEADER_GSO_TYPE: usize = 1;
+    pub const HEADER_HDR_LEN: usize = 2;
+    pub const HEADER_GSO_SIZE: usize = 4;
+    pub const HEADER_CSUM_START: usize = 6;
+    pub const HEADER_CSUM_OFFSET: usize = 8;
+    /// Flags: the checksum is the card's to finish (going out), or still
+    /// to be finished (coming in, from another guest of the same host).
+    pub const FLAG_NEEDS_CSUM: u8 = 1;
+    /// Flags, coming in: the card checked the checksums.
+    pub const FLAG_DATA_VALID: u8 = 2;
+    /// The segment kinds: none, and TCP over IPv4.
+    pub const GSO_NONE: u8 = 0;
+    pub const GSO_TCPV4: u8 = 1;
 
     /// In the configuration: the address, six bytes from here...
     pub const CONFIG_MAC: u32 = 0;

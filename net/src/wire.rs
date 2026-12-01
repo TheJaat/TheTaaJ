@@ -317,6 +317,12 @@ pub mod udp {
     /// `segment` is an IPv4 packet's payload; the addresses are that
     /// packet's.
     pub fn parse(source: Ipv4, destination: Ipv4, segment: &[u8]) -> Result<Datagram<'_>, Bad> {
+        parse_checked(source, destination, segment, false)
+    }
+
+    /// As `parse`; `checked`: the card checked the checksum already
+    /// (K58), and it is not added up again here.
+    pub fn parse_checked(source: Ipv4, destination: Ipv4, segment: &[u8], checked: bool) -> Result<Datagram<'_>, Bad> {
         if segment.len() < HEADER {
             return Err(Bad::Length);
         }
@@ -327,7 +333,7 @@ pub mod udp {
         let segment = &segment[..length];
         // A checksum of zero means the sender made none (allowed, over
         // IPv4).
-        if be16(segment, 6) != 0 && checksum::finish(checksum::add(pseudo(source, destination, length), segment)) != 0 {
+        if !checked && be16(segment, 6) != 0 && checksum::finish(checksum::add(pseudo(source, destination, length), segment)) != 0 {
             return Err(Bad::Checksum);
         }
         Ok(Datagram { source_port: be16(segment, 0), destination_port: be16(segment, 2), payload: &segment[HEADER..] })
@@ -337,11 +343,25 @@ pub mod udp {
     /// `payload` bytes after the header - is already there. Returns
     /// the length.
     pub fn write(segment: &mut [u8], source: Ipv4, destination: Ipv4, source_port: u16, destination_port: u16, payload: usize) -> usize {
+        write_with(segment, source, destination, source_port, destination_port, payload, false)
+    }
+
+    /// Where a datagram's checksum is, from its start.
+    pub const CHECKSUM_AT: usize = 6;
+
+    /// As `write`; `partial` (K58): only the pseudo-header's sum in the
+    /// checksum field, not inverted - the card finishes it.
+    pub fn write_with(segment: &mut [u8], source: Ipv4, destination: Ipv4, source_port: u16, destination_port: u16, payload: usize, partial: bool) -> usize {
         let length = HEADER + payload;
         segment[0..2].copy_from_slice(&source_port.to_be_bytes());
         segment[2..4].copy_from_slice(&destination_port.to_be_bytes());
         segment[4..6].copy_from_slice(&(length as u16).to_be_bytes());
         segment[6..8].copy_from_slice(&[0, 0]);
+        if partial {
+            let sum = !checksum::finish(pseudo(source, destination, length));
+            segment[6..8].copy_from_slice(&sum.to_be_bytes());
+            return length;
+        }
         let sum = checksum::finish(checksum::add(pseudo(source, destination, length), &segment[..length]));
         // Zero is taken: it means "no checksum". A sum that comes out
         // zero is sent as 0xFFFF, which adds up to the same.
@@ -420,6 +440,12 @@ pub mod tcp {
     /// packet's. (Unlike UDP there is no length field: a segment is as
     /// long as the packet says its payload is.)
     pub fn parse(source: Ipv4, destination: Ipv4, segment: &[u8]) -> Result<Segment<'_>, Bad> {
+        parse_checked(source, destination, segment, false)
+    }
+
+    /// As `parse`; `checked`: the card checked the checksum already
+    /// (K58), and it is not added up again here.
+    pub fn parse_checked(source: Ipv4, destination: Ipv4, segment: &[u8], checked: bool) -> Result<Segment<'_>, Bad> {
         if segment.len() < HEADER {
             return Err(Bad::Length);
         }
@@ -428,7 +454,7 @@ pub mod tcp {
             return Err(Bad::Length);
         }
         // The checksum is not optional here.
-        if checksum::finish(checksum::add(pseudo(source, destination, segment.len()), segment)) != 0 {
+        if !checked && checksum::finish(checksum::add(pseudo(source, destination, segment.len()), segment)) != 0 {
             return Err(Bad::Checksum);
         }
         // The options: a kind, a length (which counts both), the rest.
@@ -480,6 +506,17 @@ pub mod tcp {
     /// `header_length`) - is already there. `described.payload` is not
     /// looked at. Returns the length of the whole.
     pub fn write(segment: &mut [u8], source: Ipv4, destination: Ipv4, described: &Segment<'_>, payload: usize) -> usize {
+        write_with(segment, source, destination, described, payload, false)
+    }
+
+    /// Where a segment's checksum is, from its start.
+    pub const CHECKSUM_AT: usize = 16;
+
+    /// As `write`; `partial` (K58): only the pseudo-header's sum in the
+    /// checksum field, not inverted - the card finishes it (for every
+    /// frame, if it cuts the segment up: the length in the pseudo-
+    /// header is then left out, as cards want).
+    pub fn write_with(segment: &mut [u8], source: Ipv4, destination: Ipv4, described: &Segment<'_>, payload: usize, partial: bool) -> usize {
         let header = header_length(described.mss);
         let length = header + payload;
         segment[0..2].copy_from_slice(&described.source_port.to_be_bytes());
@@ -494,6 +531,11 @@ pub mod tcp {
             segment[20] = OPTION_MSS;
             segment[21] = 4;
             segment[22..24].copy_from_slice(&mss.to_be_bytes());
+        }
+        if partial {
+            let sum = !checksum::finish(pseudo(source, destination, length));
+            segment[16..18].copy_from_slice(&sum.to_be_bytes());
+            return length;
         }
         let sum = checksum::finish(checksum::add(pseudo(source, destination, length), &segment[..length]));
         segment[16..18].copy_from_slice(&sum.to_be_bytes());
