@@ -44,6 +44,61 @@ pub mod pm1 {
     pub const SLEEP_TYPE_MASK: u16 = 0b111 << SLEEP_TYPE_SHIFT;
     /// SLP_EN: enter it, now. Reads as 0.
     pub const SLEEP_ENABLE: u16 = 1 << 13;
+    /// PWRBTN_STS and PWRBTN_EN (K15): the same bit in the PM1 status
+    /// register (pressed; cleared by writing 1) and the PM1 enable
+    /// register (an SCI when pressed).
+    pub const POWER_BUTTON: u16 = 1 << 8;
+}
+
+/// The PM1 event registers (K15): status at the block's start, enable
+/// after it, each half the block long (2 bytes on every PC seen; the
+/// 16 bits that matter are the first either way). PM1b's, if there is
+/// one (0 if not), mirrors PM1a's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Events {
+    pub pm1a: u16,
+    pub pm1b: u16,
+    pub length: u8,
+}
+
+impl Events {
+    fn status(&self, block: u16) -> u16 {
+        block
+    }
+
+    fn enable(&self, block: u16) -> u16 {
+        block + u16::from(self.length / 2)
+    }
+
+    fn blocks(&self) -> impl Iterator<Item = u16> {
+        [self.pm1a, self.pm1b].into_iter().filter(|&b| b != 0)
+    }
+}
+
+/// Lets the power button raise the SCI (K15): any old press forgotten
+/// (PWRBTN_STS written 1), then PWRBTN_EN set, the other enables kept.
+/// The machine must be in ACPI mode (`enable_acpi_mode`) for the SCI
+/// to reach the operating system rather than the firmware.
+pub fn arm_power_button(ports: &mut impl Ports, events: &Events) {
+    for block in events.blocks() {
+        ports.write16(events.status(block), pm1::POWER_BUTTON);
+        let enabled = ports.read16(events.enable(block));
+        ports.write16(events.enable(block), enabled | pm1::POWER_BUTTON);
+    }
+}
+
+/// After an SCI: whether the power button was pressed. If so the press
+/// is cleared (only its bit written: writing 1 to another would clear
+/// that one's event too, which is not ours to take).
+pub fn power_button_pressed(ports: &mut impl Ports, events: &Events) -> bool {
+    let mut pressed = false;
+    for block in events.blocks() {
+        if ports.read16(events.status(block)) & pm1::POWER_BUTTON != 0 {
+            ports.write16(events.status(block), pm1::POWER_BUTTON);
+            pressed = true;
+        }
+    }
+    pressed
 }
 
 /// AML's encodings, as far as a named constant goes.
