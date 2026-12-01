@@ -1633,7 +1633,7 @@ mod tests {
     #[test]
     fn a_closure_is_a_wire_and_what_loops_back_is_said_to_wait() {
         let mut stack = stack();
-        stack.seed(0x1234_5678);
+        stack.seed([7; SECRET]);
         let mut frames = 0;
         let mut wire = |_: &[u8]| frames += 1;
         assert!(!stack.has_looped());
@@ -2061,6 +2061,24 @@ mod tests {
         fn send_hinted(&mut self, frame: &[u8], hint: Hint) {
             self.0.push((frame.to_vec(), Some(hint)));
         }
+    }
+
+    #[test]
+    fn a_wire_that_finishes_nothing_gets_its_checksums_finished_here() {
+        // A wire with only `send`: the default `send_hinted` finishes the
+        // sum before it goes.
+        let (mut stack, mut sink) = (stack(), Sink::default());
+        stack.set_offloads(Offloads { checksum: true, segment: false });
+        stack.receive(&arp_frame(arp::REQUEST, PEER_MAC, PEER, [0; 6], OURS), 0, &mut sink);
+        sink.0.clear();
+        stack.send_udp(5000, PEER, 53, b"question", 0, &mut sink);
+        assert_eq!(sink.0.len(), 1);
+        let (_, _, payload) = read(&sink.0[0]);
+        assert!(udp::parse(OURS, PEER, payload).is_ok(), "a whole checksum");
+        // And a new address, as DHCP gives one.
+        let given = Config { mac: OUR_MAC, address: Ipv4([10, 0, 2, 16]), prefix: 24, gateway: GATEWAY };
+        stack.set_config(given);
+        assert_eq!(stack.config().address, Ipv4([10, 0, 2, 16]));
     }
 
     #[test]

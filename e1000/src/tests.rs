@@ -682,3 +682,24 @@ fn what_the_card_checked_is_said() {
     assert_eq!(seen[1], (Some(bad.clone()), false), "a wrong sum: passed on, not checked - the stack sums it again");
     assert_eq!(seen[2].1, false, "not IP: not checked");
 }
+
+#[test]
+fn too_little_or_misaligned_dma_memory_is_refused() {
+    let sim = sim();
+    let base = sim.0.borrow_mut().memory.as_mut_ptr();
+    // SAFETY: the simulator's memory, as in `start`; the card is refused
+    // before it would touch it.
+    let short = unsafe { Dma::new(base, PHYSICAL, layout::NEEDED - 1) };
+    assert!(Card::start(sim.clone(), short).is_err());
+    // SAFETY: as above.
+    let odd = unsafe { Dma::new(base, PHYSICAL + 8, layout::NEEDED) };
+    assert!(Card::start(sim.clone(), odd).is_err());
+}
+
+#[test]
+fn a_short_frame_whose_checksum_would_fall_outside_it_is_not_sent() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    let frame = frame(MAC, 40, 1);
+    assert!(!card.send_offloaded(&frame, Offload { checksum_start: 34, checksum_offset: 6, segment: 0 }));
+}
