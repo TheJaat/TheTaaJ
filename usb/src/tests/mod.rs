@@ -354,6 +354,56 @@ fn a_keyboard_behind_a_hub_is_enumerated_through_it() {
     assert_eq!(reports(&mut controller, &below), [(Kind::Keyboard, std::vec![0, 0, 0x04, 0, 0, 0, 0, 0])]);
 }
 
+/// K2: a device plugged into a hub after the hub was enumerated. The
+/// hub's status-change endpoint is set up and asked; its report names
+/// the port; the port's change is read and cleared, the device behind it
+/// enumerated - and when it is taken out, the next report and the port
+/// say so.
+#[test]
+fn a_hub_reports_a_device_plugged_in_later_and_taken_out() {
+    let sim = Sim::new(4, 2);
+    let hub = sim.plug(1, sim::make::hub(4));
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 1, true).expect("the hub attaches");
+    assert_ne!(attached.hub_status, 0, "the hub's status-change endpoint was set up");
+    assert_eq!(device::hub_bitmap_bytes(4), 1);
+    assert_eq!(device::hub_bitmap_bytes(8), 2, "bit 0 is the hub's own: 8 ports need a second byte");
+    for port in 1..=4 {
+        assert_eq!(device::hub_port_change(&mut controller, &attached, port), Ok((false, false)), "port {port}: nothing yet");
+    }
+
+    // Plugged in: the hub's report names port 2.
+    let kbd = sim.plug_below(hub, 2, sim::make::keyboard(1));
+    sim.report(hub, 0x81, &[1 << 2]);
+    let changed: Vec<u8> = events(&mut controller)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Transfer { slot, endpoint, remaining, .. } if slot == attached.slot && endpoint == attached.hub_status => {
+                let length = device::hub_bitmap_bytes(attached.hub_ports) - remaining as usize;
+                Some(controller.endpoint_data(slot, endpoint, length).to_vec())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(changed, [1 << 2]);
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((true, true)));
+    assert!(!sim.0.borrow().devices[hub].hub[1].changed, "the connection change was cleared");
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((true, false)), "seen once");
+    let below = device::attach_below(&mut controller, &attached, 2, true).expect("the keyboard plugged in later attaches");
+    assert_eq!((below.port, below.route), (1, 0x2));
+    sim.report(kbd, 0x81, &[0, 0, 0x05, 0, 0, 0, 0, 0]);
+    assert_eq!(reports(&mut controller, &below), [(Kind::Keyboard, std::vec![0, 0, 0x05, 0, 0, 0, 0, 0])]);
+
+    // Asked again, the hub reports the next change: taken out.
+    controller.queue_in(attached.slot, attached.hub_status, 1).unwrap();
+    sim.unplug_below(hub, 2);
+    sim.report(hub, 0x81, &[1 << 2]);
+    assert!(events(&mut controller).iter().any(|e| matches!(e, Event::Transfer { slot, .. } if *slot == attached.slot)));
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((false, true)));
+}
+
 /// K2: behind a high-speed hub, a low-speed mouse goes through the
 /// hub's translator and a high-speed keyboard does not; a device whose
 /// descriptor is refused gives its slot back, and a port that a reset

@@ -70,6 +70,9 @@ pub struct HubPort {
     pub resets: u32,
     /// A reset never enables it: a broken port, or device.
     pub stuck: bool,
+    /// Its change bits (wPortChange): C_PORT_CONNECTION, set when a
+    /// device comes or goes, until the driver clears it.
+    pub changed: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -219,14 +222,27 @@ impl Sim {
     /// Plugs `device` into port `port` (from 1). If the controller runs,
     /// it says so with an event.
     /// Plugs `device` into port `port` (from 1) of the hub that is
-    /// device `hub` (K2). The hub's status-change endpoint is not
-    /// simulated: a driver sees it when it enumerates the hub.
+    /// device `hub` (K2). The port's connection change is set; the hub's
+    /// status-change report is the test's to send (`report`), as a real
+    /// hub sends it when it next is asked.
     pub fn plug_below(&self, hub: usize, port: u8, device: Device) -> usize {
         let mut s = self.0.borrow_mut();
         s.devices.push(device);
         let index = s.devices.len() - 1;
-        s.devices[hub].hub[usize::from(port) - 1].device = Some(index);
+        let p = &mut s.devices[hub].hub[usize::from(port) - 1];
+        p.device = Some(index);
+        p.changed = true;
         index
+    }
+
+    /// Takes the device off a hub's port (K2): disconnected, disabled,
+    /// its connection change set.
+    pub fn unplug_below(&self, hub: usize, port: u8) {
+        let mut s = self.0.borrow_mut();
+        let p = &mut s.devices[hub].hub[usize::from(port) - 1];
+        p.device = None;
+        p.enabled = false;
+        p.changed = true;
     }
 
     pub fn plug(&self, port: u8, device: Device) -> usize {
@@ -679,7 +695,8 @@ impl State {
                         port.resets += 1;
                         port.enabled = port.device.is_some() && !port.stuck;
                     }
-                    (1, 16 | 20) => {}
+                    (1, 16) => port.changed = false,
+                    (1, 17..=20) => {}
                     other => panic!("a hub port feature the simulator does not know: {other:?}"),
                 }
                 Some(Vec::new())
@@ -696,7 +713,7 @@ impl State {
                     _ => 0,
                 };
                 let mut answer = status.to_le_bytes().to_vec();
-                answer.extend_from_slice(&[0, 0]);
+                answer.extend_from_slice(&u16::from(port.changed).to_le_bytes());
                 Some(answer)
             }
             _ => None,
@@ -719,9 +736,11 @@ impl State {
                     assert_eq!(trb::kind(control), trb::NORMAL, "an interrupt endpoint is read with Normal TRBs");
                     let (_, mut bytes) = self.devices[device].reports.remove(n);
                     // A keyboard in the report protocol puts its report
-                    // ID first.
+                    // ID first. (A hub's status bitmap, K2, is no HID
+                    // report: it has none.)
                     let interface = 0;
-                    if self.devices[device].protocol.get(&interface) != Some(&0) && address == 0x81 {
+                    let hid = self.devices[device].hub.is_empty();
+                    if hid && self.devices[device].protocol.get(&interface) != Some(&0) && address == 0x81 {
                         bytes.insert(0, 1);
                     }
                     let length = (status & 0x1FFFF) as usize;

@@ -75,6 +75,11 @@ pub const SET_FEATURE: u8 = 3;
 pub const PORT_RESET: u16 = 4;
 pub const PORT_POWER: u16 = 8;
 pub const C_PORT_CONNECTION: u16 = 16;
+/// The other change bits a hub port keeps (USB 2.0, 11.24.2.7.2): each
+/// is cleared once seen, or the hub reports the port again and again.
+pub const C_PORT_ENABLE: u16 = 17;
+pub const C_PORT_SUSPEND: u16 = 18;
+pub const C_PORT_OVER_CURRENT: u16 = 19;
 pub const C_PORT_RESET: u16 = 20;
 /// The bits of a hub port's status (wPortStatus).
 pub const PORT_CONNECTED: u16 = 1 << 0;

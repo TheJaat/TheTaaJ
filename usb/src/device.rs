@@ -60,6 +60,10 @@ pub struct Attached {
     /// A hub: its number of ports, all powered. Its devices are
     /// enumerated one by one with `attach_below`.
     pub hub_ports: u8,
+    /// A hub's status-change endpoint (its DCI), asked for a report: a
+    /// bit per port whose state changed - a device plugged in or taken
+    /// out after the hub was enumerated (K2). 0: the hub has none.
+    pub hub_status: u8,
     pub speed: Speed,
     pub vendor: u16,
     pub product: u16,
@@ -139,6 +143,7 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         port,
         route,
         hub_ports: 0,
+        hub_status: 0,
         speed,
         vendor: device.vendor,
         product: device.product,
@@ -148,7 +153,8 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         storage_problem: None,
     };
     if device.class == descriptor::CLASS_HUB || attached.class == descriptor::CLASS_HUB {
-        attached.hub_ports = set_up_hub(controller, slot, config.value)?;
+        let status = config.interfaces.iter().flatten().find(|i| i.class == descriptor::CLASS_HUB).and_then(|i| i.interrupt_in);
+        (attached.hub_ports, attached.hub_status) = set_up_hub(controller, slot, config.value, status)?;
         return Ok(attached);
     }
     let wanted = boot_functions(&config);
@@ -245,9 +251,11 @@ fn set_up_storage<B: Bus>(
 }
 
 /// A hub (K2, journal entry NNN): configured, the controller told it is
-/// one, and every port powered. Returns its number of ports. What is on
-/// them is enumerated by `attach_below`, a port at a time.
-fn set_up_hub<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8) -> Result<u8, &'static str> {
+/// one, and every port powered. Returns its number of ports, and its
+/// status-change endpoint's DCI (0 if it has none), asked for its first
+/// report. What is on the ports is enumerated by `attach_below`, a port
+/// at a time.
+fn set_up_hub<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8, status: Option<(u8, u16, u8)>) -> Result<(u8, u8), &'static str> {
     controller
         .control(slot, descriptor::set_configuration(configuration), &[])
         .map_err(|_| "the hub would not take its configuration")?;
@@ -264,7 +272,45 @@ fn set_up_hub<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u
     // 100 ms more for a device to connect (USB 2.0, 7.1.7.3). Ticks are
     // 10 ms.
     controller.pause_for(u64::from(power_on) / 5 + 11);
-    Ok(ports)
+    // The status-change endpoint (K2): a bitmap, bit N for port N (bit 0
+    // the hub itself), sent whenever a port's state changes. Its first
+    // report may name ports `attach_below` is about to enumerate anyway;
+    // `hub_port_change` then finds nothing new.
+    let dci = match status {
+        Some(endpoint) => {
+            let dci = controller.configure_interrupt_in(slot, &[endpoint])?[0];
+            controller.queue_in(slot, dci, hub_bitmap_bytes(ports))?;
+            dci
+        }
+        None => 0,
+    };
+    Ok((ports, dci))
+}
+
+/// The bytes of a hub's status-change bitmap: a bit for the hub and one
+/// per port.
+pub fn hub_bitmap_bytes(ports: u8) -> usize {
+    usize::from(ports) / 8 + 1
+}
+
+/// What a hub's port is now, after its status-change bit was seen (K2):
+/// whether a device is connected, and whether that changed since the
+/// last look. The change bits are cleared, so the hub reports the port
+/// again only when something new happens.
+pub fn hub_port_change<B: Bus>(controller: &mut Controller<B>, hub: &Attached, port: u8) -> Result<(bool, bool), &'static str> {
+    let (status, change) = hub_port_status(controller, hub.slot, port)?;
+    for (bit, feature) in [
+        (0, descriptor::C_PORT_CONNECTION),
+        (1, descriptor::C_PORT_ENABLE),
+        (2, descriptor::C_PORT_SUSPEND),
+        (3, descriptor::C_PORT_OVER_CURRENT),
+        (4, descriptor::C_PORT_RESET),
+    ] {
+        if change & 1 << bit != 0 {
+            let _ = controller.control(hub.slot, descriptor::hub_port_feature(false, port, feature), &[]);
+        }
+    }
+    Ok((status & descriptor::PORT_CONNECTED != 0, change & 1 != 0))
 }
 
 /// The status of a hub's port: (status, what changed).

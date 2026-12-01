@@ -256,7 +256,17 @@ impl Driver {
     /// The device on root port `port` is gone - and, if it was a hub,
     /// every device behind it (K2).
     fn detach(&mut self, port: u8) {
-        while let Some((slot, route)) = self.devices.iter().flatten().find(|d| d.attached.port == port).map(|d| (d.attached.slot, d.attached.route)) {
+        self.detach_below(port, 0);
+    }
+
+    /// The device at `route` below root port `port` is gone, and every
+    /// device behind it if it was a hub: those whose route starts with
+    /// `route`'s tiers (route 0: everything on the root port).
+    fn detach_below(&mut self, port: u8, route: u32) {
+        let tiers = (0..5).take_while(|n| route >> (4 * n) & 0xF != 0).count();
+        let mask = (1u32 << (4 * tiers)) - 1;
+        let within = |d: &&InUse| d.attached.port == port && d.attached.route & mask == route;
+        while let Some((slot, route)) = self.devices.iter().flatten().find(within).map(|d| (d.attached.slot, d.attached.route)) {
             self.devices[usize::from(slot) - 1] = None;
             self.controller.disable_slot(slot);
             let place = Place(port, route);
@@ -292,6 +302,11 @@ impl Driver {
     /// next one asked for.
     fn report(&mut self, slot: u8, dci: u8, code: u8, remaining: u32) {
         let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else { return };
+        if in_use.attached.hub_ports > 0 && dci == in_use.attached.hub_status {
+            let hub = in_use.attached;
+            self.hub_report(hub, code, remaining);
+            return;
+        }
         let Some(function) = in_use.attached.function(dci) else { return };
         let asked = usize::from(function.packet).min(device::REPORT_MAX);
         if code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET {
@@ -327,6 +342,48 @@ impl Driver {
         }
         if self.controller.queue_in(slot, dci, asked).is_err() {
             println!("[usb] slot {slot}: endpoint {dci} cannot be asked again");
+        }
+    }
+
+    /// A hub's status-change report (K2): a bit per port whose state
+    /// changed since it was enumerated. Each is looked at - a device
+    /// plugged in is enumerated and adopted, one taken out let go, with
+    /// whatever was behind it - and the hub asked for its next report.
+    fn hub_report(&mut self, hub: Attached, code: u8, remaining: u32) {
+        let asked = device::hub_bitmap_bytes(hub.hub_ports);
+        if code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET {
+            let length = asked.saturating_sub(remaining as usize);
+            let mut bitmap = [0u8; 2];
+            let data = self.controller.endpoint_data(hub.slot, hub.hub_status, length);
+            let n = data.len().min(2);
+            bitmap[..n].copy_from_slice(&data[..n]);
+            for port in 1..=hub.hub_ports {
+                if bitmap[usize::from(port / 8)] & 1 << (port % 8) == 0 {
+                    continue;
+                }
+                let Some(route) = descriptor::route_below(hub.route, port) else { continue };
+                let place = Place(hub.port, route);
+                let present = self.devices.iter().flatten().any(|d| d.attached.port == hub.port && d.attached.route == route);
+                match device::hub_port_change(&mut self.controller, &hub, port) {
+                    Ok((true, _)) if !present => match device::attach_below(&mut self.controller, &hub, port, self.disk.is_none()) {
+                        Ok(child) => self.adopt(child),
+                        Err(why) => println!("[usb] port {place}: {why}"),
+                    },
+                    Ok((false, _)) if present => self.detach_below(hub.port, route),
+                    // Plugged in and out between two looks: it is not
+                    // there now, and nothing was kept of it.
+                    Ok(_) => {}
+                    Err(why) => println!("[usb] port {place}: {why}"),
+                }
+            }
+        } else {
+            self.controller.recover_endpoint(hub.slot, hub.hub_status);
+        }
+        // The hub may have been let go above (its own root port gone).
+        if self.devices.get(usize::from(hub.slot) - 1).is_some_and(Option::is_some)
+            && self.controller.queue_in(hub.slot, hub.hub_status, asked).is_err()
+        {
+            println!("[usb] port {}: the hub cannot be asked for changes again", Place(hub.port, hub.route));
         }
     }
 
