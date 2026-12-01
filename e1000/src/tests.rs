@@ -678,6 +678,6 @@ fn what_the_card_checked_is_said() {
     card.receive(|frame, checked| seen.push((frame.map(<[u8]>::to_vec), checked)));
     assert_eq!(seen.len(), 3);
     assert_eq!(seen[0], (Some(good.clone()), true), "checked, and right");
-    assert_eq!(seen[1], (None, false), "a wrong sum: dropped as damaged");
+    assert_eq!(seen[1], (Some(bad.clone()), false), "a wrong sum: passed on, not checked - the stack sums it again");
     assert_eq!(seen[2].1, false, "not IP: not checked");
 }

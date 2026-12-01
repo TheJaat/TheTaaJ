@@ -422,9 +422,9 @@ impl<B: Bus> Card<B> {
 
     /// Every frame the card has received since the last look, in order,
     /// to `pass`: the frame, or None for one that arrived damaged (the
-    /// card found an error in it - a wrong checksum too) or did not fit
-    /// a buffer; and whether the card checked its IP and TCP or UDP
-    /// sums (K58). Each buffer
+    /// card found an error in it, other than a wrong checksum) or did not
+    /// fit a buffer; and whether the card checked its IP and TCP or UDP
+    /// sums and found them right (K58). Each buffer
     /// is given back to the card after `pass` has seen it. Returns how
     /// many descriptors were taken: at most a ring's worth, so that a
     /// card that keeps filling them (or one that misbehaves) cannot keep
@@ -444,8 +444,14 @@ impl<B: Bus> Card<B> {
             let errors = self.dma.read8(at + desc::RX_ERRORS);
             let whole = status & desc::EOP != 0;
             // Checked: the card looked at both sums (it did not say to
-            // ignore it), and found no error in either.
-            let checked = status & desc::RX_IXSM == 0 && status & (desc::RX_TCPCS | desc::RX_IPCS) == desc::RX_TCPCS | desc::RX_IPCS;
+            // ignore it), and found no error in either. A sum it found
+            // wrong is not a reason to drop the frame: it goes on
+            // unchecked, and is checked again in software - QEMU's
+            // 82574L calls some right ones wrong (K58: losing them took
+            // TCP in from 26 MB/s to 4).
+            let sums_wrong = errors & (desc::RX_TCPE | desc::RX_IPE) != 0;
+            let checked = !sums_wrong && status & desc::RX_IXSM == 0 && status & (desc::RX_TCPCS | desc::RX_IPCS) == desc::RX_TCPCS | desc::RX_IPCS;
+            let errors = errors & !(desc::RX_TCPE | desc::RX_IPE);
             if whole && !self.rx_discarding && errors == 0 {
                 pass(Some(self.dma.slice(layout::RX_BUFFERS + self.rx_next * BUFFER, length)), checked);
             } else if whole {
