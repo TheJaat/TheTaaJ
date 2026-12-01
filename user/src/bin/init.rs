@@ -835,6 +835,7 @@ fn main() -> i64 {
         Grant { handle: target_out, rights: SEND },           // 66: requests, to the second disk's driver (K12)
         Grant { handle: net_admin_in, rights: RECEIVE },      // 67: net.admin's requests, for net (K56)
         Grant { handle: net_admin_out, rights: SEND },        // 68: net.admin's requests, to net
+        Grant { handle: system, rights: WRITE },              // 69: the clock, for net (K156: network time)
     ];
     // Only the shell's screen and the files (the disk's, /tmp's, /dev's
     // and /proc's) can be copied and passed on.
@@ -1024,7 +1025,7 @@ fn main() -> i64 {
         },
         Service {
             name: "net",
-            grants: &[34, 36, 67],
+            grants: &[34, 36, 67, 69],
             process: 0,
             restarts: [0; MAX_RESTARTS],
             restart_count: 0,

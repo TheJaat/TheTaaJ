@@ -109,6 +109,25 @@ impl Net {
         Info::from_bytes(&reply[1..1 + length]).ok_or(NetError::Refused(net::BAD_REQUEST))
     }
 
+    /// Asks the time server at `port` on `to`, and sets the clock (K156):
+    /// what the clock now says, how far it moved (nanoseconds), and the
+    /// server's stratum. Only for a program given "net.admin".
+    pub fn time_sync(&self, to: Ipv4, port: u16) -> Result<(u64, i64, u8), NetError> {
+        let mut request = [0u8; 7];
+        request[0] = net::TIME_SYNC;
+        request[1..5].copy_from_slice(&to.0);
+        request[5..7].copy_from_slice(&port.to_le_bytes());
+        let mut reply = [0u8; REPLY_MAX];
+        // Two tries of a second each, and the service's own wait.
+        match self.call(&request, None, 3 * abi::TICKS_PER_SECOND, &mut reply)? {
+            17 => {
+                let word = |at: usize| u64::from_le_bytes(reply[at..at + 8].try_into().unwrap_or([0; 8]));
+                Ok((word(1), word(9) as i64, reply[17]))
+            }
+            _ => Err(NetError::Refused(net::BAD_REQUEST)),
+        }
+    }
+
     /// The packet filter's rules (K56).
     pub fn filter(&self) -> Result<alloc::vec::Vec<net::FilterRule>, NetError> {
         let mut reply = [0u8; REPLY_MAX];

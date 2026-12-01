@@ -34,6 +34,8 @@ const PAD: u8 = 0;
 const SUBNET_MASK: u8 = 1;
 const ROUTER: u8 = 3;
 const DNS: u8 = 6;
+/// The network's time servers (K156).
+const NTP: u8 = 42;
 const REQUESTED_ADDRESS: u8 = 50;
 const LEASE_TIME: u8 = 51;
 const MESSAGE_TYPE: u8 = 53;
@@ -60,6 +62,8 @@ pub struct Lease {
     pub prefix: u8,
     pub router: Option<Ipv4>,
     pub dns: Option<Ipv4>,
+    /// The first time server the network names (K156).
+    pub ntp: Option<Ipv4>,
     pub server: Ipv4,
     /// How long it is this machine's, in seconds.
     pub seconds: u32,
@@ -107,7 +111,7 @@ fn end(out: &mut [u8], at: usize) -> usize {
 pub fn discover(out: &mut [u8], mac: [u8; 6], xid: u32) -> usize {
     let at = header(out, mac, xid);
     let at = option(out, at, MESSAGE_TYPE, &[DISCOVER]);
-    let at = option(out, at, PARAMETERS, &[SUBNET_MASK, ROUTER, DNS, LEASE_TIME]);
+    let at = option(out, at, PARAMETERS, &[SUBNET_MASK, ROUTER, DNS, NTP, LEASE_TIME]);
     end(out, at)
 }
 
@@ -117,7 +121,7 @@ pub fn request(out: &mut [u8], mac: [u8; 6], xid: u32, address: Ipv4, server: Ip
     let at = option(out, at, MESSAGE_TYPE, &[REQUEST]);
     let at = option(out, at, REQUESTED_ADDRESS, &address.0);
     let at = option(out, at, SERVER_ID, &server.0);
-    let at = option(out, at, PARAMETERS, &[SUBNET_MASK, ROUTER, DNS, LEASE_TIME]);
+    let at = option(out, at, PARAMETERS, &[SUBNET_MASK, ROUTER, DNS, NTP, LEASE_TIME]);
     end(out, at)
 }
 
@@ -127,7 +131,7 @@ pub fn parse(data: &[u8], mac: [u8; 6], xid: u32) -> Option<Reply> {
         return None;
     }
     let address = Ipv4([data[16], data[17], data[18], data[19]]);
-    let (mut kind, mut mask, mut router, mut dns, mut server, mut seconds) = (None, None, None, None, None, 0u32);
+    let (mut kind, mut mask, mut router, mut dns, mut ntp, mut server, mut seconds) = (None, None, None, None, None, None, 0u32);
     let four = |value: &[u8]| value.get(..4).map(|v| Ipv4([v[0], v[1], v[2], v[3]]));
     let mut at = FIXED + 4;
     while at < data.len() {
@@ -142,6 +146,7 @@ pub fn parse(data: &[u8], mac: [u8; 6], xid: u32) -> Option<Reply> {
                     SUBNET_MASK => mask = four(value),
                     ROUTER => router = four(value),
                     DNS => dns = four(value),
+                    NTP => ntp = four(value),
                     SERVER_ID => server = four(value),
                     LEASE_TIME => seconds = value.get(..4).map_or(0, |v| u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
                     _ => {}
@@ -159,7 +164,7 @@ pub fn parse(data: &[u8], mac: [u8; 6], xid: u32) -> Option<Reply> {
             if mask.checked_shl(u32::from(prefix)).unwrap_or(0) != 0 {
                 return None;
             }
-            Some(Reply::Ack(Lease { address, prefix, router, dns, server: server?, seconds }))
+            Some(Reply::Ack(Lease { address, prefix, router, dns, ntp, server: server?, seconds }))
         }
         NAK => Some(Reply::Nak),
         _ => None,
@@ -220,7 +225,7 @@ mod tests {
         let ack = reply(ACK, 9, &[(SUBNET_MASK, &[255, 255, 255, 0]), (ROUTER, &[10, 0, 2, 2]), (DNS, &[10, 0, 2, 3]), (LEASE_TIME, &[0, 1, 0x51, 0x80]), (SERVER_ID, &[10, 0, 2, 2])]);
         assert_eq!(
             parse(&ack, MAC, 9),
-            Some(Reply::Ack(Lease { address: Ipv4([10, 0, 2, 15]), prefix: 24, router: Some(SERVER), dns: Some(Ipv4([10, 0, 2, 3])), server: SERVER, seconds: 86400 }))
+            Some(Reply::Ack(Lease { address: Ipv4([10, 0, 2, 15]), prefix: 24, router: Some(SERVER), dns: Some(Ipv4([10, 0, 2, 3])), ntp: None, server: SERVER, seconds: 86400 }))
         );
         assert_eq!(parse(&reply(NAK, 9, &[]), MAC, 9), Some(Reply::Nak));
         let bad_mask = reply(ACK, 9, &[(SUBNET_MASK, &[255, 0, 255, 0]), (SERVER_ID, &[10, 0, 2, 2])]);

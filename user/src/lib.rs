@@ -462,6 +462,13 @@ pub fn realtime_ns() -> u64 {
     abi::decode(syscall(call::CLOCK, abi::clock::REALTIME, 0, 0)).unwrap_or(0)
 }
 
+/// Sets the time of day to `nanoseconds` since 1970 (K156): needs the
+/// system with WRITE - init's, or what init handed on (the network
+/// service's, for network time). AccessDenied with a copy to look.
+pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::CLOCK_SET, system, nanoseconds, 0)).map(|_| ())
+}
+
 /// SCHED_SET: a thread's or a process's priority (as a level, see
 /// abi::sched), CPUs, or a process's ceiling (journal entry 124).
 pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<(), Error> {

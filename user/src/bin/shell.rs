@@ -150,7 +150,7 @@ const NET_PROGRAMS: &[&str] = &["ping", "netinfo", "udpsend", "tcpsend", "cnet",
 /// And these the network with more allowed (K56: "net.admin" as their
 /// "net"): ports below 1024 - the echo services' port 7 - and the
 /// packet filter.
-const NET_ADMIN_PROGRAMS: &[&str] = &["udpecho", "tcpecho", "netfilter"];
+const NET_ADMIN_PROGRAMS: &[&str] = &["udpecho", "tcpecho", "netfilter", "timesync"];
 /// And these are given both: the network (as "net.admin", K56: port
 /// 80), and the files to read only - a web server, which gives files
 /// out and must never change one.

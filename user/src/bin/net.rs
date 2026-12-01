@@ -50,7 +50,7 @@
 extern crate alloc;
 
 use abi::net::{self as protocol, Info, Ping};
-use net::dhcp;
+use net::{dhcp, ntp};
 use net::stack::{Config, Hint, Offloads, Received, Rule, Sent, Stack, Wire, TCP_CONNECTIONS};
 use net::tcp::{Failure, State};
 use net::wire::ethernet;
@@ -253,8 +253,29 @@ impl Card<'_> {
     }
 }
 
+/// A time server being asked (K156): who, who wants to know (None: the
+/// service itself, for DHCP's server), when the question left by this
+/// clock, how many times it has, and until when the answer is waited
+/// for (ticks).
+#[derive(Clone, Copy)]
+struct TimeQuery {
+    reply: Option<Handle>,
+    server: Ipv4,
+    port: u16,
+    sent: u64,
+    tries: u8,
+    deadline: u64,
+}
+
+/// Where the question to a time server goes from: NTP's own port.
+const NTP_FROM: u16 = ntp::PORT;
+
 struct Service {
     stack: Stack,
+    /// The system with WRITE, to set the clock with (K156); None if init
+    /// gave none.
+    system: Option<Handle>,
+    time: Option<TimeQuery>,
     /// The name server DHCP named (K30, for K31's lookups); NONE if none.
     dns: Ipv4,
     sockets: [Option<Socket>; SOCKETS],
@@ -382,6 +403,28 @@ impl Service {
     fn frame(&mut self, frame: &[u8], checked: bool, card: &mut Nic, now: u64) {
         let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
         match self.stack.receive_checked(frame, checked, now * MS_PER_TICK, &mut wire) {
+            // The time server's answer (K156): the clock set, and whoever
+            // asked told.
+            Received::Udp { from, from_port, to_port: NTP_FROM, payload, .. }
+                if self.time.is_some_and(|query| query.server == from && query.port == from_port) =>
+            {
+                let Some(query) = self.time else { return };
+                let Some(said) = ntp::answer(payload, query.sent) else { return };
+                let back = taaj::realtime_ns();
+                let offset = said.offset(query.sent, back);
+                let now_is = (back as i64).saturating_add(offset).max(0) as u64;
+                let set = self.system.map(|system| taaj::clock_set(system, now_is));
+                self.time = None;
+                let mut message = [0u8; protocol::TIME_SYNC_REPLY];
+                message[0] = if matches!(set, Some(Ok(()))) { protocol::OK } else { protocol::NOT_ALLOWED };
+                message[1..9].copy_from_slice(&taaj::realtime_ns().to_le_bytes());
+                message[9..17].copy_from_slice(&offset.to_le_bytes());
+                message[17] = said.stratum;
+                println!("[net] the time from {}:{} (stratum {}): the clock moved {} ms", query.server, query.port, said.stratum, offset / 1_000_000);
+                if let Some(reply) = query.reply {
+                    answer(reply, &message);
+                }
+            }
             Received::Udp { from, from_port, to_port, payload, packet } => {
                 let Some(n) = self.sockets.iter().position(|socket| socket.is_some_and(|socket| socket.port == to_port)) else {
                     self.no_such_port += 1;
@@ -464,7 +507,57 @@ impl Service {
     fn next_timer(&self) -> u64 {
         let stack = self.stack.next_timer().map(|ms| ms.div_ceil(MS_PER_TICK));
         let pings = self.pings.iter().flatten().map(|ping| ping.deadline).min();
-        stack.into_iter().chain(pings).chain(self.retry).min().unwrap_or(u64::MAX)
+        let time = self.time.map(|query| query.deadline);
+        stack.into_iter().chain(pings).chain(self.retry).chain(time).min().unwrap_or(u64::MAX)
+    }
+
+    /// Asks the time server at `port` on `server` (K156); `reply` is told
+    /// when the clock is set, or why not.
+    fn time_sync(&mut self, server: Ipv4, port: u16, reply: Option<Handle>, card: &mut Nic, now: u64) {
+        let refuse = |status: u8| {
+            if let Some(reply) = reply {
+                answer(reply, &[status]);
+            }
+        };
+        if self.system.is_none() {
+            return refuse(protocol::NOT_ALLOWED);
+        }
+        if self.time.is_some() {
+            return refuse(protocol::NO_ROOM);
+        }
+        if self.sockets.iter().flatten().any(|socket| socket.port == NTP_FROM) {
+            return refuse(protocol::IN_USE);
+        }
+        self.time = Some(TimeQuery { reply, server, port, sent: 0, tries: 0, deadline: 0 });
+        self.ask_time(card, now);
+    }
+
+    /// The question to the time server, once more.
+    fn ask_time(&mut self, card: &mut Nic, now: u64) {
+        let Some(query) = self.time.as_mut() else { return };
+        query.tries += 1;
+        query.sent = taaj::realtime_ns();
+        query.deadline = now + abi::TICKS_PER_SECOND;
+        let (server, port, question) = (query.server, query.port, ntp::question(query.sent));
+        let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
+        self.stack.send_udp(NTP_FROM, server, port, &question, now * MS_PER_TICK, &mut wire);
+    }
+
+    /// No answer from the time server in time: asked again, once, then
+    /// given up on.
+    fn time_tick(&mut self, card: &mut Nic, now: u64) {
+        let Some(query) = self.time else { return };
+        if now < query.deadline {
+            return;
+        }
+        if query.tries < 2 {
+            return self.ask_time(card, now);
+        }
+        self.time = None;
+        println!("[net] the time server {}:{} did not answer", query.server, query.port);
+        if let Some(reply) = query.reply {
+            answer(reply, &[protocol::TIMED_OUT]);
+        }
     }
 
     fn ping(&mut self, ping: Ping, reply: Handle, card: &mut Nic, now: u64) {
@@ -808,6 +901,13 @@ impl Service {
                 Some(ping) => self.ping(ping, reply, card, now),
                 None => answer(reply, &[protocol::BAD_REQUEST]),
             },
+            (&[protocol::TIME_SYNC, a, b, c, d, low, high], &[reply]) => {
+                if admin {
+                    self.time_sync(Ipv4([a, b, c, d]), u16::from_le_bytes([low, high]), Some(reply), card, now);
+                } else {
+                    answer(reply, &[protocol::NOT_ALLOWED]);
+                }
+            }
             (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin),
             (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, admin),
             ([protocol::TCP_CONNECT, ..], &[reply, channel]) => match protocol::connect_decode(request) {
@@ -912,6 +1012,8 @@ fn main() -> i64 {
         not_taken: 0,
         lost: 0,
         stuck: false,
+        system: taaj::startup_handle(3),
+        time: None,
     };
 
     // Where the connections' numbering starts is a secret (K29): a key
@@ -942,6 +1044,12 @@ fn main() -> i64 {
     };
     service.stack.set_config(Config { mac, address, prefix, gateway });
     service.dns = lease.and_then(|lease| lease.dns).unwrap_or(Ipv4::NONE);
+    // The network's time server, if DHCP named one (K156): the clock set
+    // from it now.
+    if let Some(server) = lease.and_then(|lease| lease.ntp) {
+        let now = taaj::ticks();
+        service.time_sync(server, ntp::PORT, None, &mut card, now);
+    }
     println!(
         "[net] this machine is {address}/{prefix} on card {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, with its router at {gateway}{}",
         mac[0],
@@ -973,6 +1081,7 @@ fn main() -> i64 {
     loop {
         let now = taaj::ticks();
         service.tick(&mut card, now);
+        service.time_tick(&mut card, now);
         service.pump(&mut card, now);
         // What this machine sent itself (K33): received as from the card,
         // and its programs given what came - which may send more to
