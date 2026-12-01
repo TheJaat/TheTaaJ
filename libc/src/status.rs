@@ -676,8 +676,8 @@ pub unsafe extern "C" fn futimens(fd: c_int, times: *const Time) -> c_int {
 }
 
 /// `utime(path, times)` (utime.h) and `utimes(path, times)` (sys/time.h):
-/// with no times, marks the file changed now; with times, EPERM, as
-/// utimensat with a time.
+/// with no times, marks the file changed now; with times, sets them, as
+/// utimensat.
 ///
 /// # Safety
 /// `path` null or a string ending in a zero byte.
@@ -892,11 +892,20 @@ pub unsafe extern "C" fn symlinkat(target: *const c_char, dirfd: c_int, path: *c
         Err(code) => return fail(code),
     };
     // SAFETY: the caller's promise.
-    unsafe {
-        change_at(dirfd, path, |files, name| match files.symlink(&target, name) {
-            Err(taaj::files::FileError::Refused(taaj::files::Status::BadRequest)) => Err(taaj::files::FileError::Refused(taaj::files::Status::ReadOnly)),
-            done => done,
-        })
+    let name = match unsafe { text(path) } {
+        Ok(name) => name,
+        Err(code) => return fail(code),
+    };
+    // A store that keeps no links (a memory file system) refuses the
+    // request as one it does not know: EPERM, as POSIX says for a file
+    // system that has none.
+    let made = with(|state| crate::at::place(state, dirfd, name)).and_then(|place| match place.files.symlink(&target, &place.name) {
+        Err(taaj::files::FileError::Refused(taaj::files::Status::BadRequest)) => Err(EPERM),
+        done => done.map_err(reason),
+    });
+    match made {
+        Ok(()) => 0,
+        Err(code) => fail(code),
     }
 }
 

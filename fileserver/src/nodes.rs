@@ -302,6 +302,9 @@ impl Nodes {
         let exclusive = flags & (open::CREATE | open::EXCLUSIVE) == open::CREATE | open::EXCLUSIVE;
         let kind = match store.stat(&path) {
             Ok(_) if exclusive => return Err(Status::Exists),
+            // A symbolic link is followed by the client: the reply says
+            // where it points (`link_reply`).
+            Ok((Kind::Symlink, _)) => return Err(Status::Link),
             Ok((Kind::Directory, _)) if flags & open::DIRECTORY == 0 => return Err(Status::IsDirectory),
             Ok((Kind::Directory, _)) if flags & open::TRUNCATE != 0 => return Err(Status::IsDirectory),
             Ok((Kind::File, _)) if flags & open::DIRECTORY != 0 => return Err(Status::NotDirectory),
@@ -365,7 +368,10 @@ impl Nodes {
             .ok_or(Status::BadRequest)
             .and_then(|request| self.resolve(id, request.name))
             .and_then(|(path, access)| {
-                let directory = store.stat(&path)?.0 == Kind::Directory;
+                let directory = match store.stat(&path)?.0 {
+                    Kind::Symlink => return Err(Status::Link),
+                    kind => kind == Kind::Directory,
+                };
                 let length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &path, number: 0, data: &[] }, &mut reply[1..], None)?;
                 Ok((length, path, directory))
             });
@@ -822,6 +828,12 @@ mod tests {
         let (n, node) = nodes.open(&mut store, ROOT, &message[..length], &mut reply);
         assert!(node.is_none());
         assert_eq!((Status::from_u8(reply[0]), protocol::link(&reply[1..n])), (Status::Link, Some((5, &b"real"[..]))));
+        // Opening the link itself: Link, the whole name consumed.
+        let mut abs = [0u8; MESSAGE_MAX];
+        let length = Request::new(protocol::OPEN, "abs", open::READ).encode(&mut abs).unwrap();
+        let (n, node) = nodes.open(&mut store, ROOT, &abs[..length], &mut reply);
+        assert!(node.is_none());
+        assert_eq!((Status::from_u8(reply[0]), protocol::link(&reply[1..n])), (Status::Link, Some((3, &b"/elsewhere/x"[..]))));
         // Removing it removes the link, not what it points to.
         assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "alias", 0, &[]).0, Status::Ok);
         assert_eq!(read(&mut nodes, &mut store, ROOT, "real/f"), Ok(b"in real".to_vec()));

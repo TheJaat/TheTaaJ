@@ -1006,7 +1006,7 @@ static void for_llvm(void)
         close(fd);
 
     /* Change times, for make: what changed later is newer, a touch
-     * makes a file newer, and a time cannot be set to a given one. The
+     * makes a file newer, and a time can be set to a given one. The
      * whole st_mtim is compared, as make does: two changes in the same
      * second differ only in the nanoseconds (TaajFS version 6). */
     struct stat note, later;
@@ -1025,7 +1025,8 @@ static void for_llvm(void)
           "UTIME_OMIT changes nothing");
     struct timespec given[2] = {{5, 0}, {5, 0}};
     errno = 0;
-    check(utimensat(AT_FDCWD, "later", given, 0) == -1 && errno == EPERM, "a stamp cannot be set to a time: EPERM");
+    check(utimensat(AT_FDCWD, "later", given, 0) == 0 && stat("later", &later) == 0 && later.st_mtime == 5 && later.st_atime == 5,
+          "a stamp set to a time (TaajFS version 8)");
     errno = 0;
     check(utimensat(AT_FDCWD, "nothere", NULL, 0) == -1 && errno == ENOENT, "touching nothing: ENOENT");
     check(utime("note", NULL) == 0 && stat("note", &note) == 0 && newer(&note, &later), "utime with no times");
