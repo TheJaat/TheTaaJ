@@ -1,6 +1,6 @@
 # A buddy allocator, each CPU's own frames, and 2 MiB pages
 
-*Journal entry #NNN · K90, K69 and K91, in one branch (`memory-3`), stacked on `memory-2`. Written on TheJat-WSL/ci. K69 is Era 13's; K90 and K91 are Era 16's.*
+*Journal entry #271 · K90, K69 and K91, in one branch (`memory-3`), stacked on `memory-2`. Written on TheJat-WSL/ci. K69 is Era 13's; K90 and K91 are Era 16's.*
 
 ## Why
 
@@ -92,7 +92,7 @@ A big page is a level-2 leaf in the page tables (x86 PS bit, an AArch64 block). 
 
 ## Not done
 
-- **The kernel heap's per-CPU caches** (the other half of K69's row). A new item, K?-heapcache, in the `memory` lane.
+- **The kernel heap's per-CPU caches** (the other half of K69's row). A new item, K200, in the `memory` lane.
 - **2 MiB pages for the kernel's own memory**, and for memory objects (K93's, the next branch).
 - **Promoting** a window already filled with small pages to a big page.
 

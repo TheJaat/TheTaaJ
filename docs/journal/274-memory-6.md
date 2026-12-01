@@ -1,6 +1,6 @@
 # Speculation mitigations, and separate tables for programs
 
-*Journal entry #NNN · K110 and K94, in one branch (`memory-6`), stacked on `memory-5`. Written on TheJat-WSL/ci. K94 is Era 16's, K110 Era 18's. It is the `memory` lane's last branch.*
+*Journal entry #274 · K110 and K94, in one branch (`memory-6`), stacked on `memory-5`. Written on TheJat-WSL/ci. K94 is Era 16's, K110 Era 18's. It is the `memory` lane's last branch.*
 
 ## Why
 
