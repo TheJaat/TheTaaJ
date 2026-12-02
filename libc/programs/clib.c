@@ -43,6 +43,7 @@
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
@@ -441,6 +442,28 @@ static void timers(void)
     check(!short_sleep, "nanosleep(1 ms) never shorter");
     check(least < 5000000, "nanosleep(1 ms): under 5 ms, not a whole tick");
     printf("clib: nanosleep(1 ms) took %lld us at least, of twenty\n", least / 1000);
+
+    /* poll's timeout to the nanosecond too (K191): 2 ms on a pipe with
+     * nothing in it is at least 2 ms, and - the least of ten - well
+     * under the tick it was rounded up to before. */
+    int ends[2];
+    check(pipe(ends) == 0, "a pipe to poll");
+    long long poll_least = -1;
+    int poll_short = 0, poll_nothing = 1;
+    for (int i = 0; i < 10; i++) {
+        struct pollfd nothing = { ends[0], POLLIN, 0 };
+        long long start = now_ns(CLOCK_MONOTONIC);
+        poll_nothing &= poll(&nothing, 1, 2) == 0;
+        long long took = now_ns(CLOCK_MONOTONIC) - start;
+        poll_short |= took < 2000000;
+        if (poll_least < 0 || took < poll_least)
+            poll_least = took;
+    }
+    close(ends[0]);
+    close(ends[1]);
+    check(poll_nothing && !poll_short, "poll(2 ms) on an empty pipe: nothing, and never shorter");
+    check(poll_least < 6000000, "poll(2 ms): under 6 ms, not a whole tick");
+    printf("clib: poll(2 ms) took %lld us at least, of ten\n", poll_least / 1000);
 
     struct timespec two = { 0, 2000000 }, left;
     long long start = now_ns(CLOCK_MONOTONIC);

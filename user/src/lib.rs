@@ -803,6 +803,19 @@ pub fn object_wait_for_or_signal(entries: &[[Handle; 2]], deadline: Option<u64>)
     }
 }
 
+/// `object_wait_for_or_signal`, the deadline in nanoseconds of the
+/// monotonic clock (`monotonic_ns`) rather than a tick: exact to the
+/// one-shot timer (K191). None waits for ever.
+pub fn object_wait_for_or_signal_ns(entries: &[[Handle; 2]], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    // 0 is "no deadline" to the kernel; a deadline of 0 has passed.
+    let deadline = deadline.map_or(0, |at| at.max(1));
+    match abi::decode(syscall(call::OBJECT_WAIT_FOR_NS, entries.as_ptr() as u64, entries.len() as u64, deadline)) {
+        Ok(index) => Ok(Some(index as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Which of `handles` is ready right now, if any - without waiting.
 pub fn poll(handles: &[Handle]) -> Result<Option<usize>, Error> {
     object_wait_until(handles, 0)
