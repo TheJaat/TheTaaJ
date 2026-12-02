@@ -1,4 +1,5 @@
-//! `install [--erase-target]`: TheTaaJ put on the machine's second disk,
+//! `install [--disk N] [--erase-target]`, `install --list`: TheTaaJ put
+//! on one of the machine's other disks,
 //! to boot from it (K12), its loader and kernel where K134 says they
 //! live - on an EFI system partition.
 //!
@@ -19,11 +20,15 @@
 //! started from a CD cannot read the CD.
 //!
 //! Without `--erase-target` it says what it would do and writes nothing.
-//! With it, everything on the second disk is lost: there is no asking
+//! With it, everything on that disk is lost: there is no asking
 //! twice, so that a script (and a test) can run it.
 //!
-//! The second disk is the one init calls "install.disk" (the first disk
-//! it found is the system's). Everything is written with the libraries
+//! The disks it may install on are the ones init found besides the
+//! system's (the first it found), up to three (K76): disk 1 is
+//! "install.disk", disk 2 "install.disk.2", disk 3 "install.disk.3"
+//! (`devices::target_name`). `--list` says what each is. With one, it
+//! is the one; with several, `--disk N` says which - nothing is written
+//! on a guess, since the wrong one would be erased. Everything is written with the libraries
 //! the system itself uses - `taajfs`, `fat` - through `taaj::disk`'s
 //! `Region`, a partition seen as a device.
 
@@ -184,38 +189,95 @@ fn install(files: &Files, disk: Disk, layout: &Layout, boot: &[(Vec<u8>, &str)])
     Ok(region.disk)
 }
 
+/// What the command line asks.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    list: bool,
+    /// Which disk, 1 to devices::TARGETS; None: the only one there is.
+    disk: Option<usize>,
+    erase: bool,
+}
+
+fn asked(arguments: &[&str]) -> Option<Asked> {
+    let mut asked = Asked { list: false, disk: None, erase: false };
+    let mut rest = arguments;
+    while let [first, more @ ..] = rest {
+        rest = more;
+        match *first {
+            "--list" if !asked.list => asked.list = true,
+            "--erase-target" if !asked.erase => asked.erase = true,
+            "--disk" if asked.disk.is_none() => {
+                let [number, more @ ..] = rest else { return None };
+                rest = more;
+                asked.disk = Some(number.parse().ok().filter(|n| (1..=devices::TARGETS).contains(n))?);
+            }
+            _ => return None,
+        }
+    }
+    // --list only looks.
+    (!asked.list || (asked.disk.is_none() && !asked.erase)).then_some(asked)
+}
+
+/// The disks there are to install on: their numbers (from 1), their
+/// channels and sizes, and whether each is read-only. A name with no
+/// driver behind it answers nothing, and is left out.
+fn targets() -> Vec<(usize, Disk, u64, bool)> {
+    let Some(services) = taaj::services() else { return Vec::new() };
+    (0..devices::TARGETS)
+        .filter_map(|n| {
+            let disk = Disk::new(services.lookup(devices::target_name(n)).ok()?);
+            let (sectors, read_only) = disk.info().ok()?;
+            Some((n + 1, disk, sectors, read_only))
+        })
+        .collect()
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
-    let erase = match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => false,
-        ["--erase-target"] => true,
-        _ => {
-            eprintln!("usage: install [--erase-target]");
-            return 2;
-        }
+    let Some(asked) = asked(&arguments.iter().map(String::as_str).collect::<Vec<_>>()) else {
+        eprintln!("usage: install [--disk N] [--erase-target], install --list (N: 1 to {})", devices::TARGETS);
+        return 2;
     };
+    let erase = asked.erase;
+    let mut targets = targets();
+    if asked.list {
+        if targets.is_empty() {
+            println!("install: no disk to install on - only the system's");
+        }
+        for (number, _, sectors, read_only) in &targets {
+            println!("install: disk {number}: {} MiB{}", mib(*sectors), if *read_only { ", read-only" } else { "" });
+        }
+        return 0;
+    }
     let Some(files) = taaj::file_service() else {
         eprintln!("install: started without the files");
         return 2;
     };
-    let Some(target) = taaj::services().and_then(|s| s.lookup("install.disk").ok()) else {
-        eprintln!("install: not allowed the second disk");
-        return 2;
-    };
-    let disk = Disk::new(target);
-    let sectors = match disk.info() {
-        Ok((sectors, false)) => sectors,
-        Ok((_, true)) => {
-            eprintln!("install: the second disk is read-only");
+    let chosen = match (asked.disk, targets.len()) {
+        (_, 0) => {
+            eprintln!("install: no disk to install on - only the system's");
             return 1;
         }
-        Err(error) => {
-            eprintln!("install: no second disk to install on ({})", error.describe());
+        (None, 1) => 0,
+        (None, many) => {
+            eprintln!("install: {many} disks to install on - say which: install --disk N (install --list shows them); nothing written");
             return 1;
         }
+        (Some(number), _) => match targets.iter().position(|t| t.0 == number) {
+            Some(index) => index,
+            None => {
+                eprintln!("install: there is no disk {number} (install --list shows the disks)");
+                return 1;
+            }
+        },
     };
+    let (number, disk, sectors, read_only) = targets.swap_remove(chosen);
+    if read_only {
+        eprintln!("install: disk {number} is read-only");
+        return 1;
+    }
     let Some(layout) = Layout::of(sectors) else {
-        eprintln!("install: the second disk is {} MiB; it needs at least {} MiB", mib(sectors), mib(GPT_FIRST + ESP_SECTORS + TAAJFS_SECTORS_MIN + GPT_TAIL + 1) + 1);
+        eprintln!("install: disk {number} is {} MiB; it needs at least {} MiB", mib(sectors), mib(GPT_FIRST + ESP_SECTORS + TAAJFS_SECTORS_MIN + GPT_TAIL + 1) + 1);
         return 1;
     };
     // The boot files first: without them, nothing is touched.
@@ -231,7 +293,7 @@ fn main() -> i64 {
         }
     }
     println!(
-        "install: the second disk, {} MiB: an EFI system partition of {} MiB (the loader, the kernel) and TaajFS of {} MiB (every file)",
+        "install: disk {number}, {} MiB: an EFI system partition of {} MiB (the loader, the kernel) and TaajFS of {} MiB (every file)",
         mib(sectors),
         mib(layout.esp.1),
         mib(layout.taajfs.1)
@@ -243,7 +305,7 @@ fn main() -> i64 {
     match install(&files, disk, &layout, &boot) {
         Ok(disk) => match disk.flush() {
             Ok(()) => {
-                println!("install: done - the machine can boot TheTaaJ from the second disk (UEFI)");
+                println!("install: done - the machine can boot TheTaaJ from disk {number} (UEFI)");
                 0
             }
             Err(error) => {
@@ -252,7 +314,7 @@ fn main() -> i64 {
             }
         },
         Err(why) => {
-            eprintln!("install: {why} - the second disk is not usable as it is");
+            eprintln!("install: {why} - disk {number} is not usable as it is");
             1
         }
     }
