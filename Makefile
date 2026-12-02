@@ -610,6 +610,8 @@ DISK_PROGRAMS += beep play
 # The installer (K12), on a line of its own too, and the kernels' A and
 # B (K132).
 DISK_PROGRAMS += install kernels
+# The pager and swap tests (K88, K89, E5).
+DISK_PROGRAMS += pagecheck swapcheck
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -1072,6 +1074,25 @@ endif
 	$(call make-test-disk,$(POWER64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/power-test.sh x86 $(ISO64_IMG) $(POWER64_LOG).disk $(POWER64_LOG)
 	@echo "power64-test passed"
+
+# Paged memory, pages given back, swap (K88, K89, E5): a 192 MiB machine
+# whose disk has room for /swap (scripts/swap-test.sh), on both CPUs.
+SWAP64_LOG = $(BUILD_DIR)/swap64.log
+swap64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SWAP64_LOG).disk,49152)
+	@$(KERNEL64_DIR)/scripts/swap-test.sh x86_64 $(ISO64_IMG) $(SWAP64_LOG).disk $(SWAP64_LOG)
+	@echo "swap64-test passed"
+
+SWAP_A64_LOG = $(BUILD_DIR)/aarch64/swap.log
+aarch64-swap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
+	@$(KERNEL64_DIR)/scripts/swap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SWAP_A64_LOG).disk $(SWAP_A64_LOG)
+	@echo "aarch64-swap-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
 
 # The system log (K136): logd keeps what the kernel and the programs
 # write in /var/log/system.log, read with `log`, kept across a switch-off
@@ -2970,6 +2991,8 @@ TEST64_PARTS = \
 	gpt64-test \
 	aarch64-net-test \
 	aarch64-pci-test \
+	swap64-test \
+	aarch64-swap-test \
 	aarch64-e1000-test \
 	ip64-test \
 	aarch64-ip-test \

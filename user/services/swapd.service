@@ -1,0 +1,6 @@
+# Swap (E5): memory a program may have more of than the machine has
+# free, its pages kept in /swap when memory runs short. Asked for on
+# "swap"; its pager channel is its own.
+grant swap.in receive
+grant files.out send
+serves swap swap.out send

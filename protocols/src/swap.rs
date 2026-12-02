@@ -1,0 +1,176 @@
+//! The `swap` protocol, version 1. Swap (E5): memory a program may have more of than the machine has free, kept by swapd. Its pages go to a file on the disk when memory runs short, and come back when touched. Asked for on "swap".
+//!
+//! Written by tools/idl from idl/swap.idl: change that, not this.
+
+use crate::wire::*;
+
+pub const NAME: &str = "swap";
+pub const VERSION: u16 = 1;
+
+pub const OP_VERSION: u8 = 0;
+pub const OP_MEMORY: u8 = 1;
+pub const OP_PING: u8 = 2;
+
+/// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    pub version: u16,
+}
+
+impl Version {
+    pub const OP: u8 = 0;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.version)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let version = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Version { version })
+    }
+}
+
+/// Memory of `size` bytes (rounded up to whole pages), zeroed: answered Given with OK and the memory, which the asker maps writable. It lasts while the `life` channel's other end is open: closing it, or ending, gives it back.
+///
+/// Its handles, in order: answer, life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    pub size: u64,
+}
+
+impl Memory {
+    pub const OP: u8 = 1;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u64(out, &mut at, self.size)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let size = get_u64(message, &mut at)?;
+        (at == message.len()).then_some(Memory { size })
+    }
+}
+
+/// Init's watchdog asks: answered Given with OK, and no memory.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ping;
+
+impl Ping {
+    pub const OP: u8 = 2;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Ping)
+    }
+}
+
+/// What a request is answered: 0 OK, 1 FULL (the swap file has no room), 2 REFUSED; and the memory, as a handle.
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Given {
+    pub status: u8,
+}
+
+impl Given {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Given { status })
+    }
+}
+
+/// Any request of the protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Version(Version),
+    Memory(Memory),
+    Ping(Ping),
+}
+
+impl Request {
+    /// Read from `message`, by its first byte: None if it is no request of this protocol.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        match *message.first()? {
+            Version::OP => Version::decode(message).map(Request::Version),
+            Memory::OP => Memory::decode(message).map(Request::Memory),
+            Ping::OP => Ping::decode(message).map(Request::Ping),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+
+    #[test]
+    fn every_message_goes_out_and_comes_back() {
+        let mut out = [0u8; 512];
+        let sent = Version { version: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Version::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Version(sent)));
+        assert_eq!(Version::decode(&out[..n + 1]), None);
+        let sent = Memory { size: 0x1234_5678_9abc_def0 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Memory::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Memory(sent)));
+        assert_eq!(Memory::decode(&out[..n + 1]), None);
+        let sent = Ping;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Ping::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Ping(sent)));
+        assert_eq!(Ping::decode(&out[..n + 1]), None);
+        let sent = Given { status: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Given::decode(&out[..n]), Some(sent));
+        assert_eq!(Given::decode(&out[..n + 1]), None);
+    }
+}

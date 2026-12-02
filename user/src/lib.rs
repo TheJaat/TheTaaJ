@@ -23,6 +23,7 @@ pub mod nic;
 pub mod nic_service;
 pub mod services;
 pub mod start;
+pub mod swap;
 pub mod sync;
 pub mod pool;
 pub mod thread;
@@ -938,6 +939,26 @@ pub fn page_size() -> u64 {
     let size = abi::decode(syscall(call::PAGE_SIZE, 0, 0, 0)).unwrap_or(abi::PAGE_SIZE_MIN);
     KNOWN.store(size, core::sync::atomic::Ordering::Relaxed);
     size
+}
+
+/// A paged memory object of `size` bytes (K88): each page is asked of
+/// this program - the pager - with an `abi::pager::FILL` message on the
+/// channel whose other end is `channel`, the first time it is touched,
+/// and answered with `memory_supply`. `key` comes back in every message.
+/// `swap`: its pages are written by whoever maps it, and each is sent
+/// to the pager (`abi::pager::STORE`) before memory short takes it (E5).
+pub fn memory_paged(size: u64, channel: Handle, key: u64, swap: bool) -> Result<Handle, Error> {
+    let flags = if swap { abi::pager::SWAP } else { 0 };
+    abi::decode(syscall5(call::MEMORY_PAGED, size, channel, key, flags, 0))
+}
+
+/// The pager's answer (K88): the page at `offset` of a paged object
+/// becomes a copy of `page`, a page's bytes.
+pub fn memory_supply(memory: Handle, offset: u64, page: &[u8]) -> Result<(), Error> {
+    if page.len() as u64 != page_size() {
+        return Err(Error::InvalidArgument);
+    }
+    abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64)).map(|_| ())
 }
 
 /// Maps a memory object; returns where.

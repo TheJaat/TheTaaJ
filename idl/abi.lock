@@ -160,3 +160,7 @@ window 1 Resize reply kind:u8 width:u32 height:u32
 window 1 Cut reply kind:u8
 window 1 Launch reply kind:u8 name:bytes
 window 1 Contrast reply kind:u8 on:u8
+swap 1 Version 0 version:u16 &answer
+swap 1 Memory 1 size:u64 &answer &life
+swap 1 Ping 2 &answer
+swap 1 Given reply status:u8 &memory
