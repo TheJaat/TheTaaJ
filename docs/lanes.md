@@ -132,8 +132,6 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 |---|---|---|
 | E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147); left: a hung init, and the shell |
 | K204 | 3 | The display's windows survive its restart (K146's hold; the display is the desktop lane's) |
-| K150 | 3 | Settings |
-| K113 | 3 | The audit log |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 
