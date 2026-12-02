@@ -5,8 +5,12 @@
 //! the driver does is in the `ahci` crate, tested there against a
 //! simulated controller; this program gives it the controller's real
 //! registers, its real DMA memory and a way to wait, and serves what it
-//! drives with the same protocol as `blk` (`taaj::block_service`). fs
-//! cannot tell the two apart.
+//! drives with the same protocol as `blk` (`taaj::block_service::
+//! serve_queued`). fs cannot tell the two apart.
+//!
+//! With NCQ (K9) - when the controller and the disk both do it - up to 8
+//! reads and writes are in flight at once, the disk choosing the order;
+//! without, one at a time, through the same `begin` and `poll`.
 //!
 //! Startup handles, from init - the same as blk's:
 //!   1  the controller's registers: the memory of its BAR 5, uncached
@@ -26,13 +30,13 @@
 
 use abi::{block, PciDeviceInfo};
 use ahci::{layout, Dma, Failure, Hba};
-use taaj::block_service::{self, Device};
+use taaj::block_service::{self, Queued, DEPTH_MAX};
 use taaj::{println, Handle};
 
 taaj::program!(main);
 
-/// The DMA memory must hold the lists, then the most one request of the
-/// protocol moves.
+/// The DMA memory must hold the lists, then at least the most one
+/// request of the protocol moves.
 const DATA_MAX: usize = block::SECTORS_MAX as usize * block::SECTOR;
 
 /// The controller's registers, mapped here, and its interrupt.
@@ -79,9 +83,32 @@ impl Hba for Registers {
 
 struct Sata {
     disk: ahci::Disk<Registers>,
+    interrupt: Option<Handle>,
+    /// What each slot's command is, for the log if it fails: whether a
+    /// write, its first sector, how many.
+    flight: [(bool, u64, u32); DEPTH_MAX],
 }
 
-impl Device for Sata {
+/// A failed command's block status, said in the log.
+fn status(what: core::fmt::Arguments, result: Result<(), Failure>) -> u8 {
+    match result {
+        Ok(()) => block::OK,
+        Err(Failure::Disk { status, error, interrupt_status }) => {
+            println!("[ahci] {what} failed: status {status:#04x}, error {error:#04x}, port status {interrupt_status:#010x}");
+            block::IO_ERROR
+        }
+        Err(Failure::TimedOut) => {
+            println!("[ahci] {what}: no answer");
+            block::IO_ERROR
+        }
+        Err(Failure::Aborted) => {
+            println!("[ahci] {what}: aborted by another queued command's failure");
+            block::IO_ERROR
+        }
+    }
+}
+
+impl Queued for Sata {
     fn sectors(&self) -> u64 {
         self.disk.identity.sectors
     }
@@ -90,61 +117,46 @@ impl Device for Sata {
         false // ATA has no such thing; a disk that refuses says so per write
     }
 
-    fn transfer(&mut self, write: bool, sector: u64, count: u32) -> u8 {
-        match self.disk.transfer(write, sector, count) {
-            Ok(()) => block::OK,
-            Err(Failure::Disk { status, error, interrupt_status }) => {
-                println!(
-                    "[ahci] {} of sector {sector} (+{count}) failed: status {status:#04x}, error {error:#04x}, port status {interrupt_status:#010x}",
-                    if write { "write" } else { "read" }
-                );
-                block::IO_ERROR
-            }
-            Err(Failure::TimedOut) => {
-                println!("[ahci] {} of sector {sector} (+{count}): no answer", if write { "write" } else { "read" });
-                block::IO_ERROR
-            }
-        }
+    fn depth(&self) -> usize {
+        self.disk.depth().min(DEPTH_MAX)
+    }
+
+    fn slot_data(&mut self, slot: usize, length: usize) -> &mut [u8] {
+        let (base, size) = self.disk.slot_data(slot);
+        // SAFETY: the slot's data buffer, inside the DMA memory; the
+        // service asks only for a slot with nothing in flight, and this
+        // borrow ends before the next call.
+        unsafe { core::slice::from_raw_parts_mut(base, length.min(size)) }
+    }
+
+    fn start(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> u8 {
+        self.flight[slot] = (write, sector, count);
+        self.disk.begin(slot, write, sector, count);
+        block::OK
+    }
+
+    fn finished(&mut self) -> Option<(usize, u8)> {
+        let (slot, result) = self.disk.poll()?;
+        let (write, sector, count) = self.flight[slot];
+        let what = if write { "write" } else { "read" };
+        Some((slot, status(format_args!("{what} of sector {sector} (+{count})"), result)))
+    }
+
+    fn interrupt(&self) -> Option<Handle> {
+        self.interrupt
     }
 
     fn flush(&mut self) -> u8 {
-        match self.disk.flush() {
-            Ok(()) => block::OK,
-            Err(Failure::Disk { status, error, interrupt_status }) => {
-                println!("[ahci] flush failed: status {status:#04x}, error {error:#04x}, port status {interrupt_status:#010x}");
-                block::IO_ERROR
-            }
-            Err(Failure::TimedOut) => {
-                println!("[ahci] flush: no answer");
-                block::IO_ERROR
-            }
-        }
+        status(format_args!("flush"), self.disk.flush())
     }
 
     /// K8: a flush, then STANDBY IMMEDIATE.
     fn shut_down(&mut self) -> u8 {
-        match self.disk.shut_down() {
-            Ok(()) => {
-                println!("[ahci] shut down: the disk is in standby");
-                block::OK
-            }
-            Err(Failure::Disk { status, error, .. }) => {
-                println!("[ahci] shutting down failed: status {status:#04x}, error {error:#04x}");
-                block::IO_ERROR
-            }
-            Err(Failure::TimedOut) => {
-                println!("[ahci] shutting down: no answer");
-                block::IO_ERROR
-            }
+        let answer = status(format_args!("shutting down"), self.disk.shut_down());
+        if answer == block::OK {
+            println!("[ahci] shut down: the disk is in standby");
         }
-    }
-
-    fn data(&mut self, length: usize) -> &mut [u8] {
-        let (base, size) = self.disk.data();
-        // SAFETY: the data buffer, inside the DMA memory; the controller
-        // uses it only during `transfer`, and this borrow ends before
-        // the next one.
-        unsafe { core::slice::from_raw_parts_mut(base, length.min(size)) }
+        answer
     }
 }
 
@@ -171,8 +183,10 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     // SAFETY: inside the mapping (checked above).
     let base = unsafe { page.add(offset) };
     // SAFETY: the DMA memory, all of it, mapped here and used for
-    // nothing else; `dma_physical` is where the kernel says it is.
-    let dma = unsafe { Dma::new(memory, info.dma_physical, layout::needed(DATA_MAX)) };
+    // nothing else; `dma_physical` is where the kernel says it is. All
+    // of it: how much there is decides how many commands may be in
+    // flight (the device table gives room for 8).
+    let dma = unsafe { Dma::new(memory, info.dma_physical, info.dma_size as usize) };
     let hba = Registers { base, size, interrupt };
     let disk = ahci::Disk::start(hba, dma, interrupt.is_some()).map_err(|why| {
         println!("[ahci] the controller would not start: {why}");
@@ -185,7 +199,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     let (major, minor, _) = disk.version;
     let sectors = disk.identity.sectors;
     println!(
-        "[ahci] AHCI {major}.{minor} controller at {:02x}:{:02x}.{}, {} ports; disk on port {}: {}, {} sectors ({} MiB), {}",
+        "[ahci] AHCI {major}.{minor} controller at {:02x}:{:02x}.{}, {} ports; disk on port {}: {}, {} sectors ({} MiB), {}, {}",
         info.bus,
         info.device,
         info.function,
@@ -194,13 +208,26 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         disk.identity.model(),
         sectors,
         sectors / 2048,
+        Depth(disk.queued(), disk.depth().min(DEPTH_MAX)),
         match (info.msix, info.msi) {
             (true, _) => "MSI-X interrupts",
             (_, true) => "MSI interrupts",
             _ => "polled",
         }
     );
-    Ok(Sata { disk })
+    Ok(Sata { disk, interrupt, flight: [(false, 0, 0); DEPTH_MAX] })
+}
+
+/// "8 at once (NCQ)", or "one at a time": what the log says.
+struct Depth(bool, usize);
+
+impl core::fmt::Display for Depth {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match self {
+            Depth(true, depth) => write!(f, "{depth} at once (NCQ)"),
+            Depth(false, _) => f.write_str("one at a time"),
+        }
+    }
 }
 
 fn main() -> i64 {
@@ -238,5 +265,5 @@ fn main() -> i64 {
         Ok(sata) => sata,
         Err(code) => return code,
     };
-    block_service::serve(&mut sata, "ahci", writers, readers)
+    block_service::serve_queued(&mut sata, "ahci", writers, readers)
 }
