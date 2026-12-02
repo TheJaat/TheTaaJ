@@ -62,6 +62,11 @@ fn main() -> i64 {
             break;
         }
     }
+    // The watch and the file let go first: the removals' events then find
+    // the watch's channel closed, and the service lets go of it too (and
+    // of what it kept of it) - no channel left behind.
+    drop(watch);
+    drop(file);
     let _ = (files.remove("survive/new"), files.remove("survive/kept"), files.remove("survive"));
     if !heard {
         return fail("the watch did not hear of survive/new");
