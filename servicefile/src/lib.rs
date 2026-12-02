@@ -32,7 +32,9 @@
 //!   rights, in the order the program expects them. `names` is the
 //!   service's own channel to the registry, made for it; `crashes` is
 //!   a page init makes for it and keeps, the record of the requests it
-//!   died serving (K148, `crashes`).
+//!   died serving (K148, `crashes`); `hold`, right after it, a channel
+//!   to init on which it leaves its clients' channels, to take back when
+//!   it is started again (K146).
 //! - `uses NAME...`: the names in that channel's namespace.
 //! - `serves NAME HANDLE RIGHTS...`: a name the registry hands out - a
 //!   copy of the handle, with those rights.

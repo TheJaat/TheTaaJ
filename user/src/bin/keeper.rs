@@ -24,7 +24,7 @@
 
 extern crate alloc;
 
-use abi::keeper::{DATA_MAX, KEEP, NAME_MAX, NONE, OK, TAKE};
+use abi::keeper::{DATA_MAX, FORGET, KEEP, LIST, NAME_MAX, NONE, OK, TAKE};
 use alloc::string::String;
 use alloc::vec::Vec;
 use taaj::rights::{RECEIVE, SEND, TRANSFER};
@@ -173,6 +173,24 @@ fn serve(channel: Handle, kept: &mut Vec<Entry>) {
                 }
             }
             kept.push((String::from(name), data.to_vec(), handles));
+        }
+        Some(&LIST) => {
+            let mut reply = alloc::vec![OK];
+            for (kept, _, _) in kept.iter().filter(|(kept, _, _)| kept.starts_with(name)) {
+                if reply.len() + kept.len() + 1 > abi::MESSAGE_MAX as usize {
+                    break;
+                }
+                reply.extend_from_slice(kept.as_bytes());
+                reply.push(b'\n');
+            }
+            let _ = taaj::send(channel, &reply, &[]);
+        }
+        Some(&FORGET) => {
+            if let Some(at) = kept.iter().position(|(kept, _, _)| kept == name) {
+                for (handle, _) in kept.swap_remove(at).2 {
+                    let _ = taaj::close(handle);
+                }
+            }
         }
         Some(&TAKE) => match kept.iter().find(|(kept, _, _)| kept == name) {
             Some((_, data, handles)) => {
