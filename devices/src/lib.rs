@@ -178,7 +178,9 @@ pub const DRIVERS: &[Driver] = &[
     // The sound card (K47): the buffer descriptor list (a page), then a
     // ring of 16 pages - 64 KiB, a third of a second at 44.1 kHz stereo
     // (hda/src/lib.rs, `Player`).
-    Driver { name: "audio", kind: Kind::Audio, dma_pages: 1 + 16, matches: Match::PciSubclass(hda::CLASS, hda::SUBCLASS) },
+    // Each ring: its BDL's page and 16 pages (64 KiB) - the output's,
+    // then the input's (K48).
+    Driver { name: "audio", kind: Kind::Audio, dma_pages: 2 * (1 + 16), matches: Match::PciSubclass(hda::CLASS, hda::SUBCLASS) },
 ];
 
 impl Match {
@@ -309,7 +311,7 @@ mod tests {
         assert_eq!(dma_pages("blk"), Some(BLK_DMA_PAGES));
         assert_eq!(dma_pages("ahci"), Some(257));
         assert_eq!(dma_pages("usb"), Some(102));
-        assert_eq!(dma_pages("audio"), Some(17));
+        assert_eq!(dma_pages("audio"), Some(34));
         assert_eq!(dma_pages("shell"), None);
     }
 

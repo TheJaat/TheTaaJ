@@ -31,7 +31,7 @@ A `Format` now says its tree's shape as well as its entries:
 
 ### K161: the page size asked at run time
 
-- **`page_size()`**, call 61, answers the kernel's page size; any program may ask.
+- **`page_size()`**, call 63, answers the kernel's page size; any program may ask.
 - **`abi::PAGE_SIZE` is gone.** No program can build the number in by mistake. `abi::PAGE_SIZE_MIN` (4096) stays, for what must fit in one page when a program is built.
 - **Programs ask:**
   - `taaj::page_size()` (asked once, then remembered);
@@ -68,7 +68,7 @@ A `Format` now says its tree's shape as well as its entries:
 ### K164: DMA that does not see the caches
 
 - **A device knows whether its DMA is coherent:** the tree's `dma-coherent` for a virtio place or the PCI bridge; on a PC, always. A driver asks: `device::COHERENT`, `taaj::device::coherent`.
-- **`dma_sync(memory, offset, length, direction)`**, call 62, goes through one `arch::dma_sync` per CPU:
+- **`dma_sync(memory, offset, length, direction)`**, call 64, goes through one `arch::dma_sync` per CPU:
   - on a PC, nothing;
   - on AArch64, `dc cvac` (written back) before the device reads, and `dc civac` (written back and forgotten) around its writing, a cache line at a time, then a barrier.
 - **The virtio queue syncs itself** once a driver gives it a hook (`Queue::sync_with`):
