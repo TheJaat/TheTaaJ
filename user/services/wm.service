@@ -1,0 +1,7 @@
+# The window manager: what the pointer does to the windows. Watched by
+# its ending only: one that hangs leaves the keys and the screen working.
+when framebuffer
+unless serial-terminal
+grant wm.reports.rx receive
+grant wm.decisions.tx send
+priority interactive

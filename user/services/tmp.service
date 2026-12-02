@@ -1,0 +1,7 @@
+# /tmp: the fs program with no registry, and so no disk - its files in
+# memory. Restarted empty, as /tmp is after a reboot.
+program fs
+grant tmp.in receive
+grant tmp.look.in receive
+serves tmp tmp.out send delegable
+serves tmp.look tmp.look.out send delegable

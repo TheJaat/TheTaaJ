@@ -24,6 +24,8 @@ script = { path = "../script" }
 heap = { path = "../heap" }
 fileserver = { path = "../fileserver" }
 registry = { path = "../registry" }
+# The services init starts, described in files (K143).
+servicefile = { path = "../servicefile" }
 taajfs = { path = "../taajfs" }
 fat = { path = "../fat" }
 virtio = { path = "../virtio" }

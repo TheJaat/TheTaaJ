@@ -1,0 +1,15 @@
+# The USB controller, and its keyboards, mice and sticks. When a stick is
+# the disk, its request channels come with the controller's description
+# (a process starts with 8 handles at most), and it is watched and
+# finished as the disk's driver.
+when usb
+grant usb.device none
+grant usb.dma read write
+grant usb.info.rx receive
+grant keys.out send
+grant display.tx send
+grant usb.ping.rx receive
+watch disk.look.out block-info 200 if usb-disk
+watch usb.ping.tx ping 200 unless usb-disk
+priority interactive
+finish shut-down disk.out if usb-disk

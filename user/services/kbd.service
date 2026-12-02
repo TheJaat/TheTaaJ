@@ -1,0 +1,12 @@
+# The PS/2 keyboard's driver - the mouse's too, so it may send to the
+# display.
+when ps2
+unless serial-terminal
+grant interrupt receive
+grant input.first none
+grant input.second none
+grant keys.out send
+grant kbd.ping.rx receive
+grant display.tx send
+watch kbd.ping.tx ping 200
+priority interactive

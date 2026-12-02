@@ -22,3 +22,4 @@ gui 95
 syslog 97
 script 85
 devices 100
+servicefile 100

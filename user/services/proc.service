@@ -1,0 +1,5 @@
+# /proc: the kernel's numbers as files (J66), asked for with the system
+# handle.
+grant proc.in receive
+grant system none
+serves proc proc.out send delegable

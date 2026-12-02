@@ -1,0 +1,3 @@
+# The service registry: who answers to which name, and who may ask.
+# Started first: everything after it may ask it for something.
+grant admin.rx receive

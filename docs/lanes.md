@@ -130,15 +130,12 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 
 | Item | Wave | Note |
 |---|---|---|
-| K143 | 1 | Services described in files: first |
-| K144 | 1 | `service` commands |
 | K145 | 1 | A watchdog per service (covers E3) |
 | E3 | 1 | Done by K145 |
 | K148 | 1 | A poisoned request refused (is E2) |
 | E2 | 1 | Done by K148 |
-| K149 | 1 | Shutdown in order (is K16) |
 | K28 | 2 | Only a chosen program may switch off |
-| K105 | 2 | A manifest per program (after `files`' J62 for directories; the format shared with K143) |
+| K105 | 2 | A manifest per program (after `files`' J62 for directories; the format shared with K143's service files, done in `services-1`) |
 | K147 | 2 | init and the registry restartable |
 | K146 | 2 | State that survives a restart |
 | K150 | 3 | Settings |
@@ -197,7 +194,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts` |
 | K13 | 2 | The AML interpreter |
 | K14 | 2 | `_PRT` |
-| K16 | 2 | A clean shutdown's driver half (`services`' K149 has the rest) |
+| K16 | 2 | A clean shutdown's driver half (`services`' K149, done in `services-1`, has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
 | K12 | 3 | The installer: BIOS boot of the installed disk, a real PC (choosing among disks done, entry 290) |

@@ -1,0 +1,12 @@
+# The file service: the disk's files.
+grant files.in receive
+grant files.look.in receive
+grant names send
+uses disk
+serves files files.out send delegable
+serves files.look files.look.out send delegable
+# The longer patience: it waits on the disk's driver, and must outlast
+# that driver's replacement.
+watch files.look.out files-access 400
+priority watched
+finish between-requests files.look.out

@@ -1,0 +1,12 @@
+# The serial port's driver, where it is the terminal: the keys, and the
+# screen - it reads the display's channel.
+when serial-terminal
+grant interrupt receive
+# Ports on the PC (no rights needed), memory on AArch64.
+grant input.first none if ps2
+grant input.first read write unless ps2
+grant keys.out send
+grant display.rx receive
+grant kbd.ping.rx receive
+watch kbd.ping.tx ping 200
+priority interactive
