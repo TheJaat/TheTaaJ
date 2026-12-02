@@ -4,7 +4,7 @@ KERNEL_DIR = kernel
 
 .PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
-        uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test user64 libc64 cprogs64 cput libc-test \
+        uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
@@ -581,7 +581,7 @@ endef
 # list above is shared with the libc lane's tools (J47, J48).
 DISK_PROGRAMS += notify calc settings view fileman
 # The sound card's test tone (K47), and WAV files played (K48).
-DISK_PROGRAMS += beep play
+DISK_PROGRAMS += beep play record
 # The installer (K12), on a line of its own too, and the kernels' A and
 # B (K132).
 DISK_PROGRAMS += install kernels
@@ -1013,8 +1013,10 @@ endif
 
 # The sound card (K47): a PC with QEMU's Intel HD Audio controller and
 # output codec, recording to a WAV file; `beep` plays two tones through
-# the `audio` driver, and the recording is measured on the host
-# (scripts/audio-test.sh, scripts/wav-tones.py).
+# the audio service (`mixer`) and the `audio` driver, two at once too,
+# and the recording is measured on the host (scripts/audio-test.sh,
+# wav-tones.py, mixed-tones.py). A second codec with a microphone
+# (QEMU's silence) for `record` (K48).
 AUDIO64_LOG = $(BUILD_DIR)/audio64.log
 .PHONY: audio64-test
 audio64-test: iso64 cprogs64 tfstool-rs
@@ -1840,6 +1842,19 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	@$(KERNEL64_DIR)/scripts/aarch64-uefi-test.sh $(A64_ESP_IMG) $(A64_TEST_DISK) $(BUILD_DIR)/aarch64
 else
 	@echo "NOTE: aarch64-uefi-test skipped - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"
+endif
+
+# The boot menu on AArch64 (K133): the loader's partition given a
+# menu.cfg, booted three times as far as the kernel's device tree - the
+# first entry after the timeout, "2" for one whose command line reaches
+# the kernel as /chosen's bootargs, "3" for a kernel not there
+# (scripts/aarch64-menu-test.sh).
+aarch64-menu-test: aarch64-esp
+ifeq ($(HAVE_A64_UEFI),yes)
+	@$(KERNEL64_DIR)/scripts/aarch64-menu-test.sh $(A64_ESP_IMG) $(BUILD_DIR)/aarch64 $(AAVMF_DIR)
+	@echo "aarch64-menu-test passed"
+else
+	@echo "NOTE: aarch64-menu-test skipped - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"
 endif
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
@@ -2893,6 +2908,7 @@ TEST64_PARTS = \
 	gdb64-test \
 	aarch64-test \
 	aarch64-uefi-test \
+	aarch64-menu-test \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \

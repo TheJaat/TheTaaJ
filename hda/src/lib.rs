@@ -39,6 +39,8 @@
 
 use core::sync::atomic::{fence, Ordering};
 
+pub mod mix;
+
 #[cfg(test)]
 mod tests;
 
@@ -108,6 +110,9 @@ pub mod verb {
     pub const SET_STREAM: u32 = 0x706;
     pub const SET_PIN_CONTROL: u32 = 0x707;
     pub const PIN_OUT: u32 = 0x40;
+    /// A pin's input on (the pin control's bit 5): a microphone or a
+    /// line in.
+    pub const PIN_IN: u32 = 0x20;
     pub const SET_EAPD: u32 = 0x70C;
     /// The 4-bit verbs, with a 16-bit payload.
     pub const SET_FORMAT: u32 = 0x2;
@@ -135,6 +140,8 @@ pub mod verb {
 /// A widget's type: WIDGET_CAPS bits 23:20.
 pub mod widget {
     pub const OUTPUT: u32 = 0x0;
+    /// An ADC: sound to numbers.
+    pub const INPUT: u32 = 0x1;
     pub const MIXER: u32 = 0x2;
     pub const SELECTOR: u32 = 0x3;
     pub const PIN: u32 = 0x4;
@@ -203,6 +210,9 @@ pub enum Failure {
     NoOutput,
     /// The controller has no output stream.
     NoStream,
+    /// No ADC with an input pin before it (K48's microphone), or no
+    /// input stream, or no memory for one.
+    NoInput,
 }
 
 /// The way out to the sockets: the codec, its audio function group, a
@@ -216,6 +226,19 @@ pub struct Path {
     pub pin: u8,
     /// (node, which of its connections leads on), pin first, the DAC
     /// not among them.
+    pub between: [(u8, u8); 4],
+    pub between_count: usize,
+}
+
+/// The way in from a socket: the codec, its audio function group, an
+/// ADC, the input pin, and what is between them, the ADC first (each
+/// with the connection that leads on towards the pin).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputPath {
+    pub codec: u8,
+    pub group: u8,
+    pub adc: u8,
+    pub pin: u8,
     pub between: [(u8, u8); 4],
     pub between_count: usize,
 }
@@ -385,6 +408,85 @@ impl<B: Bus> Controller<B> {
         Ok(false)
     }
 
+    /// Finds a way in (K48): on any codec's audio function group, an ADC
+    /// with an input pin before it that is connected to something -
+    /// directly, or through up to three mixers or selectors. A codec
+    /// with no output (QEMU's `hda-micro` has both) may be another than
+    /// the one `find_output` chose.
+    pub fn find_input(&mut self) -> Result<InputPath, Failure> {
+        for codec in 0..15u8 {
+            if self.codecs & (1 << codec) == 0 {
+                continue;
+            }
+            let (first, count) = self.children(codec, 0)?;
+            for group in first..first.saturating_add(count) {
+                if self.parameter(codec, group, verb::GROUP_TYPE)? & 0xFF != 1 {
+                    continue;
+                }
+                let (first, count) = self.children(codec, group)?;
+                for adc in first..first.saturating_add(count) {
+                    if widget::kind(self.parameter(codec, adc, verb::WIDGET_CAPS)?) != widget::INPUT {
+                        continue;
+                    }
+                    let mut path = InputPath { codec, group, adc, pin: 0, between: [(0, 0); 4], between_count: 0 };
+                    if self.find_pin(codec, adc, 0, &mut path)? {
+                        return Ok(path);
+                    }
+                }
+            }
+        }
+        Err(Failure::NoInput)
+    }
+
+    /// Depth-first from `node` (an ADC, then mixers and selectors)
+    /// towards a connected input pin, noting each step in `path`.
+    fn find_pin(&mut self, codec: u8, node: u8, depth: usize, path: &mut InputPath) -> Result<bool, Failure> {
+        if depth == 4 {
+            return Ok(false);
+        }
+        let (list, count) = self.connections(codec, node)?;
+        for (index, &next) in list[..count].iter().enumerate() {
+            let kind = widget::kind(self.parameter(codec, next, verb::WIDGET_CAPS)?);
+            path.between[depth] = (node, index as u8);
+            path.between_count = depth + 1;
+            if kind == widget::PIN {
+                // Input-capable (pin caps bit 5), and something is
+                // connected (port connectivity 01 is "nothing").
+                let input = self.parameter(codec, next, verb::PIN_CAPS)? & (1 << 5) != 0;
+                let config = self.command(verb::command(codec, next, verb::GET_CONFIG_DEFAULT, 0))?;
+                if input && config >> 30 != 1 {
+                    path.pin = next;
+                    return Ok(true);
+                }
+                continue;
+            }
+            if (kind == widget::MIXER || kind == widget::SELECTOR) && self.find_pin(codec, next, depth + 1, path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Sets the way in up to record stream `tag` in `format`: powered,
+    /// the ADC told the tag and the format, each node choosing the
+    /// connection towards the pin, the amplifiers unmuted at 0 dB, the
+    /// pin's input on.
+    pub fn open_input(&mut self, path: &InputPath, tag: u8, format: u16) -> Result<(), Failure> {
+        let c = path.codec;
+        self.command(verb::command(c, path.group, verb::SET_POWER, 0))?;
+        for &(node, index) in &path.between[..path.between_count] {
+            self.command(verb::command(c, node, verb::SET_POWER, 0))?;
+            self.command(verb::command(c, node, verb::SET_CONNECTION, index))?;
+            self.unmute(c, node, index)?;
+        }
+        self.command(verb::command(c, path.adc, verb::SET_STREAM, tag << 4))?;
+        self.command(verb::command16(c, path.adc, verb::SET_FORMAT, format))?;
+        self.command(verb::command(c, path.pin, verb::SET_POWER, 0))?;
+        self.unmute(c, path.pin, 0)?;
+        self.command(verb::command(c, path.pin, verb::SET_PIN_CONTROL, verb::PIN_IN as u8))?;
+        Ok(())
+    }
+
     /// Sets the path up to play stream `tag` in `format`: everything
     /// powered (D0), the DAC told the tag and the format, each node on
     /// the way choosing the connection that leads to the DAC, every
@@ -433,11 +535,29 @@ impl<B: Bus> Controller<B> {
         Ok(reg::STREAMS + reg::STREAM_SIZE * self.inputs)
     }
 
+    /// The first input stream's registers: the first of all (K48).
+    fn input_stream(&self) -> Result<usize, Failure> {
+        if self.inputs == 0 {
+            return Err(Failure::NoInput);
+        }
+        Ok(reg::STREAMS)
+    }
+
     /// Sets the first output stream up: reset, then `tag`, the BDL at
     /// `bdl` with `entries` buffers making `length` bytes, the format.
     /// Not yet running.
     pub fn stream_setup(&mut self, tag: u8, bdl: u64, entries: u16, length: u32, format: u16) -> Result<(), Failure> {
         let sd = self.stream()?;
+        self.setup_at(sd, tag, bdl, entries, length, format)
+    }
+
+    /// `stream_setup` for the first input stream.
+    pub fn input_setup(&mut self, tag: u8, bdl: u64, entries: u16, length: u32, format: u16) -> Result<(), Failure> {
+        let sd = self.input_stream()?;
+        self.setup_at(sd, tag, bdl, entries, length, format)
+    }
+
+    fn setup_at(&mut self, sd: usize, tag: u8, bdl: u64, entries: u16, length: u32, format: u16) -> Result<(), Failure> {
         self.bus.write32(sd + reg::sd::CTL, reg::sd::CTL_RESET);
         if !self.wait(RESET_WAIT, |bus| bus.read32(sd + reg::sd::CTL) & reg::sd::CTL_RESET != 0) {
             return Err(Failure::Reset);
@@ -459,6 +579,16 @@ impl<B: Bus> Controller<B> {
     /// The stream running (true) or stopped.
     pub fn stream_run(&mut self, run: bool) -> Result<(), Failure> {
         let sd = self.stream()?;
+        self.run_at(sd, run)
+    }
+
+    /// The input stream running (true) or stopped.
+    pub fn input_run(&mut self, run: bool) -> Result<(), Failure> {
+        let sd = self.input_stream()?;
+        self.run_at(sd, run)
+    }
+
+    fn run_at(&mut self, sd: usize, run: bool) -> Result<(), Failure> {
         let ctl = self.bus.read32(sd + reg::sd::CTL) & 0x00FF_FFFF;
         fence(Ordering::SeqCst); // the buffers are in memory first
         self.bus.write32(sd + reg::sd::CTL, if run { ctl | reg::sd::CTL_RUN } else { ctl & !reg::sd::CTL_RUN });
@@ -468,6 +598,12 @@ impl<B: Bus> Controller<B> {
     /// Where the controller is in the ring, in bytes.
     pub fn position(&mut self) -> Result<u32, Failure> {
         let sd = self.stream()?;
+        Ok(self.bus.read32(sd + reg::sd::LPIB))
+    }
+
+    /// Where the controller is in the input ring, in bytes.
+    pub fn input_position(&mut self) -> Result<u32, Failure> {
+        let sd = self.input_stream()?;
         Ok(self.bus.read32(sd + reg::sd::LPIB))
     }
 
@@ -551,6 +687,22 @@ impl Dma {
         Dma { base, physical, size }
     }
 
+    /// The first `pages` pages, and the rest: two parts that are each
+    /// their own (the driver's output and input rings, K48).
+    pub fn split(self, pages: usize) -> (Dma, Dma) {
+        let at = (pages * PAGE).min(self.size);
+        // SAFETY: two parts of memory that was this Dma's alone, apart.
+        let rest = unsafe { Dma::new(self.base.add(at), self.physical + at as u64, self.size - at) };
+        (Dma { base: self.base, physical: self.physical, size: at }, rest)
+    }
+
+    fn read_bytes(&self, offset: usize, bytes: &mut [u8]) {
+        assert!(offset + bytes.len() <= self.size);
+        // SAFETY: inside the memory, which is ours; the controller writes
+        // it, and only ahead of where it is read (`Recorder::take`).
+        unsafe { core::ptr::copy_nonoverlapping(self.base.add(offset), bytes.as_mut_ptr(), bytes.len()) };
+    }
+
     fn write_words(&mut self, offset: usize, words: &[u32]) {
         assert!(offset + 4 * words.len() <= self.size);
         for (n, &word) in words.iter().enumerate() {
@@ -594,6 +746,8 @@ pub struct Player<B: Bus> {
     per_tick: u32,
     /// Asked to start whatever is fed so far (`begin`).
     begun: bool,
+    /// The way in, if the card has one (K48).
+    pub recorder: Option<Recorder>,
 }
 
 /// How many ticks of sound the ring holds before the stream starts on
@@ -628,9 +782,24 @@ impl<B: Bus> Player<B> {
     /// The controller started, a way out found, the BDL written: as many
     /// buffers of a page as the memory holds after it (at least 2, at
     /// most 32).
-    pub fn new(bus: B, mut dma: Dma) -> Result<Player<B>, Failure> {
+    pub fn new(bus: B, dma: Dma) -> Result<Player<B>, Failure> {
+        Player::with_input(bus, dma, None)
+    }
+
+    /// `new`, and a way in (K48) if the codecs have one and `input`
+    /// memory is given: its own BDL and ring, for `record`.
+    pub fn with_input(bus: B, mut dma: Dma, input: Option<Dma>) -> Result<Player<B>, Failure> {
         let mut controller = Controller::start(bus)?;
         let path = controller.find_output()?;
+        // No way in is not an error: a card may only play.
+        let recorder = match input {
+            Some(memory) => match controller.find_input() {
+                Ok(way) => Recorder::new(way, memory).ok(),
+                Err(Failure::NoInput) => None,
+                Err(other) => return Err(other),
+            },
+            None => None,
+        };
         let buffers = ((dma.size - RING) / PAGE).min(32);
         if buffers < 2 {
             return Err(Failure::NoStream);
@@ -639,7 +808,17 @@ impl<B: Bus> Player<B> {
             let entry = bdl_entry(dma.physical + (RING + n * PAGE) as u64, PAGE as u32);
             dma.write_words(16 * n, &entry);
         }
-        Ok(Player { controller, path, dma, ring: Ring::new((buffers * PAGE) as u32), fed: 0, running: false, per_tick: 1764, begun: false })
+        Ok(Player {
+            controller,
+            path,
+            dma,
+            ring: Ring::new((buffers * PAGE) as u32),
+            fed: 0,
+            running: false,
+            per_tick: 1764,
+            begun: false,
+            recorder,
+        })
     }
 
     /// Ready to play `format`: the ring silent, the stream set up and
@@ -736,5 +915,145 @@ impl<B: Bus> Player<B> {
             self.running = false;
         }
         Ok(())
+    }
+
+    /// Recording in `format` from now (K48): the input ring emptied, the
+    /// way in opened, the input stream running. What was recorded and
+    /// not taken before is dropped.
+    pub fn record(&mut self, format: u16) -> Result<(), Failure> {
+        self.record_stop()?;
+        let recorder = self.recorder.as_mut().ok_or(Failure::NoInput)?;
+        let size = recorder.ring.size;
+        recorder.ring = Ring::new(size);
+        recorder.taken = 0;
+        recorder.lost = 0;
+        recorder.per_second = bytes_per_second(format).unwrap_or(176_400);
+        let (path, physical, buffers) = (recorder.path.clone(), recorder.dma.physical, (size as usize / PAGE) as u16);
+        self.controller.open_input(&path, INPUT_TAG, format)?;
+        self.controller.input_setup(INPUT_TAG, physical, buffers, size, format)?;
+        self.controller.input_run(true)?;
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.running = true;
+        }
+        Ok(())
+    }
+
+    /// Reads where the input stream is: what it has written since the
+    /// last look. Once a tick while recording - a ring is a third of a
+    /// second or more, so nothing is missed between looks.
+    pub fn record_poll(&mut self) -> Result<(), Failure> {
+        let Some(recorder) = self.recorder.as_mut().filter(|r| r.running) else { return Ok(()) };
+        let position = self.controller.input_position()?;
+        recorder.ring.advance(position);
+        recorder.keep_up();
+        Ok(())
+    }
+
+    /// What has been recorded and not yet taken, as much as fits in
+    /// `out` (whole 4-byte frames' worth of a stereo stream: a multiple
+    /// of 4); how much.
+    pub fn take(&mut self, out: &mut [u8]) -> Result<usize, Failure> {
+        self.record_poll()?;
+        let recorder = self.recorder.as_mut().ok_or(Failure::NoInput)?;
+        Ok(recorder.take(out))
+    }
+
+    /// Whether the input stream runs.
+    pub fn recording(&self) -> bool {
+        self.recorder.as_ref().is_some_and(|r| r.running)
+    }
+
+    /// The input stream stopped; what it recorded and how much was
+    /// lost (written over before it was taken).
+    pub fn record_stop(&mut self) -> Result<(u64, u64), Failure> {
+        let Some(recorder) = self.recorder.as_mut() else { return Ok((0, 0)) };
+        if !recorder.running {
+            return Ok((recorder.ring.played, recorder.lost));
+        }
+        recorder.running = false;
+        self.controller.input_run(false)?;
+        let recorder = self.recorder.as_ref().expect("checked above");
+        Ok((recorder.ring.played, recorder.lost))
+    }
+}
+
+/// The stream tag of the input stream: its own, apart from the output's.
+pub const INPUT_TAG: u8 = 2;
+
+/// The way in (K48): its path, its DMA memory (the BDL in the first
+/// page, the ring after it) and what of the ring is taken. `ring.played`
+/// counts what the controller has *written* - the same count, the other
+/// way round.
+pub struct Recorder {
+    pub path: InputPath,
+    dma: Dma,
+    ring: Ring,
+    /// Bytes taken since the start.
+    taken: u64,
+    /// Bytes written over before they were taken.
+    lost: u64,
+    per_second: u32,
+    running: bool,
+}
+
+impl Recorder {
+    fn new(path: InputPath, mut dma: Dma) -> Result<Recorder, Failure> {
+        let buffers = (dma.size.saturating_sub(RING) / PAGE).min(32);
+        if buffers < 2 {
+            return Err(Failure::NoInput);
+        }
+        for n in 0..buffers {
+            let entry = bdl_entry(dma.physical + (RING + n * PAGE) as u64, PAGE as u32);
+            dma.write_words(16 * n, &entry);
+        }
+        Ok(Recorder { path, dma, ring: Ring::new((buffers * PAGE) as u32), taken: 0, lost: 0, per_second: 176_400, running: false })
+    }
+
+    /// The ring's size in bytes.
+    pub fn size(&self) -> u32 {
+        self.ring.size
+    }
+
+    /// Bytes written since the start.
+    pub fn recorded(&self) -> u64 {
+        self.ring.played
+    }
+
+    /// Bytes recorded and not yet taken.
+    pub fn waiting(&self) -> u64 {
+        self.ring.played - self.taken
+    }
+
+    /// If the controller is about to write over what was not taken (more
+    /// than the ring less an eighth waits: the buffer it writes next),
+    /// the oldest is given up - counted as lost - down to half the ring,
+    /// in whole 4-byte frames, so that what is taken stays in order.
+    fn keep_up(&mut self) {
+        let waiting = self.waiting();
+        let most = u64::from(self.ring.size - self.ring.size / 8);
+        if waiting > most {
+            let drop = (waiting - u64::from(self.ring.size / 2)) / 4 * 4;
+            self.taken += drop;
+            self.lost += drop;
+        }
+    }
+
+    fn take(&mut self, out: &mut [u8]) -> usize {
+        self.keep_up();
+        let n = (self.waiting() as usize).min(out.len()) / 4 * 4;
+        let mut done = 0;
+        while done < n {
+            let at = (self.taken % u64::from(self.ring.size)) as usize;
+            let piece = (n - done).min(self.ring.size as usize - at);
+            self.dma.read_bytes(RING + at, &mut out[done..done + piece]);
+            self.taken += piece as u64;
+            done += piece;
+        }
+        n
+    }
+
+    /// The stream's bytes a second.
+    pub fn per_second(&self) -> u32 {
+        self.per_second
     }
 }
