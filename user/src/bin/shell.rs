@@ -151,6 +151,9 @@ const NET_PROGRAMS: &[&str] = &["ping", "netinfo", "udpsend", "tcpsend", "cnet",
 /// "net"): ports below 1024 - the echo services' port 7 - and the
 /// packet filter.
 const NET_ADMIN_PROGRAMS: &[&str] = &["udpecho", "tcpecho", "netfilter", "timesync"];
+/// And this lists, stops and starts the services init supervises (K144):
+/// "init.services".
+const SERVICE_PROGRAMS: &[&str] = &["service"];
 /// And these are given both: the network (as "net.admin", K56: port
 /// 80), and the files to read only - a web server, which gives files
 /// out and must never change one.
@@ -1822,6 +1825,7 @@ impl Shell {
             Grant::Usual if on_disk(CARD_PROGRAMS) => &[("nic", "nic")],
             Grant::Usual if on_disk(NET_PROGRAMS) => &[("net", "net")],
             Grant::Usual if on_disk(NET_ADMIN_PROGRAMS) => &[("net", "net.admin")],
+            Grant::Usual if on_disk(SERVICE_PROGRAMS) => &[("init.services", "init.services")],
             Grant::Usual if on_disk(WEB_PROGRAMS) => &[("net", "net.admin"), ("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual if on_disk(WINDOW_PROGRAMS) => &[("windows", "windows")],
             Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],

@@ -301,6 +301,8 @@ struct Service {
     given_up: bool,
     /// Not on this machine: its file's `when` lines do not hold.
     absent: bool,
+    /// Stopped when asked (K144): not restarted until asked again.
+    stopped: bool,
     /// For a service that answers requests: is it still answering?
     watch: Option<Watch>,
     /// What is done before it is stopped at shutdown (K149), and on
@@ -757,6 +759,9 @@ fn main() -> i64 {
     let has_terminal = framebuffer.is_some() && !serial_terminal;
     let screen = if has_terminal { term_text_tx } else { display_tx };
     let Ok((requests, shell_requests)) = taaj::channel_create() else { return 2 };
+    // "init.services" (K144): the services listed, stopped and started -
+    // a channel apart, which the shell gives the `service` program only.
+    let Ok((services_in, services_out)) = taaj::channel_create() else { return 2 };
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
     // keep the channel they have.
@@ -829,7 +834,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 71] = [
+    let named: [(&str, Handle); 72] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -840,8 +845,9 @@ fn main() -> i64 {
         ("display.tx", display_tx),
         // Text to the screen: the terminal's (K44), or the display's.
         ("screen", screen),
-        // Requests to init.
+        // Requests to init, and about its services (K144).
         ("shell.requests", shell_requests),
+        ("services.out", services_out),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system),
         ("files.in", files_in),
@@ -1020,6 +1026,7 @@ fn main() -> i64 {
             restart_count: 0,
             given_up: !present || wrong.is_some(),
             absent: !present,
+            stopped: false,
             watch,
             finish,
         });
@@ -1250,8 +1257,8 @@ fn main() -> i64 {
 
     loop {
         // Watch every service still running, and the request channel.
-        let mut watched = [0u64; 32];
-        let mut which = [0usize; 32];
+        let mut watched = [0u64; 48];
+        let mut which = [0usize; 48];
         let mut count = 0;
         for (n, service) in services.iter().enumerate() {
             if !service.given_up {
@@ -1289,6 +1296,10 @@ fn main() -> i64 {
         count += 1;
         watched[count] = power_ask;
         let power_index = count;
+        // And "init.services" (K144).
+        count += 1;
+        watched[count] = services_in;
+        let services_index = count;
 
         let index = match taaj::object_wait_until(&watched[..=count], wake) {
             Ok(Some(index)) => index,
@@ -1304,6 +1315,10 @@ fn main() -> i64 {
             if let Some(action) = serve_request(launcher, requests, power_ready) {
                 shut_down(&mut services, action, power_ask);
             }
+            continue;
+        }
+        if index == services_index {
+            serve_services(&mut services, services_in, &launch);
             continue;
         }
         if index == power_index {
@@ -1601,6 +1616,139 @@ fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Optio
 /// stop slips a request in after that, TaajFS's commits are whole or
 /// not at all. Then the disk driver, with nothing left to do; then the
 /// rest. `power` last: it is the one that does the switching.
+/// What a service is, in a word (K144): running; stopped, when asked;
+/// given-up, after too many ends (or a file init could not follow);
+/// absent, not on this machine.
+fn state(service: &Service) -> &'static str {
+    match service {
+        Service { absent: true, .. } => "absent",
+        Service { stopped: true, .. } => "stopped",
+        Service { given_up: true, .. } => "given-up",
+        _ => "running",
+    }
+}
+
+/// A line about `service`: its name, state, program, and restarts.
+fn describe(service: &Service, out: &mut alloc::string::String) {
+    let _ = write!(out, "{} {}", service.name, state(service));
+    if service.program != service.name {
+        let _ = write!(out, " (the {} program)", service.program);
+    }
+    match service.restart_count {
+        0 => {}
+        1 => out.push_str(", restarted once"),
+        count => {
+            let _ = write!(out, ", restarted {count} times");
+        }
+    }
+    if service.watch.is_some() && !service.given_up {
+        out.push_str(", watched");
+    }
+    out.push('\n');
+}
+
+/// Stops a running service: ended, its handle closed. Whether it ended
+/// within 2 s.
+fn stop_service(service: &mut Service) -> bool {
+    let _ = taaj::kill(service.process);
+    let ended = matches!(taaj::object_wait_until(&[service.process], taaj::ticks() + 200), Ok(Some(_)));
+    let _ = taaj::close(service.process);
+    service.given_up = true;
+    ended
+}
+
+/// Answers one request on "init.services" (K144, abi::init::services):
+/// the services listed, one's state, or one stopped, started or
+/// restarted. The registry and the shell cannot be stopped - everything
+/// else asks the one and runs under the other - nor what stays to the
+/// end (power).
+fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>) {
+    use abi::init::services::{LIST, NO_SUCH, OK, REFUSED, RESTART, START, STATUS, STOP};
+    // Room for any message and any handles: one that did not fit would
+    // stay at the head of the queue for ever.
+    let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return };
+    for &extra in handles.iter().take(count).skip(1) {
+        let _ = taaj::close(extra);
+    }
+    let Some(&answer) = handles[..count].first() else { return };
+    let mut text = alloc::string::String::new();
+    let name = core::str::from_utf8(message.get(1..n).unwrap_or(&[])).unwrap_or("");
+    let found = services.iter().position(|service| service.name == name || service.file.name == name);
+    let status = match (message.first().copied().filter(|_| n >= 1), found) {
+        (Some(LIST), _) if n == 1 => {
+            for service in services.iter() {
+                describe(service, &mut text);
+            }
+            OK
+        }
+        (Some(STATUS | STOP | START | RESTART), None) => {
+            let _ = write!(text, "no service is called {name}");
+            NO_SUCH
+        }
+        (Some(STATUS), Some(at)) => {
+            describe(&services[at], &mut text);
+            OK
+        }
+        (Some(op @ (STOP | START | RESTART)), Some(at)) => {
+            let service = &mut services[at];
+            let running = state(service) == "running";
+            if op != START && (matches!(service.file.name, "registry" | "shell") || service.file.stays) {
+                let _ = write!(text, "{} cannot be stopped: the system runs on it", service.name);
+                REFUSED
+            } else if service.absent && op != STOP {
+                let _ = write!(text, "{} is not on this machine", service.name);
+                REFUSED
+            } else if op == STOP && !running {
+                let _ = write!(text, "{} is not running", service.name);
+                REFUSED
+            } else if op == START && running {
+                let _ = write!(text, "{} is already running", service.name);
+                REFUSED
+            } else {
+                if running {
+                    let ended = stop_service(service);
+                    service.stopped = true;
+                    println!("[init] stopped {}, when asked{}", service.name, if ended { "" } else { " (it did not end within 2 s)" });
+                }
+                if op == STOP {
+                    let _ = write!(text, "{} stopped", service.name);
+                    OK
+                } else {
+                    match launch(service) {
+                        Ok(process) => {
+                            service.process = process;
+                            service.given_up = false;
+                            service.stopped = false;
+                            service.restart_count = 0;
+                            if let Some(watch) = service.watch.as_mut() {
+                                watch.restarted(taaj::ticks());
+                            }
+                            println!("[init] started {}, when asked", service.name);
+                            let _ = write!(text, "{} started", service.name);
+                            OK
+                        }
+                        Err(error) => {
+                            let _ = write!(text, "{} could not be started: {error:?}", service.name);
+                            REFUSED
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            text.push_str("not a request init.services knows");
+            REFUSED
+        }
+    };
+    let mut reply = alloc::vec::Vec::with_capacity(1 + text.len());
+    reply.push(status);
+    reply.extend_from_slice(&text.as_bytes()[..text.len().min(abi::MESSAGE_MAX as usize - 1)]);
+    let _ = taaj::send(answer, &reply, &[]);
+    let _ = taaj::close(answer);
+}
+
 /// Switches off or resets (K149): every service stopped in the reverse
 /// of the order it started in - so each is stopped before what it
 /// depends on: the shell before the files, the file service before the
