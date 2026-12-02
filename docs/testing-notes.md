@@ -6903,3 +6903,18 @@ Start: `make run64`.
 | `netinfo` | `pieces` and `filtered` lines |
 
 Automated: `make ip64-test`, `make tcp64-test`, `make test64`.
+
+---
+
+## 281 · The card's own work, and the time from the network
+
+[The entry](journal/281-net-4.md)
+
+Start: `make run64 RUN_NIC=e1000e` (an Intel card: QEMU's virtio card offers no offloads over its own network).
+
+| Type | You should see |
+|---|---|
+| (nothing; in the log, with an Intel card) | `[net] the card finishes checksums, checks them, cuts segments` |
+| `timesync 10.0.2.2:PORT` (a time server on the host) | `timesync: the clock is now ...` and the kernel's `[clock] set to ...` line |
+
+Automated: `make e1000-64-test`, `make tcp64-test`, `make netbench64-test`, `make test64`.
