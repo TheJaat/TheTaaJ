@@ -364,10 +364,12 @@ fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Hand
     }
 }
 
-/// Starts a driver for the second disk (K12): the same program as the
-/// system disk's kind would have, with its own device, DMA memory and
-/// request channel. Its description is sent first, as for the system's.
-fn start_target(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+/// Starts a driver for a disk besides the system's (K12; several since
+/// K76): the same program as the system disk's kind would have, with its
+/// own device, DMA memory and request channel. Its description is sent
+/// first, as for the system's. `number` is its place among them: 0 is
+/// "install.disk", 1 "install.disk.2", ... (`devices::target_name`).
+fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
     let (Ok((info_tx, info_rx)), Ok((look_in, look_out))) = (taaj::channel_create(), taaj::channel_create()) else { return };
     let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
     let grants = [
@@ -377,10 +379,17 @@ fn start_target(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Hand
         Grant { handle: requests, rights: RECEIVE },
         Grant { handle: look_in, rights: RECEIVE },
     ];
+    let what = ["the second disk", "the third disk", "the fourth disk"][number.min(2)];
     if start(launcher, name, &grants.iter().collect::<alloc::vec::Vec<_>>(), 0).is_err() {
-        println!("[init] the second disk's driver ({name}) would not start");
+        println!("[init] {what}'s driver ({name}) would not start");
     } else {
-        println!("[init] the second disk ({name}, {:02x}:{:02x}.{}): for the installer, as \"install.disk\"", info.bus, info.device, info.function);
+        println!(
+            "[init] {what} ({name}, {:02x}:{:02x}.{}): for the installer, as \"{}\"",
+            info.bus,
+            info.device,
+            info.function,
+            devices::target_name(number)
+        );
     }
     // The driver has its copies. `look_out` stays open, so that the
     // driver's read-only channel is not closed under it.
@@ -481,7 +490,8 @@ fn main() -> i64 {
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // A second disk (K12): its driver's name, its description and
     // handles. Its driver is started once, for the installer.
-    let mut target_disk: Option<(&str, PciDeviceInfo, [Handle; 3])> = None;
+    // The disks besides the system's, in the order found (K12, K76).
+    let mut target_disks: [Option<(&str, PciDeviceInfo, [Handle; 3])>; devices::TARGETS] = [None; devices::TARGETS];
     // An HD Audio controller (K47): the first one.
     let mut audio_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // Keyboards, mice, tablets - virtio ones: each with its handles,
@@ -539,8 +549,8 @@ fn main() -> i64 {
                         let kept = [handles[0], dma, 0];
                         match (kind, number) {
                             (devices::Kind::Disk, 0) => disk = Some((Device::Pci(info), kept, 2)),
-                            // A second disk: the installer's (K12).
-                            (devices::Kind::Disk, _) => target_disk = Some((name, info, kept)),
+                            // Another disk: the installer's to choose (K12).
+                            (devices::Kind::Disk, n) => target_disks[n - 1] = Some((name, info, kept)),
                             (devices::Kind::Card, _) => card = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Usb, _) => usb_controller = Some((info, kept, 2)),
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
@@ -643,18 +653,24 @@ fn main() -> i64 {
             gpu_flushes = flushes;
         }
     }
-    // The second disk's driver (K12), started once and not watched: only
-    // the installer uses it, by the name "install.disk", and nothing on
-    // it is the system's. Its read-only channel is kept here, unused (a
-    // driver serves both). No second disk: the channel is closed, and the
+    // The other disks' drivers (K12; several since K76), each started
+    // once and not watched: only the installer uses them, by the names
+    // "install.disk", "install.disk.2", "install.disk.3", and nothing on
+    // them is the system's. Their read-only channels are kept in the
+    // driver, unused. A missing disk: its channel is closed, and the
     // installer is told at once.
-    let Ok((target_in, target_out)) = taaj::channel_create() else { return 2 };
-    match target_disk {
-        Some((name, info, [device, dma, _])) => start_target(launcher, name, &info, device, dma, target_in),
-        None => {
-            let _ = taaj::close(target_in);
+    let mut target_outs = [0; devices::TARGETS];
+    for (number, target) in target_disks.iter().enumerate() {
+        let Ok((target_in, target_out)) = taaj::channel_create() else { return 2 };
+        target_outs[number] = target_out;
+        match *target {
+            Some((name, info, [device, dma, _])) => start_target(launcher, number, name, &info, device, dma, target_in),
+            None => {
+                let _ = taaj::close(target_in);
+            }
         }
     }
+    let [target_out, target_out_2, target_out_3] = target_outs;
     // The sound card's driver (K47): started once, here, and not
     // watched - like the GPU's, a driver nothing else waits on. Its
     // requests come on `audio_in`; programs reach it by the name
@@ -879,6 +895,8 @@ fn main() -> i64 {
         Grant { handle: net_admin_in, rights: RECEIVE },      // 68: net.admin's requests, for net (K56)
         Grant { handle: net_admin_out, rights: SEND },        // 69: net.admin's requests, to net
         Grant { handle: system, rights: WRITE },              // 70: the clock, for net (K156: network time)
+        Grant { handle: target_out_2, rights: SEND },         // 71: requests, to the third disk's driver (K76)
+        Grant { handle: target_out_3, rights: SEND },         // 72: requests, to the fourth disk's driver (K76)
     ];
     // Only the shell's screen and the files (the disk's, /tmp's, /dev's
     // and /proc's) can be copied and passed on.
@@ -924,7 +942,7 @@ fn main() -> i64 {
     // services: a name, and which grant it means - the handle, and the
     // rights a client's copy gets. (The shell's old startup handles,
     // now asked for by name; and the disk, for fs.)
-    let registered: [(&str, usize); 21] = [
+    let registered: [(&str, usize); 23] = [
         // The keys come from the drivers straight to the shell where the
         // terminal is a serial port; from the window server where it is
         // a window.
@@ -947,6 +965,8 @@ fn main() -> i64 {
         ("trace", 58),
         ("trace.symbols", 59),
         ("install.disk", 66),
+        ("install.disk.2", 71),
+        ("install.disk.3", 72),
         ("audio", 67),
         // The system disk once more, for `kernels` (K132): the EFI system
         // partition, beside fs's TaajFS. Only `kernels` is given it.
@@ -958,7 +978,7 @@ fn main() -> i64 {
     let namespaces: [(&str, Handle, &[&str]); 4] = [
         // (The shell has the network card itself only for the program
         // that tests its driver. Everything else uses "net".)
-        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "net.admin", "windows", "trace", "trace.symbols", "install.disk", "boot.disk", "audio"]),
+        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "net.admin", "windows", "trace", "trace.symbols", "install.disk", "install.disk.2", "install.disk.3", "boot.disk", "audio"]),
         ("fs", fs_names_rx, &["disk"]),
         ("net", net_names_rx, &["nic"]),
         ("kernels", kernels_names_rx, &["boot.disk"]),
