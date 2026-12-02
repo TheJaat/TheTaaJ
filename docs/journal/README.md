@@ -301,6 +301,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 291 | [K195 measured and closed; K191's several timers (MaK-WSL/sched, merged after its night test)](291-sched-2.md) | written | `fbe569c2` (TheKernel `9863fc3`) |
 | 292 | [K48's microphone and K47's audio service: recording, and several programs at once (MaK-WSL/sched, merged after its night test)](292-audio-2.md) | written | `1d0262e0` (TheKernel `393e649`) |
 | 293 | [K191's last part: `poll` and `select` wait to the nanosecond (MaK-WSL/sched, merged after its night test)](293-poll-ns.md) | written | `961d2092` (TheKernel `98f215f`) |
+| 294 | [K133 on AArch64: the boot menu, its command line through the device tree (MaK-WSL/sched, merged after its night test)](294-boot-menu-a64.md) | written | `9cdbf4e6` (TheKernel `2985373`) |
 
 ## How to run what the entries describe
 

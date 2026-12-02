@@ -1,6 +1,6 @@
 # K133 on AArch64: the boot menu, its command line through the device tree
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. A group of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged): MaK-WSL/boot's K133, its AArch64 part. Stacked on `sched-3`.*
+*Journal entry #294 · MaK-WSL/sched, 2026-12-02. A group of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged): MaK-WSL/boot's K133, its AArch64 part. Stacked on `sched-3`.*
 
 ## Why
 
