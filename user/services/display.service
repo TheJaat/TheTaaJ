@@ -1,0 +1,18 @@
+# The screen: the windows, the pointer, and the terminal's text.
+when framebuffer
+unless serial-terminal
+# The screen's memory, its messages, pings, the drivers' keys, the
+# windows to open, the link to the terminal (K115), and the window
+# manager's two channels.
+grant fb.memory read write
+grant display.rx receive
+grant display.ping.rx receive
+grant keys.in receive
+grant windows.in receive
+grant term.link.display send receive
+grant wm.reports.tx send
+grant wm.decisions.rx receive
+serves display screen send delegable
+serves windows windows.out send
+watch display.ping.tx ping 200
+priority interactive

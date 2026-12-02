@@ -43,10 +43,19 @@
 //! keys' channel to send on and the display's to read, there is no
 //! window server, and nothing else in the system knows the difference.
 //!
+//! Which services there are, and what each is given, is not in this
+//! file: each service is described in a file of its own,
+//! `user/services/NAME.service`, and `init.conf` says in which order
+//! they start (K143, the `servicefile` crate). The files are built into
+//! init - it runs before there is a file system to read them from - and
+//! read at boot. init keeps its handles by name, works out what holds
+//! on this machine (a screen, a disk, a network card...), and starts
+//! what the files say, with what they say.
+//!
 //! What a service works *on* - an interrupt line, ports, the
 //! framebuffer's memory, the channel its requests arrive on - init
-//! hands it at its start, in a fixed order: those are its own, and
-//! nobody else's. What a service *uses of another service* it asks the
+//! hands it at its start, in the order its file gives: those are its
+//! own, and nobody else's. What a service *uses of another service* it asks the
 //! registry for, by name. init tells the registry what answers to each
 //! name, and gives each client a channel to the registry on which only
 //! the names meant for that client exist (the `registry` crate): the
@@ -84,8 +93,9 @@
 //! service did.
 //!
 //! A service that keeps crashing is not restarted forever. More than
-//! MAX_RESTARTS within RESTART_WINDOW ticks and init gives up on it -
-//! restarting in a tight loop would only hide the bug and burn the CPU.
+//! its file's restarts (5 unless it says) in its time (30 s) and init
+//! gives up on it - restarting in a tight loop would only hide the bug
+//! and burn the CPU.
 
 #![no_std]
 #![no_main]
@@ -148,8 +158,32 @@ const DELEGABLE: u32 = DUPLICATE | TRANSFER;
 /// (`PowerInfo::handles`): all a message can.
 const POWER_HANDLES: usize = abi::MESSAGE_HANDLES_MAX as usize;
 
-const MAX_RESTARTS: usize = 5;
-const RESTART_WINDOW: u64 = 30 * 100; // 30 seconds of 100 Hz ticks
+/// Ticks in a second: restart windows are in seconds in the files.
+const TICKS_PER_SECOND: u64 = 100;
+
+// The service files, built in (user/build.rs): SERVICE_FILES, each
+// file's name and text, and INIT_CONF.
+include!(concat!(env!("OUT_DIR"), "/services.rs"));
+
+/// The handles a service may be given with DELEGABLE - to copy and pass
+/// on: the shell's screen and the files (the disk's, /tmp's, /dev's and
+/// /proc's). A file that asks for it on any other is refused.
+const DELEGABLE_HANDLES: &[&str] = &["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "dev.out", "proc.out"];
+
+/// The file service's ping: "what does this channel allow?"
+const FILES_PING: [u8; 10] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// The bytes of a watchdog's ping.
+fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
+    use servicefile::Ping;
+    match ping {
+        Ping::Ping => &[abi::PING],
+        Ping::BlockInfo => &[abi::block::INFO],
+        Ping::NicInfo => &[abi::nic::INFO],
+        Ping::NetInfo => &[abi::net::INFO],
+        Ping::FilesAccess => &FILES_PING,
+    }
+}
 /// How often a watched service is asked whether it is there, in ticks.
 const PING_EVERY: u64 = 100;
 /// And how soon a ping that could not be sent is tried again.
@@ -246,60 +280,54 @@ impl Watch {
     }
 }
 
-/// A startup handle a service gets: one of init's own, copied, and the
-/// rights the service's copy carries.
-struct Grant {
-    handle: Handle,
-    rights: u32,
-}
-
+/// A service, as its file describes it and as it runs.
 struct Service {
+    /// What init calls it: its file's name, or for `$disk` and `$card`
+    /// the program that drives the device (blk, ahci, nvme; nic, e1000).
     name: &'static str,
-    grants: &'static [usize], // indexes into the handle list below
+    /// The program it runs.
+    program: &'static str,
+    file: servicefile::Service<'static>,
+    /// Its startup handles: one of init's own, and the rights the
+    /// service's copy carries.
+    grants: alloc::vec::Vec<(Handle, u32)>,
+    /// Its channel to the registry, if it uses names: (its end, the
+    /// registry's).
+    names: Option<(Handle, Handle)>,
     process: Handle,
     /// Ticks of recent restarts, oldest first.
-    restarts: [u64; MAX_RESTARTS],
+    restarts: [u64; servicefile::RESTARTS_MAX],
     restart_count: usize,
     given_up: bool,
+    /// Not on this machine: its file's `when` lines do not hold.
+    absent: bool,
     /// For a service that answers requests: is it still answering?
     watch: Option<Watch>,
+    /// What is done before it is stopped at shutdown (K149), and on
+    /// which of init's handles.
+    finish: alloc::vec::Vec<(servicefile::Finish<'static>, Handle)>,
 }
 
-/// Starts `name` with a fresh duplicate of each grant. A duplicate is
-/// made with TRANSFER (needed to hand it over) and then handed over with
-/// only the rights in the grant - so the service cannot pass it on.
-/// The services on the way from a key to the screen: the keyboard
-/// drivers (PS/2, the serial line, USB and its HID devices), the display,
-/// the terminal (K115) and the shell. They run before busy programs, so that typing stays
-/// quick however many are running (MaK-WSL/sched's K20, journal entry
-/// 124). It is init's decision, not the kernel's: the kernel only keeps
-/// the priorities it is given. Everything else, and everything the shell
-/// and posix_spawn start, runs at the default.
-const INTERACTIVE: &[&str] = &["kbd", "serial", "usb", "hid", "display", "wm", "term", "shell"];
+/// The services on the way from a key to the screen (`priority
+/// interactive`: the keyboard drivers, the display, the terminal, the
+/// shell) run before busy programs, so that typing stays quick however
+/// many are running (MaK-WSL/sched's K20, journal entry 124). The
+/// watched services (`priority watched`: the file service, the disk and
+/// network drivers) a step below: at the default they waited behind
+/// every busy program, and a busy host stretched that past the
+/// watchdog's 2 s (K?-blk-stall, journal entry 250). It is init's
+/// decision, not the kernel's: the kernel only keeps the priorities it
+/// is given.
 const INTERACTIVE_PRIORITY: i64 = -5;
-
-/// The services init's watchdog asks "are you there?" and replaces when
-/// they do not answer in time: the file service and the disk and network
-/// drivers. They run before programs too, a step below the interactive
-/// ones. At the default they waited behind every busy program: 60
-/// threads starting at once (`aarch64-bigmem-test`) left blk a turn
-/// about once a second, emulated, and a busy host stretched that past
-/// the watchdog's 2 s - blk was replaced though nothing was wrong with
-/// it (K?-blk-stall, journal entry 250). What they do is short work for
-/// a client; a program that keeps one busy waits for it as before.
-const WATCHED: &[&str] = &["fs", "blk", "nvme", "ahci", "nic", "e1000", "net"];
 const WATCHED_PRIORITY: i64 = -3;
 
-/// Gives a service its priority, if it is one of INTERACTIVE or WATCHED.
-/// init may: its ceiling is the highest, and it started the service
-/// (KILL).
-fn prioritize(name: &str, process: Handle) {
-    let priority = if INTERACTIVE.contains(&name) {
-        INTERACTIVE_PRIORITY
-    } else if WATCHED.contains(&name) {
-        WATCHED_PRIORITY
-    } else {
-        return;
+/// Gives a service the priority its file asks for. init may: its
+/// ceiling is the highest, and it started the service (KILL).
+fn prioritize(name: &str, priority: servicefile::Priority, process: Handle) {
+    let priority = match priority {
+        servicefile::Priority::Interactive => INTERACTIVE_PRIORITY,
+        servicefile::Priority::Watched => WATCHED_PRIORITY,
+        servicefile::Priority::Default => return,
     };
     let level = abi::sched::level(priority);
     if let Err(error) = taaj::sched_set(abi::sched::PROCESS, process, abi::sched::PRIORITY, level) {
@@ -307,11 +335,14 @@ fn prioritize(name: &str, process: Handle) {
     }
 }
 
-fn start(launcher: Handle, name: &str, grants: &[&Grant], argument: u64) -> Result<Handle, Error> {
-    let mut copies = [(0u64, 0u32); 8];
-    for (n, grant) in grants.iter().enumerate() {
-        match taaj::duplicate(grant.handle, grant.rights | TRANSFER) {
-            Ok(copy) => copies[n] = (copy, grant.rights),
+/// Starts `name` with a fresh duplicate of each grant. A duplicate is
+/// made with TRANSFER (needed to hand it over) and then handed over with
+/// only the rights in the grant - so the service cannot pass it on.
+fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) -> Result<Handle, Error> {
+    let mut copies = [(0u64, 0u32); servicefile::GRANTS_MAX];
+    for (n, &(handle, rights)) in grants.iter().enumerate() {
+        match taaj::duplicate(handle, rights | TRANSFER) {
+            Ok(copy) => copies[n] = (copy, rights),
             Err(error) => {
                 for &(copy, _) in &copies[..n] {
                     let _ = taaj::close(copy);
@@ -336,9 +367,9 @@ fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
     let Ok((arguments_tx, arguments_rx)) = taaj::channel_create() else { return };
     let _ = taaj::send(arguments_tx, &[b'g', b'o', b'o', b'd', 0, slot, 0], &[]);
     let _ = taaj::close(arguments_tx);
-    let grants = [Grant { handle: arguments_rx, rights: RECEIVE }, Grant { handle: names, rights: SEND }];
+    let grants = [(arguments_rx, RECEIVE), (names, SEND)];
     let flags = abi::startup::ARGUMENTS | abi::startup::SERVICES;
-    if let Err(error) = start(launcher, "kernels", &grants.iter().collect::<alloc::vec::Vec<_>>(), flags) {
+    if let Err(error) = start(launcher, "kernels", &grants, flags) {
         println!("[init] could not start kernels to mark this kernel good: {error:?}");
     }
     let _ = taaj::close(arguments_rx);
@@ -350,12 +381,12 @@ fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Hand
     let Ok((info_tx, info_rx)) = taaj::channel_create() else { return };
     let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
     let grants = [
-        Grant { handle: device, rights: 0 },
-        Grant { handle: dma, rights: READ | WRITE },
-        Grant { handle: info_rx, rights: RECEIVE },
-        Grant { handle: requests, rights: RECEIVE },
+        (device, 0),
+        (dma, READ | WRITE),
+        (info_rx, RECEIVE),
+        (requests, RECEIVE),
     ];
-    if start(launcher, "audio", &grants.iter().collect::<alloc::vec::Vec<_>>(), 0).is_err() {
+    if start(launcher, "audio", &grants, 0).is_err() {
         println!("[init] the sound card's driver would not start");
     }
     // The driver has its copies; init's are not needed.
@@ -371,13 +402,13 @@ fn start_target(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Hand
     let (Ok((info_tx, info_rx)), Ok((look_in, look_out))) = (taaj::channel_create(), taaj::channel_create()) else { return };
     let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
     let grants = [
-        Grant { handle: device, rights: 0 },
-        Grant { handle: dma, rights: READ | WRITE },
-        Grant { handle: info_rx, rights: RECEIVE },
-        Grant { handle: requests, rights: RECEIVE },
-        Grant { handle: look_in, rights: RECEIVE },
+        (device, 0),
+        (dma, READ | WRITE),
+        (info_rx, RECEIVE),
+        (requests, RECEIVE),
+        (look_in, RECEIVE),
     ];
-    if start(launcher, name, &grants.iter().collect::<alloc::vec::Vec<_>>(), 0).is_err() {
+    if start(launcher, name, &grants, 0).is_err() {
         println!("[init] the second disk's driver ({name}) would not start");
     } else {
         println!("[init] the second disk ({name}, {:02x}:{:02x}.{}): for the installer, as \"install.disk\"", info.bus, info.device, info.function);
@@ -400,15 +431,15 @@ fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle
     let (flushes_tx, flushes_rx) = taaj::channel_create().ok()?;
     taaj::send(info_tx, &info.to_bytes(), &[]).ok()?;
     let grants = [
-        Grant { handle: device, rights: 0 },
+        (device, 0),
         // (DELEGABLE: the driver gives a copy of it to init, the screen,
         // which init copies again for the display.)
-        Grant { handle: dma, rights: READ | WRITE | DELEGABLE },
-        Grant { handle: info_rx, rights: RECEIVE },
-        Grant { handle: told_tx, rights: SEND },
-        Grant { handle: flushes_rx, rights: RECEIVE },
+        (dma, READ | WRITE | DELEGABLE),
+        (info_rx, RECEIVE),
+        (told_tx, SEND),
+        (flushes_rx, RECEIVE),
     ];
-    let started = start(launcher, "gpu", &grants.iter().collect::<alloc::vec::Vec<_>>(), 0);
+    let started = start(launcher, "gpu", &grants, 0);
     for handle in [info_tx, info_rx, told_tx, flushes_rx] {
         let _ = taaj::close(handle);
     }
@@ -672,9 +703,9 @@ fn main() -> i64 {
     // PC's PS/2 keyboard, or virtio input devices.
     let has_inputs = inputs.iter().any(Option::is_some);
     let serial_terminal = framebuffer.is_none() || !(PS2_KEYBOARD || has_inputs);
-    // Ports are enabled by whoever holds them, whatever the rights; a
-    // memory object must be mapped, to read and to write.
-    let input_rights = if PS2_KEYBOARD { 0 } else { READ | WRITE };
+    // (The input's rights are in kbd.service and serial.service: ports
+    // are enabled by whoever holds them, whatever the rights; a memory
+    // object must be mapped, to read and to write.)
     // The input devices' driver: their descriptions and handles, a
     // message each, before it starts; and its pings.
     let Ok((hid_devices_tx, hid_devices_rx)) = taaj::channel_create() else { return 2 };
@@ -774,7 +805,6 @@ fn main() -> i64 {
     // And "net.admin"'s (K56): the same service, which allows more on
     // this channel - ports below 1024, and the packet filter.
     let Ok((net_admin_in, net_admin_out)) = taaj::channel_create() else { return 2 };
-    let Ok((net_names_tx, net_names_rx)) = taaj::channel_create() else { return 2 };
     // power's: the only channel that can ask it anything - init's end
     // stays here, and nobody is given a copy - and its description.
     let Ok((power_asked, power_ask)) = taaj::channel_create() else { return 2 };
@@ -789,108 +819,103 @@ fn main() -> i64 {
         let _ = taaj::close(net_admin_in);
     }
     // The registry's: one channel for what init tells it, and one per
-    // client for what that client asks. init keeps both ends of each,
-    // as it does of every channel: a registry that is replaced takes
-    // over the same queues, and clients keep the channel they have.
+    // client for what that client asks (each service that `uses` names
+    // gets one, below). init keeps both ends of each, as it does of
+    // every channel: a registry that is replaced takes over the same
+    // queues, and clients keep the channel they have.
     let Ok((admin_tx, admin_rx)) = taaj::channel_create() else { return 2 };
-    let Ok((shell_names_tx, shell_names_rx)) = taaj::channel_create() else { return 2 };
     // kernels' (K132), when init starts it to mark this kernel good.
     let Ok((kernels_names_tx, kernels_names_rx)) = taaj::channel_create() else { return 2 };
-    let Ok((fs_names_tx, fs_names_rx)) = taaj::channel_create() else { return 2 };
 
-    // Everything a service may be given, and the rights it gets.
-    let grants = [
-        Grant { handle: interrupt, rights: RECEIVE },    // 0
-        Grant { handle: input_first, rights: input_rights },  // 1
-        Grant { handle: input_second, rights: input_rights }, // 2
-        Grant { handle: keys_out, rights: SEND },        // 3
-        Grant { handle: keys_in, rights: RECEIVE },      // 4
-        Grant { handle: fb_memory, rights: READ | WRITE },    // 5
-        Grant { handle: display_rx, rights: RECEIVE },   // 6
-        Grant { handle: screen, rights: SEND | DELEGABLE },     // 7: text to the screen (the terminal's, K44)
-        Grant { handle: shell_requests, rights: SEND | RECEIVE }, // 8: requests to init
-        Grant { handle: system, rights: 0 },             // 9: looking, not touching
-        Grant { handle: files_in, rights: RECEIVE },     // 10: requests, for fs
-        Grant { handle: files_out, rights: SEND | DELEGABLE }, // 11: requests, to fs
-        // 12: the disk's device handle: its driver asks it for the
-        // registers and the interrupt (K75)
-        Grant { handle: disk_device, rights: 0 },
-        Grant { handle: disk_dma, rights: READ | WRITE }, // 13: its DMA memory
-        Grant { handle: disk_info_rx, rights: RECEIVE },  // 14: its description
-        Grant { handle: disk_in, rights: RECEIVE },       // 15: requests, for blk
-        Grant { handle: disk_out, rights: SEND },         // 16: requests, to blk
-        // 17: the display's end of its link to the terminal (K115); not
-        // used from K75 (the interrupt: asked for) until then
-        Grant { handle: term_link_display, rights: SEND | RECEIVE },
-        Grant { handle: disk_look_in, rights: RECEIVE },  // 18: read-only requests, for blk
-        Grant { handle: disk_look_out, rights: SEND },    // 19: read-only requests, to blk
-        Grant { handle: files_look_in, rights: RECEIVE }, // 20: read-only requests, for fs
-        Grant { handle: files_look_out, rights: SEND | DELEGABLE }, // 21: read-only requests, to fs
-        Grant { handle: display_ping_rx, rights: RECEIVE }, // 22: pings, for display
-        Grant { handle: kbd_ping_rx, rights: RECEIVE },     // 23: pings, for kbd
-        Grant { handle: screen_text, rights: READ | WRITE }, // 24: the screen's text, kept
-        Grant { handle: admin_rx, rights: RECEIVE },          // 25: registrations, for registry
-        Grant { handle: shell_names_tx, rights: SEND },       // 26: lookups, from the shell
-        Grant { handle: fs_names_tx, rights: SEND },          // 27: lookups, from fs
-        // 28: the network card's device handle (K75)
-        Grant { handle: card_device, rights: 0 },
-        Grant { handle: card_dma, rights: READ | WRITE },     // 29: its DMA memory
-        Grant { handle: card_info_rx, rights: RECEIVE },      // 30: its description
-        Grant { handle: card_in, rights: RECEIVE },           // 31: requests, for nic or e1000
-        Grant { handle: card_out, rights: SEND },             // 32: requests, to nic or e1000
-        // 33: the terminal's end of its link to the display (K115); not
-        // used from K75 until then
-        Grant { handle: term_link_term, rights: SEND | RECEIVE },
-        Grant { handle: net_in, rights: RECEIVE },            // 34: requests, for net
-        Grant { handle: net_out, rights: SEND },              // 35: requests, to net
-        Grant { handle: net_names_tx, rights: SEND },         // 36: lookups, from net
-        Grant { handle: display_tx, rights: SEND },           // 37: pointer reports, to the display
-        Grant { handle: hid_devices_rx, rights: RECEIVE },    // 38: input devices, for hid
-        Grant { handle: hid_ping_rx, rights: RECEIVE },       // 39: pings, for hid
-        Grant { handle: shell_keys_in, rights: RECEIVE },     // 40: keys, for the shell (from display)
-        Grant { handle: shell_keys_out, rights: SEND },       // 41: keys, from display to the shell
-        Grant { handle: windows_in, rights: RECEIVE },        // 42: windows to open, for display
-        Grant { handle: windows_out, rights: SEND },          // 43: windows to open, from programs
-        Grant { handle: power_asked, rights: RECEIVE | SEND }, // 44: requests, for power (and its answers)
-        Grant { handle: power_info_rx, rights: RECEIVE },     // 45: how to switch off, for power
-        Grant { handle: usb_device, rights: 0 },              // 46: the USB controller's device handle (K75)
-        Grant { handle: usb_dma, rights: READ | WRITE },      // 47: its DMA memory
-        Grant { handle: usb_info_rx, rights: RECEIVE },       // 48: its description, for usb
-        Grant { handle: usb_ping_rx, rights: RECEIVE },       // 49: pings, for usb
-        // 50: the terminal's text, for it (K44); not used from K75 until then
-        Grant { handle: term_text_rx, rights: RECEIVE },
-        Grant { handle: tmp_in, rights: RECEIVE },            // 51: requests, for tmp
-        Grant { handle: tmp_out, rights: SEND | DELEGABLE },  // 52: requests, to tmp
-        Grant { handle: tmp_look_in, rights: RECEIVE },       // 53: read-only requests, for tmp
-        Grant { handle: tmp_look_out, rights: SEND | DELEGABLE }, // 54: read-only requests, to tmp
-        Grant { handle: dev_in, rights: RECEIVE },            // 55: requests, for dev
-        Grant { handle: dev_out, rights: SEND | DELEGABLE },  // 56: requests, to dev
-        Grant { handle: log_memory, rights: READ },           // 57: the kernel's log ring, for logd (K136)
-        Grant { handle: trace_memory, rights: READ | WRITE }, // 58: tracing's rings (K139), by name
-        Grant { handle: trace_symbols, rights: READ },        // 59: the kernel's symbols (K140), by name
-        Grant { handle: proc_in, rights: RECEIVE },           // 60: requests, for proc
-        Grant { handle: proc_out, rights: SEND | DELEGABLE }, // 61: requests, to proc
-        Grant { handle: wm_reports_tx, rights: SEND },        // 62: reports, from the display to the window manager
-        Grant { handle: wm_reports_rx, rights: RECEIVE },     // 63: reports, for the window manager
-        Grant { handle: wm_decisions_tx, rights: SEND },      // 64: decisions, from the window manager
-        Grant { handle: wm_decisions_rx, rights: RECEIVE },   // 65: decisions, for the display
-        Grant { handle: target_out, rights: SEND },           // 66: requests, to the second disk's driver (K12)
-        Grant { handle: audio_out, rights: SEND },            // 67: requests, to the sound card's driver (K47)
-        Grant { handle: net_admin_in, rights: RECEIVE },      // 68: net.admin's requests, for net (K56)
-        Grant { handle: net_admin_out, rights: SEND },        // 69: net.admin's requests, to net
-        Grant { handle: system, rights: WRITE },              // 70: the clock, for net (K156: network time)
+    // Every handle a service may be given, by the name the service files
+    // use (K143). The rights a service's copy carries are in its file.
+    let named: [(&str, Handle); 71] = [
+        ("interrupt", interrupt),
+        ("input.first", input_first),
+        ("input.second", input_second),
+        ("keys.out", keys_out),
+        ("keys.in", keys_in),
+        ("fb.memory", fb_memory),
+        ("display.rx", display_rx),
+        ("display.tx", display_tx),
+        // Text to the screen: the terminal's (K44), or the display's.
+        ("screen", screen),
+        // Requests to init.
+        ("shell.requests", shell_requests),
+        // Looking at memory and processes; with WRITE, setting the clock.
+        ("system", system),
+        ("files.in", files_in),
+        ("files.out", files_out),
+        ("files.look.in", files_look_in),
+        ("files.look.out", files_look_out),
+        // The disk's device handle: its driver asks it for the registers
+        // and the interrupt (K75).
+        ("disk.device", disk_device),
+        ("disk.dma", disk_dma),
+        ("disk.info.rx", disk_info_rx),
+        ("disk.in", disk_in),
+        ("disk.out", disk_out),
+        ("disk.look.in", disk_look_in),
+        ("disk.look.out", disk_look_out),
+        // The display's and the terminal's ends of their link (K115).
+        ("term.link.display", term_link_display),
+        ("term.link.term", term_link_term),
+        ("display.ping.rx", display_ping_rx),
+        ("display.ping.tx", display_ping_tx),
+        ("kbd.ping.rx", kbd_ping_rx),
+        ("kbd.ping.tx", kbd_ping_tx),
+        // The screen's text, kept.
+        ("screen.text", screen_text),
+        ("admin.rx", admin_rx),
+        ("card.device", card_device),
+        ("card.dma", card_dma),
+        ("card.info.rx", card_info_rx),
+        ("card.in", card_in),
+        ("card.out", card_out),
+        ("net.in", net_in),
+        ("net.out", net_out),
+        ("net.admin.in", net_admin_in),
+        ("net.admin.out", net_admin_out),
+        ("hid.devices.rx", hid_devices_rx),
+        ("hid.ping.rx", hid_ping_rx),
+        ("hid.ping.tx", hid_ping_tx),
+        ("shell.keys.in", shell_keys_in),
+        ("shell.keys.out", shell_keys_out),
+        ("windows.in", windows_in),
+        ("windows.out", windows_out),
+        // power's requests (and its answers), and how to switch off.
+        ("power.asked", power_asked),
+        ("power.info.rx", power_info_rx),
+        ("usb.device", usb_device),
+        ("usb.dma", usb_dma),
+        ("usb.info.rx", usb_info_rx),
+        ("usb.ping.rx", usb_ping_rx),
+        ("usb.ping.tx", usb_ping_tx),
+        // The terminal's text, for it (K44).
+        ("term.text.rx", term_text_rx),
+        ("tmp.in", tmp_in),
+        ("tmp.out", tmp_out),
+        ("tmp.look.in", tmp_look_in),
+        ("tmp.look.out", tmp_look_out),
+        ("dev.in", dev_in),
+        ("dev.out", dev_out),
+        // The kernel's log ring, for logd (K136).
+        ("log.memory", log_memory),
+        // Tracing's rings (K139) and the kernel's symbols (K140).
+        ("trace.memory", trace_memory),
+        ("trace.symbols", trace_symbols),
+        ("proc.in", proc_in),
+        ("proc.out", proc_out),
+        ("wm.reports.tx", wm_reports_tx),
+        ("wm.reports.rx", wm_reports_rx),
+        ("wm.decisions.tx", wm_decisions_tx),
+        ("wm.decisions.rx", wm_decisions_rx),
+        // The second disk's driver (K12) and the sound card's (K47).
+        ("target.out", target_out),
+        ("audio.out", audio_out),
     ];
-    // Only the shell's screen and the files (the disk's, /tmp's, /dev's
-    // and /proc's) can be copied and passed on.
-    debug_assert!(grants.iter().enumerate().all(|(n, g)| g.rights & DELEGABLE == 0 || matches!(n, 7 | 11 | 21 | 52 | 54 | 56 | 61)));
+    let handle = |name: &str| named.iter().find(|(n, _)| *n == name).map(|&(_, handle)| handle);
 
-    // The watchdog's pings: for fs, "what does this channel allow?" on
-    // the read-only channel; for blk, "what disk is this?". fs gets the
-    // longer patience - it waits on blk, and must outlast blk's
-    // replacement.
-    let fs_ping = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let fs_watch = Watch::new(files_look_out, &fs_ping, 400);
-    let blk_watch = (disk.is_some() || usb_disk).then(|| Watch::new(disk_look_out, &[abi::block::INFO], 200)).flatten();
     // Which program drives the disk: the virtio one, the SATA one or
     // the NVMe one. All speak abi::block, on the same channels; nobody
     // else knows.
@@ -906,63 +931,125 @@ fn main() -> i64 {
         Some((Device::Pci(info), _, _)) if e1000::model(info.vendor_id, info.device_id).is_some() => "e1000",
         _ => "nic",
     };
-    // The network card's driver: "what card is this?".
-    let nic_watch = card.and_then(|_| Watch::new(card_out, &[abi::nic::INFO], 200));
-    // The network service: "who is this machine?". The longer patience,
-    // as for fs: it waits on nic while that is being replaced.
-    let net_watch = card.and_then(|_| Watch::new(net_out, &[abi::net::INFO], 400));
-    // The display and the keyboard driver: a ping on a channel of its own.
-    let display_watch = framebuffer.filter(|_| !serial_terminal).and_then(|_| Watch::new(display_ping_tx, &[abi::PING], 200));
-    let kbd_watch = Watch::new(kbd_ping_tx, &[abi::PING], 200);
-    let hid_watch = (!serial_terminal && has_inputs).then(|| Watch::new(hid_ping_tx, &[abi::PING], 200)).flatten();
-    // usb is watched as a disk driver when it is one (blk_watch, on the
-    // service entry below), else with pings.
-    let usb_watch = usb_controller.filter(|_| !usb_disk).and_then(|_| Watch::new(usb_ping_tx, &[abi::PING], 200));
-    let (blk_watch, usb_watch) = if usb_disk { (None, blk_watch) } else { (blk_watch, usb_watch) };
 
-    // What the registry is told, each time one is started. The
-    // services: a name, and which grant it means - the handle, and the
-    // rights a client's copy gets. (The shell's old startup handles,
-    // now asked for by name; and the disk, for fs.)
-    let registered: [(&str, usize); 21] = [
-        // The keys come from the drivers straight to the shell where the
-        // terminal is a serial port; from the window server where it is
-        // a window.
-        ("keys", if serial_terminal { 4 } else { 40 }),
-        ("display", 7),
-        ("init", 8),
-        ("system", 9),
-        ("files", 11),
-        ("files.look", 21),
-        ("tmp", 52),
-        ("tmp.look", 54),
-        ("dev", 56),
-        ("proc", 61),
-        ("disk", 16),
-        ("disk.look", 19),
-        ("nic", 32),
-        ("net", 35),
-        ("net.admin", 69),
-        ("windows", 43),
-        ("trace", 58),
-        ("trace.symbols", 59),
-        ("install.disk", 66),
-        ("audio", 67),
-        // The system disk once more, for `kernels` (K132): the EFI system
-        // partition, beside fs's TaajFS. Only `kernels` is given it.
-        ("boot.disk", 16),
-    ];
+    // What holds on this machine: what the files' `when`, `unless`, `if`
+    // and `start ... if` lines ask (servicefile::FACTS).
+    let holds = |fact: &str| match fact {
+        "framebuffer" => framebuffer.is_some(),
+        "serial-terminal" => serial_terminal,
+        "terminal" => has_terminal,
+        "disk" => disk.is_some(),
+        "usb-disk" => usb_disk,
+        "usb" => usb_controller.is_some(),
+        "card" => card.is_some(),
+        "inputs" => has_inputs,
+        "ps2" => PS2_KEYBOARD,
+        "power" => power.is_some(),
+        "log" => log_memory != 0,
+        "screen-text" => screen_text != 0,
+        "recovery" => recovery,
+        _ => false,
+    };
+
+    // The services, from their files, in init.conf's order. A file that
+    // cannot be read, or asks for what init does not have, is said so
+    // and left out: the rest of the system still starts.
+    let conf = match servicefile::init(INIT_CONF) {
+        Ok(conf) => conf,
+        Err(error) => {
+            println!("[init] init.conf, line {}: {}", error.line, error.what);
+            return 4;
+        }
+    };
+    let mut services: alloc::vec::Vec<Service> = alloc::vec::Vec::new();
+    for name in conf.order(holds) {
+        let Some(&(_, text)) = SERVICE_FILES.iter().find(|(file, _)| *file == name) else {
+            println!("[init] init.conf starts {name}, and there is no {name}.service");
+            continue;
+        };
+        let file = match servicefile::service(name, text) {
+            Ok(file) => file,
+            Err(error) => {
+                println!("[init] {name}.service, line {}: {}", error.line, error.what);
+                continue;
+            }
+        };
+        let program = match file.program {
+            "$disk" => disk_driver,
+            "$card" => card_driver,
+            program => program,
+        };
+        let present = file.runs(holds);
+        // Its channel to the registry, if it asks for names.
+        let names = if file.uses.is_empty() { None } else { taaj::channel_create().ok() };
+        let mut grants = alloc::vec::Vec::new();
+        let mut wrong = None;
+        for grant in file.granted(holds) {
+            let given = if grant.handle == "names" { names.map(|(tx, _)| tx) } else { handle(grant.handle) };
+            match given {
+                Some(_) if grant.rights & servicefile::DELEGABLE != 0 && !DELEGABLE_HANDLES.contains(&grant.handle) => {
+                    wrong = Some((grant.handle, "may not be passed on"));
+                }
+                Some(given) => grants.push((given, grant.rights)),
+                None => wrong = Some((grant.handle, "is no handle init has")),
+            }
+        }
+        if let Some((what, why)) = wrong {
+            println!("[init] {name}.service: {what} {why} - not started");
+        }
+        let watch = file
+            .watch(holds)
+            .and_then(|watch| handle(watch.handle).and_then(|on| Watch::new(on, ping_bytes(watch.ping), watch.patience)));
+        let finish = file
+            .finish
+            .iter()
+            .filter(|step| servicefile::counts(step.only, holds))
+            .filter_map(|step| {
+                let (servicefile::Finish::BetweenRequests(on) | servicefile::Finish::ShutDown(on)) = step.finish;
+                handle(on).map(|on| (step.finish, on))
+            })
+            .collect();
+        services.push(Service {
+            name: if file.program.starts_with('$') { program } else { name },
+            program,
+            file,
+            grants,
+            names,
+            process: 0,
+            restarts: [0; servicefile::RESTARTS_MAX],
+            restart_count: 0,
+            given_up: !present || wrong.is_some(),
+            absent: !present,
+            watch,
+            finish,
+        });
+    }
+
+    // What the registry is told, each time one is started: every name a
+    // file serves - whether its service runs or not: a name whose service
+    // is not there answers nobody, as a card's with no card - each a
+    // handle, and the rights a client's copy gets.
+    let mut registered: alloc::vec::Vec<(&str, Handle, u32)> = alloc::vec::Vec::new();
+    for serve in services.iter().flat_map(|service| service.file.serves.iter()).chain(conf.serves.iter()) {
+        if !servicefile::counts(serve.only, holds) {
+            continue;
+        }
+        match handle(serve.handle) {
+            Some(given) => registered.push((serve.name, given, serve.rights)),
+            None => println!("[init] the name {} is served by {}, which is no handle init has", serve.name, serve.handle),
+        }
+    }
     // And the namespaces: whose, the receiving end of its channel, and
-    // the names that exist on it. This table is the system's policy,
-    // in one place: who may reach what.
-    let namespaces: [(&str, Handle, &[&str]); 4] = [
-        // (The shell has the network card itself only for the program
-        // that tests its driver. Everything else uses "net".)
-        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "net.admin", "windows", "trace", "trace.symbols", "install.disk", "boot.disk", "audio"]),
-        ("fs", fs_names_rx, &["disk"]),
-        ("net", net_names_rx, &["nic"]),
-        ("kernels", kernels_names_rx, &["boot.disk"]),
-    ];
+    // the names that exist on it. The files' `uses` lines, and `kernels`'
+    // (K132), which init starts itself: the system's policy - who may
+    // reach what.
+    let mut namespaces: alloc::vec::Vec<(&str, Handle, alloc::vec::Vec<&str>)> = alloc::vec::Vec::new();
+    for service in &services {
+        if let Some((_, rx)) = service.names {
+            namespaces.push((service.file.name, rx, service.file.uses.clone()));
+        }
+    }
+    namespaces.push(("kernels", kernels_names_rx, alloc::vec!["boot.disk"]));
     // Sends one message to the registry, with a copy of `handle` that
     // carries `rights` and can be copied and passed on from there. The
     // queue may be full of what a registry that crashed never read;
@@ -982,151 +1069,6 @@ fn main() -> i64 {
         }
     };
 
-    // The registry first: everything after it may ask it for something.
-    // Then the display: it must have its info before the shell's text
-    // arrives on the same channel.
-    let mut services = [
-        Service { name: "registry", grants: &[25], process: 0, restarts: [0; MAX_RESTARTS], restart_count: 0, given_up: false, watch: None },
-        Service {
-            name: "display",
-            // The screen, its messages, pings, the drivers' keys, the
-            // windows to open, the link to the terminal (K115), and the
-            // window manager's two channels (K?-window-manager). (Eight,
-            // the most a program is started with: the GPU's flushes, K123,
-            // come with the screen's INFO.)
-            grants: &[5, 6, 22, 4, 42, 17, 62, 65],
-            process: 0,
-            restarts: [0; MAX_RESTARTS],
-            restart_count: 0,
-            // Where the terminal is the serial port, its driver reads
-            // the display's messages: a window server would take them.
-            given_up: framebuffer.is_none() || serial_terminal,
-            watch: display_watch,
-        },
-        // The window manager (K?-window-manager): what the pointer does to
-        // the windows. Where there is a display. Watched by its ending
-        // only, as the terminal: a manager that hangs leaves the pointer
-        // still, and the keys and the screen working.
-        Service {
-            name: "wm",
-            grants: &[63, 64],
-            process: 0,
-            restarts: [0; MAX_RESTARTS],
-            restart_count: 0,
-            given_up: framebuffer.is_none() || serial_terminal,
-            watch: None,
-        },
-        // The terminal (K115): the text console, in a window of its own.
-        // Started after the display (it asks the display for its window)
-        // and before the shell (whose text it shows). Watched by its
-        // ending only: it answers no requests, and pings on its link
-        // would wait behind the text.
-        Service {
-            name: "term",
-            // The link, the shell's keys, its own channel (K44), the file
-            // service read-only for the fonts on the disk (K117) - and its
-            // text, kept, if there was memory for it.
-            grants: if screen_text != 0 { &[33, 41, 50, 21, 24] } else { &[33, 41, 50, 21] },
-            process: 0,
-            restarts: [0; MAX_RESTARTS],
-            restart_count: 0,
-            given_up: !has_terminal,
-            watch: None,
-        },
-        Service { name: "fs", grants: &[10, 20, 27], process: 0, restarts: [0; MAX_RESTARTS], restart_count: 0, given_up: false, watch: fs_watch },
-        // /tmp: the fs program, given no registry and so no disk - its
-        // files in memory (fs.rs). Restarted empty, as /tmp is after a
-        // reboot.
-        Service { name: "tmp", grants: &[51, 53], process: 0, restarts: [0; MAX_RESTARTS], restart_count: 0, given_up: false, watch: None },
-        // /dev: its devices (dev.rs).
-        Service { name: "dev", grants: &[55], process: 0, restarts: [0; MAX_RESTARTS], restart_count: 0, given_up: false, watch: None },
-        // The system log (K136, TheJat-WSL/ci's): the kernel's ring, kept
-        // in a file through fs.
-        Service { name: "logd", grants: &[57, 11], process: 0, restarts: [0; MAX_RESTARTS], restart_count: 0, given_up: log_memory == 0, watch: None },
-        // /proc: the kernel's numbers as files (proc.rs), asked for with
-        // the system handle.
-        Service { name: "proc", grants: &[60, 9], process: 0, restarts: [0; MAX_RESTARTS], restart_count: 0, given_up: false, watch: None },
-        Service {
-            name: disk_driver,
-            // The device, its DMA memory, its description, requests:
-            // the driver asks the device for its interrupt (K75).
-            grants: &[12, 13, 14, 15, 18],
-            process: 0,
-            restarts: [0; MAX_RESTARTS],
-            restart_count: 0,
-            given_up: disk.is_none(),
-            watch: blk_watch,
-        },
-        Service {
-            name: card_driver,
-            grants: &[28, 29, 30, 31],
-            process: 0,
-            restarts: [0; MAX_RESTARTS],
-            restart_count: 0,
-            // Not in a recovery start (K133): the least that works.
-            given_up: card.is_none() || recovery,
-            watch: nic_watch,
-        },
-        Service {
-            name: "net",
-            grants: &[34, 36, 68, 70],
-            process: 0,
-            restarts: [0; MAX_RESTARTS],
-            restart_count: 0,
-            // Not in a recovery start (K133): the least that works.
-            given_up: card.is_none() || recovery,
-            watch: net_watch,
-        },
-        Service { name: "shell", grants: &[26], process: 0, restarts: [0; MAX_RESTARTS], restart_count: 0, given_up: false, watch: None },
-        // The keys: the PS/2 keyboard's driver (which is the mouse's
-        // too, and so may send to the display: 37), or the serial
-        // port's - which is also the screen, and so reads the display's
-        // channel (6). Neither, where the keys are virtio devices'.
-        Service {
-            name: if serial_terminal { "serial" } else { "kbd" },
-            grants: if serial_terminal { &[0, 1, 3, 6, 23] } else { &[0, 1, 2, 3, 23, 37] },
-            process: 0,
-            restarts: [0; MAX_RESTARTS],
-            restart_count: 0,
-            given_up: !serial_terminal && !PS2_KEYBOARD,
-            watch: kbd_watch,
-        },
-        // Virtio keyboards and pointers: keys to the shell (3),
-        // movements to the display (37).
-        Service {
-            name: "hid",
-            grants: &[38, 3, 37, 39],
-            process: 0,
-            restarts: [0; MAX_RESTARTS],
-            restart_count: 0,
-            given_up: serial_terminal || !has_inputs,
-            watch: hid_watch,
-        },
-        // The USB controller, and its keyboards and mice: keys to the
-        // shell (3), movements to the display (37), as hid's. (The
-        // disk's requests, when a stick is the disk, come with the
-        // controller's description: a process starts with 8 handles at
-        // most.)
-        Service {
-            name: "usb",
-            grants: &[46, 47, 48, 3, 37, 49],
-            process: 0,
-            restarts: [0; MAX_RESTARTS],
-            restart_count: 0,
-            given_up: usb_controller.is_none(),
-            watch: usb_watch,
-        },
-        // Switching off and resetting, when init asks: nobody else can.
-        Service {
-            name: "power",
-            grants: &[44, 45],
-            process: 0,
-            restarts: [0; MAX_RESTARTS],
-            restart_count: 0,
-            given_up: power.is_none(),
-            watch: None,
-        },
-    ];
     let launch = |service: &Service| {
         // The input devices, before their driver starts: it takes what
         // is waiting and no more. Whatever an earlier one left unread
@@ -1163,13 +1105,8 @@ fn main() -> i64 {
                 }
             }
         }
-        let mut list = [&grants[0]; 8];
-        for (n, &g) in service.grants.iter().enumerate() {
-            list[n] = &grants[g];
-        }
-        // tmp is the fs program, under another name.
-        let program = if service.name == "tmp" { "fs" } else { service.name };
-        let process = start(launcher, program, &list[..service.grants.len()], 0)?;
+        // (tmp is the fs program, under another name: its file says so.)
+        let process = start(launcher, service.program, &service.grants, 0)?;
         // Each new display, and each new terminal (K115), needs to be
         // told what it is drawing on, each on its own channel.
         let told = match service.name {
@@ -1213,19 +1150,18 @@ fn main() -> i64 {
         // knows all that client may find.
         if service.name == "registry" {
             let mut message = [0u8; 256];
-            for &(name, grant) in &registered {
+            for &(name, handle, rights) in &registered {
                 // Nothing to give (no tracing: the kernel had no memory
                 // for it): no such name.
-                if grants[grant].handle == 0 {
+                if handle == 0 {
                     continue;
                 }
-                let rights = grants[grant].rights;
                 let length = Admin::Register { name, rights }.encode(&mut message).ok_or(Error::InvalidArgument)?;
-                tell(&message[..length], grants[grant].handle, rights)?;
+                tell(&message[..length], handle, rights)?;
             }
-            for &(label, channel, names) in &namespaces {
-                let length = Admin::Namespace { label, names: names.to_vec() }.encode(&mut message).ok_or(Error::InvalidArgument)?;
-                tell(&message[..length], channel, RECEIVE)?;
+            for (label, channel, names) in &namespaces {
+                let length = Admin::Namespace { label, names: names.clone() }.encode(&mut message).ok_or(Error::InvalidArgument)?;
+                tell(&message[..length], *channel, RECEIVE)?;
             }
         }
         // And each new disk driver, what its device is.
@@ -1285,7 +1221,7 @@ fn main() -> i64 {
                 Device::Mmio(info) => taaj::send(card_info_tx, &info.to_bytes(), &[])?,
             }
         }
-        prioritize(service.name, process);
+        prioritize(service.name, service.file.priority, process);
         Ok::<Handle, Error>(process)
     };
 
@@ -1366,7 +1302,7 @@ fn main() -> i64 {
         if index == processes {
             let power_ready = services.iter().any(|s| s.name == "power" && !s.given_up);
             if let Some(action) = serve_request(launcher, requests, power_ready) {
-                shut_down(&mut services, action, power_ask, [files_look_out, disk_out], [disk_driver, card_driver]);
+                shut_down(&mut services, action, power_ask);
             }
             continue;
         }
@@ -1380,7 +1316,7 @@ fn main() -> i64 {
                 println!("[init] the power button was pressed: switching off");
                 // As `poweroff` does, the disk told to finish its writes
                 // first (K8, `devices-storage`).
-                shut_down(&mut services, abi::power::OFF, power_ask, [files_look_out, disk_out], [disk_driver, card_driver]);
+                shut_down(&mut services, abi::power::OFF, power_ask);
             }
             continue;
         }
@@ -1397,9 +1333,11 @@ fn main() -> i64 {
 
         // Too many restarts lately?
         let now = taaj::ticks();
-        let recent = service.restarts[..service.restart_count].iter().filter(|&&t| now - t < RESTART_WINDOW).count();
-        if recent >= MAX_RESTARTS {
-            println!("[init] {} ended (code {code}) {recent} times in 30 s - giving up on it", service.name);
+        // Its file's policy: so many ends in so many seconds.
+        let (most, seconds) = (service.file.restarts, service.file.restart_window);
+        let recent = service.restarts[..service.restart_count].iter().filter(|&&t| now - t < seconds * TICKS_PER_SECOND).count();
+        if recent >= most {
+            println!("[init] {} ended (code {code}) {recent} times in {seconds} s - giving up on it", service.name);
             service.given_up = true;
             // No disk driver will come: say so to whoever waits on one.
             // The requests' channels lose their reading end, every
@@ -1413,7 +1351,7 @@ fn main() -> i64 {
             }
             continue;
         }
-        if service.restart_count == MAX_RESTARTS {
+        if service.restart_count == most {
             service.restarts.rotate_left(1);
             service.restart_count -= 1;
         }
@@ -1663,39 +1601,35 @@ fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Optio
 /// stop slips a request in after that, TaajFS's commits are whole or
 /// not at all. Then the disk driver, with nothing left to do; then the
 /// rest. `power` last: it is the one that does the switching.
-fn shut_down(services: &mut [Service], action: u8, power: Handle, [files_look, disk]: [Handle; 2], [disk_driver, card_driver]: [&str; 2]) {
+/// Switches off or resets (K149): every service stopped in the reverse
+/// of the order it started in - so each is stopped before what it
+/// depends on: the shell before the files, the file service before the
+/// disk's driver, the registry last. Before each is stopped, what its
+/// file says it must finish: the file service between two requests,
+/// the disk's driver told to write its cache and that the power is
+/// going (K8). Each is given 2 s to end. Then power is asked.
+fn shut_down(services: &mut [Service], action: u8, power: Handle) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
     println!("[init] {what}: stopping the services");
-    // The terminal first (K115): it only passes keys to the shell and
-    // shows its text, and without the display - stopped near the end -
-    // it would wait for a window that never comes.
-    if let Some(term) = services.iter_mut().find(|s| s.name == "term" && !s.given_up) {
-        let _ = taaj::kill(term.process);
-        let ended = matches!(taaj::object_wait_until(&[term.process], taaj::ticks() + 200), Ok(Some(_)));
-        let _ = taaj::close(term.process);
-        term.given_up = true;
-        println!("[init] stopped term{}", if ended { "" } else { " (it did not end within 2 s)" });
-    }
-    // usb stops with the keyboards - unless it is the disk's driver,
-    // which waits for fs.
-    let usb = if disk_driver == "usb" { "" } else { "usb" };
-    let order = ["shell", "hid", usb, "kbd", "serial", "net", card_driver, "logd", "proc", "dev", "tmp", "fs", disk_driver, "wm", "display", "registry"];
-    for name in order {
-        let Some(service) = services.iter_mut().find(|s| s.name == name && !s.given_up) else { continue };
-        let between = name != "fs" || between_requests(files_look);
-        // The disk's driver, before it is stopped, tells the disk the
-        // power is going (K8): NVMe's shutdown notification, ATA's
-        // STANDBY IMMEDIATE - after a flush, so that what fs wrote last
-        // is on the medium, not only in the disk's cache.
-        if name == disk_driver && !disk_driver.is_empty() {
-            println!("[init] the disk: {}", disk_shut_down(disk));
+    for service in services.iter_mut().rev() {
+        // power switches off; it is not stopped.
+        if service.given_up || service.file.stays {
+            continue;
+        }
+        let mut between = true;
+        for &(step, on) in &service.finish {
+            match step {
+                servicefile::Finish::BetweenRequests(_) => between &= between_requests(on),
+                servicefile::Finish::ShutDown(_) => println!("[init] the disk: {}", disk_shut_down(on)),
+            }
         }
         let _ = taaj::kill(service.process);
         let ended = matches!(taaj::object_wait_until(&[service.process], taaj::ticks() + 200), Ok(Some(_)));
         let _ = taaj::close(service.process);
         service.given_up = true; // never restarted: nothing watches any more
         println!(
-            "[init] stopped {name}{}{}",
+            "[init] stopped {}{}{}",
+            service.name,
             if between { "" } else { " (it did not answer first)" },
             if ended { "" } else { " (it did not end within 2 s)" }
         );
@@ -1742,9 +1676,8 @@ fn disk_shut_down(disk: Handle) -> &'static str {
 /// 4 s for its answer: true once it has answered - it is then between
 /// two requests.
 fn between_requests(files_look: Handle) -> bool {
-    let ping = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let Ok((answers_tx, answers_rx)) = taaj::channel_create() else { return false };
-    let asked = taaj::send(files_look, &ping, &[answers_tx]).is_ok();
+    let asked = taaj::send(files_look, &FILES_PING, &[answers_tx]).is_ok();
     if !asked {
         let _ = taaj::close(answers_tx);
     }

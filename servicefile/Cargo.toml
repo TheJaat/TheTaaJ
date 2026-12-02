@@ -1,0 +1,9 @@
+[package]
+name = "servicefile"
+version = "0.1.0"
+edition = "2021"
+description = "The services init starts, described in files (K143): their format, read"
+publish = false
+
+[dependencies]
+abi = { path = "../kernel/abi" }

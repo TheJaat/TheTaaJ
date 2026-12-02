@@ -1,0 +1,426 @@
+//! The services init starts, described in files (K143).
+//!
+//! init used to carry its services as tables in its own source: an
+//! array of 71 handles numbered by hand, and for each service a list of
+//! those numbers, a restart policy, a watchdog and a line or two of
+//! conditions. A new service meant editing all of them, in a file
+//! nobody else could read. Now each service is a file of its own,
+//! `user/services/NAME.service`, and `init.conf` beside them says in
+//! which order they start and which names no service file serves. The
+//! files are built into init - init runs before there is any file
+//! system to read them from - and read by it at boot, with this crate.
+//!
+//! A file is lines of words; `#` starts a comment.
+//!
+//! ```text
+//! # The file service: the disk's files.
+//! grant files.in receive
+//! grant files.look.in receive
+//! grant names send
+//! uses disk
+//! watch files.look.out files-access 400
+//! priority watched
+//! finish between-requests files.look.out
+//! ```
+//!
+//! - `program NAME`: the program to run - the file's own name if there
+//!   is no such line. `$disk` and `$card` are whichever drives the disk
+//!   and the network card, which only init knows.
+//! - `when FACT`, `unless FACT`: whether it runs at all. Every such line
+//!   must hold. A fact is something init finds at boot (`FACTS`).
+//! - `grant HANDLE RIGHTS...`: one of init's handles, copied with those
+//!   rights, in the order the program expects them. `names` is the
+//!   service's own channel to the registry, made for it.
+//! - `uses NAME...`: the names in that channel's namespace.
+//! - `serves NAME HANDLE RIGHTS...`: a name the registry hands out - a
+//!   copy of the handle, with those rights.
+//! - `watch HANDLE PING PATIENCE`: the watchdog asks the service on
+//!   HANDLE, and stops it if no answer comes within PATIENCE ticks.
+//! - `priority interactive` or `priority watched`: above programs.
+//! - `restart N in SECONDS`: given up on after N ends in that time.
+//! - `finish between-requests HANDLE`, `finish shut-down HANDLE`: what
+//!   is done before it is stopped at shutdown (K149).
+//! - `stop never`: left running at shutdown (the service that switches
+//!   the power off).
+//!
+//! `grant`, `serves`, `watch` and `finish` may end with `if FACT` or
+//! `unless FACT`: the line counts only then.
+//!
+//! `init.conf` has `start NAME` lines, in order (a name already started
+//! is passed over: `usb` comes early when it drives the disk), and
+//! `serves` lines for names init itself serves.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use abi::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
+
+#[cfg(test)]
+mod tests;
+
+/// What init finds at boot, that a file may depend on.
+pub const FACTS: &[&str] = &[
+    // A screen the firmware or a GPU made.
+    "framebuffer",
+    // The serial port is the terminal: no display, no window.
+    "serial-terminal",
+    // A terminal of some kind to show text on.
+    "terminal",
+    // A disk on a PCI bus or in memory.
+    "disk",
+    // A USB stick is the disk.
+    "usb-disk",
+    // A USB controller.
+    "usb",
+    // A network card.
+    "card",
+    // Virtio keyboards or pointers.
+    "inputs",
+    // A PS/2 keyboard (the PC).
+    "ps2",
+    // A way to switch the machine off.
+    "power",
+    // The kernel's log ring, for logd.
+    "log",
+    // Memory for the screen's text, kept across a terminal's restart.
+    "screen-text",
+    // A recovery start (K133): the least that works.
+    "recovery",
+];
+
+/// Rights a copy can be passed on with: whoever holds it may give it
+/// away.
+pub const DELEGABLE: u32 = DUPLICATE | TRANSFER;
+
+/// The most handles a program is started with.
+pub const GRANTS_MAX: usize = abi::SPAWN_HANDLES_MAX as usize;
+
+/// The most restarts a policy may count.
+pub const RESTARTS_MAX: usize = 8;
+
+/// A line that counts only if a fact holds (`if`) or does not (`unless`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Condition<'a> {
+    pub fact: &'a str,
+    pub holds: bool,
+}
+
+impl Condition<'_> {
+    /// Whether the line counts, given what holds.
+    pub fn met(&self, holds: impl Fn(&str) -> bool) -> bool {
+        holds(self.fact) == self.holds
+    }
+}
+
+/// Whether a line with `only` counts.
+pub fn counts(only: Option<Condition<'_>>, holds: impl Fn(&str) -> bool) -> bool {
+    only.is_none_or(|condition| condition.met(holds))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Grant<'a> {
+    pub handle: &'a str,
+    pub rights: u32,
+    pub only: Option<Condition<'a>>,
+}
+
+/// What the watchdog asks: a request that changes nothing and is
+/// answered at once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ping {
+    /// abi::PING, on a channel of its own.
+    Ping,
+    /// abi::block::INFO: "what disk is this?"
+    BlockInfo,
+    /// abi::nic::INFO: "what card is this?"
+    NicInfo,
+    /// abi::net::INFO: "who is this machine?"
+    NetInfo,
+    /// The file protocol's ACCESS: "what does this channel allow?"
+    FilesAccess,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Watch<'a> {
+    pub handle: &'a str,
+    pub ping: Ping,
+    /// Ticks an answer may take.
+    pub patience: u64,
+    pub only: Option<Condition<'a>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Serve<'a> {
+    pub name: &'a str,
+    pub handle: &'a str,
+    pub rights: u32,
+    pub only: Option<Condition<'a>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Priority {
+    #[default]
+    Default,
+    /// The way from a key to the screen: before everything.
+    Interactive,
+    /// Watched services: before programs.
+    Watched,
+}
+
+/// What is done before a service is stopped at shutdown (K149).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Finish<'a> {
+    /// Wait until it has answered a request: it is then between two,
+    /// with nothing half done.
+    BetweenRequests(&'a str),
+    /// A disk's driver: block::SHUT_DOWN - the disk's cache written and
+    /// the disk told the power is going.
+    ShutDown(&'a str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FinishStep<'a> {
+    pub finish: Finish<'a>,
+    pub only: Option<Condition<'a>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Service<'a> {
+    /// The file's name, without `.service`.
+    pub name: &'a str,
+    /// The program: `name`, another, or `$disk` / `$card`.
+    pub program: &'a str,
+    pub when: Vec<Condition<'a>>,
+    pub grants: Vec<Grant<'a>>,
+    pub uses: Vec<&'a str>,
+    pub serves: Vec<Serve<'a>>,
+    pub watches: Vec<Watch<'a>>,
+    pub priority: Priority,
+    /// Given up on after this many ends ...
+    pub restarts: usize,
+    /// ... in this many seconds.
+    pub restart_window: u64,
+    pub finish: Vec<FinishStep<'a>>,
+    /// Left running at shutdown.
+    pub stays: bool,
+}
+
+impl<'a> Service<'a> {
+    /// Whether it runs, given what holds.
+    pub fn runs(&self, holds: impl Fn(&str) -> bool) -> bool {
+        self.when.iter().all(|condition| condition.met(&holds))
+    }
+
+    /// Its grants that count, given what holds: at most GRANTS_MAX.
+    pub fn granted(&self, holds: impl Fn(&str) -> bool) -> impl Iterator<Item = &Grant<'a>> {
+        self.grants.iter().filter(move |grant| counts(grant.only, &holds))
+    }
+
+    /// Its watch, if one counts.
+    pub fn watch(&self, holds: impl Fn(&str) -> bool) -> Option<&Watch<'a>> {
+        self.watches.iter().find(|watch| counts(watch.only, &holds))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Init<'a> {
+    /// The services, in the order they start: a name and when.
+    pub start: Vec<(&'a str, Option<Condition<'a>>)>,
+    /// Names init serves itself.
+    pub serves: Vec<Serve<'a>>,
+}
+
+impl<'a> Init<'a> {
+    /// The services to start, in order, given what holds: each once.
+    pub fn order(&self, holds: impl Fn(&str) -> bool) -> Vec<&'a str> {
+        let mut order: Vec<&'a str> = Vec::new();
+        for &(name, only) in &self.start {
+            if counts(only, &holds) && !order.contains(&name) {
+                order.push(name);
+            }
+        }
+        order
+    }
+}
+
+/// What is wrong, and on which line (from 1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Error {
+    pub line: usize,
+    pub what: &'static str,
+}
+
+/// Splits a line's trailing `if FACT` / `unless FACT` off.
+fn condition<'a>(words: &[&'a str]) -> Result<(usize, Option<Condition<'a>>), &'static str> {
+    match words {
+        [.., "if", fact] | [.., "unless", fact] => {
+            if !FACTS.contains(fact) {
+                return Err("no such fact");
+            }
+            let holds = words[words.len() - 2] == "if";
+            Ok((words.len() - 2, Some(Condition { fact, holds })))
+        }
+        [.., "if"] | [.., "unless"] => Err("a condition with no fact"),
+        _ => Ok((words.len(), None)),
+    }
+}
+
+fn rights(words: &[&str]) -> Result<u32, &'static str> {
+    if words.is_empty() {
+        return Err("no rights");
+    }
+    let mut all = 0;
+    for &word in words {
+        all |= match word {
+            "none" => 0,
+            "receive" => RECEIVE,
+            "send" => SEND,
+            "read" => READ,
+            "write" => WRITE,
+            "delegable" => DELEGABLE,
+            _ => return Err("no such right"),
+        };
+    }
+    Ok(all)
+}
+
+fn number(word: &str) -> Result<u64, &'static str> {
+    word.parse().map_err(|_| "not a number")
+}
+
+fn serve<'a>(words: &[&'a str]) -> Result<Serve<'a>, &'static str> {
+    let (end, only) = condition(words)?;
+    match &words[..end] {
+        [_, name, handle, given @ ..] => Ok(Serve { name, handle, rights: rights(given)?, only }),
+        _ => Err("serves NAME HANDLE RIGHTS..."),
+    }
+}
+
+/// The words of each line that has any, with its number.
+fn lines(text: &str) -> impl Iterator<Item = (usize, Vec<&str>)> {
+    text.lines().enumerate().filter_map(|(n, line)| {
+        let line = line.split('#').next().unwrap_or("");
+        let words: Vec<&str> = line.split_whitespace().collect();
+        (!words.is_empty()).then_some((n + 1, words))
+    })
+}
+
+/// Reads `name.service`.
+pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
+    let mut service = Service {
+        name,
+        program: name,
+        when: Vec::new(),
+        grants: Vec::new(),
+        uses: Vec::new(),
+        serves: Vec::new(),
+        watches: Vec::new(),
+        priority: Priority::Default,
+        restarts: 5,
+        restart_window: 30,
+        finish: Vec::new(),
+        stays: false,
+    };
+    let mut program = false;
+    for (line, words) in lines(text) {
+        let fail = |what| Error { line, what };
+        match words[0] {
+            "program" => match words[..] {
+                [_, given] if !program => {
+                    service.program = given;
+                    program = true;
+                }
+                [_, _] => return Err(fail("a second program")),
+                _ => return Err(fail("program NAME")),
+            },
+            "when" | "unless" => match words[..] {
+                [kind, fact] if FACTS.contains(&fact) => service.when.push(Condition { fact, holds: kind == "when" }),
+                [_, _] => return Err(fail("no such fact")),
+                _ => return Err(fail("when FACT, or unless FACT")),
+            },
+            "grant" => {
+                let (end, only) = condition(&words).map_err(fail)?;
+                match &words[..end] {
+                    [_, handle, given @ ..] => service.grants.push(Grant { handle, rights: rights(given).map_err(fail)?, only }),
+                    _ => return Err(fail("grant HANDLE RIGHTS...")),
+                }
+            }
+            "uses" if words.len() > 1 => service.uses.extend_from_slice(&words[1..]),
+            "uses" => return Err(fail("uses NAME...")),
+            "serves" => service.serves.push(serve(&words).map_err(fail)?),
+            "watch" => {
+                let (end, only) = condition(&words).map_err(fail)?;
+                let [_, handle, ping, patience] = words[..end] else { return Err(fail("watch HANDLE PING PATIENCE")) };
+                let ping = match ping {
+                    "ping" => Ping::Ping,
+                    "block-info" => Ping::BlockInfo,
+                    "nic-info" => Ping::NicInfo,
+                    "net-info" => Ping::NetInfo,
+                    "files-access" => Ping::FilesAccess,
+                    _ => return Err(fail("no such ping")),
+                };
+                service.watches.push(Watch { handle, ping, patience: number(patience).map_err(fail)?, only });
+            }
+            "priority" => {
+                service.priority = match words[..] {
+                    [_, "interactive"] => Priority::Interactive,
+                    [_, "watched"] => Priority::Watched,
+                    _ => return Err(fail("priority interactive, or priority watched")),
+                }
+            }
+            "restart" => {
+                let [_, count, "in", seconds] = words[..] else { return Err(fail("restart N in SECONDS")) };
+                let count = number(count).map_err(fail)? as usize;
+                if count == 0 || count > RESTARTS_MAX {
+                    return Err(fail("restarts: 1 to 8"));
+                }
+                service.restarts = count;
+                service.restart_window = number(seconds).map_err(fail)?;
+            }
+            "finish" => {
+                let (end, only) = condition(&words).map_err(fail)?;
+                let finish = match words[..end] {
+                    [_, "between-requests", handle] => Finish::BetweenRequests(handle),
+                    [_, "shut-down", handle] => Finish::ShutDown(handle),
+                    _ => return Err(fail("finish between-requests HANDLE, or finish shut-down HANDLE")),
+                };
+                service.finish.push(FinishStep { finish, only });
+            }
+            "stop" => match words[..] {
+                [_, "never"] => service.stays = true,
+                _ => return Err(fail("stop never")),
+            },
+            _ => return Err(fail("not a line a service file has")),
+        }
+    }
+    // Whatever holds, the grants must fit: at most 8 lines of them.
+    if service.grants.len() > GRANTS_MAX {
+        return Err(Error { line: 0, what: "more than 8 grants" });
+    }
+    if !service.uses.is_empty() && !service.grants.iter().any(|grant| grant.handle == "names") {
+        return Err(Error { line: 0, what: "uses names, but is not granted its names channel" });
+    }
+    Ok(service)
+}
+
+/// Reads `init.conf`.
+pub fn init(text: &str) -> Result<Init<'_>, Error> {
+    let mut init = Init { start: Vec::new(), serves: Vec::new() };
+    for (line, words) in lines(text) {
+        let fail = |what| Error { line, what };
+        match words[0] {
+            "start" => {
+                let (end, only) = condition(&words).map_err(fail)?;
+                match words[..end] {
+                    [_, name] => init.start.push((name, only)),
+                    _ => return Err(fail("start NAME")),
+                }
+            }
+            "serves" => init.serves.push(serve(&words).map_err(fail)?),
+            _ => return Err(fail("not a line init.conf has")),
+        }
+    }
+    Ok(init)
+}

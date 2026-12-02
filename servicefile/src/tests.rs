@@ -1,0 +1,181 @@
+extern crate std;
+
+use super::*;
+use alloc::string::String;
+use alloc::vec;
+use std::fs;
+
+fn fails(text: &str) -> Error {
+    service("x", text).expect_err(text)
+}
+
+#[test]
+fn a_file_with_nothing_in_it_runs_its_own_program_with_nothing() {
+    let read = service("dev", "# nothing\n\n   \n").unwrap();
+    assert_eq!(read.program, "dev");
+    assert!(read.grants.is_empty() && read.when.is_empty() && read.watches.is_empty());
+    assert_eq!((read.restarts, read.restart_window, read.priority, read.stays), (5, 30, Priority::Default, false));
+    assert!(read.runs(|_| false));
+}
+
+#[test]
+fn every_line_is_read() {
+    let text = "\
+program $disk      # which one, init knows
+when disk
+unless recovery
+grant disk.device none
+grant disk.in receive
+grant screen send delegable
+grant screen.text read write if screen-text
+grant names send
+uses disk nic
+uses net
+serves disk disk.out send
+serves keys keys.in receive unless serial-terminal
+watch disk.look.out block-info 200
+watch usb.ping.tx ping 150 unless usb-disk
+priority watched
+restart 3 in 10
+finish shut-down disk.out
+finish between-requests files.look.out if usb-disk
+stop never
+";
+    let read = service("disk", text).unwrap();
+    assert_eq!(read.program, "$disk");
+    assert_eq!(read.when, vec![Condition { fact: "disk", holds: true }, Condition { fact: "recovery", holds: false }]);
+    assert_eq!(read.grants.len(), 5);
+    assert_eq!(read.grants[0], Grant { handle: "disk.device", rights: 0, only: None });
+    assert_eq!(read.grants[1].rights, RECEIVE);
+    assert_eq!(read.grants[2].rights, SEND | DELEGABLE);
+    assert_eq!(read.grants[3], Grant { handle: "screen.text", rights: READ | WRITE, only: Some(Condition { fact: "screen-text", holds: true }) });
+    assert_eq!(read.uses, vec!["disk", "nic", "net"]);
+    assert_eq!(read.serves[1], Serve { name: "keys", handle: "keys.in", rights: RECEIVE, only: Some(Condition { fact: "serial-terminal", holds: false }) });
+    assert_eq!(read.watches[0], Watch { handle: "disk.look.out", ping: Ping::BlockInfo, patience: 200, only: None });
+    assert_eq!(read.watches[1].ping, Ping::Ping);
+    assert_eq!((read.priority, read.restarts, read.restart_window, read.stays), (Priority::Watched, 3, 10, true));
+    assert_eq!(read.finish[0], FinishStep { finish: Finish::ShutDown("disk.out"), only: None });
+    assert_eq!(read.finish[1].finish, Finish::BetweenRequests("files.look.out"));
+
+    // What counts depends on what holds.
+    let disk = |fact: &str| fact == "disk";
+    assert!(read.runs(disk));
+    assert!(!read.runs(|fact| fact == "disk" || fact == "recovery"));
+    assert_eq!(read.granted(disk).count(), 4);
+    assert_eq!(read.granted(|fact| fact == "screen-text").count(), 5);
+    assert_eq!(read.watch(disk).map(|watch| watch.ping), Some(Ping::BlockInfo));
+    assert!(counts(None, |_| false));
+}
+
+#[test]
+fn every_ping_and_priority_is_known() {
+    for (word, ping) in [("ping", Ping::Ping), ("block-info", Ping::BlockInfo), ("nic-info", Ping::NicInfo), ("net-info", Ping::NetInfo), ("files-access", Ping::FilesAccess)] {
+        let text = std::format!("watch a {word} 1");
+        let read = service("x", &text).unwrap();
+        assert_eq!(read.watches[0].ping, ping);
+    }
+    assert_eq!(service("x", "priority interactive").unwrap().priority, Priority::Interactive);
+}
+
+#[test]
+fn what_is_wrong_is_said_with_its_line() {
+    for (text, line, what) in [
+        ("grant a send\nfrobnicate", 2, "not a line a service file has"),
+        ("program a\nprogram b", 2, "a second program"),
+        ("program", 1, "program NAME"),
+        ("when nonsense", 1, "no such fact"),
+        ("when", 1, "when FACT, or unless FACT"),
+        ("grant a", 1, "no rights"),
+        ("grant a sned", 1, "no such right"),
+        ("grant", 1, "grant HANDLE RIGHTS..."),
+        ("grant a send if", 1, "a condition with no fact"),
+        ("grant a send if raining", 1, "no such fact"),
+        ("uses", 1, "uses NAME..."),
+        ("serves a", 1, "serves NAME HANDLE RIGHTS..."),
+        ("watch a ping", 1, "watch HANDLE PING PATIENCE"),
+        ("watch a shout 10", 1, "no such ping"),
+        ("watch a ping soon", 1, "not a number"),
+        ("priority high", 1, "priority interactive, or priority watched"),
+        ("restart 5 per 30", 1, "restart N in SECONDS"),
+        ("restart 0 in 30", 1, "restarts: 1 to 8"),
+        ("restart 9 in 30", 1, "restarts: 1 to 8"),
+        ("finish politely a", 1, "finish between-requests HANDLE, or finish shut-down HANDLE"),
+        ("stop soon", 1, "stop never"),
+        ("uses disk", 0, "uses names, but is not granted its names channel"),
+    ] {
+        assert_eq!(fails(text), Error { line, what }, "{text}");
+    }
+    let nine: String = (0..9).map(|n| std::format!("grant h{n} send\n")).collect();
+    assert_eq!(fails(&nine).what, "more than 8 grants");
+}
+
+#[test]
+fn init_conf_says_the_order_and_its_own_names() {
+    let read = init("start a\nstart b if usb\nstart c\nstart b\n# b once\nserves init requests send receive\n").unwrap();
+    assert_eq!(read.order(|_| false), vec!["a", "c", "b"]);
+    assert_eq!(read.order(|fact| fact == "usb"), vec!["a", "b", "c"]);
+    assert_eq!(read.serves[0], Serve { name: "init", handle: "requests", rights: SEND | RECEIVE, only: None });
+    assert_eq!(init("start").unwrap_err(), Error { line: 1, what: "start NAME" });
+    assert_eq!(init("start a if").unwrap_err().what, "a condition with no fact");
+    assert_eq!(init("serves x").unwrap_err().what, "serves NAME HANDLE RIGHTS...");
+    assert_eq!(init("grant a send").unwrap_err().what, "not a line init.conf has");
+}
+
+/// The files init is built with: every one read without a fault, every
+/// service in the start order has a file, and every file is started.
+#[test]
+fn the_files_init_is_built_with_are_right() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/services");
+    let conf = fs::read_to_string(std::format!("{dir}/init.conf")).unwrap();
+    let conf = init(&conf).expect("init.conf");
+    let mut names = std::vec::Vec::new();
+    let mut texts = std::vec::Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "service") {
+            names.push(String::from(path.file_stem().unwrap().to_str().unwrap()));
+            texts.push(fs::read_to_string(&path).unwrap());
+        }
+    }
+    let mut all_names = std::vec::Vec::new();
+    for (name, text) in names.iter().zip(&texts) {
+        let read = service(name, text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
+        assert!(conf.start.iter().any(|(start, _)| start == name), "{name} is never started");
+        for serve in &read.serves {
+            all_names.push(serve.name);
+        }
+        for &grant in &read.grants {
+            // Only the shell's screen and the files - the disk's, /tmp's,
+            // /dev's and /proc's - can be copied and passed on.
+            if grant.rights & DELEGABLE != 0 {
+                assert!(
+                    ["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "dev.out", "proc.out"].contains(&grant.handle),
+                    "{name}: {} must not be delegable",
+                    grant.handle
+                );
+            }
+        }
+    }
+    for (start, _) in &conf.start {
+        assert!(names.iter().any(|name| name == start), "init.conf starts {start}, which has no file");
+    }
+    for serve in &conf.serves {
+        all_names.push(serve.name);
+    }
+    // Everything the shell may use is served by someone.
+    let shell = names.iter().position(|name| name == "shell").unwrap();
+    let shell = service("shell", &texts[shell]).unwrap();
+    for used in &shell.uses {
+        assert!(all_names.contains(used), "the shell uses {used}, which nobody serves");
+    }
+    // A PC with a disk, a card and a screen: the disk's driver before
+    // the file service, the shell before the keyboard, power last.
+    let pc = |fact: &str| ["framebuffer", "terminal", "disk", "card", "ps2", "power", "log"].contains(&fact);
+    let order = conf.order(pc);
+    let at = |name: &str| order.iter().position(|n| *n == name).unwrap();
+    assert!(at("registry") == 0 && at("disk") < at("fs") && at("shell") < at("kbd"));
+    assert_eq!(order.last(), Some(&"power"));
+    // A stick as the disk: usb before the file service.
+    let stick = conf.order(|fact| fact == "usb-disk" || fact == "usb");
+    assert!(stick.iter().position(|n| *n == "usb") < stick.iter().position(|n| *n == "fs"));
+}

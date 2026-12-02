@@ -113,6 +113,13 @@ name = "script"
 version = "0.1.0"
 
 [[package]]
+name = "servicefile"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "syslog"
 version = "0.1.0"
 
@@ -154,6 +161,7 @@ dependencies = [
  "nvme",
  "registry",
  "script",
+ "servicefile",
  "syslog",
  "taajfs",
  "usb",

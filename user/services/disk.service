@@ -1,0 +1,18 @@
+# The disk's driver: virtio's (blk), SATA's (ahci) or NVMe's (nvme) - all
+# speak abi::block on the same channels. A USB stick's is usb.service.
+program $disk
+when disk
+# The device (it asks for its registers and interrupt, K75), its DMA
+# memory, its description, and its two request channels.
+grant disk.device none
+grant disk.dma read write
+grant disk.info.rx receive
+grant disk.in receive
+grant disk.look.in receive
+serves disk disk.out send
+serves disk.look disk.look.out send
+# The EFI system partition, for `kernels` (K132).
+serves boot.disk disk.out send
+watch disk.look.out block-info 200
+priority watched
+finish shut-down disk.out

@@ -1,0 +1,4 @@
+# The system log (K136): the kernel's ring, kept in a file.
+when log
+grant log.memory read
+grant files.out send delegable
