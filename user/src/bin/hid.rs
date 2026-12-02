@@ -204,7 +204,7 @@ impl Device {
             let size = match modern {
                 Some(layout) => layout.size,
                 None => {
-                    write(registers, mmio::GUEST_PAGE_SIZE, 4096);
+                    write(registers, mmio::GUEST_PAGE_SIZE, taaj::page_size() as u32);
                     write(registers, mmio::QUEUE_SELECT, u32::from(vinput::QUEUE_EVENTS));
                     mmio::queue_size(read(registers, mmio::QUEUE_SIZE_MAX), QUEUE_AREA)
                         .filter(|&size| usize::from(size) <= DESCRIPTORS_MAX)
@@ -218,7 +218,7 @@ impl Device {
             if modern.is_none() {
                 write(registers, mmio::QUEUE_SIZE, u32::from(size));
                 write(registers, mmio::QUEUE_ALIGN, 4096);
-                write(registers, mmio::QUEUE_PFN, (info.dma_physical / 4096) as u32);
+                write(registers, mmio::QUEUE_PFN, (info.dma_physical / taaj::page_size()) as u32);
             }
             let mut device = Device {
                 registers,

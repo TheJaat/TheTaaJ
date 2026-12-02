@@ -162,7 +162,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     let is_nvme = (info.class, info.subclass, info.interface) == (nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE);
     // Where the registers begin in the mapping, and whether they all
     // fit in it: asked of the kernel, not taken from the description.
-    let offset = (info.registers % 4096) as usize;
+    let offset = (info.registers % taaj::page_size()) as usize;
     let size = info.registers_size as usize;
     let fits = taaj::memory_size(registers).is_ok_and(|mapped| (offset + size) as u64 <= mapped);
     if !is_nvme || !info.registers_in_memory() || !fits || (info.dma_size as usize) < layout::needed(DATA_MAX) {

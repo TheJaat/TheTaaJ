@@ -141,7 +141,7 @@ fn main() -> i64 {
         disk.raw(&request(block::READ_MANY, 0, 1), None) == Err(DiskError::Refused(BAD_REQUEST)),
         "a read of many with no memory to put them in is refused"
     );
-    if let Ok(small) = taaj::memory_create(4096) {
+    if let Ok(small) = taaj::memory_create(taaj::page_size()) {
         // 8 sectors' worth of memory, 9 asked for; then 0, then SECTORS_MAX + 1.
         for (count, what_ok) in [(9, false), (0, false), (SECTORS_MAX + 1, false), (8, true)] {
             let lent = lend(small);

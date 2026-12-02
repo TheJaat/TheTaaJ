@@ -156,7 +156,7 @@ fn device_dma(keeper: &Keeper, key: &str, device: Handle, driver: &str) -> Optio
     // (the `devices` crate, K76), as which driver takes it is.
     let pages = devices::dma_pages(driver)?;
     let (memory, physical) = taaj::device::dma(device, pages).ok()?;
-    let size = pages * abi::PAGE_SIZE;
+    let size = pages * taaj::page_size();
     let mut data = [0u8; 16];
     data[..8].copy_from_slice(&physical.to_le_bytes());
     data[8..].copy_from_slice(&size.to_le_bytes());
@@ -1197,7 +1197,7 @@ fn main() -> i64 {
                 // Its record of the requests it died serving (K148): a
                 // page made now and kept here, so that every process
                 // started as this service finds the same one.
-                "crashes" => keeper.memory(&alloc::format!("crashes.{name}"), abi::PAGE_SIZE).ok(),
+                "crashes" => keeper.memory(&alloc::format!("crashes.{name}"), taaj::page_size()).ok(),
                 _ => handle(grant.handle),
             };
             match given {

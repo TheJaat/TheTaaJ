@@ -194,7 +194,7 @@ impl Disk {
             // SAFETY: the start of the DMA memory, page-aligned, used for
             // nothing else; QUEUE_AREA bytes, more than layout.total.
             let queue = Queue::new(memory, layout);
-            out32(register(legacy::QUEUE_PFN), (info.dma_physical / 4096) as u32);
+            out32(register(legacy::QUEUE_PFN), (info.dma_physical / 4096) as u32); // legacy PCI: always 4 KiB units
             out8(register(legacy::STATUS), legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
             // The device's configuration: first, its size in sectors.
@@ -279,7 +279,7 @@ impl Disk {
             write(mmio::GUEST_FEATURES_SELECT, 0);
             write(mmio::GUEST_FEATURES, offered & virtio::block::FEATURE_FLUSH);
 
-            write(mmio::GUEST_PAGE_SIZE, 4096);
+            write(mmio::GUEST_PAGE_SIZE, taaj::page_size() as u32);
             write(mmio::QUEUE_SELECT, 0);
             let Some(size) = mmio::queue_size(read(mmio::QUEUE_SIZE_MAX), QUEUE_AREA) else {
                 status(legacy::FAILED);
@@ -290,7 +290,7 @@ impl Disk {
             let queue = Queue::new(memory, layout);
             write(mmio::QUEUE_SIZE, u32::from(size));
             write(mmio::QUEUE_ALIGN, 4096);
-            write(mmio::QUEUE_PFN, (info.dma_physical / 4096) as u32);
+            write(mmio::QUEUE_PFN, (info.dma_physical / taaj::page_size()) as u32);
             status(legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
             let sectors = u64::from(read(mmio::CONFIG)) | u64::from(read(mmio::CONFIG + 4)) << 32;
@@ -491,7 +491,7 @@ fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Opt
 fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Disk, i64> {
     // Where the BAR begins in the mapping, and how much of it there is:
     // asked of the kernel, not taken from the description.
-    let offset = (info.registers % 4096) as usize;
+    let offset = (info.registers % taaj::page_size()) as usize;
     let mapped = taaj::memory_size(registers).unwrap_or(0);
     let size = info.registers_size.min(mapped.saturating_sub(offset as u64));
     if info.dma_size < DMA_NEEDED || !info.registers_in_memory() || size == 0 {

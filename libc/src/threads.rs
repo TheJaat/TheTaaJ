@@ -78,7 +78,14 @@ const STACK_DEFAULT: usize = 8 * 1024 * 1024;
 /// reservation is left unmapped (the kernel's memory_reserve), so
 /// running off the end faults. pthread_attr_setguardsize is remembered
 /// and said back, but the guard is always that page.
-const GUARD_DEFAULT: usize = 4096;
+/// The guard asked for by default: a page, whatever its size (K161) -
+/// told as the page size when asked.
+const GUARD_DEFAULT: usize = usize::MAX;
+
+/// A guard size as told: the default as a page's bytes.
+fn guard_told(size: usize) -> usize {
+    if size == GUARD_DEFAULT { crate::system::page_size() } else { size }
+}
 
 type Start = extern "C" fn(*mut c_void) -> *mut c_void;
 type Destructor = unsafe extern "C" fn(*mut c_void);
@@ -566,7 +573,7 @@ pub unsafe extern "C" fn pthread_attr_setguardsize(attr: *mut Attributes, size: 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_getguardsize(attr: *const Attributes, size: *mut usize) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { *size = (*attr).guard_size };
+    unsafe { *size = guard_told((*attr).guard_size) };
     0
 }
 
@@ -660,7 +667,7 @@ pub unsafe extern "C" fn pthread_create(
         // The program's own stack: used as it is, never unmapped here.
         (ptr::null_mut(), given, attr.map_or(0, Attributes::stack_size))
     } else {
-        let size = attr.map_or(STACK_DEFAULT, Attributes::stack_size).next_multiple_of(4096);
+        let size = attr.map_or(STACK_DEFAULT, Attributes::stack_size).next_multiple_of(crate::system::page_size());
         let Ok(stack) = taaj::memory_reserve(size as u64, true) else { return EAGAIN };
         (stack, stack as usize, size)
     };

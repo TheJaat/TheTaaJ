@@ -79,8 +79,8 @@ fn main() -> i64 {
                 info.processes,
                 info.threads,
                 info.channels,
-                (info.frames_total - info.frames_free) * 4096 / MIB,
-                info.frames_total * 4096 / MIB,
+                (info.frames_total - info.frames_free) * taaj::page_size() / MIB,
+                info.frames_total * taaj::page_size() / MIB,
                 info.cpus
             ),
             Err(_) => println!("top: {total} processes"),

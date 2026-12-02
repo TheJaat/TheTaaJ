@@ -76,13 +76,14 @@ fn main() -> i64 {
     let message: Vec<u8> = (0..1000u32).map(|n| (n % 251) as u8 + 1).collect();
     taaj::send(a, &message, &[]).expect("sent");
     let before = taaj::memory_used();
-    let reserved = taaj::memory_reserve(2 * 4096, true).expect("two pages reserved");
+    let page = taaj::page_size();
+    let reserved = taaj::memory_reserve(2 * page, true).expect("two pages reserved");
     assert_eq!(taaj::memory_used(), before, "reserving took nothing");
-    // SAFETY: reserved above, writable, 8 KiB; nothing else uses it.
-    let into = unsafe { core::slice::from_raw_parts_mut(reserved.add(4096 - 500), 1000) };
+    // SAFETY: reserved above, writable, two pages; nothing else uses it.
+    let into = unsafe { core::slice::from_raw_parts_mut(reserved.add(page as usize - 500), 1000) };
     assert_eq!(taaj::receive(b, into, &mut []).map(|(n, _)| n), Ok(1000), "received into untouched pages");
     assert_eq!(into, &message[..], "what the kernel wrote there");
-    assert_eq!(taaj::memory_used(), before + 2 * 4096, "the two pages the kernel filled were counted");
+    assert_eq!(taaj::memory_used(), before + 2 * page, "the two pages the kernel filled were counted");
     let _ = taaj::close(a);
     let _ = taaj::close(b);
     taaj::memory_unmap(reserved).expect("given back");

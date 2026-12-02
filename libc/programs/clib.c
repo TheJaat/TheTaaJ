@@ -1091,7 +1091,10 @@ static void for_llvm(void)
           "a second thread, joined, with its answer");
 
     /* The rest. */
-    check(sysconf(_SC_PAGESIZE) == 4096 && getpagesize() == 4096 && sysconf(_SC_NPROCESSORS_ONLN) == 1, "sysconf");
+    /* The page size is the kernel's, asked at run time (K161): 4 KiB at
+     * least, a power of two, and the same however it is asked. */
+    long page = sysconf(_SC_PAGESIZE);
+    check(page >= 4096 && (page & (page - 1)) == 0 && getpagesize() == page && sysconf(_SC_NPROCESSORS_ONLN) == 1, "sysconf");
     struct timespec before, after, nap = {0, 20000000};
     clock_gettime(CLOCK_MONOTONIC, &before);
     check(nanosleep(&nap, NULL) == 0, "nanosleep");

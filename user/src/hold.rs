@@ -26,7 +26,7 @@ impl Hold {
     /// This service's hold, if it was given one: the channel right after
     /// its crash record.
     pub fn find() -> Option<Hold> {
-        let page = (0..abi::SPAWN_HANDLES_MAX).find(|&n| crate::startup_handle(n).is_some_and(|handle| crate::memory_size(handle) == Ok(abi::PAGE_SIZE)))?;
+        let page = (0..abi::SPAWN_HANDLES_MAX).find(|&n| crate::startup_handle(n).is_some_and(|handle| crate::memory_size(handle) == Ok(crate::page_size())))?;
         let channel = crate::startup_handle(page + 1).filter(|&handle| crate::memory_size(handle).is_err())?;
         Some(Hold { channel })
     }

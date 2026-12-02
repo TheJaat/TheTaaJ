@@ -102,7 +102,7 @@ impl Gpu {
 }
 
 fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<(Gpu, *mut u8), &'static str> {
-    let offset = (info.registers % 4096) as usize;
+    let offset = (info.registers % taaj::page_size()) as usize;
     let mapped = taaj::memory_size(registers).unwrap_or(0);
     let size = info.registers_size.min(mapped.saturating_sub(offset as u64));
     if !info.registers_in_memory() || size == 0 || info.dma_size < QUEUE_AREA + COMMAND_AREA + 4096 {

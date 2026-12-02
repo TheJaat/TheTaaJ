@@ -113,7 +113,7 @@ fn acpi_start(info: &PowerInfo, handles: &[Handle]) -> Result<Way, &'static str>
         reset_value: info.reset_value,
     };
     // The DSDT, mapped read-only: the handle allows nothing else.
-    let offset = (info.dsdt % 4096) as usize;
+    let offset = (info.dsdt % taaj::page_size()) as usize;
     let length = info.dsdt_length as usize;
     let fits = taaj::memory_size(handles[0]).is_ok_and(|size| (offset + length) as u64 <= size);
     let types = match (fits, taaj::memory_map(handles[0], false)) {

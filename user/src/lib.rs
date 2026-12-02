@@ -926,6 +926,20 @@ pub fn memory_create(size: u64) -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_CREATE, size, 0, 0))
 }
 
+/// The size of a page on this machine, in bytes (K161): what memory
+/// objects, reservations and protections are counted in. Asked of the
+/// kernel once, then remembered.
+pub fn page_size() -> u64 {
+    static KNOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let known = KNOWN.load(core::sync::atomic::Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let size = abi::decode(syscall(call::PAGE_SIZE, 0, 0, 0)).unwrap_or(abi::PAGE_SIZE_MIN);
+    KNOWN.store(size, core::sync::atomic::Ordering::Relaxed);
+    size
+}
+
 /// Maps a memory object; returns where.
 pub fn memory_map(memory: Handle, writable: bool) -> Result<*mut u8, Error> {
     abi::decode(syscall(call::MEMORY_MAP, memory, u64::from(writable), 0)).map(|a| a as *mut u8)
@@ -1204,9 +1218,9 @@ pub fn rights_of(handle: Handle) -> u32 {
 /// With it, whether the last process died serving a request: its hash,
 /// and how many times it has died so now.
 pub fn crash_record() -> Option<(servicefile::crashes::Crashes<'static>, Option<(u64, u64)>)> {
-    let record = (0..abi::SPAWN_HANDLES_MAX).filter_map(startup_handle).find(|&handle| memory_size(handle) == Ok(abi::PAGE_SIZE))?;
+    let record = (0..abi::SPAWN_HANDLES_MAX).filter_map(startup_handle).find(|&handle| memory_size(handle) == Ok(page_size()))?;
     let base = memory_map(record, true).ok()?;
-    const _: () = assert!(servicefile::crashes::WORDS * 8 <= abi::PAGE_SIZE as usize);
+    const _: () = assert!(servicefile::crashes::WORDS * 8 <= abi::PAGE_SIZE_MIN as usize);
     // SAFETY: a page, mapped writable for as long as the process runs
     // (never unmapped), page-aligned, and the only reference to it made
     // in this process: room for the record's words.
