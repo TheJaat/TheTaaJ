@@ -182,7 +182,7 @@ fn main() -> i64 {
                     let key = objects.iter().position(Option::is_none).unwrap_or(objects.len());
                     let made = space.take(bytes).map(|at| (at, taaj::memory_paged(bytes, ask, key as u64, true)));
                     match made {
-                        Some((at, Ok(memory))) => match taaj::duplicate(memory, abi::rights::READ | abi::rights::WRITE | abi::rights::DUPLICATE) {
+                        Some((at, Ok(memory))) => match taaj::duplicate(memory, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) {
                             Ok(theirs) => {
                                 let pages = bytes / page_size;
                                 let object = Object { memory, life: handles[1], at, pages, stored: vec![0; pages.div_ceil(64) as usize] };
