@@ -1,0 +1,7 @@
+# The audit log (K113): what init and the registry do with their power,
+# numbered and kept in /var/log/audit. Readable only on "audit".
+grant audit.in receive
+grant audit.look.in receive
+grant files.out send
+serves audit audit.look.out send
+watch audit.look.out ping 200

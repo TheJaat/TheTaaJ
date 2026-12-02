@@ -934,6 +934,13 @@ fn main() -> i64 {
     // they cannot be done, answered - here alone. The shell keeps it for
     // its own `poweroff` and `reboot`, and gives it to no program.
     let Ok((off_in, off_out)) = keeper.pair("off.in") else { return 2 };
+    // The settings' two channels (K150): to read and watch, and to change
+    // too; and the audit log's (K113): records in, and reading them.
+    let Ok((settings_in, settings_out)) = keeper.pair("settings.in") else { return 2 };
+    let Ok((settings_change_in, settings_change_out)) = keeper.pair("settings.change.in") else { return 2 };
+    let Ok((audit_in, audit_out)) = keeper.pair("audit.in") else { return 2 };
+    let Ok((audit_look_in, audit_look_out)) = keeper.pair("audit.look.in") else { return 2 };
+    AUDIT.store(audit_out, core::sync::atomic::Ordering::Relaxed);
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
     // keep the channel they have.
@@ -1010,7 +1017,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 74] = [
+    let named: [(&str, Handle); 82] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1025,6 +1032,14 @@ fn main() -> i64 {
         ("shell.requests", shell_requests),
         ("services.out", services_out),
         ("off.out", off_out),
+        ("settings.in", settings_in),
+        ("settings.out", settings_out),
+        ("settings.change.in", settings_change_in),
+        ("settings.change.out", settings_change_out),
+        ("audit.in", audit_in),
+        ("audit.out", audit_out),
+        ("audit.look.in", audit_look_in),
+        ("audit.look.out", audit_look_out),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system),
         ("files.in", files_in),
@@ -1461,6 +1476,7 @@ fn main() -> i64 {
             let _ = write!(line, " {name}");
         }
         println!("{}", core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
+        audit(core::str::from_utf8(line.as_bytes()).unwrap_or("init: started again").trim_start_matches("[init] "));
     }
     // Everything has started: this kernel came up (K132). If the loader
     // said which it is, `kernels` marks it good - the one being tried
@@ -1495,6 +1511,7 @@ fn main() -> i64 {
             watch.ask(now);
             if watch.deadline.is_some_and(|deadline| now >= deadline) {
                 println!("[init] {name} has not answered for {} s - stopping it", watch.patience / 100);
+                audit(&alloc::format!("init: {name} did not answer its watchdog: stopped"));
                 let _ = taaj::kill(process);
                 // Until it has ended and been replaced: nothing to ask.
                 watch.deadline = None;
@@ -1609,6 +1626,7 @@ fn main() -> i64 {
         let recent = service.restarts[..service.restart_count].iter().filter(|&&t| now - t < seconds * TICKS_PER_SECOND).count();
         if recent >= most {
             println!("[init] {} ended (code {code}) {recent} times in {seconds} s - giving up on it", service.name);
+            audit(&alloc::format!("init: gave up on {}, ended {recent} times in {seconds} s", service.name));
             service.given_up = true;
             // No disk driver will come: say so to whoever waits on one.
             // The requests' channels lose their reading end, every
@@ -1928,6 +1946,20 @@ fn serve_hold(keeper: &Keeper, service: &str, hold: Handle) {
     }
 }
 
+/// init's end of the audit log's channel (K113): 0 until made.
+static AUDIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Says what init did with its power to the audit log (K113). Never
+/// waits: a full log is a lost record, not a stuck init.
+fn audit(text: &str) {
+    let channel = AUDIT.load(core::sync::atomic::Ordering::Relaxed);
+    if channel != 0 {
+        let mut record = alloc::vec![abi::audit::RECORD];
+        record.extend_from_slice(text.as_bytes());
+        let _ = taaj::send(channel, &record, &[]);
+    }
+}
+
 /// What a service is, in a word (K144): running; stopped, when asked;
 /// given-up, after too many ends (or a file init could not follow);
 /// absent, not on this machine.
@@ -1994,6 +2026,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
     if name == "init" && message.first() == Some(&RESTART) {
         if kept {
             println!("[init] asked to start again: ending, for keeper to start the next");
+            audit("init: asked to start again");
             let _ = taaj::send(answer, b"\x00init is starting again", &[]);
             let _ = taaj::close(answer);
             taaj::exit(0);
@@ -2037,6 +2070,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                     let ended = stop_service(service);
                     service.stopped = true;
                     println!("[init] stopped {}, when asked{}", service.name, if ended { "" } else { " (it did not end within 2 s)" });
+                    audit(&alloc::format!("init: stopped {}, when asked", service.name));
                 }
                 if op == STOP {
                     let _ = write!(text, "{} stopped", service.name);
@@ -2052,6 +2086,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
                                 watch.restarted(taaj::ticks());
                             }
                             println!("[init] started {}, when asked", service.name);
+                            audit(&alloc::format!("init: started {}, when asked", service.name));
                             let _ = write!(text, "{} started", service.name);
                             OK
                         }
@@ -2085,6 +2120,7 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
 fn shut_down(services: &mut [Service], action: u8, power: Handle) {
     let what = if action == abi::power::OFF { "switching off" } else { "resetting" };
     println!("[init] {what}: stopping the services");
+    audit(&alloc::format!("init: {what}"));
     for service in services.iter_mut().rev() {
         // power switches off; it is not stopped.
         if service.given_up || service.file.stays {

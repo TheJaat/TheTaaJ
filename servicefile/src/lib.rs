@@ -67,7 +67,9 @@ extern crate alloc;
 use alloc::vec::Vec;
 use abi::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
 
+pub mod audit;
 pub mod crashes;
+pub mod settings;
 
 #[cfg(test)]
 mod tests;

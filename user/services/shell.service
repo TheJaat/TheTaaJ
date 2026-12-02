@@ -4,4 +4,5 @@ grant names send
 # Everything else uses "net".)
 uses keys display init system files files.look tmp tmp.look dev proc
 uses disk.look nic net net.admin windows trace trace.symbols install.disk boot.disk audio init.services init.power
+uses settings settings.change audit
 priority interactive
