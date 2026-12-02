@@ -1,6 +1,6 @@
 # K76, K12: several disks, and the installer chooses among them
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. Group 2 of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged). Stacked on `night-tools`.*
+*Journal entry #290 · MaK-WSL/sched, 2026-12-02. Group 2 of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged). Stacked on `night-tools`.*
 
 ## Why
 
