@@ -134,21 +134,16 @@ fn deadline(milliseconds: c_long) -> Option<u64> {
     u64::try_from(milliseconds).ok().map(|ms| taaj::monotonic_ns().saturating_add(ms.saturating_mul(1_000_000)))
 }
 
-/// The tick to wake at for `end`: the first one at or after it (tick k
-/// is when k ticks' time has passed since boot - as nanosleep reckons,
-/// system.rs), and at least the next.
-fn wake_tick(end: u64) -> u64 {
-    let tick = 1_000_000_000 / abi::TICKS_PER_SECOND;
-    end.div_ceil(tick).max(taaj::ticks() + 1)
-}
+/// A tick, in nanoseconds.
+const TICK_NS: u64 = 1_000_000_000 / abi::TICKS_PER_SECOND;
 
 /// The wait both poll and select make: until something in `fds` is
 /// ready (its count), the deadline (0), or a signal (-1, EINTR).
 ///
-/// The timeout is measured on the counter, not in ticks: under an
-/// emulator ticks can come late and then in a burst, and a wait of
-/// "three ticks" could end after one tick's time. Waking before the
-/// end only means looking again.
+/// The timeout is measured on the clock, in nanoseconds, and waited for
+/// to the nanosecond (K191: OBJECT_WAIT_FOR_NS, SLEEP_UNTIL): a 2 ms
+/// timeout is 2 ms, not the next tick's 10. Waking before the end only
+/// means looking again.
 fn wait(fds: &mut [PollFd], end: Option<u64>) -> c_int {
     let mut wait_on = alloc::vec::Vec::new();
     loop {
@@ -161,17 +156,19 @@ fn wait(fds: &mut [PollFd], end: Option<u64>) -> c_int {
         }
         // A descriptor another thread is reading is looked at again
         // a tick later.
-        let now = taaj::ticks();
-        let mut until = end.map(wake_tick);
+        let now = taaj::monotonic_ns();
+        let mut until = end;
         if unknown {
-            until = Some(until.map_or(now + 1, |until| until.min(now + 1)));
+            let tick = now + TICK_NS;
+            until = Some(until.map_or(tick, |until| until.min(tick)));
         }
         let waited = if wait_on.is_empty() {
-            // Nothing that can change: only the time passes.
-            let ticks = until.map_or(5 * 60 * abi::TICKS_PER_SECOND, |until| until.saturating_sub(now).max(1));
-            if taaj::sleep_unless_signalled(ticks) { Ok(None) } else { Err(taaj::Error::Interrupted) }
+            // Nothing that can change: only the time passes (five
+            // minutes at a time, if for ever).
+            let until = until.unwrap_or(now + 300 * 1_000_000_000);
+            if taaj::sleep_until_ns(until) { Ok(None) } else { Err(taaj::Error::Interrupted) }
         } else {
-            taaj::object_wait_for_or_signal(&wait_on, until)
+            taaj::object_wait_for_or_signal_ns(&wait_on, until)
         };
         match waited {
             Ok(_) => {}

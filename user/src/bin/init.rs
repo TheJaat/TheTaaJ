@@ -511,6 +511,18 @@ fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
     let _ = taaj::close(arguments_rx);
 }
 
+/// Starts the audio service (K47's `mixer`): it sends to the driver on
+/// `card`, and serves programs' `requests`.
+fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
+    let grants = [(card, SEND), (requests, RECEIVE)];
+    if start(launcher, "mixer", &grants, 0).is_err() {
+        println!("[init] the audio service would not start");
+    }
+    for handle in [card, requests] {
+        let _ = taaj::close(handle);
+    }
+}
+
 /// Starts the sound card's driver (K47) on its device: its description
 /// first, then the driver, which serves `requests` from then on.
 fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
@@ -876,11 +888,22 @@ fn main() -> i64 {
     // requests come on `audio_in`; programs reach it by the name
     // "audio". No card: the channel is closed, and a program asking is
     // told at once.
+    //
+    // Between them, the audio service (K47's `mixer`): programs' "audio"
+    // is the mixer's requests, and the driver's are the mixer's alone.
     let Ok((audio_in, audio_out)) = keeper.pair("audio.in") else { return 2 };
-    // (Started once: not again by an init started again, K147.)
+    // (Both started once: not again by an init started again, K147.)
     match audio_device {
         Some(_) if recovering => {}
-        Some((info, [device, dma, _], _)) => start_audio(launcher, &info, device, dma, audio_in),
+        Some((info, [device, dma, _], _)) => match taaj::channel_create() {
+            Ok((card_in, card_out)) => {
+                start_audio(launcher, &info, device, dma, card_in);
+                start_mixer(launcher, card_out, audio_in);
+            }
+            Err(_) => {
+                keeper.close_end("audio.in", (audio_in, audio_out), 0);
+            }
+        },
         None => {
             keeper.close_end("audio.in", (audio_in, audio_out), 0);
         }
