@@ -78,10 +78,6 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
-| K151 | 2 | The IDL |
-| K153 | 3 | Versions |
-| K155 | 3 | Protocols documented from the IDL |
-| K154 | 3 | The ABI check before merging |
 | K152 | 3 | The protocols moved onto the IDL, the file protocol first (after `files`' J61) |
 
 ### `memory` - TheJat-WSL/memory · Era 16, and the memory parts of Eras 9 and 18
