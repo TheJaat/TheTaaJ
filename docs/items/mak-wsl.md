@@ -57,7 +57,7 @@ K27 (the IOMMU) is in Era 15. Era 18 (Security: hardening, trust and people) has
 | K25 | **ASLR**: random program, stack and mmap addresses (after J2) | M | **Stack and memory on branch `boot-aslr` (journal entry 255), not merged**: a random stack top and memory base per process. Left: PIE programs, the kernel's half (K135) |
 | K26 | Stack protector and stack probes in C programs | S | **Done (entry 211)**: done in the `libc` lane (docs/lanes.md), from TheJat-WSL |
 | K28 | Only a chosen program may switch the machine off (not anyone with init's channel) | S | |
-| K29 | A random TCP initial sequence number (after J2) | S | **Done (entry NNN)**: a keyed BLAKE2s of the two ends plus the clock (RFC 6528), the key 32 random bytes from the kernel; DHCP's and DNS's numbers random too |
+| K29 | A random TCP initial sequence number (after J2) | S | **Done (entry 280)**: a keyed BLAKE2s of the two ends plus the clock (RFC 6528), the key 32 random bytes from the kernel; DHCP's and DNS's numbers random too |
 
 ### Network (Era 12's ground)
 
@@ -65,22 +65,22 @@ The protocols are careful and tested on the host (the `net` crate: ARP, IPv4, IC
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K30 | **DHCP** | S | Needed on any real network **Done (entry NNN)**: the network service asks for its address first (DISCOVER, REQUEST, ACK: address, network, router, name server, lease), else the fixed one after 1.5 s; `netinfo` says the name server. Renewing the lease is not done |
-| K31 | **DNS** (`getaddrinfo`) | M | **Done (entry NNN)**: `getaddrinfo`, `freeaddrinfo`, `gai_strerror` (netdb.h) and `taaj::net::Net::resolve`; the server `TAAJ_NAMESERVER`'s, else DHCP's, else QEMU's; aliases followed. No resolv.conf, hosts file or IPv6 yet |
+| K30 | **DHCP** | S | Needed on any real network **Done (entry 279)**: the network service asks for its address first (DISCOVER, REQUEST, ACK: address, network, router, name server, lease), else the fixed one after 1.5 s; `netinfo` says the name server. Renewing the lease is not done |
+| K31 | **DNS** (`getaddrinfo`) | M | **Done (entry 279)**: `getaddrinfo`, `freeaddrinfo`, `gai_strerror` (netdb.h) and `taaj::net::Net::resolve`; the server `TAAJ_NAMESERVER`'s, else DHCP's, else QEMU's; aliases followed. No resolv.conf, hosts file or IPv6 yet |
 | K32 | Link state noticed (cable unplugged) | S | |
-| K33 | Loopback (`127.0.0.1`), UDP and non-blocking sockets from C | M | **Done (entry NNN)**: 127.0.0.0/8 and its own address reach this machine (the stack's Local route); SOCK_DGRAM, sendto, recvfrom; SOCK_NONBLOCK, O_NONBLOCK, MSG_DONTWAIT give EAGAIN. connect still waits |
-| K34 | IP fragments, ICMP errors to programs | S | **Done (entry NNN)**: pieces put together (4 at once, 30 s, overlaps dropped) and UDP sent in pieces, datagrams up to 16 KiB; unreachable and time exceeded end a TCP connection being made and reach the UDP socket (ECONNREFUSED on a connected one). No Path MTU discovery |
+| K33 | Loopback (`127.0.0.1`), UDP and non-blocking sockets from C | M | **Done (entry 278)**: 127.0.0.0/8 and its own address reach this machine (the stack's Local route); SOCK_DGRAM, sendto, recvfrom; SOCK_NONBLOCK, O_NONBLOCK, MSG_DONTWAIT give EAGAIN. connect still waits |
+| K34 | IP fragments, ICMP errors to programs | S | **Done (entry 280)**: pieces put together (4 at once, 30 s, overlaps dropped) and UDP sent in pieces, datagrams up to 16 KiB; unreachable and time exceeded end a TCP connection being made and reach the UDP socket (ECONNREFUSED on a connected one). No Path MTU discovery |
 | K35 | TCP: window scaling, SACK, timestamps, keepalive; a lossy-network boot test | M | |
 | K36 | IPv6 | L | Later |
 | K37 | TLS 1.3 with its cryptography | L | After J2; its cryptography from Era 29's K176 |
 | K38 | HTTP server: several connections, keep-alive | S | |
-| K49 | Socket readiness for `poll`: the network service tells a socket's channel when bytes arrive, so poll can wait for it (entry 100 treats a socket as always ready) | S | After K33 **Done (entry NNN)**: poll asks each socket (bytes held or come, a connection, a datagram; room, K64) and waits on its channel |
-| K53 | **A network benchmark**: TCP throughput both ways, connections per second, a ping's round trip; virtio and e1000, KVM and emulated; the numbers kept in the journal | S | First, for the speed items below **Done (entry NNN)**: `netbench` and `make netbench64-test` - virtio and e1000e on KVM, AArch64 emulated; the numbers in the entry (TCP 31/39 MB/s on virtio, loopback 468 MB/s) |
+| K49 | Socket readiness for `poll`: the network service tells a socket's channel when bytes arrive, so poll can wait for it (entry 100 treats a socket as always ready) | S | After K33 **Done (entry 278)**: poll asks each socket (bytes held or come, a connection, a datagram; room, K64) and waits on its channel |
+| K53 | **A network benchmark**: TCP throughput both ways, connections per second, a ping's round trip; virtio and e1000, KVM and emulated; the numbers kept in the journal | S | First, for the speed items below **Done (entry 279)**: `netbench` and `make netbench64-test` - virtio and e1000e on KVM, AArch64 emulated; the numbers in the entry (TCP 31/39 MB/s on virtio, loopback 468 MB/s) |
 | K54 | **Frames through shared rings** between the card's driver and the network service, and between the service and a program's socket, instead of messages: a 1514-byte frame is two 1 KiB messages today, each copied twice | M | After K53; with K63 |
-| K55 | **More sockets**: 16 connections, 10 sockets, 4 listeners and a backlog of 4 are fixed because the service waits on all of them in one `object_wait` (`WAIT_HANDLES_MAX`); a wait over a set that grows, or one channel per program, lifts it | M | A web server or a parallel download needs more **Done (entry NNN)**: the service waits on one port (ipc-2): 64 connections, 16 listeners with a backlog of 16, 64 UDP sockets |
-| K56 | **Which programs may listen on which ports**, and a simple packet filter | S | Today ports are first come **Done (entry NNN)**: `net.admin`, a second name for the service, for ports below 1024 and the filter (given by the shell to udpecho, tcpecho, httpd, netfilter); the filter drops by source network, protocol and port; `netfilter` |
+| K55 | **More sockets**: 16 connections, 10 sockets, 4 listeners and a backlog of 4 are fixed because the service waits on all of them in one `object_wait` (`WAIT_HANDLES_MAX`); a wait over a set that grows, or one channel per program, lifts it | M | A web server or a parallel download needs more **Done (entry 278)**: the service waits on one port (ipc-2): 64 connections, 16 listeners with a backlog of 16, 64 UDP sockets |
+| K56 | **Which programs may listen on which ports**, and a simple packet filter | S | Today ports are first come **Done (entry 280)**: `net.admin`, a second name for the service, for ports below 1024 and the filter (given by the shell to udpecho, tcpecho, httpd, netfilter); the filter drops by source network, protocol and port; `netfilter` |
 | K57 | **A routing table**: more than one card and network | M | Later |
-| K58 | **Checksum and segmentation offload** on virtio and e1000 | M | After K53 **Done (entry NNN)**: the card finishes and checks TCP/UDP sums and cuts segments of up to 16 KiB (TSO) - on the e1000 family by context descriptors and RXCSUM; on virtio CSUM, GUEST_CSUM and HOST_TSO4, which QEMU offers only with a tap backend, so not run. The numbers in the entry |
+| K58 | **Checksum and segmentation offload** on virtio and e1000 | M | After K53 **Done (entry 281)**: the card finishes and checks TCP/UDP sums and cuts segments of up to 16 KiB (TSO) - on the e1000 family by context descriptors and RXCSUM; on virtio CSUM, GUEST_CSUM and HOST_TSO4, which QEMU offers only with a tap backend, so not run. The numbers in the entry |
 | K59 | **Sockets that survive a restart of the network service**, or at least a clear "the network went away" to every program | M | Today they are all gone, and programs learn it by their channels closing |
 
 ### Desktop
