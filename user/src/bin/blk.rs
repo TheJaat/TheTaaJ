@@ -29,13 +29,17 @@
 //! The DMA memory holds everything the device reads or writes:
 //!
 //!   0x0000  the virtqueue: descriptors, available ring, used ring
-//!   0x8000  the request header (16 bytes), then its status byte
-//!   0x9000  the data: up to SECTORS_MAX sectors (128 KiB)
+//!   0x8000  a slot's request header (16 bytes), then its status byte:
+//!           32 bytes a slot
+//!   0x9000  the slots' data: up to SECTORS_MAX sectors (128 KiB) each
 //!
-//! One request at a time, start to finish: put three buffers - header,
-//! data, status - in the queue, notify the device, wait for the
-//! interrupt, take them back. Many requests in flight at once is how a
-//! disk gets faster still, later.
+//! Several requests in flight at once (K10): each in a slot of its own -
+//! three buffers, header, data, status, chained in the queue - and the
+//! device finishes them in whatever order it likes; the interrupt says
+//! some have, the used ring says which. As many slots as the DMA memory
+//! holds data for, at most `block_service::DEPTH_MAX`: 8, with the 265
+//! pages the device table gives (`devices`). A FLUSH waits until none is
+//! in flight (`block_service::serve_queued`).
 //!
 //! The requests themselves - checking them, the clients' memory, the
 //! two channels - are `taaj::block_service`'s, shared with the AHCI
@@ -48,7 +52,7 @@
 #![no_main]
 
 use abi::{block, MmioDeviceInfo, PciDeviceInfo};
-use taaj::block_service::{self, Device};
+use taaj::block_service::{self, Queued, DEPTH_MAX};
 #[cfg(target_arch = "x86_64")]
 use taaj::port::{in16, in32, out16, out32, out8};
 use taaj::{println, Handle};
@@ -60,9 +64,14 @@ taaj::program!(main);
 const QUEUE_AREA: usize = 0x8000;
 const HEADER: usize = 0x8000;
 const STATUS: usize = 0x8000 + virtio::block::HEADER_SIZE;
+/// A slot's header and status, from HEADER on.
+const SLOT_HEADER: usize = 32;
 const DATA: usize = 0x9000;
 const DATA_MAX: usize = block::SECTORS_MAX as usize * block::SECTOR;
+/// The least DMA memory: one slot.
 const DMA_NEEDED: u64 = (DATA + DATA_MAX) as u64;
+/// Descriptors one request takes: header, data, status.
+const PER_REQUEST: u16 = 3;
 
 /// How the device's registers are reached.
 #[derive(Clone, Copy)]
@@ -153,6 +162,10 @@ struct Disk {
     cache: bool,
     /// Whether it speaks the modern interface (K81): said on the log.
     modern: bool,
+    /// Slots (K10): how many, and the queue id each one's request has
+    /// while it is in flight.
+    depth: usize,
+    heads: [Option<u16>; DEPTH_MAX],
 }
 
 impl Disk {
@@ -210,6 +223,8 @@ impl Disk {
                 read_only: offered & virtio::block::FEATURE_READ_ONLY != 0,
                 cache: offered & virtio::block::FEATURE_FLUSH != 0,
                 modern: false,
+                depth: 1,
+                heads: [None; DEPTH_MAX],
             })
         }
     }
@@ -266,6 +281,8 @@ impl Disk {
                         read_only: accepted & u64::from(virtio::block::FEATURE_READ_ONLY) != 0,
                         cache: accepted & u64::from(virtio::block::FEATURE_FLUSH) != 0,
                         modern: true,
+                        depth: 1,
+                        heads: [None; DEPTH_MAX],
                     });
                 }
                 _ => return Err("a version of the register interface not known here"),
@@ -304,6 +321,8 @@ impl Disk {
                 read_only: offered & virtio::block::FEATURE_READ_ONLY != 0,
                 cache: offered & virtio::block::FEATURE_FLUSH != 0,
                 modern: false,
+                depth: 1,
+                heads: [None; DEPTH_MAX],
             })
         }
     }
@@ -367,11 +386,13 @@ impl Disk {
             read_only: accepted & u64::from(virtio::block::FEATURE_READ_ONLY) != 0,
             cache: accepted & u64::from(virtio::block::FEATURE_FLUSH) != 0,
             modern: true,
+            depth: 1,
+            heads: [None; DEPTH_MAX],
         })
     }
 }
 
-impl Device for Disk {
+impl Queued for Disk {
     fn sectors(&self) -> u64 {
         self.sectors
     }
@@ -380,35 +401,102 @@ impl Device for Disk {
         self.read_only
     }
 
+    fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// The first `length` bytes of `slot`'s data.
+    fn slot_data(&mut self, slot: usize, length: usize) -> &mut [u8] {
+        let slot = slot.min(self.depth - 1);
+        // SAFETY: inside the DMA memory - `depth` slots of DATA_MAX were
+        // checked to fit (`depth_for`), and length is at most DATA_MAX -
+        // and not in the device's hands: the service asks only for a
+        // slot with nothing in flight.
+        unsafe { core::slice::from_raw_parts_mut(self.memory.add(DATA + slot * DATA_MAX), length.min(DATA_MAX)) }
+    }
+
     /// `count` sectors (1 to SECTORS_MAX, checked by the service), in or
-    /// out of the DATA buffer, as one request to the device.
-    fn transfer(&mut self, write: bool, sector: u64, count: u32) -> u8 {
+    /// out of `slot`'s data, as one request to the device: started, and
+    /// finished later (`finished`).
+    fn start(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> u8 {
+        if slot >= self.depth || self.heads[slot].is_some() {
+            return block::IO_ERROR; // cannot be: the service keeps the slots
+        }
         let kind = if write { virtio::block::WRITE } else { virtio::block::READ };
+        let header = virtio::block::header(kind, sector, self.modern);
+        let place = HEADER + slot * SLOT_HEADER;
+        let status = place + virtio::block::HEADER_SIZE;
+        // SAFETY: inside the DMA memory, the slot's own header and status,
+        // not the device's while the slot is free. Volatile: the device
+        // reads them behind the compiler's back.
+        unsafe {
+            for (n, &byte) in header.iter().enumerate() {
+                self.memory.add(place + n).write_volatile(byte);
+            }
+            self.memory.add(status).write_volatile(0xFF);
+        }
         let at = |offset: usize| self.physical + offset as u64;
-        let data = Buffer { physical: at(DATA), length: count * block::SECTOR as u32, device_writes: !write };
-        self.request(kind, sector, Some(data))
+        let buffers = [
+            Buffer { physical: at(place), length: virtio::block::HEADER_SIZE as u32, device_writes: false },
+            Buffer { physical: at(DATA + slot * DATA_MAX), length: count * block::SECTOR as u32, device_writes: !write },
+            Buffer { physical: at(status), length: 1, device_writes: true },
+        ];
+        let Some(head) = self.queue.submit(&buffers) else {
+            return block::IO_ERROR; // cannot be: `depth_for` left room
+        };
+        self.heads[slot] = Some(head);
+        self.transport.notify();
+        block::OK
+    }
+
+    /// A request the device has given back: its slot, and how it went.
+    fn finished(&mut self) -> Option<(usize, u8)> {
+        let (head, _) = self.queue.take_used()?;
+        let Some(slot) = self.heads.iter().position(|&h| h == Some(head)) else {
+            // Not one of the slots': the device gave back what it was
+            // never given. Said, and passed over.
+            println!("[blk] the device returned a request it was not given ({head})");
+            return self.finished();
+        };
+        self.heads[slot] = None;
+        // SAFETY: the slot's status byte, written by the device, which is
+        // done with it.
+        let status = unsafe { self.memory.add(HEADER + slot * SLOT_HEADER + virtio::block::HEADER_SIZE).read_volatile() };
+        Some((slot, if status == virtio::block::OK { block::OK } else { block::IO_ERROR }))
+    }
+
+    fn interrupt(&self) -> Option<Handle> {
+        self.interrupt
+    }
+
+    fn interrupt_seen(&mut self) {
+        self.transport.interrupt_seen();
     }
 
     /// Everything written onto the medium: a FLUSH request, if the disk
-    /// has a cache to empty; if not, there is nothing to do.
+    /// has a cache to empty; if not, there is nothing to do. Nothing else
+    /// is in flight (the service's promise).
     fn flush(&mut self) -> u8 {
         if !self.cache {
             return block::OK;
         }
         self.request(virtio::block::FLUSH, 0, None)
     }
+}
 
-    /// The first `length` bytes of the DATA buffer.
-    fn data(&mut self, length: usize) -> &mut [u8] {
-        // SAFETY: inside the DMA memory (length is at most DATA_MAX),
-        // not in the device's hands between requests.
-        unsafe { core::slice::from_raw_parts_mut(self.memory.add(DATA), length.min(DATA_MAX)) }
-    }
+/// How many slots: as many as the DMA memory has data for, and the queue
+/// descriptors, at most DEPTH_MAX - at least one (`DMA_NEEDED` is
+/// checked before a device is started).
+fn depth_for(dma_size: u64, queue_size: u16) -> usize {
+    let data = (dma_size.saturating_sub(DATA as u64) / DATA_MAX as u64) as usize;
+    data.min(usize::from(queue_size / PER_REQUEST)).clamp(1, DEPTH_MAX)
 }
 
 impl Disk {
     /// One request to the device, start to finish: the header, the data
-    /// buffer if there is one, the status byte. Returns a block status.
+    /// buffer if there is one, the status byte - in slot 0's header and
+    /// status. Returns a block status. Only with nothing in flight (a
+    /// FLUSH: `serve_queued` waits for that).
     fn request(&mut self, kind: u32, sector: u64, data: Option<Buffer>) -> u8 {
         let header = virtio::block::header(kind, sector, self.modern);
         // SAFETY: inside the DMA memory, which this process mapped; the
@@ -467,12 +555,13 @@ fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Opt
         return Err(3);
     }
     let memory = map(dma, "the DMA memory")?;
-    let disk = Disk::start(info, memory, interrupt).map_err(|why| {
+    let mut disk = Disk::start(info, memory, interrupt).map_err(|why| {
         println!("[blk] the device would not start: {why}");
         5
     })?;
+    disk.depth = depth_for(info.dma_size, disk.queue.size());
     println!(
-        "[blk] virtio disk at {:02x}:{:02x}.{}: {} sectors ({} KiB){}{}, queue of {}, {}",
+        "[blk] virtio disk at {:02x}:{:02x}.{}: {} sectors ({} KiB){}{}, queue of {}, {} at once, {}",
         info.bus,
         info.device,
         info.function,
@@ -481,6 +570,7 @@ fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Opt
         if disk.read_only { ", read-only" } else { "" },
         if disk.cache { ", a write cache (flushed on commit)" } else { "" },
         disk.queue.size(),
+        disk.depth,
         if interrupt.is_some() { "MSI-X interrupts" } else { "polled" }
     );
     Ok(disk)
@@ -502,12 +592,13 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
     let memory = map(dma, "the DMA memory")?;
     // SAFETY: the BAR, `size` bytes from `offset` in the mapping; the
     // DMA memory `info` describes.
-    let disk = unsafe { Disk::start_modern(info, structures, page.add(offset), size, memory, interrupt) }.map_err(|why| {
+    let mut disk = unsafe { Disk::start_modern(info, structures, page.add(offset), size, memory, interrupt) }.map_err(|why| {
         println!("[blk] the device would not start: {why}");
         5
     })?;
+    disk.depth = depth_for(info.dma_size, disk.queue.size());
     println!(
-        "[blk] virtio disk at {:02x}:{:02x}.{}, the modern interface: {} sectors ({} KiB){}{}, queue of {}, {}",
+        "[blk] virtio disk at {:02x}:{:02x}.{}, the modern interface: {} sectors ({} KiB){}{}, queue of {}, {} at once, {}",
         info.bus,
         info.device,
         info.function,
@@ -516,6 +607,7 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
         if disk.read_only { ", read-only" } else { "" },
         if disk.cache { ", a write cache (flushed on commit)" } else { "" },
         disk.queue.size(),
+        disk.depth,
         if interrupt.is_some() { "MSI-X interrupts" } else { "polled" }
     );
     Ok(disk)
@@ -543,7 +635,7 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
     // SAFETY: inside the mapping (checked above); the registers begin
     // on a multiple of four, as the cast needs, or the device is not
     // one - which `start_mapped` finds out from the magic number.
-    let disk = unsafe {
+    let mut disk = unsafe {
         let registers = page.add(info.offset_in_page()).cast::<u32>();
         if !registers.is_aligned() {
             println!("[blk] no usable device description");
@@ -555,8 +647,9 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
         println!("[blk] the device would not start: {why}");
         5
     })?;
+    disk.depth = depth_for(u64::from(info.dma_size), disk.queue.size());
     println!(
-        "[blk] virtio disk at {:#x}{}: {} sectors ({} KiB){}{}, queue of {}, {}",
+        "[blk] virtio disk at {:#x}{}: {} sectors ({} KiB){}{}, queue of {}, {} at once, {}",
         info.registers,
         if disk.modern { ", the modern interface" } else { "" },
         disk.sectors,
@@ -564,6 +657,7 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
         if disk.read_only { ", read-only" } else { "" },
         if disk.cache { ", a write cache (flushed on commit)" } else { "" },
         disk.queue.size(),
+        disk.depth,
         if interrupt.is_some() { "interrupts" } else { "polled" }
     );
     Ok(disk)
@@ -645,5 +739,5 @@ fn main() -> i64 {
         Err(code) => return code,
     };
 
-    block_service::serve(&mut disk, "blk", writers, readers)
+    block_service::serve_queued(&mut disk, "blk", writers, readers)
 }
