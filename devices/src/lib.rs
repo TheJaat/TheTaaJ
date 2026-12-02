@@ -290,6 +290,10 @@ mod tests {
         assert_eq!(taken.take(Kind::Card), Some(0));
         assert_eq!(taken.take(Kind::Card), Some(1), "a second card: a second network (K57)");
         assert_eq!(taken.take(Kind::Card), None);
+        // One of each of the rest.
+        for kind in [Kind::Usb, Kind::Gpu, Kind::Audio] {
+            assert_eq!((taken.take(kind), taken.take(kind)), (Some(0), None), "{kind:?}");
+        }
         for n in 0..4 {
             assert_eq!(taken.take(Kind::Input), Some(n));
         }

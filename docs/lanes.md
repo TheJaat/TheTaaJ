@@ -103,13 +103,11 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 
 | Item | Wave | Note |
 |---|---|---|
-| K32 | 2 | Link state |
 | K54 | 3 | Frames through shared rings (after `ipc`'s K63) |
 | K203 | 3 | The network service with a pool of threads (K73's other half): with K35 and K54 in `net-6`, the stack's connections served apart (the user, 2026-12-02) |
 | K35 | 3 | TCP's extensions |
+| K209 | 3 | Routes and interfaces from a program (after K57) |
 | K59 | 3 | Sockets that survive a restart (with `services`' K146) |
-| K57 | 3 | A routing table |
-| K38 | 3 | HTTP server: several connections |
 | K36 | 3 | IPv6 |
 | K37 | 3 | TLS 1.3 (after `crypto`'s K176/K177) |
 
