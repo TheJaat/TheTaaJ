@@ -76,6 +76,11 @@ impl Magazines {
     pub fn count(&self, class: usize) -> usize {
         self.counts[class]
     }
+
+    /// The bytes of every block kept.
+    pub fn bytes(&self) -> usize {
+        self.counts.iter().enumerate().map(|(class, &count)| count * class_size(class)).sum()
+    }
 }
 
 #[cfg(test)]
@@ -108,6 +113,9 @@ mod tests {
         let given = magazines.give_half(2, &mut out);
         assert_eq!(given, (MAGAZINE - 1) / 2);
         assert_eq!(magazines.count(2), MAGAZINE - 1 - given);
+        assert_eq!(magazines.bytes(), (MAGAZINE - 1 - given) * 64);
+        assert_eq!(magazines.keep(0, 5), Ok(()));
+        assert_eq!(magazines.bytes(), (MAGAZINE - 1 - given) * 64 + 16);
         assert!(out[..given].iter().all(|&block| block >= 1000));
         assert_eq!(magazines.take(9), None);
         assert_eq!(magazines.keep(9, 1), Err(1));
