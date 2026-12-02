@@ -131,7 +131,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | Item | Wave | Note |
 |---|---|---|
 | E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147); left: a hung init, and the shell |
-| K146 | 2 | State that survives a restart |
+| K204 | 3 | The display's windows survive its restart (K146's hold; the display is the desktop lane's) |
 | K150 | 3 | Settings |
 | K113 | 3 | The audit log |
 
