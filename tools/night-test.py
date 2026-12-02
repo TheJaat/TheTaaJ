@@ -78,7 +78,7 @@ rest of the night's queue. The branches before it are passed over; one
 already on main counts as merged, for the branches stacked on it.
 (entry 149)
 
-What 2026-12-01 taught it (entry NNN), each found costing hours:
+What 2026-12-01 taught it (entry 283), each found costing hours:
   - before make test64, tools/ready-check.py --full (the journal entry's
     sections, lanes-check, every Cargo.lock, unsafe-check): a branch not
     ready waits for its fix after a minute or two, not 25;
@@ -309,7 +309,7 @@ def keep_times(before, cwd):
     what depends on it. On 2026-12-01 a branch from before entry 253 had
     an older libc/include/signal.h: both LLVMs were compiled again from
     nothing, four times in the day - about 4 of the day's 14.6 hours
-    (entry NNN). A file git did not really change keeps the time of the
+    (entry 283). A file git did not really change keeps the time of the
     build before. Returns how many files got their time back."""
     kept = 0
     for path, (blob, when) in file_times(cwd).items():
@@ -484,7 +484,7 @@ def ready_check(log):
     """tools/ready-check.py --full, before make test64, under the test64
     lock (unsafe-check builds): the problems a full test would find only
     at its end, or merge-item.py after it - each cost a 25-minute run on
-    2026-12-01 (entry NNN). Returns "" when ready, else the problems. A
+    2026-12-01 (entry 283). Returns "" when ready, else the problems. A
     tree without the script (a branch from before it, not merged with
     main) is not checked. A stand-in test leaves out --full's minutes."""
     script = os.path.join(TREE, "tools/ready-check.py")
@@ -585,7 +585,7 @@ def night_queue(logs, report, lines):
         # The queue read again before each branch: one added while the
         # night runs is tested in it. On 2026-12-01 it was read once, and
         # two branches fixed during the run needed runs of their own,
-        # each started by hand when the one before ended (entry NNN).
+        # each started by hand when the one before ended (entry 283).
         waiting = [(b, a) for b, a in queue() if b not in done]
         if not waiting:
             break
@@ -661,7 +661,7 @@ def night_queue(logs, report, lines):
                         # Refused at its merge, a branch of ours waits for
                         # its fix as a failed test does: on 2026-12-01 two
                         # that had passed were passed over, and needed a run
-                        # of their own later (entry NNN). The heads read
+                        # of their own later (entry 283). The heads read
                         # again: the runner's own push above moved them.
                         if not theirs(branch):
                             before, waited = heads_of(branch), time.time()

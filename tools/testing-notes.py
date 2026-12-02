@@ -13,7 +13,7 @@ for path in sorted(glob.glob("docs/journal/[0-9][0-9][0-9]-*.md")):
     if "\n## Testing note\n" not in text:
         # Said plainly: on 2026-12-01 a bare IndexError, deep in
         # merge-item.py's output, was all that said why desktop-rest was not
-        # merged (entry NNN). tools/ready-check.py finds it before the test.
+        # merged (entry 283). tools/ready-check.py finds it before the test.
         sys.exit(f"testing-notes: {path} has no '## Testing note' section - every entry from 044 on needs one")
     note = text.split("\n## Testing note\n", 1)[1].strip()
     out.append(f"\n---\n\n## {number:03d} · {title}\n\n[The entry](journal/{os.path.basename(path)})\n\n{note}\n")

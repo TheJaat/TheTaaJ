@@ -1,6 +1,6 @@
 # What 2026-12-01's night tests taught: half the time was waste
 
-*Journal entry #NNN · a tooling step, MaK-WSL/sched, 2026-12-01. The night test of the 17 overnight branches (entries 250-268), measured; each cause of lost time found and fixed in `tools/night-test.py`, a new `tools/ready-check.py`, `tools/testing-notes.py`, `fuzz/Cargo.lock` and rule 17. The user's order the same evening: "we have not to repeat the mistakes. we have to learn from the tests everyday... Find out the bottleneck, using first principle."*
+*Journal entry #283 · a tooling step, MaK-WSL/sched, 2026-12-01. The night test of the 17 overnight branches (entries 250-268), measured; each cause of lost time found and fixed in `tools/night-test.py`, a new `tools/ready-check.py`, `tools/testing-notes.py`, `fuzz/Cargo.lock` and rule 17. The user's order the same evening: "we have not to repeat the mistakes. we have to learn from the tests everyday... Find out the bottleneck, using first principle."*
 
 ## Where the time went
 

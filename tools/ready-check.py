@@ -3,7 +3,7 @@
 
 The checks that merge-item.py, or the full make test64, would otherwise
 make only at the end: on 2026-12-01 four full runs (about 95 minutes)
-were lost to them, each found after its 25-minute test (entry NNN):
+were lost to them, each found after its 25-minute test (entry 283):
   - the journal entry: exactly one docs/journal/NNN-*.md, with its
     "## Bugs" and "## Testing note" (tools/testing-notes.py stops on an
     entry without the note, and merge-item.py with it - desktop-rest);
