@@ -50,6 +50,15 @@ So about half the day was not testing anything new. The floor of one full run is
 - **Done:** the item is open again in `docs/lanes.md`, first in the sched lane, with these numbers. The lesson: a fix that was never seen to work does not close an item - it stays open, with "not reproduced", until a failure is seen and then not seen.
 - **Perhaps the same:** `aarch64-thread-test` failed once (`ab-test-slots`' run): the kernel's boot self-test, "threads did not run on every CPU" - left `{0, 1, 3}`, right `{0, 1, 2, 3}`: CPU 2 ran none of the spinning threads within 200 ticks. A CPU that runs nothing for 2 s would explain both.
 
+**8. Its own night test: `tcp64-test` and `e1000-64-tcp-test` failed on every run here.** This branch's night test on 2026-12-02, main at entry 282, failed both twice, the retry included: "timesync did not set the clock from the time server (K156)".
+- **Evidence:** the logs said `timesync: the clock is now 2030-01-02 03:05:14 UTC ... stratum 1` and `03:05:12`. timesync worked.
+- **Cause:** the check accepted only `03:04:[0-5][0-9]`. `ntp-host.py`'s clock starts at 03:04:05 when the server starts, before the machine boots, so timesync had to ask within 55 s of that. Here the boot and the steps before it took 67-69 s every time, also in the retry with nothing else running: not load, a limit too tight for this machine. It came with K156 (TheJat-WSL's `network` lane, entry 281), and passed on the machine it was written on.
+- **Fix:** TheKernel's `tcp-test.sh` accepts the ten minutes after the server started (`03:04` to `03:13`), for both the timesync line and the clock's. 2030 still cannot happen by chance, and the upper limit is generous, as the timing rules ask.
+- **Proof:** the new pattern matches both failed logs, and refuses 2029 and 03:14. Then this branch's night test.
+- **For TheJat-WSL:** their test, changed here only in its window. Its `said` lines are as they were.
+
+Also seen in the same run, and passed on its retry: `aarch64-gui-test`, "the terminal was not asked to resize twice by keys (K127): 984x648" - once, under the full run's load.
+
 ## How I checked it
 
 - `keep_times`: the two scratch-repository cases above (Bug 1's proof).
