@@ -89,6 +89,39 @@ Neither was in a merged system; both were found by the new check before anything
 - **A server busy when a call comes** gets no loan until it next waits or takes a request. A loan to whoever holds the channel's receiving end (seL4's and Fuchsia's answer, through the context) is K98's.
 - **Futexes and mutexes:** a thread waiting on a lock held by a less important thread lends nothing (K20's priority inheritance for locks).
 
+## The rest of the evening's list
+
+This is the last of the evening's branches. Built and night-tested:
+- K9 (`k9-ahci-ncq`)
+- K?-night-keep-logs (`night-tools`)
+- K76 and K12 (`devices-disks`)
+- K195 closed and K191's timers (`sched-2`)
+- K47 and K48 (`devices-audio-2`)
+- K191 done (`sched-3`)
+- K133 on AArch64 (`boot-2`)
+- K65 (this one)
+
+Marked done here, already built and merged before:
+- K70 (entry 253)
+- K74 and K102 (entry 251)
+- K15 (entry 264)
+
+**Not built tonight.** The user's word was "make sure no bugs", and these could not be built and tested to that standard in an evening:
+- **K97, K99, K100, K98's other half:** scheduling contexts, classes and process fairness. The bookkeeping is tested on branch `sched-contexts`; putting it under every thread is the era's core change, and wants its own day and measurements.
+- **K199:** a call switching straight to the server, which means placing a woken thread on its waker's CPU. Done wrongly, it leaves a woken thread waiting a slice behind a waker that keeps running. It goes with K192's sync-wake hint, measured, not guessed at.
+- **K135, then K25's kernel half:** a relocatable kernel, which changes three loaders. The BIOS one cannot be tested end to end until J23's nasm port.
+- **K132 and K134 on AArch64, and BIOS:** after K133's AArch64 menu (`boot-2`), which they build on.
+- **K13, K14, K17, K18, K83, K158, K159 (ACPI and power):** need an AML interpreter (K13) first; QEMU's tables test only its own path.
+- **K16:** its driver half is done (entry 264); the rest is `services`' K149.
+- **K22, K27, K79, K80 (interrupts and DMA):** K22 needs an IOMMU to test (QEMU's `intel-iommu` with interrupt remapping). The others wait for it.
+- **K78 and K2's USB 3 hubs:** the xHCI driver made a bus. It is a rewrite of the USB stack, and the keyboard goes through it.
+- **K5 and K6:** network cards whose drivers QEMU cannot test (Realtek 8125, Intel I225).
+- **K125 and K127's next parts:** the desktop's. TheJat-WSL is changing `shell.rs` and the desktop tonight (night-11), so they wait to avoid conflicts.
+- **K107 and K45:** blocked (K176/K177's crypto, and J57/J85), as written in their notes.
+- **J59's rest:** robust mutexes, cancellation in a wait, and `pthread_kill`, which needs signals per thread in the kernel.
+- **K192, K72, K157:** looked at in `sched-2`.
+- **K?-blk-stall:** not seen again in tonight's runs; it stays open until a run shows it.
+
 ## Testing note
 
 `threadcheck: a server at nice 19, 4 threads busy at nice 5: ...` in `build/thread64.log` and `build/aarch64/thread.log`. A plain request not answered is the expected inversion; the call's times are the loan working. SCHED_GET reads a thread's own priority, never a loan; the scheduler's `running_priority` is what it runs at.

@@ -26,7 +26,7 @@
 |---|---|---|---|
 | K13 | **An AML interpreter** (a small one, enough for `_S5`, `_PTS`, `_PRT`) | L | Not built overnight (entry 264) |
 | K14 | **Interrupt routing from `_PRT`** for PCI cards | M | After K13 Not built overnight: after K13; x86 wired lines are ready (entry 264) |
-| K15 | **The power button** shuts down cleanly (services asked, disks flushed) | S | After K13 **Built on branch `devices-acpi` (journal entry 264), merged**: the fixed-event button, the SCI on an x86 wired line, `power64-test`'s pc-button |
+| K15 | **The power button** shuts down cleanly (services asked, disks flushed) | S | After K13 **Done (entry 264)**: built on branch `devices-acpi`, merged: the fixed-event button, the SCI on an x86 wired line, `power64-test`'s pc-button |
 | K16 | Shutdown asks services to finish instead of killing them; NVMe and AHCI flushed | S | The disks' part on branch `devices-storage` (entry 264) |
 | K17 | Battery level (laptops), lid switch | M | Later Not built overnight (entry 264) |
 | K18 | Suspend to RAM (S3) | L | Later Not built overnight (entry 264) |
