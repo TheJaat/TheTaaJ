@@ -254,6 +254,10 @@ fn due(timers: &mut [Timer], now: u64, rings: &mut [Option<Ring>]) -> u64 {
 /// The timer thread: forever, what is due, then a sleep until the next
 /// or a change.
 extern "C" fn timer_thread(_: *mut c_void) -> *mut c_void {
+    // The program's signals are not this thread's: a handler run here
+    // would run beside the program's own code, and `raise` could return
+    // before its handler ran (the night test of 2026-12-02 caught it).
+    let _ = taaj::signals_refuse(true);
     let mut rings = [None; TIMERS_MAX];
     loop {
         let seen = CHANGED.load(Ordering::Acquire);

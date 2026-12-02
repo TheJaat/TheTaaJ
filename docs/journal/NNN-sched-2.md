@@ -91,7 +91,19 @@ The item notes of everything built on the 2026-11-30 overnight branches still sa
 
 ## Bugs
 
-None found in the running system. One mistake of mine, caught before anything ran: my first overrun check read `timer_getoverrun` after the test's wait. By then the rings after the late one had set it back to 0. The late timer's own second call reads it now: the ring it belongs to.
+**1. A mistake of mine, caught before anything ran.** My first overrun check read `timer_getoverrun` after the test's wait. By then the rings after the late one had set it back to 0. The late timer's own second call reads it now: the ring it belongs to.
+
+**2. The timer thread took the program's signals - found by this branch's night test.**
+- **Evidence:** the first try failed `boot64-uefi-test`'s clib: `FAILED: stopped: no more`. Its retry failed again in clib, at a check far from the timers: `FAILED: signal and raise` (`raise(SIGUSR1)`, then the handler must have run). Both runs were on main with entries 288-290.
+- **Cause:** a signal for the process is taken by whichever of its threads next returns to the program (`process::take_signal`). The new timer thread is one of them.
+  - **The first failure:** a ring the timer thread had chosen before `timer_settime` stopped the timer came after it returned. That is allowed: POSIX keeps a signal already generated. The check had not allowed for it.
+  - **The second:** after the timers were deleted, the timer thread lives on. `raise` sends to the process; the timer thread, coming back from its wait at that moment, took the signal and ran the handler there. `raise` returned first. POSIX says the handler has run when `raise` returns.
+- **Fix:**
+  - **A new call, `SIGNALS_REFUSE` (61):** a thread that refuses takes none of its process's signals, and its waits do not end for them. Libc's timer thread refuses, as glibc's helper thread blocks every signal. A program's handlers now run on the program's own threads. A fault's signal still goes to the thread that faulted.
+  - **The "stopped" check** allows the one ring already chosen: it waits 10 ms for it, then expects none in the next 15.
+- **Proof:** a new clib check calls `raise` for 50 ms beside a 1 ms SIGEV_THREAD timer that keeps the timer thread coming back to the program, each handler checked before `raise` returned.
+  - With the refusal switched off in the kernel for one run: `5128 raises ... 37 handled late`, and the check fails.
+  - With it: `6483 raises in 50 ms beside a 1 ms timer, 0 handled late`; `library: 241 checks, all passed`; `boot64-test` passed. Then this branch's night test again.
 
 ## What is still missing
 
@@ -105,5 +117,7 @@ None found in the running system. One mistake of mine, caught before anything ra
 - **The 10 ms wait of a thread woken on a loaded machine:** K99 (EEVDF).
 
 ## Testing note
+
+`clib: N raises in 50 ms beside a 1 ms timer, M handled late` must say 0 late: a signal `raise`d is handled on the raising thread, never on libc's timer thread (SIGNALS_REFUSE).
 
 `clib: in 60 ms, a timer every 4 ms rang N times, one every 5 ms called M times` and `clib: a 2 ms timer held 12 ms: overrun N at its next ring` in the boot logs. `SCHEDBENCH_CPUS="8 12" make schedbench64-test` runs the scheduling benchmark on other machines than 1, 2 and 4 CPUs.
