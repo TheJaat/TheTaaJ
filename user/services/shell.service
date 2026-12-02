@@ -3,5 +3,5 @@ grant names send
 # (The network card itself only for the program that tests its driver.
 # Everything else uses "net".)
 uses keys display init system files files.look tmp tmp.look dev proc
-uses disk.look nic net net.admin windows trace trace.symbols install.disk boot.disk audio init.services init.power
+uses disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power
 priority interactive
