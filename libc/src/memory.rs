@@ -117,6 +117,10 @@ pub extern "C" fn __taaj_discard(start: *mut c_void, length: usize) -> core::ffi
 /// `__taaj_object_begin(size, handle)` (for mmap.c, K201): a new memory
 /// object of `size` bytes, mapped writable for the caller to fill; its
 /// handle in `*handle`. Null if there is no memory for it.
+///
+/// # Safety
+///
+/// `handle` points to a word the caller may write.
 #[no_mangle]
 pub unsafe extern "C" fn __taaj_object_begin(size: usize, handle: *mut u64) -> *mut c_void {
     let Ok(object) = taaj::memory_create(size as u64) else { return ptr::null_mut() };
