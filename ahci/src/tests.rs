@@ -106,6 +106,9 @@ struct State {
     /// (None: never).
     bios_lets_go_after: Option<u64>,
     bios_asked_at: Option<u64>,
+    /// No firmware set the ports up (K167): each port's signature, held
+    /// back until it receives FISes.
+    unsaid: [Option<u32>; 32],
     /// How often an enabled interrupt would have been raised.
     interrupts: u32,
     link_resets: u32,
@@ -296,6 +299,9 @@ impl Hba for Sim {
                 }
                 if value & port::CMD_FRE != 0 {
                     command |= port::CMD_FR;
+                    if let Some(signature) = s.unsaid[n].take() {
+                        s.ports[n][reg(port::SIG)] = signature;
+                    }
                 }
                 s.ports[n][reg(port::CMD)] = command;
                 if value & port::CMD_ST != 0 && s.ports[n][reg(port::TFD)] & 0x01 != 0 {
@@ -716,4 +722,32 @@ fn shutting_down_flushes_then_stands_the_disk_by() {
     let done = sim.0.borrow().done.clone();
     assert_eq!(&done[done.len() - 2..], &[(ata::FLUSH_CACHE_EXT, 0, 0), (ata::STANDBY_IMMEDIATE, 0, 0)]);
     disk.transfer(false, 1, 1).unwrap();
+}
+
+/// K167: a machine no firmware started - no port has a signature until
+/// it receives FISes. The CD drive on port 1 says what it is when asked,
+/// and is passed over; the disk on port 3 then found.
+#[test]
+fn ports_no_firmware_set_up_say_what_they_hold_when_asked() {
+    let sim = machine(Some(3));
+    {
+        let mut s = sim.0.borrow_mut();
+        for n in [1, 3] {
+            s.unsaid[n] = Some(s.ports[n][reg(port::SIG)]);
+            s.ports[n][reg(port::SIG)] = port::SIG_NONE;
+        }
+    }
+    let disk = start(&sim, true).unwrap();
+    assert_eq!(disk.port(), 3);
+    assert_eq!(disk.identity.model(), "QEMU HARDDISK");
+    assert_eq!(sim.0.borrow().ports[1][reg(port::SIG)], port::SIG_ATAPI, "port 1 was asked");
+
+    // Only a CD drive: no disk, after asking.
+    let sim = machine(None);
+    {
+        let mut s = sim.0.borrow_mut();
+        s.unsaid[1] = Some(port::SIG_ATAPI);
+        s.ports[1][reg(port::SIG)] = port::SIG_NONE;
+    }
+    assert_eq!(start(&sim, false).err(), Some("no disk is attached"));
 }
