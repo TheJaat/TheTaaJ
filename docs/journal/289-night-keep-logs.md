@@ -1,10 +1,10 @@
 # K?-night-keep-logs: a failed try's logs kept before the retry
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. The first of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches, developed first and then night-tested and merged). Stacked on `k9-ahci-ncq`, which added this item.*
+*Journal entry #289 · MaK-WSL/sched, 2026-12-02. The first of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches, developed first and then night-tested and merged). Stacked on `k9-ahci-ncq`, which added this item.*
 
 ## Why
 
-On 2026-12-02 K9's first night test saw `aarch64-libmake-test` fail once ("make install did not exit with code 0") and pass on the retry (entry NNN, K9). Nothing was left to find out why:
+On 2026-12-02 K9's first night test saw `aarch64-libmake-test` fail once ("make install did not exit with code 0") and pass on the retry (entry 289, K9). Nothing was left to find out why:
 - the retry (`make test64-again`) wrote its log, `build/aarch64/libmake.log`, over the failed one;
 - the night's own log has only the part's `FAIL` line.
 
