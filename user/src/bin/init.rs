@@ -763,6 +763,10 @@ fn main() -> i64 {
     // "init.services" (K144): the services listed, stopped and started -
     // a channel apart, which the shell gives the `service` program only.
     let Ok((services_in, services_out)) = taaj::channel_create() else { return 2 };
+    // "init.power" (K28): switching off and resetting, asked - and, if
+    // they cannot be done, answered - here alone. The shell keeps it for
+    // its own `poweroff` and `reboot`, and gives it to no program.
+    let Ok((off_in, off_out)) = taaj::channel_create() else { return 2 };
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
     // keep the channel they have.
@@ -838,7 +842,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 73] = [
+    let named: [(&str, Handle); 74] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -852,6 +856,7 @@ fn main() -> i64 {
         // Requests to init, and about its services (K144).
         ("shell.requests", shell_requests),
         ("services.out", services_out),
+        ("off.out", off_out),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system),
         ("files.in", files_in),
@@ -1313,6 +1318,10 @@ fn main() -> i64 {
         count += 1;
         watched[count] = services_in;
         let services_index = count;
+        // And "init.power" (K28).
+        count += 1;
+        watched[count] = off_in;
+        let off_index = count;
 
         let index = match taaj::object_wait_until(&watched[..=count], wake) {
             Ok(Some(index)) => index,
@@ -1324,11 +1333,33 @@ fn main() -> i64 {
             }
         };
         if index == processes {
-            let power_ready = services.iter().any(|s| s.name == "power" && !s.given_up);
-            if let Some(action) = serve_request(launcher, requests, power_ready) {
-                shut_down(&mut services, action, power_ask);
-            }
+            serve_request(launcher, requests);
             continue;
+        }
+        if index == off_index {
+            // Switching off, or resetting (K28): init's to do (shut_down),
+            // once the services are stopped - if this machine can be
+            // switched off at all. Answered on the same channel, only if
+            // it cannot.
+            let mut asked = [0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            let Ok((n, count)) = taaj::receive(off_in, &mut asked, &mut handles) else { continue };
+            for &handle in &handles[..count] {
+                let _ = taaj::close(handle);
+            }
+            let action = match &asked[..n] {
+                ask if ask == abi::power::ASK_OFF => abi::power::OFF,
+                ask if ask == abi::power::ASK_RESET => abi::power::RESET,
+                _ => {
+                    let _ = taaj::send(off_in, b"error: only switching off or resetting is asked here", &[]);
+                    continue;
+                }
+            };
+            if !services.iter().any(|s| s.name == "power" && !s.given_up) {
+                let _ = taaj::send(off_in, b"error: this machine cannot be switched off or reset from here", &[]);
+                continue;
+            }
+            shut_down(&mut services, action, power_ask);
         }
         if index == services_index {
             serve_services(&mut services, services_in, &launch);
@@ -1425,7 +1456,7 @@ fn main() -> i64 {
 /// The shell reads the file, not init. init restarts the file service
 /// when it crashes; if init itself waited on the file service, a hung
 /// one would stop the only process able to fix it.
-fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Option<u8> {
+fn serve_request(launcher: Handle, requests: Handle) {
     use abi::init::{Run, BUILT_IN, IMAGE};
     use abi::startup::{ARGUMENTS, DESCRIPTORS, DIRECTORY, HANDLES, KEYBOARD, SCREEN, SERVICES, STDERR, STDIN, STDOUT};
 
@@ -1433,22 +1464,20 @@ fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Optio
     // did not fit would stay at the head of the queue forever.
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-    let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return None };
+    let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return };
     let close = |handles: &[Handle]| {
         for &handle in handles {
             let _ = taaj::close(handle);
         }
     };
-    // Switching off, or resetting: init's to do (shut_down), once the
-    // services are stopped - if this machine can be switched off at all.
+    // Switching off, or resetting, is not asked here (K28): every program
+    // the shell gives "init" could. It is asked on "init.power", which
+    // the shell keeps for its own `poweroff` and `reboot`.
     let asked = &message[..n];
     if asked == abi::power::ASK_OFF || asked == abi::power::ASK_RESET {
         close(&handles[..count]);
-        if !power_ready {
-            let _ = taaj::send(requests, b"error: this machine cannot be switched off or reset from here", &[]);
-            return None;
-        }
-        return Some(if asked == abi::power::ASK_OFF { abi::power::OFF } else { abi::power::RESET });
+        let _ = taaj::send(requests, b"error: switching off is not asked on this channel", &[]);
+        return;
     }
     // One handle for the image, one for each flag, one for the
     // descriptors and one for the reply if they come - no more, no
@@ -1465,7 +1494,7 @@ fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Optio
     let Some(run) = run else {
         close(&handles[..count]);
         let _ = taaj::send(requests, b"error: unknown request", &[]);
-        return None;
+        return;
     };
     // Where the reply goes: back on the shared channel, or on the
     // asker's own (abi::init::REPLY), which init lets go of when done.
@@ -1490,7 +1519,7 @@ fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Optio
     if run.what() == BUILT_IN && !RUNNABLE.contains(&run.name) {
         close(passed);
         reply(b"error: no such program, on the disk or built in", &[]);
-        return None;
+        return;
     }
 
     // The arguments, waiting in a channel of their own - and the
@@ -1538,7 +1567,7 @@ fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Optio
             let mut text = Buffer::<64>::new();
             let _ = write!(text, "error: {error:?}");
             reply(text.as_bytes(), &[]);
-            return None;
+            return;
         }
     };
 
@@ -1611,7 +1640,6 @@ fn serve_request(launcher: Handle, requests: Handle, power_ready: bool) -> Optio
             reply(text.as_bytes(), &[]);
         }
     }
-    None
 }
 
 /// Switches the machine off, or resets it (abi::power::OFF, RESET):

@@ -249,6 +249,9 @@ struct Shell {
     typed_ahead: RefCell<VecDeque<Vec<u8>>>,
     screen: Option<Handle>,
     init: Option<Handle>,
+    /// Switching off and resetting (K28): this shell's alone, never given
+    /// to a program.
+    power: Option<Handle>,
     system: Option<Handle>,
     files: Option<Files>,
     /// The file service again, by its read-only channel: what the shell
@@ -1376,15 +1379,15 @@ impl Shell {
     /// this returns only if init says it cannot.
     fn power(&self, off: bool) {
         self.write(if off { b"Switching off...\n" } else { b"Resetting...\n" });
-        let Some(init) = self.init else {
+        let Some(power) = self.power else {
             return self.write(b"cannot reach init\n");
         };
         let ask = if off { abi::power::ASK_OFF } else { abi::power::ASK_RESET };
-        if taaj::send(init, ask, &[]).is_err() {
+        if taaj::send(power, ask, &[]).is_err() {
             return self.write(b"cannot reach init\n");
         }
         let mut reply = [0u8; 128];
-        if let Ok((n, _)) = taaj::receive(init, &mut reply, &mut []) {
+        if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
             self.write(&reply[..n]);
             self.write(b"\n");
         }
@@ -2455,6 +2458,7 @@ fn main() -> i64 {
         typed_ahead: RefCell::new(VecDeque::new()),
         screen: if extra { own_screen } else { service("display") },
         init: service("init"),
+        power: service("init.power"),
         system: service("system"),
         // Each with /tmp mounted (J64), to change or to read, /dev (J65)
         // and /proc (J66), as the programs it starts have them: `cd /tmp`,
