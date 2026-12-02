@@ -63,8 +63,11 @@ fn main() -> i64 {
                     for chunk in bytes.chunks_exact_mut(8) {
                         chunk.copy_from_slice(&word(offset / page).to_le_bytes());
                     }
-                    if taaj::memory_supply(memory, offset, &bytes).is_ok() {
-                        FILLS.fetch_add(1, Ordering::Relaxed);
+                    // Counted before it is given: once the page is there,
+                    // the main thread may look at the count.
+                    FILLS.fetch_add(1, Ordering::SeqCst);
+                    if taaj::memory_supply(memory, offset, &bytes).is_err() {
+                        WRONG.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 _ => {
@@ -91,9 +94,9 @@ fn main() -> i64 {
         wrong
     };
     let mut wrong = read_all();
-    let first = FILLS.load(Ordering::Relaxed);
+    let first = FILLS.load(Ordering::SeqCst);
     wrong += read_all();
-    let again = FILLS.load(Ordering::Relaxed) - first;
+    let again = FILLS.load(Ordering::SeqCst) - first;
     println!("pagecheck: {PAGES} pages read: {first} asked of the pager, {again} more read again");
 
     // Memory made short: reserved pages touched until the kernel says so.
