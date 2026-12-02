@@ -607,19 +607,28 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
             waiting[count] = line;
             count += 1;
         }
-        let which = match (count, busy > 0 && interrupt.is_none()) {
+        // Polled: look again at the next tick. With an interrupt: when it
+        // comes - but with something in flight, at least once a second
+        // all the same, so that a command the disk never finishes is
+        // found (`finished` fails it after the driver's limit) rather
+        // than waited for for ever.
+        let deadline = match (busy > 0, interrupt.is_some()) {
+            (false, _) => None,
+            (true, false) => Some(crate::ticks() + 1),
+            (true, true) => Some(crate::ticks() + abi::TICKS_PER_SECOND),
+        };
+        let which = match (count, deadline) {
             // Polled, with nothing to take: look again soon.
             (0, _) => {
                 crate::yield_now();
                 continue;
             }
-            // Polled: requests, but only until the next tick.
-            (_, true) => match crate::object_wait_until(&waiting[..count], crate::ticks() + 1) {
+            (_, Some(deadline)) => match crate::object_wait_until(&waiting[..count], deadline) {
                 Ok(Some(n)) => n,
                 Ok(None) => continue,
                 Err(_) => return 6,
             },
-            (_, false) => match crate::object_wait(&waiting[..count]) {
+            (_, None) => match crate::object_wait(&waiting[..count]) {
                 Ok(n) => n,
                 Err(_) => return 6,
             },

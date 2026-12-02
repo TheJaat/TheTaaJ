@@ -186,6 +186,17 @@ fn main() -> i64 {
     // Room for the writes' pieces below too (SECTORS_MAX / WRITES_IN_FLIGHT).
     let mut windows: [Option<Window>; IN_FLIGHT] = core::array::from_fn(|_| Window::new(SECTORS_MAX / WRITES_IN_FLIGHT as u32).ok());
     let place = |n: usize| IN_FLIGHT_READS + n as u64 * IN_FLIGHT_STEP;
+    // The same reads one at a time first, timed: what K10 is measured
+    // against (said on the last line, not checked - QEMU's time is the
+    // host's).
+    let started = taaj::monotonic_ns();
+    for (n, window) in windows.iter_mut().enumerate() {
+        if let Some(window) = window {
+            let _ = disk.read_many(window, place(n), IN_FLIGHT_SECTORS);
+        }
+    }
+    let one_at_a_time = taaj::monotonic_ns().saturating_sub(started);
+    let started = taaj::monotonic_ns();
     let mut pending: [Option<Pending>; IN_FLIGHT] = core::array::from_fn(|_| None);
     for (n, window) in windows.iter_mut().enumerate() {
         let sent = window.as_mut().map(|window| {
@@ -223,6 +234,7 @@ fn main() -> i64 {
         let right = windows[n].as_mut().is_some_and(|window| many(window, place(n), IN_FLIGHT_SECTORS as usize, original));
         check!(right, "a read in flight with others reads its own sectors");
     }
+    let together = taaj::monotonic_ns().saturating_sub(started);
 
     // Writing. The second channel may never; the first, if the disk
     // allows it.
@@ -317,7 +329,9 @@ fn main() -> i64 {
         }
     }
     println!(
-        "[blkcheck] in flight at once: {IN_FLIGHT} reads, {out_of_order} answered before one sent earlier; the driver takes {depth} at a time"
+        "[blkcheck] in flight at once: {IN_FLIGHT} reads, {out_of_order} answered before one sent earlier; the driver takes {depth} at a time; {} us together, {} us one at a time",
+        together / 1000,
+        one_at_a_time / 1000
     );
 
     println!(

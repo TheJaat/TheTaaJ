@@ -103,6 +103,9 @@ pub const GPU_DMA_PAGES: u64 = abi::device::DMA_PAGES_MAX;
 /// one device may have (abi::device::DMA_PAGES_MAX).
 pub const BLK_DMA_PAGES: u64 = 9 + 8 * 32;
 
+/// nvme's DMA memory: room for 8 commands in flight (K10).
+pub const NVME_DMA_PAGES: u64 = (nvme::layout::needed_for(8) / nvme::layout::PAGE) as u64;
+
 /// The drivers, the more particular first.
 pub const DRIVERS: &[Driver] = &[
     // The virtqueue and the requests' headers - 36 KiB - then room for
@@ -121,9 +124,10 @@ pub const DRIVERS: &[Driver] = &[
     // table, then 128 KiB of data (ahci/src/lib.rs, `layout`).
     Driver { name: "ahci", kind: Kind::Disk, dma_pages: 1 + 32, matches: Match::PciClass(ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) },
     // A page each for the admin queues and one I/O queue pair, one for a
-    // PRP list, then 128 KiB of data, and three pages more for disks of
-    // 4 KiB blocks (nvme/src/lib.rs, `layout`; K8).
-    Driver { name: "nvme", kind: Kind::Disk, dma_pages: 5 + 32 + 3, matches: Match::PciClass(nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) },
+    // PRP list, then 128 KiB of data and two pages for 4 KiB blocks' edges
+    // for each of 8 commands in flight (K10), and a page for a block a
+    // write keeps part of (nvme/src/lib.rs, `layout::needed_for`; K8).
+    Driver { name: "nvme", kind: Kind::Disk, dma_pages: NVME_DMA_PAGES, matches: Match::PciClass(nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) },
     // Two queues, and forty buffers of a frame each (user/src/bin/nic.rs).
     Driver {
         name: "nic",
