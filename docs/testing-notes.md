@@ -7026,3 +7026,11 @@ When a night test retries a part, `~/.cache/taaj-night/logs/STAMP/BRANCH-N-first
 [The entry](journal/293-poll-ns.md)
 
 `clib: poll(2 ms) took N us at least, of ten` in the boot logs: a 2 ms `poll` waited to the nanosecond (K191), not to the tick.
+
+---
+
+## 294 · K133 on AArch64: the boot menu, its command line through the device tree
+
+[The entry](journal/294-boot-menu-a64.md)
+
+`make aarch64-menu-test`: `build/aarch64/menu/boot-{1,2,3}.log`. On AArch64 a command line from the menu is in the device tree's `/chosen` `bootargs`; the kernel prints `  command line   ...` after `[tree] machine`.
