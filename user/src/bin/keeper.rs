@@ -140,11 +140,19 @@ fn start_init(given: &[(Handle, u32)], devices: &[(Vec<u8>, Vec<Kept>)], inits: 
         handles.push((copy, rights));
     }
     handles.push((taaj::duplicate(inits, SEND | RECEIVE | TRANSFER)?, SEND | RECEIVE));
-    taaj::spawn(given[0].0, "init", &handles, 0).inspect_err(|_| {
+    let init = taaj::spawn(given[0].0, "init", &handles, 0).inspect_err(|_| {
         for &(handle, _) in &handles {
             let _ = taaj::close(handle);
         }
-    })
+    })?;
+    // init's ceiling, as when the kernel started it: the highest - it
+    // gives the services on the way from a key to the screen their
+    // priority.
+    let highest = abi::sched::level(abi::sched::HIGHEST);
+    if let Err(error) = taaj::sched_set(abi::sched::PROCESS, init, abi::sched::CEILING, highest) {
+        println!("[keeper] could not give init the highest ceiling: {error:?}");
+    }
+    Ok(init)
 }
 
 /// One request from init: KEEP or TAKE (abi::keeper).
