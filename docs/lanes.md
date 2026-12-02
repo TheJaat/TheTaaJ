@@ -53,7 +53,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `sched` K98 (and K65) | K61 `channel_call` | `ipc` |
 | `ipc` K73 services with several threads; `taajfs` J78 | K61; then K10 (disk queue, `devices`) and J71 (`taajfs`) | `ipc`, `devices`, `taajfs` |
 | `network` K54 shared rings | K63 bigger messages or rings | `ipc` |
-| `taajfs` J79 a shared page cache | K88 a generic pager, J58 sealed objects | `memory` |
+| `taajfs` J79 a shared page cache | ~~K88 a generic pager~~, J58 sealed objects | `memory` - K88 done (`memory-8`) |
 | `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
 | `files` J63-J67, `services` ~~K105~~ (done in `services-3`), `crypto` J99 | J62 a namespace per process | `files` |
 | ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
@@ -85,9 +85,7 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 
 | Item | Wave | Note |
 |---|---|---|
-| K88 | 3 | The generic pager |
-| K89 | 3 | Pages given back under pressure |
-| E5 | 3 | Swap to a disk file (with K89) |
+| K208 | 3 | Every program's own memory swappable (after K89, E5) |
 
 ### `ci` - TheJat-WSL/ci · Era 25, the test suite, then Era 22 (observability)
 
