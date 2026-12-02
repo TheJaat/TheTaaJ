@@ -1,6 +1,6 @@
 # The desktop lane's last items: not built, and why
 
-*Journal entry #NNN · K45, K125's rest, K127's rest (MaK-WSL/desktop), looked at overnight on 2026-11-30 on MaK-WSL/sched's session (the user's order: build the lanes, nothing merged; K?-boot-console left out by the user, to discuss later). Nothing is built. This entry says what each waits for.*
+*Journal entry #284 · K45, K125's rest, K127's rest (MaK-WSL/desktop), looked at overnight on 2026-11-30 on MaK-WSL/sched's session (the user's order: build the lanes, nothing merged; K?-boot-console left out by the user, to discuss later). Nothing is built. This entry says what each waits for.*
 
 ## K45, job control (process groups, Ctrl+Z, `fg`, `bg`, SIGTSTP/SIGCONT)
 

@@ -6942,3 +6942,13 @@ Automated: `make times64-test` (links, modes, owners and times, 73 checks), `mak
 [The entry](journal/283-test-lessons.md)
 
 Nothing to boot. `python3 tools/ready-check.py` in a branch says what would stop its night test (about a second); `flock /tmp/taaj-test64.lock python3 tools/ready-check.py --full` adds `unsafe-check`. On a night test, the report shows "**not ready** (ready-check)" for a branch it stops, "**passed, but the tree changed**" for one whose build changed a tracked file, and the runner's output says how many files kept their time.
+
+---
+
+## 284 · The desktop lane's last items: not built, and why
+
+[The entry](journal/284-desktop-rest.md)
+
+Nothing to test: nothing was built. This entry only records what K45, K125's rest and K127's rest wait for.
+
+(The entry had no testing note at first. The night test of 2026-12-01 passed it, and then merge-item stopped: `tools/testing-notes.py` takes every entry's "Testing note", and found none here.)
