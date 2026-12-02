@@ -2882,17 +2882,24 @@ mod tests {
             }
             stack.tick(now, &mut cards, &mut |_| {});
             written += stack.tcp_write(a, &data[written..], now, &mut cards);
+            if written == data.len() {
+                stack.tcp_shutdown(a, now, &mut cards);
+            }
             b = b.or_else(|| stack.tcp_accept(9000).map(|(n, _, _)| n));
             if let Some(b) = b {
-                let count = stack.tcp_peek(b, &mut piece);
+                // A slow reader: the window shuts, and opens a little at
+                // a time.
+                let take = if now % 3 == 0 { 1000 } else { 0 };
+                let count = stack.tcp_peek(b, &mut piece[..take]);
                 got.extend_from_slice(&piece[..count]);
                 stack.tcp_consume(b, count, now, &mut cards);
             }
-            if got.len() == data.len() {
+            if got.len() == data.len() && b.and_then(|b| stack.tcp(b)).is_some_and(|c| c.finished()) {
                 break;
             }
         }
         assert!(cards.0.is_empty(), "nothing through loopback goes to a card");
+        assert!(b.and_then(|b| stack.tcp(b)).is_some_and(|c| c.finished()), "the end of the data (FIN) arrived");
         assert!(got == data, "{} of {} bytes", got.len(), data.len());
     }
 }

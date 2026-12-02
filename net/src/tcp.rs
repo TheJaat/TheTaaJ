@@ -588,7 +588,9 @@ impl Connection {
         // buffer. (Saying so for every byte read would have the other
         // side send segments of one byte: the "silly window".)
         let grown = self.receive_next.wrapping_add(self.window_offer()).wrapping_sub(self.offered);
-        if self.state != State::Closed && grown as usize >= usize::from(MSS_OURS).min(self.receive.bytes.len() / 2) {
+        // (Negative while what was promised before is more than would be
+        // offered now, K35: nothing new to say.)
+        if self.state != State::Closed && (grown as i32) > 0 && grown as usize >= usize::from(MSS_OURS).min(self.receive.bytes.len() / 2) {
             self.acknowledgment_owed = true;
         }
     }
@@ -708,7 +710,14 @@ impl Connection {
     /// now - which settles what was owed.
     fn out(&mut self, sequence: u32, flags: u8, payload: usize) -> Out {
         let window = self.window_offer();
-        self.offered = self.receive_next.wrapping_add(window);
+        // What was promised is never taken back (RFC 9293): said in
+        // steps of the scale (K35), the window said now can end before
+        // the last one did - and what the other side sent up to there
+        // must still be taken.
+        let offering = self.receive_next.wrapping_add(window);
+        if !before(offering, self.offered) {
+            self.offered = offering;
+        }
         self.acknowledgment_owed = false;
         let options = self.options();
         Out { sequence, acknowledgment: self.receive_next, flags, window: (window >> self.scale_receive) as u16, mss: None, options, payload }
