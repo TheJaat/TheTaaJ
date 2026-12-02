@@ -1,6 +1,6 @@
 # K48's microphone and K47's audio service: recording, and several programs at once
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. A group of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged): MaK-WSL/devices' K47 and K48, the parts entry 265 left. Stacked on `sched-2`.*
+*Journal entry #292 · MaK-WSL/sched, 2026-12-02. A group of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged): MaK-WSL/devices' K47 and K48, the parts entry 265 left. Stacked on `sched-2`.*
 
 ## Why
 
