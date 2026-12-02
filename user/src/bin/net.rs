@@ -297,7 +297,14 @@ struct Service {
     lost: u64,
     /// The driver has not taken a frame however long it was waited for.
     stuck: bool,
+    /// Whether the card had a link at the last look (K32), and when to
+    /// look again.
+    link_up: bool,
+    link_look: u64,
 }
+
+/// How often the card's link is looked at (K32): a second.
+const LINK_LOOK: u64 = 100;
 
 fn answer(reply: Handle, message: &[u8]) {
     let _ = taaj::send(reply, message, &[]);
@@ -508,7 +515,39 @@ impl Service {
         let stack = self.stack.next_timer().map(|ms| ms.div_ceil(MS_PER_TICK));
         let pings = self.pings.iter().flatten().map(|ping| ping.deadline).min();
         let time = self.time.map(|query| query.deadline);
-        stack.into_iter().chain(pings).chain(self.retry).chain(time).min().unwrap_or(u64::MAX)
+        stack.into_iter().chain(pings).chain(self.retry).chain(time).chain([self.link_look]).min().unwrap_or(u64::MAX)
+    }
+
+    /// The card's link, looked at once a second (K32): said when it goes
+    /// down - a cable pulled, a switch off - and when it comes back; and
+    /// then DHCP asked again, since the network at the other end may be
+    /// another one. Without an answer the address stays as it was.
+    fn link(&mut self, card: &mut Nic, frames: &mut Frames, now: u64) {
+        if now < self.link_look {
+            return;
+        }
+        self.link_look = now + LINK_LOOK;
+        let Ok(info) = card.info() else { return };
+        if info.link_up == self.link_up {
+            return;
+        }
+        self.link_up = info.link_up;
+        if !info.link_up {
+            println!("[net] the link is down: nothing reaches the network until it is back");
+            return;
+        }
+        println!("[net] the link is back: asking DHCP again");
+        let config = *self.stack.config();
+        match self.ask_dhcp(card, frames) {
+            Some(lease) => {
+                self.stack.set_config(Config { mac: config.mac, address: lease.address, prefix: lease.prefix, gateway: lease.router.unwrap_or(Ipv4::NONE) });
+                if let Some(dns) = lease.dns {
+                    self.dns = dns;
+                }
+                println!("[net] this machine is {}/{} again, from {}, for {} s", lease.address, lease.prefix, lease.server, lease.seconds);
+            }
+            None => println!("[net] no DHCP server answered: still {}/{}", config.address, config.prefix),
+        }
     }
 
     /// Asks the time server at `port` on `server` (K156); `reply` is told
@@ -1014,6 +1053,8 @@ fn main() -> i64 {
         stuck: false,
         system: taaj::startup_handle(3),
         time: None,
+        link_up: described.link_up,
+        link_look: taaj::ticks() + LINK_LOOK,
     };
 
     // Where the connections' numbering starts is a secret (K29): a key
@@ -1080,6 +1121,7 @@ fn main() -> i64 {
     let mut wanted: alloc::vec::Vec<(u64, Handle)> = alloc::vec::Vec::new();
     loop {
         let now = taaj::ticks();
+        service.link(&mut card, &mut frames, now);
         service.tick(&mut card, now);
         service.time_tick(&mut card, now);
         service.pump(&mut card, now);
