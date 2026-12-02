@@ -74,7 +74,7 @@ It now has 10 checks. `ahci-test`, `nvme-test` and `usb-test` all run it, so NVM
 - **`make nvme64-test`, `make usb64-test`:** passed, with `disk check`'s 10 checks.
   - NVMe (K10's queue): 3.2 against 3.6, 3.6 against 5.0, and 2.6 against 4.7 ms (together against one at a time).
   - USB, one at a time: 5.9 against 5.7 and 6.1 against 5.7 ms, about the same, as it should be.
-- This branch's night tests: the first failed on bug 1 below. The second: PROOF
+- This branch's night tests (`make test64` with main merged in): the first failed on bug 1 below; the second, after the fix, passed - all of it, in 21 min 18 s (2026-12-02 16:38).
 
 ## Bugs
 
