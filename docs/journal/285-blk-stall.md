@@ -1,6 +1,6 @@
 # K?-blk-stall measured: gone since K91, and a fix that made no difference
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. K?-blk-stall, reopened by entry 283, measured on main as it is now; a kernel change tried, measured, and left out; the night runner's ready-check timed from when it holds the lock. A negative result, written down so that nobody tries the same idea again without these numbers.*
+*Journal entry #285 · MaK-WSL/sched, 2026-12-02. K?-blk-stall, reopened by entry 283, measured on main as it is now; a kernel change tried, measured, and left out; the night runner's ready-check timed from when it holds the lock. A negative result, written down so that nobody tries the same idea again without these numbers.*
 
 ## The idea
 

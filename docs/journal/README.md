@@ -292,6 +292,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 282 | [TaajFS version 8: checked blocks, big files, owners and symbolic links (TheJat-WSL/ci, merged after its night test)](282-taajfs-8.md) | written | `e58cbf6b` (TheKernel `ad43729`) |
 | 283 | [What 2026-12-01's night tests taught: half the time was waste (MaK-WSL/sched, merged after its night test)](283-test-lessons.md) | written | `0e348ddc` (TheKernel `9470816`) |
 | 284 | [The desktop lane's last items: not built, and why (MaK-WSL/sched, merged after its night test)](284-desktop-rest.md) | written | `ca53fe73` |
+| 285 | [K?-blk-stall measured: gone since K91, and a fix that made no difference (MaK-WSL/sched, merged after its night test)](285-blk-stall.md) | written | `b1000359` |
 
 ## How to run what the entries describe
 

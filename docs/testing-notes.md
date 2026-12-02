@@ -6952,3 +6952,11 @@ Nothing to boot. `python3 tools/ready-check.py` in a branch says what would stop
 Nothing to test: nothing was built. This entry only records what K45, K125's rest and K127's rest wait for.
 
 (The entry had no testing note at first. The night test of 2026-12-01 passed it, and then merge-item stopped: `tools/testing-notes.py` takes every entry's "Testing note", and found none here.)
+
+---
+
+## 285 · K?-blk-stall measured: gone since K91, and a fix that made no difference
+
+[The entry](journal/285-blk-stall.md)
+
+Nothing to boot. Running the night runner: after changing `tools/night-test.py`, stop the runner and start it again - a running runner keeps the code it started with. Its report's "ready-checks" time now counts only the checks, not the wait for the test64 lock.

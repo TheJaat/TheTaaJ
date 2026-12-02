@@ -495,7 +495,7 @@ def ready_check(log):
     # The lock taken here, and the time counted from when it is held: on
     # 2026-12-02 the report said "ready-checks 8 min 57 s" for two checks
     # of about a minute - the rest was the wait for another test's lock
-    # (entry NNN). flock(1) and fcntl.flock are the same lock.
+    # (entry 285). flock(1) and fcntl.flock are the same lock.
     with open("/tmp/taaj-test64.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         start = time.time()
