@@ -1,6 +1,6 @@
 # The `block` protocol
 
-*Version 1. Written by `tools/idl` from `idl/block.idl`.*
+*Version 2. Written by `tools/idl` from `idl/block.idl`.*
 
 The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 BAD_REQUEST, 4 READ_ONLY, 5 NO_MEDIUM) and a payload.
 
@@ -129,13 +129,14 @@ Handles, in order: answer.
 
 ## Described (a reply)
 
-What Info is answered.
+What Info is answered; and since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next. A client reading only the first two still works.
 
 | Byte | Field | Type |
 |---|---|---|
 | 0 | status | u8 |
 | 1 | sectors | u64 |
 | 9 | read_only | u8 |
+| 10 | depth | u8 |
 
 ## Answer (a reply)
 
