@@ -52,7 +52,7 @@ The first two described are mine and new: **audit** (K113) and **settings** (K15
 ### Versions (K153)
 
 - **Every protocol has request 0, `Version`**: the client's version, answered with the service's (a byte, 0, then a u16). `auditd` and `settingsd` answer it. A service that serves several versions answers the one it will speak.
-- **The system calls have a version too** (`abi::SYSCALLS_VERSION`, now 1). Every program states it as it starts (`call::ABI_VERSION`, 60, in `taaj::set_startup`, which Rust and C programs both run).
+- **The system calls have a version too** (`abi::SYSCALLS_VERSION`, now 1). Every program states it as it starts (`call::ABI_VERSION`, 62, in `taaj::set_startup`, which Rust and C programs both run).
   - The kernel notes it per process, for the day a call answers older programs the older way.
   - A program built for newer calls than the kernel knows is refused, and ends saying so.
 
