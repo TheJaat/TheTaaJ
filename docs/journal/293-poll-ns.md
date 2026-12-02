@@ -1,12 +1,12 @@
 # K191's last part: `poll` and `select` wait to the nanosecond
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. A group of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged). Stacked on `devices-audio-2`.*
+*Journal entry #293 · MaK-WSL/sched, 2026-12-02. A group of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged). Stacked on `devices-audio-2`.*
 
 ## Why
 
 **What K24 and K191 did already:**
 - K24 (entry 128) gave the kernel a one-shot timer.
-- K191's earlier steps used it for sleeps (SLEEP_UNTIL), futexes (FUTEX_WAIT_NS), and so condition variables and semaphores (entry 253), and POSIX timers (entry NNN of `sched-2`).
+- K191's earlier steps used it for sleeps (SLEEP_UNTIL), futexes (FUTEX_WAIT_NS), and so condition variables and semaphores (entry 253), and POSIX timers (entry 293 of `sched-2`).
 
 **What was left:** a wait on handles - OBJECT_WAIT_UNTIL and OBJECT_WAIT_FOR - still ended on a tick. `poll` and `select` wait that way, so a 2 ms timeout was the next tick: 10 ms, or up to 20.
 
