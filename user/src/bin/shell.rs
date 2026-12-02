@@ -176,6 +176,8 @@ const KERNEL_PROGRAMS: &[&str] = &["kernels"];
 /// reads the file it plays, and may not change any.
 const SOUND_PROGRAMS: &[&str] = &["beep"];
 const PLAY_PROGRAMS: &[&str] = &["play"];
+/// `record` (K48's microphone) writes the file it records to.
+const RECORD_PROGRAMS: &[&str] = &["record"];
 /// The shell's own commands - the words `run_words` knows, and must be
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
@@ -1883,6 +1885,7 @@ impl Shell {
             Grant::Usual if on_disk(KERNEL_PROGRAMS) => &[("boot.disk", "boot.disk"), ("files", "files.look")],
             Grant::Usual if on_disk(SOUND_PROGRAMS) => &[("audio", "audio")],
             Grant::Usual if on_disk(PLAY_PROGRAMS) => &[("audio", "audio"), ("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
+            Grant::Usual if on_disk(RECORD_PROGRAMS) => &[("audio", "audio"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual => &[],
         };
         // The registry makes a channel on which only those names exist,

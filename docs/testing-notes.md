@@ -7010,3 +7010,11 @@ When a night test retries a part, `~/.cache/taaj-night/logs/STAMP/BRANCH-N-first
 `clib: N raises in 50 ms beside a 1 ms timer, M handled late` must say 0 late: a signal `raise`d is handled on the raising thread, never on libc's timer thread (SIGNALS_REFUSE).
 
 `clib: in 60 ms, a timer every 4 ms rang N times, one every 5 ms called M times` and `clib: a 2 ms timer held 12 ms: overrun N at its next ring` in the boot logs. `SCHEDBENCH_CPUS="8 12" make schedbench64-test` runs the scheduling benchmark on other machines than 1, 2 and 4 CPUs.
+
+---
+
+## 292 · K48's microphone and K47's audio service: recording, and several programs at once
+
+[The entry](journal/292-audio-2.md)
+
+`audio64-test` now has two codecs, the second (`hda-micro`) on QEMU's "none" audio. The driver's description line ends `; in: codec 1, pin 5 to ADC 4`. `[mixer] stream N: R Hz, C channel(s)` is each program's sound, with `, with others playing` when it is mixed with another. The driver now always plays at 44.1 kHz stereo, whatever the programs' rates: those are the mixer's. `build/audio64.log.tones` has `mixed-tones.py`'s line for the two beeps at once, and `build/audio64.log.mic.wav` is the recording read off the disk.

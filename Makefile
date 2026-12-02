@@ -576,7 +576,7 @@ endef
 # list above is shared with the libc lane's tools (J47, J48).
 DISK_PROGRAMS += notify calc settings view fileman
 # The sound card's test tone (K47), and WAV files played (K48).
-DISK_PROGRAMS += beep play
+DISK_PROGRAMS += beep play record
 # The installer (K12), on a line of its own too, and the kernels' A and
 # B (K132).
 DISK_PROGRAMS += install kernels
@@ -1008,8 +1008,10 @@ endif
 
 # The sound card (K47): a PC with QEMU's Intel HD Audio controller and
 # output codec, recording to a WAV file; `beep` plays two tones through
-# the `audio` driver, and the recording is measured on the host
-# (scripts/audio-test.sh, scripts/wav-tones.py).
+# the audio service (`mixer`) and the `audio` driver, two at once too,
+# and the recording is measured on the host (scripts/audio-test.sh,
+# wav-tones.py, mixed-tones.py). A second codec with a microphone
+# (QEMU's silence) for `record` (K48).
 AUDIO64_LOG = $(BUILD_DIR)/audio64.log
 .PHONY: audio64-test
 audio64-test: iso64 cprogs64 tfstool-rs
