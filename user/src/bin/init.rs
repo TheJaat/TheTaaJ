@@ -531,10 +531,12 @@ fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Hand
     }
 }
 
-/// Starts a driver for the second disk (K12): the same program as the
-/// system disk's kind would have, with its own device, DMA memory and
-/// request channel. Its description is sent first, as for the system's.
-fn start_target(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
+/// Starts a driver for a disk besides the system's (K12; several since
+/// K76): the same program as the system disk's kind would have, with its
+/// own device, DMA memory and request channel. Its description is sent
+/// first, as for the system's. `number` is its place among them: 0 is
+/// "install.disk", 1 "install.disk.2", ... (`devices::target_name`).
+fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInfo, device: Handle, dma: Handle, requests: Handle) {
     let (Ok((info_tx, info_rx)), Ok((look_in, look_out))) = (taaj::channel_create(), taaj::channel_create()) else { return };
     let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
     let grants = [
@@ -544,10 +546,17 @@ fn start_target(launcher: Handle, name: &str, info: &PciDeviceInfo, device: Hand
         (requests, RECEIVE),
         (look_in, RECEIVE),
     ];
+    let what = ["the second disk", "the third disk", "the fourth disk"][number.min(2)];
     if start(launcher, name, &grants, 0).is_err() {
-        println!("[init] the second disk's driver ({name}) would not start");
+        println!("[init] {what}'s driver ({name}) would not start");
     } else {
-        println!("[init] the second disk ({name}, {:02x}:{:02x}.{}): for the installer, as \"install.disk\"", info.bus, info.device, info.function);
+        println!(
+            "[init] {what} ({name}, {:02x}:{:02x}.{}): for the installer, as \"{}\"",
+            info.bus,
+            info.device,
+            info.function,
+            devices::target_name(number)
+        );
     }
     // The driver has its copies. `look_out` stays open, so that the
     // driver's read-only channel is not closed under it.
@@ -662,7 +671,8 @@ fn main() -> i64 {
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // A second disk (K12): its driver's name, its description and
     // handles. Its driver is started once, for the installer.
-    let mut target_disk: Option<(&str, PciDeviceInfo, [Handle; 3])> = None;
+    // The disks besides the system's, in the order found (K12, K76).
+    let mut target_disks: [Option<(&str, PciDeviceInfo, [Handle; 3])>; devices::TARGETS] = [None; devices::TARGETS];
     // An HD Audio controller (K47): the first one.
     let mut audio_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // Keyboards, mice, tablets - virtio ones: each with its handles,
@@ -726,8 +736,8 @@ fn main() -> i64 {
                         let kept = [handles[0], dma, 0];
                         match (kind, number) {
                             (devices::Kind::Disk, 0) => disk = Some((Device::Pci(info), kept, 2)),
-                            // A second disk: the installer's (K12).
-                            (devices::Kind::Disk, _) => target_disk = Some((name, info, kept)),
+                            // Another disk: the installer's to choose (K12).
+                            (devices::Kind::Disk, n) => target_disks[n - 1] = Some((name, info, kept)),
                             (devices::Kind::Card, _) => card = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Usb, _) => usb_controller = Some((info, kept, 2)),
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
@@ -840,20 +850,27 @@ fn main() -> i64 {
             keeper.keep("gpu", &fb.to_bytes(), &[memory, flushes]);
         }
     }
-    // The second disk's driver (K12), started once and not watched: only
-    // the installer uses it, by the name "install.disk", and nothing on
-    // it is the system's. Its read-only channel is kept here, unused (a
-    // driver serves both). No second disk: the channel is closed, and the
+    // The other disks' drivers (K12; several since K76), each started
+    // once and not watched: only the installer uses them, by the names
+    // "install.disk", "install.disk.2", "install.disk.3", and nothing on
+    // them is the system's. Their read-only channels are kept in the
+    // driver, unused. A missing disk: its channel is closed, and the
     // installer is told at once.
-    let Ok((target_in, target_out)) = keeper.pair("target.in") else { return 2 };
-    // (Started once: not again by an init started again, K147.)
-    match target_disk {
-        Some(_) if recovering => {}
-        Some((name, info, [device, dma, _])) => start_target(launcher, name, &info, device, dma, target_in),
-        None => {
-            keeper.close_end("target.in", (target_in, target_out), 0);
+    let mut target_outs = [0; devices::TARGETS];
+    for (number, target) in target_disks.iter().enumerate() {
+        let kept = ["target.in", "target.in.2", "target.in.3"][number];
+        let Ok((target_in, target_out)) = keeper.pair(kept) else { return 2 };
+        target_outs[number] = target_out;
+        // (Started once: not again by an init started again, K147.)
+        match *target {
+            Some(_) if recovering => {}
+            Some((name, info, [device, dma, _])) => start_target(launcher, number, name, &info, device, dma, target_in),
+            None => {
+                keeper.close_end(kept, (target_in, target_out), 0);
+            }
         }
     }
+    let [target_out, target_out_2, target_out_3] = target_outs;
     // The sound card's driver (K47): started once, here, and not
     // watched - like the GPU's, a driver nothing else waits on. Its
     // requests come on `audio_in`; programs reach it by the name
@@ -1017,7 +1034,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 82] = [
+    let named: [(&str, Handle); 84] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1109,8 +1126,10 @@ fn main() -> i64 {
         ("wm.reports.rx", wm_reports_rx),
         ("wm.decisions.tx", wm_decisions_tx),
         ("wm.decisions.rx", wm_decisions_rx),
-        // The second disk's driver (K12) and the sound card's (K47).
+        // The other disks' drivers (K12, K76) and the sound card's (K47).
         ("target.out", target_out),
+        ("target.out.2", target_out_2),
+        ("target.out.3", target_out_3),
         ("audio.out", audio_out),
     ];
     let handle = |name: &str| named.iter().find(|(n, _)| *n == name).map(|&(_, handle)| handle);
