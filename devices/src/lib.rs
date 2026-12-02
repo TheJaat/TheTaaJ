@@ -106,6 +106,11 @@ pub const BLK_DMA_PAGES: u64 = 9 + 8 * 32;
 /// nvme's DMA memory: room for 8 commands in flight (K10).
 pub const NVME_DMA_PAGES: u64 = (nvme::layout::needed_for(8) / nvme::layout::PAGE) as u64;
 
+/// ahci's DMA memory: the command list, received FIS and 8 command
+/// tables in one page, then 128 KiB for each of 8 NCQ commands in flight
+/// (K9) - 257 pages. A disk without NCQ uses the first 128 KiB.
+pub const AHCI_DMA_PAGES: u64 = (ahci::layout::needed_for(8) / 4096) as u64;
+
 /// The drivers, the more particular first.
 pub const DRIVERS: &[Driver] = &[
     // The virtqueue and the requests' headers - 36 KiB - then room for
@@ -122,7 +127,7 @@ pub const DRIVERS: &[Driver] = &[
     Driver { name: "blk", kind: Kind::Disk, dma_pages: BLK_DMA_PAGES, matches: Match::Mmio(virtio::mmio::DEVICE_BLOCK) },
     // A page for one port's command list, received FISes and a command
     // table, then 128 KiB of data (ahci/src/lib.rs, `layout`).
-    Driver { name: "ahci", kind: Kind::Disk, dma_pages: 1 + 32, matches: Match::PciClass(ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) },
+    Driver { name: "ahci", kind: Kind::Disk, dma_pages: AHCI_DMA_PAGES, matches: Match::PciClass(ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) },
     // A page each for the admin queues and one I/O queue pair, one for a
     // PRP list, then 128 KiB of data and two pages for 4 KiB blocks' edges
     // for each of 8 commands in flight (K10), and a page for a block a
@@ -285,6 +290,7 @@ mod tests {
             assert!(row.dma_pages >= 1 && row.dma_pages <= GPU_DMA_PAGES, "{}: {} pages", row.name, row.dma_pages);
         }
         assert_eq!(dma_pages("blk"), Some(BLK_DMA_PAGES));
+        assert_eq!(dma_pages("ahci"), Some(257));
         assert_eq!(dma_pages("usb"), Some(102));
         assert_eq!(dma_pages("audio"), Some(17));
         assert_eq!(dma_pages("shell"), None);

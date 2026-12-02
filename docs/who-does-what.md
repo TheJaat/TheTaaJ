@@ -127,7 +127,7 @@ Each machine has its own table and changes only its own, so two machines never e
 
 | Step | Branch |
 |---|---|
-| MaK-WSL/sched: the overnight branches of 2026-11-30 merged (entries 250-267, 284); the night tests' lessons (283); K?-blk-stall measured (285); K?-watchdog-under-load: a memory object zeroed with interrupts off, fixed (286), closed (287); K10, several disk requests at once (287). Next: the user's choice | `k10-disk-queue` |
+| MaK-WSL/sched: the overnight branches of 2026-11-30 merged (entries 250-267, 284); the night tests' lessons (283); K?-blk-stall measured (285); K?-watchdog-under-load: a memory object zeroed with interrupts off, fixed (286), closed (287); K10, several disk requests at once (287); K9's NCQ: `ahci` 8 commands in flight. Next: K195 | `k9-ahci-ncq` |
 | MaK-WSL/desktop: K117, text for every language, merged (entry 243; the day's list, groups A-E: entries 227-229, 231, 235); next not chosen | |
 
 ### Now: TheJat-WSL
