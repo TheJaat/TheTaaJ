@@ -125,11 +125,19 @@ impl Disk {
 
     /// (sectors, read-only)
     pub fn info(&self) -> Result<(u64, bool), DiskError> {
+        self.info_depth().map(|(sectors, read_only, _)| (sectors, read_only))
+    }
+
+    /// (sectors, read-only, how many requests the driver takes at once -
+    /// K10). A driver from before K10 said only the first two: 1.
+    pub fn info_depth(&self) -> Result<(u64, bool, usize), DiskError> {
         let mut reply = [0u8; REPLY_MAX];
-        match self.call(&[block::INFO], &mut reply)? {
-            9 => Ok((u64::from_le_bytes(reply[1..9].try_into().unwrap_or([0; 8])), reply[9] != 0)),
-            _ => Err(DiskError::Refused(block::BAD_REQUEST)),
+        let n = self.call(&[block::INFO], &mut reply)?;
+        if n < 9 {
+            return Err(DiskError::Refused(block::BAD_REQUEST));
         }
+        let depth = if n >= block::INFO_SIZE { usize::from(reply[10]).max(1) } else { 1 };
+        Ok((u64::from_le_bytes(reply[1..9].try_into().unwrap_or([0; 8])), reply[9] != 0, depth))
     }
 
     pub fn read(&self, sector: u64, out: &mut [u8; block::SECTOR]) -> Result<(), DiskError> {
@@ -170,6 +178,50 @@ impl Disk {
         self.many(block::WRITE_MANY, window, sector, count)
     }
 
+    /// READ_MANY, sent and not waited for (K10): answered later, through
+    /// the `Pending` - several can be out at once, up to the driver's
+    /// depth (`info_depth`), each with a window of its own. `window`
+    /// must not be read until the answer came.
+    pub fn send_read_many(&self, window: &Window, sector: u64, count: u32) -> Result<Pending, DiskError> {
+        self.send_many(block::READ_MANY, window, sector, count)
+    }
+
+    /// WRITE_MANY, sent and not waited for (K10). Two writes in flight
+    /// together, or a write and a read, must not overlap: the disk may do
+    /// them in either order (`abi::block::INFO`).
+    pub fn send_write_many(&self, window: &Window, sector: u64, count: u32) -> Result<Pending, DiskError> {
+        self.send_many(block::WRITE_MANY, window, sector, count)
+    }
+
+    fn send_many(&self, op: u8, window: &Window, sector: u64, count: u32) -> Result<Pending, DiskError> {
+        if count == 0 || count > window.sectors {
+            return Err(DiskError::Refused(block::BAD_REQUEST));
+        }
+        let mut request = [0u8; block::MANY_REQUEST_SIZE];
+        request[0] = op;
+        request[1..9].copy_from_slice(&sector.to_le_bytes());
+        request[9..].copy_from_slice(&count.to_le_bytes());
+        let rights = match op {
+            block::READ_MANY => crate::rights::READ | crate::rights::WRITE,
+            _ => crate::rights::READ,
+        };
+        let lent = crate::duplicate(window.memory, rights | crate::rights::TRANSFER).map_err(DiskError::Unreachable)?;
+        let (answer, theirs) = match crate::channel_create() {
+            Ok(ends) => ends,
+            Err(error) => {
+                let _ = crate::close(lent);
+                return Err(DiskError::Unreachable(error));
+            }
+        };
+        if let Err(error) = crate::send(self.requests, &request, &[theirs, lent]) {
+            let _ = crate::close(theirs);
+            let _ = crate::close(lent);
+            let _ = crate::close(answer);
+            return Err(DiskError::Unreachable(error));
+        }
+        Ok(Pending { answer, deadline: crate::ticks() + crate::ANSWER_WAIT })
+    }
+
     fn many(&self, op: u8, window: &mut Window, sector: u64, count: u32) -> Result<(), DiskError> {
         if count == 0 || count > window.sectors {
             return Err(DiskError::Refused(block::BAD_REQUEST));
@@ -196,6 +248,39 @@ impl Disk {
         request[9..].copy_from_slice(data);
         let mut reply = [0u8; REPLY_MAX];
         self.call(&request, &mut reply).map(|_| ())
+    }
+}
+
+/// A request sent and not answered yet (K10): the end of its reply
+/// channel. Dropped unanswered, the answer is thrown away when it comes.
+pub struct Pending {
+    answer: Handle,
+    /// As `call_with`'s: past it, the driver is taken as not answering.
+    deadline: u64,
+}
+
+impl Pending {
+    /// The channel the answer comes on: to wait for several at once with
+    /// `object_wait` (whichever is answered first).
+    pub fn handle(&self) -> Handle {
+        self.answer
+    }
+
+    /// Until it is answered: Ok if the disk did it.
+    pub fn wait(self) -> Result<(), DiskError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let received = crate::receive_until(self.answer, &mut reply, &mut [], self.deadline);
+        match received.map_err(DiskError::Unreachable)? {
+            (0, _) => Err(DiskError::Refused(block::BAD_REQUEST)),
+            _ if reply[0] == block::OK => Ok(()),
+            _ => Err(DiskError::Refused(reply[0])),
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = crate::close(self.answer);
     }
 }
 

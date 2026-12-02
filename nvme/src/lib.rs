@@ -171,7 +171,23 @@ pub mod layout {
     pub const fn needed(data_max: usize) -> usize {
         DATA + data_max + BIG_BLOCKS
     }
+
+    /// Pages a slot's data has when there are several (K10): 128 KiB,
+    /// and a block's room at each end for 4 KiB blocks (K8).
+    pub const SLOT_PAGES: usize = 32 + 2;
+
+    /// How much DMA memory `slots` commands in flight at once need, each
+    /// moving 128 KiB: the queues and list, a slot each, the page a
+    /// write of part of a block keeps the rest of the block in. One slot
+    /// is `needed(128 KiB)`.
+    pub const fn needed_for(slots: usize) -> usize {
+        DATA + slots * SLOT_PAGES * PAGE + PAGE
+    }
 }
+
+/// The most commands in flight at once (K10): as many as the DMA memory
+/// has slots for, up to this - taaj's `block_service::DEPTH_MAX`.
+pub const SLOTS_MAX: usize = 8;
 
 /// Entries per queue: a page of commands holds 64; the driver uses 16.
 pub const QUEUE_ENTRIES: u32 = 16;
@@ -449,6 +465,17 @@ pub struct Disk<B: Bus> {
     /// before the next command.
     shut: bool,
     pub version: (u32, u32),
+    /// K10: how many slots - commands in flight at once - and how far
+    /// apart their data is; where the scratch page (`transfer`) is.
+    depth: usize,
+    slot_stride: usize,
+    scratch: usize,
+    /// Each slot's command in flight: its identifier, and the tick it
+    /// was sent at (`poll` fails it after COMMAND_WAIT).
+    flight: [Option<(u16, u64)>; SLOTS_MAX],
+    /// Slots' commands finished while `run` waited for one of its own:
+    /// kept for `poll` to give.
+    stash: [Option<(usize, Result<(), Failure>)>; SLOTS_MAX],
 }
 
 impl<B: Bus> Disk<B> {
@@ -480,7 +507,14 @@ impl<B: Bus> Disk<B> {
         }
         let vs = bus.read(reg::VS);
         // The data's pages after the first, listed once: they never move.
+        // Every slot's are in the one list, so commands in flight at once
+        // share it, read-only.
         let data_pages = (dma.size - layout::DATA) / layout::PAGE;
+        // K10: slots of SLOT_PAGES, and the scratch page after them - as
+        // many as fit, at most SLOTS_MAX. Too little for two: one slot,
+        // all the data, as before K10.
+        let depth = if data_pages > 2 * layout::SLOT_PAGES { ((data_pages - 1) / layout::SLOT_PAGES).min(SLOTS_MAX) } else { 1 };
+        let slot_pages = if depth > 1 { layout::SLOT_PAGES } else { data_pages - 1 };
         let list: [u64; 512] = core::array::from_fn(|n| dma.physical(layout::DATA + (n + 1) * layout::PAGE));
         let list_words: [u32; 1024] = core::array::from_fn(|n| (list[n / 2] >> (32 * (n % 2))) as u32);
         dma.write_words(layout::PRP_LIST, &list_words[..2 * data_pages.min(512)]);
@@ -498,10 +532,15 @@ impl<B: Bus> Disk<B> {
             controller: unknown_controller,
             namespace: Namespace { id: 0, blocks: 0, block_size: 0 },
             blocks_per_command: 1,
-            data_max: data_pages * layout::PAGE,
+            data_max: slot_pages * layout::PAGE,
             per_block: 1,
             shut: false,
             version: (vs >> 16, (vs >> 8) & 0xFF),
+            depth,
+            slot_stride: slot_pages * layout::PAGE,
+            scratch: layout::DATA + depth * slot_pages * layout::PAGE,
+            flight: [None; SLOTS_MAX],
+            stash: [None; SLOTS_MAX],
         };
         disk.enable()?;
 
@@ -522,13 +561,12 @@ impl<B: Bus> Disk<B> {
             return Err("the namespace's blocks are bigger than 4 KiB");
         }
         disk.per_block = (block / SECTOR) as u32;
-        if block > SECTOR {
-            disk.data_max -= layout::PAGE; // the last page: `scratch`
-        } else {
-            // Sectors are blocks: the room kept for big blocks' edges and
-            // `scratch` is not data. (Counted as data, a request could be
-            // 140 KiB and the driver said so - `nvme64-test` caught it.)
-            disk.data_max -= layout::BIG_BLOCKS;
+        if block == SECTOR {
+            // Sectors are blocks: the room kept for big blocks' edges is
+            // not data. (Counted as data, a request could be 140 KiB and
+            // the driver said so - `nvme64-test` caught it.) The scratch
+            // page is after the slots, never in one (`scratch`).
+            disk.data_max -= 2 * layout::PAGE;
         }
         let limit = match disk.controller.transfer_max {
             Some(power) if power < 20 => (layout::PAGE << power) / block,
@@ -621,7 +659,12 @@ impl<B: Bus> Disk<B> {
                 }
                 self.bus.write(reg::cq_head(pair.id, self.stride), pair.head);
                 if answer.id != id {
-                    continue; // an answer to something older: not ours
+                    // A slot's command (K10), finished meanwhile: kept for
+                    // `poll`. Anything else is older, and nobody's.
+                    if pair.id == self.io.id {
+                        self.keep(answer.id, answer.status);
+                    }
+                    continue;
                 }
                 return if answer.status == 0 { Ok(answer) } else { Err(Failure::Status(answer.status)) };
             }
@@ -651,8 +694,121 @@ impl<B: Bus> Disk<B> {
     /// The data buffer, and how long it is: what a read left there, or
     /// what a write is to send. The controller's only during `transfer`.
     pub fn data(&mut self) -> (*mut u8, usize) {
-        // SAFETY: DATA is inside the memory, `new`'s promise.
-        (unsafe { self.dma.base.add(layout::DATA) }, self.sectors_max() as usize * SECTOR)
+        self.slot_data(0)
+    }
+
+    /// Slot `slot`'s data buffer (K10), as `data`.
+    pub fn slot_data(&mut self, slot: usize) -> (*mut u8, usize) {
+        let at = self.slot_at(slot.min(self.depth - 1));
+        // SAFETY: the slot's data is inside the memory (`start`'s layout).
+        (unsafe { self.dma.base.add(at) }, self.sectors_max() as usize * SECTOR)
+    }
+
+    fn slot_at(&self, slot: usize) -> usize {
+        layout::DATA + slot * self.slot_stride
+    }
+
+    /// How many commands it can have in flight at once (K10).
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Whether `begin` can send this transfer as one command, without
+    /// waiting: whole blocks (always, with 512-byte ones), no more than
+    /// one command moves. Else `transfer_in` does it, start to finish.
+    pub fn one_command(&self, sector: u64, count: u32) -> bool {
+        let per = self.per_block;
+        let whole = per == 1 || (sector.is_multiple_of(u64::from(per)) && count.is_multiple_of(per));
+        whole && count / per <= self.blocks_per_command
+    }
+
+    /// Sends slot `slot`'s transfer (`one_command` must hold) and returns
+    /// at once: `poll` says when it is done (K10).
+    pub fn begin(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
+        assert!(slot < self.depth && self.flight[slot].is_none(), "slot {slot} is not free");
+        assert!(count >= 1 && self.one_command(sector, count), "not one command: {count} at {sector}");
+        self.awake()?;
+        let per = u64::from(self.per_block);
+        let (lba, blocks) = (sector / per, count / self.per_block);
+        let at = self.slot_at(slot);
+        let first = self.dma.physical(at);
+        let list = self.dma.physical(layout::PRP_LIST + 8 * ((at - layout::DATA) / layout::PAGE).min(511));
+        let prps = prps(first, list, blocks as usize * self.namespace.block_size as usize);
+        let own = [lba as u32, (lba >> 32) as u32, blocks - 1, 0, 0, 0];
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let entry = command(if write { io::WRITE } else { io::READ }, id, self.namespace.id, prps.0, prps.1, own);
+        let mut pair = self.io;
+        self.dma.write_words(pair.sq + 64 * pair.tail as usize, &entry);
+        pair.tail = (pair.tail + 1) % pair.entries;
+        self.io = pair;
+        self.flight[slot] = Some((id, self.bus.ticks()));
+        // The command is in memory before the controller is told.
+        fence(Ordering::SeqCst);
+        self.bus.write(reg::sq_tail(pair.id, self.stride), pair.tail);
+        Ok(())
+    }
+
+    /// A slot whose command has finished, and how (K10); None if none
+    /// has yet. A command past COMMAND_WAIT, or a controller that says it
+    /// failed: the controller is reset, and every slot in flight fails.
+    pub fn poll(&mut self) -> Option<(usize, Result<(), Failure>)> {
+        if let Some(kept) = self.stash.iter_mut().find_map(Option::take) {
+            return Some(kept);
+        }
+        if self.flight.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut pair = self.io;
+        let answer = Completion::from_words(self.dma.read_words::<4>(pair.cq + 16 * pair.head as usize));
+        if answer.phase == pair.phase {
+            // As in `run`: the rest only after the phase said it is new.
+            fence(Ordering::SeqCst);
+            pair.head = (pair.head + 1) % pair.entries;
+            if pair.head == 0 {
+                pair.phase = !pair.phase;
+            }
+            self.io = pair;
+            self.bus.write(reg::cq_head(pair.id, self.stride), pair.head);
+            self.keep(answer.id, answer.status);
+            return self.stash.iter_mut().find_map(Option::take);
+        }
+        let now = self.bus.ticks();
+        let late = self.flight.iter().flatten().any(|&(_, sent)| now >= sent + COMMAND_WAIT);
+        let failure = if self.bus.read(reg::CSTS) & reg::CSTS_FATAL != 0 {
+            Failure::Fatal
+        } else if late {
+            Failure::TimedOut
+        } else {
+            return None;
+        };
+        // Every slot in flight fails; `reset` stashes them.
+        let _ = self.reset_failing(failure);
+        self.stash.iter_mut().find_map(Option::take)
+    }
+
+    /// An answer to `id`: if it is a slot's command, kept for `poll`.
+    fn keep(&mut self, id: u16, status: u16) {
+        let Some(slot) = self.flight.iter().position(|f| matches!(f, Some((cid, _)) if *cid == id)) else { return };
+        self.flight[slot] = None;
+        let result = if status == 0 { Ok(()) } else { Err(Failure::Status(status)) };
+        if let Some(free) = self.stash.iter_mut().find(|s| s.is_none()) {
+            *free = Some((slot, result));
+        }
+    }
+
+    /// `reset`, with every slot in flight failed by `failure` - the reset
+    /// forgets the queues, and so their commands.
+    fn reset_failing(&mut self, failure: Failure) -> Result<(), &'static str> {
+        for slot in 0..SLOTS_MAX {
+            if self.flight[slot].take().is_some() {
+                if let Some(free) = self.stash.iter_mut().find(|s| s.is_none()) {
+                    *free = Some((slot, Err(failure)));
+                }
+            }
+        }
+        self.enable()?;
+        self.create_io_queues()
     }
 
     /// The disk's size in sectors of 512 bytes.
@@ -687,7 +843,15 @@ impl<B: Bus> Disk<B> {
     /// After a timeout or a fatal error the controller is reset and its
     /// queues made again, so that the next request has a chance.
     pub fn transfer(&mut self, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
+        self.transfer_in(0, write, sector, count)
+    }
+
+    /// `transfer`, with slot `slot`'s data (K10). Other slots' commands
+    /// may be in flight meanwhile: their answers are kept (`run`).
+    pub fn transfer_in(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
+        assert!(slot < self.depth, "slot {slot} of {}", self.depth);
+        let data_at = self.slot_at(slot);
         self.awake()?;
         let per = u64::from(self.per_block);
         let (first, last) = (sector / per, (sector + u64::from(count) - 1) / per);
@@ -698,12 +862,13 @@ impl<B: Bus> Disk<B> {
         let tail = head + length; // where the data ends in the blocks
         let whole = blocks as usize * block;
         if write && (head != 0 || tail != whole) {
-            // SAFETY: DATA is inside the memory (`new`'s promise).
-            let data = unsafe { self.dma.base.add(layout::DATA) };
+            // SAFETY: the slot's data is inside the memory (`start`'s
+            // layout, `new`'s promise).
+            let data = unsafe { self.dma.base.add(data_at) };
             // SAFETY: `head + length` is at most `data_max` (`sectors_max`
             // leaves a block's room at each end); `copy` allows overlap.
             unsafe { core::ptr::copy(data, data.add(head), length) };
-            let scratch = layout::DATA + self.data_max;
+            let scratch = self.scratch;
             if head != 0 {
                 self.blocks(false, first, 1, scratch)?;
                 // SAFETY: `scratch` holds a block, and `head` is less.
@@ -717,10 +882,10 @@ impl<B: Bus> Disk<B> {
                 unsafe { core::ptr::copy_nonoverlapping(self.dma.base.add(scratch + at), data.add(tail), whole - tail) };
             }
         }
-        self.blocks(write, first, blocks, layout::DATA)?;
+        self.blocks(write, first, blocks, data_at)?;
         if !write && head != 0 {
-            // SAFETY: DATA is inside the memory (`new`'s promise).
-            let data = unsafe { self.dma.base.add(layout::DATA) };
+            // SAFETY: as above.
+            let data = unsafe { self.dma.base.add(data_at) };
             // SAFETY: `head + length` is inside the data, as above.
             unsafe { core::ptr::copy(data.add(head), data, length) };
         }
@@ -804,7 +969,6 @@ impl<B: Bus> Disk<B> {
     /// Off and on again, with fresh queues: what follows a controller
     /// that stopped answering.
     pub fn reset(&mut self) -> Result<(), &'static str> {
-        self.enable()?;
-        self.create_io_queues()
+        self.reset_failing(Failure::TimedOut)
     }
 }
