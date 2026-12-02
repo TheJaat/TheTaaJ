@@ -5,6 +5,10 @@
 //!     card.start(44_100, 2)?;
 //!     card.samples(&bytes)?;   // 16-bit, little-endian, interleaved
 //!     card.drain()?;           // returns once it has all been heard
+//!
+//!     card.record(22_050, 1)?; // the microphone (K48)
+//!     let n = card.take(&mut buffer)?; // what came since the last take
+//!     let (recorded, lost) = card.record_stop()?;
 
 use abi::audio;
 
@@ -33,6 +37,8 @@ impl AudioError {
             AudioError::Refused(audio::UNSUPPORTED) => "the sound card cannot play that rate or that many channels",
             AudioError::Refused(audio::NOT_STARTED) => "nothing was started",
             AudioError::Refused(audio::DEVICE) => "the sound card did not do what it was told",
+            AudioError::Refused(audio::NO_INPUT) => "the sound card has no microphone or line in",
+            AudioError::Refused(audio::BUSY) => "too many programs are playing sound",
             AudioError::Refused(_) => "the driver refused the request",
         }
     }
@@ -42,16 +48,52 @@ impl AudioError {
 /// its first byte, in whole stereo frames.
 pub const SAMPLES_MAX: usize = (abi::MESSAGE_MAX as usize - 1) / 4 * 4;
 
+/// The most one TAKE gives: the same.
+pub const TAKE_MAX: usize = SAMPLES_MAX;
+
 /// How long an answer may take, in ticks: samples are answered once
 /// they are in the ring (a third of a second ahead at most), a drain
 /// once the ring has been played.
 const PATIENCE: u64 = 1000;
 
 impl Audio {
-    /// The sound card's driver, if this program was given it.
+    /// The sound card, if this program was given it: a stream of its
+    /// own from the audio service (`mixer`, K47), mixed with whatever
+    /// else plays - or, if what "audio" names is the driver itself
+    /// (which does not take OPEN), the driver.
     pub fn find() -> Result<Audio, AudioError> {
-        let driver = crate::services().ok_or(AudioError::NoCard)?.lookup("audio").map_err(|_| AudioError::NoCard)?;
-        Ok(Audio { driver })
+        let service = crate::services().ok_or(AudioError::NoCard)?.lookup("audio").map_err(|_| AudioError::NoCard)?;
+        let shared = Audio { driver: service };
+        let Ok((ours, theirs)) = crate::channel_create() else { return Ok(shared) };
+        let (answer, answer_theirs) = match crate::channel_create() {
+            Ok(pair) => pair,
+            Err(_) => {
+                let _ = (crate::close(ours), crate::close(theirs));
+                return Ok(shared);
+            }
+        };
+        if let Err(error) = crate::send(service, &[audio::OPEN], &[answer_theirs, theirs]) {
+            let _ = (crate::close(ours), crate::close(theirs), crate::close(answer), crate::close(answer_theirs));
+            return if error == Error::PeerClosed { Err(AudioError::NoCard) } else { Ok(shared) };
+        }
+        let mut reply = [0u8; 8];
+        let got = crate::receive_until(answer, &mut reply, &mut [], crate::ticks() + PATIENCE);
+        let _ = crate::close(answer);
+        match got {
+            Ok((n, _)) if n >= 1 && reply[0] == audio::OK => {
+                // The stream is ours; the service's channel is not needed.
+                drop(shared);
+                Ok(Audio { driver: ours })
+            }
+            Ok((n, _)) if n >= 1 && reply[0] == audio::BUSY => {
+                let _ = crate::close(ours);
+                Err(AudioError::Refused(audio::BUSY))
+            }
+            _ => {
+                let _ = crate::close(ours);
+                Ok(shared)
+            }
+        }
     }
 
     /// One request, its answer's status, and the answer's payload in
@@ -96,6 +138,48 @@ impl Audio {
     /// stops.
     pub fn drain(&self) -> Result<(), AudioError> {
         self.ask(&[audio::DRAIN], &mut [0; 160]).map(|_| ())
+    }
+
+    /// Recording `rate` Hz, `channels` channels, 16 bits, from now.
+    pub fn record(&self, rate: u32, channels: u8) -> Result<(), AudioError> {
+        let mut request = [audio::RECORD, 0, 0, 0, 0, channels];
+        request[1..5].copy_from_slice(&rate.to_le_bytes());
+        self.ask(&request, &mut [0; 160]).map(|_| ())
+    }
+
+    /// What has been recorded since the last take, into `buffer` (a
+    /// message's worth at most, `TAKE_MAX`); how many bytes.
+    pub fn take(&self, buffer: &mut [u8]) -> Result<usize, AudioError> {
+        let mut reply = [0u8; abi::MESSAGE_MAX as usize];
+        let (answer, theirs) = crate::channel_create().map_err(AudioError::Unreachable)?;
+        if let Err(error) = crate::send(self.driver, &[audio::TAKE], &[theirs]) {
+            let _ = (crate::close(theirs), crate::close(answer));
+            return Err(if error == Error::PeerClosed { AudioError::NoCard } else { AudioError::Unreachable(error) });
+        }
+        let got = crate::receive_until(answer, &mut reply, &mut [], crate::ticks() + PATIENCE);
+        let _ = crate::close(answer);
+        match got {
+            Ok((n, _)) if n >= 1 && reply[0] == audio::OK => {
+                let n = (n - 1).min(buffer.len());
+                buffer[..n].copy_from_slice(&reply[1..=n]);
+                Ok(n)
+            }
+            Ok((n, _)) if n >= 1 => Err(AudioError::Refused(reply[0])),
+            Ok(_) => Err(AudioError::Unreachable(Error::InvalidArgument)),
+            Err(error) => Err(AudioError::Unreachable(error)),
+        }
+    }
+
+    /// Recording stopped: the bytes recorded, and those lost (taken too
+    /// late).
+    pub fn record_stop(&self) -> Result<(u64, u64), AudioError> {
+        let mut reply = [0u8; 160];
+        let n = self.ask(&[audio::RECORD_STOP], &mut reply)?;
+        if n < 16 {
+            return Err(AudioError::Unreachable(Error::InvalidArgument));
+        }
+        let word = |at: usize| u64::from_le_bytes(reply[at..at + 8].try_into().expect("8 bytes"));
+        Ok((word(1), word(9)))
     }
 
     pub fn stop(&self) -> Result<(), AudioError> {

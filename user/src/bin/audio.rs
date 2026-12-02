@@ -2,6 +2,10 @@
 //! (PCI class 04, subclass 03) and its codec - what a PC has, and what
 //! QEMU's `-device intel-hda -device hda-output` is.
 //!
+//! It records too (K48), when a codec has a way in (an ADC with a
+//! microphone or line-in pin before it: QEMU's `hda-micro` or
+//! `hda-duplex`): the DMA memory's second half is the input ring.
+//!
 //! Startup handles: 0, the device; 1, its DMA memory; 2, its
 //! description (one message from init); 3, the requests (abi::audio),
 //! which programs reach by the name "audio".
@@ -16,7 +20,7 @@
 #![no_main]
 
 use abi::{audio, PciDeviceInfo};
-use hda::{Bus, Dma, Player};
+use hda::{Bus, Dma, Player, PAGE, RING};
 use taaj::{println, Error, Handle};
 
 taaj::program!(main);
@@ -100,7 +104,12 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle) -> Result<Player<
     // SAFETY: the DMA memory is this driver's alone, mapped, at the
     // physical address init asked for and told us.
     let dma = unsafe { Dma::new(memory, info.dma_physical, info.dma_size as usize) };
-    let player = Player::new(Registers { base, size }, dma).map_err(|why| {
+    // The first half for playing (its BDL and a 64 KiB ring), the rest
+    // for recording; memory for one ring only (an old device table) is
+    // all the output's.
+    let ring = RING + 16 * PAGE;
+    let (output, input) = if info.dma_size as usize >= 2 * ring { let (a, b) = dma.split(ring / PAGE); (a, Some(b)) } else { (dma, None) };
+    let player = Player::with_input(Registers { base, size }, output, input).map_err(|why| {
         println!("[audio] the controller would not start: {why:?}");
         5
     })?;
@@ -110,7 +119,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle) -> Result<Player<
 fn describe(player: &Player<Registers>, text: &mut [u8]) -> usize {
     let (major, minor) = player.controller.version;
     let path = &player.path;
-    let mut writer = taaj::Buffer::<128>::new();
+    let mut writer = taaj::Buffer::<159>::new();
     let _ = core::fmt::write(
         &mut writer,
         format_args!(
@@ -121,6 +130,11 @@ fn describe(player: &Player<Registers>, text: &mut [u8]) -> usize {
             player.ring().size / 1024
         ),
     );
+    // The way in, if there is one (K48).
+    if let Some(recorder) = &player.recorder {
+        let way = &recorder.path;
+        let _ = core::fmt::write(&mut writer, format_args!("; in: codec {}, pin {} to ADC {}", way.codec, way.pin, way.adc));
+    }
     let bytes = writer.as_bytes();
     let n = bytes.len().min(text.len());
     text[..n].copy_from_slice(&bytes[..n]);
@@ -152,7 +166,7 @@ fn main() -> i64 {
         Ok(player) => player,
         Err(code) => return code,
     };
-    let mut text = [0u8; 128];
+    let mut text = [0u8; 159];
     let n = describe(&player, &mut text);
     println!("[audio] {}", core::str::from_utf8(&text[..n]).unwrap_or("?"));
     let mut started = false;
@@ -162,10 +176,13 @@ fn main() -> i64 {
     loop {
         // While the stream runs it is looked at every tick; otherwise the
         // driver sleeps until it is asked something.
-        let deadline = if player.running() { taaj::ticks() + 1 } else { u64::MAX };
+        // (And while it records: a look a tick keeps count of the input
+        // ring, so that what is not taken in time is counted lost.)
+        let deadline = if player.running() || player.recording() { taaj::ticks() + 1 } else { u64::MAX };
         match taaj::object_wait_until(&[requests], deadline) {
             Ok(None) => {
                 let _ = player.poll();
+                let _ = player.record_poll();
                 continue;
             }
             Ok(Some(_)) => {}
@@ -181,11 +198,11 @@ fn main() -> i64 {
             let _ = taaj::close(extra);
         }
         let request = &message[..n];
-        let mut reply = [0u8; 1 + 128];
+        let mut reply = [0u8; abi::MESSAGE_MAX as usize];
         let mut reply_length = 1;
         reply[0] = match request.split_first() {
             Some((&audio::INFO, [])) => {
-                reply_length += describe(&player, &mut reply[1..]);
+                reply_length += describe(&player, &mut reply[1..160]);
                 audio::OK
             }
             Some((&audio::START, &[a, b, c, d, channels])) => {
@@ -246,6 +263,43 @@ fn main() -> i64 {
                 if drained { audio::OK } else { audio::DEVICE }
             }
             Some((&audio::SAMPLES | &audio::DRAIN, _)) => audio::NOT_STARTED,
+            Some((&audio::RECORD, &[a, b, c, d, channels])) => {
+                let rate = u32::from_le_bytes([a, b, c, d]);
+                match hda::format(rate, channels) {
+                    None => audio::UNSUPPORTED,
+                    Some(_) if player.recorder.is_none() => audio::NO_INPUT,
+                    Some(format) => match player.record(format) {
+                        Ok(()) => {
+                            println!("[audio] recording: {rate} Hz, {channels} channel(s)");
+                            audio::OK
+                        }
+                        Err(_) => audio::DEVICE,
+                    },
+                }
+            }
+            Some((&audio::TAKE, [])) if player.recording() => {
+                let room = abi::MESSAGE_MAX as usize - 1;
+                match player.take(&mut reply[1..=room]) {
+                    Ok(n) => {
+                        reply_length += n;
+                        audio::OK
+                    }
+                    Err(_) => audio::DEVICE,
+                }
+            }
+            Some((&audio::TAKE, [])) => audio::NO_INPUT,
+            Some((&audio::RECORD_STOP, [])) => match player.record_stop() {
+                Ok((recorded, lost)) => {
+                    if player.recorder.is_some() && recorded > 0 {
+                        println!("[audio] recorded {recorded} bytes, {lost} lost");
+                    }
+                    reply[1..9].copy_from_slice(&recorded.to_le_bytes());
+                    reply[9..17].copy_from_slice(&lost.to_le_bytes());
+                    reply_length += 16;
+                    audio::OK
+                }
+                Err(_) => audio::DEVICE,
+            },
             Some((&audio::STOP, [])) => {
                 let _ = player.stop();
                 started = false;
