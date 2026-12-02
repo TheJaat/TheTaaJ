@@ -152,8 +152,8 @@ int sigsuspend(const sigset_t *mask);
 int pthread_sigmask(int how, const sigset_t *set, sigset_t *old);
 int pthread_kill(unsigned long thread, int signal); /* J59: see pthread.h */
 
-/* What a timer does when it runs out (timer_create, time.h): only
- * SIGEV_SIGNAL with SIGALRM is taken. Linux's layout. */
+/* What a timer does when it runs out (timer_create, time.h): signal
+ * the process, call a function, or nothing. Linux's layout. */
 #define SIGEV_SIGNAL 0
 #define SIGEV_NONE   1
 #define SIGEV_THREAD 2

@@ -110,10 +110,12 @@ int nanosleep(const struct timespec *wanted, struct timespec *left);
 #define TIMER_ABSTIME 1
 int clock_nanosleep(clockid_t clock, int flags, const struct timespec *wanted, struct timespec *left);
 
-/* POSIX timers (libc's timers.rs). A program has one: timer_create's
- * second is EAGAIN. It signals SIGALRM (event NULL, or SIGEV_SIGNAL with
- * SIGALRM), and it is the same alarm as alarm() and setitimer(): setting
- * one replaces the others. */
+/* POSIX timers (libc's timers.rs, K191): up to 32 a program, apart from
+ * alarm() and setitimer(). Each notifies as its sigevent says:
+ * SIGEV_SIGNAL (NULL: SIGALRM) sends the signal to the process;
+ * SIGEV_THREAD calls the function on libc's one timer thread, one call
+ * at a time; SIGEV_NONE does nothing (timer_gettime counts down).
+ * timer_getoverrun: the intervals missed at the last ring. */
 typedef void *timer_t;
 struct sigevent;
 struct itimerspec {

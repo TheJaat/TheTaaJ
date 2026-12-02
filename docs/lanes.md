@@ -138,11 +138,9 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | Item | Wave | Note |
 |---|---|---|
 | K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off |
-| K191 | 2 | More POSIX timers, fine timeouts (after K24): fine timeouts on branch `sched-posix` |
 | K199 | 2 | A call switches straight to the server's thread and back (after `ipc`'s K61) |
 | K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
 | K70 | 2 | Futexes without one shared list: branch `sched-posix` |
-| K195 | 2 | The join counter per CPU (after K193) |
 | K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
 | K74 | 2 | More than 16 CPUs (with `devices`' K7): branch `sched-cpus` |
 | K102 | 2 | More than 64 CPUs: branch `sched-cpus` |
@@ -200,8 +198,6 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K83 | 3 | Device power states |
 | K158 | 3 | Suspend and resume (is K18) |
 | K18 | 3 | Suspend to RAM |
-| K47 | 3 | HD Audio and an audio service (Era 10): the driver on branch `devices-audio` |
-| K48 | 3 | WAV playback and a microphone (Era 10): playback on branch `devices-audio` |
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
 
