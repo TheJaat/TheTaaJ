@@ -1,6 +1,6 @@
 # K10: several disk requests at once; K?-watchdog-under-load closed
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. K10, the design the user agreed to on 2026-12-02 (a queue depth of 8; a request's own reply channel tells the answers apart; `blk` and `nvme` now, AHCI's NCQ later as K9); K8's last part with it. And K?-watchdog-under-load's two leftovers, measured and closed.*
+*Journal entry #287 · MaK-WSL/sched, 2026-12-02. K10, the design the user agreed to on 2026-12-02 (a queue depth of 8; a request's own reply channel tells the answers apart; `blk` and `nvme` now, AHCI's NCQ later as K9); K8's last part with it. And K?-watchdog-under-load's two leftovers, measured and closed.*
 
 ## K?-watchdog-under-load: the leftovers, measured
 

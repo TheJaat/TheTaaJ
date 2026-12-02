@@ -51,7 +51,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | Waiting | For | From lane |
 |---|---|---|
 | `sched` K98 (and K65) | K61 `channel_call` | `ipc` |
-| `ipc` K73 services with several threads; `taajfs` J78 | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry NNN), `taajfs` |
+| `ipc` K73 services with several threads; `taajfs` J78 | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs` |
 | `network` K54 shared rings | K63 bigger messages or rings | `ipc` |
 | `taajfs` J79 a shared page cache | K88 a generic pager, J58 sealed objects | `memory` |
 | `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
@@ -194,7 +194,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
-| K9 | 2 | AHCI: NCQ, on K10's `serve_queued` (entry NNN) |
+| K9 | 2 | AHCI: NCQ, on K10's `serve_queued` (entry 287) |
 | K2 | 2 | USB hubs (with K78): branch `devices-manager`; plugging in later on `devices-usb-hub` |
 | K78 | 2 | USB as a bus |
 | K5 | 2 | Intel I219 |

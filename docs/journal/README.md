@@ -294,6 +294,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 284 | [The desktop lane's last items: not built, and why (MaK-WSL/sched, merged after its night test)](284-desktop-rest.md) | written | `ca53fe73` |
 | 285 | [K?-blk-stall measured: gone since K91, and a fix that made no difference (MaK-WSL/sched, merged after its night test)](285-blk-stall.md) | written | `b1000359` |
 | 286 | [K?-watchdog-under-load's cause: a new memory object's frames were zeroed inside the frame allocator's IrqLock, so bigobj's 1.5 GiB held CPU 0's interrupts off for 0.5-3 s and a service pinged then missed init's watchdog. Zeroed after the lock now; the kernel says when CPU 0 goes 250 ms without a tick. Measured against the kernel without it.](286-watchdog-under-load.md) | written | `a1ec34a9` (TheKernel `ae1c9b6`) |
+| 287 | [K10: several disk requests at once. The block protocol lets a driver answer in any order (each request has its own reply channel; FLUSH waits for the writes before it; INFO says the depth), and `blk` and `nvme` take 8 at a time through `serve_queued`. 8 reads sent together took 8.8 ms against 10.7 ms one at a time under QEMU. K8 done with it; AHCI's NCQ left as K9. K?-watchdog-under-load's leftovers measured and closed.](287-disk-queue.md) | written | `b846cbef` (TheKernel `ad706f1`) |
 
 ## How to run what the entries describe
 

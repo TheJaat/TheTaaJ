@@ -6968,3 +6968,11 @@ Nothing to boot. Running the night runner: after changing `tools/night-test.py`,
 [The entry](journal/286-watchdog-under-load.md)
 
 A new kernel log line, `[clock] CPU 0 had no tick for N ms`: CPU 0 went more than 250 ms without a timer interrupt. In a log beside `has not answered`, it says the machine (or CPU 0) stood still, and the lines before it say what was running. To stop a test by hand: kill its process group, not just its script, and check `lsof /tmp/taaj-test64.lock` is empty afterwards: a left-over test script holds the lock, and the next test waits for it without a word.
+
+---
+
+## 287 · K10: several disk requests at once; K?-watchdog-under-load closed
+
+[The entry](journal/287-disk-queue.md)
+
+`[blk] virtio disk ... queue of N, 8 at once` and `[nvme] ... KiB a command, 8 at once` say how many requests the driver takes at once. `blkcheck`'s line `in flight at once: 8 reads, N answered before one sent earlier; the driver takes 8 at a time; A us together, B us one at a time` gives the measurement: B against A is what several at once gains on that machine. The disk test's counts are now 390 checks (writable) and 365 (read-only).
