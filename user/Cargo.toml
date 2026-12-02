@@ -15,8 +15,9 @@ abi = { path = "../kernel/abi" }
 input = { path = "../input" }
 gfx = { path = "../gfx" }
 gui = { path = "../gui" }
-# The screen lock's passphrase, hashed (K125).
-crypto = { path = "../crypto" }
+# The screen lock's passphrase, hashed (K125); swap's pages sealed by the
+# audited library (K183, the Era's rule for real secrets).
+crypto = { path = "../crypto", features = ["audited"] }
 # Pictures: the image viewer and the file manager (K121, K122).
 image = { path = "../image" }
 console = { path = "../console" }
