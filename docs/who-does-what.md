@@ -84,6 +84,7 @@ What the one who did the work checks, besides the tests of rule 2 (the lessons o
 - **Correct under concurrency**, for anything shared between threads or CPUs: a waker changes what the waiter's condition reads **last**, after everything the waiter must find is in place (entry 105's SIGCHLD bug); locks are taken in the documented order; a wait re-checks its condition, and a wait that can be cut short (kill, signal) is checked by its caller.
 - **Untrusted input is checked** before it is used: system call arguments, what a device or a disk says, a file being loaded.
 - **The ABI stays in step**: a change to `kernel/abi` is matched in the kernel, `user/` and libc in the same item.
+- **The protocols' layouts** (K154): `make idl-check` passes - what `protocols/` and `docs/protocols/` say is what `idl/` says, and no layout in `idl/abi.lock` changed while its protocol's version stayed. A protocol that changes how it is laid out says a new version (`make idl` then keeps the new layouts too).
 - **Errors are handled** or passed on, not dropped; no `unwrap` where the value can really be missing.
 - **Both architectures** build, and both are tested where the change can matter.
 - **Tests**: new behaviour has a test, and a bug fix a test that fails without the fix (or the journal says why it can't). In timing tests a lower limit is strict, an upper limit is generous or measured again before failing, a limit counts silence rather than time since the start, background output is matched anywhere in a line, and a count that depends on timing has a range.

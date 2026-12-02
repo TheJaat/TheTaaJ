@@ -1231,6 +1231,22 @@ coverage-raise:
 # (K112): clippy's two lints for it, as errors, over every crate and CPU.
 # The kernel embeds the user programs (programs.rs), so linting it needs
 # them built - in a fresh tree too, not only inside test64 (entry 135).
+# The protocols (K151, K154, K155): tools/idl writes each idl/NAME.idl
+# out as Rust (protocols/), C (protocols/include/taaj/) and a page
+# (docs/protocols/), and keeps the released layouts in idl/abi.lock.
+IDL_TOOL = tools/idl/target/release/idl
+.PHONY: idl idl-check
+idl:
+	cd tools/idl && cargo build --release -q
+	$(IDL_TOOL) generate .
+# What is written out is what idl/ says, no released layout changed under
+# its version, and every C header compiles.
+idl-check:
+	cd tools/idl && cargo build --release -q
+	$(IDL_TOOL) check .
+	@for h in protocols/include/taaj/*.h; do printf '#include <taaj/%s>\nint main(void) { return 0; }\n' "$$(basename $$h)" | cc -x c -fsyntax-only -Wall -Werror -Iprotocols/include - || exit 1; done
+	@echo "idl-check: every protocol is what idl/ says, no released layout changed under its version, and the C headers compile"
+
 unsafe-check: user64 user-aarch64
 	@USER_A64_BINS="$(USER_A64_BINS)" sh tools/unsafe-check.sh
 
@@ -2874,6 +2890,7 @@ endif
 #   TAAJ_BOOT_SLOTS=4 make test64   as if the host had 5 CPUs
 TEST_JOBS ?= 12
 TEST64_PARTS = \
+	idl-check \
 	boot64-test \
 	boot64-uefi-test \
 	uefi-menu64-test \

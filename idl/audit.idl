@@ -1,0 +1,20 @@
+# The audit log (K113): what init and the registry do with their power, kept by auditd. Records come on "audit.in", which only they hold; reading takes "audit".
+protocol audit 1
+
+# Init's watchdog asks: answered Answer with OK.
+request Ping 1
+    handle answer
+
+# A record: one line of what was done. Never answered.
+request Record 2
+    text: text
+
+# The records kept from number `from` on; answered Answer with OK and a line each: NUMBER TICKS TEXT.
+request Read 3
+    from: u64
+    handle answer
+
+# What a request is answered: 0 OK, 2 REFUSED; and text.
+reply Answer
+    status: u8
+    text: text

@@ -1,0 +1,13 @@
+audit 1 Version 0 version:u16 &answer
+audit 1 Ping 1 &answer
+audit 1 Record 2 text:text
+audit 1 Read 3 from:u64 &answer
+audit 1 Answer reply status:u8 text:text
+settings 1 Version 0 version:u16 &answer
+settings 1 Ping 1 &answer
+settings 1 Get 2 name:text &answer
+settings 1 Set 3 text:text &answer
+settings 1 List 4 prefix:text &answer
+settings 1 Watch 5 prefix:text &answer &events
+settings 1 Changed 6 text:text
+settings 1 Answer reply status:u8 text:text
