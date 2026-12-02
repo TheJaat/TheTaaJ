@@ -21,7 +21,7 @@
 #![no_main]
 
 use abi::block::{self, BAD_REQUEST, OUT_OF_RANGE, READ_ONLY, SECTOR, SECTORS_MAX};
-use taaj::disk::{Disk, DiskError, Window};
+use taaj::disk::{Disk, DiskError, Pending, Window};
 use taaj::println;
 
 taaj::program!(main);
@@ -48,6 +48,16 @@ const WRITE_MANY: u64 = 1401;
 const READ_RUN: u64 = 200;
 const READ_RUN_LENGTH: u64 = 150;
 const READ_MANY: u64 = 1000;
+/// K10: requests sent together - IN_FLIGHT reads of IN_FLIGHT_SECTORS
+/// each, from here on, every IN_FLIGHT_STEP sectors (never written).
+const IN_FLIGHT_READS: u64 = 1700;
+const IN_FLIGHT: usize = 8;
+const IN_FLIGHT_SECTORS: u32 = 32;
+const IN_FLIGHT_STEP: u64 = 40;
+/// And writes in flight together, then a FLUSH: the WRITE_MANY run again,
+/// in WRITES_IN_FLIGHT pieces, with what it already holds - so that the
+/// disk ends as the boot test expects it.
+const WRITES_IN_FLIGHT: usize = 4;
 /// The smallest disk all of that fits on.
 const SECTORS_NEEDED: u64 = 2048;
 
@@ -165,6 +175,55 @@ fn main() -> i64 {
     // And after all that the driver still works.
     check!(disk.read(3, &mut one) == Ok(()) && holds(&one, 3, original), "the driver survives careless requests");
 
+    // K10: several requests in flight at once - sent together, answered
+    // in whatever order the disk finishes them, each right. More than
+    // the driver's depth may be sent: the rest wait in the channel.
+    let Ok((_, _, depth)) = disk.info_depth() else {
+        println!("[blkcheck] FAILED: the driver does not say how many requests it takes at once");
+        return line!() as i64;
+    };
+    check!(depth >= 1, "the driver takes at least one request at a time");
+    // Room for the writes' pieces below too (SECTORS_MAX / WRITES_IN_FLIGHT).
+    let mut windows: [Option<Window>; IN_FLIGHT] = core::array::from_fn(|_| Window::new(SECTORS_MAX / WRITES_IN_FLIGHT as u32).ok());
+    let place = |n: usize| IN_FLIGHT_READS + n as u64 * IN_FLIGHT_STEP;
+    let mut pending: [Option<Pending>; IN_FLIGHT] = core::array::from_fn(|_| None);
+    for (n, window) in windows.iter_mut().enumerate() {
+        let sent = window.as_mut().map(|window| {
+            window.bytes().fill(0xEE);
+            disk.send_read_many(window, place(n), IN_FLIGHT_SECTORS)
+        });
+        pending[n] = sent.and_then(Result::ok);
+        check!(pending[n].is_some(), "a read can be sent before the one before it is answered");
+    }
+    let mut out_of_order = 0;
+    for expected in 0..IN_FLIGHT {
+        // Whichever is answered first.
+        let mut handles = [0u64; IN_FLIGHT];
+        let mut which = [0usize; IN_FLIGHT];
+        let mut count = 0;
+        for (n, p) in pending.iter().enumerate() {
+            if let Some(p) = p {
+                handles[count] = p.handle();
+                which[count] = n;
+                count += 1;
+            }
+        }
+        let n = match taaj::object_wait(&handles[..count]) {
+            Ok(index) => which[index],
+            Err(_) => {
+                println!("[blkcheck] FAILED: the reads in flight cannot be waited for");
+                return line!() as i64;
+            }
+        };
+        if n != expected {
+            out_of_order += 1;
+        }
+        let answered = pending[n].take().map(Pending::wait);
+        check!(answered == Some(Ok(())), "a read in flight with others is answered, and done");
+        let right = windows[n].as_mut().is_some_and(|window| many(window, place(n), IN_FLIGHT_SECTORS as usize, original));
+        check!(right, "a read in flight with others reads its own sectors");
+    }
+
     // Writing. The second channel may never; the first, if the disk
     // allows it.
     let mut fresh = [0u8; SECTOR];
@@ -225,7 +284,41 @@ fn main() -> i64 {
         check!(disk.write(last, &fresh) == Ok(()), "the last sector can be written");
         one.fill(0xEE);
         check!(disk.read(last, &mut one) == Ok(()) && one == fresh, "the last sector reads back");
+
+        // K10: writes in flight together, then a FLUSH. The FLUSH is
+        // answered only when every write before it is done: when it has
+        // been, each write's answer is already there. The same bytes the
+        // run already holds, in pieces, so the disk ends as it was.
+        let piece = SECTORS_MAX / WRITES_IN_FLIGHT as u32;
+        let at = |n: usize| WRITE_MANY + u64::from(piece) * n as u64;
+        let mut writes: [Option<Pending>; WRITES_IN_FLIGHT] = core::array::from_fn(|_| None);
+        for (n, write) in writes.iter_mut().enumerate() {
+            let Some(window) = windows.get_mut(n).and_then(Option::as_mut) else { break };
+            let sent = (0..piece as usize).try_for_each(|k| {
+                let sector = window.bytes().get_mut(k * SECTOR..(k + 1) * SECTOR).ok_or(())?;
+                for (i, byte) in sector.iter_mut().enumerate() {
+                    *byte = written(at(n) + k as u64, i);
+                }
+                Ok::<(), ()>(())
+            });
+            *write = sent.ok().and_then(|()| disk.send_write_many(window, at(n), piece).ok());
+            check!(write.is_some(), "a write can be sent before the one before it is answered");
+        }
+        check!(disk.flush() == Ok(()), "a flush with writes in flight is answered");
+        for write in &mut writes {
+            let ready = write.as_ref().is_some_and(|w| matches!(taaj::object_wait_until(&[w.handle()], taaj::ticks()), Ok(Some(_))));
+            check!(ready, "every write in flight before a flush is answered before it");
+            check!(write.take().map(Pending::wait) == Some(Ok(())), "a write in flight with others is done");
+        }
+        for n in 0..WRITES_IN_FLIGHT {
+            let sector = at(n) + u64::from(piece) - 1;
+            one.fill(0xEE);
+            check!(look.read(sector, &mut one) == Ok(()) && holds(&one, sector, written), "a write in flight with others reads back");
+        }
     }
+    println!(
+        "[blkcheck] in flight at once: {IN_FLIGHT} reads, {out_of_order} answered before one sent earlier; the driver takes {depth} at a time"
+    );
 
     println!(
         "[blkcheck] {checks} checks, all passed: {sectors} sectors, {}",

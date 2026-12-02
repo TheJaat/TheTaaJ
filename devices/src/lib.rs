@@ -97,19 +97,26 @@ pub struct Pci {
 /// for the screen's pixels.
 pub const GPU_DMA_PAGES: u64 = abi::device::DMA_PAGES_MAX;
 
+/// blk's DMA memory: 9 pages of queue and headers, then 128 KiB for each
+/// of the 8 requests it has in flight at most (K10,
+/// `taaj::block_service::DEPTH_MAX`) - 1 MiB, a little over half of what
+/// one device may have (abi::device::DMA_PAGES_MAX).
+pub const BLK_DMA_PAGES: u64 = 9 + 8 * 32;
+
 /// The drivers, the more particular first.
 pub const DRIVERS: &[Driver] = &[
-    // The virtqueue and request buffers - 36 KiB - then room for
-    // abi::block::SECTORS_MAX sectors (128 KiB; user/src/bin/blk.rs).
+    // The virtqueue and the requests' headers - 36 KiB - then room for
+    // abi::block::SECTORS_MAX sectors (128 KiB) for each request in
+    // flight (user/src/bin/blk.rs): BLK_DMA_PAGES.
     // A transitional disk (the legacy ids, which also speaks the modern
     // interface) or a modern-only one (K81): blk speaks both.
     Driver {
         name: "blk",
         kind: Kind::Disk,
-        dma_pages: 48,
+        dma_pages: BLK_DMA_PAGES,
         matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::PCI_DEVICE_BLOCK, virtio::modern::PCI_DEVICE_BLOCK]),
     },
-    Driver { name: "blk", kind: Kind::Disk, dma_pages: 48, matches: Match::Mmio(virtio::mmio::DEVICE_BLOCK) },
+    Driver { name: "blk", kind: Kind::Disk, dma_pages: BLK_DMA_PAGES, matches: Match::Mmio(virtio::mmio::DEVICE_BLOCK) },
     // A page for one port's command list, received FISes and a command
     // table, then 128 KiB of data (ahci/src/lib.rs, `layout`).
     Driver { name: "ahci", kind: Kind::Disk, dma_pages: 1 + 32, matches: Match::PciClass(ahci::CLASS, ahci::SUBCLASS, ahci::INTERFACE) },
@@ -273,7 +280,7 @@ mod tests {
             assert_eq!(dma_pages(row.name), Some(row.dma_pages), "{}'s rows disagree", row.name);
             assert!(row.dma_pages >= 1 && row.dma_pages <= GPU_DMA_PAGES, "{}: {} pages", row.name, row.dma_pages);
         }
-        assert_eq!(dma_pages("blk"), Some(48));
+        assert_eq!(dma_pages("blk"), Some(BLK_DMA_PAGES));
         assert_eq!(dma_pages("usb"), Some(102));
         assert_eq!(dma_pages("audio"), Some(17));
         assert_eq!(dma_pages("shell"), None);
