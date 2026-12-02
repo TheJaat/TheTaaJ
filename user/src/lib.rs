@@ -182,6 +182,12 @@ pub fn output_is_screen() -> bool {
 /// output is: in pieces of DEBUG_WRITE_MAX, the most the kernel takes at
 /// once. (A file's 16 KiB read, K63, is more than that; a write of it to
 /// the screen was refused whole from the log, until this cut it.)
+/// Whether this program may write the kernel's log (K111): if it was
+/// given the right, a write of nothing succeeds.
+pub fn may_log() -> bool {
+    abi::decode(syscall(call::DEBUG_WRITE, 0, 0, 0)).is_ok()
+}
+
 pub fn debug_write(bytes: &[u8]) -> Result<u64, Error> {
     for piece in bytes.chunks(abi::DEBUG_WRITE_MAX as usize) {
         abi::decode(syscall(call::DEBUG_WRITE, piece.as_ptr() as u64, piece.len() as u64, 0))?;

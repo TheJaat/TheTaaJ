@@ -488,7 +488,8 @@ fn start(launcher: Handle, name: &str, grants: &[(Handle, u32)], argument: u64) 
         }
     }
     let copies = &copies[..grants.len()];
-    taaj::spawn(launcher, name, copies, argument).inspect_err(|_| {
+    // Every service init starts may write the kernel's log (K111).
+    taaj::spawn(launcher, name, copies, argument | abi::startup::LOG).inspect_err(|_| {
         // Not started: the copies are still ours.
         for &(copy, _) in copies {
             let _ = taaj::close(copy);
@@ -1811,6 +1812,11 @@ fn serve_request(launcher: Handle, requests: Handle) {
     let mut flags = u64::from(run.flags);
     if run.has_descriptors() {
         flags |= DESCRIPTORS;
+    }
+    // The kernel's log (K111), if asked for: the shell asks for it for
+    // the programs it runs, libc only if the program asking may.
+    if run.may_log() {
+        flags |= abi::startup::LOG;
     }
     let mut passed = passed.iter().copied();
     for flag in [STDOUT, ARGUMENTS, SERVICES, DIRECTORY, STDIN, STDERR, DESCRIPTORS] {

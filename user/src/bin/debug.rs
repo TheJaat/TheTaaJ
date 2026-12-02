@@ -51,7 +51,7 @@ fn start(name: &str, arguments: &[String]) -> Result<Handle, String> {
         .and_then(|out| taaj::duplicate(out, abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER).ok())
         .ok_or("no output to give it")?;
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    taaj::start::start(name, &words, taaj::start::Given { output: Some(output), input: None })
+    taaj::start::start(name, &words, taaj::start::Given { output: Some(output), input: None, no_log: false })
 }
 
 fn number(word: &str) -> Option<u64> {
