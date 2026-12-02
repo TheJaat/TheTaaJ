@@ -1,0 +1,94 @@
+# K65: a server lent its client's priority for a call
+
+*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. A group of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged): MaK-WSL/sched's K98, its first half, which is K65. Stacked on `boot-2`.*
+
+## Why
+
+**The problem: priority inversion.**
+- Priorities are strict (entry 124): a thread runs only when nobody more important wants that CPU.
+- A program at nice 0 that asks a service at nice 19 for something waits for the service, so it in effect runs at nice 19.
+- Anything at nice 1 to 18 that keeps the CPUs busy holds it up, forever.
+
+**K65 says:** a server works at the priority of the client it answers.
+
+**K98 says more:** the server runs on the client's scheduling context, its budget charged. That needs K97's contexts, not yet merged (branch `sched-contexts`). The priority half stands on its own, so it is built now.
+
+## What changed
+
+**In the scheduler (`sched.rs`), a thread has two priorities:**
+- its own, which SCHED_SET sets and SCHED_GET reads;
+- a loan, if any.
+
+It runs at the more important of the two.
+- `lend` sets or clears the loan.
+- `lend_more` only ever makes it more important.
+- A thread moved by a loan is queued again, or gives way, exactly as for a new priority.
+
+**In the IPC (`ipc.rs`), the loans follow `channel_call`'s requests:**
+- **A call's request carries the priority its caller runs at.**
+  - Only a call's: its caller waits for the answer, so the server is working for it.
+  - A plain send lends nothing: a driver's news to a program that then computes for an hour must not make it important.
+- **The waking server is lent it as the request wakes it** (`WaitQueue::wake_all_lending`). This is needed: with strict priorities, a server less important than whatever keeps the CPUs busy would never run to take the request, so a loan given when it takes the request would never come.
+- **Lent again when it takes the request.** That covers a server that was not waiting in a receive, for example one that waited with OBJECT_WAIT first.
+- **A loan only grows while requests wait.** A plain message taken in between does not take it away: a call's request may be queued behind it.
+- **Given back when the server asks for its next message and there is none.** A thread of a pool that finds the message taken by another gives it back the same way.
+- **A server that calls another keeps its loan while it waits for that answer,** and passes it on: its own call carries the priority it runs at.
+
+## How I checked it
+
+- **The scheduler's host tests (52, one new):**
+  - a lent priority is run at: ahead of busy threads of the server's own level, and it takes the CPU from a running one;
+  - the same loan again changes nothing;
+  - the loan is given back, after which the server gives way;
+  - a less important sender lends nothing;
+  - a new own priority and a loan together: the more important wins;
+  - `lend_more` only grows;
+  - SCHED_GET's priority is the thread's own throughout.
+  - The randomized test with priorities and CPUs now lends and gives back among its other steps. Its check that a CPU never runs a thread while a more important one waits now compares the priorities they run at.
+- **`threadcheck` (in `thread64-test` and `aarch64-thread-test`), new part:**
+  - A server thread at nice 19, waiting for requests. Four threads at nice 5 keep the 4 CPUs busy. The client is at nice 0.
+  - **A plain request is not answered in 200 ms:** the inversion, as it was.
+  - **Then a call.** The server, lent nice 0, answers the waiting request and then the call's. After that, each call is answered at once.
+  - The server's own priority, read while it serves, stays 19.
+  - **PC (KVM):** both answers in 76 us, then calls 31 us (median).
+  - **AArch64 (emulated):** 1300 us, then 104 us.
+- **`ipcbench64-test`, this branch against main's kernel** (one run each, KVM). The same within the noise (emulated AArch64 varies most: its two-thread round trip on 2 CPUs was 84 and 137 us in two runs of different kernels, and its other numbers move with it). The receive path looks at its loan once per message, and a call reads its thread's priority once.
+
+| Kernel | Machine | CPUs | Round trip, two programs (median, 99%) | Round trip, two threads | Messages, 1 KiB | Shared memory | 4 clients: a server of 1 thread, of 4 (requests/s) |
+|---|---|---|---|---|---|---|---|
+| main | PC (kvm) | 1 | 5674 ns, 9870 ns | 5021 ns, 7996 ns | 461 MB/s | 13386 MB/s | 16741, 16804 |
+| main | PC (kvm) | 2 | 32153 ns, 61511 ns | 30919 ns, 51926 ns | 512 MB/s | 10180 MB/s | 14437, 30640 |
+| main | AArch64 (emulated) | 1 | 80368 ns, 215328 ns | 28912 ns, 88336 ns | 68 MB/s | 812 MB/s | 8462, 7954 |
+| main | AArch64 (emulated) | 2 | 143136 ns, 232880 ns | 84048 ns, 207536 ns | 122 MB/s | 819 MB/s | 9872, 11645 |
+| K65 | PC (kvm) | 1 | 5784 ns, 8639 ns | 5207 ns, 7554 ns | 409 MB/s | 14210 MB/s | 16680, 16897 |
+| K65 | PC (kvm) | 2 | 31520 ns, 67793 ns | 30298 ns, 53624 ns | 564 MB/s | 9192 MB/s | 14488, 32576 |
+| K65 | AArch64 (emulated) | 1 | 83408 ns, 200864 ns | 30704 ns, 89520 ns | 70 MB/s | 769 MB/s | 8262, 7300 |
+| K65 | AArch64 (emulated) | 2 | 150992 ns, 237072 ns | 136720 ns, 218192 ns | 120 MB/s | 842 MB/s | 9848, 11755 |
+
+- `make boot64-test` passed.
+- **This branch's night test:** `make test64` with main merged in, passed before the merge (`night-test.py --merge` merges only a branch whose whole test passed, on exactly what is merged).
+
+## Bugs
+
+**1. My first design lent too late.**
+- **Evidence:** the first `threadcheck` run with the new part never finished: the boot's steps ran out with threadcheck still waiting.
+- **Cause:** I had lent the priority only when the server took the request. With strict priorities, a nice-19 server queued behind nice-5 busy threads never runs to take it.
+- **Fix:** the loan is also given when the request wakes the server, and it only grows while requests wait.
+
+**2. My check started the server too late.**
+- **Evidence:** the second run still hung. A trace in the kernel showed that the call's wake-up found no waiter to lend to.
+- **Cause:** the server had lowered itself to nice 19 after the busy threads started. It gave way at once, before it ever reached its receive.
+- **Fix:** the server is started, and waits, before the busy threads.
+- **This is a real limit, not only the test's:** a server that is neither waiting nor taking requests when a call comes (busy at a low priority with something else) is not found. It is written below.
+
+Neither was in a merged system; both were found by the new check before anything was committed.
+
+## What is still missing
+
+- **K98's other half:** the server charged to the client's budget (K97's scheduling contexts, branch `sched-contexts`).
+- **A server busy when a call comes** gets no loan until it next waits or takes a request. A loan to whoever holds the channel's receiving end (seL4's and Fuchsia's answer, through the context) is K98's.
+- **Futexes and mutexes:** a thread waiting on a lock held by a less important thread lends nothing (K20's priority inheritance for locks).
+
+## Testing note
+
+`threadcheck: a server at nice 19, 4 threads busy at nice 5: ...` in `build/thread64.log` and `build/aarch64/thread.log`. A plain request not answered is the expected inversion; the call's times are the loan working. SCHED_GET reads a thread's own priority, never a loan; the scheduler's `running_priority` is what it runs at.

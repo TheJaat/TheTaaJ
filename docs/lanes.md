@@ -50,7 +50,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 
 | Waiting | For | From lane |
 |---|---|---|
-| `sched` K98 (and K65) | K61 `channel_call` | `ipc` |
+| `sched` K98 | K97 scheduling contexts (K61 done, K65 entry NNN) | `sched` |
 | `ipc` K73 services with several threads; `taajfs` J78 | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs` |
 | `network` K54 shared rings | K63 bigger messages or rings | `ipc` |
 | `taajfs` J79 a shared page cache | K88 a generic pager, J58 sealed objects | `memory` |
@@ -160,8 +160,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | J59 | 2 | The missing POSIX thread calls (semaphores, barriers, cancellation): most on branch `sched-posix` |
 | K97 | 2 | Scheduling contexts as capabilities: budgets tested on branch `sched-contexts` |
 | K99 | 3 | Classes: tested on branch `sched-contexts` |
-| K98 | 3 | A server on its client's context (after `ipc`'s K61; replaces K65) |
-| K65 | 3 | Done by K98, or alone if K98 is far |
+| K98 | 3 | A server on its client's context: the priority is lent (K65, entry NNN); left, charging the client's budget (after K97) |
 | K100 | 3 | Fairness between processes: tested on branch `sched-contexts` |
 | K157 | 3 | CPU idle states and frequency (Era 27) |
 
