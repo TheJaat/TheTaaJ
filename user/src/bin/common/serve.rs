@@ -200,9 +200,20 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         }
         service.crashes = Some(crashes);
     }
-    // What the last process left in the hold (K146): its open nodes and
-    // watches, served again - the clients never know it was started
-    // again. Each is kept anew under its new key.
+
+    let Ok(port) = taaj::port_create() else {
+        println!("[{name}] no port to wait on");
+        return 2;
+    };
+    PORT.store(port, core::sync::atomic::Ordering::Relaxed);
+    bind(requests, REQUESTS);
+    if let Some(look) = look {
+        bind(look, LOOK);
+    }
+    // What the last process left in the hold (K146), once the port is
+    // there to bind them to: its open nodes and watches, served again -
+    // the clients never know it was started again. Each is kept anew
+    // under its new key.
     if let Some(hold) = service.hold.as_ref() {
         let (mut nodes_back, mut watches_back, mut lost) = (0, 0, 0);
         for name in hold.list("node.") {
@@ -251,15 +262,6 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         if nodes_back + watches_back + lost > 0 {
             println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches; {lost} gone");
         }
-    }
-    let Ok(port) = taaj::port_create() else {
-        println!("[{name}] no port to wait on");
-        return 2;
-    };
-    PORT.store(port, core::sync::atomic::Ordering::Relaxed);
-    bind(requests, REQUESTS);
-    if let Some(look) = look {
-        bind(look, LOOK);
     }
     let mut answers: Vec<Answer> = Vec::new();
     let mut keys = [0u64; 1];
