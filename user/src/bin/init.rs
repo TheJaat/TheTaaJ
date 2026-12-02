@@ -380,8 +380,8 @@ fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
 /// Starts the audio service (K47's `mixer`): it sends to the driver on
 /// `card`, and serves programs' `requests`.
 fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
-    let grants = [Grant { handle: card, rights: SEND }, Grant { handle: requests, rights: RECEIVE }];
-    if start(launcher, "mixer", &grants.iter().collect::<alloc::vec::Vec<_>>(), 0).is_err() {
+    let grants = [(card, SEND), (requests, RECEIVE)];
+    if start(launcher, "mixer", &grants, 0).is_err() {
         println!("[init] the audio service would not start");
     }
     for handle in [card, requests] {
