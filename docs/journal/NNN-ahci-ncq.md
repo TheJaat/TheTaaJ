@@ -74,11 +74,24 @@ It now has 10 checks. `ahci-test`, `nvme-test` and `usb-test` all run it, so NVM
 - **`make nvme64-test`, `make usb64-test`:** passed, with `disk check`'s 10 checks.
   - NVMe (K10's queue): 3.2 against 3.6, 3.6 against 5.0, and 2.6 against 4.7 ms (together against one at a time).
   - USB, one at a time: 5.9 against 5.7 and 6.1 against 5.7 ms, about the same, as it should be.
-- This branch's night test. PROOF
+- This branch's night tests: the first failed on bug 1 below. The second: PROOF
 
 ## Bugs
 
-No bug was found in the running system: `ahci-test` passed on its first run.
+No bug was found in the running system: `ahci-test` passed on its first run. One mistake of mine, which the night test caught:
+
+**1. Three tests still expected "all 9 checks passed".**
+- **Evidence:** the branch's first night test (2026-12-02 15:59) failed `boot64-test`, `boot64-uefi-test` and `aarch64-keys-test`, on the retry too, with `no output matching "^disk check: all 9 checks passed"`. Each run printed `disk check: all 10 checks passed`.
+- **Cause:** I looked for the old count only in `kernel64/scripts/`. The Makefile's `EXPECT_DISK`, which those three tests share, has it too.
+- **Fix:** `EXPECT_DISK` expects 10. `grep -rn "9 checks passed"` over both repositories now finds nothing outside the journal.
+- **Lesson:** when a line every test checks changes, search the whole tree - the Makefile's EXPECT lists included - not one directory.
+- **Proof:** the second night test, below.
+
+**Seen once, not caused here: `aarch64-libmake-test`.**
+- **What happened:** in the same night test, it failed once with "make install did not exit with code 0", and passed on the retry.
+- **Not caused here:** AArch64 drives its disk with `blk`, not `ahci`, and the failure is in no other night log kept (10, 2026-12-01 to 2026-12-02).
+- **Why the cause is unknown:** its log (`build/aarch64/libmake.log`) was overwritten by the passing retry.
+- **To do:** the night runner should keep a failed attempt's logs before it retries. Written down as an item for the runner, not done in this branch.
 
 ## What is still missing
 
