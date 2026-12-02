@@ -141,12 +141,27 @@ enum Device {
 /// init, so that a restarted driver is given the same memory, and the
 /// device - which may still be writing it - never writes memory that
 /// went back to the system.
-fn device_dma(device: Handle, driver: &str) -> Option<(Handle, u64, u64)> {
+///
+/// Kept with keeper (K147) under `key`, with its address and size: an
+/// init started again takes the same memory, which the device may still
+/// be writing, and does not ask the device for more.
+fn device_dma(keeper: &Keeper, key: &str, device: Handle, driver: &str) -> Option<(Handle, u64, u64)> {
+    if let Some((data, handles)) = keeper.take(key) {
+        if let ([memory], Some(physical), Some(size)) = (&handles[..], data.get(..8), data.get(8..16)) {
+            let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]));
+            return Some((*memory, word(physical), word(size)));
+        }
+    }
     // How much each driver's device gets is the device manager's table
     // (the `devices` crate, K76), as which driver takes it is.
     let pages = devices::dma_pages(driver)?;
     let (memory, physical) = taaj::device::dma(device, pages).ok()?;
-    Some((memory, physical, pages * abi::PAGE_SIZE))
+    let size = pages * abi::PAGE_SIZE;
+    let mut data = [0u8; 16];
+    data[..8].copy_from_slice(&physical.to_le_bytes());
+    data[8..].copy_from_slice(&size.to_le_bytes());
+    keeper.keep(key, &data, &[memory]);
+    Some((memory, physical, size))
 }
 
 /// On a grant: the service may copy the handle and pass copies on - to
@@ -338,6 +353,80 @@ fn prioritize(name: &str, priority: servicefile::Priority, process: Handle) {
     }
 }
 
+/// What init keeps with keeper (K147), so that an init started again
+/// finds it: every channel and memory object it makes, each service's
+/// process, each device's DMA memory - by name (abi::keeper). Without a
+/// keeper (a test may start init alone) it only makes.
+struct Keeper {
+    channel: Option<Handle>,
+}
+
+impl Keeper {
+    /// What was kept under `name`: its bytes and copies of its handles.
+    fn take(&self, name: &str) -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<Handle>)> {
+        let channel = self.channel?;
+        let mut request = alloc::vec![abi::keeper::TAKE, u8::try_from(name.len()).ok()?];
+        request.extend_from_slice(name.as_bytes());
+        taaj::send(channel, &request, &[]).ok()?;
+        let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let (n, count) = taaj::receive(channel, &mut reply, &mut handles).ok()?;
+        (n >= 1 && reply[0] == abi::keeper::OK).then(|| (reply[1..n].to_vec(), handles[..count].to_vec()))
+    }
+
+    /// Keeps copies of `handles`, and `data`, under `name`.
+    fn keep(&self, name: &str, data: &[u8], handles: &[Handle]) {
+        let Some(channel) = self.channel else { return };
+        let Ok(length) = u8::try_from(name.len()) else { return };
+        let mut request = alloc::vec![abi::keeper::KEEP, length];
+        request.extend_from_slice(name.as_bytes());
+        request.extend_from_slice(data);
+        let copies: alloc::vec::Vec<Handle> = handles.iter().filter_map(|&handle| taaj::duplicate(handle, taaj::rights_of(handle)).ok()).collect();
+        if taaj::send(channel, &request, &copies).is_err() {
+            for copy in copies {
+                let _ = taaj::close(copy);
+            }
+        }
+    }
+
+    /// The channel kept as `name`, or a new one, kept.
+    fn pair(&self, name: &str) -> Result<(Handle, Handle), Error> {
+        if let Some((_, handles)) = self.take(name) {
+            if let [a, b] = handles[..] {
+                return Ok((a, b));
+            }
+        }
+        let (a, b) = taaj::channel_create()?;
+        self.keep(name, &[], &[a, b]);
+        Ok((a, b))
+    }
+
+    /// The memory kept as `name`, or a new object of `size` bytes, kept.
+    fn memory(&self, name: &str, size: u64) -> Result<Handle, Error> {
+        if let Some((_, handles)) = self.take(name) {
+            if let [memory] = handles[..] {
+                return Ok(memory);
+            }
+        }
+        let memory = taaj::memory_create(size)?;
+        self.keep(name, &[], &[memory]);
+        Ok(memory)
+    }
+
+    /// The process kept as `name`, if it is still running.
+    fn running(&self, name: &str) -> Option<Handle> {
+        let (_, handles) = self.take(name)?;
+        let &[process] = &handles[..] else { return None };
+        match taaj::object_wait_until(&[process], taaj::ticks()) {
+            Ok(None) => Some(process),
+            _ => {
+                let _ = taaj::close(process);
+                None
+            }
+        }
+    }
+}
+
 /// Starts `name` with a fresh duplicate of each grant. A duplicate is
 /// made with TRANSFER (needed to hand it over) and then handed over with
 /// only the rights in the grant - so the service cannot pass it on.
@@ -490,7 +579,21 @@ fn main() -> i64 {
         println!("[init] started without the kernel's handles");
         return 1;
     };
-    let Ok((keys_out, keys_in)) = taaj::channel_create() else { return 2 };
+    // keeper's channel (K147), after the kernel's handles: what this init
+    // makes is kept there, and an init started again takes it back.
+    #[cfg(target_arch = "x86_64")]
+    const KEEPER_AT: u64 = 6;
+    #[cfg(not(target_arch = "x86_64"))]
+    const KEEPER_AT: u64 = 5;
+    let keeper = Keeper { channel: taaj::startup_handle(KEEPER_AT) };
+    // An init ran before this one: its services are adopted, not started.
+    let recovering = keeper.take(abi::keeper::STARTED).is_some();
+    if recovering {
+        println!("[init] started again: taking back what the last one kept");
+    } else {
+        keeper.keep(abi::keeper::STARTED, &[], &[]);
+    }
+    let Ok((keys_out, keys_in)) = keeper.pair("keys.out") else { return 2 };
 
     // What the kernel found: a message per device, then the channel
     // closes. The screen - its description and memory - and a disk: its
@@ -530,6 +633,8 @@ fn main() -> i64 {
     // How many devices of each kind have a driver so far: the first of
     // each, as the device manager's table says (K76).
     let mut taken = devices::Taken::new();
+    // How many of the kernel's messages have come (K147: device_dma's key).
+    let mut received = 0u32;
     // The command line the loader gave the kernel (K132, K133): "recovery"
     // starts the system without what it can do without; "slot=a" or
     // "slot=b" names the kernel running, for `kernels` to mark it good.
@@ -540,6 +645,10 @@ fn main() -> i64 {
         let mut message = [0u8; 8 + abi::COMMAND_LINE_MAX];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let Ok((n, count)) = taaj::receive(devices, &mut message, &mut handles) else { break };
+        // Its place among the kernel's messages, which keeper sends each
+        // init again in the same order: the name its DMA is kept under.
+        received += 1;
+        let dma_key = alloc::format!("dma.{received}");
         let message = &message[..n];
         let mut used = false;
         if let (Some(rest), 1) = (message.strip_prefix(b"framebuffer"), count) {
@@ -566,7 +675,7 @@ fn main() -> i64 {
             // installer's target (K12).
             let driver = devices::for_pci(&pci).and_then(|driver| taken.take(driver.kind).map(|number| (driver.name, driver.kind, number)));
             match (driver, count) {
-                (Some((name, kind, number)), 1) => match device_dma(handles[0], name) {
+                (Some((name, kind, number)), 1) => match device_dma(&keeper, &dma_key, handles[0], name) {
                     Some((dma, physical, size)) => {
                         info.dma_physical = physical;
                         info.dma_size = size;
@@ -623,7 +732,7 @@ fn main() -> i64 {
             }
             let driver = found.filter(|_| slot.is_some());
             match (driver, count) {
-                (Some(driver), 1) => match device_dma(handles[0], driver.name) {
+                (Some(driver), 1) => match device_dma(&keeper, &dma_key, handles[0], driver.name) {
                     Some((dma, physical, size)) => {
                         info.dma_physical = physical;
                         info.dma_size = size;
@@ -670,11 +779,21 @@ fn main() -> i64 {
     // A virtio GPU, where the firmware gave no screen (K123): its driver
     // makes one, and gives it here as the kernel would have.
     let mut gpu_flushes = 0;
-    if let (None, Some((info, [device, dma, _], _))) = (framebuffer, gpu_device) {
+    // (Started once: an init started again takes back the screen it made,
+    // K147.)
+    let kept_gpu = if recovering { keeper.take("gpu") } else { None };
+    if let (None, Some((data, handles))) = (framebuffer, kept_gpu) {
+        if let (Some(fb), &[memory, flushes]) = (FramebufferInfo::from_bytes(&data), &handles[..]) {
+            framebuffer = Some(fb);
+            fb_memory = memory;
+            gpu_flushes = flushes;
+        }
+    } else if let (None, Some((info, [device, dma, _], _)), false) = (framebuffer, gpu_device, recovering) {
         if let Some((fb, memory, flushes)) = start_gpu(launcher, &info, device, dma) {
             framebuffer = Some(fb);
             fb_memory = memory;
             gpu_flushes = flushes;
+            keeper.keep("gpu", &fb.to_bytes(), &[memory, flushes]);
         }
     }
     // The second disk's driver (K12), started once and not watched: only
@@ -682,8 +801,10 @@ fn main() -> i64 {
     // it is the system's. Its read-only channel is kept here, unused (a
     // driver serves both). No second disk: the channel is closed, and the
     // installer is told at once.
-    let Ok((target_in, target_out)) = taaj::channel_create() else { return 2 };
+    let Ok((target_in, target_out)) = keeper.pair("target.in") else { return 2 };
+    // (Started once: not again by an init started again, K147.)
     match target_disk {
+        Some(_) if recovering => {}
         Some((name, info, [device, dma, _])) => start_target(launcher, name, &info, device, dma, target_in),
         None => {
             let _ = taaj::close(target_in);
@@ -694,8 +815,10 @@ fn main() -> i64 {
     // requests come on `audio_in`; programs reach it by the name
     // "audio". No card: the channel is closed, and a program asking is
     // told at once.
-    let Ok((audio_in, audio_out)) = taaj::channel_create() else { return 2 };
+    let Ok((audio_in, audio_out)) = keeper.pair("audio.in") else { return 2 };
+    // (Started once: not again by an init started again, K147.)
     match audio_device {
+        Some(_) if recovering => {}
         Some((info, [device, dma, _], _)) => start_audio(launcher, &info, device, dma, audio_in),
         None => {
             let _ = taaj::close(audio_in);
@@ -711,85 +834,85 @@ fn main() -> i64 {
     // object must be mapped, to read and to write.)
     // The input devices' driver: their descriptions and handles, a
     // message each, before it starts; and its pings.
-    let Ok((hid_devices_tx, hid_devices_rx)) = taaj::channel_create() else { return 2 };
-    let Ok((hid_ping_tx, hid_ping_rx)) = taaj::channel_create() else { return 2 };
-    let Ok((display_tx, display_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((hid_devices_tx, hid_devices_rx)) = keeper.pair("hid.devices.tx") else { return 2 };
+    let Ok((hid_ping_tx, hid_ping_rx)) = keeper.pair("hid.ping.tx") else { return 2 };
+    let Ok((display_tx, display_rx)) = keeper.pair("display.tx") else { return 2 };
     // With a screen, the keyboard drivers' keys go to the window server,
     // which passes them on to the window with the focus - to the shell
     // on this channel while that is the terminal. And programs open
     // windows on another ("windows"); with no window server, its far end
     // is closed, so they are told at once instead of waiting.
-    let Ok((shell_keys_out, shell_keys_in)) = taaj::channel_create() else { return 2 };
-    let Ok((windows_out, windows_in)) = taaj::channel_create() else { return 2 };
+    let Ok((shell_keys_out, shell_keys_in)) = keeper.pair("shell.keys.out") else { return 2 };
+    let Ok((windows_out, windows_in)) = keeper.pair("windows.out") else { return 2 };
     if serial_terminal {
         let _ = taaj::close(windows_in);
     }
     // The display and the keyboard driver answer no requests, so each
     // gets a channel only for the watchdog's pings (abi::PING).
-    let Ok((display_ping_tx, display_ping_rx)) = taaj::channel_create() else { return 2 };
-    let Ok((kbd_ping_tx, kbd_ping_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((display_ping_tx, display_ping_rx)) = keeper.pair("display.ping.tx") else { return 2 };
+    let Ok((kbd_ping_tx, kbd_ping_rx)) = keeper.pair("kbd.ping.tx") else { return 2 };
     // Memory for the text on the screen. It is init's, lent to each
     // terminal in turn (K115; to each display before) - so the text
     // outlives a terminal that is replaced. Without it (no memory to
     // spare) a terminal keeps its text itself, and a new one starts
     // blank.
-    let screen_text = taaj::memory_create(abi::display::KEPT_SIZE).unwrap_or(0);
+    let screen_text = keeper.memory("screen.text", abi::display::KEPT_SIZE).unwrap_or(0);
     // The link between the display and the terminal (K115): the
     // terminal opens its window on it, and passes on to the display what
     // the shell asks of the screen that is the display's (`display
     // stall`, `display layout`). init keeps both ends: a new display
     // takes over the same queue.
-    let Ok((term_link_display, term_link_term)) = taaj::channel_create() else { return 2 };
+    let Ok((term_link_display, term_link_term)) = keeper.pair("term.link.display") else { return 2 };
     // Between the display and the window manager (K?-window-manager): the
     // display's reports (the pointer, windows opened and closed), and the
     // manager's decisions. init keeps all four ends: a new manager, or a
     // new display, takes over the same queues, and they tell each other
     // where things are (gui::wm).
-    let Ok((wm_reports_tx, wm_reports_rx)) = taaj::channel_create() else { return 2 };
-    let Ok((wm_decisions_tx, wm_decisions_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((wm_reports_tx, wm_reports_rx)) = keeper.pair("wm.reports.tx") else { return 2 };
+    let Ok((wm_decisions_tx, wm_decisions_rx)) = keeper.pair("wm.decisions.tx") else { return 2 };
     // The terminal's own channel (K44): where there is a terminal
     // program, this is the shell's screen - its text, and every
     // program's it gives the screen to, goes straight to the terminal.
     // init tells each new terminal what the screen is on it, first.
     // init keeps both ends: text sent while the terminal was being
     // replaced waits there for the new one.
-    let Ok((term_text_tx, term_text_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((term_text_tx, term_text_rx)) = keeper.pair("term.text.tx") else { return 2 };
     // Whose the shell's screen is: the terminal's where it runs (it does
     // where the display does), the display channel's reader's otherwise -
     // the serial port's driver, which is keyboard and screen in one.
     let has_terminal = framebuffer.is_some() && !serial_terminal;
     let screen = if has_terminal { term_text_tx } else { display_tx };
-    let Ok((requests, shell_requests)) = taaj::channel_create() else { return 2 };
+    let Ok((requests, shell_requests)) = keeper.pair("requests") else { return 2 };
     // "init.services" (K144): the services listed, stopped and started -
     // a channel apart, which the shell gives the `service` program only.
-    let Ok((services_in, services_out)) = taaj::channel_create() else { return 2 };
+    let Ok((services_in, services_out)) = keeper.pair("services.in") else { return 2 };
     // "init.power" (K28): switching off and resetting, asked - and, if
     // they cannot be done, answered - here alone. The shell keeps it for
     // its own `poweroff` and `reboot`, and gives it to no program.
-    let Ok((off_in, off_out)) = taaj::channel_create() else { return 2 };
+    let Ok((off_in, off_out)) = keeper.pair("off.in") else { return 2 };
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
     // keep the channel they have.
-    let Ok((files_in, files_out)) = taaj::channel_create() else { return 2 };
+    let Ok((files_in, files_out)) = keeper.pair("files.in") else { return 2 };
     // And a second: requests on it may read files, not change them.
-    let Ok((files_look_in, files_look_out)) = taaj::channel_create() else { return 2 };
+    let Ok((files_look_in, files_look_out)) = keeper.pair("files.look.in") else { return 2 };
     // /tmp's (J64): a second file service, with no disk - its files in
     // memory, gone when it ends - and the same two channels. Every
     // program's namespace mounts it at /tmp (taaj::file_service).
-    let Ok((tmp_in, tmp_out)) = taaj::channel_create() else { return 2 };
-    let Ok((tmp_look_in, tmp_look_out)) = taaj::channel_create() else { return 2 };
+    let Ok((tmp_in, tmp_out)) = keeper.pair("tmp.in") else { return 2 };
+    let Ok((tmp_look_in, tmp_look_out)) = keeper.pair("tmp.look.in") else { return 2 };
     // /dev's (J65): the devices - null, zero, full, random, urandom.
     // One channel: nothing there can be changed, so there is no
     // read-only one to give instead.
-    let Ok((dev_in, dev_out)) = taaj::channel_create() else { return 2 };
+    let Ok((dev_in, dev_out)) = keeper.pair("dev.in") else { return 2 };
     // /proc's (J66): what the kernel says, as files. One channel too.
-    let Ok((proc_in, proc_out)) = taaj::channel_create() else { return 2 };
+    let Ok((proc_in, proc_out)) = keeper.pair("proc.in") else { return 2 };
     // The disk's: its description for each new driver, and requests.
-    let Ok((disk_info_tx, disk_info_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((disk_info_tx, disk_info_rx)) = keeper.pair("disk.info.tx") else { return 2 };
     // Two request channels: reads and writes for fs, which owns what is
     // on the disk; reads only for the shell, which may look.
-    let Ok((disk_in, disk_out)) = taaj::channel_create() else { return 2 };
-    let Ok((disk_look_in, disk_look_out)) = taaj::channel_create() else { return 2 };
+    let Ok((disk_in, disk_out)) = keeper.pair("disk.in") else { return 2 };
+    let Ok((disk_look_in, disk_look_out)) = keeper.pair("disk.look.in") else { return 2 };
     // No other disk, and a USB controller: usb serves the disk's
     // channels - from the first stick plugged in, if there is one.
     let usb_disk = disk.is_none() && usb_controller.is_some();
@@ -802,8 +925,8 @@ fn main() -> i64 {
     // The network card's, likewise: its description for each new
     // driver, and one channel of requests - whole frames, for whoever
     // is given it.
-    let Ok((card_info_tx, card_info_rx)) = taaj::channel_create() else { return 2 };
-    let Ok((card_in, card_out)) = taaj::channel_create() else { return 2 };
+    let Ok((card_info_tx, card_info_rx)) = keeper.pair("card.info.tx") else { return 2 };
+    let Ok((card_in, card_out)) = keeper.pair("card.in") else { return 2 };
     if card.is_none() {
         let _ = taaj::close(card_in);
     }
@@ -811,18 +934,18 @@ fn main() -> i64 {
     // The network service: its requests, and its channel to the
     // registry (it asks for the card's driver by name, as fs asks for
     // the disk's). No card, no network: its clients are told at once.
-    let Ok((net_in, net_out)) = taaj::channel_create() else { return 2 };
+    let Ok((net_in, net_out)) = keeper.pair("net.in") else { return 2 };
     // And "net.admin"'s (K56): the same service, which allows more on
     // this channel - ports below 1024, and the packet filter.
-    let Ok((net_admin_in, net_admin_out)) = taaj::channel_create() else { return 2 };
+    let Ok((net_admin_in, net_admin_out)) = keeper.pair("net.admin.in") else { return 2 };
     // power's: the only channel that can ask it anything - init's end
     // stays here, and nobody is given a copy - and its description.
-    let Ok((power_asked, power_ask)) = taaj::channel_create() else { return 2 };
-    let Ok((power_info_tx, power_info_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((power_asked, power_ask)) = keeper.pair("power.asked") else { return 2 };
+    let Ok((power_info_tx, power_info_rx)) = keeper.pair("power.info.tx") else { return 2 };
     // usb's: the controller's description for each new driver, and the
     // watchdog's pings (it answers no requests).
-    let Ok((usb_info_tx, usb_info_rx)) = taaj::channel_create() else { return 2 };
-    let Ok((usb_ping_tx, usb_ping_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((usb_info_tx, usb_info_rx)) = keeper.pair("usb.info.tx") else { return 2 };
+    let Ok((usb_ping_tx, usb_ping_rx)) = keeper.pair("usb.ping.tx") else { return 2 };
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     if card.is_none() {
         let _ = taaj::close(net_in);
@@ -833,12 +956,12 @@ fn main() -> i64 {
     // gets one, below). init keeps both ends of each, as it does of
     // every channel: a registry that is replaced takes over the same
     // queues, and clients keep the channel they have.
-    let Ok((admin_tx, admin_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((admin_tx, admin_rx)) = keeper.pair("admin.tx") else { return 2 };
     // kernels' (K132), when init starts it to mark this kernel good.
-    let Ok((kernels_names_tx, kernels_names_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((kernels_names_tx, kernels_names_rx)) = keeper.pair("kernels.names.tx") else { return 2 };
     // init's own, with no names on it: the watchdog asks the registry on
     // it what it may ask for (K145).
-    let Ok((init_names_tx, init_names_rx)) = taaj::channel_create() else { return 2 };
+    let Ok((init_names_tx, init_names_rx)) = keeper.pair("init.names.tx") else { return 2 };
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
@@ -997,7 +1120,7 @@ fn main() -> i64 {
         };
         let present = file.runs(holds);
         // Its channel to the registry, if it asks for names.
-        let names = if file.uses.is_empty() { None } else { taaj::channel_create().ok() };
+        let names = if file.uses.is_empty() { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
         for grant in file.granted(holds) {
@@ -1006,7 +1129,7 @@ fn main() -> i64 {
                 // Its record of the requests it died serving (K148): a
                 // page made now and kept here, so that every process
                 // started as this service finds the same one.
-                "crashes" => taaj::memory_create(abi::PAGE_SIZE).ok(),
+                "crashes" => keeper.memory(&alloc::format!("crashes.{name}"), abi::PAGE_SIZE).ok(),
                 _ => handle(grant.handle),
             };
             match given {
@@ -1247,10 +1370,22 @@ fn main() -> i64 {
             }
         }
         prioritize(service.name, service.file.priority, process);
+        // Kept (K147): an init started again adopts it while it runs.
+        keeper.keep(&alloc::format!("process.{}", service.name), &[], &[process]);
         Ok::<Handle, Error>(process)
     };
 
+    // An init started again (K147) adopts each service still running -
+    // its process kept by the init before - and starts the rest.
+    let mut adopted = alloc::vec::Vec::new();
     for service in services.iter_mut().filter(|s| !s.given_up) {
+        if recovering {
+            if let Some(process) = keeper.running(&alloc::format!("process.{}", service.name)) {
+                service.process = process;
+                adopted.push(service.name);
+                continue;
+            }
+        }
         match launch(service) {
             Ok(process) => service.process = process,
             Err(error) => {
@@ -1266,10 +1401,18 @@ fn main() -> i64 {
         let _ = write!(line, " {}", service.name);
     }
     println!("{}; supervising", core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
+    if recovering {
+        let mut line = Buffer::<128>::new();
+        let _ = write!(line, "[init] adopted, still running:");
+        for name in &adopted {
+            let _ = write!(line, " {name}");
+        }
+        println!("{}", core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
+    }
     // Everything has started: this kernel came up (K132). If the loader
     // said which it is, `kernels` marks it good - the one being tried
     // becomes the one booted from now on. Not in a recovery start.
-    if let (Some(slot), false) = (boot_slot, recovery) {
+    if let (Some(slot), false, false) = (boot_slot, recovery, recovering) {
         start_kernels(launcher, slot, kernels_names_tx);
     }
 
@@ -1362,7 +1505,7 @@ fn main() -> i64 {
             shut_down(&mut services, action, power_ask);
         }
         if index == services_index {
-            serve_services(&mut services, services_in, &launch);
+            serve_services(&mut services, services_in, &launch, keeper.channel.is_some());
             continue;
         }
         if index == power_index {
@@ -1703,7 +1846,7 @@ fn stop_service(service: &mut Service) -> bool {
 /// restarted. The registry and the shell cannot be stopped - everything
 /// else asks the one and runs under the other - nor what stays to the
 /// end (power).
-fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>) {
+fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Service) -> Result<Handle, Error>, kept: bool) {
     use abi::init::services::{LIST, NO_SUCH, OK, REFUSED, RESTART, START, STATUS, STOP};
     // Room for any message and any handles: one that did not fit would
     // stay at the head of the queue for ever.
@@ -1717,6 +1860,20 @@ fn serve_services(services: &mut [Service], channel: Handle, launch: &dyn Fn(&Se
     let mut text = alloc::string::String::new();
     let name = core::str::from_utf8(message.get(1..n).unwrap_or(&[])).unwrap_or("");
     let found = services.iter().position(|service| service.name == name || service.file.name == name);
+    // init itself (K147): restarted by ending - keeper starts it again,
+    // and the new one adopts the services. Only if there is a keeper:
+    // without one, init's end is the system's.
+    if name == "init" && message.first() == Some(&RESTART) {
+        if kept {
+            println!("[init] asked to start again: ending, for keeper to start the next");
+            let _ = taaj::send(answer, b"\x00init is starting again", &[]);
+            let _ = taaj::close(answer);
+            taaj::exit(0);
+        }
+        let _ = taaj::send(answer, b"\x02init cannot start again: there is no keeper", &[]);
+        let _ = taaj::close(answer);
+        return;
+    }
     let status = match (message.first().copied().filter(|_| n >= 1), found) {
         (Some(LIST), _) if n == 1 => {
             for service in services.iter() {

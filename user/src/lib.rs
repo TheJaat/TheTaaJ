@@ -1166,6 +1166,23 @@ pub fn file_service() -> Option<files::Files> {
 
 /// Startup handle `n` (counting from 0), if the parent gave that many.
 /// They are numbered 1..=count by the ABI.
+/// The rights `handle` carries, found out (K147): a copy with one right
+/// can be made only if the handle has it, and DUPLICATE. Each test copy
+/// is closed at once. 0 for a handle that cannot be copied at all.
+pub fn rights_of(handle: Handle) -> u32 {
+    let mut held = 0;
+    for bit in 0..8 {
+        let right = 1u32 << bit;
+        if right & abi::rights::ALL != 0 {
+            if let Ok(copy) = duplicate(handle, right) {
+                let _ = close(copy);
+                held |= right;
+            }
+        }
+    }
+    held
+}
+
 /// The record of requests this service died serving (K148,
 /// servicefile::crashes): the one page of memory among its startup
 /// handles (`grant crashes read write` in its file), mapped for good.
