@@ -268,6 +268,161 @@ static void wait_ms(long ms)
     }
 }
 
+/* K191's several timers: each notifies its own way. */
+static volatile int usr1_rang, called, called_value, slow_calls, seen_overrun;
+static timer_t late_timer;
+
+static void on_usr1(int signal)
+{
+    (void)signal;
+    usr1_rang++;
+}
+
+static void on_timer(union sigval value)
+{
+    called++;
+    called_value = value.sival_int;
+}
+
+/* Late on purpose: its first call keeps the timer thread 12 ms, so the
+ * next ring of its 2 ms interval comes several intervals late - and that
+ * call reads the overrun, which the ring after it sets again. */
+static void slow(union sigval value)
+{
+    (void)value;
+    int n = slow_calls++;
+    if (n == 0)
+        wait_ms(12);
+    else if (n == 1)
+        seen_overrun = timer_getoverrun(late_timer);
+}
+
+static void timer_delete_check(void)
+{
+    errno = 0;
+    check(timer_delete((timer_t)0) == -1 && errno == EINVAL, "timer_delete of no timer: EINVAL");
+    struct sigevent bad = {0};
+    bad.sigev_notify = SIGEV_SIGNAL;
+    bad.sigev_signo = 99;
+    timer_t timer;
+    errno = 0;
+    check(timer_create(CLOCK_MONOTONIC, &bad, &timer) == -1 && errno == EINVAL, "timer_create with signal 99: EINVAL");
+    bad.sigev_notify = SIGEV_THREAD;
+    bad.sigev_notify_function = NULL;
+    errno = 0;
+    check(timer_create(CLOCK_MONOTONIC, &bad, &timer) == -1 && errno == EINVAL, "SIGEV_THREAD without a function: EINVAL");
+}
+
+static volatile sig_atomic_t usr2_seen;
+static void on_usr2(int signal)
+{
+    (void)signal;
+    usr2_seen = 1;
+}
+static void nothing_to_do(union sigval value)
+{
+    (void)value;
+}
+
+/* raise() beside the timer thread: the handler runs on the thread that
+ * raised, before raise returns. A timer every 1 ms keeps libc's timer
+ * thread coming back to the program, and before it refused signals
+ * (SIGNALS_REFUSE) it sometimes took the signal itself - the handler
+ * then ran there, after raise had returned (the night test of
+ * 2026-12-02: "signal and raise"). */
+static void raise_beside_the_timer_thread(void)
+{
+    signal(SIGUSR2, on_usr2);
+    struct sigevent by_call = {0};
+    by_call.sigev_notify = SIGEV_THREAD;
+    by_call.sigev_notify_function = nothing_to_do;
+    timer_t busy = 0;
+    struct itimerspec every1 = { { 0, 1000000 }, { 0, 1000000 } };
+    check(timer_create(CLOCK_MONOTONIC, &by_call, &busy) == 0 && timer_settime(busy, 0, &every1, NULL) == 0,
+          "a timer every 1 ms");
+    int missed = 0;
+    long long until = now_ns(CLOCK_MONOTONIC) + 50000000;
+    int raised = 0;
+    while (now_ns(CLOCK_MONOTONIC) < until) {
+        usr2_seen = 0;
+        raise(SIGUSR2);
+        missed += !usr2_seen;
+        raised++;
+    }
+    check(timer_delete(busy) == 0, "the 1 ms timer deleted");
+    signal(SIGUSR2, SIG_DFL);
+    printf("clib: %d raises in 50 ms beside a 1 ms timer, %d handled late\n", raised, missed);
+    check(raised > 0 && missed == 0, "raise beside the timer thread: each handler before raise returned");
+}
+
+static void several_timers(void)
+{
+    /* Three at once, each its own: SIGUSR1 every 4 ms, a function every
+     * 5 ms with its value, and one that only counts down (SIGEV_NONE). */
+    signal(SIGUSR1, on_usr1);
+    usr1_rang = called = called_value = 0;
+    struct sigevent by_signal = {0}, by_call = {0}, by_none = {0};
+    by_signal.sigev_notify = SIGEV_SIGNAL;
+    by_signal.sigev_signo = SIGUSR1;
+    by_call.sigev_notify = SIGEV_THREAD;
+    by_call.sigev_notify_function = on_timer;
+    by_call.sigev_value.sival_int = 42;
+    by_none.sigev_notify = SIGEV_NONE;
+    timer_t a = 0, b = 0, c = 0;
+    check(timer_create(CLOCK_MONOTONIC, &by_signal, &a) == 0 && timer_create(CLOCK_MONOTONIC, &by_call, &b) == 0
+              && timer_create(CLOCK_MONOTONIC, &by_none, &c) == 0,
+          "three timers: SIGEV_SIGNAL, SIGEV_THREAD, SIGEV_NONE");
+    struct itimerspec every4 = { { 0, 4000000 }, { 0, 4000000 } }, every5 = { { 0, 5000000 }, { 0, 5000000 } };
+    struct itimerspec in_a_second = { { 0, 0 }, { 1, 0 } }, state;
+    check(timer_settime(a, 0, &every4, NULL) == 0 && timer_settime(b, 0, &every5, NULL) == 0
+              && timer_settime(c, 0, &in_a_second, NULL) == 0,
+          "the three set");
+    wait_ms(60);
+    struct itimerspec stop = { { 0, 0 }, { 0, 0 } };
+    check(timer_settime(a, 0, &stop, NULL) == 0 && timer_settime(b, 0, &stop, NULL) == 0, "two stopped");
+    int by_a = usr1_rang, by_b = called;
+    printf("clib: in 60 ms, a timer every 4 ms rang %d times, one every 5 ms called %d times\n", by_a, by_b);
+    check(by_a >= 6 && by_a <= 16, "SIGUSR1 every 4 ms: about fifteen in 60 ms");
+    check(by_b >= 5 && by_b <= 13 && called_value == 42, "a function every 5 ms, given its value: about twelve");
+    check(timer_gettime(c, &state) == 0 && state.it_value.tv_sec == 0 && state.it_value.tv_nsec > 800000000,
+          "SIGEV_NONE: nothing rang, and it counts down");
+    /* A ring the timer thread chose just before the stop may still come
+     * after timer_settime returned: it chooses under the table's lock and
+     * signals or calls after (POSIX: a signal already generated stays
+     * pending). At most one each, so: a moment for those, then none. */
+    wait_ms(10);
+    int settled_a = usr1_rang, settled_b = called;
+    check(settled_a <= by_a + 1 && settled_b <= by_b + 1, "stopped: at most the ring already chosen");
+    wait_ms(15);
+    check(usr1_rang == settled_a && called == settled_b, "stopped: no more");
+    check(timer_delete(a) == 0 && timer_delete(b) == 0 && timer_delete(c) == 0, "the three deleted");
+    signal(SIGUSR1, SIG_DFL);
+
+    /* Overruns: a 2 ms timer whose first call holds the timer thread 12
+     * ms rings once for the intervals it missed, and says how many. */
+    struct sigevent late = {0};
+    late.sigev_notify = SIGEV_THREAD;
+    late.sigev_notify_function = slow;
+    slow_calls = 0;
+    seen_overrun = -1;
+    struct itimerspec every2 = { { 0, 2000000 }, { 0, 2000000 } };
+    check(timer_create(CLOCK_MONOTONIC, &late, &late_timer) == 0 && timer_settime(late_timer, 0, &every2, NULL) == 0,
+          "a 2 ms timer, late");
+    wait_ms(30);
+    check(timer_delete(late_timer) == 0, "deleted");
+    printf("clib: a 2 ms timer held 12 ms: overrun %d at its next ring\n", seen_overrun);
+    check(seen_overrun >= 3, "timer_getoverrun: the intervals missed, at the ring after them");
+
+    /* As many as there may be: 32, then EAGAIN. */
+    timer_t many[33];
+    int made = 0;
+    while (made < 33 && timer_create(CLOCK_MONOTONIC, &by_none, &many[made]) == 0)
+        made++;
+    check(made == 32 && errno == EAGAIN, "32 timers, then EAGAIN");
+    for (int i = 0; i < made; i++)
+        timer_delete(many[i]);
+}
+
 static void timers(void)
 {
     /* A 1 ms sleep takes at least 1 ms, and - the least of twenty - far
@@ -322,11 +477,12 @@ static void timers(void)
     check(rang == counted, "stopped: no more");
     check(setitimer(ITIMER_VIRTUAL, &every, NULL) == -1 && errno == EINVAL, "ITIMER_VIRTUAL: EINVAL");
 
-    /* timer_create: the one timer; once in 3 ms; at once for a time past. */
+    /* timer_create (K191): several timers, each its own; once in 3 ms;
+     * at once for a time past. */
     timer_t timer, second;
     check(timer_create(CLOCK_MONOTONIC, NULL, &timer) == 0, "timer_create");
-    errno = 0;
-    check(timer_create(CLOCK_MONOTONIC, NULL, &second) == -1 && errno == EAGAIN, "a second timer: EAGAIN");
+    check(timer_create(CLOCK_MONOTONIC, NULL, &second) == 0 && second != timer, "a second timer, of its own");
+    check(timer_delete(second) == 0, "timer_delete of the second");
     rang = 0;
     struct itimerspec once = { { 0, 0 }, { 0, 3000000 } }, state;
     check(timer_settime(timer, 0, &once, NULL) == 0, "timer_settime: once, in 3 ms");
@@ -340,6 +496,9 @@ static void timers(void)
     check(timer_getoverrun(timer) == 0 && timer_delete(timer) == 0, "timer_delete");
     check(timer_create(CLOCK_REALTIME, NULL, &timer) == 0 && timer_delete(timer) == 0, "and made again, on CLOCK_REALTIME");
     signal(SIGALRM, SIG_DFL);
+    timer_delete_check();
+    several_timers();
+    raise_beside_the_timer_thread();
 }
 
 static void scheduling(void)

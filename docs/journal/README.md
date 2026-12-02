@@ -298,6 +298,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 288 | [K9: NCQ - a SATA disk with 8 commands in flight (MaK-WSL/sched, merged after its night test)](288-ahci-ncq.md) | written | `00020c99` (TheKernel `24947ab`) |
 | 289 | [K?-night-keep-logs: a failed try's logs kept before the retry (MaK-WSL/sched, merged after its night test)](289-night-keep-logs.md) | written | `aa0bb81a` |
 | 290 | [K76, K12: several disks, and the installer chooses among them (MaK-WSL/sched, merged after its night test)](290-devices-disks.md) | written | `47af8d16` (TheKernel `93a215a`) |
+| 291 | [K195 measured and closed; K191's several timers (MaK-WSL/sched, merged after its night test)](291-sched-2.md) | written | `fbe569c2` (TheKernel `9863fc3`) |
 
 ## How to run what the entries describe
 
