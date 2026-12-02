@@ -104,6 +104,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -464,13 +465,53 @@ def test(log, again=False):
     return status, seconds, failed, cpu
 
 
+# A part's own logs (build/NAME.log, build/aarch64/NAME.log.out, ...) up
+# to this size are kept; the disk images beside them, named NAME.log.disk
+# and the like, never are: they are hundreds of MB, and the log says what
+# happened.
+KEPT_MAX = 16 << 20
+NOT_LOGS = (".disk", ".img", ".iso", ".ppm", ".qcow2", ".elf", ".bin")
+
+
+def keep_first_logs(since, keep):
+    """Copies the build's logs written since `since` into the directory
+    `keep`, before a retry writes over them (K?-night-keep-logs): a part
+    that failed once and passed on the retry left nothing to find out
+    why with (aarch64-libmake-test, 2026-12-02, entry 289). Returns how
+    many files were kept."""
+    build = os.path.join(TREE, "build")
+    kept = 0
+    for root, _, names in os.walk(build):
+        for name in names:
+            path = os.path.join(root, name)
+            if ".log" not in name or any(part in name for part in NOT_LOGS):
+                continue
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue  # gone meanwhile
+            if info.st_mtime < since or info.st_size > KEPT_MAX:
+                continue
+            target = os.path.join(keep, os.path.relpath(path, build))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copy2(path, target)
+            kept += 1
+    return kept
+
+
 def test_retrying(log):
     """test(), and the parts that failed once more (make test64-again)
     before the branch is called failed. Returns test()'s four and a note
-    for the report: which parts passed only on the retry."""
+    for the report: which parts passed only on the retry. The first
+    try's logs are kept beside the night's log, NAME-first/, before the
+    retry writes over them."""
+    since = time.time()
     status, seconds, failed, cpu = test(log)
     if status == 0 or (STAND_IN and not os.environ.get("NIGHT_TEST_AGAIN")) or not failed or {"test64-shared", "test64-parts"} & set(failed):
         return status, seconds, failed, cpu, ""
+    keep = log.removesuffix(".log") + "-first"
+    kept = keep_first_logs(since, keep)
+    print(f"night-test: the first try's logs kept: {kept} files in {keep}", flush=True)
     print(f"night-test: failed: {' '.join(failed)} - once more (make test64-again)", flush=True)
     status, more, again, more_cpu = test(log.removesuffix(".log") + "-retry.log", again=True)
     if status == 0:
