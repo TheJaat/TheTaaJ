@@ -18,6 +18,14 @@
 //!   6  the controller's interrupt (MSI-X or MSI), if it has one -
 //!      else the driver polls
 //!
+//! Several commands in flight at once (K10): as many slots as the DMA
+//! memory has (`nvme::layout::needed_for`; the device table gives 8),
+//! each a command of its own in the one I/O queue, answered in whatever
+//! order the controller finishes them (`taaj::block_service::
+//! serve_queued`). A write of part of a 4 KiB block still goes start to
+//! finish (it reads the block first); the crate keeps the answers of the
+//! others meanwhile.
+//!
 //! On a restart init gives the new driver the same memory and
 //! registers. The crate's `Disk::start` turns the controller off before
 //! giving it new queues, which makes it forget the old driver's.
@@ -27,14 +35,10 @@
 
 use abi::{block, PciDeviceInfo};
 use nvme::{layout, reg, Bus, Dma, Failure};
-use taaj::block_service::{self, Device};
+use taaj::block_service::{self, Queued, DEPTH_MAX};
 use taaj::{println, Handle};
 
 taaj::program!(main);
-
-/// The DMA memory must hold the queues and the PRP list, then the most
-/// one request of the protocol moves.
-const DATA_MAX: usize = block::SECTORS_MAX as usize * block::SECTOR;
 
 /// The controller's registers, mapped here, and its interrupt.
 struct Registers {
@@ -80,9 +84,36 @@ impl Bus for Registers {
 
 struct Nvme {
     disk: nvme::Disk<Registers>,
+    interrupt: Option<Handle>,
+    /// Transfers done start to finish (`start`), their answers not yet
+    /// given (`finished`).
+    done: [Option<(usize, u8)>; DEPTH_MAX],
 }
 
-impl Device for Nvme {
+/// A transfer's or a flush's failure, said on the log; its block status.
+fn status(what: &str, sector: u64, count: u32, result: Result<(), Failure>) -> u8 {
+    match result {
+        Ok(()) => block::OK,
+        Err(Failure::Status(status)) => {
+            println!(
+                "[nvme] {what} of sector {sector} (+{count}) failed: status type {}, code {:#04x}",
+                status >> 8,
+                status & 0xFF
+            );
+            block::IO_ERROR
+        }
+        Err(Failure::TimedOut) => {
+            println!("[nvme] {what} of sector {sector} (+{count}): no answer - the controller was reset");
+            block::IO_ERROR
+        }
+        Err(Failure::Fatal) => {
+            println!("[nvme] {what} of sector {sector} (+{count}): the controller failed - it was reset");
+            block::IO_ERROR
+        }
+    }
+}
+
+impl Queued for Nvme {
     fn sectors(&self) -> u64 {
         self.disk.sectors() // 512 bytes each, whatever the blocks (K8)
     }
@@ -91,27 +122,55 @@ impl Device for Nvme {
         false // a write-protected namespace refuses each write itself
     }
 
-    fn transfer(&mut self, write: bool, sector: u64, count: u32) -> u8 {
+    fn depth(&self) -> usize {
+        self.disk.depth().min(DEPTH_MAX)
+    }
+
+    fn slot_data(&mut self, slot: usize, length: usize) -> &mut [u8] {
+        let (base, size) = self.disk.slot_data(slot);
+        // SAFETY: the slot's data buffer, inside the DMA memory; the
+        // service asks only for a slot with nothing in flight, and this
+        // borrow ends before the next call.
+        unsafe { core::slice::from_raw_parts_mut(base, length.min(size)) }
+    }
+
+    /// One command, sent - or, for part of a 4 KiB block, the whole
+    /// transfer now, its answer given by `finished` like the others'.
+    fn start(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> u8 {
         let what = if write { "write" } else { "read" };
-        match self.disk.transfer(write, sector, count) {
-            Ok(()) => block::OK,
-            Err(Failure::Status(status)) => {
-                println!(
-                    "[nvme] {what} of sector {sector} (+{count}) failed: status type {}, code {:#04x}",
-                    status >> 8,
-                    status & 0xFF
-                );
-                block::IO_ERROR
-            }
-            Err(Failure::TimedOut) => {
-                println!("[nvme] {what} of sector {sector} (+{count}): no answer - the controller was reset");
-                block::IO_ERROR
-            }
-            Err(Failure::Fatal) => {
-                println!("[nvme] {what} of sector {sector} (+{count}): the controller failed - it was reset");
-                block::IO_ERROR
-            }
+        if self.disk.one_command(sector, count) {
+            return match self.disk.begin(slot, write, sector, count) {
+                Ok(()) => block::OK,
+                Err(failure) => status(what, sector, count, Err(failure)),
+            };
         }
+        let result = status(what, sector, count, self.disk.transfer_in(slot, write, sector, count));
+        match self.done.iter_mut().find(|d| d.is_none()) {
+            Some(free) => {
+                *free = Some((slot, result));
+                block::OK
+            }
+            None => result, // cannot be: a slot each, DEPTH_MAX of them
+        }
+    }
+
+    fn finished(&mut self) -> Option<(usize, u8)> {
+        if let Some(done) = self.done.iter_mut().find_map(Option::take) {
+            return Some(done);
+        }
+        let (slot, result) = self.disk.poll()?;
+        let answer = match result {
+            Ok(()) => block::OK,
+            Err(failure) => {
+                println!("[nvme] the command in flight in slot {slot} failed: {failure:?}");
+                block::IO_ERROR
+            }
+        };
+        Some((slot, answer))
+    }
+
+    fn interrupt(&self) -> Option<Handle> {
+        self.interrupt
     }
 
     fn flush(&mut self) -> u8 {
@@ -141,14 +200,6 @@ impl Device for Nvme {
             }
         }
     }
-
-    fn data(&mut self, length: usize) -> &mut [u8] {
-        let (base, size) = self.disk.data();
-        // SAFETY: the data buffer, inside the DMA memory; the controller
-        // uses it only during `transfer`, and this borrow ends before
-        // the next one.
-        unsafe { core::slice::from_raw_parts_mut(base, length.min(size)) }
-    }
 }
 
 fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
@@ -165,7 +216,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     let offset = (info.registers % taaj::page_size()) as usize;
     let size = info.registers_size as usize;
     let fits = taaj::memory_size(registers).is_ok_and(|mapped| (offset + size) as u64 <= mapped);
-    if !is_nvme || !info.registers_in_memory() || !fits || (info.dma_size as usize) < layout::needed(DATA_MAX) {
+    if !is_nvme || !info.registers_in_memory() || !fits || (info.dma_size as usize) < layout::needed_for(1) {
         println!("[nvme] no usable device description");
         return Err(2);
     }
@@ -186,7 +237,9 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
 
     // SAFETY: the DMA memory, all of it, mapped here and used for
     // nothing else; `dma_physical` is where the kernel says it is.
-    let dma = unsafe { Dma::new(memory, info.dma_physical, layout::needed(DATA_MAX)) };
+    // All of it (K10): the more slots it holds, the more commands in
+    // flight at once.
+    let dma = unsafe { Dma::new(memory, info.dma_physical, info.dma_size as usize) };
     let disk = nvme::Disk::start(bus, dma, interrupt.is_some()).map_err(|why| {
         println!("[nvme] the controller would not start: {why}");
         5
@@ -198,7 +251,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     let (major, minor) = disk.version;
     let sectors = disk.sectors();
     println!(
-        "[nvme] NVMe {major}.{minor} controller at {:02x}:{:02x}.{}: {}; namespace {}, {} sectors ({} MiB), blocks of {} bytes, {} KiB a command, {}",
+        "[nvme] NVMe {major}.{minor} controller at {:02x}:{:02x}.{}: {}; namespace {}, {} sectors ({} MiB), blocks of {} bytes, {} KiB a command, {} at once, {}",
         info.bus,
         info.device,
         info.function,
@@ -208,13 +261,14 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         sectors / 2048,
         disk.namespace.block_size,
         disk.sectors_per_command() / 2,
+        disk.depth().min(DEPTH_MAX),
         match (info.msix, info.msi) {
             (true, _) => "MSI-X interrupts",
             (_, true) => "MSI interrupts",
             _ => "polled",
         }
     );
-    Ok(Nvme { disk })
+    Ok(Nvme { disk, interrupt, done: [None; DEPTH_MAX] })
 }
 
 fn main() -> i64 {
@@ -252,5 +306,5 @@ fn main() -> i64 {
         Ok(nvme) => nvme,
         Err(code) => return code,
     };
-    block_service::serve(&mut nvme, "nvme", writers, readers)
+    block_service::serve_queued(&mut nvme, "nvme", writers, readers)
 }
