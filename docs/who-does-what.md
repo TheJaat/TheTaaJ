@@ -106,6 +106,7 @@ The items most others wait for, most first. This is why the order below is what 
 | **J43 shell variables and `if`** | J45 rebuilding only what changed, J25 R6's build scripts | TheJat-VM, filler |
 | **K44 pseudo-terminals** | K45 job control | MaK-WSL, step H |
 | **K11 GPT** | K12 the installer | MaK-WSL, step B |
+| **MaK-WSL's branches that change `user/src/bin/shell.rs`** (desktop-rest, and any still open) | **J82 one shell language and J83 line editing (`libc-2`), TheJat-WSL/ci's.** The user, 2026-12-02: when MaK-WSL's shell.rs branches are merged, TheJat-WSL/ci rewrites shell.rs onto `sh.rs`'s parser (J82, the shell's own commands kept as built-ins), then J83. Until then, MaK-WSL: please start no new changes to shell.rs, and say in your Now row when yours are merged. Note: `services-3` (K105) moved the shell's 17 lists of program names into `user/manifests/NAME.manifest` - a program added to a list is a manifest file now | MaK-WSL first, then TheJat-WSL/ci |
 | ~~**J51 test programs out of the kernel image**~~ | Nothing now: K130 (entry 146) ended the 3 MiB limit - the BIOS loader takes a kernel up to 1 GiB | TheJat-VM; not needed (U7) |
 
 Sizes: **S** is a day or less, **M** a few days, **L** a week or more.
