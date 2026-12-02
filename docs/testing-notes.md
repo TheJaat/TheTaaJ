@@ -6976,3 +6976,11 @@ A new kernel log line, `[clock] CPU 0 had no tick for N ms`: CPU 0 went more tha
 [The entry](journal/287-disk-queue.md)
 
 `[blk] virtio disk ... queue of N, 8 at once` and `[nvme] ... KiB a command, 8 at once` say how many requests the driver takes at once. `blkcheck`'s line `in flight at once: 8 reads, N answered before one sent earlier; the driver takes 8 at a time; A us together, B us one at a time` gives the measurement: B against A is what several at once gains on that machine. The disk test's counts are now 390 checks (writable) and 365 (read-only).
+
+---
+
+## 288 · K9: NCQ - a SATA disk with 8 commands in flight
+
+[The entry](journal/288-ahci-ncq.md)
+
+`[ahci] AHCI 1.0 controller ... (12 MiB), 8 at once (NCQ), MSI interrupts`: NCQ is on, 8 deep. A controller or disk without it says "one at a time". `disk check` has 10 checks now (was 9) in `ahci-test`, `nvme-test` and `usb-test`. Its new line `disk check: 8 reads in flight: A us together, B us one at a time` is what several requests at once gain through that driver: B against A. Through `usb`, which serves one at a time, the two are about the same.

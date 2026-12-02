@@ -1,6 +1,6 @@
 # K9: NCQ - a SATA disk with 8 commands in flight
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. K9's NCQ part, the next step the user agreed to after K10 (entry 287): "K9 (AHCI NCQ) next, then K195". K9's other parts - more than one disk, 4Kn disks - stay open.*
+*Journal entry #288 · MaK-WSL/sched, 2026-12-02. K9's NCQ part, the next step the user agreed to after K10 (entry 287): "K9 (AHCI NCQ) next, then K195". K9's other parts - more than one disk, 4Kn disks - stay open.*
 
 ## Why
 
