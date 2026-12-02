@@ -6934,3 +6934,53 @@ Start: `make run64`. There's no `ln` program yet, so links are made by programs 
 On the host, after a run: `tools/tfstool-rs/target/release/tfstool fsck build/taaj-disk.img` should say the volume is clean (exit 0); `tfstool dump` shows `format version 8` and each file's mode and owner.
 
 Automated: `make times64-test` (links, modes, owners and times, 73 checks), `make fsbench64-test`, `make test64`.
+
+---
+
+## 283 · What 2026-12-01's night tests taught: half the time was waste
+
+[The entry](journal/283-test-lessons.md)
+
+Nothing to boot. `python3 tools/ready-check.py` in a branch says what would stop its night test (about a second); `flock /tmp/taaj-test64.lock python3 tools/ready-check.py --full` adds `unsafe-check`. On a night test, the report shows "**not ready** (ready-check)" for a branch it stops, "**passed, but the tree changed**" for one whose build changed a tracked file, and the runner's output says how many files kept their time.
+
+---
+
+## 284 · The desktop lane's last items: not built, and why
+
+[The entry](journal/284-desktop-rest.md)
+
+Nothing to test: nothing was built. This entry only records what K45, K125's rest and K127's rest wait for.
+
+(The entry had no testing note at first. The night test of 2026-12-01 passed it, and then merge-item stopped: `tools/testing-notes.py` takes every entry's "Testing note", and found none here.)
+
+---
+
+## 285 · K?-blk-stall measured: gone since K91, and a fix that made no difference
+
+[The entry](journal/285-blk-stall.md)
+
+Nothing to boot. Running the night runner: after changing `tools/night-test.py`, stop the runner and start it again - a running runner keeps the code it started with. Its report's "ready-checks" time now counts only the checks, not the wait for the test64 lock.
+
+---
+
+## 286 · K?-watchdog-under-load: a memory object was zeroed with interrupts off
+
+[The entry](journal/286-watchdog-under-load.md)
+
+A new kernel log line, `[clock] CPU 0 had no tick for N ms`: CPU 0 went more than 250 ms without a timer interrupt. In a log beside `has not answered`, it says the machine (or CPU 0) stood still, and the lines before it say what was running. To stop a test by hand: kill its process group, not just its script, and check `lsof /tmp/taaj-test64.lock` is empty afterwards: a left-over test script holds the lock, and the next test waits for it without a word.
+
+---
+
+## 287 · K10: several disk requests at once; K?-watchdog-under-load closed
+
+[The entry](journal/287-disk-queue.md)
+
+`[blk] virtio disk ... queue of N, 8 at once` and `[nvme] ... KiB a command, 8 at once` say how many requests the driver takes at once. `blkcheck`'s line `in flight at once: 8 reads, N answered before one sent earlier; the driver takes 8 at a time; A us together, B us one at a time` gives the measurement: B against A is what several at once gains on that machine. The disk test's counts are now 390 checks (writable) and 365 (read-only).
+
+---
+
+## 288 · K9: NCQ - a SATA disk with 8 commands in flight
+
+[The entry](journal/288-ahci-ncq.md)
+
+`[ahci] AHCI 1.0 controller ... (12 MiB), 8 at once (NCQ), MSI interrupts`: NCQ is on, 8 deep. A controller or disk without it says "one at a time". `disk check` has 10 checks now (was 9) in `ahci-test`, `nvme-test` and `usb-test`. Its new line `disk check: 8 reads in flight: A us together, B us one at a time` is what several requests at once gain through that driver: B against A. Through `usb`, which serves one at a time, the two are about the same.

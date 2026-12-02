@@ -1466,7 +1466,12 @@ impl Shell {
                 Err(_) => self.write(b"usage: disk crash at SECTOR\n"),
             },
             ("check", None, None) => match self.disk_check(disk) {
-                Ok(checks) => say!(self, "disk check: all {checks} checks passed\n"),
+                Ok((checks, together, alone)) => {
+                    say!(self, "disk check: all {checks} checks passed\n");
+                    // Check 2's measurement: what several requests at
+                    // once gain on this disk (K9, K10).
+                    say!(self, "disk check: 8 reads in flight: {} us together, {} us one at a time\n", together / 1000, alone / 1000);
+                }
                 Err(failed) => say!(self, "disk check: FAILED - {failed}\n"),
             },
             _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS, disk crash WRITES, disk crash at SECTOR\n"),
@@ -1476,9 +1481,10 @@ impl Shell {
     /// Tests the driver's many-sector requests through this shell's own
     /// (read-only) channel: that they return what single reads do, and
     /// that every wrong request is refused - by an answer, with the
-    /// driver still running afterwards. Returns how many checks passed,
-    /// or which one failed.
-    fn disk_check(&self, disk: &Disk) -> Result<u32, &'static str> {
+    /// driver still running afterwards. Returns how many checks passed
+    /// and check 2's times in nanoseconds (its reads in flight together,
+    /// and one at a time), or which check failed.
+    fn disk_check(&self, disk: &Disk) -> Result<(u32, u64, u64), &'static str> {
         use abi::block::{self, BAD_REQUEST, OUT_OF_RANGE, READ_MANY, READ_ONLY, SECTOR, SECTORS_MAX, WRITE_MANY};
         use taaj::disk::{DiskError, Window};
         use taaj::rights::{READ, TRANSFER, WRITE};
@@ -1535,7 +1541,54 @@ impl Shell {
         }
         check(same, "sectors read together differ from sectors read one by one")?;
 
-        // 2-5. Requests the driver must refuse without touching memory.
+        // 2. Several reads in flight at once (K10, K9): each the same
+        // bytes as those sectors read together. A driver that takes them
+        // at once - NVMe's queue, a SATA disk's NCQ - may finish them in
+        // any order; each answer comes on its own reply channel. Tried
+        // as check 1 is: the disk may be written meanwhile.
+        const PIECES: usize = 8;
+        let piece = (count / PIECES as u32).max(1);
+        let pieces = (count / piece) as usize;
+        let mut windows: [Option<Window>; PIECES] = core::array::from_fn(|_| Window::new(piece).ok());
+        let bytes = piece as usize * SECTOR;
+        let mut same = false;
+        let mut together = 0;
+        for _ in 0..5 {
+            let before = disk.read_many(&mut window, 0, count).is_ok();
+            for w in windows.iter_mut().flatten() {
+                w.bytes().fill(0xEE);
+            }
+            let started = taaj::monotonic_ns();
+            let pending: [Option<taaj::disk::Pending>; PIECES] = core::array::from_fn(|n| {
+                let w = windows[n].as_ref().filter(|_| n < pieces)?;
+                disk.send_read_many(w, (n as u32 * piece).into(), piece).ok()
+            });
+            let mut matched = before && pending.iter().take(pieces).all(Option::is_some);
+            for p in pending {
+                matched = matched && p.is_some_and(|p| p.wait().is_ok());
+            }
+            together = taaj::monotonic_ns().saturating_sub(started);
+            for (n, w) in windows.iter_mut().take(pieces).enumerate() {
+                matched = matched && w.as_mut().is_some_and(|w| w.bytes()[..bytes] == window.bytes()[n * bytes..][..bytes]);
+            }
+            let length = count as usize * SECTOR;
+            let unchanged = disk.read_many(&mut again, 0, count).is_ok() && again.bytes()[..length] == window.bytes()[..length];
+            same = matched;
+            if matched || unchanged {
+                break;
+            }
+        }
+        check(same, "reads in flight together differ from the sectors read at once")?;
+        // The same reads, one at a time: the time to compare with.
+        let started = taaj::monotonic_ns();
+        for (n, w) in windows.iter_mut().take(pieces).enumerate() {
+            if let Some(w) = w {
+                let _ = disk.read_many(w, (n as u32 * piece).into(), piece);
+            }
+        }
+        let alone = taaj::monotonic_ns().saturating_sub(started);
+
+        // 3-7. Requests the driver must refuse without touching memory.
         let small = memory(4096, READ | WRITE).ok_or("no memory")?;
         check(refused(disk.raw(&request(READ_MANY, 0, 16), Some(small)), BAD_REQUEST), "a memory object too small was accepted")?;
         let (ours, theirs) = taaj::channel_create().map_err(|_| "no channel")?;
@@ -1548,19 +1601,19 @@ impl Shell {
         let many = memory(2 * full, READ | WRITE).ok_or("no memory")?;
         check(refused(disk.raw(&request(READ_MANY, 0, SECTORS_MAX + 1), Some(many)), BAD_REQUEST), "more sectors than the limit were accepted")?;
 
-        // 6. Starting on the disk and running off its end.
+        // 8-9. Starting on the disk and running off its end.
         let past = memory(full, READ | WRITE).ok_or("no memory")?;
         check(refused(disk.raw(&request(READ_MANY, sectors.saturating_sub(4), 8), Some(past)), OUT_OF_RANGE), "a read past the end was accepted")?;
         let wrapped = memory(full, READ | WRITE).ok_or("no memory")?;
         check(refused(disk.raw(&request(READ_MANY, u64::MAX, 8), Some(wrapped)), OUT_OF_RANGE), "a sector number that wraps was accepted")?;
 
-        // 7. This channel may look, not change.
+        // 10. This channel may look, not change.
         let data = memory(full, READ).ok_or("no memory")?;
         check(refused(disk.raw(&request(WRITE_MANY, 0, 8), Some(data)), READ_ONLY), "a write was accepted on the read-only channel")?;
 
         // And the driver is still there.
         disk.info().map_err(|_| "the driver did not survive the checks")?;
-        Ok(passed)
+        Ok((passed, together, alone))
     }
 
     /// A sector as hex and text, 16 bytes a line, up to the last line
