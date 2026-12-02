@@ -51,7 +51,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | Waiting | For | From lane |
 |---|---|---|
 | `sched` K98 (and K65) | K61 `channel_call` | `ipc` |
-| `ipc` K73 services with several threads; `taajfs` J78 | K61; then K10 (disk queue, `devices`) and J71 (`taajfs`) | `ipc`, `devices`, `taajfs` |
+| `ipc` K73 services with several threads; `taajfs` J78 | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry NNN), `taajfs` |
 | `network` K54 shared rings | K63 bigger messages or rings | `ipc` |
 | `taajfs` J79 a shared page cache | K88 a generic pager, J58 sealed objects | `memory` |
 | `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
@@ -151,7 +151,6 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | Item | Wave | Note |
 |---|---|---|
 | K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off |
-| K?-watchdog-under-load | 2 | **Main cause found and fixed** (entry 286): a memory object's frames were zeroed inside the frame allocator's IrqLock - `bigobj`'s 1.5 GiB held CPU 0's interrupts off for 0.5-3 s, and a service pinged then missed init's watchdog. Zeroed after the lock now; on the branch, no such gap in 5 runs (A: 4 of 4, one service killed). The kernel says `[clock] CPU 0 had no tick for N ms` past 250 ms. Still open: one 390 ms gap at bigmem's end (freeing frames under the lock?); the timing self-tests under load (`yield did not hand over the CPU`, `aarch64-test`'s 35 ms tick checks, `aarch64-thread-test`) |
 | K191 | 2 | More POSIX timers, fine timeouts (after K24): fine timeouts on branch `sched-posix` |
 | K199 | 2 | A call switches straight to the server's thread and back (after `ipc`'s K61) |
 | K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
@@ -195,9 +194,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
 | K3 | real PC | A day on the real PC |
 | K4 | real PC | What K1-K3 find |
-| K10 | 2 | A queue per disk; `taajfs`' J78 waits for it |
-| K8 | 2 | NVMe: shutdown and 4K blocks on branch `devices-storage` |
-| K9 | 2 | AHCI: STANDBY IMMEDIATE on branch `devices-storage` |
+| K9 | 2 | AHCI: NCQ, on K10's `serve_queued` (entry NNN) |
 | K2 | 2 | USB hubs (with K78): branch `devices-manager`; plugging in later on `devices-usb-hub` |
 | K78 | 2 | USB as a bus |
 | K5 | 2 | Intel I219 |
