@@ -511,7 +511,11 @@ def changed_by_build():
     TheBootloader's revision.h, which every build bumps, is not counted."""
     changed = []
     for cwd, prefix in ((TREE, ""), (KERNEL, "kernel/")):
-        for line in git("status", "--porcelain", "--untracked-files=no", cwd=cwd).splitlines():
+        # Not git(): it strips the output, and the first line's leading
+        # space with it - " M bootloader" became "ootloader", and a passed
+        # branch was held back for TheBootloader's revision.h (this
+        # entry's bug 9).
+        for line in run("git", "status", "--porcelain", "--untracked-files=no", cwd=cwd).stdout.splitlines():
             path = line[3:]
             if path not in ("bootloader", "kernel"):
                 changed.append(prefix + path)

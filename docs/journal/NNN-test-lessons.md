@@ -59,6 +59,14 @@ So about half the day was not testing anything new. The floor of one full run is
 
 Also seen in the same run, and passed on its retry: `aarch64-gui-test`, "the terminal was not asked to resize twice by keys (K127): 984x648" - once, under the full run's load.
 
+**9. My own check held back a branch that had passed.** Try 2 of this branch's night test passed (four parts only on their retry), and the runner then said "passed, but the tree changed: `ootloader`".
+- **Cause:** `changed_by_build` read `git status --porcelain` through the runner's `git()`, which strips its output. The first line's leading space went with it, so ` M bootloader` became `M bootloader`, and `line[3:]` gave `ootloader` - not `bootloader`, which is left out on purpose (every build bumps TheBootloader's `revision.h`).
+- **Fix:** the status read as it is, unstripped.
+- **Proof:** `changed_by_build()` on the night tree as that test left it (TheBootloader changed, nothing else): it found nothing. Before the fix: `ootloader`.
+- **Lesson:** a new check is tested on the state it will meet - a tree after a real build - not only on a clean one.
+
+Also seen in try 2, each passed on its retry: `aarch64-tcc-test` and `aarch64-libmake-test` (`[init] fs has not answered for 4 s`, while tcc compiled and while make read the C library's sources - new since main's changes of the night before, and a likely relative of K?-blk-stall), `aarch64-test` (the boot self-test's "interrupts masked for 35 ms: no tick arrived"), `usb64-test` ("usb was not given the xHCI controller's registers").
+
 ## How I checked it
 
 - `keep_times`: the two scratch-repository cases above (Bug 1's proof).
