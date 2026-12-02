@@ -189,7 +189,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 | Item | Wave | Note |
 |---|---|---|
-| K76 | 1 | The device manager: several cards and USB controllers, a manager program of its own (several disks done, entry NNN) |
+| K76 | 1 | The device manager: several cards and USB controllers, a manager program of its own (several disks done, entry 290) |
 | K1 | real PC | R7: boot from a USB stick |
 | K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
 | K3 | real PC | A day on the real PC |
@@ -207,7 +207,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K16 | 2 | A clean shutdown's driver half (`services`' K149 has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
-| K12 | 3 | The installer: BIOS boot of the installed disk, a real PC (choosing among disks done, entry NNN) |
+| K12 | 3 | The installer: BIOS boot of the installed disk, a real PC (choosing among disks done, entry 290) |
 | K27 | 3 | An IOMMU |
 | K80 | 3 | DMA into a program's memory (with K27) |
 | K83 | 3 | Device power states |
