@@ -819,10 +819,13 @@ fn commands_in_flight_finish_in_any_order_and_each_lands_in_its_slot() {
     let sim = machine_for(8);
     let mut disk = start(&sim, true).unwrap();
     sim.0.borrow_mut().hold_io = true;
-    // Eight reads, each of a different place, each in its own slot.
+    // Eight reads, each of a different place, each in its own slot -
+    // places across the disk, whatever its size (BLOCKS: a small one
+    // under Miri).
+    let apart = BLOCKS / 8;
     for n in 0..8 {
         slot(&mut disk, n, 64 * SECTOR).fill(0xEE);
-        disk.begin(n, false, 100 * n as u64, 64).unwrap();
+        disk.begin(n, false, apart * n as u64, 64).unwrap();
     }
     assert_eq!(disk.poll(), None, "nothing is done before the controller does it");
     sim.0.borrow_mut().release_reversed();
@@ -833,19 +836,19 @@ fn commands_in_flight_finish_in_any_order_and_each_lands_in_its_slot() {
     }
     assert_eq!(order, (0..8).rev().collect::<Vec<_>>(), "answered last first, as the controller did them");
     for n in 0..8 {
-        let want = disk_bytes(&sim, 100 * n as u64, 64);
+        let want = disk_bytes(&sim, apart * n as u64, 64);
         assert_eq!(slot(&mut disk, n, 64 * SECTOR), &want[..], "slot {n} holds its own sectors");
     }
     // Writes from two slots at once, then read back.
     sim.0.borrow_mut().hold_io = false;
     slot(&mut disk, 3, SECTOR).fill(3);
     slot(&mut disk, 6, SECTOR).fill(6);
-    disk.begin(3, true, 5000, 1).unwrap();
-    disk.begin(6, true, 5001, 1).unwrap();
+    disk.begin(3, true, BLOCKS - 2, 1).unwrap();
+    disk.begin(6, true, BLOCKS - 1, 1).unwrap();
     let mut done = [disk.poll().unwrap().0, disk.poll().unwrap().0];
     done.sort();
     assert_eq!(done, [3, 6]);
-    assert_eq!(disk_bytes(&sim, 5000, 2), [[3u8; SECTOR], [6u8; SECTOR]].concat());
+    assert_eq!(disk_bytes(&sim, BLOCKS - 2, 2), [[3u8; SECTOR], [6u8; SECTOR]].concat());
 }
 
 #[test]
