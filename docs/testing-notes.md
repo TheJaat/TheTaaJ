@@ -6992,3 +6992,11 @@ A new kernel log line, `[clock] CPU 0 had no tick for N ms`: CPU 0 went more tha
 [The entry](journal/289-night-keep-logs.md)
 
 When a night test retries a part, `~/.cache/taaj-night/logs/STAMP/BRANCH-N-first/` holds what the first try wrote. Look there first for a part that "failed once: flaky?".
+
+---
+
+## 290 · K76, K12: several disks, and the installer chooses among them
+
+[The entry](journal/290-devices-disks.md)
+
+`make install64-test`: `build/install64.log.live` has `[init] the third disk (nvme, ...): for the installer, as "install.disk.2"` and the `== list ==`, `== choose ==` steps. A machine with more than one disk besides the system's now starts a driver for each of them, up to three.
