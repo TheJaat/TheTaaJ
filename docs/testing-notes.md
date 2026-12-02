@@ -6918,3 +6918,19 @@ Start: `make run64 RUN_NIC=e1000e` (an Intel card: QEMU's virtio card offers no 
 | `timesync 10.0.2.2:PORT` (a time server on the host) | `timesync: the clock is now ...` and the kernel's `[clock] set to ...` line |
 
 Automated: `make e1000-64-test`, `make tcp64-test`, `make netbench64-test`, `make test64`.
+
+---
+
+## 282 · TaajFS version 8: checked blocks, big files, owners and symbolic links
+
+[The entry](journal/282-taajfs-8.md)
+
+Start: `make run64`. There's no `ln` program yet, so links are made by programs (libc's `symlink`), as times.c does.
+
+| Type | You should see |
+|---|---|
+| `ls -l /` | the names, sizes and times as before (the disk was raised to version 8 at mount) |
+
+On the host, after a run: `tools/tfstool-rs/target/release/tfstool fsck build/taaj-disk.img` should say the volume is clean (exit 0); `tfstool dump` shows `format version 8` and each file's mode and owner.
+
+Automated: `make times64-test` (links, modes, owners and times, 73 checks), `make fsbench64-test`, `make test64`.

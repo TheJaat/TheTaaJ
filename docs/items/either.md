@@ -5,7 +5,7 @@
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| E1 | `fsck` for TaajFS: check and repair a damaged disk | M | **Done (entry NNN)**: `taajfs::check` checks every block (both slots, checks, bounds, loops, sizes, links) and the free map against the tree; repair by copy-on-write commits (damaged entries removed, the map rebuilt, the other slot taken if the root is lost); `tfstool fsck IMAGE [--repair] [--upgrade]`, run on the host |
+| E1 | `fsck` for TaajFS: check and repair a damaged disk | M | **Done (entry 282)**: `taajfs::check` checks every block (both slots, checks, bounds, loops, sizes, links) and the free map against the tree; repair by copy-on-write commits (damaged entries removed, the map rebuilt, the other slot taken if the root is lost); `tfstool fsck IMAGE [--repair] [--upgrade]`, run on the host |
 | E2 | Services that crash on one "poisoned" request again and again: give up on that request | S | Era 23's K148 |
 | E3 | A watchdog for the shell, init and the registry | S | Era 23's K145 and K147 |
 | E4 | A redirected file written in one commit, not one per message | S | **Done by J71 (entry 226)**: what waits on an output stream is added in one commit, and with the requests waiting with it |

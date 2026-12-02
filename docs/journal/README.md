@@ -289,6 +289,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 279 | [DHCP, DNS, and the network measured (TheJat-WSL/ci, merged after its night test)](279-net-2.md) | written | `99945866` (TheKernel `fb98ea7`) |
 | 280 | [Random first numbers, IP fragments and ICMP errors, and who may listen where (TheJat-WSL/ci, merged after its night test)](280-net-3.md) | written | `a2197ffc` (TheKernel `f530ffe`) |
 | 281 | [The card's own work, and the time from the network (TheJat-WSL/ci, merged after its night test)](281-net-4.md) | written | `08a26d52` (TheKernel `de037c6`) |
+| 282 | [TaajFS version 8: checked blocks, big files, owners and symbolic links (TheJat-WSL/ci, merged after its night test)](282-taajfs-8.md) | written | `e58cbf6b` (TheKernel `ad43729`) |
 
 ## How to run what the entries describe
 

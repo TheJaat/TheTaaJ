@@ -1,6 +1,6 @@
 # TaajFS version 8: checked blocks, big files, owners and symbolic links
 
-*Journal entry #NNN · J74, J75, J76, half of J77 (symbolic links) and E1, in one branch (`taajfs-8`), stacked on `net-4`. Written on TheJat-WSL/ci. The `taajfs` lane's waves 1 and 2, except hard links (now J109).*
+*Journal entry #282 · J74, J75, J76, half of J77 (symbolic links) and E1, in one branch (`taajfs-8`), stacked on `net-4`. Written on TheJat-WSL/ci. The `taajfs` lane's waves 1 and 2, except hard links (now J109).*
 
 ## Why
 
