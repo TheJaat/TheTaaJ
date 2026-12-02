@@ -14,7 +14,7 @@
 - **Size classes.** An allocation of up to 512 bytes is made a power of two, 16 to 512 - its class - aligned to its size, so any block of a class serves any request of it (`heap::magazines`, host-tested).
 - **Each CPU keeps up to 16 free blocks a class.** A small `alloc` takes one from its CPU's own stack, under that CPU's lock only. When the stack is empty it takes 8 from the heap at once, under the heap's lock.
 - **A small `dealloc` keeps the block** on its CPU's stack; when that is full, half of them go back to the heap with it.
-- **What the CPUs keep is free memory.** `heap_usage` does not count it as used.
+- **What the CPUs keep is free memory.** `heap_usage` does not count it as used: it adds up the CPUs' stacks when asked, one CPU at a time.
 - **Giving the heap's tail back (K85) gives the CPUs' blocks back first**: one kept at the heap's end would hold its whole tail.
 
 ### K201: private mappings, copied when written
@@ -35,6 +35,18 @@
 pages: private file mapping: the second cost 0 KiB, a written page 4 KiB
 ```
 
+### The numbers
+
+ipcbench (`ipcbench64-test`), alone on the machine, two runs each; median of a round trip of 16 bytes between two programs:
+
+| Machine | `ipc-6` (before) | `memory-7` |
+|---|---|---|
+| PC, first | 4.6 µs, 4.6 µs | 4.5 µs, 4.5 µs |
+| PC, second | 26.3 µs, 26.1 µs | 26.7 µs, 25.5 µs |
+| AArch64 (emulated), first | 50.8 µs, 50.3 µs | 49.8 µs, 50.3 µs |
+
+The same: since K62 a round trip allocates nothing in the kernel, so this path does not show the caches. The heap's lock is now taken a time in eight that a CPU runs out of a class, instead of at every allocation; the numbers here say only that the round trip did not get slower.
+
 ## Design decisions
 
 | Decision | Chosen | Rejected, and why |
@@ -48,6 +60,8 @@ pages: private file mapping: the second cost 0 KiB, a written page 4 KiB
 | K201: a private mapping's protection | Kept as mapped: mprotect to other fails, munmap of a part waits for the rest | Splitting an object's mapping: the kernel maps objects whole |
 
 ## Bugs met
+
+- **AArch64 was 15% slower** (ipcbench's round trip, 58 µs against 50, twice). Every small allocation and free also changed one count of the bytes the CPUs kept, shared by all of them: an atomic every CPU wrote, which is what the caches were to do away with. The count is gone; `heap_usage` adds the stacks up instead.
 
 - **The heap gave nothing back** (the self-test, every boot test): after a 4 MiB block was freed, the small blocks the CPUs kept lay past it, at the heap's end, so its tail was never free. Now a trim gives every CPU's blocks back first, and freeing any block bigger than a trim asks for one, wherever it lies.
 
