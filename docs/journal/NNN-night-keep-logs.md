@@ -27,7 +27,7 @@ A part that fails once in a night is exactly the one whose log is wanted (rule 1
   - `ahci64.log.disk`;
   - a `.txt`;
   - a 16 MiB + 1 byte log.
-- **This branch's night test.** PROOF
+- **This branch's night test:** `make test64` with main merged in, passed before the merge (`night-test.py --merge` merges only a branch whose whole test passed, on exactly what is merged).
 
 ## Bugs
 
