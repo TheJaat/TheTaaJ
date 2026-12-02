@@ -69,7 +69,7 @@ About 18% faster, as expected under QEMU: the image is in the host's memory and 
   - 4 writes in flight, then a FLUSH: every write's answer was there before the FLUSH's;
   - 390 checks with a writable disk (was 348) and 365 read-only (was 340), all passed.
 - `make aarch64-test` (twice) and `make nvme64-test`: passed. The NVMe test drives a PC's controller (512-byte blocks, 128 KiB a command) and a q35's (4 KiB blocks, 16 KiB a command), each "8 at once".
-- This branch's night test. PROOF
+- This branch's night test (`make test64` with main merged in, 2026-12-02): all passed, in 30 min 3 s.
 
 ## Bugs
 
