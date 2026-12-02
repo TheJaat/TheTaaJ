@@ -56,7 +56,11 @@ N TICKS init: stopped dev, when asked
 
 ## Bugs met
 
-- None in the tests: every one passed on the first run.
+- None in the branch's own tests: every one passed on the first run.
+- **`install64-test` failed once, after main's entry 290 was merged in:** `installed: kernels did not find kernel A good`.
+  - **Evidence:** the log had the line, as `e[kernels] kernel A: good`.
+  - **Cause:** the `e` was the first key of the test's `echo == files ==`. `kernels` runs on its own after the shell is ready, and with `settings` started first it now prints later, after typing has begun. The race was there before this branch; the extra service made it likelier.
+  - **Fix (TheKernel):** the installed boot types nothing until it sees `kernel A: good` (`see~~:`).
 
 ## How I checked it
 
