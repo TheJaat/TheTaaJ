@@ -7034,3 +7034,15 @@ When a night test retries a part, `~/.cache/taaj-night/logs/STAMP/BRANCH-N-first
 [The entry](journal/294-boot-menu-a64.md)
 
 `make aarch64-menu-test`: `build/aarch64/menu/boot-{1,2,3}.log`. On AArch64 a command line from the menu is in the device tree's `/chosen` `bootargs`; the kernel prints `  command line   ...` after `[tree] machine`.
+
+---
+
+## 295 · The night of 2026-12-01: fifteen grouped branches, and what only the night's checks saw
+
+[The entry](journal/295-night-2026-12-01.md)
+
+| Do | You should see |
+|---|---|
+| `make unsafe-check` and `make coverage` on a branch before it goes in the queue | `every unsafe block ... says why` and `every crate at or above its floor` |
+
+Automated: the night test itself (`tools/night-test.py`); its report is in `~/.cache/taaj-night/reports/20261201-190556.md` on TheJat-WSL.

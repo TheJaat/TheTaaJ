@@ -302,6 +302,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 292 | [K48's microphone and K47's audio service: recording, and several programs at once (MaK-WSL/sched, merged after its night test)](292-audio-2.md) | written | `1d0262e0` (TheKernel `393e649`) |
 | 293 | [K191's last part: `poll` and `select` wait to the nanosecond (MaK-WSL/sched, merged after its night test)](293-poll-ns.md) | written | `961d2092` (TheKernel `98f215f`) |
 | 294 | [K133 on AArch64: the boot menu, its command line through the device tree (MaK-WSL/sched, merged after its night test)](294-boot-menu-a64.md) | written | `9cdbf4e6` (TheKernel `2985373`) |
+| 295 | [The night of 2026-12-01: fifteen grouped branches, and what only the night's checks saw (TheJat-WSL/ci, merged after its night test)](295-night-2026-12-01.md) | written | `58b94908` (TheKernel `70bc919`) |
 
 ## How to run what the entries describe
 
