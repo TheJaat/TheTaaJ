@@ -454,7 +454,7 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                s e r v i c e s spc f i l e s dot l o o k ret \
                s e r v i c e spc l i s t ret s e r v i c e spc s t o p spc d e v ret s e r v i c e spc s t a t u s spc d e v ret \
                s e r v i c e spc s t a r t spc d e v ret s e r v i c e spc s t o p spc r e g i s t r y ret s e r v i c e spc s t o p spc n o s u c h ret \
-               p o i s o n e d ret see:the,file,service,is,there \
+               w i t h spc f i l e s spc p o i s o n e d ret see:the,file,service,is,there \
                c a t spc w e l c o m e ret \
                w i t h spc r e a d o n l y spc m k d i r spc x ret \
                g i v e n spc a spc b ret w i t h spc f i l e s spc g i v e n ret w i t h ret \
