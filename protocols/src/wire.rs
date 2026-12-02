@@ -88,3 +88,21 @@ pub fn get_bytes<'a>(message: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
 pub fn get_text<'a>(message: &'a [u8], at: &mut usize) -> Option<&'a str> {
     core::str::from_utf8(get_bytes(message, at)?).ok()
 }
+
+/// `words`: texts each ending in a zero byte, to the end - as bytes; read
+/// them with `abi::arguments::decode`, or `words`.
+pub fn put_words(out: &mut [u8], at: &mut usize, value: &[u8]) -> Option<()> {
+    put(out, at, value)
+}
+
+pub fn get_words<'a>(message: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+    let bytes = get_bytes(message, at)?;
+    // Each must end in a zero byte, and be text.
+    (bytes.is_empty() || bytes.last() == Some(&0)).then_some(())?;
+    words(bytes).all(|word| word.is_some()).then_some(bytes)
+}
+
+/// The texts of a `words` field.
+pub fn words(bytes: &[u8]) -> impl Iterator<Item = Option<&str>> {
+    bytes.split(|&b| b == 0).take(bytes.iter().filter(|&&b| b == 0).count()).map(|word| core::str::from_utf8(word).ok())
+}

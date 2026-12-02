@@ -1005,6 +1005,57 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
 }
 
 #[cfg(test)]
+mod idl_tests {
+    //! The bytes are the ones idl/files.idl describes (K152): what is
+    //! written here by hand and what tools/idl writes out agree.
+    use crate::protocol::{self, Request, MESSAGE_MAX};
+    use protocols::files as idl;
+
+    #[test]
+    fn every_request_is_laid_out_as_idl_files_says() {
+        let (name, number, data) = ("docs/a.txt", 0x0102_0304_0506_0708u64, &b"some data"[..]);
+        let mut written = [0u8; MESSAGE_MAX];
+        macro_rules! same {
+            ($($ty:ident = $op:expr),* $(,)?) => {$(
+                let mut hand = [0u8; MESSAGE_MAX];
+                let n = Request { op: $op, name, number, data }.encode(&mut hand).unwrap();
+                let m = idl::$ty { name, number, data }.encode(&mut written).unwrap();
+                assert_eq!(&hand[..n], &written[..m], stringify!($ty));
+                assert_eq!(idl::$ty::OP, $op, stringify!($ty));
+            )*};
+        }
+        same!(
+            List = protocol::LIST, Read = protocol::READ, Write = protocol::WRITE, Truncate = protocol::TRUNCATE,
+            Remove = protocol::REMOVE, Stat = protocol::STAT, Stall = protocol::STALL, Access = protocol::ACCESS,
+            Mkdir = protocol::MKDIR, Rename = protocol::RENAME, ReadInto = protocol::READ_INTO, Touch = protocol::TOUCH,
+            StreamOut = protocol::STREAM_OUT, StreamIn = protocol::STREAM_IN, WriteFrom = protocol::WRITE_FROM,
+            Open = protocol::OPEN, Watch = protocol::WATCH, Chmod = protocol::CHMOD, Chown = protocol::CHOWN,
+            Utimes = protocol::UTIMES, Symlink = protocol::SYMLINK, Readlink = protocol::READLINK, Crash = protocol::CRASH,
+        );
+    }
+
+    #[test]
+    fn a_stat_answer_and_a_link_answer_are_laid_out_as_idl_files_says() {
+        let meta = protocol::FileMeta { owner: 1, group: 2, mode: 0o640, changed: 3, accessed: 4, links: 1 };
+        let mut answer = [0u8; 1 + protocol::STAT_SIZE];
+        answer[1..9].copy_from_slice(&42u64.to_le_bytes());
+        answer[9] = protocol::Kind::File as u8;
+        answer[10..18].copy_from_slice(&7u64.to_le_bytes());
+        answer[18..26].copy_from_slice(&9u64.to_le_bytes());
+        meta.write(&mut answer[26..]);
+        let read = idl::Described::decode(&answer).unwrap();
+        assert_eq!((read.size, read.kind, read.stamp, read.modified), (42, 0, 7, 9));
+        assert_eq!((read.owner, read.group, read.mode, read.changed, read.accessed, read.links), (1, 2, 0o640, 3, 4, 1));
+        assert_eq!(protocol::meta(&answer[1..]), meta);
+        let mut link = [0u8; 16];
+        link[0] = protocol::Status::Link as u8;
+        let n = protocol::link_encode(&mut link[1..], 5, b"real");
+        let read = idl::Linked::decode(&link[..1 + n]).unwrap();
+        assert_eq!((read.consumed, read.length, read.target), (5, 4, &b"real"[..]));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use protocol::{Request, STAT, TOUCH, WRITE};

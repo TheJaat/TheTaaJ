@@ -11,3 +11,40 @@ settings 1 List 4 prefix:text &answer
 settings 1 Watch 5 prefix:text &answer &events
 settings 1 Changed 6 text:text
 settings 1 Answer reply status:u8 text:text
+registry 1 Version 0 version:u16 &answer
+registry 1 Register 1 rights:u32 name:text &service
+registry 1 Namespace 2 names:words &client
+registry 1 Lookup 3 name:text &answer
+registry 1 List 4 &answer
+registry 1 Crash 5 &answer
+registry 1 Narrow 6 names:words &answer
+registry 1 Answer reply status:u8
+registry 1 Names reply status:u8 names:words
+files 1 Version 0 version:u16 &answer
+files 1 List 1 name:text8 number:u64 data:bytes &answer
+files 1 Read 2 name:text8 number:u64 data:bytes &answer
+files 1 Write 3 name:text8 number:u64 data:bytes &answer
+files 1 Truncate 4 name:text8 number:u64 data:bytes &answer
+files 1 Remove 5 name:text8 number:u64 data:bytes &answer
+files 1 Stat 6 name:text8 number:u64 data:bytes &answer
+files 1 Stall 7 name:text8 number:u64 data:bytes &answer
+files 1 Access 8 name:text8 number:u64 data:bytes &answer
+files 1 Mkdir 9 name:text8 number:u64 data:bytes &answer
+files 1 Rename 10 name:text8 number:u64 data:bytes &answer
+files 1 ReadInto 11 name:text8 number:u64 data:bytes &answer &memory
+files 1 Touch 12 name:text8 number:u64 data:bytes &answer
+files 1 StreamOut 13 name:text8 number:u64 data:bytes &answer &stream
+files 1 StreamIn 14 name:text8 number:u64 data:bytes &answer &stream
+files 1 WriteFrom 15 name:text8 number:u64 data:bytes &answer &memory
+files 1 Open 16 name:text8 number:u64 data:bytes &answer &node
+files 1 Watch 17 name:text8 number:u64 data:bytes &answer &events
+files 1 Chmod 18 name:text8 number:u64 data:bytes &answer
+files 1 Chown 19 name:text8 number:u64 data:bytes &answer
+files 1 Utimes 20 name:text8 number:u64 data:bytes &answer
+files 1 Symlink 21 name:text8 number:u64 data:bytes &answer
+files 1 Readlink 22 name:text8 number:u64 data:bytes &answer
+files 1 Crash 23 name:text8 number:u64 data:bytes &answer
+files 1 Answer reply status:u8 payload:bytes
+files 1 Written reply status:u8 count:u64
+files 1 Described reply status:u8 size:u64 kind:u8 stamp:u64 modified:u64 owner:u32 group:u32 mode:u32 changed:u64 accessed:u64 links:u32
+files 1 Linked reply status:u8 consumed:u16 length:u16 target:bytes

@@ -7,3 +7,7 @@ publish = false
 
 [dependencies]
 abi = { path = "../kernel/abi" }
+
+[dev-dependencies]
+# Its protocol as idl/registry.idl says it (K152): the bytes are the same.
+protocols = { path = "../protocols" }

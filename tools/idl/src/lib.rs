@@ -24,7 +24,8 @@
 //!
 //! Field types: `u8` `u16` `u32` `u64` `i64`; `text8` and `bytes8`, a
 //! length in a byte and that many bytes; `text` and `bytes`, the rest of
-//! the message - the last field only. Every protocol also has request 0,
+//! the message - the last field only; `words`, the rest too, as texts
+//! each ending in a zero byte (as abi::arguments lays out a command line). Every protocol also has request 0,
 //! `Version` (K153): a client's version, answered with the service's.
 //!
 //! `signature` is a message's layout in one line, for the ABI check
@@ -44,6 +45,8 @@ pub enum Type {
     Bytes8,
     Text,
     Bytes,
+    /// Texts, each ending in a zero byte, to the end (abi::arguments).
+    Words,
 }
 
 impl Type {
@@ -58,6 +61,7 @@ impl Type {
             "bytes8" => Type::Bytes8,
             "text" => Type::Text,
             "bytes" => Type::Bytes,
+            "words" => Type::Words,
             _ => return None,
         })
     }
@@ -73,6 +77,7 @@ impl Type {
             Type::Bytes8 => "bytes8",
             Type::Text => "text",
             Type::Bytes => "bytes",
+            Type::Words => "words",
         }
     }
 
@@ -89,7 +94,7 @@ impl Type {
 
     /// Whether it takes the rest of the message.
     pub fn rest(self) -> bool {
-        matches!(self, Type::Text | Type::Bytes)
+        matches!(self, Type::Text | Type::Bytes | Type::Words)
     }
 
     fn rust(self) -> &'static str {
@@ -100,7 +105,7 @@ impl Type {
             Type::U64 => "u64",
             Type::I64 => "i64",
             Type::Text8 | Type::Text => "&'a str",
-            Type::Bytes8 | Type::Bytes => "&'a [u8]",
+            Type::Bytes8 | Type::Bytes | Type::Words => "&'a [u8]",
         }
     }
 
@@ -414,7 +419,7 @@ pub fn page(protocol: &Protocol) -> String {
     if !protocol.doc.is_empty() {
         let _ = writeln!(out, "{}\n", protocol.doc);
     }
-    let _ = writeln!(out, "Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message.\n");
+    let _ = writeln!(out, "Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.\n");
     for message in &protocol.messages {
         match message.op {
             Some(op) => {
