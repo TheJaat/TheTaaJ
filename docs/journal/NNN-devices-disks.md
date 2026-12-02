@@ -54,6 +54,12 @@ A third disk got no driver. `install` took whatever the second disk was.
 - **Fix:** the list has all three.
 - **Proof:** `install64-test` passed.
 
+**2. The boot tests expected the shell's old list of names.**
+- **Evidence:** `boot64-test`, run on the next branch, failed with `no output matching "^keys display init ... install.disk boot.disk audio"`.
+- **Cause:** the Makefile's `EXPECT_NAMES` spells out every name the shell may ask for, and it did not have the two new ones. I had run only `install64-test`.
+- **Fix:** `EXPECT_NAMES` has them. A search of both repositories for every message and name this branch changed finds no other.
+- **Proof:** `boot64-test` passed.
+
 ## What is still missing
 
 - **Several disks on one AHCI controller (K9):** a real PC's chipset has one controller with several ports. `ahci` drives the first disk on it. It needs a driver serving several request channels.
