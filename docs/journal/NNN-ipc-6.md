@@ -57,6 +57,8 @@ So a hand-written layout that changes, and the description that does not, fail a
 
 ## Bugs met
 
+- **Main's K10 (entry 287) grew the block protocol's INFO answer** by a byte - how many requests the driver takes at once - after it was described here. The description has `depth` now, and the block protocol is version 2: K154's lock refused the old layout changed under version 1, as it should.
+
 - **The written-out round-trip test said a byte too many was refused** for messages ending in a field that takes the rest, where it is part of that field. The check is made only where it holds.
 - **`protocols` fell to 50% covered** with the new descriptions (most written-out decoders were never called). The written-out tests brought it to 96%.
 

@@ -165,3 +165,16 @@ swap 1 Memory 1 size:u64 &answer &life
 swap 1 Ping 2 &answer
 swap 1 Given reply status:u8 &memory
 net 1 LossSet 9 percent:u8 &answer
+block 2 Version 0 version:u16 &answer
+block 2 Info 1 &answer
+block 2 Read 2 sector:u64 &answer
+block 2 Write 3 sector:u64 data:bytes &answer
+block 2 ReadMany 4 first:u64 count:u32 &answer &memory
+block 2 WriteMany 5 first:u64 count:u32 &answer &memory
+block 2 Stall 6 ticks:u64 &answer
+block 2 Flush 7 &answer
+block 2 Crash 8 writes:u64 &answer
+block 2 CrashAt 9 sector:u64 &answer
+block 2 ShutDown 10 &answer
+block 2 Described reply status:u8 sectors:u64 read_only:u8 depth:u8
+block 2 Answer reply status:u8 payload:bytes
