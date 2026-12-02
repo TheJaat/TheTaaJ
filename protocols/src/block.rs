@@ -1,11 +1,11 @@
-//! The `block` protocol, version 1. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 BAD_REQUEST, 4 READ_ONLY, 5 NO_MEDIUM) and a payload.
+//! The `block` protocol, version 2. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 BAD_REQUEST, 4 READ_ONLY, 5 NO_MEDIUM) and a payload.
 //!
 //! Written by tools/idl from idl/block.idl: change that, not this.
 
 use crate::wire::*;
 
 pub const NAME: &str = "block";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 pub const OP_VERSION: u8 = 0;
 pub const OP_INFO: u8 = 1;
@@ -357,12 +357,13 @@ impl ShutDown {
     }
 }
 
-/// What Info is answered.
+/// What Info is answered; and since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next. A client reading only the first two still works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Described {
     pub status: u8,
     pub sectors: u64,
     pub read_only: u8,
+    pub depth: u8,
 }
 
 impl Described {
@@ -374,6 +375,7 @@ impl Described {
         put_u8(out, &mut at, self.status)?;
         put_u64(out, &mut at, self.sectors)?;
         put_u8(out, &mut at, self.read_only)?;
+        put_u8(out, &mut at, self.depth)?;
         Some(at)
     }
 
@@ -383,7 +385,8 @@ impl Described {
         let status = get_u8(message, &mut at)?;
         let sectors = get_u64(message, &mut at)?;
         let read_only = get_u8(message, &mut at)?;
-        (at == message.len()).then_some(Described { status, sectors, read_only })
+        let depth = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Described { status, sectors, read_only, depth })
     }
 }
 
@@ -511,7 +514,7 @@ mod written_tests {
         assert_eq!(ShutDown::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::ShutDown(sent)));
         assert_eq!(ShutDown::decode(&out[..n + 1]), None);
-        let sent = Described { status: 7, sectors: 0x1234_5678_9abc_def0, read_only: 7 };
+        let sent = Described { status: 7, sectors: 0x1234_5678_9abc_def0, read_only: 7, depth: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Described::decode(&out[..n]), Some(sent));
         assert_eq!(Described::decode(&out[..n + 1]), None);

@@ -37,9 +37,11 @@ fn the_block_requests_are_laid_out_as_abi_block_says() {
         (idl::OP_INFO, idl::OP_READ, idl::OP_WRITE, idl::OP_READ_MANY, idl::OP_WRITE_MANY, idl::OP_STALL, idl::OP_FLUSH, idl::OP_CRASH, idl::OP_CRASH_AT, idl::OP_SHUT_DOWN),
         (block::INFO, block::READ, block::WRITE, block::READ_MANY, block::WRITE_MANY, block::STALL, block::FLUSH, block::CRASH, block::CRASH_AT, block::SHUT_DOWN)
     );
-    // INFO's answer, as block_service writes it.
-    let mut answer = [0u8; 10];
+    // INFO's answer, as block_service writes it: with K10's depth
+    // (version 2).
+    let mut answer = [0u8; 1 + block::INFO_SIZE];
     answer[1..9].copy_from_slice(&24576u64.to_le_bytes());
     answer[9] = 1;
-    assert_eq!(idl::Described::decode(&answer), Some(idl::Described { status: block::OK, sectors: 24576, read_only: 1 }));
+    answer[10] = 8;
+    assert_eq!(idl::Described::decode(&answer), Some(idl::Described { status: block::OK, sectors: 24576, read_only: 1, depth: 8 }));
 }

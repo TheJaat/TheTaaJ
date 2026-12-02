@@ -1,5 +1,5 @@
 # The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 BAD_REQUEST, 4 READ_ONLY, 5 NO_MEDIUM) and a payload.
-protocol block 1
+protocol block 2
 
 # What disk this is: answered Described. The request is its byte alone.
 request Info 1
@@ -53,11 +53,12 @@ request CrashAt 9
 request ShutDown 10
     handle answer
 
-# What Info is answered.
+# What Info is answered; and since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next. A client reading only the first two still works.
 reply Described
     status: u8
     sectors: u64
     read_only: u8
+    depth: u8
 
 # What the other requests are answered: a status and, for Read, the sector.
 reply Answer
