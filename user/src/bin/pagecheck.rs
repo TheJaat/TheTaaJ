@@ -104,8 +104,14 @@ fn main() -> i64 {
         // SAFETY: reserved above, writable; touched a page at a time.
         unsafe { ballast.add(taken as usize).write_volatile(1) };
         taken += page;
-        if taken % (64 * page) == 0 && matches!(taaj::object_wait_until(&[pressure], taaj::ticks()), Ok(Some(_))) {
-            break;
+        // The kernel looks at free memory each tick (K86): a tick's pause
+        // every MiB, so that it looks before the ballast has gone much
+        // further - the margin is the kernel's reserve, a few MiB.
+        if taken % (1 << 20) == 0 {
+            taaj::sleep(1);
+            if matches!(taaj::object_wait_until(&[pressure], taaj::ticks()), Ok(Some(_))) {
+                break;
+            }
         }
     }
     // A few calls: the kernel gives pages back on the way out of them.
