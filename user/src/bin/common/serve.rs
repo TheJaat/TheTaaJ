@@ -188,7 +188,8 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
     if let Some((crashes, died)) = taaj::crash_record() {
         if let Some((hash, deaths)) = died {
             let refused = if deaths >= servicefile::crashes::REFUSED_AFTER { ": refused from now on" } else { "" };
-            println!("[{name}] the last one died serving a request ({hash:016x}): {deaths} times now{refused}");
+            let times = if deaths == 1 { alloc::string::String::from("once") } else { alloc::format!("{deaths} times") };
+            println!("[{name}] the last one died serving a request ({hash:016x}): {times} now{refused}");
         }
         service.crashes = Some(crashes);
     }

@@ -1,7 +1,9 @@
 //! poisoned: a test of K148 - a request that crashes the file service is
 //! refused after the second time, and the service stays up.
 //!
-//!   poisoned
+//!   with files poisoned
+//!
+//! (`with files`: the shell gives an ordinary program no names.)
 //!
 //! Sends fileserver::protocol::CRASH three times on "files": the file
 //! service dies serving it twice (init restarts it each time), and the
