@@ -1,0 +1,10 @@
+# Switching off and resetting, asked of init (K28, abi::power, the off_in handling in user/src/bin/init.rs) on "init.power", which the shell keeps for its own poweroff and reboot. A request is a whole text, with no byte of its own, so it is written here as a message without one; no handles. init stops the services, then asks the power service. init does not serve Version yet.
+protocol init_power 1
+
+# The whole message is the ask: "power off" (ASK_OFF) or "reboot" (ASK_RESET); anything else is answered Refused. Asked on init's request channel instead, it is refused there too.
+reply Ask
+    text: text
+
+# What an ask is answered, on the same channel, only if it cannot be done: "error: " and why.
+reply Refused
+    text: text

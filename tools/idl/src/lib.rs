@@ -354,7 +354,42 @@ pub fn rust(protocol: &Protocol) -> String {
         let _ = writeln!(out, "            {}::OP => {}::decode(message).map(Request::{}),", message.name, message.name, message.name);
     }
     let _ = writeln!(out, "            _ => None,\n        }}\n    }}\n}}");
+    // Every message, out and back (K151): what is written decodes to
+    // what was encoded, and a request is found by its first byte.
+    let _ = writeln!(out, "\n#[cfg(test)]\nmod written_tests {{\n    use super::*;\n\n    #[test]\n    fn every_message_goes_out_and_comes_back() {{\n        let mut out = [0u8; 512];");
+    for message in &protocol.messages {
+        let value = if message.fields.is_empty() {
+            message.name.clone()
+        } else {
+            let fields: Vec<String> = message.fields.iter().map(|f| format!("{}: {}", f.name, sample(f.ty))).collect();
+            format!("{} {{ {} }}", message.name, fields.join(", "))
+        };
+        let _ = writeln!(out, "        let sent = {value};\n        let n = sent.encode(&mut out).unwrap();\n        assert_eq!({}::decode(&out[..n]), Some(sent));", message.name);
+        if message.op.is_some() {
+            let _ = writeln!(out, "        assert_eq!(Request::decode(&out[..n]), Some(Request::{}(sent)));", message.name);
+        }
+        // A byte too many is no such message - unless the last field takes
+        // the rest, which it then is part of.
+        if !message.fields.last().is_some_and(|f| f.ty.rest()) {
+            let _ = writeln!(out, "        assert_eq!({}::decode(&out[..n + 1]), None);", message.name);
+        }
+    }
+    let _ = writeln!(out, "    }}\n}}");
     out
+}
+
+/// A value of `ty` for the written-out tests.
+fn sample(ty: Type) -> &'static str {
+    match ty {
+        Type::U8 => "7",
+        Type::U16 => "0x1234",
+        Type::U32 => "0x1234_5678",
+        Type::U64 => "0x1234_5678_9abc_def0",
+        Type::I64 => "-3",
+        Type::Text8 | Type::Text => "\"x\"",
+        Type::Bytes8 | Type::Bytes => "b\"x\"",
+        Type::Words => "b\"x\\0\"",
+    }
 }
 
 /// The protocol in C: a header.

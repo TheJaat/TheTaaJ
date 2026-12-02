@@ -1,0 +1,131 @@
+# The window protocol (gui::protocol): how programs open and use windows. OPEN and NOTIFY go on the window server's channel ("windows"); after OPEN, a window's own channel carries the program's requests one way and the server's events the other. Numbers little-endian. The three sets reuse the same first bytes, and the IDL allows a byte once, so only the program's requests on a window's channel are requests here; OPEN, NOTIFY and the events are replies whose first field, `kind`, is their first byte.
+protocol window 1
+
+# Program to server: this part of the window has new pixels. Each 0 to SIZE_MAX.
+request Damage 1
+    x: u16
+    y: u16
+    width: u16
+    height: u16
+
+# Program to server: a new title, at most TITLE_MAX bytes.
+request Title 2
+    title: bytes
+
+# Program to server: the next damage shows this many new characters (K44, K114).
+request Wrote 3
+    count: u32
+
+# Program to server: the answer to Copy, `length` bytes of text in the memory object.
+request Copied 4
+    length: u32
+    handle memory
+
+# Program to server: the answer to Resize, the window now this size (1 to SIZE_MAX each), its pixels in the memory object.
+request Resized 5
+    width: u32
+    height: u32
+    handle memory
+
+# Program to server: the window asks for the user's attention. Nothing follows.
+request Attention 6
+
+# Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT).
+request Setting 7
+    kind: u8
+    value: u8
+
+# Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
+reply Open
+    kind: u8
+    width: u16
+    height: u16
+    title: bytes
+    handle channel
+    handle memory
+
+# Program to server, on "windows": kind 2 (NOTIFY), a notification of 1 to NOTICE_MAX bytes of UTF-8.
+reply Notify
+    kind: u8
+    text: text
+
+# Server to program: kind 1 (OPENED), the window's number and the screen's pixel format.
+reply Opened
+    kind: u8
+    id: u32
+    red_size: u8
+    red_shift: u8
+    green_size: u8
+    green_shift: u8
+    blue_size: u8
+    blue_shift: u8
+
+# Server to program: kind 2 (REFUSED), why, in words for a person.
+reply Refused
+    kind: u8
+    why: bytes
+
+# Server to program: kind 3 (KEY), the bytes a terminal sends for the keys typed; at least one.
+reply Key
+    kind: u8
+    bytes: bytes
+
+# Server to program: kind 4 (POINTER), where (x and y are i32, here u32 of the same bits) and the buttons held.
+reply Pointer
+    kind: u8
+    x: u32
+    y: u32
+    buttons: u8
+
+# Server to program: kind 5 (FOCUS), 1 got the focus, 0 lost it.
+reply Focus
+    kind: u8
+    focused: u8
+
+# Server to program: kind 6 (CLOSE), its close box was clicked.
+reply Close
+    kind: u8
+
+# Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT).
+reply KeyCode
+    kind: u8
+    code: u16
+    down: u8
+    modifiers: u8
+
+# Server to program: kind 8 (WHEEL), where (i32s, here u32 of the same bits) and the clicks (an i8, here u8 of the same bits).
+reply Wheel
+    kind: u8
+    x: u32
+    y: u32
+    clicks: u8
+
+# Server to program: kind 9 (COPY), the user asked to copy.
+reply Copy
+    kind: u8
+
+# Server to program: kind 10 (PASTE), `length` bytes of text in the read-only memory object.
+reply Paste
+    kind: u8
+    length: u32
+    handle memory
+
+# Server to program: kind 11 (RESIZE), draw at this size and answer Resized.
+reply Resize
+    kind: u8
+    width: u32
+    height: u32
+
+# Server to program: kind 12 (CUT), as Copy, and the program takes the selection out.
+reply Cut
+    kind: u8
+
+# Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, 1 to TITLE_MAX bytes.
+reply Launch
+    kind: u8
+    name: bytes
+
+# Server to program: kind 14 (CONTRAST), high contrast 1 on, 0 off.
+reply Contrast
+    kind: u8
+    on: u8

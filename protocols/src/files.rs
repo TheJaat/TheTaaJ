@@ -1116,3 +1116,124 @@ impl<'a> Request<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+
+    #[test]
+    fn every_message_goes_out_and_comes_back() {
+        let mut out = [0u8; 512];
+        let sent = Version { version: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Version::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Version(sent)));
+        assert_eq!(Version::decode(&out[..n + 1]), None);
+        let sent = List { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(List::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::List(sent)));
+        let sent = Read { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Read::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Read(sent)));
+        let sent = Write { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Write::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Write(sent)));
+        let sent = Truncate { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Truncate::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Truncate(sent)));
+        let sent = Remove { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Remove::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Remove(sent)));
+        let sent = Stat { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Stat::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Stat(sent)));
+        let sent = Stall { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Stall::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Stall(sent)));
+        let sent = Access { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Access::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Access(sent)));
+        let sent = Mkdir { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Mkdir::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Mkdir(sent)));
+        let sent = Rename { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Rename::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Rename(sent)));
+        let sent = ReadInto { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ReadInto::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ReadInto(sent)));
+        let sent = Touch { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Touch::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Touch(sent)));
+        let sent = StreamOut { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamOut::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::StreamOut(sent)));
+        let sent = StreamIn { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamIn::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::StreamIn(sent)));
+        let sent = WriteFrom { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(WriteFrom::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::WriteFrom(sent)));
+        let sent = Open { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Open::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Open(sent)));
+        let sent = Watch { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Watch::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Watch(sent)));
+        let sent = Chmod { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Chmod::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Chmod(sent)));
+        let sent = Chown { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Chown::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Chown(sent)));
+        let sent = Utimes { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Utimes::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Utimes(sent)));
+        let sent = Symlink { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Symlink::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Symlink(sent)));
+        let sent = Readlink { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Readlink::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Readlink(sent)));
+        let sent = Crash { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Crash::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Crash(sent)));
+        let sent = Answer { status: 7, payload: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Answer::decode(&out[..n]), Some(sent));
+        let sent = Written { status: 7, count: 0x1234_5678_9abc_def0 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Written::decode(&out[..n]), Some(sent));
+        assert_eq!(Written::decode(&out[..n + 1]), None);
+        let sent = Described { status: 7, size: 0x1234_5678_9abc_def0, kind: 7, stamp: 0x1234_5678_9abc_def0, modified: 0x1234_5678_9abc_def0, owner: 0x1234_5678, group: 0x1234_5678, mode: 0x1234_5678, changed: 0x1234_5678_9abc_def0, accessed: 0x1234_5678_9abc_def0, links: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Described::decode(&out[..n]), Some(sent));
+        assert_eq!(Described::decode(&out[..n + 1]), None);
+        let sent = Linked { status: 7, consumed: 0x1234, length: 0x1234, target: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Linked::decode(&out[..n]), Some(sent));
+    }
+}

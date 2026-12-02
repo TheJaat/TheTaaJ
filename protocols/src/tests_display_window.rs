@@ -1,0 +1,208 @@
+//! The display and window protocols as described (idl/display.idl,
+//! idl/window.idl) are the bytes the services spoke before: abi::display's
+//! and gui::protocol's own encoders, and the layouts the shell writes.
+
+extern crate std;
+
+use std::vec::Vec;
+
+use crate::{display, window};
+use abi::display as hand;
+use abi::FramebufferInfo;
+use gfx::{Format, Rect};
+use gui::protocol as gp;
+
+fn generated(encode: impl FnOnce(&mut [u8]) -> Option<usize>) -> Vec<u8> {
+    let mut out = [0u8; 256];
+    let n = encode(&mut out).expect("fits");
+    out[..n].to_vec()
+}
+
+#[test]
+fn display_bytes_are_the_first_bytes_of_abi_display() {
+    let ops = [
+        (display::OP_INFO, hand::INFO),
+        (display::OP_TEXT, hand::TEXT),
+        (display::OP_STALL, hand::STALL),
+        (display::OP_POINTER, hand::POINTER),
+        (display::OP_BENCH, hand::BENCH),
+        (display::OP_KEYS, hand::KEYS),
+        (display::OP_KEY, hand::KEY),
+        (display::OP_LAYOUT, hand::LAYOUT),
+        (display::OP_CRASH_TERMINAL, hand::CRASH_TERMINAL),
+        (display::OP_SIZE, hand::SIZE),
+        (display::OP_DEAF, hand::DEAF),
+        (display::OP_MODE, hand::MODE),
+        (display::OP_READ, hand::READ),
+        (display::OP_CRASH_WM, hand::CRASH_WM),
+        (display::OP_ACCEL, hand::ACCEL),
+        (display::OP_CONTRAST, hand::CONTRAST),
+        (display::OP_ZOOM, hand::ZOOM),
+    ];
+    for (described, real) in ops {
+        assert_eq!(described, real);
+    }
+    assert_eq!(display::Size::HANDLES, 1);
+}
+
+#[test]
+fn display_info_is_init_s_framebuffer_info() {
+    let fb = FramebufferInfo { width: 1280, height: 800, pitch: 5120, bpp: 32, red_size: 8, red_shift: 16, green_size: 8, green_shift: 8, blue_size: 8, blue_shift: 0 };
+    // As init writes it.
+    let mut real = std::vec![hand::INFO];
+    real.extend_from_slice(&fb.to_bytes());
+    let info = display::Info {
+        width: fb.width,
+        height: fb.height,
+        pitch: fb.pitch,
+        bpp: fb.bpp,
+        red_size: fb.red_size,
+        red_shift: fb.red_shift,
+        green_size: fb.green_size,
+        green_shift: fb.green_shift,
+        blue_size: fb.blue_size,
+        blue_shift: fb.blue_shift,
+    };
+    assert_eq!(generated(|out| info.encode(out)), real);
+    assert_eq!(display::Info::decode(&real), Some(info));
+    assert_eq!(FramebufferInfo::from_bytes(&real[1..]), Some(fb));
+}
+
+#[test]
+fn display_pointer_key_layout_and_size_are_abi_s() {
+    for pointer in [
+        hand::Pointer { absolute: false, x: -3, y: 70_000, buttons: 5, wheel: -2 },
+        hand::Pointer { absolute: true, x: 0x7FFF, y: 0, buttons: 1, wheel: 127 },
+    ] {
+        let described = display::Pointer { absolute: u8::from(pointer.absolute), x: pointer.x as u32, y: pointer.y as u32, buttons: pointer.buttons, wheel: pointer.wheel as u8 };
+        let real = pointer.to_message();
+        assert_eq!(generated(|out| described.encode(out)), real);
+        assert_eq!(display::Pointer::decode(&real), Some(described));
+    }
+
+    for (code, down) in [(42u16, true), (30, false), (0x1234, true)] {
+        let real = hand::key_message(code, down);
+        let described = display::Key { code, down: u8::from(down) };
+        assert_eq!(generated(|out| described.encode(out)), real);
+        assert_eq!(display::Request::decode(&real), Some(display::Request::Key(described)));
+    }
+
+    for name in ["us", "dvorak", "abcdefghijklmnop"] {
+        let (message, n) = hand::layout_message(name.as_bytes()).unwrap();
+        assert_eq!(generated(|out| display::Layout { name }.encode(out)), &message[..n]);
+        assert_eq!(display::Layout::decode(&message[..n]), Some(display::Layout { name }));
+    }
+
+    let real = hand::size_answer(80, 25);
+    let described = display::SizeAnswer { kind: hand::SIZE, columns: 80, rows: 25 };
+    assert_eq!(generated(|out| described.encode(out)), real);
+    assert_eq!(display::SizeAnswer::decode(&real), Some(described));
+    assert_eq!(hand::size_of_answer(&generated(|out| described.encode(out))), Some((80, 25)));
+    assert_eq!(generated(|out| display::Size.encode(out)), [hand::SIZE]);
+}
+
+/// The ones with no encoder of their own: the layouts the shell, init
+/// and user::print write by hand.
+#[test]
+fn display_messages_the_shell_writes() {
+    // Stall and Deaf: the byte, then ticks as u64 (shell.rs).
+    let mut real = [0u8; 9];
+    real[0] = hand::STALL;
+    real[1..].copy_from_slice(&(30u64 * 100).to_le_bytes());
+    assert_eq!(generated(|out| display::Stall { ticks: 3000 }.encode(out)), real);
+    real[0] = hand::DEAF;
+    assert_eq!(generated(|out| display::Deaf { ticks: 3000 }.encode(out)), real);
+    // Keys: the byte, then a u32.
+    let mut real = [0u8; 5];
+    real[0] = hand::KEYS;
+    real[1..].copy_from_slice(&200u32.to_le_bytes());
+    assert_eq!(generated(|out| display::Keys { count: 200 }.encode(out)), real);
+    // One byte after the first.
+    assert_eq!(generated(|out| display::Mode { flags: hand::MODE_DEFAULT }.encode(out)), [hand::MODE, hand::MODE_DEFAULT]);
+    assert_eq!(generated(|out| display::Accel { level: hand::ACCEL_MAX }.encode(out)), [hand::ACCEL, hand::ACCEL_MAX]);
+    assert_eq!(generated(|out| display::Contrast { on: 1 }.encode(out)), [hand::CONTRAST, 1]);
+    assert_eq!(generated(|out| display::Zoom { zoom: 3 }.encode(out)), [hand::ZOOM, 3]);
+    // Nothing after it.
+    assert_eq!(generated(|out| display::Bench.encode(out)), [hand::BENCH]);
+    assert_eq!(generated(|out| display::Read.encode(out)), [hand::READ]);
+    assert_eq!(generated(|out| display::CrashTerminal.encode(out)), [hand::CRASH_TERMINAL]);
+    assert_eq!(generated(|out| display::CrashWm.encode(out)), [hand::CRASH_WM]);
+    // Text: the byte, then the bytes.
+    assert_eq!(generated(|out| display::Text { bytes: b"\x1b[1mhi\r\n" }.encode(out)), b"\x02\x1b[1mhi\r\n");
+}
+
+#[test]
+fn window_requests_are_gui_s() {
+    let cases: [(gp::Request, window::Request); 9] = [
+        (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
+        (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
+        (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
+        (gp::Request::Title(b""), window::Request::Title(window::Title { title: b"" })),
+        (gp::Request::Wrote(u32::MAX), window::Request::Wrote(window::Wrote { count: u32::MAX })),
+        (gp::Request::Copied(12), window::Request::Copied(window::Copied { length: 12 })),
+        (gp::Request::Resized { width: 480, height: 312 }, window::Request::Resized(window::Resized { width: 480, height: 312 })),
+        (gp::Request::Attention, window::Request::Attention(window::Attention)),
+        (gp::Request::Setting { kind: hand::ACCEL, value: 2 }, window::Request::Setting(window::Setting { kind: hand::ACCEL, value: 2 })),
+    ];
+    for (real, described) in cases {
+        let real_bytes = generated(|out| real.encode(out));
+        let described_bytes = generated(|out| match described {
+            window::Request::Damage(m) => m.encode(out),
+            window::Request::Title(m) => m.encode(out),
+            window::Request::Wrote(m) => m.encode(out),
+            window::Request::Copied(m) => m.encode(out),
+            window::Request::Resized(m) => m.encode(out),
+            window::Request::Attention(m) => m.encode(out),
+            window::Request::Setting(m) => m.encode(out),
+            window::Request::Version(m) => m.encode(out),
+        });
+        assert_eq!(described_bytes, real_bytes, "{real:?}");
+        assert_eq!(window::Request::decode(&real_bytes), Some(described), "{real:?}");
+    }
+    assert_eq!((window::Copied::HANDLES, window::Resized::HANDLES), (1, 1));
+}
+
+#[test]
+fn window_open_and_notify_are_gui_s() {
+    for (width, height, title) in [(240u32, 120u32, &b"counter"[..]), (2048, 1, b""), (1, 2048, &[b'x'; gp::TITLE_MAX])] {
+        let real = generated(|out| gp::Open { width, height, title }.encode(out));
+        let described = window::Open { kind: gp::OPEN, width: width as u16, height: height as u16, title };
+        assert_eq!(generated(|out| described.encode(out)), real);
+        assert_eq!(window::Open::decode(&real), Some(described));
+    }
+    assert_eq!(window::Open::HANDLES, 2);
+    let real = generated(|out| gp::Notice { text: "Grüße: the build is done" }.encode(out));
+    let described = window::Notify { kind: gp::NOTIFY, text: "Grüße: the build is done" };
+    assert_eq!(generated(|out| described.encode(out)), real);
+    assert_eq!(window::Notify::decode(&real), Some(described));
+}
+
+#[test]
+fn window_events_are_gui_s() {
+    let f = Format::XRGB8888;
+    let mut out = [0u8; 256];
+    let mut check = |real: gp::Event, described: &dyn Fn(&mut [u8]) -> Option<usize>| {
+        let n = real.encode(&mut out).unwrap();
+        let real_bytes = out[..n].to_vec();
+        assert_eq!(generated(described), real_bytes, "{real:?}");
+    };
+    check(gp::Event::Opened { id: 7, format: f }, &|o| window::Opened { kind: 1, id: 7, red_size: f.red_size, red_shift: f.red_shift, green_size: f.green_size, green_shift: f.green_shift, blue_size: f.blue_size, blue_shift: f.blue_shift }.encode(o));
+    check(gp::Event::Refused(b"no room"), &|o| window::Refused { kind: 2, why: b"no room" }.encode(o));
+    check(gp::Event::Key(b"\x1b[A"), &|o| window::Key { kind: 3, bytes: b"\x1b[A" }.encode(o));
+    check(gp::Event::Pointer { x: -3, y: 70_000, buttons: 5 }, &|o| window::Pointer { kind: 4, x: -3i32 as u32, y: 70_000, buttons: 5 }.encode(o));
+    check(gp::Event::Focus(true), &|o| window::Focus { kind: 5, focused: 1 }.encode(o));
+    check(gp::Event::Focus(false), &|o| window::Focus { kind: 5, focused: 0 }.encode(o));
+    check(gp::Event::Close, &|o| window::Close { kind: 6 }.encode(o));
+    check(gp::Event::KeyCode { code: 42, down: true, modifiers: gp::SHIFT }, &|o| window::KeyCode { kind: 7, code: 42, down: 1, modifiers: gp::SHIFT }.encode(o));
+    check(gp::Event::Wheel { x: -5, y: 300, clicks: -2 }, &|o| window::Wheel { kind: 8, x: -5i32 as u32, y: 300, clicks: -2i8 as u8 }.encode(o));
+    check(gp::Event::Copy, &|o| window::Copy { kind: 9 }.encode(o));
+    check(gp::Event::Paste(gp::CLIPBOARD_MAX), &|o| window::Paste { kind: 10, length: gp::CLIPBOARD_MAX }.encode(o));
+    check(gp::Event::Resize { width: 480, height: 312 }, &|o| window::Resize { kind: 11, width: 480, height: 312 }.encode(o));
+    check(gp::Event::Cut, &|o| window::Cut { kind: 12 }.encode(o));
+    check(gp::Event::Launch(b"terminal"), &|o| window::Launch { kind: 13, name: b"terminal" }.encode(o));
+    check(gp::Event::Contrast(true), &|o| window::Contrast { kind: 14, on: 1 }.encode(o));
+    assert_eq!(window::Paste::HANDLES, 1);
+    // And back: what the server sends reads as the described reply.
+    let n = gp::Event::Wheel { x: -5, y: 300, clicks: -2 }.encode(&mut out).unwrap();
+    assert_eq!(window::Wheel::decode(&out[..n]), Some(window::Wheel { kind: 8, x: -5i32 as u32, y: 300, clicks: 0xFE }));
+}

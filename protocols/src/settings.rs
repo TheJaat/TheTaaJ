@@ -280,3 +280,46 @@ impl<'a> Request<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+
+    #[test]
+    fn every_message_goes_out_and_comes_back() {
+        let mut out = [0u8; 512];
+        let sent = Version { version: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Version::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Version(sent)));
+        assert_eq!(Version::decode(&out[..n + 1]), None);
+        let sent = Ping;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Ping::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Ping(sent)));
+        assert_eq!(Ping::decode(&out[..n + 1]), None);
+        let sent = Get { name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Get::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Get(sent)));
+        let sent = Set { text: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Set::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Set(sent)));
+        let sent = List { prefix: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(List::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::List(sent)));
+        let sent = Watch { prefix: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Watch::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Watch(sent)));
+        let sent = Changed { text: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Changed::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Changed(sent)));
+        let sent = Answer { status: 7, text: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Answer::decode(&out[..n]), Some(sent));
+    }
+}

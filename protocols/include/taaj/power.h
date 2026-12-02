@@ -1,0 +1,98 @@
+/* The `power` protocol, version 1. Switching the machine off and resetting it (abi::power): between init and the power service, which only init can reach. init sends Off or Reset on the request channel; power sends Button there when the power button is pressed. On a second channel init sends a Description of how this machine is switched off. (init's own "power off" and "reboot" requests, and the kernel's "power" message to init, are init's protocol, not this one.) The power service does not serve Version yet.
+ * Written by tools/idl from idl/power.idl: change that, not this. */
+#ifndef TAAJ_PROTOCOL_POWER_H
+#define TAAJ_PROTOCOL_POWER_H
+
+#include <taaj/wire.h>
+
+#define POWER_VERSION 1
+#define POWER_OP_VERSION 0
+#define POWER_OP_OFF 1
+#define POWER_OP_RESET 2
+#define POWER_OP_BUTTON 3
+
+/* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 0))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, version))
+        return 0;
+    return at;
+}
+
+/* Switch the machine off (ACPI S5, or PSCI SYSTEM_OFF). Answered only if it did not work: Failed. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_off_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 1))
+        return 0;
+    return at;
+}
+
+/* Reset the machine (ACPI's reset register or port 0xCF9, or PSCI SYSTEM_RESET). Answered only if it did not work: Failed. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_reset_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 2))
+        return 0;
+    return at;
+}
+
+/* From power to init, unasked: the power button was pressed (K15). init switches off as for Off. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_button_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 3))
+        return 0;
+    return at;
+}
+
+/* Why Off or Reset did not work, as text. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_failed_encode(unsigned char *out, size_t room, const void *why, size_t why_length)
+{
+    size_t at = 0;
+    if (!taaj_put_text(out, room, &at, why, why_length))
+        return 0;
+    return at;
+}
+
+/* How the machine is switched off (abi::PowerInfo, 32 bytes), sent by init on power's second startup channel - not an answer. `kind` is 1 for ACPI, 2 for PSCI; `reset_from_fadt` is 1 or 0. Its handles depend on the fields, so none are listed here: for PSCI, the power handle; for ACPI, the DSDT's memory, then I/O ports for PM1a control, PM1b control if `pm1b_control` is not 0, the SMI command port if `smi_command` is not 0, and the reset port; then, if `sci` is not 0, PM1a's event ports, PM1b's if `pm1b_event` is not 0, and the SCI's interrupt line last. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_description_encode(unsigned char *out, size_t room, uint8_t kind, uint64_t dsdt, uint32_t dsdt_length, uint16_t pm1a_control, uint16_t pm1b_control, uint8_t pm1_control_length, uint16_t smi_command, uint8_t acpi_enable, uint16_t reset_port, uint8_t reset_value, uint8_t reset_from_fadt, uint16_t pm1a_event, uint16_t pm1b_event, uint8_t pm1_event_length, uint16_t sci)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, dsdt))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, dsdt_length))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, pm1a_control))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, pm1b_control))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, pm1_control_length))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, smi_command))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, acpi_enable))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, reset_port))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, reset_value))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, reset_from_fadt))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, pm1a_event))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, pm1b_event))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, pm1_event_length))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, sci))
+        return 0;
+    return at;
+}
+
+#endif

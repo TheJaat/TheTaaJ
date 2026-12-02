@@ -178,3 +178,35 @@ impl<'a> Request<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+
+    #[test]
+    fn every_message_goes_out_and_comes_back() {
+        let mut out = [0u8; 512];
+        let sent = Version { version: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Version::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Version(sent)));
+        assert_eq!(Version::decode(&out[..n + 1]), None);
+        let sent = Ping;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Ping::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Ping(sent)));
+        assert_eq!(Ping::decode(&out[..n + 1]), None);
+        let sent = Record { text: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Record::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Record(sent)));
+        let sent = Read { from: 0x1234_5678_9abc_def0 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Read::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Read(sent)));
+        assert_eq!(Read::decode(&out[..n + 1]), None);
+        let sent = Answer { status: 7, text: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Answer::decode(&out[..n]), Some(sent));
+    }
+}

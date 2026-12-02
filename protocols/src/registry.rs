@@ -305,3 +305,51 @@ impl<'a> Request<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+
+    #[test]
+    fn every_message_goes_out_and_comes_back() {
+        let mut out = [0u8; 512];
+        let sent = Version { version: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Version::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Version(sent)));
+        assert_eq!(Version::decode(&out[..n + 1]), None);
+        let sent = Register { rights: 0x1234_5678, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Register::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Register(sent)));
+        let sent = Namespace { names: b"x\0" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Namespace::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Namespace(sent)));
+        let sent = Lookup { name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Lookup::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Lookup(sent)));
+        let sent = List;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(List::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::List(sent)));
+        assert_eq!(List::decode(&out[..n + 1]), None);
+        let sent = Crash;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Crash::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Crash(sent)));
+        assert_eq!(Crash::decode(&out[..n + 1]), None);
+        let sent = Narrow { names: b"x\0" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Narrow::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Narrow(sent)));
+        let sent = Answer { status: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Answer::decode(&out[..n]), Some(sent));
+        assert_eq!(Answer::decode(&out[..n + 1]), None);
+        let sent = Names { status: 7, names: b"x\0" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Names::decode(&out[..n]), Some(sent));
+    }
+}

@@ -1,0 +1,256 @@
+# The `net` protocol
+
+*Version 1. Written by `tools/idl` from `idl/net.idl`.*
+
+The network service (abi::net, user/src/bin/net.rs): what a program asks of the machine's network stack, on "net" or "net.admin". Each request comes with a channel for the answer first among its handles. An address is its four bytes in order, written here as a u32 (u32::from_le_bytes of them). Messages without a byte of their own here travel on a socket's, a listener's or a connection's channel, not the request channel. The service does not serve Version yet.
+
+Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
+
+## Version (request 0)
+
+The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 0 |
+| 1 | version | u16 |
+
+Handles, in order: answer.
+
+## Info (request 1)
+
+Who this machine is, and what the stack has counted: answered Described.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 1 |
+
+Handles, in order: answer.
+
+## Ping (request 2)
+
+An echo request to `to`, with `sequence` sent back, `length` bytes of data (PING_DATA_MAX at most), waiting `wait` ticks (1 to PING_WAIT_MAX): answered Pong, or Status (TIMED_OUT, UNREACHABLE, BAD_REQUEST).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 2 |
+| 1 | to | u32 |
+| 5 | sequence | u16 |
+| 7 | length | u16 |
+| 9 | wait | u32 |
+
+Handles, in order: answer.
+
+## UdpBind (request 3)
+
+A UDP port (0: any free one); `socket` is from now on the socket, its messages Datagram. Answered Bound, or Status.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 3 |
+| 1 | port | u16 |
+
+Handles, in order: answer, socket.
+
+## TcpConnect (request 4)
+
+A TCP connection to `port` on `to` (not port 0); `connection` is its channel, its messages Stream ones. Answered Bound (the port here) when it is made, or Status.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 4 |
+| 1 | to | u32 |
+| 5 | port | u16 |
+
+Handles, in order: answer, connection.
+
+## TcpListen (request 5)
+
+Listening on `port` (0: any free one); `listener` is its channel (Accept and Connection). Answered Bound, or Status.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 5 |
+| 1 | port | u16 |
+
+Handles, in order: answer, listener.
+
+## FilterSet (request 6)
+
+The packet filter's rules from now on, net.admin's only: `rules` is FilterRule::SIZE (8) bytes each - address (4), prefix (u8), protocol (u8), port (u16) - FILTER_RULES_MAX at most. Answered Status: OK, NOT_ALLOWED, NO_ROOM or BAD_REQUEST.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 6 |
+| 1 | rules | bytes |
+
+Handles, in order: answer.
+
+## FilterGet (request 7)
+
+The packet filter's rules: answered Rules.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 7 |
+
+Handles, in order: answer.
+
+## TimeSync (request 8)
+
+net.admin's: the time asked of the SNTP server at `port` on `to`, and the clock set. Answered Time, or Status (TIMED_OUT, NOT_ALLOWED, NO_ROOM, IN_USE).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 8 |
+| 1 | to | u32 |
+| 5 | port | u16 |
+
+Handles, in order: answer.
+
+## Status (a reply)
+
+What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+
+## Bound (a reply)
+
+What UdpBind, TcpListen and TcpConnect are answered: OK and the port here.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | port | u16 |
+
+## Described (a reply)
+
+What Info is answered: OK, then abi::net::Info's bytes. The card's address is six bytes: its first four as `mac_first`, its last two as `mac_last`. Then the counters, in abi::net's order (COUNTERS of them), and the name server DHCP named.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | mac_first | u32 |
+| 5 | mac_last | u16 |
+| 7 | address | u32 |
+| 11 | prefix | u8 |
+| 12 | gateway | u32 |
+| 16 | frames_in | u64 |
+| 24 | frames_out | u64 |
+| 32 | arp_answered | u64 |
+| 40 | echoes_answered | u64 |
+| 48 | datagrams_in | u64 |
+| 56 | bad | u64 |
+| 64 | not_for_us | u64 |
+| 72 | unsupported | u64 |
+| 80 | undelivered | u64 |
+| 88 | no_such_port | u64 |
+| 96 | not_taken | u64 |
+| 104 | segments_in | u64 |
+| 112 | segments_again | u64 |
+| 120 | segments_refused | u64 |
+| 128 | reassembled | u64 |
+| 136 | pieces_dropped | u64 |
+| 144 | icmp_errors | u64 |
+| 152 | filtered | u64 |
+| 160 | dns | u32 |
+
+## Pong (a reply)
+
+What Ping is answered: OK, who answered and the time to live its packet came with.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | from | u32 |
+| 5 | ttl | u8 |
+
+## Rules (a reply)
+
+What FilterGet is answered: OK and the rules, 8 bytes each as in FilterSet.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | rules | bytes |
+
+## Time (a reply)
+
+What TimeSync is answered: OK (or NOT_ALLOWED if the clock could not be set), the time now (ns since 1970), how far the clock moved (ns), and the server's stratum.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | now | u64 |
+| 9 | moved | i64 |
+| 17 | stratum | u8 |
+
+## Datagram (a reply)
+
+On a socket's channel, both ways: one datagram. From the program, where it goes; from the service, where it came from (DATAGRAM_MAX bytes of data at most).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | address | u32 |
+| 4 | port | u16 |
+| 6 | data | bytes |
+
+## Undelivered (a reply)
+
+On a socket's channel, to the program: a datagram sent from here was not delivered. From 255.255.255.255 port 0, then the status (REFUSED or UNREACHABLE) and where it was going.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | from | u32 |
+| 4 | from_port | u16 |
+| 6 | status | u8 |
+| 7 | to | u32 |
+| 11 | to_port | u16 |
+
+## Accept (a reply)
+
+On a listener's channel, from the program: one more connection will be taken. `accept` is always 1 (LISTENER_ACCEPT).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | accept | u8 |
+
+## Connection (a reply)
+
+On a listener's channel, to the program: a connection made, who it is with, and its channel.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | address | u32 |
+| 4 | port | u16 |
+
+Handles, in order: connection.
+
+## StreamData (a reply)
+
+On a connection's channel, both ways: the next bytes of the stream. `what` is always 1 (STREAM_DATA); STREAM_DATA_MAX bytes at most.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
+| 1 | data | bytes |
+
+## StreamEnd (a reply)
+
+On a connection's channel, both ways: no more will come this way. `what` is always 2 (STREAM_END).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
+
+## StreamFailed (a reply)
+
+On a connection's channel, to the program, and the last there: the connection failed. `what` is always 3 (STREAM_FAILED).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | what | u8 |
+| 1 | status | u8 |
+

@@ -1,0 +1,876 @@
+//! The `window` protocol, version 1. The window protocol (gui::protocol): how programs open and use windows. OPEN and NOTIFY go on the window server's channel ("windows"); after OPEN, a window's own channel carries the program's requests one way and the server's events the other. Numbers little-endian. The three sets reuse the same first bytes, and the IDL allows a byte once, so only the program's requests on a window's channel are requests here; OPEN, NOTIFY and the events are replies whose first field, `kind`, is their first byte.
+//!
+//! Written by tools/idl from idl/window.idl: change that, not this.
+
+use crate::wire::*;
+
+pub const NAME: &str = "window";
+pub const VERSION: u16 = 1;
+
+pub const OP_VERSION: u8 = 0;
+pub const OP_DAMAGE: u8 = 1;
+pub const OP_TITLE: u8 = 2;
+pub const OP_WROTE: u8 = 3;
+pub const OP_COPIED: u8 = 4;
+pub const OP_RESIZED: u8 = 5;
+pub const OP_ATTENTION: u8 = 6;
+pub const OP_SETTING: u8 = 7;
+
+/// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    pub version: u16,
+}
+
+impl Version {
+    pub const OP: u8 = 0;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.version)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let version = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Version { version })
+    }
+}
+
+/// Program to server: this part of the window has new pixels. Each 0 to SIZE_MAX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Damage {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Damage {
+    pub const OP: u8 = 1;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.x)?;
+        put_u16(out, &mut at, self.y)?;
+        put_u16(out, &mut at, self.width)?;
+        put_u16(out, &mut at, self.height)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let x = get_u16(message, &mut at)?;
+        let y = get_u16(message, &mut at)?;
+        let width = get_u16(message, &mut at)?;
+        let height = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Damage { x, y, width, height })
+    }
+}
+
+/// Program to server: a new title, at most TITLE_MAX bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Title<'a> {
+    pub title: &'a [u8],
+}
+
+impl<'a> Title<'a> {
+    pub const OP: u8 = 2;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.title)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let title = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Title { title })
+    }
+}
+
+/// Program to server: the next damage shows this many new characters (K44, K114).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wrote {
+    pub count: u32,
+}
+
+impl Wrote {
+    pub const OP: u8 = 3;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.count)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let count = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Wrote { count })
+    }
+}
+
+/// Program to server: the answer to Copy, `length` bytes of text in the memory object.
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Copied {
+    pub length: u32,
+}
+
+impl Copied {
+    pub const OP: u8 = 4;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.length)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let length = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Copied { length })
+    }
+}
+
+/// Program to server: the answer to Resize, the window now this size (1 to SIZE_MAX each), its pixels in the memory object.
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resized {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Resized {
+    pub const OP: u8 = 5;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.width)?;
+        put_u32(out, &mut at, self.height)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let width = get_u32(message, &mut at)?;
+        let height = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Resized { width, height })
+    }
+}
+
+/// Program to server: the window asks for the user's attention. Nothing follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attention;
+
+impl Attention {
+    pub const OP: u8 = 6;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Attention)
+    }
+}
+
+/// Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Setting {
+    pub kind: u8,
+    pub value: u8,
+}
+
+impl Setting {
+    pub const OP: u8 = 7;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.value)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let kind = get_u8(message, &mut at)?;
+        let value = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Setting { kind, value })
+    }
+}
+
+/// Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
+///
+/// Its handles, in order: channel, memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Open<'a> {
+    pub kind: u8,
+    pub width: u16,
+    pub height: u16,
+    pub title: &'a [u8],
+}
+
+impl<'a> Open<'a> {
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u16(out, &mut at, self.width)?;
+        put_u16(out, &mut at, self.height)?;
+        put_bytes(out, &mut at, self.title)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let width = get_u16(message, &mut at)?;
+        let height = get_u16(message, &mut at)?;
+        let title = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Open { kind, width, height, title })
+    }
+}
+
+/// Program to server, on "windows": kind 2 (NOTIFY), a notification of 1 to NOTICE_MAX bytes of UTF-8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Notify<'a> {
+    pub kind: u8,
+    pub text: &'a str,
+}
+
+impl<'a> Notify<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_text(out, &mut at, self.text)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let text = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Notify { kind, text })
+    }
+}
+
+/// Server to program: kind 1 (OPENED), the window's number and the screen's pixel format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opened {
+    pub kind: u8,
+    pub id: u32,
+    pub red_size: u8,
+    pub red_shift: u8,
+    pub green_size: u8,
+    pub green_shift: u8,
+    pub blue_size: u8,
+    pub blue_shift: u8,
+}
+
+impl Opened {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.id)?;
+        put_u8(out, &mut at, self.red_size)?;
+        put_u8(out, &mut at, self.red_shift)?;
+        put_u8(out, &mut at, self.green_size)?;
+        put_u8(out, &mut at, self.green_shift)?;
+        put_u8(out, &mut at, self.blue_size)?;
+        put_u8(out, &mut at, self.blue_shift)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let id = get_u32(message, &mut at)?;
+        let red_size = get_u8(message, &mut at)?;
+        let red_shift = get_u8(message, &mut at)?;
+        let green_size = get_u8(message, &mut at)?;
+        let green_shift = get_u8(message, &mut at)?;
+        let blue_size = get_u8(message, &mut at)?;
+        let blue_shift = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Opened { kind, id, red_size, red_shift, green_size, green_shift, blue_size, blue_shift })
+    }
+}
+
+/// Server to program: kind 2 (REFUSED), why, in words for a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused<'a> {
+    pub kind: u8,
+    pub why: &'a [u8],
+}
+
+impl<'a> Refused<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_bytes(out, &mut at, self.why)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let why = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Refused { kind, why })
+    }
+}
+
+/// Server to program: kind 3 (KEY), the bytes a terminal sends for the keys typed; at least one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Key<'a> {
+    pub kind: u8,
+    pub bytes: &'a [u8],
+}
+
+impl<'a> Key<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_bytes(out, &mut at, self.bytes)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let bytes = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Key { kind, bytes })
+    }
+}
+
+/// Server to program: kind 4 (POINTER), where (x and y are i32, here u32 of the same bits) and the buttons held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pointer {
+    pub kind: u8,
+    pub x: u32,
+    pub y: u32,
+    pub buttons: u8,
+}
+
+impl Pointer {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.x)?;
+        put_u32(out, &mut at, self.y)?;
+        put_u8(out, &mut at, self.buttons)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let x = get_u32(message, &mut at)?;
+        let y = get_u32(message, &mut at)?;
+        let buttons = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Pointer { kind, x, y, buttons })
+    }
+}
+
+/// Server to program: kind 5 (FOCUS), 1 got the focus, 0 lost it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Focus {
+    pub kind: u8,
+    pub focused: u8,
+}
+
+impl Focus {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.focused)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let focused = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Focus { kind, focused })
+    }
+}
+
+/// Server to program: kind 6 (CLOSE), its close box was clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Close {
+    pub kind: u8,
+}
+
+impl Close {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Close { kind })
+    }
+}
+
+/// Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCode {
+    pub kind: u8,
+    pub code: u16,
+    pub down: u8,
+    pub modifiers: u8,
+}
+
+impl KeyCode {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u16(out, &mut at, self.code)?;
+        put_u8(out, &mut at, self.down)?;
+        put_u8(out, &mut at, self.modifiers)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let code = get_u16(message, &mut at)?;
+        let down = get_u8(message, &mut at)?;
+        let modifiers = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(KeyCode { kind, code, down, modifiers })
+    }
+}
+
+/// Server to program: kind 8 (WHEEL), where (i32s, here u32 of the same bits) and the clicks (an i8, here u8 of the same bits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wheel {
+    pub kind: u8,
+    pub x: u32,
+    pub y: u32,
+    pub clicks: u8,
+}
+
+impl Wheel {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.x)?;
+        put_u32(out, &mut at, self.y)?;
+        put_u8(out, &mut at, self.clicks)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let x = get_u32(message, &mut at)?;
+        let y = get_u32(message, &mut at)?;
+        let clicks = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Wheel { kind, x, y, clicks })
+    }
+}
+
+/// Server to program: kind 9 (COPY), the user asked to copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Copy {
+    pub kind: u8,
+}
+
+impl Copy {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Copy { kind })
+    }
+}
+
+/// Server to program: kind 10 (PASTE), `length` bytes of text in the read-only memory object.
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Paste {
+    pub kind: u8,
+    pub length: u32,
+}
+
+impl Paste {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.length)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let length = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Paste { kind, length })
+    }
+}
+
+/// Server to program: kind 11 (RESIZE), draw at this size and answer Resized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resize {
+    pub kind: u8,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Resize {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u32(out, &mut at, self.width)?;
+        put_u32(out, &mut at, self.height)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let width = get_u32(message, &mut at)?;
+        let height = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Resize { kind, width, height })
+    }
+}
+
+/// Server to program: kind 12 (CUT), as Copy, and the program takes the selection out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cut {
+    pub kind: u8,
+}
+
+impl Cut {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Cut { kind })
+    }
+}
+
+/// Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, 1 to TITLE_MAX bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Launch<'a> {
+    pub kind: u8,
+    pub name: &'a [u8],
+}
+
+impl<'a> Launch<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_bytes(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let name = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Launch { kind, name })
+    }
+}
+
+/// Server to program: kind 14 (CONTRAST), high contrast 1 on, 0 off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contrast {
+    pub kind: u8,
+    pub on: u8,
+}
+
+impl Contrast {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Contrast { kind, on })
+    }
+}
+
+/// Any request of the protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request<'a> {
+    Version(Version),
+    Damage(Damage),
+    Title(Title<'a>),
+    Wrote(Wrote),
+    Copied(Copied),
+    Resized(Resized),
+    Attention(Attention),
+    Setting(Setting),
+}
+
+impl<'a> Request<'a> {
+    /// Read from `message`, by its first byte: None if it is no request of this protocol.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        match *message.first()? {
+            Version::OP => Version::decode(message).map(Request::Version),
+            Damage::OP => Damage::decode(message).map(Request::Damage),
+            Title::OP => Title::decode(message).map(Request::Title),
+            Wrote::OP => Wrote::decode(message).map(Request::Wrote),
+            Copied::OP => Copied::decode(message).map(Request::Copied),
+            Resized::OP => Resized::decode(message).map(Request::Resized),
+            Attention::OP => Attention::decode(message).map(Request::Attention),
+            Setting::OP => Setting::decode(message).map(Request::Setting),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+
+    #[test]
+    fn every_message_goes_out_and_comes_back() {
+        let mut out = [0u8; 512];
+        let sent = Version { version: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Version::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Version(sent)));
+        assert_eq!(Version::decode(&out[..n + 1]), None);
+        let sent = Damage { x: 0x1234, y: 0x1234, width: 0x1234, height: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Damage::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Damage(sent)));
+        assert_eq!(Damage::decode(&out[..n + 1]), None);
+        let sent = Title { title: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Title::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Title(sent)));
+        let sent = Wrote { count: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Wrote::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Wrote(sent)));
+        assert_eq!(Wrote::decode(&out[..n + 1]), None);
+        let sent = Copied { length: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Copied::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Copied(sent)));
+        assert_eq!(Copied::decode(&out[..n + 1]), None);
+        let sent = Resized { width: 0x1234_5678, height: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Resized::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Resized(sent)));
+        assert_eq!(Resized::decode(&out[..n + 1]), None);
+        let sent = Attention;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Attention::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Attention(sent)));
+        assert_eq!(Attention::decode(&out[..n + 1]), None);
+        let sent = Setting { kind: 7, value: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Setting::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Setting(sent)));
+        assert_eq!(Setting::decode(&out[..n + 1]), None);
+        let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Open::decode(&out[..n]), Some(sent));
+        let sent = Notify { kind: 7, text: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Notify::decode(&out[..n]), Some(sent));
+        let sent = Opened { kind: 7, id: 0x1234_5678, red_size: 7, red_shift: 7, green_size: 7, green_shift: 7, blue_size: 7, blue_shift: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Opened::decode(&out[..n]), Some(sent));
+        assert_eq!(Opened::decode(&out[..n + 1]), None);
+        let sent = Refused { kind: 7, why: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Refused::decode(&out[..n]), Some(sent));
+        let sent = Key { kind: 7, bytes: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Key::decode(&out[..n]), Some(sent));
+        let sent = Pointer { kind: 7, x: 0x1234_5678, y: 0x1234_5678, buttons: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Pointer::decode(&out[..n]), Some(sent));
+        assert_eq!(Pointer::decode(&out[..n + 1]), None);
+        let sent = Focus { kind: 7, focused: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Focus::decode(&out[..n]), Some(sent));
+        assert_eq!(Focus::decode(&out[..n + 1]), None);
+        let sent = Close { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Close::decode(&out[..n]), Some(sent));
+        assert_eq!(Close::decode(&out[..n + 1]), None);
+        let sent = KeyCode { kind: 7, code: 0x1234, down: 7, modifiers: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(KeyCode::decode(&out[..n]), Some(sent));
+        assert_eq!(KeyCode::decode(&out[..n + 1]), None);
+        let sent = Wheel { kind: 7, x: 0x1234_5678, y: 0x1234_5678, clicks: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Wheel::decode(&out[..n]), Some(sent));
+        assert_eq!(Wheel::decode(&out[..n + 1]), None);
+        let sent = Copy { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Copy::decode(&out[..n]), Some(sent));
+        assert_eq!(Copy::decode(&out[..n + 1]), None);
+        let sent = Paste { kind: 7, length: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Paste::decode(&out[..n]), Some(sent));
+        assert_eq!(Paste::decode(&out[..n + 1]), None);
+        let sent = Resize { kind: 7, width: 0x1234_5678, height: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Resize::decode(&out[..n]), Some(sent));
+        assert_eq!(Resize::decode(&out[..n + 1]), None);
+        let sent = Cut { kind: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Cut::decode(&out[..n]), Some(sent));
+        assert_eq!(Cut::decode(&out[..n + 1]), None);
+        let sent = Launch { kind: 7, name: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Launch::decode(&out[..n]), Some(sent));
+        let sent = Contrast { kind: 7, on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Contrast::decode(&out[..n]), Some(sent));
+        assert_eq!(Contrast::decode(&out[..n + 1]), None);
+    }
+}

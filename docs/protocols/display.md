@@ -1,0 +1,193 @@
+# The `display` protocol
+
+*Version 1. Written by `tools/idl` from `idl/display.idl`.*
+
+The display protocol (abi::display): what init, the drivers of keyboards and pointing devices, and the shell send to the display, and to the terminal behind it (term, or the serial port's driver where there is no screen). One message each, its first byte saying what it is; numbers little-endian.
+
+Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
+
+## Version (request 0)
+
+The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 0 |
+| 1 | version | u16 |
+
+Handles, in order: answer.
+
+## Info (request 1)
+
+From init, first: what to draw on, an abi::FramebufferInfo of 19 bytes. To the display it may bring one handle, the channel of a virtio GPU's flushes (K123), when there is one; the IDL has no optional handle, so it is not listed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 1 |
+| 1 | width | u32 |
+| 5 | height | u32 |
+| 9 | pitch | u32 |
+| 13 | bpp | u8 |
+| 14 | red_size | u8 |
+| 15 | red_shift | u8 |
+| 16 | green_size | u8 |
+| 17 | green_shift | u8 |
+| 18 | blue_size | u8 |
+| 19 | blue_shift | u8 |
+
+## Text (request 2)
+
+Terminal bytes to show, passed on in order to the terminal.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 2 |
+| 1 | bytes | bytes |
+
+## Stall (request 3)
+
+A test: the display does nothing for this many ticks (at most STALL_MAX).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 3 |
+| 1 | ticks | u64 |
+
+## Pointer (request 4)
+
+From a pointing device's driver: absolute 0 (moved by x, y) or 1 (at x, y, each 0 to 0x7FFF); x and y are i32, here u32 of the same bits; buttons a bit each (1 left, 2 right, 4 middle); wheel an i8, here u8 of the same bits.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 4 |
+| 1 | absolute | u8 |
+| 2 | x | u32 |
+| 6 | y | u32 |
+| 10 | buttons | u8 |
+| 11 | wheel | u8 |
+
+## Bench (request 5)
+
+The desktop benchmark: one composition and a drag, timed. Nothing follows.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 5 |
+
+## Keys (request 6)
+
+Time the next `count` keys to the screen (at most KEYS_MAX).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 6 |
+| 1 | count | u32 |
+
+## Key (request 7)
+
+From a keyboard's driver: a key code (Linux's numbering), and 1 down or 0 up.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 7 |
+| 1 | code | u16 |
+| 3 | down | u8 |
+
+## Layout (request 8)
+
+The keyboard layout's name, ASCII, 1 to LAYOUT_NAME_MAX bytes ("us", "dvorak").
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 8 |
+| 1 | name | text |
+
+## CrashTerminal (request 9)
+
+A test: passed on to the terminal, which crashes on it. Nothing follows.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 9 |
+
+## Size (request 10)
+
+To the terminal: its size, answered SizeAnswer on the handle.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 10 |
+
+Handles, in order: answer.
+
+## Deaf (request 11)
+
+A test: the display reads no messages for this many ticks (at most STALL_MAX), but answers init's pings.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 11 |
+| 1 | ticks | u64 |
+
+## Mode (request 12)
+
+To the terminal: the mode flags, 1 CANONICAL, 2 ECHO, 4 SIGNALS.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 12 |
+| 1 | flags | u8 |
+
+## Read (request 13)
+
+To the terminal: the reader waits for the next line, or key in a raw mode. Nothing follows.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 13 |
+
+## CrashWm (request 14)
+
+A test: passed on to the window manager, which crashes on it. Nothing follows.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 14 |
+
+## Accel (request 15)
+
+The pointer's acceleration, 0 (off) to ACCEL_MAX.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 15 |
+| 1 | level | u8 |
+
+## Contrast (request 16)
+
+High contrast: 1 on, 0 off.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 16 |
+| 1 | on | u8 |
+
+## Zoom (request 17)
+
+The magnifier, 1 (none) to 3.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 17 |
+| 1 | zoom | u8 |
+
+## SizeAnswer (a reply)
+
+The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | columns | u16 |
+| 3 | rows | u16 |
+
