@@ -2011,6 +2011,25 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# Two network cards, two networks, and the routing table (K57)
+# (scripts/route-test.sh), on both CPUs.
+ROUTE64_LOG = $(BUILD_DIR)/route64.log
+route64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(ROUTE64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/route-test.sh x86_64 $(ISO64_IMG) $(ROUTE64_LOG).disk $(ROUTE64_LOG)
+	@echo "route64-test passed"
+
+ROUTE_A64_LOG = $(BUILD_DIR)/aarch64/route.log
+aarch64-route-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(ROUTE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/route-test.sh aarch64 $(KERNEL_A64_IMAGE) $(ROUTE_A64_LOG).disk $(ROUTE_A64_LOG)
+	@echo "aarch64-route-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 E1000_A64_LOG = $(BUILD_DIR)/aarch64/e1000.log
 aarch64-e1000-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -2992,6 +3011,8 @@ TEST64_PARTS = \
 	aarch64-net-test \
 	aarch64-pci-test \
 	swap64-test \
+	route64-test \
+	aarch64-route-test \
 	aarch64-swap-test \
 	aarch64-e1000-test \
 	ip64-test \

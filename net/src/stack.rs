@@ -14,8 +14,12 @@
 //!   - holds a packet back while it asks, and sends it when the answer
 //!     comes - or drops it after three questions and three seconds;
 //!   - answers pings;
-//!   - decides where a packet goes: to the machine itself if it is on
-//!     this wire, to the gateway (a router) if it is not;
+//!   - decides where a packet goes (K57): out of which card - an
+//!     interface each, with its own address and network - and to whom:
+//!     the machine itself if it is on that card's network, else a
+//!     router. The routing table: each interface's network, the routes
+//!     set (`set_routes`), and a default by way of each interface's
+//!     router; the longest match wins;
 //!   - keeps the TCP connections (each one is a `tcp::Connection`):
 //!     finds the one a segment belongs to, makes a new one when a SYN
 //!     arrives for a port that is listened on, says "no such
@@ -118,6 +122,21 @@ pub struct Config {
     pub gateway: Ipv4,
 }
 
+/// A route (K57): packets for `network`/`prefix` go out of interface
+/// `interface`, to `via` (a router on that interface's network), or
+/// straight to their machine if `via` is `Ipv4::NONE`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RouteRule {
+    pub network: Ipv4,
+    pub prefix: u8,
+    pub via: Ipv4,
+    pub interface: usize,
+}
+
+/// Routes set at most, and interfaces at most.
+pub const ROUTES_MAX: usize = 16;
+pub const INTERFACES_MAX: usize = 4;
+
 /// What the card is to do with a frame (K58), as abi::nic's HINT:
 /// finish its checksum - the TCP or UDP header at `checksum_start`
 /// from the frame's start, its checksum `checksum_offset` into it - and
@@ -195,6 +214,19 @@ pub struct Offloads {
 /// Where frames go out.
 pub trait Wire {
     fn send(&mut self, frame: &[u8]);
+
+    /// A frame for the card of interface `interface` (K57). A wire with
+    /// one card sends every frame on it.
+    fn send_on(&mut self, interface: usize, frame: &[u8]) {
+        let _ = interface;
+        self.send(frame);
+    }
+
+    /// `send_hinted`, on interface `interface`'s card.
+    fn send_hinted_on(&mut self, interface: usize, frame: &[u8], hint: Hint) {
+        let _ = interface;
+        self.send_hinted(frame, hint);
+    }
 
     /// A frame with a HINT for the card (K58). Without a card that does
     /// it, the checksum is finished here.
@@ -305,16 +337,18 @@ pub struct Counters {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Neighbour {
     Free,
-    /// Asked for `tries` times; to be asked again (or given up) at `next`.
-    Asking { ip: Ipv4, tries: u8, next: u64 },
-    Known { ip: Ipv4, mac: Mac, until: u64 },
+    /// Asked for `tries` times on interface `on`; to be asked again (or
+    /// given up) at `next`.
+    Asking { ip: Ipv4, on: usize, tries: u8, next: u64 },
+    Known { ip: Ipv4, on: usize, mac: Mac, until: u64 },
 }
 
 impl Neighbour {
-    fn ip(&self) -> Option<Ipv4> {
+    /// Whether it is `ip` on interface `on`.
+    fn is(&self, ip: Ipv4, on: usize) -> bool {
         match *self {
-            Neighbour::Free => None,
-            Neighbour::Asking { ip, .. } | Neighbour::Known { ip, .. } => Some(ip),
+            Neighbour::Free => false,
+            Neighbour::Asking { ip: known, on: known_on, .. } | Neighbour::Known { ip: known, on: known_on, .. } => known == ip && known_on == on,
         }
     }
 }
@@ -324,6 +358,8 @@ impl Neighbour {
 struct Held {
     used: bool,
     next_hop: Ipv4,
+    /// The interface it goes out of (K57).
+    on: usize,
     length: usize,
     frame: [u8; FRAME_MAX],
     /// Its HINT for the card (K58).
@@ -331,8 +367,10 @@ struct Held {
 }
 
 enum Route {
-    Everyone,
-    Via(Ipv4),
+    /// Everyone on interface .0's network.
+    Everyone(usize),
+    /// Out of interface .0, to the machine .1.
+    Via(usize, Ipv4),
     /// This machine itself (K33): 127.0.0.0/8, or its own address.
     Local,
     None,
@@ -386,7 +424,15 @@ struct Slot {
 }
 
 pub struct Stack {
-    config: Config,
+    /// The interfaces (K57): a card each, with its address, network and
+    /// router. The first is the one `config` and `set_config` speak of.
+    interfaces: Vec<Config>,
+    /// The routes set (K57), besides each interface's own network and
+    /// router.
+    routes: Vec<RouteRule>,
+    /// While a datagram is sent out of one interface whatever the routes
+    /// say (`send_udp_on`: DHCP, asking a card's network for an address).
+    pinned: Option<usize>,
     neighbours: [Neighbour; NEIGHBOURS],
     held: [Held; HELD],
     /// The frame being built.
@@ -420,9 +466,11 @@ pub struct Stack {
 impl Stack {
     pub fn new(config: Config) -> Stack {
         Stack {
-            config,
+            interfaces: alloc::vec![config],
+            routes: Vec::new(),
+            pinned: None,
             neighbours: [Neighbour::Free; NEIGHBOURS],
-            held: core::array::from_fn(|_| Held { used: false, next_hop: Ipv4::NONE, length: 0, frame: [0; FRAME_MAX], hint: None }),
+            held: core::array::from_fn(|_| Held { used: false, next_hop: Ipv4::NONE, on: 0, length: 0, frame: [0; FRAME_MAX], hint: None }),
             out: alloc::vec![0; SEGMENTED_MAX],
             looped: alloc::collections::VecDeque::new(),
             identification: 0,
@@ -473,33 +521,87 @@ impl Stack {
         &self.rules
     }
 
-    /// A new address, network and router (K30: what DHCP gave).
+    /// A new address, network and router for the first interface (K30:
+    /// what DHCP gave).
     pub fn set_config(&mut self, config: Config) {
-        self.config = config;
+        self.interfaces[0] = config;
     }
 
+    /// The first interface's.
     pub fn config(&self) -> &Config {
-        &self.config
+        &self.interfaces[0]
+    }
+
+    /// Another interface (K57): a second card, with its address, network
+    /// and router; its number, or None if there are INTERFACES_MAX.
+    pub fn add_interface(&mut self, config: Config) -> Option<usize> {
+        if self.interfaces.len() >= INTERFACES_MAX {
+            return None;
+        }
+        self.interfaces.push(config);
+        Some(self.interfaces.len() - 1)
+    }
+
+    /// Interface `n`'s new address, network and router.
+    pub fn set_interface(&mut self, n: usize, config: Config) {
+        if let Some(slot) = self.interfaces.get_mut(n) {
+            *slot = config;
+        }
+    }
+
+    pub fn interfaces(&self) -> &[Config] {
+        &self.interfaces
+    }
+
+    /// The routes from now on, in place of the old (K57): False, and
+    /// nothing changed, if there are more than ROUTES_MAX or one names
+    /// an interface there is not.
+    pub fn set_routes(&mut self, routes: &[RouteRule]) -> bool {
+        if routes.len() > ROUTES_MAX || routes.iter().any(|route| route.interface >= self.interfaces.len() || route.prefix > 32) {
+            return false;
+        }
+        self.routes = routes.to_vec();
+        true
+    }
+
+    pub fn routes(&self) -> &[RouteRule] {
+        &self.routes
     }
 
     pub fn counters(&self) -> &Counters {
         &self.counters
     }
 
-    fn is_broadcast(&self, address: Ipv4) -> bool {
-        address == Ipv4::BROADCAST || (self.config.prefix < 31 && address == self.config.address.network_broadcast(self.config.prefix))
+    /// The interface whose network's broadcast `address` is, if one's.
+    fn broadcast_of(&self, address: Ipv4) -> Option<usize> {
+        self.interfaces.iter().position(|config| config.prefix < 31 && config.address != Ipv4::NONE && address == config.address.network_broadcast(config.prefix))
     }
 
-    /// Whether `ip` is this machine: its address, or 127.0.0.0/8 (K33).
+    fn is_broadcast(&self, address: Ipv4) -> bool {
+        address == Ipv4::BROADCAST || self.broadcast_of(address).is_some()
+    }
+
+    /// Whether `ip` is this machine: an interface's address, or
+    /// 127.0.0.0/8 (K33).
     pub fn is_mine(&self, ip: Ipv4) -> bool {
-        ip == self.config.address || ip.0[0] == 127
+        ip.0[0] == 127 || (ip != Ipv4::NONE && self.interfaces.iter().any(|config| config.address == ip))
     }
 
     /// The address a packet to `to` comes from: 127.0.0.1 to 127.0.0.0/8,
-    /// so that the answer is to the address that was asked; else this
-    /// machine's.
+    /// so that the answer is to the address that was asked; else the
+    /// address of the interface it goes out of (K57) - the first's if it
+    /// goes nowhere, or to this machine itself.
     fn source_for(&self, to: Ipv4) -> Ipv4 {
-        if to.0[0] == 127 { LOOPBACK } else { self.config.address }
+        if to.0[0] == 127 {
+            return LOOPBACK;
+        }
+        if self.is_mine(to) {
+            return to;
+        }
+        match self.route(to) {
+            Route::Via(on, _) | Route::Everyone(on) => self.interfaces[on].address,
+            _ => self.interfaces[0].address,
+        }
     }
 
     /// The next frame this machine sent to itself (K33), to be given to
@@ -513,35 +615,80 @@ impl Stack {
         !self.looped.is_empty()
     }
 
+    /// Where a packet for `to` goes (K57): the longest of the routes
+    /// that take it - those set, each interface's own network, and a
+    /// default by way of each interface's router - with, between two as
+    /// long, one set before an interface's network before a default, and
+    /// a first interface before a later one. 255.255.255.255 goes out of
+    /// the first interface.
     fn route(&self, to: Ipv4) -> Route {
         if self.is_mine(to) {
-            Route::Local
-        } else if to == Ipv4::NONE {
-            Route::None
-        } else if self.is_broadcast(to) {
-            Route::Everyone
-        } else if self.config.address.same_network(to, self.config.prefix) {
-            Route::Via(to)
-        } else if self.config.gateway != Ipv4::NONE {
-            Route::Via(self.config.gateway)
-        } else {
-            Route::None
+            return Route::Local;
+        }
+        if to == Ipv4::NONE {
+            return Route::None;
+        }
+        if to == Ipv4::BROADCAST {
+            return Route::Everyone(self.pinned.unwrap_or(0));
+        }
+        if let Some(on) = self.broadcast_of(to) {
+            return Route::Everyone(on);
+        }
+        // (prefix, rank: 2 set, 1 a network, 0 a default; the route.)
+        let mut best: Option<(u8, u8, usize, Ipv4)> = None;
+        let mut consider = |prefix: u8, rank: u8, on: usize, via: Ipv4| {
+            if best.is_none_or(|(p, r, _, _)| (prefix, rank) > (p, r)) {
+                best = Some((prefix, rank, on, via));
+            }
+        };
+        for route in &self.routes {
+            if route.network.same_network(to, route.prefix) && self.interfaces[route.interface].address != Ipv4::NONE {
+                consider(route.prefix, 2, route.interface, route.via);
+            }
+        }
+        for (on, config) in self.interfaces.iter().enumerate() {
+            if config.address != Ipv4::NONE && config.address.same_network(to, config.prefix) {
+                consider(config.prefix, 1, on, Ipv4::NONE);
+            }
+        }
+        for (on, config) in self.interfaces.iter().enumerate() {
+            if config.gateway != Ipv4::NONE {
+                consider(0, 0, on, config.gateway);
+            }
+        }
+        match best {
+            Some((_, _, on, via)) => Route::Via(on, if via == Ipv4::NONE { to } else { via }),
+            None => Route::None,
         }
     }
 
-    /// The machine on this wire that a packet for `to` is handed to:
-    /// `to` itself, or the gateway. None for everyone, and for nowhere.
+    /// The machine on a wire that a packet for `to` is handed to: `to`
+    /// itself, or a router. None for everyone, and for nowhere.
     pub fn next_hop(&self, to: Ipv4) -> Option<Ipv4> {
         match self.route(to) {
-            Route::Via(hop) => Some(hop),
+            Route::Via(_, hop) => Some(hop),
             _ => None,
         }
     }
 
-    /// The card that has `ip`, if that is known (and still believed).
+    /// The interface a packet for `to` goes out of (K57), if any.
+    pub fn interface_for(&self, to: Ipv4) -> Option<usize> {
+        match self.route(to) {
+            Route::Via(on, _) | Route::Everyone(on) => Some(on),
+            _ => None,
+        }
+    }
+
+    /// The card that has `ip`, if that is known (and still believed), on
+    /// the interface packets for it go out of.
     pub fn neighbour(&self, ip: Ipv4, now: u64) -> Option<Mac> {
+        let on = self.interface_for(ip).unwrap_or(0);
+        self.neighbour_on(on, ip, now)
+    }
+
+    fn neighbour_on(&self, on: usize, ip: Ipv4, now: u64) -> Option<Mac> {
         self.neighbours.iter().find_map(|neighbour| match *neighbour {
-            Neighbour::Known { ip: known, mac, until } if known == ip && now < until => Some(mac),
+            Neighbour::Known { ip: known, on: known_on, mac, until } if known == ip && known_on == on && now < until => Some(mac),
             _ => None,
         })
     }
@@ -556,33 +703,34 @@ impl Stack {
         asking.chain(connections).min()
     }
 
-    fn put(&mut self, frame: &[u8], wire: &mut dyn Wire) {
+    fn put(&mut self, on: usize, frame: &[u8], wire: &mut dyn Wire) {
         self.counters.frames_out += 1;
-        wire.send(frame);
+        wire.send_on(on, frame);
     }
 
-    fn ask(&mut self, ip: Ipv4, wire: &mut dyn Wire) {
+    fn ask(&mut self, ip: Ipv4, on: usize, wire: &mut dyn Wire) {
+        let config = self.interfaces[on];
         let mut frame = [0u8; ethernet::HEADER + arp::SIZE];
-        ethernet::write(&mut frame, EVERYONE, self.config.mac, ethernet::TYPE_ARP);
-        let question = arp::Packet { operation: arp::REQUEST, sender_mac: self.config.mac, sender_ip: self.config.address, target_mac: [0; 6], target_ip: ip };
+        ethernet::write(&mut frame, EVERYONE, config.mac, ethernet::TYPE_ARP);
+        let question = arp::Packet { operation: arp::REQUEST, sender_mac: config.mac, sender_ip: config.address, target_mac: [0; 6], target_ip: ip };
         question.write(&mut frame[ethernet::HEADER..]);
-        self.put(&frame, wire);
+        self.put(on, &frame, wire);
     }
 
     /// Notes that `ip` is at `mac`. An address being asked for, or
     /// known already, is always updated; a new one is added only if
     /// `add` (it spoke to this machine: an answer will be wanted).
-    fn learn(&mut self, ip: Ipv4, mac: Mac, add: bool, now: u64, wire: &mut dyn Wire) {
+    fn learn(&mut self, ip: Ipv4, mac: Mac, add: bool, on: usize, now: u64, wire: &mut dyn Wire) {
         // Not addresses a machine can have: nothing to remember.
         if ip == Ipv4::NONE || self.is_broadcast(ip) || mac[0] & 1 != 0 {
             return;
         }
-        let known = Neighbour::Known { ip, mac, until: now + ARP_KEEP_MS };
-        if let Some(slot) = self.neighbours.iter().position(|neighbour| neighbour.ip() == Some(ip)) {
+        let known = Neighbour::Known { ip, on, mac, until: now + ARP_KEEP_MS };
+        if let Some(slot) = self.neighbours.iter().position(|neighbour| neighbour.is(ip, on)) {
             let was_asking = matches!(self.neighbours[slot], Neighbour::Asking { .. });
             self.neighbours[slot] = known;
             if was_asking {
-                self.release(ip, mac, wire);
+                self.release(ip, on, mac, wire);
             }
             return;
         }
@@ -602,17 +750,18 @@ impl Stack {
         }
     }
 
-    /// Sends every packet that was waiting for `next_hop`'s card.
-    fn release(&mut self, next_hop: Ipv4, mac: Mac, wire: &mut dyn Wire) {
+    /// Sends every packet that was waiting for `next_hop`'s card on
+    /// interface `on`.
+    fn release(&mut self, next_hop: Ipv4, on: usize, mac: Mac, wire: &mut dyn Wire) {
         for n in 0..HELD {
-            if self.held[n].used && self.held[n].next_hop == next_hop {
+            if self.held[n].used && self.held[n].next_hop == next_hop && self.held[n].on == on {
                 self.held[n].used = false;
                 self.held[n].frame[..6].copy_from_slice(&mac);
                 self.counters.frames_out += 1;
                 let frame = &self.held[n].frame[..self.held[n].length];
                 match self.held[n].hint {
-                    Some(hint) => wire.send_hinted(frame, hint),
-                    None => wire.send(frame),
+                    Some(hint) => wire.send_hinted_on(on, frame, hint),
+                    None => wire.send_on(on, frame),
                 }
             }
         }
@@ -626,9 +775,15 @@ impl Stack {
     /// As `receive`; `checked`: the card checked the frame's TCP or UDP
     /// checksum, and it was right (K58) - it is not added up again.
     pub fn receive_checked<'a>(&mut self, frame: &'a [u8], checked: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
+        self.receive_on(0, frame, checked, now, wire)
+    }
+
+    /// As `receive_checked`, from interface `on`'s card (K57).
+    pub fn receive_on<'a>(&mut self, on: usize, frame: &'a [u8], checked: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         self.counters.frames_in += 1;
+        let on = on.min(self.interfaces.len() - 1);
         let received = match ethernet::parse(frame) {
-            Some(frame) if frame.kind == ethernet::TYPE_ARP => self.receive_arp(frame.payload, now, wire),
+            Some(frame) if frame.kind == ethernet::TYPE_ARP => self.receive_arp(frame.payload, on, now, wire),
             Some(frame) if frame.kind == ethernet::TYPE_IPV4 => self.receive_ip(frame.payload, checked, now, wire),
             Some(_) => Received::Dropped(Why::Unsupported),
             None => Received::Dropped(Why::Malformed),
@@ -644,33 +799,34 @@ impl Stack {
         received
     }
 
-    fn receive_arp<'a>(&mut self, payload: &[u8], now: u64, wire: &mut dyn Wire) -> Received<'a> {
+    fn receive_arp<'a>(&mut self, payload: &[u8], on: usize, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         let Some(packet) = arp::parse(payload) else {
             return Received::Dropped(Why::Malformed);
         };
-        // Someone else saying they have this machine's address: not
+        let config = self.interfaces[on];
+        // Someone else saying they have this interface's address: not
         // believed, and not answered.
-        if packet.sender_ip == self.config.address {
+        if packet.sender_ip == config.address {
             return Received::Dropped(Why::NotForUs);
         }
-        let for_us = packet.target_ip == self.config.address;
-        self.learn(packet.sender_ip, packet.sender_mac, for_us, now, wire);
+        let for_us = config.address != Ipv4::NONE && packet.target_ip == config.address;
+        self.learn(packet.sender_ip, packet.sender_mac, for_us, on, now, wire);
         if !for_us {
             return Received::Dropped(Why::NotForUs);
         }
         if packet.operation == arp::REQUEST {
             let mut frame = [0u8; ethernet::HEADER + arp::SIZE];
-            ethernet::write(&mut frame, packet.sender_mac, self.config.mac, ethernet::TYPE_ARP);
+            ethernet::write(&mut frame, packet.sender_mac, config.mac, ethernet::TYPE_ARP);
             let answer = arp::Packet {
                 operation: arp::REPLY,
-                sender_mac: self.config.mac,
-                sender_ip: self.config.address,
+                sender_mac: config.mac,
+                sender_ip: config.address,
                 target_mac: packet.sender_mac,
                 target_ip: packet.sender_ip,
             };
             answer.write(&mut frame[ethernet::HEADER..]);
             self.counters.arp_answered += 1;
-            self.put(&frame, wire);
+            self.put(on, &frame, wire);
         }
         Received::Handled
     }
@@ -769,15 +925,21 @@ impl Stack {
         let length = INNER_AT + inner;
         // The card is to finish the checksum (K58) - only this frame's.
         let hint = self.hint.take();
-        ethernet::write(&mut self.out, [0; 6], self.config.mac, ethernet::TYPE_IPV4);
-        let next_hop = match self.route(to) {
+        let route = self.route(to);
+        let on = match route {
+            Route::Via(on, _) | Route::Everyone(on) => on,
+            _ => 0,
+        };
+        let mac = self.interfaces[on].mac;
+        ethernet::write(&mut self.out, [0; 6], mac, ethernet::TYPE_IPV4);
+        let next_hop = match route {
             // To this machine itself (K33): not to the card, but back in.
             Route::Local => {
                 if self.looped.len() >= LOOPED_MAX {
                     self.counters.undelivered += 1;
                     return Sent::NoRoom;
                 }
-                self.out[..6].copy_from_slice(&self.config.mac);
+                self.out[..6].copy_from_slice(&mac);
                 let mut frame = self.out[..length].to_vec();
                 if let Some(hint) = hint {
                     hint.finish(&mut frame);
@@ -785,27 +947,27 @@ impl Stack {
                 self.looped.push_back(frame);
                 return Sent::Sent;
             }
-            Route::Everyone => {
+            Route::Everyone(_) => {
                 self.out[..6].copy_from_slice(&EVERYONE);
                 self.counters.frames_out += 1;
                 match hint {
-                    Some(hint) => wire.send_hinted(&self.out[..length], hint),
-                    None => wire.send(&self.out[..length]),
+                    Some(hint) => wire.send_hinted_on(on, &self.out[..length], hint),
+                    None => wire.send_on(on, &self.out[..length]),
                 }
                 return Sent::Sent;
             }
-            Route::Via(hop) => hop,
+            Route::Via(_, hop) => hop,
             Route::None => {
                 self.counters.undelivered += 1;
                 return Sent::NoRoute;
             }
         };
-        if let Some(mac) = self.neighbour(next_hop, now) {
+        if let Some(mac) = self.neighbour_on(on, next_hop, now) {
             self.out[..6].copy_from_slice(&mac);
             self.counters.frames_out += 1;
             match hint {
-                Some(hint) => wire.send_hinted(&self.out[..length], hint),
-                None => wire.send(&self.out[..length]),
+                Some(hint) => wire.send_hinted_on(on, &self.out[..length], hint),
+                None => wire.send_on(on, &self.out[..length]),
             }
             return Sent::Sent;
         }
@@ -822,18 +984,19 @@ impl Stack {
         let held = &mut self.held[place];
         held.used = true;
         held.next_hop = next_hop;
+        held.on = on;
         held.length = length;
         held.frame[..length].copy_from_slice(&self.out[..length]);
         held.hint = hint;
         // Already being asked for? Then the answer will release this
         // one too. Otherwise ask now - in the place of what was known
         // of it and is no longer believed, or in a free one.
-        if !self.neighbours.iter().any(|neighbour| matches!(neighbour, Neighbour::Asking { ip, .. } if *ip == next_hop)) {
-            let asking = Neighbour::Asking { ip: next_hop, tries: 1, next: now + ARP_RETRY_MS };
+        if !self.neighbours.iter().any(|neighbour| matches!(neighbour, Neighbour::Asking { ip, on: asked_on, .. } if *ip == next_hop && *asked_on == on)) {
+            let asking = Neighbour::Asking { ip: next_hop, on, tries: 1, next: now + ARP_RETRY_MS };
             let slot = self
                 .neighbours
                 .iter()
-                .position(|neighbour| neighbour.ip() == Some(next_hop))
+                .position(|neighbour| neighbour.is(next_hop, on))
                 .or_else(|| self.neighbours.iter().position(|neighbour| *neighbour == Neighbour::Free))
                 .or_else(|| {
                     // Full: the place of the one heard of longest ago.
@@ -848,7 +1011,7 @@ impl Stack {
             match slot {
                 Some(slot) => {
                     self.neighbours[slot] = asking;
-                    self.ask(next_hop, wire);
+                    self.ask(next_hop, on, wire);
                 }
                 // Sixteen addresses being asked for at once: this one
                 // cannot be.
@@ -882,7 +1045,7 @@ impl Stack {
         // same number and where its piece belongs. Never to everyone:
         // pieces sent to the whole network are a way to fill every
         // machine's memory.
-        if matches!(self.route(to), Route::Everyone) {
+        if matches!(self.route(to), Route::Everyone(_)) {
             return Sent::TooBig;
         }
         let mut whole = alloc::vec![0u8; udp::HEADER + payload.len()];
@@ -903,6 +1066,19 @@ impl Stack {
             }
         }
         result
+    }
+
+    /// As `send_udp`, out of interface `on` whatever the routes say, from
+    /// its address (K57): for DHCP, which asks each card's own network -
+    /// to everyone on it - before the card has an address.
+    pub fn send_udp_on(&mut self, on: usize, from_port: u16, to: Ipv4, to_port: u16, payload: &[u8], now: u64, wire: &mut dyn Wire) -> Sent {
+        if on >= self.interfaces.len() {
+            return Sent::NoRoute;
+        }
+        self.pinned = Some(on);
+        let sent = self.send_udp(from_port, to, to_port, payload, now, wire);
+        self.pinned = None;
+        sent
     }
 
     /// A ping: `to` should send `data` back, with the same two numbers.
@@ -999,7 +1175,8 @@ impl Stack {
         // The packet whole: the first piece's header, with no options,
         // its new length, and not a piece any more.
         let mut frame = alloc::vec![0u8; INNER_AT + length];
-        ethernet::write(&mut frame, self.config.mac, self.config.mac, ethernet::TYPE_IPV4);
+        let mac = self.interfaces[0].mac;
+        ethernet::write(&mut frame, mac, mac, ethernet::TYPE_IPV4);
         frame[IP_AT..INNER_AT].copy_from_slice(&whole.header);
         frame[IP_AT] = 0x45;
         frame[IP_AT + 2..IP_AT + 4].copy_from_slice(&((ipv4::HEADER + length) as u16).to_be_bytes());
@@ -1064,10 +1241,10 @@ impl Stack {
     pub fn tick(&mut self, now: u64, wire: &mut dyn Wire, gave_up: &mut dyn FnMut(Ipv4)) {
         for n in 0..NEIGHBOURS {
             match self.neighbours[n] {
-                Neighbour::Asking { ip, tries, next } if now >= next => {
+                Neighbour::Asking { ip, on, tries, next } if now >= next => {
                     if tries >= ARP_TRIES {
                         self.neighbours[n] = Neighbour::Free;
-                        for held in self.held.iter_mut().filter(|held| held.used && held.next_hop == ip) {
+                        for held in self.held.iter_mut().filter(|held| held.used && held.next_hop == ip && held.on == on) {
                             held.used = false;
                             self.counters.undelivered += 1;
                         }
@@ -1084,8 +1261,8 @@ impl Stack {
                         }
                         gave_up(ip);
                     } else {
-                        self.neighbours[n] = Neighbour::Asking { ip, tries: tries + 1, next: now + ARP_RETRY_MS };
-                        self.ask(ip, wire);
+                        self.neighbours[n] = Neighbour::Asking { ip, on, tries: tries + 1, next: now + ARP_RETRY_MS };
+                        self.ask(ip, on, wire);
                     }
                 }
                 Neighbour::Known { until, .. } if now >= until => self.neighbours[n] = Neighbour::Free,
@@ -1118,7 +1295,7 @@ impl Stack {
     /// says nothing of another's.
     fn first_number(&self, local_port: u16, remote: Ipv4, remote_port: u16, now: u64) -> u32 {
         let mut ends = [0u8; 12];
-        ends[..4].copy_from_slice(&self.config.address.0);
+        ends[..4].copy_from_slice(&self.source_for(remote).0);
         ends[4..8].copy_from_slice(&remote.0);
         ends[8..10].copy_from_slice(&local_port.to_be_bytes());
         ends[10..].copy_from_slice(&remote_port.to_be_bytes());
@@ -2558,5 +2735,119 @@ mod tests {
         assert_eq!(a.tcp(n).map(|connection| connection.state()), Some(State::Closed), "after its TimeWait");
         assert_eq!(b.tcp(m.unwrap()).map(|connection| (connection.state(), connection.failure())), Some((State::Closed, None)));
         assert_eq!((a.counters().segments_again, b.counters().segments_again), (0, 0), "nothing was lost: nothing sent twice");
+    }
+
+    // ---- K57: two cards, and a routing table ------------------------
+
+    /// A wire with several cards: every frame and the card it went to.
+    #[derive(Default)]
+    struct Cards(Vec<(usize, Vec<u8>)>);
+
+    impl Wire for Cards {
+        fn send(&mut self, frame: &[u8]) {
+            self.0.push((0, frame.to_vec()));
+        }
+        fn send_on(&mut self, interface: usize, frame: &[u8]) {
+            self.0.push((interface, frame.to_vec()));
+        }
+    }
+
+    const SECOND_MAC: Mac = [2, 0, 0, 0, 0, 0x22];
+    const SECOND: Ipv4 = Ipv4([192, 168, 7, 10]);
+    const SECOND_PEER: Ipv4 = Ipv4([192, 168, 7, 20]);
+    const SECOND_ROUTER: Ipv4 = Ipv4([192, 168, 7, 1]);
+
+    /// An ARP question in `frame`: (who asks, for whom), if it is one.
+    fn question(frame: &[u8]) -> Option<(Mac, Ipv4, Ipv4)> {
+        let frame = ethernet::parse(frame).filter(|frame| frame.kind == ethernet::TYPE_ARP)?;
+        let packet = arp::parse(frame.payload).filter(|packet| packet.operation == arp::REQUEST)?;
+        Some((packet.sender_mac, packet.sender_ip, packet.target_ip))
+    }
+
+    fn two_cards() -> Stack {
+        let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
+        assert_eq!(stack.add_interface(Config { mac: SECOND_MAC, address: SECOND, prefix: 24, gateway: SECOND_ROUTER }), Some(1));
+        stack
+    }
+
+    #[test]
+    fn each_network_is_reached_through_its_own_card() {
+        let mut stack = two_cards();
+        let mut cards = Cards::default();
+        assert_eq!(stack.send_udp(5000, PEER, 53, b"first", 0, &mut cards), Sent::Waiting);
+        assert_eq!(stack.send_udp(5000, SECOND_PEER, 53, b"second", 0, &mut cards), Sent::Waiting);
+        // Each asks on its own card, as itself there.
+        assert_eq!(cards.0.len(), 2);
+        assert_eq!((cards.0[0].0, question(&cards.0[0].1)), (0, Some((OUR_MAC, OURS, PEER))));
+        assert_eq!((cards.0[1].0, question(&cards.0[1].1)), (1, Some((SECOND_MAC, SECOND, SECOND_PEER))));
+        // Anywhere else: by way of the second card's router, the only one.
+        assert_eq!(stack.next_hop(Ipv4([8, 8, 8, 8])), Some(SECOND_ROUTER));
+        assert_eq!(stack.interface_for(Ipv4([8, 8, 8, 8])), Some(1));
+        assert!(stack.is_mine(SECOND) && stack.is_mine(OURS));
+        // The answer on the second card lets the held datagram go, on it.
+        let mut answer = [0u8; ethernet::HEADER + arp::SIZE];
+        ethernet::write(&mut answer, SECOND_MAC, [2, 0, 0, 0, 0, 0x20], ethernet::TYPE_ARP);
+        arp::Packet { operation: arp::REPLY, sender_mac: [2, 0, 0, 0, 0, 0x20], sender_ip: SECOND_PEER, target_mac: SECOND_MAC, target_ip: SECOND }.write(&mut answer[ethernet::HEADER..]);
+        cards.0.clear();
+        assert_eq!(stack.receive_on(1, &answer, false, 1, &mut cards), Received::Handled);
+        assert_eq!(cards.0.len(), 1);
+        let (on, frame) = &cards.0[0];
+        let frame = ethernet::parse(frame).unwrap();
+        let (header, _) = ipv4::parse(frame.payload).unwrap();
+        assert_eq!((*on, frame.to, header.source, header.destination), (1, [2, 0, 0, 0, 0, 0x20], SECOND, SECOND_PEER));
+        // The same address heard of on the first card is another machine.
+        assert_eq!(stack.neighbour_on(0, SECOND_PEER, 1), None);
+    }
+
+    #[test]
+    fn a_datagram_to_everyone_can_be_sent_out_of_one_card() {
+        let mut stack = two_cards();
+        let mut cards = Cards::default();
+        assert_eq!(stack.send_udp_on(1, 68, Ipv4::BROADCAST, 67, b"discover", 0, &mut cards), Sent::Sent);
+        let (on, frame) = &cards.0[0];
+        let (header, _) = ipv4::parse(ethernet::parse(frame).unwrap().payload).unwrap();
+        assert_eq!((*on, header.source), (1, SECOND));
+        assert_eq!(stack.send_udp(68, Ipv4::BROADCAST, 67, b"x", 0, &mut cards), Sent::Sent);
+        assert_eq!(cards.0[1].0, 0, "unpinned again: the first card's");
+        assert_eq!(stack.send_udp_on(7, 68, Ipv4::BROADCAST, 67, b"x", 0, &mut cards), Sent::NoRoute);
+    }
+
+    #[test]
+    fn a_route_set_wins_over_the_default() {
+        let mut stack = two_cards();
+        let far = Ipv4([172, 16, 4, 9]);
+        assert_eq!(stack.next_hop(far), Some(SECOND_ROUTER));
+        let rule = RouteRule { network: Ipv4([172, 16, 0, 0]), prefix: 12, via: GATEWAY, interface: 0 };
+        assert!(stack.set_routes(&[rule]));
+        assert_eq!((stack.next_hop(far), stack.interface_for(far)), (Some(GATEWAY), Some(0)));
+        assert_eq!(stack.next_hop(Ipv4([8, 8, 8, 8])), Some(SECOND_ROUTER), "the rest as before");
+        // A route through an interface there is not: refused.
+        assert!(!stack.set_routes(&[RouteRule { interface: 5, ..rule }]));
+        assert_eq!(stack.routes(), [rule]);
+        // A packet's source is the address of the card it leaves by.
+        let mut cards = Cards::default();
+        stack.send_udp(5000, far, 53, b"x", 0, &mut cards);
+        assert_eq!(cards.0.iter().filter_map(|(on, frame)| question(frame).map(|q| (*on, q))).next(), Some((0, (OUR_MAC, OURS, GATEWAY))));
+    }
+
+    #[test]
+    fn each_card_answers_for_its_own_address_only() {
+        let mut stack = two_cards();
+        let mut cards = Cards::default();
+        let ask = |target: Ipv4| {
+            let mut frame = [0u8; ethernet::HEADER + arp::SIZE];
+            ethernet::write(&mut frame, EVERYONE, PEER_MAC, ethernet::TYPE_ARP);
+            arp::Packet { operation: arp::REQUEST, sender_mac: PEER_MAC, sender_ip: Ipv4([192, 168, 7, 30]), target_mac: [0; 6], target_ip: target }.write(&mut frame[ethernet::HEADER..]);
+            frame
+        };
+        assert_eq!(stack.receive_on(1, &ask(SECOND), false, 0, &mut cards), Received::Handled);
+        assert_eq!(cards.0.len(), 1);
+        let answer = arp::parse(ethernet::parse(&cards.0[0].1).unwrap().payload).unwrap();
+        assert_eq!((cards.0[0].0, answer.sender_mac, answer.sender_ip), (1, SECOND_MAC, SECOND));
+        // The first card's address asked on the second card: not its.
+        assert_eq!(stack.receive_on(1, &ask(OURS), false, 0, &mut cards), Received::Dropped(Why::NotForUs));
+        assert_eq!(stack.add_interface(stack.interfaces()[0]), Some(2));
+        assert_eq!(stack.add_interface(stack.interfaces()[0]), Some(3));
+        assert_eq!(stack.add_interface(stack.interfaces()[0]), None, "INTERFACES_MAX");
     }
 }

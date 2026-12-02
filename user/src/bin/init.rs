@@ -655,6 +655,8 @@ fn main() -> i64 {
     let mut trace_symbols = 0;
     let mut disk: Option<(Device, [Handle; 3], usize)> = None;
     let mut card: Option<(Device, [Handle; 3], usize)> = None;
+    // A second card (K57): a second network for net.
+    let mut card2: Option<(Device, [Handle; 3], usize)> = None;
     // A USB (xHCI) controller: its description, registers, DMA memory
     // and interrupt - the first one only.
     let mut usb_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
@@ -729,7 +731,8 @@ fn main() -> i64 {
                             (devices::Kind::Disk, 0) => disk = Some((Device::Pci(info), kept, 2)),
                             // A second disk: the installer's (K12).
                             (devices::Kind::Disk, _) => target_disk = Some((name, info, kept)),
-                            (devices::Kind::Card, _) => card = Some((Device::Pci(info), kept, 2)),
+                            (devices::Kind::Card, 0) => card = Some((Device::Pci(info), kept, 2)),
+                            (devices::Kind::Card, _) => card2 = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Usb, _) => usb_controller = Some((info, kept, 2)),
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((info, kept, 2)),
@@ -784,7 +787,8 @@ fn main() -> i64 {
                         let kept = [handles[0], dma, 0];
                         match (driver.kind, slot) {
                             (devices::Kind::Disk, _) => disk = Some((Device::Mmio(info), kept, 2)),
-                            (devices::Kind::Card, _) => card = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Card, Some(0)) => card = Some((Device::Mmio(info), kept, 2)),
+                            (devices::Kind::Card, _) => card2 = Some((Device::Mmio(info), kept, 2)),
                             (devices::Kind::Input, Some(slot)) => inputs[slot] = Some((info, kept, 2)),
                             _ => {}
                         }
@@ -985,6 +989,13 @@ fn main() -> i64 {
         keeper.close_end("card.in", (card_in, card_out), 0);
     }
     let [card_device, card_dma, _] = card.map_or([0; 3], |(_, handles, _)| handles);
+    // The second card's (K57), the same way.
+    let Ok((card2_info_tx, card2_info_rx)) = keeper.pair("card2.info.tx") else { return 2 };
+    let Ok((card2_in, card2_out)) = keeper.pair("card2.in") else { return 2 };
+    if card2.is_none() {
+        keeper.close_end("card2.in", (card2_in, card2_out), 0);
+    }
+    let [card2_device, card2_dma, _] = card2.map_or([0; 3], |(_, handles, _)| handles);
     // The network service: its requests, and its channel to the
     // registry (it asks for the card's driver by name, as fs asks for
     // the disk's). No card, no network: its clients are told at once.
@@ -1019,7 +1030,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 84] = [
+    let named: [(&str, Handle); 89] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1076,6 +1087,11 @@ fn main() -> i64 {
         ("card.info.rx", card_info_rx),
         ("card.in", card_in),
         ("card.out", card_out),
+        ("card2.device", card2_device),
+        ("card2.dma", card2_dma),
+        ("card2.info.rx", card2_info_rx),
+        ("card2.in", card2_in),
+        ("card2.out", card2_out),
         ("net.in", net_in),
         ("net.out", net_out),
         ("net.admin.in", net_admin_in),
@@ -1131,10 +1147,12 @@ fn main() -> i64 {
     };
     // Which program drives the network card: the virtio one or the
     // Intel one. Both speak abi::nic, on the same channel.
-    let card_driver = match card {
+    let driver_of = |card: &Option<(Device, [Handle; 3], usize)>| match card {
         Some((Device::Pci(info), _, _)) if e1000::model(info.vendor_id, info.device_id).is_some() => "e1000",
         _ => "nic",
     };
+    let card_driver = driver_of(&card);
+    let card2_driver = driver_of(&card2);
 
     // What holds on this machine: what the files' `when`, `unless`, `if`
     // and `start ... if` lines ask (servicefile::FACTS).
@@ -1146,6 +1164,7 @@ fn main() -> i64 {
         "usb-disk" => usb_disk,
         "usb" => usb_controller.is_some(),
         "card" => card.is_some(),
+        "card2" => card2.is_some(),
         "inputs" => has_inputs,
         "ps2" => PS2_KEYBOARD,
         "power" => power.is_some(),
@@ -1181,6 +1200,7 @@ fn main() -> i64 {
         let program = match file.program {
             "$disk" => disk_driver,
             "$card" => card_driver,
+            "$card2" => card2_driver,
             program => program,
         };
         let present = file.runs(holds);
@@ -1228,7 +1248,10 @@ fn main() -> i64 {
             })
             .collect();
         services.push(Service {
-            name: if file.program.starts_with('$') { program } else { name },
+            // The disk's and the card's drivers by their program's name;
+            // a second card's by its file's (K57): its driver may be the
+            // same program as the first's.
+            name: if matches!(file.program, "$disk" | "$card") { program } else { name },
             program,
             file,
             grants,
@@ -1435,11 +1458,13 @@ fn main() -> i64 {
                 return Err(error);
             }
         }
-        // And each new network card's driver.
-        if let (Some((info, _, _)), true) = (card, service.name == card_driver) {
-            match info {
-                Device::Pci(info) => taaj::send(card_info_tx, &info.to_bytes(), &[])?,
-                Device::Mmio(info) => taaj::send(card_info_tx, &info.to_bytes(), &[])?,
+        // And each new network card's driver - the second card's too.
+        for (card, is_it, tx) in [(card, service.name == card_driver, card_info_tx), (card2, service.name == "card2", card2_info_tx)] {
+            if let (Some((info, _, _)), true) = (card, is_it) {
+                match info {
+                    Device::Pci(info) => taaj::send(tx, &info.to_bytes(), &[])?,
+                    Device::Mmio(info) => taaj::send(tx, &info.to_bytes(), &[])?,
+                }
             }
         }
         prioritize(service.name, service.file.priority, process);
