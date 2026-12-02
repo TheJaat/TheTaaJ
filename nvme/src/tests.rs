@@ -130,6 +130,10 @@ struct State {
     enables: u32,
     /// How many times CC.SHN asked for a normal shutdown (K8).
     shutdowns: u32,
+    /// K10: the I/O queue's commands are not run when its doorbell rings
+    /// but kept, up to this tail, until `release_reversed`.
+    hold_io: bool,
+    held_tail: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -190,6 +194,25 @@ impl State {
             self.interrupts += 1;
         }
         self.cqs[usize::from(cq)] = Some(q);
+    }
+
+    /// K10: what the I/O queue held, run last first - a controller that
+    /// finishes commands in its own order, as real ones do.
+    fn release_reversed(&mut self) {
+        let Some(tail) = self.held_tail.take() else { return };
+        let mut sq = self.sqs[1].expect("no I/O queue");
+        let mut commands = Vec::new();
+        while sq.head != tail {
+            let address = sq.address + 64 * u64::from(sq.head);
+            commands.push((0..16).map(|i| self.word(address + 4 * i)).collect::<Vec<u32>>());
+            sq.head = (sq.head + 1) % sq.entries;
+        }
+        self.sqs[1] = Some(sq);
+        for c in commands.iter().rev() {
+            let (opcode, id) = (c[0] as u8, (c[0] >> 16) as u16);
+            let status = self.execute(1, opcode, c);
+            self.post(sq.cq, 1, sq.head, id, status);
+        }
     }
 
     /// Runs what queue `n`'s SQ holds, up to `tail`.
@@ -381,7 +404,9 @@ impl Bus for Sim {
                 let n = (register - reg::DOORBELLS) / stride;
                 assert_eq!((register - reg::DOORBELLS) % stride, 0, "a doorbell between doorbells");
                 assert!(s.csts & reg::CSTS_READY != 0, "a doorbell rung while the controller is off");
-                if n.is_multiple_of(2) {
+                if n == 2 && s.hold_io {
+                    s.held_tail = Some(value);
+                } else if n.is_multiple_of(2) {
                     s.run(n / 2, value);
                 } else {
                     let mut q = s.cqs[n / 2].expect("a head doorbell for a queue that does not exist");
@@ -754,4 +779,121 @@ fn shutting_down_flushes_tells_the_controller_and_can_be_undone() {
     // Already asked, so the simulator does nothing when asked again.
     sim.0.borrow_mut().cc |= reg::CC_SHUTDOWN_NORMAL;
     assert_eq!(disk.shut_down(), Err("the controller did not say its shutdown was done"));
+}
+
+// ---- K10: several commands in flight ----------------------------------------
+
+/// A machine with DMA memory for `slots` commands in flight.
+fn machine_for(slots: usize) -> Sim {
+    let sim = machine();
+    sim.0.borrow_mut().memory = Memory::new(layout::needed_for(slots));
+    sim
+}
+
+fn slot(disk: &mut Disk<Sim>, n: usize, length: usize) -> &mut [u8] {
+    let (base, size) = disk.slot_data(n);
+    assert!(length <= size);
+    // SAFETY: the slot's data, not the controller's while nothing is in
+    // flight in it.
+    unsafe { core::slice::from_raw_parts_mut(base, length) }
+}
+
+#[test]
+fn the_dma_memory_decides_how_many_slots() {
+    // One slot's worth: as before K10.
+    let sim = machine();
+    assert_eq!(start(&sim, true).unwrap().depth(), 1);
+    for slots in [2, 5, 8] {
+        let sim = machine_for(slots);
+        let disk = start(&sim, true).unwrap();
+        assert_eq!(disk.depth(), slots);
+        assert_eq!(disk.sectors_max(), 256, "each slot moves 128 KiB");
+    }
+    // More memory than 8 slots need: still 8.
+    let sim = machine_for(11);
+    assert_eq!(start(&sim, true).unwrap().depth(), SLOTS_MAX);
+}
+
+#[test]
+fn commands_in_flight_finish_in_any_order_and_each_lands_in_its_slot() {
+    let sim = machine_for(8);
+    let mut disk = start(&sim, true).unwrap();
+    sim.0.borrow_mut().hold_io = true;
+    // Eight reads, each of a different place, each in its own slot.
+    for n in 0..8 {
+        slot(&mut disk, n, 64 * SECTOR).fill(0xEE);
+        disk.begin(n, false, 100 * n as u64, 64).unwrap();
+    }
+    assert_eq!(disk.poll(), None, "nothing is done before the controller does it");
+    sim.0.borrow_mut().release_reversed();
+    let mut order = Vec::new();
+    while let Some((n, result)) = disk.poll() {
+        assert_eq!(result, Ok(()));
+        order.push(n);
+    }
+    assert_eq!(order, (0..8).rev().collect::<Vec<_>>(), "answered last first, as the controller did them");
+    for n in 0..8 {
+        let want = disk_bytes(&sim, 100 * n as u64, 64);
+        assert_eq!(slot(&mut disk, n, 64 * SECTOR), &want[..], "slot {n} holds its own sectors");
+    }
+    // Writes from two slots at once, then read back.
+    sim.0.borrow_mut().hold_io = false;
+    slot(&mut disk, 3, SECTOR).fill(3);
+    slot(&mut disk, 6, SECTOR).fill(6);
+    disk.begin(3, true, 5000, 1).unwrap();
+    disk.begin(6, true, 5001, 1).unwrap();
+    let mut done = [disk.poll().unwrap().0, disk.poll().unwrap().0];
+    done.sort();
+    assert_eq!(done, [3, 6]);
+    assert_eq!(disk_bytes(&sim, 5000, 2), [[3u8; SECTOR], [6u8; SECTOR]].concat());
+}
+
+#[test]
+fn a_transfer_start_to_finish_keeps_the_answers_of_commands_in_flight() {
+    let sim = machine_for(4);
+    let mut disk = start(&sim, true).unwrap();
+    disk.begin(1, false, 10, 8).unwrap();
+    disk.begin(2, false, 20, 8).unwrap();
+    // Their answers are in the queue when `transfer_in` waits for its
+    // own: kept, not lost.
+    disk.transfer_in(0, false, 30, 8).unwrap();
+    assert_eq!(slot(&mut disk, 0, 8 * SECTOR), &disk_bytes(&sim, 30, 8)[..]);
+    let mut done = [disk.poll().unwrap(), disk.poll().unwrap()];
+    done.sort_by_key(|d| d.0);
+    assert_eq!(done, [(1, Ok(())), (2, Ok(()))]);
+    assert_eq!(disk.poll(), None);
+    assert_eq!(slot(&mut disk, 2, 8 * SECTOR), &disk_bytes(&sim, 20, 8)[..]);
+}
+
+#[test]
+fn commands_in_flight_that_never_end_fail_and_the_controller_is_reset() {
+    let sim = machine_for(4);
+    let mut disk = start(&sim, true).unwrap();
+    sim.0.borrow_mut().hold_io = true;
+    disk.begin(0, false, 0, 1).unwrap();
+    disk.begin(3, false, 9, 1).unwrap();
+    // Not yet late: nothing.
+    sim.0.borrow_mut().time += COMMAND_WAIT - 1;
+    assert_eq!(disk.poll(), None);
+    sim.0.borrow_mut().time += 1;
+    let mut failed = [disk.poll().unwrap(), disk.poll().unwrap()];
+    failed.sort_by_key(|f| f.0);
+    assert_eq!(failed, [(0, Err(Failure::TimedOut)), (3, Err(Failure::TimedOut))]);
+    assert_eq!(sim.0.borrow().enables, 2, "the controller was reset");
+    // And works again.
+    sim.0.borrow_mut().hold_io = false;
+    sim.0.borrow_mut().held_tail = None;
+    disk.begin(3, false, 9, 1).unwrap();
+    assert_eq!(disk.poll(), Some((3, Ok(()))));
+    assert_eq!(slot(&mut disk, 3, SECTOR), &disk_bytes(&sim, 9, 1)[..]);
+}
+
+#[test]
+fn four_k_blocks_go_in_flight_whole_and_parts_go_start_to_finish() {
+    let sim = machine_for(4);
+    sim.0.borrow_mut().block_shift = 12;
+    let disk = start(&sim, true).unwrap();
+    assert!(disk.one_command(8, 16), "two whole blocks");
+    assert!(!disk.one_command(9, 8), "a block's worth, not on a block");
+    assert!(!disk.one_command(8, 3), "part of a block");
 }
