@@ -130,8 +130,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 
 | Item | Wave | Note |
 |---|---|---|
-| E3 | 2 | The registry's part done (`services-2`); init's is K147 |
-| K147 | 2 | init and the registry restartable |
+| E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147); left: a hung init, and the shell |
 | K146 | 2 | State that survives a restart |
 | K150 | 3 | Settings |
 | K113 | 3 | The audit log |
