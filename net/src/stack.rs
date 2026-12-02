@@ -2866,4 +2866,33 @@ mod tests {
         assert_eq!(stack.add_interface(stack.interfaces()[0]), Some(3));
         assert_eq!(stack.add_interface(stack.interfaces()[0]), None, "INTERFACES_MAX");
     }
+
+    #[test]
+    fn tcp_through_loopback_carries_much_whole() {
+        let mut stack = Stack::new(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: Ipv4::NONE });
+        let mut cards = Cards::default();
+        assert!(stack.tcp_listen(9000));
+        let a = stack.tcp_connect(40000, Ipv4([127, 0, 0, 1]), 9000, 0, &mut cards).unwrap();
+        let data: Vec<u8> = (0..2_000_000u32).map(|n| (n * 13 + n / 997) as u8).collect();
+        let (mut written, mut got, mut b) = (0, Vec::new(), None);
+        let mut piece = [0u8; 16384];
+        for now in 0..200_000u64 {
+            while let Some(frame) = stack.take_looped() {
+                stack.receive(&frame, now, &mut cards);
+            }
+            stack.tick(now, &mut cards, &mut |_| {});
+            written += stack.tcp_write(a, &data[written..], now, &mut cards);
+            b = b.or_else(|| stack.tcp_accept(9000).map(|(n, _, _)| n));
+            if let Some(b) = b {
+                let count = stack.tcp_peek(b, &mut piece);
+                got.extend_from_slice(&piece[..count]);
+                stack.tcp_consume(b, count, now, &mut cards);
+            }
+            if got.len() == data.len() {
+                break;
+            }
+        }
+        assert!(cards.0.is_empty(), "nothing through loopback goes to a card");
+        assert!(got == data, "{} of {} bytes", got.len(), data.len());
+    }
 }

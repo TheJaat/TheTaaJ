@@ -316,5 +316,6 @@ fn main() -> i64 {
     for worker in workers {
         worker.join();
     }
+    println!("httpd: {count} connections served");
     0
 }
