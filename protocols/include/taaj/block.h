@@ -1,11 +1,11 @@
-/* The `block` protocol, version 1. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 BAD_REQUEST, 4 READ_ONLY, 5 NO_MEDIUM) and a payload.
+/* The `block` protocol, version 2. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 BAD_REQUEST, 4 READ_ONLY, 5 NO_MEDIUM) and a payload.
  * Written by tools/idl from idl/block.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_BLOCK_H
 #define TAAJ_PROTOCOL_BLOCK_H
 
 #include <taaj/wire.h>
 
-#define BLOCK_VERSION 1
+#define BLOCK_VERSION 2
 #define BLOCK_OP_VERSION 0
 #define BLOCK_OP_INFO 1
 #define BLOCK_OP_READ 2
@@ -139,8 +139,8 @@ static inline size_t block_shut_down_encode(unsigned char *out, size_t room)
     return at;
 }
 
-/* What Info is answered. Handles: none. Its length, or 0 if it does not fit. */
-static inline size_t block_described_encode(unsigned char *out, size_t room, uint8_t status, uint64_t sectors, uint8_t read_only)
+/* What Info is answered; and since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next. A client reading only the first two still works. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t block_described_encode(unsigned char *out, size_t room, uint8_t status, uint64_t sectors, uint8_t read_only, uint8_t depth)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, status))
@@ -148,6 +148,8 @@ static inline size_t block_described_encode(unsigned char *out, size_t room, uin
     if (!taaj_put_u64(out, room, &at, sectors))
         return 0;
     if (!taaj_put_u8(out, room, &at, read_only))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, depth))
         return 0;
     return at;
 }
