@@ -7000,3 +7000,49 @@ When a night test retries a part, `~/.cache/taaj-night/logs/STAMP/BRANCH-N-first
 [The entry](journal/290-devices-disks.md)
 
 `make install64-test`: `build/install64.log.live` has `[init] the third disk (nvme, ...): for the installer, as "install.disk.2"` and the `== list ==`, `== choose ==` steps. A machine with more than one disk besides the system's now starts a driver for each of them, up to three.
+
+---
+
+## 291 · K195 measured and closed; K191's several timers
+
+[The entry](journal/291-sched-2.md)
+
+`clib: N raises in 50 ms beside a 1 ms timer, M handled late` must say 0 late: a signal `raise`d is handled on the raising thread, never on libc's timer thread (SIGNALS_REFUSE).
+
+`clib: in 60 ms, a timer every 4 ms rang N times, one every 5 ms called M times` and `clib: a 2 ms timer held 12 ms: overrun N at its next ring` in the boot logs. `SCHEDBENCH_CPUS="8 12" make schedbench64-test` runs the scheduling benchmark on other machines than 1, 2 and 4 CPUs.
+
+---
+
+## 292 · K48's microphone and K47's audio service: recording, and several programs at once
+
+[The entry](journal/292-audio-2.md)
+
+`audio64-test` now has two codecs, the second (`hda-micro`) on QEMU's "none" audio. The driver's description line ends `; in: codec 1, pin 5 to ADC 4`. `[mixer] stream N: R Hz, C channel(s)` is each program's sound, with `, with others playing` when it is mixed with another. The driver now always plays at 44.1 kHz stereo, whatever the programs' rates: those are the mixer's. `build/audio64.log.tones` has `mixed-tones.py`'s line for the two beeps at once, and `build/audio64.log.mic.wav` is the recording read off the disk.
+
+---
+
+## 293 · K191's last part: `poll` and `select` wait to the nanosecond
+
+[The entry](journal/293-poll-ns.md)
+
+`clib: poll(2 ms) took N us at least, of ten` in the boot logs: a 2 ms `poll` waited to the nanosecond (K191), not to the tick.
+
+---
+
+## 294 · K133 on AArch64: the boot menu, its command line through the device tree
+
+[The entry](journal/294-boot-menu-a64.md)
+
+`make aarch64-menu-test`: `build/aarch64/menu/boot-{1,2,3}.log`. On AArch64 a command line from the menu is in the device tree's `/chosen` `bootargs`; the kernel prints `  command line   ...` after `[tree] machine`.
+
+---
+
+## 295 · The night of 2026-12-01: fifteen grouped branches, and what only the night's checks saw
+
+[The entry](journal/295-night-2026-12-01.md)
+
+| Do | You should see |
+|---|---|
+| `make unsafe-check` and `make coverage` on a branch before it goes in the queue | `every unsafe block ... says why` and `every crate at or above its floor` |
+
+Automated: the night test itself (`tools/night-test.py`); its report is in `~/.cache/taaj-night/reports/20261201-190556.md` on TheJat-WSL.

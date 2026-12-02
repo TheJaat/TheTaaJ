@@ -6,7 +6,10 @@
 //! a tick's worth of bytes each `pause` (a tick), into `played`. The
 //! codec: a tree of nodes as QEMU's `hda-output` has them, or one with a
 //! mixer between DAC and pin, a pin with nothing connected and an input
-//! pin - to find the way out through.
+//! pin - to find the way out through. And (K48) the input stream: a
+//! running one writes a tick's worth of a known sound each tick into
+//! its ring, through its BDL - the bytes 0, 1, 2... of `heard`, so that
+//! what is taken can be checked byte for byte.
 
 use super::*;
 use std::cell::RefCell;
@@ -59,12 +62,32 @@ struct State {
     time: u64,
     /// No codec answers commands.
     mute_codec: bool,
+    /// The input stream's registers.
+    input: Stream,
+    /// How many bytes the input stream has written: byte n is `heard(n)`.
+    heard: u64,
+}
+
+#[derive(Default)]
+struct Stream {
+    ctl: u32,
+    lpib: u32,
+    cbl: u32,
+    lvi: u16,
+    fmt: u16,
+    bdl: u64,
+}
+
+/// The known sound the simulated microphone hears: its byte n.
+fn heard(n: u64) -> u8 {
+    (n * 13 + n / 1000) as u8
 }
 
 #[derive(Clone)]
 struct Sim(Rc<RefCell<State>>);
 
 const OUTPUT_SD: usize = reg::STREAMS + reg::STREAM_SIZE; // after one input stream
+const INPUT_SD: usize = reg::STREAMS;
 
 impl State {
     fn answer(&mut self, command: u32) -> u32 {
@@ -110,6 +133,33 @@ impl State {
             },
         }
         0
+    }
+
+    /// One tick of recording: the format's bytes a tick of `heard`,
+    /// written round the input ring through its BDL.
+    fn record(&mut self) {
+        if self.input.ctl & reg::sd::CTL_RUN == 0 {
+            return;
+        }
+        let bytes = u64::from(bytes_per_second(self.input.fmt).expect("a format the crate makes") / 100);
+        for _ in 0..bytes {
+            let mut at = self.input.lpib;
+            let mut entry = 0;
+            loop {
+                let e = (self.input.bdl - PHYSICAL) as usize + 16 * entry;
+                let length = u32::from_le_bytes(self.memory[e + 8..e + 12].try_into().unwrap());
+                if at < length {
+                    let address = u64::from_le_bytes(self.memory[e..e + 8].try_into().unwrap());
+                    self.memory[(address - PHYSICAL) as usize + at as usize] = heard(self.heard);
+                    break;
+                }
+                at -= length;
+                entry += 1;
+                assert!(entry <= usize::from(self.input.lvi), "the input BDL is shorter than CBL");
+            }
+            self.heard += 1;
+            self.input.lpib = (self.input.lpib + 1) % self.input.cbl;
+        }
     }
 
     /// One tick of playing: the format's bytes a tick, read round the
@@ -169,12 +219,14 @@ impl Bus for Sim {
             reg::ICII => s.icii,
             r if r == OUTPUT_SD + reg::sd::CTL => s.ctl,
             r if r == OUTPUT_SD + reg::sd::LPIB => s.lpib,
+            r if r == INPUT_SD + reg::sd::CTL => s.input.ctl,
+            r if r == INPUT_SD + reg::sd::LPIB => s.input.lpib,
             _ => panic!("a 32-bit read of {register:#x}"),
         }
     }
 
     fn write8(&mut self, register: usize, _value: u8) {
-        assert_eq!(register, OUTPUT_SD + reg::sd::STS, "an 8-bit write of {register:#x}");
+        assert!(register == OUTPUT_SD + reg::sd::STS || register == INPUT_SD + reg::sd::STS, "an 8-bit write of {register:#x}");
     }
 
     fn write16(&mut self, register: usize, value: u16) {
@@ -193,6 +245,8 @@ impl Bus for Sim {
             }
             r if r == OUTPUT_SD + reg::sd::LVI => s.lvi = value,
             r if r == OUTPUT_SD + reg::sd::FMT => s.fmt = value,
+            r if r == INPUT_SD + reg::sd::LVI => s.input.lvi = value,
+            r if r == INPUT_SD + reg::sd::FMT => s.input.fmt = value,
             _ => panic!("a 16-bit write of {register:#x}"),
         }
     }
@@ -227,6 +281,24 @@ impl Bus for Sim {
             r if r == OUTPUT_SD + reg::sd::CBL => s.cbl = value,
             r if r == OUTPUT_SD + reg::sd::BDPL => s.bdl = s.bdl & !0xFFFF_FFFF | u64::from(value),
             r if r == OUTPUT_SD + reg::sd::BDPU => s.bdl = s.bdl & 0xFFFF_FFFF | u64::from(value) << 32,
+            r if r == INPUT_SD + reg::sd::CTL => {
+                if value & reg::sd::CTL_RESET != 0 {
+                    s.input.lpib = 0;
+                }
+                if value & reg::sd::CTL_RUN != 0 && s.input.ctl & reg::sd::CTL_RUN == 0 {
+                    // The ADC must have the stream's tag and format, and
+                    // the pin its input on.
+                    let tag = (value >> reg::sd::CTL_TAG_SHIFT) as u8 & 0xF;
+                    let fmt = s.input.fmt;
+                    let adc = s.nodes.iter().position(|n| widget::kind(n.caps) == widget::INPUT && n.stream == Some(tag) && n.format == Some(fmt));
+                    assert!(adc.is_some(), "no ADC on tag {tag} in format {fmt:#x}");
+                    assert!(s.nodes.iter().any(|n| widget::kind(n.caps) == widget::PIN && n.pin_control & verb::PIN_IN as u8 != 0), "no pin's input on");
+                }
+                s.input.ctl = value;
+            }
+            r if r == INPUT_SD + reg::sd::CBL => s.input.cbl = value,
+            r if r == INPUT_SD + reg::sd::BDPL => s.input.bdl = s.input.bdl & !0xFFFF_FFFF | u64::from(value),
+            r if r == INPUT_SD + reg::sd::BDPU => s.input.bdl = s.input.bdl & 0xFFFF_FFFF | u64::from(value) << 32,
             _ => panic!("a 32-bit write of {register:#x}"),
         }
     }
@@ -244,6 +316,7 @@ impl Bus for Sim {
             s.statests = 1; // codec 0
         }
         s.play();
+        s.record();
     }
 }
 
@@ -302,7 +375,145 @@ fn machine(nodes: Vec<Node>, pages: usize) -> Sim {
         played: Vec::new(),
         time: 0,
         mute_codec: false,
+        input: Stream::default(),
+        heard: 0,
     })))
+}
+
+/// QEMU's hda-micro: as hda-output (DAC 2 to a speaker pin 3), and an
+/// ADC (4) with an input amp, connected to a microphone pin (5).
+fn qemu_micro() -> Vec<Node> {
+    let mut nodes = qemu_output();
+    nodes[1].children = (2, 4);
+    nodes.push(Node { caps: caps(widget::INPUT, 1 << 8 | 2), connections: [5, 0, 0, 0], connection_count: 1, ..Node::default() });
+    nodes.push(Node { caps: caps(widget::PIN, 0), pin_caps: 1 << 5, ..Node::default() });
+    nodes
+}
+
+/// A player with a way in: the memory's first `output` pages for the
+/// output ring, the rest for the input's.
+fn player_with_input(sim: &Sim, output: usize) -> Result<Player<Sim>, Failure> {
+    let (base, size) = {
+        let mut s = sim.0.borrow_mut();
+        (s.memory.as_mut_ptr(), s.memory.len())
+    };
+    // SAFETY: as for `player`.
+    let (out, input) = unsafe { Dma::new(base, PHYSICAL, size) }.split(output);
+    Player::with_input(sim.clone(), out, Some(input))
+}
+
+/// Takes for `ticks` ticks, one take a tick into a buffer of `piece`
+/// bytes, and returns all that was taken.
+fn take_for(p: &mut Player<Sim>, ticks: usize, piece: usize) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut buffer = vec![0u8; piece];
+    for _ in 0..ticks {
+        p.controller.bus().pause();
+        let n = p.take(&mut buffer).unwrap();
+        all.extend_from_slice(&buffer[..n]);
+    }
+    all
+}
+
+#[test]
+fn the_way_in_on_qemu_s_micro_codec_is_pin_5_to_adc_4() {
+    let sim = machine(qemu_micro(), 8);
+    let mut c = Controller::start(sim.clone()).unwrap();
+    let path = c.find_output().unwrap();
+    assert_eq!((path.dac, path.pin), (2, 3), "the way out as before");
+    let way = c.find_input().unwrap();
+    assert_eq!((way.codec, way.group, way.adc, way.pin), (0, 1, 4, 5));
+    assert_eq!(&way.between[..way.between_count], &[(4, 0)]);
+    c.open_input(&way, INPUT_TAG, 0x0010).unwrap();
+    let s = sim.0.borrow();
+    let adc = s.nodes[4];
+    assert_eq!((adc.stream, adc.format, adc.power, adc.chosen), (Some(INPUT_TAG), Some(0x0010), Some(0), Some(0)));
+    assert_eq!(adc.in_amp, Some(1 << 14 | 3 << 12), "the ADC's input from the pin unmuted");
+    assert_eq!(s.nodes[5].pin_control, 0x20, "the pin's input on");
+}
+
+#[test]
+fn a_codec_with_no_way_in_says_so() {
+    // hda-output has no ADC; the mixer codec has an input pin, but no
+    // ADC behind it.
+    for nodes in [qemu_output(), mixer_codec()] {
+        let sim = machine(nodes, 8);
+        let mut c = Controller::start(sim).unwrap();
+        assert_eq!(c.find_input(), Err(Failure::NoInput));
+    }
+    // And a player is made all the same, without a recorder.
+    let sim = machine(qemu_output(), 1 + 4 + 1 + 4);
+    let mut p = player_with_input(&sim, 5).unwrap();
+    assert!(p.recorder.is_none());
+    assert_eq!(p.record(format(22_050, 1).unwrap()), Err(Failure::NoInput));
+}
+
+/// What the microphone hears is taken in order, byte for byte, at the
+/// rate - however the takes fall against the ring's end.
+#[test]
+fn what_is_recorded_is_taken_in_order() {
+    let sim = machine(qemu_micro(), 1 + 8 + 1 + 8);
+    let mut p = player_with_input(&sim, 9).unwrap();
+    assert_eq!(p.recorder.as_ref().unwrap().size(), 8 * PAGE as u32);
+    p.record(format(44_100, 2).unwrap()).unwrap();
+    // 1000 bytes a take, under the 1764 a tick: it falls behind, then
+    // catches up with bigger takes.
+    let mut all = take_for(&mut p, 30, 1000);
+    all.extend(take_for(&mut p, 30, 8000));
+    let (recorded, lost) = p.record_stop().unwrap();
+    assert_eq!(lost, 0);
+    assert_eq!(recorded, 60 * 1764, "a tick's worth a tick");
+    assert!(all.len() as u64 >= recorded - 4, "all of it taken: {} of {recorded}", all.len());
+    assert!(all.iter().enumerate().all(|(n, &b)| b == heard(n as u64)), "in order, as heard");
+    // Stopped: no more.
+    sim.0.borrow_mut().heard = 0;
+    assert!(take_for(&mut p, 5, 8000).len() <= 4);
+    assert_eq!(sim.0.borrow().heard, 0);
+}
+
+/// Not taken for longer than the ring holds: the oldest is given up and
+/// counted, and what is taken after stays in order - no ring-old sound.
+#[test]
+fn taken_too_late_the_oldest_is_lost_and_counted() {
+    let sim = machine(qemu_micro(), 1 + 4 + 1 + 4); // 16 KiB rings
+    let mut p = player_with_input(&sim, 5).unwrap();
+    p.record(format(44_100, 2).unwrap()).unwrap();
+    for _ in 0..9 {
+        // 9 ticks are 15876 bytes: past the ring less an eighth.
+        p.controller.bus().pause();
+        p.record_poll().unwrap();
+    }
+    let mut buffer = vec![0u8; 16384];
+    let n = p.take(&mut buffer).unwrap();
+    let (recorded, lost) = p.record_stop().unwrap();
+    assert!(lost > 0, "nothing counted lost");
+    assert_eq!(lost + n as u64, recorded, "each byte either taken or lost");
+    assert!(lost % 4 == 0, "lost in whole frames");
+    assert!(buffer[..n].iter().enumerate().all(|(k, &b)| b == heard(lost + k as u64)), "what is taken follows on from what was lost");
+}
+
+/// Playing and recording at once, each its own stream on one
+/// controller.
+#[test]
+fn it_plays_and_records_at_once() {
+    let sim = machine(qemu_micro(), 1 + 8 + 1 + 8);
+    let mut p = player_with_input(&sim, 9).unwrap();
+    p.start(format(44_100, 2).unwrap()).unwrap();
+    p.record(format(22_050, 1).unwrap()).unwrap();
+    let sound = vec![0x5Au8; 20_000];
+    let mut fed = 0;
+    let mut taken = Vec::new();
+    let mut buffer = vec![0u8; 4096];
+    for _ in 0..40 {
+        fed += p.feed(&sound[fed..]);
+        p.poll().unwrap();
+        p.controller.bus().pause();
+        let n = p.take(&mut buffer).unwrap();
+        taken.extend_from_slice(&buffer[..n]);
+    }
+    assert!(sim.0.borrow().played[..20_000].iter().all(|&b| b == 0x5A), "played");
+    // 22.05 kHz mono: 441 bytes a tick, 40 ticks.
+    assert!(taken.len() >= 40 * 441 - 4 && taken.iter().enumerate().all(|(n, &b)| b == heard(n as u64)), "recorded");
 }
 
 fn player(sim: &Sim) -> Result<Player<Sim>, Failure> {
