@@ -27,8 +27,8 @@
 //!                   answered: its status, its error
 //! ```
 //!
-//!   - The driver fills slot 0's header and table, then sets bit 0 of the
-//!     port's command-issue register (PxCI). The HBA sends the FIS, moves
+//!   - The driver fills a slot's header and table, then sets the slot's
+//!     bit in the port's command-issue register (PxCI). The HBA sends the FIS, moves
 //!     the data, and clears the bit when the disk says it is done - and
 //!     raises an interrupt, if asked to. An error stops the port, sets
 //!     the task-file error bit (TFES) in the port's interrupt status,
@@ -42,9 +42,18 @@
 //! program that drives a real one (`user/src/bin/ahci.rs`) supplies the
 //! mapping of the registers and the waiting.
 //!
-//! One command at a time, in slot 0. Native command queueing - up to 32
-//! commands in flight, the disk choosing the order - is how a real disk
-//! gets faster; later.
+//! Native command queueing (NCQ, K9): when both the HBA (CAP.SNCQ) and
+//! the disk (IDENTIFY word 76) can, reads and writes go as READ/WRITE
+//! FPDMA QUEUED, up to `layout::SLOTS_MAX` in flight, each in its own
+//! slot with its own command table and data buffer. The disk chooses the
+//! order: a spinning disk reads what is under its heads first. The
+//! driver sets the slot's bit in PxSACT, then in PxCI; the HBA clears
+//! PxCI's bit when the disk has taken the command, and PxSACT's when the
+//! disk says it is done (a Set Device Bits FIS). Without NCQ the same
+//! `begin` and `poll` go one command at a time, in slot 0, with the
+//! plain DMA commands. Everything else - IDENTIFY, FLUSH CACHE, STANDBY -
+//! is not a queued command, and is sent only with nothing in flight, as
+//! ATA requires.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -80,6 +89,8 @@ pub mod hba {
 
     /// CAP: can address memory above 4 GiB.
     pub const CAP_S64A: u32 = 1 << 31;
+    /// It does native command queueing (K9).
+    pub const CAP_SNCQ: u32 = 1 << 30;
     /// CAP: staggered spin-up - each disk is spun up by the driver.
     pub const CAP_SSS: u32 = 1 << 27;
     pub const GHC_HR: u32 = 1 << 0;
@@ -135,6 +146,10 @@ pub mod port {
     pub const SERR: usize = 0x30;
     /// Command issue: bit n set = slot n's command is the HBA's.
     pub const CI: usize = 0x38;
+    /// SATA active: a bit per queued command the disk has not finished.
+    /// The driver sets a slot's bit before its bit in CI; the HBA clears
+    /// it when the disk's Set Device Bits FIS says the command is done.
+    pub const SACT: usize = 0x34;
 
     /// CMD: start (process the command list); spin up; power on; receive
     /// FISes (FRE); and the HBA's answers - FIS receiving running (FR),
@@ -208,6 +223,11 @@ pub mod ata {
     /// The disk to standby now: its cache written, a spinning disk's
     /// heads parked and its platters stopped (K8, before power-off).
     pub const STANDBY_IMMEDIATE: u8 = 0xE0;
+    /// The queued reads and writes (NCQ, K9): 48-bit sector numbers, the
+    /// sector count in the features register and the slot's tag in the
+    /// count register's bits 7:3.
+    pub const READ_FPDMA_QUEUED: u8 = 0x60;
+    pub const WRITE_FPDMA_QUEUED: u8 = 0x61;
 
     /// FIS type: register, host to device - a command.
     pub const FIS_H2D: u8 = 0x27;
@@ -222,22 +242,61 @@ pub mod ata {
 /// Where everything lives in the DMA memory the driver is given.
 /// Each start is aligned as the HBA requires.
 pub mod layout {
-    /// 32 command headers of 32 bytes (1 KiB aligned) - only slot 0's
-    /// is used, but the HBA owns the whole kilobyte.
+    /// 32 command headers of 32 bytes (1 KiB aligned) - slots 0 to
+    /// SLOTS_MAX - 1 are used, but the HBA owns the whole kilobyte.
     pub const COMMAND_LIST: usize = 0x000;
     /// What the disk sent back (256-byte aligned).
     pub const RECEIVED_FIS: usize = 0x400;
     pub const RECEIVED_FIS_SIZE: usize = 0x100;
     /// Slot 0's command table (128-byte aligned): the FIS at 0, the PRD
-    /// list at 0x80, one entry.
+    /// list at 0x80, one entry. Slot n's is TABLE_SIZE further on per n.
     pub const COMMAND_TABLE: usize = 0x800;
     pub const PRDT: usize = COMMAND_TABLE + 0x80;
-    /// The data: what a read brings, what a write sends.
+    pub const TABLE_SIZE: usize = 0x100;
+    /// The data: what a read brings, what a write sends. Slot 0's; with
+    /// NCQ, slot n's is SLOT_DATA further on per n.
     pub const DATA: usize = 0x1000;
+    /// The most commands in flight: as many tables as fit between
+    /// COMMAND_TABLE and DATA. The block protocol's DEPTH_MAX is 8 too.
+    pub const SLOTS_MAX: usize = (DATA - COMMAND_TABLE) / TABLE_SIZE;
+    /// A queued slot's data buffer: the most one request of the block
+    /// protocol moves (abi::block::SECTORS_MAX sectors).
+    pub const SLOT_DATA: usize = 256 * 512;
+
+    /// Slot `n`'s command table, its PRD list, and its data buffer.
+    pub const fn table(n: usize) -> usize {
+        COMMAND_TABLE + n * TABLE_SIZE
+    }
+    pub const fn prdt(n: usize) -> usize {
+        table(n) + 0x80
+    }
+    pub const fn data(n: usize) -> usize {
+        DATA + n * SLOT_DATA
+    }
 
     /// How much DMA memory moving `data_max` bytes at once needs.
     pub const fn needed(data_max: usize) -> usize {
         DATA + data_max
+    }
+
+    /// How much DMA memory `slots` commands in flight need.
+    pub const fn needed_for(slots: usize) -> usize {
+        data(slots)
+    }
+
+    /// How many slots `size` bytes of DMA memory have room for: one
+    /// (whatever data fits after DATA) unless two whole buffers fit.
+    pub const fn slots_in(size: usize) -> usize {
+        if size < needed_for(2) {
+            1
+        } else {
+            let n = (size - DATA) / SLOT_DATA;
+            if n < SLOTS_MAX {
+                n
+            } else {
+                SLOTS_MAX
+            }
+        }
     }
 }
 
@@ -267,6 +326,30 @@ pub fn command_fis(command: u8, lba: u64, count: u32, lba48: bool) -> [u8; 20] {
         fis[7] = ata::DEVICE_LBA | (l[3] & 0x0F);
         fis[12] = count as u8;
     }
+    fis
+}
+
+/// The command FIS of a queued read or write (NCQ): the count in the
+/// features register (0 means 65536), the slot's tag in the count
+/// register's bits 7:3, the device register's LBA bit set (the standard
+/// requires it; its FUA bit, 7, stays clear: the cache is emptied by
+/// FLUSH CACHE, as without NCQ).
+pub fn queued_fis(write: bool, lba: u64, count: u32, tag: u8) -> [u8; 20] {
+    let mut fis = [0u8; 20];
+    fis[0] = ata::FIS_H2D;
+    fis[1] = ata::FIS_COMMAND;
+    fis[2] = if write { ata::WRITE_FPDMA_QUEUED } else { ata::READ_FPDMA_QUEUED };
+    fis[3] = count as u8;
+    let l = lba.to_le_bytes();
+    fis[4] = l[0];
+    fis[5] = l[1];
+    fis[6] = l[2];
+    fis[7] = ata::DEVICE_LBA;
+    fis[8] = l[3];
+    fis[9] = l[4];
+    fis[10] = l[5];
+    fis[11] = (count >> 8) as u8;
+    fis[12] = tag << 3;
     fis
 }
 
@@ -322,6 +405,8 @@ pub struct Identity {
     pub sectors: u64,
     /// It knows the 48-bit commands (READ DMA EXT and friends).
     pub lba48: bool,
+    /// How many queued commands (NCQ) it takes at once; 0 if none.
+    pub queue_depth: u32,
     model: [u8; 40],
     model_length: usize,
 }
@@ -365,6 +450,14 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
             return Err("its sectors are not 512 bytes");
         }
     }
+    // NCQ: word 76 bit 8, and the depth less one in word 75's bits 4:0.
+    // A disk that is not SATA leaves word 76 0 or all ones.
+    let sata = word(76);
+    let queue_depth = if sata != 0 && sata != 0xFFFF && sata & (1 << 8) != 0 {
+        u32::from(word(75) & 0x1F) + 1
+    } else {
+        0
+    };
     let sectors = if lba48 {
         (0..4).fold(0u64, |n, i| n | u64::from(word(100 + i)) << (16 * i))
     } else {
@@ -387,7 +480,7 @@ pub fn identify(data: &[u8; SECTOR]) -> Result<Identity, &'static str> {
     if !model[..model_length].iter().all(printable) {
         return Err("the disk's name is not text");
     }
-    Ok(Identity { sectors, lba48, model, model_length })
+    Ok(Identity { sectors, lba48, queue_depth, model, model_length })
 }
 
 /// The controller as the driver reaches it: its registers (offsets into
@@ -476,6 +569,11 @@ pub enum Failure {
     Disk { status: u8, error: u8, interrupt_status: u32 },
     /// No answer within COMMAND_WAIT.
     TimedOut,
+    /// Queued with one that failed: NCQ's error aborts every command
+    /// the disk has not finished, and which one was at fault takes a
+    /// READ LOG EXT to learn - not done; each is failed, and the caller
+    /// may send it again.
+    Aborted,
 }
 
 /// One disk on one port of an AHCI controller, set up and ready.
@@ -484,8 +582,18 @@ pub struct Disk<H: Hba> {
     dma: Dma,
     port: usize,
     pub identity: Identity,
-    /// The most bytes one `transfer` moves: what fits in the DMA memory.
+    /// The most bytes one `transfer` moves: a slot's data buffer.
     data_max: usize,
+    /// Commands in flight at once: 1, or with NCQ up to SLOTS_MAX.
+    depth: usize,
+    /// Reads and writes go as NCQ's queued commands.
+    queued: bool,
+    /// The slots with a command in flight, and when each must be done.
+    in_flight: u32,
+    deadline: [u64; layout::SLOTS_MAX],
+    /// The slots whose command failed, not yet reported by `poll`: why.
+    failing: u32,
+    failure: Failure,
     /// What `start` found, for a log line.
     pub version: (u32, u32, u32),
     pub ports: u32,
@@ -563,14 +671,19 @@ impl<H: Hba> Disk<H> {
             hba.write(at(port::IE), 0);
         }
 
-        let data_max = dma.size - layout::DATA;
-        let unknown = Identity { sectors: 0, lba48: false, model: [0; 40], model_length: 0 };
+        let unknown = Identity { sectors: 0, lba48: false, queue_depth: 0, model: [0; 40], model_length: 0 };
         let mut disk = Disk {
             hba,
+            data_max: dma.size - layout::DATA,
             dma,
             port,
             identity: unknown,
-            data_max,
+            depth: 1,
+            queued: false,
+            in_flight: 0,
+            deadline: [0; layout::SLOTS_MAX],
+            failing: 0,
+            failure: Failure::TimedOut,
             version: hba::version(0),
             ports: hba::ports(cap),
         };
@@ -579,7 +692,29 @@ impl<H: Hba> Disk<H> {
         let mut answer = [0u8; SECTOR];
         disk.dma.read_bytes(layout::DATA, &mut answer);
         disk.identity = identify(&answer)?;
+
+        // NCQ when the HBA, the disk and the memory all allow more than
+        // one: as many slots as the least of them. The queued commands
+        // are 48-bit ones, so a 28-bit disk goes without.
+        let depth = (layout::slots_in(disk.dma.size) as u32)
+            .min(hba::slots(cap))
+            .min(disk.identity.queue_depth) as usize;
+        if cap & hba::CAP_SNCQ != 0 && disk.identity.lba48 && depth > 1 {
+            disk.queued = true;
+            disk.depth = depth;
+            disk.data_max = layout::SLOT_DATA;
+        }
         Ok(disk)
+    }
+
+    /// How many commands may be in flight: slots 0 to depth - 1.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Whether reads and writes go as NCQ's queued commands.
+    pub fn queued(&self) -> bool {
+        self.queued
     }
 
     pub fn port(&self) -> usize {
@@ -595,17 +730,30 @@ impl<H: Hba> Disk<H> {
     /// The data buffer, and how long it is: what a read left there, or
     /// what a write is to send. It is the HBA's only during `transfer`.
     pub fn data(&mut self) -> (*mut u8, usize) {
-        // SAFETY: DATA is inside the memory, `new`'s promise.
-        (unsafe { self.dma.base.add(layout::DATA) }, self.data_max)
+        self.slot_data(0)
+    }
+
+    /// Slot `n`'s data buffer, as `data`: the HBA's while the slot's
+    /// command is in flight.
+    pub fn slot_data(&mut self, n: usize) -> (*mut u8, usize) {
+        assert!(n < self.depth, "slot {n} of {}", self.depth);
+        // SAFETY: the slot's buffer is inside the memory: `start` gave
+        // only as many slots as fit.
+        (unsafe { self.dma.base.add(layout::data(n)) }, self.data_max)
     }
 
     /// `count` sectors from `sector` on, between the disk and the data
-    /// buffer. The caller checks the range against `identity.sectors`.
+    /// buffer, start to finish. The caller checks the range against
+    /// `identity.sectors`. Only with nothing in flight.
     pub fn transfer(&mut self, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
-        assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
-        let (read, written, _) = self.identity.commands();
-        let command = if write { written } else { read };
-        self.issue(command, sector, count, count * SECTOR as u32, write)
+        assert!(self.in_flight == 0 && self.failing == 0, "a transfer with others in flight");
+        self.begin(0, write, sector, count);
+        loop {
+            if let Some((_, result)) = self.poll() {
+                return result;
+            }
+            self.hba.pause();
+        }
     }
 
     /// Everything the disk was given onto the medium: FLUSH CACHE (EXT).
@@ -624,47 +772,121 @@ impl<H: Hba> Disk<H> {
         self.issue(ata::STANDBY_IMMEDIATE, 0, 0, 0, false)
     }
 
-    /// Puts one command in slot 0, issues it and waits for its end.
-    fn issue(&mut self, command: u8, lba: u64, count: u32, bytes: u32, write: bool) -> Result<(), Failure> {
+    /// Starts moving `count` sectors from `sector` on between the disk
+    /// and slot `n`'s data buffer, and returns: `poll` says when it is
+    /// done. The slot must be free and below `depth`; the caller checks
+    /// the range against `identity.sectors`.
+    pub fn begin(&mut self, n: usize, write: bool, sector: u64, count: u32) {
+        assert!(n < self.depth && self.in_flight & 1 << n == 0, "slot {n} is not free");
+        assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
+        let bytes = count * SECTOR as u32;
+        if self.queued {
+            self.send(n, &queued_fis(write, sector, count, n as u8), bytes, write);
+        } else {
+            let (read, written, _) = self.identity.commands();
+            let fis = command_fis(if write { written } else { read }, sector, count, self.identity.lba48);
+            self.send(n, &fis, bytes, write);
+        }
+    }
+
+    /// A command that has ended: its slot, and how. None while every
+    /// command in flight is still going (or none is). A failure of one
+    /// queued command fails every other the disk had not finished
+    /// (`Failure::Aborted`): the port is stopped and started again.
+    pub fn poll(&mut self) -> Option<(usize, Result<(), Failure>)> {
+        if self.failing == 0 && self.in_flight != 0 {
+            self.look();
+        }
+        let ended = |bits: u32| (bits != 0).then(|| bits.trailing_zeros() as usize);
+        if let Some(n) = ended(self.failing) {
+            self.failing &= !(1 << n);
+            let failure = self.failure;
+            // The others were aborted by this one's failure.
+            if let Failure::Disk { .. } = failure {
+                self.failure = Failure::Aborted;
+            }
+            return Some((n, Err(failure)));
+        }
         let at = |offset| port::register(self.port, offset);
-        let table = self.dma.physical(layout::COMMAND_TABLE);
-        let fis = command_fis(command, lba, count, self.identity.lba48 || command == ata::IDENTIFY);
-        self.dma.zero(layout::COMMAND_TABLE, 0x80);
-        self.dma.write_bytes(layout::COMMAND_TABLE, &fis);
+        let busy = self.hba.read(at(port::SACT)) | self.hba.read(at(port::CI));
+        let n = ended(self.in_flight & !busy)?;
+        self.in_flight &= !(1 << n);
+        fence(Ordering::SeqCst); // the data is read after this, not before
+        Some((n, Ok(())))
+    }
+
+    /// Takes the port's news: clears its interrupt status, and on an
+    /// error or a command past its time fails what is still going.
+    fn look(&mut self) {
+        let at = |offset| port::register(self.port, offset);
+        // Clear what is reported before looking at CI and SACT: a command
+        // that ends after the look raises the status (and the interrupt)
+        // again; one that ended before is seen by the look.
+        let status = self.hba.read(at(port::IS));
+        if status != 0 {
+            self.hba.write(at(port::IS), status);
+            self.hba.write(hba::IS, 1 << self.port);
+        }
+        // Still going: issued and not taken (CI), or taken and not
+        // finished (SACT). What has ended stays in `in_flight` until
+        // `poll` reports it: an error now does not undo it.
+        let going = self.in_flight & (self.hba.read(at(port::SACT)) | self.hba.read(at(port::CI)));
+        let failure = if status & port::IS_ERRORS != 0 {
+            let tfd = self.hba.read(at(port::TFD));
+            Failure::Disk { status: tfd as u8, error: (tfd >> 8) as u8, interrupt_status: status }
+        } else {
+            let now = self.hba.ticks();
+            let late = (0..self.depth).any(|n| going & 1 << n != 0 && now >= self.deadline[n]);
+            if !late {
+                return;
+            }
+            Failure::TimedOut
+        };
+        self.in_flight &= !going;
+        self.failing = going;
+        self.failure = failure;
+        self.recover();
+    }
+
+    /// Puts a command in slot `n` and issues it: the FIS, a PRD entry
+    /// for slot n's buffer if data moves, the header; then PxSACT's bit
+    /// for a queued command, and PxCI's.
+    fn send(&mut self, n: usize, fis: &[u8; 20], bytes: u32, write: bool) {
+        let at = |offset| port::register(self.port, offset);
+        let table = self.dma.physical(layout::table(n));
+        self.dma.zero(layout::table(n), 0x80);
+        self.dma.write_bytes(layout::table(n), fis);
         // A command that moves no data (FLUSH CACHE) has no PRD entry.
         let prds = u16::from(bytes > 0);
         if bytes > 0 {
-            self.dma.write_words(layout::PRDT, &prd(self.dma.physical(layout::DATA), bytes));
+            self.dma.write_words(layout::prdt(n), &prd(self.dma.physical(layout::data(n)), bytes));
         }
-        self.dma.write_words(layout::COMMAND_LIST, &command_header(write, prds, table));
+        self.dma.write_words(layout::COMMAND_LIST + 32 * n, &command_header(write, prds, table));
         // Everything above is in memory before the HBA is told: on a CPU
         // that may reorder stores to memory and to devices, a barrier.
         fence(Ordering::SeqCst);
-        self.hba.write(at(port::IS), u32::MAX); // nothing old is mistaken for this
-        self.hba.write(at(port::CI), 1);
+        if self.in_flight == 0 {
+            // Nothing old is mistaken for this - but not with commands in
+            // flight, whose news it would lose.
+            self.hba.write(at(port::IS), u32::MAX);
+        }
+        if fis[2] == ata::READ_FPDMA_QUEUED || fis[2] == ata::WRITE_FPDMA_QUEUED {
+            self.hba.write(at(port::SACT), 1 << n);
+        }
+        self.hba.write(at(port::CI), 1 << n);
+        self.in_flight |= 1 << n;
+        self.deadline[n] = self.hba.ticks() + COMMAND_WAIT;
+    }
 
-        let deadline = self.hba.ticks() + COMMAND_WAIT;
+    /// Puts one command in slot 0, issues it and waits for its end. Not
+    /// a queued command: only with nothing in flight.
+    fn issue(&mut self, command: u8, lba: u64, count: u32, bytes: u32, write: bool) -> Result<(), Failure> {
+        assert!(self.in_flight == 0 && self.failing == 0, "a command sent with others in flight");
+        let fis = command_fis(command, lba, count, self.identity.lba48 || command == ata::IDENTIFY);
+        self.send(0, &fis, bytes, write);
         loop {
-            // Clear what is reported before looking at CI: a command that
-            // ends after the look raises the status (and the interrupt)
-            // again; one that ended before is seen by the look.
-            let status = self.hba.read(at(port::IS));
-            if status != 0 {
-                self.hba.write(at(port::IS), status);
-                self.hba.write(hba::IS, 1 << self.port);
-            }
-            if status & port::IS_ERRORS != 0 {
-                let tfd = self.hba.read(at(port::TFD));
-                self.recover();
-                return Err(Failure::Disk { status: tfd as u8, error: (tfd >> 8) as u8, interrupt_status: status });
-            }
-            if self.hba.read(at(port::CI)) & 1 == 0 {
-                fence(Ordering::SeqCst); // the data is read after this, not before
-                return Ok(());
-            }
-            if self.hba.ticks() >= deadline {
-                self.recover();
-                return Err(Failure::TimedOut);
+            if let Some((_, result)) = self.poll() {
+                return result;
             }
             self.hba.pause();
         }
