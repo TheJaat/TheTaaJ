@@ -153,7 +153,6 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
 | K70 | 2 | Futexes without one shared list: branch `sched-posix` |
 | K195 | 2 | The join counter per CPU (after K193) |
-| K?-night-keep-logs | 2 | The night runner keeps a failed attempt's logs before it retries: `aarch64-libmake-test` failed once on 2026-12-02 and its log was overwritten by the passing retry (entry 288) |
 | K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
 | K74 | 2 | More than 16 CPUs (with `devices`' K7): branch `sched-cpus` |
 | K102 | 2 | More than 64 CPUs: branch `sched-cpus` |
