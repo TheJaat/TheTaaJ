@@ -1378,7 +1378,10 @@ impl Stack {
             return Err(Sent::NoRoute);
         }
         let n = self.connections.iter().position(Option::is_none).ok_or(Sent::NoRoom)?;
-        let connection = Connection::connect(self.first_number(local_port, remote, remote_port, now), Buffers::default());
+        let mut connection = Connection::connect(self.first_number(local_port, remote, remote_port, now), Buffers::default());
+        // Probed after two hours of quiet (K35, RFC 1122), so that a
+        // connection whose other end is gone does not stay for ever.
+        connection.set_keepalive(Some(crate::tcp::Keepalive::USUAL));
         self.connections[n] = Some(Slot { connection, local_port, remote, remote_port, waiting: false, released: false });
         self.tcp_flush(n, now, wire);
         Ok(n)
@@ -1459,8 +1462,16 @@ impl Stack {
             // A segment the card cuts up may be SEGMENT_MAX long (K58);
             // else a frame's worth.
             slot.connection.allow_large(large);
-            let room = if large { SEGMENT_MAX } else { FRAME_MAX - DATA_AT };
+            // (Less the options' most, K35: the whole stays SEGMENTED_MAX.)
+            let room = if large { SEGMENT_MAX - tcp::OPTIONS_MAX } else { FRAME_MAX - DATA_AT };
             let Some(out) = slot.connection.poll(now, &mut self.out[DATA_AT..DATA_AT + room]) else { break };
+            // Options make the header longer than DATA_AT allows for
+            // (K35): the data moves up behind it. (The connection made
+            // the data short enough for the frame.)
+            let header = tcp::header_length(out.mss, &out.options);
+            if header > tcp::HEADER {
+                self.out.copy_within(DATA_AT..DATA_AT + out.payload, INNER_AT + header);
+            }
             let segment = slot.connection.segment_size();
             self.counters.segments_again += u64::from(slot.connection.retransmitted() - again);
             let (remote, described) = (
@@ -1473,6 +1484,7 @@ impl Stack {
                     flags: out.flags,
                     window: out.window,
                     mss: out.mss,
+                    options: out.options,
                     payload: &[],
                 },
             );
@@ -1515,8 +1527,10 @@ impl Stack {
             let place = self.connections.iter().position(Option::is_none);
             if let (Some(n), true) = (place, waiting < TCP_BACKLOG) {
                 let first = self.first_number(segment.destination_port, from, segment.source_port, now);
+                let mut connection = Connection::accept(first, segment, Buffers::default());
+                connection.set_keepalive(Some(crate::tcp::Keepalive::USUAL));
                 self.connections[n] = Some(Slot {
-                    connection: Connection::accept(first, segment, Buffers::default()),
+                    connection,
                     local_port: segment.destination_port,
                     remote: from,
                     remote_port: segment.source_port,
@@ -1549,6 +1563,7 @@ impl Stack {
             flags,
             window: 0,
             mss: None,
+            options: tcp::Options::NONE,
             payload: &[],
         };
         let source = self.source_for(from);
@@ -2350,7 +2365,7 @@ mod tests {
         let mut bytes = vec![0u8; 20 + data.len()];
         bytes[20..].copy_from_slice(data);
         let described =
-            tcp::Segment { source_port: from_port, destination_port: to_port, sequence, acknowledgment, flags, window: 8000, mss: None, payload: &[] };
+            tcp::Segment { source_port: from_port, destination_port: to_port, sequence, acknowledgment, flags, window: 8000, mss: None, options: tcp::Options::NONE, payload: &[] };
         tcp::write(&mut bytes, PEER, OURS, &described, data.len());
         bytes
     }
@@ -2419,7 +2434,7 @@ mod tests {
             &mut bytes,
             PEER,
             Ipv4([10, 0, 2, 255]),
-            &tcp::Segment { source_port: 1, destination_port: 7, sequence: 1, acknowledgment: 0, flags: tcp::SYN, window: 1, mss: None, payload: &[] },
+            &tcp::Segment { source_port: 1, destination_port: 7, sequence: 1, acknowledgment: 0, flags: tcp::SYN, window: 1, mss: None, options: tcp::Options::NONE, payload: &[] },
             0,
         );
         to_all[34..54].copy_from_slice(&bytes);
@@ -2466,6 +2481,7 @@ mod tests {
             flags: tcp::ACK,
             window: 8000,
             mss: None,
+            options: tcp::Options::NONE,
             payload: &[],
         };
         tcp::write(&mut stranger, GATEWAY, OURS, &described, 3);
@@ -2649,7 +2665,7 @@ mod tests {
                 let frames = match hint {
                     Some(hint) if hint.segment != 0 => {
                         cut += 1;
-                        assert_eq!(usize::from(hint.segment), 1460, "cut at the other side's MSS");
+                        assert_eq!(usize::from(hint.segment), 1448, "cut at the other side's MSS, less the timestamps (K35)");
                         hint.cut(&frame)
                     }
                     Some(hint) => {

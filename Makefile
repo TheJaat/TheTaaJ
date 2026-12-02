@@ -2030,6 +2030,16 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# TCP over a network that loses frames (K35): 10 in a hundred dropped
+# by the network service, each way, and 1 MiB fetched over HTTP three
+# times (scripts/lossy-test.sh).
+LOSSY64_LOG = $(BUILD_DIR)/lossy64.log
+lossy64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(LOSSY64_LOG).disk,$(HTTP_DISK_BLOCKS))
+	$(call make-http-disk,$(LOSSY64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/lossy-test.sh x86_64 $(ISO64_IMG) $(LOSSY64_LOG).disk $(LOSSY64_LOG) $(LOSSY64_LOG).disk.big
+	@echo "lossy64-test passed"
+
 E1000_A64_LOG = $(BUILD_DIR)/aarch64/e1000.log
 aarch64-e1000-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -3012,6 +3022,7 @@ TEST64_PARTS = \
 	aarch64-pci-test \
 	swap64-test \
 	route64-test \
+	lossy64-test \
 	aarch64-route-test \
 	aarch64-swap-test \
 	aarch64-e1000-test \

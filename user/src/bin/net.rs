@@ -216,6 +216,8 @@ struct Card<'a> {
     cards: &'a mut [Nic],
     lost: &'a mut u64,
     stuck: &'a mut bool,
+    /// Frames dropped on purpose, in a hundred, and the dice (K35's test).
+    loss: (u8, &'a mut u64),
 }
 
 /// How long a frame waits for the driver to have room, in ticks.
@@ -244,6 +246,16 @@ impl Wire for Card<'_> {
 
 impl Card<'_> {
     fn send_with(&mut self, on: usize, frame: &[u8], hint: Option<abi::nic::Hint>) {
+        // Dropped on purpose (K35's test): as if lost on the wire.
+        if self.loss.0 > 0 {
+            let dice = &mut *self.loss.1;
+            *dice ^= *dice << 13;
+            *dice ^= *dice >> 7;
+            *dice ^= *dice << 17;
+            if *dice % 100 < u64::from(self.loss.0) {
+                return;
+            }
+        }
         let deadline = taaj::ticks() + CARD_WAIT;
         let Some(card) = self.cards.get_mut(on) else {
             *self.lost += 1;
@@ -315,6 +327,23 @@ struct Service {
     /// look again.
     link_up: [bool; CARDS_MAX],
     link_look: u64,
+    /// Frames dropped on purpose, in a hundred, each way (K35's test).
+    loss: u8,
+    /// Its dice.
+    dice: u64,
+}
+
+impl Service {
+    /// Whether this frame is one dropped on purpose (K35's test).
+    fn lose(&mut self) -> bool {
+        if self.loss == 0 {
+            return false;
+        }
+        self.dice ^= self.dice << 13;
+        self.dice ^= self.dice >> 7;
+        self.dice ^= self.dice << 17;
+        self.dice % 100 < u64::from(self.loss)
+    }
 }
 
 /// How often the card's link is looked at (K32): a second.
@@ -392,7 +421,7 @@ impl Service {
             };
             let now = taaj::ticks();
             {
-                let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck };
+                let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
                 self.stack.send_udp_on(on, dhcp::CLIENT_PORT, Ipv4::BROADCAST, dhcp::SERVER_PORT, &out[..length], now * MS_PER_TICK, &mut wire);
             }
             let until = now + 500 / MS_PER_TICK;
@@ -402,7 +431,7 @@ impl Service {
                     Ok(None) => break,
                     Err(_) => return None,
                 };
-                let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck };
+                let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
                 let Received::Udp { to_port: dhcp::CLIENT_PORT, payload, .. } = self.stack.receive_on(on, &frame[..length], checked, taaj::ticks() * MS_PER_TICK, &mut wire) else {
                     continue;
                 };
@@ -428,7 +457,10 @@ impl Service {
     /// `checked`: the card checked its checksums (K58).
     /// From interface `on`'s card (K57).
     fn frame(&mut self, on: usize, frame: &[u8], checked: bool, card: &mut [Nic], now: u64) {
-        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck };
+        if self.lose() {
+            return;
+        }
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         match self.stack.receive_on(on, frame, checked, now * MS_PER_TICK, &mut wire) {
             // The time server's answer (K156): the clock set, and whoever
             // asked told.
@@ -507,7 +539,7 @@ impl Service {
     fn tick(&mut self, card: &mut [Nic], now: u64) {
         let mut gone = [None; 4];
         let mut count = 0;
-        self.stack.tick(now * MS_PER_TICK, &mut Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck }, &mut |hop| {
+        self.stack.tick(now * MS_PER_TICK, &mut Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) }, &mut |hop| {
             if count < gone.len() {
                 gone[count] = Some(hop);
                 count += 1;
@@ -601,7 +633,7 @@ impl Service {
         query.sent = taaj::realtime_ns();
         query.deadline = now + abi::TICKS_PER_SECOND;
         let (server, port, question) = (query.server, query.port, ntp::question(query.sent));
-        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck };
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         self.stack.send_udp(NTP_FROM, server, port, &question, now * MS_PER_TICK, &mut wire);
     }
 
@@ -634,7 +666,7 @@ impl Service {
         for (n, byte) in data[..length].iter_mut().enumerate() {
             *byte = ping_data(identifier, n);
         }
-        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck };
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         match self.stack.send_echo(to, identifier, ping.sequence, &data[..length], now * MS_PER_TICK, &mut wire) {
             Sent::Sent | Sent::Waiting => {
                 self.pings[slot] = Some(Waiting {
@@ -668,7 +700,7 @@ impl Service {
 
     fn connect(&mut self, to: Ipv4, to_port: u16, reply: Handle, channel: Handle, card: &mut [Nic], now: u64) {
         let port = self.free_tcp_port();
-        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck };
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         match self.stack.tcp_connect(port, to, to_port, now * MS_PER_TICK, &mut wire) {
             // The answer comes when the connection is made, or is
             // known not to be (`pump`).
@@ -722,7 +754,7 @@ impl Service {
                 let _ = taaj::close(listener.channel);
                 let port = listener.port;
                 self.listeners[n] = None;
-                self.stack.tcp_unlisten(port, now * MS_PER_TICK, &mut Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck });
+                self.stack.tcp_unlisten(port, now * MS_PER_TICK, &mut Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) });
             }
         }
     }
@@ -733,7 +765,7 @@ impl Service {
         let Some(stream) = self.streams[n].as_mut() else { return };
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck };
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         match taaj::receive(stream.channel, &mut message, &mut handles) {
             Ok((length, count)) => {
                 for &handle in &handles[..count] {
@@ -768,7 +800,7 @@ impl Service {
     /// changed a connection - a frame, the clock, a program's message.
     fn pump(&mut self, card: &mut [Nic], now: u64) {
         let ms = now * MS_PER_TICK;
-        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck };
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         self.retry = None;
 
         // New connections, to the listeners that will take them.
@@ -928,6 +960,18 @@ impl Service {
     /// (`admin`, K56).
     fn request(&mut self, request: &[u8], handles: &[Handle], card: &mut [Nic], now: u64, admin: bool) {
         match (request, handles) {
+            // Frames dropped on purpose (K35's test of a lossy network).
+            (&[protocol::LOSS_SET, percent], &[reply]) => {
+                if !admin {
+                    answer(reply, &[protocol::NOT_ALLOWED]);
+                } else if percent > protocol::LOSS_MAX {
+                    answer(reply, &[protocol::BAD_REQUEST]);
+                } else {
+                    self.loss = percent;
+                    println!("[net] {percent} frames in a hundred dropped on purpose from now on, each way");
+                    answer(reply, &[protocol::OK]);
+                }
+            }
             ([protocol::FILTER_GET], &[reply]) => {
                 let mut message = [0u8; 1 + protocol::FILTER_RULES_MAX * protocol::FilterRule::SIZE];
                 let rules = self.stack.filter();
@@ -1005,7 +1049,7 @@ impl Service {
                     let _ = taaj::close(handle);
                 }
                 if let Some((to, port, data)) = protocol::datagram_decode(&message[..length]) {
-                    let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck };
+                    let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
                     // What became of it is counted by the stack; the
                     // program is not told, as on any network.
                     self.stack.send_udp(socket.port, Ipv4(to), port, data, now * MS_PER_TICK, &mut wire);
@@ -1078,6 +1122,8 @@ fn main() -> i64 {
         system: taaj::startup_handle(3),
         time: None,
         link_up: [described.link_up, false],
+        loss: 0,
+        dice: taaj::ticks() | 1,
         link_look: taaj::ticks() + LINK_LOOK,
     };
 

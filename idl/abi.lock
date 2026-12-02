@@ -164,3 +164,4 @@ swap 1 Version 0 version:u16 &answer
 swap 1 Memory 1 size:u64 &answer &life
 swap 1 Ping 2 &answer
 swap 1 Given reply status:u8 &memory
+net 1 LossSet 9 percent:u8 &answer
