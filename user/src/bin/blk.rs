@@ -649,6 +649,11 @@ fn main() -> i64 {
         Ok(disk) => disk,
         Err(code) => return code,
     };
+    // A device whose DMA does not see the CPUs' caches (K164): the queue
+    // and every request's buffers synced around each request.
+    if taaj::device::sync_queues(handle, dma, disk.memory, disk.physical, &mut [&mut disk.queue]) {
+        println!("[blk] its DMA does not see the caches: memory synced around every request (K164)");
+    }
 
     block_service::serve(&mut disk, "blk", writers, readers)
 }

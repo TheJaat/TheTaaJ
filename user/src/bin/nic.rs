@@ -855,5 +855,10 @@ fn main() -> i64 {
         Ok(card) => card,
         Err(code) => return code,
     };
+    // A card whose DMA does not see the CPUs' caches (K164): both queues
+    // and every frame's buffer synced around each use.
+    if taaj::device::sync_queues(handle, dma, card.memory, card.physical, &mut [&mut card.receive, &mut card.transmit]) {
+        println!("[nic] its DMA does not see the caches: memory synced around every frame (K164)");
+    }
     nic_service::serve(&mut card, "nic", requests, interrupt)
 }

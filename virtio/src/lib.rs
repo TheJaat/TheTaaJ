@@ -462,6 +462,10 @@ pub struct Queue {
     /// order (`Queue::new`). The same on a little-endian CPU; on a big-
     /// endian one, a byte swap for every field (K163).
     little_endian: bool,
+    /// For a device that does not see the CPUs' caches (K164): the
+    /// physical address of `base`, and what makes a stretch of memory
+    /// agree with them - (physical, length, before the device reads).
+    sync: Option<(u64, fn(u64, u32, bool))>,
 }
 
 // SAFETY: the pointer is to memory the queue owns; it can move between
@@ -495,7 +499,7 @@ impl Queue {
     /// As for `new`.
     unsafe fn in_order(base: *mut u8, layout: Layout, little_endian: bool) -> Queue {
         base.write_bytes(0, layout.total);
-        let mut queue = Queue { base, layout, free_head: 0, free_count: layout.size, next_available: 0, last_used: 0, little_endian };
+        let mut queue = Queue { base, layout, free_head: 0, free_count: layout.size, next_available: 0, last_used: 0, little_endian, sync: None };
         for n in 0..layout.size {
             queue.write16(n as usize * DESC_SIZE + 14, n.wrapping_add(1)); // next: the one after
         }
@@ -504,6 +508,28 @@ impl Queue {
 
     pub fn size(&self) -> u16 {
         self.layout.size
+    }
+
+    /// Where the queue's memory starts (`new`'s `base`).
+    pub fn base(&self) -> *mut u8 {
+        self.base
+    }
+
+    /// For a device that does not see the CPUs' caches (K164): `sync`
+    /// is called on the rings and on each request's buffers - before the
+    /// device reads what the driver wrote (true), and around its writing
+    /// (false). `physical` is the queue memory's physical address.
+    pub fn sync_with(&mut self, physical: u64, sync: fn(u64, u32, bool)) {
+        self.sync = Some((physical, sync));
+        // The rings as `new` left them.
+        sync(physical, self.layout.total as u32, true);
+    }
+
+    /// Calls the sync on `length` bytes at `offset` of the queue memory.
+    fn sync_rings(&self, offset: usize, length: usize, to_device: bool) {
+        if let Some((physical, sync)) = self.sync {
+            sync(physical + offset as u64, length as u32, to_device);
+        }
     }
 
     /// Asks the device not to interrupt when it has finished with a
@@ -585,14 +611,28 @@ impl Queue {
         self.write16(slot, head);
         self.next_available = self.next_available.wrapping_add(1);
         fence(Ordering::SeqCst);
+        // A device that does not see the caches (K164): what it will read
+        // written back - the buffers, the descriptors and the ring entry -
+        // before the index tells it to; and the buffers it will write
+        // forgotten, so that no line the CPU held lands on them later.
+        if let Some((_, sync)) = self.sync {
+            for buffer in buffers {
+                sync(buffer.physical, buffer.length, !buffer.device_writes);
+            }
+            self.sync_rings(0, self.layout.available + 4 + 2 * self.layout.size as usize, true);
+        }
         self.write16(self.layout.available + 2, self.next_available);
         fence(Ordering::SeqCst);
+        self.sync_rings(self.layout.available + 2, 2, true);
         Some(head)
     }
 
     /// A request the device has finished: (its id, bytes it wrote). Its
     /// descriptors are free again.
     pub fn take_used(&mut self) -> Option<(u16, u32)> {
+        // What the device wrote, read from memory rather than from a
+        // line the CPU still held (K164).
+        self.sync_rings(self.layout.used, 4 + 8 * self.layout.size as usize, false);
         if self.read16(self.layout.used + 2) == self.last_used {
             return None;
         }
@@ -601,11 +641,24 @@ impl Queue {
         let (id, length) = (self.read32(entry) as u16, self.read32(entry + 4));
         self.last_used = self.last_used.wrapping_add(1);
 
-        // Back onto the free list: walk to the chain's end, link it in.
+        // Back onto the free list: walk to the chain's end, link it in -
+        // and, for a device that does not see the caches (K164), forget
+        // what the CPU held of each buffer it wrote.
         let mut tail = id;
         let mut count = 1;
-        while self.read16(tail as usize * DESC_SIZE + 12) & DESC_NEXT != 0 {
-            tail = self.read16(tail as usize * DESC_SIZE + 14);
+        loop {
+            let at = tail as usize * DESC_SIZE;
+            let flags = self.read16(at + 12);
+            if let (Some((_, sync)), true) = (self.sync, flags & DESC_WRITE != 0) {
+                // SAFETY: as for write16.
+                let (physical, length) = unsafe { ((self.base.add(at) as *const u64).read_volatile(), (self.base.add(at + 8) as *const u32).read_volatile()) };
+                let (physical, length) = if self.little_endian { (u64::from_le(physical), u32::from_le(length)) } else { (physical, length) };
+                sync(physical, length, false);
+            }
+            if flags & DESC_NEXT == 0 {
+                break;
+            }
+            tail = self.read16(at + 14);
             count += 1;
         }
         let free_head = self.free_head;
@@ -850,6 +903,42 @@ mod tests {
         disk.run();
         assert_eq!(queue.take_used().map(|(_, n)| n), Some(513));
         assert_eq!((read.status, read.data), (block::OK, [0xAB; 512]));
+    }
+
+    /// What the queue asked to be synced (K164): (physical, length, to the device).
+    static SYNCED: std::sync::Mutex<Vec<(u64, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+
+    fn record(physical: u64, length: u32, to_device: bool) {
+        SYNCED.lock().unwrap().push((physical, length, to_device));
+    }
+
+    #[test]
+    fn a_device_that_does_not_see_the_caches_is_synced_around_each_request() {
+        let (memory, mut queue, mut disk) = setup(8);
+        let base = memory.0 as u64;
+        queue.sync_with(base, record);
+        let mut read = Request { header: block::header(block::READ, 5, false), data: [0; 512], status: 0xFF };
+        let asked = buffers(&mut read, true);
+        let rings = Layout::legacy(8);
+        assert_eq!(SYNCED.lock().unwrap().drain(..).collect::<Vec<_>>(), [(base, rings.total as u32, true)], "the rings, as set up");
+        queue.submit(&asked).unwrap();
+        assert_eq!(
+            SYNCED.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            [
+                (asked[0].physical, 16, true),   // the header: the device reads it
+                (asked[1].physical, 512, false), // the data: the device writes it
+                (asked[2].physical, 1, false),   // the status, the same
+                (base, (rings.available + 4 + 2 * 8) as u32, true),
+                (base + rings.available as u64 + 2, 2, true), // the index, last
+            ]
+        );
+        disk.run();
+        assert!(queue.take_used().is_some());
+        assert_eq!(
+            SYNCED.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            [(base + rings.used as u64, 4 + 8 * 8, false), (asked[1].physical, 512, false), (asked[2].physical, 1, false)],
+            "the used ring, then the buffers the device wrote"
+        );
     }
 
     #[test]
