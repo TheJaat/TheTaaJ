@@ -6984,3 +6984,11 @@ A new kernel log line, `[clock] CPU 0 had no tick for N ms`: CPU 0 went more tha
 [The entry](journal/288-ahci-ncq.md)
 
 `[ahci] AHCI 1.0 controller ... (12 MiB), 8 at once (NCQ), MSI interrupts`: NCQ is on, 8 deep. A controller or disk without it says "one at a time". `disk check` has 10 checks now (was 9) in `ahci-test`, `nvme-test` and `usb-test`. Its new line `disk check: 8 reads in flight: A us together, B us one at a time` is what several requests at once gain through that driver: B against A. Through `usb`, which serves one at a time, the two are about the same.
+
+---
+
+## 289 · K?-night-keep-logs: a failed try's logs kept before the retry
+
+[The entry](journal/289-night-keep-logs.md)
+
+When a night test retries a part, `~/.cache/taaj-night/logs/STAMP/BRANCH-N-first/` holds what the first try wrote. Look there first for a part that "failed once: flaky?".
