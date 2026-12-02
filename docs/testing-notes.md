@@ -6700,3 +6700,237 @@ make ab64-test uefi-menu64-test
 | Look for | You should see |
 |---|---|
 | `ab64-test passed` | also during a full `make test64`; each `build/ab64.log.*.text` is from this run (its time) |
+
+---
+
+## 268 · Memory: no panic for want of it, objects counted, and a signal before it runs out
+
+[The entry](journal/268-memory-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[memory] the kernel's reserve: ... frames (... KiB) programs cannot take` and `[selftest] memory pressure: a waiter woken when memory ran low, and the signal gone when it came back` |
+| `make bigmem64-test`, its log's `== exhaust ==` part | `bigmem: hold: memory is running low - the signal came`, `bigmem: exhaust: memory low after ... MiB`, `"bigmem" killed: out of memory - the machine has none left`, then the next steps |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`; `cd heap && cargo test`.
+
+Automated: `make test64`.
+
+---
+
+## 269 · Channels: a call in one step, a wait for room, and no cycles
+
+[The entry](journal/269-ipc-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] cycles of two and three channels refused; a chain let through` and `[echoc] a request and its reply in one call` |
+| `with programs ipcbench all` | `ipcbench: round trip, two programs, one channel: send and receive median ... ns, ...; channel_call median ... ns, ...` - the two about the same |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`.
+
+Automated: `make test64`.
+
+---
+
+## 270 · Sealed memory, and programs that share their code with their file
+
+[The entry](journal/270-memory-2.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] sealed memory: refused while writable, then never writable again` |
+| `with programs pages` | `pages: held at the start of main: ... KiB started by the shell, ... KiB by posix_spawn` - the second smaller - and `pages: N checks, all passed` |
+
+Automated: `make test64`.
+
+---
+
+## 271 · A buddy allocator, each CPU's own frames, and 2 MiB pages
+
+[The entry](journal/271-memory-3.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free` |
+| `with programs pages` | `pages: N checks, all passed` |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`.
+
+Automated: `make bigmem64-test`, `make test64`.
+
+---
+
+## 272 · Memory objects up to 4 GiB, and a program's data copied only when written
+
+[The entry](journal/272-memory-4.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `with programs pages` | `pages: cow: a written page of the file's data cost 4 KiB; every byte as written` and `pages: 82 checks, all passed` |
+
+Automated: `make bigmem64-test` (`bigobj: all passed`), `make pages64-test`, `make test64`.
+
+---
+
+## 273 · The shared zero page, and a TLB that survives a switch
+
+[The entry](journal/273-memory-5.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[selftest] spaces: every TLB tag given back; N switches kept what the TLB held, M forgot it` - with ` (no PCIDs on this CPU: every switch forgets)` on QEMU's own CPU |
+| (the boot, `make run64 TAAJ_CPU=max`) | `[memory] PCIDs on: a switch between programs keeps what the TLB remembers of each` |
+| `with programs pages` | `pages: 91 checks, all passed` |
+
+Automated: `make pages64-test`, `TAAJ_CPU=max make smp64-test`, `make test64`.
+
+---
+
+## 274 · Speculation mitigations, and separate tables for programs
+
+[The entry](journal/274-memory-6.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[cpu] speculation: ...`, and on QEMU's own PC CPU `[memory] separate tables for programs (K94): this CPU leaks kernel memory (Meltdown)` |
+| (the boot, `make run64 TAAJ_CPU=max`) | `[memory] separate tables for programs: not needed (the CPU does not leak kernel memory)`, and `[selftest] speculation: branch guesses dropped N times between programs (K110)` |
+
+Automated: `make test64`; `make KERNEL64_FEATURES=separate-tables TAAJ_CPU=max boot64-test`.
+
+---
+
+## 275 · Ports, and services with several threads
+
+[The entry](journal/275-ipc-2.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] a port: 300 channels in one wait; a key handed out once, again when bound again` |
+| `with programs ipcbench all` | `ipcbench: 4 clients, 50 us of work a request: a server with 1 thread N requests/s, with 4 threads M requests/s; every reply its own request's, no client served by two threads at once: yes` |
+
+Automated: `make ipcbench64-test`, `make test64`.
+
+---
+
+## 276 · Messages of 16 KiB
+
+[The entry](journal/276-ipc-3.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `with programs fsbench` | its rates, against the entry before's |
+
+Automated: `make fsbench64-test`, `make test64`.
+
+---
+
+## 277 · The rest of wordexp, and AArch64's long double to its last bits
+
+[The entry](journal/277-libc-1.md)
+
+| Do | You should see |
+|---|---|
+| `make libc-test` | `ld128: 17 functions within their bounds of libquadmath's (2 ulps, more for 4), and their special values` |
+| `make aarch64-keys-test` | `library: N checks, all passed` |
+| In TheTaaJ's shell: `sh -c 'printf "%s-%03d\n" a 7'` | `a-007` |
+
+Automated: `make libc-test`; `make conformance64-test`, `make aarch64-conformance-test`, `make test64`.
+
+---
+
+## 278 · Loopback, UDP and non-blocking sockets from C, poll on sockets, more sockets
+
+[The entry](journal/278-net-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `cnet self` | `cnet: self: 28 checks, all passed` |
+
+Automated: `make tcp64-test`, `make test64`.
+
+---
+
+## 279 · DHCP, DNS, and the network measured
+
+[The entry](journal/279-net-2.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (nothing; in the log) | `[net] the address is DHCP's, from 10.0.2.2, for 86400 s; the name server is 10.0.2.3` |
+| `netinfo` | a `dns      10.0.2.3` line |
+| `cnet resolve localhost` | `cnet: localhost is 127.0.0.1, port 80` |
+
+Automated: `make tcp64-test` (DHCP and getaddrinfo), `make netbench64-test` (the numbers), `make test64`.
+
+---
+
+## 280 · Random first numbers, IP fragments and ICMP errors, and who may listen where
+
+[The entry](journal/280-net-3.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `udpsend 10.0.2.2 9 hello` | `udpsend: 10.0.2.2:9: nothing is listening on that port there` |
+| `cnet serve 80 1` | `cnet: port 80: this program was not given that (the files, or a port below 1024)` |
+| `netfilter drop 10.0.2.2 icmp` | `netfilter: 1 rules` |
+| `ping 10.0.2.2 1` | `no answer from 10.0.2.2: seq=1` |
+| `netfilter clear`, then `ping 10.0.2.2 1` | the ping answered |
+| `netinfo` | `pieces` and `filtered` lines |
+
+Automated: `make ip64-test`, `make tcp64-test`, `make test64`.
+
+---
+
+## 281 · The card's own work, and the time from the network
+
+[The entry](journal/281-net-4.md)
+
+Start: `make run64 RUN_NIC=e1000e` (an Intel card: QEMU's virtio card offers no offloads over its own network).
+
+| Type | You should see |
+|---|---|
+| (nothing; in the log, with an Intel card) | `[net] the card finishes checksums, checks them, cuts segments` |
+| `timesync 10.0.2.2:PORT` (a time server on the host) | `timesync: the clock is now ...` and the kernel's `[clock] set to ...` line |
+
+Automated: `make e1000-64-test`, `make tcp64-test`, `make netbench64-test`, `make test64`.
+
+---
+
+## 282 · TaajFS version 8: checked blocks, big files, owners and symbolic links
+
+[The entry](journal/282-taajfs-8.md)
+
+Start: `make run64`. There's no `ln` program yet, so links are made by programs (libc's `symlink`), as times.c does.
+
+| Type | You should see |
+|---|---|
+| `ls -l /` | the names, sizes and times as before (the disk was raised to version 8 at mount) |
+
+On the host, after a run: `tools/tfstool-rs/target/release/tfstool fsck build/taaj-disk.img` should say the volume is clean (exit 0); `tfstool dump` shows `format version 8` and each file's mode and owner.
+
+Automated: `make times64-test` (links, modes, owners and times, 73 checks), `make fsbench64-test`, `make test64`.

@@ -10,18 +10,16 @@
 //! each request still has to be one commit, so that a refused or
 //! interrupted request changes nothing:
 //!
-//!   - writing a file that does not exist yet: `put` of its whole
-//!     contents (zeros, then the data) - create and fill in one commit,
-//!     instead of create, then write
-//!   - truncate: `put` of the shortened (or zero-extended) contents
+//!   - writing a file that does not exist yet: `put_at`, its contents
+//!     zeros and then the data - create and fill in one commit, instead
+//!     of create, then write
+//!   - truncate of a file that does not exist yet: `put_at` of nothing
+//!     at the length
 //!
 //! Each name in a path is shorter on TaajFS than the protocol allows:
 //! 27 bytes. Directories are TaajFS's own; a path is handed to it whole.
 
-use alloc::vec;
-use alloc::vec::Vec;
-
-use taajfs::format::{LONG_NAME_MAX as TAAJFS_NAME_MAX, MAX_FILE_SIZE};
+use taajfs::format::LONG_NAME_MAX as TAAJFS_NAME_MAX;
 use taajfs::{BlockDevice, Error, Volume};
 
 use crate::protocol::{self, Kind, Status};
@@ -44,7 +42,14 @@ fn status(error: Error) -> Status {
         Error::NotEmpty => Status::NotEmpty,
         Error::IntoItself => Status::IntoItself,
         Error::BadSize => Status::BadRequest,
-        Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) => Status::DiskError,
+        // A request that reached a symbolic link (J77) where it wanted
+        // what the link points to: the client follows it (`find_link`).
+        // READLINK of something that is not one: EINVAL.
+        Error::IsLink => Status::Link,
+        Error::NotLink => Status::BadRequest,
+        // A block that is not what was written (J74) is the disk's fault
+        // too: an error, never wrong data.
+        Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
     }
 }
 
@@ -63,7 +68,15 @@ fn check_directory(path: &str) -> Result<&str, Status> {
 }
 
 fn kind(file: &taajfs::FileInfo) -> Kind {
-    if file.kind == taajfs::format::TYPE_DIR { Kind::Directory } else { Kind::File }
+    kind_of(file.kind)
+}
+
+fn kind_of(kind: u32) -> Kind {
+    match kind {
+        taajfs::format::TYPE_DIR => Kind::Directory,
+        taajfs::format::TYPE_SYMLINK => Kind::Symlink,
+        _ => Kind::File,
+    }
 }
 
 impl<D: BlockDevice> DiskStore<D> {
@@ -75,13 +88,17 @@ impl<D: BlockDevice> DiskStore<D> {
     /// version 4), so that `make` can tell what changed last and `ls -l`
     /// when - and one that keeps its free map on the disk (version 7,
     /// `Volume::allow_free_map`, J73), so that the next mount reads the
-    /// map, not the whole tree. If that cannot be written the volume is
+    /// map, not the whole tree - and one whose every pointer carries
+    /// its block's checksum (version 8, `Volume::allow_checksums`, J74),
+    /// so that a disk returning wrong bytes is an error, never wrong
+    /// data. If that cannot be written the volume is
     /// used as it is: the disk is then refusing writes anyway, and a cut
     /// partway leaves it as safe to use as before (see `raise_version`).
     pub fn mount(device: D) -> Result<DiskStore<D>, Error> {
         let mut volume = Volume::mount(device)?;
         let _ = volume.allow_times();
         let _ = volume.allow_free_map();
+        let _ = volume.allow_checksums();
         Ok(DiskStore { volume })
     }
 
@@ -108,7 +125,7 @@ impl<D: BlockDevice> DiskStore<D> {
     fn existing(&mut self, name: &str) -> Result<Option<u64>, Status> {
         match self.volume.lookup(name) {
             Ok(file) if kind(&file) == Kind::Directory => Err(Status::IsDirectory),
-            Ok(file) => Ok(Some(u64::from(file.size))),
+            Ok(file) => Ok(Some(file.size)),
             Err(Error::NotFound) => Ok(None),
             Err(error) => Err(status(error)),
         }
@@ -127,7 +144,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         let mut files = self.volume.list_in(check_directory(directory)?).map_err(status)?;
         files.sort_by(|a, b| a.name.cmp(&b.name));
         for file in files.iter().skip(from) {
-            if !each(&file.name, kind(file), u64::from(file.size)) {
+            if !each(&file.name, kind(file), file.size) {
                 break;
             }
         }
@@ -136,7 +153,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn stat(&mut self, path: &str) -> Result<(Kind, u64), Status> {
         let file = self.volume.lookup(check_directory(path)?).map_err(status)?;
-        Ok((kind(&file), u64::from(file.size)))
+        Ok((kind(&file), file.size))
     }
 
     fn stamp(&mut self, path: &str) -> Result<u64, Status> {
@@ -153,13 +170,68 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.touch(check(name)?).map_err(status)
     }
 
+    /// TaajFS keeps them (version 8, J76); an older layout reads as
+    /// the volume's defaults.
+    fn metadata(&mut self, path: &str) -> Result<protocol::FileMeta, Status> {
+        let meta = self.volume.metadata(check_directory(path)?).map_err(status)?;
+        Ok(protocol::FileMeta {
+            owner: meta.owner,
+            group: meta.group,
+            mode: u32::from(meta.mode),
+            changed: meta.changed,
+            accessed: meta.accessed,
+            links: u32::from(meta.links),
+        })
+    }
+
+    fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), Status> {
+        self.volume.set_mode(check_directory(path)?, mode).map_err(status)
+    }
+
+    fn set_owner(&mut self, path: &str, owner: u32, group: u32) -> Result<(), Status> {
+        self.volume.set_owner(check_directory(path)?, owner, group).map_err(status)
+    }
+
+    fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
+        self.volume.set_times(check_directory(path)?, accessed, modified).map_err(status)
+    }
+
+    fn symlink(&mut self, path: &str, target: &[u8]) -> Result<(), Status> {
+        self.volume.symlink(check(path)?, target).map_err(status)
+    }
+
+    fn read_link(&mut self, path: &str) -> Result<alloc::vec::Vec<u8>, Status> {
+        self.volume.read_link(check(path)?).map_err(status)
+    }
+
+    /// Each name on the way down, looked up in turn, until one is a
+    /// link: asked only after a request failed, so a path with none
+    /// costs nothing more.
+    fn find_link(&mut self, path: &str, last: bool) -> Option<(usize, alloc::vec::Vec<u8>)> {
+        let parts: alloc::vec::Vec<&str> = names(path).collect();
+        for at in 1..=parts.len() {
+            if at == parts.len() && !last {
+                return None;
+            }
+            let prefix = parts[..at].join("/");
+            let file = self.volume.lookup(&prefix).ok()?;
+            if file.kind == taajfs::format::TYPE_SYMLINK {
+                let target = self.volume.read_link(&prefix).ok()?;
+                return Some((prefix.len(), target));
+            }
+            if file.kind != taajfs::format::TYPE_DIR {
+                return None;
+            }
+        }
+        None
+    }
+
     fn make_directory(&mut self, path: &str) -> Result<(), Status> {
         self.volume.make_directory(check(path)?).map_err(status)
     }
 
     fn read(&mut self, name: &str, offset: u64, out: &mut [u8]) -> Result<usize, Status> {
         let file = self.volume.lookup(check(name)?).map_err(status)?;
-        let Ok(offset) = u32::try_from(offset) else { return Ok(0) }; // far past the end
         self.volume.read_at(&file, offset, out).map_err(status)
     }
 
@@ -167,20 +239,17 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         let name = check(name)?;
         let size = self.existing(name)?;
         let start = if offset == protocol::APPEND { size.unwrap_or(0) } else { offset };
-        let end = start.checked_add(data.len() as u64).filter(|&end| end <= MAX_FILE_SIZE as u64);
-        let (Some(end), Ok(start32)) = (end, u32::try_from(start)) else {
-            return Err(Status::TooBig);
-        };
+        // Past what a file may reach (just under 4 GiB below version 8;
+        // the volume's size at 8): refused before anything is done.
+        let end = start.checked_add(data.len() as u64).filter(|&end| end <= self.volume.max_file_size()).ok_or(Status::TooBig)?;
         match size {
             Some(size) => {
-                self.volume.write_at(name, start32, data).map_err(status)?;
+                self.volume.write_at(name, start, data).map_err(status)?;
                 Ok(size.max(end))
             }
             None => {
                 // New: made and filled in one commit.
-                let mut contents = vec![0u8; start32 as usize];
-                contents.extend_from_slice(data);
-                self.volume.put(name, &contents).map_err(status)?;
+                self.volume.put_at(name, start, data).map_err(status)?;
                 Ok(end)
             }
         }
@@ -188,16 +257,12 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
         let name = check(name)?;
-        let length = usize::try_from(length).ok().filter(|&n| n <= MAX_FILE_SIZE).ok_or(Status::TooBig)?;
-        let mut contents = match self.existing(name)? {
-            Some(_) if length > 0 => {
-                let file = self.volume.lookup(name).map_err(status)?;
-                self.volume.read_all(&file).map_err(status)?
-            }
-            _ => Vec::new(),
-        };
-        contents.resize(length, 0);
-        self.volume.put(name, &contents).map_err(status)
+        // Cut or grown in place - what it keeps is not read - or, not
+        // there yet, made that long.
+        match self.existing(name)? {
+            Some(_) => self.volume.truncate(name, length).map_err(status),
+            None => self.volume.put_at(name, length, &[]).map_err(status),
+        }
     }
 
     fn remove(&mut self, name: &str) -> Result<(), Status> {
@@ -308,7 +373,8 @@ mod tests {
         assert_eq!(s.write("a/b", 0, b"x"), Err(Status::NotFound), "no directory a");
         assert_eq!(s.write("keep/b", 0, b"x"), Err(Status::NotDirectory));
         assert_eq!(s.write("a/..", 0, b"x"), Err(Status::BadName));
-        assert_eq!(s.write("big", 0, &vec![0; MAX_FILE_SIZE + 1]), Err(Status::TooBig));
+        let most = s.volume.max_file_size() as usize;
+        assert_eq!(s.write("big", 0, &vec![0; most + 1]), Err(Status::TooBig));
         assert_eq!(s.write("big", u64::from(u32::MAX) + 1, b"x"), Err(Status::TooBig));
         // A disk of 256 blocks cannot hold a megabyte: full, and the
         // half-written file is not there.

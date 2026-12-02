@@ -13,6 +13,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use core::fmt::Write;
 
 use fileserver::protocol::{Status, MESSAGE_MAX, NAME_MAX, READ_MAX};
@@ -64,13 +66,11 @@ fn refused<T>(status: Status) -> Result<T, FileError> {
 fn main() -> i64 {
     let requests = taaj::bootstrap();
     let files = Files::new(requests);
-    let mut data = [0u8; 5000];
-    for (n, byte) in data.iter_mut().enumerate() {
-        *byte = pattern(n);
-    }
+    // Enough for two reads' worth, whatever a message holds (K63: 16 KiB).
+    let data: alloc::vec::Vec<u8> = (0..2 * READ_MAX + 4096).map(pattern).collect();
 
-    // 1. A file five messages long, written and read back in pieces.
-    check!(files.write("big", &data) == Ok(5000), "write a long file");
+    // 1. A long file, written and read back.
+    check!(files.write("big", &data[..5000]) == Ok(5000), "write a long file");
     check!(files.size("big") == Ok(5000), "its size");
     check!(matches(&files, "big", 5000), "read it back");
     // Shorter again: write replaces the contents, it does not overlay.
@@ -318,6 +318,23 @@ fn main() -> i64 {
     check!(files.stat_stamped("").map(|(_, _, stamp)| stamp) == Ok(0), "a directory has no stamp");
     check!(files.remove("t.c") == Ok(()) && files.remove("s.o") == Ok(()), "removed");
 
+    // 13b. More open files than one object_wait takes (K?-port): the
+    //      service waits on them through a port.
+    const MANY: usize = abi::WAIT_HANDLES_MAX as usize + 44;
+    check!(files.write("many", b"open me") == Ok(7), "a file to open many times");
+    let mut held = alloc::vec::Vec::new();
+    for _ in 0..MANY {
+        match files.open("many", fileserver::protocol::open::READ) {
+            Ok(file) => held.push(file),
+            Err(_) => break,
+        }
+    }
+    check!(held.len() == MANY, "300 files open at once");
+    let mut bytes = [0u8; 7];
+    check!(held.last().map(|file| file.read_at(0, &mut bytes)) == Some(Ok(7)) && &bytes == b"open me", "the last of them read");
+    drop(held);
+    check!(files.remove("many") == Ok(()), "removed");
+
     // 14. Clean up: an empty file system.
     let mut names = [[0u8; NAME_MAX]; 4];
     let mut lengths = [0usize; 4];
@@ -340,6 +357,6 @@ fn main() -> i64 {
     }
     check!(files.list("", |_, _, _| {}) == Ok(0), "nothing left");
 
-    println!("[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps: all passed");
+    println!("[fscheck] long files, boundaries, appends, 104-file listing, refusals, careless requests, a silent service, read-only, a stall, directories, paths from a directory, renaming, change stamps, 300 files open at once: all passed");
     0
 }

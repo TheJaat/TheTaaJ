@@ -1,22 +1,25 @@
 /* sys/stat.h - what a file is: stat, fstat, lstat; and mkdir.
  *
- * TheTaaJ's file system keeps a name, a kind (file or directory), a
- * size, a change stamp and (since TaajFS version 6) the time of the last
- * change for each file, and nothing else yet: no owner, permissions or
- * links. So of struct stat:
+ * TheTaaJ's file system keeps a name, a kind (file, directory or - since
+ * TaajFS version 8 - symbolic link), a size, a change stamp, the time of
+ * the last change (since version 6), and (since version 8, J76) an
+ * owner, a group, permissions and the times of the last change of any
+ * kind and the last read. A store that keeps no metadata (/tmp, or a disk
+ * not yet raised) says the defaults. So of struct stat:
  *
- *   st_mode    S_IFREG or S_IFDIR, and permissions 0644 or 0755 - what
- *              the file service would let a program given the files do
- *              (the service, not the bits, decides that)
+ *   st_mode    S_IFREG, S_IFDIR or S_IFLNK, and the permissions as kept
+ *              (0644, 0755, 0777 by default). Kept, not enforced: the
+ *              file service decides what a program may do, by what it
+ *              was given; the bits wait for users (K108)
  *   st_size    the size in bytes
  *   st_ino     a number for the file, made from its whole path: two
  *              paths to the same file give the same number, and two
  *              files different ones (unless their paths' 64-bit hashes
  *              collide). There are no hard links, so a path is a file.
  *   st_dev     1 for every file: there is one file system
- *   st_nlink   1
+ *   st_nlink   1 (2 for a directory on version 8)
  *   st_blksize 4096, and st_blocks the size in 512-byte blocks
- *   the times  all three the time the file last changed, to the
+ *   the times  st_mtim the time the file last changed, to the
  *              nanosecond, from the clock of whoever wrote it (TheTaaJ's,
  *              or the host's tool). The disk never gives a later change
  *              an earlier time, so of two files the one changed later has
@@ -24,8 +27,10 @@
  *              changed since its disk began keeping times has only its
  *              change stamp, told as that many seconds - a date in 1970,
  *              before every real time - and never 0 (make would think the
- *              file missing); a directory is 1.
- *   st_uid, st_gid  0
+ *              file missing); a directory is 1. st_ctim and st_atim are
+ *              the last change of any kind and the last read where kept,
+ *              else st_mtim (reads are kept only if the disk is told to)
+ *   st_uid, st_gid  as kept; 0 by default
  *
  * Standard input, output and error are character devices (S_IFCHR). */
 
@@ -96,10 +101,11 @@ struct stat {
 
 int stat(const char *path, struct stat *out);
 int fstat(int fd, struct stat *out);
-/* There are no symbolic links: lstat is stat. */
+/* lstat: a symbolic link the path ends in, as itself. */
 int lstat(const char *path, struct stat *out);
 
-/* Makes a directory. The mode is not kept (there are no permissions). */
+/* Makes a directory, with `mode` (less 022, umask's) where modes are
+ * kept. */
 int mkdir(const char *path, mode_t mode);
 /* The same, with path taken from the directory dirfd is open on
  * (fcntl.h's AT_ flags). */
@@ -107,15 +113,14 @@ int fstatat(int dirfd, const char *path, struct stat *out, int flags);
 int mkdirat(int dirfd, const char *path, mode_t mode);
 int fchmodat(int dirfd, const char *path, mode_t mode, int flags);
 
-/* Permissions are not kept: these change nothing and succeed for a
- * file that is there (chmod, fchmod), and umask says 022. */
-/* Marking a file changed (as touch does). Only the change time is
- * kept, as a stamp, and it can be made newer but not set: times null,
- * or times[1].tv_nsec UTIME_NOW, gives the file a new, higher stamp;
- * UTIME_OMIT leaves it; a time given as a time fails with EPERM. The
- * access time is not kept. utimensat takes path from the directory
- * dirfd is open on, as every ...at call; its flags mean nothing (there
- * are no links). */
+/* chmod, fchmod: the permissions, kept where the store keeps them (else
+ * said yes to, and forgotten); a file made by open keeps the default
+ * mode, not open's. umask says 022, and changes nothing. */
+/* The times: times null, or times[1].tv_nsec UTIME_NOW, marks the file
+ * changed now (as touch does: a new, higher stamp too); a time given is
+ * set, where times are kept; UTIME_OMIT leaves one. times[0] is the
+ * time of the last read. utimensat takes path from the directory dirfd
+ * is open on, as every ...at call. */
 #define UTIME_NOW ((1l << 30) - 1l)
 #define UTIME_OMIT ((1l << 30) - 2l)
 int utimensat(int dirfd, const char *path, const struct timespec times[2], int flags);

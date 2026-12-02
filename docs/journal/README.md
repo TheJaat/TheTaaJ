@@ -275,6 +275,21 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 265 | [Sound: an Intel HD Audio driver (MaK-WSL/sched, merged after its night test)](265-devices-audio.md) | written | `9ee2d8c8` (TheKernel `208bb2d`) |
 | 266 | [Keys typed before the shell's greeting (MaK-WSL/sched, merged after its night test)](266-term-first-keys.md) | written | `875c58a9` |
 | 267 | [ab64-test and uefi-menu64-test under load: a boot's time counted from QEMU's start (MaK-WSL/sched, merged after its night test)](267-ab-test-slots.md) | written | `f7ad7604` (TheKernel `c9303c7`) |
+| 268 | [Memory: no panic for want of it, objects counted, and a signal before it runs out (TheJat-WSL/ci, merged after its night test)](268-memory-1.md) | written | `0a1a4edc` (TheKernel `b37a9c4`) |
+| 269 | [Channels: a call in one step, a wait for room, and no cycles (TheJat-WSL/ci, merged after its night test)](269-ipc-1.md) | written | `3a1f5e00` (TheKernel `1da4a3a`) |
+| 270 | [Sealed memory, and programs that share their code with their file (TheJat-WSL/ci, merged after its night test)](270-memory-2.md) | written | `4492a08f` (TheKernel `b277b23`) |
+| 271 | [A buddy allocator, each CPU's own frames, and 2 MiB pages (TheJat-WSL/ci, merged after its night test)](271-memory-3.md) | written | `47320572` (TheKernel `3b3129a`) |
+| 272 | [Memory objects up to 4 GiB, and a program's data copied only when written (TheJat-WSL/ci, merged after its night test)](272-memory-4.md) | written | `7d7f53c6` (TheKernel `9d2f294`) |
+| 273 | [The shared zero page, and a TLB that survives a switch (TheJat-WSL/ci, merged after its night test)](273-memory-5.md) | written | `4cb650c5` (TheKernel `8e6cbf7`) |
+| 274 | [Speculation mitigations, and separate tables for programs (TheJat-WSL/ci, merged after its night test)](274-memory-6.md) | written | `92085e8a` (TheKernel `79dd39d`) |
+| 275 | [Ports, and services with several threads (TheJat-WSL/ci, merged after its night test)](275-ipc-2.md) | written | `0f8cf826` (TheKernel `aeb84f2`) |
+| 276 | [Messages of 16 KiB (TheJat-WSL/ci, merged after its night test)](276-ipc-3.md) | written | `072a0cf8` (TheKernel `ab4273d`) |
+| 277 | [The rest of wordexp, and AArch64's long double to its last bits (TheJat-WSL/ci, merged after its night test)](277-libc-1.md) | written | `428c7b11` |
+| 278 | [Loopback, UDP and non-blocking sockets from C, poll on sockets, more sockets (TheJat-WSL/ci, merged after its night test)](278-net-1.md) | written | `3c508902` (TheKernel `1f923b0`) |
+| 279 | [DHCP, DNS, and the network measured (TheJat-WSL/ci, merged after its night test)](279-net-2.md) | written | `99945866` (TheKernel `fb98ea7`) |
+| 280 | [Random first numbers, IP fragments and ICMP errors, and who may listen where (TheJat-WSL/ci, merged after its night test)](280-net-3.md) | written | `a2197ffc` (TheKernel `f530ffe`) |
+| 281 | [The card's own work, and the time from the network (TheJat-WSL/ci, merged after its night test)](281-net-4.md) | written | `08a26d52` (TheKernel `de037c6`) |
+| 282 | [TaajFS version 8: checked blocks, big files, owners and symbolic links (TheJat-WSL/ci, merged after its night test)](282-taajfs-8.md) | written | `e58cbf6b` (TheKernel `ad43729`) |
 
 ## How to run what the entries describe
 

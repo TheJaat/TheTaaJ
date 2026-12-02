@@ -749,7 +749,13 @@ fn start(
         }
         let memory = taaj::memory_create(size).map_err(|_| ENOMEM)?;
         match files.read_into(&from_root, memory) {
-            Ok(got) if got == size => Ok((file, String::from(files.directory()), memory)),
+            Ok(got) if got == size => {
+                // Read-only for good: the kernel may then use its pages as
+                // they are (J58). If the file service still has it mapped
+                // writable, it stays as it was, which is no error.
+                let _ = taaj::memory_seal(memory);
+                Ok((file, String::from(files.directory()), memory))
+            }
             _ => {
                 let _ = taaj::close(memory);
                 Err(EIO)

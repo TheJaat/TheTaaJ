@@ -151,7 +151,7 @@ functional/utime fail 1
 functional/vfork build src/functional/vfork.c:26:12: error: call to undeclared function 'vfork'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 functional/wcsstr pass
 functional/wcstol pass
-functional/wordexp fail 1
+functional/wordexp pass
 math/acos pass
 math/acosf pass
 math/acosh pass

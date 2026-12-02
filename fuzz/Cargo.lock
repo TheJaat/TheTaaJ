@@ -18,6 +18,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "crypto"
+version = "0.1.0"
+
+[[package]]
 name = "fat"
 version = "0.1.0"
 
@@ -64,6 +68,9 @@ dependencies = [
 [[package]]
 name = "net"
 version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "script"

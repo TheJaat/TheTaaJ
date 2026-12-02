@@ -56,14 +56,14 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `taajfs` J79 a shared page cache | K88 a generic pager, J58 sealed objects | `memory` |
 | `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
 | `files` J63-J67, `services` K105, `crypto` J99 | J62 a namespace per process | `files` |
-| `taajfs` J76/J77 (owners, links) | the file protocol's new operations (J61) | `files` |
+| ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
 | `arch` K161/K162 (page size, page-table shape) | `memory`'s K90/K91 merged (both change `paging.rs`) | `memory` |
 | `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
-| `network` K156 NTP | K30 DHCP, K33 UDP (its own) | - |
+| ~~`network` K156 NTP~~ | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`); K156 itself done (`net-4`) |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
-| `files` K108 users | J62 (its own), J76 owners | `taajfs` |
+| `files` K108 users | J62 (its own), ~~J76 owners~~ | `taajfs` - J76 done (`taajfs-8`) |
 | ~~`ci` K141 `top`~~ | ~~K21 CPU time per process~~ | `sched` - done (entry 114); K141 done (entry 167) |
 | `desktop` K45 job control, `libc` J84/J85 | ~~K?-line-discipline (K44's rest: entry 176 did the terminal's own channel)~~ | `desktop` - done (entry 203): abi::display::MODE and READ for J85's `tcsetattr` |
 | **Every lane that adds kernel tests** | ~~J51 test programs out of the kernel image, or K130 a kernel of any size~~ - K130 (entry 146) ended the 3 MiB wall: the BIOS loader takes a kernel up to 1 GiB | `boot` - done; J51 is `ci`'s to order |
@@ -78,14 +78,9 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
-| K64 | 1 | Waiting until a channel is writable |
-| K66 | 1 | The cycle leak |
-| K61 | 1 | `channel_call`: `sched`'s K98 and this lane's K73 wait for it |
 | K62 | 1 | One copy per message |
-| K?-port | 2 | A port: one wait for many channels (the file service's open files need it, entry 115) |
-| K63 | 2 | Bigger messages or rings; `network`'s K54 waits for it |
 | K111 | 2 | `DEBUG_WRITE` behind a capability |
-| K73 | 2 | Services with several threads |
+| K203 | 3 | The network service with a pool of threads (K73's other half; on a port since net-1) |
 | K151 | 2 | The IDL |
 | K153 | 3 | Versions |
 | K155 | 3 | Protocols documented from the IDL |
@@ -98,21 +93,9 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 
 | Item | Wave | Note |
 |---|---|---|
-| K85 | 1 | No kernel panic for want of memory |
-| K103 | 1 | Kernel objects counted against their creator (Era 18's milestone; with K85) |
-| K86 | 1 | The memory-pressure signal |
-| J58 | 1 | Sealed memory objects: J29 and `taajfs`' J79 wait for it |
-| J29 | 2 | Programs loaded page by page (Era 9's; after J58) |
-| K90 | 2 | A buddy allocator |
-| K69 | 2 | Per-CPU caches (Era 13; with K90) |
-| K91 | 2 | 2 MiB pages |
-| K93 | 2 | Memory objects over 512 MiB |
-| K87 | 2 | Copy-on-write objects |
-| K92 | 3 | The shared zero page |
-| K71 | 3 | PCID and ASIDs (Era 13) |
-| K94 | 3 | Separate kernel tables |
-| K110 | 3 | Speculation mitigations (with K94) |
 | K88 | 3 | The generic pager |
+| K201 | 3 | Copy-on-write objects and private file mappings (K87's other half) |
+| K200 | 3 | Per-CPU caches in the kernel heap (K69's other half; Era 13) |
 | K89 | 3 | Pages given back under pressure |
 | E5 | 3 | Swap to a disk file (with K89) |
 
@@ -132,18 +115,7 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 
 | Item | Wave | Note |
 |---|---|---|
-| K53 | 1 | The network benchmark: first |
-| K33 | 1 | Loopback, UDP and non-blocking sockets from C |
-| K49 | 1 | Socket readiness for `poll` |
-| K55 | 1 | More sockets |
-| K30 | 1 | DHCP |
-| K31 | 2 | DNS |
 | K32 | 2 | Link state |
-| K34 | 2 | IP fragments, ICMP errors |
-| K29 | 2 | A random initial sequence number |
-| K56 | 2 | Who may listen on which port |
-| K58 | 2 | Checksum and segmentation offload |
-| K156 | 2 | Network time (after K30, K33) |
 | K54 | 3 | Frames through shared rings (after `ipc`'s K63) |
 | K35 | 3 | TCP's extensions |
 | K59 | 3 | Sockets that survive a restart (with `services`' K146) |
@@ -180,6 +152,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 |---|---|---|
 | K?-blk-stall | 2 | **Reopened, first** (entry NNN): entry 250's fix (the watched services at priority -3) did not end it. On main at entry 264, `aarch64-bigmem-test` alone, under the test lock, nothing else running, failed 1 run in 3 (`[init] blk has not answered for 2 s` while the test starts its 60 threads), with the branch and without; in 2026-12-01's night tests it cost a rerun or a whole full run five times. Perhaps the same: `aarch64-thread-test`'s boot self-test, once that day, "threads did not run on every CPU" - CPU 2 ran none of the spinning threads in 2 s. Reproduce alone first, then find the cause |
 | K191 | 2 | More POSIX timers, fine timeouts (after K24): fine timeouts on branch `sched-posix` |
+| K199 | 2 | A call switches straight to the server's thread and back (after `ipc`'s K61) |
 | K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
 | K70 | 2 | Futexes without one shared list: branch `sched-posix` |
 | K195 | 2 | The join counter per CPU (after K193) |
@@ -273,16 +246,12 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| J74 | 1 | Version 8: checksums |
-| J75 | 1 | Version 8: 64-bit sizes and block numbers |
-| J76 | 2 | Version 7: owners, permissions, times (the protocol after `files`' J61) |
-| J77 | 2 | Version 7: symbolic and hard links |
-| E1 | 2 | `fsck` for version 7 |
+| J109 | 3 | Hard links: an inode table (version 9) |
 | K184 | 3 | Per-file encryption (after `crypto`'s K176/K177) |
 | J78 | 3 | Several requests at a time (after J71, `devices`' K10, `ipc`'s K73) |
 | J79 | 3 | A shared page cache (after `memory`'s K88 and J58) |
 
-Version 7 is one format change: J72-J77 are one or two branches (the fewer-bigger-steps rule), with one version number and one upgrade path from version 6.
+Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109) are version 9.
 
 ### `libc` - TheJat-VM/libc · Era 20, and the libc items of Era 9's list
 
@@ -290,8 +259,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J108 | 2 | The rest of libc-test's wordexp |
-| J106 | 2 | AArch64's long double functions in 113 bits |
 | J82 | 2 | One shell language (supersedes J43, J44) |
 | J43 | 2 | Done by J82 |
 | J44 | 2 | Done by J82 |

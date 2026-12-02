@@ -146,7 +146,7 @@ pub const MESSAGES: &[(c_int, &str)] = &[
     (EIO, "the file service or the disk failed\0"),
     (EBADF, "not an open descriptor, or not open for that\0"),
     (ENOMEM, "out of memory\0"),
-    (EACCES, "this program was not given the files\0"),
+    (EACCES, "this program was not given that (the files, or a port below 1024)\0"),
     (EFAULT, "a null pointer where an address was needed\0"),
     (EEXIST, "there is already something with that name\0"),
     (ENOTDIR, "not a directory\0"),

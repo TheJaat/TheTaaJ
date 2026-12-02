@@ -40,7 +40,14 @@ struct sockaddr {
 #define AF_INET 2      /* IPv4 - the only family here */
 #define PF_INET AF_INET
 #define SOCK_STREAM 1  /* a connection: TCP */
-#define SOCK_DGRAM 2   /* datagrams: UDP (not from C yet) */
+#define SOCK_DGRAM 2   /* datagrams: UDP */
+/* Or'd into socket()'s type: what would wait fails with EAGAIN; the
+ * descriptor is closed in a program this one starts. */
+#define SOCK_NONBLOCK 04000
+#define SOCK_CLOEXEC 02000000
+
+/* send's and recv's flag: this call does not wait (EAGAIN). */
+#define MSG_DONTWAIT 0x40
 
 /* The one option there is: asked for by most servers, so that a port
  * can be listened on again at once. Here that is always so. */
@@ -70,9 +77,15 @@ int listen(int socket, int backlog);
  * it. If `address` is not NULL, who connected is written there. */
 int accept(int socket, struct sockaddr *address, socklen_t *length);
 
-/* read and write, with flags - of which there are none yet: 0. */
+/* read and write, with flags: 0 or MSG_DONTWAIT. */
 ssize_t send(int socket, const void *buffer, size_t length, int flags);
 ssize_t recv(int socket, void *buffer, size_t length, int flags);
+
+/* A datagram to `address` (a struct sockaddr_in; NULL: the address the
+ * socket was connected to), and one from anyone, who written to
+ * `address` if it is not NULL. On a stream socket, as send and recv. */
+ssize_t sendto(int socket, const void *buffer, size_t length, int flags, const struct sockaddr *address, socklen_t address_length);
+ssize_t recvfrom(int socket, void *buffer, size_t length, int flags, struct sockaddr *address, socklen_t *address_length);
 
 /* SHUT_WR: nothing more will be written - the other side reads to the
  * end. Reading goes on. */

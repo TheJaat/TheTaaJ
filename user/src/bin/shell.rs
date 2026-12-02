@@ -146,9 +146,14 @@ const CHANGE_PROGRAMS: &[&str] = &["write", "append", "rm", "mkdir", "mv", "cp",
 /// The one program given the network card: the check of its driver.
 const CARD_PROGRAMS: &[&str] = &["niccheck"];
 /// And these are given the network.
-const NET_PROGRAMS: &[&str] = &["ping", "netinfo", "udpecho", "udpsend", "tcpecho", "tcpsend", "cnet"];
-/// And these are given both: the network, and the files to read only -
-/// a web server, which gives files out and must never change one.
+const NET_PROGRAMS: &[&str] = &["ping", "netinfo", "udpsend", "tcpsend", "cnet", "netbench"];
+/// And these the network with more allowed (K56: "net.admin" as their
+/// "net"): ports below 1024 - the echo services' port 7 - and the
+/// packet filter.
+const NET_ADMIN_PROGRAMS: &[&str] = &["udpecho", "tcpecho", "netfilter", "timesync"];
+/// And these are given both: the network (as "net.admin", K56: port
+/// 80), and the files to read only - a web server, which gives files
+/// out and must never change one.
 const WEB_PROGRAMS: &[&str] = &["httpd"];
 /// And these open windows: they are given the window server - notify
 /// (K126) to show a notification, which needs no window of its own.
@@ -521,7 +526,7 @@ impl Shell {
                 return false;
             };
             match files.stat(&path) {
-                Ok((Kind::File, _)) => {}
+                Ok((Kind::File | Kind::Symlink, _)) => {}
                 Ok((Kind::Directory, _)) => {
                     tell!(self, "{name}: is a directory\n");
                     return false;
@@ -580,7 +585,7 @@ impl Shell {
         };
         match files.stat(&wanted) {
             Ok((Kind::Directory, _)) => return *self.directory.borrow_mut() = wanted,
-            Ok((Kind::File, _)) => say!(self, "cd: {argument}: not a directory\n"),
+            Ok((Kind::File | Kind::Symlink, _)) => say!(self, "cd: {argument}: not a directory\n"),
             Err(error) => say!(self, "cd: {argument}: {}\n", error.describe()),
         }
         self.failed.set(true);
@@ -602,7 +607,7 @@ impl Shell {
             return tell!(self, "source: no file service\n");
         };
         let size = match files.stat(&path) {
-            Ok((Kind::File, size)) => size,
+            Ok((Kind::File | Kind::Symlink, size)) => size,
             Ok((Kind::Directory, _)) => {
                 self.failed.set(true);
                 return tell!(self, "source: {name}: is a directory\n");
@@ -1816,7 +1821,8 @@ impl Shell {
             Grant::Usual if on_disk(TRACE_PROGRAMS) => &[("trace", "trace"), ("trace.symbols", "trace.symbols"), ("system", "system")],
             Grant::Usual if on_disk(CARD_PROGRAMS) => &[("nic", "nic")],
             Grant::Usual if on_disk(NET_PROGRAMS) => &[("net", "net")],
-            Grant::Usual if on_disk(WEB_PROGRAMS) => &[("net", "net"), ("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
+            Grant::Usual if on_disk(NET_ADMIN_PROGRAMS) => &[("net", "net.admin")],
+            Grant::Usual if on_disk(WEB_PROGRAMS) => &[("net", "net.admin"), ("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual if on_disk(WINDOW_PROGRAMS) => &[("windows", "windows")],
             Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
             Grant::Usual if on_disk(VIEW_PROGRAMS) => &[("windows", "windows"), ("files", "files.look"), ("tmp", "tmp.look")],

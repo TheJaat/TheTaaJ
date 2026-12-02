@@ -46,7 +46,9 @@ fn main() -> i64 {
 /// could.
 fn show(files: &Files, path: &str, headed: bool, long: bool) -> bool {
     match files.stat(path) {
-        Ok((Kind::File, size)) => {
+        // (stat follows links: one still a link leads nowhere, and is
+        // shown as the name it is.)
+        Ok((Kind::File | Kind::Symlink, size)) => {
             if long {
                 println!("{size:>8}  {}  {path}", when(files, path));
             } else {
@@ -68,6 +70,12 @@ fn show(files: &Files, path: &str, headed: bool, long: bool) -> bool {
         Kind::Directory => {
             println!("     dir  {name}/");
             directories += 1;
+        }
+        // A symbolic link (J77): where it points.
+        Kind::Symlink => {
+            let full = if path == "." { String::from(name) } else { format!("{path}/{name}") };
+            let target = files.read_link(&full).unwrap_or_else(|_| String::from("?"));
+            println!("    link  {name} -> {target}");
         }
         Kind::File => {
             if long {

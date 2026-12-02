@@ -69,7 +69,7 @@ const RARE: [u64; 12] = [
 /// time in 4096: in a child's 3000 calls, about one child in eight
 /// meets one. A child
 /// that waits is stopped after its two seconds, which is a fine end too.
-const WAITING: [u64; 8] = [
+const WAITING: [u64; 11] = [
     abi::call::SLEEP,
     // A send waits while the channel's queue is full - and the channels
     // a child makes itself fill, with nobody reading.
@@ -80,6 +80,12 @@ const WAITING: [u64; 8] = [
     abi::call::OBJECT_WAIT,
     abi::call::OBJECT_WAIT_UNTIL,
     abi::call::FUTEX_WAIT,
+    // K64 and K61: a wait for room, and a send that waits for its reply.
+    abi::call::OBJECT_WAIT_FOR,
+    abi::call::CHANNEL_CALL,
+    // A port's wait (K?-port); PORT_CREATE and PORT_BIND are drawn as
+    // any other call.
+    abi::call::PORT_WAIT,
 ];
 /// Call numbers are drawn below this: every call there is, and some that
 /// are not (the kernel must refuse an unknown number too).

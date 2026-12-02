@@ -1,28 +1,35 @@
 //! `tfstool dump`: print what is actually on disk.
 //!
-//! Deliberately independent of `Volume`. It walks the raw blocks itself
-//! and reports what it finds - including damage - instead of refusing to
+//! Deliberately independent of `Volume`. It walks the raw blocks - with
+//! `taajfs::check`'s walker, which believes nothing it has not checked -
+//! and reports what it finds, damage included, instead of refusing to
 //! mount. A bug in `Volume` then shows up as a disagreement between the
 //! dump and `ls`, rather than being reproduced identically by both.
 //!
 //! For a volume without directories, the output matches the C tool's
 //! `dump` line for line, so the two can be compared with `diff`. A
-//! directory in a directory is shown indented under its name.
+//! directory in a directory is shown indented under its name. Every
+//! layout is read, version 1 to 8; what version 8 adds - checks, owners
+//! and modes, holes, symbolic links - is printed after what the older
+//! layouts print, on the same lines, so what scripts look for (` stamp
+//! N`, the closing count) is where it always was.
 
-use std::collections::BTreeSet;
 use std::io::{self, Write};
 
 use crate::device::BlockDevice;
-use crate::format::{
-    empty_block, DirBlock, Inode, Superblock, MAGIC, SUPER_A, SUPER_B, TYPE_DIR, VERSION,
-};
-use crate::volume::MAX_DEPTH;
+use crate::format::{empty_block, Meta, Superblock, MAGIC, SUPER_A, SUPER_B, TYPE_SYMLINK, VERSION};
+use taajfs::check::{read_map, Event, Kind, Walker};
 
-/// The C dump gives up after this many directory blocks.
-const MAX_CHAIN: u32 = 64;
+/// A directory's or a file's version-8 metadata, as a dump shows it.
+fn meta_text(meta: &Meta) -> String {
+    format!("  mode {:04o}  owner {}:{}", meta.mode, meta.owner, meta.group)
+}
 
 /// Writes the report to `out` - stdout in the tool, a Vec<u8> in tests.
-/// Returns whether the volume is mountable.
+/// Returns whether the volume is healthy: it mounts, and nothing in it
+/// is damaged (a block that is not what was written, a loop, a block
+/// that is not what its parent says it is) or at risk (a block in use
+/// that the free map says is free).
 ///
 /// `W: Write` is the same idea as `BlockDevice`: anything that accepts
 /// bytes will do.
@@ -34,26 +41,14 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
     for (slot, letter) in [(SUPER_A, 'A'), (SUPER_B, 'B')] {
         device.read_block(slot, &mut block).map_err(io::Error::other)?;
         let sb = Superblock::parse(&block);
-        let valid = sb.is_valid();
+        // Version 8's 36 more bytes count too.
+        let valid = Superblock::block_is_valid(&block);
 
-        write!(
-            out,
-            "  slot {letter}: {}",
-            if valid { "valid  " } else { "INVALID" }
-        )?;
+        write!(out, "  slot {letter}: {}", if valid { "valid  " } else { "INVALID" })?;
         if sb.magic == MAGIC {
-            write!(
-                out,
-                "  generation {:<6} root block {:<6} total {}",
-                sb.generation, sb.root_dir, sb.total_blocks
-            )?;
+            write!(out, "  generation {:<6} root block {:<6} total {}", sb.generation, sb.root_dir, sb.total_blocks)?;
             if !valid {
-                write!(
-                    out,
-                    "   (checksum {:08x}, computed {:08x})",
-                    sb.checksum,
-                    sb.compute_checksum()
-                )?;
+                write!(out, "   (checksum {:08x}, computed {:08x})", sb.checksum, sb.compute_checksum())?;
             }
         }
         writeln!(out)?;
@@ -76,174 +71,147 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             4 => "directories, big files and change stamps",
             5 => "directories, big files, change stamps and names of up to 64 bytes",
             6 => "directories, big files, change stamps, long names and file times",
-            _ => "directories, big files, change stamps, long names, file times and a free map",
+            7 => "directories, big files, change stamps, long names, file times and a free map",
+            _ => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, and symbolic links",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
     }
 
     writeln!(out, "\ntree:")?;
-    let mut walk = Walk { files: 0, directories: 0, blocks: 0, seen: BTreeSet::new() };
-    if !walk.directory(device, out, live.root_dir, 0)? {
+    let mut walker = Walker::new(device, live);
+    // The printing happens inside the walk; its first failure to write
+    // is kept, and returned after.
+    let mut failed: Option<io::Error> = None;
+    let whole = walker.walk((live.root_dir, live.root_check), &mut |event| {
+        if failed.is_none() {
+            if let Err(error) = print(out, event) {
+                failed = Some(error);
+            }
+        }
+    });
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    let mut healthy = whole && walker.problems.iter().all(|p| matches!(p.kind, Kind::Size(_)));
+    if !whole {
+        writeln!(out, "\nthe tree cannot be read from its root - the volume is unmountable")?;
         return Ok(false);
     }
 
-    // Version 7: the free map is reachable too, from the superblock.
-    let mut map_blocks = 0u32;
+    // Version 7: the free map is reachable too, from the superblock -
+    // and is held to what the tree reaches.
+    let mut map_blocks = 0u64;
     if live.free_map() != 0 {
-        let chunks = taajfs::format::map_chunks(live.total_blocks);
-        let mut index = [0u8; taajfs::format::BLOCK_SIZE];
-        device.read_block(live.free_map(), &mut index).map_err(io::Error::other)?;
-        if taajfs::format::get_u32(&index, 0) == taajfs::format::MAP_MAGIC {
-            writeln!(out, "\nfree map: index at block {}, {chunks} chunks", live.free_map())?;
-            map_blocks = 1 + chunks as u32;
-        } else {
-            writeln!(out, "\nfree map: block {} is not its index - a mount walks the tree instead", live.free_map())?;
+        match read_map(device_of(&mut walker), &live) {
+            Ok(map) => {
+                let chunks = map.blocks.len() - 1;
+                writeln!(
+                    out,
+                    "\nfree map: index at block {}, {chunks} chunks{}",
+                    live.free_map(),
+                    if map.eight { " (version 8's layout)" } else { "" }
+                )?;
+                map_blocks = map.blocks.len() as u64;
+                let mut lost = 0u64;
+                for n in 2..live.total_blocks {
+                    match (walker.is_reached(n) || map.blocks.contains(&n), map.is_marked(n)) {
+                        (true, false) => {
+                            writeln!(out, "  [FREE MAP] block {n} is in use, and the map says it is free")?;
+                            healthy = false;
+                        }
+                        (false, true) => lost += 1,
+                        _ => {}
+                    }
+                }
+                if lost > 0 && healthy {
+                    writeln!(out, "  {lost} blocks marked used that nothing reaches (lost: tfstool fsck --repair frees them)")?;
+                }
+            }
+            Err(why) => writeln!(out, "\nfree map: {why} - a mount walks the tree instead")?,
         }
     }
-    let reachable = walk.blocks.saturating_add(2).saturating_add(map_blocks); // plus the two superblocks, and the map
-    if walk.directories > 0 {
-        write!(out, "\n{} directories, ", walk.directories)?;
+    // Plus the two superblocks, and the map.
+    let reachable = walker.reached_count().saturating_add(2).saturating_add(map_blocks);
+    if walker.directories > 0 {
+        write!(out, "\n{} directories, ", walker.directories)?;
     } else {
         writeln!(out)?;
     }
+    if walker.links > 0 {
+        write!(out, "{} files, {} symbolic links, ", walker.files, walker.links)?;
+    } else {
+        write!(out, "{} files, ", walker.files)?;
+    }
     writeln!(
         out,
-        "{} files, {reachable} blocks reachable, {} of {} free",
-        walk.files,
-        live.total_blocks.saturating_sub(reachable),
+        "{reachable} blocks reachable, {} of {} free",
+        u64::from(live.total_blocks).saturating_sub(reachable),
         live.total_blocks
     )?;
-    Ok(true)
-}
-
-/// What a walk of the tree has counted so far.
-struct Walk {
-    files: u32,
-    directories: u32,
-    blocks: u32,
-    /// Directory blocks already visited: one seen twice is a loop, or
-    /// two names for one directory.
-    seen: BTreeSet<u32>,
-}
-
-impl Walk {
-    /// Prints the directory that starts at block `first`, and everything
-    /// under it, each level indented two more. Returns false - after
-    /// saying why - if the tree cannot be followed.
-    ///
-    /// It calls itself for a directory in a directory. How deep that
-    /// goes is up to the disk, so it is counted, and stopped at the
-    /// depth the format allows.
-    fn directory<D: BlockDevice, W: Write>(
-        &mut self,
-        device: &mut D,
-        out: &mut W,
-        first: u32,
-        depth: usize,
-    ) -> io::Result<bool> {
-        let pad = "  ".repeat(depth);
-        if depth > MAX_DEPTH {
-            writeln!(out, "{pad}  (directories nest deeper than {MAX_DEPTH})")?;
-            return Ok(false);
-        }
-        // A hashed directory (version 7): its index, then each bucket.
-        let mut block = empty_block();
-        device.read_block(first, &mut block).map_err(io::Error::other)?;
-        if taajfs::format::get_u32(&block, 0) == taajfs::format::HASH_MAGIC {
-            if !self.seen.insert(first) {
-                writeln!(out, "{pad}  (directory block {first} is reached twice)")?;
-                return Ok(false);
-            }
-            let count = (taajfs::format::get_u32(&block, 4) as usize).min(taajfs::format::HASH_BUCKETS_MAX);
-            let buckets: Vec<u32> = (0..count)
-                .map(|b| taajfs::format::get_u32(&block, taajfs::format::HASH_HEADER + 4 * b))
-                .collect();
-            let used = buckets.iter().filter(|&&b| b != 0).count();
-            writeln!(out, "{pad}  hashed dir block {first}: {used} of {} buckets used", buckets.len())?;
-            self.blocks = self.blocks.saturating_add(1);
-            for bucket in buckets.into_iter().filter(|&b| b != 0) {
-                if !self.chain(device, out, bucket, depth)? {
-                    return Ok(false);
-                }
-            }
-            return Ok(true);
-        }
-        self.chain(device, out, first, depth)
+    let damaged = walker.problems.iter().filter(|p| !matches!(p.kind, Kind::Size(_))).count();
+    if damaged > 0 {
+        writeln!(out, "DAMAGED: {damaged} problems above (tfstool fsck says them all; --repair mends what it can)")?;
+    } else if live.version >= 8 {
+        writeln!(out, "checks: {} blocks read through their pointers' checks, all as written", walker.checked)?;
     }
+    Ok(healthy)
+}
 
-    /// Prints one chain of directory blocks - a plain directory, or one
-    /// bucket of a hashed one - and everything under its entries.
-    fn chain<D: BlockDevice, W: Write>(&mut self, device: &mut D, out: &mut W, first: u32, depth: usize) -> io::Result<bool> {
-        let pad = "  ".repeat(depth);
-        let mut block = empty_block();
-        let mut chain: u32 = 0;
-        let mut next = first;
+/// The walker's device again, for reading the map after the walk.
+fn device_of<'a, D: BlockDevice>(walker: &'a mut Walker<'_, D>) -> &'a mut D {
+    walker.device()
+}
 
-        while next != 0 {
-            chain += 1;
-            if chain > MAX_CHAIN {
-                writeln!(out, "{pad}  (directory chain loops)")?;
-                return Ok(false);
-            }
-            if !self.seen.insert(next) {
-                writeln!(out, "{pad}  (directory block {next} is reached twice)")?;
-                return Ok(false);
-            }
-
-            device.read_block(next, &mut block).map_err(io::Error::other)?;
-            let dir = DirBlock::parse(&block);
-            if dir.magic != MAGIC {
-                writeln!(out, "{pad}  block {next} is not a directory block")?;
-                return Ok(false);
-            }
-            writeln!(out, "{pad}  dir block {next}: {} entries, next {}", dir.count, dir.next)?;
-            self.blocks = self.blocks.saturating_add(1);
-
-            for entry in dir.entries.iter().filter(|e| e.inode != 0) {
-                if entry.kind == TYPE_DIR {
-                    writeln!(out, "{pad}    {}/", entry.name_lossy())?;
-                    self.directories += 1;
-                    if !self.directory(device, out, entry.inode, depth + 1)? {
-                        return Ok(false);
-                    }
-                    continue;
-                }
-
-                let mut raw = empty_block();
-                device.read_block(entry.inode, &mut raw).map_err(io::Error::other)?;
-                let inode = Inode::parse(&raw);
-
-                writeln!(
-                    out,
-                    "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}",
-                    entry.name_lossy(),
-                    entry.inode,
-                    entry.size,
-                    inode.block_count,
-                    // Only a stamped inode says more than the C tool's
-                    // dump, which knows none.
-                    match (inode.is_timed(), inode.is_stamped()) {
-                        (true, _) => format!("  stamp {}  time {}", inode.stamp, inode.time),
-                        (false, true) => format!("  stamp {}", inode.stamp),
-                        _ => String::new(),
-                    },
-                    if inode.is_valid() { "" } else { "   [BAD INODE MAGIC]" }
-                )?;
-                if inode.size != entry.size {
-                    writeln!(
-                        out,
-                        "{pad}      [MISMATCH] inode says {}, directory says {}",
-                        inode.size, entry.size
-                    )?;
-                }
-                self.files += 1;
-                // Saturating: a corrupt count must not crash the one tool
-                // whose job is to look at corrupt volumes.
-                self.blocks = self.blocks.saturating_add(1).saturating_add(inode.block_count);
-            }
-            next = dir.next;
+/// One thing the walk met, as a line (or two) of the dump.
+fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
+    match event {
+        Event::HashIndex { depth, block, used, buckets, meta } => {
+            let pad = "  ".repeat(depth);
+            let meta = meta.map_or(String::new(), |(meta, modified)| format!("{}  modified {modified}", meta_text(&meta)));
+            writeln!(out, "{pad}  hashed dir block {block}: {used} of {buckets} buckets used{meta}")
         }
-        Ok(true)
+        Event::DirBlock { depth, block, dir, first } => {
+            let pad = "  ".repeat(depth);
+            let meta = match dir.meta {
+                Some((meta, modified)) if first => format!("{}  modified {modified}", meta_text(&meta)),
+                _ => String::new(),
+            };
+            writeln!(out, "{pad}  dir block {block}: {} entries, next {}{meta}", dir.count, dir.next)
+        }
+        Event::Directory { depth, entry } => writeln!(out, "{}    {}/", "  ".repeat(depth), entry.name_lossy()),
+        Event::File { depth, entry, inode, holes } => {
+            let pad = "  ".repeat(depth);
+            writeln!(
+                out,
+                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}",
+                entry.name_lossy(),
+                entry.inode,
+                entry.size,
+                inode.block_count,
+                // Only a stamped inode says more than the C tool's dump,
+                // which knows none.
+                match (inode.is_timed(), inode.is_stamped()) {
+                    (true, _) => format!("  stamp {}  time {}", inode.stamp, inode.time),
+                    (false, true) => format!("  stamp {}", inode.stamp),
+                    _ => String::new(),
+                },
+                if inode.is_v8() { meta_text(&inode.meta) } else { String::new() },
+                if holes > 0 { format!("  holes {holes}") } else { String::new() },
+                if inode.is_v8() && inode.kind == TYPE_SYMLINK {
+                    format!("  -> {}", String::from_utf8_lossy(&inode.target))
+                } else {
+                    String::new()
+                },
+                if inode.is_valid() { "" } else { "   [BAD INODE MAGIC]" }
+            )
+        }
+        Event::Problem { depth, problem } => {
+            let pad = "  ".repeat(depth);
+            match problem.kind {
+                Kind::Size(_) => writeln!(out, "{pad}    [MISMATCH] {}", problem.what),
+                _ => writeln!(out, "{pad}    [DAMAGED] {}: {}", if problem.path.is_empty() { "the root" } else { &problem.path }, problem.what),
+            }
+        }
     }
 }
 
@@ -251,7 +219,8 @@ impl Walk {
 mod tests {
     use super::*;
     use crate::device::MemDevice;
-    use crate::volume::{format, Volume};
+    use crate::format::{DirBlock, TYPE_DIR};
+    use crate::volume::{format, format8, Volume};
 
     fn dump_text(device: &mut MemDevice) -> String {
         let mut out = Vec::new();
@@ -328,7 +297,7 @@ tree:
         device.blocks[inside as usize] = DirBlock::new(vec![back], 0).to_block();
 
         let mut out = Vec::new();
-        assert!(!dump(&mut device, &mut out).unwrap(), "not mountable");
+        assert!(!dump(&mut device, &mut out).unwrap(), "not healthy");
         assert!(String::from_utf8(out).unwrap().contains("is reached twice"));
     }
 
@@ -341,5 +310,95 @@ tree:
         let text = dump_text(&mut device);
         assert!(text.contains("slot A: INVALID"));
         assert!(text.contains("no valid superblock"));
+    }
+
+    fn clock() -> u64 {
+        1_700_000_000_000_000_000
+    }
+
+    /// A version-8 volume with every kind of thing in it.
+    fn version_8() -> MemDevice {
+        let mut device = MemDevice::new(4096);
+        format(&mut device, 4096).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.set_clock(clock);
+        v.put("before", b"written at version 1").unwrap();
+        v.allow_checksums().unwrap();
+        v.put("small", b"small").unwrap();
+        v.put("big", &vec![7u8; 400 * 4096]).unwrap();
+        v.make_directory("d").unwrap();
+        v.set_mode("d", 0o750).unwrap();
+        v.create("d/holes").unwrap();
+        v.write_at("d/holes", 50 * 4096, b"end").unwrap();
+        v.symlink("link", b"d/holes").unwrap();
+        v.make_directory("h").unwrap();
+        for n in 0..300 {
+            v.put(&format!("h/n{n}"), b"x").unwrap();
+        }
+        v.into_device()
+    }
+
+    #[test]
+    fn a_version_8_volume_dumps_clean() {
+        let mut device = version_8();
+        let mut out = Vec::new();
+        assert!(dump(&mut device, &mut out).unwrap(), "{}", String::from_utf8_lossy(&out));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("format version 8: may hold"), "{text}");
+        assert!(text.contains("(version 8's layout)"), "{text}");
+        assert!(text.contains("hashed dir block "), "{text}");
+        assert!(text.contains("  -> d/holes"), "{text}");
+        assert!(text.contains("  holes 50"), "{text}");
+        assert!(text.contains("mode 0750"), "a directory's metadata: {text}");
+        assert!(text.lines().any(|l| l.contains(" small ") && l.contains(" stamp ") && l.contains("mode 0644  owner 0:0")), "{text}");
+        assert!(text.contains("checks: "), "{text}");
+        assert!(!text.contains("[DAMAGED]"), "{text}");
+        // What scripts count: the stamped inodes (every file of 8 but
+        // the one written at 1).
+        assert!(text.lines().filter(|l| l.contains(" stamp ")).count() >= 303);
+        // And the free count is the volume's.
+        let line = text.lines().find(|l| l.contains(" blocks reachable, ")).unwrap();
+        let free: u32 = line.rsplit(" of ").nth(1).unwrap().rsplit(", ").next().unwrap().parse().unwrap();
+        let v = Volume::mount(device).unwrap();
+        assert_eq!(v.free_blocks(), free, "{line}");
+    }
+
+    #[test]
+    fn a_damaged_version_8_volume_dumps_damaged() {
+        let mut v = Volume::mount(version_8()).unwrap();
+        let small = v.lookup("small").unwrap().inode;
+        let mut device = v.into_device();
+        device.blocks[small as usize][9] ^= 1;
+        let mut out = Vec::new();
+        assert!(!dump(&mut device, &mut out).unwrap(), "not healthy");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("[DAMAGED] small: its inode: block"), "{text}");
+        assert!(text.contains("not what was written"), "{text}");
+        assert!(text.contains("DAMAGED: 1 problems"), "{text}");
+    }
+
+    #[test]
+    fn a_volume_made_as_version_8_dumps() {
+        let mut device = MemDevice::new(512);
+        format8(&mut device, 512).unwrap();
+        let mut out = Vec::new();
+        assert!(dump(&mut device, &mut out).unwrap());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("dir block 2: 0 entries, next 0  mode 0755  owner 0:0  modified 0"), "{text}");
+    }
+
+    #[test]
+    fn a_big_files_index_blocks_are_counted() {
+        // Version 3: a file past what an inode names, through index
+        // blocks - which count as reachable, so the free count is the
+        // volume's (the C tool's dump knows no big files).
+        let mut device = MemDevice::new(4096);
+        format(&mut device, 4096).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.put("big", &vec![5u8; 2100 * 4096]).unwrap();
+        let free = v.free_blocks();
+        let mut device = v.into_device();
+        let text = dump_text(&mut device);
+        assert!(text.ends_with(&format!("{} of 4096 free\n", free)), "{text}");
     }
 }

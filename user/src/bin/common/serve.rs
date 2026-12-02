@@ -22,7 +22,13 @@ use taaj::{println, Error, Handle};
 /// worth sending: the client sees its reply channel closed).
 fn read_into(store: &mut impl Store, nodes: &Nodes, node: NodeId, message: &[u8], memory: Handle, reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
     let size = usize::try_from(taaj::memory_size(memory).ok()?).ok()?;
-    let base = taaj::memory_map(memory, true).ok()?;
+    let base = match taaj::memory_map(memory, true) {
+        Ok(base) => base,
+        Err(error) => {
+            println!("[fs] a READ_INTO's {size} bytes could not be mapped: {error:?}");
+            return None;
+        }
+    };
     // SAFETY: the mapping is `size` bytes long, writable, and ours until
     // it is unmapped below; nothing else in this program touches it.
     let into = unsafe { core::slice::from_raw_parts_mut(base, size) };
@@ -48,6 +54,8 @@ fn write_from(store: &mut impl Store, nodes: &mut Nodes, node: NodeId, message: 
 /// is.
 struct Open {
     channel: Handle,
+    /// Its number in the port's keys.
+    id: u64,
     stream: Stream,
     /// An input stream whose next message found no room in the channel.
     full: bool,
@@ -106,7 +114,9 @@ struct Service<'a, S: Store> {
     /// The root open to read only, while anyone holds its other end.
     look: Option<Handle>,
     streams: Vec<Open>,
-    opened: Vec<(Handle, NodeId)>,
+    /// The open files and directories: each its channel, node, and
+    /// number in the port's keys.
+    opened: Vec<(Handle, NodeId, u64)>,
     /// The watches (J69): each its channel, what it watches, and
     /// whether events were lost on it since the last that went.
     watchers: Vec<Watcher>,
@@ -114,20 +124,32 @@ struct Service<'a, S: Store> {
     reply: [u8; MESSAGE_MAX],
 }
 
-/// The channels watched, in the order a ready one is matched against:
-/// requests that may change files, then - while anyone holds its other
-/// end - requests that may only look, then the streams, then the open
-/// files and directories. Returns where the streams and the open files
-/// start.
-fn watched_channels<S: Store>(service: &Service<S>, watched: &mut Vec<Handle>) -> (usize, usize) {
-    watched.clear();
-    watched.push(service.requests);
-    watched.extend(service.look);
-    let first_stream = watched.len();
-    watched.extend(service.streams.iter().map(|open| open.channel));
-    let first_node = watched.len();
-    watched.extend(service.opened.iter().map(|&(channel, _)| channel));
-    (first_stream, first_node)
+// Every channel the service waits on is bound to one port (K?-port), each
+// under a key that says what it is: the root's two, then a kind in the
+// high half and a number of its own in the low. A wait costs what is
+// ready, not what is open; the open files are no longer bounded by what
+// one object_wait takes. A key handed out sleeps until bound again: each
+// channel is bound again once it has been served.
+const REQUESTS: u64 = 0;
+const LOOK: u64 = 1;
+/// A stream's channel: messages for an output stream, or its reader gone.
+const STREAM: u64 = 1 << 32;
+/// An input stream's channel has room again.
+const ROOM: u64 = 2 << 32;
+/// An open file's or directory's channel.
+const NODE: u64 = 3 << 32;
+const KIND: u64 = !0xFFFF_FFFF;
+
+/// The service's port: what closing a stream unbinds it from.
+static PORT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn port() -> Handle {
+    PORT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `channel` bound (again) under `key`, to hear when it has a message.
+fn bind(channel: Handle, key: u64) {
+    let _ = taaj::port_bind(port(), channel, key, abi::wait::READY);
 }
 
 /// Serves `store` until nobody holds the other end of `requests`: the
@@ -157,20 +179,26 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
     };
-    let mut watched: Vec<Handle> = Vec::new();
+    let Ok(port) = taaj::port_create() else {
+        println!("[{name}] no port to wait on");
+        return 2;
+    };
+    PORT.store(port, core::sync::atomic::Ordering::Relaxed);
+    bind(requests, REQUESTS);
+    if let Some(look) = look {
+        bind(look, LOOK);
+    }
     let mut answers: Vec<Answer> = Vec::new();
+    let mut keys = [0u64; 1];
     loop {
         send_inputs(service.store, &mut service.streams, &mut service.message);
-        watched_channels(&service, &mut watched);
-        // An input stream waiting for room is tried again a tick later:
-        // the kernel has no "wake me when there is room".
-        let ready = if service.streams.iter().any(|open| open.full) {
-            taaj::object_wait_until(&watched, taaj::ticks() + 1)
-        } else {
-            taaj::object_wait(&watched).map(Some)
-        };
-        let mut from = match ready {
-            Ok(Some(from)) => from,
+        // An input stream that found no room, or has more to send: told
+        // when there is room (K64's WRITABLE, through the port).
+        for open in service.streams.iter().filter(|open| open.full) {
+            let _ = taaj::port_bind(port, open.channel, ROOM | open.id, abi::wait::WRITABLE);
+        }
+        let mut from = match taaj::port_wait(port, &mut keys, None) {
+            Ok(Some(_)) => keys[0],
             Ok(None) => continue,
             Err(error) => {
                 println!("[{name}] cannot wait: {error:?}");
@@ -184,7 +212,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         let mut end = None;
         let mut served = 0;
         loop {
-            match serve_one(&mut service, &watched, from) {
+            match serve_one(&mut service, from) {
                 Served::Answer(answer) => answers.push(answer),
                 Served::Nothing => {}
                 Served::Stall(answer, ticks) => {
@@ -198,9 +226,8 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             if stall.is_some() || end.is_some() || served >= GROUP_MAX {
                 break;
             }
-            watched_channels(&service, &mut watched);
-            match taaj::poll(&watched) {
-                Ok(Some(next)) => from = next,
+            match taaj::port_wait(port, &mut keys, Some(taaj::ticks())) {
+                Ok(Some(_)) => from = keys[0],
                 _ => break,
             }
         }
@@ -240,26 +267,61 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
     }
 }
 
-/// Serves what channel `from` of `watched` has: a stream's messages, or
-/// one request. A request's answer is returned, not sent: it goes once
-/// its group is on the disk.
-fn serve_one<S: Store>(service: &mut Service<S>, watched: &[Handle], from: usize) -> Served {
+/// Serves what the channel under port key `key` has: a stream's
+/// messages, or one request. A request's answer is returned, not sent: it
+/// goes once its group is on the disk. The channel is bound again if it
+/// stays.
+fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
     // Changes are noted only while someone watches (J69).
     service.nodes.watching = !service.watchers.is_empty();
-    let first_stream = 1 + usize::from(service.look.is_some());
-    let first_node = first_stream + service.streams.len();
-    if (first_stream..first_node).contains(&from) {
-        take_from(service.store, &mut service.nodes, &mut service.streams, from - first_stream, &mut service.message);
-        return Served::Nothing;
+    match key & KIND {
+        STREAM => {
+            if let Some(index) = service.streams.iter().position(|open| open.id == key & !KIND) {
+                if take_from(service.store, &mut service.nodes, &mut service.streams, index, &mut service.message) {
+                    bind(service.streams[index].channel, key);
+                }
+            }
+            return Served::Nothing;
+        }
+        // Room on an input stream: the loop's send_inputs sends.
+        ROOM => return Served::Nothing,
+        _ => {}
     }
+    let (channel, from) = match key {
+        REQUESTS => (service.requests, 0),
+        LOOK => match service.look {
+            Some(look) => (look, 1),
+            None => return Served::Nothing,
+        },
+        _ => match service.opened.iter().position(|&(_, _, id)| NODE | id == key) {
+            Some(index) => (service.opened[index].0, 2 + index),
+            None => return Served::Nothing,
+        },
+    };
+    let served = serve_request(service, channel, from);
+    // Still there: bound again, for its next request.
+    let stays = match from {
+        0 => !matches!(served, Served::End | Served::Fail(_)),
+        1 => service.look.is_some(),
+        _ => service.opened.iter().any(|&(c, _, _)| c == channel),
+    };
+    if stays {
+        bind(channel, key);
+    }
+    served
+}
+
+/// One request on `channel`: the root's (`from` 0), the read-only
+/// root's (1), or open node `from - 2`'s.
+fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usize) -> Served {
     // Before any request is served, every output stream is emptied into
     // its file: a program that waited for another to end, and then reads
     // what it wrote, finds all of it there.
     empty_outputs(service.store, &mut service.nodes, &mut service.streams, &mut service.message);
     let node = match from {
         0 => ROOT,
-        _ if from < first_stream => ROOT_READ_ONLY,
-        _ => service.opened[from - first_node].1,
+        1 => ROOT_READ_ONLY,
+        _ => service.opened[from - 2].1,
     };
     let name = service.name;
     let (store, nodes, message, reply) = (&mut *service.store, &mut service.nodes, &mut service.message, &mut service.reply);
@@ -267,18 +329,20 @@ fn serve_one<S: Store>(service: &mut Service<S>, watched: &[Handle], from: usize
     // a message that did not fit would stay at the head of the queue,
     // and be refused again, forever.
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-    let (n, count) = match taaj::receive(watched[from], message, &mut handles) {
+    let (n, count) = match taaj::receive(channel, message, &mut handles) {
         Ok(received) => received,
         // The service lives as long as its first channel has a sender;
         // the second going only means fewer to watch.
         Err(Error::PeerClosed) if from == 0 => return Served::End,
-        Err(Error::PeerClosed) if from < first_stream => {
+        Err(Error::PeerClosed) if from == 1 => {
+            let _ = taaj::port_unbind(port(), LOOK);
             service.look = None;
             return Served::Nothing;
         }
         // Every handle to an open file closed: the client is done with it.
         Err(Error::PeerClosed) => {
-            let (channel, node) = service.opened.remove(from - first_node);
+            let (channel, node, id) = service.opened.remove(from - 2);
+            let _ = taaj::port_unbind(port(), NODE | id);
             let _ = taaj::close(channel);
             nodes.close(store, node);
             return Served::Nothing;
@@ -323,7 +387,11 @@ fn serve_one<S: Store>(service: &mut Service<S>, watched: &[Handle], from: usize
     if count == 2 && message[0] == protocol::OPEN {
         let (length, opened) = nodes.open(store, node, &message[..n], reply);
         match opened {
-            Some(opened) => service.opened.push((handles[1], opened)),
+            Some(opened) => {
+                let id = next_id();
+                service.opened.push((handles[1], opened, id));
+                bind(handles[1], NODE | id);
+            }
             None => {
                 let _ = taaj::close(handles[1]);
             }
@@ -338,7 +406,11 @@ fn serve_one<S: Store>(service: &mut Service<S>, watched: &[Handle], from: usize
             nodes.open_stream(store, node, &message[..n], reply)
         };
         match stream {
-            Some(stream) => service.streams.push(Open { channel: handles[1], stream, full: false }),
+            Some(stream) => {
+                let id = next_id();
+                service.streams.push(Open { channel: handles[1], id, stream, full: false });
+                bind(handles[1], STREAM | id);
+            }
             None => {
                 let _ = taaj::close(handles[1]);
             }
@@ -379,15 +451,19 @@ fn serve_one<S: Store>(service: &mut Service<S>, watched: &[Handle], from: usize
     Served::Answer(kept)
 }
 
-// Every channel is watched in one object_wait: the root's two, the
-// streams and the open files must fit in it.
-const _: () = assert!(2 + protocol::STREAMS_MAX + protocol::OPEN_MAX <= abi::WAIT_HANDLES_MAX as usize);
+/// A number for a new stream's or open node's keys.
+fn next_id() -> u64 {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF
+}
 
 /// Lets stream `index` go: its channel closed, and no longer watched.
 /// For an output stream the program writing finds nobody reading; for
 /// an input stream the program reading finds the end.
 fn close_stream(streams: &mut Vec<Open>, index: usize) {
     let open = streams.remove(index);
+    let _ = taaj::port_unbind(port(), STREAM | open.id);
+    let _ = taaj::port_unbind(port(), ROOM | open.id);
     let _ = taaj::close(open.channel);
 }
 
@@ -468,7 +544,7 @@ fn send_inputs(store: &mut impl Store, streams: &mut Vec<Open>, message: &mut [u
         let mut open = true;
         streams[index].full = false;
         for _ in 0..STREAM_TURN {
-            let Open { channel, stream, full } = &mut streams[index];
+            let Open { channel, stream, full, .. } = &mut streams[index];
             if !matches!(stream, Stream::In { .. }) {
                 break;
             }

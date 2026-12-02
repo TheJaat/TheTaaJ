@@ -23,6 +23,13 @@ use core::sync::atomic::Ordering;
 /// `on_stack` the signals whose handler asked for SA_ONSTACK. 0, or -1.
 #[no_mangle]
 pub extern "C" fn __taaj_signal_setup(entry: u64, caught: u64, ignored: u64, on_stack: u64) -> c_int {
+    // The descriptor table made now, not by a handler's first write: it
+    // asks for the file service, three calls of a message's room (16 KiB,
+    // K63) each, deep - more than a signal stack holds (ground's stack
+    // overflow caught on SIGSTKSZ's 64 KiB).
+    if caught != 0 {
+        crate::descriptors::with(|_| ());
+    }
     if taaj::signal_setup(entry, caught, ignored, on_stack).is_ok() { 0 } else { -1 }
 }
 

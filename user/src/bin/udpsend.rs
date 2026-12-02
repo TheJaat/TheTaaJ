@@ -4,15 +4,17 @@
 //!   udpsend ADDRESS PORT TEXT...
 //!
 //! The text goes out from a port of the network service's choosing;
-//! whatever comes back to that port within two seconds is printed.
-//! Exit code 0 if an answer came, 1 if none did.
+//! whatever comes back to that port within two seconds is printed - or
+//! the ICMP error that came back instead (K34): nothing there has the
+//! port, or it cannot be reached. Exit code 0 if an answer came, 1 if
+//! none did.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-use taaj::net::{Ipv4, Net};
+use taaj::net::{Arrival, Ipv4, Net};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
@@ -48,10 +50,14 @@ fn main() -> i64 {
     }
     println!("udpsend: {} bytes from port {} to {to}:{port}", text.len(), socket.port());
     let mut data = [0u8; abi::net::DATAGRAM_MAX];
-    match socket.receive_until(&mut data, taaj::ticks() + 200) {
-        Ok(Some((from, from_port, length))) => {
+    match socket.arrival_until(&mut data, taaj::ticks() + 200) {
+        Ok(Some(Arrival::Datagram { from, port: from_port, length })) => {
             println!("udpsend: {length} bytes back from {from}:{from_port}: {}", text_of(&data[..length]));
             0
+        }
+        Ok(Some(Arrival::Undelivered { to, port, status })) => {
+            println!("udpsend: {to}:{port}: {}", abi::net::describe(status));
+            1
         }
         Ok(None) => {
             println!("udpsend: no answer");

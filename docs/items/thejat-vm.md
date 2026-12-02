@@ -39,8 +39,8 @@ The order matters here: each item is needed by the ones after it.
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J29 | **Programs loaded page by page from their file** (not whole, not twice in memory) | M | A 182 MB rustc. Needs J58: sharing the program object's frames as code is only safe once nobody can write them (entry 103) |
-| J58 | **Sealed memory objects**: an object made read-only for good - no writable mapping or handle left - checked by the kernel before it shares the frames | M | For J29; maybe for real shared file mappings later |
+| J29 | **Programs loaded page by page from their file** (not whole, not twice in memory) | M | A 182 MB rustc. Needs J58: sharing the program object's frames as code is only safe once nobody can write them (entry 103). **Done (entry 270)**: a sealed image's read-only pages are its object's own frames; `taaj::start` and `posix_spawn` seal (the shell not yet); paging from the file waits for K88 |
+| J58 | **Sealed memory objects**: an object made read-only for good - no writable mapping or handle left - checked by the kernel before it shares the frames | M | For J29; maybe for real shared file mappings later. **Done (entry 270)**: `MEMORY_SEAL` (55), `taaj::memory_seal`; refused while a writable mapping exists |
 
 ### C and C++ library, left over from Era 6
 

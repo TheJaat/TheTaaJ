@@ -771,6 +771,9 @@ fn main() -> i64 {
     // registry (it asks for the card's driver by name, as fs asks for
     // the disk's). No card, no network: its clients are told at once.
     let Ok((net_in, net_out)) = taaj::channel_create() else { return 2 };
+    // And "net.admin"'s (K56): the same service, which allows more on
+    // this channel - ports below 1024, and the packet filter.
+    let Ok((net_admin_in, net_admin_out)) = taaj::channel_create() else { return 2 };
     let Ok((net_names_tx, net_names_rx)) = taaj::channel_create() else { return 2 };
     // power's: the only channel that can ask it anything - init's end
     // stays here, and nobody is given a copy - and its description.
@@ -783,6 +786,7 @@ fn main() -> i64 {
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     if card.is_none() {
         let _ = taaj::close(net_in);
+        let _ = taaj::close(net_admin_in);
     }
     // The registry's: one channel for what init tells it, and one per
     // client for what that client asks. init keeps both ends of each,
@@ -872,6 +876,9 @@ fn main() -> i64 {
         Grant { handle: wm_decisions_rx, rights: RECEIVE },   // 65: decisions, for the display
         Grant { handle: target_out, rights: SEND },           // 66: requests, to the second disk's driver (K12)
         Grant { handle: audio_out, rights: SEND },            // 67: requests, to the sound card's driver (K47)
+        Grant { handle: net_admin_in, rights: RECEIVE },      // 68: net.admin's requests, for net (K56)
+        Grant { handle: net_admin_out, rights: SEND },        // 69: net.admin's requests, to net
+        Grant { handle: system, rights: WRITE },              // 70: the clock, for net (K156: network time)
     ];
     // Only the shell's screen and the files (the disk's, /tmp's, /dev's
     // and /proc's) can be copied and passed on.
@@ -917,7 +924,7 @@ fn main() -> i64 {
     // services: a name, and which grant it means - the handle, and the
     // rights a client's copy gets. (The shell's old startup handles,
     // now asked for by name; and the disk, for fs.)
-    let registered: [(&str, usize); 20] = [
+    let registered: [(&str, usize); 21] = [
         // The keys come from the drivers straight to the shell where the
         // terminal is a serial port; from the window server where it is
         // a window.
@@ -935,6 +942,7 @@ fn main() -> i64 {
         ("disk.look", 19),
         ("nic", 32),
         ("net", 35),
+        ("net.admin", 69),
         ("windows", 43),
         ("trace", 58),
         ("trace.symbols", 59),
@@ -950,7 +958,7 @@ fn main() -> i64 {
     let namespaces: [(&str, Handle, &[&str]); 4] = [
         // (The shell has the network card itself only for the program
         // that tests its driver. Everything else uses "net".)
-        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "windows", "trace", "trace.symbols", "install.disk", "boot.disk", "audio"]),
+        ("shell", shell_names_rx, &["keys", "display", "init", "system", "files", "files.look", "tmp", "tmp.look", "dev", "proc", "disk.look", "nic", "net", "net.admin", "windows", "trace", "trace.symbols", "install.disk", "boot.disk", "audio"]),
         ("fs", fs_names_rx, &["disk"]),
         ("net", net_names_rx, &["nic"]),
         ("kernels", kernels_names_rx, &["boot.disk"]),
@@ -1061,7 +1069,7 @@ fn main() -> i64 {
         },
         Service {
             name: "net",
-            grants: &[34, 36],
+            grants: &[34, 36, 68, 70],
             process: 0,
             restarts: [0; MAX_RESTARTS],
             restart_count: 0,
