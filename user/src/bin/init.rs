@@ -389,16 +389,31 @@ impl Keeper {
         }
     }
 
-    /// The channel kept as `name`, or a new one, kept.
+    /// The channel kept as `name`, or a new one, kept. An end closed on
+    /// purpose (`close_end`) comes back as 0.
     fn pair(&self, name: &str) -> Result<(Handle, Handle), Error> {
-        if let Some((_, handles)) = self.take(name) {
-            if let [a, b] = handles[..] {
-                return Ok((a, b));
+        if let Some((data, handles)) = self.take(name) {
+            match (&data[..], &handles[..]) {
+                (_, &[a, b]) => return Ok((a, b)),
+                (&[1], &[b]) => return Ok((0, b)),
+                (&[2], &[a]) => return Ok((a, 0)),
+                _ => {}
             }
         }
         let (a, b) = taaj::channel_create()?;
         self.keep(name, &[], &[a, b]);
         Ok((a, b))
+    }
+
+    /// Closes one end of the channel kept as `name` (`end` 0 or 1), here
+    /// and in keeper: a channel whose reading end init closes so that its
+    /// clients are told at once nobody is there (no disk, no card, a
+    /// driver given up on) must close - keeper's copy would keep it
+    /// open. An init started again finds it closed too.
+    fn close_end(&self, name: &str, (a, b): (Handle, Handle), end: usize) {
+        let (closed, kept) = if end == 0 { (a, b) } else { (b, a) };
+        let _ = taaj::close(closed);
+        self.keep(name, &[end as u8 + 1], &[kept]);
     }
 
     /// The memory kept as `name`, or a new object of `size` bytes, kept.
@@ -807,7 +822,7 @@ fn main() -> i64 {
         Some(_) if recovering => {}
         Some((name, info, [device, dma, _])) => start_target(launcher, name, &info, device, dma, target_in),
         None => {
-            let _ = taaj::close(target_in);
+            keeper.close_end("target.in", (target_in, target_out), 0);
         }
     }
     // The sound card's driver (K47): started once, here, and not
@@ -821,7 +836,7 @@ fn main() -> i64 {
         Some(_) if recovering => {}
         Some((info, [device, dma, _], _)) => start_audio(launcher, &info, device, dma, audio_in),
         None => {
-            let _ = taaj::close(audio_in);
+            keeper.close_end("audio.in", (audio_in, audio_out), 0);
         }
     }
     // The terminal: a serial port - keyboard and screen in one, driven
@@ -845,7 +860,7 @@ fn main() -> i64 {
     let Ok((shell_keys_out, shell_keys_in)) = keeper.pair("shell.keys.out") else { return 2 };
     let Ok((windows_out, windows_in)) = keeper.pair("windows.out") else { return 2 };
     if serial_terminal {
-        let _ = taaj::close(windows_in);
+        keeper.close_end("windows.out", (windows_out, windows_in), 1);
     }
     // The display and the keyboard driver answer no requests, so each
     // gets a channel only for the watchdog's pings (abi::PING).
@@ -919,7 +934,8 @@ fn main() -> i64 {
     if disk.is_none() && !usb_disk {
         // No disk: no one will ever answer, so say so at once - a
         // client's send fails with PeerClosed instead of waiting forever.
-        let _ = (taaj::close(disk_in), taaj::close(disk_look_in));
+        keeper.close_end("disk.in", (disk_in, disk_out), 0);
+        keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
     }
     let [disk_device, disk_dma, _] = disk.map_or([0; 3], |(_, handles, _)| handles);
     // The network card's, likewise: its description for each new
@@ -928,7 +944,7 @@ fn main() -> i64 {
     let Ok((card_info_tx, card_info_rx)) = keeper.pair("card.info.tx") else { return 2 };
     let Ok((card_in, card_out)) = keeper.pair("card.in") else { return 2 };
     if card.is_none() {
-        let _ = taaj::close(card_in);
+        keeper.close_end("card.in", (card_in, card_out), 0);
     }
     let [card_device, card_dma, _] = card.map_or([0; 3], |(_, handles, _)| handles);
     // The network service: its requests, and its channel to the
@@ -948,8 +964,8 @@ fn main() -> i64 {
     let Ok((usb_ping_tx, usb_ping_rx)) = keeper.pair("usb.ping.tx") else { return 2 };
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     if card.is_none() {
-        let _ = taaj::close(net_in);
-        let _ = taaj::close(net_admin_in);
+        keeper.close_end("net.in", (net_in, net_out), 0);
+        keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
     }
     // The registry's: one channel for what init tells it, and one per
     // client for what that client asks (each service that `uses` names
@@ -1549,7 +1565,8 @@ fn main() -> i64 {
             // controller with no disk on it, say: an AHCI controller
             // whose only drive is the CD.)
             if service.name == disk_driver {
-                let _ = (taaj::close(disk_in), taaj::close(disk_look_in));
+                keeper.close_end("disk.in", (disk_in, disk_out), 0);
+        keeper.close_end("disk.look.in", (disk_look_in, disk_look_out), 0);
             }
             continue;
         }
