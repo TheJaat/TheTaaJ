@@ -314,6 +314,48 @@ static void timer_delete_check(void)
     check(timer_create(CLOCK_MONOTONIC, &bad, &timer) == -1 && errno == EINVAL, "SIGEV_THREAD without a function: EINVAL");
 }
 
+static volatile sig_atomic_t usr2_seen;
+static void on_usr2(int signal)
+{
+    (void)signal;
+    usr2_seen = 1;
+}
+static void nothing_to_do(union sigval value)
+{
+    (void)value;
+}
+
+/* raise() beside the timer thread: the handler runs on the thread that
+ * raised, before raise returns. A timer every 1 ms keeps libc's timer
+ * thread coming back to the program, and before it refused signals
+ * (SIGNALS_REFUSE) it sometimes took the signal itself - the handler
+ * then ran there, after raise had returned (the night test of
+ * 2026-12-02: "signal and raise"). */
+static void raise_beside_the_timer_thread(void)
+{
+    signal(SIGUSR2, on_usr2);
+    struct sigevent by_call = {0};
+    by_call.sigev_notify = SIGEV_THREAD;
+    by_call.sigev_notify_function = nothing_to_do;
+    timer_t busy = 0;
+    struct itimerspec every1 = { { 0, 1000000 }, { 0, 1000000 } };
+    check(timer_create(CLOCK_MONOTONIC, &by_call, &busy) == 0 && timer_settime(busy, 0, &every1, NULL) == 0,
+          "a timer every 1 ms");
+    int missed = 0;
+    long long until = now_ns(CLOCK_MONOTONIC) + 50000000;
+    int raised = 0;
+    while (now_ns(CLOCK_MONOTONIC) < until) {
+        usr2_seen = 0;
+        raise(SIGUSR2);
+        missed += !usr2_seen;
+        raised++;
+    }
+    check(timer_delete(busy) == 0, "the 1 ms timer deleted");
+    signal(SIGUSR2, SIG_DFL);
+    printf("clib: %d raises in 50 ms beside a 1 ms timer, %d handled late\n", raised, missed);
+    check(raised > 0 && missed == 0, "raise beside the timer thread: each handler before raise returned");
+}
+
 static void several_timers(void)
 {
     /* Three at once, each its own: SIGUSR1 every 4 ms, a function every
@@ -345,8 +387,15 @@ static void several_timers(void)
     check(by_b >= 5 && by_b <= 13 && called_value == 42, "a function every 5 ms, given its value: about twelve");
     check(timer_gettime(c, &state) == 0 && state.it_value.tv_sec == 0 && state.it_value.tv_nsec > 800000000,
           "SIGEV_NONE: nothing rang, and it counts down");
+    /* A ring the timer thread chose just before the stop may still come
+     * after timer_settime returned: it chooses under the table's lock and
+     * signals or calls after (POSIX: a signal already generated stays
+     * pending). At most one each, so: a moment for those, then none. */
+    wait_ms(10);
+    int settled_a = usr1_rang, settled_b = called;
+    check(settled_a <= by_a + 1 && settled_b <= by_b + 1, "stopped: at most the ring already chosen");
     wait_ms(15);
-    check(usr1_rang == by_a && called == by_b, "stopped: no more");
+    check(usr1_rang == settled_a && called == settled_b, "stopped: no more");
     check(timer_delete(a) == 0 && timer_delete(b) == 0 && timer_delete(c) == 0, "the three deleted");
     signal(SIGUSR1, SIG_DFL);
 
@@ -472,6 +521,7 @@ static void timers(void)
     signal(SIGALRM, SIG_DFL);
     timer_delete_check();
     several_timers();
+    raise_beside_the_timer_thread();
 }
 
 static void scheduling(void)

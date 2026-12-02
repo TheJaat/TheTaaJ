@@ -886,6 +886,12 @@ pub fn signal_stack(base: u64, size: u64) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNAL_STACK, base, size, 0)).map(|_| ())
 }
 
+/// SIGNALS_REFUSE: whether this thread refuses its process's signals
+/// (a library's helper thread; abi says why).
+pub fn signals_refuse(refuse: bool) -> Result<(), Error> {
+    abi::decode(syscall(call::SIGNALS_REFUSE, refuse as u64, 0, 0)).map(|_| ())
+}
+
 /// `signal` to this process when `process` ends.
 pub fn process_notify(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::PROCESS_NOTIFY, process, signal, 0)).map(|_| ())
