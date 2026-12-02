@@ -40,7 +40,7 @@ What reads which setting - the display its layout and zoom, libc the time zone -
 audit
 0 977 registry: shell gave write: files tmp dev proc
 ...
-14 4120 init: stopped dev, when asked
+N TICKS init: stopped dev, when asked
 ```
 
 ## Design decisions
