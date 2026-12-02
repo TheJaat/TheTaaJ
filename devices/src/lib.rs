@@ -26,7 +26,8 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// A disk: blk (virtio), ahci (SATA), nvme. The first is the
-    /// system's; a second (on PCI) is where K12's installer puts TheTaaJ.
+    /// system's; the others (on PCI, up to TARGETS) are where K12's
+    /// installer may put TheTaaJ.
     Disk,
     /// The network card: nic (virtio), e1000 (Intel).
     Card,
@@ -42,18 +43,34 @@ pub enum Kind {
 
 impl Kind {
     /// How many devices of this kind are driven: the first ones found.
-    /// Two disks: fs takes the first, and the second is the installer's
-    /// target (K12, `install.disk`; more are `files`' J67). Two cards,
-    /// two networks for net (K57); one USB controller and one GPU; up to
+    /// Disks: fs takes the first, and the TARGETS after it are the
+    /// installer's to choose from (K12, `install.disk`, `install.disk.2`,
+    /// `install.disk.3`; mounting them is `files`' J67). Two cards, two
+    /// networks for net (K57); one USB controller and one GPU; up to
     /// four inputs, which one `hid` drives together.
     pub const fn most(self) -> usize {
         match self {
             Kind::Input => 4,
-            Kind::Disk => 2,
+            Kind::Disk => 1 + TARGETS,
             // Two networks, through a card each (K57).
             Kind::Card => 2,
             _ => 1,
         }
+    }
+}
+
+/// How many disks besides the system's are driven, for the installer
+/// to choose among (K12, K76's "several devices of a kind"). A PC has
+/// one or two; three leaves room for a stick and a second SSD.
+pub const TARGETS: usize = 3;
+
+/// The name a target disk is reached by: "install.disk" for the first
+/// (as before K76's several), "install.disk.2" and so on after it.
+pub const fn target_name(number: usize) -> &'static str {
+    match number {
+        0 => "install.disk",
+        1 => "install.disk.2",
+        _ => "install.disk.3",
     }
 }
 
@@ -299,11 +316,20 @@ mod tests {
     }
 
     #[test]
+    fn the_system_disk_and_three_more_are_driven() {
+        let mut taken = Taken::new();
+        for n in 0..1 + TARGETS {
+            assert_eq!(taken.take(Kind::Disk), Some(n));
+        }
+        assert_eq!(taken.take(Kind::Disk), None, "a fifth disk gets no driver");
+        assert_eq!([target_name(0), target_name(1), target_name(2)], ["install.disk", "install.disk.2", "install.disk.3"]);
+    }
+
+    #[test]
     fn the_first_of_a_kind_is_driven_and_inputs_up_to_four() {
         let mut taken = Taken::new();
         assert_eq!(taken.take(Kind::Disk), Some(0));
         assert_eq!(taken.take(Kind::Disk), Some(1), "a second disk: the installer's (K12)");
-        assert_eq!(taken.take(Kind::Disk), None, "a third: fs takes one, install one");
         assert_eq!(taken.take(Kind::Card), Some(0));
         assert_eq!(taken.take(Kind::Card), Some(1), "a second card: a second network (K57)");
         assert_eq!(taken.take(Kind::Card), None);
@@ -317,6 +343,7 @@ mod tests {
         assert_eq!(taken.take(Kind::Input), None);
         taken.give_back(Kind::Disk);
         assert_eq!(taken.take(Kind::Disk), Some(1), "a disk given back is free again");
+        assert_eq!(taken.take(Kind::Card), None, "one card: net takes one");
         assert_eq!(taken.count(Kind::Input), 4);
     }
 }
