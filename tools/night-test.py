@@ -100,6 +100,7 @@ builds before it are not built). NIGHT_TEST_AGAIN, with it, stands in for make t
 is not tried without it).
 """
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -490,13 +491,18 @@ def ready_check(log):
     script = os.path.join(TREE, "tools/ready-check.py")
     if not os.path.exists(script):
         return ""
-    full = "" if STAND_IN else " --full"
-    start = time.time()
-    done = subprocess.run(["sh", "-c", f"flock /tmp/taaj-test64.lock python3 tools/ready-check.py{full}"],
-                          cwd=TREE, capture_output=True, text=True)
+    command = ["python3", "tools/ready-check.py"] + ([] if STAND_IN else ["--full"])
+    # The lock taken here, and the time counted from when it is held: on
+    # 2026-12-02 the report said "ready-checks 8 min 57 s" for two checks
+    # of about a minute - the rest was the wait for another test's lock
+    # (entry NNN). flock(1) and fcntl.flock are the same lock.
+    with open("/tmp/taaj-test64.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        start = time.time()
+        done = subprocess.run(command, cwd=TREE, capture_output=True, text=True)
+        TOTALS["checking"] += int(time.time() - start)
     with open(log, "w") as out:
         out.write(done.stdout + done.stderr)
-    TOTALS["checking"] += int(time.time() - start)
     if done.returncode == 0:
         return ""
     found = [l.removeprefix("ready-check: ") for l in done.stdout.splitlines() if l.startswith("ready-check: ")]
