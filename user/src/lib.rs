@@ -23,6 +23,7 @@ pub mod nic_service;
 pub mod services;
 pub mod start;
 pub mod sync;
+pub mod pool;
 pub mod thread;
 pub mod window;
 /// What every application with a window does (K121).
@@ -177,9 +178,14 @@ pub fn output_is_screen() -> bool {
 }
 
 /// Writes raw bytes to the kernel's debug log, whatever standard
-/// output is.
+/// output is: in pieces of DEBUG_WRITE_MAX, the most the kernel takes at
+/// once. (A file's 16 KiB read, K63, is more than that; a write of it to
+/// the screen was refused whole from the log, until this cut it.)
 pub fn debug_write(bytes: &[u8]) -> Result<u64, Error> {
-    abi::decode(syscall(call::DEBUG_WRITE, bytes.as_ptr() as u64, bytes.len() as u64, 0))
+    for piece in bytes.chunks(abi::DEBUG_WRITE_MAX as usize) {
+        abi::decode(syscall(call::DEBUG_WRITE, piece.as_ptr() as u64, piece.len() as u64, 0))?;
+    }
+    Ok(bytes.len() as u64)
 }
 
 /// Sends `bytes` on `channel` as a stream (abi::stream): every byte, in
@@ -189,24 +195,21 @@ pub fn debug_write(bytes: &[u8]) -> Result<u64, Error> {
 /// end may be a file. It ends early only if the other end is closed -
 /// nobody is reading any more - and says so.
 ///
-/// (Stepping aside is a loop that asks again: the kernel has no "wake
-/// me when there is room" yet. It yields at first, since a reader with
-/// a full queue is ready to run, and then sleeps a tick at a time, so
-/// that a reader that is itself waiting for a disk is not raced.)
+/// (Stepping aside is a wait until there is room: the kernel wakes the
+/// writer when the reader takes a message, K64.)
 pub fn write_to_stream(channel: Handle, bytes: &[u8]) -> Result<(), Error> {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     message[0] = abi::stream::DATA;
     for chunk in bytes.chunks(abi::stream::DATA_MAX) {
         message[1..=chunk.len()].copy_from_slice(chunk);
-        let mut tries = 0u32;
         loop {
             match send(channel, &message[..=chunk.len()], &[]) {
                 Ok(()) => break,
-                Err(Error::QueueFull) if tries < 64 => yield_now(),
-                Err(Error::QueueFull) => sleep(1),
+                Err(Error::QueueFull) => {
+                    wait_writable(channel, None)?;
+                }
                 Err(error) => return Err(error),
             }
-            tries += 1;
         }
     }
     Ok(())
@@ -371,9 +374,12 @@ pub fn write_to_display(channel: Handle, bytes: &[u8]) {
         loop {
             match send(channel, &message[..=chunk.len()], &[]) {
                 Err(Error::QueueFull) if ticks() - started < PATIENCE && !STALLED.load(Ordering::Relaxed) => {
-                    // A full queue means the display has work, so it is
-                    // ready to run: giving up the CPU lets it.
-                    yield_now();
+                    // Woken when the display takes a message (K64); a
+                    // wait that ends with no room is the patience gone.
+                    if !wait_writable(channel, Some(started + PATIENCE)).unwrap_or(false) {
+                        STALLED.store(true, Ordering::Relaxed);
+                        break; // dropped
+                    }
                 }
                 Err(Error::QueueFull) => {
                     STALLED.store(true, Ordering::Relaxed);
@@ -455,6 +461,13 @@ pub fn monotonic_ns() -> u64 {
 /// machine's real-time clock at boot, plus the time since.
 pub fn realtime_ns() -> u64 {
     abi::decode(syscall(call::CLOCK, abi::clock::REALTIME, 0, 0)).unwrap_or(0)
+}
+
+/// Sets the time of day to `nanoseconds` since 1970 (K156): needs the
+/// system with WRITE - init's, or what init handed on (the network
+/// service's, for network time). AccessDenied with a copy to look.
+pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::CLOCK_SET, system, nanoseconds, 0)).map(|_| ())
 }
 
 /// SCHED_SET: a thread's or a process's priority (as a level, see
@@ -686,6 +699,82 @@ pub fn object_wait_until(handles: &[Handle], deadline: u64) -> Result<Option<usi
     }
 }
 
+/// Waits until any entry is ready, for what it says (K64): each is a
+/// handle and one of `abi::wait`'s - READY, as `object_wait`, or WRITABLE,
+/// a channel a send would not find full. Until the tick count reaches
+/// `deadline`, if there is one: None if nothing was ready by then.
+pub fn object_wait_for(entries: &[[Handle; 2]], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    let deadline = deadline.unwrap_or(abi::wait::FOREVER);
+    match restarting(|| syscall(call::OBJECT_WAIT_FOR, entries.as_ptr() as u64, entries.len() as u64, deadline)) {
+        Ok(index) => Ok(Some(index as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Waits until a send on `channel` would not find its queue full (room,
+/// or a closed peer), until `deadline` if there is one: false if it
+/// did not come by then (K64).
+pub fn wait_writable(channel: Handle, deadline: Option<u64>) -> Result<bool, Error> {
+    object_wait_for(&[[channel, abi::wait::WRITABLE]], deadline).map(|ready| ready.is_some())
+}
+
+/// A port (K?-port): one wait for any number of channels, which costs
+/// as many as are ready, not as many as are bound.
+pub fn port_create() -> Result<Handle, Error> {
+    abi::decode(syscall(call::PORT_CREATE, 0, 0, 0))
+}
+
+/// The port hands out `key` when `channel` is ready for `what`
+/// (`abi::wait::READY` or `WRITABLE`). Once handed out, a key sleeps
+/// until bound again: call this again to hear of it again.
+pub fn port_bind(port: Handle, channel: Handle, key: u64, what: u64) -> Result<(), Error> {
+    abi::decode(syscall5(call::PORT_BIND, port, channel, key, what, 0)).map(|_| ())
+}
+
+/// The port forgets `key`.
+pub fn port_unbind(port: Handle, key: u64) -> Result<(), Error> {
+    abi::decode(syscall5(call::PORT_BIND, port, 0, key, abi::port::UNBIND, 0)).map(|_| ())
+}
+
+/// Waits until a bound key is ready; writes the ready keys into `keys`
+/// and returns how many, each now asleep until bound again. None if
+/// `deadline` passed first.
+pub fn port_wait(port: Handle, keys: &mut [u64], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    let deadline = deadline.unwrap_or(abi::wait::FOREVER);
+    match restarting(|| syscall5(call::PORT_WAIT, port, keys.as_mut_ptr() as u64, keys.len() as u64, deadline, 0)) {
+        Ok(count) => Ok(Some(count as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Sends a request on `channel` and waits for the next message at the
+/// same end, its reply, in one call (K61): as `send`, then `receive`.
+/// Until `deadline`, if there is one (TimedOut, the request sent).
+pub fn call(
+    channel: Handle,
+    request: &[u8],
+    handles: &[Handle],
+    reply: &mut [u8],
+    reply_handles: &mut [Handle],
+    deadline: Option<u64>,
+) -> Result<(usize, usize), Error> {
+    let words: [u64; abi::CALL_REQUEST_WORDS] = [
+        request.as_ptr() as u64,
+        request.len() as u64,
+        handles.as_ptr() as u64,
+        handles.len() as u64,
+        reply.as_mut_ptr() as u64,
+        reply.len() as u64,
+        reply_handles.as_mut_ptr() as u64,
+        reply_handles.len() as u64,
+        deadline.unwrap_or(abi::wait::FOREVER),
+    ];
+    let packed = abi::decode(syscall(call::CHANNEL_CALL, channel, words.as_ptr() as u64, 0))?;
+    Ok(((packed & 0xffff_ffff) as usize, (packed >> 32) as usize))
+}
+
 /// As `object_wait_until` (or `object_wait`, with no deadline), but a
 /// signal that runs a handler ends the wait: `Err(Interrupted)`, after
 /// the handler ran. For the calls POSIX says fail with EINTR whatever
@@ -696,6 +785,18 @@ pub fn object_wait_or_signal(handles: &[Handle], deadline: Option<u64>) -> Resul
         None => syscall(call::OBJECT_WAIT, handles.as_ptr() as u64, handles.len() as u64, 0),
     };
     match abi::decode(made) {
+        Ok(index) => Ok(Some(index as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// As `object_wait_for` (K64: each entry a handle and what to wait for),
+/// but a signal's handler ends the wait (Interrupted) instead of being
+/// waited through: for poll and select (libc, K49).
+pub fn object_wait_for_or_signal(entries: &[[Handle; 2]], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    let deadline = deadline.unwrap_or(abi::wait::FOREVER);
+    match abi::decode(syscall(call::OBJECT_WAIT_FOR, entries.as_ptr() as u64, entries.len() as u64, deadline)) {
         Ok(index) => Ok(Some(index as usize)),
         Err(Error::TimedOut) => Ok(None),
         Err(error) => Err(error),
@@ -798,6 +899,19 @@ pub fn alarm_left() -> u64 {
 /// abi::signal::SELF).
 pub fn signal_send(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNAL_SEND, process, signal, 0)).map(|_| ())
+}
+
+/// A handle that is ready, for `object_wait`, while memory is running
+/// low (K86): a program keeping a cache gives some back. It stays ready
+/// until there is room again.
+pub fn memory_pressure() -> Result<Handle, Error> {
+    abi::decode(syscall(call::MEMORY_PRESSURE, 0, 0, 0))
+}
+
+/// Makes a memory object read-only for good (J58): nobody maps it
+/// writable again. AccessDenied while a writable mapping of it exists.
+pub fn memory_seal(memory: Handle) -> Result<(), Error> {
+    abi::decode(syscall(call::MEMORY_SEAL, memory, 0, 0)).map(|_| ())
 }
 
 /// A new memory object of at least `size` bytes, zeroed.

@@ -34,6 +34,19 @@ impl NetError {
     }
 }
 
+/// Why a name has no address (`Net::resolve`, K31).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The name server says there is no such name (or it is not a name).
+    NoSuchName,
+    /// The name has no IPv4 address.
+    NoAddress,
+    /// No answer came.
+    NoAnswer,
+    /// The server failed, or the network service could not be asked.
+    Failed,
+}
+
 /// A ping's answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pong {
@@ -48,7 +61,8 @@ pub struct Net {
     requests: Handle,
 }
 
-const REPLY_MAX: usize = 1 + Info::SIZE;
+const REPLY_MAX: usize = 1 + if Info::SIZE > FILTER_MAX { Info::SIZE } else { FILTER_MAX };
+const FILTER_MAX: usize = net::FILTER_RULES_MAX * net::FilterRule::SIZE;
 
 impl Net {
     pub fn new(requests: Handle) -> Net {
@@ -93,6 +107,48 @@ impl Net {
         let mut reply = [0u8; REPLY_MAX];
         let length = self.call(&[net::INFO], None, 0, &mut reply)?;
         Info::from_bytes(&reply[1..1 + length]).ok_or(NetError::Refused(net::BAD_REQUEST))
+    }
+
+    /// Asks the time server at `port` on `to`, and sets the clock (K156):
+    /// what the clock now says, how far it moved (nanoseconds), and the
+    /// server's stratum. Only for a program given "net.admin".
+    pub fn time_sync(&self, to: Ipv4, port: u16) -> Result<(u64, i64, u8), NetError> {
+        let mut request = [0u8; 7];
+        request[0] = net::TIME_SYNC;
+        request[1..5].copy_from_slice(&to.0);
+        request[5..7].copy_from_slice(&port.to_le_bytes());
+        let mut reply = [0u8; REPLY_MAX];
+        // Two tries of a second each, and the service's own wait.
+        match self.call(&request, None, 3 * abi::TICKS_PER_SECOND, &mut reply)? {
+            17 => {
+                let word = |at: usize| u64::from_le_bytes(reply[at..at + 8].try_into().unwrap_or([0; 8]));
+                Ok((word(1), word(9) as i64, reply[17]))
+            }
+            _ => Err(NetError::Refused(net::BAD_REQUEST)),
+        }
+    }
+
+    /// The packet filter's rules (K56).
+    pub fn filter(&self) -> Result<alloc::vec::Vec<net::FilterRule>, NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let length = self.call(&[net::FILTER_GET], None, 0, &mut reply)?;
+        reply[1..1 + length].chunks(net::FilterRule::SIZE).map(|bytes| net::FilterRule::from_bytes(bytes).ok_or(NetError::Refused(net::BAD_REQUEST))).collect()
+    }
+
+    /// The packet filter's rules from now on (K56): only for a program
+    /// given "net.admin" (NOT_ALLOWED otherwise), FILTER_RULES_MAX at
+    /// most (NO_ROOM).
+    pub fn set_filter(&self, rules: &[net::FilterRule]) -> Result<(), NetError> {
+        if rules.len() > net::FILTER_RULES_MAX {
+            return Err(NetError::Refused(net::NO_ROOM));
+        }
+        let mut request = [0u8; 1 + FILTER_MAX];
+        request[0] = net::FILTER_SET;
+        for (n, rule) in rules.iter().enumerate() {
+            request[1 + n * net::FilterRule::SIZE..][..net::FilterRule::SIZE].copy_from_slice(&rule.to_bytes());
+        }
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&request[..1 + rules.len() * net::FilterRule::SIZE], None, 0, &mut reply).map(|_| ())
     }
 
     /// Asks `to` to answer, with `length` bytes of data sent and
@@ -151,12 +207,79 @@ impl Net {
             }
         }
     }
+
+    /// `name`'s IPv4 addresses (K31): an address written as one is
+    /// itself, "localhost" is 127.0.0.1, and anything else is asked of a
+    /// name server - `server` if given, else the one DHCP named (K30),
+    /// else QEMU's (10.0.2.3) - over UDP, twice at most, two seconds
+    /// each.
+    pub fn resolve(&self, name: &str, server: Option<(Ipv4, u16)>) -> Result<alloc::vec::Vec<Ipv4>, Lookup> {
+        use ::net::dns;
+        if let Some(address) = Ipv4::parse(name) {
+            return Ok(alloc::vec![address]);
+        }
+        if name.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+            return Ok(alloc::vec![Ipv4([127, 0, 0, 1])]);
+        }
+        let (to, port) = match server {
+            Some(server) => server,
+            None => {
+                let named = self.info().map_or(Ipv4::NONE, |info| Ipv4(info.dns));
+                (if named == Ipv4::NONE { Ipv4([10, 0, 2, 3]) } else { named }, dns::PORT)
+            }
+        };
+        let socket = self.udp_bind(0).map_err(|_| Lookup::Failed)?;
+        // Random (K29): an answer with the wrong id is not taken, so one
+        // forged by someone who cannot see the question must guess it.
+        let mut random = [0u8; 2];
+        let id = match crate::random(&mut random) {
+            Ok(()) => u16::from_le_bytes(random),
+            Err(_) => (crate::ticks() as u16) ^ (crate::process_id() as u16).rotate_left(8),
+        };
+        let mut question = [0u8; dns::MESSAGE_MAX];
+        let length = dns::query(&mut question, id, name).ok_or(Lookup::NoSuchName)?;
+        let mut data = [0u8; net::DATAGRAM_MAX];
+        for _ in 0..2 {
+            socket.send_to(to, port, &question[..length]).map_err(|_| Lookup::Failed)?;
+            let deadline = crate::ticks() + 2 * abi::TICKS_PER_SECOND;
+            loop {
+                match socket.arrival_until(&mut data, deadline) {
+                    // Nobody there has the port, or the server cannot be
+                    // reached (K34): no use waiting for its answer.
+                    Ok(Some(Arrival::Undelivered { to: there, port: their_port, .. })) if there == to && their_port == port => return Err(Lookup::NoAnswer),
+                    Ok(Some(Arrival::Datagram { from, port: from_port, length: count })) if from == to && from_port == port => match dns::answer(&data[..count], id, name) {
+                        Ok(addresses) => return Ok(addresses),
+                        // Not the answer to this question: another may come.
+                        Err(dns::Failure::Malformed) => {}
+                        Err(dns::Failure::NoSuchName) => return Err(Lookup::NoSuchName),
+                        Err(dns::Failure::NoAddress) => return Err(Lookup::NoAddress),
+                        Err(dns::Failure::Server) => return Err(Lookup::Failed),
+                    },
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return Err(Lookup::Failed),
+                }
+            }
+        }
+        Err(Lookup::NoAnswer)
+    }
 }
 
 /// A port of this machine: datagrams out, and datagrams in.
 pub struct UdpSocket {
     channel: Handle,
     port: u16,
+}
+
+/// What came to a UDP socket (`UdpSocket::arrival_until`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    /// A datagram: who from, from which port, and how many bytes.
+    Datagram { from: Ipv4, port: u16, length: usize },
+    /// A datagram sent from here to `port` on `to` could not be
+    /// delivered (K34): `status` is abi::net's REFUSED (nothing there
+    /// has the port) or UNREACHABLE.
+    Undelivered { to: Ipv4, port: u16, status: u8 },
 }
 
 impl UdpSocket {
@@ -168,6 +291,16 @@ impl UdpSocket {
     /// things (`object_wait`).
     pub fn channel(&self) -> Handle {
         self.channel
+    }
+
+    /// Whether a datagram waits: a receive would not wait (K49).
+    pub fn readable(&self) -> bool {
+        matches!(crate::poll(&[self.channel]), Ok(Some(_)))
+    }
+
+    /// Whether a send would not find the service's queue full (K49).
+    pub fn writable(&self) -> bool {
+        crate::wait_writable(self.channel, Some(0)).unwrap_or(true)
     }
 
     /// Sends `data` to `port` on `to`. No answer comes, and none means
@@ -183,7 +316,21 @@ impl UdpSocket {
     /// The next datagram: its data copied to the start of `data`, and
     /// who sent it, from which port, and how many bytes. None if none
     /// has come by tick `deadline`. PeerClosed: the service stopped.
+    /// Errors about datagrams sent from here (K34) are passed over:
+    /// `arrival_until` has them.
     pub fn receive_until(&self, data: &mut [u8; net::DATAGRAM_MAX], deadline: u64) -> Result<Option<(Ipv4, u16, usize)>, Error> {
+        loop {
+            match self.arrival_until(data, deadline)? {
+                Some(Arrival::Datagram { from, port, length }) => return Ok(Some((from, port, length))),
+                Some(Arrival::Undelivered { .. }) => continue,
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// The next datagram, as `receive_until` - or the next error about
+    /// one sent from here (K34): an ICMP error came back.
+    pub fn arrival_until(&self, data: &mut [u8; net::DATAGRAM_MAX], deadline: u64) -> Result<Option<Arrival>, Error> {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         loop {
             let n = match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
@@ -191,9 +338,12 @@ impl UdpSocket {
                 Err(Error::TimedOut) => return Ok(None),
                 Err(error) => return Err(error),
             };
+            if let Some((status, to, port)) = net::datagram_error_decode(&message[..n]) {
+                return Ok(Some(Arrival::Undelivered { to: Ipv4(to), port, status }));
+            }
             if let Some((from, port, payload)) = net::datagram_decode(&message[..n]) {
                 data[..payload.len()].copy_from_slice(payload);
-                return Ok(Some((Ipv4(from), port, payload.len())));
+                return Ok(Some(Arrival::Datagram { from: Ipv4(from), port, length: payload.len() }));
             }
         }
     }
@@ -224,6 +374,17 @@ impl TcpListener {
     /// (which is what asks for one).
     pub fn channel(&self) -> Handle {
         self.channel
+    }
+
+    /// Whether a connection waits to be taken (K49): asks the service
+    /// for one if that has not been asked yet, and looks whether it has
+    /// come.
+    pub fn acceptable(&mut self) -> Result<bool, NetError> {
+        if !self.asked {
+            crate::send(self.channel, &[net::LISTENER_ACCEPT], &[]).map_err(NetError::Unreachable)?;
+            self.asked = true;
+        }
+        Ok(matches!(crate::poll(&[self.channel]), Ok(Some(_))))
     }
 
     /// The next connection made to the port. None if none has been by
@@ -306,7 +467,6 @@ impl TcpStream {
     /// is the end: the other side has no more to send. None if nothing
     /// has come by tick `deadline`.
     pub fn read_until(&mut self, out: &mut [u8], deadline: u64) -> Result<Option<usize>, NetError> {
-        let mut message = [0u8; abi::MESSAGE_MAX as usize];
         loop {
             if self.start < self.end {
                 let count = out.len().min(self.end - self.start);
@@ -320,8 +480,20 @@ impl TcpStream {
             if let Some(status) = self.failed {
                 return Err(NetError::Refused(status));
             }
-            match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
-                Ok((length, _)) => match &message[..length] {
+            if !self.take(deadline)? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// One message from the service, if one comes by tick `deadline`:
+    /// its bytes held, or the end or the failure noted. False if none
+    /// came.
+    fn take(&mut self, deadline: u64) -> Result<bool, NetError> {
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
+            Ok((length, _)) => {
+                match &message[..length] {
                     [net::STREAM_DATA, data @ ..] => {
                         self.held[..data.len()].copy_from_slice(data);
                         (self.start, self.end) = (0, data.len());
@@ -329,12 +501,50 @@ impl TcpStream {
                     [net::STREAM_END] => self.ended = true,
                     [net::STREAM_FAILED, status] => self.failed = Some(*status),
                     _ => {}
-                },
-                Err(Error::TimedOut) => return Ok(None),
-                // Closed without a word: the service itself is gone.
+                }
+                Ok(true)
+            }
+            Err(Error::TimedOut) => Ok(false),
+            // Closed without a word: the service itself is gone.
+            Err(error) => Err(NetError::Unreachable(error)),
+        }
+    }
+
+    /// Whether a read would not wait (K49): bytes held or come, the end,
+    /// or a failure to report. Takes in a message that has come.
+    pub fn readable(&mut self) -> bool {
+        while self.start >= self.end && !self.ended && self.failed.is_none() {
+            match self.take(0) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(_) => return true,
+            }
+        }
+        true
+    }
+
+    /// Whether a write of one message would not wait (K49).
+    pub fn writable(&self) -> bool {
+        crate::wait_writable(self.channel, Some(0)).unwrap_or(true)
+    }
+
+    /// Writes what can be written without waiting (K33's non-blocking
+    /// sockets): whole messages while the service has room for them.
+    /// How many bytes; 0 if none could be.
+    pub fn try_write(&mut self, data: &[u8]) -> Result<usize, NetError> {
+        let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        message[0] = net::STREAM_DATA;
+        let mut written = 0;
+        for piece in data.chunks(net::STREAM_DATA_MAX) {
+            message[1..1 + piece.len()].copy_from_slice(piece);
+            match crate::send(self.channel, &message[..1 + piece.len()], &[]) {
+                Ok(()) => written += piece.len(),
+                Err(Error::QueueFull) => break,
+                Err(Error::PeerClosed) => return Err(NetError::Refused(self.failed.unwrap_or(net::RESET))),
                 Err(error) => return Err(NetError::Unreachable(error)),
             }
         }
+        Ok(written)
     }
 
     /// As `read_until`, for as long as it takes. 0 is the end.
@@ -349,7 +559,10 @@ impl TcpStream {
         loop {
             match crate::send(self.channel, message, &[]) {
                 Ok(()) => return Ok(()),
-                Err(Error::QueueFull) => crate::sleep(1),
+                // Until there is room (K64), not a tick at a time.
+                Err(Error::QueueFull) => {
+                    let _ = crate::wait_writable(self.channel, None);
+                }
                 // The service closed the connection's channel: the
                 // connection is over. Why is in a message this side
                 // may not have read yet; "cut off" is true in any case.

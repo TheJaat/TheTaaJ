@@ -109,6 +109,7 @@ pub mod at;
 pub mod memory;
 pub mod stack;
 pub mod namespace;
+pub mod netdb;
 pub mod number;
 pub mod sockets;
 pub mod pipes;

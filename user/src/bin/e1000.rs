@@ -65,7 +65,9 @@ impl Bus for Registers {
     }
 }
 
-struct Intel(e1000::Card<Registers>);
+/// The card, and whether it cuts segments up (K58: every model here
+/// but the 82543GC, which is older than TSO).
+struct Intel(e1000::Card<Registers>, bool);
 
 impl nic_service::Card for Intel {
     fn address(&self) -> [u8; nic::ADDRESS] {
@@ -77,8 +79,18 @@ impl nic_service::Card for Intel {
         self.0.link_up()
     }
 
-    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>)) {
-        self.0.receive(pass);
+    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
+        self.0.receive(&mut |frame: Option<&[u8]>, checked: bool| pass(frame, checked));
+    }
+
+    /// Checksums both ways; segments too, on all but the oldest (K58).
+    fn offloads(&self) -> u8 {
+        nic::OFFLOAD_CHECKSUM | nic::OFFLOAD_CHECKED | if self.1 { nic::OFFLOAD_SEGMENT } else { 0 }
+    }
+
+    fn send_hinted(&mut self, frame: &[u8], hint: nic::Hint) -> bool {
+        let offload = e1000::Offload { checksum_start: usize::from(hint.checksum_start), checksum_offset: usize::from(hint.checksum_offset), segment: usize::from(hint.segment) };
+        self.0.send_offloaded(frame, offload)
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
@@ -134,6 +146,10 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     if interrupt.is_some() {
         card.enable_interrupts();
     }
+    let segments = model.is_some_and(|name| name != "82543GC");
+    if segments {
+        card.allow_segments();
+    }
     println!(
         "[e1000] Intel {} at {:02x}:{:02x}.{}: address {}, link {}, rings of {} and {}, {}",
         model.unwrap_or("?"),
@@ -150,7 +166,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             (true, true) => "MSI-X interrupts", // not given to this card (devices.rs), but said if it were
         }
     );
-    Ok(Intel(card))
+    Ok(Intel(card, segments))
 }
 
 fn main() -> i64 {

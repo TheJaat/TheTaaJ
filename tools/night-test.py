@@ -78,6 +78,20 @@ rest of the night's queue. The branches before it are passed over; one
 already on main counts as merged, for the branches stacked on it.
 (entry 149)
 
+What 2026-12-01 taught it (entry 283), each found costing hours:
+  - before make test64, tools/ready-check.py --full (the journal entry's
+    sections, lanes-check, every Cargo.lock, unsafe-check): a branch not
+    ready waits for its fix after a minute or two, not 25;
+  - after it passed, the tracked files the build changed: the branch
+    waits for its fix (they are committed), not passed over at its merge;
+  - a branch merge-item.py refuses waits for its fix, as a failed one;
+  - files rewritten with the same content keep their time (keep_times):
+    no LLVM compiled again because a branch's older header came and went;
+  - what the branch before left untracked is removed (git clean, never
+    the ignored build);
+  - the queue is read again before each branch: one added meanwhile is
+    tested in this night.
+
 NIGHT_TEST="make unsafe-check" (say) runs that instead of make test64, to
 try this script itself in minutes - and then nothing is pushed or
 posted: only a real make test64 makes a branch's merge fit to push.
@@ -273,6 +287,44 @@ def tree():
                 out.write("/i686\n")
 
 
+def file_times(cwd):
+    """{path: (blob, mtime in ns)} of the files git tracks in cwd, as they
+    are checked out (links and submodules left out)."""
+    found = {}
+    for line in git("ls-files", "-s", cwd=cwd).splitlines():
+        mode, blob, _, path = line.split(None, 3)
+        if mode.startswith("100"):
+            try:
+                found[path] = (blob, os.lstat(os.path.join(cwd, path)).st_mtime_ns)
+            except OSError:
+                pass
+    return found
+
+
+def keep_times(before, cwd):
+    """Each file whose content is what it was in `before` gets its time
+    back. Checking a branch out and then merging main in rewrites every
+    file the two differ in twice - the second time with main's content
+    again, but a new time - and make, and tools/build-llvm.py, rebuild
+    what depends on it. On 2026-12-01 a branch from before entry 253 had
+    an older libc/include/signal.h: both LLVMs were compiled again from
+    nothing, four times in the day - about 4 of the day's 14.6 hours
+    (entry 283). A file git did not really change keeps the time of the
+    build before. Returns how many files got their time back."""
+    kept = 0
+    for path, (blob, when) in file_times(cwd).items():
+        old = before.get(path)
+        if old and old[0] == blob and old[1] != when:
+            full = os.path.join(cwd, path)
+            os.utime(full, ns=(os.lstat(full).st_atime_ns, old[1]))
+            kept += 1
+    if kept:
+        # git's own record of the files' times, made right again: else
+        # `git status` reads them all to see they are unchanged.
+        run("git", "update-index", "-q", "--refresh", cwd=cwd, check=False)
+    return kept
+
+
 def prepare(branch, base_taaj, base_kernel):
     """Checks the branch out with its base merged in. Returns the TheKernel
     commit it uses, or raises with why it could not."""
@@ -285,8 +337,30 @@ def prepare(branch, base_taaj, base_kernel):
         if os.path.isdir(sub):
             run("git", "merge", "--abort", cwd=sub, check=False)
             run("git", "reset", "-q", "--hard", cwd=sub, check=False)
+    # The files as the last test built them: what keeps its content keeps
+    # its time (keep_times, below).
+    times = {cwd: file_times(cwd) for cwd in (TREE, KERNEL) if os.path.isdir(cwd)}
+    try:
+        return prepare_files(branch, base_taaj, base_kernel)
+    finally:
+        kept = sum(keep_times(before, cwd) for cwd, before in times.items())
+        if kept:
+            print(f"night-test: {kept} files rewritten with the same content keep their time (no needless rebuild)", flush=True)
+
+
+def prepare_files(branch, base_taaj, base_kernel):
     git("checkout", "-q", "--detach", f"origin/{branch}")
     git("submodule", "update", "-q", "--init", "kernel", "bootloader")
+    # What the branch before left that this one does not track, and does
+    # not ignore: on 2026-12-01 devices-audio's hda/ (its build's target/,
+    # ignored by hda/.gitignore on that branch only) stayed in the tree,
+    # and merge-item.py found desktop-rest's tree "not clean" after its
+    # test had passed. Ignored files - build/, the crates' target/ - stay:
+    # they are the build this test reuses. No -ff: a nested repository is
+    # not removed.
+    for cwd in (TREE, KERNEL, os.path.join(TREE, "bootloader")):
+        if os.path.isdir(cwd):
+            run("git", "clean", "-fdq", cwd=cwd, check=False)
     # main as it is: its own pointer, nothing merged - but TheBootloader
     # built from nothing all the same, if its commit is another (below).
     kernel_branch = git("ls-remote", "origin", f"refs/heads/{branch}", cwd=KERNEL) if branch != "main" else ""
@@ -346,7 +420,7 @@ def prepare(branch, base_taaj, base_kernel):
     return kernel or git("ls-tree", "HEAD", "kernel").split()[2]
 
 
-TOTALS = {"tests": 0, "testing": 0, "cpu": 0.0, "waiting": 0, "passed": 0, "failed": 0, "fixes": 0}
+TOTALS = {"tests": 0, "testing": 0, "cpu": 0.0, "waiting": 0, "passed": 0, "failed": 0, "fixes": 0, "checking": 0}
 
 
 def test(log, again=False):
@@ -404,6 +478,48 @@ def test_retrying(log):
         note = " (failed on the retry too)"
         failed = again or failed
     return status, seconds + more, failed, cpu + more_cpu, note
+
+
+def ready_check(log):
+    """tools/ready-check.py --full, before make test64, under the test64
+    lock (unsafe-check builds): the problems a full test would find only
+    at its end, or merge-item.py after it - each cost a 25-minute run on
+    2026-12-01 (entry 283). Returns "" when ready, else the problems. A
+    tree without the script (a branch from before it, not merged with
+    main) is not checked. A stand-in test leaves out --full's minutes."""
+    script = os.path.join(TREE, "tools/ready-check.py")
+    if not os.path.exists(script):
+        return ""
+    full = "" if STAND_IN else " --full"
+    start = time.time()
+    done = subprocess.run(["sh", "-c", f"flock /tmp/taaj-test64.lock python3 tools/ready-check.py{full}"],
+                          cwd=TREE, capture_output=True, text=True)
+    with open(log, "w") as out:
+        out.write(done.stdout + done.stderr)
+    TOTALS["checking"] += int(time.time() - start)
+    if done.returncode == 0:
+        return ""
+    found = [l.removeprefix("ready-check: ") for l in done.stdout.splitlines() if l.startswith("ready-check: ")]
+    return "; ".join(found)[:400] or "ready-check failed (see its log)"
+
+
+def changed_by_build():
+    """Tracked files the test changed (TheTaaJ's and TheKernel's): a
+    Cargo.lock a build had to write, say. merge-item.py merges nothing
+    from a tree not clean - found here, the branch waits for its fix,
+    rather than being passed over at its merge (devices-audio, 2026-12-01).
+    TheBootloader's revision.h, which every build bumps, is not counted."""
+    changed = []
+    for cwd, prefix in ((TREE, ""), (KERNEL, "kernel/")):
+        # Not git(): it strips the output, and the first line's leading
+        # space with it - " M bootloader" became "ootloader", and a passed
+        # branch was held back for TheBootloader's revision.h (this
+        # entry's bug 9).
+        for line in run("git", "status", "--porcelain", "--untracked-files=no", cwd=cwd).stdout.splitlines():
+            path = line[3:]
+            if path not in ("bootloader", "kernel"):
+                changed.append(prefix + path)
+    return changed
 
 
 def minutes(seconds):
@@ -464,7 +580,17 @@ def night_queue(logs, report, lines):
     base would have to be run again after the fix anyway."""
     tested = {}  # branch -> (TheTaaJ commit, TheKernel commit), if it passed
     starting = FROM is None
-    for branch, after in queue():
+    done = set()
+    while True:
+        # The queue read again before each branch: one added while the
+        # night runs is tested in it. On 2026-12-01 it was read once, and
+        # two branches fixed during the run needed runs of their own,
+        # each started by hand when the one before ended (entry 283).
+        waiting = [(b, a) for b, a in queue() if b not in done]
+        if not waiting:
+            break
+        branch, after = waiting[0]
+        done.add(branch)
         if not starting:
             if branch != FROM:
                 # Passed over (--from); on main already - merge-item.py's
@@ -499,8 +625,17 @@ def night_queue(logs, report, lines):
             try:
                 main_tested = git("rev-parse", "origin/main")
                 kernel = prepare(branch, base_taaj, base_kernel)
-                status, seconds, failed, cpu, retried = test_retrying(log)
-                why = "; ".join(failed[:5]) or "see the log"
+                ready_log = log.removesuffix(".log") + "-ready.log"
+                not_ready = ready_check(ready_log) if branch != "main" else ""
+                if not_ready:
+                    # Found in a minute or two: no make test64 for it.
+                    status, seconds, why, log, cpu, retried = "not ready", 0, not_ready, ready_log, 0.0, ""
+                else:
+                    status, seconds, failed, cpu, retried = test_retrying(log)
+                    why = "; ".join(failed[:5]) or "see the log"
+                    changed = changed_by_build() if status == 0 else []
+                    if changed:
+                        status, why = "changed files", f"the build changed tracked files - commit them: {', '.join(changed[:5])}"
             except RuntimeError as error:
                 status, seconds, why, log, cpu, retried = "does not merge", 0, str(error), None, 0.0, ""
             took = f"{minutes(seconds)} (CPU {minutes(int(cpu))})" if seconds else ""
@@ -523,8 +658,26 @@ def night_queue(logs, report, lines):
                         tested[branch] = ("origin/main", "origin/main")
                     else:
                         tested.pop(branch, None)
+                        # Refused at its merge, a branch of ours waits for
+                        # its fix as a failed test does: on 2026-12-01 two
+                        # that had passed were passed over, and needed a run
+                        # of their own later (entry 283). The heads read
+                        # again: the runner's own push above moved them.
+                        if not theirs(branch):
+                            before, waited = heads_of(branch), time.time()
+                            if wait_for_fix(branch, before):
+                                git("fetch", "-q", "origin")
+                                git("fetch", "-q", "origin", cwd=KERNEL)
+                                fixed_by = fixes(before, heads_of(branch))
+                                TOTALS["waiting"] += int(time.time() - waited)
+                                TOTALS["fixes"] += 1
+                                lines.append(f"| {branch} | | fixed in {minutes(int(time.time() - waited))} by: {'; '.join(fixed_by) or 'a new commit'} | | | |")
+                                write(report, lines)
+                                continue
+                            TOTALS["waiting"] += int(time.time() - waited)
                 break
-            result = "**does not merge**" if status == "does not merge" else f"**FAILED** ({status})"
+            result = {"does not merge": "**does not merge**", "not ready": "**not ready** (ready-check)",
+                      "changed files": "**passed, but the tree changed**"}.get(status, f"**FAILED** ({status})")
             lines.append(f"| {branch} | {said}{again} | {result}{retried} | {took} | {why} | {f'`{log}`' if log else ''} |")
             write(report, lines)
             waited = time.time()
@@ -752,7 +905,7 @@ def main():
     lines += ["", "## For the morning", "",
               f"- Wall time {minutes(wall)}: testing {minutes(TOTALS['testing'])} ({TOTALS['tests']} runs: "
               f"{TOTALS['passed']} passed, {TOTALS['failed']} failed), waiting for fixes {minutes(TOTALS['waiting'])} "
-              f"({TOTALS['fixes']} fixes), the rest fetching and merging.",
+              f"({TOTALS['fixes']} fixes), ready-checks {minutes(TOTALS['checking'])}, the rest fetching and merging.",
               f"- CPU {minutes(int(TOTALS['cpu']))} in all"
               + (f", {TOTALS['cpu'] / max(TOTALS['testing'], 1):.1f} CPUs busy on average while testing." if TOTALS['cpu'] else "."),
               "- Each log's lines are stamped with the time since its test started: a part's block ends when the part did - "

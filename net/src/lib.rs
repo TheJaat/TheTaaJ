@@ -25,6 +25,9 @@
 extern crate alloc;
 
 pub mod checksum;
+pub mod dhcp;
+pub mod dns;
+pub mod ntp;
 pub mod http;
 pub mod stack;
 pub mod tcp;

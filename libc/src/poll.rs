@@ -11,9 +11,10 @@
 //!  standard output and error, a file   always ready, both ways: a file's
 //!                                      read and write go to the file
 //!                                      service and come back
-//!  a socket                            always ready (a read may still
-//!                                      wait: what the network service
-//!                                      holds is not known here)
+//!  a socket (K49)                      POLLIN: bytes held or come, the
+//!                                      end, a connection to accept, a
+//!                                      datagram; POLLOUT: room on its
+//!                                      channel (K64) - sockets.rs `ready`
 //! ```
 //!
 //! The kernel knows none of this: it knows channels. So poll asks each
@@ -52,7 +53,9 @@ pub struct PollFd {
 /// so look again soon.
 struct Now {
     revents: c_short,
-    wait_on: Option<taaj::Handle>,
+    /// A channel, and what of it to wait for (abi::wait: READY, or
+    /// WRITABLE for a socket waiting for room).
+    wait_on: Option<[taaj::Handle; 2]>,
     unknown: bool,
 }
 
@@ -66,13 +69,13 @@ fn now(fd: c_int) -> Now {
     match open_at(fd) {
         None => Now { revents: POLLNVAL, wait_on: None, unknown: false },
         Some(Open::Input) => match input_ready() {
-            Some((state, handle)) => Now { revents: readable(state), wait_on: handle, unknown: false },
+            Some((state, handle)) => Now { revents: readable(state), wait_on: handle.map(|h| [h, abi::wait::READY]), unknown: false },
             None => Now { revents: 0, wait_on: None, unknown: true },
         },
         Some(Open::PipeRead(end)) => match end.ready() {
-            Some(state) => Now { revents: readable(state), wait_on: Some(end.channel.0), unknown: false },
+            Some(state) => Now { revents: readable(state), wait_on: Some([end.channel.0, abi::wait::READY]), unknown: false },
             // Being read: its channel still says when something comes.
-            None => Now { revents: 0, wait_on: Some(end.channel.0), unknown: true },
+            None => Now { revents: 0, wait_on: Some([end.channel.0, abi::wait::READY]), unknown: true },
         },
         Some(Open::PipeWrite(end)) => {
             // Nothing is sent back on a pipe: a write end that is
@@ -81,14 +84,24 @@ fn now(fd: c_int) -> Now {
             Now { revents: if closed { POLLERR } else { WRITE }, wait_on: None, unknown: false }
         }
         Some(Open::Output | Open::Error) => Now { revents: WRITE, wait_on: None, unknown: false },
-        Some(Open::File(_) | Open::Socket(_)) => Now { revents: READ | WRITE, wait_on: None, unknown: false },
+        Some(Open::File(_)) => Now { revents: READ | WRITE, wait_on: None, unknown: false },
+        // K49: what the socket says. Another thread in it (accept, a
+        // read): looked at again soon.
+        Some(Open::Socket(socket)) => match socket.try_lock() {
+            Some(mut socket) => {
+                let ready = socket.ready();
+                let revents = (if ready.readable { READ } else { 0 }) | (if ready.writable { WRITE } else { 0 }) | (if ready.hung_up { POLLHUP } else { 0 });
+                Now { revents, wait_on: ready.wait_on, unknown: false }
+            }
+            None => Now { revents: 0, wait_on: None, unknown: true },
+        },
     }
 }
 
 /// Fills each revents; how many are non-zero. The channels worth waiting
 /// on go to `wait_on` (at most WAIT_HANDLES_MAX), and whether any
 /// descriptor could not be looked at.
-fn scan(fds: &mut [PollFd], wait_on: &mut alloc::vec::Vec<taaj::Handle>) -> (c_int, bool) {
+fn scan(fds: &mut [PollFd], wait_on: &mut alloc::vec::Vec<[taaj::Handle; 2]>) -> (c_int, bool) {
     let mut ready = 0;
     let mut unknown = false;
     wait_on.clear();
@@ -158,7 +171,7 @@ fn wait(fds: &mut [PollFd], end: Option<u64>) -> c_int {
             let ticks = until.map_or(5 * 60 * abi::TICKS_PER_SECOND, |until| until.saturating_sub(now).max(1));
             if taaj::sleep_unless_signalled(ticks) { Ok(None) } else { Err(taaj::Error::Interrupted) }
         } else {
-            taaj::object_wait_or_signal(&wait_on, until)
+            taaj::object_wait_for_or_signal(&wait_on, until)
         };
         match waited {
             Ok(_) => {}

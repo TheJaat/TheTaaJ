@@ -93,6 +93,10 @@ pub mod reg {
     pub const MTA_WORDS: usize = 128;
     /// The card's own address: the low four bytes, then the high two
     /// and "address valid" (bit 31).
+    /// Receive checksums (K58): the card checks IP and TCP/UDP sums.
+    pub const RXCSUM: usize = 0x5000;
+    pub const RXCSUM_IPOFLD: u32 = 1 << 8;
+    pub const RXCSUM_TUOFLD: u32 = 1 << 9;
     pub const RAL0: usize = 0x5400;
     pub const RAH0: usize = 0x5404;
     pub const RAH_VALID: u32 = 1 << 31;
@@ -162,12 +166,56 @@ pub mod desc {
     pub const CMD_EOP: u8 = 1 << 0;
     pub const CMD_IFCS: u8 = 1 << 1;
     pub const CMD_RS: u8 = 1 << 3;
+
+    /// Receive status (K58): the card did not check (ignore what
+    /// follows), checked the TCP or UDP sum, checked the IP sum...
+    pub const RX_IXSM: u8 = 1 << 2;
+    pub const RX_TCPCS: u8 = 1 << 5;
+    pub const RX_IPCS: u8 = 1 << 6;
+    /// ...and the errors it found: a wrong TCP or UDP sum, a wrong IP sum.
+    pub const RX_TCPE: u8 = 1 << 5;
+    pub const RX_IPE: u8 = 1 << 6;
+
+    /// Transmit, the extended kinds (K58): a context descriptor says
+    /// what the card is to do with the frames after it; a data
+    /// descriptor carries a frame's bytes, and says to do it.
+    /// Command bits both kinds share: extended, and (data) segment.
+    pub const CMD_DEXT: u8 = 1 << 5;
+    pub const CMD_TSE: u8 = 1 << 2;
+    /// The kind, in byte 10's upper half: 0 context, 1 data.
+    pub const DTYP_DATA: u8 = 1 << 4;
+    /// A data descriptor's options (byte 13): insert the IP sum, insert
+    /// the TCP or UDP sum.
+    pub const POPTS_IXSM: u8 = 1 << 0;
+    pub const POPTS_TXSM: u8 = 1 << 1;
+    /// A context's command (byte 11): TCP (else UDP), IPv4.
+    pub const TUCMD_TCP: u8 = 1 << 0;
+    pub const TUCMD_IP: u8 = 1 << 1;
 }
 
 /// The rings' sizes. A ring's length in bytes must be a multiple of 128:
 /// eight descriptors.
 pub const RX_DESCRIPTORS: usize = 32;
 pub const TX_DESCRIPTORS: usize = 16;
+
+/// What the card is to do with a frame besides send it (K58): finish
+/// its TCP or UDP checksum - `checksum_start` bytes into the frame, the
+/// sum `checksum_offset` from there, its pseudo-header's sum already in
+/// place - and, if `segment` is not 0, cut the TCP segment into frames
+/// of that much data each (TSO).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offload {
+    pub checksum_start: usize,
+    pub checksum_offset: usize,
+    pub segment: usize,
+}
+
+/// The longest frame the card is given to cut up: 16 KiB of TCP data
+/// and the headers before it (abi::nic::SEGMENTED_MAX).
+pub const SEGMENTED_MAX: usize = 16 * 1024 + 1514 - 1460;
+/// The most descriptors one frame takes: a context, and its bytes in
+/// buffers of BUFFER.
+pub const MOST_PER_FRAME: usize = 1 + SEGMENTED_MAX.div_ceil(BUFFER);
 /// One buffer per descriptor, of 2048 bytes: a whole frame (1518 at
 /// most, without the CRC the card strips) fits one.
 pub const BUFFER: usize = 2048;
@@ -271,6 +319,9 @@ pub struct Card<B: Bus> {
     /// has not finished with.
     tx_tail: usize,
     tx_clean: usize,
+    /// Frames may be given to cut up (K58): room for the longest is
+    /// kept before the ring is called full.
+    segmenting: bool,
     pub address: [u8; 6],
 }
 
@@ -289,7 +340,7 @@ impl<B: Bus> Card<B> {
         if dma.size < layout::NEEDED || !dma.physical.is_multiple_of(layout::PAGE as u64) {
             return Err("too little DMA memory, or not page-aligned");
         }
-        let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, address: [0; 6] };
+        let mut card = Card { bus, dma, rx_next: 0, rx_discarding: false, tx_tail: 0, tx_clean: 0, segmenting: false, address: [0; 6] };
         let bus = &mut card.bus;
 
         let control = bus.read(reg::CTRL);
@@ -339,6 +390,8 @@ impl<B: Bus> Card<B> {
         bus.write(reg::RDH, 0);
         // All but one: the one before head stays the driver's.
         bus.write(reg::RDT, (RX_DESCRIPTORS - 1) as u32);
+        // The card checks the sums of what arrives (K58).
+        bus.write(reg::RXCSUM, reg::RXCSUM_IPOFLD | reg::RXCSUM_TUOFLD);
         bus.write(reg::RCTL, reg::RCTL_EN | reg::RCTL_BAM | reg::RCTL_SECRC);
 
         let tx = card.dma.physical(layout::TX_RING);
@@ -369,12 +422,14 @@ impl<B: Bus> Card<B> {
 
     /// Every frame the card has received since the last look, in order,
     /// to `pass`: the frame, or None for one that arrived damaged (the
-    /// card found an error in it) or did not fit a buffer. Each buffer
+    /// card found an error in it, other than a wrong checksum) or did not
+    /// fit a buffer; and whether the card checked its IP and TCP or UDP
+    /// sums and found them right (K58). Each buffer
     /// is given back to the card after `pass` has seen it. Returns how
     /// many descriptors were taken: at most a ring's worth, so that a
     /// card that keeps filling them (or one that misbehaves) cannot keep
     /// the driver here for ever - the rest are taken on the next call.
-    pub fn receive(&mut self, mut pass: impl FnMut(Option<&[u8]>)) -> usize {
+    pub fn receive(&mut self, mut pass: impl FnMut(Option<&[u8]>, bool)) -> usize {
         let mut taken = 0;
         while taken < RX_DESCRIPTORS {
             let at = layout::RX_RING + self.rx_next * desc::SIZE;
@@ -388,12 +443,21 @@ impl<B: Bus> Card<B> {
             let length = usize::from(self.dma.read16(at + desc::LENGTH)).min(BUFFER);
             let errors = self.dma.read8(at + desc::RX_ERRORS);
             let whole = status & desc::EOP != 0;
+            // Checked: the card looked at both sums (it did not say to
+            // ignore it), and found no error in either. A sum it found
+            // wrong is not a reason to drop the frame: it goes on
+            // unchecked, and is checked again in software - QEMU's
+            // 82574L calls some right ones wrong (K58: losing them took
+            // TCP in from 26 MB/s to 4).
+            let sums_wrong = errors & (desc::RX_TCPE | desc::RX_IPE) != 0;
+            let checked = !sums_wrong && status & desc::RX_IXSM == 0 && status & (desc::RX_TCPCS | desc::RX_IPCS) == desc::RX_TCPCS | desc::RX_IPCS;
+            let errors = errors & !(desc::RX_TCPE | desc::RX_IPE);
             if whole && !self.rx_discarding && errors == 0 {
-                pass(Some(self.dma.slice(layout::RX_BUFFERS + self.rx_next * BUFFER, length)));
+                pass(Some(self.dma.slice(layout::RX_BUFFERS + self.rx_next * BUFFER, length)), checked);
             } else if whole {
                 // The last piece of a frame too big for a buffer, or a
                 // damaged one: one frame lost.
-                pass(None);
+                pass(None, false);
             }
             // Not the end of a frame: its other pieces follow.
             self.rx_discarding = !whole;
@@ -419,11 +483,23 @@ impl<B: Bus> Card<B> {
         }
     }
 
-    /// True if every transmit descriptor is the card's: no more can be
-    /// sent until it finishes one.
+    /// True if the card has no room for another frame: every transmit
+    /// descriptor is its own - or, with segments to cut up (K58), fewer
+    /// are free than the longest frame takes.
     pub fn transmit_full(&mut self) -> bool {
+        self.free() < if self.segmenting { MOST_PER_FRAME } else { 1 }
+    }
+
+    /// Transmit descriptors the driver may fill (one is always left
+    /// empty: a full ring would look like an empty one).
+    fn free(&mut self) -> usize {
         self.take_sent();
-        (self.tx_tail + 1) % TX_DESCRIPTORS == self.tx_clean
+        (self.tx_clean + TX_DESCRIPTORS - self.tx_tail - 1) % TX_DESCRIPTORS
+    }
+
+    /// From now on, frames may be given to cut up (K58).
+    pub fn allow_segments(&mut self) {
+        self.segmenting = true;
     }
 
     /// Puts `frame` (without its CRC: the card adds it) on the wire.
@@ -449,6 +525,110 @@ impl<B: Bus> Card<B> {
         // told.
         fence(Ordering::SeqCst);
         self.tx_tail = (n + 1) % TX_DESCRIPTORS;
+        self.bus.write(reg::TDT, self.tx_tail as u32);
+        true
+    }
+
+    /// As `send`, with the checksum the card is to finish and perhaps a
+    /// segment to cut up (K58): a context descriptor saying so, then the
+    /// frame's bytes in as many data descriptors as it takes (BUFFER
+    /// each). A segment is IPv4 and TCP; the card writes each frame's
+    /// IP sum then, and the stack leaves the TCP length out of the
+    /// pseudo-header's sum. False if the frame is too big, or the card
+    /// has no room.
+    pub fn send_offloaded(&mut self, frame: &[u8], offload: Offload) -> bool {
+        let segmenting = offload.segment != 0;
+        // A frame shorter than the wire allows: its sum finished here,
+        // and sent padded, as any other. Padded before the card's sum,
+        // QEMU's 82574L takes the padding for TCP data (a SYN of 58
+        // bytes came out 2 off); not padded, QEMU's 82540EM sends it
+        // short - neither pads it for the driver (K58).
+        if !segmenting && frame.len() < WIRE_MIN {
+            let start = offload.checksum_start;
+            let at = start + offload.checksum_offset;
+            if at + 2 > frame.len() {
+                return false;
+            }
+            let mut short = [0u8; WIRE_MIN];
+            let short = &mut short[..frame.len()];
+            short.copy_from_slice(frame);
+            let mut sum = 0u32;
+            for pair in short[start..].chunks(2) {
+                sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+            }
+            while sum > 0xFFFF {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            let sum = match !(sum as u16) {
+                0 if offload.checksum_offset != 16 => 0xFFFF,
+                sum => sum,
+            };
+            short[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+            return self.send(short);
+        }
+        let length = frame.len();
+        let buffers = length.div_ceil(BUFFER);
+        let start = offload.checksum_start;
+        let tcp = offload.checksum_offset == 16;
+        if frame.len() > if segmenting { SEGMENTED_MAX } else { BUFFER }
+            || (segmenting && !self.segmenting)
+            || start < 34
+            || start + offload.checksum_offset + 2 > frame.len()
+            || 1 + buffers > MOST_PER_FRAME
+            || self.free() < 1 + buffers
+        {
+            return false;
+        }
+        // The context: IP's sum from 14 to its end (the frame's start is
+        // the Ethernet header), TCP's or UDP's from `start` to the end.
+        let headers = if segmenting { start + usize::from(frame[start + 12] >> 4) * 4 } else { 0 };
+        let payload = if segmenting { frame.len() - headers } else { 0 };
+        let mut context = [0u8; 16];
+        context[0] = 14;
+        context[1] = 14 + 10;
+        context[2..4].copy_from_slice(&((start - 1) as u16).to_le_bytes());
+        context[4] = start as u8;
+        context[5] = (start + offload.checksum_offset) as u8;
+        // TUCSE 0: to the end of the frame.
+        context[8..10].copy_from_slice(&(payload as u16).to_le_bytes());
+        context[10] = ((payload >> 16) & 0xF) as u8;
+        context[11] = desc::CMD_DEXT | desc::CMD_RS | desc::TUCMD_IP | if tcp { desc::TUCMD_TCP } else { 0 } | if segmenting { desc::CMD_TSE } else { 0 };
+        context[13] = headers as u8;
+        context[14..16].copy_from_slice(&(offload.segment as u16).to_le_bytes());
+        let mut n = self.tx_tail;
+        self.dma.write_bytes(layout::TX_RING + n * desc::SIZE, &context);
+        n = (n + 1) % TX_DESCRIPTORS;
+        // The data, BUFFER at a time, each piece in its descriptor's own
+        // buffer; the last says it is the end.
+        for piece in 0..buffers {
+            let buffer = layout::TX_BUFFERS + n * BUFFER;
+            let from = piece * BUFFER;
+            let size = BUFFER.min(length - from);
+            let real = frame.len().saturating_sub(from).min(size);
+            self.dma.write_bytes(buffer, &frame[from..from + real]);
+            for at in real..size {
+                self.dma.write8(buffer + at, 0);
+            }
+            // A segment's IP sum is the card's, for each frame, over the
+            // header as it finds it: the field must be zero (as Linux
+            // leaves it). The stack's sum for the whole segment, left
+            // in, made every frame's wrong on QEMU's 82540EM.
+            if segmenting && piece == 0 {
+                self.dma.write8(buffer + 24, 0);
+                self.dma.write8(buffer + 25, 0);
+            }
+            let at = layout::TX_RING + n * desc::SIZE;
+            let physical = self.dma.physical(buffer);
+            self.dma.write_bytes(at, &physical.to_le_bytes());
+            self.dma.write_bytes(at + desc::LENGTH, &(size as u16).to_le_bytes());
+            let last = piece + 1 == buffers;
+            let command = desc::CMD_DEXT | desc::CMD_IFCS | desc::CMD_RS | if last { desc::CMD_EOP } else { 0 } | if segmenting { desc::CMD_TSE } else { 0 };
+            let options = desc::POPTS_TXSM | if segmenting { desc::POPTS_IXSM } else { 0 };
+            self.dma.write_bytes(at + 10, &[desc::DTYP_DATA, command, 0, options, 0, 0]);
+            n = (n + 1) % TX_DESCRIPTORS;
+        }
+        fence(Ordering::SeqCst);
+        self.tx_tail = n;
         self.bus.write(reg::TDT, self.tx_tail as u32);
         true
     }

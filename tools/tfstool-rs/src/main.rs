@@ -6,6 +6,7 @@
 //!
 //!   tfstool mkfs  <image> [blocks]
 //!   tfstool dump  <image>
+//!   tfstool fsck  <image> [--repair] [--upgrade]   check every block; exit 0 clean, 1 problems, 2 not checkable
 //!   tfstool ls    <image> [dir]
 //!   tfstool mkdir <image> <dir>               in a directory that exists
 //!   tfstool put   <image> <name> <file>       create or replace, one commit
@@ -26,12 +27,13 @@ use std::process::ExitCode;
 
 use tfstool::device::FileDevice;
 use tfstool::dump::dump;
-use tfstool::format::{BLOCK_SIZE, TYPE_DIR};
+use tfstool::format::{BLOCK_SIZE, TYPE_DIR, TYPE_SYMLINK};
 use tfstool::volume::{self, Volume};
 
 const USAGE: &str = "\
 usage: tfstool mkfs  <image> [blocks]
        tfstool dump  <image>
+       tfstool fsck  <image> [--repair] [--upgrade]
        tfstool ls    <image> [dir]
        tfstool mkdir <image> <dir>
        tfstool put   <image> <name> <file>
@@ -82,6 +84,10 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             } else {
                 ExitCode::FAILURE
             })
+        }
+
+        ["fsck", image, flags @ ..] if flags.iter().all(|f| matches!(*f, "--repair" | "--upgrade")) => {
+            fsck(image, flags.contains(&"--repair"), flags.contains(&"--upgrade"))
         }
 
         ["ls", image] => ls(image, ""),
@@ -146,7 +152,7 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
 
         ["write", image, name, offset, source] => {
             let offset = offset
-                .parse::<u32>()
+                .parse::<u64>()
                 .map_err(|_| format!("write: '{offset}' is not an offset"))?;
             let data = fs::read(source).map_err(|e| format!("cannot read {source}: {e}"))?;
             let written = open(image)?
@@ -160,6 +166,20 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
     }
 }
 
+/// `tfstool fsck`: see tfstool::fsck. Read-only unless repairing or
+/// upgrading; a volume in a partition is found as the other commands
+/// find it.
+fn fsck(image: &str, repair: bool, upgrade: bool) -> Result<ExitCode, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(repair || upgrade)
+        .open(image)
+        .map_err(|e| format!("cannot open {image}: {e}"))?;
+    let (device, _) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+    let (_, status) = tfstool::fsck::fsck(device, repair, upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
+    Ok(ExitCode::from(status))
+}
+
 /// What is in one directory. Without directories in it, the output is
 /// what it always was - and what the C tool prints.
 fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
@@ -170,6 +190,11 @@ fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
         if entry.kind == TYPE_DIR {
             println!("  {:<24} {:>8}", format!("{}/", entry.name), "dir");
             directories += 1;
+        } else if entry.kind == TYPE_SYMLINK {
+            // A symbolic link (version 8): what it names.
+            let path = if directory.is_empty() { entry.name.clone() } else { format!("{directory}/{}", entry.name) };
+            let target = v.read_link(&path).map_err(|e| format!("ls: {path}: {e}"))?;
+            println!("  {:<24} {:>8} -> {}", entry.name, "link", String::from_utf8_lossy(&target));
         } else {
             println!("  {:<24} {:>8}", entry.name, entry.size);
         }

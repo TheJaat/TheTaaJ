@@ -51,6 +51,29 @@ use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
 use crate::{Error, Handle};
 
+/// Most symbolic links one path is followed through (J77): past it,
+/// Link is the answer - ELOOP.
+pub const LINKS_MAX: usize = 8;
+
+/// Everything STAT says of a file, a directory or a symbolic link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metadata {
+    pub kind: Kind,
+    pub size: u64,
+    pub stamp: u64,
+    /// When its contents last changed, nanoseconds since 1970; 0 if not
+    /// known.
+    pub modified: u64,
+    pub meta: protocol::FileMeta,
+}
+
+impl Metadata {
+    fn of(payload: &[u8]) -> Result<Metadata, FileError> {
+        let (kind, size) = protocol::stat(payload).ok_or(FileError::Refused(Status::BadRequest))?;
+        Ok(Metadata { kind, size, stamp: protocol::stamp(payload), modified: protocol::time(payload), meta: protocol::meta(payload) })
+    }
+}
+
 /// Why a file operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileError {
@@ -197,9 +220,57 @@ impl Files {
     /// after the reply channel: the reply's payload length (in `reply`
     /// after the status byte). The handles are the service's once sent;
     /// if sending fails they are closed here.
+    ///
+    /// A path through a symbolic link (J77) is followed here: the
+    /// service answers Link, and the request goes again to where the
+    /// link points - through this program's own mounts, which the
+    /// service does not know. At most LINKS_MAX of them, then Link is
+    /// the answer (ELOOP). With `more` handles - gone with the first
+    /// request - Link is the answer at once, for the caller to go on.
     fn call(&self, op: u8, name: &str, number: u64, more: &[Handle], reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
-        let (channel, name, _) = self.route(name);
-        exchange(channel, self.patience, Request::new(op, &name, number), more, reply)
+        let mut name = String::from(name);
+        for _ in 0..=LINKS_MAX {
+            let (channel, sent, _) = self.route(&name);
+            match exchange(channel, self.patience, Request::new(op, &sent, number), more, reply) {
+                Err(FileError::Refused(Status::Link)) if more.is_empty() => name = self.linked(&name, &sent, &reply[1..])?,
+                answered => return answered,
+            }
+        }
+        Err(FileError::Refused(Status::Link))
+    }
+
+    /// Where a Link answer to a request about `name` (sent as `sent`)
+    /// leads: the path up to the link, its last name replaced by the
+    /// link's target, the rest after it - a path from the root.
+    fn linked(&self, name: &str, sent: &str, payload: &[u8]) -> Result<String, FileError> {
+        let bad = || FileError::Refused(Status::BadRequest);
+        let whole = self.path(name);
+        let (consumed, target) = protocol::link(payload).ok_or_else(bad)?;
+        let target = core::str::from_utf8(target).map_err(|_| bad())?;
+        let end = whole.len().checked_sub(sent.len()).ok_or_else(bad)? + consumed;
+        if end > whole.len() || !whole.is_char_boundary(end) {
+            return Err(bad());
+        }
+        let (head, rest) = whole.split_at(end);
+        let parent = head.rsplit_once('/').map_or("", |(parent, _)| parent);
+        Ok(alloc::format!("/{}", path::resolve(parent, &alloc::format!("{target}{rest}"))))
+    }
+
+    /// `name` with every symbolic link on its way followed - the last
+    /// one too - as a path from the root; or as it was, if it goes
+    /// through none (or does not exist past where it does). For the
+    /// requests that send a handle, and cannot be sent twice.
+    pub fn follow(&self, name: &str) -> Result<String, FileError> {
+        let mut name = String::from(name);
+        for _ in 0..=LINKS_MAX {
+            let (channel, sent, _) = self.route(&name);
+            let mut reply = [0u8; MESSAGE_MAX];
+            match exchange(channel, self.patience, Request::new(protocol::STAT, &sent, protocol::STAT_FOLLOW), &[], &mut reply) {
+                Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
+                _ => return Ok(name),
+            }
+        }
+        Err(FileError::Refused(Status::Link))
     }
 
     /// Opens the file or directory `name` names: a channel of its own to
@@ -210,30 +281,37 @@ impl Files {
     /// directory's watch hears of the names in it; a file's, of itself.
     /// Dropping the `Watch` ends it.
     pub fn watch(&self, name: &str) -> Result<Watch, FileError> {
-        let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
-        let mut reply = [0u8; MESSAGE_MAX];
-        match self.call(protocol::WATCH, name, 0, &[theirs], &mut reply) {
-            Ok(_) => Ok(Watch { channel: ours }),
-            Err(error) => {
-                let _ = crate::close(ours);
-                Err(error)
-            }
-        }
+        self.with_channel(protocol::WATCH, name, 0).map(|(channel, _)| Watch { channel })
     }
 
     pub fn open(&self, name: &str, flags: u64) -> Result<File, FileError> {
-        let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
-        let mut reply = [0u8; MESSAGE_MAX];
-        match self.call(protocol::OPEN, name, flags, &[theirs], &mut reply) {
-            Ok(n) => {
-                let (kind, _) = protocol::stat(&reply[1..=n]).unwrap_or((Kind::File, 0));
-                Ok(File { channel: ours, kind, patience: self.patience })
-            }
-            Err(error) => {
-                let _ = crate::close(ours);
-                Err(error)
+        let (channel, reply) = self.with_channel(protocol::OPEN, name, flags)?;
+        let (kind, _) = protocol::stat(&reply).unwrap_or((Kind::File, 0));
+        Ok(File { channel, kind, patience: self.patience })
+    }
+
+    /// A request that sends one end of a new channel: our end, and the
+    /// answer's payload. Through a symbolic link it goes again, with a
+    /// new channel - the first went with the first request.
+    fn with_channel(&self, op: u8, name: &str, number: u64) -> Result<(Handle, Vec<u8>), FileError> {
+        let mut name = String::from(name);
+        for _ in 0..=LINKS_MAX {
+            let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
+            let mut reply = [0u8; MESSAGE_MAX];
+            let (channel, sent, _) = self.route(&name);
+            match exchange(channel, self.patience, Request::new(op, &sent, number), &[theirs], &mut reply) {
+                Ok(n) => return Ok((ours, reply[1..=n].to_vec())),
+                Err(FileError::Refused(Status::Link)) => {
+                    let _ = crate::close(ours);
+                    name = self.linked(&name, &sent, &reply[1..])?;
+                }
+                Err(error) => {
+                    let _ = crate::close(ours);
+                    return Err(error);
+                }
             }
         }
+        Err(FileError::Refused(Status::Link))
     }
 
     /// The name, kind and size of everything in `directory` ("" or "."
@@ -300,20 +378,13 @@ impl Files {
     /// A stream opened: our end of a new channel, whose other end the
     /// service keeps.
     fn stream(&self, op: u8, name: &str, number: u64) -> Result<Handle, FileError> {
-        let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
-        let mut reply = [0u8; MESSAGE_MAX];
-        match self.call(op, name, number, &[theirs], &mut reply) {
-            Ok(_) => Ok(ours),
-            Err(error) => {
-                let _ = crate::close(ours);
-                Err(error)
-            }
-        }
+        self.with_channel(op, name, number).map(|(channel, _)| channel)
     }
 
     /// The whole file, a piece at a time. Returns its size.
     pub fn read(&self, name: &str, mut each: impl FnMut(&[u8])) -> Result<u64, FileError> {
-        let (channel, name, _) = self.route(name);
+        let name = self.follow_if(name, protocol::READ)?;
+        let (channel, name, _) = self.route(&name);
         let mut reply = [0u8; MESSAGE_MAX];
         let mut offset = 0u64;
         loop {
@@ -334,7 +405,8 @@ impl Files {
     /// for each: a duplicate goes, and the service closes it. Returns
     /// how many bytes were read - the file's size, if it fits.
     pub fn read_into(&self, name: &str, memory: Handle) -> Result<u64, FileError> {
-        let (channel, name, _) = self.route(name);
+        let name = self.follow_if(name, protocol::READ)?;
+        let (channel, name, _) = self.route(&name);
         let size = crate::memory_size(memory).map_err(FileError::Unreachable)?;
         let mut offset = 0u64;
         loop {
@@ -381,15 +453,88 @@ impl Files {
     /// there and past its end, creating it if needed. Returns the
     /// file's size afterwards.
     pub fn write_from(&self, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
-        let (channel, name, _) = self.route(name);
+        let name = self.follow_if(name, protocol::STAT)?;
+        let (channel, name, _) = self.route(&name);
         write_at(channel, self.patience, &name, offset, data)
     }
 
-    /// What `path` names - a file or a directory - and its size.
+    /// `name`, or - if a request about it would meet a symbolic link -
+    /// where the links lead (`follow`): asked with `op` first, which
+    /// costs nothing for a path with none. For the requests that send a
+    /// handle with each piece, or several pieces on one route.
+    fn follow_if(&self, name: &str, op: u8) -> Result<String, FileError> {
+        let (channel, sent, _) = self.route(name);
+        let mut reply = [0u8; MESSAGE_MAX];
+        let number = if op == protocol::STAT { protocol::STAT_FOLLOW } else { 0 };
+        match exchange(channel, self.patience, Request::new(op, &sent, number), &[], &mut reply) {
+            Err(FileError::Refused(Status::Link)) => self.follow(name),
+            _ => Ok(String::from(name)),
+        }
+    }
+
+    /// What `path` names - a file or a directory - and its size; a
+    /// symbolic link followed, as `stat` does.
     pub fn stat(&self, path: &str) -> Result<(Kind, u64), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(protocol::STAT, path, protocol::STAT_FOLLOW, &[], &mut reply)?;
+        protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
+    /// As `stat`, but a symbolic link the path ends in is said as itself
+    /// (as `lstat`).
+    pub fn lstat(&self, path: &str) -> Result<(Kind, u64), FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
         let n = self.call(protocol::STAT, path, 0, &[], &mut reply)?;
         protocol::stat(&reply[1..=n]).ok_or(FileError::Refused(Status::BadRequest))
+    }
+
+    /// Everything STAT says (J76): kind, size, stamp, time, and the
+    /// owner, mode and other times. `follow`: a symbolic link the path
+    /// ends in followed (`stat`) or not (`lstat`).
+    pub fn metadata(&self, path: &str, follow: bool) -> Result<Metadata, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let number = if follow { protocol::STAT_FOLLOW } else { 0 };
+        let n = self.call(protocol::STAT, path, number, &[], &mut reply)?;
+        Metadata::of(&reply[1..=n])
+    }
+
+    /// Sets the mode (0o7777 at most): kept, not enforced (J76).
+    pub fn set_mode(&self, path: &str, mode: u32) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call(protocol::CHMOD, path, u64::from(mode), &[], &mut reply).map(|_| ())
+    }
+
+    pub fn set_owner(&self, path: &str, owner: u32, group: u32) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call(protocol::CHOWN, path, u64::from(owner) | u64::from(group) << 32, &[], &mut reply).map(|_| ())
+    }
+
+    /// Sets the time last read and the time last changed, in
+    /// nanoseconds since 1970; None leaves one as it is.
+    pub fn set_times(&self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), FileError> {
+        let mut data = [0u8; 16];
+        data[..8].copy_from_slice(&accessed.unwrap_or(protocol::TIME_LEAVE).to_le_bytes());
+        data[8..].copy_from_slice(&modified.unwrap_or(protocol::TIME_LEAVE).to_le_bytes());
+        let (channel, sent, _) = self.route(&self.follow_if(path, protocol::STAT)?);
+        let mut reply = [0u8; MESSAGE_MAX];
+        exchange(channel, self.patience, Request { op: protocol::UTIMES, name: &sent, number: 0, data: &data }, &[], &mut reply).map(|_| ())
+    }
+
+    /// Makes a symbolic link at `path` pointing to `target` (J77).
+    pub fn symlink(&self, target: &str, path: &str) -> Result<(), FileError> {
+        let (channel, sent, mount) = self.route(path);
+        if mount {
+            return Err(FileError::Refused(Status::Exists));
+        }
+        let mut reply = [0u8; MESSAGE_MAX];
+        exchange(channel, self.patience, Request { op: protocol::SYMLINK, name: &sent, number: 0, data: target.as_bytes() }, &[], &mut reply).map(|_| ())
+    }
+
+    /// What the symbolic link at `path` points to.
+    pub fn read_link(&self, path: &str) -> Result<String, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(protocol::READLINK, path, 0, &[], &mut reply)?;
+        Ok(String::from_utf8_lossy(&reply[1..=n]).into_owned())
     }
 
     /// As `stat`, and when it last changed: its change stamp, a number
@@ -424,6 +569,7 @@ impl Files {
         match self.stat(name)? {
             (Kind::File, size) => Ok(size),
             (Kind::Directory, _) => Err(FileError::Refused(Status::IsDirectory)),
+            (Kind::Symlink, _) => Err(FileError::Refused(Status::Link)),
         }
     }
 
@@ -690,6 +836,34 @@ impl File {
         let payload = &reply[1..=n];
         let (kind, size) = protocol::stat(payload).ok_or(FileError::Refused(Status::BadRequest))?;
         Ok((kind, size, protocol::stamp(payload), protocol::time(payload)))
+    }
+
+    /// Everything STAT says of it (J76).
+    pub fn metadata(&self) -> Result<Metadata, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(Request::new(protocol::STAT, "", 0), &mut reply)?;
+        Metadata::of(&reply[1..=n])
+    }
+
+    /// Sets its mode (J76).
+    pub fn set_mode(&self, mode: u32) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call(Request::new(protocol::CHMOD, "", u64::from(mode)), &mut reply).map(|_| ())
+    }
+
+    /// Sets its owner and group (J76).
+    pub fn set_owner(&self, owner: u32, group: u32) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call(Request::new(protocol::CHOWN, "", u64::from(owner) | u64::from(group) << 32), &mut reply).map(|_| ())
+    }
+
+    /// Sets its times (J76); None leaves one as it is.
+    pub fn set_times(&self, accessed: Option<u64>, modified: Option<u64>) -> Result<(), FileError> {
+        let mut data = [0u8; 16];
+        data[..8].copy_from_slice(&accessed.unwrap_or(protocol::TIME_LEAVE).to_le_bytes());
+        data[8..].copy_from_slice(&modified.unwrap_or(protocol::TIME_LEAVE).to_le_bytes());
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call(Request { op: protocol::UTIMES, name: "", number: 0, data: &data }, &mut reply).map(|_| ())
     }
 
     /// Its size now.

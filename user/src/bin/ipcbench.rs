@@ -9,9 +9,14 @@
 //!   - the round trip of a small request (16 bytes) and its reply, to
 //!     another program (a switch of address space each way) and to
 //!     another thread of this one;
+//!   - the same round trip on one channel, as a send and a receive and
+//!     as one channel_call (K61);
 //!   - bulk data through messages of 1024 bytes, one way;
 //!   - bulk data through a shared memory object: written here, read
-//!     there, a short message each way per megabyte.
+//!     there, a short message each way per megabyte;
+//!   - several clients at once, each request 50 us of work, to a server
+//!     that serves them with one thread and then with four (K73: a pool
+//!     on a port).
 //!
 //! The other program is started through init with two channels as its
 //! input and output (taaj::start): requests come in on one, replies go
@@ -42,13 +47,27 @@ const BULK_END: u8 = b'E';
 const MEMORY: u8 = b'M';
 const GO: u8 = b'G';
 const QUIT: u8 = b'Q';
+/// A channel end comes with it: answer requests on it, on the same end,
+/// until it closes (K61).
+const CALLS: u8 = b'C';
+/// Client channel ends come with it, and a byte, the threads: serve them
+/// with a pool of that many (K73), until POOL_END.
+const POOL: u8 = b'P';
+const POOL_END: u8 = b'X';
+
+/// Clients at once, and each one's requests, for the pool.
+const CLIENTS: usize = 4;
+const POOL_CALLS: usize = 400;
+/// What a request costs the server, in ns: the work a service does.
+const WORK_NS: u64 = 50_000;
 
 /// The other end: answers requests on `requests`, replies on `replies`,
 /// until QUIT (or the channel closes).
 fn serve(requests: Handle, replies: Handle) {
     let mut message = [0u8; MESSAGE];
-    let mut handles = [0u64; 1];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     let mut bulk = 0u64;
+    let mut pool: Option<(taaj::pool::Pool, Handle, alloc::sync::Arc<core::sync::atomic::AtomicU64>)> = None;
     let mut shared: Option<*const u8> = None;
     loop {
         let Ok((length, count)) = taaj::receive(requests, &mut message, &mut handles) else { return };
@@ -74,10 +93,138 @@ fn serve(requests: Handle, replies: Handle) {
                 });
                 let _ = send(replies, &sum.to_le_bytes(), &[]);
             }
+            Some(CALLS) if count == 1 => serve_calls(handles[0]),
+            Some(POOL) if length == 2 && count > 0 => {
+                pool = serve_pool(&handles[..count], message[1] as usize);
+                let _ = send(replies, b"ok", &[]);
+            }
+            Some(POOL_END) => {
+                let overlaps = pool.take().map_or(u64::MAX, |(pool, port, overlaps)| {
+                    pool.stop();
+                    let _ = taaj::close(port);
+                    overlaps.load(core::sync::atomic::Ordering::Relaxed)
+                });
+                let _ = send(replies, &overlaps.to_le_bytes(), &[]);
+            }
             Some(QUIT) | None => return,
             _ => {}
         }
     }
+}
+
+/// Serves `clients` with a pool of `threads` on one port (K73): each
+/// request is WORK_NS of work, then answered with itself. Counts the
+/// times a client was found being served by two threads at once - which
+/// a port's keys must never allow.
+fn serve_pool(clients: &[Handle], threads: usize) -> Option<(taaj::pool::Pool, Handle, alloc::sync::Arc<core::sync::atomic::AtomicU64>)> {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let port = taaj::port_create().ok()?;
+    let channels: alloc::sync::Arc<Vec<Handle>> = alloc::sync::Arc::new(clients.to_vec());
+    let busy: alloc::sync::Arc<Vec<AtomicBool>> = alloc::sync::Arc::new(clients.iter().map(|_| AtomicBool::new(false)).collect());
+    let overlaps = alloc::sync::Arc::new(AtomicU64::new(0));
+    for (key, &channel) in clients.iter().enumerate() {
+        taaj::port_bind(port, channel, key as u64, abi::wait::READY).ok()?;
+    }
+    let counted = alloc::sync::Arc::clone(&overlaps);
+    let pool = taaj::pool::serve(threads, port, move |key| {
+        let index = key as usize;
+        let Some(&channel) = channels.get(index) else { return };
+        if busy[index].swap(true, Ordering::AcqRel) {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut message = [0u8; 16];
+        let received = taaj::receive(channel, &mut message, &mut []);
+        if let Ok((length, _)) = received {
+            let until = taaj::monotonic_ns() + WORK_NS;
+            while taaj::monotonic_ns() < until {
+                core::hint::spin_loop();
+            }
+            let _ = send(channel, &message[..length], &[]);
+        }
+        busy[index].store(false, Ordering::Release);
+        if received.is_ok() {
+            let _ = taaj::port_bind(port, channel, key, abi::wait::READY);
+        } else {
+            let _ = taaj::close(channel);
+        }
+    })
+    .ok()?;
+    Some((pool, port, overlaps))
+}
+
+/// CLIENTS threads of this program, each making POOL_CALLS calls on its
+/// own channel to the other program's pool of `threads`: requests a
+/// second, and whether every reply was its own request's.
+fn pooled(to_it: Handle, from_it: Handle, threads: u8) -> Option<(u64, bool)> {
+    let mut ours = Vec::new();
+    let mut theirs = Vec::new();
+    for _ in 0..CLIENTS {
+        let (mine, other) = taaj::channel_create().ok()?;
+        ours.push(mine);
+        theirs.push(other);
+    }
+    send(to_it, &[POOL, threads], &theirs).ok()?;
+    let mut reply = [0u8; 16];
+    taaj::receive(from_it, &mut reply, &mut []).ok()?;
+    let wrong = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let start = taaj::monotonic_ns();
+    let clients: Vec<_> = ours
+        .iter()
+        .map(|&channel| {
+            let wrong = alloc::sync::Arc::clone(&wrong);
+            taaj::thread::spawn(move || {
+                let mut request = [0u8; 16];
+                let mut reply = [0u8; 16];
+                for n in 0..POOL_CALLS as u64 {
+                    request[..8].copy_from_slice(&n.to_le_bytes());
+                    let answered = taaj::call(channel, &request, &[], &mut reply, &mut [], None);
+                    if answered != Ok((16, 0)) || reply[..8] != request[..8] {
+                        // A reply not to this request: the order broken.
+                        wrong.store(true, core::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            })
+        })
+        .collect::<Result<_, _>>()
+        .ok()?;
+    for client in clients {
+        client.join();
+    }
+    let ns = taaj::monotonic_ns() - start;
+    let all_answered = !wrong.load(core::sync::atomic::Ordering::Relaxed);
+    for channel in ours {
+        let _ = taaj::close(channel);
+    }
+    send(to_it, &[POOL_END], &[]).ok()?;
+    let overlaps = receive_u64(from_it)?;
+    let requests = (CLIENTS * POOL_CALLS) as u64;
+    Some((requests * 1_000_000_000 / ns.max(1), all_answered && overlaps == 0))
+}
+
+/// Answers each request on `channel` with itself, on the same end, until
+/// the channel closes.
+fn serve_calls(channel: Handle) {
+    let mut message = [0u8; 16];
+    while let Ok((length, _)) = taaj::receive(channel, &mut message, &mut []) {
+        let _ = send(channel, &message[..length], &[]);
+    }
+    let _ = taaj::close(channel);
+}
+
+/// Round trips of 16 bytes on one channel as channel_call's (K61); their
+/// times in ns.
+fn calls(channel: Handle) -> Option<Vec<u64>> {
+    let mut request = [0u8; 16];
+    request[0] = ROUND_TRIP;
+    let mut reply = [0u8; 16];
+    let mut times = Vec::with_capacity(ROUND_TRIPS);
+    for _ in 0..ROUND_TRIPS {
+        let start = taaj::monotonic_ns();
+        taaj::call(channel, &request, &[], &mut reply, &mut [], None).ok()?;
+        times.push(taaj::monotonic_ns() - start);
+    }
+    Some(times)
 }
 
 /// Sends, waiting while the queue is full: bulk data outruns its reader.
@@ -155,6 +302,26 @@ fn all() -> i64 {
     let (median, p99) = spread(&mut times);
     println!("ipcbench: round trip, two programs, 16 bytes: median {median} ns, 99% {p99} ns ({ROUND_TRIPS} times)");
 
+    // 1b. The same on one channel: a send and a receive, then one call
+    // (K61).
+    let Ok((mine, theirs)) = taaj::channel_create() else {
+        eprintln!("ipcbench: no channels");
+        return 1;
+    };
+    if send(to_it, &[CALLS], &[theirs]).is_err() {
+        eprintln!("ipcbench: the channel for calls could not be sent");
+        return 1;
+    }
+    match (round_trips(mine, mine), calls(mine)) {
+        (Some(mut two), Some(mut one)) => {
+            let (two_median, two_p99) = spread(&mut two);
+            let (median, p99) = spread(&mut one);
+            println!("ipcbench: round trip, two programs, one channel: send and receive median {two_median} ns, 99% {two_p99} ns; channel_call median {median} ns, 99% {p99} ns");
+        }
+        _ => println!("ipcbench: the round trips on one channel failed"),
+    }
+    let _ = taaj::close(mine);
+
     // 2. Round trips, to a thread of this program.
     let (Ok((to_thread, thread_requests)), Ok((thread_replies, from_thread))) = (taaj::channel_create(), taaj::channel_create()) else {
         eprintln!("ipcbench: no channels");
@@ -224,6 +391,17 @@ fn all() -> i64 {
         println!("ipcbench: shared memory, 1 MiB at a time: {} MB/s ({} MiB), every byte checked", megabytes_per_second(bytes, ns), bytes >> 20);
     } else {
         println!("ipcbench: shared memory: FAILED - the other end did not read what was written");
+    }
+
+    // 5. Several clients at once, to a server with one thread and then
+    // with four (K73).
+    match (pooled(to_it, from_it, 1), pooled(to_it, from_it, 4)) {
+        (Some((one, one_ok)), Some((four, four_ok))) => println!(
+            "ipcbench: {CLIENTS} clients, {} us of work a request: a server with 1 thread {one} requests/s, with 4 threads {four} requests/s; every reply its own request's, no client served by two threads at once: {}",
+            WORK_NS / 1000,
+            if one_ok && four_ok { "yes" } else { "NO" }
+        ),
+        _ => println!("ipcbench: the pool: FAILED"),
     }
 
     let _ = send(to_it, &[QUIT], &[]);

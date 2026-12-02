@@ -159,10 +159,35 @@ impl Nodes {
     pub fn serve(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> usize {
         let (status, length) = match self.answer(store, id, message, &mut reply[1..]) {
             Ok(length) => (Status::Ok, length),
-            Err(status) => (status, 0),
+            Err(status) => {
+                if let Some(length) = self.link_reply(store, id, status, message, reply) {
+                    return length;
+                }
+                (status, 0)
+            }
         };
         reply[0] = status as u8;
         1 + length
+    }
+
+    /// After a request failed with `status`: if its path goes through a
+    /// symbolic link (J77) - or ends in one, and the request acts on
+    /// what a link points to - the Link answer, into `reply`, and its
+    /// length. Where the link is, the answer says in the bytes of the
+    /// name the client sent, its parts joined by "/" as `names` gives
+    /// them: the client goes on from the target, through its own mounts.
+    fn link_reply(&self, store: &mut impl Store, id: NodeId, status: Status, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Option<usize> {
+        if !matches!(status, Status::NotFound | Status::NotDirectory | Status::Link) {
+            return None;
+        }
+        let request = Request::decode(message)?;
+        let (path, _) = self.resolve(id, request.name).ok()?;
+        let (consumed, target) = store.find_link(&path, protocol::follows_last(request.op, request.number))?;
+        let sent = names(request.name).collect::<Vec<_>>().join("/");
+        let before = path.len().checked_sub(sent.len())?;
+        let consumed = consumed.checked_sub(before).filter(|&consumed| consumed > 0)?;
+        reply[0] = Status::Link as u8;
+        Some(1 + protocol::link_encode(&mut reply[1..], consumed, &target))
     }
 
     fn answer(&mut self, store: &mut impl Store, id: NodeId, message: &[u8], out: &mut [u8]) -> Result<usize, Status> {
@@ -250,6 +275,9 @@ impl Nodes {
                 (1 + length, Some(node))
             }
             Err(status) => {
+                if let Some(length) = self.link_reply(store, id, status, message, reply) {
+                    return (length, None);
+                }
                 reply[0] = status as u8;
                 (1, None)
             }
@@ -274,6 +302,9 @@ impl Nodes {
         let exclusive = flags & (open::CREATE | open::EXCLUSIVE) == open::CREATE | open::EXCLUSIVE;
         let kind = match store.stat(&path) {
             Ok(_) if exclusive => return Err(Status::Exists),
+            // A symbolic link is followed by the client: the reply says
+            // where it points (`link_reply`).
+            Ok((Kind::Symlink, _)) => return Err(Status::Link),
             Ok((Kind::Directory, _)) if flags & open::DIRECTORY == 0 => return Err(Status::IsDirectory),
             Ok((Kind::Directory, _)) if flags & open::TRUNCATE != 0 => return Err(Status::IsDirectory),
             Ok((Kind::File, _)) if flags & open::DIRECTORY != 0 => return Err(Status::NotDirectory),
@@ -337,7 +368,10 @@ impl Nodes {
             .ok_or(Status::BadRequest)
             .and_then(|request| self.resolve(id, request.name))
             .and_then(|(path, access)| {
-                let directory = store.stat(&path)?.0 == Kind::Directory;
+                let directory = match store.stat(&path)?.0 {
+                    Kind::Symlink => return Err(Status::Link),
+                    kind => kind == Kind::Directory,
+                };
                 let length = crate::answer_request(store, access, &Request { op: protocol::STAT, name: &path, number: 0, data: &[] }, &mut reply[1..], None)?;
                 Ok((length, path, directory))
             });
@@ -347,6 +381,9 @@ impl Nodes {
                 (1 + length, Some((path, directory)))
             }
             Err(status) => {
+                if let Some(length) = self.link_reply(store, id, status, message, reply) {
+                    return (length, None);
+                }
                 reply[0] = status as u8;
                 (1, None)
             }
@@ -554,7 +591,7 @@ mod tests {
         let (n, node) = nodes.open(store, id, &message[..length], &mut reply);
         match node {
             Some(node) => {
-                assert_eq!(n, 1 + 25, "STAT's payload");
+                assert_eq!(n, 1 + protocol::STAT_SIZE, "STAT's payload");
                 Ok(node)
             }
             None => Err(Status::from_u8(reply[0])),
@@ -707,6 +744,103 @@ mod tests {
         assert!(store.free_blocks() > free, "its blocks free again");
     }
 
+    /// A TaajFS store, for what only it keeps (owners, modes, links).
+    fn disk() -> DiskStore<MemDevice> {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        DiskStore::mount(device).unwrap()
+    }
+
+    #[test]
+    fn modes_owners_and_times_are_kept_and_said() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "f", b"data"), Status::Ok);
+        let (_, payload) = ask(&mut nodes, &mut store, ROOT, protocol::STAT, "f", 0, &[]);
+        assert_eq!(payload.len(), protocol::STAT_SIZE);
+        assert_eq!(protocol::meta(&payload).mode, 0o644);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::CHMOD, "f", 0o750, &[]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::CHMOD, "f", 0o10000, &[]).0, Status::BadRequest, "past 0o7777");
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::CHOWN, "f", 1000 | 100 << 32, &[]).0, Status::Ok);
+        let mut times = [0u8; 16];
+        times[..8].copy_from_slice(&42u64.to_le_bytes());
+        times[8..].copy_from_slice(&protocol::TIME_LEAVE.to_le_bytes());
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::UTIMES, "f", 0, &times).0, Status::Ok);
+        let (_, payload) = ask(&mut nodes, &mut store, ROOT, protocol::STAT, "f", 0, &[]);
+        let meta = protocol::meta(&payload);
+        assert_eq!((meta.mode, meta.owner, meta.group, meta.accessed), (0o750, 1000, 100, 42));
+        assert_eq!(protocol::stat(&payload), Some((Kind::File, 4)), "the old fields as they were");
+        // A directory, and the root.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::CHMOD, "d", 0o700, &[]).0, Status::Ok);
+        assert_eq!(protocol::meta(&ask(&mut nodes, &mut store, ROOT, protocol::STAT, "d", 0, &[]).1).mode, 0o700);
+        // Not on a channel to read.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT_READ_ONLY, protocol::CHMOD, "f", 0o600, &[]).0, Status::ReadOnly);
+        // A store that keeps none says yes, and the defaults.
+        let mut ram = RamStore::new();
+        let mut ram_nodes = Nodes::new(&mut ram);
+        assert_eq!(write(&mut ram_nodes, &mut ram, ROOT, "g", b"x"), Status::Ok);
+        assert_eq!(ask(&mut ram_nodes, &mut ram, ROOT, protocol::CHMOD, "g", 0o755, &[]).0, Status::Ok);
+        assert_eq!(protocol::meta(&ask(&mut ram_nodes, &mut ram, ROOT, protocol::STAT, "g", 0, &[]).1).mode, 0o644);
+        assert_eq!(ask(&mut ram_nodes, &mut ram, ROOT, protocol::SYMLINK, "l", 0, b"g").0, Status::BadRequest);
+    }
+
+    #[test]
+    fn a_path_through_a_link_is_answered_with_the_link() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "real", 0, &[]).0, Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "real/f", b"in real"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "alias", 0, b"real").0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "abs", 0, b"/elsewhere/x").0, Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "empty", 0, b"").0, Status::BadRequest);
+        // READLINK and lstat-STAT: the link itself.
+        let (status, target) = ask(&mut nodes, &mut store, ROOT, protocol::READLINK, "alias", 0, &[]);
+        assert_eq!((status, target.as_slice()), (Status::Ok, &b"real"[..]));
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::READLINK, "real/f", 0, &[]).0, Status::BadRequest);
+        let (_, payload) = ask(&mut nodes, &mut store, ROOT, protocol::STAT, "alias", 0, &[]);
+        assert_eq!(protocol::stat(&payload), Some((Kind::Symlink, 4)));
+        // Through it, or following it: Link, where it ends in the name
+        // sent, and its target.
+        for (op, name, number) in [
+            (protocol::READ, "alias/f", 0),
+            (protocol::STAT, "alias/f", 0),
+            (protocol::STAT, "alias", protocol::STAT_FOLLOW),
+            (protocol::READ, "abs", 0),
+        ] {
+            let (status, payload) = ask(&mut nodes, &mut store, ROOT, op, name, number, &[]);
+            assert_eq!(status, Status::Link, "{name}");
+            let (consumed, target) = protocol::link(&payload).unwrap();
+            let link = name.split('/').next().unwrap();
+            assert_eq!(consumed, link.len(), "{name}");
+            assert_eq!(target, if link == "abs" { &b"/elsewhere/x"[..] } else { &b"real"[..] });
+        }
+        // From a directory's own channel: counted in the name it sent.
+        let real = open_node(&mut nodes, &mut store, ROOT, "real", open::READ | open::DIRECTORY).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "real/up", 0, b"..").0, Status::Ok);
+        let (status, payload) = ask(&mut nodes, &mut store, real, protocol::READ, "up/real/f", 0, &[]);
+        assert_eq!(status, Status::Link);
+        assert_eq!(protocol::link(&payload), Some((2, &b".."[..])));
+        // Opening through it: Link too.
+        let mut message = [0u8; MESSAGE_MAX];
+        let length = Request::new(protocol::OPEN, "alias/f", open::READ).encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        let (n, node) = nodes.open(&mut store, ROOT, &message[..length], &mut reply);
+        assert!(node.is_none());
+        assert_eq!((Status::from_u8(reply[0]), protocol::link(&reply[1..n])), (Status::Link, Some((5, &b"real"[..]))));
+        // Opening the link itself: Link, the whole name consumed.
+        let mut abs = [0u8; MESSAGE_MAX];
+        let length = Request::new(protocol::OPEN, "abs", open::READ).encode(&mut abs).unwrap();
+        let (n, node) = nodes.open(&mut store, ROOT, &abs[..length], &mut reply);
+        assert!(node.is_none());
+        assert_eq!((Status::from_u8(reply[0]), protocol::link(&reply[1..n])), (Status::Link, Some((3, &b"/elsewhere/x"[..]))));
+        // Removing it removes the link, not what it points to.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "alias", 0, &[]).0, Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "real/f"), Ok(b"in real".to_vec()));
+        // A wrong path with no link in it: as before.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::READ, "nowhere/f", 0, &[]).0, Status::NotFound);
+    }
+
     #[test]
     fn listing_the_root_pages_past_the_hidden_directory() {
         let mut store = RamStore::new();
@@ -749,7 +883,7 @@ mod tests {
         let mut reply = [0u8; MESSAGE_MAX];
         let length = Request::new(protocol::WATCH, "", 0).encode(&mut message).unwrap();
         let (n, watched) = nodes.watch(&mut store, ROOT, &message[..length], &mut reply);
-        assert_eq!((Status::from_u8(reply[0]), n, watched), (Status::Ok, 1 + 25, Some((String::new(), true))));
+        assert_eq!((Status::from_u8(reply[0]), n, watched), (Status::Ok, 1 + protocol::STAT_SIZE, Some((String::new(), true))));
         let length = Request::new(protocol::WATCH, "nowhere", 0).encode(&mut message).unwrap();
         assert_eq!(nodes.watch(&mut store, ROOT, &message[..length], &mut reply).1, None);
         assert_eq!(Status::from_u8(reply[0]), Status::NotFound);

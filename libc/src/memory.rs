@@ -131,6 +131,30 @@ pub extern "C" fn __taaj_memory_used() -> u64 {
     taaj::memory_used()
 }
 
+/// `__taaj_memory_low(ms)`: 1 if memory is running low (K86: free
+/// memory under twice what the kernel keeps for itself) or turns low
+/// within `ms` milliseconds, 0 if not, -1 if there is no pressure handle.
+/// A program keeping a cache gives some back on a 1.
+#[no_mangle]
+pub extern "C" fn __taaj_memory_low(ms: i64) -> i32 {
+    use core::sync::atomic::AtomicU64;
+    static HANDLE: AtomicU64 = AtomicU64::new(u64::MAX);
+    let mut handle = HANDLE.load(Ordering::Relaxed);
+    if handle == u64::MAX {
+        handle = match taaj::memory_pressure() {
+            Ok(handle) => handle,
+            Err(_) => return -1,
+        };
+        HANDLE.store(handle, Ordering::Relaxed);
+    }
+    let ticks = (ms.max(0) as u64 * abi::TICKS_PER_SECOND).div_ceil(1000);
+    match taaj::object_wait_until(&[handle], taaj::ticks() + ticks) {
+        Ok(Some(_)) => 1,
+        Ok(None) => 0,
+        Err(_) => -1,
+    }
+}
+
 /// The bytes in front of every block of malloc's, where its size and
 /// alignment are kept.
 const HEADER: usize = 16;

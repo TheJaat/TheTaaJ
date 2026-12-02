@@ -333,6 +333,7 @@ impl System for TheTaaJ {
         crate::descriptors::with(|state| match state.files()?.stat(path).ok()? {
             (taaj::files::Kind::Directory, _) => Some(Kind::Directory),
             (taaj::files::Kind::File, size) => Some(Kind::File { size }),
+            (taaj::files::Kind::Symlink, _) => None,
         })
     }
 
@@ -476,6 +477,7 @@ const WRDE_DOOFFS: c_int = 1;
 const WRDE_APPEND: c_int = 2;
 const WRDE_NOCMD: c_int = 4;
 const WRDE_REUSE: c_int = 8;
+const WRDE_SHOWERR: c_int = 16;
 const WRDE_UNDEF: c_int = 32;
 const WRDE_NOSPACE: c_int = 1;
 const WRDE_BADCHAR: c_int = 2;
@@ -516,9 +518,10 @@ pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordExp, fla
     // this program, which is not a shell.
     let system = TheTaaJ { myself: String::from("sh") };
     let mut shell = Shell::new(system, &environment, String::from("sh"), Vec::new());
-    let fields = match shell.fields_of_checked(&text, flags & WRDE_UNDEF != 0) {
+    let fields = match shell.fields_of_checked(&text, flags & WRDE_UNDEF != 0, flags & WRDE_SHOWERR != 0) {
         Ok(fields) => fields,
         Err(crate::sh::Unexpanded::Unset(_)) => return WRDE_BADVAL,
+        Err(crate::sh::Unexpanded::Failed) => return WRDE_SYNTAX,
         Err(crate::sh::Unexpanded::Refused(_)) => return WRDE_SYNTAX,
     };
     if flags & WRDE_REUSE != 0 {

@@ -261,6 +261,9 @@ pub struct Connection {
     fin_acknowledged: bool,
     /// The longest segment the other side takes.
     mss: usize,
+    /// Segments longer than `mss` may be sent (K58): the card cuts them
+    /// into frames of `mss` (TSO). Set by the stack, per poll.
+    large: bool,
 
     /// How many bytes may be on their way at once, by this side's own
     /// judgment of the network (the other limit is `window`, the other
@@ -334,6 +337,7 @@ impl Connection {
             closing: false,
             fin_acknowledged: false,
             mss: usize::from(MSS_DEFAULT),
+            large: false,
             congestion_window: FIRST_SEGMENTS * u32::from(MSS_DEFAULT),
             slow_start_until: u32::MAX,
             rto: RTO_FIRST_MS,
@@ -522,6 +526,24 @@ impl Connection {
         }
     }
 
+    /// The stack's: an ICMP error came back about a segment of this
+    /// connection (K34), quoting its first number. Believed only if
+    /// that is a number sent and not yet acknowledged (RFC 5927): one
+    /// forged by someone off the path would have to guess it. While the
+    /// connection is being made, the error ends it, as Linux does -
+    /// `refused` for "no such port" or "no such protocol", else
+    /// unreachable. Once made, it changes nothing (RFC 1122's soft
+    /// errors): TCP's own timeouts decide. Whether it ended the
+    /// connection.
+    pub fn icmp_error(&mut self, sequence: u32, refused: bool) -> bool {
+        let sent = !before(sequence, self.unacknowledged) && before(sequence, self.highest);
+        if !sent || self.state != State::SynSent {
+            return false;
+        }
+        self.fail(if refused { Failure::Refused } else { Failure::Unreachable });
+        true
+    }
+
     fn end(&mut self) {
         self.state = State::Closed;
         self.timer = None;
@@ -581,6 +603,18 @@ impl Connection {
     /// until it gives None, after anything that may have changed what
     /// there is to send: a segment arrived, the program wrote or read,
     /// the clock.
+    /// The most data in one segment the other side takes: what the card
+    /// cuts a longer one into (K58).
+    pub fn segment_size(&self) -> usize {
+        self.mss
+    }
+
+    /// Whether segments longer than `segment_size` may be sent - as long
+    /// as `payload` lets them be (K58: the card cuts them up).
+    pub fn allow_large(&mut self, large: bool) {
+        self.large = large;
+    }
+
     pub fn poll(&mut self, now: u64, payload: &mut [u8]) -> Option<Out> {
         match self.reset_owed.take() {
             Some(Reset::Abort) => {
@@ -647,7 +681,14 @@ impl Connection {
             if room == 0 && self.probe {
                 room = 1;
             }
-            let count = (pending as usize).min(self.mss).min(payload.len()).min(room as usize);
+            let mut count = (pending as usize).min(if self.large { payload.len() } else { self.mss }).min(payload.len()).min(room as usize);
+            // A segment the card cuts up (K58): no more than the
+            // congestion window has room for, in whole segments - at
+            // least one, which the check below may hold back as before.
+            if count > self.mss {
+                let allowed = (self.congestion_window.saturating_sub(in_flight) as usize) / self.mss * self.mss;
+                count = count.min(allowed.max(self.mss));
+            }
             // This side's own limit is counted in whole segments: when
             // what is left of it is less than the segment there is to
             // send, that waits - unless nothing at all is on its way.

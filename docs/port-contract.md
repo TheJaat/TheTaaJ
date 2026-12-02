@@ -35,13 +35,16 @@ Each item below is re-exported by `arch/mod.rs` for both CPUs unless it says oth
 |---|---|
 | `mmu::kernel_physical(virt)`, `mmu::early_reach()` | Where the kernel's image is in physical memory; what the loader's tables already map. |
 | `mmu::supports_no_execute()` | Whether pages can be marked not executable. |
-| `mmu::install_kernel_tables(root, no_execute)`, `mmu::activate(root)` | Switch to the kernel's own tables; load a process's. |
+| `mmu::install_kernel_tables(root, no_execute)`, `mmu::activate(root)` | Switch to the kernel's own tables (`activate` with the kernel's root, tag 0). |
+| `mmu::activate_space(root, tag, forget, user_root)`, `mmu::tags_on()`, `mmu::forget_tag(tag)` | Load a process's tables with its TLB tag (K71: x86_64 a PCID, AArch64 an ASID), forgetting the tag's entries first if `forget`; whether the CPU has tags; a tag given back (AArch64 `tlbi aside1is`; x86_64 nothing - `spaces.rs` records which space each CPU last ran under each tag). `user_root`: the process's table for user mode (K94), x86_64 only. |
+| `mmu::add_user_root(tables)` | A new process's table for user mode, when the kernel keeps its tables from programs (K94, x86_64 `split.rs`): its address, or 0 (AArch64 always). |
+| `spec::entering(cpu, root)`, `spec::dropping()`, `spec::DROPPED` | Speculation (K110): a CPU is about to run a process - drop another program's branch guesses (x86_64 IBPB, AArch64 the firmware's ARCH_WORKAROUND_1), where the CPU needs and has it. x86_64 `spec::init_cpu(boot)`, AArch64 `spec::init(firmware_call)` set them up and report. |
 | `mmu::map_early_devices(..)`, `mmu::commit_mappings()` | Map again, in the kernel's own tables, the devices mapped before they existed (AArch64's `map_early_device`; x86_64 has none); make new mappings visible (AArch64 `dsb ishst`, `isb`; x86_64 nothing). |
-| `mmu::flush(address)` | Forget one page's translation on this CPU (`invlpg`; `tlbi vaae1is`). |
+| `mmu::flush(address)` | Forget one page's translation on this CPU (`invlpg`, which with separate tables also marks the user-mode tag stale, K94; `tlbi vaae1is`). |
 | `mmu::code_written(start, length)` | Code was written as data: make the instruction cache see it (AArch64 cache maintenance; x86_64 nothing - its caches are coherent). The only cache maintenance the contract has today; device DMA without coherence is K164. |
 | Protections | x86_64 `mmu::enable_user_protection()` (SMEP, SMAP), `mmu::smap_on()`, `mmu::enable_protection(nx)`; AArch64 `mmu::enable_pan()`, `mmu::pan_on()` (entry 174, K84). |
 | The page-table format | Not in `arch/`: `kernel64::paging::Format` (`X86_64`, `AArch64`) has every format's bits, so it is tested on the host; `Format::NATIVE` picks one. Both are 4 KiB pages, four levels, 48 bits. A page size or level count of another kind is K161 and K162. |
-| TLB shootdown | `kernel64::tlb` (outside `arch/`): x86_64 sends an interrupt to the other CPUs (`smp::send_tlb_flush`) and they flush (`tlb::answer`); on AArch64 the `is` ("inner shareable") TLB instructions reach every CPU already, so it is nothing. |
+| TLB shootdown | `kernel64::tlb` (outside `arch/`): `shootdown(process, pages)`. x86_64 moves the process's generation (K71), sends an interrupt to the other CPUs running it (`smp::send_tlb_flush`) and they forget the pages, one by one up to 32, else all of the process's (`tlb::answer`); on AArch64 the `is` ("inner shareable") TLB instructions reach every CPU already, so it is nothing. |
 
 ### Threads and programs
 
