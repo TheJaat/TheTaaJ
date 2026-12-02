@@ -492,41 +492,53 @@ fn main() -> i64 {
         check!((16..BURST_LENGTH).all(|i| back[i] == pattern(number, i)), "and whole");
     }
     // Long frames until the ring is full: what fits arrives, in order,
-    // and the rest is dropped, and counted.
+    // and the rest is dropped, and counted. Asked for a few at a time,
+    // each taken in by the card before the next, so that only the ring
+    // is too small: a polled card's own buffers (the 82540EM's 32) would
+    // lose a burst of them all at once. How many fit depends on where
+    // the ring's positions are (its end is not used for half a frame):
+    // the most whole frames there is room for, or one fewer.
     const RING_LONG: u8 = 200;
-    let ring_fits = (nic::RING_CAPACITY / (FRAME_MAX + 8).next_multiple_of(8)) as u8;
+    const CHUNK: u8 = 40;
+    let ring_fits = (nic::RING_CAPACITY / (FRAME_MAX + 8).next_multiple_of(8)) as u64;
     let (dropped_before, received_before) = card.stats().map_or((0, 0), |stats| (stats.dropped, stats.received));
-    frame(&mut out, &ours, LONG_BURST, RING_LONG, 100);
-    check!(card.send(&out[..100]).is_ok(), "a burst of long frames can be asked for through the ring");
-    sent += 1;
-    let mut seen = 0;
-    let deadline = taaj::ticks() + 2 * WAIT;
-    while seen < u64::from(RING_LONG) && taaj::ticks() < deadline {
-        taaj::sleep(5);
-        seen = card.stats().map_or(0, |stats| stats.received) - received_before;
+    let mut asked = 0u64;
+    while asked < u64::from(RING_LONG) {
+        frame(&mut out, &ours, LONG_BURST, CHUNK, 100);
+        check!(card.send(&out[..100]).is_ok(), "a burst of long frames can be asked for through the ring");
+        sent += 1;
+        asked += u64::from(CHUNK);
+        let mut seen = 0;
+        let deadline = taaj::ticks() + 2 * WAIT;
+        while seen < asked && taaj::ticks() < deadline {
+            taaj::sleep(5);
+            seen = card.stats().map_or(0, |stats| stats.received) - received_before;
+        }
+        check!(seen == asked, "the card took in each part of more long frames than the ring holds");
     }
-    check!(seen == u64::from(RING_LONG), "the card took in more long frames than the ring holds");
-    for number in 0..ring_fits {
-        let answer = next(&mut ringed, &mut back, BURST_FRAME, taaj::ticks() + 20);
-        check!(answer == Some(FRAME_MAX) && back[15] == number, "as many long frames as the ring holds arrive, in order");
+    let mut arrived = 0u64;
+    while let Some(length) = next(&mut ringed, &mut back, BURST_FRAME, taaj::ticks() + 20) {
+        let number = (arrived % u64::from(CHUNK)) as u8;
+        check!(length == FRAME_MAX && back[15] == number, "the long frames that fit arrive, in order");
         check!((16..FRAME_MAX).all(|i| back[i] == pattern(number, i)), "and whole");
+        arrived += 1;
     }
-    check!(next(&mut ringed, &mut back, BURST_FRAME, taaj::ticks() + 20).is_none(), "and no more");
+    check!(arrived == ring_fits || arrived + 1 == ring_fits, "as many arrived as the ring holds");
     let dropped = card.stats().map_or(0, |stats| stats.dropped) - dropped_before;
-    check!(dropped == u64::from(RING_LONG - ring_fits), "the ones a full ring had no room for were dropped, and counted");
+    check!(arrived + dropped == u64::from(RING_LONG), "and every other one was dropped, and counted");
     // The driver kept busy, and frames handed over until the ring to
     // send is full: this program is told, and every one goes out, in
     // order, when the driver comes back.
     check!(card.raw(&stall).is_ok(), "the driver with rings can be kept busy");
     let mut taken = 0usize;
     let mut outcome = Ok(());
-    while outcome.is_ok() && taken < 2 * usize::from(ring_fits) {
+    while outcome.is_ok() && taken < 2 * ring_fits as usize {
         frame(&mut out, &ours, ECHO, taken as u8, FRAME_MAX);
         outcome = card.send(&out[..FRAME_MAX]);
         taken += usize::from(outcome.is_ok());
     }
     check!(outcome == Err(taaj::Error::QueueFull), "a full ring to send says so");
-    check!(taken == usize::from(ring_fits), "as many frames were taken as the ring holds");
+    check!(taken as u64 == ring_fits || taken as u64 + 1 == ring_fits, "as many frames were taken as the ring holds");
     sent += taken as u64;
     for number in 0..taken {
         let answer = next(&mut ringed, &mut back, ECHOED, taaj::ticks() + WAIT);
