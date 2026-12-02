@@ -69,7 +69,7 @@ stop never
 
 #[test]
 fn every_ping_and_priority_is_known() {
-    for (word, ping) in [("ping", Ping::Ping), ("block-info", Ping::BlockInfo), ("nic-info", Ping::NicInfo), ("net-info", Ping::NetInfo), ("files-access", Ping::FilesAccess)] {
+    for (word, ping) in [("ping", Ping::Ping), ("block-info", Ping::BlockInfo), ("nic-info", Ping::NicInfo), ("net-info", Ping::NetInfo), ("files-access", Ping::FilesAccess), ("names-list", Ping::NamesList)] {
         let text = std::format!("watch a {word} 1");
         let read = service("x", &text).unwrap();
         assert_eq!(read.watches[0].ping, ping);

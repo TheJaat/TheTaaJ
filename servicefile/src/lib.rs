@@ -140,6 +140,9 @@ pub enum Ping {
     NetInfo,
     /// The file protocol's ACCESS: "what does this channel allow?"
     FilesAccess,
+    /// The registry's LIST, on a namespace with nothing in it (K145):
+    /// "what may I ask for?" - nothing, at once, and nothing logged.
+    NamesList,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -359,6 +362,7 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                     "nic-info" => Ping::NicInfo,
                     "net-info" => Ping::NetInfo,
                     "files-access" => Ping::FilesAccess,
+                    "names-list" => Ping::NamesList,
                     _ => return Err(fail("no such ping")),
                 };
                 service.watches.push(Watch { handle, ping, patience: number(patience).map_err(fail)?, only });

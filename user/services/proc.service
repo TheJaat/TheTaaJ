@@ -3,3 +3,5 @@
 grant proc.in receive
 grant system none
 serves proc proc.out send delegable
+# Watched (K145): "what does this channel allow?"
+watch proc.out files-access 200

@@ -1,3 +1,5 @@
 # /dev: its devices (J65).
 grant dev.in receive
 serves dev dev.out send delegable
+# Watched (K145): "what does this channel allow?"
+watch dev.out files-access 200
