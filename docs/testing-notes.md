@@ -6960,3 +6960,11 @@ Nothing to test: nothing was built. This entry only records what K45, K125's res
 [The entry](journal/285-blk-stall.md)
 
 Nothing to boot. Running the night runner: after changing `tools/night-test.py`, stop the runner and start it again - a running runner keeps the code it started with. Its report's "ready-checks" time now counts only the checks, not the wait for the test64 lock.
+
+---
+
+## 286 · K?-watchdog-under-load: a memory object was zeroed with interrupts off
+
+[The entry](journal/286-watchdog-under-load.md)
+
+A new kernel log line, `[clock] CPU 0 had no tick for N ms`: CPU 0 went more than 250 ms without a timer interrupt. In a log beside `has not answered`, it says the machine (or CPU 0) stood still, and the lines before it say what was running. To stop a test by hand: kill its process group, not just its script, and check `lsof /tmp/taaj-test64.lock` is empty afterwards: a left-over test script holds the lock, and the next test waits for it without a word.

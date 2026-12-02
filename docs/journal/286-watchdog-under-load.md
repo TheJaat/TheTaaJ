@@ -1,6 +1,6 @@
 # K?-watchdog-under-load: a memory object was zeroed with interrupts off
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. K?-watchdog-under-load, opened by entry 285. The kernel now says when CPU 0 goes a quarter second without a tick; the first such line found the cause; one fix in TheKernel, measured against the kernel without it.*
+*Journal entry #286 · MaK-WSL/sched, 2026-12-02. K?-watchdog-under-load, opened by entry 285. The kernel now says when CPU 0 goes a quarter second without a tick; the first such line found the cause; one fix in TheKernel, measured against the kernel without it.*
 
 ## The question
 
