@@ -1083,17 +1083,6 @@ swap64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/swap-test.sh x86_64 $(ISO64_IMG) $(SWAP64_LOG).disk $(SWAP64_LOG)
 	@echo "swap64-test passed"
 
-SWAP_A64_LOG = $(BUILD_DIR)/aarch64/swap.log
-aarch64-swap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
-ifeq ($(HAVE_A64),yes)
-	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
-	@$(KERNEL64_DIR)/scripts/swap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SWAP_A64_LOG).disk $(SWAP_A64_LOG)
-	@echo "aarch64-swap-test passed"
-else
-	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
-endif
-
 # The system log (K136): logd keeps what the kernel and the programs
 # write in /var/log/system.log, read with `log`, kept across a switch-off
 # (scripts/log-test.sh).
@@ -2007,6 +1996,17 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(PCI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/aarch64-pci-test.sh $(KERNEL_A64_IMAGE) $(PCI_A64_LOG).disk $(PCI_A64_LOG)
 	@echo "aarch64-pci-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+SWAP_A64_LOG = $(BUILD_DIR)/aarch64/swap.log
+aarch64-swap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(SWAP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),49152)
+	@$(KERNEL64_DIR)/scripts/swap-test.sh aarch64 $(KERNEL_A64_IMAGE) $(SWAP_A64_LOG).disk $(SWAP_A64_LOG)
+	@echo "aarch64-swap-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
