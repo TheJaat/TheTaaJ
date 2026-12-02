@@ -41,6 +41,18 @@ const OK: u8 = 0;
 const FULL: u8 = 1;
 const REFUSED: u8 = 2;
 
+/// Pages kept at most before they are written: 256 KiB of 4 KiB pages.
+const BATCH: usize = 64;
+
+/// A page to keep, not written yet: where in the file, whose (key and
+/// page), and where its bytes are in the batch.
+struct Pending {
+    at: u64,
+    key: u64,
+    page: u64,
+    from: usize,
+}
+
 /// One object handed out.
 struct Object {
     memory: Handle,
@@ -50,6 +62,85 @@ struct Object {
     pages: u64,
     /// The pages stored in the file, a bit each.
     stored: Vec<u64>,
+}
+
+impl Object {
+    /// Notes whether page `n` is in the file.
+    fn mark(&mut self, n: u64, stored: bool) {
+        let (word, bit) = ((n / 64) as usize, 1u64 << (n % 64));
+        if stored {
+            self.stored[word] |= bit;
+        } else {
+            self.stored[word] &= !bit;
+        }
+    }
+
+    fn is_stored(&self, n: u64) -> bool {
+        self.stored[(n / 64) as usize] & (1 << (n % 64)) != 0
+    }
+}
+
+/// Writes the pages waiting to be kept: sorted by where they go, each
+/// run of pages side by side in the file written in one request. A page
+/// whose write fails is forgotten (it comes back as zeros), and said.
+fn write_pending(files: &Files, pending: &mut Vec<Pending>, data: &mut Vec<u8>, objects: &mut [Option<Object>], page_size: u64) {
+    pending.sort_by_key(|page| page.at);
+    let mut run: Vec<u8> = Vec::new();
+    let mut first = 0;
+    while first < pending.len() {
+        let mut last = first;
+        while last + 1 < pending.len() && pending[last + 1].at == pending[last].at + page_size {
+            last += 1;
+        }
+        run.clear();
+        for page in &pending[first..=last] {
+            run.extend_from_slice(&data[page.from..page.from + page_size as usize]);
+        }
+        if let Err(error) = files.write_from(FILE, pending[first].at, &run) {
+            println!("[swapd] {} pages not kept: {}", last - first + 1, error.describe());
+            for page in &pending[first..=last] {
+                if let Some(object) = objects.get_mut(page.key as usize).and_then(Option::as_mut) {
+                    object.mark(page.page, false);
+                }
+            }
+        }
+        first = last + 1;
+    }
+    pending.clear();
+    data.clear();
+}
+
+/// Answers a FILL: the page from the file if it was kept there, else
+/// zeros. A frame may take a moment, memory being short: the kernel
+/// gives pages back as it makes room.
+fn fill(files: &Files, object: &Object, offset: u64, page: &mut [u8]) {
+    page.fill(0);
+    if object.is_stored(offset / page.len() as u64) {
+        let mut at = 0;
+        while at < page.len() {
+            let mut got = 0;
+            let read = files.read_from(FILE, object.at + offset + at as u64, |piece| {
+                let room = (page.len() - at).min(piece.len());
+                page[at..at + room].copy_from_slice(&piece[..room]);
+                got = room;
+            });
+            if read.is_err() || got == 0 {
+                println!("[swapd] a page could not be read back: zeros");
+                break;
+            }
+            at += got;
+        }
+    }
+    for attempt in 0..50 {
+        match taaj::memory_supply(object.memory, offset, page) {
+            Err(taaj::Error::OutOfMemory) if attempt < 49 => taaj::sleep(1),
+            Err(error) => {
+                println!("[swapd] a page not given: {error:?}");
+                break;
+            }
+            Ok(()) => break,
+        }
+    }
 }
 
 /// The file's stretches, given and given back.
@@ -104,6 +195,9 @@ fn main() -> i64 {
     let mut space = Space { free: Vec::new(), end: 0 };
     let mut page = vec![0u8; page_size as usize];
     let mut message = vec![0u8; abi::pager::HEADER + page_size as usize];
+    // Pages to keep, not written yet, and their bytes.
+    let mut pending: Vec<Pending> = Vec::with_capacity(BATCH);
+    let mut data: Vec<u8> = Vec::with_capacity(BATCH * page_size as usize);
     println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB", FILE_MAX >> 20);
     loop {
         // What to wait on: the pager's channel, requests, and each
@@ -114,54 +208,39 @@ fn main() -> i64 {
         let Ok(ready) = taaj::object_wait(&waiting) else { return 4 };
 
         if ready == 0 {
-            let Ok((n, _)) = taaj::receive(pager, &mut message, &mut []) else { return 5 };
-            let Some((kind, key, offset)) = abi::pager::decode(&message[..n]) else { continue };
-            let Some(object) = objects.get_mut(key as usize).and_then(Option::as_mut) else { continue };
-            let n_page = offset / page_size;
-            if n_page >= object.pages {
-                continue;
-            }
-            let (word, bit) = ((n_page / 64) as usize, 1u64 << (n_page % 64));
-            match kind {
-                abi::pager::STORE if n == abi::pager::HEADER + page_size as usize => {
-                    match files.write_from(FILE, object.at + offset, &message[abi::pager::HEADER..n]) {
-                        Ok(_) => object.stored[word] |= bit,
-                        Err(error) => println!("[swapd] a page not kept: {}", error.describe()),
+            // Everything the kernel has sent, in order. Pages to keep are
+            // gathered and written together - a request to the file
+            // service is a commit, and one a page made swap crawl - but
+            // always before a FILL is answered, which may want one.
+            loop {
+                let Ok((n, _)) = taaj::receive(pager, &mut message, &mut []) else { return 5 };
+                if let Some((kind, key, offset)) = abi::pager::decode(&message[..n]) {
+                    match kind {
+                        abi::pager::STORE if n == abi::pager::HEADER + page_size as usize => {
+                            if let Some(object) = objects.get_mut(key as usize).and_then(Option::as_mut).filter(|object| offset / page_size < object.pages) {
+                                pending.push(Pending { at: object.at + offset, key, page: offset / page_size, from: data.len() });
+                                data.extend_from_slice(&message[abi::pager::HEADER..n]);
+                                object.mark(offset / page_size, true);
+                            }
+                            if pending.len() >= BATCH {
+                                write_pending(&files, &mut pending, &mut data, &mut objects, page_size);
+                            }
+                        }
+                        abi::pager::FILL => {
+                            write_pending(&files, &mut pending, &mut data, &mut objects, page_size);
+                            if let Some(object) = objects.get(key as usize).and_then(Option::as_ref).filter(|object| offset / page_size < object.pages) {
+                                fill(&files, object, offset, &mut page);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                abi::pager::FILL => {
-                    page.fill(0);
-                    if object.stored[word] & bit != 0 {
-                        let mut at = 0;
-                        while at < page.len() {
-                            let mut got = 0;
-                            let read = files.read_from(FILE, object.at + offset + at as u64, |piece| {
-                                let room = (page.len() - at).min(piece.len());
-                                page[at..at + room].copy_from_slice(&piece[..room]);
-                                got = room;
-                            });
-                            if read.is_err() || got == 0 {
-                                println!("[swapd] a page could not be read back: zeros");
-                                break;
-                            }
-                            at += got;
-                        }
-                    }
-                    // A frame may take a moment, memory being short: the
-                    // kernel gives pages back as it makes room.
-                    for attempt in 0..50 {
-                        match taaj::memory_supply(object.memory, offset, &page) {
-                            Err(taaj::Error::OutOfMemory) if attempt < 49 => taaj::sleep(1),
-                            Err(error) => {
-                                println!("[swapd] a page not given: {error:?}");
-                                break;
-                            }
-                            Ok(()) => break,
-                        }
-                    }
+                // More already there: read it before writing anything.
+                if !matches!(taaj::object_wait_until(&[pager], taaj::ticks()), Ok(Some(_))) {
+                    break;
                 }
-                _ => {}
             }
+            write_pending(&files, &mut pending, &mut data, &mut objects, page_size);
         } else if ready == 1 {
             let mut request = [0u8; 32];
             let mut handles = [0u64; 2];
@@ -227,6 +306,9 @@ fn main() -> i64 {
             let key = lives[ready - 2];
             let mut nothing = [0u8; 1];
             if let Err(taaj::Error::PeerClosed) = taaj::receive(waiting[ready], &mut nothing, &mut []) {
+                // Its pages still waiting written first: its stretch of
+                // the file may go to the next object at once.
+                write_pending(&files, &mut pending, &mut data, &mut objects, page_size);
                 if let Some(object) = objects[key].take() {
                     let _ = taaj::close(object.memory);
                     let _ = taaj::close(object.life);
