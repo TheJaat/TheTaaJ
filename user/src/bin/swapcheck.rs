@@ -7,7 +7,7 @@
 //! number, and a word of its own in the middle - and reads every page
 //! back. On a machine with less memory free than that, the kernel sends
 //! pages to swapd as it goes (the log says how many), and they come
-//! back from /swap when read.
+//! back from /var/swap when read.
 
 #![no_std]
 #![no_main]

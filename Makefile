@@ -1076,7 +1076,7 @@ endif
 	@echo "power64-test passed"
 
 # Paged memory, pages given back, swap (K88, K89, E5): a 192 MiB machine
-# whose disk has room for /swap (scripts/swap-test.sh), on both CPUs.
+# whose disk has room for /var/swap (scripts/swap-test.sh), on both CPUs.
 SWAP64_LOG = $(BUILD_DIR)/swap64.log
 swap64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(SWAP64_LOG).disk,49152)

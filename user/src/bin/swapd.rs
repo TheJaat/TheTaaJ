@@ -5,7 +5,7 @@
 //! and hands it over. The program maps it writable and uses it as any
 //! memory. When the machine runs short, the kernel sends each page it
 //! takes to swapd first (`pager::STORE`), and swapd writes it into its
-//! file, /swap, at the page's place; when the page is touched again the
+//! file, /var/swap, at the page's place; when the page is touched again the
 //! kernel asks for it (`pager::FILL`), and swapd reads it back - or
 //! gives zeros, for a page never stored.
 //!
@@ -33,7 +33,7 @@ use taaj::{println, Handle};
 taaj::program!(main);
 
 /// The file the pages are kept in.
-const FILE: &str = "swap";
+const FILE: &str = "var/swap";
 /// The most the file may hold: 1 GiB.
 const FILE_MAX: u64 = 1 << 30;
 /// What a request is answered.
@@ -184,6 +184,7 @@ fn main() -> i64 {
     };
     let files = Files::new(files);
     // A fresh file each boot: nothing in it outlives the programs.
+    let _ = files.make_directory("var");
     if files.write(FILE, &[]).is_err() {
         println!("[swapd] cannot make /{FILE}: no swap");
         return 2;
