@@ -59,7 +59,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
-| `arch` K161/K162 (page size, page-table shape) | `memory`'s K90/K91 merged (both change `paging.rs`) | `memory` |
+| ~~`arch` K161/K162 (page size, page-table shape)~~ | ~~`memory`'s K90/K91 merged (both change `paging.rs`)~~ | `memory` - done (`arch-2`) |
 | `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | ~~`network` K156 NTP~~ | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`); K156 itself done (`net-4`) |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
@@ -276,11 +276,10 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 |---|---|---|
 | K166 | 1 | The toolchain for every target |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
-| K161 | 2 | The page size a parameter (after `memory`'s K90/K91) |
-| K162 | 2 | Page tables of any shape (with K161) |
-| K164 | 2 | Non-coherent DMA (with `devices`' K80) |
-| K167 | 2 | PCIe on AArch64 (`devices`' K75 done, entry 171) |
 | K168 | 2 | Every Tier 1 test on both Tier 1 CPUs |
+| K205 | 3 | Bigger pages and five levels, booted (after K161, K162) |
+| K206 | 2 | Non-coherent DMA in every driver (after K164) |
+| K207 | 2 | PCI on AArch64: bridges, the ITS, I/O BARs (after K167) |
 | K170 | 3 | LoongArch64 |
 | K171 | 3 | PowerPC64 |
 | K172 | 3 | s390x |
