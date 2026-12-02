@@ -6984,3 +6984,29 @@ A new kernel log line, `[clock] CPU 0 had no tick for N ms`: CPU 0 went more tha
 [The entry](journal/288-ahci-ncq.md)
 
 `[ahci] AHCI 1.0 controller ... (12 MiB), 8 at once (NCQ), MSI interrupts`: NCQ is on, 8 deep. A controller or disk without it says "one at a time". `disk check` has 10 checks now (was 9) in `ahci-test`, `nvme-test` and `usb-test`. Its new line `disk check: 8 reads in flight: A us together, B us one at a time` is what several requests at once gain through that driver: B against A. Through `usb`, which serves one at a time, the two are about the same.
+
+---
+
+## 289 · K?-night-keep-logs: a failed try's logs kept before the retry
+
+[The entry](journal/289-night-keep-logs.md)
+
+When a night test retries a part, `~/.cache/taaj-night/logs/STAMP/BRANCH-N-first/` holds what the first try wrote. Look there first for a part that "failed once: flaky?".
+
+---
+
+## 290 · K76, K12: several disks, and the installer chooses among them
+
+[The entry](journal/290-devices-disks.md)
+
+`make install64-test`: `build/install64.log.live` has `[init] the third disk (nvme, ...): for the installer, as "install.disk.2"` and the `== list ==`, `== choose ==` steps. A machine with more than one disk besides the system's now starts a driver for each of them, up to three.
+
+---
+
+## 291 · K195 measured and closed; K191's several timers
+
+[The entry](journal/291-sched-2.md)
+
+`clib: N raises in 50 ms beside a 1 ms timer, M handled late` must say 0 late: a signal `raise`d is handled on the raising thread, never on libc's timer thread (SIGNALS_REFUSE).
+
+`clib: in 60 ms, a timer every 4 ms rang N times, one every 5 ms called M times` and `clib: a 2 ms timer held 12 ms: overrun N at its next ring` in the boot logs. `SCHEDBENCH_CPUS="8 12" make schedbench64-test` runs the scheduling benchmark on other machines than 1, 2 and 4 CPUs.

@@ -151,7 +151,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | Item | Wave | Note |
 |---|---|---|
 | K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off |
-| K191 | 2 | `poll` and OBJECT_WAIT_UNTIL to the nanosecond (several timers done, entry NNN) |
+| K191 | 2 | `poll` and OBJECT_WAIT_UNTIL to the nanosecond (several timers done, entry 291) |
 | K199 | 2 | A call switches straight to the server's thread and back (after `ipc`'s K61) |
 | K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
 | K70 | 2 | Futexes without one shared list: branch `sched-posix` |
@@ -188,7 +188,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 
 | Item | Wave | Note |
 |---|---|---|
-| K76 | 1 | The device manager: several cards and USB controllers, a manager program of its own (several disks done, entry NNN) |
+| K76 | 1 | The device manager: several cards and USB controllers, a manager program of its own (several disks done, entry 290) |
 | K1 | real PC | R7: boot from a USB stick |
 | K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
 | K3 | real PC | A day on the real PC |
@@ -206,7 +206,7 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K16 | 2 | A clean shutdown's driver half (`services`' K149 has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
-| K12 | 3 | The installer: BIOS boot of the installed disk, a real PC (choosing among disks done, entry NNN) |
+| K12 | 3 | The installer: BIOS boot of the installed disk, a real PC (choosing among disks done, entry 290) |
 | K27 | 3 | An IOMMU |
 | K80 | 3 | DMA into a program's memory (with K27) |
 | K83 | 3 | Device power states |

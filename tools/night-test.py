@@ -477,7 +477,7 @@ def keep_first_logs(since, keep):
     """Copies the build's logs written since `since` into the directory
     `keep`, before a retry writes over them (K?-night-keep-logs): a part
     that failed once and passed on the retry left nothing to find out
-    why with (aarch64-libmake-test, 2026-12-02, entry NNN). Returns how
+    why with (aarch64-libmake-test, 2026-12-02, entry 289). Returns how
     many files were kept."""
     build = os.path.join(TREE, "build")
     kept = 0

@@ -1,6 +1,6 @@
 # K195 measured and closed; K191's several timers
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. Groups 3 and 4 of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged), made one branch: group 3 ended with no code to change, and one night test is cheaper than two. Stacked on `devices-disks`.*
+*Journal entry #291 · MaK-WSL/sched, 2026-12-02. Groups 3 and 4 of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged), made one branch: group 3 ended with no code to change, and one night test is cheaper than two. Stacked on `devices-disks`.*
 
 ## K195: the join counter, measured - kept as it is
 
