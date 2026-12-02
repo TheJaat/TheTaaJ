@@ -1974,6 +1974,33 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# PCI Express on AArch64 (K167): the system's disk on AHCI, NVMe and a
+# USB stick on xHCI, each on QEMU virt's PCI bus, the kernel placing the
+# BARs and the interrupts messages through the v2m frame
+# (scripts/aarch64-pci-test.sh); and an Intel card on it, e1000e (MSI),
+# through the network test.
+PCI_A64_LOG = $(BUILD_DIR)/aarch64/pci.log
+aarch64-pci-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(PCI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/aarch64-pci-test.sh $(KERNEL_A64_IMAGE) $(PCI_A64_LOG).disk $(PCI_A64_LOG)
+	@echo "aarch64-pci-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+E1000_A64_LOG = $(BUILD_DIR)/aarch64/e1000.log
+aarch64-e1000-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(E1000_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@NIC=e1000e $(KERNEL64_DIR)/scripts/net-test.sh aarch64 $(KERNEL_A64_IMAGE) $(E1000_A64_LOG).disk $(E1000_A64_LOG)
+	@echo "aarch64-e1000-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # poweroff and reboot on AArch64: PSCI, through the power handle
 # (scripts/power-test.sh).
 POWER_A64_LOG = $(BUILD_DIR)/aarch64/power.log
@@ -2942,6 +2969,8 @@ TEST64_PARTS = \
 	stick64-test \
 	gpt64-test \
 	aarch64-net-test \
+	aarch64-pci-test \
+	aarch64-e1000-test \
 	ip64-test \
 	aarch64-ip-test \
 	tcp64-test \

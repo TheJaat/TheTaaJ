@@ -576,6 +576,11 @@ fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
     })
 }
 
+/// Whether this CPU has no instructions for I/O ports (K167: PCI on
+/// AArch64): a transitional virtio disk - legacy ports and the modern
+/// structures both - is then driven the modern way, through memory.
+const NO_PORTS: bool = cfg!(not(target_arch = "x86_64"));
+
 fn main() -> i64 {
     // The device's handle (K75: its registers and interrupt are asked
     // of it), its DMA memory (init's, kept across restarts), its
@@ -599,7 +604,7 @@ fn main() -> i64 {
     // Which kind of device: the two descriptions differ in length. A
     // legacy virtio device: its ports in BAR 0, its interrupt MSI-X or
     // none (it has no MSI).
-    let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_BLOCK) {
+    let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_BLOCK || (NO_PORTS && info.device_id == virtio::PCI_DEVICE_BLOCK)) {
         // A modern one (K81): its structures, from its capability list,
         // all in one BAR - its interrupt MSI-X, or none.
         let read = |at: u8| taaj::device::config_read(handle, u64::from(at), 1).map_or(0, |byte| byte as u8);
