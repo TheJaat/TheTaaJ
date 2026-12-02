@@ -1,0 +1,4 @@
+# view: it opens windows on files it only reads (K121).
+uses windows
+uses files from files.look
+uses tmp from tmp.look

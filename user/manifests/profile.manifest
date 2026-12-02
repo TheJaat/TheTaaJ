@@ -1,0 +1,6 @@
+# profile: tracing's handle (K139): who holds it can switch tracing on
+# and read what the kernel does - and the kernel's symbols, for the
+# profiler (K140).
+uses trace
+uses trace.symbols
+uses system

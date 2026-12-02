@@ -1,0 +1,7 @@
+# httpd: a web server: the network (as "net.admin", K56: port 80), and
+# the files to read only - it gives files out and must never change one.
+uses net from net.admin
+uses files from files.look
+uses tmp from tmp.look
+uses dev
+uses proc

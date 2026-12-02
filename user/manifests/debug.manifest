@@ -1,0 +1,5 @@
+# debug: it starts the program it debugs (K142): it reads the program's
+# file and asks init, and so holds the handle with DEBUG that only a
+# starter has.
+uses init
+uses files from files.look

@@ -1,0 +1,3 @@
+# settings: it opens windows (notify, K126, shows a notification, which
+# needs no window of its own).
+uses windows

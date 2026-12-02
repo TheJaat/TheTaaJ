@@ -48,6 +48,12 @@
 //! `grant`, `serves`, `watch` and `finish` may end with `if FACT` or
 //! `unless FACT`: the line counts only then.
 //!
+//! A program's manifest (K105), `user/manifests/NAME.manifest`, is
+//! read by the shell the same way: `uses NAME` for each name the program
+//! is given, or `uses NAME from OTHER` for the registry's OTHER under
+//! the program's NAME (`uses files from files.look`: the files, to read
+//! only). A program without one is given nothing.
+//!
 //! `init.conf` has `start NAME` lines, in order (a name already started
 //! is passed over: `usb` comes early when it drives the disk), and
 //! `serves` lines for names init itself serves.
@@ -431,4 +437,19 @@ pub fn init(text: &str) -> Result<Init<'_>, Error> {
         }
     }
     Ok(init)
+}
+
+/// Reads a program's manifest (K105): the names it is given, each as
+/// (the program's name for it, the registry's).
+pub fn manifest(text: &str) -> Result<Vec<(&str, &str)>, Error> {
+    let mut uses = Vec::new();
+    for (line, words) in lines(text) {
+        match words[..] {
+            ["uses", name] => uses.push((name, name)),
+            ["uses", name, "from", other] => uses.push((name, other)),
+            ["uses", ..] => return Err(Error { line, what: "uses NAME, or uses NAME from OTHER" }),
+            _ => return Err(Error { line, what: "not a line a manifest has" }),
+        }
+    }
+    Ok(uses)
 }
