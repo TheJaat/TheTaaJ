@@ -1259,8 +1259,9 @@ fn main() -> i64 {
         let mut keys = [0u64; 1];
         // Frames already in a card's ring (K54) come without a doorbell
         // while this service is awake: then only what is ready now is
-        // taken from the port, and else those frames.
-        let ringed = frames.iter().any(Frames::ready);
+        // taken from the port, and else those frames. (Looked at in the
+        // rings' memory: the port says what came on the channels.)
+        let ringed = frames.iter().any(Frames::pending);
         let asleep = !ringed && frames.iter().fold(true, |all, f| f.sleep() && all);
         let deadline = if service.stack.has_looped() || !asleep { now } else { service.next_timer() };
         let waited = taaj::port_wait(port, &mut keys, Some(deadline));
@@ -1274,7 +1275,7 @@ fn main() -> i64 {
                 keys[0]
             }
             // (Not from the port: its binding stays armed.)
-            Ok(None) => match frames.iter().position(Frames::ready) {
+            Ok(None) => match frames.iter().position(Frames::pending) {
                 Some(1) => KEY_FRAMES_2,
                 Some(_) => KEY_FRAMES,
                 None => continue,

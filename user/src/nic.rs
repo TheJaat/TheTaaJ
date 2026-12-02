@@ -343,6 +343,16 @@ impl Frames {
         }
     }
 
+    /// Whether a frame is in the ring (K54) - no system call: what comes
+    /// on the channel (a doorbell, the driver gone) is for whoever waits
+    /// on it to see. Never for frames in messages.
+    pub fn pending(&self) -> bool {
+        match &self.way {
+            Way::Ring { frames_in, .. } => frames_in.pending(),
+            Way::Messages(_) => false,
+        }
+    }
+
     /// Before waiting on `channel` (with other things): false if a frame
     /// is already in the ring - do not wait. True: wait; the driver rings
     /// the doorbell for the next. `awake` after the wait, either way.
