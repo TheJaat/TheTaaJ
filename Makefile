@@ -1343,6 +1343,9 @@ kernel64-test:
 	cd hda && cargo test
 	cd usb && cargo test
 	cd devices && cargo test
+	cd servicefile && cargo test
+	cd protocols && cargo test
+	cd ring && cargo test --release
 	cd net && cargo test
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited

@@ -178,3 +178,6 @@ block 2 CrashAt 9 sector:u64 &answer
 block 2 ShutDown 10 &answer
 block 2 Described reply status:u8 sectors:u64 read_only:u8 depth:u8
 block 2 Answer reply status:u8 payload:bytes
+nic 1 ListenRing 11 types:bytes &frames &memory
+nic 1 RingReady 12
+nic 1 RingSend 13

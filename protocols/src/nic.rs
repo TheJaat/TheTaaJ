@@ -18,6 +18,9 @@ pub const OP_DROP_FRAME: u8 = 7;
 pub const OP_CRASH: u8 = 8;
 pub const OP_HINT: u8 = 9;
 pub const OP_CHECKED: u8 = 10;
+pub const OP_LISTEN_RING: u8 = 11;
+pub const OP_RING_READY: u8 = 12;
+pub const OP_RING_SEND: u8 = 13;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -344,6 +347,87 @@ impl<'a> Checked<'a> {
     }
 }
 
+/// Frames through shared rings (K54), in place of messages: as Listen, with `memory`, abi::nic::RING_MEMORY bytes, zeroed, for two rings - the frames received at RING_IN, written by the driver, and the frames to send at RING_OUT, written by the client (the ring crate's layout). Not answered: the client asks Info after it, and finds abi::nic::RING_TAKEN at the memory's start if the driver took the rings; a driver that did not closed both handles.
+///
+/// Its handles, in order: frames, memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenRing<'a> {
+    pub types: &'a [u8],
+}
+
+impl<'a> ListenRing<'a> {
+    pub const OP: u8 = 11;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.types)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let types = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(ListenRing { types })
+    }
+}
+
+/// A doorbell, from the driver on a ring listener's channel: frames are in its ring (K54). Sent only when the listener has said it sleeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingReady;
+
+impl RingReady {
+    pub const OP: u8 = 12;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(RingReady)
+    }
+}
+
+/// A doorbell, from a client with rings: frames to send are in its ring (K54). Sent only when the driver has said it sleeps. No handle, no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingSend;
+
+impl RingSend {
+    pub const OP: u8 = 13;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(RingSend)
+    }
+}
+
 /// What Stall and Crash are answered, and any request the driver does not know: 0 OK, 1 BAD_REQUEST.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer {
@@ -472,6 +556,9 @@ pub enum Request<'a> {
     Crash(Crash),
     Hint(Hint),
     Checked(Checked<'a>),
+    ListenRing(ListenRing<'a>),
+    RingReady(RingReady),
+    RingSend(RingSend),
 }
 
 impl<'a> Request<'a> {
@@ -489,6 +576,9 @@ impl<'a> Request<'a> {
             Crash::OP => Crash::decode(message).map(Request::Crash),
             Hint::OP => Hint::decode(message).map(Request::Hint),
             Checked::OP => Checked::decode(message).map(Request::Checked),
+            ListenRing::OP => ListenRing::decode(message).map(Request::ListenRing),
+            RingReady::OP => RingReady::decode(message).map(Request::RingReady),
+            RingSend::OP => RingSend::decode(message).map(Request::RingSend),
             _ => None,
         }
     }
@@ -552,6 +642,20 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Checked::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Checked(sent)));
+        let sent = ListenRing { types: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ListenRing::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::ListenRing(sent)));
+        let sent = RingReady;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(RingReady::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::RingReady(sent)));
+        assert_eq!(RingReady::decode(&out[..n + 1]), None);
+        let sent = RingSend;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(RingSend::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::RingSend(sent)));
+        assert_eq!(RingSend::decode(&out[..n + 1]), None);
         let sent = Answer { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

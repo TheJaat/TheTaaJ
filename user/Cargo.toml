@@ -28,6 +28,8 @@ registry = { path = "../registry" }
 servicefile = { path = "../servicefile" }
 # The protocols written out from idl/ (K151).
 protocols = { path = "../protocols" }
+# Frames through memory both sides map, not messages (K54).
+ring = { path = "../ring" }
 taajfs = { path = "../taajfs" }
 fat = { path = "../fat" }
 virtio = { path = "../virtio" }

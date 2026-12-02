@@ -1068,10 +1068,11 @@ fn may_use(asked: u16, admin: bool) -> bool {
 }
 
 /// Asks the card's driver for this service's frames, for as long as it
-/// takes: a driver being replaced answers when the new one runs.
-fn listen(card: &Nic) -> Frames {
+/// takes: a driver being replaced answers when the new one runs. Both
+/// ways through shared rings (K54), where the driver takes them.
+fn listen(card: &mut Nic) -> Frames {
     loop {
-        if let Ok(frames) = card.listen(&TYPES) {
+        if let Ok(frames) = card.listen_ring(&TYPES) {
             return frames;
         }
         taaj::sleep(10);
@@ -1098,7 +1099,7 @@ fn main() -> i64 {
             return 3;
         }
     };
-    let mut frames = alloc::vec![listen(&card[0])];
+    let mut frames = alloc::vec![listen(&mut card[0])];
     let mac = described.address;
     // What the card does itself (K58).
     let offloads = described.offloads;
@@ -1183,9 +1184,9 @@ fn main() -> i64 {
     // A second card (K57), if init found one: a second network, its own
     // address from its own DHCP server; the routing table then has both.
     if let Ok(second) = Services::new(registry).lookup("nic.2") {
-        let second = Nic::new(second);
+        let mut second = Nic::new(second);
         if let Ok(info) = second.info() {
-            let listened = listen(&second);
+            let listened = listen(&mut second);
             card.push(second);
             frames.push(listened);
             service.link_up[1] = info.link_up;
@@ -1256,23 +1257,39 @@ fn main() -> i64 {
         service.watched(&mut wanted);
         bindings.update(&wanted);
         let mut keys = [0u64; 1];
-        let deadline = if service.stack.has_looped() { now } else { service.next_timer() };
-        let key = match taaj::port_wait(port, &mut keys, Some(deadline)) {
-            Ok(Some(_)) => keys[0],
-            Ok(None) => continue,
+        // Frames already in a card's ring (K54) come without a doorbell
+        // while this service is awake: then only what is ready now is
+        // taken from the port, and else those frames.
+        let ringed = frames.iter().any(Frames::ready);
+        let asleep = !ringed && frames.iter().fold(true, |all, f| f.sleep() && all);
+        let deadline = if service.stack.has_looped() || !asleep { now } else { service.next_timer() };
+        let waited = taaj::port_wait(port, &mut keys, Some(deadline));
+        for f in &frames {
+            f.awake();
+        }
+        let key = match waited {
+            Ok(Some(_)) => {
+                // Handed out: asleep until bound again, next turn.
+                bindings.armed.remove(&keys[0]);
+                keys[0]
+            }
+            // (Not from the port: its binding stays armed.)
+            Ok(None) => match frames.iter().position(Frames::ready) {
+                Some(1) => KEY_FRAMES_2,
+                Some(_) => KEY_FRAMES,
+                None => continue,
+            },
             Err(error) => {
                 println!("[net] cannot wait: {error:?}");
                 return 4;
             }
         };
-        // Handed out: asleep until bound again, next turn.
-        bindings.armed.remove(&key);
         let now = taaj::ticks();
         match key {
             KEY_FRAMES | KEY_FRAMES_2 => {
                 let on = usize::from(key == KEY_FRAMES_2);
                 for _ in 0..FRAMES_AT_ONCE {
-                    if !matches!(taaj::poll(&[frames[on].channel()]), Ok(Some(_))) {
+                    if !frames[on].ready() {
                         break;
                     }
                     // (A long frame is two messages: the second is on
@@ -1283,7 +1300,7 @@ fn main() -> i64 {
                         // The driver has gone, and init is starting
                         // another: ask that one.
                         Err(_) => {
-                            frames[on] = listen(&card[on]);
+                            frames[on] = listen(&mut card[on]);
                             println!("[net] the card's driver was replaced: listening to the new one");
                             break;
                         }
