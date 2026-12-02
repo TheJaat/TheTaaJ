@@ -1166,6 +1166,22 @@ pub fn file_service() -> Option<files::Files> {
 
 /// Startup handle `n` (counting from 0), if the parent gave that many.
 /// They are numbered 1..=count by the ABI.
+/// The record of requests this service died serving (K148,
+/// servicefile::crashes): the one page of memory among its startup
+/// handles (`grant crashes read write` in its file), mapped for good.
+/// With it, whether the last process died serving a request: its hash,
+/// and how many times it has died so now.
+pub fn crash_record() -> Option<(servicefile::crashes::Crashes<'static>, Option<(u64, u64)>)> {
+    let record = (0..abi::SPAWN_HANDLES_MAX).filter_map(startup_handle).find(|&handle| memory_size(handle) == Ok(abi::PAGE_SIZE))?;
+    let base = memory_map(record, true).ok()?;
+    const _: () = assert!(servicefile::crashes::WORDS * 8 <= abi::PAGE_SIZE as usize);
+    // SAFETY: a page, mapped writable for as long as the process runs
+    // (never unmapped), page-aligned, and the only reference to it made
+    // in this process: room for the record's words.
+    let words = unsafe { &mut *base.cast::<[u64; servicefile::crashes::WORDS]>() };
+    Some(servicefile::crashes::Crashes::open(words))
+}
+
 pub fn startup_handle(n: u64) -> Option<Handle> {
     (n < STARTUP_HANDLES.load(Ordering::Relaxed)).then_some(n + 1)
 }

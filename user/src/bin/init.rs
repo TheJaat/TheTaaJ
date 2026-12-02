@@ -996,7 +996,14 @@ fn main() -> i64 {
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
         for grant in file.granted(holds) {
-            let given = if grant.handle == "names" { names.map(|(tx, _)| tx) } else { handle(grant.handle) };
+            let given = match grant.handle {
+                "names" => names.map(|(tx, _)| tx),
+                // Its record of the requests it died serving (K148): a
+                // page made now and kept here, so that every process
+                // started as this service finds the same one.
+                "crashes" => taaj::memory_create(abi::PAGE_SIZE).ok(),
+                _ => handle(grant.handle),
+            };
             match given {
                 Some(_) if grant.rights & servicefile::DELEGABLE != 0 && !DELEGABLE_HANDLES.contains(&grant.handle) => {
                     wrong = Some((grant.handle, "may not be passed on"));

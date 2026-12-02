@@ -30,7 +30,9 @@
 //!   must hold. A fact is something init finds at boot (`FACTS`).
 //! - `grant HANDLE RIGHTS...`: one of init's handles, copied with those
 //!   rights, in the order the program expects them. `names` is the
-//!   service's own channel to the registry, made for it.
+//!   service's own channel to the registry, made for it; `crashes` is
+//!   a page init makes for it and keeps, the record of the requests it
+//!   died serving (K148, `crashes`).
 //! - `uses NAME...`: the names in that channel's namespace.
 //! - `serves NAME HANDLE RIGHTS...`: a name the registry hands out - a
 //!   copy of the handle, with those rights.
@@ -56,6 +58,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use abi::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
+
+pub mod crashes;
 
 #[cfg(test)]
 mod tests;
