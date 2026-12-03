@@ -21,10 +21,20 @@
  *                                    poll, and more sockets than the
  *                                    service had: "cnet: self: N
  *                                    checks, all passed"
+ *   cnet six PORT                    IPv6 (K36): addresses as text and
+ *                                    from getaddrinfo, a connection to
+ *                                    [fec0::2]:PORT (QEMU's host, which
+ *                                    sends it back), datagrams over ::1,
+ *                                    and an IPv6 socket that takes an
+ *                                    IPv4 machine's connection: "cnet:
+ *                                    six: N checks, all passed"
  *
  * The same source compiles on Linux unchanged (try `cc cnet.c`): that
  * is the point of these calls. A program is given the network only by
  * whoever starts it - the shell gives it to this one. */
+
+/* (glibc names EAI_ADDRFAMILY only for GNU's programs.) */
+#define _GNU_SOURCE 1
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -177,7 +187,7 @@ static void check(int held, const char *what)
     checks++;
     if (!held) {
         failures++;
-        printf("cnet: self: failed: %s (errno %d)\n", what, errno);
+        printf("cnet: failed: %s (errno %d)\n", what, errno);
     }
 }
 
@@ -332,6 +342,115 @@ static int resolve(const char *name, const char *server)
     return 0;
 }
 
+/* IPv6 (K36). The host sends back what it is sent on `port`. */
+static int six(int port)
+{
+    /* Addresses as text. */
+    struct in6_addr host;
+    check(inet_pton(AF_INET6, "fec0::2", &host) == 1, "inet_pton of fec0::2");
+    char text[INET6_ADDRSTRLEN];
+    check(inet_ntop(AF_INET6, &host, text, sizeof text) != NULL && strcmp(text, "fec0::2") == 0, "inet_ntop gives it back");
+    check(inet_pton(AF_INET6, "fec0::2::1", &host) == 0, "inet_pton of what is not one");
+
+    /* getaddrinfo: an address written as one, localhost, the other
+     * family. */
+    struct addrinfo hints, *found = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_socktype = SOCK_STREAM;
+    check(getaddrinfo("::1", "80", &hints, &found) == 0 && found != NULL && found->ai_family == AF_INET6 &&
+              found->ai_addrlen == sizeof(struct sockaddr_in6),
+          "getaddrinfo of ::1");
+    if (found) {
+        const struct sockaddr_in6 *at = (const struct sockaddr_in6 *)found->ai_addr;
+        check(IN6_IS_ADDR_LOOPBACK(&at->sin6_addr) && ntohs(at->sin6_port) == 80, "is ::1, port 80");
+        freeaddrinfo(found);
+        found = NULL;
+    }
+    hints.ai_family = AF_INET6;
+    check(getaddrinfo("localhost", NULL, &hints, &found) == 0 && found != NULL &&
+              IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)found->ai_addr)->sin6_addr),
+          "localhost, for IPv6, is ::1");
+    if (found)
+        freeaddrinfo(found);
+    found = NULL;
+    check(getaddrinfo("10.0.2.2", NULL, &hints, &found) == EAI_ADDRFAMILY, "an IPv4 address is not one of IPv6's");
+
+    /* A connection to the host, and its bytes back. */
+    int s = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 to;
+    memset(&to, 0, sizeof to);
+    to.sin6_family = AF_INET6;
+    to.sin6_port = htons((uint16_t)port);
+    inet_pton(AF_INET6, "fec0::2", &to.sin6_addr);
+    check(s >= 0 && connect(s, (struct sockaddr *)&to, sizeof to) == 0, "a connection to [fec0::2]");
+    const char line[] = "hello over IPv6, from C\n";
+    check(write_all(s, line, sizeof line - 1) == 0 && shutdown(s, SHUT_WR) == 0, "a line sent");
+    char back[64];
+    size_t got = 0;
+    for (;;) {
+        ssize_t count = read(s, back + got, sizeof back - got);
+        if (count <= 0)
+            break;
+        got += (size_t)count;
+    }
+    check(got == sizeof line - 1 && memcmp(back, line, got) == 0, "and back whole");
+    close(s);
+    /* An IPv4 socket takes no IPv6 address. */
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(s, (struct sockaddr *)&to, sizeof to) == -1 && errno == EAFNOSUPPORT, "an IPv4 socket refuses an IPv6 address");
+    close(s);
+
+    /* Datagrams over ::1. */
+    int u = socket(AF_INET6, SOCK_DGRAM, 0), v = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 any;
+    memset(&any, 0, sizeof any);
+    any.sin6_family = AF_INET6;
+    any.sin6_addr = in6addr_any;
+    check(bind(u, (struct sockaddr *)&any, sizeof any) == 0, "an IPv6 datagram socket bound");
+    struct sockaddr_in6 named;
+    socklen_t length = sizeof named;
+    check(getsockname(u, (struct sockaddr *)&named, &length) == 0 && named.sin6_family == AF_INET6 && length == sizeof named &&
+              named.sin6_port != 0,
+          "getsockname says its port");
+    struct sockaddr_in6 there = named;
+    there.sin6_addr = in6addr_loopback;
+    check(sendto(v, "six", 3, 0, (struct sockaddr *)&there, sizeof there) == 3, "a datagram to ::1");
+    struct sockaddr_in6 from;
+    length = sizeof from;
+    char datagram[8];
+    check(recvfrom(u, datagram, sizeof datagram, 0, (struct sockaddr *)&from, &length) == 3 && memcmp(datagram, "six", 3) == 0 &&
+              IN6_IS_ADDR_LOOPBACK(&from.sin6_addr) && from.sin6_family == AF_INET6,
+          "arrives, from ::1");
+    close(u);
+    close(v);
+
+    /* An IPv6 listener, an IPv4 machine's connection. */
+    int l = socket(AF_INET6, SOCK_STREAM, 0), off = 0, on = 1;
+    check(setsockopt(l, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off) == 0, "IPV6_V6ONLY 0: IPv4 machines too");
+    check(setsockopt(l, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on) == -1 && errno == ENOPROTOOPT, "IPV6_V6ONLY 1 is not offered");
+    check(bind(l, (struct sockaddr *)&any, sizeof any) == 0 && listen(l, 4) == 0, "an IPv6 socket listens");
+    length = sizeof named;
+    getsockname(l, (struct sockaddr *)&named, &length);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in four = loopback(ntohs(named.sin6_port));
+    check(connect(c, (struct sockaddr *)&four, sizeof four) == 0, "connected to from 127.0.0.1");
+    length = sizeof from;
+    int a = accept(l, (struct sockaddr *)&from, &length);
+    unsigned char mapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1};
+    check(a >= 0 && from.sin6_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&from.sin6_addr) && memcmp(&from.sin6_addr, mapped, 16) == 0,
+          "accepted, from ::ffff:127.0.0.1");
+    check(write_all(c, "4to6", 4) == 0 && read(a, datagram, sizeof datagram) == 4 && memcmp(datagram, "4to6", 4) == 0, "and its bytes come");
+    close(a);
+    close(c);
+    close(l);
+    if (failures) {
+        printf("cnet: six: %d of %d checks failed\n", failures, checks);
+        return 1;
+    }
+    printf("cnet: six: %d checks, all passed\n", checks);
+    return 0;
+}
+
 static int self(void)
 {
     datagrams();
@@ -350,6 +469,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "self") == 0)
         return self();
+    if (argc == 3 && strcmp(argv[1], "six") == 0)
+        return six(atoi(argv[2]));
     if ((argc == 3 || argc == 4) && strcmp(argv[1], "resolve") == 0)
         return resolve(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc >= 5 && strcmp(argv[1], "send") == 0) {

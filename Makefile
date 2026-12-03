@@ -589,7 +589,7 @@ TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(E
 # and what must not run, or must not write.
 USER_BIN     = user/target/x86_64-unknown-none/release
 TFSTOOL_RS   = tools/tfstool-rs/target/release/tfstool
-DISK_PROGRAMS = ls cat write append rm mkdir mv cp wc yes primes forever given niccheck ping netinfo netbench netfilter timesync service poisoned askoff survive setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
+DISK_PROGRAMS = ls cat write append rm mkdir mv cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -1967,7 +1967,7 @@ endif
 # were the longest part of make test64 (377 s). The test disk is made
 # once; each boot has a copy of its own, as two QEMUs may not share one.
 E1000_64_LOG = $(BUILD_DIR)/e1000-64
-E1000_64_PARTS = e1000-64-82540em-test e1000-64-82574l-test e1000-64-ip-test e1000-64-tcp-test
+E1000_64_PARTS = e1000-64-82540em-test e1000-64-82574l-test e1000-64-ip-test e1000-64-tcp-test e1000-64-ipv6-test
 .PHONY: e1000-64-disk $(E1000_64_PARTS)
 e1000-64-disk: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(E1000_64_LOG).disk)
@@ -1990,6 +1990,13 @@ e1000-64-ip-test: e1000-64-disk
 e1000-64-tcp-test: e1000-64-disk
 	@cp $(E1000_64_LOG).disk $(E1000_64_LOG).tcp.disk
 	@NIC=e1000e $(KERNEL64_DIR)/scripts/tcp-test.sh x86_64 $(ISO64_IMG) $(E1000_64_LOG).tcp.disk $(E1000_64_LOG).tcp
+	@echo "$@ passed"
+
+# IPv6 through the 82540EM (K36): its filter told the groups IPv6
+# speaks to, or no router is heard and nobody's questions answered.
+e1000-64-ipv6-test: e1000-64-disk
+	@cp $(E1000_64_LOG).disk $(E1000_64_LOG).ipv6.disk
+	@NIC=e1000 $(KERNEL64_DIR)/scripts/ipv6-test.sh x86_64 $(ISO64_IMG) $(E1000_64_LOG).ipv6.disk $(E1000_64_LOG).ipv6
 	@echo "$@ passed"
 
 e1000-64-test: $(E1000_64_PARTS)
@@ -2092,6 +2099,8 @@ IP64_LOG      = $(BUILD_DIR)/ip64.log
 IP_A64_LOG    = $(BUILD_DIR)/aarch64/ip.log
 TCP64_LOG     = $(BUILD_DIR)/tcp64.log
 TCP_A64_LOG   = $(BUILD_DIR)/aarch64/tcp.log
+IPV6_64_LOG   = $(BUILD_DIR)/ipv6-64.log
+IPV6_A64_LOG  = $(BUILD_DIR)/aarch64/ipv6.log
 HTTP64_LOG    = $(BUILD_DIR)/http64.log
 HTTP_A64_LOG  = $(BUILD_DIR)/aarch64/http.log
 ip64-test: iso64 cprogs64 tfstool-rs
@@ -2138,6 +2147,24 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(TCP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@$(KERNEL64_DIR)/scripts/tcp-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TCP_A64_LOG).disk $(TCP_A64_LOG)
 	@echo "aarch64-tcp-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# IPv6 (K36, kernel64/scripts/ipv6-test.sh): an address from QEMU's
+# router's prefix, pings, TCP and UDP to this host's ::1, from Rust
+# (net6check) and from C (cnet six).
+ipv6-64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(IPV6_64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/ipv6-test.sh x86_64 $(ISO64_IMG) $(IPV6_64_LOG).disk $(IPV6_64_LOG)
+	@echo "ipv6-64-test passed"
+
+aarch64-ipv6-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(IPV6_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/ipv6-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IPV6_A64_LOG).disk $(IPV6_A64_LOG)
+	@echo "aarch64-ipv6-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -3052,6 +3079,8 @@ TEST64_PARTS = \
 	aarch64-ip-test \
 	tcp64-test \
 	aarch64-tcp-test \
+	ipv6-64-test \
+	aarch64-ipv6-test \
 	netbench64-test \
 	http64-test \
 	aarch64-http-test \

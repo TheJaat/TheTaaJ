@@ -5,7 +5,7 @@
 #![no_main]
 
 use abi::net as protocol;
-use taaj::net::{Ipv4, Net};
+use taaj::net::{Ipv4, Ipv6, Net};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
@@ -59,5 +59,22 @@ fn main() -> i64 {
         counted[protocol::ICMP_ERRORS]
     );
     println!("filtered {} packets dropped by the filter's rules", counted[protocol::FILTERED]);
+    // IPv6 (K36): each address, and the router a router said it is.
+    if let Ok(six) = net.info6() {
+        for &(address, prefix, state) in &six.addresses[..six.count] {
+            let state = match state {
+                protocol::ADDRESS_PREFERRED => "",
+                protocol::ADDRESS_TENTATIVE => " (being checked)",
+                _ => " (someone else's: not used)",
+            };
+            println!("ipv6     {}/{prefix}{state}", Ipv6(address));
+        }
+        if six.router != [0; 16] {
+            println!("router6  {}", Ipv6(six.router));
+        }
+        if six.dns != [0; 16] {
+            println!("dns6     {}", Ipv6(six.dns));
+        }
+    }
     0
 }

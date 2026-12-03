@@ -2,6 +2,9 @@
 //!
 //!   ping ADDRESS [COUNT [BYTES]]
 //!
+//! ADDRESS is IPv4's (10.0.2.2) or IPv6's (fec0::2, K36); for IPv6 the
+//! "ttl" is the hop limit the answer came with.
+//!
 //! Sends COUNT echo requests (4 if not said), a second apart, each
 //! with BYTES bytes of data (56), and says what came back. Exit code 0
 //! if every one was answered.
@@ -12,7 +15,7 @@
 #![no_std]
 #![no_main]
 
-use taaj::net::{Ipv4, Net, NetError};
+use taaj::net::{Ip, Net, NetError};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
@@ -25,11 +28,11 @@ fn main() -> i64 {
     let arguments = taaj::arguments();
     let number = |n: usize, default: u16| arguments.get(n).map_or(Some(default), |text| text.parse().ok());
     let (Some(to), Some(count), Some(bytes)) = (
-        arguments.first().and_then(|text| Ipv4::parse(text)),
+        arguments.first().and_then(|text| Ip::parse(text)),
         number(1, 4).filter(|&count| count > 0),
         number(2, 56).filter(|&bytes| bytes <= abi::net::PING_DATA_MAX),
     ) else {
-        eprintln!("usage: ping ADDRESS [COUNT [BYTES]] - an address like 10.0.2.2, at most {} bytes", abi::net::PING_DATA_MAX);
+        eprintln!("usage: ping ADDRESS [COUNT [BYTES]] - an address like 10.0.2.2 or fec0::2, at most {} bytes", abi::net::PING_DATA_MAX);
         return 2;
     };
     if arguments.len() > 3 {

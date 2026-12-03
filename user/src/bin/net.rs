@@ -65,8 +65,8 @@ const ADDRESS: Ipv4 = Ipv4([10, 0, 2, 15]);
 const PREFIX: u8 = 24;
 const GATEWAY: Ipv4 = Ipv4([10, 0, 2, 2]);
 
-/// The frame types this service takes from the card.
-const TYPES: [u16; 2] = [ethernet::TYPE_IPV4, ethernet::TYPE_ARP];
+/// The frame types this service takes from the card (IPv6's too, K36).
+const TYPES: [u16; 3] = [ethernet::TYPE_IPV4, ethernet::TYPE_ARP, net::wire::ipv6::ETHERTYPE];
 
 /// How many UDP ports, and how many TCP ports listened on, there can
 /// be at once. (With the connections, the card and the requests they
