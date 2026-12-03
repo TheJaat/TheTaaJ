@@ -31,7 +31,7 @@ The order matters here: each item is needed by the ones after it.
 | J16 | **R3b unwinding**, if rustc needs it (libunwind for TheTaaJ, `.eh_frame_hdr`) | M | |
 | J21 | **R4 rustc runs on TheTaaJ**, cross-built with `x.py`; `taajfs.rlib` byte for byte as the host's | L | |
 | J22 | **R5 a Makefile driving rustc without cargo**, checked against cargo on the host | L | |
-| J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | The bootloader change itself is MaK-WSL's (rule 5); TheJat-VM ports nasm The bootloader half (stage2 built with clang) on MaK-WSL's branch `boot-secure` (journal entry 259), not merged |
+| J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | The bootloader change itself is MaK-WSL's (rule 5); TheJat-VM ports nasm The bootloader half (stage2 built with clang) on MaK-WSL's branch `boot-secure` (journal entry 259), merged |
 | J24 | **R6 our own ISO 9660 / El Torito writer** (a Rust program) | M | |
 | J25 | **R6 the milestone**: `make` on TheTaaJ builds everything, the image boots and passes test64, and builds itself again to the same bytes | L | |
 
