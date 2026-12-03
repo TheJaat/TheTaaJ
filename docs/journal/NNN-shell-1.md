@@ -60,6 +60,12 @@ New checks in `boot64-test` (and the AArch64 and UEFI boots that type the same k
 5. **`cd a b` went to `a`.** Quietly - a name with a space not quoted, usually. Fixed: refused, as bash does. Proof: `cd_pwd_and_home`, and the boot test's `cd a b`.
 6. **The make tests typed C into the shell unquoted.** `int other(void);` and `/* dry */` are sh syntax: the first a syntax error, the second two wildcards (`/*` is every name in the root). Found by the host comparison of the typed lines, before any boot. Fixed: quoted in `make-test.sh` and `libc-make-test.sh`.
 
+7. **Every pipeline with a builtin was refused once `cd` had run.**
+   - **Evidence:** the first `boot64-test`: "OLDPWD: the programs started here are given no environment yet" for `echo one two three | wc`, `echo bg | wc > bgcount &` and the C_KEYS lines; check-boot.sh failed on `bgcount`.
+   - **Cause:** sh.rs gave a copy of the shell every variable, exported or not, as its environment (`everything`), so that it saw what the shell did. `cd` sets OLDPWD and PWD; after it, every copy had an environment, and the keyboard refuses environments, which its programs cannot be given. In libc's `sh` it was wrong too, quietly: a copy exported all the shell's variables to every program it ran.
+   - **Fix:** a copy gets the exported variables as its environment, as a program does, and the others as assignments at the top of its script, before the functions (`definitions`) - so the `sh` program after a `|` sees them too, which no environment could have given it.
+   - **Proof:** `a_copy_gets_variables_as_a_script_and_exports_as_its_environment`; the second `boot64-test` passed, with `got piped`, `bgecho` and `bgcount`.
+
 ## What is still missing
 
 - The environment for programs started at the keyboard: `abi::init::Run` has none. Refused by name until then (K?-keyboard-environment).
