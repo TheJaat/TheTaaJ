@@ -54,18 +54,26 @@
 //! acknowledgments come, and far fewer after a loss - a loss usually
 //! means some router on the way is full.
 //!
-//! What is not here: no window larger than 65535 bytes, no timestamps,
-//! no selective acknowledgments (the other side is not told *which*
-//! segments past a gap arrived), no waiting to send small pieces
-//! together or to acknowledge two segments with one answer.
+//! K35 added, where both SYNs ask for them: a window scale (windows
+//! past 65535 bytes, RFC 7323); timestamps (each segment carries the
+//! sender's clock and echoes the other's, which times every round trip,
+//! sent again or not); selective acknowledgments (RFC 2018: the
+//! receiver says which pieces past a gap it has, and the sender sends
+//! again only the holes); and keepalive probes for a connection quiet
+//! too long (RFC 1122), if asked for.
+//!
+//! What is not here: no PAWS (old segments told apart by their
+//! timestamps), no waiting to send small pieces together or to
+//! acknowledge two segments with one answer.
 //!
 //! Nothing here knows of addresses or ports: `stack` finds the
 //! connection a segment belongs to, and writes the headers.
 
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 
-use crate::wire::tcp::{Segment, ACK, FIN, PSH, RST, SYN};
+use crate::wire::tcp::{Options, Segment, ACK, FIN, PSH, RST, SYN};
 
 /// The longest segment this side is willing to receive: what fits an
 /// Ethernet frame after the IPv4 and TCP headers. Said in the SYN.
@@ -88,6 +96,27 @@ pub const DATA_RETRIES: u8 = 6;
 pub const FIRST_SEGMENTS: u32 = 10;
 /// How many pieces that arrived ahead of a gap are kept track of.
 const AHEAD: usize = 4;
+/// The window scale this side asks for (K35): its window read shifted
+/// left 7 - up to 8 MiB.
+pub const WINDOW_SCALE_OURS: u8 = 7;
+/// The largest shift there is (RFC 7323).
+const WINDOW_SCALE_MAX: u8 = 14;
+/// Blocks the other side said it has (SACK), kept track of.
+const SACKED: usize = 8;
+
+/// Keepalive (K35): after `idle` ms with nothing heard, a probe every
+/// `interval` ms; `probes` unanswered, and the connection is gone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Keepalive {
+    pub idle: u64,
+    pub interval: u64,
+    pub probes: u8,
+}
+
+impl Keepalive {
+    /// RFC 1122's: two hours of quiet, then nine probes 75 s apart.
+    pub const USUAL: Keepalive = Keepalive { idle: 2 * 60 * 60 * 1000, interval: 75_000, probes: 9 };
+}
 /// How long TimeWait lasts.
 pub const TIME_WAIT_MS: u64 = 10_000;
 /// How long a connection whose program has gone may take to finish
@@ -140,6 +169,8 @@ pub struct Out {
     pub flags: u8,
     pub window: u16,
     pub mss: Option<u16>,
+    /// K35's options: the window scale, SACK, timestamps.
+    pub options: Options,
     /// How many bytes were written to the buffer `poll` was given.
     pub payload: usize,
 }
@@ -319,6 +350,35 @@ pub struct Connection {
     deadline: Option<u64>,
     /// The program has gone: nobody will read what arrives.
     orphan: bool,
+
+    // K35.
+    /// Whether this side's SYN asks for the options (when it opens).
+    offer: bool,
+    /// The clock at the last call: what the timestamps carry.
+    clock: u64,
+    /// The other side's window is read shifted left this much; this
+    /// side's is said shifted right this much. 0 and 0 unless both SYNs
+    /// carried a window scale.
+    scale_send: u8,
+    scale_receive: u8,
+    /// Both SYNs carried timestamps; the other side's latest, to echo.
+    timestamps: bool,
+    timestamp_recent: u32,
+    /// Both SYNs said SACK may be sent.
+    sack: bool,
+    /// What the other side said it has past a gap: (from, to), in order,
+    /// none touching another, all after `unacknowledged`.
+    sacked: [(u32, u32); SACKED],
+    sacked_count: usize,
+    /// After three duplicate acknowledgments with SACK: sent again up
+    /// to here, so the next hole is the one after.
+    recovery: Option<u32>,
+    /// Probes when quiet, if asked for; when something was last heard,
+    /// how many probes are unanswered, and whether one is owed.
+    keepalive: Option<Keepalive>,
+    heard: u64,
+    probes: u8,
+    probe_owed: bool,
 }
 
 impl Connection {
@@ -352,7 +412,8 @@ impl Connection {
             duplicates: 0,
             retransmitted: 0,
             receive_next: 0,
-            receive: Ring::new(buffers.receive.min(usize::from(u16::MAX))),
+            // (A window scale lets more than 65535 bytes be offered, K35.)
+            receive: Ring::new(buffers.receive.min(1 << 20)),
             ahead: [(0, 0); AHEAD],
             ahead_count: 0,
             fin_ahead: None,
@@ -362,6 +423,20 @@ impl Connection {
             reset_owed: None,
             deadline: None,
             orphan: false,
+            offer: true,
+            clock: 0,
+            scale_send: 0,
+            scale_receive: 0,
+            timestamps: false,
+            timestamp_recent: 0,
+            sack: false,
+            sacked: [(0, 0); SACKED],
+            sacked_count: 0,
+            recovery: None,
+            keepalive: None,
+            heard: 0,
+            probes: 0,
+            probe_owed: false,
         }
     }
 
@@ -369,7 +444,15 @@ impl Connection {
     /// is where its numbering starts - a number an outsider cannot
     /// guess, or anyone could cut a connection off with a made-up RST.
     pub fn connect(iss: u32, buffers: Buffers) -> Connection {
-        Connection::new(State::SynSent, iss, buffers)
+        Connection::connect_with(iss, buffers, true)
+    }
+
+    /// As `connect`; `offer`: whether the SYN asks for K35's options
+    /// (a window scale, SACK, timestamps) - without, plain TCP.
+    pub fn connect_with(iss: u32, buffers: Buffers, offer: bool) -> Connection {
+        let mut connection = Connection::new(State::SynSent, iss, buffers);
+        connection.offer = offer;
+        connection
     }
 
     /// A connection the other side opened with `syn`: `poll` will give
@@ -380,8 +463,10 @@ impl Connection {
         connection
     }
 
-    /// What a SYN says: where the other side's numbering starts, and
-    /// how long a segment it takes.
+    /// What a SYN says: where the other side's numbering starts, how
+    /// long a segment it takes - and which of K35's options it asks for.
+    /// Each is used if this side asked too: a connection this side opens
+    /// asks for all of them; one it accepts asks for those the other did.
     fn heard_syn(&mut self, syn: &Segment<'_>) {
         self.receive_next = syn.sequence.wrapping_add(1);
         self.offered = self.receive_next;
@@ -390,6 +475,51 @@ impl Connection {
         self.window = u32::from(syn.window);
         self.window_sequence = syn.sequence;
         self.window_acknowledgment = syn.acknowledgment;
+        // (This side opened without asking: none of them, whatever the
+        // answer says.)
+        let none = Options::NONE;
+        let options = if self.state == State::SynSent && !self.offer { &none } else { &syn.options };
+        (self.scale_send, self.scale_receive) = match options.window_scale {
+            Some(shift) => (shift.min(WINDOW_SCALE_MAX), WINDOW_SCALE_OURS),
+            None => (0, 0),
+        };
+        self.timestamps = options.timestamps.is_some();
+        self.timestamp_recent = options.timestamps.map_or(0, |(value, _)| value);
+        self.sack = options.sack_permitted;
+    }
+
+    /// Probes when the connection is quiet (K35), or none.
+    pub fn set_keepalive(&mut self, keepalive: Option<Keepalive>) {
+        self.keepalive = keepalive;
+    }
+
+    /// The other side's window, as `segment` says it: shifted, unless
+    /// it is a SYN's (RFC 7323: a SYN's window is never scaled).
+    fn their_window(&self, segment: &Segment<'_>) -> u32 {
+        if segment.has(SYN) { u32::from(segment.window) } else { u32::from(segment.window) << self.scale_send }
+    }
+
+    /// The options every segment after the SYNs carries: the timestamps,
+    /// and what is held past a gap (SACK).
+    fn options(&self) -> Options {
+        let mut options = Options::NONE;
+        if self.timestamps {
+            options.timestamps = Some((self.clock as u32, self.timestamp_recent));
+        }
+        if self.sack {
+            for (slot, &block) in options.sack.iter_mut().zip(&self.ahead[..self.ahead_count]) {
+                *slot = block;
+                options.sack_count += 1;
+            }
+        }
+        options
+    }
+
+    /// The most data a segment carries: the other side's MSS, less the
+    /// options sent with it.
+    fn room(&self) -> usize {
+        let options = self.options().length();
+        self.mss.saturating_sub(options).max(1)
     }
 
     pub fn state(&self) -> State {
@@ -458,7 +588,9 @@ impl Connection {
         // buffer. (Saying so for every byte read would have the other
         // side send segments of one byte: the "silly window".)
         let grown = self.receive_next.wrapping_add(self.window_offer()).wrapping_sub(self.offered);
-        if self.state != State::Closed && grown as usize >= usize::from(MSS_OURS).min(self.receive.bytes.len() / 2) {
+        // (Negative while what was promised before is more than would be
+        // offered now, K35: nothing new to say.)
+        if self.state != State::Closed && (grown as i32) > 0 && grown as usize >= usize::from(MSS_OURS).min(self.receive.bytes.len() / 2) {
             self.acknowledgment_owed = true;
         }
     }
@@ -561,9 +693,12 @@ impl Connection {
         (self.rto << self.backoff.min(16)).min(RTO_MAX_MS)
     }
 
-    /// How many bytes the other side may be told there is room for.
+    /// How many bytes the other side may be told there is room for: no
+    /// more than 65535 said, shifted (K35), and a whole number of the
+    /// shift's steps.
     fn window_offer(&self) -> u32 {
-        self.receive.free().min(usize::from(u16::MAX)) as u32
+        let free = self.receive.free().min(usize::from(u16::MAX) << self.scale_receive) as u32;
+        free >> self.scale_receive << self.scale_receive
     }
 
     /// One past the last byte written: the number the FIN takes.
@@ -575,9 +710,17 @@ impl Connection {
     /// now - which settles what was owed.
     fn out(&mut self, sequence: u32, flags: u8, payload: usize) -> Out {
         let window = self.window_offer();
-        self.offered = self.receive_next.wrapping_add(window);
+        // What was promised is never taken back (RFC 9293): said in
+        // steps of the scale (K35), the window said now can end before
+        // the last one did - and what the other side sent up to there
+        // must still be taken.
+        let offering = self.receive_next.wrapping_add(window);
+        if !before(offering, self.offered) {
+            self.offered = offering;
+        }
         self.acknowledgment_owed = false;
-        Out { sequence, acknowledgment: self.receive_next, flags, window: window as u16, mss: None, payload }
+        let options = self.options();
+        Out { sequence, acknowledgment: self.receive_next, flags, window: (window >> self.scale_receive) as u16, mss: None, options, payload }
     }
 
     /// Notes that numbers up to `end` are on their way: the timer runs
@@ -606,7 +749,7 @@ impl Connection {
     /// The most data in one segment the other side takes: what the card
     /// cuts a longer one into (K58).
     pub fn segment_size(&self) -> usize {
-        self.mss
+        self.room()
     }
 
     /// Whether segments longer than `segment_size` may be sent - as long
@@ -616,12 +759,13 @@ impl Connection {
     }
 
     pub fn poll(&mut self, now: u64, payload: &mut [u8]) -> Option<Out> {
+        self.clock = now;
         match self.reset_owed.take() {
             Some(Reset::Abort) => {
-                return Some(Out { sequence: self.highest, acknowledgment: self.receive_next, flags: RST | ACK, window: 0, mss: None, payload: 0 });
+                return Some(Out { sequence: self.highest, acknowledgment: self.receive_next, flags: RST | ACK, window: 0, mss: None, options: Options::NONE, payload: 0 });
             }
             Some(Reset::Reply(sequence)) => {
-                return Some(Out { sequence, acknowledgment: 0, flags: RST, window: 0, mss: None, payload: 0 });
+                return Some(Out { sequence, acknowledgment: 0, flags: RST, window: 0, mss: None, options: Options::NONE, payload: 0 });
             }
             None => {}
         }
@@ -632,11 +776,22 @@ impl Connection {
                     self.retransmitted += 1;
                 }
                 self.sent(self.iss.wrapping_add(1), now);
-                let window = self.window_offer();
+                // A SYN's window is never scaled (K35).
+                let window = self.receive.free().min(usize::from(u16::MAX)) as u32;
                 self.offered = self.receive_next.wrapping_add(window);
                 self.acknowledgment_owed = false;
-                let (flags, acknowledgment) = if self.state == State::SynSent { (SYN, 0) } else { (SYN | ACK, self.receive_next) };
-                return Some(Out { sequence: self.iss, acknowledgment, flags, window: window as u16, mss: Some(MSS_OURS), payload: 0 });
+                let opening = self.state == State::SynSent;
+                let (flags, acknowledgment) = if opening { (SYN, 0) } else { (SYN | ACK, self.receive_next) };
+                // K35: all asked for when opening (unless told not to);
+                // when answering, those the other side asked for.
+                let asking = opening && self.offer;
+                let options = Options {
+                    window_scale: (asking || self.scale_receive != 0).then_some(WINDOW_SCALE_OURS),
+                    sack_permitted: asking || self.sack,
+                    timestamps: (asking || self.timestamps).then_some((now as u32, self.timestamp_recent)),
+                    ..Options::NONE
+                };
+                return Some(Out { sequence: self.iss, acknowledgment, flags, window: window as u16, mss: Some(MSS_OURS), options, payload: 0 });
             }
             State::SynSent => return None,
             State::SynReceived => {}
@@ -649,6 +804,12 @@ impl Connection {
         if self.acknowledgment_owed {
             return Some(self.out(self.highest, ACK, 0));
         }
+        // A keepalive probe (K35): a number already acknowledged, which
+        // the other side answers with where it is.
+        if self.probe_owed {
+            self.probe_owed = false;
+            return Some(self.out(self.unacknowledged.wrapping_sub(1), ACK, 0));
+        }
         None
     }
 
@@ -660,17 +821,41 @@ impl Connection {
             self.resend_one = false;
             self.sample = None;
             // Only what was sent before, and no more than the other
-            // side has room for.
-            let sent_before = self.highest.wrapping_sub(self.unacknowledged) as usize;
-            let count = self.send.length.min(self.mss).min(payload.len()).min(sent_before).min(self.window as usize);
+            // side has room for. With SACK (K35), the next hole: what
+            // the other side has is not sent again.
+            let (start, hole) = match self.recovery {
+                Some(from) if self.sack => self.hole(from).unwrap_or((self.unacknowledged, 0)),
+                _ => (self.unacknowledged, usize::MAX),
+            };
+            let offset = start.wrapping_sub(self.unacknowledged) as usize;
+            let sent_before = self.highest.wrapping_sub(start) as usize;
+            let room = (self.window as usize).saturating_sub(offset);
+            let count = self.send.length.saturating_sub(offset).min(self.room()).min(payload.len()).min(sent_before).min(room).min(hole);
             if count > 0 {
-                self.send.copy_out(0, &mut payload[..count]);
+                self.send.copy_out(offset, &mut payload[..count]);
                 self.retransmitted += 1;
-                return Some(self.out(self.unacknowledged, ACK, count));
+                if self.sack {
+                    self.recovery = Some(start.wrapping_add(count as u32));
+                }
+                return Some(self.out(start, ACK, count));
             }
             if fin_sent && !self.fin_acknowledged {
                 self.retransmitted += 1;
                 return Some(self.out(end, FIN | ACK, 0));
+            }
+        }
+        // Sent again after a timeout (K35): what the other side said it
+        // has is passed over, and a segment stops where the next such
+        // piece starts.
+        let mut until_sacked = usize::MAX;
+        if self.sack && before(self.next, self.highest) {
+            for &(from, to) in &self.sacked[..self.sacked_count] {
+                if !before(self.next, from) && before(self.next, to) {
+                    self.next = to;
+                } else if after(from, self.next) {
+                    until_sacked = until_sacked.min(from.wrapping_sub(self.next) as usize);
+                    break;
+                }
             }
         }
         // Negative when the FIN has gone out: `next` is one past it.
@@ -681,13 +866,14 @@ impl Connection {
             if room == 0 && self.probe {
                 room = 1;
             }
-            let mut count = (pending as usize).min(if self.large { payload.len() } else { self.mss }).min(payload.len()).min(room as usize);
+            let room_here = self.room();
+            let mut count = (pending as usize).min(if self.large { payload.len() } else { room_here }).min(payload.len()).min(room as usize).min(until_sacked);
             // A segment the card cuts up (K58): no more than the
             // congestion window has room for, in whole segments - at
             // least one, which the check below may hold back as before.
-            if count > self.mss {
-                let allowed = (self.congestion_window.saturating_sub(in_flight) as usize) / self.mss * self.mss;
-                count = count.min(allowed.max(self.mss));
+            if count > room_here {
+                let allowed = (self.congestion_window.saturating_sub(in_flight) as usize) / room_here * room_here;
+                count = count.min(allowed.max(room_here));
             }
             // This side's own limit is counted in whole segments: when
             // what is left of it is less than the segment there is to
@@ -723,6 +909,21 @@ impl Connection {
 
     /// The clock.
     pub fn tick(&mut self, now: u64) {
+        self.clock = now;
+        // Keepalive (K35): quiet too long, with nothing on its way - a
+        // probe; too many unanswered, and the other side is gone.
+        if let (Some(keep), State::Established) = (self.keepalive, self.state) {
+            let quiet = self.unacknowledged == self.highest && self.send.length == 0;
+            let due = self.heard + keep.idle + u64::from(self.probes) * keep.interval;
+            if quiet && now >= due {
+                if self.probes >= keep.probes {
+                    self.reset_owed = Some(Reset::Abort);
+                    return self.fail(Failure::TimedOut);
+                }
+                self.probes += 1;
+                self.probe_owed = true;
+            }
+        }
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             if self.state == State::TimeWait {
                 self.end();
@@ -791,6 +992,10 @@ impl Connection {
 
     /// A segment arrived for this connection.
     pub fn segment(&mut self, segment: &Segment<'_>, now: u64) {
+        self.clock = now;
+        // Something heard: no probe is owed (K35).
+        self.heard = now;
+        self.probes = 0;
         match self.state {
             State::Closed => {}
             State::SynSent => self.segment_while_opening(segment, now),
@@ -874,7 +1079,72 @@ impl Connection {
         self.duplicates = 0;
         self.resend_one = false;
         self.probe = false;
+        self.recovery = None;
         self.timer = if acknowledged == self.highest { None } else { Some(now + self.wait()) };
+        // What the other side said it had, and has now acknowledged
+        // anyway, is forgotten (K35).
+        let unacknowledged = self.unacknowledged;
+        let mut kept = 0;
+        for n in 0..self.sacked_count {
+            let (from, to) = self.sacked[n];
+            if after(to, unacknowledged) {
+                self.sacked[kept] = (if before(from, unacknowledged) { unacknowledged } else { from }, to);
+                kept += 1;
+            }
+        }
+        self.sacked_count = kept;
+    }
+
+    /// The first hole from `from` on (K35): a stretch sent but neither
+    /// acknowledged nor said to have arrived, before the last that was.
+    /// (start, bytes).
+    fn hole(&self, from: u32) -> Option<(u32, usize)> {
+        let mut at = if before(from, self.unacknowledged) { self.unacknowledged } else { from };
+        for &(start, end) in &self.sacked[..self.sacked_count] {
+            if before(at, start) {
+                return Some((at, start.wrapping_sub(at) as usize));
+            }
+            if before(at, end) {
+                at = end;
+            }
+        }
+        None
+    }
+
+    /// Whether the hole at `start` is taken to be lost (RFC 6675): three
+    /// segments' worth past it have arrived - less, and it may only be
+    /// late, on a network that changes the order.
+    fn lost(&self, start: u32) -> bool {
+        let past: u32 = self.sacked[..self.sacked_count].iter().filter(|&&(from, _)| after(from, start)).map(|&(from, to)| to.wrapping_sub(from)).sum();
+        past as usize >= 3 * self.mss
+    }
+
+    /// What the other side says it has past a gap (K35): kept, merged.
+    fn heard_sack(&mut self, blocks: &[(u32, u32)]) {
+        for &(from, to) in blocks {
+            // Only what lies between what is acknowledged and what was
+            // ever sent: anything else is a mistake, or a lie.
+            if !after(to, from) || !after(from, self.unacknowledged) || after(to, self.highest) {
+                continue;
+            }
+            let mut list: Vec<(u32, u32)> = self.sacked[..self.sacked_count].to_vec();
+            list.push((from, to));
+            list.sort_by(|a, b| if before(a.0, b.0) { core::cmp::Ordering::Less } else if a.0 == b.0 { core::cmp::Ordering::Equal } else { core::cmp::Ordering::Greater });
+            let mut merged: Vec<(u32, u32)> = Vec::new();
+            for (start, end) in list {
+                match merged.last_mut() {
+                    Some(last) if !after(start, last.1) => {
+                        if after(end, last.1) {
+                            last.1 = end;
+                        }
+                    }
+                    _ => merged.push((start, end)),
+                }
+            }
+            merged.truncate(SACKED);
+            self.sacked_count = merged.len();
+            self.sacked[..merged.len()].copy_from_slice(&merged);
+        }
     }
 
     fn segment_synchronized(&mut self, segment: &Segment<'_>, now: u64) {
@@ -882,7 +1152,10 @@ impl Connection {
         //    If not it is old, or doubled - or not of this connection
         //    at all. The answer is where this side really is.
         let expected = self.receive_next;
-        let window = self.window_offer();
+        // What was promised (`offered`), which a window said in steps of
+        // the scale (K35) can make more than what would be offered now.
+        let promised = self.offered.wrapping_sub(expected);
+        let window = if (promised as i32) > 0 { promised.max(self.window_offer()) } else { self.window_offer() };
         let within = |number: u32| !before(number, expected) && before(number, expected.wrapping_add(window));
         let length = segment.length();
         let acceptable = match (length, window) {
@@ -908,7 +1181,7 @@ impl Connection {
                 {
                     self.acknowledged(segment.acknowledgment, now);
                     self.state = if self.closing { State::FinWait1 } else { State::Established };
-                    self.window = u32::from(segment.window);
+                    self.window = self.their_window(segment);
                 }
                 // Its SYN again: the SYN+ACK was lost. Sent again now.
                 State::SynReceived if segment.has(SYN) && segment.sequence.wrapping_add(1) == expected => {
@@ -950,7 +1223,7 @@ impl Connection {
             }
             self.acknowledged(acknowledged, now);
             self.state = if self.closing { State::FinWait1 } else { State::Established };
-            self.window = u32::from(segment.window);
+            self.window = self.their_window(segment);
             self.window_sequence = segment.sequence;
             self.window_acknowledgment = acknowledged;
         }
@@ -962,18 +1235,37 @@ impl Connection {
         if !before(acknowledged, self.unacknowledged) {
             // The other side is there.
             self.retries = 0;
-            let window = u32::from(segment.window);
+            let window = self.their_window(segment);
+            // Timestamps (K35): the other side's clock, to echo - from
+            // a segment that does not lie ahead of what was expected -
+            // and a round trip timed by the echo of this side's.
+            if let (true, Some((value, echo))) = (self.timestamps, segment.options.timestamps) {
+                if !after(segment.sequence, expected) {
+                    self.timestamp_recent = value;
+                }
+                if after(acknowledged, self.unacknowledged) && echo != 0 {
+                    self.sample = None;
+                    self.measured(now.saturating_sub(u64::from(echo)) & u64::from(u32::MAX));
+                }
+            }
+            if self.sack {
+                self.heard_sack(segment.options.blocks());
+            }
             if after(acknowledged, self.unacknowledged) {
                 self.acknowledged(acknowledged, now);
             } else if length == 0 && window == self.window && window > 0 && self.unacknowledged != self.highest {
                 // The same acknowledgment again, for nothing: it has
                 // received something *after* a gap. Three times, and
-                // what should fill the gap is taken to be lost.
+                // what should fill the gap is taken to be lost - and with
+                // SACK (K35), each one after that sends the next hole.
                 self.duplicates = self.duplicates.saturating_add(1);
                 if self.duplicates == 3 {
                     self.resend_one = true;
+                    self.recovery = Some(self.unacknowledged);
                     self.slow_start_until = self.half_of_what_was_on_its_way();
                     self.congestion_window = self.slow_start_until;
+                } else if self.duplicates > 3 && self.sack && self.recovery.and_then(|from| self.hole(from)).is_some_and(|(start, _)| self.lost(start)) {
+                    self.resend_one = true;
                 }
             }
             // The window, unless this segment is older than the one
@@ -1117,6 +1409,12 @@ impl Connection {
 mod tests {
     use super::*;
 
+    /// A connection opened without K35's options: plain TCP, as the
+    /// tests before K35 expect it.
+    fn plain(iss: u32, buffers: Buffers) -> Connection {
+        Connection::connect_with(iss, buffers, false)
+    }
+
     /// A segment as one side gave it, kept: what the wire carries.
     #[derive(Clone, Debug, PartialEq)]
     struct Sent {
@@ -1134,6 +1432,7 @@ mod tests {
                 flags: self.out.flags,
                 window: self.out.window,
                 mss: self.out.mss,
+                options: self.out.options,
                 payload: &self.data,
             }
         }
@@ -1145,7 +1444,7 @@ mod tests {
 
     /// A segment made by hand: what some other machine might send.
     fn made(sequence: u32, acknowledgment: u32, flags: u8, window: u16, data: &[u8]) -> Sent {
-        Sent { out: Out { sequence, acknowledgment, flags, window, mss: None, payload: data.len() }, data: data.to_vec() }
+        Sent { out: Out { sequence, acknowledgment, flags, window, mss: None, options: Options::NONE, payload: data.len() }, data: data.to_vec() }
     }
 
     /// Everything `connection` has to send now.
@@ -1185,7 +1484,7 @@ mod tests {
     /// Two sides of a connection that has been made: the first opened
     /// it. Their numberings start at `a` and `b`.
     fn pair_from(a: u32, b: u32, buffers_a: Buffers, buffers_b: Buffers) -> (Connection, Connection) {
-        let mut opener = Connection::connect(a, buffers_a);
+        let mut opener = plain(a, buffers_a);
         let syn = drain(&mut opener, 0);
         let mut listener = Connection::accept(b, &syn[0].segment(), buffers_b);
         settle(&mut opener, &mut listener, 0);
@@ -1243,24 +1542,25 @@ mod tests {
 
     #[test]
     fn three_segments_make_a_connection() {
-        let mut opener = Connection::connect(A, Buffers::default());
+        let mut opener = plain(A, Buffers::default());
         assert_eq!(opener.write(b"too early"), 0, "nothing is taken before the connection is made");
         let syn = drain(&mut opener, 0);
-        assert_eq!(syn, [Sent { out: Out { sequence: A, acknowledgment: 0, flags: SYN, window: 16384, mss: Some(1460), payload: 0 }, data: vec![] }]);
+        let asked = Options::NONE;
+        assert_eq!(syn, [Sent { out: Out { sequence: A, acknowledgment: 0, flags: SYN, window: 16384, mss: Some(1460), options: asked, payload: 0 }, data: vec![] }]);
         assert_eq!(opener.state(), State::SynSent);
         assert_eq!(opener.next_timer(), Some(RTO_FIRST_MS));
 
         let mut listener = Connection::accept(B, &syn[0].segment(), Buffers::default());
         let answer = drain(&mut listener, 0);
         assert_eq!(answer.len(), 1);
-        assert_eq!(answer[0].out, Out { sequence: B, acknowledgment: A + 1, flags: SYN | ACK, window: 16384, mss: Some(1460), payload: 0 });
+        assert_eq!(answer[0].out, Out { sequence: B, acknowledgment: A + 1, flags: SYN | ACK, window: 16384, mss: Some(1460), options: asked, payload: 0 });
         assert_eq!(listener.state(), State::SynReceived);
 
         deliver(&mut opener, &answer, 30);
         assert_eq!(opener.state(), State::Established);
         let third = drain(&mut opener, 30);
         assert_eq!(third.len(), 1);
-        assert_eq!(third[0].out, Out { sequence: A + 1, acknowledgment: B + 1, flags: ACK, window: 16384, mss: None, payload: 0 });
+        assert_eq!(third[0].out, Out { sequence: A + 1, acknowledgment: B + 1, flags: ACK, window: 16384, mss: None, options: Options::NONE, payload: 0 });
         deliver(&mut listener, &third, 60);
         assert_eq!(listener.state(), State::Established);
         // And then both are silent, with no clock running.
@@ -1368,7 +1668,7 @@ mod tests {
 
     #[test]
     fn a_syn_nobody_answers_is_given_up_on_after_half_a_minute() {
-        let mut opener = Connection::connect(A, Buffers::default());
+        let mut opener = plain(A, Buffers::default());
         let mut syns = 0;
         let mut now = 0;
         loop {
@@ -1385,7 +1685,7 @@ mod tests {
 
     #[test]
     fn no_such_port_is_an_answer_too() {
-        let mut opener = Connection::connect(A, Buffers::default());
+        let mut opener = plain(A, Buffers::default());
         drain(&mut opener, 0);
         // A RST that does not name the SYN could be anyone's.
         opener.segment(&made(0, A + 77, RST | ACK, 0, &[]).segment(), 5);
@@ -1399,7 +1699,7 @@ mod tests {
 
     #[test]
     fn an_answer_to_some_older_connection_is_told_to_go_away() {
-        let mut opener = Connection::connect(A, Buffers::default());
+        let mut opener = plain(A, Buffers::default());
         drain(&mut opener, 0);
         // A SYN+ACK acknowledging a number this side never used.
         opener.segment(&made(B, 777, SYN | ACK, 100, &[]).segment(), 5);
@@ -1418,7 +1718,7 @@ mod tests {
 
     #[test]
     fn a_lost_syn_ack_is_sent_again_when_the_syn_comes_again() {
-        let mut opener = Connection::connect(A, Buffers::default());
+        let mut opener = plain(A, Buffers::default());
         let syn = drain(&mut opener, 0);
         let mut listener = Connection::accept(B, &syn[0].segment(), Buffers::default());
         let lost = drain(&mut listener, 0);
@@ -1448,8 +1748,8 @@ mod tests {
 
     #[test]
     fn both_sides_may_open_at_once() {
-        let mut a = Connection::connect(A, Buffers::default());
-        let mut b = Connection::connect(B, Buffers::default());
+        let mut a = plain(A, Buffers::default());
+        let mut b = plain(B, Buffers::default());
         let from_a = drain(&mut a, 0);
         let from_b = drain(&mut b, 0);
         deliver(&mut b, &from_a, 10);
@@ -1958,7 +2258,7 @@ mod tests {
         assert_eq!(b.failure(), Some(Failure::Reset));
 
         // Before the connection was made: nothing to say.
-        let mut opener = Connection::connect(A, Buffers::default());
+        let mut opener = plain(A, Buffers::default());
         drain(&mut opener, 0);
         opener.close(0);
         assert_eq!((opener.state(), opener.next_timer()), (State::Closed, None));
@@ -2015,8 +2315,13 @@ mod tests {
     /// and delivers some late (so: out of order). Returns the
     /// simulated time it took, and how many segments were sent again.
     fn across_a_bad_network(seed: u64, lost: u64, there: &[u8], back: &[u8], buffers: Buffers) -> (u64, u32) {
+        across_a_bad_network_with(seed, lost, there, back, buffers, false)
+    }
+
+    /// As `across_a_bad_network`; `offer`: with K35's options.
+    fn across_a_bad_network_with(seed: u64, lost: u64, there: &[u8], back: &[u8], buffers: Buffers, offer: bool) -> (u64, u32) {
         let mut dice = Dice(seed);
-        let mut a = Connection::connect(dice.roll(1 << 32) as u32, buffers);
+        let mut a = Connection::connect_with(dice.roll(1 << 32) as u32, buffers, offer);
         let mut b: Option<Connection> = None;
         // In flight: when it arrives, to which side, what.
         let mut wire: Vec<(u64, bool, Sent)> = Vec::new();
@@ -2114,5 +2419,156 @@ mod tests {
         // Nothing to send at all, one way or both.
         across_a_bad_network(30, 10, &[], &back[..2000], Buffers::default());
         across_a_bad_network(31, 10, &[], &[], Buffers::default());
+    }
+
+    // ---- K35 --------------------------------------------------------
+
+    #[test]
+    fn the_options_are_used_only_if_both_ask() {
+        // Both: the side that opens asks for all, the other answers so.
+        let mut opener = Connection::connect(A, Buffers::default());
+        let syn = drain(&mut opener, 5);
+        assert_eq!(syn[0].out.options.window_scale, Some(WINDOW_SCALE_OURS));
+        assert!(syn[0].out.options.sack_permitted && syn[0].out.options.timestamps == Some((5, 0)));
+        let mut listener = Connection::accept(B, &syn[0].segment(), Buffers::default());
+        let answer = drain(&mut listener, 7);
+        assert_eq!(answer[0].out.options.timestamps, Some((7, 5)), "its clock, and the opener's echoed");
+        assert_eq!((answer[0].out.options.window_scale, answer[0].out.options.sack_permitted), (Some(WINDOW_SCALE_OURS), true));
+        // A SYN's window is never scaled.
+        assert_eq!(answer[0].out.window, 16384);
+        deliver(&mut opener, &answer, 9);
+        assert!(opener.timestamps && opener.sack && opener.scale_send == WINDOW_SCALE_OURS);
+        // Every segment after carries the timestamps; windows are said shifted.
+        let third = drain(&mut opener, 9);
+        assert_eq!(third[0].out.options.timestamps, Some((9, 7)));
+        assert_eq!(third[0].out.window, (16384 >> WINDOW_SCALE_OURS) as u16);
+        deliver(&mut listener, &third, 9);
+        assert_eq!(listener.window, 16384, "read shifted back");
+
+        // A plain SYN: answered plainly.
+        let mut plain_one = plain(A, Buffers::default());
+        let syn = drain(&mut plain_one, 0);
+        assert_eq!(syn[0].out.options, Options::NONE);
+        let mut listener = Connection::accept(B, &syn[0].segment(), Buffers::default());
+        assert_eq!(drain(&mut listener, 0)[0].out.options, Options::NONE);
+    }
+
+    #[test]
+    fn a_window_past_65535_with_a_scale() {
+        let big = Buffers { send: 512 * 1024, receive: 512 * 1024 };
+        let mut opener = Connection::connect(A, big);
+        let syn = drain(&mut opener, 0);
+        let mut listener = Connection::accept(B, &syn[0].segment(), big);
+        settle(&mut opener, &mut listener, 0);
+        assert!(listener.window_offer() > 65535, "offered: {}", listener.window_offer());
+        // And a lot of data crosses whole - the opener reading the room
+        // the listener's answers say, past 65535 (the SYN's is not scaled).
+        let data = pattern(600_000, 3);
+        let mut written = 0;
+        let mut got = Vec::new();
+        let mut widest = 0;
+        for now in 0..2000 {
+            written += opener.write(&data[written..]);
+            settle(&mut opener, &mut listener, now);
+            widest = widest.max(opener.window);
+            got.extend(read_all(&mut listener));
+            if got.len() == data.len() {
+                break;
+            }
+        }
+        assert!(widest > 65535, "the opener read at most {widest} of room");
+        assert!(got == data, "{} of {} bytes", got.len(), data.len());
+    }
+
+    /// Twenty segments, three of them lost (the 3rd, 6th and 9th), on a
+    /// network that loses nothing else: how many segments were sent
+    /// again before all arrived, and every byte checked.
+    fn three_lost_of_twenty(offer: bool) -> u32 {
+        let mut opener = Connection::connect_with(A, Buffers { send: 64 * 1024, receive: 64 * 1024 }, offer);
+        let syn = drain(&mut opener, 0);
+        let mut listener = Connection::accept(B, &syn[0].segment(), Buffers { send: 64 * 1024, receive: 64 * 1024 });
+        settle(&mut opener, &mut listener, 0);
+        let data = pattern(20 * 1400, 5);
+        assert_eq!(opener.write(&data), data.len());
+        let first = drain(&mut opener, 10);
+        let kept: Vec<Sent> = first.into_iter().enumerate().filter(|(n, _)| ![2, 5, 8].contains(n)).map(|(_, sent)| sent).collect();
+        deliver(&mut listener, &kept, 10);
+        let mut got = read_all(&mut listener);
+        for now in (20..60_000).step_by(10) {
+            opener.tick(now);
+            settle(&mut opener, &mut listener, now);
+            got.extend(read_all(&mut listener));
+            if got.len() == data.len() {
+                break;
+            }
+        }
+        assert!(got == data, "{} of {} bytes", got.len(), data.len());
+        opener.retransmitted()
+    }
+
+    #[test]
+    fn selective_acknowledgments_send_again_only_what_was_lost() {
+        let (with, without) = (three_lost_of_twenty(true), three_lost_of_twenty(false));
+        assert_eq!(with, 3, "with SACK, the three lost and no more");
+        assert!(without > with, "without SACK {without} sent again");
+        // Over a network that loses, doubles and delays: every byte
+        // there, with SACK too.
+        let (there, back) = (pattern(60_000, 9), pattern(30_000, 4));
+        for seed in 60..66 {
+            across_a_bad_network_with(seed, 10, &there, &back, Buffers::default(), true);
+        }
+        for seed in 80..84 {
+            across_a_bad_network_with(seed, 25, &there[..20_000], &back[..10_000], Buffers::default(), true);
+        }
+    }
+
+    #[test]
+    fn the_receiver_says_what_it_has_past_a_gap() {
+        let mut opener = Connection::connect(A, Buffers::default());
+        let syn = drain(&mut opener, 0);
+        let mut listener = Connection::accept(B, &syn[0].segment(), Buffers::default());
+        settle(&mut opener, &mut listener, 0);
+        opener.write(&pattern(3000, 1));
+        let sent = drain(&mut opener, 10);
+        assert!(sent.len() >= 3);
+        // The first lost: the others are kept, and said.
+        deliver(&mut listener, &sent[1..], 10);
+        let answers = drain(&mut listener, 10);
+        let blocks = answers.last().unwrap().out.options;
+        assert_eq!(blocks.blocks(), [(sent[1].out.sequence, sent[2].out.sequence + sent[2].data.len() as u32)]);
+        // The opener takes note: the next hole is only the first segment.
+        deliver(&mut opener, &answers, 10);
+        assert_eq!(opener.hole(opener.unacknowledged), Some((sent[0].out.sequence, sent[0].data.len())));
+    }
+
+    #[test]
+    fn a_quiet_connection_is_probed_and_ended_if_nobody_answers() {
+        let (mut opener, mut listener) = (Connection::connect(A, Buffers::default()), None);
+        let syn = drain(&mut opener, 0);
+        let mut other = Connection::accept(B, &syn[0].segment(), Buffers::default());
+        settle(&mut opener, &mut other, 0);
+        listener.replace(other);
+        let listener = listener.as_mut().unwrap();
+        opener.set_keepalive(Some(Keepalive { idle: 1000, interval: 100, probes: 3 }));
+        // Answered: the connection stays.
+        opener.tick(1000);
+        let probe = drain(&mut opener, 1000);
+        assert_eq!((probe.len(), probe[0].out.sequence), (1, opener.unacknowledged.wrapping_sub(1)));
+        deliver(listener, &probe, 1000);
+        deliver(&mut opener, &drain(listener, 1000), 1001);
+        opener.tick(1050);
+        assert!(drain(&mut opener, 1050).is_empty(), "heard from: no probe yet");
+        // Not answered: three probes, then gone, and the other side told.
+        let mut probes = 0;
+        for now in (2001..3000).step_by(10) {
+            opener.tick(now);
+            let sent = drain(&mut opener, now);
+            probes += sent.iter().filter(|sent| sent.out.flags == ACK).count();
+            if opener.state() == State::Closed {
+                assert!(sent.iter().any(|sent| sent.has(RST)));
+                break;
+            }
+        }
+        assert_eq!((probes, opener.failure()), (3, Some(Failure::TimedOut)));
     }
 }

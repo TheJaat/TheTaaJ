@@ -9,6 +9,9 @@
 //!                                             that protocol, to PORT
 //!                                             here, are dropped
 //!   netfilter clear                           no rules
+//!   netfilter loss PERCENT                    a lossy network, for tests
+//!                                             (K35): that many frames in
+//!                                             a hundred dropped, each way
 //!
 //! The rules hold until the network service restarts: nothing is kept.
 
@@ -25,7 +28,7 @@ use taaj::{eprintln, println};
 
 taaj::program!(main);
 
-const USAGE: &str = "usage: netfilter [drop FROM [tcp|udp|icmp] [PORT] | clear]";
+const USAGE: &str = "usage: netfilter [drop FROM [tcp|udp|icmp] [PORT] | clear | loss PERCENT]";
 
 /// One rule, as `netfilter drop` takes it: "from 10.0.2.0/24 udp to port 53".
 fn describe(rule: &FilterRule) -> String {
@@ -90,6 +93,23 @@ fn main() -> i64 {
             return 0;
         }
         Some("clear") if arguments.len() == 1 => rules.clear(),
+        // A lossy network (K35's test): not a rule, said at once.
+        Some("loss") if arguments.len() == 2 => {
+            let Some(percent) = arguments[1].parse::<u8>().ok().filter(|&percent| percent <= abi::net::LOSS_MAX) else {
+                eprintln!("netfilter: loss: a number from 0 to {}", abi::net::LOSS_MAX);
+                return 2;
+            };
+            return match net.set_loss(percent) {
+                Ok(()) => {
+                    println!("netfilter: {percent} frames in a hundred dropped, each way");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("netfilter: {}", error.describe());
+                    1
+                }
+            };
+        }
         Some("drop") => match parse(&arguments[1..]) {
             Some(rule) => rules.push(rule),
             None => {

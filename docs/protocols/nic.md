@@ -116,6 +116,33 @@ From the driver to a listener, in place of Last: the last bytes of a frame whose
 | 0 | (what it is) | u8 = 10 |
 | 1 | bytes | bytes |
 
+## ListenRing (request 11)
+
+Frames through shared rings (K54), in place of messages: as Listen, with `memory`, abi::nic::RING_MEMORY bytes, zeroed, for two rings - the frames received at RING_IN, written by the driver, and the frames to send at RING_OUT, written by the client (the ring crate's layout). Not answered: the client asks Info after it, and finds abi::nic::RING_TAKEN at the memory's start if the driver took the rings; a driver that did not closed both handles.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 11 |
+| 1 | types | bytes |
+
+Handles, in order: frames, memory.
+
+## RingReady (request 12)
+
+A doorbell, from the driver on a ring listener's channel: frames are in its ring (K54). Sent only when the listener has said it sleeps.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 12 |
+
+## RingSend (request 13)
+
+A doorbell, from a client with rings: frames to send are in its ring (K54). Sent only when the driver has said it sleeps. No handle, no answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 13 |
+
 ## Answer (a reply)
 
 What Stall and Crash are answered, and any request the driver does not know: 0 OK, 1 BAD_REQUEST.
