@@ -1,0 +1,8 @@
+[package]
+name = "protocols"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's protocols, written by tools/idl from idl/ (K151)"
+publish = false
+
+[dependencies]

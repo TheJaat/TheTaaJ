@@ -102,6 +102,10 @@ name = "nvme"
 version = "0.1.0"
 
 [[package]]
+name = "protocols"
+version = "0.1.0"
+
+[[package]]
 name = "registry"
 version = "0.1.0"
 dependencies = [
@@ -169,6 +173,7 @@ dependencies = [
  "input",
  "net",
  "nvme",
+ "protocols",
  "registry",
  "script",
  "servicefile",

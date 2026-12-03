@@ -1,0 +1,36 @@
+# The machine's settings (K150), kept by settingsd: "settings" to read and watch, "settings.change" to change them too. A setting is a name and a one-line value.
+protocol settings 1
+
+# Init's watchdog asks: answered Answer with OK.
+request Ping 1
+    handle answer
+
+# A setting's value: answered Answer with OK and the value, or NO_SUCH.
+request Get 2
+    name: text
+    handle answer
+
+# `name=value`: the setting changed, kept and told to its watchers. Only on settings.change.
+request Set 3
+    text: text
+    handle answer
+
+# The settings whose names begin with `prefix`: answered Answer with a `name=value` line each.
+request List 4
+    prefix: text
+    handle answer
+
+# Each change to a setting whose name begins with `prefix`, told on `events` as Changed.
+request Watch 5
+    prefix: text
+    handle answer
+    handle events
+
+# A change, told to a watcher: `name=value`.
+request Changed 6
+    text: text
+
+# What a request is answered: 0 OK, 1 NO_SUCH, 2 REFUSED; and text.
+reply Answer
+    status: u8
+    text: text

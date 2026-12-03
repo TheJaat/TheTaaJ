@@ -310,6 +310,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 300 | [Open files and watches outlive the file service (TheJat-WSL/ci, merged after its night test)](300-services-5.md) | written | `4d3dd1c2` (TheKernel `8b63d87`) |
 | 301 | [The machine's settings, and an audit log (TheJat-WSL/ci, merged after its night test)](301-services-6.md) | written | `f10da784` (TheKernel `386eb0a`) |
 | 302 | [The kernel's log behind a right, and one copy per message (TheJat-WSL/ci, merged after its night test)](302-ipc-4.md) | written | `8a9de830` (TheKernel `4f320b8`) |
+| 303 | [An interface description language, versions, an ABI check, and pages (TheJat-WSL/ci, merged after its night test)](303-ipc-5.md) | written | `fecdd3e1` (TheKernel `f342817`) |
 
 ## How to run what the entries describe
 

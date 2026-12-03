@@ -26,6 +26,8 @@ fileserver = { path = "../fileserver" }
 registry = { path = "../registry" }
 # The services init starts, described in files (K143).
 servicefile = { path = "../servicefile" }
+# The protocols written out from idl/ (K151).
+protocols = { path = "../protocols" }
 taajfs = { path = "../taajfs" }
 fat = { path = "../fat" }
 virtio = { path = "../virtio" }

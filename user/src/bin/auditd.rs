@@ -12,7 +12,8 @@
 
 extern crate alloc;
 
-use abi::audit::{OK, READ, RECORD, REFUSED};
+use abi::audit::{OK, REFUSED};
+use protocols::audit;
 use servicefile::audit::Log;
 use taaj::files::Files;
 use taaj::println;
@@ -39,9 +40,16 @@ fn main() -> i64 {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return 0 };
         let message = &message[..n];
-        match (index, message.split_first()) {
-            (0, Some((&RECORD, text))) => {
-                let text = core::str::from_utf8(text).unwrap_or("(not text)");
+        let answer = handles[..count].first().copied();
+        let reply = |status: u8, text: &str| {
+            let mut out = [0u8; abi::MESSAGE_MAX as usize];
+            if let (Some(answer), Some(length)) = (answer, audit::Answer { status, text }.encode(&mut out)) {
+                let _ = taaj::send(answer, &out[..length], &[]);
+            }
+        };
+        // The protocol, written out from idl/audit.idl (K151).
+        match (index, audit::Request::decode(message)) {
+            (0, Some(audit::Request::Record(audit::Record { text }))) => {
                 let number = log.add(taaj::ticks(), text);
                 let mut line = alloc::format!("{number} {} ", taaj::realtime_ns() / 1_000_000_000);
                 line.push_str(&servicefile::audit::clean(text));
@@ -52,30 +60,28 @@ fn main() -> i64 {
                     println!("[audit] could not write /{FILE}: keeping the records in memory only");
                 }
             }
-            (_, Some((&abi::PING, _))) => {
-                if let Some(&answer) = handles[..count].first() {
-                    let _ = taaj::send(answer, &[OK], &[]);
+            (_, Some(audit::Request::Ping(_))) => reply(OK, ""),
+            // Its version (K153), whatever the client's: there is one.
+            (_, Some(audit::Request::Version(_))) => {
+                if let Some(answer) = answer {
+                    let mut out = [0u8; 3];
+                    out[0] = OK;
+                    out[1..].copy_from_slice(&audit::VERSION.to_le_bytes());
+                    let _ = taaj::send(answer, &out, &[]);
                 }
             }
-            (1, Some((&READ, from))) => {
-                if let Some(&answer) = handles[..count].first() {
-                    let from = from.get(..8).map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8])));
-                    let mut reply = alloc::vec![OK];
-                    for line in log.from(from) {
-                        if reply.len() + line.len() + 1 > abi::MESSAGE_MAX as usize {
-                            break;
-                        }
-                        reply.extend_from_slice(line.as_bytes());
-                        reply.push(b'\n');
+            (1, Some(audit::Request::Read(audit::Read { from }))) => {
+                let mut text = alloc::string::String::new();
+                for line in log.from(from) {
+                    if 1 + text.len() + line.len() + 1 > abi::MESSAGE_MAX as usize {
+                        break;
                     }
-                    let _ = taaj::send(answer, &reply, &[]);
+                    text.push_str(&line);
+                    text.push('\n');
                 }
+                reply(OK, &text);
             }
-            _ => {
-                if let Some(&answer) = handles[..count].first() {
-                    let _ = taaj::send(answer, &[REFUSED], &[]);
-                }
-            }
+            _ => reply(REFUSED, ""),
         }
         for &handle in &handles[..count] {
             let _ = taaj::close(handle);

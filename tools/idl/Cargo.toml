@@ -1,0 +1,10 @@
+[package]
+name = "idl"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's interface description language (K151): its protocols, read, and written out as Rust, C and a page each"
+publish = false
+
+[[bin]]
+name = "idl"
+path = "src/main.rs"

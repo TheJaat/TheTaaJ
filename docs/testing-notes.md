@@ -7155,3 +7155,19 @@ Start: `make run64`
 | `with programs ipcbench all` | round trips as above |
 
 Automated: `make boot64-test`, `make ipcbench64-test`, `make test64`.
+
+---
+
+## 303 · An interface description language, versions, an ABI check, and pages
+
+[The entry](journal/303-ipc-5.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `audit`, `setting get time.zone` | as before: the services speak the written-out protocols, byte for byte the same |
+
+On the host: `make idl` (writes `protocols/`, `docs/protocols/`), `make idl-check`. Change a field's type in `idl/audit.idl` and run `make idl-check`: it says the layout changed and a new version is needed.
+
+Automated: `make idl-check`, `cargo test` in `tools/idl/` and `protocols/`, `make test64`.

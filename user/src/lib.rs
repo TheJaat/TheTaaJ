@@ -1239,6 +1239,13 @@ pub fn bootstrap() -> Handle {
 pub fn set_startup(count: u64, argument: u64) {
     STARTUP_HANDLES.store(count, Ordering::Relaxed);
     STARTUP_ARGUMENT.store(argument, Ordering::Relaxed);
+    // The version of the system calls this program was built against
+    // (K153), stated first. A kernel too old for it refuses: then nothing
+    // the program does would mean what it meant.
+    if abi::decode(syscall(call::ABI_VERSION, abi::SYSCALLS_VERSION, 0, 0)).is_err() {
+        let _ = debug_write(b"this program was built for newer system calls than this kernel has\n");
+        exit(-60);
+    }
 }
 
 pub struct Console;
