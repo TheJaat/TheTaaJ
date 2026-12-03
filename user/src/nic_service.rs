@@ -85,6 +85,13 @@ pub trait Card {
     fn transmit_full(&mut self) -> bool;
     /// After an interrupt: tells the card it was seen.
     fn interrupt_seen(&mut self);
+    /// A polled card's interrupt, if it can have one now that it could
+    /// not when it started (K14: its pin is routed once `power` has read
+    /// the firmware's `_PRT`, which may be after the driver started). On
+    /// Some, the card's interrupts are on.
+    fn interrupt_later(&mut self) -> Option<Handle> {
+        None
+    }
 }
 
 /// A listener's rings (K54): the frames it gets, and the frames it sends.
@@ -399,11 +406,21 @@ impl core::fmt::Display for Address {
     }
 }
 
+/// How often (ticks) and how many times a polled card is asked for an
+/// interrupt that may have become possible (`Card::interrupt_later`).
+const LATER_EVERY: u64 = 100;
+const LATER_TRIES: u32 = 30;
+
 /// Serves `card` on `requests` until no clients are left (0) or
 /// something fails (6). `interrupt`: the card's, if it has one - else
 /// it is polled, a tick at a time. `name` is the driver's, for its log
 /// lines.
 pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Option<Handle>) -> i64 {
+    let mut interrupt = interrupt;
+    // A polled card is asked for an interrupt once a second for its
+    // first LATER_TRIES seconds (K14), then left polled.
+    let mut later_tries = 0;
+    let mut next_try = crate::ticks() + LATER_EVERY;
     let mut service = Service {
         stats: Stats::default(),
         listeners: Listeners::new(),
@@ -416,6 +433,14 @@ pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Opti
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut reply = [0u8; abi::MESSAGE_MAX as usize];
     loop {
+        if interrupt.is_none() && later_tries < LATER_TRIES && crate::ticks() >= next_try {
+            later_tries += 1;
+            next_try = crate::ticks() + LATER_EVERY;
+            interrupt = card.interrupt_later();
+            if interrupt.is_some() {
+                println!("[{name}] interrupts on: the card's pin, routed by the firmware's _PRT");
+            }
+        }
         // What the card has done since the last look, first: frames in,
         // send buffers back. Before waiting again the card must have
         // been looked at *after* the interrupt was answered.

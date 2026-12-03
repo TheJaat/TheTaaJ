@@ -29,8 +29,14 @@
 
 #![no_std]
 
+extern crate alloc;
+
 #[cfg(test)]
 extern crate std;
+
+pub mod aml;
+pub mod ec;
+pub mod gpe;
 
 #[cfg(test)]
 mod tests;
@@ -102,7 +108,7 @@ pub fn power_button_pressed(ports: &mut impl Ports, events: &Events) -> bool {
 }
 
 /// AML's encodings, as far as a named constant goes.
-mod aml {
+mod encoding {
     pub const NAME: u8 = 0x08;
     pub const METHOD: u8 = 0x14;
     pub const PACKAGE: u8 = 0x12;
@@ -137,14 +143,14 @@ pub fn sleep_type(aml: &[u8], state: u8) -> Result<(u8, u8), &'static str> {
     for at in (0..aml.len().saturating_sub(4)).filter(|&at| aml[at..at + 4] == name) {
         // What comes before the name: its op, and perhaps a prefix.
         let mut before = at;
-        while before > 0 && matches!(aml[before - 1], aml::ROOT | aml::PARENT) {
+        while before > 0 && matches!(aml[before - 1], encoding::ROOT | encoding::PARENT) {
             before -= 1;
         }
         match before.checked_sub(1).map(|op| aml[op]) {
-            Some(aml::NAME) => return package(&aml[at + 4..]),
+            Some(encoding::NAME) => return package(&aml[at + 4..]),
             // A method's name comes after its op and its length; a
             // `\_S5` method is rare, and not readable without running it.
-            _ if at >= 2 && aml[..at].iter().rev().take(5).any(|&b| b == aml::METHOD) => found_method = true,
+            _ if at >= 2 && aml[..at].iter().rev().take(5).any(|&b| b == encoding::METHOD) => found_method = true,
             _ => {} // the four bytes inside something else: a string, a path
         }
     }
@@ -159,7 +165,7 @@ pub fn sleep_type(aml: &[u8], state: u8) -> Result<(u8, u8), &'static str> {
 fn package(bytes: &[u8]) -> Result<(u8, u8), &'static str> {
     let bad = "\\_S5 is not a package of numbers";
     let (&op, rest) = bytes.split_first().ok_or(bad)?;
-    if op != aml::PACKAGE {
+    if op != encoding::PACKAGE {
         return Err(bad);
     }
     // PkgLength: the lead byte's top two bits say how many bytes follow.
@@ -191,12 +197,12 @@ fn integer(bytes: &[u8]) -> Option<(u64, &[u8])> {
         Some((number.iter().rev().fold(0u64, |sum, &b| sum << 8 | u64::from(b)), after))
     };
     match op {
-        aml::ZERO => Some((0, rest)),
-        aml::ONE => Some((1, rest)),
-        aml::BYTE => wide(1),
-        aml::WORD => wide(2),
-        aml::DWORD => wide(4),
-        aml::QWORD => wide(8),
+        encoding::ZERO => Some((0, rest)),
+        encoding::ONE => Some((1, rest)),
+        encoding::BYTE => wide(1),
+        encoding::WORD => wide(2),
+        encoding::DWORD => wide(4),
+        encoding::QWORD => wide(8),
         _ => None,
     }
 }

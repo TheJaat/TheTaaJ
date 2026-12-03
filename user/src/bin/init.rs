@@ -723,6 +723,10 @@ fn main() -> i64 {
     // the SCI's line come too. It was 5, and a PC's 6 were refused - init
     // started no `power`, found by power64-test.)
     let mut power: Option<(PowerInfo, [Handle; POWER_HANDLES], usize)> = None;
+    // And, on a PC, the power handle for the firmware's AML (K13, K14):
+    // how many tables, and the handle - given to `power` after its
+    // description (protocols::power::Firmware).
+    let mut firmware: Option<(u16, Handle)> = None;
     // How many devices of each kind have a driver so far: the first of
     // each, as the device manager's table says (K76).
     let mut taken = devices::Taken::new();
@@ -810,6 +814,9 @@ fn main() -> i64 {
         } else if message == b"trace" && (1..=2).contains(&count) {
             trace_memory = handles[0];
             trace_symbols = if count == 2 { handles[1] } else { 0 };
+            used = true;
+        } else if let (Some(&[low, high]), 1, None) = (message.strip_prefix(b"acpi"), count, firmware) {
+            firmware = Some((u16::from_le_bytes([low, high]), handles[0]));
             used = true;
         } else if let Some(info) = message.strip_prefix(b"power").and_then(PowerInfo::from_bytes) {
             if power.is_none() && count == info.handles() && count <= POWER_HANDLES {
@@ -1533,6 +1540,16 @@ fn main() -> i64 {
                     let _ = taaj::close(copy);
                 }
                 return Err(error);
+            }
+            // And the firmware's AML handle (K13, K14), right after it.
+            if let Some((tables, handle)) = firmware {
+                let copy = taaj::duplicate(handle, TRANSFER)?;
+                let mut said = [0u8; 2];
+                let n = protocols::power::Firmware { tables }.encode(&mut said).unwrap_or(0);
+                if let Err(error) = taaj::send(power_info_tx, &said[..n], &[copy]) {
+                    let _ = taaj::close(copy);
+                    return Err(error);
+                }
             }
         }
         // And each new USB bus driver, what its controller is. (A stick

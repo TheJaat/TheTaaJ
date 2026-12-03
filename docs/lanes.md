@@ -167,17 +167,19 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K6 | 2 | Realtek |
 | K79 | 2 | MSI-X queues (K68 done, entry 129): several vectors per device, each on a CPU of its own, and NVMe with four queues, on `devices-irq-dma` (entry NNN). Left: the network cards' rings |
 | K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts`; the PC's COM1 written by its own interrupt on `devices-irq-dma` (entry NNN). Left: AArch64 (the line is the `serial` driver's) |
-| K13 | 2 | The AML interpreter |
-| K14 | 2 | `_PRT` |
-| K16 | 2 | A clean shutdown's driver half (`services`' K149, done in `services-1`, has the rest) |
-| K159 | 3 | Power button, lid and battery as events (is K15, K17) |
-| K17 | 3 | Battery and lid |
+| K13 | 2 | The AML interpreter: in the `acpi` crate, run by `power`, on `devices-acpi-2` (entry NNN). Left: ACPI's global lock, `Load`, GPIO and serial-bus fields |
+| K14 | 2 | `_PRT`: PCI pins routed by it, on `devices-acpi-2` (entry NNN). Left: AArch64's interrupt-map |
+| K16 | 2 | A clean shutdown's driver half (`services`' K149, done in `services-1`, has the rest): `\_PTS (5)` before S5 on `devices-acpi-2` (entry NNN) - done |
+| K159 | 3 | Power button, lid and battery as events (is K15, K17): GPEs and the embedded controller on `devices-acpi-2` (entry NNN), said in the log. Left: a protocol for programs (K?-power-status) |
+| K17 | 3 | Battery and lid: on `devices-acpi-2` (entry NNN). Left: an embedded controller that asks for the global lock |
 | K12 | 3 | The installer: BIOS boot of the installed disk, a real PC (choosing among disks done, entry 290) |
 | K27 | 3 | An IOMMU: Intel VT-d, one unit, every device in a domain of its own, on `devices-irq-dma` (entry NNN). Left: several units, AMD-Vi, the SMMU |
 | K80 | 3 | DMA into a program's memory (with K27): DMA_MAP on `devices-irq-dma` (entry NNN). Left: the disk drivers using it |
-| K83 | 3 | Device power states |
-| K158 | 3 | Suspend and resume (is K18) |
-| K18 | 3 | Suspend to RAM |
+| K83 | 3 | Device power states: the AML's half (`_PSx`, power resources counted) on `devices-acpi-2` (entry NNN). Left: drivers asking for it (K?-device-idle) |
+| K158 | 3 | Suspend and resume (is K18): not built - what it needs is in entry NNN (`devices-acpi-2`) |
+| K18 | 3 | Suspend to RAM: not built - what it needs is in entry NNN (`devices-acpi-2`) |
+| K?-power-status | 3 | The lid, the batteries and the AC adapter for programs (after K17, entry NNN) |
+| K?-device-idle | 3 | Idle devices put to sleep through K83 (entry NNN) |
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
 

@@ -181,3 +181,4 @@ block 2 Answer reply status:u8 payload:bytes
 nic 1 ListenRing 11 types:bytes &frames &memory
 nic 1 RingReady 12
 nic 1 RingSend 13
+power 1 Firmware reply tables:u16 &firmware

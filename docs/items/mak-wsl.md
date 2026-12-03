@@ -24,12 +24,14 @@
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| K13 | **An AML interpreter** (a small one, enough for `_S5`, `_PTS`, `_PRT`) | L | Not built overnight (entry 264) |
-| K14 | **Interrupt routing from `_PRT`** for PCI cards | M | After K13 Not built overnight: after K13; x86 wired lines are ready (entry 264) |
+| K13 | **An AML interpreter** (a small one, enough for `_S5`, `_PTS`, `_PRT`) | L | Not built overnight (entry 264). **Done (entry NNN, `devices-acpi-2`)**: the `acpi` crate's `aml`, run by `power`; every access asked of the kernel. Left: ACPI's global lock, `Load` |
+| K14 | **Interrupt routing from `_PRT`** for PCI cards | M | After K13 Not built overnight: after K13; x86 wired lines are ready (entry 264). **Done (entry NNN, `devices-acpi-2`)**: `WIRED` for a PCI card, the 82540EM's pin. Left: AArch64's interrupt-map |
 | K15 | **The power button** shuts down cleanly (services asked, disks flushed) | S | After K13 **Done (entry 264)**: built on branch `devices-acpi`, merged: the fixed-event button, the SCI on an x86 wired line, `power64-test`'s pc-button |
-| K16 | Shutdown asks services to finish instead of killing them; NVMe and AHCI flushed | S | The disks' part on branch `devices-storage` (entry 264) |
-| K17 | Battery level (laptops), lid switch | M | Later Not built overnight (entry 264) |
-| K18 | Suspend to RAM (S3) | L | Later Not built overnight (entry 264) |
+| K16 | Shutdown asks services to finish instead of killing them; NVMe and AHCI flushed | S | The disks' part on branch `devices-storage` (entry 264); the services' is K149 (`services-1`). **Done (entry NNN)**: `\_PTS (5)` before S5 |
+| K17 | Battery level (laptops), lid switch | M | Later Not built overnight (entry 264). **Done (entry NNN, `devices-acpi-2`)**: GPEs, the embedded controller, `_LID`, `_BST`/`_BIF`/`_BIX`, `_PSR`, said in the log. Left: an embedded controller that asks for the global lock; programs told (K?-power-status) |
+| K18 | Suspend to RAM (S3) | L | Later Not built overnight (entry 264). Not built on `devices-acpi-2` either: what it needs is written in entry NNN - a branch of its own (boot and sched together) |
+| K?-power-status | **The lid, the batteries and the AC adapter for programs**: a protocol of `power`'s (the desktop shows them; the settings say what a shut lid does) | M | After K13, K17 (entry NNN, `devices-acpi-2`): today they are said in the log only |
+| K?-device-idle | **Idle devices put to sleep** (D3) by their drivers, through K83's `DevicePower`, and woken when used | M | After K83's AML half (entry NNN) |
 
 ### Speed and timing (KVM shows these first)
 

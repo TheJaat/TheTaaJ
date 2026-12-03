@@ -58,6 +58,15 @@ static inline size_t power_failed_encode(unsigned char *out, size_t room, const 
     return at;
 }
 
+/* On a PC, sent by init right after Description, on the same channel (K13, K14): the kernel's power handle for the firmware's AML, through which power reads the ACPI tables (abi::power::TABLE), makes the accesses their AML asks for (ACCESS), and gives the kernel the PCI interrupt routes it reads from `_PRT` (ROUTES). `tables` is how many tables there are: the DSDT, then each SSDT. Not sent if the kernel gave init none: power waits a second for it, then goes on without the AML. Handles: firmware. Its length, or 0 if it does not fit. */
+static inline size_t power_firmware_encode(unsigned char *out, size_t room, uint16_t tables)
+{
+    size_t at = 0;
+    if (!taaj_put_u16(out, room, &at, tables))
+        return 0;
+    return at;
+}
+
 /* How the machine is switched off (abi::PowerInfo, 32 bytes), sent by init on power's second startup channel - not an answer. `kind` is 1 for ACPI, 2 for PSCI; `reset_from_fadt` is 1 or 0. Its handles depend on the fields, so none are listed here: for PSCI, the power handle; for ACPI, the DSDT's memory, then I/O ports for PM1a control, PM1b control if `pm1b_control` is not 0, the SMI command port if `smi_command` is not 0, and the reset port; then, if `sci` is not 0, PM1a's event ports, PM1b's if `pm1b_event` is not 0, and the SCI's interrupt line last. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t power_description_encode(unsigned char *out, size_t room, uint8_t kind, uint64_t dsdt, uint32_t dsdt_length, uint16_t pm1a_control, uint16_t pm1b_control, uint8_t pm1_control_length, uint16_t smi_command, uint8_t acpi_enable, uint16_t reset_port, uint8_t reset_value, uint8_t reset_from_fadt, uint16_t pm1a_event, uint16_t pm1b_event, uint8_t pm1_event_length, uint16_t sci)
 {

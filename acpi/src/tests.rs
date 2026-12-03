@@ -271,3 +271,275 @@ fn the_power_button_is_armed_and_its_press_taken_alone() {
     assert_eq!(b.writes.last(), Some(&(0x600, pm1::POWER_BUTTON)));
     assert!(!power_button_pressed(&mut b, &events), "one press, one answer");
 }
+
+// ---- GPEs and the embedded controller (K17, K159) ----
+
+/// A FADT of `length` bytes with GPE0 at `gpe0` (`gpe0_length` bytes)
+/// and GPE1 at `gpe1` (its events from `gpe1_base`).
+fn fadt(length: usize, gpe0: u32, gpe0_length: u8, gpe1: u32, gpe1_length: u8, gpe1_base: u8) -> Vec<u8> {
+    let mut bytes = std::vec![0u8; length];
+    bytes[0..4].copy_from_slice(b"FACP");
+    bytes[80..84].copy_from_slice(&gpe0.to_le_bytes());
+    bytes[84..88].copy_from_slice(&gpe1.to_le_bytes());
+    bytes[92] = gpe0_length;
+    bytes[93] = gpe1_length;
+    bytes[94] = gpe1_base;
+    bytes
+}
+
+#[test]
+fn gpe_blocks_are_read_from_the_fadt() {
+    use gpe::{blocks, Block};
+    // QEMU's pc machine: GPE0 at 0xAFE0, 4 bytes; no GPE1.
+    assert_eq!(blocks(&fadt(244, 0xAFE0, 4, 0, 0, 0)), std::vec![Block { port: 0xAFE0, length: 4, base: 0 }]);
+    // Both blocks; GPE1's events from 0x20.
+    assert_eq!(
+        blocks(&fadt(132, 0x420, 8, 0x440, 4, 0x20)),
+        std::vec![Block { port: 0x420, length: 8, base: 0 }, Block { port: 0x440, length: 4, base: 0x20 }]
+    );
+    // X_GPE0_BLK in I/O space wins over GPE0_BLK.
+    let mut x = fadt(244, 0x420, 16, 0, 0, 0);
+    x[220] = 1;
+    x[224..232].copy_from_slice(&0x1820u64.to_le_bytes());
+    assert_eq!(blocks(&x), std::vec![Block { port: 0x1820, length: 16, base: 0 }]);
+    // In memory space: GPE0_BLK, the port, is used instead.
+    x[220] = 0;
+    assert_eq!(blocks(&x), std::vec![Block { port: 0x420, length: 16, base: 0 }]);
+    // Refused: an odd length, past the ports' end, GPE1 overlapping
+    // GPE0's ports or its numbers, a FADT too short to say.
+    assert_eq!(blocks(&fadt(244, 0x420, 5, 0, 0, 0)), std::vec![]);
+    assert_eq!(blocks(&fadt(244, 0xFFFE, 4, 0, 0, 0)), std::vec![]);
+    assert_eq!(blocks(&fadt(244, 0x420, 8, 0x422, 4, 0x40)).len(), 1);
+    assert_eq!(blocks(&fadt(244, 0x420, 8, 0x440, 4, 0x10)).len(), 1);
+    assert_eq!(blocks(&[0u8; 60]), std::vec![]);
+}
+
+/// GPE ports, simulated: status bits are set by `raise` and cleared by
+/// writing 1; enable bits are what was written.
+#[derive(Default)]
+struct GpePorts {
+    bytes: std::collections::HashMap<u16, u8>,
+    writes: Vec<(u16, u8)>,
+}
+
+const BLOCK: gpe::Block = gpe::Block { port: 0x600, length: 8, base: 0 };
+
+impl GpePorts {
+    fn raise(&mut self, gpe: u16) {
+        *self.bytes.entry(BLOCK.port + gpe / 8).or_default() |= 1 << (gpe % 8);
+    }
+    fn status(&self, gpe: u16) -> bool {
+        self.bytes.get(&(BLOCK.port + gpe / 8)).is_some_and(|b| b & (1 << (gpe % 8)) != 0)
+    }
+    fn enabled(&self, gpe: u16) -> bool {
+        self.bytes.get(&(BLOCK.port + 4 + gpe / 8)).is_some_and(|b| b & (1 << (gpe % 8)) != 0)
+    }
+}
+
+impl gpe::Io for GpePorts {
+    fn read8(&mut self, port: u16) -> Result<u8, &'static str> {
+        Ok(self.bytes.get(&port).copied().unwrap_or(0))
+    }
+    fn write8(&mut self, port: u16, value: u8) -> Result<(), &'static str> {
+        self.writes.push((port, value));
+        if port < BLOCK.port + 4 {
+            *self.bytes.entry(port).or_default() &= !value; // status: write 1 to clear
+        } else {
+            self.bytes.insert(port, value);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn gpes_start_with_only_their_methods_enabled() {
+    use gpe::{Gpes, Trigger};
+    let mut io = GpePorts::default();
+    // The firmware left event 9 enabled and pending, and 3 pending.
+    io.bytes.insert(0x605, 0x02);
+    io.raise(9);
+    io.raise(3);
+    let (gpes, outside) = Gpes::start(&mut io, std::vec![BLOCK], &[(0x02, Trigger::Edge), (0x11, Trigger::Level), (0x40, Trigger::Level)]);
+    assert_eq!((gpes.enabled(), outside), (2, 1), "0x40 is in no block");
+    assert!(io.enabled(2) && io.enabled(0x11) && !io.enabled(9));
+    assert!(!io.status(9) && !io.status(3), "old events cleared");
+}
+
+#[test]
+fn gpes_are_dispatched_cleared_and_disabled_when_they_misbehave() {
+    use gpe::{Gpes, Trigger, Work, STORM};
+    let mut io = GpePorts::default();
+    let (mut gpes, _) = Gpes::start(&mut io, std::vec![BLOCK], &[(0x02, Trigger::Edge), (0x0A, Trigger::Level)]);
+    // Nothing pending: nothing to do.
+    assert_eq!(gpes.pending(&mut io, 0), std::vec![]);
+    // An edge event: cleared before its method runs.
+    io.raise(2);
+    assert_eq!(gpes.pending(&mut io, 1), std::vec![Work::Run(2, Trigger::Edge)]);
+    assert!(!io.status(2));
+    // A level one: left set until `done`.
+    io.raise(0x0A);
+    assert_eq!(gpes.pending(&mut io, 2), std::vec![Work::Run(0x0A, Trigger::Level)]);
+    assert!(io.status(0x0A));
+    gpes.done(&mut io, 0x0A, Trigger::Level);
+    assert!(!io.status(0x0A));
+    // Pending but not enabled: not ours, not touched.
+    io.raise(5);
+    assert_eq!(gpes.pending(&mut io, 3), std::vec![]);
+    // Enabled behind our back, with no method: disabled.
+    io.bytes.insert(0x604, io.bytes[&0x604] | 1 << 6);
+    io.raise(6);
+    assert_eq!(gpes.pending(&mut io, 4), std::vec![Work::Disabled(6, "pending, with no method to run")]);
+    assert!(!io.enabled(6) && !io.status(6));
+    // A level event whose method does not quieten it: after STORM
+    // times in two seconds, disabled - the others stay.
+    // (It ran once already, at tick 2: the STORM-th run more is the last.)
+    let mut runs = 0;
+    loop {
+        io.raise(0x0A);
+        match gpes.pending(&mut io, 10)[..] {
+            [Work::Run(gpe, trigger)] => {
+                gpes.done(&mut io, gpe, trigger);
+                runs += 1;
+            }
+            [Work::Disabled(0x0A, _)] => break,
+            ref other => panic!("{other:?}"),
+        }
+        assert!(runs < 10 * STORM);
+    }
+    assert_eq!(runs + 1, STORM);
+    assert!(!io.enabled(0x0A) && io.enabled(2));
+    assert_eq!(gpes.enabled(), 1);
+}
+
+#[test]
+fn gpes_that_come_often_but_slowly_are_not_a_storm() {
+    use gpe::{Gpes, Trigger, Work, STORM, STORM_TICKS};
+    let mut io = GpePorts::default();
+    let (mut gpes, _) = Gpes::start(&mut io, std::vec![BLOCK], &[(1, Trigger::Edge)]);
+    for i in 0..u64::from(STORM) * 3 {
+        io.raise(1);
+        // STORM / 2 a window.
+        let now = i * 2 * STORM_TICKS / u64::from(STORM) + i / 50;
+        assert_eq!(gpes.pending(&mut io, now), std::vec![Work::Run(1, Trigger::Edge)]);
+    }
+}
+
+#[test]
+fn gpe_method_names_are_read() {
+    use gpe::{method, Trigger};
+    assert_eq!(method(*b"_L17"), Some((0x17, Trigger::Level)));
+    assert_eq!(method(*b"_E0A"), Some((0x0A, Trigger::Edge)));
+    assert_eq!(method(*b"_EFF"), Some((0xFF, Trigger::Edge)));
+    assert_eq!(method(*b"_Q17"), None);
+    assert_eq!(method(*b"_LXY"), None);
+    assert_eq!(method(*b"L17_"), None);
+}
+
+/// An embedded controller, simulated: 256 bytes of RAM, the command
+/// and data ports, events waiting to be queried.
+#[derive(Default)]
+struct SimulatedEc {
+    ram: std::vec::Vec<u8>,
+    phase: Phase,
+    output: Option<u8>,
+    events: Vec<u8>,
+    /// Never takes a byte (IBF stays set): a controller that hangs.
+    stuck: bool,
+    pauses: u32,
+}
+
+#[derive(Default, Clone, Copy)]
+enum Phase {
+    #[default]
+    Idle,
+    ReadAddress,
+    WriteAddress,
+    WriteValue(u8),
+}
+
+const EC: ec::Ec = ec::Ec { data: 0x62, command: 0x66 };
+
+impl gpe::Io for SimulatedEc {
+    fn read8(&mut self, port: u16) -> Result<u8, &'static str> {
+        if port == EC.command {
+            let mut status = 0;
+            if self.output.is_some() {
+                status |= ec::status::OUTPUT_FULL;
+            }
+            if self.stuck {
+                status |= ec::status::INPUT_FULL;
+            }
+            if !self.events.is_empty() {
+                status |= ec::status::SCI_EVENT;
+            }
+            return Ok(status);
+        }
+        Ok(self.output.take().unwrap_or(0))
+    }
+
+    fn write8(&mut self, port: u16, value: u8) -> Result<(), &'static str> {
+        if self.ram.is_empty() {
+            self.ram = std::vec![0; 256];
+        }
+        if port == EC.command {
+            self.phase = match value {
+                ec::command::READ => Phase::ReadAddress,
+                ec::command::WRITE => Phase::WriteAddress,
+                ec::command::QUERY => {
+                    self.output = Some(if self.events.is_empty() { 0 } else { self.events.remove(0) });
+                    Phase::Idle
+                }
+                _ => Phase::Idle,
+            };
+            return Ok(());
+        }
+        self.phase = match self.phase {
+            Phase::ReadAddress => {
+                self.output = Some(self.ram[usize::from(value)]);
+                Phase::Idle
+            }
+            Phase::WriteAddress => Phase::WriteValue(value),
+            Phase::WriteValue(address) => {
+                self.ram[usize::from(address)] = value;
+                Phase::Idle
+            }
+            Phase::Idle => Phase::Idle,
+        };
+        Ok(())
+    }
+}
+
+impl ec::Wait for SimulatedEc {
+    fn pause(&mut self) {
+        self.pauses += 1;
+    }
+}
+
+#[test]
+fn the_embedded_controller_is_read_written_and_queried() {
+    let mut sim = SimulatedEc::default();
+    EC.write(&mut sim, 0x10, 0xA5).unwrap();
+    assert_eq!(EC.read(&mut sim, 0x10), Ok(0xA5));
+    assert_eq!(EC.read(&mut sim, 0x11), Ok(0));
+    assert_eq!(EC.has_event(&mut sim), Ok(false));
+    sim.events = std::vec![0x20, 0x31];
+    assert_eq!(EC.has_event(&mut sim), Ok(true));
+    assert_eq!(EC.query(&mut sim), Ok(Some(0x20)));
+    assert_eq!(EC.query(&mut sim), Ok(Some(0x31)));
+    assert_eq!(EC.has_event(&mut sim), Ok(false));
+    assert_eq!(EC.query(&mut sim), Ok(None));
+    // A byte left in the data port by a cut-short transaction is not
+    // taken for the next answer.
+    sim.output = Some(0x77);
+    assert_eq!(EC.read(&mut sim, 0x10), Ok(0xA5));
+    assert_eq!(sim.pauses, 0, "a quick controller is never paused for");
+}
+
+#[test]
+fn a_controller_that_hangs_is_an_error_not_a_hang() {
+    let mut sim = SimulatedEc { stuck: true, ..SimulatedEc::default() };
+    assert!(EC.read(&mut sim, 0x10).is_err());
+    assert_eq!(sim.pauses, ec::WAIT_PAUSES);
+    assert!(EC.write(&mut sim, 0x10, 1).is_err());
+    assert!(EC.query(&mut sim).is_err());
+}

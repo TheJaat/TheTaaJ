@@ -150,15 +150,20 @@ pub fn bus_master(handle: Handle) -> Result<Handle, Error> {
 /// its `name`. The registers' handle, and the interrupt's.
 pub fn claim_pci(handle: Handle, info: &mut PciDeviceInfo, n: u64, kinds: &[u64], name: &str) -> Result<(Handle, Option<Handle>), Error> {
     let mut interrupt = None;
+    let mut wired = false;
     for &kind in kinds {
         match self::interrupt(handle, kind) {
             Ok(line) => {
                 info.msix = kind == op::MSIX;
                 info.msi = kind == op::MSI;
+                wired = kind == op::WIRED;
                 interrupt = Some(line);
                 break;
             }
-            Err(Error::NotFound) => continue,
+            // NotFound: none of this kind. TimedOut: a pin whose route
+            // the firmware's _PRT will give, not read yet (K14) - none
+            // for now; the driver may ask again.
+            Err(Error::NotFound | Error::TimedOut) => continue,
             Err(error) => return Err(error),
         }
     }
@@ -186,9 +191,10 @@ pub fn claim_pci(handle: Handle, info: &mut PciDeviceInfo, n: u64, kinds: &[u64]
         bar.size,
         info.dma_size / 1024,
         info.dma_physical,
-        match (info.msix, info.msi) {
-            (true, _) => "MSI-X",
-            (_, true) => "MSI",
+        match (info.msix, info.msi, wired) {
+            (true, _, _) => "MSI-X",
+            (_, true, _) => "MSI",
+            (_, _, true) => "its pin (K14: routed by the firmware's _PRT)",
             _ => "no interrupt (polled)",
         }
     );

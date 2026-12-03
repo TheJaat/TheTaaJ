@@ -142,6 +142,32 @@ impl<'a> Failed<'a> {
     }
 }
 
+/// On a PC, sent by init right after Description, on the same channel (K13, K14): the kernel's power handle for the firmware's AML, through which power reads the ACPI tables (abi::power::TABLE), makes the accesses their AML asks for (ACCESS), and gives the kernel the PCI interrupt routes it reads from `_PRT` (ROUTES). `tables` is how many tables there are: the DSDT, then each SSDT. Not sent if the kernel gave init none: power waits a second for it, then goes on without the AML.
+///
+/// Its handles, in order: firmware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Firmware {
+    pub tables: u16,
+}
+
+impl Firmware {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u16(out, &mut at, self.tables)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let tables = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Firmware { tables })
+    }
+}
+
 /// How the machine is switched off (abi::PowerInfo, 32 bytes), sent by init on power's second startup channel - not an answer. `kind` is 1 for ACPI, 2 for PSCI; `reset_from_fadt` is 1 or 0. Its handles depend on the fields, so none are listed here: for PSCI, the power handle; for ACPI, the DSDT's memory, then I/O ports for PM1a control, PM1b control if `pm1b_control` is not 0, the SMI command port if `smi_command` is not 0, and the reset port; then, if `sci` is not 0, PM1a's event ports, PM1b's if `pm1b_event` is not 0, and the SCI's interrupt line last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Description {
@@ -260,6 +286,10 @@ mod written_tests {
         let sent = Failed { why: "x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Failed::decode(&out[..n]), Some(sent));
+        let sent = Firmware { tables: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Firmware::decode(&out[..n]), Some(sent));
+        assert_eq!(Firmware::decode(&out[..n + 1]), None);
         let sent = Description { kind: 7, dsdt: 0x1234_5678_9abc_def0, dsdt_length: 0x1234_5678, pm1a_control: 0x1234, pm1b_control: 0x1234, pm1_control_length: 7, smi_command: 0x1234, acpi_enable: 7, reset_port: 0x1234, reset_value: 7, reset_from_fadt: 7, pm1a_event: 0x1234, pm1b_event: 0x1234, pm1_event_length: 7, sci: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Description::decode(&out[..n]), Some(sent));

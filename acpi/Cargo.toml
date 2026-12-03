@@ -6,3 +6,10 @@ description = "ACPI power control in user space: \\_S5 read from the DSDT's AML,
 publish = false
 
 [dependencies]
+
+# The host tests run the AML interpreter over thousands of nonsense
+# tables (aml::tests::nonsense_never_panics_or_hangs): unoptimized, a
+# minute; at opt-level 1, a few seconds - with debug assertions and
+# overflow checks kept, as in any test build.
+[profile.test]
+opt-level = 1

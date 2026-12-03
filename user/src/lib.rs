@@ -1086,6 +1086,12 @@ pub fn power(handle: Handle, action: u8) -> Result<(), Error> {
     abi::decode(syscall(call::POWER, handle, u64::from(action), 0)).map(|_| ())
 }
 
+/// One of the PC's power-handle actions (abi::power::TABLE, ACCESS,
+/// ROUTES; K13, K14), with its three arguments: its answer.
+pub fn power_call(handle: Handle, action: u8, a: u64, b: u64, c: u64) -> Result<u64, Error> {
+    abi::decode(syscall5(call::POWER, handle, u64::from(action), a, b, c))
+}
+
 /// The size of a memory object, in bytes.
 pub fn memory_size(memory: Handle) -> Result<u64, Error> {
     abi::decode(syscall(call::MEMORY_SIZE, memory, 0, 0))

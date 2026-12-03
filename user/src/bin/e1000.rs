@@ -67,7 +67,9 @@ impl Bus for Registers {
 
 /// The card, and whether it cuts segments up (K58: every model here
 /// but the 82543GC, which is older than TSO).
-struct Intel(e1000::Card<Registers>, bool);
+/// The card, whether it takes segments, and - while it is polled - its
+/// device handle, to ask for its pin's interrupt again (K14).
+struct Intel(e1000::Card<Registers>, bool, Option<Handle>);
 
 impl nic_service::Card for Intel {
     fn address(&self) -> [u8; nic::ADDRESS] {
@@ -105,6 +107,24 @@ impl nic_service::Card for Intel {
     /// is full the next interrupt is the one that says it has room.
     fn transmit_full(&mut self) -> bool {
         self.0.transmit_full()
+    }
+
+    /// Its pin, once `power` has given the kernel the firmware's routes:
+    /// the card's interrupts on, and it is polled no more.
+    fn interrupt_later(&mut self) -> Option<Handle> {
+        let device = self.2?;
+        match taaj::device::interrupt(device, abi::device::WIRED) {
+            Ok(line) => {
+                self.0.enable_interrupts();
+                self.2 = None;
+                Some(line)
+            }
+            Err(taaj::Error::TimedOut) => None, // _PRT not read yet: later
+            Err(_) => {
+                self.2 = None; // an answer for good: polled
+                None
+            }
+        }
     }
 
     fn interrupt_seen(&mut self) {
@@ -160,13 +180,14 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         if card.link_up() { "up" } else { "down" },
         e1000::RX_DESCRIPTORS,
         e1000::TX_DESCRIPTORS,
-        match (interrupt.is_some(), info.msix) {
-            (false, _) => "polled",
-            (true, false) => "MSI interrupts",
-            (true, true) => "MSI-X interrupts", // not given to this card (devices.rs), but said if it were
+        match (interrupt.is_some(), info.msix, info.msi) {
+            (false, _, _) => "polled",
+            (true, false, true) => "MSI interrupts",
+            (true, false, false) => "its pin's interrupt",
+            (true, true, _) => "MSI-X interrupts", // not given to this card (devices.rs), but said if it were
         }
     );
-    Ok(Intel(card, segments))
+    Ok(Intel(card, segments, None))
 }
 
 fn main() -> i64 {
@@ -188,11 +209,12 @@ fn main() -> i64 {
         println!("[e1000] no usable device description");
         return 2;
     };
-    // Its registers in BAR 0; MSI, or no interrupt. Not MSI-X, which an
-    // 82574L has: in MSI-X mode it routes each cause to a vector of its
-    // own (IVAR), which this driver does not set up; with MSI it
-    // behaves as the 82540EM does. (Until K75 the kernel knew this.)
-    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI], "e1000") {
+    // Its registers in BAR 0; MSI, else its pin (K14), else no interrupt.
+    // Not MSI-X, which an 82574L has: in MSI-X mode it routes each cause
+    // to a vector of its own (IVAR), which this driver does not set up;
+    // with MSI it behaves as the 82540EM does. (Until K75 the kernel
+    // knew this.)
+    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI, abi::device::WIRED], "e1000") {
         Ok(claimed) => claimed,
         Err(error) => {
             println!("[e1000] the card's registers or interrupt: {error:?}");
@@ -203,5 +225,9 @@ fn main() -> i64 {
         Ok(card) => card,
         Err(code) => return code,
     };
+    // Polled: its pin may be routed later (K14), and asked for again.
+    if interrupt.is_none() {
+        card.2 = Some(handle);
+    }
     nic_service::serve(&mut card, "e1000", requests, interrupt)
 }
