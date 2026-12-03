@@ -1,6 +1,6 @@
 # A call on the caller's CPU both ways (K192, K199), the night's stalls explained, and the firmware that hangs
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-03. The user's list of 2026-12-03 (the branches left from 2026-12-02's, in the order the user agreed): `sched-5` is K192, K157, J59's rest, and the machine-wide stall seen in the night tests (K?-blk-stall). K199 came here from `sched-contexts-2`: it is K192's other half.*
+*Journal entry #314 · MaK-WSL/sched, 2026-12-03. The user's list of 2026-12-03 (the branches left from 2026-12-02's, in the order the user agreed): `sched-5` is K192, K157, J59's rest, and the machine-wide stall seen in the night tests (K?-blk-stall). K199 came here from `sched-contexts-2`: it is K192's other half.*
 
 ## Why
 
@@ -126,7 +126,7 @@ As above, per part.
 
 ## What is still missing
 
-- **Named semaphores, and robust mutexes between programs** (J59's rest): both need futexes in memory two programs share - keyed by the memory object, not by the process, their page kept while waited on (K88's pager may drop pages now). That is K?-shared-futex, new; `sem_open` still says ENOSYS.
+- **Named semaphores, and robust mutexes between programs** (J59's rest): both need futexes in memory two programs share - keyed by the memory object, not by the process, their page kept while waited on (K88's pager may drop pages now). That is K211, new; `sem_open` still says ENOSYS.
 - **K157** (CPU idle states and frequency): the C-states are ACPI's `_CST`, so it follows K13's AML interpreter (`devices-acpi-2`); QEMU still has none.
 - **A call switched inside one system call** (seL4's "reply and receive"): K199 is done as the same CPU, not one call. A server's answer and its wait for the next request are two calls, so the answer's wake-up is released one call later.
 
