@@ -303,6 +303,12 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 293 | [K191's last part: `poll` and `select` wait to the nanosecond (MaK-WSL/sched, merged after its night test)](293-poll-ns.md) | written | `961d2092` (TheKernel `98f215f`) |
 | 294 | [K133 on AArch64: the boot menu, its command line through the device tree (MaK-WSL/sched, merged after its night test)](294-boot-menu-a64.md) | written | `9cdbf4e6` (TheKernel `2985373`) |
 | 295 | [The night of 2026-12-01: fifteen grouped branches, and what only the night's checks saw (TheJat-WSL/ci, merged after its night test)](295-night-2026-12-01.md) | written | `58b94908` (TheKernel `70bc919`) |
+| 296 | [Services described in files, `service`, and shutdown in order (TheJat-WSL/ci, merged after its night test)](296-services-1.md) | written | `29968db5` (TheKernel `975b2c4`) |
+| 297 | [Every service watched, and a request that kills one refused (TheJat-WSL/ci, merged after its night test)](297-services-2.md) | written | `190156f1` |
+| 298 | [Switching off asked apart, and a manifest per program (TheJat-WSL/ci, merged after its night test)](298-services-3.md) | written | `515f1c6b` (TheKernel `707289b`) |
+| 299 | [init started again: keeper, the first process (TheJat-WSL/ci, merged after its night test)](299-services-4.md) | written | `a8e4a821` (TheKernel `fd5f5f9`) |
+| 300 | [Open files and watches outlive the file service (TheJat-WSL/ci, merged after its night test)](300-services-5.md) | written | `4d3dd1c2` (TheKernel `8b63d87`) |
+| 301 | [The machine's settings, and an audit log (TheJat-WSL/ci, merged after its night test)](301-services-6.md) | written | `f10da784` (TheKernel `386eb0a`) |
 
 ## How to run what the entries describe
 
