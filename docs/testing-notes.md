@@ -7260,3 +7260,17 @@ Start: `make run64` (one card), or as `route-test.sh` does with two.
 | `ping 192.168.7.2` (two cards) | answers, through the second card |
 
 Automated: `cargo test` in `net/`, `make route64-test`, `make aarch64-route-test`, `make http64-test`, `make net64-test`.
+
+---
+
+## 311 · TCP's window scale, timestamps, selective acknowledgments and keepalive
+
+[The entry](journal/311-net-6.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `netfilter loss 10` (with net.admin), then `httpd 80` and a browser on a forwarded port | pages still load, a little slower; `netinfo` counts segments sent again |
+
+Automated: `cargo test` in `net/`, `make lossy64-test`, `make netbench64-test`.

@@ -318,6 +318,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 308 | [K65: a server lent its client's priority for a call (MaK-WSL/sched, merged after its night test)](308-lent-priority.md) | written | `9e4cae6f` (TheKernel `e9071d8`) |
 | 309 | [The night test's lessons of 2026-12-03: a part's mark after the prompt, and the menu test's slot (ci/ci, merged after its night test)](309-test-lessons.md) | written | `bcd53eff` (TheKernel `0b3ba3d`) |
 | 310 | [The link noticed, a web server for more than one at a time, and a routing table (TheJat-WSL/ci, merged after its night test)](310-net-5.md) | written | `cad3e023` (TheKernel `9196963`) |
+| 311 | [TCP's window scale, timestamps, selective acknowledgments and keepalive (TheJat-WSL/ci, merged after its night test)](311-net-6.md) | written | `2806024b` (TheKernel `e7c912e`) |
 
 ## How to run what the entries describe
 
