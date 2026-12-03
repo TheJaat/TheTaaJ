@@ -1,0 +1,553 @@
+//! Certificates (RFC 5280), as far as TLS needs them here: those with
+//! Ed25519 keys and Ed25519 signatures (RFC 8410), read from DER, and a
+//! chain of them checked up to a trust anchor - each signature, each
+//! validity, each issuer a CA allowed to be one, and the name the client
+//! asked for among the leaf's subject alternative names.
+//!
+//! What is not understood is refused, not passed over: another key or
+//! signature algorithm (UnsupportedCertificate), an extension marked
+//! critical that is not one of these (UnsupportedCertificate), DER that
+//! is not DER - an indefinite or longer-than-needed length, a tag of more
+//! than one byte (BadCertificate).
+
+use alloc::vec::Vec;
+use crypto::Suite;
+
+use crate::Alert;
+
+/// Ed25519's object identifier, 1.3.101.112.
+const ED25519: &[u8] = &[0x2B, 0x65, 0x70];
+const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
+const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
+const KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x0F];
+const EXT_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25];
+const SUBJECT_KEY_ID: &[u8] = &[0x55, 0x1D, 0x0E];
+const AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1D, 0x23];
+/// id-kp-serverAuth, 1.3.6.1.5.5.7.3.1; anyExtendedKeyUsage, 2.5.29.37.0.
+const SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const ANY_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
+
+const SEQUENCE: u8 = 0x30;
+const OID: u8 = 0x06;
+const INTEGER: u8 = 0x02;
+const BIT_STRING: u8 = 0x03;
+const OCTET_STRING: u8 = 0x04;
+const BOOLEAN: u8 = 0x01;
+const UTC_TIME: u8 = 0x17;
+const GENERALIZED_TIME: u8 = 0x18;
+
+/// How many certificates a chain may have between the leaf and the
+/// anchor.
+pub const INTERMEDIATES_MAX: usize = 8;
+
+/// DER, an element at a time.
+struct Der<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Der<'a> {
+    fn new(bytes: &'a [u8]) -> Der<'a> {
+        Der { bytes }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// The next element's tag, contents and whole encoding.
+    fn element(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), Alert> {
+        let bad = Alert::BadCertificate;
+        let (&tag, rest) = self.bytes.split_first().ok_or(bad)?;
+        if tag & 0x1F == 0x1F {
+            return Err(bad); // a tag of more than one byte: none in a certificate
+        }
+        let (&first, rest) = rest.split_first().ok_or(bad)?;
+        let (length, rest) = match first {
+            0..=0x7F => (usize::from(first), rest),
+            0x81 => {
+                let (&n, rest) = rest.split_first().ok_or(bad)?;
+                if n < 0x80 {
+                    return Err(bad); // not the shortest form
+                }
+                (usize::from(n), rest)
+            }
+            0x82 => {
+                let bytes = rest.get(..2).ok_or(bad)?;
+                let n = usize::from(bytes[0]) << 8 | usize::from(bytes[1]);
+                if n < 0x100 {
+                    return Err(bad);
+                }
+                (n, &rest[2..])
+            }
+            // Indefinite (0x80), or longer than any certificate here.
+            _ => return Err(bad),
+        };
+        let contents = rest.get(..length).ok_or(bad)?;
+        let whole_length = self.bytes.len() - rest.len() + length;
+        let whole = &self.bytes[..whole_length];
+        self.bytes = &rest[length..];
+        Ok((tag, contents, whole))
+    }
+
+    /// The next element, which must have `tag`: its contents and whole.
+    fn expect(&mut self, tag: u8) -> Result<(&'a [u8], &'a [u8]), Alert> {
+        match self.element()? {
+            (found, contents, whole) if found == tag => Ok((contents, whole)),
+            _ => Err(Alert::BadCertificate),
+        }
+    }
+
+    /// The next element if it has `tag`; else nothing is taken.
+    fn optional(&mut self, tag: u8) -> Result<Option<&'a [u8]>, Alert> {
+        if self.bytes.first() == Some(&tag) {
+            Ok(Some(self.expect(tag)?.0))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn end(&self) -> Result<(), Alert> {
+        if self.is_empty() {
+            Ok(())
+        } else {
+            Err(Alert::BadCertificate)
+        }
+    }
+}
+
+/// An AlgorithmIdentifier that must be Ed25519's: the OID and no
+/// parameters (RFC 8410, 3).
+fn ed25519_algorithm(contents: &[u8]) -> Result<(), Alert> {
+    let mut der = Der::new(contents);
+    let (oid, _) = der.expect(OID)?;
+    if oid != ED25519 || !der.is_empty() {
+        return Err(Alert::UnsupportedCertificate);
+    }
+    Ok(())
+}
+
+/// A BIT STRING of whole bytes: its bytes.
+fn whole_bits(contents: &[u8]) -> Result<&[u8], Alert> {
+    match contents.split_first() {
+        Some((0, bits)) => Ok(bits),
+        _ => Err(Alert::BadCertificate),
+    }
+}
+
+/// A time (4.1.2.5): UTCTime YYMMDDHHMMSSZ (years 1950 to 2049) or
+/// GeneralizedTime YYYYMMDDHHMMSSZ, as seconds since 1970.
+fn time(tag: u8, contents: &[u8]) -> Result<i64, Alert> {
+    let bad = Alert::BadCertificate;
+    let digits = |from: usize, n: usize| -> Result<i64, Alert> {
+        let field = contents.get(from..from + n).ok_or(bad)?;
+        field.iter().try_fold(0i64, |value, &digit| if digit.is_ascii_digit() { Ok(value * 10 + i64::from(digit - b'0')) } else { Err(bad) })
+    };
+    let (year, at) = match (tag, contents.len()) {
+        (UTC_TIME, 13) => {
+            let year = digits(0, 2)?;
+            (if year < 50 { 2000 + year } else { 1900 + year }, 2)
+        }
+        (GENERALIZED_TIME, 15) => (digits(0, 4)?, 4),
+        _ => return Err(bad),
+    };
+    if contents.last() != Some(&b'Z') {
+        return Err(bad);
+    }
+    let (month, day) = (digits(at, 2)?, digits(at + 2, 2)?);
+    let (hour, minute, second) = (digits(at + 4, 2)?, digits(at + 6, 2)?, digits(at + 8, 2)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(bad),
+    };
+    if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
+        return Err(bad);
+    }
+    // Days from 1970-01-01 to the date (the civil-from-days inverse).
+    let (y, m) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
+    let era = y.div_euclid(400);
+    let year_of_era = y - era * 400;
+    let day_of_year = (153 * m + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Ok(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// What a certificate says, as far as checking a chain needs.
+#[derive(Debug)]
+pub struct Certificate<'a> {
+    /// The part that is signed, whole.
+    pub signed: &'a [u8],
+    pub signature: [u8; 64],
+    pub issuer: &'a [u8],
+    pub subject: &'a [u8],
+    pub not_before: i64,
+    pub not_after: i64,
+    pub key: [u8; 32],
+    /// From basicConstraints: whether it may sign certificates, and how
+    /// many intermediates may follow it.
+    pub ca: bool,
+    pub path_length: Option<u8>,
+    /// From keyUsage, if it has one: digitalSignature and keyCertSign.
+    pub key_usage: Option<(bool, bool)>,
+    /// From extKeyUsage, if it has one: whether it allows a TLS server.
+    pub server_auth: Option<bool>,
+    /// Its subject alternative names: DNS names and IPv4 addresses.
+    pub names: Vec<&'a [u8]>,
+    pub addresses: Vec<[u8; 4]>,
+}
+
+impl<'a> Certificate<'a> {
+    pub fn parse(der: &'a [u8]) -> Result<Certificate<'a>, Alert> {
+        let mut outer = Der::new(der);
+        let (certificate, _) = outer.expect(SEQUENCE)?;
+        outer.end()?;
+        let mut parts = Der::new(certificate);
+        let (tbs, signed) = parts.expect(SEQUENCE)?;
+        let (algorithm, _) = parts.expect(SEQUENCE)?;
+        ed25519_algorithm(algorithm)?;
+        let (bits, _) = parts.expect(BIT_STRING)?;
+        let signature: [u8; 64] = whole_bits(bits)?.try_into().map_err(|_| Alert::BadCertificate)?;
+        parts.end()?;
+
+        let mut tbs = Der::new(tbs);
+        // Version 3 (2), the only one with extensions; absent is version 1.
+        let version = match tbs.optional(0xA0)? {
+            Some(explicit) => {
+                let mut inner = Der::new(explicit);
+                let (number, _) = inner.expect(INTEGER)?;
+                inner.end()?;
+                match number {
+                    [0] => 1,
+                    [1] => 2,
+                    [2] => 3,
+                    _ => return Err(Alert::BadCertificate),
+                }
+            }
+            None => 1,
+        };
+        tbs.expect(INTEGER)?; // the serial number
+        let (inner_algorithm, _) = tbs.expect(SEQUENCE)?;
+        if inner_algorithm != algorithm {
+            return Err(Alert::BadCertificate);
+        }
+        let (_, issuer) = tbs.expect(SEQUENCE)?;
+        let (validity, _) = tbs.expect(SEQUENCE)?;
+        let mut validity = Der::new(validity);
+        let (tag, contents, _) = validity.element()?;
+        let not_before = time(tag, contents)?;
+        let (tag, contents, _) = validity.element()?;
+        let not_after = time(tag, contents)?;
+        validity.end()?;
+        let (_, subject) = tbs.expect(SEQUENCE)?;
+        let (key_info, _) = tbs.expect(SEQUENCE)?;
+        let mut key_info = Der::new(key_info);
+        let (key_algorithm, _) = key_info.expect(SEQUENCE)?;
+        ed25519_algorithm(key_algorithm)?;
+        let (key_bits, _) = key_info.expect(BIT_STRING)?;
+        let key: [u8; 32] = whole_bits(key_bits)?.try_into().map_err(|_| Alert::BadCertificate)?;
+        key_info.end()?;
+        // The unique identifiers of versions 2 and 3: not used.
+        tbs.optional(0x81)?;
+        tbs.optional(0x82)?;
+        let mut certificate = Certificate {
+            signed,
+            signature,
+            issuer,
+            subject,
+            not_before,
+            not_after,
+            key,
+            ca: false,
+            path_length: None,
+            key_usage: None,
+            server_auth: None,
+            names: Vec::new(),
+            addresses: Vec::new(),
+        };
+        if let Some(explicit) = tbs.optional(0xA3)? {
+            if version != 3 {
+                return Err(Alert::BadCertificate);
+            }
+            let mut inner = Der::new(explicit);
+            let (list, _) = inner.expect(SEQUENCE)?;
+            inner.end()?;
+            certificate.extensions(list)?;
+        }
+        tbs.end()?;
+        Ok(certificate)
+    }
+
+    fn extensions(&mut self, list: &'a [u8]) -> Result<(), Alert> {
+        let mut list = Der::new(list);
+        let mut seen: Vec<&[u8]> = Vec::new();
+        while !list.is_empty() {
+            let (extension, _) = list.expect(SEQUENCE)?;
+            let mut extension = Der::new(extension);
+            let (oid, _) = extension.expect(OID)?;
+            let critical = match extension.optional(BOOLEAN)? {
+                Some([0xFF]) => true,
+                // DER leaves the default (false) out.
+                Some(_) => return Err(Alert::BadCertificate),
+                None => false,
+            };
+            let (value, _) = extension.expect(OCTET_STRING)?;
+            extension.end()?;
+            if seen.contains(&oid) {
+                return Err(Alert::BadCertificate);
+            }
+            seen.push(oid);
+            match oid {
+                SUBJECT_ALT_NAME => self.alternative_names(value)?,
+                BASIC_CONSTRAINTS => {
+                    let mut outer = Der::new(value);
+                    let (constraints, _) = outer.expect(SEQUENCE)?;
+                    outer.end()?;
+                    let mut constraints = Der::new(constraints);
+                    self.ca = match constraints.optional(BOOLEAN)? {
+                        Some([0xFF]) => true,
+                        Some(_) => return Err(Alert::BadCertificate),
+                        None => false,
+                    };
+                    if let Some(length) = constraints.optional(INTEGER)? {
+                        self.path_length = match length {
+                            &[n] if n < 0x80 => Some(n),
+                            _ => return Err(Alert::BadCertificate),
+                        };
+                    }
+                    constraints.end()?;
+                }
+                KEY_USAGE => {
+                    let mut outer = Der::new(value);
+                    let (bits, _) = outer.expect(BIT_STRING)?;
+                    outer.end()?;
+                    let (&unused, bytes) = bits.split_first().ok_or(Alert::BadCertificate)?;
+                    if unused > 7 || bytes.is_empty() {
+                        return Err(Alert::BadCertificate);
+                    }
+                    // Bit 0 is the first byte's highest: digitalSignature;
+                    // bit 5, keyCertSign.
+                    self.key_usage = Some((bytes[0] & 0x80 != 0, bytes[0] & 0x04 != 0));
+                }
+                EXT_KEY_USAGE => {
+                    let mut outer = Der::new(value);
+                    let (purposes, _) = outer.expect(SEQUENCE)?;
+                    outer.end()?;
+                    let mut purposes = Der::new(purposes);
+                    let mut server = false;
+                    while !purposes.is_empty() {
+                        let (purpose, _) = purposes.expect(OID)?;
+                        server |= purpose == SERVER_AUTH || purpose == ANY_EXTENDED_KEY_USAGE;
+                    }
+                    self.server_auth = Some(server);
+                }
+                SUBJECT_KEY_ID | AUTHORITY_KEY_ID => {}
+                // Not understood: passed over unless it must not be.
+                _ if critical => return Err(Alert::UnsupportedCertificate),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn alternative_names(&mut self, value: &'a [u8]) -> Result<(), Alert> {
+        let mut outer = Der::new(value);
+        let (names, _) = outer.expect(SEQUENCE)?;
+        outer.end()?;
+        let mut names = Der::new(names);
+        while !names.is_empty() {
+            match names.element()? {
+                // dNSName, [2] IA5String.
+                (0x82, name, _) => {
+                    if !name.is_ascii() {
+                        return Err(Alert::BadCertificate);
+                    }
+                    self.names.push(name);
+                }
+                // iPAddress, [7]: four bytes for IPv4 (sixteen, IPv6's,
+                // are passed over: no name here is one).
+                (0x87, address, _) => {
+                    if let Ok(address) = <[u8; 4]>::try_from(address) {
+                        self.addresses.push(address);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether it may be used at `now` (seconds since 1970).
+    fn current(&self, now: i64) -> bool {
+        self.not_before <= now && now <= self.not_after
+    }
+
+    /// Whether `signer`'s key made this one's signature.
+    fn signed_by<S: Suite>(&self, key: &[u8; 32]) -> bool {
+        S::ed25519_verify(key, self.signed, &self.signature).is_ok()
+    }
+
+    /// Whether `name` - a DNS name, or an IPv4 address written as one -
+    /// is one of its subject alternative names (RFC 6125: no falling back
+    /// on the common name; a wildcard only as the whole first label, for
+    /// exactly one label, under at least two).
+    pub fn names_host(&self, name: &str) -> bool {
+        if let Some(address) = ipv4(name) {
+            return self.addresses.contains(&address);
+        }
+        let name = name.strip_suffix('.').unwrap_or(name).as_bytes();
+        if name.is_empty() || name.split(|&b| b == b'.').any(<[u8]>::is_empty) {
+            return false;
+        }
+        self.names.iter().any(|&pattern| {
+            let pattern = pattern.strip_suffix(b".").unwrap_or(pattern);
+            match pattern.strip_prefix(b"*.") {
+                Some(rest) if rest.iter().filter(|&&b| b == b'.').count() >= 1 && !rest.contains(&b'*') => match name.iter().position(|&b| b == b'.') {
+                    Some(dot) => name[dot + 1..].eq_ignore_ascii_case(rest),
+                    None => false,
+                },
+                _ => !pattern.contains(&b'*') && pattern.eq_ignore_ascii_case(name),
+            }
+        })
+    }
+}
+
+/// `text` as an IPv4 address, if it is one: four decimal numbers, each
+/// below 256, with no leading zeros.
+fn ipv4(text: &str) -> Option<[u8; 4]> {
+    let mut address = [0u8; 4];
+    let mut parts = text.split('.');
+    for byte in address.iter_mut() {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.starts_with('0')) || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *byte = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(address)
+}
+
+/// The certificates a client trusts (each DER, Ed25519): a server's chain
+/// must end at one of them - or be one of them, a certificate pinned.
+pub struct Anchors {
+    roots: Vec<Vec<u8>>,
+}
+
+impl Anchors {
+    /// Each must be a certificate this module reads.
+    pub fn new(roots: Vec<Vec<u8>>) -> Result<Anchors, Alert> {
+        for root in &roots {
+            Certificate::parse(root)?;
+        }
+        Ok(Anchors { roots })
+    }
+
+    /// Checks a server's chain (DER, the leaf first) for `name` at `now`
+    /// (seconds since 1970): the leaf's key, to check its CertificateVerify
+    /// with.
+    pub fn check<S: Suite>(&self, chain: &[&[u8]], name: &str, now: i64) -> Result<[u8; 32], Alert> {
+        let (leaf_der, others) = chain.split_first().ok_or(Alert::BadCertificate)?;
+        let leaf = Certificate::parse(leaf_der)?;
+        if !leaf.current(now) {
+            return Err(Alert::CertificateExpired);
+        }
+        if !leaf.names_host(name) {
+            return Err(Alert::BadCertificate);
+        }
+        if leaf.key_usage.is_some_and(|(signature, _)| !signature) || leaf.server_auth == Some(false) {
+            return Err(Alert::UnsupportedCertificate);
+        }
+        // A certificate pinned: the leaf itself is trusted.
+        if self.roots.iter().any(|root| root == leaf_der) {
+            return Ok(leaf.key);
+        }
+        let anchors: Vec<Certificate> = self.roots.iter().filter_map(|root| Certificate::parse(root).ok()).collect();
+        let mut below = leaf;
+        // How many intermediates are below the certificate looked at next.
+        let mut intermediates = 0usize;
+        let mut used = [false; INTERMEDIATES_MAX];
+        loop {
+            // An anchor that signed it.
+            let anchored = anchors.iter().any(|anchor| {
+                anchor.subject == below.issuer
+                    && anchor.current(now)
+                    && anchor.path_length.is_none_or(|most| intermediates <= usize::from(most))
+                    && below.signed_by::<S>(&anchor.key)
+            });
+            if anchored {
+                return Ok(Certificate::parse(leaf_der)?.key);
+            }
+            if intermediates == INTERMEDIATES_MAX {
+                return Err(Alert::UnknownCa);
+            }
+            // Else one of the others sent, a CA that signed it.
+            let next = others.iter().take(INTERMEDIATES_MAX).enumerate().find_map(|(n, der)| {
+                if used[n] {
+                    return None;
+                }
+                let issuer = Certificate::parse(der).ok()?;
+                let fit = issuer.subject == below.issuer
+                    && issuer.ca
+                    && issuer.key_usage.is_none_or(|(_, sign_certificates)| sign_certificates)
+                    && issuer.current(now)
+                    && issuer.path_length.is_none_or(|most| intermediates <= usize::from(most))
+                    && below.signed_by::<S>(&issuer.key);
+                fit.then_some((n, issuer))
+            });
+            match next {
+                Some((n, issuer)) => {
+                    used[n] = true;
+                    below = issuer;
+                    intermediates += 1;
+                }
+                None => return Err(Alert::UnknownCa),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_seconds_since_1970() {
+        assert_eq!(time(UTC_TIME, b"700101000000Z"), Ok(0));
+        assert_eq!(time(UTC_TIME, b"491231235959Z"), Ok(2_524_607_999), "UTCTime's 49 is 2049");
+        assert_eq!(time(UTC_TIME, b"500101000000Z"), Ok(-631_152_000), "and 50 is 1950");
+        assert_eq!(time(GENERALIZED_TIME, b"20240229120000Z"), Ok(1_709_208_000), "a leap day");
+        assert_eq!(time(GENERALIZED_TIME, b"20230229120000Z"), Err(Alert::BadCertificate), "not a leap year");
+        assert_eq!(time(GENERALIZED_TIME, b"21000229120000Z"), Err(Alert::BadCertificate), "nor is 2100");
+        assert_eq!(time(GENERALIZED_TIME, b"20000229120000Z"), Ok(951_825_600), "2000 is");
+        assert_eq!(time(UTC_TIME, b"7001010000000"), Err(Alert::BadCertificate), "no Z");
+        assert_eq!(time(UTC_TIME, b"70010100000Z"), Err(Alert::BadCertificate), "short");
+        assert_eq!(time(UTC_TIME, b"7001010a0000Z"), Err(Alert::BadCertificate));
+        assert_eq!(time(UTC_TIME, b"701301000000Z"), Err(Alert::BadCertificate), "month 13");
+        assert_eq!(time(GENERALIZED_TIME, b"700101000000Z"), Err(Alert::BadCertificate), "the wrong kind for its length");
+    }
+
+    #[test]
+    fn der_lengths_must_be_the_shortest() {
+        assert!(Der::new(&[0x30, 0x81, 0x05, 1, 2, 3, 4, 5]).element().is_err(), "0x81 for a length under 128");
+        assert!(Der::new(&[0x30, 0x80, 0, 0]).element().is_err(), "indefinite");
+        assert!(Der::new(&[0x1F, 0x01, 0]).element().is_err(), "a long tag");
+        assert!(Der::new(&[0x30, 0x03, 1]).element().is_err(), "short");
+        let mut der = Der::new(&[0x04, 0x01, 9, 0x05, 0x00]);
+        assert_eq!(der.element().unwrap(), (0x04, &[9][..], &[0x04, 0x01, 9][..]));
+        assert_eq!(der.element().unwrap(), (0x05, &[][..], &[0x05, 0x00][..]));
+        assert!(der.is_empty());
+    }
+
+    #[test]
+    fn ipv4_addresses_are_told_from_names() {
+        assert_eq!(ipv4("10.0.2.2"), Some([10, 0, 2, 2]));
+        assert_eq!(ipv4("10.0.2"), None);
+        assert_eq!(ipv4("10.0.2.2.1"), None);
+        assert_eq!(ipv4("10.0.2.256"), None);
+        assert_eq!(ipv4("10.0.02.2"), None);
+        assert_eq!(ipv4("example.com"), None);
+    }
+}

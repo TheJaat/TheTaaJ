@@ -43,6 +43,7 @@ usb = { path = "../usb" }
 devices = { path = "../devices" }
 acpi = { path = "../acpi" }
 net = { path = "../net" }
+tls = { path = "../tls" }
 syslog = { path = "../syslog" }
 
 [profile.dev]

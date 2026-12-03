@@ -16,6 +16,7 @@ acpi 100
 e1000 99
 usb 92
 net 97
+tls 96
 gfx 100
 ttf 90
 gui 95

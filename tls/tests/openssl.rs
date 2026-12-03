@@ -1,0 +1,176 @@
+//! This crate against OpenSSL, over TCP on this host: its client to
+//! `openssl s_server`, and `openssl s_client` to its server - each cipher
+//! suite, the certificates of tests/certs (Ed25519). OpenSSL checks our
+//! server's chain and name; we check its. Passed over, and said so, where
+//! there is no `openssl`.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crypto::Ours;
+use tls::{Anchors, ClientConfig, Connection, ServerConfig, Trust, CLIENT_RANDOM, SERVER_RANDOM};
+
+fn certs(name: &str) -> String {
+    format!("{}/tests/certs/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn have_openssl() -> bool {
+    let found = Command::new("openssl").arg("version").output().is_ok_and(|output| output.status.success());
+    if !found {
+        eprintln!("no openssl here: the tests against it are passed over");
+    }
+    found
+}
+
+/// A port free now.
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn random<const N: usize>(salt: u8) -> [u8; N] {
+    let mut bytes = [0u8; N];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(salt) ^ std::process::id() as u64;
+    for byte in bytes.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    bytes
+}
+
+/// Seconds since 1970, now.
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+/// Moves bytes between `connection` and `stream` until `done` says so,
+/// or the time is up. What arrived is in the connection.
+fn pump(connection: &mut Connection<Ours>, stream: &mut TcpStream, done: impl Fn(&Connection<Ours>) -> bool) -> Result<(), tls::Error> {
+    stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut buffer = [0u8; 8192];
+    while Instant::now() < deadline {
+        let out = connection.take_output();
+        if !out.is_empty() {
+            stream.write_all(&out).unwrap();
+        }
+        if done(connection) {
+            return Ok(());
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return connection.error().map_or(Ok(()), Err),
+            Ok(n) => connection.receive(&buffer[..n])?,
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(error) => panic!("{error}"),
+        }
+    }
+    panic!("timed out");
+}
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `openssl s_server` with the leaf and its chain, answering HTTP with a
+/// page of what it did (-www); `more`, its other options.
+fn s_server(port: u16, suite: &str, more: &[&str]) -> Server {
+    let child = Command::new("openssl")
+        .args(["s_server", "-quiet", "-www", "-tls1_3", "-accept", &port.to_string(), "-ciphersuites", suite])
+        .args(more)
+        .args(["-cert", &certs("leaf.pem"), "-key", &certs("leaf.key.pem"), "-cert_chain", &certs("intermediate.pem")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let server = Server(child);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "s_server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server
+}
+
+fn our_client_to_s_server(suite: &str, cipher: tls::keys::Cipher, more: &[&str]) {
+    let port = free_port();
+    let _server = s_server(port, suite, more);
+    let anchors = Anchors::new(vec![std::fs::read(certs("root.der")).unwrap()]).unwrap();
+    let config = ClientConfig { name: "taaj.test".into(), trust: Trust::Anchors(anchors), now: now(), random: random::<CLIENT_RANDOM>(1) };
+    let mut client = Connection::<Ours>::client(config).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    pump(&mut client, &mut stream, Connection::is_connected).unwrap();
+    assert_eq!(client.cipher(), cipher);
+    client.write(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    pump(&mut client, &mut stream, |c| c.peer_closed()).unwrap();
+    let mut page = vec![0u8; client.readable()];
+    client.read(&mut page);
+    let page = String::from_utf8_lossy(&page);
+    assert!(page.starts_with("HTTP/1.0 200 ok"), "{page}");
+    assert!(page.contains("TLSv1.3"), "{page}");
+}
+
+#[test]
+fn our_client_to_openssls_server() {
+    if !have_openssl() {
+        return;
+    }
+    our_client_to_s_server("TLS_AES_128_GCM_SHA256", tls::keys::Cipher::Aes128Gcm, &[]);
+    our_client_to_s_server("TLS_CHACHA20_POLY1305_SHA256", tls::keys::Cipher::ChaCha20Poly1305, &[]);
+    // A server that asks for a client's certificate, and goes on without
+    // one: the client answers with none, as the standard allows.
+    our_client_to_s_server("TLS_AES_128_GCM_SHA256", tls::keys::Cipher::Aes128Gcm, &["-verify", "1"]);
+}
+
+/// Our server, echoing a line back, and `openssl s_client` checking it:
+/// the chain to root.pem, the name, and the echo.
+fn s_client_to_our_server(suite: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serving = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let chain = vec![std::fs::read(certs("leaf.der")).unwrap(), std::fs::read(certs("intermediate.der")).unwrap()];
+        let seed = std::fs::read(certs("leaf.seed")).unwrap().try_into().unwrap();
+        let mut server = Connection::<Ours>::server(ServerConfig { chain, seed, random: random::<SERVER_RANDOM>(2) }).unwrap();
+        pump(&mut server, &mut stream, |s| s.readable() >= 6 || s.peer_closed()).unwrap();
+        let mut line = vec![0u8; server.readable()];
+        server.read(&mut line);
+        server.write(b"echo: ").unwrap();
+        server.write(&line).unwrap();
+        server.close();
+        let _ = pump(&mut server, &mut stream, |s| !s.wants_write());
+        line
+    });
+    let mut client = Command::new("openssl")
+        .args(["s_client", "-tls1_3", "-connect", &format!("127.0.0.1:{port}"), "-ciphersuites", suite])
+        .args(["-CAfile", &certs("root.pem"), "-servername", "taaj.test", "-verify_hostname", "taaj.test", "-verify_return_error", "-ign_eof"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    client.stdin.take().unwrap().write_all(b"hello\n").unwrap();
+    let output = client.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(serving.join().unwrap(), b"hello\n");
+    assert!(said.contains("Verify return code: 0 (ok)"), "{said}");
+    assert!(said.contains(&format!("Cipher is {suite}")) || said.contains(&format!("Ciphersuite: {suite}")), "{said}");
+    assert!(said.contains("echo: hello"), "{said}");
+}
+
+#[test]
+fn openssls_client_to_our_server() {
+    if !have_openssl() {
+        return;
+    }
+    s_client_to_our_server("TLS_AES_128_GCM_SHA256");
+    s_client_to_our_server("TLS_CHACHA20_POLY1305_SHA256");
+}

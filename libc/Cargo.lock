@@ -146,6 +146,13 @@ name = "taajfs"
 version = "0.1.0"
 
 [[package]]
+name = "tls"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "ttf"
 version = "0.1.0"
 dependencies = [
@@ -184,6 +191,7 @@ dependencies = [
  "servicefile",
  "syslog",
  "taajfs",
+ "tls",
  "usb",
  "virtio",
 ]

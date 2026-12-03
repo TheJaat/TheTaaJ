@@ -1,0 +1,4 @@
+# tlsget: the network, and the file of the certificate it trusts - only
+# read.
+uses net
+uses files from files.look
