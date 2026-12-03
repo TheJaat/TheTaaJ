@@ -50,7 +50,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 
 | Waiting | For | From lane |
 |---|---|---|
-| `sched` K98 (and K65) | K61 `channel_call` | `ipc` |
+| `sched` K98 | K97 scheduling contexts (K61 done, K65 entry 308) | `sched` |
 | `ipc` K73 services with several threads; `taajfs` J78 | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs` |
 | `network` K54 shared rings | K63 bigger messages or rings | `ipc` |
 | `taajfs` J79 a shared page cache | ~~K88 a generic pager~~, J58 sealed objects | `memory` - K88 done (`memory-8`) |
@@ -129,15 +129,11 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off |
 | K199 | 2 | A call switches straight to the server's thread and back (after `ipc`'s K61) |
 | K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
-| K70 | 2 | Futexes without one shared list: branch `sched-posix` |
 | K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
-| K74 | 2 | More than 16 CPUs (with `devices`' K7): branch `sched-cpus` |
-| K102 | 2 | More than 64 CPUs: branch `sched-cpus` |
 | J59 | 2 | The missing POSIX thread calls (semaphores, barriers, cancellation): most on branch `sched-posix` |
 | K97 | 2 | Scheduling contexts as capabilities: budgets tested on branch `sched-contexts` |
 | K99 | 3 | Classes: tested on branch `sched-contexts` |
-| K98 | 3 | A server on its client's context (after `ipc`'s K61; replaces K65) |
-| K65 | 3 | Done by K98, or alone if K98 is far |
+| K98 | 3 | A server on its client's context: the priority is lent (K65, entry 308); left, charging the client's budget (after K97) |
 | K100 | 3 | Fairness between processes: tested on branch `sched-contexts` |
 | K157 | 3 | CPU idle states and frequency (Era 27) |
 
@@ -177,7 +173,6 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts` |
 | K13 | 2 | The AML interpreter |
 | K14 | 2 | `_PRT` |
-| K15 | 2 | The power button: on branch `devices-acpi` |
 | K16 | 2 | A clean shutdown's driver half (`services`' K149, done in `services-1`, has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
