@@ -7226,3 +7226,14 @@ Start: `make run64`, then (with less memory to see swap work) as the test does.
 | `swapcheck 64` | `64 MiB of swap memory: 16384 pages written and read back ...; every page as written` |
 
 Automated: `make swap64-test`, `make aarch64-swap-test`, `make test64`.
+
+---
+
+## 308 · K65: a server lent its client's priority for a call
+
+[The entry](journal/308-lent-priority.md)
+
+`[selftest] timer` and its panic `the clock counted N ticks in M ms`: since this entry, the ticks are checked against the time the ten interrupts took, not against the ten. A host that stalls QEMU bunches the interrupts; that fails only if their rate is off by more than 2 or 3 times.
+
+
+`threadcheck: a server at nice 19, 4 threads busy at nice 5: ...` in `build/thread64.log` and `build/aarch64/thread.log`. A plain request not answered is the expected inversion; the call's times are the loan working. SCHED_GET reads a thread's own priority, never a loan; the scheduler's `running_priority` is what it runs at.

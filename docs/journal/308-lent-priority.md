@@ -1,6 +1,6 @@
 # K65: a server lent its client's priority for a call
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-02. A group of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged): MaK-WSL/sched's K98, its first half, which is K65. Stacked on `boot-2`.*
+*Journal entry #308 · MaK-WSL/sched, 2026-12-02. A group of the evening's branches (the user's list of 2026-12-02: every open item of MaK-WSL's lanes, grouped into branches; developed first, then night-tested and merged): MaK-WSL/sched's K98, its first half, which is K65. Stacked on `boot-2`.*
 
 ## Why
 
