@@ -117,6 +117,12 @@ On MaK-WSL, under the test lock (KVM for the PC):
 - **Fix:** `BITS 32` before them.
 - **Proof:** `ab64-test`'s `bios-broken` boot says "[stage2] cannot load the kernel", and the test passed.
 
+**6. Found at the merge with main (2026-12-03): `swapd` no longer linked.**
+- **Evidence:** building `user` with main merged in (for the night test): "rust-lld: error: relocation R_X86_64_32S cannot be used against symbol 'br_aes_ct64_ctr_vtable'; recompile with -fPIC", for `swapd`.
+- **Cause:** while this branch waited, main got K183 (`crypto-2`): `swapd` seals its pages with the `crypto` crate, which carries BearSSL's C code, built with `-fno-pic` for TheTaaJ. This branch's K25 links every Rust program as a static PIE, and fixed-address code cannot be relocated. Neither side was wrong alone; git saw no conflict.
+- **Fix:** `crypto/build.rs` builds the C code `-fPIE` for TheTaaJ's targets (a small fix in `crypto`'s files, rule 11; said in who-does-what.md). Position-independent code links into the fixed-address C programs too (libc and net carry `crypto` as well).
+- **Proof:** `user` builds for the PC and for AArch64; `crypto`'s host tests pass; the night test runs the rest.
+
 ## What is still missing
 
 - **C and C++ programs** are still linked for 4 MiB. Their objects and libc are built for a fixed address. Making them PIE is a build change across the C toolchain (`TAAJ_CFLAGS`, libc, libc++), and the kernel already loads them.
