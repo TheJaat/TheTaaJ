@@ -128,16 +128,17 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 
 | Item | Wave | Note |
 |---|---|---|
-| K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off |
-| K199 | 2 | A call switches straight to the server's thread and back (after `ipc`'s K61) |
-| K192 | 2 | Cross-CPU wake-ups under KVM: measured (entry 181) - not the host's halt (idle polling did not help); a crossing wake costs 25-56 us here before K24 and after; the two-CPU change is likely where the wake runs - next, count where wakes run (K101 turned out not needed, entry 244) |
+| K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off **2026-12-03 (`sched-5`, entry NNN):** the night tests' machine-wide stalls were MaK-WSL's host - memory, and QEMU's vCPUs compacting it for huge pages (eight machines silent in the same second); 280 boots of main to the SMP self-test without one. The host's setting changed (the user's choice). |
+| K199 | 2 | **Done on branch `sched-5` (entry NNN)**, with K192: the answer wakes its caller onto the server's CPU |
+| K192 | 2 | **Done on branch `sched-5` (entry NNN)**: a call's request woken onto the caller's CPU; `channel_call` on 2 CPUs 38-58 us -> 7-9 us |
 | K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
-| J59 | 2 | The missing POSIX thread calls (semaphores, barriers, cancellation): most on branch `sched-posix` |
+| J59 | 2 | More on `sched-5` (entry NNN): cancels inside waits, cleanup handlers, robust mutexes in a program; named semaphores wait for K209 |
+| K209 | 2 | Futexes in shared memory: named semaphores, robust mutexes between programs (J59's rest) |
 | K97 | 2 | Scheduling contexts as capabilities: budgets tested on branch `sched-contexts` |
 | K99 | 3 | Classes: tested on branch `sched-contexts` |
 | K98 | 3 | A server on its client's context: the priority is lent (K65, entry 308); left, charging the client's budget (after K97) |
 | K100 | 3 | Fairness between processes: tested on branch `sched-contexts` |
-| K157 | 3 | CPU idle states and frequency (Era 27) |
+| K157 | 3 | CPU idle states and frequency (Era 27): after K13's AML (`_CST`) |
 
 ### `boot` - MaK-WSL/boot · Era 21, the bootloader (MaK-WSL's alone, rule 7)
 
