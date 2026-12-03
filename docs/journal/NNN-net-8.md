@@ -61,11 +61,18 @@
 - **The first test of a changed ServerHello failed on byte 1**, the record's legacy version, and the client was right: RFC 8446 says to ignore it. The test now expects that.
 - **A nonce's number was taken before the record was known to open**, in the first version of `Protection::open`. Nothing could go on after such a failure, but a number used is a number used. It is now taken after the record opens.
 - **libc said EIO** for a connection whose service went away; it says ENETDOWN now.
+- **A review of the crate, by a second reader who had not written it, found these:**
+  - **A pinned certificate could sign others.** An anchor was taken as an issuer without being a CA, so the key of a leaf trusted as itself could sign a certificate for any name, and the client took it. This was shown with OpenSSL. An anchor now signs only if it is a CA allowed to sign certificates; a pinned leaf trusts only itself.
+  - **EncryptedExtensions were not checked.** An extension the client had not offered, or one that belongs to the hellos, is now refused, as section 4.2 says.
+  - **A CertificateRequest's context and its signature list were not checked** (4.3.2).
+  - **Records in the clear were allowed 256 bytes too many**: that slack is a protected record's (5.1).
+  - **A record of another kind was taken between two pieces of one handshake message** (5.1).
+  - Smaller things: an alert in the clear during the handshake now keeps its reason; an explicit version 1 is refused (DER leaves it out); a name with an empty label is not sent.
 
 ## How I checked it
 
 - **Host:**
-  - `tls`: 25 tests, with ours and with the audited libraries:
+  - `tls`: 29 tests, with ours and with the audited libraries:
     - **RFC 8448's trace, byte for byte**: the key schedule step by step; the server's records given to the client exactly as the RFC lists them, and the client's Finished, application data and close_notify records equal to the RFC's to the last byte;
     - a client and a server of the crate talking: 100 KB, a KeyUpdate asked for, closed each way;
     - by address and by wildcard; eight chains refused, each with its own alert, and the server told; a pinned certificate; the wrong key;
@@ -75,7 +82,7 @@
   - **Against OpenSSL 3.5** (`tests/openssl.rs`):
     - our client to `openssl s_server` with each cipher suite, and with `-verify 1` (a CertificateRequest);
     - `openssl s_client` to our server with each cipher suite, checking our chain to the root and the name (`Verify return code: 0 (ok)`) and the echoed line.
-  - Coverage 96.6% (floor 96); clippy clean.
+  - Coverage 96.7% (floor 96); clippy clean.
 - **Boot tests** (`tcp64-test`, `aarch64-tcp-test`):
   - `tlsget` fetched `openssl s_server`'s page from the host: `TLS 1.3 with taaj.test, Aes128Gcm; its certificate checked`, `HTTP/1.0 200 ok`, closed in order;
   - `netsurvive`, 13 checks on both CPUs: two sockets and a listener kept across a RESTART; both ends of a connection told the network went away, at a read and a write; a datagram each way after; a connection to the same port taken by the same listener without asking again; a line both ways on it.
