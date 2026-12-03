@@ -7171,3 +7171,27 @@ Start: `make run64`
 On the host: `make idl` (writes `protocols/`, `docs/protocols/`), `make idl-check`. Change a field's type in `idl/audit.idl` and run `make idl-check`: it says the layout changed and a new version is needed.
 
 Automated: `make idl-check`, `cargo test` in `tools/idl/` and `protocols/`, `make test64`.
+
+---
+
+## 304 · Every protocol described
+
+[The entry](journal/304-ipc-6.md)
+
+On the host: `make idl-check`; `cargo test` in `protocols/`; the pages in `docs/protocols/`.
+
+Automated: `make idl-check` (in `make test64`).
+
+---
+
+## 305 · Each CPU's own small blocks in the kernel heap, and private mappings copied on write
+
+[The entry](journal/305-memory-7.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs pages` | `pages: private file mapping: the second cost 0 KiB, a written page 4 KiB`, then `pages: N checks, all passed` |
+
+Automated: `cargo test` in `heap/`, `make pages64-test`, `make aarch64-pages-test`, `make smp64-test`, `make test64`.

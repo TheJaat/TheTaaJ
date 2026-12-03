@@ -185,6 +185,31 @@ fn name(bytes: &[u8]) -> Option<&str> {
 mod tests {
     use super::*;
 
+    /// The bytes are the ones idl/registry.idl describes (K152): what is
+    /// written here by hand and what tools/idl writes out agree.
+    #[test]
+    fn the_layouts_are_the_ones_idl_registry_describes() {
+        use protocols::registry as idl;
+        let (mut hand, mut written) = ([0u8; 128], [0u8; 128]);
+        let n = Admin::Register { name: "files", rights: 0x13 }.encode(&mut hand).unwrap();
+        let m = idl::Register { rights: 0x13, name: "files" }.encode(&mut written).unwrap();
+        assert_eq!(&hand[..n], &written[..m]);
+        let n = Admin::Namespace { label: "shell", names: vec!["files", "tmp"] }.encode(&mut hand).unwrap();
+        let m = idl::Namespace { names: b"shell\0files\0tmp\0" }.encode(&mut written).unwrap();
+        assert_eq!(&hand[..n], &written[..m]);
+        let n = Request::Lookup("files.look").encode(&mut hand).unwrap();
+        let m = idl::Lookup { name: "files.look" }.encode(&mut written).unwrap();
+        assert_eq!(&hand[..n], &written[..m]);
+        for (request, op) in [(Request::List, idl::OP_LIST), (Request::Crash, idl::OP_CRASH)] {
+            let n = request.encode(&mut hand).unwrap();
+            assert_eq!(&hand[..n], &[op]);
+        }
+        let n = Request::Narrow { label: "ls", names: vec![("files", "files.look")] }.encode(&mut hand).unwrap();
+        let m = idl::Narrow { names: b"ls\0files\0files.look\0" }.encode(&mut written).unwrap();
+        assert_eq!(&hand[..n], &written[..m]);
+        assert_eq!((REGISTER, NAMESPACE, LOOKUP, LIST, CRASH, NARROW), (idl::OP_REGISTER, idl::OP_NAMESPACE, idl::OP_LOOKUP, idl::OP_LIST, idl::OP_CRASH, idl::OP_NARROW));
+    }
+
     #[test]
     fn names_are_short_plain_and_not_empty() {
         for good in ["files", "files.look", "disk-2", "a", &"x".repeat(NAME_MAX)] {

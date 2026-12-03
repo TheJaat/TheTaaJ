@@ -1,0 +1,31 @@
+# The services init supervises (K144, abi::init::services, serve_services in user/src/bin/init.rs), on "init.services", which the shell gives the `service` program only. Each request is a byte, then a service's name (all but List), with a channel for the answer first among its handles (others are closed). init does not serve Version yet.
+protocol init_services 1
+
+# Every service: answered Answer with OK and a line each, NAME STATE and what else is known (running, stopped, given-up, absent).
+request List 1
+    handle answer
+
+# One service's line: answered Answer with OK, or NO_SUCH.
+request Status 2
+    name: text
+    handle answer
+
+# The service stopped, and left stopped until Start. Not the registry, the shell, nor what stays to the end (REFUSED).
+request Stop 3
+    name: text
+    handle answer
+
+# The service started.
+request Start 4
+    name: text
+    handle answer
+
+# The service stopped and started at once, its restarts forgotten. Of "init": init ends, for keeper to start the next.
+request Restart 5
+    name: text
+    handle answer
+
+# What each request is answered: 0 OK, 1 NO_SUCH, 2 REFUSED; then text - the lines asked for, or why not.
+reply Answer
+    status: u8
+    text: text

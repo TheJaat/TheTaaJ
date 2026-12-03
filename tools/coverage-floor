@@ -23,5 +23,5 @@ syslog 97
 script 85
 devices 100
 servicefile 100
-protocols 60
+protocols 96
 tools/idl 76

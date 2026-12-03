@@ -114,6 +114,58 @@ pub extern "C" fn __taaj_discard(start: *mut c_void, length: usize) -> core::ffi
     }
 }
 
+/// `__taaj_object_begin(size, handle)` (for mmap.c, K201): a new memory
+/// object of `size` bytes, mapped writable for the caller to fill; its
+/// handle in `*handle`. Null if there is no memory for it.
+///
+/// # Safety
+///
+/// `handle` points to a word the caller may write.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_object_begin(size: usize, handle: *mut u64) -> *mut c_void {
+    let Ok(object) = taaj::memory_create(size as u64) else { return ptr::null_mut() };
+    match taaj::memory_map(object, true) {
+        Ok(start) => {
+            // SAFETY: the caller's word, as the C prototype says.
+            unsafe { *handle = object };
+            start.cast()
+        }
+        Err(_) => {
+            let _ = taaj::close(object);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// `__taaj_object_private(handle, filled, writable)` (for mmap.c, K201):
+/// the object `__taaj_object_begin` made, once filled through `filled`:
+/// that mapping goes, the object is sealed, and it is mapped again -
+/// copy-on-write if `writable`, read-only if not. Null if `filled` is
+/// null or the mapping fails; `filled` is unmapped either way.
+#[no_mangle]
+pub extern "C" fn __taaj_object_private(handle: u64, filled: *mut c_void, writable: core::ffi::c_int) -> *mut c_void {
+    if !filled.is_null() && (taaj::memory_unmap(filled.cast()).is_err() || taaj::memory_seal(handle).is_err()) {
+        return ptr::null_mut();
+    }
+    __taaj_object_map(handle, writable)
+}
+
+/// `__taaj_object_map(handle, writable)` (for mmap.c, K201): a sealed
+/// object mapped again - another private mapping of the same file
+/// shares its pages until one is written. Null if it fails.
+#[no_mangle]
+pub extern "C" fn __taaj_object_map(handle: u64, writable: core::ffi::c_int) -> *mut c_void {
+    let mapped = if writable != 0 { taaj::memory_map_private(handle) } else { taaj::memory_map(handle, false) };
+    mapped.map_or(ptr::null_mut(), |start| start.cast())
+}
+
+/// `__taaj_object_close(handle)` (for mmap.c, K201): the object's
+/// handle closed; its mappings keep it while they last.
+#[no_mangle]
+pub extern "C" fn __taaj_object_close(handle: u64) {
+    let _ = taaj::close(handle);
+}
+
 fn memory_failure(error: taaj::Error) -> core::ffi::c_int {
     let code = match error {
         taaj::Error::InvalidArgument => crate::errno::EINVAL,

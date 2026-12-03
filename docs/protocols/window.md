@@ -1,0 +1,250 @@
+# The `window` protocol
+
+*Version 1. Written by `tools/idl` from `idl/window.idl`.*
+
+The window protocol (gui::protocol): how programs open and use windows. OPEN and NOTIFY go on the window server's channel ("windows"); after OPEN, a window's own channel carries the program's requests one way and the server's events the other. Numbers little-endian. The three sets reuse the same first bytes, and the IDL allows a byte once, so only the program's requests on a window's channel are requests here; OPEN, NOTIFY and the events are replies whose first field, `kind`, is their first byte.
+
+Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
+
+## Version (request 0)
+
+The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 0 |
+| 1 | version | u16 |
+
+Handles, in order: answer.
+
+## Damage (request 1)
+
+Program to server: this part of the window has new pixels. Each 0 to SIZE_MAX.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 1 |
+| 1 | x | u16 |
+| 3 | y | u16 |
+| 5 | width | u16 |
+| 7 | height | u16 |
+
+## Title (request 2)
+
+Program to server: a new title, at most TITLE_MAX bytes.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 2 |
+| 1 | title | bytes |
+
+## Wrote (request 3)
+
+Program to server: the next damage shows this many new characters (K44, K114).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 3 |
+| 1 | count | u32 |
+
+## Copied (request 4)
+
+Program to server: the answer to Copy, `length` bytes of text in the memory object.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 4 |
+| 1 | length | u32 |
+
+Handles, in order: memory.
+
+## Resized (request 5)
+
+Program to server: the answer to Resize, the window now this size (1 to SIZE_MAX each), its pixels in the memory object.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 5 |
+| 1 | width | u32 |
+| 5 | height | u32 |
+
+Handles, in order: memory.
+
+## Attention (request 6)
+
+Program to server: the window asks for the user's attention. Nothing follows.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 6 |
+
+## Setting (request 7)
+
+Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 7 |
+| 1 | kind | u8 |
+| 2 | value | u8 |
+
+## Open (a reply)
+
+Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | width | u16 |
+| 3 | height | u16 |
+| 5 | title | bytes |
+
+Handles, in order: channel, memory.
+
+## Notify (a reply)
+
+Program to server, on "windows": kind 2 (NOTIFY), a notification of 1 to NOTICE_MAX bytes of UTF-8.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | text | text |
+
+## Opened (a reply)
+
+Server to program: kind 1 (OPENED), the window's number and the screen's pixel format.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | id | u32 |
+| 5 | red_size | u8 |
+| 6 | red_shift | u8 |
+| 7 | green_size | u8 |
+| 8 | green_shift | u8 |
+| 9 | blue_size | u8 |
+| 10 | blue_shift | u8 |
+
+## Refused (a reply)
+
+Server to program: kind 2 (REFUSED), why, in words for a person.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | why | bytes |
+
+## Key (a reply)
+
+Server to program: kind 3 (KEY), the bytes a terminal sends for the keys typed; at least one.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | bytes | bytes |
+
+## Pointer (a reply)
+
+Server to program: kind 4 (POINTER), where (x and y are i32, here u32 of the same bits) and the buttons held.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | x | u32 |
+| 5 | y | u32 |
+| 9 | buttons | u8 |
+
+## Focus (a reply)
+
+Server to program: kind 5 (FOCUS), 1 got the focus, 0 lost it.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | focused | u8 |
+
+## Close (a reply)
+
+Server to program: kind 6 (CLOSE), its close box was clicked.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+
+## KeyCode (a reply)
+
+Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | code | u16 |
+| 3 | down | u8 |
+| 4 | modifiers | u8 |
+
+## Wheel (a reply)
+
+Server to program: kind 8 (WHEEL), where (i32s, here u32 of the same bits) and the clicks (an i8, here u8 of the same bits).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | x | u32 |
+| 5 | y | u32 |
+| 9 | clicks | u8 |
+
+## Copy (a reply)
+
+Server to program: kind 9 (COPY), the user asked to copy.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+
+## Paste (a reply)
+
+Server to program: kind 10 (PASTE), `length` bytes of text in the read-only memory object.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | length | u32 |
+
+Handles, in order: memory.
+
+## Resize (a reply)
+
+Server to program: kind 11 (RESIZE), draw at this size and answer Resized.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | width | u32 |
+| 5 | height | u32 |
+
+## Cut (a reply)
+
+Server to program: kind 12 (CUT), as Copy, and the program takes the selection out.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+
+## Launch (a reply)
+
+Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, 1 to TITLE_MAX bytes.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | name | bytes |
+
+## Contrast (a reply)
+
+Server to program: kind 14 (CONTRAST), high contrast 1 on, 0 off.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | on | u8 |
+

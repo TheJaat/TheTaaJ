@@ -9,3 +9,7 @@ publish = false
 abi = { path = "../kernel/abi" }
 taajfs = { path = "../taajfs" }
 fat = { path = "../fat" }
+
+[dev-dependencies]
+# Its protocol as idl/files.idl says it (K152).
+protocols = { path = "../protocols" }

@@ -1,0 +1,40 @@
+# The service registry: who answers to which name, and who may ask. init tells it, on its admin channel, what each name is and each client's namespace; a client asks on its own channel, where only its names exist. Every request but Register and Namespace comes with a channel for the answer.
+protocol registry 1
+
+# init's: a name, the handle that comes with it, and the rights a client's copy gets.
+request Register 1
+    rights: u32
+    name: text
+    handle service
+
+# init's: a namespace's label, then its names.
+request Namespace 2
+    names: words
+    handle client
+
+# The service called `name`: answered Answer with OK and a copy of it, or NOT_FOUND.
+request Lookup 3
+    name: text
+    handle answer
+
+# The names in the asker's namespace: answered Names.
+request List 4
+    handle answer
+
+# A test: the registry ends, and init starts it again.
+request Crash 5
+    handle answer
+
+# A new namespace for a program: its label, then pairs of names - the name for the program, the name it means in the asker's namespace. Answered Answer with OK and the new channel.
+request Narrow 6
+    names: words
+    handle answer
+
+# What Lookup and Narrow are answered: 0 OK, 1 NOT_FOUND, 2 BAD_REQUEST, with a handle if OK.
+reply Answer
+    status: u8
+
+# What List is answered: OK and the names.
+reply Names
+    status: u8
+    names: words

@@ -3,18 +3,28 @@
  * On Unix, mmap puts a file's pages straight into a program's memory,
  * or gives it fresh zeroed pages. TheTaaJ's kernel reserves address
  * space whose pages get zeroed memory when first touched (MEMORY_
- * RESERVE), and maps memory objects; the file service is a separate
- * program, so files are not mapped. So here:
+ * RESERVE), and maps memory objects, copy-on-write if asked; the file
+ * service is a separate program, so files are read, not mapped. So
+ * here:
  *
  *   MAP_ANONYMOUS      fresh zeroed memory, page-aligned, reserved: a
  *                      page takes memory only once touched, so mapping
  *                      1 GiB and using 1 MiB costs 1 MiB
- *   a file, MAP_PRIVATE
- *                      the file's bytes from `offset`, read into such
- *                      memory: a copy, which the program may change
- *                      without changing the file - what MAP_PRIVATE
- *                      means anyway. A change to the file afterwards is
- *                      not seen.
+ *   a file, MAP_PRIVATE, PROT_READ or PROT_READ|PROT_WRITE
+ *                      the file's bytes from `offset`, read once into a
+ *                      sealed memory object, mapped copy-on-write
+ *                      (K201): a page the program writes becomes a copy
+ *                      of its own, and the file never changes - what
+ *                      MAP_PRIVATE means. Another private mapping of the
+ *                      same file and place, unchanged since, in the same
+ *                      program shares the pages it has not written. A
+ *                      change to the file afterwards is not seen. Such a
+ *                      mapping goes whole: munmap of a part leaves it as
+ *                      it was until the rest goes, mprotect to other
+ *                      than it was mapped with fails (EACCES), and
+ *                      madvise(MADV_DONTNEED) keeps what was written
+ *   a file, MAP_PRIVATE, any other protection (a pipe too)
+ *                      read into reserved memory: a copy
  *   a file, MAP_SHARED and PROT_WRITE
  *                      read in the same way, and written back to the
  *                      file on msync, on munmap and when the program

@@ -1,0 +1,72 @@
+# The network card protocol (abi::nic): what a card's driver (e1000, or nic for virtio, both through user/src/nic_service.rs) and its clients say. A client sends frames in pieces with no handle; a question comes with a channel for the answer; a listener gets the frames it asked for, in the same pieces. The driver does not answer Version yet: as any request it does not know, it is answered Answer with BAD_REQUEST.
+protocol nic 1
+
+# What the card is: answered InfoAnswer, or Answer with BAD_REQUEST.
+request Info 1
+    handle answer
+
+# Bytes of a frame, with more to come. From a client to the driver, or from the driver to a listener; no handle, no answer.
+request Part 2
+    bytes: bytes
+
+# The last bytes of a frame, or all of it; as Part.
+request Last 3
+    bytes: bytes
+
+# From now on, frames of these types come to `frames`, and no longer to whoever listened for them before. Not answered. The types are big-endian u16s (the frame's bytes 12 and 13), at most 4; none means every frame no one else asked for.
+request Listen 4
+    types: bytes
+    handle frames
+
+# What the driver has counted: answered StatsAnswer.
+request Stats 5
+    handle answer
+
+# A test: answered Answer with OK, then the driver does nothing for `ticks` (1 to abi::STALL_MAX).
+request Stall 6
+    ticks: u64
+    handle answer
+
+# The pieces so far are of a frame that will not be finished. No handle, no answer.
+request DropFrame 7
+
+# A test (K82): answered Answer with OK, then the driver dies in the middle of the `frames`th frame it is given to send from now (1 to 1000000).
+request Crash 8
+    frames: u64
+    handle answer
+
+# Before the pieces of a frame to send (K58): the card is to finish its checksum - the sum from `checksum_start`, put at `checksum_offset` past it - and, if `segment` is not 0, cut it into frames of that much TCP data. No handle, no answer.
+request Hint 9
+    checksum_start: u16
+    checksum_offset: u16
+    segment: u16
+
+# From the driver to a listener, in place of Last: the last bytes of a frame whose checksums the card checked and found right (K58).
+request Checked 10
+    bytes: bytes
+
+# What Stall and Crash are answered, and any request the driver does not know: 0 OK, 1 BAD_REQUEST.
+reply Answer
+    status: u8
+
+# What Info is answered: OK, the card's six-byte address in order, 1 if the link is up, and what the card does itself (abi::nic's OFFLOAD_ bits: 1 checksum, 2 checked, 4 segment).
+reply InfoAnswer
+    status: u8
+    address0: u8
+    address1: u8
+    address2: u8
+    address3: u8
+    address4: u8
+    address5: u8
+    link_up: u8
+    offloads: u8
+
+# What Stats is answered: OK and the counters since the driver started (abi::nic::Stats).
+reply StatsAnswer
+    status: u8
+    received: u64
+    delivered: u64
+    not_ours: u64
+    dropped: u64
+    sent: u64
+    refused: u64

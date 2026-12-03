@@ -10,3 +10,11 @@ include!("generated.rs");
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_block;
+#[cfg(test)]
+mod tests_display_window;
+#[cfg(test)]
+mod tests_net_init;
+#[cfg(test)]
+mod tests_nic_power;

@@ -78,7 +78,6 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
-| K152 | 3 | The protocols moved onto the IDL, the file protocol first (after `files`' J61) |
 
 ### `memory` - TheJat-WSL/memory · Era 16, and the memory parts of Eras 9 and 18
 
@@ -87,8 +86,6 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 | Item | Wave | Note |
 |---|---|---|
 | K88 | 3 | The generic pager |
-| K201 | 3 | Copy-on-write objects and private file mappings (K87's other half) |
-| K200 | 3 | Per-CPU caches in the kernel heap (K69's other half; Era 13) |
 | K89 | 3 | Pages given back under pressure |
 | E5 | 3 | Swap to a disk file (with K89) |
 

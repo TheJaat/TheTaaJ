@@ -33,6 +33,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod magazines;
 pub mod pieces;
 
 use core::alloc::Layout;

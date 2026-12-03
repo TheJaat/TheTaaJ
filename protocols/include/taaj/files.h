@@ -1,0 +1,456 @@
+/* The `files` protocol, version 1. The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
+ * Written by tools/idl from idl/files.idl: change that, not this. */
+#ifndef TAAJ_PROTOCOL_FILES_H
+#define TAAJ_PROTOCOL_FILES_H
+
+#include <taaj/wire.h>
+
+#define FILES_VERSION 1
+#define FILES_OP_VERSION 0
+#define FILES_OP_LIST 1
+#define FILES_OP_READ 2
+#define FILES_OP_WRITE 3
+#define FILES_OP_TRUNCATE 4
+#define FILES_OP_REMOVE 5
+#define FILES_OP_STAT 6
+#define FILES_OP_STALL 7
+#define FILES_OP_ACCESS 8
+#define FILES_OP_MKDIR 9
+#define FILES_OP_RENAME 10
+#define FILES_OP_READ_INTO 11
+#define FILES_OP_TOUCH 12
+#define FILES_OP_STREAM_OUT 13
+#define FILES_OP_STREAM_IN 14
+#define FILES_OP_WRITE_FROM 15
+#define FILES_OP_OPEN 16
+#define FILES_OP_WATCH 17
+#define FILES_OP_CHMOD 18
+#define FILES_OP_CHOWN 19
+#define FILES_OP_UTIMES 20
+#define FILES_OP_SYMLINK 21
+#define FILES_OP_READLINK 22
+#define FILES_OP_CRASH 23
+
+/* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 0))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, version))
+        return 0;
+    return at;
+}
+
+/* The entries of the directory `name`, from entry `number` on: an Answer whose payload is, for each, a text8 name, its kind (u8) and size (u64), as many as fit; an empty payload is the end. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_list_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 1))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* Up to READ_MAX bytes of `name` from offset `number`: fewer means the end of the file. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_read_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 2))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `data` written into `name` at offset `number` (or APPEND), made if not there: a Written. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_write_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 3))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `name`'s size set to `number`, made if not there; growing fills with zeros. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_truncate_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 4))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `name` removed; a directory only if empty. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_remove_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 5))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* What `name` is: a Described. `number` 1 (STAT_FOLLOW) follows a symbolic link it ends in. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_stat_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 6))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A test: answered, then nothing for `number` ticks (STALL_MAX at most). Only where files may be changed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_stall_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 7))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* What this channel allows: an Answer of one byte, 1 if it is read-only. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_access_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 8))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* An empty directory made at `name`, in a directory that exists. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_mkdir_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 9))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `name` given the path in `data` instead, in one step, replacing what is there as POSIX's rename does. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_rename_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 10))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* The memory object fills with `name`'s bytes from offset `number`, at the same offset in it, up to READ_INTO_MAX: a Written of how many. Handles: answer, memory. Its length, or 0 if it does not fit. */
+static inline size_t files_read_into_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 11))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `name` marked changed now, nothing in it changed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_touch_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 12))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `name` as a program's output: each stream DATA on `stream` added to its end until it closes; `number` 0 empties it first, 1 keeps it. Handles: answer, stream. Its length, or 0 if it does not fit. */
+static inline size_t files_stream_out_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 13))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `name` as a program's input: its bytes from offset `number` sent on `stream` as DATA, which closes at the end. Handles: answer, stream. Its length, or 0 if it does not fit. */
+static inline size_t files_stream_in_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 14))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* Bytes from the memory object written into `name` at offset `number` (or APPEND): `data` is where in the object, u64, and how many, u64; up to WRITE_FROM_MAX. A Written. Handles: answer, memory. Its length, or 0 if it does not fit. */
+static inline size_t files_write_from_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 15))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Handles: answer, node. Its length, or 0 if it does not fit. */
+static inline size_t files_open_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 16))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* Each change to `name`, told on `events` after it is on the disk (J69). A Described of it. Handles: answer, events. Its length, or 0 if it does not fit. */
+static inline size_t files_watch_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 17))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `name`'s mode set to `number` (0o7777 at most; kept, not enforced). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_chmod_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 18))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `name`'s owner set to `number`'s low 32 bits, its group to the high. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_chown_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 19))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* `name`'s times set: `data` is when it was read, then when it changed, u64 nanoseconds since 1970 each; TIME_LEAVE leaves one. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_utimes_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 20))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A symbolic link made at `name`, pointing at `data` (1 to SYMLINK_MAX bytes). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_symlink_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 21))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* What the symbolic link `name` points at: an Answer of those bytes; BadRequest if it is no link. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_readlink_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 22))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A test of K148: the service dies serving it, unanswered; refused (Poisoned) after it has twice. Only where files may be changed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_crash_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 23))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* What most requests are answered: a Status (0 Ok ... 17 Poisoned), then what the request says. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t files_answer_encode(unsigned char *out, size_t room, uint8_t status, const void *payload, size_t payload_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, payload, payload_length))
+        return 0;
+    return at;
+}
+
+/* What Write, WriteFrom and ReadInto are answered: the new size, or how many bytes. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t files_written_encode(unsigned char *out, size_t room, uint8_t status, uint64_t count)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, count))
+        return 0;
+    return at;
+}
+
+/* What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count. An older service sends the first 26 bytes. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t files_described_encode(unsigned char *out, size_t room, uint8_t status, uint64_t size, uint8_t kind, uint64_t stamp, uint64_t modified, uint32_t owner, uint32_t group, uint32_t mode, uint64_t changed, uint64_t accessed, uint32_t links)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, size))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, stamp))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, modified))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, owner))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, group))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, mode))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, changed))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, accessed))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, links))
+        return 0;
+    return at;
+}
+
+/* What a request through a symbolic link is answered (status 16, Link): how many bytes of the name sent reach the link, then its target, for the client to go on from (J77). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t files_linked_encode(unsigned char *out, size_t room, uint8_t status, uint16_t consumed, uint16_t length, const void *target, size_t target_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, consumed))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, length))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, target, target_length))
+        return 0;
+    return at;
+}
+
+#endif

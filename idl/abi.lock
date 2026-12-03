@@ -11,3 +11,165 @@ settings 1 List 4 prefix:text &answer
 settings 1 Watch 5 prefix:text &answer &events
 settings 1 Changed 6 text:text
 settings 1 Answer reply status:u8 text:text
+registry 1 Version 0 version:u16 &answer
+registry 1 Register 1 rights:u32 name:text &service
+registry 1 Namespace 2 names:words &client
+registry 1 Lookup 3 name:text &answer
+registry 1 List 4 &answer
+registry 1 Crash 5 &answer
+registry 1 Narrow 6 names:words &answer
+registry 1 Answer reply status:u8
+registry 1 Names reply status:u8 names:words
+files 1 Version 0 version:u16 &answer
+files 1 List 1 name:text8 number:u64 data:bytes &answer
+files 1 Read 2 name:text8 number:u64 data:bytes &answer
+files 1 Write 3 name:text8 number:u64 data:bytes &answer
+files 1 Truncate 4 name:text8 number:u64 data:bytes &answer
+files 1 Remove 5 name:text8 number:u64 data:bytes &answer
+files 1 Stat 6 name:text8 number:u64 data:bytes &answer
+files 1 Stall 7 name:text8 number:u64 data:bytes &answer
+files 1 Access 8 name:text8 number:u64 data:bytes &answer
+files 1 Mkdir 9 name:text8 number:u64 data:bytes &answer
+files 1 Rename 10 name:text8 number:u64 data:bytes &answer
+files 1 ReadInto 11 name:text8 number:u64 data:bytes &answer &memory
+files 1 Touch 12 name:text8 number:u64 data:bytes &answer
+files 1 StreamOut 13 name:text8 number:u64 data:bytes &answer &stream
+files 1 StreamIn 14 name:text8 number:u64 data:bytes &answer &stream
+files 1 WriteFrom 15 name:text8 number:u64 data:bytes &answer &memory
+files 1 Open 16 name:text8 number:u64 data:bytes &answer &node
+files 1 Watch 17 name:text8 number:u64 data:bytes &answer &events
+files 1 Chmod 18 name:text8 number:u64 data:bytes &answer
+files 1 Chown 19 name:text8 number:u64 data:bytes &answer
+files 1 Utimes 20 name:text8 number:u64 data:bytes &answer
+files 1 Symlink 21 name:text8 number:u64 data:bytes &answer
+files 1 Readlink 22 name:text8 number:u64 data:bytes &answer
+files 1 Crash 23 name:text8 number:u64 data:bytes &answer
+files 1 Answer reply status:u8 payload:bytes
+files 1 Written reply status:u8 count:u64
+files 1 Described reply status:u8 size:u64 kind:u8 stamp:u64 modified:u64 owner:u32 group:u32 mode:u32 changed:u64 accessed:u64 links:u32
+files 1 Linked reply status:u8 consumed:u16 length:u16 target:bytes
+block 1 Version 0 version:u16 &answer
+block 1 Info 1 &answer
+block 1 Read 2 sector:u64 &answer
+block 1 Write 3 sector:u64 data:bytes &answer
+block 1 ReadMany 4 first:u64 count:u32 &answer &memory
+block 1 WriteMany 5 first:u64 count:u32 &answer &memory
+block 1 Stall 6 ticks:u64 &answer
+block 1 Flush 7 &answer
+block 1 Crash 8 writes:u64 &answer
+block 1 CrashAt 9 sector:u64 &answer
+block 1 ShutDown 10 &answer
+block 1 Described reply status:u8 sectors:u64 read_only:u8
+block 1 Answer reply status:u8 payload:bytes
+display 1 Version 0 version:u16 &answer
+display 1 Info 1 width:u32 height:u32 pitch:u32 bpp:u8 red_size:u8 red_shift:u8 green_size:u8 green_shift:u8 blue_size:u8 blue_shift:u8
+display 1 Text 2 bytes:bytes
+display 1 Stall 3 ticks:u64
+display 1 Pointer 4 absolute:u8 x:u32 y:u32 buttons:u8 wheel:u8
+display 1 Bench 5
+display 1 Keys 6 count:u32
+display 1 Key 7 code:u16 down:u8
+display 1 Layout 8 name:text
+display 1 CrashTerminal 9
+display 1 Size 10 &answer
+display 1 Deaf 11 ticks:u64
+display 1 Mode 12 flags:u8
+display 1 Read 13
+display 1 CrashWm 14
+display 1 Accel 15 level:u8
+display 1 Contrast 16 on:u8
+display 1 Zoom 17 zoom:u8
+display 1 SizeAnswer reply kind:u8 columns:u16 rows:u16
+init 1 Version 0 version:u16 &answer
+init 1 Run reply kind:u8 flags:u8 name:text8 directory:text8 file:text8 arguments:bytes
+init 1 RunWithEnvironment reply kind:u8 flags:u8 name:text8 directory:text8 file:text8 length:u16 rest:bytes
+init 1 Answer reply text:text
+init_power 1 Version 0 version:u16 &answer
+init_power 1 Ask reply text:text
+init_power 1 Refused reply text:text
+init_services 1 Version 0 version:u16 &answer
+init_services 1 List 1 &answer
+init_services 1 Status 2 name:text &answer
+init_services 1 Stop 3 name:text &answer
+init_services 1 Start 4 name:text &answer
+init_services 1 Restart 5 name:text &answer
+init_services 1 Answer reply status:u8 text:text
+net 1 Version 0 version:u16 &answer
+net 1 Info 1 &answer
+net 1 Ping 2 to:u32 sequence:u16 length:u16 wait:u32 &answer
+net 1 UdpBind 3 port:u16 &answer &socket
+net 1 TcpConnect 4 to:u32 port:u16 &answer &connection
+net 1 TcpListen 5 port:u16 &answer &listener
+net 1 FilterSet 6 rules:bytes &answer
+net 1 FilterGet 7 &answer
+net 1 TimeSync 8 to:u32 port:u16 &answer
+net 1 Status reply status:u8
+net 1 Bound reply status:u8 port:u16
+net 1 Described reply status:u8 mac_first:u32 mac_last:u16 address:u32 prefix:u8 gateway:u32 frames_in:u64 frames_out:u64 arp_answered:u64 echoes_answered:u64 datagrams_in:u64 bad:u64 not_for_us:u64 unsupported:u64 undelivered:u64 no_such_port:u64 not_taken:u64 segments_in:u64 segments_again:u64 segments_refused:u64 reassembled:u64 pieces_dropped:u64 icmp_errors:u64 filtered:u64 dns:u32
+net 1 Pong reply status:u8 from:u32 ttl:u8
+net 1 Rules reply status:u8 rules:bytes
+net 1 Time reply status:u8 now:u64 moved:i64 stratum:u8
+net 1 Datagram reply address:u32 port:u16 data:bytes
+net 1 Undelivered reply from:u32 from_port:u16 status:u8 to:u32 to_port:u16
+net 1 Accept reply accept:u8
+net 1 Connection reply address:u32 port:u16 &connection
+net 1 StreamData reply what:u8 data:bytes
+net 1 StreamEnd reply what:u8
+net 1 StreamFailed reply what:u8 status:u8
+nic 1 Version 0 version:u16 &answer
+nic 1 Info 1 &answer
+nic 1 Part 2 bytes:bytes
+nic 1 Last 3 bytes:bytes
+nic 1 Listen 4 types:bytes &frames
+nic 1 Stats 5 &answer
+nic 1 Stall 6 ticks:u64 &answer
+nic 1 DropFrame 7
+nic 1 Crash 8 frames:u64 &answer
+nic 1 Hint 9 checksum_start:u16 checksum_offset:u16 segment:u16
+nic 1 Checked 10 bytes:bytes
+nic 1 Answer reply status:u8
+nic 1 InfoAnswer reply status:u8 address0:u8 address1:u8 address2:u8 address3:u8 address4:u8 address5:u8 link_up:u8 offloads:u8
+nic 1 StatsAnswer reply status:u8 received:u64 delivered:u64 not_ours:u64 dropped:u64 sent:u64 refused:u64
+power 1 Version 0 version:u16 &answer
+power 1 Off 1
+power 1 Reset 2
+power 1 Button 3
+power 1 Failed reply why:text
+power 1 Description reply kind:u8 dsdt:u64 dsdt_length:u32 pm1a_control:u16 pm1b_control:u16 pm1_control_length:u8 smi_command:u16 acpi_enable:u8 reset_port:u16 reset_value:u8 reset_from_fadt:u8 pm1a_event:u16 pm1b_event:u16 pm1_event_length:u8 sci:u16
+window 1 Version 0 version:u16 &answer
+window 1 Damage 1 x:u16 y:u16 width:u16 height:u16
+window 1 Title 2 title:bytes
+window 1 Wrote 3 count:u32
+window 1 Copied 4 length:u32 &memory
+window 1 Resized 5 width:u32 height:u32 &memory
+window 1 Attention 6
+window 1 Setting 7 kind:u8 value:u8
+window 1 Open reply kind:u8 width:u16 height:u16 title:bytes &channel &memory
+window 1 Notify reply kind:u8 text:text
+window 1 Opened reply kind:u8 id:u32 red_size:u8 red_shift:u8 green_size:u8 green_shift:u8 blue_size:u8 blue_shift:u8
+window 1 Refused reply kind:u8 why:bytes
+window 1 Key reply kind:u8 bytes:bytes
+window 1 Pointer reply kind:u8 x:u32 y:u32 buttons:u8
+window 1 Focus reply kind:u8 focused:u8
+window 1 Close reply kind:u8
+window 1 KeyCode reply kind:u8 code:u16 down:u8 modifiers:u8
+window 1 Wheel reply kind:u8 x:u32 y:u32 clicks:u8
+window 1 Copy reply kind:u8
+window 1 Paste reply kind:u8 length:u32 &memory
+window 1 Resize reply kind:u8 width:u32 height:u32
+window 1 Cut reply kind:u8
+window 1 Launch reply kind:u8 name:bytes
+window 1 Contrast reply kind:u8 on:u8
+block 2 Version 0 version:u16 &answer
+block 2 Info 1 &answer
+block 2 Read 2 sector:u64 &answer
+block 2 Write 3 sector:u64 data:bytes &answer
+block 2 ReadMany 4 first:u64 count:u32 &answer &memory
+block 2 WriteMany 5 first:u64 count:u32 &answer &memory
+block 2 Stall 6 ticks:u64 &answer
+block 2 Flush 7 &answer
+block 2 Crash 8 writes:u64 &answer
+block 2 CrashAt 9 sector:u64 &answer
+block 2 ShutDown 10 &answer
+block 2 Described reply status:u8 sectors:u64 read_only:u8 depth:u8
+block 2 Answer reply status:u8 payload:bytes

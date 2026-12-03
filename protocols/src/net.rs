@@ -1,0 +1,873 @@
+//! The `net` protocol, version 1. The network service (abi::net, user/src/bin/net.rs): what a program asks of the machine's network stack, on "net" or "net.admin". Each request comes with a channel for the answer first among its handles. An address is its four bytes in order, written here as a u32 (u32::from_le_bytes of them). Messages without a byte of their own here travel on a socket's, a listener's or a connection's channel, not the request channel. The service does not serve Version yet.
+//!
+//! Written by tools/idl from idl/net.idl: change that, not this.
+
+use crate::wire::*;
+
+pub const NAME: &str = "net";
+pub const VERSION: u16 = 1;
+
+pub const OP_VERSION: u8 = 0;
+pub const OP_INFO: u8 = 1;
+pub const OP_PING: u8 = 2;
+pub const OP_UDP_BIND: u8 = 3;
+pub const OP_TCP_CONNECT: u8 = 4;
+pub const OP_TCP_LISTEN: u8 = 5;
+pub const OP_FILTER_SET: u8 = 6;
+pub const OP_FILTER_GET: u8 = 7;
+pub const OP_TIME_SYNC: u8 = 8;
+
+/// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    pub version: u16,
+}
+
+impl Version {
+    pub const OP: u8 = 0;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.version)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let version = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Version { version })
+    }
+}
+
+/// Who this machine is, and what the stack has counted: answered Described.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Info;
+
+impl Info {
+    pub const OP: u8 = 1;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Info)
+    }
+}
+
+/// An echo request to `to`, with `sequence` sent back, `length` bytes of data (PING_DATA_MAX at most), waiting `wait` ticks (1 to PING_WAIT_MAX): answered Pong, or Status (TIMED_OUT, UNREACHABLE, BAD_REQUEST).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ping {
+    pub to: u32,
+    pub sequence: u16,
+    pub length: u16,
+    pub wait: u32,
+}
+
+impl Ping {
+    pub const OP: u8 = 2;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.to)?;
+        put_u16(out, &mut at, self.sequence)?;
+        put_u16(out, &mut at, self.length)?;
+        put_u32(out, &mut at, self.wait)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let to = get_u32(message, &mut at)?;
+        let sequence = get_u16(message, &mut at)?;
+        let length = get_u16(message, &mut at)?;
+        let wait = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Ping { to, sequence, length, wait })
+    }
+}
+
+/// A UDP port (0: any free one); `socket` is from now on the socket, its messages Datagram. Answered Bound, or Status.
+///
+/// Its handles, in order: answer, socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpBind {
+    pub port: u16,
+}
+
+impl UdpBind {
+    pub const OP: u8 = 3;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(UdpBind { port })
+    }
+}
+
+/// A TCP connection to `port` on `to` (not port 0); `connection` is its channel, its messages Stream ones. Answered Bound (the port here) when it is made, or Status.
+///
+/// Its handles, in order: answer, connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpConnect {
+    pub to: u32,
+    pub port: u16,
+}
+
+impl TcpConnect {
+    pub const OP: u8 = 4;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.to)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let to = get_u32(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(TcpConnect { to, port })
+    }
+}
+
+/// Listening on `port` (0: any free one); `listener` is its channel (Accept and Connection). Answered Bound, or Status.
+///
+/// Its handles, in order: answer, listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpListen {
+    pub port: u16,
+}
+
+impl TcpListen {
+    pub const OP: u8 = 5;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(TcpListen { port })
+    }
+}
+
+/// The packet filter's rules from now on, net.admin's only: `rules` is FilterRule::SIZE (8) bytes each - address (4), prefix (u8), protocol (u8), port (u16) - FILTER_RULES_MAX at most. Answered Status: OK, NOT_ALLOWED, NO_ROOM or BAD_REQUEST.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterSet<'a> {
+    pub rules: &'a [u8],
+}
+
+impl<'a> FilterSet<'a> {
+    pub const OP: u8 = 6;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.rules)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let rules = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(FilterSet { rules })
+    }
+}
+
+/// The packet filter's rules: answered Rules.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterGet;
+
+impl FilterGet {
+    pub const OP: u8 = 7;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(FilterGet)
+    }
+}
+
+/// net.admin's: the time asked of the SNTP server at `port` on `to`, and the clock set. Answered Time, or Status (TIMED_OUT, NOT_ALLOWED, NO_ROOM, IN_USE).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeSync {
+    pub to: u32,
+    pub port: u16,
+}
+
+impl TimeSync {
+    pub const OP: u8 = 8;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.to)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let to = get_u32(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(TimeSync { to, port })
+    }
+}
+
+/// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status {
+    pub status: u8,
+}
+
+impl Status {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Status { status })
+    }
+}
+
+/// What UdpBind, TcpListen and TcpConnect are answered: OK and the port here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bound {
+    pub status: u8,
+    pub port: u16,
+}
+
+impl Bound {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Bound { status, port })
+    }
+}
+
+/// What Info is answered: OK, then abi::net::Info's bytes. The card's address is six bytes: its first four as `mac_first`, its last two as `mac_last`. Then the counters, in abi::net's order (COUNTERS of them), and the name server DHCP named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Described {
+    pub status: u8,
+    pub mac_first: u32,
+    pub mac_last: u16,
+    pub address: u32,
+    pub prefix: u8,
+    pub gateway: u32,
+    pub frames_in: u64,
+    pub frames_out: u64,
+    pub arp_answered: u64,
+    pub echoes_answered: u64,
+    pub datagrams_in: u64,
+    pub bad: u64,
+    pub not_for_us: u64,
+    pub unsupported: u64,
+    pub undelivered: u64,
+    pub no_such_port: u64,
+    pub not_taken: u64,
+    pub segments_in: u64,
+    pub segments_again: u64,
+    pub segments_refused: u64,
+    pub reassembled: u64,
+    pub pieces_dropped: u64,
+    pub icmp_errors: u64,
+    pub filtered: u64,
+    pub dns: u32,
+}
+
+impl Described {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u32(out, &mut at, self.mac_first)?;
+        put_u16(out, &mut at, self.mac_last)?;
+        put_u32(out, &mut at, self.address)?;
+        put_u8(out, &mut at, self.prefix)?;
+        put_u32(out, &mut at, self.gateway)?;
+        put_u64(out, &mut at, self.frames_in)?;
+        put_u64(out, &mut at, self.frames_out)?;
+        put_u64(out, &mut at, self.arp_answered)?;
+        put_u64(out, &mut at, self.echoes_answered)?;
+        put_u64(out, &mut at, self.datagrams_in)?;
+        put_u64(out, &mut at, self.bad)?;
+        put_u64(out, &mut at, self.not_for_us)?;
+        put_u64(out, &mut at, self.unsupported)?;
+        put_u64(out, &mut at, self.undelivered)?;
+        put_u64(out, &mut at, self.no_such_port)?;
+        put_u64(out, &mut at, self.not_taken)?;
+        put_u64(out, &mut at, self.segments_in)?;
+        put_u64(out, &mut at, self.segments_again)?;
+        put_u64(out, &mut at, self.segments_refused)?;
+        put_u64(out, &mut at, self.reassembled)?;
+        put_u64(out, &mut at, self.pieces_dropped)?;
+        put_u64(out, &mut at, self.icmp_errors)?;
+        put_u64(out, &mut at, self.filtered)?;
+        put_u32(out, &mut at, self.dns)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let mac_first = get_u32(message, &mut at)?;
+        let mac_last = get_u16(message, &mut at)?;
+        let address = get_u32(message, &mut at)?;
+        let prefix = get_u8(message, &mut at)?;
+        let gateway = get_u32(message, &mut at)?;
+        let frames_in = get_u64(message, &mut at)?;
+        let frames_out = get_u64(message, &mut at)?;
+        let arp_answered = get_u64(message, &mut at)?;
+        let echoes_answered = get_u64(message, &mut at)?;
+        let datagrams_in = get_u64(message, &mut at)?;
+        let bad = get_u64(message, &mut at)?;
+        let not_for_us = get_u64(message, &mut at)?;
+        let unsupported = get_u64(message, &mut at)?;
+        let undelivered = get_u64(message, &mut at)?;
+        let no_such_port = get_u64(message, &mut at)?;
+        let not_taken = get_u64(message, &mut at)?;
+        let segments_in = get_u64(message, &mut at)?;
+        let segments_again = get_u64(message, &mut at)?;
+        let segments_refused = get_u64(message, &mut at)?;
+        let reassembled = get_u64(message, &mut at)?;
+        let pieces_dropped = get_u64(message, &mut at)?;
+        let icmp_errors = get_u64(message, &mut at)?;
+        let filtered = get_u64(message, &mut at)?;
+        let dns = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Described { status, mac_first, mac_last, address, prefix, gateway, frames_in, frames_out, arp_answered, echoes_answered, datagrams_in, bad, not_for_us, unsupported, undelivered, no_such_port, not_taken, segments_in, segments_again, segments_refused, reassembled, pieces_dropped, icmp_errors, filtered, dns })
+    }
+}
+
+/// What Ping is answered: OK, who answered and the time to live its packet came with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pong {
+    pub status: u8,
+    pub from: u32,
+    pub ttl: u8,
+}
+
+impl Pong {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u32(out, &mut at, self.from)?;
+        put_u8(out, &mut at, self.ttl)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let from = get_u32(message, &mut at)?;
+        let ttl = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Pong { status, from, ttl })
+    }
+}
+
+/// What FilterGet is answered: OK and the rules, 8 bytes each as in FilterSet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rules<'a> {
+    pub status: u8,
+    pub rules: &'a [u8],
+}
+
+impl<'a> Rules<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.rules)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let rules = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Rules { status, rules })
+    }
+}
+
+/// What TimeSync is answered: OK (or NOT_ALLOWED if the clock could not be set), the time now (ns since 1970), how far the clock moved (ns), and the server's stratum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Time {
+    pub status: u8,
+    pub now: u64,
+    pub moved: i64,
+    pub stratum: u8,
+}
+
+impl Time {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u64(out, &mut at, self.now)?;
+        put_i64(out, &mut at, self.moved)?;
+        put_u8(out, &mut at, self.stratum)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let now = get_u64(message, &mut at)?;
+        let moved = get_i64(message, &mut at)?;
+        let stratum = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Time { status, now, moved, stratum })
+    }
+}
+
+/// On a socket's channel, both ways: one datagram. From the program, where it goes; from the service, where it came from (DATAGRAM_MAX bytes of data at most).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Datagram<'a> {
+    pub address: u32,
+    pub port: u16,
+    pub data: &'a [u8],
+}
+
+impl<'a> Datagram<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.address)?;
+        put_u16(out, &mut at, self.port)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let address = get_u32(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Datagram { address, port, data })
+    }
+}
+
+/// On a socket's channel, to the program: a datagram sent from here was not delivered. From 255.255.255.255 port 0, then the status (REFUSED or UNREACHABLE) and where it was going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Undelivered {
+    pub from: u32,
+    pub from_port: u16,
+    pub status: u8,
+    pub to: u32,
+    pub to_port: u16,
+}
+
+impl Undelivered {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.from)?;
+        put_u16(out, &mut at, self.from_port)?;
+        put_u8(out, &mut at, self.status)?;
+        put_u32(out, &mut at, self.to)?;
+        put_u16(out, &mut at, self.to_port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let from = get_u32(message, &mut at)?;
+        let from_port = get_u16(message, &mut at)?;
+        let status = get_u8(message, &mut at)?;
+        let to = get_u32(message, &mut at)?;
+        let to_port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Undelivered { from, from_port, status, to, to_port })
+    }
+}
+
+/// On a listener's channel, from the program: one more connection will be taken. `accept` is always 1 (LISTENER_ACCEPT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Accept {
+    pub accept: u8,
+}
+
+impl Accept {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.accept)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let accept = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Accept { accept })
+    }
+}
+
+/// On a listener's channel, to the program: a connection made, who it is with, and its channel.
+///
+/// Its handles, in order: connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connection {
+    pub address: u32,
+    pub port: u16,
+}
+
+impl Connection {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u32(out, &mut at, self.address)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let address = get_u32(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Connection { address, port })
+    }
+}
+
+/// On a connection's channel, both ways: the next bytes of the stream. `what` is always 1 (STREAM_DATA); STREAM_DATA_MAX bytes at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamData<'a> {
+    pub what: u8,
+    pub data: &'a [u8],
+}
+
+impl<'a> StreamData<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(StreamData { what, data })
+    }
+}
+
+/// On a connection's channel, both ways: no more will come this way. `what` is always 2 (STREAM_END).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamEnd {
+    pub what: u8,
+}
+
+impl StreamEnd {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(StreamEnd { what })
+    }
+}
+
+/// On a connection's channel, to the program, and the last there: the connection failed. `what` is always 3 (STREAM_FAILED).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamFailed {
+    pub what: u8,
+    pub status: u8,
+}
+
+impl StreamFailed {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        put_u8(out, &mut at, self.status)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        let status = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(StreamFailed { what, status })
+    }
+}
+
+/// Any request of the protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request<'a> {
+    Version(Version),
+    Info(Info),
+    Ping(Ping),
+    UdpBind(UdpBind),
+    TcpConnect(TcpConnect),
+    TcpListen(TcpListen),
+    FilterSet(FilterSet<'a>),
+    FilterGet(FilterGet),
+    TimeSync(TimeSync),
+}
+
+impl<'a> Request<'a> {
+    /// Read from `message`, by its first byte: None if it is no request of this protocol.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        match *message.first()? {
+            Version::OP => Version::decode(message).map(Request::Version),
+            Info::OP => Info::decode(message).map(Request::Info),
+            Ping::OP => Ping::decode(message).map(Request::Ping),
+            UdpBind::OP => UdpBind::decode(message).map(Request::UdpBind),
+            TcpConnect::OP => TcpConnect::decode(message).map(Request::TcpConnect),
+            TcpListen::OP => TcpListen::decode(message).map(Request::TcpListen),
+            FilterSet::OP => FilterSet::decode(message).map(Request::FilterSet),
+            FilterGet::OP => FilterGet::decode(message).map(Request::FilterGet),
+            TimeSync::OP => TimeSync::decode(message).map(Request::TimeSync),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+
+    #[test]
+    fn every_message_goes_out_and_comes_back() {
+        let mut out = [0u8; 512];
+        let sent = Version { version: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Version::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Version(sent)));
+        assert_eq!(Version::decode(&out[..n + 1]), None);
+        let sent = Info;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Info::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Info(sent)));
+        assert_eq!(Info::decode(&out[..n + 1]), None);
+        let sent = Ping { to: 0x1234_5678, sequence: 0x1234, length: 0x1234, wait: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Ping::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Ping(sent)));
+        assert_eq!(Ping::decode(&out[..n + 1]), None);
+        let sent = UdpBind { port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(UdpBind::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::UdpBind(sent)));
+        assert_eq!(UdpBind::decode(&out[..n + 1]), None);
+        let sent = TcpConnect { to: 0x1234_5678, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TcpConnect::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TcpConnect(sent)));
+        assert_eq!(TcpConnect::decode(&out[..n + 1]), None);
+        let sent = TcpListen { port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TcpListen::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TcpListen(sent)));
+        assert_eq!(TcpListen::decode(&out[..n + 1]), None);
+        let sent = FilterSet { rules: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FilterSet::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::FilterSet(sent)));
+        let sent = FilterGet;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FilterGet::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::FilterGet(sent)));
+        assert_eq!(FilterGet::decode(&out[..n + 1]), None);
+        let sent = TimeSync { to: 0x1234_5678, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TimeSync::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TimeSync(sent)));
+        assert_eq!(TimeSync::decode(&out[..n + 1]), None);
+        let sent = Status { status: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Status::decode(&out[..n]), Some(sent));
+        assert_eq!(Status::decode(&out[..n + 1]), None);
+        let sent = Bound { status: 7, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Bound::decode(&out[..n]), Some(sent));
+        assert_eq!(Bound::decode(&out[..n + 1]), None);
+        let sent = Described { status: 7, mac_first: 0x1234_5678, mac_last: 0x1234, address: 0x1234_5678, prefix: 7, gateway: 0x1234_5678, frames_in: 0x1234_5678_9abc_def0, frames_out: 0x1234_5678_9abc_def0, arp_answered: 0x1234_5678_9abc_def0, echoes_answered: 0x1234_5678_9abc_def0, datagrams_in: 0x1234_5678_9abc_def0, bad: 0x1234_5678_9abc_def0, not_for_us: 0x1234_5678_9abc_def0, unsupported: 0x1234_5678_9abc_def0, undelivered: 0x1234_5678_9abc_def0, no_such_port: 0x1234_5678_9abc_def0, not_taken: 0x1234_5678_9abc_def0, segments_in: 0x1234_5678_9abc_def0, segments_again: 0x1234_5678_9abc_def0, segments_refused: 0x1234_5678_9abc_def0, reassembled: 0x1234_5678_9abc_def0, pieces_dropped: 0x1234_5678_9abc_def0, icmp_errors: 0x1234_5678_9abc_def0, filtered: 0x1234_5678_9abc_def0, dns: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Described::decode(&out[..n]), Some(sent));
+        assert_eq!(Described::decode(&out[..n + 1]), None);
+        let sent = Pong { status: 7, from: 0x1234_5678, ttl: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Pong::decode(&out[..n]), Some(sent));
+        assert_eq!(Pong::decode(&out[..n + 1]), None);
+        let sent = Rules { status: 7, rules: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Rules::decode(&out[..n]), Some(sent));
+        let sent = Time { status: 7, now: 0x1234_5678_9abc_def0, moved: -3, stratum: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Time::decode(&out[..n]), Some(sent));
+        assert_eq!(Time::decode(&out[..n + 1]), None);
+        let sent = Datagram { address: 0x1234_5678, port: 0x1234, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Datagram::decode(&out[..n]), Some(sent));
+        let sent = Undelivered { from: 0x1234_5678, from_port: 0x1234, status: 7, to: 0x1234_5678, to_port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Undelivered::decode(&out[..n]), Some(sent));
+        assert_eq!(Undelivered::decode(&out[..n + 1]), None);
+        let sent = Accept { accept: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Accept::decode(&out[..n]), Some(sent));
+        assert_eq!(Accept::decode(&out[..n + 1]), None);
+        let sent = Connection { address: 0x1234_5678, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Connection::decode(&out[..n]), Some(sent));
+        assert_eq!(Connection::decode(&out[..n + 1]), None);
+        let sent = StreamData { what: 7, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamData::decode(&out[..n]), Some(sent));
+        let sent = StreamEnd { what: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamEnd::decode(&out[..n]), Some(sent));
+        assert_eq!(StreamEnd::decode(&out[..n + 1]), None);
+        let sent = StreamFailed { what: 7, status: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamFailed::decode(&out[..n]), Some(sent));
+        assert_eq!(StreamFailed::decode(&out[..n + 1]), None);
+    }
+}
