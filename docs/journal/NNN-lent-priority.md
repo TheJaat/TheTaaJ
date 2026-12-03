@@ -99,6 +99,19 @@ Neither was in a merged system; both were found by the new check before anything
   - `thread64-test` passed three times (the call answered in 47-120 us, then 31-40 us);
   - `aarch64-thread-test` passed (1096 us, then 122 us).
 
+**4. (A test's, not K65's.) The timer self-test failed two AArch64 boots of the night test, which started in the same second.**
+- **Evidence:** in try 12 of this branch's night test (main at entry 307), the retry of `aarch64-basics-test` and `aarch64-power-test` panicked at boot, both at 04:47: `the clock counted 8 ticks in ten interrupts` (`selftest.rs`). `aarch64-uefi-test`'s level-2 boot, a minute later, gave no output. Every earlier try, and every kept night log, had none of it.
+- **Not the code:**
+  - The night tree's kernel had the same tree hash as mine.
+  - In my tree the three parts passed, with main alone and with this branch.
+  - 112 boots of that kernel went to the timer self-test without failing: 48 at 16 at once, and 64 at 32 at once with every host CPU kept busy. Each counted 10 or 11 ticks.
+- **Cause:** the check is stricter than the one above it.
+  - The ticks are the counter's, so across ten interrupts they are as many as the time those took.
+  - The line above allows ten interrupts in half their time (a VM's timer is late, then delivers what it owes close together, when the host stalls QEMU).
+  - "At least 9" then fails a boot whose ten interrupts were simply bunched. Both failed boots stalled together: a host event, not the kernel.
+- **Fix:** the ticks are checked against the time measured: at least `ms * HZ / 1000`, less one for rounding. The rate is still checked by the line above, and the message now says the time.
+- **Proof:** `aarch64-basics-test`, `aarch64-power-test` and `smp64-test` pass with it (`10 interrupts in 98 ms ... 10 ticks`).
+
 ## What is still missing
 
 - **K98's other half:** the server charged to the client's budget (K97's scheduling contexts, branch `sched-contexts`).
@@ -139,5 +152,8 @@ Marked done here, already built and merged before:
 - **K?-blk-stall:** not seen again in tonight's runs; it stays open until a run shows it.
 
 ## Testing note
+
+`[selftest] timer` and its panic `the clock counted N ticks in M ms`: since this entry, the ticks are checked against the time the ten interrupts took, not against the ten. A host that stalls QEMU bunches the interrupts; that fails only if their rate is off by more than 2 or 3 times.
+
 
 `threadcheck: a server at nice 19, 4 threads busy at nice 5: ...` in `build/thread64.log` and `build/aarch64/thread.log`. A plain request not answered is the expected inversion; the call's times are the loan working. SCHED_GET reads a thread's own priority, never a loan; the scheduler's `running_priority` is what it runs at.
