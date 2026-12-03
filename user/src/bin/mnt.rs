@@ -49,6 +49,12 @@ struct DiskSectors {
     window: Window,
     start: u64,
     sectors: u64,
+    /// The volume's boot sector as it was mounted. The installer may
+    /// write the same disk (it is "install.disk"): before each write the
+    /// boot sector is read again, and if it is not this one the volume
+    /// has been replaced, and nothing more is written - what mnt knows
+    /// of the volume would land on whatever is there now.
+    boot: [u8; SECTOR],
 }
 
 impl DiskSectors {
@@ -77,12 +83,22 @@ impl Sectors for DiskSectors {
     }
 
     fn write(&mut self, first: u64, buffer: &[u8]) -> Result<(), DeviceError> {
+        let mut boot = [0u8; SECTOR];
+        if self.disk.read(self.start, &mut boot).is_err() || boot != self.boot {
+            println!("[mnt] the volume on the disk is not the one mounted (installed over?): nothing written");
+            return Err(DeviceError::new("the volume was replaced"));
+        }
         let per = (self.window.sectors() as usize).max(1);
         for (n, part) in buffer.chunks(per * SECTOR).enumerate() {
             let count = part.len() / SECTOR;
             let at = self.place(first + (n * per) as u64, count)?;
             self.window.bytes()[..part.len()].copy_from_slice(part);
             self.disk.write_many(&mut self.window, at, count as u32).map_err(|_| DeviceError::new("disk write"))?;
+        }
+        // The boot sector written by the volume itself: that one is the
+        // volume's from now on.
+        if first == 0 && buffer.len() >= SECTOR {
+            self.boot.copy_from_slice(&buffer[..SECTOR]);
         }
         Ok(())
     }
@@ -175,7 +191,12 @@ fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
             return None;
         }
     };
-    match FatStore::mount(DiskSectors { disk, window, start, sectors: count }) {
+    let mut boot = [0u8; SECTOR];
+    if disk.read(start, &mut boot).is_err() {
+        println!("[mnt] cannot read {name}: not mounted");
+        return None;
+    }
+    match FatStore::mount(DiskSectors { disk, window, start, sectors: count, boot }) {
         Ok(mut store) => {
             store.set_clock(taaj::realtime_ns);
             println!(
