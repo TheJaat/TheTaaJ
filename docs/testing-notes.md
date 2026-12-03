@@ -7245,3 +7245,18 @@ Automated: `make swap64-test`, `make aarch64-swap-test`, `make test64`.
 [The entry](journal/309-test-lessons.md)
 
 `FAIL: <machine>: <why>` from a part not found, with the line in the log: since this entry, a part's mark is found after the prompt too (`taaj:/> == info ==`).
+
+---
+
+## 310 · The link noticed, a web server for more than one at a time, and a routing table
+
+[The entry](journal/310-net-5.md)
+
+Start: `make run64` (one card), or as `route-test.sh` does with two.
+
+| Type | You should see |
+|---|---|
+| `httpd 8080` | serving; a browser on the host (port 8080 forwarded) loads a page and its files on one connection |
+| `ping 192.168.7.2` (two cards) | answers, through the second card |
+
+Automated: `cargo test` in `net/`, `make route64-test`, `make aarch64-route-test`, `make http64-test`, `make net64-test`.
