@@ -314,6 +314,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 304 | [Every protocol described (TheJat-WSL/ci, merged after its night test)](304-ipc-6.md) | written | `d26ed3f5` |
 | 305 | [Each CPU's own small blocks in the kernel heap, and private mappings copied on write (TheJat-WSL/ci, merged after its night test)](305-memory-7.md) | written | `90bcbe72` (TheKernel `1237e2b`) |
 | 306 | [Page tables of any shape, the page size asked, PCI Express on AArch64, and DMA that does not see the caches (TheJat-WSL/ci, merged after its night test)](306-arch-2.md) | written | `7c02f42a` (TheKernel `627c8e4`) |
+| 307 | [A generic pager, pages given back when memory is short, and swap (TheJat-WSL/ci, merged after its night test)](307-memory-8.md) | written | `983d7701` (TheKernel `75a7fe8`) |
 
 ## How to run what the entries describe
 

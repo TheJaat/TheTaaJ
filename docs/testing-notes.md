@@ -7211,3 +7211,18 @@ Start: `make run64`
 On AArch64, with a disk on NVMe: `make aarch64-pci-test` boots three machines whose disks are on AHCI, NVMe and a USB stick, each on the PCI bus the kernel found in the device tree.
 
 Automated: `cargo test` in `kernel/kernel64/`, `virtio/`, `ahci/`; `make aarch64-pci-test`, `make aarch64-e1000-test`, `make aarch64-test`, `make test64`.
+
+---
+
+## 307 · A generic pager, pages given back when memory is short, and swap
+
+[The entry](journal/307-memory-8.md)
+
+Start: `make run64`, then (with less memory to see swap work) as the test does.
+
+| Type | You should see |
+|---|---|
+| `pagecheck` | `512 pages read: 512 asked of the pager`, then after memory ran short `512 pages given back meanwhile and asked of the pager again; every byte as the pager gave it` |
+| `swapcheck 64` | `64 MiB of swap memory: 16384 pages written and read back ...; every page as written` |
+
+Automated: `make swap64-test`, `make aarch64-swap-test`, `make test64`.
