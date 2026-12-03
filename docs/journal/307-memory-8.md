@@ -1,6 +1,6 @@
 # A generic pager, pages given back when memory is short, and swap
 
-*Journal entry #NNN · K88, K89 and E5, in one branch (`memory-8`), stacked on `arch-2`. Written on TheJat-WSL/ci, the night of 2026-12-02 (the user asleep: built the recommended way). K88 and K89 are Era 16's; E5 was in the list of either lane.*
+*Journal entry #307 · K88, K89 and E5, in one branch (`memory-8`), stacked on `arch-2`. Written on TheJat-WSL/ci, the night of 2026-12-02 (the user asleep: built the recommended way). K88 and K89 are Era 16's; E5 was in the list of either lane.*
 
 ## Why
 
