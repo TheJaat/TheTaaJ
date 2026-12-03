@@ -1,0 +1,46 @@
+# What the night's test64 runs found (2026-12-03)
+
+*Journal entry #NNN · MaK-WSL/sched, 2026-12-04 (night). The user's rule: learn from every test day - fix the cause of each failure, so that it does not come back. Three parts failed in `shell-1`'s full `make test64`, none of them `shell-1`'s, and two of them had failed in the night test's runs too.*
+
+## Why
+
+A part that fails one run in twenty is a fault: in the code, or in the test. Retried until it passes (`make test64-again`, the night test's second try), it is still there, and fails a later branch's run. Tonight's three each had a cause that could be found and fixed.
+
+## What changed
+
+### K135: `place=random` could leave the kernel where it is linked (TheBootloader)
+
+`uefi-place64-test`, boot 4: "place=random, but the kernel says it was not moved". The UEFI loader asks the firmware for the kernel's pages at each place a whole number of 2 MiB up in the first GiB, starting from a random one and going round. On the test's machine (1 GiB) the firmware keeps the top of that GiB for itself: a random pick there found nothing free up to the end, went round to place 0 - the linked place - and took it. Now the random pick is among the places that are moved (1 to the last), round among them, and the linked place is tried only if none of them is free (`src/boot/uefi/main.c`, `LoadKernel`). Without `place=random` the loader walks up from the linked place, as before.
+
+### K98: a server's time was not all charged to its client (TheKernel)
+
+`aarch64-thread-test`: "a client on 5 ms in 50 made three calls of 10 ms in 149 ms: the server's time was not charged to it". Not AArch64's alone: tonight's logs have the same measure at 300 ms most times, and at 250 (x86), 210, 149 and 30. A thread's time is charged when the kernel counts it - at each tick, and at each switch - to whoever it runs for at that moment: a server serving a client's call, the client's scheduling context. When the server answered and took no next request, `served` set its client back to none at once; the time since the last tick, counted at the next tick or switch, then went to the server itself. The client paid for whatever of each 10 ms request lay before a tick: anything from all of it to none. Now `set_client` - and `bind_context`, a thread's own context changing - charges the time run so far first, to whom it was for (`threads.rs`). `threadcheck`'s bound is 270 ms now, not 150: three calls charged whole take about 300 (each leaves 5 ms owed, waited out at the next period's start); 150 let a call charged in part through.
+
+### settingsd stopped while the disk was still being mounted
+
+`aarch64-tcc-test`: "a service stopped answering during the test" - `[init] settingsd has not answered for 2 s - stopping it`. The log: `[fs] ready ... mounted in 3671.504 ms`, after it. settingsd's first act was to read `/etc/settings`, which waits for the file service; init's watchdog asks from the start, with 2 s of patience (`settingsd.service`). Under the load of a whole `make test64` the mount took longer than that. Now settingsd reads its file on a thread of its own and answers pings meanwhile; anything else asked before the settings are read is kept (64 requests at most; past that, the channels are not read until they are) and answered in order afterwards (`user/src/bin/settingsd.rs`). The patience stays 2 s: settingsd's answer no longer waits on anyone.
+
+## How I checked it
+
+On MaK-WSL, under the test lock:
+
+| Test | Result |
+|---|---|
+| `uefi-place64-test` | three runs in a row, passed: every `place=random` boot moved (the last run's: 664, 150 and 90 MiB up); without it, at the linked place |
+| `stage2-test` | passed (the loader's host tests) |
+| `thread64-test`, `aarch64-thread-test` | three runs of each in a row, passed: the K98 measure 300 ms on x86 and 299 on AArch64 every time, against the night's 149 to 300 (and once 30) |
+| `aarch64-tcc-test`, `boot64-test` | passed with the new settingsd: "[settings] ready" on both, and boot64's `setting set`, `get` and `list` |
+| `make test64` | FULLTEST |
+
+## Bugs
+
+The three above are this entry's bugs; each one's evidence, cause and fix is its section.
+
+## What is still missing
+
+- A test that makes the file service slow while settingsd starts, every time: `fs stall` makes it so, but `service restart settingsd` is itself read from the disk, and so waits out the stall too. The fix rests on the reading of the code and on `aarch64-tcc-test`'s machine, which mounts slowest.
+- Looked for: the other services init watches, for a first act that waits on another service. None does: `auditd` writes its file only when a record comes; `dev`, `proc` and `tmp` keep nothing on the disk; fs waits on the disk's driver, and has the longer patience (400) for it.
+
+## Testing note
+
+- `threadcheck`'s K98 measure must be at least 270 ms (it was 150).

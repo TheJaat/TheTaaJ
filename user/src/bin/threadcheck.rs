@@ -240,7 +240,10 @@ fn client_pays() {
     taaj::close(context).expect("closed");
     println!("threadcheck: three calls of 10 ms of a server's work: {free} ms; from a client on 5 ms in 50: {paying} ms (about 300)");
     assert!(free < 150, "three calls of 10 ms took {free} ms with no budget");
-    assert!(paying >= 150, "a client on 5 ms in 50 made three calls of 10 ms in {paying} ms: the server's time was not charged to it (K98)");
+    // 30 ms of the server's work on 5 ms in 50: six periods, about 300
+    // ms. At least 270: each call charged whole - with 150 the bound let
+    // a call charged in part, or not at all, through (test-day-fixes).
+    assert!(paying >= 270, "a client on 5 ms in 50 made three calls of 10 ms in {paying} ms: the server's time was not all charged to it (K98)");
     println!("threadcheck: a server's time is charged to its client's budget, all passed");
 }
 
