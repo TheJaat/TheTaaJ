@@ -322,6 +322,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 312 | [Frames through shared rings (TheJat-WSL/ci, merged after its night test)](312-net-6b.md) | written | `abdc33f2` (TheKernel `25887be`) |
 | 313 | [Swap, encrypted (TheJat-WSL/ci, merged after its night test)](313-crypto-2.md) | written | `927f6ef7` (TheKernel `551cb3b`) |
 | 314 | [A call on the caller's CPU both ways (K192, K199), the night's stalls explained, and the firmware that hangs (MaK-WSL/sched, merged after its night test)](314-sched-5.md) | written | `22322ba1` (TheKernel `daba821`) |
+| 315 | [Scheduling contexts, classes and shares between processes (K97-K100) (MaK-WSL/sched, merged after its night test)](315-sched-contexts-2.md) | written | `df658b57` (TheKernel `41ec9fc`) |
 
 ## How to run what the entries describe
 
