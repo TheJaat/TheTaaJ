@@ -17,6 +17,9 @@
 #define NIC_OP_CRASH 8
 #define NIC_OP_HINT 9
 #define NIC_OP_CHECKED 10
+#define NIC_OP_LISTEN_RING 11
+#define NIC_OP_RING_READY 12
+#define NIC_OP_RING_SEND 13
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t nic_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -133,6 +136,35 @@ static inline size_t nic_checked_encode(unsigned char *out, size_t room, const v
     if (!taaj_put_u8(out, room, &at, 10))
         return 0;
     if (!taaj_put_bytes(out, room, &at, bytes, bytes_length))
+        return 0;
+    return at;
+}
+
+/* Frames through shared rings (K54), in place of messages: as Listen, with `memory`, abi::nic::RING_MEMORY bytes, zeroed, for two rings - the frames received at RING_IN, written by the driver, and the frames to send at RING_OUT, written by the client (the ring crate's layout). Not answered: the client asks Info after it, and finds abi::nic::RING_TAKEN at the memory's start if the driver took the rings; a driver that did not closed both handles. Handles: frames, memory. Its length, or 0 if it does not fit. */
+static inline size_t nic_listen_ring_encode(unsigned char *out, size_t room, const void *types, size_t types_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 11))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, types, types_length))
+        return 0;
+    return at;
+}
+
+/* A doorbell, from the driver on a ring listener's channel: frames are in its ring (K54). Sent only when the listener has said it sleeps. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t nic_ring_ready_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 12))
+        return 0;
+    return at;
+}
+
+/* A doorbell, from a client with rings: frames to send are in its ring (K54). Sent only when the driver has said it sleeps. No handle, no answer. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t nic_ring_send_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 13))
         return 0;
     return at;
 }

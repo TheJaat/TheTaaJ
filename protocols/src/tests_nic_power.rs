@@ -21,6 +21,20 @@ fn the_card_requests_are_abis() {
     assert_eq!(nic::Crash::OP, abi::nic::CRASH);
     assert_eq!(nic::Hint::OP, abi::nic::HINT);
     assert_eq!(nic::Checked::OP, abi::nic::CHECKED);
+    assert_eq!(nic::ListenRing::OP, abi::nic::LISTEN_RING);
+    assert_eq!(nic::RingReady::OP, abi::nic::RING_READY);
+    assert_eq!(nic::RingSend::OP, abi::nic::RING_SEND);
+
+    // The rings (K54): LISTEN_RING as LISTEN, with the memory as well;
+    // the doorbells the byte alone (user/src/nic.rs, nic_service.rs).
+    let n = nic::ListenRing { types: &[0x08, 0x00, 0x08, 0x06] }.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &[abi::nic::LISTEN_RING, 0x08, 0x00, 0x08, 0x06]);
+    assert_eq!(nic::ListenRing::HANDLES, 2);
+    let n = nic::RingReady.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &[abi::nic::RING_READY]);
+    let n = nic::RingSend.encode(&mut out).unwrap();
+    assert_eq!(&out[..n], &[abi::nic::RING_SEND]);
+    assert_eq!(nic::RingSend::HANDLES, 0);
 
     // Info and Stats: the byte alone, with the channel to answer on
     // (user/src/nic.rs: `call(&[nic::INFO])`).

@@ -47,6 +47,11 @@ request TimeSync 8
     port: u16
     handle answer
 
+# net.admin's, for tests (K35): from now on, `percent` frames in a hundred dropped on purpose, each way - a lossy network made of a good one. 0: none. Answered Status (OK, BAD_REQUEST above 50, NOT_ALLOWED).
+request LossSet 9
+    percent: u8
+    handle answer
+
 # What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
 reply Status
     status: u8

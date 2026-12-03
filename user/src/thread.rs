@@ -66,6 +66,12 @@ extern "C" fn trampoline(start: *mut Start) -> ! {
 }
 
 impl JoinHandle {
+    /// Whether the thread has ended: `join` would not wait.
+    pub fn is_finished(&self) -> bool {
+        // SAFETY: as in `trampoline`.
+        unsafe { (*self.start).running.load(Ordering::Acquire) == 0 }
+    }
+
     /// Waits for the thread to end, then frees its stack.
     pub fn join(self) {
         // SAFETY: as in `trampoline`.
