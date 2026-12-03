@@ -34,8 +34,105 @@
 //!     past sector 2^32;
 //!   - MODE SENSE(6) (0x1A): whether the medium is write-protected;
 //!   - SYNCHRONIZE CACHE(10) (0x35): what was written onto the medium.
+//!
+//! The commands go through a `Transport` (K78): the bulk transfers, the
+//! two control requests the class needs, and a buffer the device moves
+//! data to and from. `OnController` is one in the same program as the
+//! controller (the simulator's tests); `usbstorage`, the stick's class
+//! driver, has one that asks `usb`, the bus driver, over a channel - so a
+//! bug here costs the stick's driver, not the keyboard's.
 
+use crate::descriptor;
 use crate::xhci::{self, layout, Bus, Controller, Failure};
+
+/// The buffer a stick's commands use, as a `Transport` gives it: the
+/// CBW at 0, the CSW at `CSW`, the data from `DATA` on - the controller's
+/// own storage memory (`xhci::layout::STORAGE_CBW` on) is laid out the
+/// same way.
+pub const CBW: usize = 0;
+pub const CSW: usize = 0x100;
+pub const DATA: usize = layout::PAGE;
+pub const DATA_SIZE: usize = layout::STORAGE_DATA_SIZE;
+pub const BUFFER: usize = DATA + DATA_SIZE;
+const _: () = assert!(layout::STORAGE_CSW - layout::STORAGE_CBW == CSW);
+const _: () = assert!(layout::STORAGE_DATA - layout::STORAGE_CBW == DATA);
+const _: () = assert!(layout::STORAGE_END - layout::STORAGE_CBW == BUFFER);
+
+/// A stick's interface and its two bulk endpoints: their DCIs, and
+/// their addresses (for CLEAR_FEATURE). What the bus driver hands the
+/// class driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pipes {
+    pub slot: u8,
+    pub interface: u8,
+    pub out_dci: u8,
+    pub in_dci: u8,
+    pub out_address: u8,
+    pub in_address: u8,
+}
+
+impl Pipes {
+    /// Whether `dci` is one of its bulk endpoints.
+    pub fn has(&self, dci: u8) -> bool {
+        dci == self.out_dci || dci == self.in_dci
+    }
+}
+
+/// How a stick's commands reach it.
+pub trait Transport {
+    /// A bulk transfer on endpoint `dci` of `length` bytes of the buffer
+    /// from `at` on; the bytes that moved.
+    fn bulk(&mut self, dci: u8, at: usize, length: usize) -> Result<usize, Failure>;
+    /// A stalled endpoint: reset on the controller if it halted it, then
+    /// CLEAR_FEATURE(ENDPOINT_HALT) on the device.
+    fn clear_stall(&mut self, dci: u8) -> Result<(), Failure>;
+    /// The class's Bulk-Only Mass Storage Reset, to the interface.
+    fn reset(&mut self) -> Result<(), Failure>;
+    /// The buffer, `BUFFER` bytes.
+    fn buffer(&mut self) -> &mut [u8];
+}
+
+/// `Transport::clear_stall`, on the controller itself - for
+/// `OnController`, and for the bus driver doing what a class driver
+/// asks.
+pub fn clear_stall_on<B: Bus>(controller: &mut Controller<B>, pipes: &Pipes, dci: u8) -> Result<(), Failure> {
+    let address = if dci == pipes.in_dci { pipes.in_address } else { pipes.out_address };
+    if controller.endpoint_halted(pipes.slot, dci) {
+        controller.recover_endpoint(pipes.slot, dci);
+    }
+    controller.control(pipes.slot, descriptor::clear_halt(address), &[]).map(|_| ())
+}
+
+/// `Transport::reset`, on the controller itself.
+pub fn reset_on<B: Bus>(controller: &mut Controller<B>, pipes: &Pipes) -> Result<(), Failure> {
+    controller.control(pipes.slot, descriptor::bulk_only_reset(pipes.interface), &[]).map(|_| ())
+}
+
+/// A stick driven in the controller's own program, through the
+/// controller's storage memory.
+pub struct OnController<'a, B: Bus> {
+    pub controller: &'a mut Controller<B>,
+    pub pipes: Pipes,
+}
+
+impl<B: Bus> Transport for OnController<'_, B> {
+    fn bulk(&mut self, dci: u8, at: usize, length: usize) -> Result<usize, Failure> {
+        assert!(at + length <= BUFFER);
+        self.controller.bulk(self.pipes.slot, dci, layout::STORAGE_CBW + at, length)
+    }
+
+    fn clear_stall(&mut self, dci: u8) -> Result<(), Failure> {
+        clear_stall_on(self.controller, &self.pipes, dci)
+    }
+
+    fn reset(&mut self) -> Result<(), Failure> {
+        reset_on(self.controller, &self.pipes)
+    }
+
+    fn buffer(&mut self) -> &mut [u8] {
+        self.controller.storage_buffer_mut()
+    }
+}
 
 /// The CBW's and the CSW's first four bytes: "USBC" and "USBS".
 const CBW_SIGNATURE: u32 = 0x4342_5355;
@@ -82,14 +179,7 @@ impl Error {
 /// A mass storage device, ready for READ and WRITE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Storage {
-    pub slot: u8,
-    pub interface: u8,
-    /// The bulk endpoints: their DCIs, and their addresses (for
-    /// CLEAR_FEATURE).
-    out_dci: u8,
-    in_dci: u8,
-    out_address: u8,
-    in_address: u8,
+    pub pipes: Pipes,
     tag: u32,
     pub sectors: u64,
     pub read_only: bool,
@@ -107,20 +197,9 @@ const READY_TRIES: u32 = 10;
 impl Storage {
     /// Takes the device's bulk endpoints (configured already) and asks it
     /// what it is: its names, whether it is ready, its size.
-    pub fn start<B: Bus>(
-        controller: &mut Controller<B>,
-        slot: u8,
-        interface: u8,
-        (out_dci, out_address): (u8, u8),
-        (in_dci, in_address): (u8, u8),
-    ) -> Result<Storage, &'static str> {
+    pub fn start(t: &mut impl Transport, pipes: Pipes) -> Result<Storage, &'static str> {
         let mut s = Storage {
-            slot,
-            interface,
-            out_dci,
-            in_dci,
-            out_address,
-            in_address,
+            pipes,
             tag: 1,
             sectors: 0,
             read_only: false,
@@ -129,11 +208,11 @@ impl Storage {
             product: [b' '; 16],
         };
         // INQUIRY: 36 bytes, the standard part.
-        let n = s.command(controller, &[0x12, 0, 0, 0, 36, 0], Data::In(36)).map_err(|_| "the device would not say what it is")?;
+        let n = s.command(t, &[0x12, 0, 0, 0, 36, 0], Data::In(36)).map_err(|_| "the device would not say what it is")?;
         if n < 32 {
             return Err("the device's INQUIRY answer is too short");
         }
-        let answer = controller.storage_data(36);
+        let answer = &t.buffer()[DATA..DATA + 36];
         if answer[0] & 0x1F != 0x00 {
             return Err("not a disk (its SCSI device type is not 0)");
         }
@@ -144,7 +223,7 @@ impl Storage {
         // Ready? The first answer is usually "unit attention" - asked again.
         let mut ready = false;
         for _ in 0..READY_TRIES {
-            match s.command(controller, &[0x00, 0, 0, 0, 0, 0], Data::None) {
+            match s.command(t, &[0x00, 0, 0, 0, 0, 0], Data::None) {
                 Ok(_) => {
                     ready = true;
                     break;
@@ -159,8 +238,8 @@ impl Storage {
         }
 
         // The size: READ CAPACITY(10), or (16) when it says "more".
-        s.command(controller, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], Data::In(8)).map_err(|_| "the device would not say its size")?;
-        let answer = controller.storage_data(8);
+        s.command(t, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], Data::In(8)).map_err(|_| "the device would not say its size")?;
+        let answer = &t.buffer()[DATA..DATA + 8];
         let last = u32::from_be_bytes([answer[0], answer[1], answer[2], answer[3]]);
         let mut size = u32::from_be_bytes([answer[4], answer[5], answer[6], answer[7]]);
         s.sectors = u64::from(last) + 1;
@@ -169,8 +248,8 @@ impl Storage {
             cdb[0] = 0x9E; // SERVICE ACTION IN(16)
             cdb[1] = 0x10; // READ CAPACITY(16)
             cdb[13] = 32;
-            s.command(controller, &cdb, Data::In(32)).map_err(|_| "the device would not say its size")?;
-            let answer = controller.storage_data(12);
+            s.command(t, &cdb, Data::In(32)).map_err(|_| "the device would not say its size")?;
+            let answer = &t.buffer()[DATA..DATA + 12];
             let mut last = [0u8; 8];
             last.copy_from_slice(&answer[..8]);
             s.sectors = u64::from_be_bytes(last) + 1;
@@ -183,17 +262,17 @@ impl Storage {
         // Write-protected? MODE SENSE(6), all pages, the header only: its
         // byte 2's top bit. A device that refuses is taken to be writable
         // - a WRITE will say otherwise.
-        if s.command(controller, &[0x1A, 0, 0x3F, 0, 4, 0], Data::In(4)).is_ok() {
-            s.read_only = controller.storage_data(4)[2] & 0x80 != 0;
+        if s.command(t, &[0x1A, 0, 0x3F, 0, 4, 0], Data::In(4)).is_ok() {
+            s.read_only = &t.buffer()[DATA..DATA + 4][2] & 0x80 != 0;
         }
         Ok(s)
     }
 
     /// Reads (or writes) `count` sectors from `sector` on, into (or from)
     /// the controller's storage buffer.
-    pub fn transfer<B: Bus>(&mut self, controller: &mut Controller<B>, write: bool, sector: u64, count: u32) -> Result<(), Error> {
+    pub fn transfer(&mut self, t: &mut impl Transport, write: bool, sector: u64, count: u32) -> Result<(), Error> {
         let bytes = count as usize * SECTOR as usize;
-        if count == 0 || bytes > layout::STORAGE_DATA_SIZE {
+        if count == 0 || bytes > DATA_SIZE {
             return Err(Error::Transport("a transfer bigger than the buffer"));
         }
         let data = if write { Data::Out(bytes) } else { Data::In(bytes) };
@@ -202,14 +281,14 @@ impl Storage {
                 let opcode = if write { 0x2A } else { 0x28 };
                 let l = lba.to_be_bytes();
                 let c = (count as u16).to_be_bytes();
-                self.command(controller, &[opcode, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0], data)?
+                self.command(t, &[opcode, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0], data)?
             }
             _ => {
                 let mut cdb = [0u8; 16];
                 cdb[0] = if write { 0x8A } else { 0x88 };
                 cdb[2..10].copy_from_slice(&sector.to_be_bytes());
                 cdb[10..14].copy_from_slice(&count.to_be_bytes());
-                self.command(controller, &cdb, data)?
+                self.command(t, &cdb, data)?
             }
         };
         if n != bytes {
@@ -222,8 +301,8 @@ impl Storage {
     /// for the whole disk (sector 0, count 0 meaning "to the end").
     /// Many sticks have no cache and do not know the command: "illegal
     /// request" from one of them means there was nothing to do.
-    pub fn synchronize<B: Bus>(&mut self, controller: &mut Controller<B>) -> Result<(), Error> {
-        match self.command(controller, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], Data::None) {
+    pub fn synchronize(&mut self, t: &mut impl Transport) -> Result<(), Error> {
+        match self.command(t, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], Data::None) {
             Ok(_) | Err(Error::Failed { key: 0x5, .. }) => Ok(()),
             Err(error) => Err(error),
         }
@@ -231,19 +310,19 @@ impl Storage {
 
     /// One command: CBW, data, CSW, and what to do when any of them goes
     /// wrong. Returns how many bytes the data step moved.
-    pub fn command<B: Bus>(&mut self, controller: &mut Controller<B>, cdb: &[u8], data: Data) -> Result<usize, Error> {
-        match self.exchange(controller, cdb, data)? {
+    pub fn command(&mut self, t: &mut impl Transport, cdb: &[u8], data: Data) -> Result<usize, Error> {
+        match self.exchange(t, cdb, data)? {
             (n, 0) => Ok(n),
-            (_, 1) => Err(self.sense(controller)),
+            (_, 1) => Err(self.sense(t)),
             _ => {
-                self.reset_recovery(controller);
+                self.reset_recovery(t);
                 Err(Error::Transport("the device lost track of the command (phase error)"))
             }
         }
     }
 
     /// The three steps; the CSW's status (0, 1 or 2) and the bytes moved.
-    fn exchange<B: Bus>(&mut self, controller: &mut Controller<B>, cdb: &[u8], data: Data) -> Result<(usize, u8), Error> {
+    fn exchange(&mut self, t: &mut impl Transport, cdb: &[u8], data: Data) -> Result<(usize, u8), Error> {
         let tag = self.tag;
         self.tag = self.tag.wrapping_add(1);
         let (length, flags) = match data {
@@ -259,11 +338,10 @@ impl Storage {
         cbw[13] = 0; // LUN 0
         cbw[14] = cdb.len() as u8;
         cbw[15..15 + cdb.len()].copy_from_slice(cdb);
-        let cbw_at = layout::STORAGE_CBW;
-        controller.dma_write(cbw_at, &cbw);
-        if let Err(failure) = controller.bulk(self.slot, self.out_dci, cbw_at, CBW_LENGTH) {
+        t.buffer()[CBW..CBW + CBW_LENGTH].copy_from_slice(&cbw);
+        if let Err(failure) = t.bulk(self.pipes.out_dci, CBW, CBW_LENGTH) {
             // The device would not even take the command: start again.
-            self.reset_recovery(controller);
+            self.reset_recovery(t);
             return Err(Error::Transport(match failure {
                 Failure::TimedOut => "the device did not take the command in time",
                 Failure::Code(_) => "the device refused the command",
@@ -274,41 +352,41 @@ impl Storage {
         // clear it, then read the CSW.
         let mut moved = 0;
         if length > 0 {
-            let dci = if matches!(data, Data::In(_)) { self.in_dci } else { self.out_dci };
-            match controller.bulk(self.slot, dci, layout::STORAGE_DATA, length) {
+            let dci = if matches!(data, Data::In(_)) { self.pipes.in_dci } else { self.pipes.out_dci };
+            match t.bulk(dci, DATA, length) {
                 Ok(n) => moved = n,
-                Err(Failure::Code(xhci::code::STALL)) => self.clear_stall(controller, dci)?,
+                Err(Failure::Code(xhci::code::STALL)) => self.clear_stall(t, dci)?,
                 Err(Failure::Code(_)) | Err(Failure::TimedOut) => {
-                    self.reset_recovery(controller);
+                    self.reset_recovery(t);
                     return Err(Error::Transport("the data did not move"));
                 }
             }
         }
 
         // The CSW - once more if its endpoint stalled the first time.
-        let csw_at = layout::STORAGE_CSW;
-        let mut got = controller.bulk(self.slot, self.in_dci, csw_at, CSW_LENGTH);
+        let mut got = t.bulk(self.pipes.in_dci, CSW, CSW_LENGTH);
         if got == Err(Failure::Code(xhci::code::STALL)) {
-            self.clear_stall(controller, self.in_dci)?;
-            got = controller.bulk(self.slot, self.in_dci, csw_at, CSW_LENGTH);
+            self.clear_stall(t, self.pipes.in_dci)?;
+            got = t.bulk(self.pipes.in_dci, CSW, CSW_LENGTH);
         }
-        let csw = controller.dma_read(csw_at, CSW_LENGTH);
+        let mut csw = [0u8; CSW_LENGTH];
+        csw.copy_from_slice(&t.buffer()[CSW..CSW + CSW_LENGTH]);
         let valid = got == Ok(CSW_LENGTH)
             && u32::from_le_bytes([csw[0], csw[1], csw[2], csw[3]]) == CSW_SIGNATURE
             && u32::from_le_bytes([csw[4], csw[5], csw[6], csw[7]]) == tag
             && csw[12] <= 2;
         if !valid {
-            self.reset_recovery(controller);
+            self.reset_recovery(t);
             return Err(Error::Transport("the device's status was not one"));
         }
         Ok((moved, csw[12]))
     }
 
     /// Why the last command failed: REQUEST SENSE's fixed-format answer.
-    fn sense<B: Bus>(&mut self, controller: &mut Controller<B>) -> Error {
-        match self.exchange(controller, &[0x03, 0, 0, 0, 18, 0], Data::In(18)) {
+    fn sense(&mut self, t: &mut impl Transport) -> Error {
+        match self.exchange(t, &[0x03, 0, 0, 0, 18, 0], Data::In(18)) {
             Ok((n, 0)) if n >= 14 => {
-                let s = controller.storage_data(14);
+                let s = &t.buffer()[DATA..DATA + 14];
                 Error::Failed { key: s[2] & 0x0F, code: s[12], qualifier: s[13] }
             }
             _ => Error::Failed { key: 0, code: 0, qualifier: 0 },
@@ -319,23 +397,16 @@ impl Storage {
     /// halted it), then cleared on the device - which also starts the
     /// device's packet sequence again, as Reset Endpoint does the
     /// controller's.
-    fn clear_stall<B: Bus>(&mut self, controller: &mut Controller<B>, dci: u8) -> Result<(), Error> {
-        let address = if dci == self.in_dci { self.in_address } else { self.out_address };
-        if controller.endpoint_halted(self.slot, dci) {
-            controller.recover_endpoint(self.slot, dci);
-        }
-        controller
-            .control(self.slot, crate::descriptor::clear_halt(address), &[])
-            .map(|_| ())
-            .map_err(|_| Error::Transport("the device would not clear a stalled endpoint"))
+    fn clear_stall(&mut self, t: &mut impl Transport, dci: u8) -> Result<(), Error> {
+        t.clear_stall(dci).map_err(|_| Error::Transport("the device would not clear a stalled endpoint"))
     }
 
     /// The Bulk-Only reset, and both endpoints cleared: the device is
     /// back where a new command can start.
-    fn reset_recovery<B: Bus>(&mut self, controller: &mut Controller<B>) {
-        let _ = controller.control(self.slot, crate::descriptor::bulk_only_reset(self.interface), &[]);
-        for dci in [self.in_dci, self.out_dci] {
-            let _ = self.clear_stall(controller, dci);
+    fn reset_recovery(&mut self, t: &mut impl Transport) {
+        let _ = t.reset();
+        for dci in [self.pipes.in_dci, self.pipes.out_dci] {
+            let _ = self.clear_stall(t, dci);
         }
     }
 }

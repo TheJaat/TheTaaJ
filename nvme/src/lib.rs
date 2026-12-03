@@ -38,9 +38,11 @@
 //! (`tests.rs`). The program that drives a real one is
 //! `user/src/bin/nvme.rs`.
 //!
-//! One I/O queue pair, one command at a time: fs sends one request at a
-//! time anyway. Many queues - one per CPU, many commands in each - are
-//! what NVMe is for; later (K8, K10, K79).
+//! Several commands in flight (K10), in up to QUEUES_MAX I/O queue
+//! pairs (K79): one per CPU the driver has an interrupt for, each
+//! completion queue raising an MSI-X vector of its own, which the kernel
+//! sends to a CPU of its own. Slot n's commands go to queue n % queues;
+//! commands started start to finish (`transfer`, `flush`) to the first.
 //!
 //! Namespaces of 4 KiB blocks (K8) are served as 512-byte sectors, like
 //! every other disk: a request that does not cover whole blocks reads
@@ -132,6 +134,11 @@ pub mod admin {
     pub const CREATE_SQ: u8 = 0x01;
     pub const CREATE_CQ: u8 = 0x05;
     pub const IDENTIFY: u8 = 0x06;
+    /// SET FEATURES, and its feature "number of queues" (K79): how many
+    /// I/O queues the driver will make. A controller may refuse to make
+    /// more than it was told it would be asked for.
+    pub const SET_FEATURES: u8 = 0x09;
+    pub const FEATURE_QUEUES: u32 = 0x07;
     /// IDENTIFY's CNS (what to identify): a namespace, the controller,
     /// the list of active namespaces.
     pub const CNS_NAMESPACE: u32 = 0;
@@ -176,12 +183,17 @@ pub mod layout {
     /// and a block's room at each end for 4 KiB blocks (K8).
     pub const SLOT_PAGES: usize = 32 + 2;
 
+    /// The I/O queue pairs after the first (K79): at the end of the DMA
+    /// memory, an SQ page and a CQ page each - a queue the controller is
+    /// given by one address must start a page.
+    pub const MORE_QUEUES: usize = 2 * (super::QUEUES_MAX - 1) * PAGE;
+
     /// How much DMA memory `slots` commands in flight at once need, each
     /// moving 128 KiB: the queues and list, a slot each, the page a
-    /// write of part of a block keeps the rest of the block in. One slot
-    /// is `needed(128 KiB)`.
+    /// write of part of a block keeps the rest of the block in, and the
+    /// more queues. One slot is `needed(128 KiB)`.
     pub const fn needed_for(slots: usize) -> usize {
-        DATA + slots * SLOT_PAGES * PAGE + PAGE
+        DATA + slots * SLOT_PAGES * PAGE + PAGE + MORE_QUEUES
     }
 }
 
@@ -191,8 +203,10 @@ pub const SLOTS_MAX: usize = 8;
 
 /// Entries per queue: a page of commands holds 64; the driver uses 16.
 pub const QUEUE_ENTRIES: u32 = 16;
-/// The I/O queue pair's number.
+/// The first I/O queue pair's number.
 pub const IO_QUEUE: u16 = 1;
+/// The most I/O queue pairs (K79): one per CPU, up to this.
+pub const QUEUES_MAX: usize = 4;
 pub const SECTOR: usize = 512;
 
 /// A command: sixteen little-endian words.
@@ -441,6 +455,18 @@ impl Pair {
     }
 }
 
+/// I/O queue pair `q`: the first where it always was, the others at the
+/// end of the DMA memory (`layout::MORE_QUEUES`).
+fn io_pair(q: usize, more_at: usize, entries: u32) -> Pair {
+    match q {
+        0 => Pair::new(usize::from(IO_QUEUE), layout::IO_SQ, layout::IO_CQ, entries),
+        _ => {
+            let at = more_at + 2 * (q - 1) * layout::PAGE;
+            Pair::new(usize::from(IO_QUEUE) + q, at, at + layout::PAGE, entries)
+        }
+    }
+}
+
 /// One namespace of an NVMe controller, set up and ready.
 pub struct Disk<B: Bus> {
     bus: B,
@@ -448,9 +474,20 @@ pub struct Disk<B: Bus> {
     cap: u64,
     stride: usize,
     admin: Pair,
-    io: Pair,
+    /// The I/O queue pairs (K79): `queues` of them in use.
+    io: [Pair; QUEUES_MAX],
+    queues: usize,
+    /// How many the driver asked for, which the memory has room for.
+    asked: usize,
+    /// Where the pairs after the first are, in the DMA memory.
+    more_at: usize,
+    /// Where `poll` looks first: round the queues, so none waits behind
+    /// another that is always busy.
+    next_poll: usize,
     next_id: u16,
-    interrupts: bool,
+    /// MSI-X vectors the driver has a line for: 0 polled, else queue q
+    /// raises vector q % vectors.
+    vectors: usize,
     pub controller: Controller,
     pub namespace: Namespace,
     /// The most blocks one command moves: what the DMA memory holds,
@@ -489,10 +526,21 @@ impl<B: Bus> Disk<B> {
     ///   3. IDENTIFY the controller, find the first active namespace,
     ///      IDENTIFY that;
     ///   4. create one I/O completion queue, then one submission queue.
-    pub fn start(bus: B, mut dma: Dma, interrupts: bool) -> Result<Disk<B>, &'static str> {
-        if dma.size < layout::needed(layout::PAGE) || !dma.physical.is_multiple_of(layout::PAGE as u64) {
+    pub fn start(bus: B, dma: Dma, interrupts: bool) -> Result<Disk<B>, &'static str> {
+        Disk::start_queues(bus, dma, usize::from(interrupts), 1)
+    }
+
+    /// `start`, with up to `queues` I/O queue pairs (K79), as many as
+    /// the controller allows, and `vectors` MSI-X vectors (0: polled):
+    /// queue q's answers raise vector q % vectors.
+    pub fn start_queues(bus: B, mut dma: Dma, vectors: usize, queues: usize) -> Result<Disk<B>, &'static str> {
+        let asked = queues.clamp(1, QUEUES_MAX);
+        let more = 2 * (asked - 1) * layout::PAGE;
+        if dma.size < layout::needed(layout::PAGE) + more || !dma.physical.is_multiple_of(layout::PAGE as u64) {
             return Err("too little DMA memory, or not page-aligned");
         }
+        // The more queues at the end, whole pages.
+        let more_at = dma.size / layout::PAGE * layout::PAGE - more;
         let mut bus = bus;
         let cap = bus.read64(reg::CAP);
         if !reg::has_nvm_commands(cap) {
@@ -509,7 +557,7 @@ impl<B: Bus> Disk<B> {
         // The data's pages after the first, listed once: they never move.
         // Every slot's are in the one list, so commands in flight at once
         // share it, read-only.
-        let data_pages = (dma.size - layout::DATA) / layout::PAGE;
+        let data_pages = (more_at - layout::DATA) / layout::PAGE;
         // K10: slots of SLOT_PAGES, and the scratch page after them - as
         // many as fit, at most SLOTS_MAX. Too little for two: one slot,
         // all the data, as before K10.
@@ -526,9 +574,13 @@ impl<B: Bus> Disk<B> {
             cap,
             stride: reg::doorbell_stride(cap),
             admin: Pair::new(0, layout::ADMIN_SQ, layout::ADMIN_CQ, entries),
-            io: Pair::new(usize::from(IO_QUEUE), layout::IO_SQ, layout::IO_CQ, entries),
+            io: core::array::from_fn(|q| io_pair(q, more_at, entries)),
+            queues: 1,
+            asked,
+            more_at,
+            next_poll: 0,
             next_id: 0,
-            interrupts,
+            vectors,
             controller: unknown_controller,
             namespace: Namespace { id: 0, blocks: 0, block_size: 0 },
             blocks_per_command: 1,
@@ -589,8 +641,10 @@ impl<B: Bus> Disk<B> {
             return Err("the controller would not turn off");
         }
         self.dma.zero(0, layout::PRP_LIST);
+        self.dma.zero(self.more_at, 2 * (self.asked - 1) * layout::PAGE);
         self.admin = Pair::new(0, layout::ADMIN_SQ, layout::ADMIN_CQ, self.admin.entries);
-        self.io = Pair::new(usize::from(IO_QUEUE), layout::IO_SQ, layout::IO_CQ, self.io.entries);
+        let (more_at, entries) = (self.more_at, self.io[0].entries);
+        self.io = core::array::from_fn(|q| io_pair(q, more_at, entries));
         let size = self.admin.entries - 1;
         self.bus.write(reg::AQA, size << 16 | size);
         let (sq, cq) = (self.dma.physical(layout::ADMIN_SQ), self.dma.physical(layout::ADMIN_CQ));
@@ -604,20 +658,45 @@ impl<B: Bus> Disk<B> {
         Ok(())
     }
 
-    /// The I/O queue pair: its CQ first (the SQ names it), interrupting
-    /// on MSI-X vector 0 if the driver has an interrupt.
+    /// The I/O queue pairs, each its CQ first (the SQ names it), queue q
+    /// interrupting on MSI-X vector q % vectors if the driver has any.
+    /// More than one: the controller told first how many (K79) - and
+    /// given as many as it says it allows, at least one.
     fn create_io_queues(&mut self) -> Result<(), &'static str> {
-        let size = self.io.entries - 1;
-        let id = u32::from(IO_QUEUE);
-        let contiguous = 1;
-        let interrupts = if self.interrupts { 1 << 1 } else { 0 };
-        let cq = self.dma.physical(layout::IO_CQ);
-        let own = [size << 16 | id, interrupts | contiguous, 0, 0, 0, 0];
-        self.admin_command(admin::CREATE_CQ, 0, cq, own).map_err(|_| "the controller would not create an I/O completion queue")?;
-        let sq = self.dma.physical(layout::IO_SQ);
-        let own = [size << 16 | id, id << 16 | contiguous, 0, 0, 0, 0];
-        self.admin_command(admin::CREATE_SQ, 0, sq, own).map_err(|_| "the controller would not create an I/O submission queue")?;
+        let mut queues = self.asked;
+        if queues > 1 {
+            let n = (queues - 1) as u32; // both counts zero-based
+            match self.admin_command(admin::SET_FEATURES, 0, 0, [admin::FEATURE_QUEUES, n | n << 16, 0, 0, 0, 0]) {
+                Ok(answer) => {
+                    let (sqs, cqs) = ((answer.result & 0xFFFF) as usize + 1, (answer.result >> 16) as usize + 1);
+                    queues = queues.min(sqs).min(cqs);
+                }
+                Err(_) => queues = 1,
+            }
+        }
+        self.queues = queues;
+        for q in 0..queues {
+            let pair = self.io[q];
+            let size = pair.entries - 1;
+            let id = pair.id as u32;
+            let contiguous = 1;
+            let interrupts = match self.vectors {
+                0 => 0,
+                vectors => ((q % vectors) as u32) << 16 | 1 << 1,
+            };
+            let cq = self.dma.physical(pair.cq);
+            let own = [size << 16 | id, interrupts | contiguous, 0, 0, 0, 0];
+            self.admin_command(admin::CREATE_CQ, 0, cq, own).map_err(|_| "the controller would not create an I/O completion queue")?;
+            let sq = self.dma.physical(pair.sq);
+            let own = [size << 16 | id, id << 16 | contiguous, 0, 0, 0, 0];
+            self.admin_command(admin::CREATE_SQ, 0, sq, own).map_err(|_| "the controller would not create an I/O submission queue")?;
+        }
         Ok(())
+    }
+
+    /// How many I/O queue pairs it has (K79).
+    pub fn queues(&self) -> usize {
+        self.queues
     }
 
     fn identify(&mut self, cns: u32, namespace: u32) -> Result<[u8; 4096], &'static str> {
@@ -661,7 +740,7 @@ impl<B: Bus> Disk<B> {
                 if answer.id != id {
                     // A slot's command (K10), finished meanwhile: kept for
                     // `poll`. Anything else is older, and nobody's.
-                    if pair.id == self.io.id {
+                    if pair.id != 0 {
                         self.keep(answer.id, answer.status);
                     }
                     continue;
@@ -738,10 +817,12 @@ impl<B: Bus> Disk<B> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let entry = command(if write { io::WRITE } else { io::READ }, id, self.namespace.id, prps.0, prps.1, own);
-        let mut pair = self.io;
+        // The slot's queue (K79): slots spread over the queues.
+        let q = slot % self.queues;
+        let mut pair = self.io[q];
         self.dma.write_words(pair.sq + 64 * pair.tail as usize, &entry);
         pair.tail = (pair.tail + 1) % pair.entries;
-        self.io = pair;
+        self.io[q] = pair;
         self.flight[slot] = Some((id, self.bus.ticks()));
         // The command is in memory before the controller is told.
         fence(Ordering::SeqCst);
@@ -759,19 +840,24 @@ impl<B: Bus> Disk<B> {
         if self.flight.iter().all(Option::is_none) {
             return None;
         }
-        let mut pair = self.io;
-        let answer = Completion::from_words(self.dma.read_words::<4>(pair.cq + 16 * pair.head as usize));
-        if answer.phase == pair.phase {
-            // As in `run`: the rest only after the phase said it is new.
-            fence(Ordering::SeqCst);
-            pair.head = (pair.head + 1) % pair.entries;
-            if pair.head == 0 {
-                pair.phase = !pair.phase;
+        // Each queue's CQ, round from where the last look stopped (K79).
+        for k in 0..self.queues {
+            let q = (self.next_poll + k) % self.queues;
+            let mut pair = self.io[q];
+            let answer = Completion::from_words(self.dma.read_words::<4>(pair.cq + 16 * pair.head as usize));
+            if answer.phase == pair.phase {
+                // As in `run`: the rest only after the phase said it is new.
+                fence(Ordering::SeqCst);
+                pair.head = (pair.head + 1) % pair.entries;
+                if pair.head == 0 {
+                    pair.phase = !pair.phase;
+                }
+                self.io[q] = pair;
+                self.next_poll = q + 1;
+                self.bus.write(reg::cq_head(pair.id, self.stride), pair.head);
+                self.keep(answer.id, answer.status);
+                return self.stash.iter_mut().find_map(Option::take);
             }
-            self.io = pair;
-            self.bus.write(reg::cq_head(pair.id, self.stride), pair.head);
-            self.keep(answer.id, answer.status);
-            return self.stash.iter_mut().find_map(Option::take);
         }
         let now = self.bus.ticks();
         let late = self.flight.iter().flatten().any(|&(_, sent)| now >= sent + COMMAND_WAIT);
@@ -909,9 +995,9 @@ impl<B: Bus> Disk<B> {
             let start = lba + u64::from(done);
             let own = [start as u32, (start >> 32) as u32, n - 1, 0, 0, 0];
             let opcode = if write { io::WRITE } else { io::READ };
-            let mut pair = self.io;
+            let mut pair = self.io[0];
             let result = self.run(&mut pair, opcode, self.namespace.id, prps, own);
-            self.io = pair;
+            self.io[0] = pair;
             match result {
                 Ok(_) => done += n,
                 Err(failure) => {
@@ -929,9 +1015,12 @@ impl<B: Bus> Disk<B> {
     /// namespace. Reset after a timeout or fatal error, as `transfer`.
     pub fn flush(&mut self) -> Result<(), Failure> {
         self.awake()?;
-        let mut pair = self.io;
+        // On the first queue. A flush covers what the controller has
+        // finished, whichever queue it came by; the service flushes only
+        // with nothing in flight.
+        let mut pair = self.io[0];
         let result = self.run(&mut pair, io::FLUSH, self.namespace.id, (0, 0), [0; 6]);
-        self.io = pair;
+        self.io[0] = pair;
         if let Err(failure) = result {
             if matches!(failure, Failure::TimedOut | Failure::Fatal) {
                 let _ = self.reset();

@@ -1,0 +1,13 @@
+# USB sticks (K78): handed over by usb, the bus driver; SCSI over its
+# bulk transfers. When a stick is the disk (no other), the disk's
+# request channels come here, and it is watched and finished as the
+# disk's driver.
+when usb
+grant usbstorage.link send receive
+grant usbstorage.ping.rx receive
+grant disk.in receive if usb-disk
+grant disk.look.in receive if usb-disk
+watch disk.look.out block-info 200 if usb-disk
+watch usbstorage.ping.tx ping 200 unless usb-disk
+priority watched
+finish shut-down disk.out if usb-disk

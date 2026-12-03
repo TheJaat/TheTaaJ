@@ -372,6 +372,11 @@ pub trait Queued {
     /// What to wait on for `finished` to have news: its interrupt. None:
     /// the driver is polled.
     fn interrupt(&self) -> Option<Handle>;
+    /// Its other interrupts, if it has several (K79: a queue each, on
+    /// CPUs of their own): any of them is news too.
+    fn more_interrupts(&self) -> &[Handle] {
+        &[]
+    }
     /// After its interrupt came, before `finished` is asked.
     fn interrupt_seen(&mut self) {}
     /// As `Device::flush` and `shut_down`. Called only with nothing in
@@ -397,14 +402,8 @@ impl<Q: Queued> OneAtATime<'_, Q> {
                 }
                 continue; // cannot be: nothing else is in flight
             }
-            match self.0.interrupt() {
-                Some(line) => {
-                    if crate::interrupt_wait(line).is_err() {
-                        return block::IO_ERROR;
-                    }
-                    self.0.interrupt_seen();
-                }
-                None => crate::yield_now(),
+            if !wait_for_news(self.0) {
+                return block::IO_ERROR;
             }
         }
     }
@@ -592,7 +591,7 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
 
         // What to wait for: a request, if one can be taken; the disk, if
         // something is in flight.
-        let mut waiting = [0u64; 3];
+        let mut waiting = [0u64; 3 + MORE_INTERRUPTS_MAX];
         let mut count = 0;
         if barrier.is_none() && busy < depth {
             for (n, &channel) in [writers, readers].iter().enumerate() {
@@ -603,9 +602,14 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
             }
         }
         let interrupt = if busy > 0 { device.interrupt() } else { None };
+        let lines_from = count;
         if let Some(line) = interrupt {
             waiting[count] = line;
             count += 1;
+            for &more in device.more_interrupts().iter().take(MORE_INTERRUPTS_MAX) {
+                waiting[count] = more;
+                count += 1;
+            }
         }
         // Polled: look again at the next tick. With an interrupt: when it
         // comes - but with something in flight, at least once a second
@@ -633,10 +637,8 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
                 Err(_) => return 6,
             },
         };
-        if Some(waiting[which]) == interrupt {
-            if let Some(line) = interrupt {
-                let _ = crate::interrupt_wait(line); // pending: returns at once
-            }
+        if interrupt.is_some() && which >= lines_from {
+            let _ = crate::interrupt_wait(waiting[which]); // pending: returns at once
             device.interrupt_seen();
             continue;
         }
@@ -712,6 +714,34 @@ pub fn serve_queued(device: &mut impl Queued, name: &str, writers: Handle, reade
     }
 }
 
+/// The most interrupts a queued driver waits on besides its first.
+pub const MORE_INTERRUPTS_MAX: usize = 7;
+
+/// Until any of the driver's interrupts comes (it is then taken, and
+/// `interrupt_seen` told); polled, a turn given away. False if a wait
+/// failed.
+fn wait_for_news(device: &mut impl Queued) -> bool {
+    let Some(first) = device.interrupt() else {
+        crate::yield_now();
+        return true;
+    };
+    let mut lines = [first; 1 + MORE_INTERRUPTS_MAX];
+    let mut count = 1;
+    for &more in device.more_interrupts().iter().take(MORE_INTERRUPTS_MAX) {
+        lines[count] = more;
+        count += 1;
+    }
+    let line = match crate::object_wait(&lines[..count]) {
+        Ok(n) => lines[n],
+        Err(_) => return false,
+    };
+    if crate::interrupt_wait(line).is_err() {
+        return false;
+    }
+    device.interrupt_seen();
+    true
+}
+
 /// Until nothing is in flight: each finished transfer answered.
 fn drain(device: &mut impl Queued, slots: &mut [Option<InFlight>; DEPTH_MAX]) {
     while slots.iter().any(Option::is_some) {
@@ -723,14 +753,8 @@ fn drain(device: &mut impl Queued, slots: &mut [Option<InFlight>; DEPTH_MAX]) {
         if !slots.iter().any(Option::is_some) {
             break;
         }
-        match device.interrupt() {
-            Some(line) => {
-                if crate::interrupt_wait(line).is_err() {
-                    return;
-                }
-                device.interrupt_seen();
-            }
-            None => crate::yield_now(),
+        if !wait_for_news(device) {
+            return;
         }
     }
 }

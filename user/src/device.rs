@@ -42,6 +42,23 @@ pub fn interrupt(handle: Handle, kind: u64) -> Result<Handle, Error> {
     device(handle, op::INTERRUPT, kind, 0)
 }
 
+/// Its MSI-X entry `index` (K79): a line of its own, raised on a CPU
+/// of its own - for a device with a queue per CPU. NotFound past its
+/// table.
+pub fn interrupt_entry(handle: Handle, index: u16) -> Result<Handle, Error> {
+    device(handle, op::INTERRUPT, op::interrupt(op::MSIX, u64::from(index)), 0)
+}
+
+/// Memory object `memory` of this program's (held with WRITE) mapped for
+/// the device (K80), below 2^`bits` in the device's addresses (0: 64
+/// bits): the mapping's handle - closing it takes the memory back - and
+/// the address the device knows it by. NotFound without an IOMMU.
+pub fn dma_map(handle: Handle, memory: Handle, bits: u64) -> Result<(Handle, u64), Error> {
+    let mut inout = bits;
+    let mapping = device(handle, op::DMA_MAP, memory, &raw mut inout as u64)?;
+    Ok((mapping, inout))
+}
+
 /// `pages` pages of contiguous memory for the device to DMA to, and
 /// their physical address.
 pub fn dma(handle: Handle, pages: u64) -> Result<(Handle, u64), Error> {
