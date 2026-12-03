@@ -1,6 +1,6 @@
 # Every service watched, and a request that kills one refused
 
-*Journal entry #NNN · K145 and K148 (E3's watchdog part, E2), in one branch (`services-2`), stacked on `services-1`. Written on TheJat-WSL/ci. The `services` lane's wave 1, finished.*
+*Journal entry #297 · K145 and K148 (E3's watchdog part, E2), in one branch (`services-2`), stacked on `services-1`. Written on TheJat-WSL/ci. The `services` lane's wave 1, finished.*
 
 ## Why
 

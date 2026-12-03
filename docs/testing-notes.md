@@ -7064,3 +7064,18 @@ Start: `make run64`
 | `poweroff` | the services stopped in the reverse of the `[init] started:` line |
 
 Automated: `make boot64-test`, `make power64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 297 · Every service watched, and a request that kills one refused
+
+[The entry](journal/297-services-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `poisoned` | died twice, refused the third time, `the file service is there` |
+| `service list` | `registry running, watched`, `tmp running (the fs program), watched`, `dev running, watched`, `proc running, watched` |
+
+Automated: `make boot64-test`, `make aarch64-test`, `cargo test` in `servicefile/`, `make test64`.
