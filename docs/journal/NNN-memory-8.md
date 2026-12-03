@@ -14,11 +14,11 @@ Every page a program had was the kernel's to fill (zeros, or a copy) and the pro
 
 ### K88: paged objects
 
-- **`memory_paged(size, channel, key, flags)`** (call 63) makes an object with no pages. Its maker, the pager, keeps the other end of `channel`.
+- **`memory_paged(size, channel, key, flags)`** (call 65) makes an object with no pages. Its maker, the pager, keeps the other end of `channel`.
 - **A missing page is asked for when it is first touched.** A program's touch faults; the kernel sends `pager::FILL` (key, offset) on the channel, once, and the thread waits.
   - The kernel's own writes into one (a `read()` into its pages) fetch it first, before any lock, as K87 copies do.
   - A full channel is asked again a tick later; a pager that is gone makes the touch a fault.
-- **`memory_supply(object, offset, page)`** (call 64) is the answer: a page of the pager's memory copied into a fresh frame, every waiter woken, and each maps it.
+- **`memory_supply(object, offset, page)`** (call 66) is the answer: a page of the pager's memory copied into a fresh frame, every waiter woken, and each maps it.
 - **Mapping it** maps the pages there now. The others are mapped on their first touch, under the object's page lock, so an eviction cannot start between the look and the mapping.
 - **A page is in one of four states:** missing, asked, present, evicting. Its frame is counted against the object's maker when it arrives, and given back when the page or the object goes.
 
