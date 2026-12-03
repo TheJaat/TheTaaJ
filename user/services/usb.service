@@ -1,15 +1,13 @@
-# The USB controller, and its keyboards, mice and sticks. When a stick is
-# the disk, its request channels come with the controller's description
-# (a process starts with 8 handles at most), and it is watched and
-# finished as the disk's driver.
+# The USB bus driver: the controller and its hubs. What is plugged in is
+# handed to the class drivers, usbhid and usbstorage (K78), over a
+# channel each - so a class driver that fails is restarted alone, and the
+# bus and the other devices go on.
 when usb
 grant usb.device none
 grant usb.dma read write
 grant usb.info.rx receive
-grant keys.out send
-grant display.tx send
+grant usb.hid.link send receive
+grant usb.storage.link send receive
 grant usb.ping.rx receive
-watch disk.look.out block-info 200 if usb-disk
-watch usb.ping.tx ping 200 unless usb-disk
+watch usb.ping.tx ping 200
 priority interactive
-finish shut-down disk.out if usb-disk

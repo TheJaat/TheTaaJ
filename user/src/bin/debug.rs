@@ -132,8 +132,11 @@ impl Session {
                 None => println!("debug: no thread is stopped (stop, or wait)"),
             },
             ["x", address] | ["x", address, _] => {
-                let (Some(address), count) = (number(address), words.get(2).and_then(|n| n.parse().ok()).unwrap_or(16usize)) else {
-                    println!("debug: x ADDRESS [COUNT]");
+                // "pc": where the stopped thread is - a program's code is
+                // at a different place each run (K25's ASLR).
+                let address = if *address == "pc" { self.registers().map(|(_, c)| c.pc) } else { number(address) };
+                let (Some(address), count) = (address, words.get(2).and_then(|n| n.parse().ok()).unwrap_or(16usize)) else {
+                    println!("debug: x ADDRESS|pc [COUNT]");
                     return true;
                 };
                 let mut bytes = alloc::vec![0u8; count.min(256)];

@@ -70,6 +70,18 @@ pub const fn set_idle(interface: u8) -> Setup {
 /// requests to a hub's ports, and the port features they name (USB 2.0,
 /// chapter 11.24).
 pub const HUB_DESCRIPTOR: u8 = 0x29;
+/// A USB 3 hub's descriptor (USB 3.2, 10.15.2.1): its own kind, 12 bytes,
+/// the port count and power-on time where a USB 2 hub's are.
+pub const SS_HUB_DESCRIPTOR: u8 = 0x2A;
+/// SET_HUB_DEPTH (USB 3.2, 10.16.2.9): a USB 3 hub is told how many hubs
+/// are above it before its ports are used - it reads its part of the
+/// route string by it.
+pub const SET_HUB_DEPTH: u8 = 12;
+/// A USB 3 hub port's other change bits (USB 3.2, 10.16.2.6.2), cleared
+/// as USB 2's are: its link state, a configuration error, a warm reset.
+pub const C_PORT_LINK_STATE: u16 = 25;
+pub const C_PORT_CONFIG_ERROR: u16 = 26;
+pub const C_BH_PORT_RESET: u16 = 29;
 pub const GET_STATUS: u8 = 0;
 pub const SET_FEATURE: u8 = 3;
 pub const PORT_RESET: u16 = 4;
@@ -94,6 +106,22 @@ pub const fn get_hub_descriptor(length: u16) -> Setup {
     Setup { request_type: 0xA0, request: GET_DESCRIPTOR, value: (HUB_DESCRIPTOR as u16) << 8, index: 0, length }
 }
 
+/// A USB 3 hub's descriptor, `length` bytes of it (K2).
+pub const fn get_ss_hub_descriptor(length: u16) -> Setup {
+    Setup { request_type: 0xA0, request: GET_DESCRIPTOR, value: (SS_HUB_DESCRIPTOR as u16) << 8, index: 0, length }
+}
+
+/// "There are `depth` hubs above you" - 0 for one on a root port (K2).
+pub const fn set_hub_depth(depth: u16) -> Setup {
+    Setup { request_type: 0x20, request: SET_HUB_DEPTH, value: depth, index: 0, length: 0 }
+}
+
+/// How many hubs are above a device whose route string is `route`: a
+/// nibble per tier.
+pub fn tiers(route: u32) -> u16 {
+    (0..5).take_while(|n| route >> (4 * n) & 0xF != 0).count() as u16
+}
+
 /// Sets (or clears) `feature` of the hub's port `port` (from 1).
 pub const fn hub_port_feature(set: bool, port: u8, feature: u16) -> Setup {
     Setup { request_type: 0x23, request: if set { SET_FEATURE } else { CLEAR_FEATURE }, value: feature, index: port as u16, length: 0 }
@@ -108,7 +136,8 @@ pub const fn hub_port_status(port: u8) -> Setup {
 /// A hub descriptor's port count and how long a port takes to power up
 /// (in 2 ms units): None if it is not one.
 pub fn hub(bytes: &[u8]) -> Option<(u8, u8)> {
-    (bytes.len() >= 7 && bytes[1] == HUB_DESCRIPTOR).then(|| (bytes[2], bytes[5]))
+    // USB 3's (K2) has both where USB 2's has them.
+    (bytes.len() >= 7 && matches!(bytes[1], HUB_DESCRIPTOR | SS_HUB_DESCRIPTOR)).then(|| (bytes[2], bytes[5]))
 }
 
 /// The route string of the device on port `port` of a hub whose own
