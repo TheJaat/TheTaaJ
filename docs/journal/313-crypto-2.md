@@ -1,6 +1,6 @@
 # Swap, encrypted
 
-*Journal entry #NNN · K183, in a branch (`crypto-2`) stacked on `net-6b`. Written on TheJat-WSL/ci, the night of 2026-12-02 (the user asleep: built the recommended way); this entry added on 2026-12-03, when the night test found the branch had none.*
+*Journal entry #313 · K183, in a branch (`crypto-2`) stacked on `net-6b`. Written on TheJat-WSL/ci, the night of 2026-12-02 (the user asleep: built the recommended way); this entry added on 2026-12-03, when the night test found the branch had none.*
 
 ## Why
 

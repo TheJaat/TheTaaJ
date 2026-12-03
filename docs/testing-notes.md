@@ -7289,3 +7289,18 @@ Start: `make run64`
 | `netbench` against `netbench-host.py` | TCP out and in about twice what net-6 showed |
 
 Automated: `cargo test --release` in `ring/`, `make net64-test`, `make netbench64-test`.
+
+---
+
+## 313 · Swap, encrypted
+
+[The entry](journal/313-crypto-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| (at boot, in the log) | `[swapd] ready: memory swapped to /var/swap, up to 1024 MiB, each page encrypted with a key made at boot` |
+| `swapcheck` | `swapcheck: ... every page as written` |
+
+Automated: `make swap64-test`, `make aarch64-swap-test` (both read `/var/swap` from the disk afterwards).

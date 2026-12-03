@@ -320,6 +320,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 310 | [The link noticed, a web server for more than one at a time, and a routing table (TheJat-WSL/ci, merged after its night test)](310-net-5.md) | written | `cad3e023` (TheKernel `9196963`) |
 | 311 | [TCP's window scale, timestamps, selective acknowledgments and keepalive (TheJat-WSL/ci, merged after its night test)](311-net-6.md) | written | `2806024b` (TheKernel `e7c912e`) |
 | 312 | [Frames through shared rings (TheJat-WSL/ci, merged after its night test)](312-net-6b.md) | written | `abdc33f2` (TheKernel `25887be`) |
+| 313 | [Swap, encrypted (TheJat-WSL/ci, merged after its night test)](313-crypto-2.md) | written | `927f6ef7` (TheKernel `551cb3b`) |
 
 ## How to run what the entries describe
 
