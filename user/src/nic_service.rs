@@ -80,6 +80,13 @@ pub trait Card {
     }
     /// Takes back what the card has finished sending.
     fn take_sent(&mut self);
+
+    /// The groups whose frames the card is to take (K36). A card that
+    /// takes every frame on the wire (virtio's) need do nothing: the
+    /// driver keeps back those of other groups itself.
+    fn set_groups(&mut self, groups: &[[u8; nic::ADDRESS]]) {
+        let _ = groups;
+    }
     /// True if the card has no room for another frame - and then, if it
     /// interrupts, it has been asked to say when it has.
     fn transmit_full(&mut self) -> bool;
@@ -156,6 +163,8 @@ struct Service {
     from_ring: alloc::vec::Vec<u8>,
     /// Frames to send until the driver dies in one (K82), 0 for never.
     crash_in: u64,
+    /// The groups whose frames are taken (K36).
+    groups: alloc::vec::Vec<[u8; nic::ADDRESS]>,
 }
 
 /// Sends one whole frame a client gave, from its pieces or its ring.
@@ -197,7 +206,7 @@ impl Service {
         self.stats.received += 1;
         match frame {
             Some(frame) if (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()) => {
-                if nic::for_us(frame, address) {
+                if nic::for_us(frame, address) || frame.get(..nic::ADDRESS).is_some_and(|to| self.groups.iter().any(|group| to == group)) {
                     self.pass_on(frame, checked);
                 } else {
                     self.stats.not_ours += 1;
@@ -369,6 +378,17 @@ impl Service {
                 reply[1..=Stats::SIZE].copy_from_slice(&self.stats.to_bytes());
                 1 + Stats::SIZE
             }
+            [nic::GROUPS, groups @ ..] => {
+                let (groups, rest) = groups.as_chunks::<{ nic::ADDRESS }>();
+                if !rest.is_empty() || groups.len() > nic::GROUPS_MAX || !groups.iter().all(nic::is_group) {
+                    reply[0] = nic::BAD_REQUEST;
+                    return 1;
+                }
+                self.groups = groups.to_vec();
+                card.set_groups(groups);
+                reply[0] = nic::OK;
+                1
+            }
             _ => {
                 reply[0] = nic::BAD_REQUEST;
                 1
@@ -411,6 +431,7 @@ pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Opti
         outgoing: Assembler::new(),
         from_ring: alloc::vec![0; Hint::SIZE + nic::SEGMENTED_MAX],
         crash_in: 0,
+        groups: alloc::vec::Vec::new(),
     };
     let address = card.address();
     let mut message = [0u8; abi::MESSAGE_MAX as usize];

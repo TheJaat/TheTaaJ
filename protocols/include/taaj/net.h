@@ -16,6 +16,11 @@
 #define NET_OP_FILTER_GET 7
 #define NET_OP_TIME_SYNC 8
 #define NET_OP_LOSS_SET 9
+#define NET_OP_PING6 10
+#define NET_OP_UDP_BIND6 11
+#define NET_OP_TCP_CONNECT6 12
+#define NET_OP_TCP_LISTEN6 13
+#define NET_OP_INFO6 14
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -133,6 +138,71 @@ static inline size_t net_loss_set_encode(unsigned char *out, size_t room, uint8_
     return at;
 }
 
+/* IPv6 (K36): an address is sixteen bytes in order, written here as two u64s (u64::from_le_bytes of the first eight and of the last eight). A socket, connection or listener asked for by these speaks IPv6's addresses, and IPv4's as ::ffff:a.b.c.d. As Ping, to an IPv6 address: answered Pong6, or Status. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_ping6_encode(unsigned char *out, size_t room, uint64_t to_first, uint64_t to_last, uint16_t sequence, uint16_t length, uint32_t wait)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 10))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, to_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, to_last))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, sequence))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, length))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, wait))
+        return 0;
+    return at;
+}
+
+/* As UdpBind; the socket's messages are Datagram6 and Undelivered6. Handles: answer, socket. Its length, or 0 if it does not fit. */
+static inline size_t net_udp_bind6_encode(unsigned char *out, size_t room, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 11))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* As TcpConnect, to an address of either kind. Handles: answer, connection. Its length, or 0 if it does not fit. */
+static inline size_t net_tcp_connect6_encode(unsigned char *out, size_t room, uint64_t to_first, uint64_t to_last, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 12))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, to_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, to_last))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* As TcpListen; connections, from machines of either kind, arrive as Connection6. Handles: answer, listener. Its length, or 0 if it does not fit. */
+static inline size_t net_tcp_listen6_encode(unsigned char *out, size_t room, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 13))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* IPv6's side of Info: answered Described6. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_info6_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 14))
+        return 0;
+    return at;
+}
+
 /* What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t net_status_encode(unsigned char *out, size_t room, uint8_t status)
 {
@@ -206,6 +276,89 @@ static inline size_t net_described_encode(unsigned char *out, size_t room, uint8
     if (!taaj_put_u64(out, room, &at, filtered))
         return 0;
     if (!taaj_put_u32(out, room, &at, dns))
+        return 0;
+    return at;
+}
+
+/* What Ping6 is answered: OK, who answered and the hop limit its packet came with. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_pong6_encode(unsigned char *out, size_t room, uint8_t status, uint64_t from_first, uint64_t from_last, uint8_t hop_limit)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, from_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, from_last))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, hop_limit))
+        return 0;
+    return at;
+}
+
+/* What Info6 is answered: OK, the router and the name server a router named (all zeros: none), then the addresses, abi::net::INFO6_ADDRESS (18) bytes each - the address (16), its prefix's length, its state (abi::net::ADDRESS_*). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_described6_encode(unsigned char *out, size_t room, uint8_t status, uint64_t router_first, uint64_t router_last, uint64_t dns_first, uint64_t dns_last, const void *addresses, size_t addresses_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, router_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, router_last))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, dns_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, dns_last))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, addresses, addresses_length))
+        return 0;
+    return at;
+}
+
+/* On an IPv6 socket's channel, both ways: one datagram, as Datagram. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_datagram6_encode(unsigned char *out, size_t room, uint64_t address_first, uint64_t address_last, uint16_t port, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u64(out, room, &at, address_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, address_last))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* On an IPv6 socket's channel, as Undelivered: from ffff:...:ffff port 0. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_undelivered6_encode(unsigned char *out, size_t room, uint64_t from_first, uint64_t from_last, uint16_t from_port, uint8_t status, uint64_t to_first, uint64_t to_last, uint16_t to_port)
+{
+    size_t at = 0;
+    if (!taaj_put_u64(out, room, &at, from_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, from_last))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, from_port))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, to_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, to_last))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, to_port))
+        return 0;
+    return at;
+}
+
+/* On an IPv6 listener's channel, to the program: as Connection. Handles: connection. Its length, or 0 if it does not fit. */
+static inline size_t net_connection6_encode(unsigned char *out, size_t room, uint64_t address_first, uint64_t address_last, uint16_t port)
+{
+    size_t at = 0;
+    if (!taaj_put_u64(out, room, &at, address_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, address_last))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
         return 0;
     return at;
 }

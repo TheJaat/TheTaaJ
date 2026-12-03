@@ -143,6 +143,17 @@ A doorbell, from a client with rings: frames to send are in its ring (K54). Sent
 |---|---|---|
 | 0 | (what it is) | u8 = 13 |
 
+## Groups (request 14)
+
+The groups whose frames this card takes from now on (K36: IPv6's), as well as its own and everyone's, in place of those before: `groups` is six bytes each, abi::nic::GROUPS_MAX at most. Answered Answer: OK, or BAD_REQUEST for too many or an address that is not a group's.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 14 |
+| 1 | groups | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What Stall and Crash are answered, and any request the driver does not know: 0 OK, 1 BAD_REQUEST.

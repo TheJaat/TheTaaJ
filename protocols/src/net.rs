@@ -17,6 +17,11 @@ pub const OP_FILTER_SET: u8 = 6;
 pub const OP_FILTER_GET: u8 = 7;
 pub const OP_TIME_SYNC: u8 = 8;
 pub const OP_LOSS_SET: u8 = 9;
+pub const OP_PING6: u8 = 10;
+pub const OP_UDP_BIND6: u8 = 11;
+pub const OP_TCP_CONNECT6: u8 = 12;
+pub const OP_TCP_LISTEN6: u8 = 13;
+pub const OP_INFO6: u8 = 14;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -335,6 +340,175 @@ impl LossSet {
     }
 }
 
+/// IPv6 (K36): an address is sixteen bytes in order, written here as two u64s (u64::from_le_bytes of the first eight and of the last eight). A socket, connection or listener asked for by these speaks IPv6's addresses, and IPv4's as ::ffff:a.b.c.d. As Ping, to an IPv6 address: answered Pong6, or Status.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ping6 {
+    pub to_first: u64,
+    pub to_last: u64,
+    pub sequence: u16,
+    pub length: u16,
+    pub wait: u32,
+}
+
+impl Ping6 {
+    pub const OP: u8 = 10;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u64(out, &mut at, self.to_first)?;
+        put_u64(out, &mut at, self.to_last)?;
+        put_u16(out, &mut at, self.sequence)?;
+        put_u16(out, &mut at, self.length)?;
+        put_u32(out, &mut at, self.wait)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let to_first = get_u64(message, &mut at)?;
+        let to_last = get_u64(message, &mut at)?;
+        let sequence = get_u16(message, &mut at)?;
+        let length = get_u16(message, &mut at)?;
+        let wait = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Ping6 { to_first, to_last, sequence, length, wait })
+    }
+}
+
+/// As UdpBind; the socket's messages are Datagram6 and Undelivered6.
+///
+/// Its handles, in order: answer, socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpBind6 {
+    pub port: u16,
+}
+
+impl UdpBind6 {
+    pub const OP: u8 = 11;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(UdpBind6 { port })
+    }
+}
+
+/// As TcpConnect, to an address of either kind.
+///
+/// Its handles, in order: answer, connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpConnect6 {
+    pub to_first: u64,
+    pub to_last: u64,
+    pub port: u16,
+}
+
+impl TcpConnect6 {
+    pub const OP: u8 = 12;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u64(out, &mut at, self.to_first)?;
+        put_u64(out, &mut at, self.to_last)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let to_first = get_u64(message, &mut at)?;
+        let to_last = get_u64(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(TcpConnect6 { to_first, to_last, port })
+    }
+}
+
+/// As TcpListen; connections, from machines of either kind, arrive as Connection6.
+///
+/// Its handles, in order: answer, listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpListen6 {
+    pub port: u16,
+}
+
+impl TcpListen6 {
+    pub const OP: u8 = 13;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(TcpListen6 { port })
+    }
+}
+
+/// IPv6's side of Info: answered Described6.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Info6;
+
+impl Info6 {
+    pub const OP: u8 = 14;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Info6)
+    }
+}
+
 /// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
@@ -479,6 +653,185 @@ impl Described {
         let filtered = get_u64(message, &mut at)?;
         let dns = get_u32(message, &mut at)?;
         (at == message.len()).then_some(Described { status, mac_first, mac_last, address, prefix, gateway, frames_in, frames_out, arp_answered, echoes_answered, datagrams_in, bad, not_for_us, unsupported, undelivered, no_such_port, not_taken, segments_in, segments_again, segments_refused, reassembled, pieces_dropped, icmp_errors, filtered, dns })
+    }
+}
+
+/// What Ping6 is answered: OK, who answered and the hop limit its packet came with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pong6 {
+    pub status: u8,
+    pub from_first: u64,
+    pub from_last: u64,
+    pub hop_limit: u8,
+}
+
+impl Pong6 {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u64(out, &mut at, self.from_first)?;
+        put_u64(out, &mut at, self.from_last)?;
+        put_u8(out, &mut at, self.hop_limit)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let from_first = get_u64(message, &mut at)?;
+        let from_last = get_u64(message, &mut at)?;
+        let hop_limit = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Pong6 { status, from_first, from_last, hop_limit })
+    }
+}
+
+/// What Info6 is answered: OK, the router and the name server a router named (all zeros: none), then the addresses, abi::net::INFO6_ADDRESS (18) bytes each - the address (16), its prefix's length, its state (abi::net::ADDRESS_*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Described6<'a> {
+    pub status: u8,
+    pub router_first: u64,
+    pub router_last: u64,
+    pub dns_first: u64,
+    pub dns_last: u64,
+    pub addresses: &'a [u8],
+}
+
+impl<'a> Described6<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u64(out, &mut at, self.router_first)?;
+        put_u64(out, &mut at, self.router_last)?;
+        put_u64(out, &mut at, self.dns_first)?;
+        put_u64(out, &mut at, self.dns_last)?;
+        put_bytes(out, &mut at, self.addresses)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let router_first = get_u64(message, &mut at)?;
+        let router_last = get_u64(message, &mut at)?;
+        let dns_first = get_u64(message, &mut at)?;
+        let dns_last = get_u64(message, &mut at)?;
+        let addresses = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Described6 { status, router_first, router_last, dns_first, dns_last, addresses })
+    }
+}
+
+/// On an IPv6 socket's channel, both ways: one datagram, as Datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Datagram6<'a> {
+    pub address_first: u64,
+    pub address_last: u64,
+    pub port: u16,
+    pub data: &'a [u8],
+}
+
+impl<'a> Datagram6<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u64(out, &mut at, self.address_first)?;
+        put_u64(out, &mut at, self.address_last)?;
+        put_u16(out, &mut at, self.port)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let address_first = get_u64(message, &mut at)?;
+        let address_last = get_u64(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Datagram6 { address_first, address_last, port, data })
+    }
+}
+
+/// On an IPv6 socket's channel, as Undelivered: from ffff:...:ffff port 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Undelivered6 {
+    pub from_first: u64,
+    pub from_last: u64,
+    pub from_port: u16,
+    pub status: u8,
+    pub to_first: u64,
+    pub to_last: u64,
+    pub to_port: u16,
+}
+
+impl Undelivered6 {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u64(out, &mut at, self.from_first)?;
+        put_u64(out, &mut at, self.from_last)?;
+        put_u16(out, &mut at, self.from_port)?;
+        put_u8(out, &mut at, self.status)?;
+        put_u64(out, &mut at, self.to_first)?;
+        put_u64(out, &mut at, self.to_last)?;
+        put_u16(out, &mut at, self.to_port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let from_first = get_u64(message, &mut at)?;
+        let from_last = get_u64(message, &mut at)?;
+        let from_port = get_u16(message, &mut at)?;
+        let status = get_u8(message, &mut at)?;
+        let to_first = get_u64(message, &mut at)?;
+        let to_last = get_u64(message, &mut at)?;
+        let to_port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Undelivered6 { from_first, from_last, from_port, status, to_first, to_last, to_port })
+    }
+}
+
+/// On an IPv6 listener's channel, to the program: as Connection.
+///
+/// Its handles, in order: connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connection6 {
+    pub address_first: u64,
+    pub address_last: u64,
+    pub port: u16,
+}
+
+impl Connection6 {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u64(out, &mut at, self.address_first)?;
+        put_u64(out, &mut at, self.address_last)?;
+        put_u16(out, &mut at, self.port)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let address_first = get_u64(message, &mut at)?;
+        let address_last = get_u64(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Connection6 { address_first, address_last, port })
     }
 }
 
@@ -782,6 +1135,11 @@ pub enum Request<'a> {
     FilterGet(FilterGet),
     TimeSync(TimeSync),
     LossSet(LossSet),
+    Ping6(Ping6),
+    UdpBind6(UdpBind6),
+    TcpConnect6(TcpConnect6),
+    TcpListen6(TcpListen6),
+    Info6(Info6),
 }
 
 impl<'a> Request<'a> {
@@ -798,6 +1156,11 @@ impl<'a> Request<'a> {
             FilterGet::OP => FilterGet::decode(message).map(Request::FilterGet),
             TimeSync::OP => TimeSync::decode(message).map(Request::TimeSync),
             LossSet::OP => LossSet::decode(message).map(Request::LossSet),
+            Ping6::OP => Ping6::decode(message).map(Request::Ping6),
+            UdpBind6::OP => UdpBind6::decode(message).map(Request::UdpBind6),
+            TcpConnect6::OP => TcpConnect6::decode(message).map(Request::TcpConnect6),
+            TcpListen6::OP => TcpListen6::decode(message).map(Request::TcpListen6),
+            Info6::OP => Info6::decode(message).map(Request::Info6),
             _ => None,
         }
     }
@@ -859,6 +1222,31 @@ mod written_tests {
         assert_eq!(LossSet::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::LossSet(sent)));
         assert_eq!(LossSet::decode(&out[..n + 1]), None);
+        let sent = Ping6 { to_first: 0x1234_5678_9abc_def0, to_last: 0x1234_5678_9abc_def0, sequence: 0x1234, length: 0x1234, wait: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Ping6::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Ping6(sent)));
+        assert_eq!(Ping6::decode(&out[..n + 1]), None);
+        let sent = UdpBind6 { port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(UdpBind6::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::UdpBind6(sent)));
+        assert_eq!(UdpBind6::decode(&out[..n + 1]), None);
+        let sent = TcpConnect6 { to_first: 0x1234_5678_9abc_def0, to_last: 0x1234_5678_9abc_def0, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TcpConnect6::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TcpConnect6(sent)));
+        assert_eq!(TcpConnect6::decode(&out[..n + 1]), None);
+        let sent = TcpListen6 { port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(TcpListen6::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::TcpListen6(sent)));
+        assert_eq!(TcpListen6::decode(&out[..n + 1]), None);
+        let sent = Info6;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Info6::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Info6(sent)));
+        assert_eq!(Info6::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));
@@ -871,6 +1259,24 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Described::decode(&out[..n]), Some(sent));
         assert_eq!(Described::decode(&out[..n + 1]), None);
+        let sent = Pong6 { status: 7, from_first: 0x1234_5678_9abc_def0, from_last: 0x1234_5678_9abc_def0, hop_limit: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Pong6::decode(&out[..n]), Some(sent));
+        assert_eq!(Pong6::decode(&out[..n + 1]), None);
+        let sent = Described6 { status: 7, router_first: 0x1234_5678_9abc_def0, router_last: 0x1234_5678_9abc_def0, dns_first: 0x1234_5678_9abc_def0, dns_last: 0x1234_5678_9abc_def0, addresses: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Described6::decode(&out[..n]), Some(sent));
+        let sent = Datagram6 { address_first: 0x1234_5678_9abc_def0, address_last: 0x1234_5678_9abc_def0, port: 0x1234, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Datagram6::decode(&out[..n]), Some(sent));
+        let sent = Undelivered6 { from_first: 0x1234_5678_9abc_def0, from_last: 0x1234_5678_9abc_def0, from_port: 0x1234, status: 7, to_first: 0x1234_5678_9abc_def0, to_last: 0x1234_5678_9abc_def0, to_port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Undelivered6::decode(&out[..n]), Some(sent));
+        assert_eq!(Undelivered6::decode(&out[..n + 1]), None);
+        let sent = Connection6 { address_first: 0x1234_5678_9abc_def0, address_last: 0x1234_5678_9abc_def0, port: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Connection6::decode(&out[..n]), Some(sent));
+        assert_eq!(Connection6::decode(&out[..n + 1]), None);
         let sent = Pong { status: 7, from: 0x1234_5678, ttl: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Pong::decode(&out[..n]), Some(sent));

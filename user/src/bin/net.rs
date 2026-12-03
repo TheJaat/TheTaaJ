@@ -51,10 +51,10 @@ extern crate alloc;
 
 use abi::net::{self as protocol, Info, Ping};
 use net::{dhcp, ntp};
-use net::stack::{Config, Hint, Offloads, Received, Rule, Sent, Stack, Wire, TCP_CONNECTIONS};
+use net::stack::{Config, Hint, Offloads, Received, Rule, Sent, Stack, State6, Wire, TCP_CONNECTIONS};
 use net::tcp::{Failure, State};
 use net::wire::ethernet;
-use net::Ipv4;
+use net::{Ip, Ipv4, Ipv6};
 use taaj::nic::{Frames, Nic};
 use taaj::services::Services;
 use taaj::{println, Error, Handle};
@@ -93,6 +93,9 @@ const FRAMES_AT_ONCE: usize = 16;
 struct Socket {
     port: u16,
     channel: Handle,
+    /// Its messages carry IPv6's addresses (K36: UDP_BIND6), and IPv4's
+    /// as ::ffff:a.b.c.d; else IPv4's alone.
+    six: bool,
 }
 
 /// A TCP port that is listened on.
@@ -102,6 +105,9 @@ struct Listener {
     channel: Handle,
     /// How many connections its program has said it will take.
     wanted: u32,
+    /// Connections from either kind of machine, handed over with IPv6's
+    /// addresses (K36: TCP_LISTEN6); else from IPv4's alone.
+    six: bool,
 }
 
 /// A TCP connection's other half: the channel to its program. (Which
@@ -184,10 +190,10 @@ impl Bindings {
 #[derive(Clone, Copy)]
 struct Waiting {
     reply: Handle,
-    to: Ipv4,
+    to: Ip,
     /// The machine on this wire it was handed to: if nobody has *that*
     /// address, the ping went nowhere.
-    hop: Option<Ipv4>,
+    hop: Option<Ip>,
     identifier: u16,
     sequence: u16,
     length: usize,
@@ -331,6 +337,11 @@ struct Service {
     loss: u8,
     /// Its dice.
     dice: u64,
+    /// The stack's IPv6 groups as the cards were last told them (K36):
+    /// `generation6` then. None: to be told.
+    groups_told: Option<u32>,
+    /// The IPv6 addresses and router said in the log so far.
+    said6: alloc::vec::Vec<Ipv6>,
 }
 
 impl Service {
@@ -382,6 +393,60 @@ impl Service {
         counters[protocol::ICMP_ERRORS] = counted.icmp_errors;
         counters[protocol::FILTERED] = counted.filtered;
         Info { mac: config.mac, address: config.address.0, prefix: config.prefix, gateway: config.gateway.0, counters, dns: self.dns.0 }
+    }
+
+    /// IPv6's side of `info` (K36): the first card's router, the name
+    /// server a router named, and every card's addresses.
+    fn info6(&self) -> protocol::Info6 {
+        let mut info = protocol::Info6 { router: self.stack.router6(0).unwrap_or_default().0, dns: self.stack.dns6().unwrap_or_default().0, ..protocol::Info6::default() };
+        for on in 0..self.stack.interfaces().len() {
+            for address in self.stack.addresses6(on) {
+                if info.count == protocol::INFO6_ADDRESSES_MAX {
+                    return info;
+                }
+                let state = match address.state {
+                    State6::Tentative { .. } => protocol::ADDRESS_TENTATIVE,
+                    State6::Preferred => protocol::ADDRESS_PREFERRED,
+                    State6::Duplicate => protocol::ADDRESS_DUPLICATE,
+                };
+                info.addresses[info.count] = (address.address.0, address.prefix, state);
+                info.count += 1;
+            }
+        }
+        info
+    }
+
+    /// The cards told the IPv6 groups the stack wants frames for, when
+    /// they have changed (K36); and each address said in the log once
+    /// it is this machine's, or someone else's.
+    fn sync6(&mut self, card: &mut [Nic]) {
+        let generation = self.stack.generation6();
+        if self.groups_told != Some(generation) {
+            self.groups_told = Some(generation);
+            for (on, nic) in card.iter_mut().enumerate() {
+                if nic.groups(&self.stack.groups6(on)).is_err() {
+                    println!("[net] the card's driver takes no groups: IPv6 cannot find its neighbours");
+                }
+            }
+        }
+        for on in 0..self.stack.interfaces().len() {
+            for address in self.stack.addresses6(on) {
+                if self.said6.contains(&address.address) {
+                    continue;
+                }
+                match address.state {
+                    State6::Preferred if address.address.is_link_local() => println!("[net] IPv6: {} on the wire", address.address),
+                    State6::Preferred => println!("[net] IPv6: this machine is {}/{}, from a router's prefix", address.address, address.prefix),
+                    State6::Duplicate => println!("[net] IPv6: {} is someone else's on the wire: not used", address.address),
+                    State6::Tentative { .. } => continue,
+                }
+                self.said6.push(address.address);
+            }
+        }
+        if let Some(router) = self.stack.router6(0).filter(|router| !self.said6.contains(router)) {
+            println!("[net] IPv6: the router is {router}{}", self.stack.dns6().map_or(alloc::string::String::new(), |dns| alloc::format!("; the name server is {dns}")));
+            self.said6.push(router);
+        }
     }
 
     fn close_socket(&mut self, n: usize) {
@@ -465,7 +530,7 @@ impl Service {
             // The time server's answer (K156): the clock set, and whoever
             // asked told.
             Received::Udp { from, from_port, to_port: NTP_FROM, payload, .. }
-                if self.time.is_some_and(|query| query.server == from && query.port == from_port) =>
+                if self.time.is_some_and(|query| Ip::V4(query.server) == from && query.port == from_port) =>
             {
                 let Some(query) = self.time else { return };
                 let Some(said) = ntp::answer(payload, query.sent) else { return };
@@ -485,13 +550,21 @@ impl Service {
                 }
             }
             Received::Udp { from, from_port, to_port, payload, packet } => {
-                let Some(n) = self.sockets.iter().position(|socket| socket.is_some_and(|socket| socket.port == to_port)) else {
+                // (An IPv4 socket has no way to say an IPv6 address: to
+                // it, that datagram is for a port nobody has.)
+                let takes = |socket: &Socket| socket.port == to_port && (socket.six || matches!(from, Ip::V4(_)));
+                let Some(n) = self.sockets.iter().position(|socket| socket.as_ref().is_some_and(takes)) else {
                     self.no_such_port += 1;
                     self.stack.refuse_udp(packet, now * MS_PER_TICK, &mut wire);
                     return;
                 };
                 let mut message = [0u8; abi::MESSAGE_MAX as usize];
-                let Some(length) = protocol::datagram_encode(&mut message, from.0, from_port, payload) else {
+                let encoded = match (self.sockets[n].is_some_and(|socket| socket.six), from) {
+                    (true, from) => protocol::datagram6_encode(&mut message, from.to_ipv6().0, from_port, payload),
+                    (false, Ip::V4(from)) => protocol::datagram_encode(&mut message, from.0, from_port, payload),
+                    (false, Ip::V6(_)) => None,
+                };
+                let Some(length) = encoded else {
                     self.not_taken += 1; // more than a message carries
                     return;
                 };
@@ -517,7 +590,16 @@ impl Service {
                 };
                 if let Some(slot) = self.pings.iter_mut().find(|slot| slot.as_ref().is_some_and(matches)) {
                     if let Some(ping) = slot.take() {
-                        answer(ping.reply, &[protocol::OK, from.0[0], from.0[1], from.0[2], from.0[3], ttl]);
+                        match from {
+                            Ip::V4(from) => answer(ping.reply, &[protocol::OK, from.0[0], from.0[1], from.0[2], from.0[3], ttl]),
+                            Ip::V6(from) => {
+                                let mut message = [0u8; 1 + protocol::PING6_REPLY_SIZE];
+                                message[0] = protocol::OK;
+                                message[1..17].copy_from_slice(&from.0);
+                                message[17] = ttl;
+                                answer(ping.reply, &message);
+                            }
+                        }
                     }
                 }
             }
@@ -527,7 +609,11 @@ impl Service {
             Received::UdpError { from_port, to, to_port, refused } => {
                 if let Some(socket) = self.sockets.iter().flatten().find(|socket| socket.port == from_port) {
                     let status = if refused { protocol::REFUSED } else { protocol::UNREACHABLE };
-                    let _ = taaj::send(socket.channel, &protocol::datagram_error_encode(status, to.0, to_port), &[]);
+                    let _ = match (socket.six, to) {
+                        (true, to) => taaj::send(socket.channel, &protocol::datagram6_error_encode(status, to.to_ipv6().0, to_port), &[]),
+                        (false, Ip::V4(to)) => taaj::send(socket.channel, &protocol::datagram_error_encode(status, to.0, to_port), &[]),
+                        (false, Ip::V6(_)) => Ok(()),
+                    };
                 }
             }
             Received::Handled | Received::Piece | Received::Dropped(_) => {}
@@ -549,7 +635,7 @@ impl Service {
             let Some(ping) = *slot else { continue };
             // Nobody has the address it was to be handed to: given up
             // on, or - when the wait is over first - not heard of yet.
-            let nobody = |hop: Ipv4| self.stack.neighbour(hop, now * MS_PER_TICK).is_none();
+            let nobody = |hop: Ip| self.stack.neighbour(hop, now * MS_PER_TICK).is_none();
             let status = if ping.hop.is_some() && gone[..count].contains(&ping.hop) {
                 protocol::UNREACHABLE
             } else if now >= ping.deadline {
@@ -654,30 +740,22 @@ impl Service {
         }
     }
 
-    fn ping(&mut self, ping: Ping, reply: Handle, card: &mut [Nic], now: u64) {
+    /// A ping to `to` (PING, or PING6 for an IPv6 address: K36).
+    fn ping(&mut self, to: Ip, sequence: u16, length: u16, wait: u32, reply: Handle, card: &mut [Nic], now: u64) {
         let Some(slot) = self.pings.iter().position(|slot| slot.is_none()) else {
             return answer(reply, &[protocol::NO_ROOM]);
         };
         self.identifier = self.identifier.wrapping_add(1);
         let identifier = self.identifier;
-        let to = Ipv4(ping.to);
         let mut data = [0u8; protocol::PING_DATA_MAX as usize];
-        let length = usize::from(ping.length);
+        let length = usize::from(length);
         for (n, byte) in data[..length].iter_mut().enumerate() {
             *byte = ping_data(identifier, n);
         }
         let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
-        match self.stack.send_echo(to, identifier, ping.sequence, &data[..length], now * MS_PER_TICK, &mut wire) {
+        match self.stack.send_echo(to, identifier, sequence, &data[..length], now * MS_PER_TICK, &mut wire) {
             Sent::Sent | Sent::Waiting => {
-                self.pings[slot] = Some(Waiting {
-                    reply,
-                    to,
-                    hop: self.stack.next_hop(to),
-                    identifier,
-                    sequence: ping.sequence,
-                    length,
-                    deadline: now + u64::from(ping.wait),
-                });
+                self.pings[slot] = Some(Waiting { reply, to, hop: self.stack.next_hop(to), identifier, sequence, length, deadline: now + u64::from(wait) });
             }
             Sent::NoRoom => answer(reply, &[protocol::NO_ROOM]),
             Sent::TooBig => answer(reply, &[protocol::TOO_BIG]),
@@ -698,7 +776,7 @@ impl Service {
         }
     }
 
-    fn connect(&mut self, to: Ipv4, to_port: u16, reply: Handle, channel: Handle, card: &mut [Nic], now: u64) {
+    fn connect(&mut self, to: Ip, to_port: u16, reply: Handle, channel: Handle, card: &mut [Nic], now: u64) {
         let port = self.free_tcp_port();
         let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         match self.stack.tcp_connect(port, to, to_port, now * MS_PER_TICK, &mut wire) {
@@ -712,7 +790,7 @@ impl Service {
         }
     }
 
-    fn listen(&mut self, asked: u16, reply: Handle, channel: Handle, admin: bool) {
+    fn listen(&mut self, asked: u16, reply: Handle, channel: Handle, admin: bool, six: bool) {
         let refuse = |status: u8| {
             let _ = taaj::close(channel);
             answer(reply, &[status]);
@@ -730,7 +808,7 @@ impl Service {
         if !self.stack.tcp_listen(port) {
             return refuse(protocol::NO_ROOM);
         }
-        self.listeners[slot] = Some(Listener { port, channel, wanted: 0 });
+        self.listeners[slot] = Some(Listener { port, channel, wanted: 0, six });
         let [low, high] = port.to_le_bytes();
         answer(reply, &[protocol::OK, low, high]);
     }
@@ -807,10 +885,26 @@ impl Service {
         for listener in self.listeners.iter_mut().flatten() {
             while listener.wanted > 0 {
                 let Some((n, from, from_port)) = self.stack.tcp_accept(listener.port) else { break };
+                // From an IPv6 machine, to a program listening for
+                // IPv4's alone: nobody here for it.
+                let message = match (listener.six, from) {
+                    (true, from) => {
+                        let mut message = [0u8; protocol::DATAGRAM6_HEADER];
+                        let _ = protocol::datagram6_encode(&mut message, from.to_ipv6().0, from_port, &[]);
+                        message.to_vec()
+                    }
+                    (false, Ip::V4(from)) => {
+                        let mut message = [0u8; protocol::DATAGRAM_HEADER];
+                        let _ = protocol::datagram_encode(&mut message, from.0, from_port, &[]);
+                        message.to_vec()
+                    }
+                    (false, Ip::V6(_)) => {
+                        self.stack.tcp_abort(n, ms, &mut wire);
+                        continue;
+                    }
+                };
                 listener.wanted -= 1;
-                let mut message = [0u8; protocol::DATAGRAM_HEADER];
                 let handed = taaj::channel_create().and_then(|(ours, theirs)| {
-                    let _ = protocol::datagram_encode(&mut message, from.0, from_port, &[]);
                     taaj::send(listener.channel, &message, &[theirs]).map(|()| ours).inspect_err(|_| {
                         let _ = taaj::close(ours);
                         let _ = taaj::close(theirs);
@@ -924,7 +1018,7 @@ impl Service {
         wanted.extend(sockets.chain(listeners).chain(streams).map(|(handle, what)| (what.key(), handle)));
     }
 
-    fn bind(&mut self, asked: u16, reply: Handle, channel: Handle, admin: bool) {
+    fn bind(&mut self, asked: u16, reply: Handle, channel: Handle, admin: bool, six: bool) {
         let taken = |sockets: &[Option<Socket>; SOCKETS], port: u16| sockets.iter().flatten().any(|socket| socket.port == port);
         let refuse = |status: u8| {
             let _ = taaj::close(channel);
@@ -951,7 +1045,7 @@ impl Service {
             self.next_port = port.checked_add(1).unwrap_or(FIRST_FREE_PORT);
             port
         };
-        self.sockets[slot] = Some(Socket { port, channel });
+        self.sockets[slot] = Some(Socket { port, channel, six });
         let [low, high] = port.to_le_bytes();
         answer(reply, &[protocol::OK, low, high]);
     }
@@ -1004,9 +1098,19 @@ impl Service {
                 answer(reply, &message);
             }
             ([protocol::PING, ..], &[reply]) => match Ping::from_bytes(request) {
-                Some(ping) => self.ping(ping, reply, card, now),
+                Some(ping) => self.ping(Ip::V4(Ipv4(ping.to)), ping.sequence, ping.length, ping.wait, reply, card, now),
                 None => answer(reply, &[protocol::BAD_REQUEST]),
             },
+            ([protocol::PING6, ..], &[reply]) => match protocol::Ping6::from_bytes(request) {
+                Some(ping) => self.ping(Ip::from_ipv6(Ipv6(ping.to)), ping.sequence, ping.length, ping.wait, reply, card, now),
+                None => answer(reply, &[protocol::BAD_REQUEST]),
+            },
+            ([protocol::INFO6], &[reply]) => {
+                let mut message = [0u8; 1 + 32 + protocol::INFO6_ADDRESSES_MAX * protocol::INFO6_ADDRESS];
+                message[0] = protocol::OK;
+                let length = self.info6().write(&mut message[1..]);
+                answer(reply, &message[..1 + length]);
+            }
             (&[protocol::TIME_SYNC, a, b, c, d, low, high], &[reply]) => {
                 if admin {
                     self.time_sync(Ipv4([a, b, c, d]), u16::from_le_bytes([low, high]), Some(reply), card, now);
@@ -1014,15 +1118,22 @@ impl Service {
                     answer(reply, &[protocol::NOT_ALLOWED]);
                 }
             }
-            (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin),
-            (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, admin),
-            ([protocol::TCP_CONNECT, ..], &[reply, channel]) => match protocol::connect_decode(request) {
-                Some((to, port)) => self.connect(Ipv4(to), port, reply, channel, card, now),
-                None => {
-                    let _ = taaj::close(channel);
-                    answer(reply, &[protocol::BAD_REQUEST]);
+            (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin, false),
+            (&[protocol::UDP_BIND6, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin, true),
+            (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, admin, false),
+            (&[protocol::TCP_LISTEN6, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, admin, true),
+            ([protocol::TCP_CONNECT | protocol::TCP_CONNECT6, ..], &[reply, channel]) => {
+                let to = protocol::connect_decode(request)
+                    .map(|(to, port)| (Ip::V4(Ipv4(to)), port))
+                    .or_else(|| protocol::connect6_decode(request).map(|(to, port)| (Ip::from_ipv6(Ipv6(to)), port)));
+                match to {
+                    Some((to, port)) => self.connect(to, port, reply, channel, card, now),
+                    None => {
+                        let _ = taaj::close(channel);
+                        answer(reply, &[protocol::BAD_REQUEST]);
+                    }
                 }
-            },
+            }
             // Not a request: answered if there is somewhere to answer,
             // and whatever else came with it is not kept.
             (_, handles) => {
@@ -1048,11 +1159,16 @@ impl Service {
                 for &handle in &handles[..count] {
                     let _ = taaj::close(handle);
                 }
-                if let Some((to, port, data)) = protocol::datagram_decode(&message[..length]) {
+                let decoded = if socket.six {
+                    protocol::datagram6_decode(&message[..length]).map(|(to, port, data)| (Ip::from_ipv6(Ipv6(to)), port, data))
+                } else {
+                    protocol::datagram_decode(&message[..length]).map(|(to, port, data)| (Ip::V4(Ipv4(to)), port, data))
+                };
+                if let Some((to, port, data)) = decoded {
                     let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
                     // What became of it is counted by the stack; the
                     // program is not told, as on any network.
-                    self.stack.send_udp(socket.port, Ipv4(to), port, data, now * MS_PER_TICK, &mut wire);
+                    self.stack.send_udp(socket.port, to, port, data, now * MS_PER_TICK, &mut wire);
                 }
             }
             Err(_) => self.close_socket(n),
@@ -1126,6 +1242,8 @@ fn main() -> i64 {
         loss: 0,
         dice: taaj::ticks() | 1,
         link_look: taaj::ticks() + LINK_LOOK,
+        groups_told: None,
+        said6: alloc::vec::Vec::new(),
     };
 
     // Where the connections' numbering starts is a secret (K29): a key
@@ -1213,6 +1331,12 @@ fn main() -> i64 {
         }
     }
 
+    // IPv6 (K36), on every card: each checks its link-local address and
+    // asks for routers from here on (the stack's clock does it).
+    for on in 0..card.len() {
+        service.stack.enable_ipv6(on, taaj::ticks() * MS_PER_TICK);
+    }
+
     let mut frame = [0u8; abi::nic::FRAME_MAX];
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Ok(port) = taaj::port_create() else {
@@ -1225,6 +1349,7 @@ fn main() -> i64 {
         let now = taaj::ticks();
         service.link(&mut card, &mut frames, now);
         service.tick(&mut card, now);
+        service.sync6(&mut card);
         service.time_tick(&mut card, now);
         service.pump(&mut card, now);
         // What this machine sent itself (K33): received as from the card,
@@ -1303,6 +1428,8 @@ fn main() -> i64 {
                         Err(_) => {
                             frames[on] = listen(&mut card[on]);
                             println!("[net] the card's driver was replaced: listening to the new one");
+                            // (Which knows none of the groups.)
+                            service.groups_told = None;
                             break;
                         }
                     }

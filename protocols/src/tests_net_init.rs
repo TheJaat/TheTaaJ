@@ -158,6 +158,69 @@ fn the_net_channels_messages_are_the_services_own() {
     assert_eq!(written(|out| net::StreamFailed { what: hand::STREAM_FAILED, status: hand::RESET }.encode(out)), [hand::STREAM_FAILED, hand::RESET]);
 }
 
+/// An IPv6 address as the description has it: two u64s.
+fn halves(bytes: [u8; 16]) -> (u64, u64) {
+    (u64::from_le_bytes(bytes[..8].try_into().unwrap()), u64::from_le_bytes(bytes[8..].try_into().unwrap()))
+}
+
+#[test]
+fn the_ipv6_requests_and_messages_are_abi_nets_own() {
+    use abi::net as hand;
+    assert_eq!(
+        (net::OP_PING6, net::OP_UDP_BIND6, net::OP_TCP_CONNECT6, net::OP_TCP_LISTEN6, net::OP_INFO6),
+        (hand::PING6, hand::UDP_BIND6, hand::TCP_CONNECT6, hand::TCP_LISTEN6, hand::INFO6)
+    );
+    let far = [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let (first, last) = halves(far);
+    // Ping6.
+    let ping = hand::Ping6 { to: far, sequence: 9, length: 56, wait: 100 };
+    let ours = net::Ping6 { to_first: first, to_last: last, sequence: 9, length: 56, wait: 100 };
+    assert_eq!(written(|out| ours.encode(out)), ping.to_bytes());
+    assert_eq!(hand::Ping6::from_bytes(&ping.to_bytes()), Some(ping));
+    let pong = written(|out| net::Pong6 { status: hand::OK, from_first: first, from_last: last, hop_limit: 64 }.encode(out));
+    assert_eq!(pong.len(), 1 + hand::PING6_REPLY_SIZE);
+    assert_eq!((&pong[1..17], pong[17]), (&far[..], 64));
+    // Connect, listen, bind.
+    let ours = net::TcpConnect6 { to_first: first, to_last: last, port: 80 };
+    assert_eq!(written(|out| ours.encode(out)), hand::connect6_encode(far, 80));
+    assert_eq!(hand::connect6_decode(&hand::connect6_encode(far, 80)), Some((far, 80)));
+    assert_eq!(hand::connect6_decode(&hand::connect6_encode(far, 0)), None);
+    let [low, high] = 8080u16.to_le_bytes();
+    assert_eq!(written(|out| net::TcpListen6 { port: 8080 }.encode(out)), [hand::TCP_LISTEN6, low, high]);
+    assert_eq!(written(|out| net::UdpBind6 { port: 8080 }.encode(out)), [hand::UDP_BIND6, low, high]);
+    // A datagram, an error, a connection handed over.
+    let mut message = [0u8; 64];
+    let n = hand::datagram6_encode(&mut message, far, 5000, b"hello").unwrap();
+    let ours = net::Datagram6 { address_first: first, address_last: last, port: 5000, data: b"hello" };
+    assert_eq!(written(|out| ours.encode(out)), &message[..n]);
+    assert_eq!(hand::datagram6_decode(&message[..n]), Some((far, 5000, &b"hello"[..])));
+    let error = hand::datagram6_error_encode(hand::REFUSED, far, 53);
+    let (ones, _) = halves([0xFF; 16]);
+    let ours = net::Undelivered6 { from_first: ones, from_last: ones, from_port: 0, status: hand::REFUSED, to_first: first, to_last: last, to_port: 53 };
+    assert_eq!(written(|out| ours.encode(out)), error);
+    assert_eq!(hand::datagram6_error_decode(&error), Some((hand::REFUSED, far, 53)));
+    assert_eq!(hand::datagram6_decode(&error).map(|(_, port, _)| port), Some(0), "an error is never a datagram from a port");
+    let mut header = [0u8; hand::DATAGRAM6_HEADER];
+    hand::datagram6_encode(&mut header, far, 40000, &[]).unwrap();
+    assert_eq!(written(|out| net::Connection6 { address_first: first, address_last: last, port: 40000 }.encode(out)), header);
+    // An IPv4 machine through an IPv6 socket.
+    assert_eq!(hand::ipv4_mapped([10, 0, 2, 2]), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 10, 0, 2, 2]);
+    // Info6.
+    let mut info = hand::Info6 { router: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], dns: far, ..hand::Info6::default() };
+    info.addresses[0] = ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xFF, 0xFE, 0x12, 0x34, 0x56], 64, hand::ADDRESS_PREFERRED);
+    info.addresses[1] = ([0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xFF, 0xFE, 0x12, 0x34, 0x56], 64, hand::ADDRESS_TENTATIVE);
+    info.count = 2;
+    let mut bytes = [0u8; 256];
+    let length = info.write(&mut bytes);
+    assert_eq!(hand::Info6::read(&bytes[..length]), Some(info));
+    let (router_first, router_last) = halves(info.router);
+    let ours = net::Described6 { status: hand::OK, router_first, router_last, dns_first: first, dns_last: last, addresses: &bytes[32..length] };
+    let mut expected = Vec::from([hand::OK]);
+    expected.extend_from_slice(&bytes[..length]);
+    assert_eq!(written(|out| ours.encode(out)), expected);
+    assert_eq!(hand::Info6::read(&bytes[..length - 1]), None);
+}
+
 #[test]
 fn a_run_is_abi_inits_own() {
     use abi::init as hand;

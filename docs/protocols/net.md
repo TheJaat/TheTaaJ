@@ -119,6 +119,66 @@ net.admin's, for tests (K35): from now on, `percent` frames in a hundred dropped
 
 Handles, in order: answer.
 
+## Ping6 (request 10)
+
+IPv6 (K36): an address is sixteen bytes in order, written here as two u64s (u64::from_le_bytes of the first eight and of the last eight). A socket, connection or listener asked for by these speaks IPv6's addresses, and IPv4's as ::ffff:a.b.c.d. As Ping, to an IPv6 address: answered Pong6, or Status.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 10 |
+| 1 | to_first | u64 |
+| 9 | to_last | u64 |
+| 17 | sequence | u16 |
+| 19 | length | u16 |
+| 21 | wait | u32 |
+
+Handles, in order: answer.
+
+## UdpBind6 (request 11)
+
+As UdpBind; the socket's messages are Datagram6 and Undelivered6.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 11 |
+| 1 | port | u16 |
+
+Handles, in order: answer, socket.
+
+## TcpConnect6 (request 12)
+
+As TcpConnect, to an address of either kind.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 12 |
+| 1 | to_first | u64 |
+| 9 | to_last | u64 |
+| 17 | port | u16 |
+
+Handles, in order: answer, connection.
+
+## TcpListen6 (request 13)
+
+As TcpListen; connections, from machines of either kind, arrive as Connection6.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 13 |
+| 1 | port | u16 |
+
+Handles, in order: answer, listener.
+
+## Info6 (request 14)
+
+IPv6's side of Info: answered Described6.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 14 |
+
+Handles, in order: answer.
+
 ## Status (a reply)
 
 What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
@@ -167,6 +227,67 @@ What Info is answered: OK, then abi::net::Info's bytes. The card's address is si
 | 144 | icmp_errors | u64 |
 | 152 | filtered | u64 |
 | 160 | dns | u32 |
+
+## Pong6 (a reply)
+
+What Ping6 is answered: OK, who answered and the hop limit its packet came with.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | from_first | u64 |
+| 9 | from_last | u64 |
+| 17 | hop_limit | u8 |
+
+## Described6 (a reply)
+
+What Info6 is answered: OK, the router and the name server a router named (all zeros: none), then the addresses, abi::net::INFO6_ADDRESS (18) bytes each - the address (16), its prefix's length, its state (abi::net::ADDRESS_*).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | router_first | u64 |
+| 9 | router_last | u64 |
+| 17 | dns_first | u64 |
+| 25 | dns_last | u64 |
+| 33 | addresses | bytes |
+
+## Datagram6 (a reply)
+
+On an IPv6 socket's channel, both ways: one datagram, as Datagram.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | address_first | u64 |
+| 8 | address_last | u64 |
+| 16 | port | u16 |
+| 18 | data | bytes |
+
+## Undelivered6 (a reply)
+
+On an IPv6 socket's channel, as Undelivered: from ffff:...:ffff port 0.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | from_first | u64 |
+| 8 | from_last | u64 |
+| 16 | from_port | u16 |
+| 18 | status | u8 |
+| 19 | to_first | u64 |
+| 27 | to_last | u64 |
+| 35 | to_port | u16 |
+
+## Connection6 (a reply)
+
+On an IPv6 listener's channel, to the program: as Connection.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | address_first | u64 |
+| 8 | address_last | u64 |
+| 16 | port | u16 |
+
+Handles, in order: connection.
 
 ## Pong (a reply)
 
