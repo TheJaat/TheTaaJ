@@ -122,10 +122,10 @@ pub struct Walker<'d, D: BlockDevice> {
     /// Blocks whose owner is wanted (`owners`), and who it is.
     wanted: BTreeSet<u32>,
     owners: BTreeMap<u32, String>,
-    /// Hard links (J109): each number named, how many times and the
-    /// first name's path; each file in the inode table, its link count
-    /// and path; the number of the table's file being walked.
-    named: BTreeMap<u32, (u32, String)>,
+    /// Hard links (J109): each number named, and the paths of its names;
+    /// each file in the inode table, its link count and path; the
+    /// number of the table's file being walked.
+    named: BTreeMap<u32, Vec<String>>,
     table: BTreeMap<u32, (u16, String)>,
     in_table: Option<u32>,
 }
@@ -346,8 +346,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             TYPE_SYMLINK if self.eight() => self.file(entry, &path, at, visit),
             TYPE_LINKED if links => {
                 visit(Event::Linked { depth, entry });
-                let named = self.named.entry(entry.inode).or_insert((0, path));
-                named.0 = named.0.saturating_add(1);
+                self.named.entry(entry.inode).or_default().push(path);
             }
             kind => self.problem(at, &path, Some(entry.inode), format!("an entry of a kind this volume does not hold ({kind})"), Kind::Damaged, visit),
         }
@@ -359,16 +358,18 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     fn check_links(&mut self, visit: &mut dyn FnMut(Event)) {
         let named = core::mem::take(&mut self.named);
         let table = core::mem::take(&mut self.table);
-        for (number, (_, path)) in &named {
+        for (number, paths) in &named {
             if !table.contains_key(number) {
-                self.problem(0, path, None, format!("a name for file {number}, which the inode table has not"), Kind::Damaged, visit);
+                for path in paths {
+                    self.problem(0, path, None, format!("a name for file {number}, which the inode table has not"), Kind::Damaged, visit);
+                }
             }
         }
         for (number, (links, path)) in &table {
             match named.get(number) {
                 None => self.problem(0, path, None, format!("file {number} of the inode table has no name"), Kind::Damaged, visit),
-                Some(&(names, _)) if u32::from(*links) != names => {
-                    let names = u16::try_from(names).unwrap_or(u16::MAX);
+                Some(paths) if usize::from(*links) != paths.len() => {
+                    let names = u16::try_from(paths.len()).unwrap_or(u16::MAX);
                     self.problem(0, path, None, format!("file {number} has {names} names, and its inode says {links}"), Kind::Links { number: *number, names }, visit);
                 }
                 Some(_) => {}

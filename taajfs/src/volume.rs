@@ -6530,4 +6530,84 @@ mod tests {
         }
         assert!(cuts > 6, "only {cuts} cut points were tried");
     }
+
+    #[test]
+    fn several_files_each_have_a_number() {
+        let mut v = fresh();
+        for name in ["a", "b", "c"] {
+            v.put(name, name.as_bytes()).unwrap();
+        }
+        v.link("a", "a2").unwrap();
+        v.link("b", "b2").unwrap();
+        v.link("c", "c2").unwrap();
+        for (name, other) in [("a", "a2"), ("b", "b2"), ("c", "c2")] {
+            assert_eq!(contents(&mut v, other), name.as_bytes());
+        }
+        // The highest's number is not used again while it has a name.
+        v.delete("b").unwrap();
+        v.delete("b2").unwrap();
+        v.put("d", b"d").unwrap();
+        v.link("d", "d2").unwrap();
+        let root = v.root();
+        assert_eq!(v.find_in(root, "d2").unwrap().unwrap().inode, 4);
+        clean(remount(v));
+    }
+
+    /// A tree damaged as a bug could leave it, committed - for the check.
+    fn damaged(v: &mut Volume<MemDevice>, damage: impl FnOnce(&mut Volume<MemDevice>, Ptr) -> Ptr) {
+        let root = v.root();
+        let root = damage(v, root);
+        v.commit(root).unwrap();
+    }
+
+    #[test]
+    fn names_and_numbers_that_do_not_agree_are_found_and_repaired() {
+        // A name for a number the table has not, and a table file no
+        // name has: each removed by repair, the rest kept.
+        let mut v = fresh();
+        v.put("lost", b"x").unwrap();
+        v.link("lost", "lost2").unwrap();
+        v.put("kept", b"kept").unwrap();
+        v.link("kept", "kept2").unwrap();
+        damaged(&mut v, |v, root| v.rewrite_path_from(root, &[TABLE_NAME], &table_name(1), None).unwrap());
+        assert!(matches!(v.lookup("lost"), Err(Error::Corrupt(_))), "a name that leads nowhere is damage");
+        damaged(&mut v, |v, root| {
+            let root = v.rewrite_path_from(root, &[], "kept", None).unwrap();
+            v.rewrite_path_from(root, &[], "kept2", None).unwrap()
+        });
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        let mut found: Vec<(String, String)> = report.problems.iter().map(|p| (p.path.clone(), p.what.clone())).collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("lost".to_string(), "a name for file 1, which the inode table has not".to_string()),
+                ("lost2".to_string(), "a name for file 1, which the inode table has not".to_string()),
+                (format!("{TABLE_NAME}/2"), "file 2 of the inode table has no name".to_string()),
+            ]
+        );
+        let (device, _, report) = crate::check::repair(device).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        let mut v = Volume::mount(device).unwrap();
+        assert!(v.list().unwrap().is_empty());
+
+        // Something in the table that is no numbered file.
+        let mut v = fresh();
+        v.put("a", b"a").unwrap();
+        v.link("a", "b").unwrap();
+        // (A file of its own, its entry moved into the table under a name
+        // that is no number: no block shared with anything else.)
+        v.put("z", b"z").unwrap();
+        damaged(&mut v, |v, root| {
+            let z = v.find_in(root, "z").unwrap().unwrap();
+            let root = v.rewrite_path_from(root, &[], "z", None).unwrap();
+            v.rewrite_path_from(root, &[TABLE_NAME], "zz", Some(DirEntry { name: DirEntry::new("zz", 0, 0, 0).name, ..z })).unwrap()
+        });
+        assert!(matches!(v.link("a", "c"), Ok(())), "a name of a numbered file still links");
+        assert!(matches!(v.put("other", b"o").and_then(|()| v.link("other", "o2")), Err(Error::Corrupt(_))), "no number from a table that holds a name");
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.problems.iter().any(|p| p.what == "the inode table holds what is not a numbered file"), "{:?}", report.problems);
+    }
 }
