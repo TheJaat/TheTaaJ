@@ -71,8 +71,10 @@ fn main() -> i64 {
     // The boots in the file, told apart.
     out.push(Line { time: taaj::realtime_ns(), source: "logd".into(), level: Level::Info, text: "--- the system started ---".into() });
     let mut kept_error = false;
-    // Crash reports waiting to be written, each to its own file.
+    // Crash reports waiting to be written, each to its own file; and one
+    // that may still have pieces to come (syslog::ReportPieces).
     let mut reports: Vec<(String, String)> = Vec::new();
+    let mut pieces = syslog::ReportPieces::new();
     // When something last came, and when the oldest line not written did.
     let (mut last_new, mut waiting_since) = (0u64, None::<u64>);
     // The boot's backlog - all before logd, the self-tests' too - is
@@ -85,15 +87,27 @@ fn main() -> i64 {
                 last_new = taaj::monotonic_ns();
                 waiting_since.get_or_insert(last_new);
             }
+            // Any other record ends a report - not an empty ring: the
+            // kernel may be between two of its pieces.
+            let other = match &next {
+                Next::Record(record) => record.kind != kind::REPORT,
+                Next::Lost(_) => true,
+                Next::Empty => false,
+            };
+            if other {
+                if let Some(done) = pieces.finish() {
+                    keep_report(&mut lines, &mut out, &mut reports, done);
+                }
+            }
             match next {
                 Next::Record(record) => match record.kind {
                     kind::STARTED => lines.started(record.pid, core::str::from_utf8(record.name).unwrap_or("?")),
                     kind::KERNEL => lines.piece(Source::Kernel, record.time, record.text, &mut out),
                     kind::CRASH => lines.piece(Source::Crash, record.time, record.text, &mut out),
                     kind::REPORT => {
-                        let report = lines.report(record.pid, record.time, record.text, &mut out);
-                        let name = syslog::report_name(record.time, &out.last().map_or(String::new(), |l| l.source.clone()), record.pid);
-                        reports.push((alloc::format!("{REPORTS}/{name}"), report));
+                        if let Some(done) = pieces.piece(record.pid, record.time, record.text) {
+                            keep_report(&mut lines, &mut out, &mut reports, done);
+                        }
                     }
                     _ => lines.piece(Source::Program(record.pid), record.time, record.text, &mut out),
                 },
@@ -113,6 +127,12 @@ fn main() -> i64 {
         if !(quiet || overdue || first) {
             taaj::sleep(PERIOD);
             continue;
+        }
+        // Quiet for a while: a report waiting has had all its pieces.
+        if quiet || overdue {
+            if let Some(done) = pieces.finish() {
+                keep_report(&mut lines, &mut out, &mut reports, done);
+            }
         }
         first = false;
         waiting_since = None;
@@ -151,6 +171,13 @@ fn main() -> i64 {
         }
         taaj::sleep(PERIOD);
     }
+}
+
+/// A crash report whole: its lines into the log, and its file to write.
+fn keep_report(lines: &mut Lines, out: &mut Vec<Line>, reports: &mut Vec<(String, String)>, (pid, time, text): (u32, u64, Vec<u8>)) {
+    let report = lines.report(pid, time, &text, out);
+    let name = syslog::report_name(time, &out.last().map_or(String::new(), |l| l.source.clone()), pid);
+    reports.push((alloc::format!("{REPORTS}/{name}"), report));
 }
 
 /// Appends `text` to the file, turning it over first if it is full;

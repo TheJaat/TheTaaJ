@@ -170,3 +170,17 @@ fn a_report_is_named_by_when_what_and_which() {
     assert_eq!(report_name(1_795_869_296_789_000_000, "oops", 41), "2026-11-28-123456-oops-41");
     assert_eq!(report_name(0, "pid 7", 7), "early-boot-pid-7-7");
 }
+
+#[test]
+fn a_report_in_pieces_is_one_report() {
+    let mut pieces = ReportPieces::new();
+    assert!(!pieces.is_pending());
+    assert_eq!(pieces.piece(9, 100, b"broke a rule\nst"), None);
+    assert_eq!(pieces.piece(9, 100, b"ack at 0x10\n"), None);
+    assert!(pieces.is_pending());
+    // Another report - another pid, or the same pid later - ends it.
+    assert_eq!(pieces.piece(10, 100, b"other"), Some((9, 100, b"broke a rule\nstack at 0x10\n".to_vec())));
+    assert_eq!(pieces.piece(10, 101, b"later"), Some((10, 100, b"other".to_vec())));
+    assert_eq!(pieces.finish(), Some((10, 101, b"later".to_vec())));
+    assert_eq!(pieces.finish(), None);
+}

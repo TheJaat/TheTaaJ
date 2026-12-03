@@ -380,5 +380,45 @@ pub fn parse(line: &str) -> Option<(&str, &str, Level, &str)> {
     Some((date.trim_end(), source, level, text))
 }
 
+/// A crash report put back together (K138). The kernel's ring holds
+/// at most abi::log::TEXT_MAX bytes of text a record, and writes a longer
+/// report as several REPORT records, one after another, each with the
+/// report's pid and time, nothing between them (the ring's lock is held
+/// for all of them). Taken one record at a time, a long report was two
+/// reports: a header in the middle of a line, and its file written over
+/// by its own second half.
+#[derive(Default)]
+pub struct ReportPieces {
+    pending: Option<(u32, u64, Vec<u8>)>,
+}
+
+impl ReportPieces {
+    pub fn new() -> ReportPieces {
+        ReportPieces::default()
+    }
+
+    /// A REPORT record's piece. Returns the report it ends, if it begins
+    /// another: (pid, time, text).
+    pub fn piece(&mut self, pid: u32, time: u64, text: &[u8]) -> Option<(u32, u64, Vec<u8>)> {
+        match self.pending.as_mut() {
+            Some((at_pid, at_time, pending)) if *at_pid == pid && *at_time == time => {
+                pending.extend_from_slice(text);
+                None
+            }
+            _ => self.pending.replace((pid, time, text.to_vec())),
+        }
+    }
+
+    /// Any other record came, or nothing more for a while: the report
+    /// waiting is whole.
+    pub fn finish(&mut self) -> Option<(u32, u64, Vec<u8>)> {
+        self.pending.take()
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests;

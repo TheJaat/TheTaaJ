@@ -28,12 +28,15 @@ All three tests' checks were the PC's, not the system's:
 - **profile**: the busy loop is one instruction on the PC and two on AArch64, so its half of the time was split between two places. The check now adds forever's places together.
 - **The new targets first did nothing at all**: `ifeq ($(HAVE_A64),yes)` is read with the Makefile, and they stood above the line that sets `HAVE_A64`. They "passed" by skipping. Moved below it, and seen to boot.
 
-- **Found: a crash report's line cut in two in the system log on AArch64** - its header between the halves of "stack at ...", every run, never on the PC. Written down for logging (docs/tier1-tests.md); not changed here.
+- **Found and fixed: a crash report longer than 1024 bytes was two reports** (K138's). On AArch64 the line "stack at ..." of every crash report was cut in two in the system log, a header between its halves; it never happened on the PC.
+  - **The cause:** the kernel's log ring holds at most 1024 bytes of text in a record (`abi::log::TEXT_MAX`), and writes a longer one as several records of the same kind. AArch64's report, with 31 registers, is longer. logd took each REPORT record for a whole report: a second header, and the second half written to the same file name as the first - so **every crash report file on AArch64 held only its second half**. On the PC, a report with a long stack would do the same.
+  - **The fix:** logd puts the pieces back together (`syslog::ReportPieces`). The kernel writes them one after another under the ring's lock, with one pid and one time, so any other record ends a report - but an empty ring does not, for the reader may be between two pieces; a quiet while does.
+  - `log-test` now checks the line whole, one header, and the file beginning with what the program did, on both CPUs.
 - **Found: a second virtio-mmio disk is not driven on AArch64.** With the system disk and a FAT disk both on virtio-mmio, blk drove one, the FAT one, and fs found no TaajFS. On PCIe each virtio disk is driven, and the test uses that. The limit is written down for the `devices` lane.
 
 ## How I checked it
 
-`aarch64-top-test`, `aarch64-trace-test`, `aarch64-profile-test`, `aarch64-lossy-test`, `aarch64-mnt-test` (fsck.fat found both volumes clean), `aarch64-log-test`, and `top64-test`, `trace64-test`, `profile64-test`, `mnt64-test`, `log64-test` with the same scripts: all passed. The whole of `make test64` on the first three: passed, but for `crash64-test` once - its `log -s crash` came before logd had written the record, a race of that test's own that this branch does not touch; passed twice alone. On AArch64: forever at 99.8% of a CPU; 2884 events on two CPUs, none lost; forever with 49.9% of the samples, over two places.
+`aarch64-top-test`, `aarch64-trace-test`, `aarch64-profile-test`, `aarch64-lossy-test`, `aarch64-mnt-test` (fsck.fat found both volumes clean), `aarch64-log-test`, and `top64-test`, `trace64-test`, `profile64-test`, `mnt64-test`, `log64-test` with the same scripts: all passed. After logd's change, `boot64-test`, `handles64-test` and `crash64-test` (they wait for logd's reports), and `syslog`'s host tests with one for the pieces. The whole of `make test64` on the first three: passed, but for `crash64-test` once - its `log -s crash` came before logd had written the record, a race of that test's own that this branch does not touch; passed twice alone. On AArch64: forever at 99.8% of a CPU; 2884 events on two CPUs, none lost; forever with 49.9% of the samples, over two places.
 
 ## Not done
 
