@@ -7095,3 +7095,18 @@ Start: `make run64`
 | `ls`, `cat`, `ping 10.0.2.2`, `httpd` | each works as before: each now gets what its manifest says |
 
 Automated: `make boot64-test`, `make power64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 299 · init started again: keeper, the first process
+
+[The entry](journal/299-services-4.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `service restart init` | `init is starting again`, then `[keeper] init ended (code 0) - starting it again` and `[init] adopted, still running: ...` in the log |
+| `service list`, `ls` | answered as before: the same services, the same files |
+
+Automated: `make boot64-test`, `make power64-test`, `make test64`.
