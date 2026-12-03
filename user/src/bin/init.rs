@@ -28,8 +28,9 @@
 //! an Intel one) and net (the network, for programs - both only if
 //! there is a card), shell, kbd (the PC's
 //! PS/2 keyboard and mouse), hid (virtio keyboards, mice and
-//! tablets, if there are any) and usb (an xHCI controller, and the USB
-//! keyboards and mice on it, if there is one).
+//! tablets, if there are any) and usb (an xHCI controller and its
+//! hubs, if there is one), with its class drivers usbhid (the USB
+//! keyboards and mice) and usbstorage (the sticks) - K78.
 //!
 //! The terminal is a window on the screen when the machine has a screen
 //! and a keyboard. A PC always does; an AArch64 machine does when QEMU
@@ -146,15 +147,19 @@ enum Device {
 /// init started again takes the same memory, which the device may still
 /// be writing, and does not ask the device for more.
 fn device_dma(keeper: &Keeper, key: &str, device: Handle, driver: &str) -> Option<(Handle, u64, u64)> {
+    // How much each driver's device gets is the device manager's table
+    // (the `devices` crate, K76), as which driver takes it is.
+    device_dma_pages(keeper, key, device, devices::dma_pages(driver)?)
+}
+
+/// As `device_dma`, of `pages` pages.
+fn device_dma_pages(keeper: &Keeper, key: &str, device: Handle, pages: u64) -> Option<(Handle, u64, u64)> {
     if let Some((data, handles)) = keeper.take(key) {
         if let ([memory], Some(physical), Some(size)) = (&handles[..], data.get(..8), data.get(8..16)) {
             let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]));
             return Some((*memory, word(physical), word(size)));
         }
     }
-    // How much each driver's device gets is the device manager's table
-    // (the `devices` crate, K76), as which driver takes it is.
-    let pages = devices::dma_pages(driver)?;
     let (memory, physical) = taaj::device::dma(device, pages).ok()?;
     let size = pages * taaj::page_size();
     let mut data = [0u8; 16];
@@ -544,6 +549,20 @@ fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Hand
     }
 }
 
+/// Starts the test device's driver (`edu`, K27/K80): its device, DMA
+/// memory and description, nothing to serve.
+fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle) {
+    let Ok((info_tx, info_rx)) = taaj::channel_create() else { return };
+    let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+    let grants = [(device, 0), (dma, READ | WRITE), (info_rx, RECEIVE)];
+    if start(launcher, "edu", &grants, 0).is_err() {
+        println!("[init] the test device's driver would not start");
+    }
+    for handle in [info_tx, info_rx] {
+        let _ = taaj::close(handle);
+    }
+}
+
 /// Starts a driver for a disk besides the system's (K12; several since
 /// K76): the same program as the system disk's kind would have, with its
 /// own device, DMA memory and request channel. Its description is sent
@@ -681,6 +700,8 @@ fn main() -> i64 {
     // A USB (xHCI) controller: its description, registers, DMA memory
     // and interrupt - the first one only.
     let mut usb_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // The USB sticks' buffer, and its physical address (K78).
+    let mut usb_buffer: Option<(Handle, u64)> = None;
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
@@ -690,6 +711,9 @@ fn main() -> i64 {
     let mut target_disks: [Option<(&str, PciDeviceInfo, [Handle; 3])>; devices::TARGETS] = [None; devices::TARGETS];
     // An HD Audio controller (K47): the first one.
     let mut audio_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // A device only tests have (K27, K80: QEMU's edu): its driver runs
+    // its checks and says how they went.
+    let mut test_device: Option<(PciDeviceInfo, [Handle; 3])> = None;
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
@@ -755,9 +779,18 @@ fn main() -> i64 {
                             (devices::Kind::Disk, n) => target_disks[n - 1] = Some((name, info, kept)),
                             (devices::Kind::Card, 0) => card = Some((Device::Pci(info), kept, 2)),
                             (devices::Kind::Card, _) => card2 = Some((Device::Pci(info), kept, 2)),
-                            (devices::Kind::Usb, _) => usb_controller = Some((info, kept, 2)),
+                            (devices::Kind::Usb, _) => {
+                                // The sticks' buffer (K78): kept, as the
+                                // controller's memory is, so a restarted
+                                // usb is given the same.
+                                let key = alloc::format!("{dma_key}.sticks");
+                                usb_buffer = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
+                                    .map(|(memory, physical, _)| (memory, physical));
+                                usb_controller = Some((info, kept, 2));
+                            }
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((info, kept, 2)),
+                            (devices::Kind::Test, _) => test_device = Some((info, kept)),
                             // Inputs arrive in memory (AArch64), not on PCI.
                             (devices::Kind::Input, _) => {}
                         }
@@ -898,6 +931,9 @@ fn main() -> i64 {
     // is the mixer's requests, and the driver's are the mixer's alone.
     let Ok((audio_in, audio_out)) = keeper.pair("audio.in") else { return 2 };
     // (Both started once: not again by an init started again, K147.)
+    if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
+        start_test_driver(launcher, &info, device, dma);
+    }
     match audio_device {
         Some(_) if recovering => {}
         Some((info, [device, dma, _], _)) => match taaj::channel_create() {
@@ -1014,7 +1050,7 @@ fn main() -> i64 {
     // on the disk; reads only for the shell, which may look.
     let Ok((disk_in, disk_out)) = keeper.pair("disk.in") else { return 2 };
     let Ok((disk_look_in, disk_look_out)) = keeper.pair("disk.look.in") else { return 2 };
-    // No other disk, and a USB controller: usb serves the disk's
+    // No other disk, and a USB controller: usbstorage serves the disk's
     // channels - from the first stick plugged in, if there is one.
     let usb_disk = disk.is_none() && usb_controller.is_some();
     if disk.is_none() && !usb_disk {
@@ -1055,6 +1091,13 @@ fn main() -> i64 {
     // watchdog's pings (it answers no requests).
     let Ok((usb_info_tx, usb_info_rx)) = keeper.pair("usb.info.tx") else { return 2 };
     let Ok((usb_ping_tx, usb_ping_rx)) = keeper.pair("usb.ping.tx") else { return 2 };
+    // Between usb, the bus driver, and its class drivers (K78): a
+    // channel each, both ends kept here, so that either side started
+    // again finds the same channel.
+    let Ok((usb_hid_link, usbhid_link)) = keeper.pair("usb.hid.link") else { return 2 };
+    let Ok((usb_storage_link, usbstorage_link)) = keeper.pair("usb.storage.link") else { return 2 };
+    let Ok((usbhid_ping_tx, usbhid_ping_rx)) = keeper.pair("usbhid.ping.tx") else { return 2 };
+    let Ok((usbstorage_ping_tx, usbstorage_ping_rx)) = keeper.pair("usbstorage.ping.tx") else { return 2 };
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     if card.is_none() {
         keeper.close_end("net.in", (net_in, net_out), 0);
@@ -1074,7 +1117,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 95] = [
+    let named: [(&str, Handle); 103] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1155,6 +1198,14 @@ fn main() -> i64 {
         ("usb.info.rx", usb_info_rx),
         ("usb.ping.rx", usb_ping_rx),
         ("usb.ping.tx", usb_ping_tx),
+        ("usb.hid.link", usb_hid_link),
+        ("usb.storage.link", usb_storage_link),
+        ("usbhid.link", usbhid_link),
+        ("usbhid.ping.rx", usbhid_ping_rx),
+        ("usbhid.ping.tx", usbhid_ping_tx),
+        ("usbstorage.link", usbstorage_link),
+        ("usbstorage.ping.rx", usbstorage_ping_rx),
+        ("usbstorage.ping.tx", usbstorage_ping_tx),
         // The terminal's text, for it (K44).
         ("term.text.rx", term_text_rx),
         ("tmp.in", tmp_in),
@@ -1190,7 +1241,7 @@ fn main() -> i64 {
     // the NVMe one. All speak abi::block, on the same channels; nobody
     // else knows.
     let disk_driver = match disk {
-        None if usb_disk => "usb",
+        None if usb_disk => "usbstorage",
         Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (nvme::CLASS, nvme::SUBCLASS) => "nvme",
         Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (ahci::CLASS, ahci::SUBCLASS) => "ahci",
         _ => "blk",
@@ -1494,16 +1545,25 @@ fn main() -> i64 {
                 return Err(error);
             }
         }
-        // And each new USB driver, what its controller is - and, when a
-        // stick is the disk, fresh copies of the disk's two request
-        // channels' receiving ends (which may write, which only read).
+        // And each new USB bus driver, what its controller is. (A stick
+        // that is the disk is usbstorage's, which is granted the disk's
+        // channels as any disk driver is.)
+        // With it, the sticks' buffer, for usb to hand to usbstorage:
+        // a copy of the memory, its physical address after the
+        // description.
         if let (Some((info, _, _)), "usb") = (usb_controller, service.name) {
-            let mut copies = [0u64; 2];
-            let count = if usb_disk { 2 } else { 0 };
-            for (n, &channel) in [disk_in, disk_look_in].iter().take(count).enumerate() {
-                copies[n] = taaj::duplicate(channel, RECEIVE | TRANSFER)?;
-            }
-            if let Err(error) = taaj::send(usb_info_tx, &info.to_bytes(), &copies[..count]) {
+            let mut message = [0u8; PciDeviceInfo::SIZE + 8];
+            message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
+            let mut copies = [0u64; 1];
+            let count = match usb_buffer {
+                Some((memory, physical)) => {
+                    message[PciDeviceInfo::SIZE..].copy_from_slice(&physical.to_le_bytes());
+                    copies[0] = taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER)?;
+                    1
+                }
+                None => 0,
+            };
+            if let Err(error) = taaj::send(usb_info_tx, &message, &copies[..count]) {
                 for &copy in &copies[..count] {
                     let _ = taaj::close(copy);
                 }
@@ -1545,7 +1605,10 @@ fn main() -> i64 {
         }
     }
     // One line, written at once: other services are already printing.
-    let mut line = Buffer::<128>::new();
+    // Room for every service there is: at 128 bytes, the two USB class
+    // drivers (K78) cut the line short on a machine with USB, before the
+    // last ones (power) - which tests look for.
+    let mut line = Buffer::<256>::new();
     let _ = write!(line, "[init] started:");
     for service in services.iter().filter(|s| !s.given_up) {
         let _ = write!(line, " {}", service.name);
