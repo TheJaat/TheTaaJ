@@ -34,8 +34,8 @@ use taajfs::format::TYPE_DIR;
 use taajfs::volume::{Error as FsError, Volume};
 use tfstool::device::FileDevice;
 
-/// Where an image keeps what each package put there.
-const RECORDS: &str = "var/packages";
+/// Where an image keeps what each package put there (pkg::RECORDS).
+const RECORDS: &str = pkg::RECORDS;
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -306,27 +306,37 @@ fn open_image(image: &str) -> Result<Volume<FileDevice>, String> {
 }
 
 fn records(volume: &mut Volume<FileDevice>) -> Result<BTreeMap<String, Record>, String> {
-    let mut found = BTreeMap::new();
+    let mut found: BTreeMap<String, Record> = BTreeMap::new();
     let listed = match volume.list_in(RECORDS) {
         Ok(listed) => listed,
         Err(FsError::NotFound) => return Ok(found),
         Err(error) => return Err(format!("{RECORDS}: {error}")),
     };
+    // Which record owns each path: one only, or the image's records are
+    // not to be trusted - and nothing is installed on them.
+    let mut owners: BTreeMap<String, String> = BTreeMap::new();
     for file in listed {
+        let wrong = |why: &str| format!("{RECORDS}/{}: {why} - this image's records cannot be trusted", file.name);
+        if file.kind == TYPE_DIR {
+            return Err(wrong("a directory"));
+        }
         let data = volume.read_all(&file).map_err(|error| format!("{RECORDS}/{}: {error}", file.name))?;
-        let text = String::from_utf8(data).map_err(|_| format!("{RECORDS}/{}: not text", file.name))?;
+        let text = String::from_utf8(data).map_err(|_| wrong("not text"))?;
         // The header's lines, up to the signer's; then the files, up to
         // the manifest - whose lines are not read as anything.
-        let not_a_record = || format!("{RECORDS}/{}: not a record", file.name);
-        let header_end = text.find("\nsigner ").ok_or_else(not_a_record)? + 1;
-        let header = Header::parse(&text[..header_end]).map_err(|error| format!("{RECORDS}/{}: {error}", file.name))?;
-        let paths = text[header_end..]
-            .lines()
-            .skip(1)
-            .take_while(|&line| line != "manifest")
-            .filter_map(|line| line.strip_prefix("file ").or_else(|| line.strip_prefix("link ")))
-            .map(String::from)
-            .collect();
+        let header_end = text.find("\nsigner ").ok_or_else(|| wrong("not a record"))? + 1;
+        let header = Header::parse(&text[..header_end]).map_err(|error| wrong(&error.to_string()))?;
+        if header.name != file.name {
+            return Err(wrong(&format!("the record of {}, under another name", header.name)));
+        }
+        let mut paths = Vec::new();
+        for line in text[header_end..].lines().skip(1).take_while(|&line| line != "manifest") {
+            let Some(path) = line.strip_prefix("file ").or_else(|| line.strip_prefix("link ")) else { continue };
+            if let Some(other) = owners.insert(path.to_string(), header.name.clone()) {
+                return Err(wrong(&format!("{path} is said to be both {other}'s and {}'s", header.name)));
+            }
+            paths.push(path.to_string());
+        }
         found.insert(header.name, Record { version: header.version, paths });
     }
     Ok(found)
@@ -348,6 +358,37 @@ fn make_directories(volume: &mut Volume<FileDevice>, path: &str) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// What `path` is on the image: a directory, something else, or nothing.
+fn what_is(volume: &mut Volume<FileDevice>, path: &str) -> Result<Option<bool>, String> {
+    match volume.lookup(path) {
+        Ok(file) => Ok(Some(file.kind == TYPE_DIR)),
+        Err(FsError::NotFound) => Ok(None),
+        // A name on the way that is a file: nothing can be there.
+        Err(FsError::NotDirectory) => Ok(Some(false)),
+        Err(error) => Err(format!("{path}: {error}")),
+    }
+}
+
+/// A package's record: its header, its signer, what it has, its manifest.
+fn record_text(package: &pkg::Package, paths: &[(&str, &str)]) -> String {
+    let mut record = package.header.text();
+    record.push_str(&format!("signer {}\n", hex(&pkg::signature::key_id::<Audited>(&package.signer))));
+    for (kind, path) in paths {
+        record.push_str(&format!("{kind} {path}\n"));
+    }
+    record.push_str("manifest\n");
+    record.push_str(package.manifest);
+    record
+}
+
+fn entry_kind(kind: Kind) -> &'static str {
+    match kind {
+        Kind::File => "file",
+        Kind::Directory => "dir",
+        Kind::Link => "link",
+    }
 }
 
 fn install(arguments: &[String]) -> Result<(), String> {
@@ -386,42 +427,75 @@ fn install(arguments: &[String]) -> Result<(), String> {
         }
     }
 
-    // No file of another package's, or of none, written over.
+    // Everything that could stop it half way, found before anything is
+    // written: no file of another package's, or of none, written over; no
+    // directory where a file is, or the other way; nothing inside a file
+    // of another package of these.
     let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
     for (name, record) in &installed {
         for path in &record.paths {
             owner.insert(path, name);
         }
     }
-    let mut claimed: BTreeMap<&str, &str> = BTreeMap::new();
+    // Every path the batch has, and whether it is a directory.
+    let mut claimed: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
     for package in &packages {
         let name = package.header.name.as_str();
-        for entry in package.files.iter().filter(|entry| entry.kind != Kind::Directory) {
-            if let Some(other) = claimed.insert(entry.path, name) {
-                return Err(format!("{} is in both {other} and {name}", entry.path));
-            }
-            match (volume.lookup(entry.path), owner.get(entry.path)) {
-                (Err(FsError::NotFound), _) => {}
-                (Ok(_), Some(&old)) if old == name => {}
-                (Ok(_), Some(&old)) => return Err(format!("{} is {old}'s, not {name}'s", entry.path)),
-                (Ok(_), None) => return Err(format!("{} is there already, and is no package's", entry.path)),
-                (Err(error), _) => return Err(format!("{}: {error}", entry.path)),
+        for entry in &package.files {
+            let directory = entry.kind == Kind::Directory;
+            match claimed.get(entry.path) {
+                Some(&(_, true)) if directory => {}
+                Some(&(other, _)) => return Err(format!("{} is in both {other} and {name}", entry.path)),
+                None => {
+                    claimed.insert(entry.path, (name, directory));
+                }
             }
         }
     }
+    for (&path, &(name, directory)) in &claimed {
+        // Each directory above it: a directory, wherever it is said.
+        let mut above = path;
+        while let Some((parent, _)) = above.rsplit_once('/') {
+            if claimed.get(parent).is_some_and(|&(_, is_directory)| !is_directory) {
+                return Err(format!("{path} would be inside {parent}, a file of {}'s", claimed[parent].0));
+            }
+            if what_is(&mut volume, parent)? == Some(false) {
+                return Err(format!("{path} would be inside {parent}, which is not a directory"));
+            }
+            above = parent;
+        }
+        match (what_is(&mut volume, path)?, directory, owner.get(path)) {
+            (None, _, _) | (Some(true), true, _) => {}
+            (Some(true), false, _) => return Err(format!("{path} is a directory there; {name} has a file")),
+            (Some(false), true, _) => return Err(format!("{path} is a file there; {name} has a directory")),
+            (Some(false), false, Some(&old)) if old == name => {}
+            (Some(false), false, Some(&old)) => return Err(format!("{path} is {old}'s, not {name}'s")),
+            (Some(false), false, None) => return Err(format!("{path} is there already, and is no package's")),
+        }
+    }
 
-    // Put there: what a package there already had and this one has not
-    // goes first; then its directories, files and links; then its record.
+    // Put there. Each package's record first says it has all of what it
+    // had and what it will have; then what it had and has no longer goes,
+    // its entries are written, and its record says what it has. Stopped
+    // anywhere - a disk full - every file there is still a package's, and
+    // the same install again finishes it.
+    make_directories(&mut volume, pkg::RECORDS)?;
     for package in &packages {
         let name = &package.header.name;
-        if let Some(old) = installed.get(name) {
-            for path in &old.paths {
-                if !package.files.iter().any(|entry| entry.path == path) {
-                    match volume.delete(path) {
-                        Ok(()) | Err(FsError::NotFound) => {}
-                        Err(error) => return Err(format!("{path}: {error}")),
-                    }
-                }
+        let new: Vec<(&str, &str)> = package.files.iter().map(|entry| (entry_kind(entry.kind), entry.path)).collect();
+        let old_only: Vec<&str> = installed.get(name).map_or(Vec::new(), |old| {
+            old.paths.iter().map(String::as_str).filter(|path| !package.files.iter().any(|entry| entry.path == *path)).collect()
+        });
+        let record_path = format!("{}/{name}", pkg::RECORDS);
+        if !old_only.is_empty() || installed.contains_key(name) {
+            let mut both = new.clone();
+            both.extend(old_only.iter().map(|&path| ("file", path)));
+            volume.put(&record_path, record_text(package, &both).as_bytes()).map_err(|error| format!("{record_path}: {error}"))?;
+        }
+        for path in &old_only {
+            match volume.delete(path) {
+                Ok(()) | Err(FsError::NotFound) => {}
+                Err(error) => return Err(format!("{path}: {error}")),
             }
         }
         for entry in &package.files {
@@ -440,21 +514,9 @@ fn install(arguments: &[String]) -> Result<(), String> {
                 }
             }
         }
-        let mut record = package.header.text();
-        record.push_str(&format!("signer {}\n", hex(&pkg::signature::key_id::<Audited>(&package.signer))));
-        for entry in &package.files {
-            let kind = match entry.kind {
-                Kind::File => "file",
-                Kind::Directory => "dir",
-                Kind::Link => "link",
-            };
-            record.push_str(&format!("{kind} {}\n", entry.path));
-        }
-        record.push_str("manifest\n");
-        record.push_str(package.manifest);
-        make_directories(&mut volume, RECORDS)?;
-        volume.put(&format!("{RECORDS}/{name}"), record.as_bytes()).map_err(|error| format!("{RECORDS}/{name}: {error}"))?;
+        volume.put(&record_path, record_text(package, &new).as_bytes()).map_err(|error| format!("{record_path}: {error}"))?;
     }
-    println!("pkgtool: {} packages installed in {image}", packages.len());
+    let count = packages.len();
+    println!("pkgtool: {count} package{} installed in {image}", if count == 1 { "" } else { "s" });
     Ok(())
 }

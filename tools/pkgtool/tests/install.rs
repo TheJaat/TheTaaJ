@@ -132,3 +132,69 @@ fn programs_as_the_disk_is_made() {
     refused(&dir, &["pack", "x.pkg", "--key", "k.seed", "--name", "x", "--version", "1.0.0", "--file", "a=bin/one:999"], "not a mode");
     refused(&dir, &["pack", "x.pkg", "--key", "k.seed", "--name", "x", "--version", "1.0.0", "--file", "../a=bin/one"], "not allowed");
 }
+
+/// What the review found: a package that would write the records, a record
+/// under another name, and clashes only a whole batch shows.
+#[test]
+fn records_and_clashes() {
+    let dir = scratch("records");
+    std::fs::write(dir.join("x.txt"), "x\n").unwrap();
+    std::fs::write(dir.join("fake"), "package evil2\nversion 1.0.0\nsigner 00\nfile bin/sh\nmanifest\n").unwrap();
+    ok(&dir, &["key", "k"]);
+    // No package may have anything where the records are, nor a "var" that
+    // is a file.
+    refused(&dir, &["pack", "e.pkg", "--key", "k.seed", "--name", "evil", "--version", "1.0.0", "--file", "var/packages/zz=fake"], "not allowed");
+    refused(&dir, &["pack", "e.pkg", "--key", "k.seed", "--name", "evil", "--version", "1.0.0", "--file", "var=fake"], "not allowed");
+    // A batch: a file in one, something inside it in another.
+    ok(&dir, &["pack", "a.pkg", "--key", "k.seed", "--name", "a", "--version", "1.0.0", "--file", "x=x.txt"]);
+    ok(&dir, &["pack", "b.pkg", "--key", "k.seed", "--name", "b", "--version", "1.0.0", "--file", "x/y=x.txt"]);
+    image(&dir);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "a.pkg", "b.pkg"], "x is in both a and b");
+    assert!(get(&dir, "x").is_none() && get(&dir, "var/packages/a").is_none(), "nothing written");
+    // A directory where a file is.
+    ok(&dir, &["install", "img", "--trust", "k.pub", "a.pkg"]);
+    ok(&dir, &["pack", "c.pkg", "--key", "k.seed", "--name", "c", "--version", "1.0.0", "--dir", "x"]);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "c.pkg"], "x is a file there; c has a directory");
+    refused(&dir, &["install", "img", "--trust", "k.pub", "b.pkg"], "x is a file there; b has a directory");
+    // A record put there under another name: the image's records are not
+    // trusted, and nothing is installed.
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("img")).unwrap();
+        let (device, _) = tfstool::device::FileDevice::find(file).unwrap();
+        let mut volume = taajfs::volume::Volume::mount(device).unwrap();
+        volume.put("var/packages/zz", &std::fs::read(dir.join("fake")).unwrap()).unwrap();
+    }
+    refused(&dir, &["installed", "img"], "under another name");
+    refused(&dir, &["install", "img", "--trust", "k.pub", "c.pkg"], "cannot be trusted");
+}
+
+/// An install stopped after its record was written and before its files
+/// were: every file is still a package's, and the same install again
+/// finishes it.
+#[test]
+fn an_install_finished_after_it_stopped() {
+    let dir = scratch("stopped");
+    std::fs::write(dir.join("one"), "1\n").unwrap();
+    std::fs::write(dir.join("two"), "2\n").unwrap();
+    ok(&dir, &["key", "k"]);
+    ok(&dir, &["pack", "v1.pkg", "--key", "k.seed", "--name", "p", "--version", "1.0.0", "--file", "old=one", "--file", "both=one"]);
+    ok(&dir, &["pack", "v2.pkg", "--key", "k.seed", "--name", "p", "--version", "2.0.0", "--file", "new=two", "--file", "both=two"]);
+    image(&dir);
+    ok(&dir, &["install", "img", "--trust", "k.pub", "v1.pkg"]);
+    // As the upgrade leaves it if stopped at once: the record says all
+    // of old, both and new; new is not there yet; old is gone.
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("img")).unwrap();
+        let (device, _) = tfstool::device::FileDevice::find(file).unwrap();
+        let mut volume = taajfs::volume::Volume::mount(device).unwrap();
+        volume.put("var/packages/p", b"package p\nversion 2.0.0\nsigner 00\nfile new\nfile both\nfile old\nmanifest\n").unwrap();
+        volume.delete("old").unwrap();
+    }
+    ok(&dir, &["install", "img", "--trust", "k.pub", "v2.pkg"]);
+    assert_eq!(get(&dir, "new").unwrap(), b"2\n");
+    assert_eq!(get(&dir, "both").unwrap(), b"2\n");
+    assert!(get(&dir, "old").is_none());
+    assert_eq!(ok(&dir, &["installed", "img"]), "p 2.0.0\n");
+    let record = String::from_utf8(get(&dir, "var/packages/p").unwrap()).unwrap();
+    assert!(!record.contains("file old"), "{record}");
+}
