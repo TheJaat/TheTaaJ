@@ -22,6 +22,8 @@
 //!   STRANGERS  the peer sends a frame to another card, one to a group
 //!              of cards, and then one to everyone
 //!   LONG n     as BURST, of frames as long as a frame can be
+//!   HOLD       as ECHO, but the answer kept by the peer until asked for
+//!   RELEASE n  the peer sends the next n answers it keeps, in order
 //!
 //! `niccheck restart` is the other test: the driver is asked to answer
 //! nothing for a while (a driver that hangs), init must stop it and
@@ -49,6 +51,8 @@ const ECHO: u8 = 1;
 const BURST: u8 = 2;
 const STRANGERS: u8 = 3;
 const LONG_BURST: u8 = 4;
+const HOLD: u8 = 5;
+const RELEASE: u8 = 6;
 /// In frames that must never reach the wire.
 const NEVER: u8 = 9;
 const ECHOED: u8 = 0x81;
@@ -528,22 +532,41 @@ fn main() -> i64 {
     check!(arrived + dropped == u64::from(RING_LONG), "and every other one was dropped, and counted");
     // The driver kept busy, and frames handed over until the ring to
     // send is full: this program is told, and every one goes out, in
-    // order, when the driver comes back.
+    // order, when the driver comes back. The peer keeps their answers
+    // and gives them back a few at a time, as the long frames above
+    // were asked for: a ring's worth at once is more than the host
+    // holds for a card that has not yet taken them in.
     check!(card.raw(&stall).is_ok(), "the driver with rings can be kept busy");
     let mut taken = 0usize;
     let mut outcome = Ok(());
     while outcome.is_ok() && taken < 2 * ring_fits as usize {
-        frame(&mut out, &ours, ECHO, taken as u8, FRAME_MAX);
+        frame(&mut out, &ours, HOLD, taken as u8, FRAME_MAX);
         outcome = card.send(&out[..FRAME_MAX]);
         taken += usize::from(outcome.is_ok());
     }
     check!(outcome == Err(taaj::Error::QueueFull), "a full ring to send says so");
     check!(taken as u64 == ring_fits || taken as u64 + 1 == ring_fits, "as many frames were taken as the ring holds");
     sent += taken as u64;
-    for number in 0..taken {
-        let answer = next(&mut ringed, &mut back, ECHOED, taaj::ticks() + WAIT);
-        check!(answer == Some(FRAME_MAX) && usize::from(back[15]) == number, "every frame in the ring went out, in order");
-        check!((16..FRAME_MAX).all(|i| back[i] == pattern(number as u8, i - 14) ^ FLIP), "and whole");
+    let mut number = 0;
+    while number < taken {
+        let chunk = (taken - number).min(usize::from(CHUNK));
+        // Behind the frames in the ring: room for it once the driver
+        // is back.
+        frame(&mut out, &ours, RELEASE, chunk as u8, 100);
+        let deadline = taaj::ticks() + WAIT;
+        let mut asked = card.send(&out[..100]);
+        while asked == Err(taaj::Error::QueueFull) && taaj::ticks() < deadline {
+            taaj::sleep(1);
+            asked = card.send(&out[..100]);
+        }
+        check!(asked.is_ok(), "the peer can be asked for the answers it keeps");
+        sent += 1;
+        for _ in 0..chunk {
+            let answer = next(&mut ringed, &mut back, ECHOED, taaj::ticks() + WAIT);
+            check!(answer == Some(FRAME_MAX) && usize::from(back[15]) == number, "every frame in the ring went out, in order");
+            check!((16..FRAME_MAX).all(|i| back[i] == pattern(number as u8, i - 14) ^ FLIP), "and whole");
+            number += 1;
+        }
     }
     // A second listener with rings takes over: the first is told.
     let Ok(mut again) = card.listen_ring(&[u16::from_be_bytes(TYPE)]) else {

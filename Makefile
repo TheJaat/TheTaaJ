@@ -904,8 +904,8 @@ iso64: build-bootloader kernel64 uefi-loader
 	strip --strip-debug -o $(ISO64_DIR)/kernel/kernel.elf $(KERNEL64_ELF)
 ifeq ($(HAVE_CLANG),yes)
 # 8 MiB, as the big disk's and AArch64's: the kernel, with the programs
-# it carries, outgrew 4 (4.2 MB once swapd sealed its pages with the
-# audited library, K183).
+# it carries, outgrew 4 (4.1 MB with the NIC rings, K54: "Disk full";
+# 4.2 MB once swapd sealed its pages with the audited library, K183).
 	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 8192 >/dev/null
 	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
