@@ -7274,3 +7274,18 @@ Start: `make run64`
 | `netfilter loss 10` (with net.admin), then `httpd 80` and a browser on a forwarded port | pages still load, a little slower; `netinfo` counts segments sent again |
 
 Automated: `cargo test` in `net/`, `make lossy64-test`, `make netbench64-test`.
+
+---
+
+## 312 · Frames through shared rings
+
+[The entry](journal/312-net-6b.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `niccheck` (with a peer: `make net64-test`) | `[niccheck] N checks, all passed`, the rings' among them |
+| `netbench` against `netbench-host.py` | TCP out and in about twice what net-6 showed |
+
+Automated: `cargo test --release` in `ring/`, `make net64-test`, `make netbench64-test`.
