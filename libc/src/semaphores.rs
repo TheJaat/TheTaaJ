@@ -63,8 +63,9 @@ fn take(sem: &Semaphore, deadline: u64) -> c_int {
         // a sleeper and wakes it; the sleep itself does not begin if the
         // count is no longer 0.
         sem.sleepers.fetch_add(1, Ordering::SeqCst);
-        let slept = taaj::futex_wait_ns(&sem.value, 0, deadline);
+        let slept = taaj::futex_wait_ns_once(&sem.value, 0, deadline); // a cancel cuts it short (J59)
         sem.sleepers.fetch_sub(1, Ordering::SeqCst);
+        pthread_testcancel(); // cancelled while waiting (J59)
         if let Err(taaj::Error::TimedOut) = slept {
             return if try_take(sem) { 0 } else { fail(ETIMEDOUT) };
         }

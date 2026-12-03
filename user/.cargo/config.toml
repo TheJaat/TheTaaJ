@@ -5,8 +5,12 @@
 # not save FPU state on a switch yet.
 target = "x86_64-unknown-none"
 
+# Position-independent (K25): the kernel puts each program's code and
+# data at a random place and writes its relocations as it loads it
+# (kernel64/src/elf.rs). user.ld still names 4 MiB: where it is with
+# ASLR off.
 [target.x86_64-unknown-none]
-rustflags = ["-C", "relocation-model=static"]
+rustflags = ["-C", "relocation-model=pie"]
 
 # The AArch64 build is asked for by name (the Makefile's user-aarch64):
 #   cargo build --release --target aarch64-unknown-none-softfloat --bin hello ...
@@ -19,4 +23,7 @@ rustflags = ["-C", "relocation-model=static"]
 # of them. This system's pages are 4 KiB; the default was 60 KB of
 # zeroes in every program (the C programs' link says the same).
 [target.aarch64-unknown-none-softfloat]
-rustflags = ["-C", "relocation-model=static", "-C", "link-arg=-zmax-page-size=4096"]
+# -pie and --no-dynamic-linker: this target's rustc links a static
+# executable even with relocation-model=pie (x86_64-unknown-none links a
+# static PIE by itself), so the linker is asked for one.
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]

@@ -4,7 +4,7 @@ KERNEL_DIR = kernel
 
 .PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
-        uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
+        uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
@@ -26,6 +26,9 @@ STAGE2_BUILD_DIR = $(BOOTLOADER_BUILD_DIR)/stage2
 STAGE1_BIN = $(STAGE1_BUILD_DIR)/stage1.bin
 # The master boot record of an image written to a USB stick.
 MBR_BIN    = $(STAGE1_BUILD_DIR)/mbr.bin
+# An installed disk's stage1, for a BIOS (K134's BIOS half): loads
+# stage2 from the gap after the GPT.
+DISKBOOT_BIN = $(STAGE1_BUILD_DIR)/diskboot.bin
 STAGE2_BIN = $(STAGE2_BUILD_DIR)/stage2.bin
 
 KERNEL_BUILD = kernel/$(BUILD_DIR)
@@ -666,11 +669,16 @@ endef
 # it installs on - a system started from a CD cannot read the CD. 3.4
 # MiB: only the stick (an installer's medium), the installer's test
 # disk, and a run disk asked for with RUN_DISK_BOOT=yes have them.
+# The BIOS loader's three pieces too (K134's BIOS half): `install`
+# writes them in the gap before the EFI partition.
 define put-boot
 	@$(TFSTOOL_RS) mkdir $(1) boot > /dev/null 2>&1; true
-	@for file in BOOTX64.EFI kernel.elf; do $(TFSTOOL_RS) rm $(1) boot/$$file > /dev/null 2>&1; done; true
+	@for file in BOOTX64.EFI kernel.elf mbr.bin diskboot.bin stage2.bin; do $(TFSTOOL_RS) rm $(1) boot/$$file > /dev/null 2>&1; done; true
 	@$(TFSTOOL_RS) put $(1) boot/BOOTX64.EFI $(UEFI_EFI) > /dev/null \
-	    && $(TFSTOOL_RS) put $(1) boot/kernel.elf $(ISO64_DIR)/kernel/kernel.elf > /dev/null
+	    && $(TFSTOOL_RS) put $(1) boot/kernel.elf $(ISO64_DIR)/kernel/kernel.elf > /dev/null \
+	    && $(TFSTOOL_RS) put $(1) boot/mbr.bin $(MBR_BIN) > /dev/null \
+	    && $(TFSTOOL_RS) put $(1) boot/diskboot.bin $(DISKBOOT_BIN) > /dev/null \
+	    && $(TFSTOOL_RS) put $(1) boot/stage2.bin $(STAGE2_BIN) > /dev/null
 endef
 define make-test-disk
 	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2))
@@ -908,7 +916,8 @@ iso64: build-bootloader kernel64 uefi-loader
 ifeq ($(HAVE_CLANG),yes)
 # 8 MiB, as the big disk's and AArch64's: the kernel, with the programs
 # it carries, outgrew 4 (4.1 MB with the NIC rings, K54: "Disk full";
-# 4.2 MB once swapd sealed its pages with the audited library, K183).
+# 4.2 MB once swapd sealed its pages with the audited library, K183; and
+# past 4 MiB when the programs became position-independent, K25).
 	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 8192 >/dev/null
 	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
@@ -1013,6 +1022,19 @@ endif
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/nvme-test.sh $(ISO64_IMG) $(NVME64_LOG).disk $(NVME64_LOG)
 	@echo "nvme64-test passed"
 
+# The IOMMU (K27) and DMA into a program's own memory (K80): a q35 with
+# QEMU's VT-d, the disk on NVMe through it, and QEMU's edu device, whose
+# driver checks what a device may and may not reach
+# (scripts/iommu-test.sh).
+IOMMU64_LOG = $(BUILD_DIR)/iommu64.log
+iommu64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(IOMMU64_LOG).disk)
+	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG)
+	@echo "iommu64-test passed"
+
 # The installer (K12) and where an installed system's kernel lives (K134,
 # the EFI system partition): a PC booted from the ISO with its test disk
 # (and /boot on it) and an empty NVMe disk of 64 MiB; `install` writes a
@@ -1032,7 +1054,9 @@ endif
 # Two kernels, A and B (K132), and a recovery start (K133): a disk laid
 # out as `install` makes one, booted by itself four times - B tried and
 # marked good, a new A put there by `kernels try`, A broken and given up
-# on after one try, a recovery start (scripts/ab-test.sh).
+# on after one try, a recovery start - then three times more by BIOS,
+# the same disk with the BIOS loader's boot code (K134's BIOS half): a
+# try marked good, a broken try, and back (scripts/ab-test.sh).
 AB64_LOG = $(BUILD_DIR)/ab64.log
 ab64-test: iso64 cprogs64 tfstool-rs
 ifneq ($(HAVE_CLANG),yes)
@@ -1041,6 +1065,7 @@ endif
 	$(call make-test-disk,$(AB64_LOG).disk,4096)
 	$(call put-boot,$(AB64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) \
+	    MBR=$(MBR_BIN) DISKBOOT=$(DISKBOOT_BIN) STAGE2=$(STAGE2_BIN) \
 	    $(KERNEL64_DIR)/scripts/ab-test.sh $(AB64_LOG).disk $(AB64_LOG)
 	@echo "ab64-test passed"
 
@@ -1154,6 +1179,17 @@ ifneq ($(HAVE_CLANG),yes)
 endif
 	@$(KERNEL64_DIR)/scripts/uefi-menu-test.sh $(ISO64_DIR) $(BUILD_DIR) $(OVMF)
 	@echo "uefi-menu64-test passed"
+
+# A relocatable kernel (K135): the UEFI loader puts the kernel where the
+# firmware has room, and at a random place with "place=random" - booted
+# four times to the kernel's idle loop, each finding its image whole
+# (scripts/uefi-place-test.sh).
+uefi-place64-test: iso64
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@$(KERNEL64_DIR)/scripts/uefi-place-test.sh $(ISO64_DIR) $(BUILD_DIR) $(OVMF)
+	@echo "uefi-place64-test passed"
 
 # The other numbers of CPUs. The two boots above have 4, and do
 # everything; these only boot, with one CPU (nothing to start), with
@@ -3033,8 +3069,10 @@ TEST64_PARTS = \
 	boot64-test \
 	boot64-uefi-test \
 	uefi-menu64-test \
+	uefi-place64-test \
 	ahci64-test \
 	nvme64-test \
+	iommu64-test \
 	install64-test \
 	ab64-test \
 	audio64-test \
