@@ -7171,3 +7171,13 @@ Start: `make run64`
 On the host: `make idl` (writes `protocols/`, `docs/protocols/`), `make idl-check`. Change a field's type in `idl/audit.idl` and run `make idl-check`: it says the layout changed and a new version is needed.
 
 Automated: `make idl-check`, `cargo test` in `tools/idl/` and `protocols/`, `make test64`.
+
+---
+
+## 304 · Every protocol described
+
+[The entry](journal/304-ipc-6.md)
+
+On the host: `make idl-check`; `cargo test` in `protocols/`; the pages in `docs/protocols/`.
+
+Automated: `make idl-check` (in `make test64`).
