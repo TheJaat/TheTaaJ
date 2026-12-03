@@ -7181,3 +7181,17 @@ Automated: `make idl-check`, `cargo test` in `tools/idl/` and `protocols/`, `mak
 On the host: `make idl-check`; `cargo test` in `protocols/`; the pages in `docs/protocols/`.
 
 Automated: `make idl-check` (in `make test64`).
+
+---
+
+## 305 · Each CPU's own small blocks in the kernel heap, and private mappings copied on write
+
+[The entry](journal/305-memory-7.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs pages` | `pages: private file mapping: the second cost 0 KiB, a written page 4 KiB`, then `pages: N checks, all passed` |
+
+Automated: `cargo test` in `heap/`, `make pages64-test`, `make aarch64-pages-test`, `make smp64-test`, `make test64`.

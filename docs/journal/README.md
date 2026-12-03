@@ -312,6 +312,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 302 | [The kernel's log behind a right, and one copy per message (TheJat-WSL/ci, merged after its night test)](302-ipc-4.md) | written | `8a9de830` (TheKernel `4f320b8`) |
 | 303 | [An interface description language, versions, an ABI check, and pages (TheJat-WSL/ci, merged after its night test)](303-ipc-5.md) | written | `fecdd3e1` (TheKernel `f342817`) |
 | 304 | [Every protocol described (TheJat-WSL/ci, merged after its night test)](304-ipc-6.md) | written | `d26ed3f5` |
+| 305 | [Each CPU's own small blocks in the kernel heap, and private mappings copied on write (TheJat-WSL/ci, merged after its night test)](305-memory-7.md) | written | `90bcbe72` (TheKernel `1237e2b`) |
 
 ## How to run what the entries describe
 
