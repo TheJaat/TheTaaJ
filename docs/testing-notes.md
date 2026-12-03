@@ -7336,3 +7336,15 @@ Automated: `make swap64-test`, `make aarch64-swap-test` (both read `/var/swap` f
   - "by BIOS too: A tried and marked good, B broken and given up on after one try, A booted by itself" - the A/B rules by the BIOS loader.
 - `install64-test`'s last line:
   - "... and by BIOS too" - an installed disk boots without UEFI.
+
+---
+
+## 317 · The serial port's own interrupt, a queue per CPU, and an IOMMU (K22, K79, K27, K80)
+
+[The entry](journal/317-devices-irq-dma.md)
+
+- `iommu64-test` (new): a q35 with QEMU's VT-d, the disk on NVMe and QEMU's edu device. Its last line:
+  - "the IOMMU confined each device: NVMe's disk worked through it, edu reached its own memory and a page mapped for it, and its write after the mapping closed was refused".
+- `nvme64-test`: "8 at once in 4 queue(s)", and "[pci] ...: MSI-X entry N, a line of its own, message to 0xfee0N000" - the queues' interrupts round the CPUs (K79).
+- `[selftest] serial: N bytes by M transmit interrupts` (every PC boot): programs' output written by COM1's interrupt (K22).
+- A typed line that did not run now leaves `$LOG.cpus`: each CPU's RIP, RSP and CS, twice a second apart (`qemu-boot.sh`).

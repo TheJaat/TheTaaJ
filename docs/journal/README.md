@@ -324,6 +324,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 314 | [A call on the caller's CPU both ways (K192, K199), the night's stalls explained, and the firmware that hangs (MaK-WSL/sched, merged after its night test)](314-sched-5.md) | written | `22322ba1` (TheKernel `daba821`) |
 | 315 | [Scheduling contexts, classes and shares between processes (K97-K100) (MaK-WSL/sched, merged after its night test)](315-sched-contexts-2.md) | written | `df658b57` (TheKernel `41ec9fc`) |
 | 316 | [A kernel that runs where it is put, programs at random places, and installed disks that boot by BIOS (K135, K25, K132/K134) (MaK-WSL/sched, merged after its night test)](316-boot-3.md) | written | `bc018e28` (TheKernel `7c8e450`) |
+| 317 | [The serial port's own interrupt, a queue per CPU, and an IOMMU (K22, K79, K27, K80) (MaK-WSL/sched, merged after its night test)](317-devices-irq-dma.md) | written | `caa6c601` (TheKernel `23ea7a8`) |
 
 ## How to run what the entries describe
 

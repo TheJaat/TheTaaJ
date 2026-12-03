@@ -1,6 +1,6 @@
 # The serial port's own interrupt, a queue per CPU, and an IOMMU (K22, K79, K27, K80)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-03. The user's list of 2026-12-03: the fourth branch, after `boot-3`, on which it is stacked.*
+*Journal entry #317 · MaK-WSL/sched, 2026-12-03. The user's list of 2026-12-03: the fourth branch, after `boot-3`, on which it is stacked.*
 
 ## Why
 
