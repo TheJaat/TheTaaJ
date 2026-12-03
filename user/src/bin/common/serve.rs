@@ -120,6 +120,9 @@ struct Service<'a, S: Store> {
     /// The watches (J69): each its channel, what it watches, and
     /// whether events were lost on it since the last that went.
     watchers: Vec<Watcher>,
+    /// The requests this service died serving (K148), if init keeps a
+    /// record for it.
+    crashes: Option<servicefile::crashes::Crashes<'static>>,
     message: [u8; MESSAGE_MAX],
     reply: [u8; MESSAGE_MAX],
 }
@@ -176,9 +179,20 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         streams: Vec::new(),
         opened: Vec::new(),
         watchers: Vec::new(),
+        crashes: None,
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
     };
+    // The record of requests that crashed this service (K148): whether
+    // the last process died serving one.
+    if let Some((crashes, died)) = taaj::crash_record() {
+        if let Some((hash, deaths)) = died {
+            let refused = if deaths >= servicefile::crashes::REFUSED_AFTER { ": refused from now on" } else { "" };
+            let times = if deaths == 1 { alloc::string::String::from("once") } else { alloc::format!("{deaths} times") };
+            println!("[{name}] the last one died serving a request ({hash:016x}): {times} now{refused}");
+        }
+        service.crashes = Some(crashes);
+    }
     let Ok(port) = taaj::port_create() else {
         println!("[{name}] no port to wait on");
         return 2;
@@ -299,6 +313,10 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         },
     };
     let served = serve_request(service, channel, from);
+    // Served, and the service lived: no request in the record (K148).
+    if let Some(crashes) = service.crashes.as_mut() {
+        crashes.end();
+    }
     // Still there: bound again, for its next request.
     let stays = match from {
         0 => !matches!(served, Served::End | Served::Fail(_)),
@@ -353,6 +371,21 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         }
     };
     let answer = |to: Handle, reply: &[u8]| Answer { to, bytes: reply.to_vec() };
+    // A request this service died serving twice is refused, unserved
+    // (K148): it would only take the service down again, for everyone.
+    // Otherwise it is in the record until it has been served.
+    if let Some(crashes) = service.crashes.as_mut() {
+        if let Err(deaths) = crashes.begin(&message[..n]) {
+            println!("[{name}] a request it died serving {deaths} times: refused");
+            for &extra in handles.iter().take(count).skip(1) {
+                let _ = taaj::close(extra);
+            }
+            return match handles[..count].first() {
+                Some(&to) => Served::Answer(answer(to, &[Status::Poisoned as u8])),
+                None => Served::Nothing,
+            };
+        }
+    }
     // Two handles: a file to open, with its channel; a stream to open,
     // with its channel; or a READ_INTO or WRITE_FROM, with its memory
     // object. The object is let go before the answer goes: a client that
@@ -442,6 +475,11 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         return Served::Nothing;
     }
     let length = nodes.serve(store, node, &message[..n], reply);
+    // K148's test: a request that kills the service, unanswered - only
+    // on a channel that may change files (`serve` checked it).
+    if reply[0] == Status::Ok as u8 && matches!(Request::decode(&message[..n]), Some(Request { op: protocol::CRASH, .. })) {
+        panic!("[{name}] asked to crash (fileserver::protocol::CRASH)");
+    }
     let kept = answer(handles[0], &reply[..length]);
     if reply[0] == Status::Ok as u8 {
         if let Some(Request { op: protocol::STALL, number, .. }) = Request::decode(&message[..n]) {

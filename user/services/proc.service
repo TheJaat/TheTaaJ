@@ -2,4 +2,8 @@
 # handle.
 grant proc.in receive
 grant system none
+# The requests it died serving (K148): one that did twice is refused.
+grant crashes read write
 serves proc proc.out send delegable
+# Watched (K145): "what does this channel allow?"
+watch proc.out files-access 200

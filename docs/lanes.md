@@ -130,10 +130,7 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 
 | Item | Wave | Note |
 |---|---|---|
-| K145 | 1 | A watchdog per service (covers E3) |
-| E3 | 1 | Done by K145 |
-| K148 | 1 | A poisoned request refused (is E2) |
-| E2 | 1 | Done by K148 |
+| E3 | 2 | The registry's part done (`services-2`); init's is K147 |
 | K28 | 2 | Only a chosen program may switch off |
 | K105 | 2 | A manifest per program (after `files`' J62 for directories; the format shared with K143's service files, done in `services-1`) |
 | K147 | 2 | init and the registry restartable |

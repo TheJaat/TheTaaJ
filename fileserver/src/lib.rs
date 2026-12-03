@@ -213,6 +213,11 @@ pub mod protocol {
     /// What the symbolic link the path names points to. Payload: those
     /// bytes. BadRequest if it is not a link.
     pub const READLINK: u8 = 22;
+    /// A test of K148 (a request that crashes the service): the service
+    /// dies serving it, unanswered. Only for clients that may change
+    /// files, as STALL. The service loop acts on it; `serve` only checks
+    /// it. The third time it is refused: Status::Poisoned.
+    pub const CRASH: u8 = 23;
     /// STAT's `number`: follow a symbolic link the path ends in, and say
     /// what it points to (as `stat`); 0 says what the path names itself
     /// (as `lstat`).
@@ -404,6 +409,10 @@ pub mod protocol {
         /// (`protocol::link`). The client goes on from there - through
         /// its own mounts, which the service does not know.
         Link = 16,
+        /// The service died serving this request before, twice: it is
+        /// refused, unserved (K148), so that it cannot take the service
+        /// down for everyone again.
+        Poisoned = 17,
     }
 
     impl Status {
@@ -425,6 +434,7 @@ pub mod protocol {
                 14 => Status::CrossMount,
                 15 => Status::MountPoint,
                 16 => Status::Link,
+                17 => Status::Poisoned,
                 _ => Status::BadRequest,
             }
         }
@@ -448,6 +458,7 @@ pub mod protocol {
                 Status::CrossMount => "not under the same mount",
                 Status::MountPoint => "something is mounted there",
                 Status::Link => "a symbolic link",
+                Status::Poisoned => "the file service died serving this request twice before: it is refused",
             }
         }
     }
@@ -900,6 +911,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::TRUNCATE
             | protocol::REMOVE
             | protocol::STALL
+            | protocol::CRASH
             | protocol::MKDIR
             | protocol::RENAME
             | protocol::TOUCH
@@ -983,6 +995,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             store.rename(name, to).map(|()| 0)
         }
         protocol::STALL if request.number <= protocol::STALL_MAX => Ok(0),
+        protocol::CRASH => Ok(0),
         protocol::ACCESS => {
             out[0] = u8::from(access == Access::ReadOnly);
             Ok(1)

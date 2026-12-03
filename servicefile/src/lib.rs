@@ -30,7 +30,9 @@
 //!   must hold. A fact is something init finds at boot (`FACTS`).
 //! - `grant HANDLE RIGHTS...`: one of init's handles, copied with those
 //!   rights, in the order the program expects them. `names` is the
-//!   service's own channel to the registry, made for it.
+//!   service's own channel to the registry, made for it; `crashes` is
+//!   a page init makes for it and keeps, the record of the requests it
+//!   died serving (K148, `crashes`).
 //! - `uses NAME...`: the names in that channel's namespace.
 //! - `serves NAME HANDLE RIGHTS...`: a name the registry hands out - a
 //!   copy of the handle, with those rights.
@@ -56,6 +58,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use abi::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
+
+pub mod crashes;
 
 #[cfg(test)]
 mod tests;
@@ -140,6 +144,9 @@ pub enum Ping {
     NetInfo,
     /// The file protocol's ACCESS: "what does this channel allow?"
     FilesAccess,
+    /// The registry's LIST, on a namespace with nothing in it (K145):
+    /// "what may I ask for?" - nothing, at once, and nothing logged.
+    NamesList,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -359,6 +366,7 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
                     "nic-info" => Ping::NicInfo,
                     "net-info" => Ping::NetInfo,
                     "files-access" => Ping::FilesAccess,
+                    "names-list" => Ping::NamesList,
                     _ => return Err(fail("no such ping")),
                 };
                 service.watches.push(Watch { handle, ping, patience: number(patience).map_err(fail)?, only });

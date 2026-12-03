@@ -146,8 +146,12 @@ fn main() -> i64 {
     };
     let look = taaj::startup_handle(1);
     // The disk driver is asked for by name, on the channel to the
-    // registry - if there is one: a test may start this with none.
-    let disk = match taaj::startup_handle(2).map(|registry| Services::new(registry).lookup("disk")) {
+    // registry - if there is one: a test may start this with none, and
+    // /tmp's is started with none. (Its third handle is then its record
+    // of the requests it died serving, K148: a page of memory, not a
+    // channel.)
+    let registry = taaj::startup_handle(2).filter(|&handle| taaj::memory_size(handle).is_err());
+    let disk = match registry.map(|registry| Services::new(registry).lookup("disk")) {
         Some(Ok(disk)) => Some(disk),
         Some(Err(ServiceError::NotFound)) | None => None,
         // Not knowing is not the same as there being no disk: to go on

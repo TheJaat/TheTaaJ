@@ -69,7 +69,7 @@ stop never
 
 #[test]
 fn every_ping_and_priority_is_known() {
-    for (word, ping) in [("ping", Ping::Ping), ("block-info", Ping::BlockInfo), ("nic-info", Ping::NicInfo), ("net-info", Ping::NetInfo), ("files-access", Ping::FilesAccess)] {
+    for (word, ping) in [("ping", Ping::Ping), ("block-info", Ping::BlockInfo), ("nic-info", Ping::NicInfo), ("net-info", Ping::NetInfo), ("files-access", Ping::FilesAccess), ("names-list", Ping::NamesList)] {
         let text = std::format!("watch a {word} 1");
         let read = service("x", &text).unwrap();
         assert_eq!(read.watches[0].ping, ping);
@@ -178,4 +178,45 @@ fn the_files_init_is_built_with_are_right() {
     // A stick as the disk: usb before the file service.
     let stick = conf.order(|fact| fact == "usb-disk" || fact == "usb");
     assert!(stick.iter().position(|n| *n == "usb") < stick.iter().position(|n| *n == "fs"));
+}
+
+#[test]
+fn a_request_that_died_twice_with_the_service_is_refused() {
+    use crate::crashes::{hash, Crashes, ENTRIES, REFUSED_AFTER, WORDS};
+    let mut memory = [0u64; WORDS];
+    // A new page: nothing died.
+    let (mut record, died) = Crashes::open(&mut memory);
+    assert_eq!(died, None);
+    // Served and lived: nothing counted.
+    assert_eq!(record.begin(b"read a"), Ok(()));
+    record.end();
+    // Died serving "poison", twice: counted by the next process each time.
+    for deaths in 1..=REFUSED_AFTER {
+        let (mut record, died) = Crashes::open(&mut memory);
+        if deaths == 1 {
+            assert_eq!(died, None);
+        } else {
+            assert_eq!(died, Some((hash(b"poison"), deaths - 1)));
+        }
+        assert_eq!(record.begin(b"poison"), Ok(()));
+        // ... and the process dies here, with "poison" in the record.
+    }
+    let (mut record, died) = Crashes::open(&mut memory);
+    assert_eq!(died, Some((hash(b"poison"), REFUSED_AFTER)));
+    // Now refused, unserved; the others still served.
+    assert_eq!(record.begin(b"poison"), Err(REFUSED_AFTER));
+    assert_eq!(record.begin(b"read a"), Ok(()));
+    record.end();
+    assert_eq!(record.deaths(hash(b"read a")), 0);
+    // More requests than the record keeps: the newest replace the ones
+    // with the fewest deaths; "poison" stays.
+    for n in 0..ENTRIES as u8 + 5 {
+        let (mut record, _) = Crashes::open(&mut memory);
+        let request = [b'x', n];
+        assert_eq!(record.begin(&request), Ok(()));
+    }
+    let (record, _) = Crashes::open(&mut memory);
+    assert_eq!(record.deaths(hash(b"poison")), REFUSED_AFTER);
+    // A hash is never 0, which means "none".
+    assert_ne!(hash(b""), 0);
 }

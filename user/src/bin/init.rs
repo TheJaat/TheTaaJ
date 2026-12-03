@@ -182,6 +182,7 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
         Ping::NicInfo => &[abi::nic::INFO],
         Ping::NetInfo => &[abi::net::INFO],
         Ping::FilesAccess => &FILES_PING,
+        Ping::NamesList => &[registry::protocol::LIST],
     }
 }
 /// How often a watched service is asked whether it is there, in ticks.
@@ -870,10 +871,13 @@ fn main() -> i64 {
     let Ok((admin_tx, admin_rx)) = taaj::channel_create() else { return 2 };
     // kernels' (K132), when init starts it to mark this kernel good.
     let Ok((kernels_names_tx, kernels_names_rx)) = taaj::channel_create() else { return 2 };
+    // init's own, with no names on it: the watchdog asks the registry on
+    // it what it may ask for (K145).
+    let Ok((init_names_tx, init_names_rx)) = taaj::channel_create() else { return 2 };
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 74] = [
+    let named: [(&str, Handle); 75] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -912,6 +916,7 @@ fn main() -> i64 {
         // The screen's text, kept.
         ("screen.text", screen_text),
         ("admin.rx", admin_rx),
+        ("init.names.tx", init_names_tx),
         ("card.device", card_device),
         ("card.dma", card_dma),
         ("card.info.rx", card_info_rx),
@@ -1032,7 +1037,14 @@ fn main() -> i64 {
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
         for grant in file.granted(holds) {
-            let given = if grant.handle == "names" { names.map(|(tx, _)| tx) } else { handle(grant.handle) };
+            let given = match grant.handle {
+                "names" => names.map(|(tx, _)| tx),
+                // Its record of the requests it died serving (K148): a
+                // page made now and kept here, so that every process
+                // started as this service finds the same one.
+                "crashes" => taaj::memory_create(abi::PAGE_SIZE).ok(),
+                _ => handle(grant.handle),
+            };
             match given {
                 Some(_) if grant.rights & servicefile::DELEGABLE != 0 && !DELEGABLE_HANDLES.contains(&grant.handle) => {
                     wrong = Some((grant.handle, "may not be passed on"));
@@ -1098,6 +1110,7 @@ fn main() -> i64 {
         }
     }
     namespaces.push(("kernels", kernels_names_rx, alloc::vec!["boot.disk"]));
+    namespaces.push(("init", init_names_rx, alloc::vec::Vec::new()));
     // Sends one message to the registry, with a copy of `handle` that
     // carries `rights` and can be copied and passed on from there. The
     // queue may be full of what a registry that crashed never read;

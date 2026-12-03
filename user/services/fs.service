@@ -2,6 +2,8 @@
 grant files.in receive
 grant files.look.in receive
 grant names send
+# The requests it died serving (K148): one that did twice is refused.
+grant crashes read write
 uses disk
 serves files files.out send delegable
 serves files.look files.look.out send delegable

@@ -1,3 +1,7 @@
 # /dev: its devices (J65).
 grant dev.in receive
+# The requests it died serving (K148): one that did twice is refused.
+grant crashes read write
 serves dev dev.out send delegable
+# Watched (K145): "what does this channel allow?"
+watch dev.out files-access 200

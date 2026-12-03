@@ -3,5 +3,9 @@
 program fs
 grant tmp.in receive
 grant tmp.look.in receive
+# The requests it died serving (K148): one that did twice is refused.
+grant crashes read write
 serves tmp tmp.out send delegable
 serves tmp.look tmp.look.out send delegable
+# Watched (K145), as fs is: "what does this channel allow?"
+watch tmp.look.out files-access 200
