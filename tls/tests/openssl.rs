@@ -80,29 +80,47 @@ impl Drop for Server {
 }
 
 /// `openssl s_server` with the leaf and its chain, answering HTTP with a
-/// page of what it did (-www); `more`, its other options.
-fn s_server(port: u16, suite: &str, more: &[&str]) -> Server {
-    let child = Command::new("openssl")
-        .args(["s_server", "-quiet", "-www", "-tls1_3", "-accept", &port.to_string(), "-ciphersuites", suite])
-        .args(more)
-        .args(["-cert", &certs("leaf.pem"), "-key", &certs("leaf.key.pem"), "-cert_chain", &certs("intermediate.pem")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let server = Server(child);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "s_server did not start");
-        std::thread::sleep(Duration::from_millis(50));
+/// page of what it did (-www); `more`, its other options. Its port: one
+/// free when asked, taken by s_server once it says ACCEPT - and if another
+/// took that port first, s_server ends, and another port is tried. (A
+/// connection made to see whether it listens could reach whoever took the
+/// port instead.)
+fn s_server(suite: &str, more: &[&str]) -> (Server, u16) {
+    use std::io::BufRead;
+    for _ in 0..8 {
+        let port = free_port();
+        let mut child = Command::new("openssl")
+            .args(["s_server", "-www", "-tls1_3", "-accept", &port.to_string(), "-ciphersuites", suite])
+            .args(["-cert", &certs("leaf.pem"), "-key", &certs("leaf.key.pem"), "-cert_chain", &certs("intermediate.pem")])
+            .args(more)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        let mut listening = false;
+        while out.read_line(&mut line).is_ok_and(|n| n > 0) {
+            if line.starts_with("ACCEPT") {
+                listening = true;
+                break;
+            }
+            line.clear();
+        }
+        if listening {
+            // What it says from now on, read and dropped: a full pipe would
+            // stop it.
+            std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
+            return (Server(child), port);
+        }
+        let _ = child.wait();
     }
-    server
+    panic!("s_server did not start, on eight ports in turn");
 }
 
 fn our_client_to_s_server(suite: &str, cipher: tls::keys::Cipher, more: &[&str]) {
-    let port = free_port();
-    let _server = s_server(port, suite, more);
+    let (_server, port) = s_server(suite, more);
     let anchors = Anchors::new(vec![std::fs::read(certs("root.der")).unwrap()]).unwrap();
     let config = ClientConfig { name: "taaj.test".into(), trust: Trust::Anchors(anchors), now: now(), random: random::<CLIENT_RANDOM>(1) };
     let mut client = Connection::<Ours>::client(config).unwrap();
