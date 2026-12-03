@@ -9,11 +9,29 @@
 //!
 //! Then a server's priority lent by its client (K65): a server thread at
 //! nice 19 answers requests while four threads at nice 5 keep every CPU
-//! busy. Priorities are strict: asked by a plain send, it never runs to
-//! answer (the answer is waited for 200 ms). Asked by `channel_call`, it
-//! is lent its client's nice 0 - woken at it, and kept at it while
-//! requests wait - so it answers the waiting request, then the call's,
-//! and then each call at once.
+//! busy. Nice 19 is the background class (K99): asked by a plain send,
+//! it never runs to answer (the answer is waited for 200 ms). Asked by
+//! `channel_call`, it is lent its client's nice 0 - woken at it, and
+//! kept at it while requests wait - and a fair thread of that weight,
+//! owed time, takes a CPU from a nice-5 one at once: it answers the
+//! waiting request, then the call's, and then each call.
+//!
+//! Then the classes and budgets (K97-K100), on one CPU that the threads
+//! compete for:
+//! - nice 0 against nice 5 shares it about 3 to 1 (their weights), not
+//!   all to nothing; nice 19 (background) gets nothing beside nice 0;
+//! - a thread on a scheduling context of 2 ms in 10 gets about a
+//!   quarter of what a thread beside it with no budget gets (20% to
+//!   80%); contexts more important than the ceiling are refused;
+//! - a client on a context of 5 ms in 50 that calls a server doing 10
+//!   ms of work per call pays for it: three calls take about 300 ms,
+//!   where without the context they take 30 (K98).
+//!
+//! `threadcheck share N` (K100): N busy threads, all on CPU 1, for four
+//! seconds, counting what they get through in each tenth of a second
+//! (by the clock, so that two such programs' counts line up). Two run
+//! side by side by thread-test.sh, with 3 threads and with 1, get about
+//! the same: a process has one share, however many threads it has.
 
 #![no_std]
 #![no_main]
@@ -22,7 +40,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use taaj::println;
 use taaj::sync::Mutex;
@@ -33,6 +51,11 @@ const THREADS: u64 = 4;
 const ROUNDS: u64 = 5000;
 
 fn main() -> i64 {
+    let arguments = taaj::arguments();
+    if arguments.first().map(|a| a.as_str()) == Some("share") {
+        share(arguments.get(1).and_then(|n| n.parse().ok()).unwrap_or(1));
+        return 0;
+    }
     let counter = Arc::new(Mutex::new(0u64));
     let mut handles = Vec::new();
     for me in 0..THREADS {
@@ -60,7 +83,205 @@ fn main() -> i64 {
     assert_eq!(*counter.lock(), THREADS * ROUNDS, "every addition under the Mutex counted");
     println!("threadcheck: {THREADS} threads, {} additions and as many blocks, all passed", THREADS * ROUNDS);
     lent_priority();
+    classes();
+    client_pays();
     0
+}
+
+/// What a busy thread in `compete` runs as.
+#[derive(Clone, Copy)]
+enum As {
+    Nice(i64),
+    Context(taaj::Handle),
+}
+
+/// The CPU the class checks use: 1, not the one that keeps the time -
+/// or 0 if it is the only one.
+fn test_cpu() -> u64 {
+    let cpus = taaj::sched_get(abi::sched::PROCESS, 0, abi::sched::AFFINITY).expect("the CPUs").count_ones();
+    if cpus > 1 { 1 } else { 0 }
+}
+
+/// Threads as `threads` says, all on CPU `cpu`, busy together for `ms`:
+/// how many rounds each got through.
+fn compete(cpu: u64, threads: &[As], ms: u64) -> Vec<u64> {
+    let go = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicU64::new(0));
+    let counts: Vec<Arc<AtomicU64>> = threads.iter().map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let handles: Vec<_> = threads
+        .iter()
+        .zip(&counts)
+        .map(|(&what, count)| {
+            let (go, stop, ready, count) = (go.clone(), stop.clone(), ready.clone(), count.clone());
+            taaj::thread::spawn(move || {
+                taaj::sched_set(abi::sched::THREAD, 0, abi::sched::AFFINITY, 1 << cpu).expect("on the one CPU");
+                // Ready first: a thread that makes itself background may
+                // never run again beside a busy one, to say so.
+                ready.fetch_add(1, Ordering::SeqCst);
+                match what {
+                    As::Nice(value) => nice(value),
+                    As::Context(context) => taaj::sched_context_bind(context).expect("on the context"),
+                }
+                while !go.load(Ordering::Relaxed) {
+                    core::hint::spin_loop();
+                }
+                let mut rounds = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    rounds += 1;
+                    if rounds % 1024 == 0 {
+                        count.store(rounds, Ordering::Relaxed);
+                    }
+                    core::hint::spin_loop();
+                }
+            })
+            .expect("a busy thread")
+        })
+        .collect();
+    while ready.load(Ordering::SeqCst) < threads.len() as u64 {
+        taaj::sleep_until_ns(taaj::monotonic_ns() + 1_000_000);
+    }
+    go.store(true, Ordering::Relaxed);
+    taaj::sleep_until_ns(taaj::monotonic_ns() + ms * 1_000_000);
+    // Read at the end of the time, before they are stopped: a starved
+    // thread would otherwise count while the others wind down.
+    let got: Vec<u64> = counts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    stop.store(true, Ordering::Relaxed);
+    for handle in handles {
+        handle.join();
+    }
+    got
+}
+
+/// K97, K99: see the top of the file.
+fn classes() {
+    let cpu = test_cpu();
+    let got = compete(cpu, &[As::Nice(0), As::Nice(5)], 1000);
+    let ratio = got[0] * 100 / got[1].max(1);
+    println!("threadcheck: on one CPU, nice 0 and nice 5 got {} and {} rounds: {}.{:02} to 1 (their weights 3.06 to 1)", got[0], got[1], ratio / 100, ratio % 100);
+    assert!(got[1] > 0, "a thread at nice 5 got nothing beside one at nice 0: priorities still strict (K99)");
+    assert!((180..=500).contains(&ratio), "nice 0 and nice 5 shared a CPU {ratio}/100 to 1, not about 3 to 1 (K99)");
+
+    let got = compete(cpu, &[As::Nice(0), As::Nice(19)], 500);
+    println!("threadcheck: nice 0 and nice 19 (background) got {} and {} rounds", got[0], got[1]);
+    assert!(got[1] * 20 < got[0], "a background thread (nice 19) ran beside a busy one at nice 0 (K99)");
+
+    // A context of 2 ms in 10: a fifth of the CPU, beside a thread with
+    // none that gets the rest - a quarter of its rounds.
+    let context = taaj::sched_context_create(0, 2_000_000, 10_000_000).expect("a scheduling context");
+    let got = compete(cpu, &[As::Context(context), As::Nice(0)], 1000);
+    let ratio = got[0] * 100 / got[1].max(1);
+    println!("threadcheck: on a context of 2 ms in 10, beside a thread with none: {} and {} rounds, {ratio}% (about 25)", got[0], got[1]);
+    assert!((10..=45).contains(&ratio), "a thread on a budget of 2 ms in 10 got {ratio}% of an unlimited one's rounds, not about 25 (K97)");
+    taaj::close(context).expect("closed");
+
+    assert_eq!(taaj::sched_context_create(-5, 1_000_000, 10_000_000).err(), Some(taaj::Error::AccessDenied), "a context above the ceiling");
+    assert_eq!(taaj::sched_context_create(0, 0, 10_000_000).err(), Some(taaj::Error::InvalidArgument), "a context of no time");
+    assert_eq!(taaj::sched_context_create(0, 2, 1).err(), Some(taaj::Error::InvalidArgument), "more time than the period");
+    let (one, other) = taaj::channel_create().expect("a channel");
+    assert_eq!(taaj::sched_context_bind(one).err(), Some(taaj::Error::WrongType), "a channel taken as a context");
+    taaj::close(one).expect("closed");
+    taaj::close(other).expect("closed");
+    println!("threadcheck: classes and budgets, all passed");
+}
+
+/// Busy for `ms` by the clock.
+fn busy_for(ms: u64) {
+    let until = taaj::monotonic_ns() + ms * 1_000_000;
+    while taaj::monotonic_ns() < until {
+        core::hint::spin_loop();
+    }
+}
+
+/// K98: see the top of the file. How long three calls take, from a
+/// thread on `context` (or none), to a server doing 10 ms for each.
+fn three_calls(context: Option<taaj::Handle>) -> u64 {
+    let (client, server_end) = taaj::channel_create().expect("a channel");
+    let server = taaj::thread::spawn(move || {
+        let mut request = [0u8; 8];
+        loop {
+            let (length, _) = taaj::receive(server_end, &mut request, &mut []).expect("a request");
+            if request[0] == b'Q' {
+                break;
+            }
+            busy_for(10);
+            taaj::send(server_end, &request[..length], &[]).expect("an answer");
+        }
+    })
+    .expect("the server");
+    let took = Arc::new(AtomicU64::new(0));
+    let caller = {
+        let took = took.clone();
+        taaj::thread::spawn(move || {
+            if let Some(context) = context {
+                taaj::sched_context_bind(context).expect("on the context");
+            }
+            let mut reply = [0u8; 8];
+            let start = taaj::monotonic_ns();
+            for _ in 0..3 {
+                taaj::call(client, b"C", &[], &mut reply, &mut [], None).expect("an answer");
+            }
+            took.store((taaj::monotonic_ns() - start) / 1_000_000, Ordering::SeqCst);
+            taaj::send(client, b"Q", &[]).expect("the last request");
+        })
+        .expect("the caller")
+    };
+    caller.join();
+    server.join();
+    taaj::close(client).expect("closed");
+    taaj::close(server_end).expect("closed");
+    took.load(Ordering::SeqCst)
+}
+
+fn client_pays() {
+    let free = three_calls(None);
+    let context = taaj::sched_context_create(0, 5_000_000, 50_000_000).expect("a scheduling context");
+    let paying = three_calls(Some(context));
+    taaj::close(context).expect("closed");
+    println!("threadcheck: three calls of 10 ms of a server's work: {free} ms; from a client on 5 ms in 50: {paying} ms (about 300)");
+    assert!(free < 150, "three calls of 10 ms took {free} ms with no budget");
+    assert!(paying >= 150, "a client on 5 ms in 50 made three calls of 10 ms in {paying} ms: the server's time was not charged to it (K98)");
+    println!("threadcheck: a server's time is charged to its client's budget, all passed");
+}
+
+/// How long each count covers, and how many there are: four seconds.
+const BUCKET_NS: u64 = 100_000_000;
+const BUCKETS: usize = 40;
+
+/// K100: `threadcheck share N` - see the top of the file. Prints the
+/// counts with the clock's tenth of a second of the first.
+fn share(threads: usize) {
+    taaj::sched_set(abi::sched::PROCESS, 0, abi::sched::AFFINITY, 1 << test_cpu()).expect("on the one CPU");
+    let first = taaj::monotonic_ns() / BUCKET_NS + 1;
+    let counts: Arc<Vec<AtomicU64>> = Arc::new((0..BUCKETS).map(|_| AtomicU64::new(0)).collect());
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let counts = counts.clone();
+            taaj::thread::spawn(move || loop {
+                let mut rounds = 0u64;
+                while rounds < 4096 {
+                    rounds += 1;
+                    core::hint::spin_loop();
+                }
+                let now = taaj::monotonic_ns() / BUCKET_NS;
+                if now >= first + BUCKETS as u64 {
+                    break;
+                }
+                if now >= first {
+                    counts[(now - first) as usize].fetch_add(rounds, Ordering::Relaxed);
+                }
+            })
+            .expect("a busy thread")
+        })
+        .collect();
+    for handle in handles {
+        handle.join();
+    }
+    let mut line = alloc::format!("threadcheck share {threads}: from {first}:");
+    for count in counts.iter() {
+        line.push_str(&alloc::format!(" {}", count.load(Ordering::Relaxed) / 4096));
+    }
+    println!("{line}");
 }
 
 /// This thread's priority, as a nice value.
@@ -150,8 +371,10 @@ fn lent_priority() {
     }
     let called = median(called) / 1000;
     println!("threadcheck: a server at nice 19, {BUSY} threads busy at nice 5: a plain request not answered in 200 ms; with a call, both in {first} us; then calls {called} us (median)");
-    // Lent nice 0 it is more important than every busy thread and takes
-    // a CPU at once: a round trip is two switches, tens of microseconds
+    // Lent nice 0 it is in the fair class with the busy threads, but of
+    // three times their weight, and woken owed time: its deadline is the
+    // earliest, and it takes a CPU at once (K99's wake-up preemption) -
+    // a round trip is two switches, tens of microseconds
     // (a millisecond or so emulated). Not lent, it never runs at all
     // (the plain request above). The limit is loose, for a loaded host:
     // anything finite is the loan working.

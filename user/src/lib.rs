@@ -907,6 +907,25 @@ pub fn thread_interrupt(thread: u64) -> Result<(), Error> {
     abi::decode(syscall(call::THREAD_INTERRUPT, thread, 0, 0)).map(|_| ())
 }
 
+/// A scheduling context (K97): `priority` (-20 to 19, no more important
+/// than this process's ceiling), and `capacity_ns` of running in each
+/// `period_ns`. A handle, which may be sent to another program.
+pub fn sched_context_create(priority: i64, capacity_ns: u64, period_ns: u64) -> Result<Handle, Error> {
+    abi::decode(syscall(call::SCHED_CONTEXT_CREATE, abi::sched::level(priority), capacity_ns, period_ns))
+}
+
+/// The calling thread runs on `context` from now on (K97): at its
+/// priority, and within its budget.
+pub fn sched_context_bind(context: Handle) -> Result<(), Error> {
+    abi::decode(syscall(call::SCHED_CONTEXT_BIND, context, 0, 0)).map(|_| ())
+}
+
+/// The calling thread leaves its scheduling context, and gets back its
+/// own priority.
+pub fn sched_context_leave() -> Result<(), Error> {
+    abi::decode(syscall(call::SCHED_CONTEXT_BIND, 0, 1, 0)).map(|_| ())
+}
+
 /// `signal` to this process when `process` ends.
 pub fn process_notify(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::PROCESS_NOTIFY, process, signal, 0)).map(|_| ())
