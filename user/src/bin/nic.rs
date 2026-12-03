@@ -609,7 +609,11 @@ impl nic_service::Card for Card {
     }
 
     /// Read once, at start: the card's status is not watched.
+    /// Read from the card each time (K32): a cable pulled out shows at
+    /// once, where the card says (STATUS accepted).
     fn link_up(&mut self) -> bool {
+        let status = u16::from(self.registers.config(net::CONFIG_STATUS)) | u16::from(self.registers.config(net::CONFIG_STATUS + 1)) << 8;
+        self.link_up = net::link_up(self.accepted, status);
         self.link_up
     }
 

@@ -16,6 +16,7 @@ pub const OP_TCP_LISTEN: u8 = 5;
 pub const OP_FILTER_SET: u8 = 6;
 pub const OP_FILTER_GET: u8 = 7;
 pub const OP_TIME_SYNC: u8 = 8;
+pub const OP_LOSS_SET: u8 = 9;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -300,6 +301,37 @@ impl TimeSync {
         let to = get_u32(message, &mut at)?;
         let port = get_u16(message, &mut at)?;
         (at == message.len()).then_some(TimeSync { to, port })
+    }
+}
+
+/// net.admin's, for tests (K35): from now on, `percent` frames in a hundred dropped on purpose, each way - a lossy network made of a good one. 0: none. Answered Status (OK, BAD_REQUEST above 50, NOT_ALLOWED).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LossSet {
+    pub percent: u8,
+}
+
+impl LossSet {
+    pub const OP: u8 = 9;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.percent)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let percent = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(LossSet { percent })
     }
 }
 
@@ -749,6 +781,7 @@ pub enum Request<'a> {
     FilterSet(FilterSet<'a>),
     FilterGet(FilterGet),
     TimeSync(TimeSync),
+    LossSet(LossSet),
 }
 
 impl<'a> Request<'a> {
@@ -764,6 +797,7 @@ impl<'a> Request<'a> {
             FilterSet::OP => FilterSet::decode(message).map(Request::FilterSet),
             FilterGet::OP => FilterGet::decode(message).map(Request::FilterGet),
             TimeSync::OP => TimeSync::decode(message).map(Request::TimeSync),
+            LossSet::OP => LossSet::decode(message).map(Request::LossSet),
             _ => None,
         }
     }
@@ -820,6 +854,11 @@ mod written_tests {
         assert_eq!(TimeSync::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::TimeSync(sent)));
         assert_eq!(TimeSync::decode(&out[..n + 1]), None);
+        let sent = LossSet { percent: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(LossSet::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::LossSet(sent)));
+        assert_eq!(LossSet::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));

@@ -15,6 +15,7 @@
 #define NET_OP_FILTER_SET 6
 #define NET_OP_FILTER_GET 7
 #define NET_OP_TIME_SYNC 8
+#define NET_OP_LOSS_SET 9
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -117,6 +118,17 @@ static inline size_t net_time_sync_encode(unsigned char *out, size_t room, uint3
     if (!taaj_put_u32(out, room, &at, to))
         return 0;
     if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    return at;
+}
+
+/* net.admin's, for tests (K35): from now on, `percent` frames in a hundred dropped on purpose, each way - a lossy network made of a good one. 0: none. Answered Status (OK, BAD_REQUEST above 50, NOT_ALLOWED). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_loss_set_encode(unsigned char *out, size_t room, uint8_t percent)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 9))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, percent))
         return 0;
     return at;
 }

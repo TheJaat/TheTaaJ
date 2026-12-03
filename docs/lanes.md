@@ -52,7 +52,6 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 |---|---|---|
 | `sched` K98 | K97 scheduling contexts (K61 done, K65 entry 308) | `sched` |
 | `ipc` K73 services with several threads; `taajfs` J78 | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs` |
-| `network` K54 shared rings | K63 bigger messages or rings | `ipc` |
 | `taajfs` J79 a shared page cache | ~~K88 a generic pager~~, J58 sealed objects | `memory` - K88 done (`memory-8`) |
 | `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
 | `files` J63-J67, `services` ~~K105~~ (done in `services-3`), `crypto` J99 | J62 a namespace per process | `files` |
@@ -103,13 +102,10 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 
 | Item | Wave | Note |
 |---|---|---|
-| K32 | 2 | Link state |
-| K54 | 3 | Frames through shared rings (after `ipc`'s K63) |
-| K203 | 3 | The network service with a pool of threads (K73's other half): with K35 and K54 in `net-6`, the stack's connections served apart (the user, 2026-12-02) |
-| K35 | 3 | TCP's extensions |
+| K203 | 3 | The network service with a pool of threads (K73's other half): the stack's connections served apart (the user, 2026-12-02); a branch of its own after `net-6b`, whose journal says what it needs |
+| K209 | 3 | Routes and interfaces from a program (after K57) |
+| K210 | 3 | A stream's bytes through shared rings, the service and a program (after K54) |
 | K59 | 3 | Sockets that survive a restart (with `services`' K146) |
-| K57 | 3 | A routing table |
-| K38 | 3 | HTTP server: several connections |
 | K36 | 3 | IPv6 |
 | K37 | 3 | TLS 1.3 (after `crypto`'s K176/K177) |
 
@@ -252,7 +248,6 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools. It is the lane least 
 | J101 | 3 | A repository (after `network`'s K31, K37) |
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K182 | 3 | The key service (after `files`' K108) |
-| K183 | 3 | Encrypted swap (with `memory`'s E5) |
 | K185 | 3 | SSH (after `network`'s K37 and K182) |
 | K181 | 3 | The CPU's crypto instructions (after Era 8's XSAVE) |
 | K180 | 3 | Ours takes over: last |

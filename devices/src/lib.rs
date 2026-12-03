@@ -45,13 +45,15 @@ impl Kind {
     /// How many devices of this kind are driven: the first ones found.
     /// Disks: fs takes the first, and the TARGETS after it are the
     /// installer's to choose from (K12, `install.disk`, `install.disk.2`,
-    /// `install.disk.3`; mounting them is `files`' J67). One card,
-    /// because net takes one; one USB controller and one GPU; up to
+    /// `install.disk.3`; mounting them is `files`' J67). Two cards, two
+    /// networks for net (K57); one USB controller and one GPU; up to
     /// four inputs, which one `hid` drives together.
     pub const fn most(self) -> usize {
         match self {
             Kind::Input => 4,
             Kind::Disk => 1 + TARGETS,
+            // Two networks, through a card each (K57).
+            Kind::Card => 2,
             _ => 1,
         }
     }
@@ -331,6 +333,12 @@ mod tests {
         assert_eq!(taken.take(Kind::Disk), Some(0));
         assert_eq!(taken.take(Kind::Disk), Some(1), "a second disk: the installer's (K12)");
         assert_eq!(taken.take(Kind::Card), Some(0));
+        assert_eq!(taken.take(Kind::Card), Some(1), "a second card: a second network (K57)");
+        assert_eq!(taken.take(Kind::Card), None);
+        // One of each of the rest.
+        for kind in [Kind::Usb, Kind::Gpu, Kind::Audio] {
+            assert_eq!((taken.take(kind), taken.take(kind)), (Some(0), None), "{kind:?}");
+        }
         for n in 0..4 {
             assert_eq!(taken.take(Kind::Input), Some(n));
         }

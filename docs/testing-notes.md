@@ -7245,3 +7245,62 @@ Automated: `make swap64-test`, `make aarch64-swap-test`, `make test64`.
 [The entry](journal/309-test-lessons.md)
 
 `FAIL: <machine>: <why>` from a part not found, with the line in the log: since this entry, a part's mark is found after the prompt too (`taaj:/> == info ==`).
+
+---
+
+## 310 · The link noticed, a web server for more than one at a time, and a routing table
+
+[The entry](journal/310-net-5.md)
+
+Start: `make run64` (one card), or as `route-test.sh` does with two.
+
+| Type | You should see |
+|---|---|
+| `httpd 8080` | serving; a browser on the host (port 8080 forwarded) loads a page and its files on one connection |
+| `ping 192.168.7.2` (two cards) | answers, through the second card |
+
+Automated: `cargo test` in `net/`, `make route64-test`, `make aarch64-route-test`, `make http64-test`, `make net64-test`.
+
+---
+
+## 311 · TCP's window scale, timestamps, selective acknowledgments and keepalive
+
+[The entry](journal/311-net-6.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `netfilter loss 10` (with net.admin), then `httpd 80` and a browser on a forwarded port | pages still load, a little slower; `netinfo` counts segments sent again |
+
+Automated: `cargo test` in `net/`, `make lossy64-test`, `make netbench64-test`.
+
+---
+
+## 312 · Frames through shared rings
+
+[The entry](journal/312-net-6b.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `niccheck` (with a peer: `make net64-test`) | `[niccheck] N checks, all passed`, the rings' among them |
+| `netbench` against `netbench-host.py` | TCP out and in about twice what net-6 showed |
+
+Automated: `cargo test --release` in `ring/`, `make net64-test`, `make netbench64-test`.
+
+---
+
+## 313 · Swap, encrypted
+
+[The entry](journal/313-crypto-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| (at boot, in the log) | `[swapd] ready: memory swapped to /var/swap, up to 1024 MiB, each page encrypted with a key made at boot` |
+| `swapcheck` | `swapcheck: ... every page as written` |
+
+Automated: `make swap64-test`, `make aarch64-swap-test` (both read `/var/swap` from the disk afterwards).

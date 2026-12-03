@@ -1,0 +1,13 @@
+# A second network card's driver (K57): a second network for net -
+# virtio's (nic) or Intel's (e1000), as for the first. Not in a recovery
+# start (K133).
+program $card2
+when card2
+unless recovery
+grant card2.device none
+grant card2.dma read write
+grant card2.info.rx receive
+grant card2.in receive
+serves nic.2 card2.out send
+watch card2.out nic-info 200
+priority watched
