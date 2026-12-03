@@ -1,6 +1,6 @@
 # USB as a bus, and USB 3 hubs (K78, K2)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-03. The user's list of 2026-12-03: the fifth branch, after `devices-irq-dma`, on which it is stacked.*
+*Journal entry #318 · MaK-WSL/sched, 2026-12-03. The user's list of 2026-12-03: the fifth branch, after `devices-irq-dma`, on which it is stacked.*
 
 ## Why
 

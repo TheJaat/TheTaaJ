@@ -7348,3 +7348,13 @@ Automated: `make swap64-test`, `make aarch64-swap-test` (both read `/var/swap` f
 - `nvme64-test`: "8 at once in 4 queue(s)", and "[pci] ...: MSI-X entry N, a line of its own, message to 0xfee0N000" - the queues' interrupts round the CPUs (K79).
 - `[selftest] serial: N bytes by M transmit interrupts` (every PC boot): programs' output written by COM1's interrupt (K22).
 - A typed line that did not run now leaves `$LOG.cpus`: each CPU's RIP, RSP and CS, twice a second apart (`qemu-boot.sh`).
+
+---
+
+## 318 · USB as a bus, and USB 3 hubs (K78, K2)
+
+[The entry](journal/318-devices-usb-2.md)
+
+- `usb64-test`: the tests wait for `usbhid`'s "[usbhid] port N: keys from 0627:0001", not `usb`'s "keyboard ... ready" (bug 2). The sticks are `usbstorage`'s: "[usb] port N: a stick (...) - to usbstorage", then "[usbstorage] port N: disk "QEMU QEMU HARDDISK" ... ready" (a second: "... ready - another stick, not the disk"). The stick machine's `disk stall` restarts `usbstorage`, not `usb`; the keyboard typing the steps is a USB one on the same controller.
+- `stick64-test`: the stick is named by `usbstorage`.
+- At poweroff with a stick as the disk: "usbhid kbd shell fs usbstorage usb" in that order.
