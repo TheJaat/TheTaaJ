@@ -10,7 +10,7 @@ use taaj::{println, rights};
 taaj::program!(main);
 
 fn main() -> i64 {
-    let Ok(memory) = taaj::memory_create(4096) else { return 1 };
+    let Ok(memory) = taaj::memory_create(taaj::page_size()) else { return 1 };
     let Ok(read_only) = taaj::duplicate(memory, rights::READ) else { return 2 };
     if taaj::memory_map(read_only, true).is_ok() {
         println!("[memro] FAILED: mapped a read-only handle writable");

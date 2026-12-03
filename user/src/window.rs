@@ -122,7 +122,7 @@ impl Window {
 
     fn open_with(server: Handle, message: &[u8], request: &Open, wait: u64) -> Result<Window, WindowError> {
         // The pixels: whole pages, mapped here to draw in.
-        let size = request.bytes().div_ceil(4096) * 4096;
+        let size = request.bytes().next_multiple_of(crate::page_size());
         let memory = crate::memory_create(size)?;
         let pixels = match crate::memory_map(memory, true) {
             Ok(pixels) => pixels.cast::<u32>(),
@@ -215,7 +215,7 @@ impl Window {
         if !(1..=gui::protocol::SIZE_MAX).contains(&width) || !(1..=gui::protocol::SIZE_MAX).contains(&height) {
             return Err(WindowError::Invalid);
         }
-        let size = (width as u64 * height as u64 * 4).div_ceil(4096) * 4096;
+        let size = (width as u64 * height as u64 * 4).next_multiple_of(crate::page_size());
         let memory = crate::memory_create(size)?;
         let pixels = match crate::memory_map(memory, true) {
             Ok(pixels) => pixels.cast::<u32>(),
@@ -287,7 +287,7 @@ impl Window {
     /// the user pastes into.
     pub fn copy(&self, text: &[u8]) -> Result<(), Error> {
         let length = text.len().min(gui::protocol::CLIPBOARD_MAX as usize);
-        let memory = crate::memory_create((length.max(1) as u64).div_ceil(4096) * 4096)?;
+        let memory = crate::memory_create((length.max(1) as u64).next_multiple_of(crate::page_size()))?;
         let result = (|| {
             let base = crate::memory_map(memory, true)?;
             // SAFETY: a fresh mapping of at least `length` bytes.

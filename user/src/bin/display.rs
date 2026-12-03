@@ -203,7 +203,7 @@ struct Pixels {
 
 impl Pixels {
     fn new(width: u32, height: u32) -> Option<Pixels> {
-        let bytes = (u64::from(width) * u64::from(height) * 4).div_ceil(4096) * 4096;
+        let bytes = (u64::from(width) * u64::from(height) * 4).next_multiple_of(taaj::page_size());
         let memory = taaj::memory_create(bytes).ok()?;
         let base = taaj::memory_map(memory, true).ok()?.cast::<u32>();
         // The mapping stays as long as the process: the handle is not

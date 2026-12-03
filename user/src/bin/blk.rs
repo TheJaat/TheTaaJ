@@ -207,7 +207,7 @@ impl Disk {
             // SAFETY: the start of the DMA memory, page-aligned, used for
             // nothing else; QUEUE_AREA bytes, more than layout.total.
             let queue = Queue::new(memory, layout);
-            out32(register(legacy::QUEUE_PFN), (info.dma_physical / 4096) as u32);
+            out32(register(legacy::QUEUE_PFN), (info.dma_physical / 4096) as u32); // legacy PCI: always 4 KiB units
             out8(register(legacy::STATUS), legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
             // The device's configuration: first, its size in sectors.
@@ -296,7 +296,7 @@ impl Disk {
             write(mmio::GUEST_FEATURES_SELECT, 0);
             write(mmio::GUEST_FEATURES, offered & virtio::block::FEATURE_FLUSH);
 
-            write(mmio::GUEST_PAGE_SIZE, 4096);
+            write(mmio::GUEST_PAGE_SIZE, taaj::page_size() as u32);
             write(mmio::QUEUE_SELECT, 0);
             let Some(size) = mmio::queue_size(read(mmio::QUEUE_SIZE_MAX), QUEUE_AREA) else {
                 status(legacy::FAILED);
@@ -307,7 +307,7 @@ impl Disk {
             let queue = Queue::new(memory, layout);
             write(mmio::QUEUE_SIZE, u32::from(size));
             write(mmio::QUEUE_ALIGN, 4096);
-            write(mmio::QUEUE_PFN, (info.dma_physical / 4096) as u32);
+            write(mmio::QUEUE_PFN, (info.dma_physical / taaj::page_size()) as u32);
             status(legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
             let sectors = u64::from(read(mmio::CONFIG)) | u64::from(read(mmio::CONFIG + 4)) << 32;
@@ -581,7 +581,7 @@ fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Opt
 fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Disk, i64> {
     // Where the BAR begins in the mapping, and how much of it there is:
     // asked of the kernel, not taken from the description.
-    let offset = (info.registers % 4096) as usize;
+    let offset = (info.registers % taaj::page_size()) as usize;
     let mapped = taaj::memory_size(registers).unwrap_or(0);
     let size = info.registers_size.min(mapped.saturating_sub(offset as u64));
     if info.dma_size < DMA_NEEDED || !info.registers_in_memory() || size == 0 {
@@ -670,6 +670,11 @@ fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
     })
 }
 
+/// Whether this CPU has no instructions for I/O ports (K167: PCI on
+/// AArch64): a transitional virtio disk - legacy ports and the modern
+/// structures both - is then driven the modern way, through memory.
+const NO_PORTS: bool = cfg!(not(target_arch = "x86_64"));
+
 fn main() -> i64 {
     // The device's handle (K75: its registers and interrupt are asked
     // of it), its DMA memory (init's, kept across restarts), its
@@ -693,7 +698,7 @@ fn main() -> i64 {
     // Which kind of device: the two descriptions differ in length. A
     // legacy virtio device: its ports in BAR 0, its interrupt MSI-X or
     // none (it has no MSI).
-    let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_BLOCK) {
+    let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_BLOCK || (NO_PORTS && info.device_id == virtio::PCI_DEVICE_BLOCK)) {
         // A modern one (K81): its structures, from its capability list,
         // all in one BAR - its interrupt MSI-X, or none.
         let read = |at: u8| taaj::device::config_read(handle, u64::from(at), 1).map_or(0, |byte| byte as u8);
@@ -738,6 +743,11 @@ fn main() -> i64 {
         Ok(disk) => disk,
         Err(code) => return code,
     };
+    // A device whose DMA does not see the CPUs' caches (K164): the queue
+    // and every request's buffers synced around each request.
+    if taaj::device::sync_queues(handle, dma, disk.memory, disk.physical, &mut [&mut disk.queue]) {
+        println!("[blk] its DMA does not see the caches: memory synced around every request (K164)");
+    }
 
     block_service::serve_queued(&mut disk, "blk", writers, readers)
 }

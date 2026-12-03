@@ -1,0 +1,2 @@
+# swapcheck: swap memory written and read back (E5).
+uses swap

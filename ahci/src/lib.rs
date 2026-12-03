@@ -187,6 +187,10 @@ pub mod port {
 
     /// SIG: what kind of device answered.
     pub const SIG_ATA: u32 = 0x0000_0101;
+    /// What SIG holds before the device has sent its first FIS: until
+    /// the port receives FISes (FRE), which firmware switches on - and
+    /// nobody has, on a machine started without firmware (K167).
+    pub const SIG_NONE: u32 = 0xFFFF_FFFF;
     pub const SIG_ATAPI: u32 = 0xEB14_0101;
     pub const SIG_SEMB: u32 = 0xC33C_0101;
     pub const SIG_PM: u32 = 0x9669_0101;
@@ -627,14 +631,23 @@ impl<H: Hba> Disk<H> {
         hba.write(hba::GHC, ghc | hba::GHC_AE);
 
         let implemented = hba.read(hba::PI);
-        let port = (0..32)
-            .filter(|&n| implemented & (1 << n) != 0)
-            .find(|&n| {
-                let ssts = hba.read(port::register(n, port::SSTS));
-                let sig = hba.read(port::register(n, port::SIG));
-                attached(ssts, sig) == Attached::Disk
-            })
-            .ok_or("no disk is attached")?;
+        let mut ports = (0..32).filter(|&n| implemented & (1 << n) != 0);
+        let mut port = ports.clone().find(|&n| {
+            let ssts = hba.read(port::register(n, port::SSTS));
+            let sig = hba.read(port::register(n, port::SIG));
+            attached(ssts, sig) == Attached::Disk
+        });
+        // No port has said what it holds: nothing switched their FIS
+        // receiving on, and a device sends its signature only then
+        // (K167: no firmware). Each port with a device, in turn, until a
+        // disk answers.
+        if port.is_none() {
+            port = ports.find(|&n| {
+                let unsaid = attached(hba.read(port::register(n, port::SSTS)), hba.read(port::register(n, port::SIG)));
+                unsaid == Attached::Other(port::SIG_NONE) && signature(&mut hba, &dma, cap, n) == port::SIG_ATA
+            });
+        }
+        let port = port.ok_or("no disk is attached")?;
 
         if dma.physical(dma.size) > 1 << 32 && cap & hba::CAP_S64A == 0 {
             return Err("the DMA memory is above 4 GiB, which this controller cannot reach");
@@ -959,6 +972,26 @@ fn stop<H: Hba>(hba: &mut H, n: usize) -> Result<(), &'static str> {
         return Err("the port would not stop receiving");
     }
     Ok(())
+}
+
+/// The signature of the device on port `n`, once the port receives
+/// FISes into `dma`'s area for them; SIG_NONE if none comes within
+/// LINK_WAIT. The port is left receiving: `start` stops it again.
+fn signature<H: Hba>(hba: &mut H, dma: &Dma, cap: u32, n: usize) -> u32 {
+    let at = |offset| port::register(n, offset);
+    if stop(hba, n).is_err() {
+        return port::SIG_NONE;
+    }
+    let received = dma.physical(layout::RECEIVED_FIS);
+    hba.write(at(port::FB), received as u32);
+    hba.write(at(port::FBU), (received >> 32) as u32);
+    let mut command = hba.read(at(port::CMD)) | port::CMD_FRE;
+    if cap & hba::CAP_SSS != 0 {
+        command |= port::CMD_SUD;
+    }
+    hba.write(at(port::CMD), command);
+    let _ = wait_for(hba, LINK_WAIT, |hba| hba.read(at(port::SIG)) != port::SIG_NONE);
+    hba.read(at(port::SIG))
 }
 
 /// Whether the disk becomes ready - neither busy nor waiting for data -

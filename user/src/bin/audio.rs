@@ -87,7 +87,7 @@ const DRAIN_WAIT: u64 = 1000;
 const CODEC_BUFFER: u64 = 8192;
 
 fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle) -> Result<Player<Registers>, i64> {
-    let offset = (info.registers % 4096) as usize;
+    let offset = (info.registers % taaj::page_size()) as usize;
     let size = info.registers_size as usize;
     let fits = taaj::memory_size(registers).is_ok_and(|mapped| (offset + size) as u64 <= mapped);
     if !info.registers_in_memory() || !fits || size < hda::reg::STREAMS + 2 * hda::reg::STREAM_SIZE {

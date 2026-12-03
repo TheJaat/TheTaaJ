@@ -51,9 +51,9 @@ fn main() -> i64 {
             // SAFETY: the object is at least three pages (the client says
             // so); the scan stops inside the third.
             unsafe {
-                let text = base.add(2 * 4096);
+                let text = base.add(2 * taaj::page_size() as usize);
                 let mut n = 0;
-                while n < 4096 && text.add(n).read_volatile() != 0 {
+                while n < taaj::page_size() as usize && text.add(n).read_volatile() != 0 {
                     text.add(n).write_volatile(text.add(n).read_volatile().to_ascii_uppercase());
                     n += 1;
                 }

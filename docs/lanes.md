@@ -53,13 +53,13 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `sched` K98 | K97 scheduling contexts (K61 done, K65 entry NNN) | `sched` |
 | `ipc` K73 services with several threads; `taajfs` J78 | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs` |
 | `network` K54 shared rings | K63 bigger messages or rings | `ipc` |
-| `taajfs` J79 a shared page cache | K88 a generic pager, J58 sealed objects | `memory` |
+| `taajfs` J79 a shared page cache | ~~K88 a generic pager~~, J58 sealed objects | `memory` - K88 done (`memory-8`) |
 | `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
 | `files` J63-J67, `services` ~~K105~~ (done in `services-3`), `crypto` J99 | J62 a namespace per process | `files` |
 | ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
-| `arch` K161/K162 (page size, page-table shape) | `memory`'s K90/K91 merged (both change `paging.rs`) | `memory` |
+| ~~`arch` K161/K162 (page size, page-table shape)~~ | ~~`memory`'s K90/K91 merged (both change `paging.rs`)~~ | `memory` - done (`arch-2`) |
 | `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | ~~`network` K156 NTP~~ | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`); K156 itself done (`net-4`) |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
@@ -85,9 +85,7 @@ Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.r
 
 | Item | Wave | Note |
 |---|---|---|
-| K88 | 3 | The generic pager |
-| K89 | 3 | Pages given back under pressure |
-| E5 | 3 | Swap to a disk file (with K89) |
+| K208 | 3 | Every program's own memory swappable (after K89, E5) |
 
 ### `ci` - TheJat-WSL/ci · Era 25, the test suite, then Era 22 (observability)
 
@@ -266,11 +264,10 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 |---|---|---|
 | K166 | 1 | The toolchain for every target |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
-| K161 | 2 | The page size a parameter (after `memory`'s K90/K91) |
-| K162 | 2 | Page tables of any shape (with K161) |
-| K164 | 2 | Non-coherent DMA (with `devices`' K80) |
-| K167 | 2 | PCIe on AArch64 (`devices`' K75 done, entry 171) |
 | K168 | 2 | Every Tier 1 test on both Tier 1 CPUs |
+| K205 | 3 | Bigger pages and five levels, booted (after K161, K162) |
+| K206 | 2 | Non-coherent DMA in every driver (after K164) |
+| K207 | 2 | PCI on AArch64: bridges, the ITS, I/O BARs (after K167) |
 | K170 | 3 | LoongArch64 |
 | K171 | 3 | PowerPC64 |
 | K172 | 3 | s390x |

@@ -144,7 +144,7 @@ pub extern "C" fn getauxval(kind: c_ulong) -> c_ulong {
         AT_PHDR => headers().0 as c_ulong,
         AT_PHENT => PHENT as c_ulong,
         AT_PHNUM => headers().1 as c_ulong,
-        AT_PAGESZ => 4096,
+        AT_PAGESZ => crate::system::page_size() as c_ulong,
         AT_CLKTCK => abi::TICKS_PER_SECOND as c_ulong,
         AT_RANDOM => random_bytes() as c_ulong,
         AT_BASE | AT_FLAGS | AT_UID | AT_EUID | AT_GID | AT_EGID | AT_HWCAP | AT_HWCAP2 | AT_SECURE => 0,

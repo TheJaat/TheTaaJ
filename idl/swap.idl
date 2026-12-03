@@ -1,0 +1,17 @@
+# Swap (E5): memory a program may have more of than the machine has free, kept by swapd. Its pages go to a file on the disk when memory runs short, and come back when touched. Asked for on "swap".
+protocol swap 1
+
+# Memory of `size` bytes (rounded up to whole pages), zeroed: answered Given with OK and the memory, which the asker maps writable. It lasts while the `life` channel's other end is open: closing it, or ending, gives it back.
+request Memory 1
+    size: u64
+    handle answer
+    handle life
+
+# Init's watchdog asks: answered Given with OK, and no memory.
+request Ping 2
+    handle answer
+
+# What a request is answered: 0 OK, 1 FULL (the swap file has no room), 2 REFUSED; and the memory, as a handle.
+reply Given
+    status: u8
+    handle memory

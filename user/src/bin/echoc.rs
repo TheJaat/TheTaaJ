@@ -139,12 +139,12 @@ fn main() -> i64 {
     check!(taaj::memory_create(0) == Err(Error::InvalidArgument), "an empty memory object");
     check!(taaj::memory_create(abi::MEMORY_MAX + 1) == Err(Error::InvalidArgument), "an oversized one");
     check!(taaj::memory_map(boot, false) == Err(Error::WrongType), "mapped a channel");
-    let Ok(memory) = taaj::memory_create(3 * 4096) else { return 104 };
+    let Ok(memory) = taaj::memory_create(3 * taaj::page_size()) else { return 104 };
     check!(taaj::object_wait(&[memory]) == Err(Error::WrongType), "waited on memory");
     let Ok(base) = taaj::memory_map(memory, true) else { return 105 };
     let sentence = b"shared memory, no copies";
     // SAFETY: the mapping is three pages; this writes into the third.
-    let text = unsafe { core::slice::from_raw_parts_mut(base.add(2 * 4096), sentence.len()) };
+    let text = unsafe { core::slice::from_raw_parts_mut(base.add(2 * taaj::page_size() as usize), sentence.len()) };
     check!(text.iter().all(|&b| b == 0), "a new memory object is zeroed");
     text.copy_from_slice(sentence);
     let Ok(lent) = taaj::duplicate(memory, rights::READ | rights::WRITE | rights::TRANSFER) else { return 106 };
@@ -152,13 +152,13 @@ fn main() -> i64 {
     let reply = taaj::receive(boot, &mut buffer, &mut []);
     check!(reply.map(|(n, _)| &buffer[..n]) == Ok(b"done"), "echod finished");
     // SAFETY: re-reading the mapping, which echod wrote to.
-    let text = unsafe { core::slice::from_raw_parts(base.add(2 * 4096), sentence.len()) };
+    let text = unsafe { core::slice::from_raw_parts(base.add(2 * taaj::page_size() as usize), sentence.len()) };
     check!(text == b"SHARED MEMORY, NO COPIES", "echod's writes are visible here");
     // The handle can go while the mapping stays: the mapping keeps the
     // pages alive.
     check!(taaj::close(memory) == Ok(()), "close the memory handle");
     // SAFETY: the same third page, still mapped: only the handle is gone.
-    check!(unsafe { base.add(2 * 4096).read_volatile() } == b'S', "the mapping outlives the handle");
+    check!(unsafe { base.add(2 * taaj::page_size() as usize).read_volatile() } == b'S', "the mapping outlives the handle");
     check!(taaj::memory_unmap(base) == Ok(()), "unmap");
     check!(taaj::memory_unmap(base) == Err(Error::InvalidArgument), "unmapped twice");
     println!("[echoc] shared three pages with echod; it wrote, we read - no copies");
@@ -201,7 +201,7 @@ fn main() -> i64 {
 
     // 10. Sealed memory (J58): read-only for good, and only once nobody
     //     can write it.
-    let Ok(sealed) = taaj::memory_create(2 * 4096) else { return 108 };
+    let Ok(sealed) = taaj::memory_create(2 * taaj::page_size()) else { return 108 };
     let Ok(writing) = taaj::memory_map(sealed, true) else { return 109 };
     // SAFETY: two pages, mapped writable just above.
     unsafe { writing.write_volatile(b'J') };

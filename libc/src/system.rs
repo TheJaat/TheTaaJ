@@ -286,14 +286,14 @@ const SC_NPROCESSORS_CONF: c_int = 83;
 const SC_NPROCESSORS_ONLN: c_int = 84;
 const SC_GETPW_R_SIZE_MAX: c_int = 70;
 
-/// `sysconf(name)`: a few facts about the system. The page is 4096
-/// bytes on both CPUs TheTaaJ runs on. A program has one thread, so as
+/// `sysconf(name)`: a few facts about the system. The page size is the
+/// kernel's (K161). A program has one thread, so as
 /// far as it can use them there is one processor. -1 with EINVAL for a
 /// question not answered here.
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
     match name {
-        SC_PAGESIZE => 4096,
+        SC_PAGESIZE => page_size() as c_long,
         // POSIX's least: a C program cannot start another yet anyway.
         SC_ARG_MAX => 4096,
         SC_CLK_TCK => abi::TICKS_PER_SECOND as c_long,
@@ -353,7 +353,13 @@ pub extern "C" fn fpathconf(_fd: c_int, name: c_int) -> c_long {
 /// `getpagesize()`: sysconf(_SC_PAGESIZE), the old way of asking.
 #[no_mangle]
 pub extern "C" fn getpagesize() -> c_int {
-    4096
+    page_size() as c_int
+}
+
+/// The page size, asked of the kernel (K161): 4096 on both CPUs today,
+/// more on an AArch64 kernel with bigger pages.
+pub fn page_size() -> usize {
+    taaj::page_size() as usize
 }
 
 /// `fork()`: copying a running program is not how TheTaaJ starts

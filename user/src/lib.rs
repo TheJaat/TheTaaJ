@@ -23,6 +23,7 @@ pub mod nic;
 pub mod nic_service;
 pub mod services;
 pub mod start;
+pub mod swap;
 pub mod sync;
 pub mod pool;
 pub mod thread;
@@ -945,6 +946,40 @@ pub fn memory_create(size: u64) -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_CREATE, size, 0, 0))
 }
 
+/// The size of a page on this machine, in bytes (K161): what memory
+/// objects, reservations and protections are counted in. Asked of the
+/// kernel once, then remembered.
+pub fn page_size() -> u64 {
+    static KNOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let known = KNOWN.load(core::sync::atomic::Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let size = abi::decode(syscall(call::PAGE_SIZE, 0, 0, 0)).unwrap_or(abi::PAGE_SIZE_MIN);
+    KNOWN.store(size, core::sync::atomic::Ordering::Relaxed);
+    size
+}
+
+/// A paged memory object of `size` bytes (K88): each page is asked of
+/// this program - the pager - with an `abi::pager::FILL` message on the
+/// channel whose other end is `channel`, the first time it is touched,
+/// and answered with `memory_supply`. `key` comes back in every message.
+/// `swap`: its pages are written by whoever maps it, and each is sent
+/// to the pager (`abi::pager::STORE`) before memory short takes it (E5).
+pub fn memory_paged(size: u64, channel: Handle, key: u64, swap: bool) -> Result<Handle, Error> {
+    let flags = if swap { abi::pager::SWAP } else { 0 };
+    abi::decode(syscall5(call::MEMORY_PAGED, size, channel, key, flags, 0))
+}
+
+/// The pager's answer (K88): the page at `offset` of a paged object
+/// becomes a copy of `page`, a page's bytes.
+pub fn memory_supply(memory: Handle, offset: u64, page: &[u8]) -> Result<(), Error> {
+    if page.len() as u64 != page_size() {
+        return Err(Error::InvalidArgument);
+    }
+    abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64)).map(|_| ())
+}
+
 /// Maps a memory object; returns where.
 pub fn memory_map(memory: Handle, writable: bool) -> Result<*mut u8, Error> {
     abi::decode(syscall(call::MEMORY_MAP, memory, u64::from(writable), 0)).map(|a| a as *mut u8)
@@ -1223,9 +1258,9 @@ pub fn rights_of(handle: Handle) -> u32 {
 /// With it, whether the last process died serving a request: its hash,
 /// and how many times it has died so now.
 pub fn crash_record() -> Option<(servicefile::crashes::Crashes<'static>, Option<(u64, u64)>)> {
-    let record = (0..abi::SPAWN_HANDLES_MAX).filter_map(startup_handle).find(|&handle| memory_size(handle) == Ok(abi::PAGE_SIZE))?;
+    let record = (0..abi::SPAWN_HANDLES_MAX).filter_map(startup_handle).find(|&handle| memory_size(handle) == Ok(page_size()))?;
     let base = memory_map(record, true).ok()?;
-    const _: () = assert!(servicefile::crashes::WORDS * 8 <= abi::PAGE_SIZE as usize);
+    const _: () = assert!(servicefile::crashes::WORDS * 8 <= abi::PAGE_SIZE_MIN as usize);
     // SAFETY: a page, mapped writable for as long as the process runs
     // (never unmapped), page-aligned, and the only reference to it made
     // in this process: room for the record's words.

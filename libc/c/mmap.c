@@ -22,7 +22,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define PAGE 4096
+/* The page size, the kernel's (K161). */
+#define PAGE ((size_t)getpagesize())
 
 void *__taaj_reserve(size_t size);
 int __taaj_unmap(void *start);

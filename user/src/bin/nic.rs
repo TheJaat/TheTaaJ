@@ -778,6 +778,11 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
     Ok(card)
 }
 
+/// Whether this CPU has no instructions for I/O ports (K167: PCI on
+/// AArch64): a transitional virtio card - legacy ports and the modern
+/// structures both - is then driven the modern way, through memory.
+const NO_PORTS: bool = cfg!(not(target_arch = "x86_64"));
+
 fn main() -> i64 {
     // The device's handle (K75: its registers and interrupt are asked
     // of it), its DMA memory (init's), its description, and requests.
@@ -796,7 +801,7 @@ fn main() -> i64 {
     // Which kind of device: the two descriptions differ in length. A
     // legacy virtio card: its ports in BAR 0, MSI-X or no interrupt.
     let mut interrupt = None;
-    let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_NETWORK) {
+    let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_NETWORK || (NO_PORTS && info.device_id == virtio::PCI_DEVICE_NETWORK)) {
         // A modern one (K81): its structures, from its capability list,
         // all in one BAR - its interrupt MSI-X, or none.
         let read = |at: u8| taaj::device::config_read(handle, u64::from(at), 1).map_or(0, |byte| byte as u8);
@@ -850,5 +855,10 @@ fn main() -> i64 {
         Ok(card) => card,
         Err(code) => return code,
     };
+    // A card whose DMA does not see the CPUs' caches (K164): both queues
+    // and every frame's buffer synced around each use.
+    if taaj::device::sync_queues(handle, dma, card.memory, card.physical, &mut [&mut card.receive, &mut card.transmit]) {
+        println!("[nic] its DMA does not see the caches: memory synced around every frame (K164)");
+    }
     nic_service::serve(&mut card, "nic", requests, interrupt)
 }

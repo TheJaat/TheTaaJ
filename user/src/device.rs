@@ -13,6 +13,8 @@
 //! `claim_pci` asks for the device's DMA, which lasts until the driver
 //! ends (K77).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use abi::device::{self as op, Bar};
 use abi::{call, Error, MmioDeviceInfo, PciDeviceInfo};
 
@@ -46,6 +48,74 @@ pub fn dma(handle: Handle, pages: u64) -> Result<(Handle, u64), Error> {
     let mut physical = 0u64;
     let memory = device(handle, op::DMA, pages, &raw mut physical as u64)?;
     Ok((memory, physical))
+}
+
+/// Whether the device's DMA sees the CPUs' caches (K164). If not, its
+/// driver makes its DMA memory agree with them around each transfer
+/// (`dma_sync`, or `sync_through` and `sync_physical`). A kernel that
+/// does not know the question answers for a device that does.
+pub fn coherent(handle: Handle) -> bool {
+    device(handle, op::COHERENT, 0, 0) != Ok(0)
+}
+
+/// `length` bytes at `offset` of DMA memory made to agree between the
+/// caches and memory (K164): before the device reads them (`to_device`)
+/// or around its writing them.
+pub fn dma_sync(memory: Handle, offset: u64, length: u64, to_device: bool) -> Result<(), Error> {
+    let direction = if to_device { abi::dma::TO_DEVICE } else { abi::dma::FROM_DEVICE };
+    abi::decode(syscall5(call::DMA_SYNC, memory, offset, length, direction, 0)).map(|_| ())
+}
+
+/// The DMA memory `sync_physical` works on: its handle, physical
+/// address and size. A driver has one such memory.
+static SYNC_MEMORY: AtomicU64 = AtomicU64::new(0);
+static SYNC_PHYSICAL: AtomicU64 = AtomicU64::new(0);
+static SYNC_SIZE: AtomicU64 = AtomicU64::new(0);
+/// The syncs made, for the driver to say.
+pub static SYNCS: AtomicU64 = AtomicU64::new(0);
+
+/// Names the DMA memory - `size` bytes at `physical` - that a device
+/// which does not see the caches uses (K164): `sync_physical` then
+/// works on it.
+pub fn sync_through(memory: Handle, physical: u64, size: u64) {
+    SYNC_PHYSICAL.store(physical, Ordering::Relaxed);
+    SYNC_SIZE.store(size, Ordering::Relaxed);
+    SYNC_MEMORY.store(memory, Ordering::Release);
+}
+
+/// For a driver whose device does not see the caches (K164): names its
+/// DMA memory - mapped at `mapped`, `physical` for the device - and
+/// forgets whatever the CPU holds of all of it, written back first, so
+/// that what was set up before this (buffers already offered) agrees
+/// too. Then each of `queues` syncs around every request. True if the
+/// device does not see the caches and this was done.
+pub fn sync_queues(handle: Handle, memory: Handle, mapped: *mut u8, physical: u64, queues: &mut [&mut virtio::Queue]) -> bool {
+    if coherent(handle) {
+        return false;
+    }
+    let size = crate::memory_size(memory).unwrap_or(0);
+    sync_through(memory, physical, size);
+    let _ = dma_sync(memory, 0, size, false);
+    for queue in queues {
+        let at = physical + (queue.base() as u64 - mapped as u64);
+        queue.sync_with(at, sync_physical);
+    }
+    true
+}
+
+/// `dma_sync` by physical address, inside the memory `sync_through`
+/// named: what a virtio queue calls (`Queue::sync_with`). Outside it,
+/// nothing.
+pub fn sync_physical(physical: u64, length: u32, to_device: bool) {
+    let memory = SYNC_MEMORY.load(Ordering::Acquire);
+    let start = SYNC_PHYSICAL.load(Ordering::Relaxed);
+    let Some(offset) = physical.checked_sub(start) else { return };
+    if memory == 0 || offset + u64::from(length) > SYNC_SIZE.load(Ordering::Relaxed) {
+        return;
+    }
+    if dma_sync(memory, offset, u64::from(length), to_device).is_ok() {
+        SYNCS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The device's permission to do DMA (K77): bus mastering is on while
