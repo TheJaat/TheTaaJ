@@ -206,12 +206,11 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| J109 | 3 | Hard links: an inode table (version 9) |
-| K184 | 3 | Per-file encryption (after `crypto`'s K176/K177) |
+| K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
 | J78 | 3 | Several requests at a time (after J71, `devices`' K10, `ipc`'s K73) |
 | J79 | 3 | A shared page cache (after `memory`'s K88 and J58) |
 
-Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109) are version 9.
+Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9.
 
 ### `libc` - TheJat-VM/libc · Era 20, and the libc items of Era 9's list
 
