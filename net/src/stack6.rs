@@ -1012,4 +1012,139 @@ mod tests {
         assert_eq!(off.receive(&ping(v6(A_OWN)), now, &mut wire), Received::Dropped(Why::NotForUs));
         assert_eq!(off.send_echo(v6(B_OWN), 1, 1, b"", now, &mut wire), Sent::NoRoute);
     }
+
+    /// A router's advertisement with these prefixes - (prefix, length,
+    /// flags, valid, preferred) - an MTU and a hop limit.
+    fn advert_with(prefixes: &[(Ipv6, u8, u8, u32, u32)], mtu: u32, hop_limit: u8) -> Vec<u8> {
+        let mut data = vec![0u8; 8];
+        data.extend_from_slice(&[ndp::OPTION_MTU, 1, 0, 0]);
+        data.extend_from_slice(&mtu.to_be_bytes());
+        for &(prefix, length, flags, valid, preferred) in prefixes {
+            let mut option = [0u8; 32];
+            option[..4].copy_from_slice(&[ndp::OPTION_PREFIX, 4, length, flags]);
+            option[4..8].copy_from_slice(&valid.to_be_bytes());
+            option[8..12].copy_from_slice(&preferred.to_be_bytes());
+            option[16..].copy_from_slice(&prefix.0);
+            data.extend_from_slice(&option);
+        }
+        let mut rest = [hop_limit, 0, 0, 0];
+        rest[2..].copy_from_slice(&1800u16.to_be_bytes());
+        icmp_frame(ROUTER_MAC, Ipv6::ALL_NODES.multicast_mac(), v6("fe80::2"), Ipv6::ALL_NODES, 255, icmpv6::ROUTER_ADVERT, rest, &data)
+    }
+
+    #[test]
+    fn what_a_router_says_is_taken_with_care() {
+        let (mut stack, mut wire) = (stack(A_MAC), Sink::default());
+        stack.enable_ipv6(0, 0);
+        let generation = stack.generation6();
+        stack.enable_ipv6(0, 0);
+        assert_eq!(stack.generation6(), generation, "asked twice: once");
+        run(&mut stack, &mut wire, 0, 1000);
+        let prefixes = [
+            // A link-local prefix: never (RFC 4862 5.5.3).
+            (v6("fe80::"), 64, 0xC0, 100, 50),
+            // Preferred longer than valid: a mistake.
+            (v6("2001:db8:1::"), 64, 0xC0, 100, 200),
+            // On the wire, but not 64 bits: no address made in it.
+            (v6("2001:db8:2::"), 48, 0xC0, 100, 50),
+            // On the wire, addresses not to be made in it.
+            (v6("2001:db8:3::"), 64, 0x80, 100, 50),
+        ];
+        // An MTU larger than an Ethernet frame holds: not believed.
+        assert_eq!(stack.receive(&advert_with(&prefixes, 9000, 32), 1500, &mut wire), Received::Handled);
+        assert_eq!(stack.addresses6(0).len(), 1, "no address made: {:?}", stack.addresses6(0));
+        assert_eq!(stack.hop_limit6(), 32, "the router's hop limit is the one sent with");
+        assert_eq!(stack.next_hop(v6("2001:db8:2:5::1")), Some(Ip::V6(v6("2001:db8:2:5::1"))), "on the wire: straight there");
+        assert_eq!(stack.next_hop(v6("2001:db8:3::7")), Some(Ip::V6(v6("2001:db8:3::7"))));
+        assert_eq!(stack.next_hop(v6("2001:db8:1::7")), Some(Ip::V6(v6("fe80::2"))), "the mistaken one: by way of the router");
+        // Five prefixes to make addresses in: room for three more.
+        let many: Vec<(Ipv6, u8, u8, u32, u32)> = (1..=5u16).map(|n| (Ipv6::from_groups([0x2001, 0xdb8, 0x10, n, 0, 0, 0, 0]), 64, 0xC0, 100, 50)).collect();
+        stack.receive(&advert_with(&many, 1280, 0), 2000, &mut wire);
+        assert_eq!(stack.addresses6(0).len(), ADDRESSES_MAX);
+        assert_ne!(stack.generation6(), generation);
+        assert_eq!(stack.hop_limit6(), 32, "0: the router does not say");
+        run(&mut stack, &mut wire, 2000, 3100);
+        // The address in the network asked for, of several.
+        let third = Ipv6::from_prefix(Ipv6::from_groups([0x2001, 0xdb8, 0x10, 3, 0, 0, 0, 0]), A_MAC);
+        assert_eq!(stack.source_for6(Ipv6::from_groups([0x2001, 0xdb8, 0x10, 3, 0, 0, 0, 9])), third);
+        assert_eq!(stack.source_for6(third), third, "to itself: from itself");
+        assert_eq!(stack.source_for6(Ipv6::UNSPECIFIED), Ipv6::UNSPECIFIED);
+    }
+
+    #[test]
+    fn what_cannot_be_read_or_is_refused() {
+        let mut pair = Pair::new();
+        let now = pair.now;
+        let mut wire = Sink::default();
+        let (a, b) = (v6(A_OWN), v6(B_OWN));
+        // Cut short: no packet.
+        let ping = icmp_frame(B_MAC, A_MAC, b, a, 64, icmpv6::ECHO_REQUEST, [0, 1, 0, 1], b"x");
+        assert_eq!(pair.a.receive(&ping[..14 + 30], now, &mut wire), Received::Dropped(Why::Malformed));
+        // An ICMPv6 message shorter than its header.
+        let mut short = vec![0u8; 14 + 40 + 4];
+        ethernet::write(&mut short, A_MAC, B_MAC, ipv6::ETHERTYPE);
+        ipv6::write(&mut short[14..], ipv6::NEXT_ICMP, b, a, 64, 4);
+        assert_eq!(pair.a.receive(&short, now, &mut wire), Received::Dropped(Why::Malformed));
+        // A protocol nobody here speaks.
+        let mut other = short.clone();
+        other[14 + 6] = 99;
+        assert_eq!(pair.a.receive(&other, now, &mut wire), Received::Dropped(Why::Unsupported));
+        // TCP and UDP whose checksums are wrong.
+        for next in [ipv6::NEXT_TCP, ipv6::NEXT_UDP] {
+            let mut frame = vec![0u8; 14 + 40 + 20];
+            ethernet::write(&mut frame, A_MAC, B_MAC, ipv6::ETHERTYPE);
+            ipv6::write(&mut frame[14..], next, b, a, 64, 20);
+            frame[14 + 40 + 4..14 + 40 + 6].copy_from_slice(&20u16.to_be_bytes()); // UDP's length
+            frame[14 + 40 + 12] = 0x50; // TCP's header length
+            frame[14 + 40 + 6] = 0x12; // a checksum, and the wrong one
+            assert_eq!(pair.a.receive(&frame, now, &mut wire), Received::Dropped(Why::BadChecksum), "{next}");
+        }
+        // The packet filter: a rule for any network holds for IPv6 too.
+        assert!(pair.a.set_filter(&[Rule { from: Ipv4::NONE, prefix: 0, protocol: ipv6::NEXT_UDP, port: 7 }]));
+        let mut datagram = vec![0u8; 14 + 40 + 8 + 2];
+        ethernet::write(&mut datagram, A_MAC, B_MAC, ipv6::ETHERTYPE);
+        datagram[14 + 48..].copy_from_slice(b"hi");
+        let length = udp::write(&mut datagram[54..], b, a, 5000, 7, 2);
+        ipv6::write(&mut datagram[14..], ipv6::NEXT_UDP, b, a, 64, length);
+        assert_eq!(pair.a.receive(&datagram, now, &mut wire), Received::Dropped(Why::Filtered));
+        assert!(pair.a.set_filter(&[]));
+        // ICMPv6 errors: one too short to say what it is about, one about
+        // a packet this machine did not send.
+        let error = icmp_frame(B_MAC, A_MAC, b, a, 64, icmpv6::UNREACHABLE, [0; 4], &[0x60; 20]);
+        assert_eq!(pair.a.receive(&error, now, &mut wire), Received::Dropped(Why::Malformed));
+        let mut quoted = vec![0u8; 48];
+        ipv6::write(&mut quoted, ipv6::NEXT_UDP, v6("fe80::99"), b, 64, 8);
+        let error = icmp_frame(B_MAC, A_MAC, b, a, 64, icmpv6::UNREACHABLE, [0; 4], &quoted);
+        assert_eq!(pair.a.receive(&error, now, &mut wire), Received::Dropped(Why::NotForUs));
+        // Neighbour Discovery: a question about someone else; another
+        // machine checking an address this one has already, which is
+        // told so - to every machine.
+        let mut data = [0u8; 24];
+        let length = ndp::write_solicit(&mut data, v6("fe80::77"), Some(B_MAC));
+        let question = icmp_frame(B_MAC, A_MAC, b, a, 255, icmpv6::NEIGHBOUR_SOLICIT, [0; 4], &data[..length]);
+        assert_eq!(pair.a.receive(&question, now, &mut wire), Received::Dropped(Why::NotForUs));
+        let length = ndp::write_solicit(&mut data, a, None);
+        let probe = icmp_frame(B_MAC, a.solicited_node().multicast_mac(), Ipv6::UNSPECIFIED, a.solicited_node(), 255, icmpv6::NEIGHBOUR_SOLICIT, [0; 4], &data[..length]);
+        assert_eq!(pair.a.receive(&probe, now, &mut wire), Received::Handled);
+        let said = read(&wire.0[0]).unwrap();
+        assert_eq!((said.kind, said.header.destination, said.rest[0]), (icmpv6::NEIGHBOUR_ADVERT, Ipv6::ALL_NODES, ndp::OVERRIDE));
+        wire.0.clear();
+        // Sent from here: to where there is no route, too long, and a
+        // refusal for a datagram that was not to this machine.
+        assert_eq!(pair.a.send_udp(1, v6("2001:db8::1"), 7, b"x", now, &mut wire), Sent::NoRoute);
+        assert_eq!(pair.a.send_echo(b, 1, 1, &[0; ECHO6_DATA_MAX + 1], now, &mut wire), Sent::TooBig);
+        assert_eq!(pair.a.send_echo(Ipv6::UNSPECIFIED, 1, 1, b"", now, &mut wire), Sent::NoRoute);
+        let mut theirs = datagram.clone();
+        theirs[14 + 24..14 + 40].copy_from_slice(&v6("fe80::99").0);
+        pair.a.refuse_udp(&theirs[14..], now, &mut wire);
+        assert!(wire.0.is_empty(), "nothing said of what was not this machine's");
+        // A question about an address still being checked is not
+        // answered.
+        let mut fresh = stack(B_MAC);
+        fresh.enable_ipv6(0, now);
+        let length = ndp::write_solicit(&mut data, b, Some(A_MAC));
+        let question = icmp_frame(A_MAC, b.solicited_node().multicast_mac(), a, b.solicited_node(), 255, icmpv6::NEIGHBOUR_SOLICIT, [0; 4], &data[..length]);
+        assert_eq!(fresh.receive(&question, now, &mut wire), Received::Dropped(Why::NotForUs));
+        assert!(wire.0.is_empty());
+    }
 }
