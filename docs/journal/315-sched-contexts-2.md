@@ -1,6 +1,6 @@
 # Scheduling contexts, classes and shares between processes (K97-K100)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-03. The user's list of 2026-12-03 (the branches left from 2026-12-02's, in the order agreed): the second, after `sched-5`, on which it is stacked.*
+*Journal entry #315 · MaK-WSL/sched, 2026-12-03. The user's list of 2026-12-03 (the branches left from 2026-12-02's, in the order agreed): the second, after `sched-5`, on which it is stacked.*
 
 ## Why
 
