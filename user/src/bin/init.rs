@@ -324,6 +324,9 @@ struct Service {
     /// What is done before it is stopped at shutdown (K149), and on
     /// which of init's handles.
     finish: alloc::vec::Vec<(servicefile::Finish<'static>, Handle)>,
+    /// init's end of its hold (K146), if its file grants it one: where it
+    /// leaves its clients' channels.
+    hold: Option<Handle>,
 }
 
 /// The services on the way from a key to the screen (`priority
@@ -387,6 +390,32 @@ impl Keeper {
                 let _ = taaj::close(copy);
             }
         }
+    }
+
+    /// The names kept that begin with `prefix`.
+    fn list(&self, prefix: &str) -> alloc::vec::Vec<alloc::string::String> {
+        let Some(channel) = self.channel else { return alloc::vec::Vec::new() };
+        let Ok(length) = u8::try_from(prefix.len()) else { return alloc::vec::Vec::new() };
+        let mut request = alloc::vec![abi::keeper::LIST, length];
+        request.extend_from_slice(prefix.as_bytes());
+        if taaj::send(channel, &request, &[]).is_err() {
+            return alloc::vec::Vec::new();
+        }
+        let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        match taaj::receive(channel, &mut reply, &mut []) {
+            Ok((n, _)) if n >= 1 && reply[0] == abi::keeper::OK => {
+                core::str::from_utf8(&reply[1..n]).unwrap_or("").lines().map(alloc::string::String::from).collect()
+            }
+            _ => alloc::vec::Vec::new(),
+        }
+    }
+
+    /// Lets go of what is kept under `name`.
+    fn forget(&self, name: &str) {
+        let (Some(channel), Ok(length)) = (self.channel, u8::try_from(name.len())) else { return };
+        let mut request = alloc::vec![abi::keeper::FORGET, length];
+        request.extend_from_slice(name.as_bytes());
+        let _ = taaj::send(channel, &request, &[]);
     }
 
     /// The channel kept as `name`, or a new one, kept. An end closed on
@@ -1181,9 +1210,16 @@ fn main() -> i64 {
         let names = if file.uses.is_empty() { None } else { keeper.pair(&alloc::format!("names.{name}")).ok() };
         let mut grants = alloc::vec::Vec::new();
         let mut wrong = None;
+        let mut hold = None;
         for grant in file.granted(holds) {
             let given = match grant.handle {
                 "names" => names.map(|(tx, _)| tx),
+                // Its hold (K146): a channel to init, kept as every channel
+                // init makes is, for it to leave its clients' channels on.
+                "hold" => keeper.pair(&alloc::format!("hold.{name}")).ok().map(|(theirs, ours)| {
+                    hold = Some(ours);
+                    theirs
+                }),
                 // Its record of the requests it died serving (K148): a
                 // page made now and kept here, so that every process
                 // started as this service finds the same one.
@@ -1227,6 +1263,7 @@ fn main() -> i64 {
             stopped: false,
             watch,
             finish,
+            hold,
         });
     }
 
@@ -1523,6 +1560,15 @@ fn main() -> i64 {
         count += 1;
         watched[count] = off_in;
         let off_index = count;
+        // And each service's hold (K146).
+        let holds_from = count + 1;
+        for (n, service) in services.iter().enumerate() {
+            if let (Some(hold), false) = (service.hold, service.absent) {
+                count += 1;
+                watched[count] = hold;
+                which[count] = n;
+            }
+        }
 
         let index = match taaj::object_wait_until(&watched[..=count], wake) {
             Ok(Some(index)) => index,
@@ -1561,6 +1607,13 @@ fn main() -> i64 {
                 continue;
             }
             shut_down(&mut services, action, power_ask);
+        }
+        if index >= holds_from {
+            let service = &services[which[index]];
+            if let Some(hold) = service.hold {
+                serve_hold(&keeper, service.file.name, hold);
+            }
+            continue;
         }
         if index == services_index {
             serve_services(&mut services, services_in, &launch, keeper.channel.is_some());
@@ -1859,6 +1912,64 @@ fn serve_request(launcher: Handle, requests: Handle) {
 /// stop slips a request in after that, TaajFS's commits are whole or
 /// not at all. Then the disk driver, with nothing left to do; then the
 /// rest. `power` last: it is the one that does the switching.
+/// Answers one request on a service's hold (K146): what it keeps there
+/// is kept with keeper, as "held.SERVICE.NAME", so that it outlives an
+/// init started again too - and the service's own process, which is the
+/// point.
+fn serve_hold(keeper: &Keeper, service: &str, hold: Handle) {
+    let mut message = [0u8; 2 + abi::keeper::NAME_MAX + abi::keeper::DATA_MAX];
+    let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+    let Ok((n, count)) = taaj::receive(hold, &mut message, &mut handles) else { return };
+    let message = &message[..n];
+    let length = usize::from(message.get(1).copied().unwrap_or(0));
+    let name = message.get(2..2 + length).and_then(|name| core::str::from_utf8(name).ok()).unwrap_or("");
+    let data = message.get(2 + length..).unwrap_or(&[]);
+    let kept = alloc::format!("held.{service}.{name}");
+    let close = |handles: &[Handle]| {
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
+    };
+    match message.first().copied() {
+        Some(abi::keeper::KEEP) if !name.is_empty() => {
+            keeper.keep(&kept, data, &handles[..count]);
+            close(&handles[..count]);
+        }
+        Some(abi::keeper::FORGET) => {
+            close(&handles[..count]);
+            keeper.forget(&kept);
+        }
+        Some(abi::keeper::TAKE) => {
+            close(&handles[..count]);
+            match keeper.take(&kept) {
+                Some((data, handles)) => {
+                    let mut reply = alloc::vec![abi::keeper::OK];
+                    reply.extend_from_slice(&data);
+                    if taaj::send(hold, &reply, &handles).is_err() {
+                        close(&handles);
+                    }
+                }
+                None => {
+                    let _ = taaj::send(hold, &[abi::keeper::NONE], &[]);
+                }
+            }
+        }
+        Some(abi::keeper::LIST) => {
+            close(&handles[..count]);
+            let prefix = alloc::format!("held.{service}.");
+            let mut reply = alloc::vec![abi::keeper::OK];
+            for full in keeper.list(&kept) {
+                if let Some(short) = full.strip_prefix(&prefix) {
+                    reply.extend_from_slice(short.as_bytes());
+                    reply.push(b'\n');
+                }
+            }
+            let _ = taaj::send(hold, &reply, &[]);
+        }
+        _ => close(&handles[..count]),
+    }
+}
+
 /// What a service is, in a word (K144): running; stopped, when asked;
 /// given-up, after too many ends (or a file init could not follow);
 /// absent, not on this machine.

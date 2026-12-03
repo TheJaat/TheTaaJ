@@ -7110,3 +7110,17 @@ Start: `make run64`
 | `service list`, `ls` | answered as before: the same services, the same files |
 
 Automated: `make boot64-test`, `make power64-test`, `make test64`.
+
+---
+
+## 300 · Open files and watches outlive the file service
+
+[The entry](journal/300-services-5.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files survive` | `the open file was read through the same handle: kept` and `the watch heard of survive/new` |
+
+Automated: `make boot64-test`, `cargo test` in `fileserver/`, `make test64`.

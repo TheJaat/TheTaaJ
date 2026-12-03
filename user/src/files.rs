@@ -87,7 +87,10 @@ impl FileError {
     pub fn describe(self) -> &'static str {
         match self {
             FileError::Refused(status) => status.describe(),
-            FileError::Unreachable(Error::PeerClosed) => "the file service stopped before answering",
+            // Also what is left of a stream after the service was started
+            // again: open files and watches are taken back (K146), streams
+            // are not.
+            FileError::Unreachable(Error::PeerClosed) => "the file service stopped before answering - if it was started again, open the file again",
             FileError::Unreachable(Error::TimedOut) => "the file service is not answering",
             FileError::Unreachable(_) => "the file service cannot be reached",
         }

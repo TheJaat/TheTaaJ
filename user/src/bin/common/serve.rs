@@ -99,6 +99,8 @@ struct Watcher {
     channel: Handle,
     path: String,
     directory: bool,
+    /// Its name in the hold (K146): "watch.KEY".
+    key: u64,
     /// An event found the channel full: OVERFLOWED goes first, as soon
     /// as there is room.
     overflowed: bool,
@@ -123,6 +125,10 @@ struct Service<'a, S: Store> {
     /// The requests this service died serving (K148), if init keeps a
     /// record for it.
     crashes: Option<servicefile::crashes::Crashes<'static>>,
+    /// Where it leaves its clients' channels (K146), if it has a hold:
+    /// each open node's and each watch's, taken back when it is started
+    /// again.
+    hold: Option<taaj::hold::Hold>,
     message: [u8; MESSAGE_MAX],
     reply: [u8; MESSAGE_MAX],
 }
@@ -180,6 +186,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         opened: Vec::new(),
         watchers: Vec::new(),
         crashes: None,
+        hold: taaj::hold::Hold::find(),
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
     };
@@ -193,6 +200,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         }
         service.crashes = Some(crashes);
     }
+
     let Ok(port) = taaj::port_create() else {
         println!("[{name}] no port to wait on");
         return 2;
@@ -201,6 +209,59 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
     bind(requests, REQUESTS);
     if let Some(look) = look {
         bind(look, LOOK);
+    }
+    // What the last process left in the hold (K146), once the port is
+    // there to bind them to: its open nodes and watches, served again -
+    // the clients never know it was started again. Each is kept anew
+    // under its new key.
+    if let Some(hold) = service.hold.as_ref() {
+        let (mut nodes_back, mut watches_back, mut lost) = (0, 0, 0);
+        for name in hold.list("node.") {
+            let taken = hold.take(&name);
+            hold.forget(&name);
+            let Some((bytes, handles)) = taken else { continue };
+            match (service.nodes.restore(service.store, &bytes), &handles[..]) {
+                (Some(node), &[channel]) => {
+                    let id = next_id();
+                    hold.keep(&alloc::format!("node.{id}"), &bytes, &[channel]);
+                    service.opened.push((channel, node, id));
+                    bind(channel, NODE | id);
+                    nodes_back += 1;
+                }
+                (node, _) => {
+                    if let Some(node) = node {
+                        service.nodes.close(service.store, node);
+                    }
+                    for handle in handles {
+                        let _ = taaj::close(handle);
+                    }
+                    lost += 1;
+                }
+            }
+        }
+        for name in hold.list("watch.") {
+            let taken = hold.take(&name);
+            hold.forget(&name);
+            let Some((bytes, handles)) = taken else { continue };
+            match (bytes.split_first(), &handles[..]) {
+                (Some((&directory, path)), &[channel]) if core::str::from_utf8(path).is_ok() => {
+                    let key = next_id();
+                    hold.keep(&alloc::format!("watch.{key}"), &bytes, &[channel]);
+                    let path = String::from(core::str::from_utf8(path).unwrap_or(""));
+                    service.watchers.push(Watcher { channel, path, directory: directory == 1, key, overflowed: false });
+                    watches_back += 1;
+                }
+                _ => {
+                    for handle in handles {
+                        let _ = taaj::close(handle);
+                    }
+                    lost += 1;
+                }
+            }
+        }
+        if nodes_back + watches_back + lost > 0 {
+            println!("[{name}] taken back from the last one: {nodes_back} open files and directories, {watches_back} watches; {lost} gone");
+        }
     }
     let mut answers: Vec<Answer> = Vec::new();
     let mut keys = [0u64; 1];
@@ -267,7 +328,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         }
         // And the watches told what changed: on the disk, and answered.
         let changes = service.nodes.take_changes();
-        tell_watchers(&mut service.watchers, &changes);
+        tell_watchers(&mut service.watchers, &changes, service.hold.as_ref());
         if let Some(code) = end {
             return code;
         }
@@ -360,6 +421,9 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         // Every handle to an open file closed: the client is done with it.
         Err(Error::PeerClosed) => {
             let (channel, node, id) = service.opened.remove(from - 2);
+            if let Some(hold) = service.hold.as_ref() {
+                hold.forget(&alloc::format!("node.{id}"));
+            }
             let _ = taaj::port_unbind(port(), NODE | id);
             let _ = taaj::close(channel);
             nodes.close(store, node);
@@ -397,7 +461,11 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             let mut index = 0;
             while index < service.watchers.len() {
                 if closed(service.watchers[index].channel) {
-                    let _ = taaj::close(service.watchers.remove(index).channel);
+                    let gone = service.watchers.remove(index);
+                    if let Some(hold) = service.hold.as_ref() {
+                        hold.forget(&alloc::format!("watch.{}", gone.key));
+                    }
+                    let _ = taaj::close(gone.channel);
                 } else {
                     index += 1;
                 }
@@ -410,7 +478,15 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             nodes.watch(store, node, &message[..n], reply)
         };
         match watching {
-            Some((path, directory)) => service.watchers.push(Watcher { channel: handles[1], path, directory, overflowed: false }),
+            Some((path, directory)) => {
+                let key = next_id();
+                if let Some(hold) = service.hold.as_ref() {
+                    let mut bytes = alloc::vec![u8::from(directory)];
+                    bytes.extend_from_slice(path.as_bytes());
+                    hold.keep(&alloc::format!("watch.{key}"), &bytes, &[handles[1]]);
+                }
+                service.watchers.push(Watcher { channel: handles[1], path, directory, key, overflowed: false })
+            }
             None => {
                 let _ = taaj::close(handles[1]);
             }
@@ -422,6 +498,9 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         match opened {
             Some(opened) => {
                 let id = next_id();
+                if let (Some(hold), Some(bytes)) = (service.hold.as_ref(), nodes.describe(opened)) {
+                    hold.keep(&alloc::format!("node.{id}"), &bytes, &[handles[1]]);
+                }
                 service.opened.push((handles[1], opened, id));
                 bind(handles[1], NODE | id);
             }
@@ -475,6 +554,15 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         return Served::Nothing;
     }
     let length = nodes.serve(store, node, &message[..n], reply);
+    // A rename or a remove may have moved open nodes (K146): what the hold
+    // says of each is said again.
+    if let (Some(hold), Some(Request { op: protocol::RENAME | protocol::REMOVE, .. })) = (service.hold.as_ref(), Request::decode(&message[..n])) {
+        for &(channel, opened, id) in &service.opened {
+            if let Some(bytes) = nodes.describe(opened) {
+                hold.keep(&alloc::format!("node.{id}"), &bytes, &[channel]);
+            }
+        }
+    }
     // K148's test: a request that kills the service, unanswered - only
     // on a channel that may change files (`serve` checked it).
     if reply[0] == Status::Ok as u8 && matches!(Request::decode(&message[..n]), Some(Request { op: protocol::CRASH, .. })) {
@@ -640,7 +728,7 @@ fn closed(channel: Handle) -> bool {
 /// Every watch told of `changes`, in order (J69). A channel that is full
 /// loses the event, and the watch hears OVERFLOWED first once there is
 /// room; a channel whose client has gone ends its watch.
-fn tell_watchers(watchers: &mut Vec<Watcher>, changes: &[Change]) {
+fn tell_watchers(watchers: &mut Vec<Watcher>, changes: &[Change], hold: Option<&taaj::hold::Hold>) {
     for change in changes {
         let mut index = 0;
         while index < watchers.len() {
@@ -652,7 +740,11 @@ fn tell_watchers(watchers: &mut Vec<Watcher>, changes: &[Change]) {
             if keep {
                 index += 1;
             } else {
-                let _ = taaj::close(watchers.remove(index).channel);
+                let gone = watchers.remove(index);
+                if let Some(hold) = hold {
+                    hold.forget(&alloc::format!("watch.{}", gone.key));
+                }
+                let _ = taaj::close(gone.channel);
             }
         }
     }

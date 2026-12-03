@@ -392,6 +392,46 @@ impl Nodes {
 
     /// Node `id`'s channel was closed: the node is let go - and if it was
     /// the last on a file removed while open, the file goes now.
+    /// Open node `id`, in a few bytes (K146): for a service to keep with
+    /// its hold, and `restore` when it is started again. None for the
+    /// roots, or no such node.
+    pub fn describe(&self, id: NodeId) -> Option<Vec<u8>> {
+        if id == ROOT || id == ROOT_READ_ONLY {
+            return None;
+        }
+        let node = self.slots.get(id)?.as_ref()?;
+        let mut bytes = Vec::with_capacity(4 + node.path.len());
+        bytes.extend_from_slice(&[node.kind as u8, u8::from(node.access == Access::ReadOnly), u8::from(node.may_touch), u8::from(node.removed)]);
+        bytes.extend_from_slice(node.path.as_bytes());
+        Some(bytes)
+    }
+
+    /// A node `describe` said, open again (K146): its new number - or
+    /// None if what it named is not there any more (a directory removed,
+    /// a file removed and closed), which the client is then told by its
+    /// channel closing.
+    pub fn restore(&mut self, store: &mut impl Store, bytes: &[u8]) -> Option<NodeId> {
+        let (&[kind, read_only, may_touch, removed], path) = (bytes.first_chunk::<4>()?, bytes.get(4..)?);
+        let path = String::from(core::str::from_utf8(path).ok()?);
+        let kind = Kind::from_u8(kind);
+        if store.stat(&path).map(|(found, _)| found) != Ok(kind) {
+            return None;
+        }
+        let access = if read_only == 1 { Access::ReadOnly } else { Access::ReadWrite };
+        let node = Node { path, kind, access, may_touch: may_touch == 1, removed: removed == 1, gone: false };
+        let id = match self.slots.iter().skip(2).position(Option::is_none) {
+            Some(free) => {
+                self.slots[free + 2] = Some(node);
+                free + 2
+            }
+            None => {
+                self.slots.push(Some(node));
+                self.slots.len() - 1
+            }
+        };
+        Some(id)
+    }
+
     pub fn close(&mut self, store: &mut impl Store, id: NodeId) {
         if id == ROOT || id == ROOT_READ_ONLY {
             return;
@@ -711,6 +751,32 @@ mod tests {
             nodes.close(store, id);
         }
         assert_eq!(nodes.open_count(), 0);
+    }
+
+    #[test]
+    fn an_open_node_is_described_and_restored_in_a_service_started_again() {
+        let mut store = disk();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/f", b"kept"), Status::Ok);
+        let file = open_node(&mut nodes, &mut store, ROOT, "d/f", open::READ).unwrap();
+        let dir = open_node(&mut nodes, &mut store, ROOT, "d", open::READ | open::DIRECTORY).unwrap();
+        let (file_bytes, dir_bytes) = (nodes.describe(file).unwrap(), nodes.describe(dir).unwrap());
+        assert_eq!(nodes.describe(ROOT), None);
+        assert_eq!(nodes.describe(99), None);
+        // A new table, as a service started again has: the nodes back,
+        // read as before - read only, as they were opened.
+        let mut again = Nodes::new(&mut store);
+        let file = again.restore(&mut store, &file_bytes).unwrap();
+        assert_eq!(read(&mut again, &mut store, file, ""), Ok(b"kept".to_vec()));
+        assert_eq!(write(&mut again, &mut store, file, "", b"x"), Status::ReadOnly);
+        let dir = again.restore(&mut store, &dir_bytes).unwrap();
+        assert_eq!(read(&mut again, &mut store, dir, "f"), Ok(b"kept".to_vec()));
+        // What is not there any more is not restored; nor nonsense.
+        assert_eq!(ask(&mut again, &mut store, ROOT, protocol::REMOVE, "d/f", 0, &[]).0, Status::Ok);
+        assert_eq!(again.restore(&mut store, &file_bytes), None);
+        assert_eq!(again.restore(&mut store, b"ab"), None);
+        assert_eq!(again.restore(&mut store, &[0, 0, 0, 0, 0xff]), None);
     }
 
     #[test]

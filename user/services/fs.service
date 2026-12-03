@@ -4,6 +4,9 @@ grant files.look.in receive
 grant names send
 # The requests it died serving (K148): one that did twice is refused.
 grant crashes read write
+# Where it leaves its clients' channels - open files, watches - to
+# take back when it is started again (K146). Right after `crashes`.
+grant hold send receive
 uses disk
 serves files files.out send delegable
 serves files.look files.look.out send delegable
