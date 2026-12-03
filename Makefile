@@ -2092,6 +2092,19 @@ lossy64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/lossy-test.sh x86_64 $(ISO64_IMG) $(LOSSY64_LOG).disk $(LOSSY64_LOG) $(LOSSY64_LOG).disk.big
 	@echo "lossy64-test passed"
 
+# The same on AArch64 (K168): its script takes the CPU.
+LOSSY_A64_LOG = $(BUILD_DIR)/aarch64/lossy.log
+aarch64-lossy-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LOSSY_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(HTTP_DISK_BLOCKS))
+	$(call make-http-disk,$(LOSSY_A64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/lossy-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LOSSY_A64_LOG).disk $(LOSSY_A64_LOG) $(LOSSY_A64_LOG).disk.big
+	@echo "aarch64-lossy-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 E1000_A64_LOG = $(BUILD_DIR)/aarch64/e1000.log
 aarch64-e1000-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -2122,8 +2135,20 @@ endif
 MNT64_LOG = $(BUILD_DIR)/mnt64.log
 mnt64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(MNT64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/mnt-test.sh $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
+	@$(KERNEL64_DIR)/scripts/mnt-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
 	@echo "mnt64-test passed"
+
+# The same on AArch64 (K168).
+MNT_A64_LOG = $(BUILD_DIR)/aarch64/mnt.log
+aarch64-mnt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(MNT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/mnt-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG)
+	@echo "aarch64-mnt-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
 
 # The network service, on both machines: ARP, IPv4, ping and UDP against
 # a router made by hand (wire-ip.py) and against QEMU's own network
@@ -3144,6 +3169,7 @@ TEST64_PARTS = \
 	swap64-test \
 	route64-test \
 	lossy64-test \
+	aarch64-lossy-test \
 	aarch64-route-test \
 	aarch64-swap-test \
 	aarch64-e1000-test \
@@ -3154,6 +3180,7 @@ TEST64_PARTS = \
 	ipv6-64-test \
 	aarch64-ipv6-test \
 	mnt64-test \
+	aarch64-mnt-test \
 	netbench64-test \
 	http64-test \
 	aarch64-http-test \
