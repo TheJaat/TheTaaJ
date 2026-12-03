@@ -129,6 +129,10 @@ disk:
 tfstool-rs:
 	@echo "Building the Rust tfstool..."
 	cd tools/tfstool-rs && cargo build --release
+	@# pkgtool (J98, J100): every test disk is made of packages, signed
+	@# with this tree's own key - made once, never committed.
+	cd tools/pkgtool && cargo build --release
+	@mkdir -p $(BUILD_DIR) && { [ -f $(SIGNING_KEY).seed ] || $(PKGTOOL) key $(SIGNING_KEY) > /dev/null; }
 
 # Unit tests for the Rust tool, then a cross-check of the two tools
 # against each other, and of its GPT against gdisk's and util-linux's.
@@ -592,6 +596,12 @@ TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(E
 # and what must not run, or must not write.
 USER_BIN     = user/target/x86_64-unknown-none/release
 TFSTOOL_RS   = tools/tfstool-rs/target/release/tfstool
+# Packages (J98, J100): the tool, the key this tree signs its packages
+# with (build/signing.seed and .pub, made by the first build here,
+# docs/signatures.md), and the version every package of the build has.
+PKGTOOL         = tools/pkgtool/target/release/pkgtool
+SIGNING_KEY     = $(BUILD_DIR)/signing
+PACKAGE_VERSION = 0.1.0
 DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
@@ -651,9 +661,14 @@ TZ_RUN_ZONES  = UTC Etc/UTC Europe/London Europe/Dublin Europe/Lisbon Europe/Par
 define make-test-disk-from
 	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) $(or $(4),3072) > /dev/null && truncate -s $$(( $(or $(4),3072) * 4096 )) $(1)
 	@printf 'Hello from the host\n' > $(1).welcome && $(TFSTOOL_RS) put $(1) welcome $(1).welcome > /dev/null
-	@$(TFSTOOL_RS) mkdir $(1) bin > /dev/null
-	@for program in $(DISK_PROGRAMS); do $(TFSTOOL_RS) put $(1) bin/$$program $(2)/$$program > /dev/null || exit 1; done
-	@for program in $(C_PROGRAMS); do $(TFSTOOL_RS) put $(1) bin/$$program $(3)/$$program > /dev/null || exit 1; done
+	@# The programs, as packages (J100): one each, bin/NAME and its
+	@# manifest, signed with this tree's key and installed - each
+	@# recorded in var/packages.
+	@rm -rf $(1).packages
+	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(2) --manifests user/manifests $(DISK_PROGRAMS)
+	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(3) --manifests user/manifests $(C_PROGRAMS)
+	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub $(1).packages/*.pkg > /dev/null
+	@rm -rf $(1).packages
 	@head -c 300 $(2)/primes > $(1).broken && $(TFSTOOL_RS) put $(1) broken $(1).broken > /dev/null
 	@seq 300 | sed 's/.*/line & of 300/' > $(1).long && $(TFSTOOL_RS) put $(1) long $(1).long > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) docs > /dev/null && printf 'Read me, from the host\n' > $(1).readme \
@@ -1356,6 +1371,8 @@ kernel64-test:
 	cd ring && cargo test --release
 	cd net && cargo test
 	cd tls && cargo test --features audited
+	cd pkg && cargo test --features audited
+	cd tools/pkgtool && cargo test
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited
 	cd gfx && cargo test
