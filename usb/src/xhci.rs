@@ -1131,12 +1131,11 @@ impl<B: Bus> Controller<B> {
         self.dma.bytes_mut(layout::STORAGE_DATA, length.min(layout::STORAGE_DATA_SIZE))
     }
 
-    pub(crate) fn dma_write(&mut self, offset: usize, bytes: &[u8]) {
-        self.dma.write_bytes(offset, bytes);
-    }
-
-    pub(crate) fn dma_read(&self, offset: usize, length: usize) -> &[u8] {
-        self.dma.bytes(offset, length)
+    /// The whole storage buffer - CBW, CSW and data, as
+    /// `storage::BUFFER` lays it out - for a stick driven in this
+    /// program (`storage::OnController`).
+    pub fn storage_buffer_mut(&mut self) -> &mut [u8] {
+        self.dma.bytes_mut(layout::STORAGE_CBW, layout::STORAGE_END - layout::STORAGE_CBW)
     }
 
     /// Sets up a bulk OUT and a bulk IN endpoint (address and packet
@@ -1187,9 +1186,18 @@ impl<B: Bus> Controller<B> {
     /// packet nothing more is given, so the next thing the device sends
     /// (a status, say) is not taken for data.
     pub fn bulk(&mut self, slot: u8, dci: u8, offset: usize, length: usize) -> Result<usize, Failure> {
+        assert!(offset + length <= self.dma.size, "a bulk transfer past the DMA memory");
+        self.bulk_at(slot, dci, self.dma.physical(offset), length)
+    }
+
+    /// As `bulk`, but of memory at the physical address `start` - memory
+    /// that is not the controller's own: a class driver's buffer (K78),
+    /// physically contiguous, which the caller checked the transfer
+    /// stays inside.
+    pub fn bulk_at(&mut self, slot: u8, dci: u8, start: u64, length: usize) -> Result<usize, Failure> {
         let mut moved = 0;
         while moved < length {
-            let physical = self.dma.physical(offset + moved);
+            let physical = start + moved as u64;
             let piece = (length - moved).min(TRB_MAX - (physical as usize & (TRB_MAX - 1)));
             let Some(mut s) = self.slot(slot).copied() else { return Err(Failure::Code(0)) };
             let Some((_, ring)) = s.endpoints.iter_mut().flatten().find(|(d, _)| *d == dci) else {

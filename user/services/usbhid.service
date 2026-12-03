@@ -1,0 +1,9 @@
+# USB keyboards and mice (K78): handed over by usb, the bus driver, with
+# their reports; keys to the shell, movements to the display.
+when usb
+grant usbhid.link send receive
+grant keys.out send
+grant display.tx send
+grant usbhid.ping.rx receive
+watch usbhid.ping.tx ping 200
+priority interactive

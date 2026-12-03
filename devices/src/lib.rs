@@ -164,13 +164,13 @@ pub const DRIVERS: &[Driver] = &[
     // Two descriptor rings (a page each), 32 receive and 16 transmit
     // buffers of 2048 bytes (e1000/src/lib.rs, `layout`).
     Driver { name: "e1000", kind: Kind::Card, dma_pages: 2 + (32 + 16) / 2, matches: Match::IntelCard },
-    // Five pages of the controller's own, four for each of 8 devices, up
-    // to 32 scratchpad pages, then a USB stick's: a page for its
-    // commands and statuses, 32 for its data (usb/src/xhci.rs, `layout`).
+    // Five pages of the controller's own, four for each of 8 devices, and
+    // up to 32 scratchpad pages (usb/src/xhci.rs, `layout`). The sticks'
+    // buffer is memory of its own since K78: `USB_STICK_BUFFER_PAGES`.
     Driver {
         name: "usb",
         kind: Kind::Usb,
-        dma_pages: 5 + 8 * 4 + 32 + 1 + 32,
+        dma_pages: 5 + 8 * 4 + 32,
         matches: Match::PciClass(usb::xhci::CLASS, usb::xhci::SUBCLASS, usb::xhci::INTERFACE),
     },
     // The screen's pixels, then the control queue and a command page
@@ -219,6 +219,13 @@ pub fn for_pci(pci: &Pci) -> Option<&'static Driver> {
 pub fn for_mmio(kind: u32, version: u32) -> Option<&'static Driver> {
     DRIVERS.iter().find(|driver| driver.matches.mmio(kind, version))
 }
+
+/// The USB sticks' buffer (K78): DMA memory of the xHCI controller's,
+/// given by init to usb, which hands it to usbstorage - a page for a
+/// command and its status, 32 for the data (`usb::storage::BUFFER`).
+/// Apart from the controller's own memory, so that usbstorage reaches
+/// nothing of the controller's rings and contexts.
+pub const USB_STICK_BUFFER_PAGES: u64 = usb::storage::BUFFER.div_ceil(4096) as u64;
 
 /// How many pages of DMA memory `driver`'s device gets: the same for
 /// every row of that driver.
@@ -320,7 +327,9 @@ mod tests {
         }
         assert_eq!(dma_pages("blk"), Some(BLK_DMA_PAGES));
         assert_eq!(dma_pages("ahci"), Some(257));
-        assert_eq!(dma_pages("usb"), Some(102));
+        // The controller's own; the sticks' buffer is apart since K78.
+        assert_eq!(dma_pages("usb"), Some(69));
+        assert_eq!(USB_STICK_BUFFER_PAGES, 33);
         assert_eq!(dma_pages("audio"), Some(34));
         assert_eq!(dma_pages("shell"), None);
     }

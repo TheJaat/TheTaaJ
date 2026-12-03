@@ -59,6 +59,8 @@ pub struct Device {
     pub disk: Option<Disk>,
     /// A hub (K2): what is on each of its ports, and each port's state.
     pub hub: Vec<HubPort>,
+    /// A USB 3 hub's depth, once SET_HUB_DEPTH told it (K2).
+    pub hub_depth: Option<u16>,
 }
 
 /// One port of a simulated hub.
@@ -138,11 +140,6 @@ impl Memory {
     /// The memory's start, for the driver's `Dma`.
     pub fn base(&self) -> *mut u8 {
         self.base
-    }
-
-    /// Makes it `length` bytes long, if that is shorter (as Vec::truncate).
-    pub fn truncate(&mut self, length: usize) {
-        self.length = self.length.min(length);
     }
 }
 
@@ -227,6 +224,9 @@ impl Sim {
     /// hub sends it when it next is asked.
     pub fn plug_below(&self, hub: usize, port: u8, device: Device) -> usize {
         let mut s = self.0.borrow_mut();
+        // A USB 3 hub's ports carry SuperSpeed only (K2): a slower
+        // device goes to its USB 2 half, a hub of its own.
+        assert!(s.devices[hub].speed != 4 || device.speed == 4, "a device slower than SuperSpeed on a USB 3 hub's port");
         s.devices.push(device);
         let index = s.devices.len() - 1;
         let p = &mut s.devices[hub].hub[usize::from(port) - 1];
@@ -682,11 +682,23 @@ impl State {
                 Some(Vec::new())
             }
             // A hub's (K2): its descriptor, its ports' features, status.
-            (0xA0, 6) if !d.hub.is_empty() && setup.value >> 8 == 0x29 => {
+            // A USB 2 hub's descriptor, or a USB 3 hub's (K2): each only
+            // its own kind - the other is a stall.
+            (0xA0, 6) if !d.hub.is_empty() && setup.value >> 8 == 0x29 && d.speed != 4 => {
                 Some(std::vec![9, 0x29, d.hub.len() as u8, 0, 0, 1, 0, 0, 0xFF])
+            }
+            (0xA0, 6) if !d.hub.is_empty() && setup.value >> 8 == 0x2A && d.speed == 4 => {
+                Some(std::vec![12, 0x2A, d.hub.len() as u8, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+            }
+            (0x20, 12) if !d.hub.is_empty() && d.speed == 4 => {
+                assert!(d.configured.is_some(), "SET_HUB_DEPTH before SET_CONFIGURATION");
+                d.hub_depth = Some(setup.value);
+                Some(Vec::new())
             }
             (0x23, 3 | 1) if !d.hub.is_empty() => {
                 assert!(d.configured.is_some(), "a hub's port touched before SET_CONFIGURATION");
+                let usb3 = d.speed == 4;
+                assert!(!usb3 || d.hub_depth.is_some(), "a USB 3 hub's port touched before SET_HUB_DEPTH");
                 let port = d.hub.get_mut(usize::from(setup.index).checked_sub(1)?)?;
                 match (setup.request, setup.value) {
                     (3, 8) => port.powered = true,
@@ -696,22 +708,33 @@ impl State {
                         port.enabled = port.device.is_some() && !port.stuck;
                     }
                     (1, 16) => port.changed = false,
-                    (1, 17..=20) => {}
-                    other => panic!("a hub port feature the simulator does not know: {other:?}"),
+                    (1, 19 | 20) => {}
+                    (1, 17 | 18) if !usb3 => {}
+                    (1, 25 | 26 | 29) if usb3 => {}
+                    other => panic!("a hub port feature the simulator does not know (USB 3: {usb3}): {other:?}"),
                 }
                 Some(Vec::new())
             }
             (0xA3, 0) if !d.hub.is_empty() => {
                 let port = *d.hub.get(usize::from(setup.index).checked_sub(1)?)?;
+                let usb3 = d.speed == 4;
                 let speed = port.device.map_or(0, |n| self.devices[n].speed);
-                let mut status = u16::from(port.device.is_some() && port.powered)
-                    | u16::from(port.enabled) << 1
-                    | u16::from(port.powered) << 8;
-                status |= match speed {
-                    2 => 1 << 9,
-                    3 => 1 << 10,
-                    _ => 0,
-                };
+                let connected = u16::from(port.device.is_some() && port.powered);
+                let mut status = connected | u16::from(port.enabled) << 1;
+                if usb3 {
+                    // USB 3 (K2): power at bit 9; the link state in bits
+                    // 5-8 - U0 when enabled, RxDetect when nothing is
+                    // there, Polling between; the speed field 0 (5 Gb/s).
+                    let link: u16 = if port.enabled { 0 } else if connected != 0 { 7 } else { 5 };
+                    status |= link << 5 | u16::from(port.powered) << 9;
+                } else {
+                    status |= u16::from(port.powered) << 8;
+                    status |= match speed {
+                        2 => 1 << 9,
+                        3 => 1 << 10,
+                        _ => 0,
+                    };
+                }
                 let mut answer = status.to_le_bytes().to_vec();
                 answer.extend_from_slice(&u16::from(port.changed).to_le_bytes());
                 Some(answer)
@@ -1239,6 +1262,22 @@ pub mod make {
             descriptor: device(64, 0x46F4, 0x0001),
             config: c,
             disk: Some(super::Disk::new(sectors)),
+            ..super::Device::default()
+        }
+    }
+
+    /// A USB 3 hub of `ports` ports (K2): SuperSpeed, a hub's class and
+    /// protocol 3, endpoint 0 of 512 bytes (2^9).
+    pub fn ss_hub(ports: usize) -> super::Device {
+        let mut d = device(9, 0x2109, 0x0817);
+        d[2..4].copy_from_slice(&0x0300u16.to_le_bytes()); // USB 3.0
+        d[4] = 9; // a hub
+        d[6] = 3; // protocol: a USB 3 hub
+        super::Device {
+            speed: 4,
+            descriptor: d,
+            config: config(1, &[(9, 0, 0, Some((0x81, 2)))]),
+            hub: std::vec![super::HubPort::default(); ports],
             ..super::Device::default()
         }
     }
