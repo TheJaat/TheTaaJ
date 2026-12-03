@@ -900,6 +900,32 @@ pub fn signals_refuse(refuse: bool) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNALS_REFUSE, refuse as u64, 0, 0)).map(|_| ())
 }
 
+/// THREAD_INTERRUPT (J59): thread `thread` of this process (its kernel
+/// number) stops its wait - now, or its next if it waits for nothing -
+/// which ends with Interrupted.
+pub fn thread_interrupt(thread: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::THREAD_INTERRUPT, thread, 0, 0)).map(|_| ())
+}
+
+/// A scheduling context (K97): `priority` (-20 to 19, no more important
+/// than this process's ceiling), and `capacity_ns` of running in each
+/// `period_ns`. A handle, which may be sent to another program.
+pub fn sched_context_create(priority: i64, capacity_ns: u64, period_ns: u64) -> Result<Handle, Error> {
+    abi::decode(syscall(call::SCHED_CONTEXT_CREATE, abi::sched::level(priority), capacity_ns, period_ns))
+}
+
+/// The calling thread runs on `context` from now on (K97): at its
+/// priority, and within its budget.
+pub fn sched_context_bind(context: Handle) -> Result<(), Error> {
+    abi::decode(syscall(call::SCHED_CONTEXT_BIND, context, 0, 0)).map(|_| ())
+}
+
+/// The calling thread leaves its scheduling context, and gets back its
+/// own priority.
+pub fn sched_context_leave() -> Result<(), Error> {
+    abi::decode(syscall(call::SCHED_CONTEXT_BIND, 0, 1, 0)).map(|_| ())
+}
+
 /// `signal` to this process when `process` ends.
 pub fn process_notify(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::PROCESS_NOTIFY, process, signal, 0)).map(|_| ())
@@ -1027,6 +1053,14 @@ pub fn futex_wait(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), 
 /// (`monotonic_ns`; 0: none), exact to the one-shot timer (K191).
 pub fn futex_wait_ns(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
     restarting(|| syscall(call::FUTEX_WAIT_NS, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
+}
+
+/// `futex_wait_ns` made once (J59): Err(Interrupted) is returned, not
+/// waited through - for a wait that is a cancellation point, which
+/// looks whether its thread was cancelled (THREAD_INTERRUPT) and, if
+/// not, waits again itself.
+pub fn futex_wait_ns_once(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::FUTEX_WAIT_NS, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
 }
 
 /// Wakes up to `count` threads waiting on `word`; how many it woke.
