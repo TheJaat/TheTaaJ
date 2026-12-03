@@ -2084,6 +2084,16 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# /mnt (J67, J68, kernel64/scripts/mnt-test.sh): FAT volumes made on
+# this host with mkfs.fat and mtools, on a second disk - one FAT32
+# throughout, one FAT16 partition - read and written by the machine's
+# programs, then checked here by mtools and fsck.fat.
+MNT64_LOG = $(BUILD_DIR)/mnt64.log
+mnt64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MNT64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/mnt-test.sh $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
+	@echo "mnt64-test passed"
+
 # The network service, on both machines: ARP, IPv4, ping and UDP against
 # a router made by hand (wire-ip.py) and against QEMU's own network
 # with this host's sockets behind it (udp-host.py) - two boots each
@@ -3052,6 +3062,7 @@ TEST64_PARTS = \
 	aarch64-ip-test \
 	tcp64-test \
 	aarch64-tcp-test \
+	mnt64-test \
 	netbench64-test \
 	http64-test \
 	aarch64-http-test \

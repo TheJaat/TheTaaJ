@@ -1,20 +1,25 @@
-//! mnt - a second file service (TheTaaJ J67): the FAT volume on the disk,
-//! for /mnt. A FAT partition - an EFI system partition, a USB stick made
-//! elsewhere - or a disk that is one FAT volume throughout, through the
-//! file protocol every file service speaks (J61), on `fileserver`'s
-//! FatStore (J68).
+//! mnt - a second file service (TheTaaJ J67): the FAT volume on a disk
+//! besides the system's, for /mnt. A disk that is one FAT volume
+//! throughout (as sticks and SD cards are made), or a FAT partition on
+//! it (MBR's or GPT's), through the file protocol every file service
+//! speaks (J61), on `fileserver`'s FatStore (J68).
 //!
 //! Its startup handles are fs's:
 //!
 //!   0  the channel requests arrive on
 //!   1  the channel read-only requests arrive on, if given
-//!   2  the channel to the registry, on which it asks for "disk"
+//!   2  the channel to the registry, on which it asks for the other
+//!      disks: "install.disk", "install.disk.2", "install.disk.3" (K76)
+//!   3, 4  its record of the requests it died serving, and where it
+//!      leaves its clients' channels (K148, K146), as fs's
 //!
-//! With no FAT volume there - or no disk - it serves an empty directory
-//! that cannot be changed, so that /mnt is there and says so.
+//! The first of those disks with a FAT volume is mounted. With none it
+//! serves an empty directory that cannot be changed, so that /mnt is
+//! there and says so.
 //!
-//! Started by init as the service "mnt", and mounted at /mnt in the
-//! namespace of every program given it (taaj::file_service): J67's.
+//! Started by init as the service "mnt" (user/services/mnt.service), and
+//! mounted at /mnt in the namespace of every program given it
+//! (taaj::file_service).
 
 #![no_std]
 #![no_main]
@@ -136,25 +141,23 @@ impl Store for Nothing {
     }
 }
 
-/// The FAT volume on the disk, if there is one.
-fn mount(disk: Handle) -> Option<FatStore<DiskSectors>> {
+/// The FAT volume on disk `name`, if there is one.
+fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
     let disk = Disk::new(disk);
     let sectors = match disk.info() {
         Ok((sectors, false)) => sectors,
         Ok((_, true)) => {
-            println!("[mnt] the disk is read-only: nothing at /mnt");
+            println!("[mnt] {name} is read-only: not mounted");
             return None;
         }
-        Err(error) => {
-            println!("[mnt] no disk ({}): nothing at /mnt", error.describe());
-            return None;
-        }
+        // No such disk: its channel is closed (init's way of saying so).
+        Err(_) => return None,
     };
     // A disk that is one FAT volume throughout (as many sticks are made)
     // has its boot sector at sector 0; else a FAT partition, if any.
     let mut sector0 = [0u8; SECTOR];
     if disk.read(0, &mut sector0).is_err() {
-        println!("[mnt] cannot read the disk: nothing at /mnt");
+        println!("[mnt] cannot read {name}: not mounted");
         return None;
     }
     let (start, count) = if fat::boot::layout(&sector0, sectors).is_ok() {
@@ -162,16 +165,13 @@ fn mount(disk: Handle) -> Option<FatStore<DiskSectors>> {
     } else {
         match taajfs::partition::find_fat(sectors, &mut |lba, out| disk.read(lba, out).is_ok()) {
             Some(found) => found,
-            None => {
-                println!("[mnt] no FAT volume on the disk: nothing at /mnt");
-                return None;
-            }
+            None => return None,
         }
     };
     let window = match Window::new(abi::block::SECTORS_MAX) {
         Ok(window) => window,
         Err(error) => {
-            println!("[mnt] no memory to share with the disk driver ({error:?}): nothing at /mnt");
+            println!("[mnt] no memory to share with {name}'s driver ({error:?}): not mounted");
             return None;
         }
     };
@@ -179,7 +179,7 @@ fn mount(disk: Handle) -> Option<FatStore<DiskSectors>> {
         Ok(mut store) => {
             store.set_clock(taaj::realtime_ns);
             println!(
-                "[mnt] ready: {:?} at sectors {start} to {}, {} of {} KiB free",
+                "[mnt] ready: {name}'s {:?} at sectors {start} to {}, {} of {} KiB free, at /mnt",
                 store.kind(),
                 start + count - 1,
                 store.free_bytes() / 1024,
@@ -188,7 +188,7 @@ fn mount(disk: Handle) -> Option<FatStore<DiskSectors>> {
             Some(store)
         }
         Err(error) => {
-            println!("[mnt] sectors {start} to {}: {error}: nothing at /mnt", start + count - 1);
+            println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
             None
         }
     }
@@ -200,16 +200,30 @@ fn main() -> i64 {
         return 1;
     };
     let look = taaj::startup_handle(1);
-    let disk = match taaj::startup_handle(2).map(|registry| Services::new(registry).lookup("disk")) {
-        Some(Ok(disk)) => Some(disk),
-        Some(Err(ServiceError::NotFound)) | None => None,
-        Some(Err(error)) => {
-            println!("[mnt] cannot ask for the disk: {}", error.describe());
-            return 1;
+    // (Started with no registry - its third handle then its record of
+    // the requests it died serving, a page - it has no disks.)
+    let registry = taaj::startup_handle(2).filter(|&handle| taaj::memory_size(handle).is_err());
+    let mut store = None;
+    if let Some(registry) = registry {
+        let services = Services::new(registry);
+        for name in ["install.disk", "install.disk.2", "install.disk.3"] {
+            match services.lookup(name) {
+                Ok(disk) => {
+                    store = mount(name, disk);
+                    if store.is_some() {
+                        break;
+                    }
+                }
+                Err(ServiceError::NotFound) => {}
+                Err(error) => println!("[mnt] cannot ask for {name}: {}", error.describe()),
+            }
         }
-    };
-    match disk.and_then(mount) {
+    }
+    match store {
         Some(mut store) => serve::serve("mnt", &mut store, requests, look),
-        None => serve::serve("mnt", &mut Nothing, requests, look),
+        None => {
+            println!("[mnt] no FAT volume on another disk: /mnt is empty");
+            serve::serve("mnt", &mut Nothing, requests, look)
+        }
     }
 }
