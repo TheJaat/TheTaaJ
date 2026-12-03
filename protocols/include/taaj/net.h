@@ -21,6 +21,7 @@
 #define NET_OP_TCP_CONNECT6 12
 #define NET_OP_TCP_LISTEN6 13
 #define NET_OP_INFO6 14
+#define NET_OP_RESTART 15
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -199,6 +200,15 @@ static inline size_t net_info6_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 14))
+        return 0;
+    return at;
+}
+
+/* net.admin's, a test (K59): answered Status OK, then the service ends and init starts it again; its sockets and listeners are taken back. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_restart_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 15))
         return 0;
     return at;
 }

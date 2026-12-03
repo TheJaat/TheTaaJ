@@ -22,6 +22,7 @@ pub const OP_UDP_BIND6: u8 = 11;
 pub const OP_TCP_CONNECT6: u8 = 12;
 pub const OP_TCP_LISTEN6: u8 = 13;
 pub const OP_INFO6: u8 = 14;
+pub const OP_RESTART: u8 = 15;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -506,6 +507,33 @@ impl Info6 {
             return None;
         }
         (at == message.len()).then_some(Info6)
+    }
+}
+
+/// net.admin's, a test (K59): answered Status OK, then the service ends and init starts it again; its sockets and listeners are taken back.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Restart;
+
+impl Restart {
+    pub const OP: u8 = 15;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Restart)
     }
 }
 
@@ -1140,6 +1168,7 @@ pub enum Request<'a> {
     TcpConnect6(TcpConnect6),
     TcpListen6(TcpListen6),
     Info6(Info6),
+    Restart(Restart),
 }
 
 impl<'a> Request<'a> {
@@ -1161,6 +1190,7 @@ impl<'a> Request<'a> {
             TcpConnect6::OP => TcpConnect6::decode(message).map(Request::TcpConnect6),
             TcpListen6::OP => TcpListen6::decode(message).map(Request::TcpListen6),
             Info6::OP => Info6::decode(message).map(Request::Info6),
+            Restart::OP => Restart::decode(message).map(Request::Restart),
             _ => None,
         }
     }
@@ -1247,6 +1277,11 @@ mod written_tests {
         assert_eq!(Info6::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Info6(sent)));
         assert_eq!(Info6::decode(&out[..n + 1]), None);
+        let sent = Restart;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Restart::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Restart(sent)));
+        assert_eq!(Restart::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));

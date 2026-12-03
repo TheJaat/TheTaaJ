@@ -41,8 +41,14 @@
 //!
 //! When the card's driver is replaced, the frames stop coming (the
 //! channel they came on closes): this service asks the new driver for
-//! them again. When this service is replaced, its sockets are gone:
-//! the programs that had them are told by their channels closing.
+//! them again. When this service is replaced (K59), its UDP sockets and
+//! the ports listened on go on: each is left in its hold (K146) - the
+//! channel, the port, how many connections its program will take - and
+//! a service started again takes them all back. Its programs never know;
+//! datagrams that came meanwhile are lost, as a network may lose any. A
+//! connection cannot go on - what was sent and acknowledged went with
+//! the old process - and its program is told the network went away:
+//! its channel closes without a word (`taaj::net`: ENETDOWN in C).
 
 #![no_std]
 #![no_main]
@@ -55,6 +61,7 @@ use net::stack::{Config, Hint, Offloads, Received, Rule, Sent, Stack, State6, Wi
 use net::tcp::{Failure, State};
 use net::wire::ethernet;
 use net::{Ip, Ipv4, Ipv6};
+use taaj::hold::Hold;
 use taaj::nic::{Frames, Nic};
 use taaj::services::Services;
 use taaj::{println, Error, Handle};
@@ -342,6 +349,35 @@ struct Service {
     groups_told: Option<u32>,
     /// The IPv6 addresses and router said in the log so far.
     said6: alloc::vec::Vec<Ipv6>,
+    /// Where its sockets and listeners are left (K59, K146), if init
+    /// gave it a hold.
+    hold: Option<Hold>,
+    /// Asked to end (RESTART, K59's test): after this turn.
+    ending: bool,
+}
+
+/// Socket `socket` left in the hold (K59): under its port, whether it is
+/// IPv6's, and its channel.
+fn keep_socket(hold: Option<&Hold>, socket: &Socket) {
+    if let Some(hold) = hold {
+        hold.keep(&alloc::format!("udp.{}", socket.port), &[u8::from(socket.six)], &[socket.channel]);
+    }
+}
+
+/// Listener `listener` left in the hold (K59): under its port, whether
+/// it is IPv6's and how many connections its program will take, and its
+/// channel. Kept again whenever that number changes.
+fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
+    if let Some(hold) = hold {
+        let [a, b, c, d] = listener.wanted.to_le_bytes();
+        hold.keep(&alloc::format!("listen.{}", listener.port), &[u8::from(listener.six), a, b, c, d], &[listener.channel]);
+    }
+}
+
+fn forget(hold: Option<&Hold>, kind: &str, port: u16) {
+    if let Some(hold) = hold {
+        hold.forget(&alloc::format!("{kind}.{port}"));
+    }
 }
 
 impl Service {
@@ -451,8 +487,73 @@ impl Service {
 
     fn close_socket(&mut self, n: usize) {
         if let Some(socket) = self.sockets[n].take() {
+            forget(self.hold.as_ref(), "udp", socket.port);
             let _ = taaj::close(socket.channel);
         }
+    }
+
+    /// What the last process left in the hold (K59), taken back: each
+    /// socket and listener served again under its port - and kept anew,
+    /// for the next. One that cannot be (its port taken meanwhile, no
+    /// room, what was kept not understood) is let go: its program finds
+    /// its channel closed.
+    fn take_back(&mut self) {
+        let Some(hold) = self.hold.take() else { return };
+        let (mut sockets, mut listeners, mut lost) = (0, 0, 0);
+        let taken = |name: &str| {
+            let kept = hold.take(name);
+            hold.forget(name);
+            kept
+        };
+        let mut held = alloc::vec::Vec::new();
+        for name in hold.list("udp.") {
+            held.extend(taken(&name).map(|kept| (true, name, kept)));
+        }
+        for name in hold.list("listen.") {
+            held.extend(taken(&name).map(|kept| (false, name, kept)));
+        }
+        for (udp, name, (data, handles)) in held {
+            let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);
+            let back = match (port, &data[..], &handles[..]) {
+                (Some(port), &[six @ (0 | 1)], &[channel]) if udp => {
+                    let free = !self.sockets.iter().flatten().any(|socket| socket.port == port);
+                    match self.sockets.iter().position(Option::is_none).filter(|_| free) {
+                        Some(slot) => {
+                            let socket = Socket { port, channel, six: six == 1 };
+                            self.sockets[slot] = Some(socket);
+                            keep_socket(Some(&hold), &socket);
+                            sockets += 1;
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                (Some(port), &[six @ (0 | 1), a, b, c, d], &[channel]) if !udp => {
+                    let slot = self.listeners.iter().position(Option::is_none);
+                    match slot.filter(|_| self.stack.tcp_port_free(port) && self.stack.tcp_listen(port)) {
+                        Some(slot) => {
+                            let listener = Listener { port, channel, wanted: u32::from_le_bytes([a, b, c, d]), six: six == 1 };
+                            self.listeners[slot] = Some(listener);
+                            keep_listener(Some(&hold), &listener);
+                            listeners += 1;
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                _ => false,
+            };
+            if !back {
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                lost += 1;
+            }
+        }
+        if sockets + listeners + lost > 0 {
+            println!("[net] taken back from the last one: sockets {sockets}, listeners {listeners}; gone {lost}");
+        }
+        self.hold = Some(hold);
     }
 
     /// Asks the network for an address (K30): DISCOVER, up to three
@@ -808,7 +909,9 @@ impl Service {
         if !self.stack.tcp_listen(port) {
             return refuse(protocol::NO_ROOM);
         }
-        self.listeners[slot] = Some(Listener { port, channel, wanted: 0, six });
+        let listener = Listener { port, channel, wanted: 0, six };
+        self.listeners[slot] = Some(listener);
+        keep_listener(self.hold.as_ref(), &listener);
         let [low, high] = port.to_le_bytes();
         answer(reply, &[protocol::OK, low, high]);
     }
@@ -826,11 +929,13 @@ impl Service {
                 }
                 if message[..length] == [protocol::LISTENER_ACCEPT] {
                     listener.wanted = listener.wanted.saturating_add(1);
+                    keep_listener(self.hold.as_ref(), listener);
                 }
             }
             Err(_) => {
                 let _ = taaj::close(listener.channel);
                 let port = listener.port;
+                forget(self.hold.as_ref(), "listen", port);
                 self.listeners[n] = None;
                 self.stack.tcp_unlisten(port, now * MS_PER_TICK, &mut Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) });
             }
@@ -883,6 +988,7 @@ impl Service {
 
         // New connections, to the listeners that will take them.
         for listener in self.listeners.iter_mut().flatten() {
+            let wanted = listener.wanted;
             while listener.wanted > 0 {
                 let Some((n, from, from_port)) = self.stack.tcp_accept(listener.port) else { break };
                 // From an IPv6 machine, to a program listening for
@@ -916,6 +1022,9 @@ impl Service {
                     // `listener` will notice): nobody to give it to.
                     Err(_) => self.stack.tcp_abort(n, ms, &mut wire),
                 }
+            }
+            if listener.wanted != wanted {
+                keep_listener(self.hold.as_ref(), listener);
             }
         }
 
@@ -1045,7 +1154,9 @@ impl Service {
             self.next_port = port.checked_add(1).unwrap_or(FIRST_FREE_PORT);
             port
         };
-        self.sockets[slot] = Some(Socket { port, channel, six });
+        let socket = Socket { port, channel, six };
+        self.sockets[slot] = Some(socket);
+        keep_socket(self.hold.as_ref(), &socket);
         let [low, high] = port.to_le_bytes();
         answer(reply, &[protocol::OK, low, high]);
     }
@@ -1105,6 +1216,16 @@ impl Service {
                 Some(ping) => self.ping(Ip::from_ipv6(Ipv6(ping.to)), ping.sequence, ping.length, ping.wait, reply, card, now),
                 None => answer(reply, &[protocol::BAD_REQUEST]),
             },
+            // K59's test: answered, then this service ends; init starts
+            // another, which takes back the sockets and listeners.
+            (&[protocol::RESTART], &[reply]) => {
+                if admin {
+                    answer(reply, &[protocol::OK]);
+                    self.ending = true;
+                } else {
+                    answer(reply, &[protocol::NOT_ALLOWED]);
+                }
+            }
             ([protocol::INFO6], &[reply]) => {
                 let mut message = [0u8; 1 + 32 + protocol::INFO6_ADDRESSES_MAX * protocol::INFO6_ADDRESS];
                 message[0] = protocol::OK;
@@ -1244,6 +1365,8 @@ fn main() -> i64 {
         link_look: taaj::ticks() + LINK_LOOK,
         groups_told: None,
         said6: alloc::vec::Vec::new(),
+        hold: Hold::find(),
+        ending: false,
     };
 
     // Where the connections' numbering starts is a secret (K29): a key
@@ -1257,6 +1380,8 @@ fn main() -> i64 {
         secret[8..14].copy_from_slice(&mac);
     }
     service.stack.seed(secret);
+    // The sockets and listeners the last process had (K59).
+    service.take_back();
     // What the card does, the stack leaves to it (K58).
     let checksum = offloads & abi::nic::OFFLOAD_CHECKSUM != 0;
     service.stack.set_offloads(Offloads { checksum, segment: checksum && offloads & abi::nic::OFFLOAD_SEGMENT != 0 });
@@ -1465,6 +1590,10 @@ fn main() -> i64 {
                 Some(Watched::Stream(n)) => service.stream(n, &mut card, now),
                 None => {}
             },
+        }
+        if service.ending {
+            println!("[net] asked to end (K59's test): its sockets and listeners are in its hold");
+            return 5;
         }
     }
 }

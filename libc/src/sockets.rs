@@ -93,6 +93,9 @@ fn reason(error: NetError) -> c_int {
         NetError::Refused(status::NO_ROOM) => ENOBUFS,
         NetError::Refused(_) => EIO,
         NetError::Unreachable(Error::TimedOut) => ETIMEDOUT,
+        // The network service is not there, or went away - and with it
+        // every connection (K59): its sockets and listeners come back.
+        NetError::Unreachable(Error::PeerClosed) => ENETDOWN,
         NetError::Unreachable(_) => EIO,
     }
 }

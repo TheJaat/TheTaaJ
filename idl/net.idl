@@ -85,6 +85,10 @@ request TcpListen6 13
 request Info6 14
     handle answer
 
+# net.admin's, a test (K59): answered Status OK, then the service ends and init starts it again; its sockets and listeners are taken back.
+request Restart 15
+    handle answer
+
 # What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
 reply Status
     status: u8

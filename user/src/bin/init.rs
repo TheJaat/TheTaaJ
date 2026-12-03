@@ -1710,6 +1710,7 @@ fn main() -> i64 {
             println!("[init] {} ended (code {code}) {recent} times in {seconds} s - giving up on it", service.name);
             audit(&alloc::format!("init: gave up on {}, ended {recent} times in {seconds} s", service.name));
             service.given_up = true;
+            let_go_of_hold(&keeper, service.name);
             // No disk driver will come: say so to whoever waits on one.
             // The requests' channels lose their reading end, every
             // request in them is dropped with its reply channel, and fs
@@ -1736,6 +1737,7 @@ fn main() -> i64 {
             Err(error) => {
                 println!("[init] could not restart {}: {error:?}", service.name);
                 service.given_up = true;
+                let_go_of_hold(&keeper, service.name);
             }
         }
         if let Some(watch) = service.watch.as_mut() {
@@ -1975,6 +1977,17 @@ fn serve_request(launcher: Handle, requests: Handle) {
 /// stop slips a request in after that, TaajFS's commits are whole or
 /// not at all. Then the disk driver, with nothing left to do; then the
 /// rest. `power` last: it is the one that does the switching.
+/// What a service left in its hold (K146), let go once it will not be
+/// started again (given up on): its clients find their channels closed
+/// - a file gone, the network gone - instead of waiting for a service
+/// that will not come. (One stopped when asked keeps it: it may be
+/// started again, and take it all back.)
+fn let_go_of_hold(keeper: &Keeper, service: &str) {
+    for held in keeper.list(&alloc::format!("held.{service}.")) {
+        keeper.forget(&held);
+    }
+}
+
 /// Answers one request on a service's hold (K146): what it keeps there
 /// is kept with keeper, as "held.SERVICE.NAME", so that it outlives an
 /// init started again too - and the service's own process, which is the

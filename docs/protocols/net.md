@@ -179,6 +179,16 @@ IPv6's side of Info: answered Described6.
 
 Handles, in order: answer.
 
+## Restart (request 15)
+
+net.admin's, a test (K59): answered Status OK, then the service ends and init starts it again; its sockets and listeners are taken back.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 15 |
+
+Handles, in order: answer.
+
 ## Status (a reply)
 
 What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).

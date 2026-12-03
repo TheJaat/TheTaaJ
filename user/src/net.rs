@@ -156,6 +156,15 @@ impl Net {
         self.call(&request[..1 + rules.len() * net::FilterRule::SIZE], None, 0, &mut reply).map(|_| ())
     }
 
+    /// K59's test, for a program given "net.admin": the network service
+    /// ends once it has answered, as if it had crashed, and init starts
+    /// it again. Its sockets and listeners are taken back; its
+    /// connections end.
+    pub fn restart(&self) -> Result<(), NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&[net::RESTART], None, 0, &mut reply).map(|_| ())
+    }
+
     /// Frames dropped on purpose from now on (K35's test): `percent` in
     /// a hundred, each way; only for a program given "net.admin".
     pub fn set_loss(&self, percent: u8) -> Result<(), NetError> {
@@ -592,6 +601,26 @@ impl TcpStream {
         }
     }
 
+    /// Why the connection's channel closed under a write: the failure the
+    /// service said - in a message perhaps not read yet - or, after the
+    /// other side said it was done, "cut off" (RESET), as ever. If the
+    /// service said nothing at all, it went away (K59): the connection
+    /// with it - Unreachable(PeerClosed), "the network is down". With
+    /// bytes still to be read, whatever followed them is not looked at
+    /// (they would be lost): "cut off" then too.
+    fn closed(&mut self) -> NetError {
+        while self.failed.is_none() && !self.ended && self.start >= self.end {
+            if !matches!(self.take(0), Ok(true)) {
+                break;
+            }
+        }
+        match self.failed {
+            Some(status) => NetError::Refused(status),
+            None if self.ended || self.start < self.end => NetError::Refused(net::RESET),
+            None => NetError::Unreachable(Error::PeerClosed),
+        }
+    }
+
     /// Whether a read would not wait (K49): bytes held or come, the end,
     /// or a failure to report. Takes in a message that has come.
     pub fn readable(&mut self) -> bool {
@@ -622,7 +651,7 @@ impl TcpStream {
             match crate::send(self.channel, &message[..1 + piece.len()], &[]) {
                 Ok(()) => written += piece.len(),
                 Err(Error::QueueFull) => break,
-                Err(Error::PeerClosed) => return Err(NetError::Refused(self.failed.unwrap_or(net::RESET))),
+                Err(Error::PeerClosed) => return Err(self.closed()),
                 Err(error) => return Err(NetError::Unreachable(error)),
             }
         }
@@ -648,7 +677,7 @@ impl TcpStream {
                 // The service closed the connection's channel: the
                 // connection is over. Why is in a message this side
                 // may not have read yet; "cut off" is true in any case.
-                Err(Error::PeerClosed) => return Err(NetError::Refused(self.failed.unwrap_or(net::RESET))),
+                Err(Error::PeerClosed) => return Err(self.closed()),
                 Err(error) => return Err(NetError::Unreachable(error)),
             }
         }
