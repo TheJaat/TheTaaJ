@@ -384,6 +384,24 @@ LANGUAGE_KEYS = x equal shift-4 shift-9 e c h o spc i n n e r shift-0 semicolon 
                 w h i l e spc shift-semicolon semicolon spc d o spc shift-semicolon semicolon spc d o n e ret ~ ctrl-c ~ \
                 e c h o spc a f t e r spc s t o p ret
 EXPECT_LANGUAGE = ^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: nosuch3;^status 127\s*$$;^welcome\s*$$;^cat: nofile2: no such file;^no file\s*$$;^stopped \(Ctrl\+C\);^after stop\s*$$
+# J83: the line edited at the prompt. Each check's output is its own, as
+# the expectations are looked for anywhere in the log: the line before,
+# taken back with Up and changed ("histtwo"); a letter put in where the
+# arrows took the cursor ("arrowok"); Home ("started"); Ctrl+R finding
+# the older of two lines, then changed ("histonesr"); Tab filling in a
+# file's name, then listing the two that start so (the list is on the
+# screen; the log has "[shell] Tab listed 2 names: ...");
+# Tab filling in a command's name ("cmdtab").
+EDIT_KEYS     = e c h o spc h i s t o n e ret \
+                up backspace backspace backspace t w o ret \
+                e c h o spc a r r o o k left left w ret \
+                c h o spc s t a r t e d home e ret \
+                ctrl-r h i s t o end s r ret \
+                w r i t e spc t a b f i l e q spc a ret w r i t e spc t a b f i l e z spc a ret \
+                e c h o spc t a b f tab tab q ret \
+                e c h tab spc c m d t a b ret \
+                r m spc t a b f i l e q spc t a b f i l e z ret
+EXPECT_EDIT   = ^histone\s*$$;^histtwo\s*$$;^arrowok\s*$$;^started\s*$$;^histonesr\s*$$;\[shell\] Tab listed 2 names: tabfileq tabfilez\s*$$;^tabfileq\s*$$;^cmdtab\s*$$
 TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e ret \
                p s ret m e m ret r u n spc h e l l o ret r u n spc p e e k ret \
                w r i t e spc n o t e s spc h e l l o ret \
@@ -463,6 +481,7 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                w r i t e spc b g f i l e spc b g m a d e spc shift-7 spc w a i t semicolon spc c a t spc b g f i l e ret \
                e c h o spc shift-apostrophe x spc shift-7 spc y shift-apostrophe ret \
                $(LANGUAGE_KEYS) \
+               $(EDIT_KEYS) \
                $(C_KEYS) \
                $(KEYBOARD_KEYS) \
                s e r v i c e s ret \
@@ -519,7 +538,7 @@ EXPECT_GIVEN = ^given: the screen, no files;^given: arguments .a. .b.\s*$$;^give
 EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - stopping it;\[init\] blk ended with code -1001 - restarting it;^during: 2 bytes;\[display\] asked to stall;\[init\] display has not answered for 2 s - stopping it;\[init\] display ended with code -1001 - restarting it;\[term\] the display was replaced: [0-9]+ lines shown again in window [0-9]+;\[display\] [0-9]+ key events from before the screen was set up taken, 0 lost;^unseen;$(EXPECT_TERMINAL);$(EXPECT_SIZE);^stty: reading 3 keys, raw;^raw: 61 \| 09 \| 0a;\[kbd\] F11: simulating a driver bug;\[init\] kbd has not answered for 2 s - stopping it;\[init\] kbd ended with code -1001 - restarting it;\[shell\] line: .echo keys.
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^syntax error: the end where a command should be;^unknown command: nosuch2;^only the last command of a pipeline
-EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE)
+EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
 EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look dev proc disk.look;^keys display init system files files.look tmp tmp.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
@@ -1387,6 +1406,7 @@ kernel64-test:
 	cd $(KERNEL64_DIR) && cargo test --lib --target $(HOST_TRIPLE)
 	cd kernel/abi && cargo test
 	cd input && cargo test
+	cd lineedit && cargo test
 	cd console && cargo test
 	cd script && cargo test
 	cd heap && cargo test

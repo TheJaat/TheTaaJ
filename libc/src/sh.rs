@@ -2124,6 +2124,11 @@ const SPECIAL: [&str; 14] = ["cd", "exit", "export", "unset", "set", "shift", "r
 /// redirections, and by another copy of the shell in a pipeline.
 const REGULAR: [&str; 8] = [":", "true", "false", "echo", "printf", "pwd", "test", "["];
 
+/// The builtins' names: for Tab at the keyboard's shell (J83).
+pub fn builtins() -> impl Iterator<Item = &'static str> {
+    SPECIAL.iter().chain(REGULAR.iter()).copied()
+}
+
 /// Whether `name` is one of this shell's builtins.
 pub fn is_builtin(name: &str) -> bool {
     SPECIAL.contains(&name) || REGULAR.contains(&name)

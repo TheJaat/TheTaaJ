@@ -44,6 +44,23 @@ Every line the tests typed into the shell in the night test of 2026-12-03 (631 d
 
 New checks in `boot64-test` (and the AArch64 and UEFI boots that type the same keys): `$(...)` and a variable, a `for` loop, `$?` of a command that is not there (127), a wildcard, an `if`, and Ctrl+C stopping `while :; do :; done` (`LANGUAGE_KEYS`, `EXPECT_LANGUAGE`); with `/bin/sh`, `echo piped | while read w; ...` and `echo bgecho > bghi & wait; cat bghi` (`SH_KEYS`).
 
+### J83: the line edited at the prompt
+
+Until now the terminal's line discipline (`input/src/discipline.rs`) edited the line being typed: characters added at the end, Backspace, Ctrl+U - the arrows did nothing, and there was no history. Now, while the shell waits at its prompt, it asks the terminal for every key as it comes, without echo (`abi::display::MODE` with only `MODE_SIGNALS`: Ctrl+C is still the terminal's), and edits the line itself. Before it runs the line it puts the terminal back (`MODE_DEFAULT`), so programs, `read` and `stty raw` find it as they always have.
+
+The editor is a crate of its own, `lineedit` - pure logic, bytes in and bytes to show out, tested on the host (`make kernel64-test` runs its tests):
+
+- Left, Right, Home, End (and Ctrl+B, Ctrl+F, Ctrl+A, Ctrl+E); Backspace, Delete, Ctrl+D under the cursor (on an empty line nothing, as before); Ctrl+U, Ctrl+K, Ctrl+W.
+- Up and Down (Ctrl+P, Ctrl+N) through the lines typed before; Down past the newest gives back the line that was being typed.
+- Ctrl+R: the newest line with what is typed in it, "(search) ls: ls docs"; Ctrl+R again, the one before; Enter runs it, any other key takes it to edit, Ctrl+G puts back the line from before the search.
+- Tab: the shell gives the words that could go there - for a command's name, its own commands, the language's builtins (`sh::builtins`, new) and the files in / and /bin; anything else, the names in the directory the word names, a directory's with `/`. One word: it, and a space. Several: as much as they all start with; at a second Tab, the list, and the line again under it.
+- The history: 500 lines, kept in `/.sh_history`. Read at the start; written at `exit`, `poweroff` and `reboot` - what the file has by then (another terminal's shell may have saved meanwhile) with the lines typed here added. Its requests wait one second, not the files' ten: a file service that does not answer at `poweroff` costs this session's lines, never the switching off.
+- `/.shrc`, if there is one, runs at the start, before the first prompt ("[shell] running /.shrc").
+
+What it shows uses only what both terminals here understand - characters, a space, and Backspace, which goes one cell back. Neither `term`'s screen nor the console moves the cursor by escape sequences, and Backspace does not go back up past a row's start. So a change is shown by going back to where the old and new lines differ, writing the rest and blanking what is left over; a line that does not fit on one row (the prompt and the line) is edited at its end only, and a change that would have to cross back over a row's start is shown on a new row, the prompt and the line again. The shell asks the terminal its width at each prompt (`stty size`'s question, 100 ms at most; the last answer otherwise). Typing at the end shows exactly what the discipline showed - "x", and "\x08 \x08" for a Backspace - so the logs' typed lines are as they were.
+
+A whole line in one piece is not a key: the panel's menu asking for a program (K119), or a line the terminal edited while a program ran. It is run as it is, unshown - as before.
+
 ## How I checked it
 
 - `make libc-test`: sh.rs's 47 tests (new: `functions_called_too_deep_stop`, `ctrl_c_stops_a_loop_of_builtins`, `glob_walks_directories`, and `cd` and `exec` cases), and the rest of libc's.
@@ -66,6 +83,12 @@ New checks in `boot64-test` (and the AArch64 and UEFI boots that type the same k
    - **Cause:** sh.rs gave a copy of the shell every variable, exported or not, as its environment (`everything`), so that it saw what the shell did. `cd` sets OLDPWD and PWD; after it, every copy had an environment, and the keyboard refuses environments, which its programs cannot be given. In libc's `sh` it was wrong too, quietly: a copy exported all the shell's variables to every program it ran.
    - **Fix:** a copy gets the exported variables as its environment, as a program does, and the others as assignments at the top of its script, before the functions (`definitions`) - so the `sh` program after a `|` sees them too, which no environment could have given it.
    - **Proof:** `a_copy_gets_variables_as_a_script_and_exports_as_its_environment`; the second `boot64-test` passed, with `got piped`, `bgecho` and `bgcount`.
+
+8. **J83: the boot test looked for Tab's list in the log, where it never was.**
+   - **Evidence:** J83's first `boot64-test`: every new check passed but one, "no output matching "^tabfileq  tabfilez\s*$"". `build/serial64.log` has "[shell] line: "echo tabfileq"" and its output, `tabfileq` - so the second Tab had listed, and `q` and Enter finished the name.
+   - **Cause:** in `boot64-test` the log is the serial port and the screen is `term`'s. What the line editor shows - the keys typed, and Tab's list with them - goes to the screen only, as the line discipline's echo always did; a command's output goes to both.
+   - **Fix:** the shell notes what a double Tab listed in the log, "[shell] Tab listed 2 names: tabfileq tabfilez" (ten names at most), as it notes each line it runs; the test looks for that. Not at a line's start: where the log is the screen (the serial boots) the line being typed is in front of it.
+   - **Proof:** the second `boot64-test` passed, its log with "[shell] Tab listed 2 names: tabfileq tabfilez"; `power64-test` passed, `/.sh_history` on the switched-off disk with the line typed before `poweroff`.
 
 ## What is still missing
 

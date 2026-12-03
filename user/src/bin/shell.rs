@@ -20,15 +20,20 @@
 //! with a handle to the new process, which lets the shell wait for it
 //! to end - and end it: Ctrl+C stops the program in the foreground.
 //!
-//! The line being typed is not the shell's to edit: the terminal does
-//! that (K?-line-discipline - `term`, or the serial port's driver, with
+//! The line typed at the prompt is the shell's to edit (J83, the
+//! `lineedit` crate): while it waits there, it asks the terminal for
+//! every key as it comes, without echo (abi::display::MODE, raw; Ctrl+C
+//! still the terminal's), and shows the line itself - the cursor moved
+//! with the arrows, the lines typed before with Up and Down, a search
+//! back through them with Ctrl+R, a name filled in with Tab. The history
+//! is kept in /.sh_history; /.shrc, if there is one, is run at the start.
+//! While a line runs, the terminal is as it always was - it edits the
+//! line (K?-line-discipline - `term`, or the serial port's driver, with
 //! `input::discipline`), shows it as it is typed, and sends it whole at
-//! Enter. So what comes from the keyboard is lines, and Ctrl+C alone
-//! (the terminal has dropped the line and shown "^C"), and Ctrl+D alone
-//! on an empty line. And it does so when the shell says it waits for
-//! the next line (abi::display::READ): a line typed while a program runs
-//! is kept by the terminal, unseen, and shows up after the program's
-//! output, at the next prompt - as when the shell edited it.
+//! Enter - for the programs and for `read`. Either way a key is taken
+//! only when the shell says it waits for one (abi::display::READ): what
+//! is typed while a program runs is kept by the terminal, unseen, and
+//! shows up after the program's output, at the next prompt.
 //!
 //! Lines typed while a program runs belong to whoever reads next. A
 //! program in the foreground that was given no other input has the
@@ -153,6 +158,25 @@ const OWN_COMMANDS: &[&str] =
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
+/// Where the lines typed are kept between sessions (J83): read at the
+/// start, written at `exit`, `poweroff` and `reboot` - what the file
+/// has then, with the lines typed here added. In the root: $HOME is not
+/// set here, and `cd` alone goes there.
+const HISTORY_FILE: &str = ".sh_history";
+/// Run at the start, if it is there (J83): definitions, `cd`, anything.
+const START_FILE: &str = ".shrc";
+/// The most the history file is read: HISTORY_MAX lines of LINE_MAX.
+const HISTORY_FILE_MAX: u64 = (lineedit::HISTORY_MAX * (LINE_MAX + 1)) as u64;
+/// How long the history's file requests wait for an answer, in ticks:
+/// one second. Not the files' ten: a file service that does not answer
+/// at `poweroff` loses this session's lines, and the machine still goes
+/// off.
+const HISTORY_PATIENCE: u64 = 100;
+/// How long the terminal is waited for to say how wide it is, at each
+/// prompt, in ticks; past that, the width it said last.
+const SIZE_PATIENCE: u64 = 10;
+/// The most names Tab is given to choose from.
+const COMPLETIONS_MAX: usize = 1000;
 /// How deep `$(...)` and a builtin first in a pipeline - each a copy of
 /// the language run here, in this shell, on its stack - may sit inside
 /// one another. sh.rs bounds a copy's own depth (functions, scripts);
@@ -270,6 +294,25 @@ struct Shell {
     /// processes, kept - not waited for, and not jobs: each ends when its
     /// window is closed, or its shell exits.
     terminals: RefCell<Vec<Handle>>,
+    /// The line typed at the prompt, and the lines typed before (J83).
+    /// Borrowed only while keys are taken, and to save the history:
+    /// never while a line runs, which may save it (`poweroff`).
+    editor: RefCell<lineedit::Editor>,
+    /// The terminal's width, as it last said (0: not known yet).
+    columns: Cell<usize>,
+}
+
+/// A whole file as text, if it is there, a file, at most `most` bytes,
+/// and UTF-8: the history file (J83).
+fn read_whole(files: &Files, name: &str, most: u64) -> Option<String> {
+    match files.stat(name) {
+        Ok((Kind::File, size)) if size <= most => {}
+        _ => return None,
+    }
+    let mut bytes = Vec::new();
+    // No more than said, whatever the file grew to since.
+    files.read(name, |piece| bytes.extend_from_slice(&piece[..piece.len().min((most as usize).saturating_sub(bytes.len()))])).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// One command of a pipeline, as this shell runs it: its words, and
@@ -622,13 +665,104 @@ impl Shell {
 
     /// The prompt says where the shell is: "taaj:/docs> ". On the
     /// screen only - the log has the line that follows it.
-    fn prompt(&self) {
+    fn prompt(&self) -> String {
         // Before the prompt is the moment to say which background jobs
         // have ended: never in the middle of another command's output.
         self.report_jobs();
-        let mut text = Buffer::<{ LINE_MAX + 16 }>::new();
-        let _ = write!(text, "taaj:{}> ", path::display(&self.directory.borrow()));
+        let text = alloc::format!("taaj:{}> ", path::display(&self.directory.borrow()));
         self.screen_only(text.as_bytes());
+        text
+    }
+
+    /// The prompt, and the line editor ready for a new line (J83): the
+    /// terminal asked for every key, unshown - the editor shows them.
+    fn begin_line(&self) {
+        let prompt = self.prompt();
+        self.set_mode(abi::display::MODE_SIGNALS);
+        let columns = self.columns();
+        self.editor.borrow_mut().begin(&prompt, columns);
+    }
+
+    /// The terminal's width: asked at each prompt - a window may have
+    /// been made narrower - but not waited for long (SIZE_PATIENCE).
+    fn columns(&self) -> usize {
+        if let Some((columns, _)) = self.size(SIZE_PATIENCE) {
+            self.columns.set(columns as usize);
+        }
+        self.columns.get()
+    }
+
+    /// The history file, read into the editor: at the start.
+    fn load_history(&self) {
+        let Some(files) = self.history_files() else { return };
+        if let Some(text) = read_whole(&files, HISTORY_FILE, HISTORY_FILE_MAX) {
+            self.editor.borrow_mut().load_history(&text);
+        }
+    }
+
+    /// The lines typed here, added to the history file (`exit`,
+    /// `poweroff`, `reboot`). Quietly not, if it cannot be: a disk that
+    /// is read-only, a file service that does not answer.
+    fn save_history(&self) {
+        let Some(files) = self.history_files() else { return };
+        let Ok(mut editor) = self.editor.try_borrow_mut() else { return };
+        // What another terminal's shell saved meanwhile stays. A file
+        // too long to be the history's is not read, and is replaced.
+        let file = read_whole(&files, HISTORY_FILE, HISTORY_FILE_MAX).unwrap_or_default();
+        let text = editor.to_save(&file);
+        if text == file {
+            return;
+        }
+        match files.write(HISTORY_FILE, text.as_bytes()) {
+            Ok(_) => editor.saved(),
+            Err(error) => println!("[shell] the history was not saved: {}", error.describe()),
+        }
+    }
+
+    /// The file service for the history: the root's, with HISTORY_PATIENCE.
+    fn history_files(&self) -> Option<Files> {
+        self.files.as_ref().map(|files| Files::with_patience(files.channel(), HISTORY_PATIENCE))
+    }
+
+    /// What Tab could put in place of `word` (J83). A command's name -
+    /// the first word, with no '/' in it: the shell's own commands, the
+    /// language's builtins, and the files in the root and in /bin (where
+    /// a bare name is looked for). Anything else: the names in the
+    /// directory the word names, a directory's with '/' after it. Names
+    /// starting with '.' only when the word does.
+    fn completions(&self, word: &str, command: bool) -> Vec<String> {
+        let mut words: Vec<String> = Vec::new();
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return words };
+        let hidden = |name: &str, prefix: &str| name.starts_with('.') && !prefix.starts_with('.');
+        if command && !word.contains('/') {
+            for name in OWN_COMMANDS.iter().copied().chain(sh::builtins()) {
+                if name.starts_with(word) {
+                    words.push(String::from(name));
+                }
+            }
+            for directory in ["", "bin"] {
+                let _ = files.list(directory, |name, kind, _| {
+                    if kind != Kind::Directory && name.starts_with(word) && !hidden(name, word) && words.len() < COMPLETIONS_MAX {
+                        words.push(String::from(name));
+                    }
+                });
+            }
+        } else {
+            let (directory, prefix) = match word.rfind('/') {
+                Some(at) => word.split_at(at + 1),
+                None => ("", word),
+            };
+            let path = path::resolve(&self.directory.borrow(), if directory.is_empty() { "." } else { directory });
+            let _ = files.list(&path, |name, kind, _| {
+                if name.starts_with(prefix) && !hidden(name, prefix) && words.len() < COMPLETIONS_MAX {
+                    let slash = if kind == Kind::Directory { "/" } else { "" };
+                    words.push(alloc::format!("{directory}{name}{slash}"));
+                }
+            });
+        }
+        words.sort();
+        words.dedup();
+        words
     }
 
     /// `cd DIR` (sh.rs's builtin, which asks this): makes DIR the
@@ -1199,31 +1333,34 @@ impl Shell {
     /// `term` where there is a display, the serial port's driver where
     /// there is not.
     fn terminal_size(&self) {
-        let Some(screen) = self.screen else {
+        if self.screen.is_none() {
             self.write(b"stty: there is no terminal\n");
             return;
-        };
-        let Ok((answer_to, answers)) = taaj::channel_create() else {
-            self.write(b"stty: no channel for the answer\n");
-            return;
-        };
+        }
+        // A second: a terminal being started again answers once it runs.
+        match self.size(100) {
+            Some((columns, rows)) => say!(self, "{rows} {columns}\n"),
+            None => self.write(b"stty: the terminal did not say how big it is\n"),
+        }
+    }
+
+    /// The terminal's columns and rows, if it says within `patience`
+    /// ticks.
+    fn size(&self, patience: u64) -> Option<(u16, u16)> {
+        let screen = self.screen?;
+        let (answer_to, answers) = taaj::channel_create().ok()?;
         if taaj::send(screen, &[abi::display::SIZE], &[answer_to]).is_err() {
             let _ = taaj::close(answer_to);
             let _ = taaj::close(answers);
-            self.write(b"stty: the terminal cannot be asked\n");
-            return;
+            return None;
         }
         let mut answer = [0u8; abi::display::SIZE_ANSWER];
-        // A second: a terminal being started again answers once it runs.
-        let size = match taaj::receive_until(answers, &mut answer, &mut [], taaj::ticks() + 100) {
+        let size = match taaj::receive_until(answers, &mut answer, &mut [], taaj::ticks() + patience) {
             Ok((n, _)) => abi::display::size_of_answer(&answer[..n]),
             Err(_) => None,
         };
         let _ = taaj::close(answers);
-        match size {
-            Some((columns, rows)) => say!(self, "{rows} {columns}\n"),
-            None => self.write(b"stty: the terminal did not say how big it is\n"),
-        }
+        size
     }
 
     fn uptime(&self) {
@@ -1291,6 +1428,8 @@ impl Shell {
     /// shell first - and then switches the machine off or resets it. So
     /// this returns only if init says it cannot.
     fn power(&self, off: bool) {
+        // Before init stops this shell: the lines typed, kept (J83).
+        self.save_history();
         self.write(if off { b"Switching off...\n" } else { b"Resetting...\n" });
         let Some(power) = self.power else {
             return self.write(b"cannot reach init\n");
@@ -2961,26 +3100,11 @@ fn main() -> i64 {
         extra,
         read_unsent: Cell::new(false),
         terminals: RefCell::new(Vec::new()),
+        editor: RefCell::new(lineedit::Editor::new()),
+        columns: Cell::new(0),
         // Last: the lookups above borrow it, and this moves it.
         services,
     };
-    // The greeting and the prompt first, then "ready" in the log: the
-    // tests start typing when they see "ready", and the terminal shows
-    // what is typed at once. Said the other way round, a key could reach
-    // the screen before the greeting - "cWelcome to TheTaaJ" on its
-    // first row, which gui-test.sh selects (sched-wake-idle's bug 3).
-    shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
-    shell.prompt();
-    if extra {
-        println!("[shell] ready in another terminal (process {})", taaj::process_id());
-    } else {
-        println!("[shell] ready - type a command (try help)");
-    }
-
-    // What the terminal sends: a line, ending in "\n", is run. Ctrl+C
-    // (the terminal dropped the line and showed "^C") gives a new
-    // prompt. A piece with no "\n" - Ctrl+D in the middle of a line - is
-    // the start of the next line, as typed; Ctrl+D alone is nothing here.
     // The language (J82): one for the session, so that variables and
     // functions defined on one line are there on the next. $0 is "shell".
     // No variables to begin with - none exported, for the programs
@@ -2988,7 +3112,35 @@ fn main() -> i64 {
     // so `cd` alone goes to the root, as it always has here.
     let mut language = sh::Shell::new(Keyboard { shell: &shell }, &[], String::from("shell"), Vec::new());
     language.set_interactive(true);
-    let mut line: Vec<u8> = Vec::new();
+    // The greeting and the prompt first, then "ready" in the log: the
+    // tests start typing when they see "ready", and the terminal shows
+    // what is typed at once. Said the other way round, a key could reach
+    // the screen before the greeting - "cWelcome to TheTaaJ" on its
+    // first row, which gui-test.sh selects (sched-wake-idle's bug 3).
+    shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
+    // The lines typed before, and the start file (J83): before the
+    // prompt, so that what .shrc says comes before it. A file service
+    // not up yet: neither, this time.
+    shell.load_history();
+    if shell.read_file(START_FILE).is_ok() {
+        println!("[shell] running /{START_FILE}");
+        run_line(&shell, &mut language, &alloc::format!(". /{START_FILE}"));
+        if language.take_exit().is_some() {
+            shell.tell(b"exit in /.shrc: the shell stays\n");
+        }
+    }
+    shell.begin_line();
+    if extra {
+        println!("[shell] ready in another terminal (process {})", taaj::process_id());
+    } else {
+        println!("[shell] ready - type a command (try help)");
+    }
+
+    // What the terminal sends at the prompt: keys, one at a time, for
+    // the editor (J83). Ctrl+C (the terminal's) drops the line. A whole
+    // line in one piece is not a key: the panel's menu asking for a
+    // program (K119), or a line the terminal edited while a program ran
+    // - shown already, and run as it is.
     let mut input = [0u8; PIECE_MAX];
     loop {
         let n = match shell.next_key(&mut input) {
@@ -3001,36 +3153,90 @@ fn main() -> i64 {
         };
         match &input[..n] {
             CTRL_C => {
-                shell.prompt();
-                line.clear();
+                shell.screen_only(b"^C\n");
+                shell.editor.borrow_mut().cancel();
+                shell.begin_line();
             }
-            CTRL_D => {}
-            [typed @ .., b'\n'] => {
-                line.extend_from_slice(typed);
-                line.truncate(LINE_MAX);
-                let text = core::str::from_utf8(&line).unwrap_or("(not UTF-8)");
-                println!("[shell] line: {text:?} (process {})", taaj::process_id());
-                // A Ctrl+C from a `read` of the line before is that
-                // line's, not this one's.
-                shell.interrupt.set(false);
-                language.run(text);
-                println!("[shell] ran {text:?}");
-                // `exit`: an extra terminal's shell ends; the first
-                // terminal's is init's, which would only start it again.
-                if language.take_exit().is_some() {
-                    if shell.extra {
-                        println!("[shell] exit: this terminal's shell ends (process {})", taaj::process_id());
-                        return 0;
-                    }
-                    shell.tell(b"exit: this is the first terminal's shell - it stays\n");
+            [_, .., b'\n'] => {
+                let mut text = shell.editor.borrow_mut().take_line();
+                text.push_str(&String::from_utf8_lossy(&input[..n - 1]));
+                if !run_typed(&shell, &mut language, text) {
+                    return 0;
                 }
-                shell.prompt();
-                line.clear();
             }
-            typed => {
-                line.extend_from_slice(typed);
-                line.truncate(LINE_MAX);
+            _ => {
+                let mut at = 0;
+                while at < n {
+                    let mut out = Vec::new();
+                    let (step, used) = shell.editor.borrow_mut().feed(&input[at..n], &mut out);
+                    shell.screen_only(&out);
+                    at += used;
+                    match step {
+                        lineedit::Step::Going => {}
+                        lineedit::Step::Complete => {
+                            let (word, command) = shell.editor.borrow().word();
+                            let words = shell.completions(&word, command);
+                            let mut out = Vec::new();
+                            let listed = shell.editor.borrow_mut().complete(&words, &mut out);
+                            shell.screen_only(&out);
+                            // The list is on the screen only, as what is
+                            // typed is; for the record, what it said.
+                            if listed {
+                                let shown: Vec<&str> = words.iter().take(10).map(String::as_str).collect();
+                                let more = if words.len() > 10 { " ..." } else { "" };
+                                println!("[shell] Tab listed {} names: {}{more}", words.len(), shown.join(" "));
+                            }
+                        }
+                        lineedit::Step::Line(text) => {
+                            // Keys typed after the Enter are the next
+                            // line's: first in the queue.
+                            if at < n {
+                                shell.typed_ahead.borrow_mut().push_front(input[at..n].to_vec());
+                            }
+                            if !run_typed(&shell, &mut language, text) {
+                                return 0;
+                            }
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+/// A line typed at the prompt, run; then the next prompt. False: the
+/// shell is to end (`exit` in an extra terminal).
+fn run_typed(shell: &Shell, language: &mut sh::Shell<Keyboard>, mut text: String) -> bool {
+    let mut end = text.len().min(LINE_MAX);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    // The terminal as it always was, for what the line runs - programs,
+    // `read` - which edits their lines itself.
+    shell.set_mode(abi::display::MODE_DEFAULT);
+    println!("[shell] line: {text:?} (process {})", taaj::process_id());
+    run_line(shell, language, &text);
+    println!("[shell] ran {text:?}");
+    // `exit`: an extra terminal's shell ends; the first terminal's is
+    // init's, which would only start it again.
+    if language.take_exit().is_some() {
+        if shell.extra {
+            shell.save_history();
+            println!("[shell] exit: this terminal's shell ends (process {})", taaj::process_id());
+            return false;
+        }
+        shell.tell(b"exit: this is the first terminal's shell - it stays\n");
+    }
+    shell.begin_line();
+    true
+}
+
+/// A line run by the language.
+fn run_line(shell: &Shell, language: &mut sh::Shell<Keyboard>, text: &str) {
+    // A Ctrl+C from a `read` of the line before is that line's, not
+    // this one's.
+    shell.interrupt.set(false);
+    language.run(text);
 }
