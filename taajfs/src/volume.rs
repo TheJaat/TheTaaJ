@@ -4209,6 +4209,41 @@ mod tests {
         }
     }
 
+    /// The same, through a block cache that holds writes until a flush
+    /// (J78) - a small one, so that a change also writes to make room
+    /// before its commit. Dropping the cache at the cut is its memory
+    /// lost with the power.
+    #[test]
+    fn a_cache_that_holds_writes_still_leaves_old_or_new_state() {
+        use crate::cache::Cache;
+        let mut base = MemDevice::new(TOTAL);
+        format(&mut base, TOTAL).unwrap();
+        let mut v = Volume::mount(base).unwrap();
+        v.allow_checksums().unwrap();
+        v.put("old", b"before").unwrap();
+        let base = v.into_device();
+        let new_data = pattern(20 * BLOCK_SIZE + 7, 9);
+        for only_superblocks in [true, false] {
+            let mut cuts = 0;
+            for requests_allowed in 0.. {
+                let device = CachingDisk::new(base.blocks.clone(), Some(requests_allowed));
+                let mut v = Volume::mount(Cache::new(device, 8)).unwrap();
+                let finished = v.put("old", &new_data).is_ok() && v.put("new", b"also").is_ok();
+                let mut device = v.into_device().into_device();
+                device.lose_power(|n| only_superblocks && (n == SUPER_A || n == SUPER_B));
+                let mut v = Volume::mount(device).expect("volume must always mount");
+                let old = contents(&mut v, "old");
+                if finished {
+                    assert_eq!((old, contents(&mut v, "new")), (new_data.clone(), b"also".to_vec()), "changes that returned Ok were lost");
+                    break;
+                }
+                assert!(old == b"before" || old == new_data, "after {requests_allowed} requests: neither state");
+                cuts += 1;
+            }
+            assert!(cuts > 10, "only {cuts} cut points were tried");
+        }
+    }
+
     /// The names in a directory, sorted, directories marked with a "/".
     fn names(volume: &mut Volume<MemDevice>, path: &str) -> Vec<String> {
         let mut names: Vec<String> = volume
