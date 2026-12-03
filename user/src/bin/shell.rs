@@ -124,63 +124,18 @@ const READ_PATIENCE: u64 = 20;
 /// The most keys `stty raw N` reads.
 const RAW_KEYS_MAX: usize = 16;
 
-/// The programs that are given the file service when run by name:
-/// the ones whose whole job is files - and each only as much of it as
-/// that job takes. These read; they get the channel that cannot change
-/// anything.
-const LOOK_PROGRAMS: &[&str] = &["ls", "cat", "wc", "log"];
-/// And these look at the system - the processes, as `ps` does: `top`
-/// (K141). The system's handle, which can look and not touch.
-const SYSTEM_PROGRAMS: &[&str] = &["top"];
-/// And these are given tracing's handle (K139): who holds it can switch
-/// tracing on and read what the kernel does - and the kernel's symbols,
-/// for the profiler (K140).
-const TRACE_PROGRAMS: &[&str] = &["trace", "profile"];
-/// And this starts the program it debugs (K142): it reads the program's
-/// file and asks init, and so holds the handle with DEBUG that only a
-/// starter has.
-const DEBUG_PROGRAMS: &[&str] = &["debug"];
-/// And these change files - the C compiler too, which reads sources,
-/// headers and libraries and writes what it makes of them.
-const CHANGE_PROGRAMS: &[&str] = &["write", "append", "rm", "mkdir", "mv", "cp", "tcc"];
-/// The one program given the network card: the check of its driver.
-const CARD_PROGRAMS: &[&str] = &["niccheck"];
-/// And these are given the network.
-const NET_PROGRAMS: &[&str] = &["ping", "netinfo", "udpsend", "tcpsend", "cnet", "netbench"];
-/// And these the network with more allowed (K56: "net.admin" as their
-/// "net"): ports below 1024 - the echo services' port 7 - and the
-/// packet filter.
-const NET_ADMIN_PROGRAMS: &[&str] = &["udpecho", "tcpecho", "netfilter", "timesync"];
-/// And this lists, stops and starts the services init supervises (K144):
-/// "init.services".
-const SERVICE_PROGRAMS: &[&str] = &["service"];
-/// And these are given both: the network (as "net.admin", K56: port
-/// 80), and the files to read only - a web server, which gives files
-/// out and must never change one.
-const WEB_PROGRAMS: &[&str] = &["httpd"];
-/// And these open windows: they are given the window server - notify
-/// (K126) to show a notification, which needs no window of its own.
-const WINDOW_PROGRAMS: &[&str] = &["counter", "notify", "calc", "settings"];
-/// And these open windows on files they change: the editor, and the
-/// file manager (K121), which removes files when asked.
-const EDIT_PROGRAMS: &[&str] = &["edit", "fileman"];
-/// And these open windows on files they only read: the image viewer
-/// (K121).
-const VIEW_PROGRAMS: &[&str] = &["view"];
-/// The installer (K12): the second disk, to write all of, and the files
-/// to copy onto it - which it only reads: the files service alone, no
-/// /tmp, /dev or /proc mounted, so that only the files on the disk are
-/// copied.
-const INSTALL_PROGRAMS: &[&str] = &["install"];
-/// The system disk's kernels (K132): the disk, for its EFI system
-/// partition only, and the files, to read a new kernel from.
-const KERNEL_PROGRAMS: &[&str] = &["kernels"];
-/// The sound card (K47): `beep` reaches only it; `play` (K48) also
-/// reads the file it plays, and may not change any.
-const SOUND_PROGRAMS: &[&str] = &["beep"];
-const PLAY_PROGRAMS: &[&str] = &["play"];
-/// `record` (K48's microphone) writes the file it records to.
-const RECORD_PROGRAMS: &[&str] = &["record"];
+// What each program on the disk is given when run by name (K105): its
+// manifest, `user/manifests/NAME.manifest`, built in - MANIFESTS, each
+// program's name and its text. A program without one is given nothing.
+include!(concat!(env!("OUT_DIR"), "/manifests.rs"));
+
+/// The names `name`'s manifest gives it: each as (its name for it, the
+/// registry's). None if it has none, or one the shell cannot read.
+fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
+    let Some(&(_, text)) = MANIFESTS.iter().find(|&&(program, _)| program == name) else { return Vec::new() };
+    servicefile::manifest(text).unwrap_or_default()
+}
+
 /// The shell's own commands - the words `run_words` knows, and must be
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
@@ -251,6 +206,9 @@ struct Shell {
     typed_ahead: RefCell<VecDeque<Vec<u8>>>,
     screen: Option<Handle>,
     init: Option<Handle>,
+    /// Switching off and resetting (K28): this shell's alone, never given
+    /// to a program.
+    power: Option<Handle>,
     system: Option<Handle>,
     files: Option<Files>,
     /// The file service again, by its read-only channel: what the shell
@@ -1378,15 +1336,15 @@ impl Shell {
     /// this returns only if init says it cannot.
     fn power(&self, off: bool) {
         self.write(if off { b"Switching off...\n" } else { b"Resetting...\n" });
-        let Some(init) = self.init else {
+        let Some(power) = self.power else {
             return self.write(b"cannot reach init\n");
         };
         let ask = if off { abi::power::ASK_OFF } else { abi::power::ASK_RESET };
-        if taaj::send(init, ask, &[]).is_err() {
+        if taaj::send(power, ask, &[]).is_err() {
             return self.write(b"cannot reach init\n");
         }
         let mut reply = [0u8; 128];
-        if let Ok((n, _)) = taaj::receive(init, &mut reply, &mut []) {
+        if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
             self.write(&reply[..n]);
             self.write(b"\n");
         }
@@ -1850,12 +1808,12 @@ impl Shell {
         let arguments = &encoded[..length];
         // The program's services: the names that will exist for it,
         // and what each means here. Every program that uses files asks
-        // for "files"; what it gets by that name is decided on this
-        // line - the channel that can change them, or the one that can
-        // only read. (The files go only to a program from a file: "ls"
-        // built into the kernel image would be another program of the
-        // same name.)
-        let on_disk = |list: &[&str]| image.is_some() && list.contains(&name);
+        // for "files"; what it gets by that name is decided by its
+        // manifest (K105) - the channel that can change them, or the one
+        // that can only read. (A manifest is for a program from a file:
+        // "ls" built into the kernel image would be another program of
+        // the same name.)
+        let from_manifest = if image.is_some() { manifest(name) } else { Vec::new() };
         // An extra terminal's shell gets every name this one has but the
         // keys and the screen: its own come as its standard input and
         // output (K?-more-terminals).
@@ -1872,25 +1830,8 @@ impl Shell {
             Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
             Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("init", "init")],
             Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Usual if on_disk(CHANGE_PROGRAMS) => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Usual if on_disk(LOOK_PROGRAMS) => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Usual if on_disk(SYSTEM_PROGRAMS) => &[("system", "system")],
-            Grant::Usual if on_disk(DEBUG_PROGRAMS) => &[("init", "init"), ("files", "files.look")],
-            Grant::Usual if on_disk(TRACE_PROGRAMS) => &[("trace", "trace"), ("trace.symbols", "trace.symbols"), ("system", "system")],
-            Grant::Usual if on_disk(CARD_PROGRAMS) => &[("nic", "nic")],
-            Grant::Usual if on_disk(NET_PROGRAMS) => &[("net", "net")],
-            Grant::Usual if on_disk(NET_ADMIN_PROGRAMS) => &[("net", "net.admin")],
-            Grant::Usual if on_disk(SERVICE_PROGRAMS) => &[("init.services", "init.services")],
-            Grant::Usual if on_disk(WEB_PROGRAMS) => &[("net", "net.admin"), ("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Usual if on_disk(WINDOW_PROGRAMS) => &[("windows", "windows")],
-            Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Usual if on_disk(VIEW_PROGRAMS) => &[("windows", "windows"), ("files", "files.look"), ("tmp", "tmp.look")],
-            Grant::Usual if on_disk(INSTALL_PROGRAMS) => &[("install.disk", "install.disk"), ("install.disk.2", "install.disk.2"), ("install.disk.3", "install.disk.3"), ("files", "files.look")],
-            Grant::Usual if on_disk(KERNEL_PROGRAMS) => &[("boot.disk", "boot.disk"), ("files", "files.look")],
-            Grant::Usual if on_disk(SOUND_PROGRAMS) => &[("audio", "audio")],
-            Grant::Usual if on_disk(PLAY_PROGRAMS) => &[("audio", "audio"), ("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Usual if on_disk(RECORD_PROGRAMS) => &[("audio", "audio"), ("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
-            Grant::Usual => &[],
+            // A program run by name, from the disk: what its manifest says.
+            Grant::Usual => &from_manifest,
         };
         // The registry makes a channel on which only those names exist,
         // and the program gets it. With no names there is nothing to
@@ -2511,6 +2452,7 @@ fn main() -> i64 {
         typed_ahead: RefCell::new(VecDeque::new()),
         screen: if extra { own_screen } else { service("display") },
         init: service("init"),
+        power: service("init.power"),
         system: service("system"),
         // Each with /tmp mounted (J64), to change or to read, /dev (J65)
         // and /proc (J66), as the programs it starts have them: `cd /tmp`,

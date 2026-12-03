@@ -220,3 +220,34 @@ fn a_request_that_died_twice_with_the_service_is_refused() {
     // A hash is never 0, which means "none".
     assert_ne!(hash(b""), 0);
 }
+
+#[test]
+fn a_manifest_says_what_a_program_is_given() {
+    assert_eq!(manifest("# ls\nuses files from files.look\nuses dev\n").unwrap(), vec![("files", "files.look"), ("dev", "dev")]);
+    assert_eq!(manifest("").unwrap(), vec![]);
+    assert_eq!(manifest("uses a b").unwrap_err(), Error { line: 1, what: "uses NAME, or uses NAME from OTHER" });
+    assert_eq!(manifest("\ngrant a send").unwrap_err(), Error { line: 2, what: "not a line a manifest has" });
+}
+
+/// The manifests the shell is built with: every one read, and every
+/// name it gives one that the shell has to give (shell.service's uses).
+#[test]
+fn the_manifests_the_shell_is_built_with_are_right() {
+    let services = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/services");
+    let shell = fs::read_to_string(std::format!("{services}/shell.service")).unwrap();
+    let shell = service("shell", &shell).unwrap();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/manifests");
+    let mut count = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("manifest"), "{path:?}: only manifests here");
+        let text = fs::read_to_string(&path).unwrap();
+        let uses = manifest(&text).unwrap_or_else(|error| panic!("{path:?}: {error:?}"));
+        assert!(!uses.is_empty(), "{path:?} gives nothing: then it needs no manifest");
+        for (_, given) in uses {
+            assert!(shell.uses.contains(&given), "{path:?}: the shell cannot give {given}");
+        }
+        count += 1;
+    }
+    assert!(count >= 39);
+}

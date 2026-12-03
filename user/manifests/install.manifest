@@ -1,0 +1,8 @@
+# install: the installer (K12): the disks besides the system's (several
+# since K76), to write all of the one chosen, and the files to copy onto
+# it, which it only reads - the files alone, no /tmp, /dev or /proc, so
+# that only the files on the disk are copied.
+uses install.disk
+uses install.disk.2
+uses install.disk.3
+uses files from files.look

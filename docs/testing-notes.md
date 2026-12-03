@@ -7079,3 +7079,19 @@ Start: `make run64`
 | `service list` | `registry running, watched`, `tmp running (the fs program), watched`, `dev running, watched`, `proc running, watched` |
 
 Automated: `make boot64-test`, `make aarch64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 298 · Switching off asked apart, and a manifest per program
+
+[The entry](journal/298-services-3.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs askoff` | `askoff: init said: error: switching off is not asked on this channel` |
+| `poweroff` | the machine switches off, as before |
+| `ls`, `cat`, `ping 10.0.2.2`, `httpd` | each works as before: each now gets what its manifest says |
+
+Automated: `make boot64-test`, `make power64-test`, `cargo test` in `servicefile/`, `make test64`.

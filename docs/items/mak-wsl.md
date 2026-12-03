@@ -56,7 +56,7 @@ K27 (the IOMMU) is in Era 15. Era 18 (Security: hardening, trust and people) has
 |---|---|---|---|
 | K25 | **ASLR**: random program, stack and mmap addresses (after J2) | M | **Stack and memory on branch `boot-aslr` (journal entry 255), merged**: a random stack top and memory base per process. Left: PIE programs, the kernel's half (K135) |
 | K26 | Stack protector and stack probes in C programs | S | **Done (entry 211)**: done in the `libc` lane (docs/lanes.md), from TheJat-WSL |
-| K28 | Only a chosen program may switch the machine off (not anyone with init's channel) | S | |
+| K28 | Only a chosen program may switch the machine off (not anyone with init's channel) | S | **Done (entry 298)**: switching off and resetting are asked on "init.power" alone, which the shell keeps for `poweroff` and `reboot` and gives no program; on "init" they are refused |
 | K29 | A random TCP initial sequence number (after J2) | S | **Done (entry 280)**: a keyed BLAKE2s of the two ends plus the clock (RFC 6528), the key 32 random bytes from the kernel; DHCP's and DNS's numbers random too |
 
 ### Network (Era 12's ground)

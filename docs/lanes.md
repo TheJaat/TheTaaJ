@@ -55,7 +55,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `network` K54 shared rings | K63 bigger messages or rings | `ipc` |
 | `taajfs` J79 a shared page cache | K88 a generic pager, J58 sealed objects | `memory` |
 | `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
-| `files` J63-J67, `services` K105, `crypto` J99 | J62 a namespace per process | `files` |
+| `files` J63-J67, `services` ~~K105~~ (done in `services-3`), `crypto` J99 | J62 a namespace per process | `files` |
 | ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
@@ -131,8 +131,6 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | Item | Wave | Note |
 |---|---|---|
 | E3 | 2 | The registry's part done (`services-2`); init's is K147 |
-| K28 | 2 | Only a chosen program may switch off |
-| K105 | 2 | A manifest per program (after `files`' J62 for directories; the format shared with K143's service files, done in `services-1`) |
 | K147 | 2 | init and the registry restartable |
 | K146 | 2 | State that survives a restart |
 | K150 | 3 | Settings |

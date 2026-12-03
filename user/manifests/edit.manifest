@@ -1,0 +1,7 @@
+# edit: it opens windows on files it changes (the file manager, K121,
+# removes files when asked).
+uses windows
+uses files
+uses tmp
+uses dev
+uses proc
