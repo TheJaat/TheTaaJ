@@ -151,6 +151,13 @@ impl Net {
         self.call(&request[..1 + rules.len() * net::FilterRule::SIZE], None, 0, &mut reply).map(|_| ())
     }
 
+    /// Frames dropped on purpose from now on (K35's test): `percent` in
+    /// a hundred, each way; only for a program given "net.admin".
+    pub fn set_loss(&self, percent: u8) -> Result<(), NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&[net::LOSS_SET, percent], None, 0, &mut reply).map(|_| ())
+    }
+
     /// Asks `to` to answer, with `length` bytes of data sent and
     /// expected back, and waits up to `wait` ticks for it.
     pub fn ping(&self, to: Ipv4, sequence: u16, length: u16, wait: u32) -> Result<Pong, NetError> {

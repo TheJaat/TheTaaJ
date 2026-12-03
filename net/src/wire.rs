@@ -394,11 +394,73 @@ pub mod tcp {
     /// The acknowledgment field means something.
     pub const ACK: u8 = 0x10;
 
-    /// The one option read here: the longest segment the sender is
-    /// willing to receive. Kind 2, length 4; only in a SYN.
+    /// The options read and written here: the longest segment the
+    /// sender is willing to receive (kind 2, only in a SYN); and K35's -
+    /// a window scale (3) and "selective acknowledgments may be sent"
+    /// (4), only in a SYN; the selective acknowledgments themselves (5);
+    /// timestamps (8).
     const OPTION_END: u8 = 0;
     const OPTION_NOTHING: u8 = 1;
     const OPTION_MSS: u8 = 2;
+    const OPTION_WINDOW_SCALE: u8 = 3;
+    const OPTION_SACK_PERMITTED: u8 = 4;
+    const OPTION_SACK: u8 = 5;
+    const OPTION_TIMESTAMPS: u8 = 8;
+
+    /// Blocks a segment may carry in a SACK option: four in the forty
+    /// bytes options have, three beside timestamps.
+    pub const SACK_MAX: usize = 4;
+    /// The most bytes of options.
+    pub const OPTIONS_MAX: usize = 40;
+
+    /// K35's options (RFC 7323, RFC 2018).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub struct Options {
+        /// The sender's window is to be read shifted left this much,
+        /// from the SYN on (only said in a SYN).
+        pub window_scale: Option<u8>,
+        /// The sender takes selective acknowledgments (only in a SYN).
+        pub sack_permitted: bool,
+        /// (the sender's clock, the last clock heard from the other
+        /// side), in whatever unit the sender counts.
+        pub timestamps: Option<(u32, u32)>,
+        /// Blocks of numbers that arrived past a gap: (from, to).
+        pub sack: [(u32, u32); SACK_MAX],
+        pub sack_count: u8,
+    }
+
+    impl Options {
+        pub const NONE: Options = Options { window_scale: None, sack_permitted: false, timestamps: None, sack: [(0, 0); SACK_MAX], sack_count: 0 };
+
+        /// The SACK blocks.
+        pub fn blocks(&self) -> &[(u32, u32)] {
+            &self.sack[..usize::from(self.sack_count).min(SACK_MAX)]
+        }
+
+        /// How many bytes they take, written (each laid out to whole
+        /// words, as `write_with` does), the SACK blocks cut to what fits.
+        pub fn length(&self) -> usize {
+            let mut length = 0;
+            if self.window_scale.is_some() {
+                length += 4;
+            }
+            length += match (self.sack_permitted, self.timestamps.is_some()) {
+                (true, true) | (false, true) => 12,
+                (true, false) => 4,
+                (false, false) => 0,
+            };
+            if self.sack_count > 0 {
+                length += 4 + 8 * self.blocks_that_fit();
+            }
+            length
+        }
+
+        /// SACK blocks that fit beside the rest.
+        fn blocks_that_fit(&self) -> usize {
+            let room = if self.timestamps.is_some() { 3 } else { SACK_MAX };
+            usize::from(self.sack_count).min(room)
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub struct Segment<'a> {
@@ -413,6 +475,8 @@ pub mod tcp {
         pub window: u16,
         /// From a "maximum segment size" option, if there was one.
         pub mss: Option<u16>,
+        /// K35's options.
+        pub options: Options,
         pub payload: &'a [u8],
     }
 
@@ -461,6 +525,7 @@ pub mod tcp {
         // Two kinds are a single byte. One that does not fit ends the
         // reading; the segment is still good.
         let mut mss = None;
+        let mut found = Options::NONE;
         let mut options = &segment[HEADER..header];
         while let [kind, rest @ ..] = options {
             match *kind {
@@ -472,8 +537,23 @@ pub mod tcp {
                     if length < 2 || length > options.len() {
                         break;
                     }
-                    if kind == OPTION_MSS && length == 4 {
-                        mss = Some(be16(options, 2));
+                    let value = &options[2..length];
+                    match (kind, length) {
+                        (OPTION_MSS, 4) => mss = Some(be16(options, 2)),
+                        (OPTION_WINDOW_SCALE, 3) => found.window_scale = Some(value[0]),
+                        (OPTION_SACK_PERMITTED, 2) => found.sack_permitted = true,
+                        (OPTION_TIMESTAMPS, 10) => {
+                            let word = |at: usize| u32::from_be_bytes([value[at], value[at + 1], value[at + 2], value[at + 3]]);
+                            found.timestamps = Some((word(0), word(4)));
+                        }
+                        (OPTION_SACK, _) if (length - 2) % 8 == 0 => {
+                            for block in value.chunks_exact(8).take(SACK_MAX) {
+                                let word = |at: usize| u32::from_be_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
+                                found.sack[usize::from(found.sack_count)] = (word(0), word(4));
+                                found.sack_count += 1;
+                            }
+                        }
+                        _ => {}
                     }
                     options = &options[length..];
                 }
@@ -487,18 +567,15 @@ pub mod tcp {
             flags: segment[13] & 0x3F,
             window: be16(segment, 14),
             mss,
+            options: found,
             payload: &segment[header..],
         })
     }
 
-    /// How long the header of `segment` will be: 24 bytes with the one
-    /// option, 20 without.
-    pub fn header_length(mss: Option<u16>) -> usize {
-        if mss.is_some() {
-            HEADER + 4
-        } else {
-            HEADER
-        }
+    /// How long the header of a segment will be: 20 bytes, and its
+    /// options' - 4 for the MSS, K35's laid out to whole words.
+    pub fn header_length(mss: Option<u16>, options: &Options) -> usize {
+        HEADER + if mss.is_some() { 4 } else { 0 } + options.length()
     }
 
     /// Writes the header of `described` at the start of `segment`; its
@@ -517,7 +594,7 @@ pub mod tcp {
     /// frame, if it cuts the segment up: the length in the pseudo-
     /// header is then left out, as cards want).
     pub fn write_with(segment: &mut [u8], source: Ipv4, destination: Ipv4, described: &Segment<'_>, payload: usize, partial: bool) -> usize {
-        let header = header_length(described.mss);
+        let header = header_length(described.mss, &described.options);
         let length = header + payload;
         segment[0..2].copy_from_slice(&described.source_port.to_be_bytes());
         segment[2..4].copy_from_slice(&described.destination_port.to_be_bytes());
@@ -527,10 +604,36 @@ pub mod tcp {
         segment[13] = described.flags;
         segment[14..16].copy_from_slice(&described.window.to_be_bytes());
         segment[16..20].copy_from_slice(&[0; 4]); // the checksum, and "urgent": not used
+        let mut at = HEADER;
+        let mut put = |bytes: &[u8]| {
+            segment[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        };
         if let Some(mss) = described.mss {
-            segment[20] = OPTION_MSS;
-            segment[21] = 4;
-            segment[22..24].copy_from_slice(&mss.to_be_bytes());
+            let [high, low] = mss.to_be_bytes();
+            put(&[OPTION_MSS, 4, high, low]);
+        }
+        let options = &described.options;
+        if let Some(shift) = options.window_scale {
+            put(&[OPTION_NOTHING, OPTION_WINDOW_SCALE, 3, shift]);
+        }
+        match (options.sack_permitted, options.timestamps) {
+            (sack, Some((value, echo))) => {
+                put(if sack { &[OPTION_SACK_PERMITTED, 2] } else { &[OPTION_NOTHING, OPTION_NOTHING] });
+                put(&[OPTION_TIMESTAMPS, 10]);
+                put(&value.to_be_bytes());
+                put(&echo.to_be_bytes());
+            }
+            (true, None) => put(&[OPTION_NOTHING, OPTION_NOTHING, OPTION_SACK_PERMITTED, 2]),
+            (false, None) => {}
+        }
+        let blocks = options.blocks_that_fit();
+        if blocks > 0 {
+            put(&[OPTION_NOTHING, OPTION_NOTHING, OPTION_SACK, (2 + 8 * blocks) as u8]);
+            for &(from, to) in &options.sack[..blocks] {
+                put(&from.to_be_bytes());
+                put(&to.to_be_bytes());
+            }
         }
         if partial {
             let sum = !checksum::finish(pseudo(source, destination, length));
@@ -798,6 +901,7 @@ mod tests {
                 flags: tcp::SYN,
                 window: 16384,
                 mss: Some(1460),
+                options: tcp::Options::NONE,
                 payload: &[]
             }
         );
@@ -814,7 +918,7 @@ mod tests {
     fn tcp_segments_are_written_as_the_standard_reads_them() {
         let mut out = [0xEEu8; 64];
         let syn = tcp::parse(FROM, TO, &SYN_SEGMENT).unwrap();
-        assert_eq!(tcp::header_length(syn.mss), 24);
+        assert_eq!(tcp::header_length(syn.mss, &syn.options), 24);
         assert_eq!(tcp::write(&mut out, FROM, TO, &syn, 0), 24);
         assert_eq!(out[..24], SYN_SEGMENT);
         let hello = tcp::parse(FROM, TO, &HELLO_SEGMENT).unwrap();
@@ -858,5 +962,25 @@ mod tests {
             let read = tcp::parse(FROM, TO, &segment).unwrap();
             assert_eq!((read.mss, read.flags, read.sequence), (None, tcp::SYN, 0x0102_0304), "{options:?}");
         }
+    }
+
+    #[test]
+    fn tcp_options_are_written_and_read_back() {
+        let mut options = tcp::Options { window_scale: Some(7), sack_permitted: true, timestamps: Some((123_456, 654_321)), ..tcp::Options::NONE };
+        let syn = tcp::Segment { source_port: 1, destination_port: 2, sequence: 9, acknowledgment: 0, flags: tcp::SYN, window: 100, mss: Some(1460), options, payload: &[] };
+        let mut bytes = [0u8; 80];
+        let length = tcp::write(&mut bytes, FROM, TO, &syn, 0);
+        assert_eq!(length, tcp::HEADER + 4 + 4 + 12);
+        assert_eq!(tcp::parse(FROM, TO, &bytes[..length]).unwrap().options, options);
+        // SACK blocks: four alone, three beside the timestamps.
+        options = tcp::Options { sack: [(1, 2), (3, 4), (5, 6), (7, 8)], sack_count: 4, ..tcp::Options::NONE };
+        let data = tcp::Segment { flags: tcp::ACK, mss: None, options, ..syn };
+        let length = tcp::write(&mut bytes, FROM, TO, &data, 0);
+        assert_eq!((length, tcp::parse(FROM, TO, &bytes[..length]).unwrap().options.blocks()), (tcp::HEADER + 36, &[(1, 2), (3, 4), (5, 6), (7, 8)][..]));
+        options.timestamps = Some((1, 1));
+        let data = tcp::Segment { options, ..data };
+        let length = tcp::write(&mut bytes, FROM, TO, &data, 0);
+        assert_eq!(length, tcp::HEADER + tcp::OPTIONS_MAX);
+        assert_eq!(tcp::parse(FROM, TO, &bytes[..length]).unwrap().options.blocks().len(), 3);
     }
 }

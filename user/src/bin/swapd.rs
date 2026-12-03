@@ -17,6 +17,15 @@
 //! The pager channel is read before requests: the kernel's messages for
 //! one page come in order (a STORE before the FILL that follows it), and
 //! a page it waits for holds a program up.
+//!
+//! Every page is encrypted before it is written (K183): ChaCha20-Poly1305,
+//! by the audited library (the Era's rule for real secrets, K177), with a
+//! key made at boot and never stored - what a program had in memory is
+//! not on the disk for whoever takes it after. Each page is sealed with
+//! a nonce that is never used twice (a count of pages sealed) and its
+//! place in the file; the nonce and the tag stay here, in swapd's memory,
+//! so a page in the file cannot be changed, moved or put back as it was
+//! without the check failing when it is read.
 
 #![no_std]
 #![no_main]
@@ -26,6 +35,7 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crypto::{Audited, Suite};
 use protocols::swap;
 use taaj::files::Files;
 use taaj::{println, Handle};
@@ -53,6 +63,57 @@ struct Pending {
     from: usize,
 }
 
+/// The key the pages are sealed with (K183): made at boot, never
+/// stored, wiped when swapd ends.
+struct Sealer {
+    key: [u8; 32],
+    /// Pages sealed: each one's nonce, never used twice with this key.
+    sealed: u64,
+}
+
+impl Sealer {
+    fn new() -> Option<Sealer> {
+        let mut key = [0u8; 32];
+        taaj::random(&mut key).ok()?;
+        Some(Sealer { key, sealed: 0 })
+    }
+
+    /// Encrypts `page`, to be written at `at` in the file: the seal to
+    /// open it with.
+    fn seal(&mut self, at: u64, page: &mut [u8]) -> Seal {
+        let nonce = self.sealed;
+        self.sealed += 1;
+        let tag = Audited::chacha20poly1305_seal(&self.key, &nonce_bytes(nonce), &at.to_le_bytes(), page);
+        Seal { nonce, tag }
+    }
+
+    /// Decrypts `page`, read from `at`: false - and `page` not to be
+    /// used - if it is not what was sealed there.
+    fn open(&self, at: u64, page: &mut [u8], seal: &Seal) -> bool {
+        Audited::chacha20poly1305_open(&self.key, &nonce_bytes(seal.nonce), &at.to_le_bytes(), page, &seal.tag).is_ok()
+    }
+}
+
+impl Drop for Sealer {
+    fn drop(&mut self) {
+        crypto::ct::wipe(&mut self.key);
+    }
+}
+
+/// A count as ChaCha20-Poly1305's 12-byte nonce.
+fn nonce_bytes(n: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[..8].copy_from_slice(&n.to_le_bytes());
+    nonce
+}
+
+/// What opens a page stored in the file.
+#[derive(Clone, Copy, Default)]
+struct Seal {
+    nonce: u64,
+    tag: [u8; 16],
+}
+
 /// One object handed out.
 struct Object {
     memory: Handle,
@@ -62,6 +123,8 @@ struct Object {
     pages: u64,
     /// The pages stored in the file, a bit each.
     stored: Vec<u64>,
+    /// Each stored page's seal (K183).
+    seals: Vec<Seal>,
 }
 
 impl Object {
@@ -113,9 +176,10 @@ fn write_pending(files: &Files, pending: &mut Vec<Pending>, data: &mut Vec<u8>, 
 /// Answers a FILL: the page from the file if it was kept there, else
 /// zeros. A frame may take a moment, memory being short: the kernel
 /// gives pages back as it makes room.
-fn fill(files: &Files, object: &Object, offset: u64, page: &mut [u8]) {
+fn fill(files: &Files, sealer: &Sealer, object: &Object, offset: u64, page: &mut [u8]) {
     page.fill(0);
-    if object.is_stored(offset / page.len() as u64) {
+    let n = offset / page.len() as u64;
+    if object.is_stored(n) {
         let mut at = 0;
         while at < page.len() {
             let mut got = 0;
@@ -129,6 +193,13 @@ fn fill(files: &Files, object: &Object, offset: u64, page: &mut [u8]) {
                 break;
             }
             at += got;
+        }
+        if at == page.len() && !sealer.open(object.at + offset, page, &object.seals[n as usize]) {
+            // Changed in the file since it was written: not given as it
+            // is. The program's page is lost, as a page a disk cannot
+            // read is, and said so.
+            println!("[swapd] a page in /{FILE} is not as it was written: its check failed - zeros");
+            page.fill(0);
         }
     }
     for attempt in 0..50 {
@@ -189,6 +260,12 @@ fn main() -> i64 {
         println!("[swapd] cannot make /{FILE}: no swap");
         return 2;
     }
+    // The key (K183): no swap without one - pages are never written as
+    // they are.
+    let Some(mut sealer) = Sealer::new() else {
+        println!("[swapd] no random key to seal pages with: no swap");
+        return 2;
+    };
     // The kernel asks on `ask`; swapd reads `pager`.
     let Ok((ask, pager)) = taaj::channel_create() else { return 3 };
     let page_size = taaj::page_size();
@@ -199,7 +276,7 @@ fn main() -> i64 {
     // Pages to keep, not written yet, and their bytes.
     let mut pending: Vec<Pending> = Vec::with_capacity(BATCH);
     let mut data: Vec<u8> = Vec::with_capacity(BATCH * page_size as usize);
-    println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB", FILE_MAX >> 20);
+    println!("[swapd] ready: memory swapped to /{FILE}, up to {} MiB, each page encrypted with a key made at boot", FILE_MAX >> 20);
     loop {
         // What to wait on: the pager's channel, requests, and each
         // object's life.
@@ -219,8 +296,11 @@ fn main() -> i64 {
                     match kind {
                         abi::pager::STORE if n == abi::pager::HEADER + page_size as usize => {
                             if let Some(object) = objects.get_mut(key as usize).and_then(Option::as_mut).filter(|object| offset / page_size < object.pages) {
-                                pending.push(Pending { at: object.at + offset, key, page: offset / page_size, from: data.len() });
-                                data.extend_from_slice(&message[abi::pager::HEADER..n]);
+                                let at = object.at + offset;
+                                let bytes = &mut message[abi::pager::HEADER..n];
+                                object.seals[(offset / page_size) as usize] = sealer.seal(at, bytes);
+                                pending.push(Pending { at, key, page: offset / page_size, from: data.len() });
+                                data.extend_from_slice(bytes);
                                 object.mark(offset / page_size, true);
                             }
                             if pending.len() >= BATCH {
@@ -230,7 +310,7 @@ fn main() -> i64 {
                         abi::pager::FILL => {
                             write_pending(&files, &mut pending, &mut data, &mut objects, page_size);
                             if let Some(object) = objects.get(key as usize).and_then(Option::as_ref).filter(|object| offset / page_size < object.pages) {
-                                fill(&files, object, offset, &mut page);
+                                fill(&files, &sealer, object, offset, &mut page);
                             }
                         }
                         _ => {}
@@ -265,7 +345,14 @@ fn main() -> i64 {
                         Some((at, Ok(memory))) => match taaj::duplicate(memory, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) {
                             Ok(theirs) => {
                                 let pages = bytes / page_size;
-                                let object = Object { memory, life: handles[1], at, pages, stored: vec![0; pages.div_ceil(64) as usize] };
+                                let object = Object {
+                                    memory,
+                                    life: handles[1],
+                                    at,
+                                    pages,
+                                    stored: vec![0; pages.div_ceil(64) as usize],
+                                    seals: vec![Seal::default(); pages as usize],
+                                };
                                 if key == objects.len() {
                                     objects.push(Some(object));
                                 } else {

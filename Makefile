@@ -911,8 +911,10 @@ iso64: build-bootloader kernel64 uefi-loader
 	cp $(STAGE1_BIN) $(STAGE2_BIN) $(ISO64_DIR)/
 	strip --strip-debug -o $(ISO64_DIR)/kernel/kernel.elf $(KERNEL64_ELF)
 ifeq ($(HAVE_CLANG),yes)
-	@# 8 MiB, as the AArch64 one: the kernel (with the programs built
-	@# into it) passed 4 MiB when they became position-independent (K25).
+# 8 MiB, as the big disk's and AArch64's: the kernel, with the programs
+# it carries, outgrew 4 (4.1 MB with the NIC rings, K54: "Disk full";
+# 4.2 MB once swapd sealed its pages with the audited library, K183; and
+# past 4 MiB when the programs became position-independent, K25).
 	$(MKFS_FAT) -C -n TAAJESP $(ESP64_IMG) 8192 >/dev/null
 	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
@@ -1382,6 +1384,9 @@ kernel64-test:
 	cd hda && cargo test
 	cd usb && cargo test
 	cd devices && cargo test
+	cd servicefile && cargo test
+	cd protocols && cargo test
+	cd ring && cargo test --release
 	cd net && cargo test
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited
@@ -2062,6 +2067,35 @@ ifeq ($(HAVE_A64),yes)
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
+
+# Two network cards, two networks, and the routing table (K57)
+# (scripts/route-test.sh), on both CPUs.
+ROUTE64_LOG = $(BUILD_DIR)/route64.log
+route64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(ROUTE64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/route-test.sh x86_64 $(ISO64_IMG) $(ROUTE64_LOG).disk $(ROUTE64_LOG)
+	@echo "route64-test passed"
+
+ROUTE_A64_LOG = $(BUILD_DIR)/aarch64/route.log
+aarch64-route-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(ROUTE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/route-test.sh aarch64 $(KERNEL_A64_IMAGE) $(ROUTE_A64_LOG).disk $(ROUTE_A64_LOG)
+	@echo "aarch64-route-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# TCP over a network that loses frames (K35): 10 in a hundred dropped
+# by the network service, each way, and 1 MiB fetched over HTTP three
+# times (scripts/lossy-test.sh).
+LOSSY64_LOG = $(BUILD_DIR)/lossy64.log
+lossy64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(LOSSY64_LOG).disk,$(HTTP_DISK_BLOCKS))
+	$(call make-http-disk,$(LOSSY64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/lossy-test.sh x86_64 $(ISO64_IMG) $(LOSSY64_LOG).disk $(LOSSY64_LOG) $(LOSSY64_LOG).disk.big
+	@echo "lossy64-test passed"
 
 E1000_A64_LOG = $(BUILD_DIR)/aarch64/e1000.log
 aarch64-e1000-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
@@ -3047,6 +3081,9 @@ TEST64_PARTS = \
 	aarch64-net-test \
 	aarch64-pci-test \
 	swap64-test \
+	route64-test \
+	lossy64-test \
+	aarch64-route-test \
 	aarch64-swap-test \
 	aarch64-e1000-test \
 	ip64-test \

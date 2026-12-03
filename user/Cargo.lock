@@ -113,6 +113,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ring"
+version = "0.1.0"
+
+[[package]]
 name = "script"
 version = "0.1.0"
 
@@ -165,6 +169,7 @@ dependencies = [
  "nvme",
  "protocols",
  "registry",
+ "ring",
  "script",
  "servicefile",
  "syslog",

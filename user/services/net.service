@@ -7,7 +7,7 @@ grant net.in receive
 grant names send
 grant net.admin.in receive
 grant system write
-uses nic
+uses nic nic.2
 serves net net.out send
 serves net.admin net.admin.out send
 # The longer patience, as for fs: it waits on the card's driver.

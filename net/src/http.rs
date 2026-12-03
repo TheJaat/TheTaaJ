@@ -112,6 +112,14 @@ pub struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    /// Whether the client wants the connection kept for another request
+    /// (K38): HTTP/1.1's way unless it says `Connection: close`;
+    /// HTTP/1.0's only if it says `Connection: keep-alive`.
+    pub fn keep_alive(&self) -> bool {
+        let said = |word: &str| self.header("connection").is_some_and(|value| value.split(',').any(|token| token.trim().eq_ignore_ascii_case(word)));
+        if self.minor >= 1 { !said("close") } else { said("keep-alive") }
+    }
+
     /// The value of the first header called `name` (in any case), with
     /// the spaces around it taken off.
     pub fn header(&self, name: &str) -> Option<&'a str> {
@@ -266,9 +274,10 @@ pub fn content_type(name: &str) -> &'static str {
 
 /// The head of a response: the status line and the headers, ending in
 /// the empty line. `length` is the body's length in bytes - said even
-/// when no body follows (to a HEAD request), as HTTP asks. Every
-/// connection is closed after one answer, and says so.
-pub fn response_head(status: Status, content_type: &str, length: u64) -> String {
+/// when no body follows (to a HEAD request), as HTTP asks. A connection
+/// closed after this answer says so; one kept for the next (K38) says
+/// that, for HTTP/1.0's clients, which assume otherwise.
+pub fn response_head(status: Status, content_type: &str, length: u64, keep: bool) -> String {
     let mut head = String::new();
     // (Writing to a String cannot fail.)
     let _ = write!(head, "HTTP/1.1 {} {}\r\n", status.code(), status.reason());
@@ -276,7 +285,7 @@ pub fn response_head(status: Status, content_type: &str, length: u64) -> String 
     if status == Status::MethodNotAllowed {
         head.push_str("Allow: GET, HEAD\r\n");
     }
-    head.push_str("Connection: close\r\n\r\n");
+    head.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" });
     head
 }
 
@@ -425,12 +434,23 @@ mod tests {
     }
 
     #[test]
+    fn whether_a_connection_is_kept_is_the_clients_to_say() {
+        let kept = |head: &[u8]| parse(head).unwrap().keep_alive();
+        assert!(kept(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"), "HTTP/1.1 keeps it");
+        assert!(!kept(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+        assert!(!kept(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, CLOSE\r\n\r\n"), "any case, among other words");
+        assert!(!kept(b"GET / HTTP/1.0\r\n\r\n"), "HTTP/1.0 closes");
+        assert!(kept(b"GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"));
+    }
+
+    #[test]
     fn a_response_head_is_written_as_http_asks() {
         assert_eq!(
-            response_head(Status::Ok, "text/html; charset=utf-8", 1234),
+            response_head(Status::Ok, "text/html; charset=utf-8", 1234, false),
             "HTTP/1.1 200 OK\r\nServer: TheTaaJ\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 1234\r\nConnection: close\r\n\r\n"
         );
-        let refused = response_head(Status::MethodNotAllowed, "text/html; charset=utf-8", 9);
+        let refused = response_head(Status::MethodNotAllowed, "text/html; charset=utf-8", 9, false);
+        assert!(response_head(Status::Ok, "text/css", 5, true).ends_with("\r\nConnection: keep-alive\r\n\r\n"));
         assert!(refused.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
         assert!(refused.contains("\r\nAllow: GET, HEAD\r\n"));
         // What the program writes is what a request parser reads as a

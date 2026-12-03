@@ -126,7 +126,7 @@ As above, per part.
 
 ## What is still missing
 
-- **Named semaphores, and robust mutexes between programs** (J59's rest): both need futexes in memory two programs share - keyed by the memory object, not by the process, their page kept while waited on (K88's pager may drop pages now). That is K209, new; `sem_open` still says ENOSYS.
+- **Named semaphores, and robust mutexes between programs** (J59's rest): both need futexes in memory two programs share - keyed by the memory object, not by the process, their page kept while waited on (K88's pager may drop pages now). That is K?-shared-futex, new; `sem_open` still says ENOSYS.
 - **K157** (CPU idle states and frequency): the C-states are ACPI's `_CST`, so it follows K13's AML interpreter (`devices-acpi-2`); QEMU still has none.
 - **A call switched inside one system call** (seL4's "reply and receive"): K199 is done as the same CPU, not one call. A server's answer and its wait for the next request are two calls, so the answer's wake-up is released one call later.
 
