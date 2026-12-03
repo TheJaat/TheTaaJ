@@ -1,6 +1,6 @@
 # Each CPU's own small blocks in the kernel heap, and private mappings copied on write
 
-*Journal entry #NNN · K200 and K201, in one branch (`memory-7`), stacked on `ipc-6`. Written on TheJat-WSL/ci. K200 is Era 13's (K69's other half), K201 Era 16's (K87's other half).*
+*Journal entry #305 · K200 and K201, in one branch (`memory-7`), stacked on `ipc-6`. Written on TheJat-WSL/ci. K200 is Era 13's (K69's other half), K201 Era 16's (K87's other half).*
 
 ## Why
 

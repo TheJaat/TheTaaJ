@@ -7046,3 +7046,217 @@ When a night test retries a part, `~/.cache/taaj-night/logs/STAMP/BRANCH-N-first
 | `make unsafe-check` and `make coverage` on a branch before it goes in the queue | `every unsafe block ... says why` and `every crate at or above its floor` |
 
 Automated: the night test itself (`tools/night-test.py`); its report is in `~/.cache/taaj-night/reports/20261201-190556.md` on TheJat-WSL.
+
+---
+
+## 296 · Services described in files, `service`, and shutdown in order
+
+[The entry](journal/296-services-1.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `service list` | a line per service: `fs running, watched`, `tmp running (the fs program)`... |
+| `service stop dev` then `service status dev` | `dev stopped` twice, and `[init] stopped dev, when asked` in the log |
+| `service start dev` | `dev started` |
+| `service stop registry` | `service: registry cannot be stopped: the system runs on it` |
+| `poweroff` | the services stopped in the reverse of the `[init] started:` line |
+
+Automated: `make boot64-test`, `make power64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 297 · Every service watched, and a request that kills one refused
+
+[The entry](journal/297-services-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `poisoned` | died twice, refused the third time, `the file service is there` |
+| `service list` | `registry running, watched`, `tmp running (the fs program), watched`, `dev running, watched`, `proc running, watched` |
+
+Automated: `make boot64-test`, `make aarch64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 298 · Switching off asked apart, and a manifest per program
+
+[The entry](journal/298-services-3.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs askoff` | `askoff: init said: error: switching off is not asked on this channel` |
+| `poweroff` | the machine switches off, as before |
+| `ls`, `cat`, `ping 10.0.2.2`, `httpd` | each works as before: each now gets what its manifest says |
+
+Automated: `make boot64-test`, `make power64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 299 · init started again: keeper, the first process
+
+[The entry](journal/299-services-4.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `service restart init` | `init is starting again`, then `[keeper] init ended (code 0) - starting it again` and `[init] adopted, still running: ...` in the log |
+| `service list`, `ls` | answered as before: the same services, the same files |
+
+Automated: `make boot64-test`, `make power64-test`, `make test64`.
+
+---
+
+## 300 · Open files and watches outlive the file service
+
+[The entry](journal/300-services-5.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files survive` | `the open file was read through the same handle: kept` and `the watch heard of survive/new` |
+
+Automated: `make boot64-test`, `cargo test` in `fileserver/`, `make test64`.
+
+---
+
+## 301 · The machine's settings, and an audit log
+
+[The entry](journal/301-services-6.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `setting set time.zone utc`, then `setting get time.zone` | `setting: time.zone=utc`, then `utc` |
+| `setting list` | every setting, `name=value` |
+| `service stop dev`, `service start dev`, then `audit` | numbered records: the names programs were given, and `init: stopped dev, when asked` |
+
+Automated: `make boot64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 302 · The kernel's log behind a right, and one copy per message
+
+[The entry](journal/302-ipc-4.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs logcheck` | `may write the kernel log: yes`, then the child's `no; its write refused: yes` |
+| `with programs ipcbench all` | round trips as above |
+
+Automated: `make boot64-test`, `make ipcbench64-test`, `make test64`.
+
+---
+
+## 303 · An interface description language, versions, an ABI check, and pages
+
+[The entry](journal/303-ipc-5.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `audit`, `setting get time.zone` | as before: the services speak the written-out protocols, byte for byte the same |
+
+On the host: `make idl` (writes `protocols/`, `docs/protocols/`), `make idl-check`. Change a field's type in `idl/audit.idl` and run `make idl-check`: it says the layout changed and a new version is needed.
+
+Automated: `make idl-check`, `cargo test` in `tools/idl/` and `protocols/`, `make test64`.
+
+---
+
+## 304 · Every protocol described
+
+[The entry](journal/304-ipc-6.md)
+
+On the host: `make idl-check`; `cargo test` in `protocols/`; the pages in `docs/protocols/`.
+
+Automated: `make idl-check` (in `make test64`).
+
+---
+
+## 305 · Each CPU's own small blocks in the kernel heap, and private mappings copied on write
+
+[The entry](journal/305-memory-7.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs pages` | `pages: private file mapping: the second cost 0 KiB, a written page 4 KiB`, then `pages: N checks, all passed` |
+
+Automated: `cargo test` in `heap/`, `make pages64-test`, `make aarch64-pages-test`, `make smp64-test`, `make test64`.
+
+---
+
+## 306 · Page tables of any shape, the page size asked, PCI Express on AArch64, and DMA that does not see the caches
+
+[The entry](journal/306-arch-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `top` | memory in MiB, from the page size the kernel answers |
+
+On AArch64, with a disk on NVMe: `make aarch64-pci-test` boots three machines whose disks are on AHCI, NVMe and a USB stick, each on the PCI bus the kernel found in the device tree.
+
+Automated: `cargo test` in `kernel/kernel64/`, `virtio/`, `ahci/`; `make aarch64-pci-test`, `make aarch64-e1000-test`, `make aarch64-test`, `make test64`.
+
+---
+
+## 307 · A generic pager, pages given back when memory is short, and swap
+
+[The entry](journal/307-memory-8.md)
+
+Start: `make run64`, then (with less memory to see swap work) as the test does.
+
+| Type | You should see |
+|---|---|
+| `pagecheck` | `512 pages read: 512 asked of the pager`, then after memory ran short `512 pages given back meanwhile and asked of the pager again; every byte as the pager gave it` |
+| `swapcheck 64` | `64 MiB of swap memory: 16384 pages written and read back ...; every page as written` |
+
+Automated: `make swap64-test`, `make aarch64-swap-test`, `make test64`.
+
+---
+
+## 308 · K65: a server lent its client's priority for a call
+
+[The entry](journal/308-lent-priority.md)
+
+`[selftest] timer` and its panic `the clock counted N ticks in M ms`: since this entry, the ticks are checked against the time the ten interrupts took, not against the ten. A host that stalls QEMU bunches the interrupts; that fails only if their rate is off by more than 2 or 3 times.
+
+
+`threadcheck: a server at nice 19, 4 threads busy at nice 5: ...` in `build/thread64.log` and `build/aarch64/thread.log`. A plain request not answered is the expected inversion; the call's times are the loan working. SCHED_GET reads a thread's own priority, never a loan; the scheduler's `running_priority` is what it runs at.
+
+---
+
+## 309 · The night test's lessons of 2026-12-03: a part's mark after the prompt, and the menu test's slot
+
+[The entry](journal/309-test-lessons.md)
+
+`FAIL: <machine>: <why>` from a part not found, with the line in the log: since this entry, a part's mark is found after the prompt too (`taaj:/> == info ==`).
+
+---
+
+## 310 · The link noticed, a web server for more than one at a time, and a routing table
+
+[The entry](journal/310-net-5.md)
+
+Start: `make run64` (one card), or as `route-test.sh` does with two.
+
+| Type | You should see |
+|---|---|
+| `httpd 8080` | serving; a browser on the host (port 8080 forwarded) loads a page and its files on one connection |
+| `ping 192.168.7.2` (two cards) | answers, through the second card |
+
+Automated: `cargo test` in `net/`, `make route64-test`, `make aarch64-route-test`, `make http64-test`, `make net64-test`.
