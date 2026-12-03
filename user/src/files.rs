@@ -46,7 +46,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use fileserver::path;
-pub use fileserver::protocol::{open, Kind, Status, COMPONENT_MAX};
+pub use fileserver::protocol::{open, Kind, Status, COMPONENT_MAX, MAP_ALIGN, MAP_MAX};
 use fileserver::protocol::{self, Request, MESSAGE_MAX};
 
 use crate::{Error, Handle};
@@ -742,6 +742,13 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 /// answer that comes later finds no one, and the service's send fails -
 /// harmlessly.
 fn exchange(channel: Handle, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
+    exchange_for(channel, patience, request, more, reply, &mut []).map(|(n, _)| n)
+}
+
+/// `exchange`, for an answer that may bring handles: up to
+/// `received.len()` of them, put there. Returns the payload's length
+/// and how many came. A refusal brings none: any that came are closed.
+fn exchange_for(channel: Handle, patience: u64, request: Request, more: &[Handle], reply: &mut [u8; MESSAGE_MAX], received: &mut [Handle]) -> Result<(usize, usize), FileError> {
     let mut message = [0u8; MESSAGE_MAX];
     let Some(length) = request.encode(&mut message) else {
         close_all(more);
@@ -762,14 +769,19 @@ fn exchange(channel: Handle, patience: u64, request: Request, more: &[Handle], r
         close_all(&handles[..=more.len()]);
     }
     let deadline = crate::ticks() + patience;
-    let received = sent.and_then(|()| crate::receive_until(answer, reply, &mut [], deadline));
+    let answered = sent.and_then(|()| crate::receive_until(answer, reply, received, deadline));
     let _ = crate::close(answer);
-    match received.map_err(FileError::Unreachable)? {
-        (0, _) => Err(FileError::Refused(Status::BadRequest)),
-        (n, _) => match Status::from_u8(reply[0]) {
-            Status::Ok => Ok(n - 1),
-            status => Err(FileError::Refused(status)),
-        },
+    let (n, count) = answered.map_err(FileError::Unreachable)?;
+    match (n, Status::from_u8(reply[0])) {
+        (1.., Status::Ok) => Ok((n - 1, count)),
+        (0, _) => {
+            close_all(&received[..count]);
+            Err(FileError::Refused(Status::BadRequest))
+        }
+        (_, status) => {
+            close_all(&received[..count]);
+            Err(FileError::Refused(status))
+        }
     }
 }
 
@@ -826,6 +838,27 @@ impl File {
         let taken = n.min(out.len());
         out[..taken].copy_from_slice(&reply[1..=taken]);
         Ok(taken)
+    }
+
+    /// `length` bytes of the file from `offset` (a multiple of
+    /// protocol::MAP_ALIGN; `length` at most protocol::MAP_MAX), as a
+    /// sealed memory object the file service made (protocol::MAP, J79):
+    /// to map read-only or copy-on-write, its pages shared with everyone
+    /// else who mapped the same bytes of the same file since it last
+    /// changed. Returns the object and how many of its bytes are the
+    /// file's - zeros after them. NotPermitted where the service keeps no
+    /// such objects, Busy when it holds all it may: the caller reads the
+    /// file itself instead.
+    pub fn map(&self, offset: u64, length: u64) -> Result<(Handle, u64), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let mut object = [0 as Handle; 1];
+        let request = Request { op: protocol::MAP, name: "", number: offset, data: &length.to_le_bytes() };
+        let (n, count) = exchange_for(self.channel, self.patience, request, &[], &mut reply, &mut object)?;
+        if count != 1 || n < 8 {
+            close_all(&object[..count]);
+            return Err(FileError::Refused(Status::BadRequest));
+        }
+        Ok((object[0], u64::from_le_bytes(reply[1..9].try_into().expect("8 bytes"))))
     }
 
     /// Writes `data` from `offset` on, over what is there and past its

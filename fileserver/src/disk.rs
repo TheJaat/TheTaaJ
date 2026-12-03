@@ -133,6 +133,12 @@ impl<D: BlockDevice> DiskStore<D> {
 }
 
 impl<D: BlockDevice> Store for DiskStore<D> {
+    /// The volume is this service's alone: every change to it is a
+    /// request, seen by the MAP cache (J79).
+    fn shares_maps(&self) -> bool {
+        true
+    }
+
     fn list(
         &mut self,
         directory: &str,

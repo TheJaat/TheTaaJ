@@ -175,6 +175,13 @@ request Link 24
     data: bytes
     handle answer
 
+# `name`'s bytes from offset `number` (a multiple of 4096), for the length in `data` (u64 LE, at most 4 MiB), as a sealed memory object - the same one for everyone asking for the same bytes of the same, unchanged file (J79): a Written of how many of its bytes are the file's, and the object. NotPermitted where the store keeps none; Busy when the service holds all it may.
+request Map 25
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
 # What most requests are answered: a Status (0 Ok ... 18 NotPermitted), then what the request says.
 reply Answer
     status: u8

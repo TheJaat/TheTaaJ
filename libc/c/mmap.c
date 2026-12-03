@@ -33,6 +33,8 @@ void *__taaj_object_begin(size_t size, unsigned long long *handle);
 void *__taaj_object_private(unsigned long long handle, void *filled, int writable);
 void *__taaj_object_map(unsigned long long handle, int writable);
 void __taaj_object_close(unsigned long long handle);
+int __taaj_file_map(int fd, long long offset, unsigned long long length, unsigned long long *handle,
+                    unsigned long long *file_bytes);
 
 /* No memory object behind a mapping. */
 #define NO_OBJECT (~0ULL)
@@ -128,13 +130,18 @@ static struct mapping *find_locked(const char *from)
 }
 
 /* A private mapping of a regular file, read-only or writable (K201):
- * the file read once into a memory object, sealed, and mapped - copy-
- * on-write if writable, so a page takes memory of its own only once it
- * is written. A second private mapping of the same file at the same
- * place, unchanged since, maps the same object: its pages are shared
- * until written. MAP_FAILED with errno, or NULL if the file is not one
- * to map this way (the caller then copies, as for any other). */
-static void *map_private(size_t length, size_t rounded, int writable, int fd, off_t offset)
+ * the file's bytes in a sealed memory object, mapped - copy-on-write if
+ * writable, so a page takes memory of its own only once it is written.
+ * The object is the file service's (J79) when it gives one: the same
+ * for every program mapping the same bytes of the same file, unchanged
+ * since, and counted against the service, not against them. Otherwise
+ * it is this program's: the file read into it once. A second private
+ * mapping of the same file at the same place, unchanged since, maps the
+ * same object: its pages are shared until written. Either way the last
+ * page has the file's bytes to its end, zeros past the file's, as on
+ * Unix. MAP_FAILED with errno, or NULL if the file is not one to map
+ * this way (the caller then copies, as for any other). */
+static void *map_private(size_t rounded, int writable, int fd, off_t offset)
 {
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
@@ -164,14 +171,33 @@ static void *map_private(size_t length, size_t rounded, int writable, int fd, of
         }
     }
     pthread_mutex_unlock(&lock);
+    unsigned long long given, given_bytes;
+    if (__taaj_file_map(fd, offset, rounded, &given, &given_bytes) == 0) {
+        m.object = given;
+        m.file_bytes = given_bytes;
+        m.start = __taaj_object_map(m.object, writable);
+        pthread_mutex_lock(&lock);
+        if (m.start != NULL && remember_locked(&m) == 0) {
+            pthread_mutex_unlock(&lock);
+            return m.start;
+        }
+        pthread_mutex_unlock(&lock);
+        /* Not mapped, or not remembered: this program's own copy instead. */
+        if (m.start != NULL)
+            __taaj_unmap(m.start);
+        __taaj_object_close(m.object);
+        m.object = NO_OBJECT;
+    }
     char *fill = __taaj_object_begin(rounded, &m.object);
     if (fill == NULL) {
         errno = ENOMEM;
         return MAP_FAILED;
     }
+    /* To the end of the last page - not only `length`: another mapping
+     * of the same pages, longer but within them, is given this object. */
     size_t got = 0;
-    while (got < length) {
-        ssize_t n = pread(fd, fill + got, length - got, offset + (off_t)got);
+    while (got < rounded) {
+        ssize_t n = pread(fd, fill + got, rounded - got, offset + (off_t)got);
         if (n < 0) {
             int why = errno;
             __taaj_unmap(fill);
@@ -263,7 +289,7 @@ void *mmap(void *address, size_t length, int protection, int flags, int fd, off_
     /* A file, privately, read or read and written: copy-on-write over
      * the file's bytes (K201). */
     if (!(flags & MAP_ANONYMOUS) && (flags & MAP_PRIVATE) && (protection & PROT_READ)) {
-        void *mapped = map_private(length, rounded, (protection & PROT_WRITE) != 0, fd, offset);
+        void *mapped = map_private(rounded, (protection & PROT_WRITE) != 0, fd, offset);
         if (mapped != NULL)
             return mapped;
     }

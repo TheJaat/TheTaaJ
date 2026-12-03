@@ -329,6 +329,19 @@ Handles, in order: answer.
 
 Handles, in order: answer.
 
+## Map (request 25)
+
+`name`'s bytes from offset `number` (a multiple of 4096), for the length in `data` (u64 LE, at most 4 MiB), as a sealed memory object - the same one for everyone asking for the same bytes of the same, unchanged file (J79): a Written of how many of its bytes are the file's, and the object. NotPermitted where the store keeps none; Busy when the service holds all it may.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 25 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 18 NotPermitted), then what the request says.

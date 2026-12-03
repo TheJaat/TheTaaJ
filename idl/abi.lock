@@ -193,3 +193,4 @@ net 1 Datagram6 reply address_first:u64 address_last:u64 port:u16 data:bytes
 net 1 Undelivered6 reply from_first:u64 from_last:u64 from_port:u16 status:u8 to_first:u64 to_last:u64 to_port:u16
 net 1 Connection6 reply address_first:u64 address_last:u64 port:u16 &connection
 files 1 Link 24 name:text8 number:u64 data:bytes &answer
+files 1 Map 25 name:text8 number:u64 data:bytes &answer

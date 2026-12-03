@@ -615,6 +615,45 @@ pub unsafe extern "C" fn pread(fd: c_int, buffer: *mut c_void, count: usize, off
     }
 }
 
+/// `__taaj_file_map(fd, offset, length, object, file_bytes)` (for
+/// mmap.c, J79): `length` bytes of the file `fd` reads, from `offset`,
+/// as the file service's sealed copy (`taaj::files::File::map`) - the
+/// one everyone mapping the same bytes of the same, unchanged file is
+/// given. 0 with the object's handle in `*object` and how many of its
+/// bytes are the file's in `*file_bytes`; -1 if there is none to have
+/// - not a file read through this descriptor, not where the service
+/// keeps copies, more than it gives at once, the service holding all it
+/// may - and errno untouched: the caller reads the file itself.
+///
+/// # Safety
+/// `object` and `file_bytes` must be valid for a write each.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_file_map(fd: c_int, offset: i64, length: u64, object: *mut u64, file_bytes: *mut u64) -> c_int {
+    if object.is_null() || file_bytes.is_null() {
+        return -1;
+    }
+    let Some(Open::File(file)) = with(|state| state.entry(fd)) else { return -1 };
+    let Ok(offset) = u64::try_from(offset) else { return -1 };
+    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::MAP_MAX {
+        return -1;
+    }
+    let file = file.lock();
+    if !file.reads() {
+        return -1;
+    }
+    match file.file.map(offset, length) {
+        Ok((handle, bytes)) => {
+            // SAFETY: the caller's promise; neither is null.
+            unsafe {
+                object.write(handle);
+                file_bytes.write(bytes);
+            }
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
 /// `pwrite(fd, buffer, count, offset)`: as write, at `offset` in the
 /// file, without moving where the next read or write starts - even
 /// with O_APPEND, as POSIX says (Linux appends there instead). ESPIPE

@@ -32,6 +32,7 @@ pub const OP_SYMLINK: u8 = 21;
 pub const OP_READLINK: u8 = 22;
 pub const OP_CRASH: u8 = 23;
 pub const OP_LINK: u8 = 24;
+pub const OP_MAP: u8 = 25;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -952,6 +953,43 @@ impl<'a> Link<'a> {
     }
 }
 
+/// `name`'s bytes from offset `number` (a multiple of 4096), for the length in `data` (u64 LE, at most 4 MiB), as a sealed memory object - the same one for everyone asking for the same bytes of the same, unchanged file (J79): a Written of how many of its bytes are the file's, and the object. NotPermitted where the store keeps none; Busy when the service holds all it may.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Map<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Map<'a> {
+    pub const OP: u8 = 25;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text8(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text8(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Map { name, number, data })
+    }
+}
+
 /// What most requests are answered: a Status (0 Ok ... 18 NotPermitted), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -1121,6 +1159,7 @@ pub enum Request<'a> {
     Readlink(Readlink<'a>),
     Crash(Crash<'a>),
     Link(Link<'a>),
+    Map(Map<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -1152,6 +1191,7 @@ impl<'a> Request<'a> {
             Readlink::OP => Readlink::decode(message).map(Request::Readlink),
             Crash::OP => Crash::decode(message).map(Request::Crash),
             Link::OP => Link::decode(message).map(Request::Link),
+            Map::OP => Map::decode(message).map(Request::Map),
             _ => None,
         }
     }
@@ -1265,6 +1305,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Link::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Link(sent)));
+        let sent = Map { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Map::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Map(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

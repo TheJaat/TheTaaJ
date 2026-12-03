@@ -32,6 +32,7 @@ extern crate alloc;
 pub mod dev;
 pub mod disk;
 pub mod fat;
+pub mod mapcache;
 pub mod nodes;
 pub mod path;
 pub mod proc;
@@ -224,6 +225,25 @@ pub mod protocol {
     /// store with no hard links (FAT, files in memory) refuses with
     /// NotPermitted.
     pub const LINK: u8 = 24;
+    /// The file the path names, from `number` (an offset, a multiple of
+    /// MAP_ALIGN) for the length the data says (u64 LE, 1 to MAP_MAX), as
+    /// a sealed memory object (J79): the reply's handle, which may be
+    /// mapped - read-only, or copy-on-write - and not changed. Bytes past
+    /// the file's end are zeros. The service keeps it while it can, and
+    /// gives the same object to everyone who asks for the same bytes of
+    /// the same file, unchanged since: their pages are shared. Payload:
+    /// how many of the object's bytes are the file's, u64 LE.
+    /// NotPermitted where the store keeps no such objects (the client
+    /// reads the file itself instead); Busy when the service holds as
+    /// much of them as it may.
+    pub const MAP: u8 = 25;
+    /// MAP's offsets are multiples of this: the smallest page size
+    /// (abi::PAGE_SIZE_MIN), of which every machine's is a multiple. The
+    /// object's size is the length rounded up to the service's pages.
+    pub const MAP_ALIGN: u64 = 4096;
+    /// The most one MAP gives: as READ_INTO_MAX, the most the service
+    /// reads before it answers anyone else.
+    pub const MAP_MAX: u64 = READ_INTO_MAX as u64;
     /// STAT's `number`: follow a symbolic link the path ends in, and say
     /// what it points to (as `stat`); 0 says what the path names itself
     /// (as `lstat`).
@@ -647,6 +667,14 @@ pub trait Store {
     fn set_times(&mut self, path: &str, _accessed: Option<u64>, _modified: Option<u64>) -> Result<(), Status> {
         self.stat(path).map(|_| ())
     }
+    /// Whether the service may keep sealed copies of this store's files
+    /// for MAP (J79), and give one to everyone who asks for the same
+    /// bytes until the file changes. Only a store no one else changes -
+    /// every change through the service, where it is seen - says yes.
+    /// The others answer MAP with NotPermitted.
+    fn shares_maps(&self) -> bool {
+        false
+    }
     /// Gives the file at `from` a second name, `to` (J109). A store that
     /// has no hard links: NotPermitted.
     fn link(&mut self, _from: &str, _to: &str) -> Result<(), Status> {
@@ -1052,7 +1080,7 @@ mod idl_tests {
             StreamOut = protocol::STREAM_OUT, StreamIn = protocol::STREAM_IN, WriteFrom = protocol::WRITE_FROM,
             Open = protocol::OPEN, Watch = protocol::WATCH, Chmod = protocol::CHMOD, Chown = protocol::CHOWN,
             Utimes = protocol::UTIMES, Symlink = protocol::SYMLINK, Readlink = protocol::READLINK, Crash = protocol::CRASH,
-            Link = protocol::LINK,
+            Link = protocol::LINK, Map = protocol::MAP,
         );
     }
 
