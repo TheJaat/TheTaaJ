@@ -1,6 +1,6 @@
 # Switching off asked apart, and a manifest per program
 
-*Journal entry #NNN · K28 and K105, in one branch (`services-3`), stacked on `services-2`. Written on TheJat-WSL/ci. The `services` lane's wave 2, its first half.*
+*Journal entry #298 · K28 and K105, in one branch (`services-3`), stacked on `services-2`. Written on TheJat-WSL/ci. The `services` lane's wave 2, its first half.*
 
 ## Why
 
