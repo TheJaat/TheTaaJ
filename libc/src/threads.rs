@@ -120,6 +120,11 @@ pub struct Thread {
     cancel_asked: AtomicU32,
     /// pthread_setcancelstate: PTHREAD_CANCEL_ENABLE (0) or DISABLE.
     cancel_state: AtomicU32,
+    /// pthread_cleanup_push's handlers (J59), the last pushed first: a
+    /// list through records on the thread's own stack, each the frame of
+    /// the push/pop pair that made it. pthread_exit - and so a cancel -
+    /// runs them all.
+    cleanup: *mut Cleanup,
     start: Option<Start>,
     argument: *mut c_void,
     /// Its stack, a mapping of its own; null for the main thread, whose
@@ -155,6 +160,7 @@ impl Thread {
             result: ptr::null_mut(),
             cancel_asked: AtomicU32::new(0),
             cancel_state: AtomicU32::new(0),
+            cleanup: core::ptr::null_mut(),
             start: None,
             argument: ptr::null_mut(),
             stack: ptr::null_mut(),
@@ -727,6 +733,16 @@ pub unsafe extern "C" fn pthread_create(
 #[no_mangle]
 pub unsafe extern "C" fn pthread_exit(result: *mut c_void) -> ! {
     let thread = current();
+    // Cleanup handlers first, the last pushed first (POSIX), then the
+    // thread-specific data's destructors.
+    // SAFETY: the running thread's own list, of records on its stack
+    // that are live until popped - and a thread that exits pops none.
+    unsafe {
+        while let Some(top) = (*thread).cleanup.as_mut() {
+            (*thread).cleanup = top.next;
+            (top.routine)(top.argument);
+        }
+    }
     run_destructors(thread);
     if LIVE.fetch_sub(1, Ordering::AcqRel) == 1 {
         crate::exit(0);
@@ -767,7 +783,8 @@ pub unsafe extern "C" fn pthread_join(thread: usize, result: *mut *mut c_void) -
     // SAFETY: a joinable thread's record lives until it is joined.
     let running = unsafe { &(*record).running };
     while running.load(Ordering::Acquire) != 0 {
-        let _ = taaj::futex_wait(running, 1, 0);
+        let _ = taaj::futex_wait_ns_once(running, 1, 0);
+        pthread_testcancel(); // cancelled while waiting (J59)
     }
     if !result.is_null() {
         // SAFETY: the caller's promise; the record is still there.
@@ -814,18 +831,71 @@ pub const PTHREAD_CANCELED: *mut c_void = usize::MAX as *mut c_void;
 const CANCEL_DISABLE: c_int = 1;
 
 /// pthread_cancel: asks `thread` to end. Deferred, the only kind here:
-/// it ends at its next cancellation point - pthread_testcancel, and the
-/// start of pthread_cond_wait, pthread_join, sem_wait. Not inside a
-/// wait already begun: TheTaaJ cannot yet interrupt one thread's wait
-/// without a signal to the whole process (the journal says what is
-/// left).
+/// it ends at its next cancellation point - pthread_testcancel, and
+/// pthread_cond_wait, pthread_join and sem_wait, at their start or
+/// inside a wait already begun: the kernel stops that one thread's wait
+/// (THREAD_INTERRUPT, J59), and it looks again. A thread that has
+/// cancelling disabled is not interrupted: it would only look, find
+/// itself not to end, and wait again.
 #[no_mangle]
 pub extern "C" fn pthread_cancel(thread: usize) -> c_int {
-    let thread = thread as *mut Thread;
+    let record = thread as *mut Thread;
     // SAFETY: a thread from pthread_create or pthread_self, which the
     // caller has not joined: its record is live.
-    unsafe { (*thread).cancel_asked.store(1, Ordering::Release) };
+    let enabled = unsafe {
+        (*record).cancel_asked.store(1, Ordering::SeqCst);
+        (*record).cancel_state.load(Ordering::SeqCst) == 0
+    };
+    // Asked first, then interrupted: its wait, woken, finds it asked.
+    if enabled && record != current() {
+        if let Some(id) = kernel_id(thread) {
+            let _ = taaj::thread_interrupt(id);
+        }
+    }
     0
+}
+
+/// A cleanup handler's record (J59): `struct __taaj_cleanup` in
+/// pthread.h, which pthread_cleanup_push makes on the caller's stack.
+#[repr(C)]
+pub struct Cleanup {
+    routine: extern "C" fn(*mut c_void),
+    argument: *mut c_void,
+    next: *mut Cleanup,
+}
+
+/// pthread_cleanup_push's work: `record`, on the caller's stack, on top
+/// of the running thread's handlers.
+///
+/// # Safety
+/// `record` must stay where it is until `__taaj_cleanup_pop` takes it -
+/// the macros' block keeps it so.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_cleanup_push(record: *mut Cleanup, routine: extern "C" fn(*mut c_void), argument: *mut c_void) {
+    let thread = current();
+    // SAFETY: the caller's promise; the running thread's own record.
+    unsafe {
+        (*record).routine = routine;
+        (*record).argument = argument;
+        (*record).next = (*thread).cleanup;
+        (*thread).cleanup = record;
+    }
+}
+
+/// pthread_cleanup_pop's work: takes `record` off; runs it if `execute`.
+///
+/// # Safety
+/// `record` must be the one the matching push gave: the top.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_cleanup_pop(record: *mut Cleanup, execute: c_int) {
+    let thread = current();
+    // SAFETY: as above.
+    unsafe {
+        (*thread).cleanup = (*record).next;
+        if execute != 0 {
+            ((*record).routine)((*record).argument);
+        }
+    }
 }
 
 /// A cancellation point: ends the thread if it was cancelled and may be.
@@ -1176,9 +1246,14 @@ fn wait(cond: &Condition, mutex: &mut PthreadMutex, deadline: u64) -> c_int {
     let depth = mutex.depth();
     mutex.set_depth(0);
     mutex.release();
-    let waited = taaj::futex_wait_ns(&cond.sequence, sequence, deadline);
+    // Once, not restarted: a cancel cuts it short (J59). For a signal
+    // the caller looks again and waits again, as POSIX lets it.
+    let waited = taaj::futex_wait_ns_once(&cond.sequence, sequence, deadline);
     mutex.acquire_waited(me);
     mutex.set_depth(depth);
+    // Cancelled while waiting (J59): POSIX ends the thread with the
+    // mutex taken back, as here, so its cleanup handlers may use it.
+    pthread_testcancel();
     match waited {
         Err(taaj::Error::TimedOut) => ETIMEDOUT,
         _ => 0, // woken, changed already, or woken for nothing: the caller looks again

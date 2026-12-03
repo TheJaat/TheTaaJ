@@ -900,6 +900,13 @@ pub fn signals_refuse(refuse: bool) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNALS_REFUSE, refuse as u64, 0, 0)).map(|_| ())
 }
 
+/// THREAD_INTERRUPT (J59): thread `thread` of this process (its kernel
+/// number) stops its wait - now, or its next if it waits for nothing -
+/// which ends with Interrupted.
+pub fn thread_interrupt(thread: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::THREAD_INTERRUPT, thread, 0, 0)).map(|_| ())
+}
+
 /// `signal` to this process when `process` ends.
 pub fn process_notify(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::PROCESS_NOTIFY, process, signal, 0)).map(|_| ())
@@ -1027,6 +1034,14 @@ pub fn futex_wait(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), 
 /// (`monotonic_ns`; 0: none), exact to the one-shot timer (K191).
 pub fn futex_wait_ns(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
     restarting(|| syscall(call::FUTEX_WAIT_NS, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
+}
+
+/// `futex_wait_ns` made once (J59): Err(Interrupted) is returned, not
+/// waited through - for a wait that is a cancellation point, which
+/// looks whether its thread was cancelled (THREAD_INTERRUPT) and, if
+/// not, waits again itself.
+pub fn futex_wait_ns_once(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::FUTEX_WAIT_NS, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
 }
 
 /// Wakes up to `count` threads waiting on `word`; how many it woke.

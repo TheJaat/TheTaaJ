@@ -90,8 +90,10 @@ typedef int pthread_spinlock_t;
 #define PTHREAD_PROCESS_PRIVATE 0
 #define PTHREAD_PROCESS_SHARED 1
 
-/* Cancelling (J59): deferred only - at pthread_testcancel and the start
- * of pthread_cond_wait, pthread_join and sem_wait. */
+/* Cancelling (J59): deferred only - at pthread_testcancel, and in
+ * pthread_cond_wait, pthread_join and sem_wait, also while they wait.
+ * Cleanup handlers run as the thread ends, the last pushed first; a
+ * thread cancelled in pthread_cond_wait has the mutex taken again. */
 #define PTHREAD_CANCELED ((void *)-1)
 #define PTHREAD_CANCEL_ENABLE 0
 #define PTHREAD_CANCEL_DISABLE 1
@@ -199,6 +201,22 @@ int pthread_spin_trylock(pthread_spinlock_t *lock);
 int pthread_spin_unlock(pthread_spinlock_t *lock);
 int pthread_cancel(pthread_t thread);
 void pthread_testcancel(void);
+
+struct __taaj_cleanup {
+    void (*routine)(void *);
+    void *argument;
+    struct __taaj_cleanup *next;
+};
+void __taaj_cleanup_push(struct __taaj_cleanup *record, void (*routine)(void *), void *argument);
+void __taaj_cleanup_pop(struct __taaj_cleanup *record, int execute);
+/* A pair, in one block, as POSIX has them. */
+#define pthread_cleanup_push(routine, argument) \
+    do { \
+        struct __taaj_cleanup __taaj_cleanup_record; \
+        __taaj_cleanup_push(&__taaj_cleanup_record, (routine), (argument));
+#define pthread_cleanup_pop(execute) \
+        __taaj_cleanup_pop(&__taaj_cleanup_record, (execute)); \
+    } while (0)
 int pthread_setcancelstate(int state, int *old);
 int pthread_setcanceltype(int type, int *old);
 /* Signal 0: is the thread there? Others go to the process (TheTaaJ's
