@@ -133,6 +133,15 @@ fn lent_priority() {
             taaj::monotonic_ns() - start
         })
         .collect();
+    // And with the server waiting when each call comes: the request is
+    // then copied straight into its buffer (K62's one copy), not queued,
+    // and must lend all the same. Each with a deadline: a server not lent
+    // would never answer.
+    for _ in 0..5 {
+        taaj::sleep_until_ns(taaj::monotonic_ns() + 5_000_000);
+        let answered = taaj::call(client, b"D", &[], &mut reply, &mut [], Some(taaj::ticks() + 50));
+        assert!(answered.is_ok() && reply[0] == b'D', "a call to a waiting server was not answered in 500 ms: not lent its client's priority");
+    }
     taaj::call(client, b"Q", &[], &mut reply, &mut [], None).expect("the server's last answer");
     stop.store(true, Ordering::Relaxed);
     server.join();

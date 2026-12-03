@@ -83,6 +83,22 @@ It runs at the more important of the two.
 
 Neither was in a merged system; both were found by the new check before anything was committed.
 
+**3. Merged with K62's one copy, a call's request could reach a server and lend nothing.**
+- **Evidence:** in the night test, main moved under this branch six times (TheJat-WSL's entries 295-302). The sixth was `ipc-4` (entry 302, K62): a message with no handles, sent to a receiver already waiting, is copied straight into its buffer, not queued. TheKernel's `sched-4` no longer merged: both changed `receive`.
+- **Cause:** the conflict was only text. But the new direct path did neither of K65's steps:
+  - it woke the waiting server with no loan;
+  - the server took the copy without being lent the sender's priority.
+  A server at nice 19, waiting when the call comes and behind busier threads, would then not run to answer. One traced run without the wake-up's loan hung exactly so. The untraced runs mostly passed: of 25 calls in `threadcheck`, 23 were queued (the client calls again before the server waits) and only 2 went the direct way.
+- **Fix:**
+  - The copy now carries the priority, `Waiting.priority`.
+  - The wake-up lends it, `readable_lending`.
+  - The receiver takes the loan with the copy, as with a queued message.
+  - `threadcheck` now also makes five calls with the server already waiting, each with a 500 ms deadline, so that they go the direct way and a missing loan fails rather than hangs.
+- **Proof:** with the merge:
+  - the kernel's 291 host tests pass;
+  - `thread64-test` passed three times (the call answered in 47-120 us, then 31-40 us);
+  - `aarch64-thread-test` passed (1096 us, then 122 us).
+
 ## What is still missing
 
 - **K98's other half:** the server charged to the client's budget (K97's scheduling contexts, branch `sched-contexts`).
