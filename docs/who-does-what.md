@@ -129,7 +129,7 @@ Each machine has its own table and changes only its own, so two machines never e
 
 | Step | Branch |
 |---|---|
-| MaK-WSL/sched: the overnight branches of 2026-11-30 merged (entries 250-267, 284); the night tests' lessons (283); K?-blk-stall measured (285); K?-watchdog-under-load: a memory object zeroed with interrupts off, fixed (286), closed (287); K10, several disk requests at once (287); K9's NCQ: `ahci` 8 commands in flight. Next: K195 | `k9-ahci-ncq` |
+| MaK-WSL/sched: the overnight branches of 2026-11-30 merged (entries 250-267, 284); the night tests' lessons (283); K?-blk-stall measured (285); K?-watchdog-under-load: a memory object zeroed with interrupts off, fixed (286), closed (287); K10, several disk requests at once (287); K9's NCQ: `ahci` 8 commands in flight. The evening of 2026-12-02, night-tested and merged in this order: K?-night-keep-logs; K76 and K12, several disks; K195 closed, K191's timers; K47's mixer and K48's recording; K191's nanosecond waits; K133's menu on AArch64; K65, a server lent its client's priority. **For TheJat-WSL (night-11):** `k9-ahci-ncq`, `devices-disks` and `devices-audio-2` change `user/src/bin/shell.rs` a little (the disk names, `RECORD_PROGRAMS`); they were written before J82/J83. Then the night test's lessons (`test-lessons`): a part's mark after the prompt, in 14 scripts; the menu test's slot. Next: K97-K100, the scheduling contexts | `k9-ahci-ncq` ... `test-lessons` |
 | MaK-WSL/desktop: K117, text for every language, merged (entry 243; the day's list, groups A-E: entries 227-229, 231, 235); next not chosen | |
 
 ### Now: TheJat-WSL

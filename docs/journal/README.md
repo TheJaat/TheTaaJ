@@ -303,6 +303,22 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 293 | [K191's last part: `poll` and `select` wait to the nanosecond (MaK-WSL/sched, merged after its night test)](293-poll-ns.md) | written | `961d2092` (TheKernel `98f215f`) |
 | 294 | [K133 on AArch64: the boot menu, its command line through the device tree (MaK-WSL/sched, merged after its night test)](294-boot-menu-a64.md) | written | `9cdbf4e6` (TheKernel `2985373`) |
 | 295 | [The night of 2026-12-01: fifteen grouped branches, and what only the night's checks saw (TheJat-WSL/ci, merged after its night test)](295-night-2026-12-01.md) | written | `58b94908` (TheKernel `70bc919`) |
+| 296 | [Services described in files, `service`, and shutdown in order (TheJat-WSL/ci, merged after its night test)](296-services-1.md) | written | `29968db5` (TheKernel `975b2c4`) |
+| 297 | [Every service watched, and a request that kills one refused (TheJat-WSL/ci, merged after its night test)](297-services-2.md) | written | `190156f1` |
+| 298 | [Switching off asked apart, and a manifest per program (TheJat-WSL/ci, merged after its night test)](298-services-3.md) | written | `515f1c6b` (TheKernel `707289b`) |
+| 299 | [init started again: keeper, the first process (TheJat-WSL/ci, merged after its night test)](299-services-4.md) | written | `a8e4a821` (TheKernel `fd5f5f9`) |
+| 300 | [Open files and watches outlive the file service (TheJat-WSL/ci, merged after its night test)](300-services-5.md) | written | `4d3dd1c2` (TheKernel `8b63d87`) |
+| 301 | [The machine's settings, and an audit log (TheJat-WSL/ci, merged after its night test)](301-services-6.md) | written | `f10da784` (TheKernel `386eb0a`) |
+| 302 | [The kernel's log behind a right, and one copy per message (TheJat-WSL/ci, merged after its night test)](302-ipc-4.md) | written | `8a9de830` (TheKernel `4f320b8`) |
+| 303 | [An interface description language, versions, an ABI check, and pages (TheJat-WSL/ci, merged after its night test)](303-ipc-5.md) | written | `fecdd3e1` (TheKernel `f342817`) |
+| 304 | [Every protocol described (TheJat-WSL/ci, merged after its night test)](304-ipc-6.md) | written | `d26ed3f5` |
+| 305 | [Each CPU's own small blocks in the kernel heap, and private mappings copied on write (TheJat-WSL/ci, merged after its night test)](305-memory-7.md) | written | `90bcbe72` (TheKernel `1237e2b`) |
+| 306 | [Page tables of any shape, the page size asked, PCI Express on AArch64, and DMA that does not see the caches (TheJat-WSL/ci, merged after its night test)](306-arch-2.md) | written | `7c02f42a` (TheKernel `627c8e4`) |
+| 307 | [A generic pager, pages given back when memory is short, and swap (TheJat-WSL/ci, merged after its night test)](307-memory-8.md) | written | `983d7701` (TheKernel `75a7fe8`) |
+| 308 | [K65: a server lent its client's priority for a call (MaK-WSL/sched, merged after its night test)](308-lent-priority.md) | written | `9e4cae6f` (TheKernel `e9071d8`) |
+| 309 | [The night test's lessons of 2026-12-03: a part's mark after the prompt, and the menu test's slot (ci/ci, merged after its night test)](309-test-lessons.md) | written | `bcd53eff` (TheKernel `0b3ba3d`) |
+| 310 | [The link noticed, a web server for more than one at a time, and a routing table (TheJat-WSL/ci, merged after its night test)](310-net-5.md) | written | `cad3e023` (TheKernel `9196963`) |
+| 311 | [TCP's window scale, timestamps, selective acknowledgments and keepalive (TheJat-WSL/ci, merged after its night test)](311-net-6.md) | written | `2806024b` (TheKernel `e7c912e`) |
 
 ## How to run what the entries describe
 
