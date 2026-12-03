@@ -252,7 +252,6 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools. It is the lane least 
 | J101 | 3 | A repository (after `network`'s K31, K37) |
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K182 | 3 | The key service (after `files`' K108) |
-| K183 | 3 | Encrypted swap (with `memory`'s E5) |
 | K185 | 3 | SSH (after `network`'s K37 and K182) |
 | K181 | 3 | The CPU's crypto instructions (after Era 8's XSAVE) |
 | K180 | 3 | Ours takes over: last |
