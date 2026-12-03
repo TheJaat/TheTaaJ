@@ -13,6 +13,10 @@
 //!          \kernel\menu.cfg        the boot menu, if /boot has one
 //!          \kernel\boot.state      which kernel boots: A, good (K132)
 //!     2  TaajFS, the rest: every file of the running system
+//!   and, in the gap the GPT leaves before partition 1, the BIOS
+//!   loader: mbr.bin's code in the protective MBR, the disk's stage1
+//!   and stage2 (K134's BIOS half) - if /boot has them - so that a PC
+//!   without UEFI boots it too, by the same boot.state
 //! ```
 //!
 //! The loader and the kernel come from `/boot` on the running system's
@@ -43,7 +47,7 @@ use fileserver::protocol::Kind;
 use taaj::disk::{Disk, Region, Window};
 use taaj::files::Files;
 use taaj::{eprintln, println};
-use taajfs::partition::{gpt_table, Partition, ESP_GUID, GPT_FIRST, TAAJFS_GUID};
+use taajfs::partition::{bios_boot, gpt_table, Partition, ESP_GUID, GPT_FIRST, TAAJFS_GUID};
 
 taaj::program!(main);
 
@@ -66,6 +70,10 @@ const BOOT_FILES: [(&str, &str, bool); 3] = [
     ("boot/kernel.elf", "kernel/kernel.elf", true),
     ("boot/menu.cfg", "kernel/menu.cfg", false),
 ];
+
+/// The BIOS loader (K134's BIOS half), from /boot: all three, or the
+/// disk boots by UEFI only.
+const BIOS_FILES: [&str; 3] = ["boot/mbr.bin", "boot/diskboot.bin", "boot/stage2.bin"];
 
 struct Layout {
     sectors: u64,
@@ -126,13 +134,26 @@ fn guid() -> Result<[u8; 16], String> {
     Ok(g)
 }
 
-fn install(files: &Files, disk: Disk, layout: &Layout, boot: &[(Vec<u8>, &str)]) -> Result<Disk, String> {
-    // 1. The table.
+fn install(files: &Files, disk: Disk, layout: &Layout, boot: &[(Vec<u8>, &str)], bios: Option<&[Vec<u8>]>) -> Result<Disk, String> {
+    // 1. The table, and the BIOS loader in the gap before partition 1.
     let esp = Partition { kind: ESP_GUID, guid: guid()?, first: layout.esp.0, count: layout.esp.1, name: "EFI system partition" };
     let taajfs = Partition { kind: TAAJFS_GUID, guid: guid()?, first: layout.taajfs.0, count: layout.taajfs.1, name: "TaajFS" };
-    let table = gpt_table(layout.sectors, guid()?, &[esp, taajfs]).ok_or("the partitions do not fit the disk")?;
+    let mut table = gpt_table(layout.sectors, guid()?, &[esp, taajfs]).ok_or("the partitions do not fit the disk")?;
+    let mut loader = Vec::new();
+    if let Some([mbr, stage1, stage2]) = bios {
+        loader = bios_boot(&mut table[0].1, esp.first, mbr, stage1, stage2)
+            .ok_or("boot/mbr.bin, diskboot.bin and stage2.bin are not the BIOS loader, or do not fit before the EFI partition")?;
+    }
     for (lba, sector) in &table {
         disk.write(*lba, sector).map_err(|e| alloc::format!("writing the partition table: {}", e.describe()))?;
+    }
+    for (lba, bytes) in &loader {
+        for (n, sector) in bytes.as_chunks::<512>().0.iter().enumerate() {
+            disk.write(lba + n as u64, sector).map_err(|e| alloc::format!("writing the BIOS loader: {}", e.describe()))?;
+        }
+    }
+    if bios.is_some() {
+        println!("install: the BIOS loader, before the first partition");
     }
     println!("install: the partition table: EFI system partition {} MiB, TaajFS {} MiB", mib(esp.count), mib(taajfs.count));
 
@@ -292,6 +313,13 @@ fn main() -> i64 {
             }
         }
     }
+    let mut bios = Vec::new();
+    for from in BIOS_FILES {
+        if let Ok(data) = read_file(&files, from) {
+            bios.push(data);
+        }
+    }
+    let bios = (bios.len() == BIOS_FILES.len()).then_some(bios);
     println!(
         "install: disk {number}, {} MiB: an EFI system partition of {} MiB (the loader, the kernel) and TaajFS of {} MiB (every file)",
         mib(sectors),
@@ -302,10 +330,11 @@ fn main() -> i64 {
         println!("install: nothing written - `install --erase-target` writes it, and everything on that disk is lost");
         return 0;
     }
-    match install(&files, disk, &layout, &boot) {
+    match install(&files, disk, &layout, &boot, bios.as_deref()) {
         Ok(disk) => match disk.flush() {
             Ok(()) => {
-                println!("install: done - the machine can boot TheTaaJ from disk {number} (UEFI)");
+                let by = if bios.is_some() { "UEFI or BIOS" } else { "UEFI" };
+                println!("install: done - the machine can boot TheTaaJ from disk {number} ({by})");
                 0
             }
             Err(error) => {
