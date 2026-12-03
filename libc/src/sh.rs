@@ -136,6 +136,68 @@ pub trait System {
     /// Puts back the descriptors `redirect` changed.
     fn restore(&mut self, saved: Self::Saved);
     fn pid(&self) -> i32;
+
+    // What a shell at the keyboard has that a script's does not (J82,
+    // J84). Each has a default that keeps a script's shell as it was.
+
+    /// Whether `&` can be run here: a command started and not waited
+    /// for. If not, a script with one is refused before anything runs.
+    fn backgrounds(&self) -> bool {
+        false
+    }
+    /// Starts `commands` (a pipeline, as `pipeline` would) without
+    /// waiting for them; `text` is the line as written, for a list of
+    /// jobs. Its status: 0 if they were started.
+    fn background(&mut self, commands: &[Command], text: &str) -> i32 {
+        let _ = (commands, text);
+        2
+    }
+    /// A script's text, for `.` and `source`.
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        let _ = path;
+        Err(String::from("reading a script into this shell is not in this shell yet"))
+    }
+    /// Whether `name` is one of the system's own commands, run here
+    /// (after this shell's functions and special builtins, before its
+    /// other builtins and programs) with its redirections as a
+    /// builtin's are.
+    fn owns(&self, name: &str) -> bool {
+        let _ = name;
+        false
+    }
+    /// Runs one of the system's own commands.
+    fn own(&mut self, words: &[String]) -> Own {
+        let _ = words;
+        Own::Done(127)
+    }
+    /// After the command of `Own::Around` has run, with its status.
+    fn own_after(&mut self, token: u64, status: i32) {
+        let _ = (token, status);
+    }
+    /// Each line of a script `source` runs, just before it runs (the
+    /// keyboard's shell logs it).
+    fn sourcing(&mut self, name: &str, line: usize, text: &str) {
+        let _ = (name, line, text);
+    }
+    /// Whether the user asked, since the line began, for it to stop
+    /// (Ctrl+C at the keyboard). Asked at each turn of a loop and each
+    /// call of a function: a shell running its own builtins in a loop
+    /// starts no program for Ctrl+C to stop, and would otherwise be
+    /// deaf for ever.
+    fn interrupted(&mut self) -> bool {
+        false
+    }
+}
+
+/// What one of the system's own commands did (`System::own`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Own {
+    /// It ran: its status.
+    Done(i32),
+    /// It wraps a command (`time COMMAND`): this shell runs `words` as a
+    /// command - a builtin, a function, `source`, a program - then
+    /// tells the system with `own_after(token, status)`.
+    Around { words: Vec<String>, token: u64 },
 }
 
 // ---- the language: words ----------------------------------------------
@@ -1135,6 +1197,8 @@ fn push_text(parts: &mut Vec<Part>, text: &str, quoted: bool) {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Script {
     lists: Vec<AndOr>,
+    /// Whether a `&` is anywhere in it.
+    background: bool,
 }
 
 /// `a && b || c`: pipelines, each run or not by the status before it.
@@ -1143,6 +1207,8 @@ struct AndOr {
     first: Pipeline,
     /// `true` for `&&`, `false` for `||`.
     rest: Vec<(bool, Pipeline)>,
+    /// Ended by `&`: run in the background; the list as written.
+    background: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1216,10 +1282,10 @@ pub fn parse(script: &str) -> Result<Script, Refused> {
     let chars: Vec<char> = script.chars().collect();
     let mut lexer = Lexer::new(chars.clone());
     let tokens = lexer.tokens()?;
-    let mut parser = Parser { tokens, chars, at: 0, heres: lexer.heres.into_iter() };
+    let mut parser = Parser { tokens, chars, at: 0, heres: lexer.heres.into_iter(), background: false };
     let lists = parser.list(&[])?;
     match parser.peek() {
-        None => Ok(Script { lists }),
+        None => Ok(Script { lists, background: parser.background }),
         Some(token) => Err(Refused::Syntax(format!("{} where a command should end", describe(token)))),
     }
 }
@@ -1240,6 +1306,8 @@ struct Parser {
     at: usize,
     /// The here-documents' texts, for the `<<`s in order.
     heres: alloc::vec::IntoIter<Word>,
+    /// A `&` was read.
+    background: bool,
 }
 
 impl Parser {
@@ -1319,10 +1387,18 @@ impl Parser {
                 Some(Token::Word(word)) if word.plain().is_some_and(|text| stops.contains(&text)) => break,
                 _ => {}
             }
+            let start = self.here();
             lists.push(self.and_or()?);
             match self.peek() {
                 Some(Token::Operator(";" | "\n")) => self.at += 1,
-                Some(Token::Operator("&")) => return Err(Refused::Missing("running a command in the background, &,")),
+                Some(Token::Operator("&")) => {
+                    let text = self.source(start);
+                    self.at += 1;
+                    self.background = true;
+                    if let Some(list) = lists.last_mut() {
+                        list.background = Some(text);
+                    }
+                }
                 _ => break,
             }
         }
@@ -1347,7 +1423,7 @@ impl Parser {
             self.skip_newlines();
             rest.push((and, self.pipeline()?));
         }
-        Ok(AndOr { first, rest })
+        Ok(AndOr { first, rest, background: None })
     }
 
     fn pipeline(&mut self) -> Result<Pipeline, Refused> {
@@ -1675,6 +1751,68 @@ fn matches(pattern: &[(char, bool)], text: &[char]) -> bool {
     pattern[p..].iter().all(|&c| c == ('*', false))
 }
 
+/// The paths that match `pattern` - as `System::glob` is asked: a
+/// backslash makes the next character itself - for a system with no
+/// glob of its own (the keyboard's shell, J82). `list(directory)`
+/// gives a directory's names, each with whether it is a directory
+/// itself; `directory` is as the pattern wrote it: "" for the current
+/// one, "/" for the root, "docs/" and so on. None: it cannot be read.
+///
+/// Each part between slashes is matched against the names of the
+/// directories the parts before it found; a part with no wildcard
+/// must be there as written. A name starting with `.` is matched only
+/// by a part that starts with one (POSIX 2.13.3). Sorted; empty if
+/// nothing matches.
+pub fn glob(pattern: &str, list: &mut dyn FnMut(&str) -> Option<Vec<(String, bool)>>) -> Vec<String> {
+    let mut chars = Vec::new();
+    let mut escaped = pattern.chars();
+    while let Some(c) = escaped.next() {
+        match c {
+            '\\' => chars.extend(escaped.next().map(|c| (c, true))),
+            c => chars.push((c, false)),
+        }
+    }
+    let absolute = chars.first() == Some(&('/', false));
+    let directories_only = chars.last().is_some_and(|&(c, _)| c == '/');
+    let parts: Vec<&[(char, bool)]> = chars.split(|&(c, _)| c == '/').filter(|part| !part.is_empty()).collect();
+    let mut found = vec![String::from(if absolute { "/" } else { "" })];
+    for (n, part) in parts.iter().enumerate() {
+        let last = n + 1 == parts.len();
+        let wild = part.iter().any(|&(c, quoted)| !quoted && matches!(c, '*' | '?' | '['));
+        let literal: String = part.iter().map(|&(c, _)| c).collect();
+        let mut next = Vec::new();
+        for base in &found {
+            let Some(mut names) = list(base) else { continue };
+            names.sort();
+            for (name, directory) in names {
+                if (!last || directories_only) && !directory {
+                    continue;
+                }
+                let fits = if wild {
+                    let text: Vec<char> = name.chars().collect();
+                    (!name.starts_with('.') || part[0].0 == '.') && matches(part, &text)
+                } else {
+                    name == literal
+                };
+                if fits {
+                    next.push(format!("{base}{name}{}", if last { "" } else { "/" }));
+                }
+            }
+        }
+        found = next;
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    if directories_only {
+        for path in &mut found {
+            path.push('/');
+        }
+    }
+    found.sort();
+    found
+}
+
 /// `[...]` at `at` in the pattern: whether `c` is in it, and where the
 /// pattern goes on after it; None if it has no `]`.
 fn bracket(pattern: &[(char, bool)], at: usize, c: char) -> Option<(bool, usize)> {
@@ -1959,10 +2097,29 @@ pub struct Shell<S: System> {
     substituted: Option<i32>,
     /// An expansion failed (`$((1/0))`): the command is not run.
     failed: bool,
+    /// At the keyboard (J82): an error that ends a script's shell (an
+    /// expansion that failed, `${X?}`) ends only the line typed.
+    interactive: bool,
+    /// The line typed was ended so: nothing more of it runs.
+    aborted: bool,
+    /// How many `.` and `source` scripts are running inside each other.
+    dots: u32,
 }
 
+/// The most `.` and `source` scripts running inside each other: deep
+/// enough for any real use, and a script that reads itself stops
+/// instead of running for ever.
+const DOTS_MAX: u32 = 4;
+/// How deep functions may call functions. Each call is a few nested
+/// calls of this code, on the stack: a function that calls itself for
+/// ever would end the shell - the keyboard's, too - by running out of
+/// it. 200 deep is far past what scripts do (bash's recursion tests go
+/// 100 deep), and well inside even a host test thread's 2 MiB
+/// (`functions_called_too_deep_stop`).
+const CALLS_MAX: u32 = 200;
+
 /// The builtins that change the shell itself: run here, always.
-const SPECIAL: [&str; 13] = ["cd", "exit", "export", "unset", "set", "shift", "read", "eval", "return", "break", "continue", ".", "exec"];
+const SPECIAL: [&str; 14] = ["cd", "exit", "export", "unset", "set", "shift", "read", "eval", "return", "break", "continue", ".", "source", "exec"];
 /// The builtins that only say something: run here when alone or with
 /// redirections, and by another copy of the shell in a pipeline.
 const REGULAR: [&str; 8] = [":", "true", "false", "echo", "printf", "pwd", "test", "["];
@@ -2144,7 +2301,28 @@ impl<S: System> Shell<S> {
             conditions: 0,
             substituted: None,
             failed: false,
+            interactive: false,
+            aborted: false,
+            dots: 0,
         }
+    }
+
+    /// At the keyboard (J82): an error that would end a script's shell
+    /// ends only the line it was in; `exit` is left to the caller
+    /// (`take_exit`).
+    pub fn set_interactive(&mut self, on: bool) {
+        self.interactive = on;
+    }
+
+    /// `exit`'s status (or `exec`'s, or set -e's), if the shell was
+    /// told to end; and forgets it.
+    pub fn take_exit(&mut self) -> Option<i32> {
+        self.exited.take()
+    }
+
+    /// `$?`.
+    pub fn status(&self) -> i32 {
+        self.status
     }
 
     pub fn set_errexit(&mut self, on: bool) {
@@ -2164,32 +2342,68 @@ impl<S: System> Shell<S> {
     /// ran). One that cannot be read is not run at all: status 2, and
     /// why, on standard error.
     pub fn run(&mut self, script: &str) -> i32 {
-        match parse(script) {
+        self.aborted = false;
+        match self.parsed(script) {
             Ok(script) => {
                 self.run_list(&script.lists);
                 // A return outside a function, or a break outside a
                 // loop, ends here.
                 self.control = None;
+                self.aborted = false;
                 self.exited.unwrap_or(self.status)
             }
-            Err(refused) => {
-                self.complain(&refused.describe());
+            Err(why) => {
+                self.complain(&why);
                 self.status = 2;
                 2
             }
         }
     }
 
+    /// A script parsed - refused, with why, if it cannot be run here
+    /// (a `&` where the system cannot run one: refused before anything
+    /// of it runs, as a script half understood is worse than none).
+    fn parsed(&self, script: &str) -> Result<Script, String> {
+        let script = parse(script).map_err(|refused| refused.describe())?;
+        if script.background && !self.system.backgrounds() {
+            return Err(Refused::Missing("running a command in the background, &,").describe());
+        }
+        Ok(script)
+    }
+
+    /// Whether the line is to stop because the user asked (Ctrl+C):
+    /// then it is abandoned, status 130 (128 + SIGINT, as for a program
+    /// Ctrl+C stopped), and said once.
+    fn interrupted(&mut self) -> bool {
+        if !self.aborted && self.system.interrupted() {
+            self.complain("stopped (Ctrl+C)");
+            self.aborted = true;
+            self.status = 130;
+        }
+        self.aborted
+    }
+
+    /// An error that ends a script's shell: at the keyboard, the line.
+    fn end_with(&mut self, status: i32) {
+        if self.interactive {
+            self.aborted = true;
+        } else {
+            self.exited = Some(status);
+        }
+    }
+
     fn complain(&mut self, text: &str) {
         if !self.quiet {
-            self.system.write(2, &format!("sh: {text}\n"));
+            // At the keyboard the line is the shell's: no "sh:" before it.
+            let from = if self.interactive { "" } else { "sh: " };
+            self.system.write(2, &format!("{from}{text}\n"));
         }
     }
 
     /// Whether the commands that follow are not to run: the shell
     /// exited, or a break, continue or return is on its way out.
     fn stopping(&self) -> bool {
-        self.exited.is_some() || self.control.is_some()
+        self.exited.is_some() || self.control.is_some() || self.aborted
     }
 
     fn run_list(&mut self, lists: &[AndOr]) -> i32 {
@@ -2197,12 +2411,113 @@ impl<S: System> Shell<S> {
             self.status = 0;
         }
         for list in lists {
-            self.run_and_or(list);
+            match &list.background {
+                Some(text) => self.run_background(list, text),
+                None => self.run_and_or(list),
+            }
             if self.stopping() {
                 break;
             }
         }
         self.status
+    }
+
+    /// `LIST &` (J84): started, not waited for. A pipeline is started
+    /// as `pipeline` would start it; anything more (`a && b &`, `! a &`)
+    /// by a copy of this shell running the list as written.
+    fn run_background(&mut self, list: &AndOr, text: &str) {
+        let commands: Vec<Command> = if list.rest.is_empty() && !list.first.negated {
+            let mut commands = Vec::new();
+            for command in &list.first.commands {
+                let prepared = self.prepare(command);
+                commands.push(prepared);
+            }
+            commands
+        } else {
+            vec![self.compound_copy(text, Vec::new())]
+        };
+        self.trace(&commands);
+        self.status = self.system.background(&commands, text);
+    }
+
+    /// A script for `.` or `source`: its name and text. None, said, if
+    /// there is no one name, or it cannot be read, or scripts are
+    /// already `DOTS_MAX` deep.
+    fn read_script(&mut self, what: &str, arguments: &[String]) -> Option<(String, String)> {
+        let [name] = arguments else {
+            self.complain(&format!("usage: {what} FILE"));
+            return None;
+        };
+        if self.dots >= DOTS_MAX {
+            self.complain(&format!("{what}: {name}: scripts {DOTS_MAX} deep - does one read itself?"));
+            return None;
+        }
+        match self.system.read_file(name) {
+            Ok(text) => Some((name.clone(), text)),
+            Err(why) => {
+                self.complain(&format!("{what}: {name}: {why}"));
+                None
+            }
+        }
+    }
+
+    /// `. FILE`: the file run in this shell, as one script; `return`
+    /// ends it.
+    fn dot(&mut self, arguments: &[String]) -> i32 {
+        let Some((name, text)) = self.read_script(".", arguments) else { return 1 };
+        let script = match self.parsed(&text) {
+            Ok(script) => script,
+            Err(why) => {
+                self.complain(&format!(".: {name}: {why}"));
+                return 2;
+            }
+        };
+        self.dots += 1;
+        let status = self.run_list(&script.lists);
+        self.dots -= 1;
+        if self.control == Some(Flow::Return) {
+            self.control = None;
+        }
+        status
+    }
+
+    /// `source FILE` (the keyboard shell's, kept as it was): the file's
+    /// lines run one after another, each shown first ("+ LINE"), blank
+    /// ones and comments skipped; the first that fails stops it ("source:
+    /// FILE: stopped at line N"), and its status is the script's.
+    fn source(&mut self, arguments: &[String]) -> i32 {
+        let Some((name, text)) = self.read_script("source", arguments) else { return 1 };
+        self.dots += 1;
+        let mut status = 0;
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            self.system.sourcing(&name, n + 1, line);
+            self.system.write(2, &format!("+ {line}\n"));
+            status = match self.parsed(line) {
+                Ok(script) => self.run_list(&script.lists),
+                Err(why) => {
+                    self.complain(&why);
+                    self.status = 2;
+                    2
+                }
+            };
+            if self.control == Some(Flow::Return) {
+                self.control = None;
+                break;
+            }
+            if self.exited.is_some() || self.aborted {
+                break;
+            }
+            if status != 0 {
+                self.complain(&format!("source: {name}: stopped at line {}", n + 1));
+                break;
+            }
+        }
+        self.dots -= 1;
+        status
     }
 
     fn run_and_or(&mut self, list: &AndOr) {
@@ -2280,20 +2595,34 @@ impl<S: System> Shell<S> {
     /// A copy of this shell, running `words` as a command: a builtin's,
     /// or a function's.
     fn copy_running(&self, words: Vec<String>, redirections: Vec<Redirection>, assigned: Vec<(String, String)>) -> Command {
-        let copy = Copy { functions: self.definitions(), script: String::from(ITS_ARGUMENTS), zero: String::from("sh") };
-        Command { words, redirections, environment: self.everything(&assigned), shell: Some(copy) }
+        let copy = Copy { functions: self.definitions(&assigned), script: String::from(ITS_ARGUMENTS), zero: String::from("sh") };
+        Command { words, redirections, environment: self.environment(&assigned), shell: Some(copy) }
     }
 
     /// A copy of this shell, running `source`, with this one's `$0` and
     /// arguments.
     fn compound_copy(&self, source: &str, redirections: Vec<Redirection>) -> Command {
-        let copy = Copy { functions: self.definitions(), script: String::from(source), zero: self.zero.clone() };
-        Command { words: self.arguments.clone(), redirections, environment: self.everything(&[]), shell: Some(copy) }
+        let copy = Copy { functions: self.definitions(&[]), script: String::from(source), zero: self.zero.clone() };
+        Command { words: self.arguments.clone(), redirections, environment: self.environment(&[]), shell: Some(copy) }
     }
 
-    /// The functions, as a script defining them.
-    fn definitions(&self) -> String {
-        self.functions.iter().map(|function| format!("{}\n", function.source)).collect()
+    /// What a copy of this shell must be given to see what this one
+    /// does, as a script: the variables that are not exported (those
+    /// that are travel in its environment, as for any program), then
+    /// the functions. The variables as assignments, not in the
+    /// environment: a copy given them there would export them all to
+    /// the programs it starts - and the keyboard's shell, whose programs
+    /// get no environment, would have to refuse every pipeline with a
+    /// builtin in it once `cd` had set OLDPWD (J82).
+    fn definitions(&self, assigned: &[(String, String)]) -> String {
+        let mut script: String = self
+            .variables
+            .iter()
+            .filter(|v| !v.exported && !assigned.iter().any(|(name, _)| *name == v.name))
+            .map(|v| format!("{}={}\n", v.name, quote(&v.value)))
+            .collect();
+        script.extend(self.functions.iter().map(|function| format!("{}\n", function.source)));
+        script
     }
 
     fn function(&self, name: &str) -> Option<usize> {
@@ -2365,7 +2694,9 @@ impl<S: System> Shell<S> {
     /// and what a break or continue leaves for the loops around it.
     fn loop_ends(&mut self) -> bool {
         match self.control.take() {
-            None => self.exited.is_some(),
+            // A line abandoned (at the keyboard), or Ctrl+C: the loop
+            // ends too - one that went on would be deaf.
+            None => self.exited.is_some() || self.aborted || self.interrupted(),
             Some(Flow::Break(n)) => {
                 if n > 1 {
                     self.control = Some(Flow::Break(n - 1));
@@ -2431,8 +2762,12 @@ impl<S: System> Shell<S> {
                     }
                 }
                 self.loops -= 1;
-                self.status = status;
-                status
+                // Stopped (Ctrl+C, or the line abandoned): the status
+                // that says so stays.
+                if !self.aborted {
+                    self.status = status;
+                }
+                self.status
             }
             Compound::For { name, words, body } => {
                 let values = match words {
@@ -2449,8 +2784,12 @@ impl<S: System> Shell<S> {
                     }
                 }
                 self.loops -= 1;
-                self.status = status;
-                status
+                // Stopped (Ctrl+C, or the line abandoned): the status
+                // that says so stays.
+                if !self.aborted {
+                    self.status = status;
+                }
+                self.status
             }
             Compound::Case { word, arms } => {
                 let subject: Vec<char> = self.single(word).chars().collect();
@@ -2477,7 +2816,7 @@ impl<S: System> Shell<S> {
             // interactive.
             self.failed = false;
             self.status = 2;
-            self.exited = Some(2);
+            self.end_with(2);
             return 2;
         }
         if words.is_empty() {
@@ -2505,6 +2844,17 @@ impl<S: System> Shell<S> {
         if name == "exec" {
             return self.exec(simple, &words);
         }
+        // The system's own commands (the keyboard shell's: `ps`,
+        // `time`, `jobs`, ...): after the special builtins and the
+        // functions, before the other builtins and programs; redirected
+        // as a builtin is.
+        if !SPECIAL.contains(&name) && self.function(name).is_none() && self.system.owns(name) {
+            let line = Command { words: words.clone(), redirections: Vec::new(), environment: Vec::new(), shell: None };
+            self.trace(core::slice::from_ref(&line));
+            let run = |shell: &mut Self| shell.own(&words);
+            self.status = if simple.redirections.is_empty() { run(self) } else { self.redirected(&simple.redirections, run) };
+            return self.status;
+        }
         if SPECIAL.contains(&name) || self.function(name).is_some() || REGULAR.contains(&name) {
             let line = Command { words: words.clone(), redirections: Vec::new(), environment: Vec::new(), shell: None };
             self.trace(core::slice::from_ref(&line));
@@ -2519,6 +2869,24 @@ impl<S: System> Shell<S> {
         self.trace(core::slice::from_ref(&command));
         self.status = self.system.pipeline(&[command]);
         self.status
+    }
+
+    /// One of the system's own commands; one that wraps a command
+    /// (`time ...`) has it run here, then is told how it went.
+    fn own(&mut self, words: &[String]) -> i32 {
+        match self.system.own(words) {
+            Own::Done(status) => status,
+            Own::Around { words: inner, token } => {
+                let status = if inner.is_empty() {
+                    0
+                } else {
+                    let bare = Simple { assignments: Vec::new(), words: Vec::new(), redirections: Vec::new() };
+                    self.run_words(&bare, inner)
+                };
+                self.system.own_after(token, status);
+                status
+            }
+        }
     }
 
     /// Runs `run` here with this shell's descriptors redirected, and
@@ -2547,7 +2915,7 @@ impl<S: System> Shell<S> {
         if self.failed {
             self.failed = false;
             self.status = 2;
-            self.exited = Some(2);
+            self.end_with(2);
             return None;
         }
         Some(redirections)
@@ -2571,7 +2939,11 @@ impl<S: System> Shell<S> {
             Ok(_) => 0,
             Err(why) => {
                 self.complain(&format!("exec: {why}"));
-                self.exited = Some(1);
+                // A script's shell ends (POSIX: a special builtin's
+                // redirection that fails); one at the keyboard only
+                // abandons the line - an extra terminal must not close
+                // over a mistyped file name.
+                self.end_with(1);
                 1
             }
         };
@@ -2580,6 +2952,15 @@ impl<S: System> Shell<S> {
 
     /// Runs function `n` with `words` (its name, then its arguments).
     fn call(&mut self, n: usize, words: &[String]) -> i32 {
+        if self.calls >= CALLS_MAX {
+            self.complain(&format!("{}: functions called {CALLS_MAX} deep - does one call itself?", words[0]));
+            self.status = 2;
+            self.end_with(2);
+            return 2;
+        }
+        if self.interrupted() {
+            return self.status;
+        }
         let body = self.functions[n].body.clone();
         let saved = core::mem::replace(&mut self.arguments, words[1..].to_vec());
         self.calls += 1;
@@ -2624,19 +3005,6 @@ impl<S: System> Shell<S> {
             .variables
             .iter()
             .filter(|v| v.exported && !assigned.iter().any(|(name, _)| *name == v.name))
-            .map(|v| format!("{}={}", v.name, v.value))
-            .collect();
-        out.extend(assigned.iter().map(|(name, value)| format!("{name}={value}")));
-        out
-    }
-
-    /// Every variable, exported or not, with `assigned`: what a copy of
-    /// the shell is given, so that it sees what this one does.
-    fn everything(&self, assigned: &[(String, String)]) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .variables
-            .iter()
-            .filter(|v| !assigned.iter().any(|(name, _)| *name == v.name))
             .map(|v| format!("{}={}", v.name, v.value))
             .collect();
         out.extend(assigned.iter().map(|(name, value)| format!("{name}={value}")));
@@ -2745,11 +3113,11 @@ impl<S: System> Shell<S> {
                     fields.push(&home, true);
                 }
                 Part::Substitution { script, quoted } => {
-                    let copy = Copy { functions: self.definitions(), script: script.clone(), zero: self.zero.clone() };
+                    let copy = Copy { functions: self.definitions(&[]), script: script.clone(), zero: self.zero.clone() };
                     let command = Command {
                         words: self.arguments.clone(),
                         redirections: Vec::new(),
-                        environment: self.everything(&[]),
+                        environment: self.environment(&[]),
                         shell: Some(copy),
                     };
                     let (output, status) = self.system.capture(&command);
@@ -2952,7 +3320,7 @@ impl<S: System> Shell<S> {
                     Ok(Some(n)) => n & 0xff,
                     Err(status) => status,
                 };
-                if self.calls > 0 {
+                if self.calls > 0 || self.dots > 0 {
                     self.control = Some(Flow::Return);
                 } else {
                     // Outside a function: the end of the script.
@@ -2980,18 +3348,16 @@ impl<S: System> Shell<S> {
             }
             "eval" => {
                 let script = arguments.join(" ");
-                match parse(&script) {
+                match self.parsed(&script) {
                     Ok(script) => self.run_list(&script.lists),
-                    Err(refused) => {
-                        self.complain(&format!("eval: {}", refused.describe()));
+                    Err(why) => {
+                        self.complain(&format!("eval: {why}"));
                         2
                     }
                 }
             }
-            "." => {
-                self.complain(".: reading a script into this shell is not in this shell yet");
-                2
-            }
+            "." => self.dot(arguments),
+            "source" => self.source(arguments),
             "read" => self.read(arguments),
             "export" => {
                 if arguments.is_empty() {
@@ -3129,6 +3495,12 @@ impl<S: System> Shell<S> {
     }
 
     fn cd(&mut self, arguments: &[String]) -> i32 {
+        // One directory at most: `cd a b` is a mistake (a name with a
+        // space not quoted, often), not "go to a" - as bash says too.
+        if arguments.len() > 1 {
+            self.complain("cd: too many arguments");
+            return 1;
+        }
         let target = match arguments.first() {
             Some(dir) if dir == "-" => self.get("OLDPWD").unwrap_or_else(|| String::from(".")),
             Some(dir) => dir.clone(),
@@ -3350,6 +3722,17 @@ mod tests {
         /// The lines still to be read from each file or here-document
         /// opened, shared by the descriptors that are copies of one.
         streams: Vec<Vec<String>>,
+        /// J82, J84: whether `&` may run; what was started so; the own
+        /// commands' names; what they were asked, in order; the lines
+        /// `source` said it ran.
+        backgrounds: bool,
+        started: Vec<(Vec<Command>, String)>,
+        own: Vec<String>,
+        asked: Vec<String>,
+        sourced: Vec<(String, usize, String)>,
+        /// Ctrl+C, pressed when `interrupted` has been asked this many
+        /// times more (None: never).
+        interrupt_after: Option<usize>,
     }
 
     /// One of the pretend shell's descriptors.
@@ -3497,6 +3880,54 @@ mod tests {
 
         fn pid(&self) -> i32 {
             42
+        }
+
+        fn backgrounds(&self) -> bool {
+            self.backgrounds
+        }
+
+        fn background(&mut self, commands: &[Command], text: &str) -> i32 {
+            self.started.push((commands.to_vec(), String::from(text)));
+            0
+        }
+
+        fn read_file(&mut self, path: &str) -> Result<String, String> {
+            self.contents.get(path).cloned().ok_or_else(|| String::from("no such file"))
+        }
+
+        fn owns(&self, name: &str) -> bool {
+            self.own.iter().any(|own| own == name)
+        }
+
+        fn own(&mut self, words: &[String]) -> Own {
+            self.asked.push(words.join(" "));
+            match words[0].as_str() {
+                "time" => Own::Around { words: words[1..].to_vec(), token: 7 },
+                "ps" => {
+                    self.write(1, "PID NAME\n");
+                    Own::Done(0)
+                }
+                _ => Own::Done(3),
+            }
+        }
+
+        fn own_after(&mut self, token: u64, status: i32) {
+            self.asked.push(format!("after {token} {status}"));
+        }
+
+        fn sourcing(&mut self, name: &str, line: usize, text: &str) {
+            self.sourced.push((String::from(name), line, String::from(text)));
+        }
+
+        fn interrupted(&mut self) -> bool {
+            match &mut self.interrupt_after {
+                Some(0) => true,
+                Some(n) => {
+                    *n -= 1;
+                    false
+                }
+                None => false,
+            }
         }
     }
 
@@ -3830,6 +4261,11 @@ mod tests {
         assert_eq!(shell.system.err, "sh: cd: /nowhere: no such directory\n");
         shell.run("cd; pwd; cd -; echo ~ ~/x a~ \"~\"");
         assert_eq!(shell.system.out, "/t/sub\n/home\n/home /home/x a~ ~\n");
+        assert_eq!(shell.system.cwd, "/t/sub");
+        // Two directories: refused, and nowhere is gone to.
+        shell.system.err.clear();
+        assert_eq!(shell.run("cd /home sub"), 1);
+        assert_eq!(shell.system.err, "sh: cd: too many arguments\n");
         assert_eq!(shell.system.cwd, "/t/sub");
     }
 
@@ -4197,6 +4633,13 @@ mod tests {
         let mut shell = self::shell();
         assert_eq!(shell.run("exec < none; echo no"), 1);
         assert_eq!((shell.system.err.as_str(), shell.system.out.as_str()), ("sh: exec: none: no such file\n", ""));
+        // At the keyboard the line is abandoned, and the shell stays.
+        let mut shell = self::shell();
+        shell.set_interactive(true);
+        assert_eq!(shell.run("exec < none; echo no"), 1);
+        assert_eq!((shell.take_exit(), shell.system.out.as_str()), (None, ""));
+        assert_eq!(shell.run("echo yes"), 0);
+        assert_eq!(shell.system.out, "yes\n");
         let mut shell = self::shell();
         assert_eq!(shell.run("exec; echo $?"), 0);
         assert_eq!(shell.system.out, "0\n");
@@ -4214,5 +4657,178 @@ mod tests {
     fn eval_runs_its_arguments() {
         let shell = run("x='echo one; echo two'; eval $x; eval 'y=3'; echo $y");
         assert_eq!(shell.system.out, "one\ntwo\n3\n");
+    }
+
+    #[test]
+    fn background_lists_are_started_and_not_waited_for() {
+        let mut sh = shell();
+        sh.system.backgrounds = true;
+        sh.run("a | b x & c");
+        let (commands, text) = &sh.system.started[0];
+        assert_eq!(commands.iter().map(|c| c.words.join(" ")).collect::<Vec<_>>(), ["a", "b x"]);
+        assert_eq!(text, "a | b x");
+        assert_eq!(words(&sh.system.ran[0]), ["c"], "c, after, is waited for");
+        // An and-or list, or a negated one: a copy of the shell runs it.
+        sh.run("x && y & ! z &");
+        assert_eq!(sh.system.started[1].0[0].shell.as_ref().unwrap().script, "x && y");
+        assert_eq!(sh.system.started[2].1, "! z");
+        assert_eq!(sh.status(), 0);
+        // A system without it: refused before anything runs, as before.
+        let mut sh = shell();
+        assert_eq!(sh.run("a; b &"), 2);
+        assert!(sh.system.ran.is_empty());
+    }
+
+    #[test]
+    fn a_dot_script_runs_here_and_return_ends_it() {
+        let mut sh = shell();
+        sh.system.contents.insert(String::from("lib"), String::from("X=1\nif true; then\n  Y=2\nfi\nreturn 4\nZ=3\n"));
+        assert_eq!(sh.run(". lib; echo $X$Y$Z $?"), 0);
+        assert_eq!(sh.system.out, "12 4\n");
+        // One that reads itself stops, 4 deep.
+        sh.system.contents.insert(String::from("me"), String::from(". me\n"));
+        sh.run(". me");
+        assert!(sh.system.err.contains(".: me: scripts 4 deep"), "{}", sh.system.err);
+        // No file, no name.
+        assert_eq!(sh.run(". nothing"), 1);
+        assert_eq!(sh.run("."), 1);
+    }
+
+    #[test]
+    fn source_runs_line_by_line_and_stops_at_the_first_that_fails() {
+        let mut sh = shell();
+        sh.system.statuses.insert(String::from("bad"), 5);
+        sh.system.contents.insert(String::from("build"), String::from("# a comment\necho one\n\nbad x\necho never\n"));
+        assert_eq!(sh.run("source build"), 5);
+        assert_eq!(sh.system.out, "one\n");
+        assert!(sh.system.err.contains("+ echo one\n+ bad x\nsh: source: build: stopped at line 4\n"), "{}", sh.system.err);
+        assert_eq!(sh.system.sourced.iter().map(|(_, n, _)| *n).collect::<Vec<_>>(), [2, 4]);
+        // A script that ends well: 0.
+        sh.system.contents.insert(String::from("good"), String::from("echo a\necho b"));
+        assert_eq!(sh.run("source good"), 0);
+    }
+
+    #[test]
+    fn the_systems_own_commands_run_here_redirected_and_around_others() {
+        let mut sh = shell();
+        sh.system.own = vec![String::from("ps"), String::from("time"), String::from("other")];
+        sh.run("ps > list");
+        assert_eq!(sh.system.written["list"], "PID NAME\n");
+        assert_eq!(sh.system.out, "");
+        // time COMMAND: the command run by this shell - a builtin, here -
+        // then the system told its status.
+        sh.run("time echo hi");
+        assert_eq!(sh.system.out, "hi\n");
+        assert_eq!(sh.system.asked, ["ps", "time echo hi", "after 7 0"]);
+        // A command the system has and this shell does not.
+        sh.run("other");
+        assert_eq!(sh.status(), 3);
+        // A function of the same name wins.
+        sh.run("other() { true; }; other");
+        assert_eq!(sh.status(), 0);
+        assert!(sh.system.ran.is_empty(), "nothing started as a program");
+    }
+
+    #[test]
+    fn at_the_keyboard_an_error_ends_the_line_not_the_shell() {
+        let mut sh = shell();
+        sh.set_interactive(true);
+        assert_eq!(sh.run("echo ${NOPE?not set}; echo after"), 2);
+        assert_eq!(sh.system.out, "");
+        assert!(sh.system.err.starts_with("NOPE"), "no sh: before it: {}", sh.system.err);
+        assert_eq!(sh.take_exit(), None);
+        assert_eq!(sh.run("echo next"), 0);
+        assert_eq!(sh.system.out, "next\n");
+        sh.run("exit 3");
+        assert_eq!(sh.take_exit(), Some(3));
+        assert_eq!(sh.take_exit(), None);
+    }
+
+    #[test]
+    fn a_copy_gets_variables_as_a_script_and_exports_as_its_environment() {
+        let mut sh = shell();
+        sh.run("unset HOME CC; x='a b'; export y=2; f() { :; }; echo hi | cat");
+        let copy = sh.system.ran.iter().find(|command| command.shell.is_some()).expect("echo run by a copy");
+        assert_eq!(copy.environment, vec!["y=2"], "only what is exported travels as the environment");
+        let functions = &copy.shell.as_ref().unwrap().functions;
+        assert!(functions.starts_with("x='a b'\n"), "the others as assignments: {functions:?}");
+        assert!(!functions.contains("y="), "an exported one only once: {functions:?}");
+        assert!(functions.contains("f()"), "and the functions after them: {functions:?}");
+        // A command's own assignment goes in its environment, not twice.
+        sh.system.ran.clear();
+        sh.run("x=c echo hi | cat");
+        let copy = sh.system.ran.iter().find(|command| command.shell.is_some()).expect("a copy");
+        assert_eq!(copy.environment, vec!["y=2", "x=c"]);
+        assert!(!copy.shell.as_ref().unwrap().functions.contains("x="));
+    }
+
+    #[test]
+    fn glob_walks_directories() {
+        // / has bin/ (ls, sh), docs/ (a.c, b.h, .hidden, deep/), notes.
+        let mut list = |dir: &str| -> Option<Vec<(String, bool)>> {
+            let names: &[(&str, bool)] = match dir {
+                "/" | "" => &[("bin", true), ("docs", true), ("notes", false)],
+                "/bin/" | "bin/" => &[("sh", false), ("ls", false)],
+                "/docs/" | "docs/" => &[("b.h", false), ("a.c", false), (".hidden", false), ("deep", true), ("*star", false)],
+                "docs/deep/" => &[("x.c", false)],
+                _ => return None,
+            };
+            Some(names.iter().map(|&(n, d)| (String::from(n), d)).collect())
+        };
+        let cases: &[(&str, &[&str])] = &[
+            ("*", &["bin", "docs", "notes"]),
+            ("/*", &["/bin", "/docs", "/notes"]),
+            ("*/", &["bin/", "docs/"]),
+            ("docs/*.c", &["docs/a.c"]),
+            ("docs/*", &["docs/*star", "docs/a.c", "docs/b.h", "docs/deep"]),
+            ("docs/.*", &["docs/.hidden"]),
+            ("*/*.c", &["docs/a.c"]),
+            ("*/deep/*", &["docs/deep/x.c"]),
+            ("/bin/?s", &["/bin/ls"]),
+            ("docs/[ab].?", &["docs/a.c", "docs/b.h"]),
+            ("docs/[!a]*", &["docs/*star", "docs/b.h", "docs/deep"]),
+            ("docs/\\**", &["docs/*star"]),
+            ("nothing/*", &[]),
+            ("*.none", &[]),
+            ("notes/*", &[]),
+        ];
+        for &(pattern, want) in cases {
+            assert_eq!(glob(pattern, &mut list), want, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn functions_called_too_deep_stop() {
+        // On the test thread's own stack (2 MiB): CALLS_MAX deep must
+        // fit, with room to spare - the keyboard's shell has 8 MiB.
+        let mut sh = shell();
+        assert_eq!(sh.run("f() { f; }; f; echo not reached"), 2);
+        assert_eq!(sh.system.err, format!("sh: f: functions called {CALLS_MAX} deep - does one call itself?\n"));
+        assert_eq!(sh.system.out, "");
+        // At the keyboard: the line ends, the shell stays.
+        let mut sh = shell();
+        sh.set_interactive(true);
+        assert_eq!(sh.run("f() { g; }; g() { f; }; f; echo not reached"), 2);
+        assert_eq!(sh.take_exit(), None);
+        assert_eq!(sh.run("n=0; f() { n=$((n + 1)); [ $n -lt 150 ] && f; :; }; f; echo $n"), 0);
+        assert_eq!(sh.system.out, "150\n");
+    }
+
+    #[test]
+    fn ctrl_c_stops_a_loop_of_builtins() {
+        let mut sh = shell();
+        sh.set_interactive(true);
+        sh.system.interrupt_after = Some(5);
+        assert_eq!(sh.run("while :; do echo x; done; echo after"), 130);
+        // Asked after the condition and after the body: 5 asks, 3 turns.
+        assert_eq!(sh.system.out, "x\nx\nx\n");
+        assert_eq!(sh.system.err, "stopped (Ctrl+C)\n");
+        sh.system.interrupt_after = None;
+        assert_eq!(sh.run("echo next; for i in 1 2; do echo $i; done"), 0);
+        assert_eq!(sh.system.out, "x\nx\nx\nnext\n1\n2\n");
+        // A function calling itself until stopped.
+        sh.system.interrupt_after = Some(3);
+        assert_eq!(sh.run("f() { f; }; f"), 130);
+        assert_eq!(sh.take_exit(), None);
     }
 }

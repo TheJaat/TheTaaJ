@@ -25,7 +25,6 @@ pub mod discipline;
 pub mod evdev;
 pub mod held;
 pub mod keyboard;
-pub mod line;
 pub mod pointer;
 pub mod serial;
 pub mod usb;

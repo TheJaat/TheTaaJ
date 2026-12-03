@@ -1,0 +1,72 @@
+# One shell language: the keyboard's shell reads sh (J82)
+
+*Journal entry #NNN · MaK-WSL/sched, 2026-12-03 (night). The plan agreed with TheJat-WSL on 2026-12-03: `shell-1`, after `devices-acpi-2` - J82 first, then J83, J85, J84, J48 and K45. TheJat-WSL leaves `shell.rs` alone meanwhile.*
+
+## Why
+
+There were two shell languages. The shell at the keyboard (`user/src/bin/shell.rs`) divided a line with `input::line`: words, quotes, `<`, `>`, `>>`, `|` and a `&` at the end - nothing more. `sh -c`, `system()` and make's recipes ran libc's `sh.rs`: POSIX sh's lists, `if`, `while`, `for`, `case`, functions, variables, `$(...)`, wildcards. So a line that worked in a script did not work when typed, and what worked when typed (`write notes a;b`) meant something else in a script. J82: one language - `sh.rs` - at the keyboard too, the keyboard's shell keeping what only it does: grants (`run`, `with`), jobs (`&`, `jobs`, `kill`, `wait`), the keyboard and the terminal, and its own commands.
+
+## What changed
+
+### The keyboard's shell runs sh.rs
+
+`shell.rs` includes `libc/src/sh.rs` as a module (`#[path]`; it has no `crate::` and needs only `alloc`), and is its system: `struct Keyboard { shell: &Shell }` implements `sh::System`. One `sh::Shell<Keyboard>` lives for the session, interactive, so variables and functions defined on one line are there on the next. What the language asks, and how the keyboard does it:
+
+- **A pipeline** (`pipeline`): the shell's existing `run_words` (one command) or `run_pipeline` (several), with the redirections the shell has - `< FILE` on the first command, `> FILE` and `>> FILE` on the last. Any other (`2> FILE`, `N>&M`, `<<`) is refused, said, and nothing runs: "2> FILE: not at the keyboard yet - < FILE, > FILE and >> FILE are (a script's shell, sh -c '...', has the rest)".
+- **A builtin or a compound command in a pipeline** (sh.rs's "copy of the shell"): first in the pipeline, it runs here, in this shell, its output kept in memory and fed to the next command - as one of the shell's own commands always has (`echo one two three | wc`, `for ...; done | wc`). After a `|`, it must run beside the program before it, so it is the `sh` program, `sh -c 'FUNCTIONS SCRIPT' ZERO WORDS...`, as libc's `sh_system.rs` starts one (`echo piped | while read w; do echo "got $w"; done`). Alone in the background, the same. `user/manifests/sh.manifest` (new) gives it what `with programs` gives: files, /tmp, /dev, /proc, init.
+- **A subshell and `$(...)`** (`capture`): a copy of the language run here (`run_copy`), with the functions and the exported variables, and what it changes of its own - variables, the current directory - its own: `(cd /tmp; ls)` and `$(cd x; pwd)` leave the shell where it was. `$(...)`'s output is kept in memory (KEPT_MAX, 1 MiB, said if there was more). Copies inside one another are bounded (COPIES_MAX, 8): `f() { echo $(f); }; f` ends with a message, not with the shell's stack.
+- **`&`** (`background`): the shell's jobs, as before - the job's number said, `jobs`, `kill N`, `wait`. The language allows `&` anywhere in a list now (`write f x & wait; cat f`). Refused, as before: one of the shell's own commands alone in the background ("ps is one of the shell's own commands: it cannot run in the background"); and new, a `&` inside `$(...)` or before a `|`, where what the job printed would have nowhere to go.
+- **The shell's own commands** (`owns`, `own`): help, clear, uptime, mem, ps, time, run, with, fs, display, disk, jobs, kill, wait, services, registry, poweroff, reboot, stty, terminal - after the language's special builtins and functions, before its other builtins and programs, redirected as a builtin is. `time COMMAND` is `Own::Around`: the language runs the command - `time source /src/build`, `time f` - and the shell reads its clocks before and after. First in a pipeline, `time` times what follows it, as before.
+- **echo, cd, pwd, exit, source** became the language's builtins. `cd` asks the shell (`chdir`: the same `path::resolve` and the same one question, "is that a directory?"); `cd` alone goes to the root, as before ($HOME is not set). `exit` ends an extra terminal's shell and is refused in the first one, as before (`take_exit`). `source FILE` keeps its keyboard behaviour exactly: each line shown after `+`, logged as `[shell] NAME line N: ...`, and it stops at the first line that fails ("source: broken: stopped at line 3"). `. FILE` is new: the file as one script, in this shell.
+- **Wildcards** (`glob`): `sh::glob`, new in sh.rs, walks the directories the file service lists (`Files::list`). A name starting with `.` is matched only by a part that starts with one (POSIX 2.13.3).
+- **`read`** (`read_line`): from the command's input file (read whole the first time, SCRIPT_MAX at most, then a line at a time), from what the command before it printed, or a line typed at the keyboard. Ctrl+C or Ctrl+D gives none.
+- **`$?`**: the shell keeps a status now (`Shell::status`). A program's exit code; 127 for a command that is not there, 126 for one that cannot be run; 128 + N for a program ended by signal N (137 for one the kernel killed or `kill` stopped); for a pipeline, the last command's that failed, as bash's `pipefail` - `cat nofile | wc` fails, and `source` stops there, as it always has.
+- **Ctrl+C stops a loop of builtins.** `while :; do :; done` starts no program for Ctrl+C to stop, and the shell is not waiting for keys while it runs. sh.rs asks its system `interrupted()` at each turn of a loop and each call of a function; the keyboard polls its keys (`taaj::poll`), keeps what else was typed for later, as `attend` does, and answers yes for a Ctrl+C. The line ends with "stopped (Ctrl+C)", status 130.
+- **The environment.** The programs started at the keyboard get no environment (`abi::init::Run` has none yet), so a command with variables for one (`export X=1`, `X=1 prog`) is refused, by name: "X: the programs started here are given no environment yet (unset X, or sh -c '...')". Run without them, the program would quietly do something else than asked.
+
+`input::line`, the keyboard's own parser, had no other user: it is gone (`input/src/line.rs`). One parser is left.
+
+### sh.rs (host-tested by `make libc-test`, 47 tests)
+
+- The `System` trait's keyboard methods (`backgrounds`, `background`, `read_file`, `owns`, `own`, `own_after`, `sourcing`, and now `interrupted`), each with a default that keeps libc's script shell as it was; `&` parsed, and refused before anything runs where the system has no background; `source` and `.`; interactive mode, where an error abandons the line instead of ending the shell, and a message has no "sh: " before it.
+- `CALLS_MAX` (200): functions calling functions deeper than that end the script - at the keyboard, the line - with "f: functions called 200 deep - does one call itself?". Each call is a few nested calls of the interpreter, on the stack; with no limit, `f() { f; }; f` ended the shell - the keyboard's too - by running out of it.
+- `cd a b` is refused ("cd: too many arguments"), as bash refuses it; it went to `a`.
+- `exec` whose redirection fails ends a script's shell (POSIX), but at the keyboard only abandons the line.
+- `sh::glob(pattern, list)` for a system with no glob of its own.
+
+### The tests
+
+Every line the tests typed into the shell in the night test of 2026-12-03 (631 different lines, from the logs' `[shell] line:`) was read by both parsers on the host - `input::line` and sh.rs through a recording system (a harness in the session's scratchpad, not kept) - and the commands compared. 598 were read the same. The 33 others:
+
+- 15 were `cd`, `exit` and `source` lines, which the harness counted as own commands while sh.rs runs them as builtins: the same commands, run by the language.
+- 5 typed C text into a file (`make-test.sh`, `libc-make-test.sh`): `with files append util.h int other(void);`, `... main.c /* dry */`. In sh `;` ends a command, `(` is a subshell and `/*` a wildcard - so they are quoted now (`"int other(void);"`), with a comment saying why.
+- The rest were the old parser's refusals that sh reads differently - and the boot test's expectations changed with them: `echo "unclosed`, `echo end\`, `echo x >`, `ls |` now give sh's syntax errors; `cd a b` gives "cd: too many arguments"; `ls & wc` is a valid list in sh (it would have made `wc` read the keyboard, and the test's next lines with it), so the boot test types `write bgfile bgmade & wait; cat bgfile` instead; `echo hi &` (a builtin in the background, refused before) became `ps &`, which still is; `ls | cd` (refused before) is now a copy of the shell, so it went, and C_KEYS (where there is a `/bin/sh`) checks a compound command after a `|` and a builtin in the background.
+
+New checks in `boot64-test` (and the AArch64 and UEFI boots that type the same keys): `$(...)` and a variable, a `for` loop, `$?` of a command that is not there (127), a wildcard, an `if`, and Ctrl+C stopping `while :; do :; done` (`LANGUAGE_KEYS`, `EXPECT_LANGUAGE`); with `/bin/sh`, `echo piped | while read w; ...` and `echo bgecho > bghi & wait; cat bghi` (`SH_KEYS`).
+
+## How I checked it
+
+- `make libc-test`: sh.rs's 47 tests (new: `functions_called_too_deep_stop`, `ctrl_c_stops_a_loop_of_builtins`, `glob_walks_directories`, and `cd` and `exec` cases), and the rest of libc's.
+- `input`'s tests (75) without `line.rs`.
+- `make user64`, `make user-aarch64`, `make unsafe-check`: the shell built for both CPUs, with no warnings.
+- RESULTS
+
+## Bugs
+
+1. **A function that calls itself ended the shell.** sh.rs had no bound on function calls; each call is a few nested calls of the interpreter (`run_list`, `run_and_or`, `run_command`, `call`, ...) on the stack. In libc's `sh` program that ended the program; at the keyboard it would have ended the user's shell. Found reading sh.rs for what could stop the keyboard's shell, before it ran there. Fixed: CALLS_MAX (200), a message, and the script - or the line - ends. Proof: `functions_called_too_deep_stop` - 200 deep in the host test thread's 2 MiB stack, unoptimised; the keyboard's shell has 8 MiB.
+2. **A loop of builtins could not be stopped, and a loop went on after its line was abandoned.** `loop_ends` checked `exited`, not `aborted`: a loop whose body abandoned the line at the keyboard (an expansion's error) turned again. And with no program running, nothing listened for Ctrl+C. Fixed: `loop_ends` checks `aborted` and asks `interrupted()`; `call` asks it too. Proof: `ctrl_c_stops_a_loop_of_builtins`, and the boot test's Ctrl+C on `while :; do :; done`.
+3. **A stopped loop said it had worked.** The first version of the test above found it: after Ctrl+C the loop ended with status 0 - the loop's last status overwrote the 130 that said it was stopped. Fixed: a stopped loop keeps the status that says so.
+4. **`exec < none` would have closed an extra terminal.** sh.rs set `exited` when `exec`'s redirection failed - right for a script (POSIX), but at the keyboard `take_exit` then ended an extra terminal's shell over a mistyped file name. Fixed: `end_with(1)`, which at the keyboard abandons the line. Proof: the case added to `exec_changes_this_shells_descriptors_or_ends_it`.
+5. **`cd a b` went to `a`.** Quietly - a name with a space not quoted, usually. Fixed: refused, as bash does. Proof: `cd_pwd_and_home`, and the boot test's `cd a b`.
+6. **The make tests typed C into the shell unquoted.** `int other(void);` and `/* dry */` are sh syntax: the first a syntax error, the second two wildcards (`/*` is every name in the root). Found by the host comparison of the typed lines, before any boot. Fixed: quoted in `make-test.sh` and `libc-make-test.sh`.
+
+## What is still missing
+
+- The environment for programs started at the keyboard: `abi::init::Run` has none. Refused by name until then (K?-keyboard-environment).
+- `2> FILE`, `N>&M` and here-documents at the keyboard: they need the shell's own commands and programs to have a standard error of the shell's choosing (today a program's standard error is always the screen).
+- A line that is not finished (`if true` and Enter) is a syntax error, not a second prompt (PS2). J83's line editing is where continuation lines belong.
+- A copy of the shell after a `|` needs `/bin/sh` on the disk (it is on every disk with C programs); and its script travels as an argument, so at most 512 bytes of functions and script ("run: sh: the arguments are too long").
+
+## Testing note
+
+TESTING
