@@ -179,11 +179,12 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
             writeln!(out, "{pad}  dir block {block}: {} entries, next {}{meta}", dir.count, dir.next)
         }
         Event::Directory { depth, entry } => writeln!(out, "{}    {}/", "  ".repeat(depth), entry.name_lossy()),
+        Event::Linked { depth, entry } => writeln!(out, "{}    {:<20} file {} of the inode table", "  ".repeat(depth), entry.name_lossy(), entry.inode),
         Event::File { depth, entry, inode, holes } => {
             let pad = "  ".repeat(depth);
             writeln!(
                 out,
-                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}",
+                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}{}",
                 entry.name_lossy(),
                 entry.inode,
                 entry.size,
@@ -197,6 +198,7 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
                 },
                 if inode.is_v8() { meta_text(&inode.meta) } else { String::new() },
                 if holes > 0 { format!("  holes {holes}") } else { String::new() },
+                if inode.is_v8() && inode.links > 1 { format!("  links {}", inode.links) } else { String::new() },
                 if inode.is_v8() && inode.kind == TYPE_SYMLINK {
                     format!("  -> {}", String::from_utf8_lossy(&inode.target))
                 } else {

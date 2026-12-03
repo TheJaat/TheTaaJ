@@ -34,7 +34,7 @@ use crate::format::{
     valid_buckets, Block, DirBlock, DirEntry, Inode, Meta, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
-    TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP,
+    TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -70,6 +70,9 @@ pub enum Kind {
     Map,
     /// The live tree cannot be read from its root.
     Root,
+    /// A file in the inode table (J109) whose inode says another number
+    /// of names than it has: `names`. Repair writes the count.
+    Links { number: u32, names: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +97,8 @@ pub enum Event<'a> {
     /// A file or a symbolic link, its inode as read, and how many of its
     /// blocks are holes.
     File { depth: usize, entry: &'a DirEntry, inode: &'a Inode, holes: u64 },
+    /// One of the names of a file in the inode table (J109): its number.
+    Linked { depth: usize, entry: &'a DirEntry },
     /// Something wrong, at the place in the walk it was met.
     Problem { depth: usize, problem: &'a Problem },
 }
@@ -117,6 +122,12 @@ pub struct Walker<'d, D: BlockDevice> {
     /// Blocks whose owner is wanted (`owners`), and who it is.
     wanted: BTreeSet<u32>,
     owners: BTreeMap<u32, String>,
+    /// Hard links (J109): each number named, how many times and the
+    /// first name's path; each file in the inode table, its link count
+    /// and path; the number of the table's file being walked.
+    named: BTreeMap<u32, (u32, String)>,
+    table: BTreeMap<u32, (u16, String)>,
+    in_table: Option<u32>,
 }
 
 /// A path under `directory`.
@@ -139,6 +150,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             newest: 0,
             wanted: BTreeSet::new(),
             owners: BTreeMap::new(),
+            named: BTreeMap::new(),
+            table: BTreeMap::new(),
+            in_table: None,
         }
     }
 
@@ -198,6 +212,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     pub fn walk(&mut self, root: Ptr, visit: &mut dyn FnMut(Event)) -> bool {
         let before = self.problems.len();
         if self.directory(root, "", 0, visit) {
+            self.check_links(visit);
             return true;
         }
         // The root's own damage is the root's: no entry to remove.
@@ -305,15 +320,59 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     fn entry(&mut self, entry: &DirEntry, directory: &str, depth: usize, visit: &mut dyn FnMut(Event)) {
         let path = join(directory, &entry.name_lossy());
         let at = depth + 1;
+        let links = self.sb.version >= VERSION_LINKS;
+        // A file of the inode table (J109): named by its number.
+        if links && directory == TABLE_NAME {
+            let number = u32::from_str_radix(&entry.name_lossy(), 16).ok().filter(|&n| n != 0);
+            let Some(number) = number.filter(|_| entry.kind == TYPE_FILE || entry.kind == TYPE_SYMLINK) else {
+                self.problem(at, &path, Some(entry.inode), "the inode table holds what is not a numbered file".into(), Kind::Damaged, visit);
+                return;
+            };
+            self.in_table = Some(number);
+            self.file(entry, &path, at, visit);
+            self.in_table = None;
+            return;
+        }
         match entry.kind {
             TYPE_DIR => {
-                self.directories += 1;
+                // (The inode table is no directory of the user's.)
+                if !(links && path == TABLE_NAME) {
+                    self.directories += 1;
+                }
                 visit(Event::Directory { depth, entry });
                 self.directory((entry.inode, entry.check), &path, depth + 1, visit);
             }
             TYPE_FILE => self.file(entry, &path, at, visit),
             TYPE_SYMLINK if self.eight() => self.file(entry, &path, at, visit),
+            TYPE_LINKED if links => {
+                visit(Event::Linked { depth, entry });
+                let named = self.named.entry(entry.inode).or_insert((0, path));
+                named.0 = named.0.saturating_add(1);
+            }
             kind => self.problem(at, &path, Some(entry.inode), format!("an entry of a kind this volume does not hold ({kind})"), Kind::Damaged, visit),
+        }
+    }
+
+    /// Hard links (J109), once the whole tree is walked: every number a
+    /// name has is a file in the inode table, every file there has a
+    /// name, and its inode says how many.
+    fn check_links(&mut self, visit: &mut dyn FnMut(Event)) {
+        let named = core::mem::take(&mut self.named);
+        let table = core::mem::take(&mut self.table);
+        for (number, (_, path)) in &named {
+            if !table.contains_key(number) {
+                self.problem(0, path, None, format!("a name for file {number}, which the inode table has not"), Kind::Damaged, visit);
+            }
+        }
+        for (number, (links, path)) in &table {
+            match named.get(number) {
+                None => self.problem(0, path, None, format!("file {number} of the inode table has no name"), Kind::Damaged, visit),
+                Some(&(names, _)) if u32::from(*links) != names => {
+                    let names = u16::try_from(names).unwrap_or(u16::MAX);
+                    self.problem(0, path, None, format!("file {number} has {names} names, and its inode says {links}"), Kind::Links { number: *number, names }, visit);
+                }
+                Some(_) => {}
+            }
         }
     }
 
@@ -342,6 +401,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.files += 1;
         }
         self.newest = self.newest.max(inode.time);
+        if let Some(number) = self.in_table {
+            self.table.insert(number, (inode.links, path.to_string()));
+        }
         let layout = self.layout(&inode, path);
         visit(Event::File { depth: depth - 1, entry, inode: &inode, holes: layout.as_ref().map_or(0, |h| *h) });
         if let Err((block, why)) = layout {
@@ -733,7 +795,7 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
                     fixes.entry((depth_of(&directory), directory)).or_default().1.push((name, size));
                     done.push(format!("{}: the directory now says the inode's size, {size}", problem.path));
                 }
-                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root => {}
+                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root | Kind::Links { .. } => {}
             }
         }
         // A directory that goes with its parent needs no repair of its own.
@@ -750,6 +812,19 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
             if let Err(error) = volume.repair_directory(&names, remove, sizes) {
                 failed = Some(format!("{}: {error}", display(path)));
                 break;
+            }
+        }
+        // A link count that is not the number of names (J109) - unless
+        // the file went with a damaged name, which the next round sees.
+        for problem in &report.problems {
+            if let (Kind::Links { number, names }, None) = (problem.kind, &failed) {
+                if removed.iter().any(|gone| problem.path == *gone) {
+                    continue;
+                }
+                match volume.repair_links(number, names) {
+                    Ok(()) => done.push(format!("{}: its inode says {names} names now, as it has", problem.path)),
+                    Err(error) => failed = Some(format!("{}: {error}", problem.path)),
+                }
             }
         }
         if failed.is_none() {

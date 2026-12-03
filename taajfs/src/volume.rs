@@ -52,7 +52,8 @@ use crate::format::{
     HASH_BUCKETS_MAX, HASH_BUCKETS_MIN, HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
     block_check, dir_meta, get_pointer, put_dir_meta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_MAGIC8, INDEX8_POINTERS, INODE8_POINTERS, MAGIC_DIR8, MAP8_HEADER, MAP_MAGIC8, MODE_DIR, MODE_FILE,
-    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MODE_SYMLINK, SYMLINK_MAX,
+    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
+    VERSION_LINKS,
 };
 
 /// A pointer to a block as the volume passes it around: the block's
@@ -257,7 +258,9 @@ pub const MAX_DEPTH: usize = 16;
 /// The result borrows from `path`: no copies, only views into it.
 fn components(path: &str) -> Result<Vec<&str>> {
     let names: Vec<&str> = path.split('/').filter(|name| !name.is_empty()).collect();
-    let bad = |name: &&str| name.len() > LONG_NAME_MAX || name.contains('\0') || *name == "." || *name == "..";
+    // (Nor the DEL byte: the inode table's name begins with it, J109,
+    // and no path may reach the table.)
+    let bad = |name: &&str| name.len() > LONG_NAME_MAX || name.contains('\0') || name.contains('\x7f') || *name == "." || *name == "..";
     if names.len() > MAX_DEPTH + 1 || names.iter().any(bad) {
         return Err(Error::Name);
     }
@@ -1089,6 +1092,11 @@ impl<D: BlockDevice> Volume<D> {
                         to_visit.push(((entry.inode, entry.check), depth + 1));
                         continue;
                     }
+                    // A name of a file in the inode table (J109): its
+                    // blocks are the table's entry's, marked there.
+                    if entry.kind == TYPE_LINKED {
+                        continue;
+                    }
                     self.mark_used(entry.inode)?;
                     let inode = self.read_inode((entry.inode, entry.check))?;
                     self.newest = self.newest.max(inode.time);
@@ -1256,6 +1264,11 @@ impl<D: BlockDevice> Volume<D> {
                     out.push(number);
                     to_visit.extend(dir.entries.into_iter().filter(|e| e.inode != 0).map(|e| (e, depth + 1)));
                 }
+                continue;
+            }
+            // A name of a file in the inode table (J109) reaches no block
+            // of its own: the table's entry reaches them.
+            if entry.kind == TYPE_LINKED {
                 continue;
             }
             out.push(entry.inode);
@@ -1950,18 +1963,22 @@ impl<D: BlockDevice> Volume<D> {
     /// A version-8 inode: each data block named with its check, through
     /// as many levels of index blocks as it needs (`depth8`), written
     /// from the bottom up so each knows the checks of the level below.
-    /// It keeps the owner, group and mode of the inode it replaces, if
-    /// that was one of version 8; and it changed now.
+    /// It keeps the owner, group and mode of the inode it replaces, and
+    /// how many names it has (J109), if that was one of version 8; and
+    /// it changed now.
     fn write_inode8(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, old: Option<&Inode>) -> Result<Ptr> {
         let time = self.time_now();
         let stamp = self.next_stamp();
-        let mut meta = old.filter(|inode| inode.is_v8()).map_or(Meta::new(MODE_FILE), |inode| inode.meta);
+        let old = old.filter(|inode| inode.is_v8());
+        let mut meta = old.map_or(Meta::new(MODE_FILE), |inode| inode.meta);
         meta.changed = time;
-        self.write_inode8_as(size, kind, blocks, meta, stamp, time)
+        let links = old.map_or(1, |inode| inode.links);
+        self.write_inode8_as(size, kind, blocks, meta, stamp, time, links)
     }
 
-    /// The same, with the metadata, stamp and time given.
-    fn write_inode8_as(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64) -> Result<Ptr> {
+    /// The same, with the metadata, stamp, time and link count given.
+    #[allow(clippy::too_many_arguments)]
+    fn write_inode8_as(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64, links: u16) -> Result<Ptr> {
         let count = blocks.len();
         let mut level = Vec::with_capacity(count);
         for (number, known) in blocks {
@@ -1980,7 +1997,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             level = up;
         }
-        let inode = Inode::new8(size, kind, count as u64, depth, level, meta, stamp, time);
+        let inode = Inode { links, ..Inode::new8(size, kind, count as u64, depth, level, meta, stamp, time) };
         self.write_new(&inode.to_block())
     }
 
@@ -2040,9 +2057,147 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The entry called `leaf` in the directory `dirs` leads to, if
     /// there is one.
+    ///
+    /// A name of a file in the inode table (J109) comes back as that
+    /// file: the table's inode, size and kind, under the name asked for
+    /// (`find_name` gives the name itself).
     fn find(&mut self, dirs: &[&str], leaf: &str) -> Result<Option<DirEntry>> {
+        let root = self.root();
+        match self.find_name(dirs, leaf)? {
+            Some(entry) => self.resolve(root, entry).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The entry called `leaf` in the directory `dirs` leads to, as it
+    /// is: a name of a file in the inode table is TYPE_LINKED, its
+    /// number.
+    fn find_name(&mut self, dirs: &[&str], leaf: &str) -> Result<Option<DirEntry>> {
         let firsts = self.descend(dirs)?;
         self.find_in(firsts[dirs.len()], leaf)
+    }
+
+    // ---- hard links (J109) ---------------------------------------------
+
+    /// The inode table's entry for the file numbered `number`, in the
+    /// tree at `root`. A name for a number the table has not is damage.
+    fn table_entry(&mut self, root: Ptr, number: u32) -> Result<DirEntry> {
+        let missing = || Error::Corrupt(format!("a name for file {number}, which the inode table has not"));
+        let table = self.find_in(root, TABLE_NAME)?.filter(|t| t.kind == TYPE_DIR).ok_or_else(missing)?;
+        let entry = self.find_in((table.inode, table.check), &table_name(number))?.ok_or_else(missing)?;
+        if entry.kind != TYPE_FILE && entry.kind != TYPE_SYMLINK {
+            return Err(Error::Corrupt(format!("the inode table's file {number} is neither a file nor a symbolic link")));
+        }
+        Ok(entry)
+    }
+
+    /// `entry` as the file it names: itself, or - a name of a file in
+    /// the inode table - that file's entry under this name.
+    fn resolve(&mut self, root: Ptr, entry: DirEntry) -> Result<DirEntry> {
+        if entry.kind != TYPE_LINKED {
+            return Ok(entry);
+        }
+        let file = self.table_entry(root, entry.inode)?;
+        Ok(DirEntry { name: entry.name, ..file })
+    }
+
+    /// A number no file in the tree at `root`'s inode table has: one
+    /// past the highest (from 1: 0 marks an unused slot).
+    fn next_number(&mut self, root: Ptr) -> Result<u32> {
+        let Some(table) = self.find_in(root, TABLE_NAME)?.filter(|t| t.kind == TYPE_DIR) else { return Ok(1) };
+        let mut highest = 0u32;
+        for entry in self.entries((table.inode, table.check))? {
+            let number = entry.name_lossy();
+            let number = u32::from_str_radix(&number, 16).map_err(|_| Error::Corrupt(format!("the inode table holds {number:?}, not a number")))?;
+            highest = highest.max(number);
+        }
+        highest.checked_add(1).ok_or(Error::Full)
+    }
+
+    /// The tree at `root` with an inode table: as it is if it has one,
+    /// else with an empty one added.
+    fn with_table(&mut self, root: Ptr) -> Result<Ptr> {
+        if self.find_in(root, TABLE_NAME)?.is_some() {
+            return Ok(root);
+        }
+        let time = self.time_seen();
+        let meta = Meta { changed: time, ..Meta::new(MODE_DIR) };
+        let first = self.write_new(&DirBlock::new8(Vec::new(), 0, 0, Some((meta, time))).to_block())?;
+        self.rewrite_path_from(root, &[], TABLE_NAME, Some(DirEntry::new(TABLE_NAME, first.0, 0, TYPE_DIR).checked(first.1)))
+    }
+
+    /// A new copy of the inode at `pointer`, of version 8's layout, with
+    /// `links` names.
+    fn inode_with_links(&mut self, pointer: Ptr, links: u16) -> Result<Ptr> {
+        let mut inode = self.read_inode(pointer)?;
+        if !inode.is_v8() {
+            let upgraded = self.inode_with_meta(pointer, |_, _| {})?;
+            inode = self.read_inode(upgraded)?;
+        }
+        self.write_new(&Inode { links, ..inode }.to_block())
+    }
+
+    /// In the tree at `root`, one name fewer for the file numbered
+    /// `number`: its link count one less - or, its last name gone, its
+    /// entry out of the table, and with it (once committed) its blocks.
+    fn unlink_number(&mut self, root: Ptr, number: u32) -> Result<Ptr> {
+        let file = self.table_entry(root, number)?;
+        let name = table_name(number);
+        let inode = self.read_inode((file.inode, file.check))?;
+        if inode.links <= 1 {
+            return self.rewrite_path_from(root, &[TABLE_NAME], &name, None);
+        }
+        let fewer = self.inode_with_links((file.inode, file.check), inode.links - 1)?;
+        self.rewrite_path_from(root, &[TABLE_NAME], &name, Some(DirEntry { inode: fewer.0, check: fewer.1, ..file }))
+    }
+
+    /// Gives the file `from` names a second name, `to` (`link`, J109):
+    /// both are the same file from then on - a write through one is
+    /// read through the other, and it is gone only when every name is.
+    /// A file or a symbolic link; not a directory (IsDirectory), and not
+    /// to a name that is there (Exists). One commit; the volume is raised
+    /// to version 9 first.
+    ///
+    /// A file with one name keeps its inode where its directory says. At
+    /// its second, the inode moves into the inode table under a new
+    /// number, its link count 2, and both names become that number.
+    pub fn link(&mut self, from: &str, to: &str) -> Result<()> {
+        let (from_dirs, from_name) = split_leaf(from)?;
+        let (to_dirs, to_name) = split_leaf(to)?;
+        let entry = self.find_name(&from_dirs, from_name)?.ok_or(Error::NotFound)?;
+        if entry.kind == TYPE_DIR {
+            return Err(Error::IsDirectory);
+        }
+        if self.find_name(&to_dirs, to_name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        self.allow_name(to_name)?;
+        self.allow_checksums()?;
+        self.raise_version(VERSION_LINKS)?;
+        self.change(|v| {
+            let root = v.root();
+            let (number, root) = if entry.kind == TYPE_LINKED {
+                let file = v.table_entry(root, entry.inode)?;
+                let links = v.read_inode((file.inode, file.check))?.links;
+                let more = links.checked_add(1).ok_or(Error::TooBig)?;
+                let new = v.inode_with_links((file.inode, file.check), more)?;
+                let name = table_name(entry.inode);
+                let root = v.rewrite_path_from(root, &[TABLE_NAME], &name, Some(DirEntry { inode: new.0, check: new.1, ..file }))?;
+                (entry.inode, root)
+            } else {
+                let number = v.next_number(root)?;
+                let new = v.inode_with_links((entry.inode, entry.check), 2)?;
+                let root = v.with_table(root)?;
+                let name = table_name(number);
+                let file = DirEntry::new(&name, new.0, entry.size, entry.kind).checked(new.1);
+                let root = v.rewrite_path_from(root, &[TABLE_NAME], &name, Some(file))?;
+                let first = DirEntry::new(from_name, number, 0, TYPE_LINKED);
+                (number, v.rewrite_path_from(root, &from_dirs, from_name, Some(first))?)
+            };
+            let second = DirEntry::new(to_name, number, 0, TYPE_LINKED);
+            let root = v.rewrite_path_from(root, &to_dirs, to_name, Some(second))?;
+            v.commit(root)
+        })
     }
 
     /// Changes one entry of the directory `dirs` leads to - and, because
@@ -2062,8 +2217,25 @@ impl<D: BlockDevice> Volume<D> {
     /// The same, starting from the tree whose root directory starts at
     /// `root`. Nothing of that tree is written over either, committed
     /// or not: the result is one more new root.
+    ///
+    /// A file replaced under a name of a file in the inode table (J109)
+    /// - a write, a truncation, new metadata: an entry of the same name
+    /// that is not itself a linked one - is replaced in the table, so
+    /// every name sees it.
     fn rewrite_path_from(&mut self, root: Ptr, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
         let firsts = self.descend_from(root, dirs)?;
+        if let Some(new) = replacement.filter(|e| e.kind != TYPE_LINKED && e.is_named(leaf)) {
+            if let Some(linked) = self.find_in(firsts[dirs.len()], leaf)?.filter(|e| e.kind == TYPE_LINKED) {
+                let name = table_name(linked.inode);
+                // (Only a file or a symbolic link: nothing else is
+                // ever given a second name.)
+                if new.kind == TYPE_DIR {
+                    return Err(Error::Corrupt(format!("a directory written over a name of file {}", linked.inode)));
+                }
+                let in_table = DirEntry::new(&name, new.inode, new.size, new.kind).checked(new.check);
+                return self.rewrite_path_from(root, &[TABLE_NAME], &name, Some(in_table));
+            }
+        }
         let mut new = self.rewrite_directory(firsts[dirs.len()], leaf, replacement)?;
         for depth in (0..dirs.len()).rev() {
             let entry = DirEntry::new(dirs[depth], new.0, 0, TYPE_DIR).checked(new.1);
@@ -2281,10 +2453,22 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// What is in the directory `path` names ("" is the root).
+    ///
+    /// The root's inode table (J109) is not listed; a name of a file in
+    /// it is listed as that file.
     pub fn list_in(&mut self, path: &str) -> Result<Vec<FileInfo>> {
         let dirs = components(path)?;
         let firsts = self.descend(&dirs)?;
-        Ok(self.entries(firsts[dirs.len()])?.iter().map(|e| FileInfo::from(e).in_directory(&dirs)).collect())
+        let root = self.root();
+        let mut listed = Vec::new();
+        for entry in self.entries(firsts[dirs.len()])? {
+            if dirs.is_empty() && entry.is_named(TABLE_NAME) {
+                continue;
+            }
+            let entry = self.resolve(root, entry)?;
+            listed.push(FileInfo::from(&entry).in_directory(&dirs));
+        }
+        Ok(listed)
     }
 
     /// The file or directory `path` names. The root itself is a
@@ -2430,7 +2614,8 @@ impl<D: BlockDevice> Volume<D> {
             return self.write_new(&Inode { meta, time: modified, ..inode }.to_block());
         }
         let blocks = self.file_blocks(&inode)?;
-        self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, modified)
+        // (An inode of an older layout has one name.)
+        self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, modified, 1)
     }
 
     /// When the file last changed: the generation of the commit that
@@ -2895,12 +3080,16 @@ impl<D: BlockDevice> Volume<D> {
     /// mistyped name should not cost more than one thing.
     pub fn delete(&mut self, path: &str) -> Result<()> {
         let (dirs, name) = split_leaf(path)?;
-        let entry = self.find(&dirs, name)?.ok_or(Error::NotFound)?;
+        let entry = self.find_name(&dirs, name)?.ok_or(Error::NotFound)?;
         if entry.kind == TYPE_DIR && !self.entries((entry.inode, entry.check))?.is_empty() {
             return Err(Error::NotEmpty);
         }
         self.change(|v| {
-            let root = v.rewrite_path(&dirs, name, None)?;
+            let mut root = v.rewrite_path(&dirs, name, None)?;
+            // One of a file's names (J109): the file goes with its last.
+            if entry.kind == TYPE_LINKED {
+                root = v.unlink_number(root, entry.inode)?;
+            }
             v.commit(root)
         })
     }
@@ -2948,7 +3137,9 @@ impl<D: BlockDevice> Volume<D> {
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         let (from_dirs, from_name) = split_leaf(from)?;
         let (to_dirs, to_name) = split_leaf(to)?;
-        let entry = self.find(&from_dirs, from_name)?.ok_or(Error::NotFound)?;
+        // The names as they are: a name of a file in the inode table
+        // (J109) moves as its number.
+        let entry = self.find_name(&from_dirs, from_name)?.ok_or(Error::NotFound)?;
         let same_directory = from_dirs == to_dirs;
         if same_directory && from_name == to_name {
             return Ok(()); // it is there already
@@ -2968,9 +3159,9 @@ impl<D: BlockDevice> Volume<D> {
         // a file by a file, an empty directory by a directory - in the
         // same commit, so that the name never stops being there. Other
         // pairs are refused, as Unix refuses them.
-        let target = self.find(&to_dirs, to_name)?;
+        let target = self.find_name(&to_dirs, to_name)?;
         if let Some(target) = &target {
-            if target.inode == entry.inode {
+            if target.inode == entry.inode && target.kind == entry.kind {
                 return Ok(()); // two names for one thing: nothing to do
             }
             match (entry.kind == TYPE_DIR, target.kind == TYPE_DIR) {
@@ -2996,8 +3187,19 @@ impl<D: BlockDevice> Volume<D> {
                     None => v.rewrite_path(&from_dirs, from_name, Some(moved))?,
                 }
             } else {
-                let without = v.rewrite_path(&from_dirs, from_name, None)?;
+                // (What it replaces is taken out first here too: put
+                // over a name of a file in the inode table, J109, it
+                // would be written into the table, as a write is.)
+                let mut without = v.rewrite_path(&from_dirs, from_name, None)?;
+                if target.is_some() {
+                    without = v.rewrite_path_from(without, &to_dirs, to_name, None)?;
+                }
                 v.rewrite_path_from(without, &to_dirs, to_name, Some(moved))?
+            };
+            // What it replaced was one of a file's names (J109): one fewer.
+            let root = match target {
+                Some(replaced) if replaced.kind == TYPE_LINKED => v.unlink_number(root, replaced.inode)?,
+                _ => root,
             };
             v.commit(root)
         })
@@ -3084,6 +3286,26 @@ impl<D: BlockDevice> Volume<D> {
         self.commit(root)
     }
 
+    /// (For a test: the link count of file `number` written as `links`,
+    /// committed, whatever the names say.)
+    #[cfg(test)]
+    fn repair_links_for_test(&mut self, root: Ptr, number: u32, links: u16) {
+        let file = self.table_entry(root, number).unwrap();
+        let new = self.inode_with_links((file.inode, file.check), links).unwrap();
+        let root = self.rewrite_path_from(root, &[TABLE_NAME], &table_name(number), Some(DirEntry { inode: new.0, check: new.1, ..file })).unwrap();
+        self.commit(root).unwrap();
+    }
+
+    /// Sets the link count of the inode table's file `number` (J109) to
+    /// `links`, the number of names the check found it has.
+    pub(crate) fn repair_links(&mut self, number: u32, links: u16) -> Result<()> {
+        let root = self.root();
+        let file = self.table_entry(root, number)?;
+        let new = self.inode_with_links((file.inode, file.check), links)?;
+        let root = self.rewrite_path_from(root, &[TABLE_NAME], &table_name(number), Some(DirEntry { inode: new.0, check: new.1, ..file }))?;
+        self.commit(root)
+    }
+
     /// Commits what the repair held - or, if nothing, the tree as it is:
     /// either way with a free map walked from the tree (the leaked blocks
     /// free again). Returns how many blocks the map marks in use.
@@ -3130,8 +3352,12 @@ impl<D: BlockDevice> Volume<D> {
                         block.1 = block_check(&self.read(block.0)?);
                     }
                     let meta = if inode.is_v8() { inode.meta } else { Meta { changed: inode.time, ..Meta::new(MODE_FILE) } };
-                    self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time)?
+                    let links = if inode.is_v8() { inode.links } else { 1 };
+                    self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time, links)?
                 }
+                // A name of a file in the inode table (J109): a number,
+                // no block; the table's entry is upgraded as a file.
+                TYPE_LINKED => continue,
                 // A symbolic link is of version 8 already; its check is
                 // known, or summed when its entry is written.
                 _ => (entry.inode, entry.check),
@@ -6099,5 +6325,209 @@ mod tests {
         // are freed: their directory names them.)
         let lost = 5 + 3 + 3 + (1 + INODE8_POINTERS + 5);
         assert_eq!(healthy.free_blocks() - v.free_blocks(), lost as u32);
+    }
+
+    // ---- hard links (version 9, J109) ----------------------------------
+
+    /// The volume checked whole: no problem at all.
+    fn clean(volume: Volume<MemDevice>) -> Volume<MemDevice> {
+        let mut device = volume.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        Volume::mount(device).unwrap()
+    }
+
+    fn links_of(volume: &mut Volume<MemDevice>, path: &str) -> u16 {
+        volume.metadata(path).unwrap().links
+    }
+
+    #[test]
+    fn a_second_name_is_the_same_file() {
+        let mut v = fresh();
+        v.make_directory("docs").unwrap();
+        v.put("docs/report", &pattern(10_000, 1)).unwrap();
+        let free = v.free_blocks();
+        v.link("docs/report", "copy").unwrap();
+        assert_eq!(v.superblock().version, VERSION_LINKS);
+        assert_eq!(v.free_blocks(), free - 2, "the table's directory block, and the inode written again - no data copied");
+        assert_eq!(contents(&mut v, "copy"), pattern(10_000, 1));
+        assert_eq!((links_of(&mut v, "copy"), links_of(&mut v, "docs/report")), (2, 2));
+        // A write through one name is read through the other - and the
+        // size each directory lists is the file's.
+        v.write_at("copy", 10_000, b"more").unwrap();
+        let mut both = pattern(10_000, 1);
+        both.extend_from_slice(b"more");
+        assert_eq!(contents(&mut v, "docs/report"), both);
+        assert_eq!(v.lookup("docs/report").unwrap().size, 10_004);
+        let mut listed: Vec<(String, u64)> = v.list().unwrap().into_iter().map(|f| (f.name, f.size)).collect();
+        listed.sort();
+        assert_eq!(listed, [("copy".to_string(), 10_004), ("docs".to_string(), 0)], "the inode table is not listed");
+        v.truncate("docs/report", 3).unwrap();
+        assert_eq!(contents(&mut v, "copy"), pattern(3, 1));
+        v.set_mode("copy", 0o600).unwrap();
+        assert_eq!(v.metadata("docs/report").unwrap().mode, 0o600);
+        // As it is on the disk, and as the check finds it.
+        let mut v = clean(remount(v));
+        assert_eq!(contents(&mut v, "docs/report"), pattern(3, 1));
+        assert_eq!(links_of(&mut v, "copy"), 2);
+    }
+
+    #[test]
+    fn a_file_goes_with_its_last_name() {
+        let mut v = fresh();
+        // (Measured at version 9: its free map takes blocks of its own.)
+        v.raise_version(VERSION_LINKS).unwrap();
+        let empty = v.free_blocks();
+        v.put("a", &pattern(50_000, 2)).unwrap();
+        v.link("a", "b").unwrap();
+        v.link("b", "c").unwrap();
+        assert_eq!(links_of(&mut v, "a"), 3);
+        v.delete("a").unwrap();
+        assert_eq!((links_of(&mut v, "b"), links_of(&mut v, "c")), (2, 2));
+        assert_eq!(contents(&mut v, "c"), pattern(50_000, 2));
+        v.delete("c").unwrap();
+        assert_eq!(links_of(&mut v, "b"), 1);
+        assert_eq!(contents(&mut v, "b"), pattern(50_000, 2));
+        let mut v = clean(remount(v));
+        v.delete("b").unwrap();
+        assert!(matches!(v.lookup("b"), Err(Error::NotFound)));
+        // Every block given back but the table's own, empty now.
+        assert_eq!(v.free_blocks(), empty - 1);
+        clean(remount(v));
+    }
+
+    #[test]
+    fn what_cannot_have_a_second_name() {
+        let mut v = fresh();
+        v.make_directory("dir").unwrap();
+        v.put("file", b"x").unwrap();
+        assert!(matches!(v.link("dir", "other"), Err(Error::IsDirectory)));
+        assert!(matches!(v.link("file", "dir"), Err(Error::Exists)));
+        assert!(matches!(v.link("nothing", "other"), Err(Error::NotFound)));
+        assert!(matches!(v.link("file", "nowhere/other"), Err(Error::NotFound)));
+        // Nobody reaches the inode table by its name.
+        assert!(matches!(v.link("file", "\x7finodes"), Err(Error::Name)));
+        assert!(matches!(v.lookup("\x7finodes"), Err(Error::Name)));
+        assert!(v.superblock().version < VERSION_LINKS, "refused: the volume as it was");
+    }
+
+    #[test]
+    fn a_linked_name_moves_and_is_replaced() {
+        let mut v = fresh();
+        v.make_directory("there").unwrap();
+        v.put("one", &pattern(100, 3)).unwrap();
+        v.link("one", "two").unwrap();
+        // Moved: still a name of the same file.
+        v.rename("two", "there/two").unwrap();
+        v.write_at("one", 0, b"ZZ").unwrap();
+        assert_eq!(&contents(&mut v, "there/two")[..2], b"ZZ");
+        // Two names of one file: a rename of one onto the other does
+        // nothing (POSIX).
+        v.rename("one", "there/two").unwrap();
+        assert_eq!(links_of(&mut v, "one"), 2);
+        // Another file put over a name: that name of the file is gone,
+        // one fewer.
+        v.put("other", b"other").unwrap();
+        v.rename("other", "there/two").unwrap();
+        assert_eq!(contents(&mut v, "there/two"), b"other");
+        assert_eq!(links_of(&mut v, "one"), 1);
+        // And in the same directory.
+        v.link("one", "three").unwrap();
+        v.put("four", b"four").unwrap();
+        v.rename("four", "three").unwrap();
+        assert_eq!(links_of(&mut v, "one"), 1);
+        assert_eq!(contents(&mut v, "three"), b"four");
+        let mut v = clean(remount(v));
+        assert_eq!(&contents(&mut v, "one")[..2], b"ZZ");
+    }
+
+    #[test]
+    fn a_symbolic_link_may_have_two_names_and_old_inodes_are_raised() {
+        let mut v = fresh();
+        v.symlink("to", b"some/where").unwrap();
+        v.link("to", "also").unwrap();
+        assert_eq!(v.read_link("also").unwrap(), b"some/where");
+        // A file written before version 8 (an inode of an older layout):
+        // its second name raises it.
+        let mut device = MemDevice::new(TOTAL);
+        format(&mut device, TOTAL).unwrap();
+        let mut old = Volume::mount(device).unwrap();
+        old.put("old", &pattern(5000, 4)).unwrap();
+        assert!(old.superblock().version < VERSION_CHECKSUMS);
+        old.link("old", "new").unwrap();
+        assert_eq!(contents(&mut old, "new"), pattern(5000, 4));
+        assert_eq!(links_of(&mut old, "old"), 2);
+        // Every block of the tree written again in the newest layout:
+        // the names stay numbers.
+        old.upgrade().unwrap();
+        assert_eq!(contents(&mut old, "new"), pattern(5000, 4));
+        clean(remount(old));
+        clean(remount(v));
+    }
+
+    #[test]
+    fn a_wrong_link_count_is_found_and_repaired() {
+        let mut v = fresh();
+        v.put("a", b"data").unwrap();
+        v.link("a", "b").unwrap();
+        // The count written wrong, as a bug or a damaged disk could.
+        let root = v.root();
+        v.repair_links_for_test(root, 1, 5);
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(matches!(report.problems[..], [crate::check::Problem { kind: crate::check::Kind::Links { number: 1, names: 2 }, .. }]), "{:?}", report.problems);
+        let (device, done, report) = crate::check::repair(device).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        assert!(done.iter().any(|d| d.contains("says 2 names now")), "{done:?}");
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(links_of(&mut v, "a"), 2);
+        clean(v);
+    }
+
+    #[test]
+    fn a_power_cut_while_linking_or_unlinking_leaves_old_or_new_state() {
+        let mut v = fresh();
+        v.make_directory("d").unwrap();
+        v.put("d/file", &pattern(20_000, 5)).unwrap();
+        let base = v.into_device();
+        let mut cuts = 0;
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            // A second name (which raises the version first), a third,
+            // then the first name taken away.
+            let mut done = 0;
+            for step in 0..3 {
+                let result = match step {
+                    0 => v.link("d/file", "two"),
+                    1 => v.link("two", "d/three"),
+                    _ => v.delete("d/file"),
+                };
+                if result.is_err() {
+                    break;
+                }
+                done += 1;
+            }
+            let mut device = v.into_device();
+            device.writes_left = None; // power is back
+            let report = crate::check::check(&mut device).unwrap();
+            let at = format!("after {writes_allowed} writes, {done} steps done");
+            assert!(report.problems.is_empty(), "{at}: {:?}", report.problems);
+            let mut v = Volume::mount(device).expect("volume must always mount");
+            let names = [("d/file", done < 3), ("two", done >= 1), ("d/three", done >= 2)];
+            for (name, there) in names {
+                assert_eq!(v.lookup(name).is_ok(), there, "{at}: {name}");
+                if there {
+                    assert_eq!(contents(&mut v, name), pattern(20_000, 5), "{at}: {name}");
+                    let expected = [1, 2, 3, 2][done];
+                    assert_eq!(links_of(&mut v, name), expected, "{at}: {name}'s links");
+                }
+            }
+            if done == 3 {
+                break;
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 6, "only {cuts} cut points were tried");
     }
 }
