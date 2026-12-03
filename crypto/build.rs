@@ -60,7 +60,12 @@ fn main() {
             format!("--target={triple}"),
             "-ffreestanding".into(),
             "-fno-stack-protector".into(),
-            "-fno-pic".into(),
+            // Position-independent: TheTaaJ's Rust programs are static
+            // PIEs since K25 (MaK-WSL's boot-3), and this code is linked
+            // into them (swapd, net); -fno-pic code there fails to link
+            // ("relocation R_X86_64_32S cannot be used ... recompile
+            // with -fPIC"). It links into fixed-address programs too.
+            "-fPIE".into(),
             "-nostdlibinc".into(),
             "-isystem".into(),
             libc_include.display().to_string(),
