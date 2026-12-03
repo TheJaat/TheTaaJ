@@ -7237,3 +7237,11 @@ Automated: `make swap64-test`, `make aarch64-swap-test`, `make test64`.
 
 
 `threadcheck: a server at nice 19, 4 threads busy at nice 5: ...` in `build/thread64.log` and `build/aarch64/thread.log`. A plain request not answered is the expected inversion; the call's times are the loan working. SCHED_GET reads a thread's own priority, never a loan; the scheduler's `running_priority` is what it runs at.
+
+---
+
+## 309 · The night test's lessons of 2026-12-03: a part's mark after the prompt, and the menu test's slot
+
+[The entry](journal/309-test-lessons.md)
+
+`FAIL: <machine>: <why>` from a part not found, with the line in the log: since this entry, a part's mark is found after the prompt too (`taaj:/> == info ==`).

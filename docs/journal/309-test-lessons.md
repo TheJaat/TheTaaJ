@@ -1,6 +1,6 @@
 # The night test's lessons of 2026-12-03: a part's mark after the prompt, and the menu test's slot
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-03. Rule 17 (learn from every test day): two test faults that failed parts of the night test of 2026-12-02, fixed where they are. Neither was in the system under test.*
+*Journal entry #309 · MaK-WSL/sched, 2026-12-03. Rule 17 (learn from every test day): two test faults that failed parts of the night test of 2026-12-02, fixed where they are. Neither was in the system under test.*
 
 ## Why
 
