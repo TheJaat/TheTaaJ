@@ -59,7 +59,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
 | ~~`arch` K161/K162 (page size, page-table shape)~~ | ~~`memory`'s K90/K91 merged (both change `paging.rs`)~~ | `memory` - done (`arch-2`) |
-| `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
+| `crypto` K106 signed programs, `boot` K107 (~~`network` K37 TLS~~: done, `net-8`) | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | ~~`network` K156 NTP~~ | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`); K156 itself done (`net-4`) |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), ~~J76 owners~~ | `taajfs` - J76 done (`taajfs-8`) |
@@ -105,8 +105,6 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 | K203 | 3 | The network service with a pool of threads (K73's other half): the stack's connections served apart (the user, 2026-12-02); a branch of its own after `net-6b`, whose journal says what it needs |
 | K209 | 3 | Routes and interfaces from a program (after K57) |
 | K210 | 3 | A stream's bytes through shared rings, the service and a program (after K54) |
-| K59 | 3 | Sockets that survive a restart (with `services`' K146) |
-| K37 | 3 | TLS 1.3 (after `crypto`'s K176/K177) |
 
 ### `services` - TheJat-WSL/services · Era 23, and the service parts of Era 18
 
