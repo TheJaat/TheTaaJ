@@ -19,6 +19,9 @@ use alloc::vec::Vec;
 pub struct Given {
     pub output: Option<Handle>,
     pub input: Option<Handle>,
+    /// Not to pass on the right to write the kernel's log (K111), which
+    /// the program is otherwise given if this one has it.
+    pub no_log: bool,
 }
 
 /// Starts `name` with `arguments`: the file `/name`, or `/bin/name`
@@ -88,7 +91,8 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
         handles.push(input);
     }
     let request = abi::init::Run {
-        kind: abi::init::IMAGE | abi::init::REPLY,
+        // The kernel's log (K111): passed on only if this program may.
+        kind: abi::init::IMAGE | abi::init::REPLY | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 },
         flags: flags as u8,
         name,
         directory: "",

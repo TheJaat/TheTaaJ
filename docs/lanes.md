@@ -78,9 +78,6 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
-| K62 | 1 | One copy per message |
-| K111 | 2 | `DEBUG_WRITE` behind a capability |
-| K203 | 3 | The network service with a pool of threads (K73's other half; on a port since net-1) |
 | K151 | 2 | The IDL |
 | K153 | 3 | Versions |
 | K155 | 3 | Protocols documented from the IDL |
@@ -117,6 +114,7 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 |---|---|---|
 | K32 | 2 | Link state |
 | K54 | 3 | Frames through shared rings (after `ipc`'s K63) |
+| K203 | 3 | The network service with a pool of threads (K73's other half): with K35 and K54 in `net-6`, the stack's connections served apart (the user, 2026-12-02) |
 | K35 | 3 | TCP's extensions |
 | K59 | 3 | Sockets that survive a restart (with `services`' K146) |
 | K57 | 3 | A routing table |
@@ -132,8 +130,6 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 |---|---|---|
 | E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147); left: a hung init, and the shell |
 | K204 | 3 | The display's windows survive its restart (K146's hold; the display is the desktop lane's) |
-| K150 | 3 | Settings |
-| K113 | 3 | The audit log |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 

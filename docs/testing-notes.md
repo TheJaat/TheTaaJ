@@ -7124,3 +7124,34 @@ Start: `make run64`
 | `with files survive` | `the open file was read through the same handle: kept` and `the watch heard of survive/new` |
 
 Automated: `make boot64-test`, `cargo test` in `fileserver/`, `make test64`.
+
+---
+
+## 301 · The machine's settings, and an audit log
+
+[The entry](journal/301-services-6.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `setting set time.zone utc`, then `setting get time.zone` | `setting: time.zone=utc`, then `utc` |
+| `setting list` | every setting, `name=value` |
+| `service stop dev`, `service start dev`, then `audit` | numbered records: the names programs were given, and `init: stopped dev, when asked` |
+
+Automated: `make boot64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 302 · The kernel's log behind a right, and one copy per message
+
+[The entry](journal/302-ipc-4.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs logcheck` | `may write the kernel log: yes`, then the child's `no; its write refused: yes` |
+| `with programs ipcbench all` | round trips as above |
+
+Automated: `make boot64-test`, `make ipcbench64-test`, `make test64`.

@@ -456,6 +456,9 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                s e r v i c e spc s t a r t spc d e v ret s e r v i c e spc s t o p spc r e g i s t r y ret s e r v i c e spc s t o p spc n o s u c h ret \
                w i t h spc f i l e s spc p o i s o n e d ret see:the,file,service,is,there \
                w i t h spc f i l e s spc s u r v i v e ret see:heard,of \
+               s e t t i n g spc s e t spc t i m e dot z o n e spc u t c ret s e t t i n g spc g e t spc t i m e dot z o n e ret \
+               s e t t i n g spc l i s t spc t i m e ret a u d i t ret \
+               w i t h spc p r o g r a m s spc l o g c h e c k ret \
                w i t h spc p r o g r a m s spc a s k o f f ret \
                s e r v i c e spc r e s t a r t spc i n i t ret see:adopted s e r v i c e spc s t a t u s spc s h e l l ret \
                c a t spc w e l c o m e ret \
@@ -497,7 +500,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^there is a . with no command on one side of it;^cd is one of the shell.s own commands;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^echo is one of the shell.s own commands: it cannot run in the background;^a & can only end the line;^x & y\s*$$
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look dev proc disk.look;^keys display init system files files.look tmp tmp.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look dev proc disk.look;^keys display init system files files.look tmp tmp.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -513,6 +516,12 @@ EXPECT_KEEPER = ^init is starting again;\[init\] asked to start again: ending;\[
 # An open file and a watch outlive the file service (K146): it dies, is
 # started again, takes them back from its hold, and serves them.
 EXPECT_SURVIVE = ^survive: the file service died, and was started again;\[fs\] taken back from the last one: [1-9][0-9]* open files and directories, [1-9][0-9]* watches;^survive: the open file was read through the same handle: kept;^survive: the watch heard of survive/new
+# The machine's settings (K150), set, read and listed; and the audit log
+# (K113): init's stopping dev when asked, and the names setting was given.
+EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.zone=utc;^utc\s*$$;^time.zone=utc;\[audit\] ready;^[0-9]+ [0-9]+ init: stopped dev, when asked;^[0-9]+ [0-9]+ registry: shell gave setting: settings=settings.change
+# The kernel's log behind a right (K111): the shell's programs have it,
+# and a program started without it is refused.
+EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child may write the kernel log: no; its write refused: yes
 EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look dev proc;\[registry\] shell gave write: files tmp dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc;^given: it may ask for: files tmp dev proc\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
@@ -530,7 +539,7 @@ EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 byte
 # terminal the keys go straight to the shell, and the same line runs.
 HELD_KEYS    = d i s p l a y spc d e a f spc 3 ret ~ e c h o spc a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d ret ~
 EXPECT_HELD  = ^abcdefghijklmnopqrstuvwxyzabcd\s*$$
-TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD)$(EXPECT_C)
+TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD)$(EXPECT_C)
 # The disk the boot tests attach: a 4 MiB TaajFS volume made on the host
 # by tfstool, with one file in it for the OS to read. After the boot,
 # check-boot.sh reads back - with tfstool again - the file the OS wrote.
@@ -580,7 +589,7 @@ TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(E
 # and what must not run, or must not write.
 USER_BIN     = user/target/x86_64-unknown-none/release
 TFSTOOL_RS   = tools/tfstool-rs/target/release/tfstool
-DISK_PROGRAMS = ls cat write append rm mkdir mv cp wc yes primes forever given niccheck ping netinfo netbench netfilter timesync service poisoned askoff survive udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
+DISK_PROGRAMS = ls cat write append rm mkdir mv cp wc yes primes forever given niccheck ping netinfo netbench netfilter timesync service poisoned askoff survive setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.

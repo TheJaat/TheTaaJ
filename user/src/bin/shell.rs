@@ -1884,7 +1884,9 @@ impl Shell {
         // built into the kernel image has none.
         let file = if image.is_some() { alloc::format!("/{}", self.program_path(name)) } else { String::new() };
         let request = abi::init::Run {
-            kind: if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN },
+            // The programs it runs may write the kernel's log too (K111):
+            // the window programs say what they do there.
+            kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN }) | abi::init::LOG,
             flags,
             name,
             directory: &directory,

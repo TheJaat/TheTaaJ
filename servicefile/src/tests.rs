@@ -251,3 +251,38 @@ fn the_manifests_the_shell_is_built_with_are_right() {
     }
     assert!(count >= 39);
 }
+
+#[test]
+fn settings_are_named_set_listed_and_kept_as_text() {
+    use crate::settings::{split, valid_name, valid_value, Settings};
+    let mut settings = Settings::parse("time.zone=UTC\nkeyboard.layout=us\nbad line\n=x\nok.but=\u{7}\n");
+    assert_eq!(settings.get("time.zone"), Some("UTC"));
+    assert_eq!(settings.get("bad line"), None);
+    assert_eq!(settings.set("keyboard.layout", "us"), Ok(false));
+    assert_eq!(settings.set("keyboard.layout", "dvorak"), Ok(true));
+    assert_eq!(settings.set("screen.zoom", "2"), Ok(true));
+    assert_eq!(settings.set("no spaces", "x"), Err("not a setting's name"));
+    assert_eq!(settings.set("a", "line\nbreak"), Err("not a setting's value"));
+    assert_eq!(settings.list("k").collect::<std::vec::Vec<_>>(), vec![("keyboard.layout", "dvorak")]);
+    assert_eq!(settings.text(), "keyboard.layout=dvorak\nscreen.zoom=2\ntime.zone=UTC\n");
+    assert_eq!(Settings::parse(&settings.text()), settings);
+    assert_eq!(split("a.b=c=d"), Some(("a.b", "c=d")));
+    assert_eq!(split("nothing"), None);
+    assert!(!valid_name(&"x".repeat(65)) && valid_name("a-b_c.9"));
+    assert!(!valid_value(&"v".repeat(257)) && valid_value(""));
+}
+
+#[test]
+fn the_audit_log_numbers_cleans_and_keeps_the_newest() {
+    use crate::audit::{clean, Log};
+    let mut log = Log::new(2);
+    assert_eq!(log.add(10, "init started fs"), 0);
+    assert_eq!(log.add(20, "power off\nasked"), 1);
+    assert_eq!(log.add(30, "third"), 2);
+    // The oldest let go; a number gone means from the oldest kept.
+    assert_eq!(log.from(0).collect::<std::vec::Vec<_>>(), vec!["1 20 power off asked", "2 30 third"]);
+    assert_eq!(log.from(2).count(), 1);
+    assert_eq!(log.from(9).count(), 0);
+    assert_eq!(clean(&"\u{e9}".repeat(150)).len(), 200);
+    assert_eq!(Log::new(0).add(1, "one at least"), 0);
+}

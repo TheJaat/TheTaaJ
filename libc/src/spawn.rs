@@ -920,6 +920,8 @@ fn ask_init(
         (abi::init::IMAGE | abi::init::REPLY | abi::init::ENVIRONMENT | with_descriptors, &packed[..size])
     };
     let whole = alloc::format!("/{file}");
+    // The kernel's log (K111): passed on only if this program may write it.
+    let kind = if taaj::may_log() { kind | abi::init::LOG } else { kind };
     let request = abi::init::Run { kind, flags, name, directory, file: &whole, arguments };
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(size) = request.encode(&mut message) else {

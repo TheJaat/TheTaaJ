@@ -140,7 +140,9 @@ fn start_init(given: &[(Handle, u32)], devices: &[(Vec<u8>, Vec<Kept>)], inits: 
         handles.push((copy, rights));
     }
     handles.push((taaj::duplicate(inits, SEND | RECEIVE | TRANSFER)?, SEND | RECEIVE));
-    let init = taaj::spawn(given[0].0, "init", &handles, 0).inspect_err(|_| {
+    // With the right to write the kernel's log (K111), which init passes
+    // on to the services.
+    let init = taaj::spawn(given[0].0, "init", &handles, abi::startup::LOG).inspect_err(|_| {
         for &(handle, _) in &handles {
             let _ = taaj::close(handle);
         }
