@@ -1,6 +1,6 @@
 # Services described in files, `service`, and shutdown in order
 
-*Journal entry #NNN · K143, K144 and K149, in one branch (`services-1`), from main after the night of 2026-12-01. Written on TheJat-WSL/ci. The `services` lane's wave 1, but for the watchdog (K145) and the poisoned request (K148), which are `services-2`.*
+*Journal entry #296 · K143, K144 and K149, in one branch (`services-1`), from main after the night of 2026-12-01. Written on TheJat-WSL/ci. The `services` lane's wave 1, but for the watchdog (K145) and the poisoned request (K148), which are `services-2`.*
 
 ## Why
 

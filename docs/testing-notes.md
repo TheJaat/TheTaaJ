@@ -7046,3 +7046,128 @@ When a night test retries a part, `~/.cache/taaj-night/logs/STAMP/BRANCH-N-first
 | `make unsafe-check` and `make coverage` on a branch before it goes in the queue | `every unsafe block ... says why` and `every crate at or above its floor` |
 
 Automated: the night test itself (`tools/night-test.py`); its report is in `~/.cache/taaj-night/reports/20261201-190556.md` on TheJat-WSL.
+
+---
+
+## 296 · Services described in files, `service`, and shutdown in order
+
+[The entry](journal/296-services-1.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `service list` | a line per service: `fs running, watched`, `tmp running (the fs program)`... |
+| `service stop dev` then `service status dev` | `dev stopped` twice, and `[init] stopped dev, when asked` in the log |
+| `service start dev` | `dev started` |
+| `service stop registry` | `service: registry cannot be stopped: the system runs on it` |
+| `poweroff` | the services stopped in the reverse of the `[init] started:` line |
+
+Automated: `make boot64-test`, `make power64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 297 · Every service watched, and a request that kills one refused
+
+[The entry](journal/297-services-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `poisoned` | died twice, refused the third time, `the file service is there` |
+| `service list` | `registry running, watched`, `tmp running (the fs program), watched`, `dev running, watched`, `proc running, watched` |
+
+Automated: `make boot64-test`, `make aarch64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 298 · Switching off asked apart, and a manifest per program
+
+[The entry](journal/298-services-3.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs askoff` | `askoff: init said: error: switching off is not asked on this channel` |
+| `poweroff` | the machine switches off, as before |
+| `ls`, `cat`, `ping 10.0.2.2`, `httpd` | each works as before: each now gets what its manifest says |
+
+Automated: `make boot64-test`, `make power64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 299 · init started again: keeper, the first process
+
+[The entry](journal/299-services-4.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `service restart init` | `init is starting again`, then `[keeper] init ended (code 0) - starting it again` and `[init] adopted, still running: ...` in the log |
+| `service list`, `ls` | answered as before: the same services, the same files |
+
+Automated: `make boot64-test`, `make power64-test`, `make test64`.
+
+---
+
+## 300 · Open files and watches outlive the file service
+
+[The entry](journal/300-services-5.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files survive` | `the open file was read through the same handle: kept` and `the watch heard of survive/new` |
+
+Automated: `make boot64-test`, `cargo test` in `fileserver/`, `make test64`.
+
+---
+
+## 301 · The machine's settings, and an audit log
+
+[The entry](journal/301-services-6.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `setting set time.zone utc`, then `setting get time.zone` | `setting: time.zone=utc`, then `utc` |
+| `setting list` | every setting, `name=value` |
+| `service stop dev`, `service start dev`, then `audit` | numbered records: the names programs were given, and `init: stopped dev, when asked` |
+
+Automated: `make boot64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 302 · The kernel's log behind a right, and one copy per message
+
+[The entry](journal/302-ipc-4.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs logcheck` | `may write the kernel log: yes`, then the child's `no; its write refused: yes` |
+| `with programs ipcbench all` | round trips as above |
+
+Automated: `make boot64-test`, `make ipcbench64-test`, `make test64`.
+
+---
+
+## 303 · An interface description language, versions, an ABI check, and pages
+
+[The entry](journal/303-ipc-5.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `audit`, `setting get time.zone` | as before: the services speak the written-out protocols, byte for byte the same |
+
+On the host: `make idl` (writes `protocols/`, `docs/protocols/`), `make idl-check`. Change a field's type in `idl/audit.idl` and run `make idl-check`: it says the layout changed and a new version is needed.
+
+Automated: `make idl-check`, `cargo test` in `tools/idl/` and `protocols/`, `make test64`.
