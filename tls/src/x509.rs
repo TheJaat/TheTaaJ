@@ -220,8 +220,8 @@ impl<'a> Certificate<'a> {
                 let mut inner = Der::new(explicit);
                 let (number, _) = inner.expect(INTEGER)?;
                 inner.end()?;
+                // Version 1 is said by leaving the field out (DER).
                 match number {
-                    [0] => 1,
                     [1] => 2,
                     [2] => 3,
                     _ => return Err(Alert::BadCertificate),
@@ -471,8 +471,12 @@ impl Anchors {
         let mut used = [false; INTERMEDIATES_MAX];
         loop {
             // An anchor that signed it.
+            // As an issuer, an anchor must be a CA: a pinned leaf trusts
+            // only itself (above), never what its key signs.
             let anchored = anchors.iter().any(|anchor| {
                 anchor.subject == below.issuer
+                    && anchor.ca
+                    && anchor.key_usage.is_none_or(|(_, sign_certificates)| sign_certificates)
                     && anchor.current(now)
                     && anchor.path_length.is_none_or(|most| intermediates <= usize::from(most))
                     && below.signed_by::<S>(&anchor.key)

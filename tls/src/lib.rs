@@ -209,7 +209,16 @@ struct ClientSide {
     key: Option<[u8; 32]>,
     /// The context of a CertificateRequest, if the server sent one.
     requested: Option<Vec<u8>>,
+    /// The extensions its ClientHello offered: the only ones a server
+    /// may answer with (4.2).
+    offered: Vec<u16>,
 }
+
+/// The extensions a client of this crate offers.
+const OFFERED: [u16; 5] = [SERVER_NAME, SUPPORTED_GROUPS, SIGNATURE_ALGORITHMS, SUPPORTED_VERSIONS, KEY_SHARE];
+/// Extensions that may not be in EncryptedExtensions, offered or not (4.2's
+/// table): what belongs to the hellos, and to resumption.
+const NOT_ENCRYPTED: [u16; 8] = [SIGNATURE_ALGORITHMS, SUPPORTED_VERSIONS, KEY_SHARE, PRE_SHARED_KEY, 42, 44, 45, 47];
 
 struct ServerSide {
     chain: Vec<Vec<u8>>,
@@ -320,7 +329,8 @@ impl<S: Suite> Connection<S> {
     /// None if the name cannot be one a certificate has.
     pub fn client(config: ClientConfig) -> Option<Connection<S>> {
         let name = config.name.strip_suffix('.').unwrap_or(&config.name);
-        if name.is_empty() || name.len() > 253 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
+        let labels_ok = name.split('.').all(|label| !label.is_empty() && label.len() <= 63);
+        if name.is_empty() || name.len() > 253 || !labels_ok || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
             return None;
         }
         let mut random = config.random;
@@ -333,6 +343,7 @@ impl<S: Suite> Connection<S> {
             session_id: random[32..64].to_vec(),
             key: None,
             requested: None,
+            offered: OFFERED.to_vec(),
         };
         let mut connection = Connection::new(Side::Client(side), State::WaitServerHello);
         let hello = connection.client_hello(&random[..32].try_into().ok()?);
@@ -453,7 +464,10 @@ impl<S: Suite> Connection<S> {
             let Some(header) = self.incoming.get(at..at + 5) else { break Ok(()) };
             let header: [u8; 5] = header.try_into().unwrap_or([0; 5]);
             let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
-            if length > RECORD_MAX + 256 {
+            // A protected record may be 256 bytes longer than its
+            // content; one in the clear, not (5.1, 5.2).
+            let protected = header[0] == APPLICATION_DATA && self.read.is_some();
+            if length > RECORD_MAX + if protected { 256 } else { 0 } {
                 break Err(Alert::RecordOverflow);
             }
             if self.incoming.len() < at + 5 + length {
@@ -540,12 +554,15 @@ impl<S: Suite> Connection<S> {
 
     /// One record.
     fn record(&mut self, header: &[u8; 5], body: &mut [u8]) -> Result<(), Alert> {
+        // A handshake message begun goes on in the next record, with
+        // nothing else between (5.1).
+        let mid_message = !self.messages.is_empty();
         match header[0] {
             // Sent by middleboxes' friends (D.4): one byte, 1, during the
             // handshake, unprotected; passed over.
             CHANGE_CIPHER_SPEC => {
                 let begun = !matches!(self.state, State::WaitClientHello);
-                if body != [1] || !self.handshaking() || !begun {
+                if body != [1] || !self.handshaking() || !begun || mid_message {
                     return Err(Alert::UnexpectedMessage);
                 }
                 Ok(())
@@ -554,6 +571,9 @@ impl<S: Suite> Connection<S> {
                 let Some(read) = self.read.as_mut() else { return Err(Alert::UnexpectedMessage) };
                 let (kind, length) = read.open::<S>(header, body)?;
                 let content = &body[..length];
+                if mid_message && kind != HANDSHAKE {
+                    return Err(Alert::UnexpectedMessage);
+                }
                 match kind {
                     HANDSHAKE => self.handshake_bytes(content),
                     ALERT => self.alert(content),
@@ -564,9 +584,11 @@ impl<S: Suite> Connection<S> {
                     _ => Err(Alert::UnexpectedMessage),
                 }
             }
-            // Unprotected: only before there are keys to read with.
+            // Unprotected: only before there are keys to read with - but
+            // an alert may come in the clear from a peer that failed before
+            // it had them, during the handshake: its reason is kept.
             HANDSHAKE if self.read.is_none() => self.handshake_bytes(body),
-            ALERT if self.read.is_none() => self.alert(body),
+            ALERT if !mid_message && (self.read.is_none() || self.handshaking()) => self.alert(body),
             _ => Err(Alert::UnexpectedMessage),
         }
     }
@@ -626,8 +648,21 @@ impl<S: Suite> Connection<S> {
             (State::WaitServerHello, SERVER_HELLO) => self.server_hello(whole).map(|()| true),
             (State::WaitEncryptedExtensions, ENCRYPTED_EXTENSIONS) => {
                 let mut reader = Reader::new(body);
-                codec::extensions(&mut reader)?;
+                let extensions = codec::extensions(&mut reader)?;
                 reader.end()?;
+                let Side::Client(client) = &self.side else { return Err(Alert::InternalError) };
+                for &(kind, data) in &extensions {
+                    if NOT_ENCRYPTED.contains(&kind) {
+                        return Err(Alert::IllegalParameter);
+                    }
+                    if !client.offered.contains(&kind) {
+                        return Err(Alert::UnsupportedExtension);
+                    }
+                    // server_name, answered: empty (RFC 6066, 3).
+                    if kind == SERVER_NAME && !data.is_empty() {
+                        return Err(Alert::DecodeError);
+                    }
+                }
                 self.transcript.extend_from_slice(whole);
                 self.state = State::WaitCertificateOrRequest;
                 Ok(false)
@@ -635,8 +670,16 @@ impl<S: Suite> Connection<S> {
             (State::WaitCertificateOrRequest, CERTIFICATE_REQUEST) => {
                 let mut reader = Reader::new(body);
                 let context = reader.vec8()?.rest().to_vec();
-                codec::extensions(&mut reader)?;
+                let extensions = codec::extensions(&mut reader)?;
                 reader.end()?;
+                // During the handshake its context is empty, and it says
+                // which signatures it takes (4.3.2).
+                if !context.is_empty() {
+                    return Err(Alert::IllegalParameter);
+                }
+                if !extensions.iter().any(|&(kind, _)| kind == SIGNATURE_ALGORITHMS) {
+                    return Err(Alert::MissingExtension);
+                }
                 if let Side::Client(client) = &mut self.side {
                     client.requested = Some(context);
                 }

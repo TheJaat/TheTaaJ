@@ -8,6 +8,9 @@
 #                     *.wild.taaj.test and 10.0.2.2
 #   expired.der       as leaf, valid only in 2020
 #   other-root.der    a CA nobody trusts, and other-leaf.der under it
+#   by-leaf.der       taaj.test signed with other-leaf's key: a leaf,
+#                     not a CA, that may not sign certificates even when
+#                     trusted itself (pinned)
 #   critical.der      as leaf, with an extension marked critical that no
 #                     one understands
 #   nonames.der       as leaf, with no subject alternative names
@@ -74,5 +77,6 @@ for kind in critical nonames signonly clientonly; do
 done
 openssl genpkey -algorithm rsa -pkeyopt rsa_keygen_bits:2048 -out rsa.key.pem
 cert rsa "taaj.test" intermediate leaf $FROM $TO
+key by-leaf; cert by-leaf "taaj.test" other-leaf leaf $FROM $TO
 cat leaf.pem intermediate.pem > chain.pem
 rm -f ext.cnf
