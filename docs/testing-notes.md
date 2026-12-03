@@ -7304,3 +7304,13 @@ Start: `make run64`
 | `swapcheck` | `swapcheck: ... every page as written` |
 
 Automated: `make swap64-test`, `make aarch64-swap-test` (both read `/var/swap` from the disk afterwards).
+
+---
+
+## 314 · A call on the caller's CPU both ways (K192, K199), the night's stalls explained, and the firmware that hangs
+
+[The entry](journal/314-sched-5.md)
+
+`threads: N checks` in `thread64-test` and `aarch64-thread-test`: 59 since this entry (cancels inside waits, cleanup handlers, robust mutexes). `ipcbench`'s `channel_call` line on 2 CPUs: about what it is on 1 since this entry (K192, K199); the plain send-and-receive round trips are not calls, and cross CPUs as before.
+
+`the firmware stopped before starting the loader: booted again` in `aarch64-uefi-test`'s output: AAVMF hung after its banner under multi-threaded TCG (this entry); the boot was made again.
