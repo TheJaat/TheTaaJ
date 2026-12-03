@@ -323,6 +323,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 313 | [Swap, encrypted (TheJat-WSL/ci, merged after its night test)](313-crypto-2.md) | written | `927f6ef7` (TheKernel `551cb3b`) |
 | 314 | [A call on the caller's CPU both ways (K192, K199), the night's stalls explained, and the firmware that hangs (MaK-WSL/sched, merged after its night test)](314-sched-5.md) | written | `22322ba1` (TheKernel `daba821`) |
 | 315 | [Scheduling contexts, classes and shares between processes (K97-K100) (MaK-WSL/sched, merged after its night test)](315-sched-contexts-2.md) | written | `df658b57` (TheKernel `41ec9fc`) |
+| 316 | [A kernel that runs where it is put, programs at random places, and installed disks that boot by BIOS (K135, K25, K132/K134) (MaK-WSL/sched, merged after its night test)](316-boot-3.md) | written | `bc018e28` (TheKernel `7c8e450`) |
 
 ## How to run what the entries describe
 

@@ -7322,3 +7322,17 @@ Automated: `make swap64-test`, `make aarch64-swap-test` (both read `/var/swap` f
 [The entry](journal/315-sched-contexts-2.md)
 
 `threadcheck: on one CPU, nice 0 and nice 5 ...` and the context, client and share lines in `thread64-test` and `aarch64-thread-test`: the classes, budgets and shares (K97-K100) seen working.
+
+---
+
+## 316 · A kernel that runs where it is put, programs at random places, and installed disks that boot by BIOS (K135, K25, K132/K134)
+
+[The entry](journal/316-boot-3.md)
+
+- `uefi-place64-test` (new):
+  - "a relocatable kernel (K135): at its linked place ... with place=random at ..." - the kernel booted where the UEFI loader put it.
+- `[selftest] aslr: ... N places for its code` (`boot64-test`, `aarch64-test`): programs' code at random places.
+- `ab64-test`'s last line:
+  - "by BIOS too: A tried and marked good, B broken and given up on after one try, A booted by itself" - the A/B rules by the BIOS loader.
+- `install64-test`'s last line:
+  - "... and by BIOS too" - an installed disk boots without UEFI.
