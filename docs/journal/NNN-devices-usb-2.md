@@ -48,6 +48,7 @@ On MaK-WSL, under the test lock (KVM for the PC):
 | `stick64-test` | failed once (bug 3), passed after its fix |
 | `power64-test`, `handles64-test`, `boot64-test` | passed (with bug 1's fix) |
 | `aarch64-pci-test`, `aarch64-handles-test` | passed: on AArch64 too the stick on xHCI is the disk, through `usbstorage` |
+| `kill64-test` | failed in a later full `make test64` (bug 4); passed after its fix: all five machines recovered, the stick 36 writes acked, 1 tried again, all on the disk as written |
 
 `usb64-test`'s stick machine now types everything on a USB keyboard on the same controller as the stick: the stall restarts `usbstorage` alone ("[init] usbstorage ended with code -1001 - restarting it"), `usb` starts once ("[usb] xHCI" once), neither `usb` nor `usbhid` stops, the new `usbstorage` is handed the stick again and starts it, and the keyboard types every step after it. The PC machine has a second stick: "[usbstorage] port 4: disk ... ready - another stick, not the disk".
 
@@ -73,6 +74,13 @@ On MaK-WSL, under the test lock (KVM for the PC):
 - **Cause:** `usbstorage` served the disk's requests from its start - before `usb` had enumerated the stick and handed it over - and with no stick it answers "no medium", as it must for a machine with none. Before K78 one program enumerated first and served after.
 - **Fix:** `usbstorage` serves no disk request until `usb`'s Welcome - which comes after `usb` has enumerated what was plugged in at boot - and takes everything `usb` has said (the Welcome's sticks right behind it) before the next disk request.
 - **Proof:** `stick64-test` passed after it (BIOS, UEFI and the CD).
+
+### Bug 4: kill64-test looked for the stick's driver under its old name
+
+- **Evidence:** a full `make test64` of a branch built on this one (shell-1), 2026-12-03: "FAIL: usb: was not asked three times to die mid-write". `build/kill64.log.usb` has all three: "[usbstorage] asked to die in the middle of the next write to sector 0", "... write 17 from now", "... sector 8"; each "[usbstorage] dying mid-write, as asked", "[init] usbstorage ended with code -1000 - restarting it", and every acked file read back as written. The stick recovered; the test looked for "[usb]".
+- **Cause:** `kill-test.sh` (TheKernel) names the killed program after the driver - `usb` for the stick's PC. Since K78 `usb` is the bus's driver and the stick is served by `usbstorage`, the one `disk crash` reaches. Its K77 checks were wrong for the stick too: a class driver holds no handle of the controller's, so killing it leaves the xHCI controller's DMA on - as it must, with the keyboard and other sticks on the same controller.
+- **Fix:** `kill-test.sh` looks for the program that serves the disk - `usbstorage` for the stick - and for the stick checks instead that the bus's driver did not end and the controller's DMA was never switched off (TheKernel d9df6da).
+- **Proof:** `make kill64-test` on this branch passed: "usb: killed mid-write 3 times and restarted; 36 writes acked, 1 tried again; all on the disk as written", with no "[init] usb ended" and the controller's DMA never off.
 
 ## What is still missing
 
