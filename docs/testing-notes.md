@@ -7140,3 +7140,18 @@ Start: `make run64`
 | `service stop dev`, `service start dev`, then `audit` | numbered records: the names programs were given, and `init: stopped dev, when asked` |
 
 Automated: `make boot64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 302 · The kernel's log behind a right, and one copy per message
+
+[The entry](journal/302-ipc-4.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs logcheck` | `may write the kernel log: yes`, then the child's `no; its write refused: yes` |
+| `with programs ipcbench all` | round trips as above |
+
+Automated: `make boot64-test`, `make ipcbench64-test`, `make test64`.

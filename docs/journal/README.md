@@ -309,6 +309,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 299 | [init started again: keeper, the first process (TheJat-WSL/ci, merged after its night test)](299-services-4.md) | written | `a8e4a821` (TheKernel `fd5f5f9`) |
 | 300 | [Open files and watches outlive the file service (TheJat-WSL/ci, merged after its night test)](300-services-5.md) | written | `4d3dd1c2` (TheKernel `8b63d87`) |
 | 301 | [The machine's settings, and an audit log (TheJat-WSL/ci, merged after its night test)](301-services-6.md) | written | `f10da784` (TheKernel `386eb0a`) |
+| 302 | [The kernel's log behind a right, and one copy per message (TheJat-WSL/ci, merged after its night test)](302-ipc-4.md) | written | `8a9de830` (TheKernel `4f320b8`) |
 
 ## How to run what the entries describe
 
