@@ -52,6 +52,10 @@ pub const PATH_MAX: usize = 255;
 pub const COMPONENT_MAX: usize = 64;
 pub const NAME_MAX: usize = 32;
 pub const SUMMARY_MAX: usize = 200;
+/// Where an installer keeps what each package put on a disk. No package
+/// may have anything there, nor a "var" that is not a directory: one
+/// could otherwise write a record that says it owns another's files.
+pub const RECORDS: &str = "var/packages";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -177,9 +181,12 @@ pub fn valid_name(name: &str) -> bool {
     first_ok && name.len() <= NAME_MAX && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'+' || b == b'-' || b == b'.')
 }
 
-/// Whether `path` may be a path in a package (see the crate's text).
+/// Whether `path` may be a path in a package (see the crate's text):
+/// nothing at or under RECORDS among them.
 pub fn valid_path(path: &str) -> bool {
-    !path.is_empty()
+    let reserved = path == RECORDS || path.strip_prefix(RECORDS).is_some_and(|rest| rest.starts_with('/'));
+    !reserved
+        && !path.is_empty()
         && path.len() <= PATH_MAX
         && path.split('/').all(|name| {
             !name.is_empty() && name != "." && name != ".." && name.len() <= COMPONENT_MAX && !name.chars().any(char::is_control)
@@ -341,7 +348,9 @@ fn parse<S: Suite>(bytes: &[u8], signer: [u8; 32]) -> Result<Package<'_>, Error>
             Kind::Link => (1..=PATH_MAX as u64).contains(&size),
             Kind::File => true,
         };
-        if mode > 0o7777 || !valid_path(path) || !sizes_fit {
+        // The directory the records are in: only ever a directory.
+        let var_not_a_directory = path == "var" && kind != Kind::Directory;
+        if mode > 0o7777 || !valid_path(path) || !sizes_fit || var_not_a_directory {
             return Err(Error::Entry);
         }
         total = total.checked_add(size).ok_or(Error::Truncated)?;
@@ -356,6 +365,11 @@ fn parse<S: Suite>(bytes: &[u8], signer: [u8; 32]) -> Result<Package<'_>, Error>
         let bytes = reader.take(size as usize)?;
         if kind != Kind::Directory && S::sha256(bytes) != hash {
             return Err(Error::Hash);
+        }
+        // A link's target: text, without a zero byte. Where it points is
+        // not looked at here: an installer never follows one.
+        if kind == Kind::Link && (core::str::from_utf8(bytes).is_err() || bytes.contains(&0)) {
+            return Err(Error::Entry);
         }
         files.push(Entry { kind, mode, path, bytes });
     }

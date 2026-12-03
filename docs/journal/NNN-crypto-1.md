@@ -56,6 +56,15 @@ Era 26 starts with the format all of that needs (J98), and with the disk made of
 - **A package record's manifest could have been read as its file list**: a manifest line starting with "file " would have been taken for a file the package owns. The record is read up to its `manifest` line, no further. Found reading the reader before the first install.
 - **`pkgtool show` first displayed an unchecked package** "for information". Nothing in a package is read before its signature checks, so `show` now needs a key.
 - A test's "too long" path was exactly 255 bytes, which is allowed. The path was right; the test was wrong.
+- **A review by a second reader found that a package could make itself the owner of another's files.**
+  - Nothing stopped a package from having a file under `var/packages`. A record put there by a package - its name inside not its file's - was believed, so the next package it named could write over any file.
+  - Now:
+    - the format itself refuses anything at or under `var/packages`, and a `var` that is not a directory (`pkg::RECORDS`), so J99's service gets the same rule;
+    - `pkgtool` refuses an image whose records are not each under their own name, or that give one file two owners.
+- **An install that stopped half way could strand an upgrade.**
+  - Old files were removed and new ones written before the record said so. A full disk left files no package owned, and the same install again refused them.
+  - Now every clash is looked for before anything is written: a directory where a file is, something inside another package's file. And each record first lists what the package had and will have, so a stopped install is finished by running it again (a test does so).
+- A link's target must be text, without a zero byte.
 
 ## How I checked it
 
@@ -68,10 +77,11 @@ Era 26 starts with the format all of that needs (J98), and with the disk made of
     - what `build` will not make; versions and names.
 
     Coverage 99.6% (floor 99).
-  - `pkgtool`: two tests, run as the Makefile runs it:
+  - `pkgtool`: four tests, run as the Makefile runs it:
     - keys, pack, show, install, upgrade;
     - refusals: an unmet need, another package's file, a loose file, an untrusted key, a changed package, a package twice, a key written over;
-    - a need met in the same install; programs packed and installed as the disk is.
+    - a need met in the same install; programs packed and installed as the disk is;
+    - the review's cases: a record a package would write, a record under another name, clashes within a batch, an install finished after it stopped.
 - **Boot:** `boot64-test` on a disk of 78 packages (`pkgtool installed` lists them, each record with its manifest), and the whole of `make test64`, every test disk made that way (see the night's report).
 
 ## Not done

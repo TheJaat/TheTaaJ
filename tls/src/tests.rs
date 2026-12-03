@@ -29,7 +29,10 @@ impl<S: Suite> Connection<S> {
         let mut reader = Reader::new(&hello[4..]);
         reader.take(2 + 32).unwrap();
         let session_id = reader.vec8().unwrap().rest().to_vec();
-        let side = ClientSide { name: String::from("server"), trust: Trust::Anyone, now: NOW, secret, session_id, key: None, requested: None };
+        reader.vec16().unwrap();
+        reader.vec8().unwrap();
+        let offered = codec::extensions(&mut reader).unwrap().into_iter().map(|(kind, _)| kind).collect();
+        let side = ClientSide { name: String::from("server"), trust: Trust::Anyone, now: NOW, secret, session_id, key: None, requested: None, offered };
         let mut connection = Connection::new(Side::Client(side), State::WaitServerHello);
         connection.transcript.extend_from_slice(hello);
         connection
@@ -265,7 +268,7 @@ fn the_wrong_key() {
 
 #[test]
 fn names_that_cannot_be_asked_for() {
-    for name in ["", ".", "a b", "über.test", &"x".repeat(254)] {
+    for name in ["", ".", "a b", "über.test", &"x".repeat(254), "a..b", &"x".repeat(64)] {
         let random = [0; CLIENT_RANDOM];
         assert!(Connection::<Ours>::client(ClientConfig { name: String::from(name), trust: Trust::Anyone, now: NOW, random }).is_none(), "{name:?}");
     }
@@ -451,4 +454,79 @@ fn protected_records_of_the_wrong_size() {
         record.resize(5 + length, 0);
         assert_eq!(server.receive(&record), Err(Error::Sent(alert)), "{length}");
     }
+}
+
+/// A pinned leaf trusts itself, never what its key signs; and an anchor
+/// that is a CA still signs.
+#[test]
+fn a_pinned_leaf_is_no_ca() {
+    let pinned = Anchors::new(alloc::vec![certificate("other-leaf")]).unwrap();
+    let signed = certificate("by-leaf");
+    assert_eq!(pinned.check::<Ours>(&[&signed], "taaj.test", NOW), Err(Alert::UnknownCa));
+    let other_leaf = certificate("other-leaf");
+    assert_eq!(pinned.check::<Ours>(&[&signed, &other_leaf], "taaj.test", NOW), Err(Alert::UnknownCa), "nor as an intermediate");
+    let intermediate_trusted = Anchors::new(alloc::vec![certificate("intermediate")]).unwrap();
+    let leaf = certificate("leaf");
+    assert!(intermediate_trusted.check::<Ours>(&[&leaf], "taaj.test", NOW).is_ok());
+}
+
+/// What a server may not say, in EncryptedExtensions or a CertificateRequest.
+#[test]
+fn encrypted_extensions_and_requests_checked() {
+    let cases: [(u8, &[u8], Alert); 6] = [
+        (ENCRYPTED_EXTENSIONS, &[0, 4, 0, 51, 0, 0], Alert::IllegalParameter),
+        (ENCRYPTED_EXTENSIONS, &[0, 4, 0x12, 0x34, 0, 0], Alert::UnsupportedExtension),
+        (ENCRYPTED_EXTENSIONS, &[0, 5, 0, 0, 0, 1, 7], Alert::DecodeError),
+        (CERTIFICATE_REQUEST, &[1, 9, 0, 0], Alert::IllegalParameter),
+        (CERTIFICATE_REQUEST, &[0, 0, 0], Alert::MissingExtension),
+        (CERTIFICATE_REQUEST, &[0, 0, 4, 0x12, 0x34, 0, 0], Alert::MissingExtension),
+    ];
+    for (kind, body, alert) in cases {
+        let mut client = new_client::<Ours>("taaj.test", Trust::Anchors(anchors()), NOW, 13);
+        let mut server = new_server::<Ours>(&["leaf", "intermediate"], "leaf");
+        server.receive(&client.take_output()).unwrap();
+        let flight = server.take_output();
+        let hello_length = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
+        client.receive(&flight[..hello_length]).unwrap();
+        // The server's keys, to say what it may not: a second server whose
+        // write keys are the first's.
+        let mut forged = Vec::new();
+        if kind == CERTIFICATE_REQUEST {
+            forged.extend_from_slice(&message(ENCRYPTED_EXTENSIONS, &[0, 0]));
+        }
+        forged.extend_from_slice(&message(kind, body));
+        let mut record = Vec::new();
+        let mut write = Protection::new::<Ours>(client.cipher, &client.server_handshake);
+        write.seal::<Ours>(HANDSHAKE, &forged, &mut record).unwrap();
+        assert_eq!(client.receive(&record), Err(Error::Sent(alert)), "{kind} {body:?}");
+    }
+}
+
+/// Records too long in the clear; and nothing between the pieces of a
+/// handshake message.
+#[test]
+fn records_in_the_clear_and_between_pieces() {
+    let mut client = new_client::<Ours>("taaj.test", Trust::Anchors(anchors()), NOW, 14);
+    let mut record = alloc::vec![HANDSHAKE, 3, 3, 0x40, 0x01];
+    record.resize(5 + RECORD_MAX + 1, 0);
+    assert_eq!(client.receive(&record), Err(Error::Sent(Alert::RecordOverflow)), "2^14 + 1 in the clear");
+    // Half a ServerHello, then a ChangeCipherSpec, then an alert.
+    for between in [&[CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1][..], &[ALERT, 3, 3, 0, 2, 2, 40][..]] {
+        let mut client = new_client::<Ours>("taaj.test", Trust::Anchors(anchors()), NOW, 14);
+        assert_eq!(client.receive(&[HANDSHAKE, 3, 3, 0, 4, SERVER_HELLO, 0, 0, 90]), Ok(()));
+        assert_eq!(client.receive(between), Err(Error::Sent(Alert::UnexpectedMessage)), "{between:?}");
+    }
+}
+
+/// An alert in the clear from a server that failed after the hellos: its
+/// reason, kept.
+#[test]
+fn a_plain_alert_during_the_handshake() {
+    let mut client = new_client::<Ours>("taaj.test", Trust::Anchors(anchors()), NOW, 15);
+    let mut server = new_server::<Ours>(&["leaf", "intermediate"], "leaf");
+    server.receive(&client.take_output()).unwrap();
+    let flight = server.take_output();
+    let hello_length = 5 + usize::from(u16::from_be_bytes([flight[3], flight[4]]));
+    client.receive(&flight[..hello_length]).unwrap();
+    assert_eq!(client.receive(&[ALERT, 3, 3, 0, 2, 2, 40]), Err(Error::Received(40)));
 }

@@ -144,6 +144,15 @@ fn entries_refused() {
     assert_eq!(read(&raw(GOOD, b"", &[(1, 0, &long_path, 0, hash(b""))], b"")), Err(Error::Entry));
     let name64 = "n".repeat(COMPONENT_MAX);
     assert!(read(&raw(GOOD, b"", &[(1, 0, &name64, 0, hash(b""))], b"")).is_ok());
+    // Where the records are, and a "var" that is not a directory.
+    for path in ["var/packages", "var/packages/ls", "var"] {
+        assert_eq!(read(&raw(GOOD, b"", &[(1, 0, path, 1, hash(b"x"))], b"x")), Err(Error::Entry), "{path}");
+    }
+    assert!(read(&raw(GOOD, b"", &[(2, 0o755, "var", 0, [0; 32]), (1, 0, "var/packagesx", 1, hash(b"x"))], b"x")).is_ok());
+    assert_eq!(read(&raw(GOOD, b"", &[(2, 0o755, "var/packages", 0, [0; 32])], b"")), Err(Error::Entry));
+    // Links whose targets are not text, or hold a zero.
+    assert_eq!(read(&raw(GOOD, b"", &[(3, 0, "l", 2, hash(b"a\0"))], b"a\0")), Err(Error::Entry));
+    assert_eq!(read(&raw(GOOD, b"", &[(3, 0, "l", 1, hash(&[0xFF]))], &[0xFF])), Err(Error::Entry));
     // Too many files.
     let mut too_many = raw(GOOD, b"", &[], b"");
     let at = too_many.len() - 4;
