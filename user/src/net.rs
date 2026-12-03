@@ -13,7 +13,7 @@ use abi::net::{self, Info, Ping};
 
 use crate::{Error, Handle};
 
-pub use ::net::Ipv4;
+pub use ::net::{Ip, Ipv4, Ipv6};
 
 /// Why the service did not do what it was asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub enum Lookup {
 /// A ping's answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pong {
-    pub from: Ipv4,
+    pub from: Ip,
     /// How many more routers the answer could have passed: it starts
     /// at a number the sender chose (often 64 or 255) and each router
     /// takes one off.
@@ -61,7 +61,12 @@ pub struct Net {
     requests: Handle,
 }
 
-const REPLY_MAX: usize = 1 + if Info::SIZE > FILTER_MAX { Info::SIZE } else { FILTER_MAX };
+const REPLY_MAX: usize = 1 + max(max(Info::SIZE, FILTER_MAX), INFO6_MAX);
+const INFO6_MAX: usize = 32 + net::INFO6_ADDRESSES_MAX * net::INFO6_ADDRESS;
+
+const fn max(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
 const FILTER_MAX: usize = net::FILTER_RULES_MAX * net::FilterRule::SIZE;
 
 impl Net {
@@ -160,22 +165,45 @@ impl Net {
 
     /// Asks `to` to answer, with `length` bytes of data sent and
     /// expected back, and waits up to `wait` ticks for it.
-    pub fn ping(&self, to: Ipv4, sequence: u16, length: u16, wait: u32) -> Result<Pong, NetError> {
+    /// (An IPv6 address, K36: an echo over IPv6, and `Pong::ttl` is
+    /// the hop limit its answer came with.)
+    pub fn ping(&self, to: impl Into<Ip>, sequence: u16, length: u16, wait: u32) -> Result<Pong, NetError> {
         let mut reply = [0u8; REPLY_MAX];
-        let request = Ping { to: to.0, sequence, length, wait }.to_bytes();
-        match self.call(&request, None, u64::from(wait), &mut reply)? {
-            net::PING_REPLY_SIZE => Ok(Pong { from: Ipv4([reply[1], reply[2], reply[3], reply[4]]), ttl: reply[5] }),
+        let answered = match to.into() {
+            Ip::V4(to) => self.call(&Ping { to: to.0, sequence, length, wait }.to_bytes(), None, u64::from(wait), &mut reply)?,
+            Ip::V6(to) => self.call(&net::Ping6 { to: to.0, sequence, length, wait }.to_bytes(), None, u64::from(wait), &mut reply)?,
+        };
+        match answered {
+            net::PING_REPLY_SIZE => Ok(Pong { from: Ip::V4(Ipv4([reply[1], reply[2], reply[3], reply[4]])), ttl: reply[5] }),
+            net::PING6_REPLY_SIZE => {
+                let mut from = [0u8; 16];
+                from.copy_from_slice(&reply[1..17]);
+                Ok(Pong { from: Ip::V6(Ipv6(from)), ttl: reply[17] })
+            }
             _ => Err(NetError::Refused(net::BAD_REQUEST)),
         }
+    }
+
+    /// IPv6's side of `info` (K36): this machine's addresses, its
+    /// router, the name server a router named.
+    pub fn info6(&self) -> Result<net::Info6, NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let length = self.call(&[net::INFO6], None, 0, &mut reply)?;
+        net::Info6::read(&reply[1..1 + length]).ok_or(NetError::Refused(net::BAD_REQUEST))
     }
 
     /// Makes a connection to `port` on `to`, and waits until it is
     /// made or known not to be - half a minute at the longest, if
     /// nothing answers at all.
-    pub fn tcp_connect(&self, to: Ipv4, port: u16) -> Result<TcpStream, NetError> {
+    pub fn tcp_connect(&self, to: impl Into<Ip>, port: u16) -> Result<TcpStream, NetError> {
+        let to = to.into();
         let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
         let mut reply = [0u8; REPLY_MAX];
-        match self.call(&net::connect_encode(to.0, port), Some(theirs), net::CONNECT_WAIT, &mut reply) {
+        let request = match to {
+            Ip::V4(v4) => net::connect_encode(v4.0, port).to_vec(),
+            Ip::V6(v6) => net::connect6_encode(v6.0, port).to_vec(),
+        };
+        match self.call(&request, Some(theirs), net::CONNECT_WAIT, &mut reply) {
             Ok(2) => Ok(TcpStream::new(ours, u16::from_le_bytes([reply[1], reply[2]]), to, port)),
             outcome => {
                 let _ = crate::close(ours);
@@ -187,11 +215,21 @@ impl Net {
     /// Listens on `port` of this machine - or, for port 0, on a free
     /// one of the service's choosing (`TcpListener::port`).
     pub fn tcp_listen(&self, port: u16) -> Result<TcpListener, NetError> {
+        self.listen_as(net::TCP_LISTEN, port)
+    }
+
+    /// As `tcp_listen`, for connections from machines of either kind
+    /// (K36).
+    pub fn tcp_listen6(&self, port: u16) -> Result<TcpListener, NetError> {
+        self.listen_as(net::TCP_LISTEN6, port)
+    }
+
+    fn listen_as(&self, op: u8, port: u16) -> Result<TcpListener, NetError> {
         let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
         let [low, high] = port.to_le_bytes();
         let mut reply = [0u8; REPLY_MAX];
-        match self.call(&[net::TCP_LISTEN, low, high], Some(theirs), 0, &mut reply) {
-            Ok(2) => Ok(TcpListener { channel: ours, port: u16::from_le_bytes([reply[1], reply[2]]), asked: false }),
+        match self.call(&[op, low, high], Some(theirs), 0, &mut reply) {
+            Ok(2) => Ok(TcpListener { channel: ours, port: u16::from_le_bytes([reply[1], reply[2]]), asked: false, six: op == net::TCP_LISTEN6 }),
             outcome => {
                 let _ = crate::close(ours);
                 Err(outcome.err().unwrap_or(NetError::Refused(net::BAD_REQUEST)))
@@ -202,12 +240,22 @@ impl Net {
     /// A socket on `port` of this machine - or, for port 0, on a free
     /// one of the service's choosing (`UdpSocket::port` says which).
     pub fn udp_bind(&self, port: u16) -> Result<UdpSocket, NetError> {
+        self.bind_as(net::UDP_BIND, port)
+    }
+
+    /// As `udp_bind`, for datagrams to and from machines of either kind
+    /// (K36).
+    pub fn udp_bind6(&self, port: u16) -> Result<UdpSocket, NetError> {
+        self.bind_as(net::UDP_BIND6, port)
+    }
+
+    fn bind_as(&self, op: u8, port: u16) -> Result<UdpSocket, NetError> {
         let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
-        let mut request = [net::UDP_BIND, 0, 0];
+        let mut request = [op, 0, 0];
         request[1..].copy_from_slice(&port.to_le_bytes());
         let mut reply = [0u8; REPLY_MAX];
         match self.call(&request, Some(theirs), 0, &mut reply) {
-            Ok(2) => Ok(UdpSocket { channel: ours, port: u16::from_le_bytes([reply[1], reply[2]]) }),
+            Ok(2) => Ok(UdpSocket { channel: ours, port: u16::from_le_bytes([reply[1], reply[2]]), six: op == net::UDP_BIND6 }),
             outcome => {
                 let _ = crate::close(ours);
                 Err(outcome.err().unwrap_or(NetError::Refused(net::BAD_REQUEST)))
@@ -253,8 +301,8 @@ impl Net {
                 match socket.arrival_until(&mut data, deadline) {
                     // Nobody there has the port, or the server cannot be
                     // reached (K34): no use waiting for its answer.
-                    Ok(Some(Arrival::Undelivered { to: there, port: their_port, .. })) if there == to && their_port == port => return Err(Lookup::NoAnswer),
-                    Ok(Some(Arrival::Datagram { from, port: from_port, length: count })) if from == to && from_port == port => match dns::answer(&data[..count], id, name) {
+                    Ok(Some(Arrival::Undelivered { to: there, port: their_port, .. })) if there == Ip::V4(to) && their_port == port => return Err(Lookup::NoAnswer),
+                    Ok(Some(Arrival::Datagram { from, port: from_port, length: count })) if from == Ip::V4(to) && from_port == port => match dns::answer(&data[..count], id, name) {
                         Ok(addresses) => return Ok(addresses),
                         // Not the answer to this question: another may come.
                         Err(dns::Failure::Malformed) => {}
@@ -276,17 +324,19 @@ impl Net {
 pub struct UdpSocket {
     channel: Handle,
     port: u16,
+    /// Bound with `udp_bind6`: datagrams to and from either kind.
+    six: bool,
 }
 
 /// What came to a UDP socket (`UdpSocket::arrival_until`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arrival {
     /// A datagram: who from, from which port, and how many bytes.
-    Datagram { from: Ipv4, port: u16, length: usize },
+    Datagram { from: Ip, port: u16, length: usize },
     /// A datagram sent from here to `port` on `to` could not be
     /// delivered (K34): `status` is abi::net's REFUSED (nothing there
     /// has the port) or UNREACHABLE.
-    Undelivered { to: Ipv4, port: u16, status: u8 },
+    Undelivered { to: Ip, port: u16, status: u8 },
 }
 
 impl UdpSocket {
@@ -314,9 +364,16 @@ impl UdpSocket {
     /// nothing: a datagram may be lost anywhere on the way. An error
     /// is only what was noticed here - too much data (InvalidArgument),
     /// or the service not keeping up (QueueFull).
-    pub fn send_to(&self, to: Ipv4, port: u16, data: &[u8]) -> Result<(), Error> {
+    /// (To an IPv6 address only from a socket of `udp_bind6`'s:
+    /// InvalidArgument.)
+    pub fn send_to(&self, to: impl Into<Ip>, port: u16, data: &[u8]) -> Result<(), Error> {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
-        let length = net::datagram_encode(&mut message, to.0, port, data).ok_or(Error::InvalidArgument)?;
+        let length = match (self.six, to.into()) {
+            (true, to) => net::datagram6_encode(&mut message, to.to_ipv6().0, port, data),
+            (false, Ip::V4(to)) => net::datagram_encode(&mut message, to.0, port, data),
+            (false, Ip::V6(_)) => None,
+        }
+        .ok_or(Error::InvalidArgument)?;
         crate::send(self.channel, &message[..length], &[])
     }
 
@@ -325,7 +382,7 @@ impl UdpSocket {
     /// has come by tick `deadline`. PeerClosed: the service stopped.
     /// Errors about datagrams sent from here (K34) are passed over:
     /// `arrival_until` has them.
-    pub fn receive_until(&self, data: &mut [u8; net::DATAGRAM_MAX], deadline: u64) -> Result<Option<(Ipv4, u16, usize)>, Error> {
+    pub fn receive_until(&self, data: &mut [u8; net::DATAGRAM_MAX], deadline: u64) -> Result<Option<(Ip, u16, usize)>, Error> {
         loop {
             match self.arrival_until(data, deadline)? {
                 Some(Arrival::Datagram { from, port, length }) => return Ok(Some((from, port, length))),
@@ -345,12 +402,23 @@ impl UdpSocket {
                 Err(Error::TimedOut) => return Ok(None),
                 Err(error) => return Err(error),
             };
+            if self.six {
+                if let Some((status, to, port)) = net::datagram6_error_decode(&message[..n]) {
+                    return Ok(Some(Arrival::Undelivered { to: Ip::from_ipv6(Ipv6(to)), port, status }));
+                }
+                if let Some((from, port, payload)) = net::datagram6_decode(&message[..n]) {
+                    // (DATAGRAM6_MAX is less than `data` holds.)
+                    data[..payload.len()].copy_from_slice(payload);
+                    return Ok(Some(Arrival::Datagram { from: Ip::from_ipv6(Ipv6(from)), port, length: payload.len() }));
+                }
+                continue;
+            }
             if let Some((status, to, port)) = net::datagram_error_decode(&message[..n]) {
-                return Ok(Some(Arrival::Undelivered { to: Ipv4(to), port, status }));
+                return Ok(Some(Arrival::Undelivered { to: Ip::V4(Ipv4(to)), port, status }));
             }
             if let Some((from, port, payload)) = net::datagram_decode(&message[..n]) {
                 data[..payload.len()].copy_from_slice(payload);
-                return Ok(Some(Arrival::Datagram { from: Ipv4(from), port, length: payload.len() }));
+                return Ok(Some(Arrival::Datagram { from: Ip::V4(Ipv4(from)), port, length: payload.len() }));
             }
         }
     }
@@ -369,6 +437,8 @@ pub struct TcpListener {
     /// The service has been told one more connection will be taken,
     /// and has not handed one over yet.
     asked: bool,
+    /// From `tcp_listen6`: connections come with IPv6's addresses.
+    six: bool,
 }
 
 impl TcpListener {
@@ -403,13 +473,18 @@ impl TcpListener {
             crate::send(self.channel, &[net::LISTENER_ACCEPT], &[]).map_err(NetError::Unreachable)?;
             self.asked = true;
         }
-        let mut message = [0u8; net::DATAGRAM_HEADER];
+        let mut message = [0u8; net::DATAGRAM6_HEADER];
         let mut handles = [0u64; 1];
         match crate::receive_until(self.channel, &mut message, &mut handles, deadline) {
             Ok((length, 1)) => {
                 self.asked = false;
-                match net::datagram_decode(&message[..length]) {
-                    Some((from, from_port, _)) => Ok(Some(TcpStream::new(handles[0], self.port, Ipv4(from), from_port))),
+                let from = if self.six {
+                    net::datagram6_decode(&message[..length]).map(|(from, port, _)| (Ip::from_ipv6(Ipv6(from)), port))
+                } else {
+                    net::datagram_decode(&message[..length]).map(|(from, port, _)| (Ip::V4(Ipv4(from)), port))
+                };
+                match from {
+                    Some((from, from_port)) => Ok(Some(TcpStream::new(handles[0], self.port, from, from_port))),
                     None => {
                         let _ = crate::close(handles[0]);
                         Err(NetError::Refused(net::BAD_REQUEST))
@@ -436,7 +511,7 @@ impl Drop for TcpListener {
 pub struct TcpStream {
     channel: Handle,
     local_port: u16,
-    peer: (Ipv4, u16),
+    peer: (Ip, u16),
     /// Bytes that arrived in one message and were not all asked for
     /// yet: `held[start..end]`.
     held: [u8; net::STREAM_DATA_MAX],
@@ -448,7 +523,7 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
-    fn new(channel: Handle, local_port: u16, to: Ipv4, port: u16) -> TcpStream {
+    fn new(channel: Handle, local_port: u16, to: Ip, port: u16) -> TcpStream {
         TcpStream { channel, local_port, peer: (to, port), held: [0; net::STREAM_DATA_MAX], start: 0, end: 0, ended: false, failed: None }
     }
 
@@ -458,7 +533,7 @@ impl TcpStream {
     }
 
     /// The other end: its address and its port.
-    pub fn peer(&self) -> (Ipv4, u16) {
+    pub fn peer(&self) -> (Ip, u16) {
         self.peer
     }
 

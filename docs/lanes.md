@@ -106,7 +106,6 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 | K209 | 3 | Routes and interfaces from a program (after K57) |
 | K210 | 3 | A stream's bytes through shared rings, the service and a program (after K54) |
 | K59 | 3 | Sockets that survive a restart (with `services`' K146) |
-| K36 | 3 | IPv6 |
 | K37 | 3 | TLS 1.3 (after `crypto`'s K176/K177) |
 
 ### `services` - TheJat-WSL/services · Era 23, and the service parts of Era 18

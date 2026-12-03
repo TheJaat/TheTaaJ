@@ -21,19 +21,25 @@
 //! EAGAIN instead - a read with nothing come, a write with no room, an
 //! accept with nobody waiting. (connect still waits: EINPROGRESS is not
 //! here.) poll asks each socket whether it is ready (K49, `ready`).
-//! IPv4 only.
+//!
+//! AF_INET6 (K36): the same, with a struct sockaddr_in6 for an address;
+//! an IPv6 socket reaches IPv4 machines too, as ::ffff:a.b.c.d (Linux's
+//! default - IPV6_V6ONLY 0, and 1 is not offered).
 
 use core::ffi::{c_int, c_uint, c_void};
 
 use alloc::sync::Arc;
 
-use taaj::net::{Arrival, Ipv4, NetError, TcpListener, TcpStream, UdpSocket};
+use taaj::net::{Arrival, Ip, Ipv4, Ipv6, NetError, TcpListener, TcpStream, UdpSocket};
 use taaj::{Error, Handle};
 
 use crate::descriptors::{fail, shared, with, Open, Shared, State};
 use crate::errno::*;
 
 const AF_INET: c_int = 2;
+const AF_INET6: c_int = 10;
+const IPPROTO_IPV6: c_int = 41;
+const IPV6_V6ONLY: c_int = 26;
 const SOCK_STREAM: c_int = 1;
 const SOCK_DGRAM: c_int = 2;
 /// Flags in socket()'s type, as Linux has them.
@@ -48,8 +54,10 @@ const SHUT_WR: c_int = 1;
 const SHUT_RDWR: c_int = 2;
 /// recv's and send's one flag known: this call does not wait.
 const MSG_DONTWAIT: c_int = 0x40;
-/// The size of a struct sockaddr_in (netinet/in.h).
+/// The size of a struct sockaddr_in (netinet/in.h), and of a struct
+/// sockaddr_in6.
 const SOCKADDR_IN: usize = 16;
+const SOCKADDR_IN6: usize = 28;
 
 // Shared in the descriptor table (`Open::Socket`): one allocation per
 // socket, whichever kind it is, with its own lock - a thread waiting in
@@ -58,6 +66,8 @@ pub struct Socket {
     pub is: Is,
     /// What would wait fails with EAGAIN instead (K33).
     pub nonblocking: bool,
+    /// AF_INET6 (K36): its addresses are struct sockaddr_in6.
+    pub six: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -65,7 +75,7 @@ pub enum Is {
     Fresh { port: u16, datagram: bool },
     Connected { stream: TcpStream, shut: bool },
     Listening(TcpListener),
-    Datagram { socket: UdpSocket, peer: Option<(Ipv4, u16)> },
+    Datagram { socket: UdpSocket, peer: Option<(Ip, u16)> },
 }
 
 /// The network service's reasons, as errno numbers.
@@ -112,7 +122,7 @@ impl Socket {
 
     /// Bytes in, and who sent them (for a datagram). `dont_wait`: EAGAIN
     /// rather than wait.
-    fn receive(&mut self, out: &mut [u8], dont_wait: bool) -> Result<(usize, Option<(Ipv4, u16)>), c_int> {
+    fn receive(&mut self, out: &mut [u8], dont_wait: bool) -> Result<(usize, Option<(Ip, u16)>), c_int> {
         let deadline = if dont_wait { 0 } else { u64::MAX };
         match &mut self.is {
             Is::Connected { stream, .. } => match stream.read_until(out, deadline) {
@@ -153,11 +163,11 @@ impl Socket {
 
     /// Bytes out: to `to` for a datagram socket (or its peer), on the
     /// connection for a stream. How many went.
-    fn send(&mut self, bytes: &[u8], dont_wait: bool, to: Option<(Ipv4, u16)>) -> Result<usize, c_int> {
+    fn send(&mut self, bytes: &[u8], dont_wait: bool, to: Option<(Ip, u16)>) -> Result<usize, c_int> {
         if let Is::Fresh { port, datagram: true } = self.is {
             // A datagram socket's first send: bound now, to a free port
             // if bind did not name one.
-            self.is = Is::Datagram { socket: udp_bind(port)?, peer: None };
+            self.is = Is::Datagram { socket: udp_bind(port, self.six)?, peer: None };
         }
         match &mut self.is {
             Is::Connected { shut: true, .. } => Err(EPIPE),
@@ -176,7 +186,8 @@ impl Socket {
             },
             Is::Datagram { socket, peer } => {
                 let Some((ip, port)) = to.or(*peer) else { return Err(EDESTADDRREQ) };
-                if bytes.len() > abi::net::DATAGRAM_MAX {
+                let most = if self.six { abi::net::DATAGRAM6_MAX } else { abi::net::DATAGRAM_MAX };
+                if bytes.len() > most {
                     return Err(EMSGSIZE);
                 }
                 loop {
@@ -233,9 +244,10 @@ impl Socket {
     }
 }
 
-/// A UDP socket of the service's, on `port` (0: any free one).
-fn udp_bind(port: u16) -> Result<UdpSocket, c_int> {
-    match net().map(|net| net.udp_bind(port)) {
+/// A UDP socket of the service's, on `port` (0: any free one); `six`,
+/// for machines of either kind (K36).
+fn udp_bind(port: u16, six: bool) -> Result<UdpSocket, c_int> {
+    match net().map(|net| if six { net.udp_bind6(port) } else { net.udp_bind(port) }) {
         Ok(Ok(socket)) => Ok(socket),
         Ok(Err(error)) => Err(reason(error)),
         Err(code) => Err(code),
@@ -252,26 +264,36 @@ fn socket_of(fd: c_int) -> Result<Shared<Socket>, c_int> {
     })
 }
 
-/// An IPv4 address and port from C's struct sockaddr_in.
+/// An address and port from C's struct sockaddr_in - or, for an IPv6
+/// socket (`six`, K36), struct sockaddr_in6, in which ::ffff:a.b.c.d is
+/// an IPv4 machine's.
 ///
 /// # Safety
 /// `address` must be null or point to `length` readable bytes.
-unsafe fn address_from(address: *const c_void, length: c_uint) -> Result<(Ipv4, u16), c_int> {
+unsafe fn address_from(address: *const c_void, length: c_uint, six: bool) -> Result<(Ip, u16), c_int> {
     if address.is_null() {
         return Err(EFAULT);
     }
-    if (length as usize) < SOCKADDR_IN {
+    let size = if six { SOCKADDR_IN6 } else { SOCKADDR_IN };
+    if (length as usize) < size {
         return Err(EINVAL);
     }
     // SAFETY: not null, and the caller's promise of `length` bytes,
-    // which is at least 16.
-    let bytes = unsafe { core::slice::from_raw_parts(address.cast::<u8>(), SOCKADDR_IN) };
+    // which is at least `size`.
+    let bytes = unsafe { core::slice::from_raw_parts(address.cast::<u8>(), size) };
     // The family is in this machine's order; the port and the address
     // in the network's.
-    if c_int::from(u16::from_ne_bytes([bytes[0], bytes[1]])) != AF_INET {
-        return Err(EAFNOSUPPORT);
+    let family = c_int::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
+    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+    match family {
+        AF_INET if !six => Ok((Ip::V4(Ipv4([bytes[4], bytes[5], bytes[6], bytes[7]])), port)),
+        AF_INET6 if six => {
+            let mut v6 = [0u8; 16];
+            v6.copy_from_slice(&bytes[8..24]);
+            Ok((Ip::from_ipv6(Ipv6(v6)), port))
+        }
+        _ => Err(EAFNOSUPPORT),
     }
-    Ok((Ipv4([bytes[4], bytes[5], bytes[6], bytes[7]]), u16::from_be_bytes([bytes[2], bytes[3]])))
 }
 
 /// Writes an address and port as a struct sockaddr_in to `address`,
@@ -281,20 +303,31 @@ unsafe fn address_from(address: *const c_void, length: c_uint) -> Result<(Ipv4, 
 /// # Safety
 /// Both must be null, or `length` point to a socklen_t and `address`
 /// to that many writable bytes.
-unsafe fn address_to(address: *mut c_void, length: *mut c_uint, ip: Ipv4, port: u16) {
+/// (An IPv6 socket's, `six`: a struct sockaddr_in6, an IPv4 machine's
+/// address as ::ffff:a.b.c.d, K36.)
+unsafe fn address_to(address: *mut c_void, length: *mut c_uint, ip: Ip, port: u16, six: bool) {
     if address.is_null() || length.is_null() {
         return;
     }
-    let mut bytes = [0u8; SOCKADDR_IN];
-    bytes[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+    let mut bytes = [0u8; SOCKADDR_IN6];
+    let size = if six {
+        bytes[..2].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
+        bytes[8..24].copy_from_slice(&ip.to_ipv6().0);
+        SOCKADDR_IN6
+    } else {
+        bytes[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+        if let Ip::V4(v4) = ip {
+            bytes[4..8].copy_from_slice(&v4.0);
+        }
+        SOCKADDR_IN
+    };
     bytes[2..4].copy_from_slice(&port.to_be_bytes());
-    bytes[4..8].copy_from_slice(&ip.0);
     // SAFETY: the caller's promise: `length` points to a socklen_t,
     // and `address` to that many bytes, of which no more are written.
     unsafe {
-        let room = (*length as usize).min(SOCKADDR_IN);
+        let room = (*length as usize).min(size);
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), address.cast::<u8>(), room);
-        *length = SOCKADDR_IN as c_uint;
+        *length = size as c_uint;
     }
 }
 
@@ -313,9 +346,10 @@ pub(crate) fn net() -> Result<Arc<taaj::net::Net>, c_int> {
 /// SOCK_NONBLOCK and SOCK_CLOEXEC may be or'd into `type`.
 #[no_mangle]
 pub extern "C" fn socket(family: c_int, kind: c_int, protocol: c_int) -> c_int {
-    if family != AF_INET {
+    if family != AF_INET && family != AF_INET6 {
         return fail(EAFNOSUPPORT);
     }
+    let six = family == AF_INET6;
     let (nonblocking, cloexec) = (kind & SOCK_NONBLOCK != 0, kind & SOCK_CLOEXEC != 0);
     let datagram = match (kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC), protocol) {
         (SOCK_STREAM, 0 | IPPROTO_TCP) => false,
@@ -327,7 +361,7 @@ pub extern "C" fn socket(family: c_int, kind: c_int, protocol: c_int) -> c_int {
             return fail(code);
         }
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        state.table[slot] = Some(Open::Socket(shared(Socket { is: Is::Fresh { port: 0, datagram }, nonblocking })));
+        state.table[slot] = Some(Open::Socket(shared(Socket { is: Is::Fresh { port: 0, datagram }, nonblocking, six })));
         state.set_cloexec(slot, cloexec);
         slot as c_int
     })
@@ -342,19 +376,19 @@ pub extern "C" fn socket(family: c_int, kind: c_int, protocol: c_int) -> c_int {
 /// `address` must be null or point to `length` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
-    // SAFETY: the caller's promise.
-    let (to, port) = match unsafe { address_from(address, length) } {
-        Ok(found) => found,
-        Err(code) => return fail(code),
-    };
     let socket = match socket_of(fd) {
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
     let mut socket = socket.lock();
+    // SAFETY: the caller's promise.
+    let (to, port) = match unsafe { address_from(address, length, socket.six) } {
+        Ok(found) => found,
+        Err(code) => return fail(code),
+    };
     match &mut socket.is {
         Is::Fresh { port: bound, datagram: true } => {
-            let udp = match udp_bind(*bound) {
+            let udp = match udp_bind(*bound, socket.six) {
                 Ok(udp) => udp,
                 Err(code) => return fail(code),
             };
@@ -392,20 +426,21 @@ pub unsafe extern "C" fn connect(fd: c_int, address: *const c_void, length: c_ui
 /// `address` must be null or point to `length` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn bind(fd: c_int, address: *const c_void, length: c_uint) -> c_int {
-    // SAFETY: the caller's promise.
-    let (_, port) = match unsafe { address_from(address, length) } {
-        Ok(found) => found,
-        Err(code) => return fail(code),
-    };
     let socket = match socket_of(fd) {
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
     let mut socket = socket.lock();
+    // SAFETY: the caller's promise.
+    let (_, port) = match unsafe { address_from(address, length, socket.six) } {
+        Ok(found) => found,
+        Err(code) => return fail(code),
+    };
+    let six = socket.six;
     match &mut socket.is {
         // A datagram socket is the service's at once: its port taken,
         // datagrams to it kept.
-        Is::Fresh { port: 0, datagram: true } => match udp_bind(port) {
+        Is::Fresh { port: 0, datagram: true } => match udp_bind(port, six) {
             Ok(udp) => {
                 socket.is = Is::Datagram { socket: udp, peer: None };
                 0
@@ -436,7 +471,8 @@ pub extern "C" fn listen(fd: c_int, _backlog: c_int) -> c_int {
         Is::Connected { .. } => return fail(EISCONN),
         Is::Fresh { .. } | Is::Datagram { .. } => return fail(EOPNOTSUPP),
     };
-    let listener = match net().map(|net| net.tcp_listen(port)) {
+    let six = socket.six;
+    let listener = match net().map(|net| if six { net.tcp_listen6(port) } else { net.tcp_listen(port) }) {
         Ok(Ok(listener)) => listener,
         Ok(Err(error)) => return fail(reason(error)),
         Err(code) => return fail(code),
@@ -461,6 +497,7 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
         Err(code) => return fail(code),
     };
     // Waiting for a connection, with only this socket's lock held.
+    let six = socket.lock().six;
     let stream = {
         let mut socket = socket.lock();
         let deadline = if socket.nonblocking { 0 } else { u64::MAX };
@@ -478,13 +515,13 @@ pub unsafe extern "C" fn accept(fd: c_int, address: *mut c_void, length: *mut c_
     };
     let (from, from_port) = stream.peer();
     // SAFETY: the caller's promise.
-    unsafe { address_to(address, length, from, from_port) };
+    unsafe { address_to(address, length, from, from_port, six) };
     // (Another thread may have taken the last free descriptor
     // meanwhile; then the connection is dropped, closed, as Unix would
     // leave it waiting.)
     with(|state| {
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        state.table[slot] = Some(Open::Socket(shared(Socket { is: Is::Connected { stream, shut: false }, nonblocking: false })));
+        state.table[slot] = Some(Open::Socket(shared(Socket { is: Is::Connected { stream, shut: false }, nonblocking: false, six })));
         slot as c_int
     })
 }
@@ -501,15 +538,6 @@ pub unsafe extern "C" fn sendto(fd: c_int, buffer: *const c_void, count: usize, 
     if flags & !MSG_DONTWAIT != 0 {
         return fail(EOPNOTSUPP);
     }
-    let to = if address.is_null() {
-        None
-    } else {
-        // SAFETY: the caller's promise.
-        match unsafe { address_from(address, length) } {
-            Ok(found) => Some(found),
-            Err(code) => return fail(code),
-        }
-    };
     if buffer.is_null() && count > 0 {
         return fail(EFAULT);
     }
@@ -520,6 +548,15 @@ pub unsafe extern "C" fn sendto(fd: c_int, buffer: *const c_void, count: usize, 
         Err(code) => return fail(code),
     };
     let mut socket = socket.lock();
+    let to = if address.is_null() {
+        None
+    } else {
+        // SAFETY: the caller's promise.
+        match unsafe { address_from(address, length, socket.six) } {
+            Ok(found) => Some(found),
+            Err(code) => return fail(code),
+        }
+    };
     let dont_wait = socket.nonblocking || flags & MSG_DONTWAIT != 0;
     socket.send(bytes, dont_wait, to).map_or_else(fail, |count| count as isize)
 }
@@ -551,7 +588,7 @@ pub unsafe extern "C" fn recvfrom(fd: c_int, buffer: *mut c_void, count: usize, 
         Ok((count, from)) => {
             if let Some((ip, port)) = from {
                 // SAFETY: the caller's promise.
-                unsafe { address_to(address, length, ip, port) };
+                unsafe { address_to(address, length, ip, port, socket.six) };
             }
             count as isize
         }
@@ -608,9 +645,21 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
 /// taken and changes nothing - a port is free again as soon as nothing
 /// uses it. Nothing else is known.
 #[no_mangle]
-pub extern "C" fn setsockopt(fd: c_int, level: c_int, option: c_int, _value: *const c_void, _length: c_uint) -> c_int {
+pub extern "C" fn setsockopt(fd: c_int, level: c_int, option: c_int, value: *const c_void, length: c_uint) -> c_int {
     match socket_of(fd) {
         Ok(_) if level == SOL_SOCKET && option == SO_REUSEADDR => 0,
+        // An IPv6 socket for IPv4 machines too (K36): what every one is.
+        Ok(socket) if level == IPPROTO_IPV6 && option == IPV6_V6ONLY && socket.lock().six => {
+            if value.is_null() || (length as usize) < core::mem::size_of::<c_int>() {
+                return fail(EINVAL);
+            }
+            // SAFETY: not null, and the caller's promise of `length`
+            // bytes, enough for an int.
+            match unsafe { value.cast::<c_int>().read_unaligned() } {
+                0 => 0,
+                _ => fail(ENOPROTOOPT),
+            }
+        }
         Ok(_) => fail(ENOPROTOOPT),
         Err(code) => fail(code),
     }
@@ -632,13 +681,15 @@ pub unsafe extern "C" fn getsockname(fd: c_int, address: *mut c_void, length: *m
         Ok(socket) => socket,
         Err(code) => return fail(code),
     };
-    let port = match &socket.lock().is {
+    let socket = socket.lock();
+    let port = match &socket.is {
         Is::Fresh { port, .. } => *port,
         Is::Connected { stream, .. } => stream.local_port(),
         Is::Listening(listener) => listener.port(),
         Is::Datagram { socket, .. } => socket.port(),
     };
+    let nobody = if socket.six { Ip::V6(Ipv6::UNSPECIFIED) } else { Ip::V4(Ipv4::NONE) };
     // SAFETY: the caller's promise.
-    unsafe { address_to(address, length, Ipv4::NONE, port) };
+    unsafe { address_to(address, length, nobody, port, socket.six) };
     0
 }
