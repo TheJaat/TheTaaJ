@@ -130,6 +130,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 |---|---|---|
 | K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off **2026-12-03 (`sched-5`, entry NNN):** the night tests' machine-wide stalls were MaK-WSL's host - memory, and QEMU's vCPUs compacting it for huge pages (eight machines silent in the same second); 280 boots of main to the SMP self-test without one. The host's setting changed (the user's choice). |
 | K?-cpu2-idle | 2 | AArch64's 4-CPU boot: CPU 2 ran none of the self-test's spinning threads in 2 s (`{0, 1, 3}`), twice (entry 283, entry NNN); not reproduced in 60 boots. Look at an idle CPU claimed (`reschedule`) whose interrupt is lost: later offers pass it over, and its ticks are stopped |
+| K?-cat-stall | 2 | The PC's `boot64-test`: after `cat long`, the shell never came back and the serial line said nothing more - twice in about twenty boots (entry NNN, `devices-irq-dma`), before and after its bug 3's fix. `qemu-boot.sh` now leaves every CPU's registers (`$LOG.cpus`) for the next one; whether it is older than COM1's transmit interrupt is not known |
 | K199 | 2 | **Done on branch `sched-5` (entry NNN)**, with K192: the answer wakes its caller onto the server's CPU |
 | K192 | 2 | **Done on branch `sched-5` (entry NNN)**: a call's request woken onto the caller's CPU; `channel_call` on 2 CPUs 38-58 us -> 7-9 us |
 | K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
@@ -173,16 +174,16 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K78 | 2 | USB as a bus |
 | K5 | 2 | Intel I219 |
 | K6 | 2 | Realtek |
-| K79 | 2 | MSI-X queues (K68 done, entry 129) |
-| K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts` |
+| K79 | 2 | MSI-X queues (K68 done, entry 129): several vectors per device, each on a CPU of its own, and NVMe with four queues, on `devices-irq-dma` (entry NNN). Left: the network cards' rings |
+| K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts`; the PC's COM1 written by its own interrupt on `devices-irq-dma` (entry NNN). Left: AArch64 (the line is the `serial` driver's) |
 | K13 | 2 | The AML interpreter |
 | K14 | 2 | `_PRT` |
 | K16 | 2 | A clean shutdown's driver half (`services`' K149, done in `services-1`, has the rest) |
 | K159 | 3 | Power button, lid and battery as events (is K15, K17) |
 | K17 | 3 | Battery and lid |
 | K12 | 3 | The installer: BIOS boot of the installed disk, a real PC (choosing among disks done, entry 290) |
-| K27 | 3 | An IOMMU |
-| K80 | 3 | DMA into a program's memory (with K27) |
+| K27 | 3 | An IOMMU: Intel VT-d, one unit, every device in a domain of its own, on `devices-irq-dma` (entry NNN). Left: several units, AMD-Vi, the SMMU |
+| K80 | 3 | DMA into a program's memory (with K27): DMA_MAP on `devices-irq-dma` (entry NNN). Left: the disk drivers using it |
 | K83 | 3 | Device power states |
 | K158 | 3 | Suspend and resume (is K18) |
 | K18 | 3 | Suspend to RAM |

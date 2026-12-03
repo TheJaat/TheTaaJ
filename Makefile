@@ -1017,6 +1017,19 @@ endif
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/nvme-test.sh $(ISO64_IMG) $(NVME64_LOG).disk $(NVME64_LOG)
 	@echo "nvme64-test passed"
 
+# The IOMMU (K27) and DMA into a program's own memory (K80): a q35 with
+# QEMU's VT-d, the disk on NVMe through it, and QEMU's edu device, whose
+# driver checks what a device may and may not reach
+# (scripts/iommu-test.sh).
+IOMMU64_LOG = $(BUILD_DIR)/iommu64.log
+iommu64-test: iso64 cprogs64 tfstool-rs
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	$(call make-test-disk,$(IOMMU64_LOG).disk)
+	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IOMMU64_LOG).disk $(IOMMU64_LOG)
+	@echo "iommu64-test passed"
+
 # The installer (K12) and where an installed system's kernel lives (K134,
 # the EFI system partition): a PC booted from the ISO with its test disk
 # (and /boot on it) and an empty NVMe disk of 64 MiB; `install` writes a
@@ -2984,6 +2997,7 @@ TEST64_PARTS = \
 	uefi-place64-test \
 	ahci64-test \
 	nvme64-test \
+	iommu64-test \
 	install64-test \
 	ab64-test \
 	audio64-test \

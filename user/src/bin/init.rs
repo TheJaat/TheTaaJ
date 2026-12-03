@@ -544,6 +544,20 @@ fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Hand
     }
 }
 
+/// Starts the test device's driver (`edu`, K27/K80): its device, DMA
+/// memory and description, nothing to serve.
+fn start_test_driver(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle) {
+    let Ok((info_tx, info_rx)) = taaj::channel_create() else { return };
+    let _ = taaj::send(info_tx, &info.to_bytes(), &[]);
+    let grants = [(device, 0), (dma, READ | WRITE), (info_rx, RECEIVE)];
+    if start(launcher, "edu", &grants, 0).is_err() {
+        println!("[init] the test device's driver would not start");
+    }
+    for handle in [info_tx, info_rx] {
+        let _ = taaj::close(handle);
+    }
+}
+
 /// Starts a driver for a disk besides the system's (K12; several since
 /// K76): the same program as the system disk's kind would have, with its
 /// own device, DMA memory and request channel. Its description is sent
@@ -688,6 +702,9 @@ fn main() -> i64 {
     let mut target_disks: [Option<(&str, PciDeviceInfo, [Handle; 3])>; devices::TARGETS] = [None; devices::TARGETS];
     // An HD Audio controller (K47): the first one.
     let mut audio_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
+    // A device only tests have (K27, K80: QEMU's edu): its driver runs
+    // its checks and says how they went.
+    let mut test_device: Option<(PciDeviceInfo, [Handle; 3])> = None;
     // Keyboards, mice, tablets - virtio ones: each with its handles,
     // kept here and copied to each `hid` that is started.
     let mut inputs: [Option<(MmioDeviceInfo, [Handle; 3], usize)>; INPUTS_MAX] = [None; INPUTS_MAX];
@@ -755,6 +772,7 @@ fn main() -> i64 {
                             (devices::Kind::Usb, _) => usb_controller = Some((info, kept, 2)),
                             (devices::Kind::Gpu, _) => gpu_device = Some((info, kept, 2)),
                             (devices::Kind::Audio, _) => audio_device = Some((info, kept, 2)),
+                            (devices::Kind::Test, _) => test_device = Some((info, kept)),
                             // Inputs arrive in memory (AArch64), not on PCI.
                             (devices::Kind::Input, _) => {}
                         }
@@ -894,6 +912,9 @@ fn main() -> i64 {
     // is the mixer's requests, and the driver's are the mixer's alone.
     let Ok((audio_in, audio_out)) = keeper.pair("audio.in") else { return 2 };
     // (Both started once: not again by an init started again, K147.)
+    if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
+        start_test_driver(launcher, &info, device, dma);
+    }
     match audio_device {
         Some(_) if recovering => {}
         Some((info, [device, dma, _], _)) => match taaj::channel_create() {

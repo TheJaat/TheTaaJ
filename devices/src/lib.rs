@@ -39,6 +39,9 @@ pub enum Kind {
     Input,
     /// An Intel HD Audio controller: the sound card (K47).
     Audio,
+    /// A device only tests have: QEMU's "edu", whose driver checks DMA
+    /// through the IOMMU (K27, K80) and says how it went.
+    Test,
 }
 
 impl Kind {
@@ -181,7 +184,14 @@ pub const DRIVERS: &[Driver] = &[
     // Each ring: its BDL's page and 16 pages (64 KiB) - the output's,
     // then the input's (K48).
     Driver { name: "audio", kind: Kind::Audio, dma_pages: 2 * (1 + 16), matches: Match::PciSubclass(hda::CLASS, hda::SUBCLASS) },
+    // QEMU's teaching device, in `iommu64-test` only: a page to copy
+    // through (user/src/bin/edu.rs).
+    Driver { name: "edu", kind: Kind::Test, dma_pages: 1, matches: Match::PciIds(EDU_VENDOR, &[EDU_DEVICE]) },
 ];
+
+/// QEMU's "edu" device (hw/misc/edu.c).
+pub const EDU_VENDOR: u16 = 0x1234;
+pub const EDU_DEVICE: u16 = 0x11e8;
 
 impl Match {
     fn pci(&self, pci: &Pci) -> bool {
@@ -220,12 +230,12 @@ pub fn dma_pages(driver: &str) -> Option<u64> {
 /// `Kind::most`.
 #[derive(Debug, Default)]
 pub struct Taken {
-    counts: [usize; 6],
+    counts: [usize; 7],
 }
 
 impl Taken {
     pub const fn new() -> Taken {
-        Taken { counts: [0; 6] }
+        Taken { counts: [0; 7] }
     }
 
     /// Takes one device of `kind`: its number among those of its kind
