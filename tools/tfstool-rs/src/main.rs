@@ -40,6 +40,7 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool get   <image> <name>
        tfstool rm    <image> <name>
        tfstool mv    <image> <from> <to>
+       tfstool link  <image> <from> <to>   a second name for a file (version 9)
        tfstool touch <image> <name>
        tfstool write <image> <name> <offset> <file>
        tfstool gpt   <disk> <image> [esp]";
@@ -133,6 +134,15 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
                 .rename(from, to)
                 .map_err(|e| format!("mv: {from} to {to}: {e}"))?;
             println!("mv: ok");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        // A second name for a file (J109): the volume becomes version 9.
+        ["link", image, from, to] => {
+            open(image)?
+                .link(from, to)
+                .map_err(|e| format!("link: {from} as {to}: {e}"))?;
+            println!("link: ok");
             Ok(ExitCode::SUCCESS)
         }
 

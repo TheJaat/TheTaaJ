@@ -168,7 +168,14 @@ request Crash 23
     data: bytes
     handle answer
 
-# What most requests are answered: a Status (0 Ok ... 17 Poisoned), then what the request says.
+# `name`'s file given a second name (J109), the path in `data`: as Rename. Not a directory (IsDirectory); NotPermitted where the store has no hard links.
+request Link 24
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# What most requests are answered: a Status (0 Ok ... 18 NotPermitted), then what the request says.
 reply Answer
     status: u8
     payload: bytes

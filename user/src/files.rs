@@ -621,6 +621,28 @@ impl Files {
         exchange(channel, self.patience, request, &[], &mut reply).map(|_| ())
     }
 
+    /// Gives the file `from` names a second name, `to` (J109): one file
+    /// under both from then on. Both on one file service (CrossMount, as
+    /// Linux's EXDEV); a mount point is a directory (IsDirectory) and a
+    /// name in use (Exists). Not a directory; and where the store has no
+    /// hard links (FAT, /tmp's memory): NotPermitted.
+    pub fn link(&self, from: &str, to: &str) -> Result<(), FileError> {
+        let (channel, from, from_mount) = self.route(from);
+        let (other, to, to_mount) = self.route(to);
+        if from_mount {
+            return Err(FileError::Refused(Status::IsDirectory));
+        }
+        if to_mount {
+            return Err(FileError::Refused(Status::Exists));
+        }
+        if channel != other {
+            return Err(FileError::Refused(Status::CrossMount));
+        }
+        let mut reply = [0u8; MESSAGE_MAX];
+        let request = Request { op: protocol::LINK, name: &from, number: 0, data: to.as_bytes() };
+        exchange(channel, self.patience, request, &[], &mut reply).map(|_| ())
+    }
+
     /// The whole path, from the root, that `name` means here ("" is
     /// the root).
     pub fn resolve(&self, name: &str) -> String {

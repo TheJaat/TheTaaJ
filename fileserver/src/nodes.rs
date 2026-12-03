@@ -198,15 +198,17 @@ impl Nodes {
         if request.op == protocol::TOUCH && request.name.is_empty() && self.get(id).is_some_and(|node| node.kind == Kind::File && node.may_touch) {
             access = Access::ReadWrite;
         }
-        let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME);
+        let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME | protocol::LINK);
         if changes && access == Access::ReadOnly {
             return Err(Status::ReadOnly);
         }
         // Watched (J69): whether a WRITE or TRUNCATE makes the file, asked
         // before it does.
         let existed = self.watching && matches!(request.op, protocol::WRITE | protocol::TRUNCATE) && store.stat(&path).is_ok();
+        // RENAME's and LINK's second path, through this client's places
+        // as the first is.
         let renamed_to = match request.op {
-            protocol::RENAME => {
+            protocol::RENAME | protocol::LINK => {
                 let to = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
                 Some(self.resolve(id, to)?.0)
             }
@@ -220,6 +222,8 @@ impl Nodes {
                 protocol::MKDIR => Some(Change::new(What::Made, &path)),
                 protocol::REMOVE => Some(Change::new(What::Removed, &path)),
                 protocol::RENAME => renamed_to.as_deref().map(|to| Change::renamed(&path, to)),
+                // A second name (J109): made, where it is.
+                protocol::LINK => renamed_to.as_deref().map(|to| Change::new(What::Made, to)),
                 _ => None,
             };
             self.changes.extend(change);
@@ -234,6 +238,7 @@ impl Nodes {
         match request.op {
             protocol::REMOVE => self.remove(store, &path).map(|()| 0),
             protocol::RENAME => self.rename(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
+            protocol::LINK => store.link(&path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
             // alone: the bytes of REMOVED itself are not for listing.
             protocol::LIST if path.is_empty() => {
@@ -777,6 +782,37 @@ mod tests {
         assert_eq!(again.restore(&mut store, &file_bytes), None);
         assert_eq!(again.restore(&mut store, b"ab"), None);
         assert_eq!(again.restore(&mut store, &[0, 0, 0, 0, 0xff]), None);
+    }
+
+    #[test]
+    fn a_second_name_on_disk_and_none_in_memory() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        nodes.watching = true;
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "a", b"one file"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        nodes.take_changes();
+        // From a directory opened, the second path is its too.
+        let d = open_node(&mut nodes, &mut store, ROOT, "d", open::READ | open::DIRECTORY | open::WRITE).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, b"d/b").0, Status::Ok);
+        assert_eq!(nodes.take_changes(), [Change::new(What::Made, "d/b")]);
+        assert_eq!(ask(&mut nodes, &mut store, d, protocol::LINK, "b", 0, b"c").0, Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "d/c"), Ok(b"one file".to_vec()));
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/b", b"ONE"), Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "a"), Ok(b"ONE file".to_vec()), "one file, three names");
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "d", 0, b"e").0, Status::IsDirectory);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, b"d/b").0, Status::Exists);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, &[0xFF]).0, Status::BadRequest);
+        // Removed by one name, the others still have it.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "a", 0, &[]).0, Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "d/c"), Ok(b"ONE file".to_vec()));
+        // Files in memory have no hard links.
+        let mut memory = RamStore::new();
+        let mut nodes = Nodes::new(&mut memory);
+        assert_eq!(write(&mut nodes, &mut memory, ROOT, "a", b"x"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut memory, ROOT, protocol::LINK, "a", 0, b"b").0, Status::NotPermitted);
     }
 
     #[test]

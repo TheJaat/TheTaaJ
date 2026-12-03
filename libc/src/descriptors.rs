@@ -334,6 +334,8 @@ pub(crate) fn reason(error: FileError) -> c_int {
         FileError::Refused(No::Busy) => ENFILE,
         FileError::Refused(No::CrossMount) => crate::errno::EXDEV,
         FileError::Refused(No::MountPoint) => crate::errno::EBUSY,
+        // No hard links on this file system (J109): as Linux says of FAT.
+        FileError::Refused(No::NotPermitted) => crate::errno::EPERM,
         // Still a link after LINKS_MAX of them were followed (J77).
         FileError::Refused(No::Link) => crate::errno::ELOOP,
         FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned) => EIO,
@@ -873,6 +875,32 @@ unsafe fn rename_places(fromfd: c_int, from: &str, tofd: c_int, to: &str) -> c_i
     };
     match done {
         Ok(()) => 0,
+        Err(error) => fail(reason(error)),
+    }
+}
+
+/// The two names placed, and a second name given where both are
+/// (J109): one request on one place; else by their names in the
+/// namespace, where `Files::link` says EXDEV for two mounts.
+/// 0, or -1 and errno: EPERM for a directory, as Linux says of a hard
+/// link to one.
+pub(crate) fn link_places(fromfd: c_int, from: &str, tofd: c_int, to: &str) -> c_int {
+    let places = with(|state| Ok((crate::at::place(state, fromfd, from)?, crate::at::place(state, tofd, to)?)));
+    let (from, to) = match places {
+        Ok(places) => places,
+        Err(code) => return fail(code),
+    };
+    let done = if from.on == to.on {
+        from.files.link(&from.name, &to.name)
+    } else {
+        match with(|state| state.files().cloned()) {
+            Some(files) => files.link(&from.shown, &to.shown),
+            None => return fail(EACCES),
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(FileError::Refused(taaj::files::Status::IsDirectory)) => fail(crate::errno::EPERM),
         Err(error) => fail(reason(error)),
     }
 }

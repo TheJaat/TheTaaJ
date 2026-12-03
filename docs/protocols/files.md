@@ -316,9 +316,22 @@ A test of K148: the service dies serving it, unanswered; refused (Poisoned) afte
 
 Handles, in order: answer.
 
+## Link (request 24)
+
+`name`'s file given a second name (J109), the path in `data`: as Rename. Not a directory (IsDirectory); NotPermitted where the store has no hard links.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 24 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 17 Poisoned), then what the request says.
+What most requests are answered: a Status (0 Ok ... 18 NotPermitted), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|

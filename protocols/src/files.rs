@@ -31,6 +31,7 @@ pub const OP_UTIMES: u8 = 20;
 pub const OP_SYMLINK: u8 = 21;
 pub const OP_READLINK: u8 = 22;
 pub const OP_CRASH: u8 = 23;
+pub const OP_LINK: u8 = 24;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -914,7 +915,44 @@ impl<'a> Crash<'a> {
     }
 }
 
-/// What most requests are answered: a Status (0 Ok ... 17 Poisoned), then what the request says.
+/// `name`'s file given a second name (J109), the path in `data`: as Rename. Not a directory (IsDirectory); NotPermitted where the store has no hard links.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Link<'a> {
+    pub const OP: u8 = 24;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text8(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text8(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Link { name, number, data })
+    }
+}
+
+/// What most requests are answered: a Status (0 Ok ... 18 NotPermitted), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
     pub status: u8,
@@ -1082,6 +1120,7 @@ pub enum Request<'a> {
     Symlink(Symlink<'a>),
     Readlink(Readlink<'a>),
     Crash(Crash<'a>),
+    Link(Link<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -1112,6 +1151,7 @@ impl<'a> Request<'a> {
             Symlink::OP => Symlink::decode(message).map(Request::Symlink),
             Readlink::OP => Readlink::decode(message).map(Request::Readlink),
             Crash::OP => Crash::decode(message).map(Request::Crash),
+            Link::OP => Link::decode(message).map(Request::Link),
             _ => None,
         }
     }
@@ -1221,6 +1261,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Crash::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Crash(sent)));
+        let sent = Link { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Link::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Link(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

@@ -196,6 +196,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.set_times(check_directory(path)?, accessed, modified).map_err(status)
     }
 
+    fn link(&mut self, from: &str, to: &str) -> Result<(), Status> {
+        self.volume.link(check(from)?, check(to)?).map_err(status)
+    }
+
     fn symlink(&mut self, path: &str, target: &[u8]) -> Result<(), Status> {
         self.volume.symlink(check(path)?, target).map_err(status)
     }
