@@ -1112,7 +1112,7 @@ swap64-test: iso64 cprogs64 tfstool-rs
 LOG64_LOG = $(BUILD_DIR)/log64.log
 log64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(LOG64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/log-test.sh $(ISO64_IMG) $(LOG64_LOG).disk $(LOG64_LOG)
+	@$(KERNEL64_DIR)/scripts/log-test.sh x86_64 $(ISO64_IMG) $(LOG64_LOG).disk $(LOG64_LOG)
 	@echo "log64-test passed"
 
 # `top` (K141): the processes' CPU, memory, threads and handles,
@@ -2863,6 +2863,17 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+LOG_A64_LOG = $(BUILD_DIR)/aarch64/log.log
+aarch64-log-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LOG_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/log-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LOG_A64_LOG).disk $(LOG_A64_LOG)
+	@echo "aarch64-log-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 aarch64-pages-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -3121,6 +3132,7 @@ TEST64_PARTS = \
 	kill64-test \
 	power64-test \
 	log64-test \
+	aarch64-log-test \
 	top64-test \
 	aarch64-top-test \
 	trace64-test \
