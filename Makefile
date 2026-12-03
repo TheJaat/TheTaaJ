@@ -1123,17 +1123,6 @@ top64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/top-test.sh x86_64 $(ISO64_IMG) $(TOP64_LOG).disk $(TOP64_LOG)
 	@echo "top64-test passed"
 
-# The same on AArch64 (K168).
-TOP_A64_LOG = $(BUILD_DIR)/aarch64/top.log
-aarch64-top-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
-ifeq ($(HAVE_A64),yes)
-	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(TOP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
-	@$(KERNEL64_DIR)/scripts/top-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TOP_A64_LOG).disk $(TOP_A64_LOG)
-	@echo "aarch64-top-test passed"
-else
-	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
-endif
 
 # Tracing (K139): `trace` records the kernel's events on every CPU for a
 # span, and shows them (scripts/trace-test.sh).
@@ -1143,17 +1132,6 @@ trace64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/trace-test.sh x86_64 $(ISO64_IMG) $(TRACE64_LOG).disk $(TRACE64_LOG)
 	@echo "trace64-test passed"
 
-# The same on AArch64 (K168).
-TRACE_A64_LOG = $(BUILD_DIR)/aarch64/trace.log
-aarch64-trace-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
-ifeq ($(HAVE_A64),yes)
-	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(TRACE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
-	@$(KERNEL64_DIR)/scripts/trace-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TRACE_A64_LOG).disk $(TRACE_A64_LOG)
-	@echo "aarch64-trace-test passed"
-else
-	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
-endif
 
 # The profiler (K140): the timer's samples of where each CPU is, by the
 # kernel's functions and the programs' addresses (scripts/profile-test.sh).
@@ -1163,17 +1141,6 @@ profile64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/profile-test.sh x86_64 $(ISO64_IMG) $(PROFILE64_LOG).disk $(PROFILE64_LOG)
 	@echo "profile64-test passed"
 
-# The same on AArch64 (K168).
-PROFILE_A64_LOG = $(BUILD_DIR)/aarch64/profile.log
-aarch64-profile-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
-ifeq ($(HAVE_A64),yes)
-	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(PROFILE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
-	@$(KERNEL64_DIR)/scripts/profile-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PROFILE_A64_LOG).disk $(PROFILE_A64_LOG)
-	@echo "aarch64-profile-test passed"
-else
-	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
-endif
 
 # The debugger (K142): stop a program, its registers and memory, a
 # breakpoint caught and gone past (scripts/debug-test.sh).
@@ -2834,6 +2801,41 @@ ifeq ($(HAVE_CC),yes)
 	@echo "pages64-test passed"
 else
 	@echo "FAIL: the pages test needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+# top, trace and profile on AArch64 too (K168) - here, below HAVE_A64,
+# which `ifeq` reads as the Makefile is read.
+TOP_A64_LOG = $(BUILD_DIR)/aarch64/top.log
+aarch64-top-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(TOP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/top-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TOP_A64_LOG).disk $(TOP_A64_LOG)
+	@echo "aarch64-top-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+TRACE_A64_LOG = $(BUILD_DIR)/aarch64/trace.log
+aarch64-trace-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(TRACE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/trace-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TRACE_A64_LOG).disk $(TRACE_A64_LOG)
+	@echo "aarch64-trace-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+PROFILE_A64_LOG = $(BUILD_DIR)/aarch64/profile.log
+aarch64-profile-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(PROFILE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/profile-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PROFILE_A64_LOG).disk $(PROFILE_A64_LOG)
+	@echo "aarch64-profile-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
 aarch64-pages-test: kernel-aarch64 user-aarch64 tfstool-rs
