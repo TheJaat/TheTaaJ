@@ -1,6 +1,6 @@
 # init started again: keeper, the first process
 
-*Journal entry #NNN · K147, in one branch (`services-4`), stacked on `services-3`. Written on TheJat-WSL/ci. K146 (state that survives a restart), planned with it, is `services-5`.*
+*Journal entry #299 · K147, in one branch (`services-4`), stacked on `services-3`. Written on TheJat-WSL/ci. K146 (state that survives a restart), planned with it, is `services-5`.*
 
 ## Why
 

@@ -1,6 +1,6 @@
 # Open files and watches outlive the file service
 
-*Journal entry #NNN · K146 for the file service, in one branch (`services-5`), stacked on `services-4`. Written on TheJat-WSL/ci. The user chose the scope (2026-12-02): the file service now; net's sockets with K59 in `net-8`; the display's windows a new item, K204.*
+*Journal entry #300 · K146 for the file service, in one branch (`services-5`), stacked on `services-4`. Written on TheJat-WSL/ci. The user chose the scope (2026-12-02): the file service now; net's sockets with K59 in `net-8`; the display's windows a new item, K204.*
 
 ## Why
 
