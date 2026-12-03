@@ -61,6 +61,27 @@ The night test of 2026-12-02 retried a part in most of its 31 runs. The failures
 - with cancelling disabled: the wait is not cut short; the cancel comes at the next cancellation point after;
 - `pthread_cleanup_pop(0)` runs nothing, `pop(1)` runs the handler.
 
+## J59: robust mutexes
+
+**What they are:** a robust mutex whose owner ends holding it is not lost.
+- The next to lock it gets it, with EOWNERDEAD.
+- It then says it consistent (`pthread_mutex_consistent`) once it has put right what the mutex guards. Or it unlocks without that, and every later lock fails with ENOTRECOVERABLE.
+
+**How, in libc, for one program's threads:**
+- `pthread_mutexattr_setrobust`, `getrobust`, `pthread_mutex_consistent`.
+- A robust mutex taken goes on its thread's list. At the thread's end (`pthread_exit`: a return, a cancel, an exit), each one still held is marked OWNER_DEAD and every waiter is woken.
+- The lock, the trylock and a condition's wait take an OWNER_DEAD mutex with EOWNERDEAD, and refuse a NOT_RECOVERABLE one. A condition's wait keeps an inconsistent mutex inconsistent across the wait.
+- Flags in the state word, above the owner's id: OWNER_DEAD, INCONSISTENT, NOT_RECOVERABLE. The robust bit sits in the kind, beside the type.
+
+**Not between programs:** a robust mutex in memory two programs share would need the kernel to know who holds it, as Linux's robust futex list does. TheTaaJ's futexes are each program's own (keyed by process), so a mutex shared between programs is not there yet either.
+
+**Checks** (`threads.c`; 51 -> 59, both machines):
+- a robust mutex's owner ends while another thread waits on it: that thread is woken with EOWNERDEAD;
+- it ends holding it too: the next lock is EOWNERDEAD again;
+- made consistent, it is an ordinary mutex: unlocked, locked;
+- `pthread_mutex_trylock` on one whose owner ended: EOWNERDEAD; unlocked without being made consistent: ENOTRECOVERABLE;
+- `pthread_mutex_consistent` on a mutex that is not robust: EINVAL.
+
 ## The stall: the host, not the kernel
 
 **It is not in TheTaaJ's kernel:**
@@ -88,6 +109,7 @@ The night test of 2026-12-02 retried a part in most of its 31 runs. The failures
 - `sched.rs`: `wake_by_sync`, `enqueue_sync`, `sync_release`, `Cpu::sync_woken`; three host tests.
 - `threads.rs`: `WaitQueue::wake_all_lending` wakes its first waiter sync; `wake_all_answering`; `Thread::serving`, `answering`; `SYNC_WOKEN` (released at the end of a system call, or the next, or at a tick).
 - `abi`: THREAD_INTERRUPT (67). `process.rs`: `ask_interrupt`, `take_interrupt`, dropped at a thread's end. `threads.rs`: `interrupted` looks at it too. `ipc.rs`: `thread_interrupt`.
+- libc: robust mutexes (`pthread_mutexattr_setrobust`/`getrobust`, `pthread_mutex_consistent`; the state's flags; each thread's list).
 - `user/src/lib.rs`: `thread_interrupt`, `futex_wait_ns_once`. libc: `pthread_cancel` interrupts; the three waits look after each wake-up; `pthread_cleanup_push`/`pop` (`pthread.h`, `__taaj_cleanup_push`/`pop`).
 - `ipc.rs`: a sent message wakes as an answer when its sender serves a call (`readable_after_send`), in both the queued and the one-copy path.
 - `aarch64-uefi-test.sh`: `uefi_boot`, above.
