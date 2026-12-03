@@ -1,4 +1,4 @@
-/* netinet/in.h - the address of a port on an IPv4 machine. */
+/* netinet/in.h - the address of a port on an IPv4 or IPv6 machine. */
 #ifndef _NETINET_IN_H
 #define _NETINET_IN_H
 
@@ -30,8 +30,61 @@ struct sockaddr_in {
 #define INADDR_LOOPBACK ((in_addr_t)0x7f000001)
 #define INADDR_NONE ((in_addr_t)0xffffffff)
 
+#define IPPROTO_IP 0
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
+#define IPPROTO_IPV6 41
+
+/* IPv6 (K36): an address is sixteen bytes, in order. */
+struct in6_addr {
+    union {
+        uint8_t __u6_addr8[16];
+        uint16_t __u6_addr16[8];
+        uint32_t __u6_addr32[4];
+    } __in6_union;
+};
+#define s6_addr __in6_union.__u6_addr8
+#define s6_addr16 __in6_union.__u6_addr16
+#define s6_addr32 __in6_union.__u6_addr32
+
+/* As Linux lays it out: the family, the port (network order), the flow
+ * label (0 here), the address, and which interface a link-local
+ * address is on (0: the first). */
+struct sockaddr_in6 {
+    sa_family_t sin6_family;
+    in_port_t sin6_port;
+    uint32_t sin6_flowinfo;
+    struct in6_addr sin6_addr;
+    uint32_t sin6_scope_id;
+};
+
+#define IN6ADDR_ANY_INIT {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}}
+#define IN6ADDR_LOOPBACK_INIT {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}}
+extern const struct in6_addr in6addr_any;      /* "::" */
+extern const struct in6_addr in6addr_loopback; /* "::1" */
+
+/* The longest text of an address, with its terminating 0. */
+#define INET6_ADDRSTRLEN 46
+
+/* setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &0, ...): an IPv6 socket
+ * that reaches IPv4 machines too (::ffff:a.b.c.d) - the only kind here,
+ * and the default; 1 is refused (ENOPROTOOPT). */
+#define IPV6_V6ONLY 26
+
+#define IN6_IS_ADDR_UNSPECIFIED(a) \
+    ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 && (a)->s6_addr32[2] == 0 && (a)->s6_addr32[3] == 0)
+#define IN6_IS_ADDR_LOOPBACK(a) \
+    ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 && (a)->s6_addr32[2] == 0 && (a)->s6_addr[12] == 0 && \
+     (a)->s6_addr[13] == 0 && (a)->s6_addr[14] == 0 && (a)->s6_addr[15] == 1)
+#define IN6_IS_ADDR_MULTICAST(a) ((a)->s6_addr[0] == 0xff)
+#define IN6_IS_ADDR_LINKLOCAL(a) ((a)->s6_addr[0] == 0xfe && ((a)->s6_addr[1] & 0xc0) == 0x80)
+#define IN6_IS_ADDR_SITELOCAL(a) ((a)->s6_addr[0] == 0xfe && ((a)->s6_addr[1] & 0xc0) == 0xc0)
+#define IN6_IS_ADDR_V4MAPPED(a) \
+    ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 && (a)->s6_addr[8] == 0 && (a)->s6_addr[9] == 0 && \
+     (a)->s6_addr[10] == 0xff && (a)->s6_addr[11] == 0xff)
+#define IN6_ARE_ADDR_EQUAL(a, b) \
+    ((a)->s6_addr32[0] == (b)->s6_addr32[0] && (a)->s6_addr32[1] == (b)->s6_addr32[1] && \
+     (a)->s6_addr32[2] == (b)->s6_addr32[2] && (a)->s6_addr32[3] == (b)->s6_addr32[3])
 
 #ifdef __cplusplus
 }

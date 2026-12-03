@@ -8,13 +8,19 @@
 //! the answer is made into C's list: one entry per address, and per
 //! socket type unless the hints ask for one, each with its struct
 //! sockaddr_in, all from malloc in one piece each.
+//!
+//! IPv6 (K36): an IPv6 address written as one is itself, with a struct
+//! sockaddr_in6, for AF_INET6 or AF_UNSPEC; with AF_INET6, "localhost" is
+//! ::1. Names are looked up for their IPv4 addresses only (no AAAA
+//! questions yet): with AF_INET6 a name other than localhost has none.
 
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 
-use taaj::net::{Ipv4, Lookup};
+use taaj::net::{Ip, Ipv4, Ipv6, Lookup};
 
 const AF_UNSPEC: c_int = 0;
 const AF_INET: c_int = 2;
+const AF_INET6: c_int = 10;
 const SOCK_STREAM: c_int = 1;
 const SOCK_DGRAM: c_int = 2;
 const IPPROTO_TCP: c_int = 6;
@@ -35,6 +41,7 @@ const EAI_FAMILY: c_int = -6;
 const EAI_SOCKTYPE: c_int = -7;
 const EAI_SERVICE: c_int = -8;
 const EAI_MEMORY: c_int = -10;
+const EAI_ADDRFAMILY: c_int = -9;
 
 /// netdb.h's struct addrinfo.
 #[repr(C)]
@@ -49,20 +56,17 @@ pub struct AddrInfo {
     pub ai_next: *mut AddrInfo,
 }
 
-/// A struct sockaddr_in (netinet/in.h): 16 bytes.
-#[repr(C)]
-struct SockAddrIn {
-    family: u16,
-    port: [u8; 2],
-    address: [u8; 4],
-    zero: [u8; 8],
-}
+/// A struct sockaddr_in (netinet/in.h): 16 bytes; or a struct
+/// sockaddr_in6, 28 (K36).
+const SOCKADDR_IN: usize = 16;
+const SOCKADDR_IN6: usize = 28;
 
 /// One entry, its address and its name, in one allocation.
 #[repr(C)]
 struct Entry {
     info: AddrInfo,
-    address: SockAddrIn,
+    /// The struct sockaddr_in or sockaddr_in6, aligned as either.
+    address: [u32; SOCKADDR_IN6 / 4],
     name: [u8; 256],
 }
 
@@ -124,7 +128,7 @@ pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char
     if flags & !AI_KNOWN != 0 {
         return EAI_BADFLAGS;
     }
-    if family != AF_UNSPEC && family != AF_INET {
+    if family != AF_UNSPEC && family != AF_INET && family != AF_INET6 {
         return EAI_FAMILY;
     }
     let kinds: &[(c_int, c_int)] = match (socktype, protocol) {
@@ -143,19 +147,29 @@ pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char
             None => return EAI_SERVICE,
         }
     };
+    let loopback = if family == AF_INET6 { Ip::V6(Ipv6::LOOPBACK) } else { Ip::V4(Ipv4([127, 0, 0, 1])) };
     let (addresses, name) = if node.is_null() {
-        (alloc::vec![if flags & AI_PASSIVE != 0 { Ipv4::NONE } else { Ipv4([127, 0, 0, 1]) }], None)
+        let any = if family == AF_INET6 { Ip::V6(Ipv6::UNSPECIFIED) } else { Ip::V4(Ipv4::NONE) };
+        (alloc::vec![if flags & AI_PASSIVE != 0 { any } else { loopback }], None)
     } else {
         // SAFETY: the caller's promise.
         let Ok(name) = unsafe { CStr::from_ptr(node) }.to_str() else { return EAI_NONAME };
-        if flags & AI_NUMERICHOST != 0 && Ipv4::parse(name).is_none() {
+        let written = Ip::parse(name);
+        if flags & AI_NUMERICHOST != 0 && written.is_none() {
             return EAI_NONAME;
         }
+        // An address of the other family than the one asked for.
+        match (family, written) {
+            (AF_INET, Some(Ip::V6(_))) | (AF_INET6, Some(Ip::V4(_))) => return EAI_ADDRFAMILY,
+            _ => {}
+        }
         // What needs no lookup needs no network either.
-        let local = Ipv4::parse(name).or_else(|| name.trim_end_matches('.').eq_ignore_ascii_case("localhost").then_some(Ipv4([127, 0, 0, 1])));
+        let local = written.or_else(|| name.trim_end_matches('.').eq_ignore_ascii_case("localhost").then_some(loopback));
         let looked_up = match (local, crate::sockets::net()) {
             (Some(address), _) => Ok(alloc::vec![address]),
-            (None, Ok(net)) => net.resolve(name, named_server()),
+            // Only IPv4 addresses are looked up.
+            (None, _) if family == AF_INET6 => return EAI_NODATA,
+            (None, Ok(net)) => net.resolve(name, named_server()).map(|found| found.into_iter().map(Ip::V4).collect()),
             // Not given the network: no name can be looked up.
             (None, Err(_)) => return EAI_FAIL,
         };
@@ -181,12 +195,27 @@ pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char
             // SAFETY: a fresh, zeroed Entry.
             unsafe {
                 let e = &mut *entry;
-                e.address = SockAddrIn { family: AF_INET as u16, port: port.to_be_bytes(), address: address.0, zero: [0; 8] };
-                e.info.ai_family = AF_INET;
+                // The family in this machine's order, the port and the
+                // address in the network's.
+                let bytes = (&raw mut e.address).cast::<u8>();
+                let out = core::slice::from_raw_parts_mut(bytes, SOCKADDR_IN6);
+                out[2..4].copy_from_slice(&port.to_be_bytes());
+                let (family, length) = match address {
+                    Ip::V4(v4) => {
+                        out[4..8].copy_from_slice(&v4.0);
+                        (AF_INET, SOCKADDR_IN)
+                    }
+                    Ip::V6(v6) => {
+                        out[8..24].copy_from_slice(&v6.0);
+                        (AF_INET6, SOCKADDR_IN6)
+                    }
+                };
+                out[..2].copy_from_slice(&(family as u16).to_ne_bytes());
+                e.info.ai_family = family;
                 e.info.ai_socktype = kind;
                 e.info.ai_protocol = protocol;
-                e.info.ai_addrlen = size_of::<SockAddrIn>() as c_uint;
-                e.info.ai_addr = (&raw mut e.address).cast();
+                e.info.ai_addrlen = length as c_uint;
+                e.info.ai_addr = bytes.cast();
                 if first.is_null() && flags & AI_CANONNAME != 0 {
                     if let Some(name) = name {
                         let n = name.len().min(255);
@@ -232,7 +261,8 @@ pub extern "C" fn gai_strerror(code: c_int) -> *const c_char {
         EAI_AGAIN => c"the name server did not answer: try again",
         EAI_FAIL => c"the name could not be looked up",
         EAI_NODATA => c"the name has no address",
-        EAI_FAMILY => c"an address family that is not IPv4",
+        EAI_FAMILY => c"an address family that is not IPv4 or IPv6",
+        EAI_ADDRFAMILY => c"an address of the other family than the one asked for",
         EAI_SOCKTYPE => c"a socket type that is not TCP or UDP",
         EAI_SERVICE => c"no such service",
         EAI_MEMORY => c"no memory for the answer",
