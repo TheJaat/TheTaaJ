@@ -147,11 +147,11 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 
 | Item | Wave | Note |
 |---|---|---|
-| K135 | 2 | A relocatable kernel |
-| K25 | 2 | ASLR (the kernel's half after K135): stack and memory on branch `boot-aslr` |
+| K135 | 2 | A relocatable kernel: done for the UEFI loader on `boot-3` (entry NNN) - 2 MiB steps, `place=random`; the BIOS loader still puts it at 1 MiB |
+| K25 | 2 | ASLR: stack and memory (entry 255); programs' code and data on `boot-3` (entry NNN), Rust programs as static PIEs relocated by the kernel, `aslr=off`. Left: the C and C++ programs built position-independent |
 | K133 | 2 | A boot menu: UEFI part on branch `boot-menu`; editing and recovery on `boot-ab` |
-| K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it |
-| K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab` |
+| K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it; by BIOS too on `boot-3` (entry NNN) |
+| K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab`; read by the BIOS loader too, an installed disk bootable without UEFI, on `boot-3` (entry NNN) |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
 | J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half): on branch `boot-secure` |
 

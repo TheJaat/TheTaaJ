@@ -27,7 +27,7 @@
 //!   ms of work per call pays for it: three calls take about 300 ms,
 //!   where without the context they take 30 (K98).
 //!
-//! `threadcheck share N` (K100): N busy threads, all on CPU 1, for four
+//! `threadcheck share N` (K100): N busy threads, all on CPU 1, for ten
 //! seconds, counting what they get through in each tenth of a second
 //! (by the clock, so that two such programs' counts line up). Two run
 //! side by side by thread-test.sh, with 3 threads and with 1, get about
@@ -244,9 +244,14 @@ fn client_pays() {
     println!("threadcheck: a server's time is charged to its client's budget, all passed");
 }
 
-/// How long each count covers, and how many there are: four seconds.
+/// How long each count covers, and how many there are: ten seconds.
+/// The test types the second program's name while the first counts,
+/// and the harness types a key in 80 to 300 ms (a QMP connection, then
+/// a pause): up to 6 s for "threadcheck share 1". Four seconds, as at
+/// first, left the two side by side only when typing was quick - and
+/// often not at all (boot-3's journal, bug 2).
 const BUCKET_NS: u64 = 100_000_000;
-const BUCKETS: usize = 40;
+const BUCKETS: usize = 100;
 
 /// K100: `threadcheck share N` - see the top of the file. Prints the
 /// counts with the clock's tenth of a second of the first.

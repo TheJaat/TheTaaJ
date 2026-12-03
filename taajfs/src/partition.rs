@@ -336,6 +336,46 @@ fn find_mbr(sector0: &[u8; SECTOR], disk_sectors: u64, kind: u8) -> Option<(u64,
     })
 }
 
+/// Where an installed disk's BIOS boot code goes (K134's BIOS half): the
+/// disk's stage1 (`diskboot.bin`, 2 KiB) right after the GPT's entries,
+/// and stage2 after it - in the gap a GPT leaves before its first
+/// partition at GPT_FIRST (a MiB, of which stage2 takes some 30 KiB).
+pub const BIOS_STAGE1: u64 = 2 + GPT_ENTRY_SECTORS;
+pub const BIOS_STAGE2: u64 = BIOS_STAGE1 + 4;
+
+/// Makes a GPT disk boot by BIOS too: `mbr`'s code (mbr.bin) put into
+/// the protective MBR `mbr_sector` (gpt_table's sector 0: its partition
+/// entry and signature stay), told that stage1 is at BIOS_STAGE1; and
+/// the sectors to write - `stage1` (diskboot.bin) there, told where
+/// stage2 is and how long, and `stage2`. None if they are not what they
+/// should be, or stage2 does not fit before `first_partition`.
+pub fn bios_boot(
+    mbr_sector: &mut [u8; SECTOR],
+    first_partition: u64,
+    mbr: &[u8],
+    stage1: &[u8],
+    stage2: &[u8],
+) -> Option<alloc::vec::Vec<(u64, alloc::vec::Vec<u8>)>> {
+    // mbr.bin: one sector, its code before 0x1B0 (where it reads stage1's
+    // sector from). diskboot.bin: 2 KiB, starting with a short jump over
+    // its two fields.
+    if mbr.len() != SECTOR || mbr[510..] != [0x55, 0xAA] || stage1.len() != 2048 || stage1[0] != 0xEB {
+        return None;
+    }
+    let stage2_sectors = stage2.len().div_ceil(SECTOR) as u64;
+    if stage2.is_empty() || stage2_sectors > u64::from(u16::MAX) || BIOS_STAGE2 + stage2_sectors > first_partition {
+        return None;
+    }
+    mbr_sector[..0x1B0].copy_from_slice(&mbr[..0x1B0]);
+    mbr_sector[0x1B0..0x1B8].copy_from_slice(&BIOS_STAGE1.to_le_bytes());
+    let mut first = stage1.to_vec();
+    first[3..11].copy_from_slice(&BIOS_STAGE2.to_le_bytes());
+    first[11..13].copy_from_slice(&(stage2_sectors as u16).to_le_bytes());
+    let mut second = stage2.to_vec();
+    second.resize(stage2_sectors as usize * SECTOR, 0);
+    Some(alloc::vec![(BIOS_STAGE1, first), (BIOS_STAGE2, second)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,5 +603,34 @@ mod tests {
         // And a disk with no table at all is the volume itself.
         let blank = vec![[0u8; SECTOR]; 1 << 12];
         assert_eq!(find_on(&blank), None);
+    }
+
+    #[test]
+    fn a_gpt_disk_is_made_to_boot_by_bios_too() {
+        let table = gpt_table(1 << 16, [1; 16], &[Partition { kind: ESP_GUID, guid: [2; 16], first: GPT_FIRST, count: 2048, name: "EFI system partition" }]).unwrap();
+        let mut mbr_sector = table[0].1;
+        let mut mbr = [0x90u8; SECTOR];
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        let mut stage1 = alloc::vec![0u8; 2048];
+        stage1[0] = 0xEB;
+        let stage2 = alloc::vec![7u8; 1000];
+        let writes = bios_boot(&mut mbr_sector, GPT_FIRST, &mbr, &stage1, &stage2).unwrap();
+        // The code, and where stage1 is; the protective entry and signature kept.
+        assert_eq!(mbr_sector[..0x1B0], mbr[..0x1B0]);
+        assert_eq!(mbr_sector[0x1B0..0x1B8], BIOS_STAGE1.to_le_bytes());
+        assert_eq!(mbr_sector[446..], table[0].1[446..]);
+        // stage1 told where stage2 is (after it) and how long (2 sectors).
+        assert_eq!(writes[0].0, 34);
+        assert_eq!(writes[0].1[3..11], 38u64.to_le_bytes());
+        assert_eq!(writes[0].1[11..13], 2u16.to_le_bytes());
+        assert_eq!((writes[1].0, writes[1].1.len()), (38, 1024));
+        // What is not boot code, or does not fit before the partition.
+        assert!(bios_boot(&mut mbr_sector, GPT_FIRST, &mbr[..511], &stage1, &stage2).is_none());
+        assert!(bios_boot(&mut mbr_sector, GPT_FIRST, &mbr, &stage1[..2047], &stage2).is_none());
+        assert!(bios_boot(&mut mbr_sector, GPT_FIRST, &mbr, &stage1, &[]).is_none());
+        assert!(bios_boot(&mut mbr_sector, 39, &mbr, &stage1, &stage2).is_none());
+        assert!(bios_boot(&mut mbr_sector, 40, &mbr, &stage1, &stage2).is_some());
+        assert!(bios_boot(&mut mbr_sector, GPT_FIRST, &mbr, &stage1, &alloc::vec![0; 1 << 20]).is_none());
     }
 }

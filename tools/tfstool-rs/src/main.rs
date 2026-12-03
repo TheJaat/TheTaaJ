@@ -15,6 +15,7 @@
 //!   tfstool touch <image> <name>              an empty file, or a newer stamp for one that is there
 //!   tfstool write <image> <name> <offset> <file>
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
+//!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
 //!
 //! A name is a path from the root: `docs/notes`. The C tool knows no
 //! directories; a volume that has had one made on it is marked (format
@@ -42,7 +43,8 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool mv    <image> <from> <to>
        tfstool touch <image> <name>
        tfstool write <image> <name> <offset> <file>
-       tfstool gpt   <disk> <image> [esp]";
+       tfstool gpt   <disk> <image> [esp]
+       tfstool bios  <disk> <mbr> <stage1> <stage2>";
 
 fn main() -> ExitCode {
     let owned: Vec<String> = env::args().skip(1).collect();
@@ -68,6 +70,7 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         ["mkfs", image] => mkfs(image, 4096),
         ["gpt", disk, image] => gpt(disk, image, None),
         ["gpt", disk, image, esp] => gpt(disk, image, Some(esp)),
+        ["bios", disk, mbr, stage1, stage2] => bios(disk, mbr, stage1, stage2),
         ["mkfs", image, blocks] => {
             let blocks = blocks
                 .parse::<u32>()
@@ -259,6 +262,44 @@ fn gpt(disk: &str, image: &str, esp: Option<&str>) -> Result<ExitCode, String> {
         write_at(GPT_FIRST * SECTOR as u64, bytes).map_err(|e| format!("gpt: {e}"))?;
     }
     write_at(first * SECTOR as u64, &volume).map_err(|e| format!("gpt: {e}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Puts the BIOS loader's boot code on a GPT disk (K134's BIOS half):
+/// mbr.bin's code in the protective MBR, the disk's stage1 and stage2 in
+/// the gap before the first partition (taajfs::partition::bios_boot,
+/// which `install` uses too).
+fn bios(disk: &str, mbr: &str, stage1: &str, stage2: &str) -> Result<ExitCode, String> {
+    use taajfs::partition::{bios_boot, SECTOR};
+    let read = |path: &str| fs::read(path).map_err(|e| format!("bios: cannot read {path}: {e}"));
+    let (mbr, stage1, stage2) = (read(mbr)?, read(stage1)?, read(stage2)?);
+    let mut file = File::options().read(true).write(true).open(disk).map_err(|e| format!("bios: cannot open {disk}: {e}"))?;
+    let mut head = vec![0u8; 2 * SECTOR];
+    file.read_exact(&mut head).map_err(|e| format!("bios: {disk}: {e}"))?;
+    if &head[SECTOR..SECTOR + 8] != b"EFI PART" {
+        return Err(format!("bios: {disk} has no GPT"));
+    }
+    let at = |o: usize, n: usize| head[SECTOR + o..SECTOR + o + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b));
+    let (table, count, size) = (at(72, 8), at(80, 4), at(84, 4));
+    let mut entries = vec![0u8; (count * size) as usize];
+    file.seek(SeekFrom::Start(table * SECTOR as u64))
+        .and_then(|_| file.read_exact(&mut entries))
+        .map_err(|e| format!("bios: {disk}: {e}"))?;
+    // The first sector any partition uses: the boot code must end before it.
+    let first = entries
+        .chunks(size as usize)
+        .filter(|e| e[..16].iter().any(|&b| b != 0))
+        .map(|e| u64::from_le_bytes(e[32..40].try_into().unwrap()))
+        .min()
+        .ok_or_else(|| format!("bios: {disk} has no partitions"))?;
+    let mut sector0: [u8; SECTOR] = head[..SECTOR].try_into().unwrap();
+    let writes = bios_boot(&mut sector0, first, &mbr, &stage1, &stage2)
+        .ok_or("bios: the boot code is not mbr.bin, diskboot.bin and stage2.bin, or does not fit before the first partition")?;
+    let mut write_at = |lba: u64, bytes: &[u8]| file.seek(SeekFrom::Start(lba * SECTOR as u64)).and_then(|_| file.write_all(bytes));
+    write_at(0, &sector0).map_err(|e| format!("bios: {e}"))?;
+    for (lba, bytes) in &writes {
+        write_at(*lba, bytes).map_err(|e| format!("bios: {e}"))?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
