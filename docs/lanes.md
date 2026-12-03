@@ -129,9 +129,6 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
 | J59 | 2 | More on `sched-5` (entry NNN): cancels inside waits, cleanup handlers, robust mutexes in a program; named semaphores wait for K?-shared-futex |
 | K?-shared-futex | 2 | Futexes in shared memory: named semaphores, robust mutexes between programs (J59's rest) |
-| K97 | 2 | **Done on `sched-contexts-2` (entry NNN)**: scheduling contexts as handles, budgets enforced |
-| K99 | 3 | **Done (entry NNN)**: real time, fair (EEVDF deadlines), background |
-| K98 | 3 | **Done (entry NNN)**: the client's priority (308) and now its budget |
 | K100 | 3 | **Done for processes (entry NNN)**; groups of processes not yet |
 | K157 | 3 | CPU idle states and frequency (Era 27): after K13's AML (`_CST`) |
 
