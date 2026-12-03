@@ -5,10 +5,12 @@
 //! Listens on PORT (80, the port set aside for the web, if not said)
 //! and gives out the files under DIRECTORY (/www if not said): a
 //! request for "/" or for a directory is answered with its
-//! index.html. Connections are served one at a time, one request each,
-//! and closed; others wait their turn in the listener's backlog. After
-//! COUNT connections it ends; without a count it goes on until stopped
-//! (Ctrl+C, or `kill`).
+//! index.html. Each connection is served by a thread of its own, up to
+//! WORKERS at once (others wait in the listener's backlog), and is kept
+//! for request after request while the client wants (K38: HTTP/1.1's
+//! keep-alive), until it is quiet for KEEP_WAIT or has had KEEP_MAX.
+//! After COUNT connections it ends, once they are all served; without a
+//! count it goes on until stopped (Ctrl+C, or `kill`).
 //!
 //! It is given the file service's reading channel only: whatever a
 //! request says, nothing on the disk can be changed through it. And a
@@ -22,7 +24,10 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use net::http::{self, Method, Status};
 use taaj::files::{FileError, Files, Kind, Status as FileStatus};
@@ -44,6 +49,24 @@ const REQUEST_WAIT: u64 = 1000;
 /// not read yet.
 const LINGER: u64 = 200;
 
+/// How long a kept connection may be quiet before the next request:
+/// 5 seconds.
+const KEEP_WAIT: u64 = 500;
+/// Requests on one connection at most: then it is closed, and the
+/// client opens another.
+const KEEP_MAX: u32 = 100;
+/// Connections served at once.
+const WORKERS: usize = 8;
+
+/// A connection, and the bytes read on it that are not a request's yet:
+/// what a client sent after one request (the next, already) is kept for
+/// the next.
+struct Connection {
+    stream: TcpStream,
+    head: Vec<u8>,
+    filled: usize,
+}
+
 /// What was answered, for the log line.
 struct Served {
     status: Status,
@@ -54,20 +77,25 @@ struct Served {
 /// Reads the request's head: the bytes up to the empty line. An error
 /// is the status to answer with - None if there is no one to answer
 /// (the client went away, or never said anything).
-fn read_head(stream: &mut TcpStream, head: &mut [u8]) -> Result<usize, Option<Status>> {
-    let deadline = taaj::ticks() + REQUEST_WAIT;
-    let mut length = 0;
+/// `quiet` is how long the client may take to start one: REQUEST_WAIT
+/// for a connection's first, KEEP_WAIT for the next on a kept one.
+fn read_head(connection: &mut Connection, quiet: u64) -> Result<usize, Option<Status>> {
+    let started = taaj::ticks();
     loop {
-        if let Some(end) = http::head_length(&head[..length]) {
+        if let Some(end) = http::head_length(&connection.head[..connection.filled]) {
             return Ok(end);
         }
-        if length == head.len() {
+        if connection.filled == connection.head.len() {
             return Err(Some(Status::HeadersTooLarge));
         }
-        match stream.read_until(&mut head[length..], deadline) {
-            Ok(Some(0)) | Err(_) => return Err(if length == 0 { None } else { Some(Status::BadRequest) }),
-            Ok(Some(count)) => length += count,
-            Ok(None) => return Err(if length == 0 { None } else { Some(Status::RequestTimeout) }),
+        // Until something comes, the quiet allowed; once it has begun,
+        // the whole request has REQUEST_WAIT from then.
+        let deadline = started + if connection.filled == 0 { quiet } else { REQUEST_WAIT };
+        let filled = connection.filled;
+        match connection.stream.read_until(&mut connection.head[filled..], deadline) {
+            Ok(Some(0)) | Err(_) => return Err(if filled == 0 { None } else { Some(Status::BadRequest) }),
+            Ok(Some(count)) => connection.filled += count,
+            Ok(None) => return Err(if filled == 0 { None } else { Some(Status::RequestTimeout) }),
         }
     }
 }
@@ -95,9 +123,9 @@ fn find(files: &Files, site: &str, name: &str) -> Result<(String, u64), Status> 
 }
 
 /// Writes a small page saying what went wrong (only its head, to HEAD).
-fn refuse(stream: &mut TcpStream, status: Status, body: bool) -> Served {
+fn refuse(stream: &mut TcpStream, status: Status, body: bool, keep: bool) -> Served {
     let page = http::error_page(status);
-    let head = http::response_head(status, "text/html; charset=utf-8", page.len() as u64);
+    let head = http::response_head(status, "text/html; charset=utf-8", page.len() as u64, keep);
     let mut answer = head;
     if body {
         answer.push_str(&page);
@@ -108,8 +136,8 @@ fn refuse(stream: &mut TcpStream, status: Status, body: bool) -> Served {
 
 /// Writes the file: the head, then its bytes a message at a time, as
 /// the file service gives them.
-fn give(stream: &mut TcpStream, files: &Files, file: &str, size: u64, body: bool) -> Served {
-    let head = http::response_head(Status::Ok, http::content_type(file), size);
+fn give(stream: &mut TcpStream, files: &Files, file: &str, size: u64, body: bool, keep: bool) -> Served {
+    let head = http::response_head(Status::Ok, http::content_type(file), size, keep);
     let mut served = Served { status: Status::Ok, bytes: 0 };
     if stream.write(head.as_bytes()).is_err() || !body {
         return served;
@@ -134,28 +162,66 @@ fn give(stream: &mut TcpStream, files: &Files, file: &str, size: u64, body: bool
     served
 }
 
-/// Serves one connection: one request, one answer.
-fn serve(stream: &mut TcpStream, files: &Files, site: &str) -> Option<(String, Served)> {
-    let mut head = vec![0u8; http::HEAD_MAX];
-    let length = match read_head(stream, &mut head) {
+/// Serves one request on a connection: what was asked, what was
+/// answered, and whether the connection is kept for another. None if no
+/// request came (the client went, or was quiet for `quiet`).
+fn serve(connection: &mut Connection, files: &Files, site: &str, quiet: u64, last: bool) -> Option<(String, Served, bool)> {
+    let length = match read_head(connection, quiet) {
         Ok(length) => length,
         Err(None) => return None,
-        Err(Some(status)) => return Some((String::from("-"), refuse(stream, status, true))),
+        Err(Some(status)) => return Some((String::from("-"), refuse(&mut connection.stream, status, true, false), false)),
     };
-    let request = match http::parse(&head[..length]) {
+    let head = connection.head[..length].to_vec();
+    // The rest is the next request's beginning.
+    connection.head.copy_within(length..connection.filled, 0);
+    connection.filled -= length;
+    let request = match http::parse(&head) {
         Ok(request) => request,
-        Err(status) => return Some((String::from("-"), refuse(stream, status, true))),
+        Err(status) => return Some((String::from("-"), refuse(&mut connection.stream, status, true, false), false)),
     };
     let what = format!("{} {}", request.method_name, request.target);
     let body = request.method != Method::Head;
     if request.method == Method::Other {
-        return Some((what, refuse(stream, Status::MethodNotAllowed, true)));
+        // Its body, if it has one, is not read: the connection is not
+        // kept (where the next request would start is not known).
+        return Some((what, refuse(&mut connection.stream, Status::MethodNotAllowed, true, false), false));
     }
+    let keep = request.keep_alive() && !last;
     let served = match http::path(request.target).and_then(|name| find(files, site, &name)) {
-        Ok((file, size)) => give(stream, files, &file, size, body),
-        Err(status) => refuse(stream, status, body),
+        Ok((file, size)) => give(&mut connection.stream, files, &file, size, body, keep),
+        Err(status) => refuse(&mut connection.stream, status, body, keep),
     };
-    Some((what, served))
+    Some((what, served, keep))
+}
+
+/// Serves a connection, request after request while it is kept (K38);
+/// then closes it quietly.
+fn serve_connection(stream: TcpStream, files: &Files, site: &str) {
+    let (from, _) = stream.peer();
+    let mut connection = Connection { stream, head: vec![0u8; http::HEAD_MAX], filled: 0 };
+    let mut served = 0u32;
+    loop {
+        let quiet = if served == 0 { REQUEST_WAIT } else { KEEP_WAIT };
+        match serve(&mut connection, files, site, quiet, served + 1 == KEEP_MAX) {
+            Some((what, answer, keep)) => {
+                served += 1;
+                println!("httpd: {from} \"{what}\" {} {} bytes", answer.status.code(), answer.bytes);
+                if !keep {
+                    break;
+                }
+            }
+            None => {
+                if served == 0 {
+                    println!("httpd: {from} sent no request");
+                }
+                break;
+            }
+        }
+    }
+    if served > 1 {
+        println!("httpd: {from}: {served} requests on one connection");
+    }
+    finish(&mut connection.stream);
 }
 
 /// No more to write; reads what the client still sends, for a while,
@@ -213,8 +279,16 @@ fn main() -> i64 {
         }
     };
     println!("httpd: serving /{site} on port {port}");
+    let files = Arc::new(files);
+    let site = Arc::new(site);
+    // Connections being served now: at WORKERS, the next waits.
+    let busy = Arc::new(AtomicUsize::new(0));
+    let mut workers = Vec::new();
     for _ in 0..count {
-        let mut stream = match listener.accept_until(u64::MAX) {
+        while busy.load(Ordering::Acquire) >= WORKERS {
+            taaj::sleep(1);
+        }
+        let stream = match listener.accept_until(u64::MAX) {
             Ok(Some(stream)) => stream,
             Ok(None) => continue,
             Err(_) => {
@@ -222,14 +296,26 @@ fn main() -> i64 {
                 return 1;
             }
         };
-        let (from, _) = stream.peer();
-        match serve(&mut stream, &files, &site) {
-            Some((what, served)) => {
-                finish(&mut stream);
-                println!("httpd: {from} \"{what}\" {} {} bytes", served.status.code(), served.bytes);
+        busy.fetch_add(1, Ordering::AcqRel);
+        let (files, site, busy_too) = (Arc::clone(&files), Arc::clone(&site), Arc::clone(&busy));
+        match taaj::thread::spawn(move || {
+            serve_connection(stream, &files, &site);
+            busy_too.fetch_sub(1, Ordering::AcqRel);
+        }) {
+            Ok(worker) => workers.push(worker),
+            Err(_) => {
+                busy.fetch_sub(1, Ordering::AcqRel);
+                eprintln!("httpd: no thread for a connection");
             }
-            None => println!("httpd: {from} sent no request"),
         }
+        // Those done: joined, their stacks given back.
+        let (done, running): (Vec<_>, Vec<_>) = workers.into_iter().partition(taaj::thread::JoinHandle::is_finished);
+        done.into_iter().for_each(taaj::thread::JoinHandle::join);
+        workers = running;
     }
+    for worker in workers {
+        worker.join();
+    }
+    println!("httpd: {count} connections served");
     0
 }

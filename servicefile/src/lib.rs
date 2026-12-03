@@ -90,6 +90,8 @@ pub const FACTS: &[&str] = &[
     "usb",
     // A network card.
     "card",
+    // A second one (K57).
+    "card2",
     // Virtio keyboards or pointers.
     "inputs",
     // A PS/2 keyboard (the PC).

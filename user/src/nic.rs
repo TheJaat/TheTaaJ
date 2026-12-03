@@ -9,10 +9,34 @@
 //! One program *sends* on a channel to the driver at a time: the
 //! driver puts the pieces of a frame together in the order they
 //! arrive, whoever sent them.
+//!
+//! Or, with `listen_ring` (K54), both ways through shared rings: memory
+//! this program and the driver map, with no message for a frame - only
+//! a doorbell, when the other side has said it sleeps. The same
+//! `send` and `Frames` either way.
+
+use alloc::rc::Rc;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::nic::{self, Assembler, Fed, Stats};
+use ring::{Consumer, Producer};
 
 use crate::{Error, Handle};
+
+// The driver's layout and the ring crate's agree.
+const _: () = assert!(nic::RING_HEADER == ring::HEADER);
+const _: () = assert!(nic::RING_OUT + ring::size(nic::RING_CAPACITY) == nic::RING_MEMORY);
+const _: () = assert!(ring::record_max(nic::RING_CAPACITY) >= nic::Hint::SIZE + nic::SEGMENTED_MAX);
+
+/// The rings' memory, mapped here: unmapped when the last of the two
+/// sides of this program (the `Nic`, the `Frames`) lets go of it.
+struct Mapping(*mut u8);
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let _ = crate::memory_unmap(self.0);
+    }
+}
 
 /// Why the driver did not do what it was asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,13 +71,15 @@ pub struct Nic {
     /// A frame's first piece went out and its last did not: the driver
     /// must be told to forget it before the next frame begins.
     torn: bool,
+    /// The ring frames are sent through, once `listen_ring` set it up.
+    out: Option<(Producer, Rc<Mapping>)>,
 }
 
 const REPLY_MAX: usize = 1 + Stats::SIZE;
 
 impl Nic {
     pub fn new(requests: Handle) -> Nic {
-        Nic { requests, torn: false }
+        Nic { requests, torn: false, out: None }
     }
 
     /// One exchange; returns the payload length (after the status).
@@ -120,7 +146,7 @@ impl Nic {
         let (ours, theirs) = crate::channel_create()?;
         match crate::send(self.requests, &request[..1 + 2 * count], &[theirs]) {
             Ok(()) => {
-                let frames = Frames { channel: ours, assembler: Assembler::new() };
+                let frames = Frames { channel: ours, way: Way::Messages(Assembler::new()) };
                 // LISTEN has no answer, so by itself it says nothing of
                 // *when* the driver has taken it in. A question after
                 // it does: the driver reads its requests in order. A
@@ -138,6 +164,73 @@ impl Nic {
         }
     }
 
+    /// As `listen`, with both ways through shared rings (K54): the
+    /// frames received come to the returned `Frames` from a ring, and
+    /// `send` puts frames in the other. A driver that does not take
+    /// rings: `listen`'s messages, both ways, as before.
+    pub fn listen_ring(&mut self, types: &[u16]) -> Result<Frames, Error> {
+        let memory = crate::memory_create(nic::RING_MEMORY as u64)?;
+        let base = match crate::memory_map(memory, true) {
+            Ok(base) => base,
+            Err(error) => {
+                let _ = crate::close(memory);
+                return Err(error);
+            }
+        };
+        let mapping = Rc::new(Mapping(base));
+        let mut request = [0u8; 1 + 2 * nic::LISTEN_TYPES_MAX];
+        request[0] = nic::LISTEN_RING;
+        let count = types.len().min(nic::LISTEN_TYPES_MAX);
+        for (bytes, kind) in request[1..].as_chunks_mut::<2>().0.iter_mut().zip(&types[..count]) {
+            *bytes = kind.to_be_bytes();
+        }
+        let (ours, theirs) = crate::channel_create()?;
+        // The memory goes to the driver; the mapping here keeps it.
+        if let Err(error) = crate::send(self.requests, &request[..1 + 2 * count], &[theirs, memory]) {
+            let _ = (crate::close(ours), crate::close(theirs), crate::close(memory));
+            return Err(error);
+        }
+        // As listen's: the answer to a question after it says the
+        // driver has taken the request in - and set RING_TAKEN, if it
+        // took the rings.
+        match self.info() {
+            Ok(_) => {}
+            Err(NicError::Unreachable(error)) => {
+                let _ = crate::close(ours);
+                return Err(error);
+            }
+            Err(NicError::Refused(_)) => {
+                let _ = crate::close(ours);
+                return Err(Error::InvalidArgument);
+            }
+        }
+        // SAFETY: the mapping is RING_MEMORY bytes, page-aligned, and
+        // kept by `mapping` while either side here uses it; the word is
+        // 4-aligned and only ever reached atomically.
+        let taken = unsafe { &*(base.add(nic::RING_TAKEN_AT) as *const AtomicU32) };
+        if taken.load(Ordering::Acquire) != nic::RING_TAKEN {
+            // A driver without rings closed both: messages, then.
+            let _ = crate::close(ours);
+            self.out = None;
+            return self.listen(types);
+        }
+        // SAFETY: RING_IN and RING_OUT are 64-aligned, and the rings'
+        // bytes inside the mapping (abi::nic's layout, checked against
+        // the ring crate's above). This program is the one consumer of
+        // the frames in and the one producer of those out: the rings
+        // are new, and the old ones' (a listen before) are let go here.
+        let rings = unsafe { Consumer::new(base.add(nic::RING_IN), nic::RING_CAPACITY).zip(Producer::new(base.add(nic::RING_OUT), nic::RING_CAPACITY)) };
+        let Some((frames_in, frames_out)) = rings else {
+            let _ = crate::close(ours);
+            return Err(Error::InvalidArgument);
+        };
+        // Frames sent from now on go to the new driver's ring, and a
+        // frame half sent in pieces to the old one is forgotten.
+        self.out = Some((frames_out, Rc::clone(&mapping)));
+        self.torn = false;
+        Ok(Frames { channel: ours, way: Way::Ring { frames_in, _mapping: mapping } })
+    }
+
     /// Sends one frame: destination, source, type, payload - 14 to
     /// 1514 bytes. No answer comes. QueueFull if the driver is not
     /// keeping up: the frame was not sent, and may be offered again.
@@ -150,6 +243,31 @@ impl Nic {
     /// bytes then) the card's to cut up - only what `info` says the card
     /// does.
     pub fn send_hinted(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> Result<(), Error> {
+        if let Some((ring, _)) = &mut self.out {
+            let hinted = hint.map(|hint| hint.to_message());
+            let pushed = match &hinted {
+                Some(message) => ring.push(nic::RING_HINTED, &[&message[1..], frame]),
+                None => ring.push(0, &[frame]),
+            };
+            return match pushed {
+                Ok(()) => {
+                    if ring.wake_needed() {
+                        // A full channel holds doorbells enough already.
+                        match crate::send(self.requests, &[nic::RING_SEND], &[]) {
+                            Ok(()) | Err(Error::QueueFull) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(())
+                }
+                Err(ring::Error::Full) => Err(Error::QueueFull),
+                Err(ring::Error::TooLong) => Err(Error::InvalidArgument),
+                // The driver's position is wrong: the ring is not to be
+                // trusted - frames are lost until the driver is listened
+                // to again.
+                Err(ring::Error::Broken) => Err(Error::PeerClosed),
+            };
+        }
         if self.torn {
             crate::send(self.requests, &[nic::DROP], &[])?;
             self.torn = false;
@@ -177,7 +295,14 @@ impl Nic {
 /// The frames the card receives, as they arrive.
 pub struct Frames {
     channel: Handle,
-    assembler: Assembler,
+    way: Way,
+}
+
+/// How they arrive: in pieces in messages, or whole through a ring (K54),
+/// the channel only for doorbells.
+enum Way {
+    Messages(Assembler),
+    Ring { frames_in: Consumer, _mapping: Rc<Mapping> },
 }
 
 impl Frames {
@@ -194,10 +319,69 @@ impl Frames {
         Ok(self.next_checked_until(frame, deadline)?.map(|(length, _)| length))
     }
 
+    /// Whether a frame may be read now without waiting: a message (or
+    /// the driver gone), or one in the ring. To wait on `channel` with
+    /// other things, ask `sleep` first.
+    pub fn ready(&self) -> bool {
+        let Way::Ring { frames_in, .. } = &self.way else {
+            return matches!(crate::poll(&[self.channel]), Ok(Some(_)));
+        };
+        // Doorbells only wake: taken off the channel here, so that one
+        // left over neither counts as a frame nor wakes a wait later.
+        let mut doorbell = [0u8; 8];
+        loop {
+            if frames_in.pending() {
+                return true;
+            }
+            if !matches!(crate::poll(&[self.channel]), Ok(Some(_))) {
+                return false;
+            }
+            if crate::receive(self.channel, &mut doorbell, &mut []).is_err() {
+                // The driver gone: `next_checked_until` says so.
+                return true;
+            }
+        }
+    }
+
+    /// Whether a frame is in the ring (K54) - no system call: what comes
+    /// on the channel (a doorbell, the driver gone) is for whoever waits
+    /// on it to see. Never for frames in messages.
+    pub fn pending(&self) -> bool {
+        match &self.way {
+            Way::Ring { frames_in, .. } => frames_in.pending(),
+            Way::Messages(_) => false,
+        }
+    }
+
+    /// Before waiting on `channel` (with other things): false if a frame
+    /// is already in the ring - do not wait. True: wait; the driver rings
+    /// the doorbell for the next. `awake` after the wait, either way.
+    pub fn sleep(&self) -> bool {
+        match &self.way {
+            Way::Ring { frames_in, .. } => frames_in.sleep(),
+            Way::Messages(_) => true,
+        }
+    }
+
+    pub fn awake(&self) {
+        if let Way::Ring { frames_in, .. } = &self.way {
+            frames_in.awake();
+        }
+    }
+
+    /// Whether the frames come through rings (K54).
+    pub fn ringed(&self) -> bool {
+        matches!(self.way, Way::Ring { .. })
+    }
+
     /// As `next_until`, and whether the card checked the frame's
     /// checksums and found them right (K58: CHECKED).
     pub fn next_checked_until(&mut self, frame: &mut [u8; nic::FRAME_MAX], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
+        let assembler = match &mut self.way {
+            Way::Messages(assembler) => assembler,
+            Way::Ring { frames_in, .. } => return next_from_ring(frames_in, self.channel, frame, deadline),
+        };
         loop {
             let n = match crate::receive_until(self.channel, &mut message, &mut [], deadline) {
                 Ok((n, _)) => n,
@@ -205,12 +389,43 @@ impl Frames {
                 Err(error) => return Err(error),
             };
             // (A frame too long is the driver's mistake, not a frame.)
-            if let (Fed::Frame(whole), _, checked) = self.assembler.feed_with(&message[..n]) {
+            if let (Fed::Frame(whole), _, checked) = assembler.feed_with(&message[..n]) {
                 if whole.len() <= nic::FRAME_MAX {
                     frame[..whole.len()].copy_from_slice(whole);
                     return Ok(Some((whole.len(), checked)));
                 }
             }
+        }
+    }
+}
+
+/// The next frame from the ring (K54), waiting until `deadline` for the
+/// doorbell if there is none. PeerClosed: the driver has gone - or its
+/// ring is not to be trusted, which comes to the same: listen again.
+fn next_from_ring(frames_in: &mut Consumer, channel: Handle, frame: &mut [u8; nic::FRAME_MAX], deadline: u64) -> Result<Option<(usize, bool)>, Error> {
+    let mut doorbell = [0u8; 8];
+    loop {
+        match frames_in.next(frame) {
+            Ok(Some((tag, length))) => return Ok(Some((length, tag & nic::RING_CHECKED != 0))),
+            Ok(None) => {}
+            // (Longer than a frame: the driver's mistake, skipped.)
+            Err(ring::Error::TooLong) => continue,
+            Err(_) => return Err(Error::PeerClosed),
+        }
+        // A doorbell, or the driver gone: seen without waiting.
+        if matches!(crate::poll(&[channel]), Ok(Some(_))) {
+            crate::receive(channel, &mut doorbell, &mut [])?;
+            continue;
+        }
+        if !frames_in.sleep() {
+            continue;
+        }
+        let rung = crate::receive_until(channel, &mut doorbell, &mut [], deadline);
+        frames_in.awake();
+        match rung {
+            Ok(_) => {}
+            Err(Error::TimedOut) => return Ok(None),
+            Err(error) => return Err(error),
         }
     }
 }

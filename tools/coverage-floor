@@ -24,4 +24,5 @@ script 85
 devices 100
 servicefile 100
 protocols 96
+ring 100
 tools/idl 76
