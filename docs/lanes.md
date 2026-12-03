@@ -220,9 +220,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J82 | 2 | One shell language (supersedes J43, J44) |
-| J43 | 2 | Done by J82 |
-| J44 | 2 | Done by J82 |
 | J83 | 2 | Line editing |
 | J85 | 2 | `termios` (after `desktop`'s K44) |
 | J84 | 2 | `&` and job control (with `desktop`'s K45) |

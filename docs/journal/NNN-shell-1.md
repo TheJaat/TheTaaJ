@@ -49,7 +49,8 @@ New checks in `boot64-test` (and the AArch64 and UEFI boots that type the same k
 - `make libc-test`: sh.rs's 47 tests (new: `functions_called_too_deep_stop`, `ctrl_c_stops_a_loop_of_builtins`, `glob_walks_directories`, and `cd` and `exec` cases), and the rest of libc's.
 - `input`'s tests (75) without `line.rs`.
 - `make user64`, `make user-aarch64`, `make unsafe-check`: the shell built for both CPUs, with no warnings.
-- RESULTS
+- `boot64-test`: failed the first time (bug 7), passed after its fix.
+- A full `make test64` on MaK-WSL under the test lock (KVM for the PC), with boot-3 and devices-usb-2 merged in: every part passed but `kill64-test` - "usb: was not asked three times to die mid-write". That was devices-usb-2's bug, not this branch's: the test looked for the stick's driver as `usb`, and since K78 it is `usbstorage` (devices-usb-2's journal, bug 4). Fixed there, merged here, and `make test64-again` passed: test64 all passed.
 
 ## Bugs
 
@@ -75,4 +76,7 @@ New checks in `boot64-test` (and the AArch64 and UEFI boots that type the same k
 
 ## Testing note
 
-TESTING
+- Lines typed into the keyboard's shell are sh now: `;` ends a command, `(` starts a subshell, `*`, `?` and `[` are wildcards, `$` expands, `#` starts a comment, quotes are removed. A test that types such text as data (C source into `write` or `append`) quotes it - `make-test.sh` and `libc-make-test.sh` do.
+- The shell's messages for mistakes are sh's: a syntax error ("sh: ..."), "cd: too many arguments", "NAME: not found" with `$?` 127. `EXPECT_CD`, `EXPECT_QUOTE`, `EXPECT_REDIR`, `EXPECT_PIPE` and `EXPECT_JOBS` in the Makefile expect them.
+- `boot64-test` (and the AArch64 and UEFI boots with the same keys) checks the language: `$(...)`, `for`, `if`, `$?`, a wildcard, and Ctrl+C stopping a `while` loop ("stopped (Ctrl+C)"). Where the disk has `/bin/sh` (C_KEYS), a compound command after a `|` and a builtin in the background.
+- A program started at the keyboard is given no environment yet: `export X=1; prog` is refused by name.
