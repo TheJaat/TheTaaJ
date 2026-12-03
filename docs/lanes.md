@@ -51,8 +51,8 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | Waiting | For | From lane |
 |---|---|---|
 | `sched` K98 | K97 scheduling contexts (K61 done, K65 entry 308) | `sched` |
-| `ipc` K73 services with several threads; `taajfs` J78 | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs` |
-| `taajfs` J79 a shared page cache | ~~K88 a generic pager~~, J58 sealed objects | `memory` - K88 done (`memory-8`) |
+| `ipc` K73 services with several threads; `taajfs` J78's reads during a commit | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs`; J78's disk half done (`taajfs-10`) |
+| ~~`taajfs` J79 a shared page cache~~ | ~~K88 a generic pager~~, J58 sealed objects | done (`taajfs-10`) |
 | `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
 | `files` J63-J67, `services` ~~K105~~ (done in `services-3`), `crypto` J99 | J62 a namespace per process | `files` |
 | ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
@@ -207,8 +207,7 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 | Item | Wave | Note |
 |---|---|---|
 | K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
-| J78 | 3 | Several requests at a time (after J71, `devices`' K10, `ipc`'s K73) |
-| J79 | 3 | A shared page cache (after `memory`'s K88 and J58) |
+| J78 | 3 | Reads served during a commit (after `ipc`'s K73); its disk half done (`taajfs-10`) |
 
 Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9.
 
