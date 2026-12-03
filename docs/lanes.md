@@ -124,13 +124,13 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 
 | Item | Wave | Note |
 |---|---|---|
-| K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off **2026-12-03 (`sched-5`, entry NNN):** the night tests' machine-wide stalls were MaK-WSL's host - memory, and QEMU's vCPUs compacting it for huge pages (eight machines silent in the same second); 280 boots of main to the SMP self-test without one. The host's setting changed (the user's choice). |
-| K?-cpu2-idle | 2 | AArch64's 4-CPU boot: CPU 2 ran none of the self-test's spinning threads in 2 s (`{0, 1, 3}`), twice (entry 283, entry NNN); not reproduced in 60 boots. Look at an idle CPU claimed (`reschedule`) whose interrupt is lost: later offers pass it over, and its ticks are stopped |
+| K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off **2026-12-03 (`sched-5`, entry 314):** the night tests' machine-wide stalls were MaK-WSL's host - memory, and QEMU's vCPUs compacting it for huge pages (eight machines silent in the same second); 280 boots of main to the SMP self-test without one. The host's setting changed (the user's choice). |
+| K?-cpu2-idle | 2 | AArch64's 4-CPU boot: CPU 2 ran none of the self-test's spinning threads in 2 s (`{0, 1, 3}`), twice (entry 283, entry 315); not reproduced in 60 boots. Look at an idle CPU claimed (`reschedule`) whose interrupt is lost: later offers pass it over, and its ticks are stopped |
 | K?-cat-stall | 2 | The PC's `boot64-test`: after `cat long`, the shell never came back and the serial line said nothing more - twice in about twenty boots (entry NNN, `devices-irq-dma`), before and after its bug 3's fix. `qemu-boot.sh` now leaves every CPU's registers (`$LOG.cpus`) for the next one; whether it is older than COM1's transmit interrupt is not known |
 | K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
-| J59 | 2 | More on `sched-5` (entry NNN): cancels inside waits, cleanup handlers, robust mutexes in a program; named semaphores wait for K?-shared-futex |
-| K?-shared-futex | 2 | Futexes in shared memory: named semaphores, robust mutexes between programs (J59's rest) |
-| K100 | 3 | **Done for processes (entry NNN)**; groups of processes not yet |
+| J59 | 2 | More on `sched-5` (entry 314): cancels inside waits, cleanup handlers, robust mutexes in a program; named semaphores wait for K211 |
+| K211 | 2 | Futexes in shared memory: named semaphores, robust mutexes between programs (J59's rest) |
+| K100 | 3 | **Done for processes (entry 315)**; groups of processes not yet |
 | K157 | 3 | CPU idle states and frequency (Era 27): after K13's AML (`_CST`) |
 
 ### `boot` - MaK-WSL/boot · Era 21, the bootloader (MaK-WSL's alone, rule 7)
@@ -139,11 +139,11 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 
 | Item | Wave | Note |
 |---|---|---|
-| K135 | 2 | A relocatable kernel: done for the UEFI loader on `boot-3` (entry NNN) - 2 MiB steps, `place=random`; the BIOS loader still puts it at 1 MiB |
-| K25 | 2 | ASLR: stack and memory (entry 255); programs' code and data on `boot-3` (entry NNN), Rust programs as static PIEs relocated by the kernel, `aslr=off`. Left: the C and C++ programs built position-independent |
+| K135 | 2 | A relocatable kernel: done for the UEFI loader on `boot-3` (entry 316) - 2 MiB steps, `place=random`; the BIOS loader still puts it at 1 MiB |
+| K25 | 2 | ASLR: stack and memory (entry 255); programs' code and data on `boot-3` (entry 316), Rust programs as static PIEs relocated by the kernel, `aslr=off`. Left: the C and C++ programs built position-independent |
 | K133 | 2 | A boot menu: UEFI part on branch `boot-menu`; editing and recovery on `boot-ab` |
-| K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it; by BIOS too on `boot-3` (entry NNN) |
-| K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab`; read by the BIOS loader too, an installed disk bootable without UEFI, on `boot-3` (entry NNN) |
+| K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it; by BIOS too on `boot-3` (entry 316) |
+| K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab`; read by the BIOS loader too, an installed disk bootable without UEFI, on `boot-3` (entry 316) |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
 | J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half): on branch `boot-secure` |
 
