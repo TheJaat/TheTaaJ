@@ -1,6 +1,6 @@
 # The machine's settings, and an audit log
 
-*Journal entry #NNN · K150 and K113, in one branch (`services-6`), stacked on `services-5`. Written on TheJat-WSL/ci. The `services` lane's last wave, but for K204 and the rest of E3. The two items share lines in init, the Makefile and `servicefile`, so they are one commit.*
+*Journal entry #301 · K150 and K113, in one branch (`services-6`), stacked on `services-5`. Written on TheJat-WSL/ci. The `services` lane's last wave, but for K204 and the rest of E3. The two items share lines in init, the Makefile and `servicefile`, so they are one commit.*
 
 ## Why
 
