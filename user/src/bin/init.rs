@@ -521,8 +521,9 @@ fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
 /// `card`, and serves programs' `requests`.
 fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
     let grants = [(card, SEND), (requests, RECEIVE)];
-    if start(launcher, "mixer", &grants, 0).is_err() {
-        println!("[init] the audio service would not start");
+    match start(launcher, "mixer", &grants, 0) {
+        Ok(process) => prioritize("mixer", servicefile::Priority::Interactive, process),
+        Err(_) => println!("[init] the audio service would not start"),
     }
     for handle in [card, requests] {
         let _ = taaj::close(handle);
@@ -540,8 +541,16 @@ fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Hand
         (info_rx, RECEIVE),
         (requests, RECEIVE),
     ];
-    if start(launcher, "audio", &grants, 0).is_err() {
-        println!("[init] the sound card's driver would not start");
+    // Sound is heard late or not at all when its time passes: the mixer
+    // sends the sum 100 ms ahead, and the card plays silence when that
+    // runs out. At the default priority both waited behind the watched
+    // services (fs, the disk drivers) - a program being loaded took the
+    // CPU for longer, and audio64-test heard gaps in its mixed beeps in
+    // two test64 runs of 2026-12-04. They take little CPU, so they run
+    // with the path from a key to the screen.
+    match start(launcher, "audio", &grants, 0) {
+        Ok(process) => prioritize("audio", servicefile::Priority::Interactive, process),
+        Err(_) => println!("[init] the sound card's driver would not start"),
     }
     // The driver has its copies; init's are not needed.
     for handle in [info_tx, info_rx, requests] {
