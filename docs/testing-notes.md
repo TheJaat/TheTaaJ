@@ -7358,3 +7358,97 @@ Automated: `make swap64-test`, `make aarch64-swap-test` (both read `/var/swap` f
 - `usb64-test`: the tests wait for `usbhid`'s "[usbhid] port N: keys from 0627:0001", not `usb`'s "keyboard ... ready" (bug 2). The sticks are `usbstorage`'s: "[usb] port N: a stick (...) - to usbstorage", then "[usbstorage] port N: disk "QEMU QEMU HARDDISK" ... ready" (a second: "... ready - another stick, not the disk"). The stick machine's `disk stall` restarts `usbstorage`, not `usb`; the keyboard typing the steps is a USB one on the same controller.
 - `stick64-test`: the stick is named by `usbstorage`.
 - At poweroff with a stick as the disk: "usbhid kbd shell fs usbstorage usb" in that order.
+
+---
+
+## 319 · IPv6
+
+[The entry](journal/319-net-7.md)
+
+Start: `make run64` (QEMU's network advertises `fec0::/64`)
+
+| Type | You should see |
+|---|---|
+| (at boot, in the log) | `[net] IPv6: fe80::5054:ff:fe12:3456 on the wire`, `the router is fe80::2`, `this machine is fec0::5054:ff:fe12:3456/64` |
+| `ping fec0::2` | `56 bytes from fec0::2: seq=1 ttl=255 ...` |
+| `netinfo` | `ipv6     fec0::5054:ff:fe12:3456/64`, `router6  fe80::2` |
+
+Automated: `cargo test` in `net/`, `make ipv6-64-test`, `make e1000-64-ipv6-test`, `make aarch64-ipv6-test`.
+
+---
+
+## 320 · /mnt: a FAT volume on a second disk
+
+[The entry](journal/320-files-1.md)
+
+Start: `make run64` with a second disk that is FAT (e.g. `mkfs.fat -C stick.img 65536` and `-drive file=stick.img,format=raw,if=none,id=m0 -device virtio-blk-pci,drive=m0`)
+
+| Type | You should see |
+|---|---|
+| (at boot, in the log) | `[mnt] ready: install.disk's Fat32 at sectors 0 to ..., at /mnt` |
+| `ls /mnt` | the volume's files |
+| `write /mnt/note.txt hello`, then `cat /mnt/note.txt` | `hello` |
+
+Automated: `make mnt64-test`.
+
+---
+
+## 321 · Hard links: TaajFS version 9
+
+[The entry](journal/321-taajfs-9.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `write a one` then `ln a b`, then `append b two` and `cat a` | `one` and `two` |
+| `rm a`, then `cat b` | still both lines |
+| `ln docs d2` | `ln: docs as d2: is a directory` |
+
+Automated: `cargo test` in `taajfs/` and `fileserver/`; `make boot64-test`.
+
+---
+
+## 322 · Several disk requests in flight, and a page cache shared with programs
+
+[The entry](journal/322-taajfs-10.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| (nothing new to type: every `mmap` of a file by a C program uses it) | |
+
+Automated: `cargo test` in `taajfs/` and `fileserver/`; `make pages64-test`, `make fsbench64-test`.
+
+---
+
+## 323 · Sockets that outlive the network service, and TLS 1.3
+
+[The entry](journal/323-net-8.md)
+
+Start: `make run64` with a server on the host: `openssl s_server -www -tls1_3 -accept 4433 -cert tls/tests/certs/leaf.pem -key tls/tests/certs/leaf.key.pem -cert_chain tls/tests/certs/intermediate.pem`, and root.der on the disk (`tfstool put DISK root.der tls/tests/certs/root.der`)
+
+| Type | You should see |
+|---|---|
+| `tlsget 10.0.2.2 4433 taaj.test root.der` | `tlsget: TLS 1.3 with taaj.test, ...; its certificate checked`, then `HTTP/1.0 200 ok` and OpenSSL's page |
+| `tlsget 10.0.2.2 4433 other.test root.der` | `tlsget: refused: a certificate that is not good, or not for this name` |
+| `netsurvive` | `[netsurvive] 13 checks, all passed` |
+
+Automated: `cargo test --features audited` in `tls/`; `make tcp64-test`.
+
+---
+
+## 324 · Packages: a signed format, and the test disks made of them
+
+[The entry](journal/324-crypto-1.md)
+
+Start: on the host, after a build (`make user64`)
+
+| Type | You should see |
+|---|---|
+| `tools/pkgtool/target/release/pkgtool installed build/serial64.log.disk` | each program, `0.1.0` |
+| `tools/tfstool-rs/target/release/tfstool get build/serial64.log.disk var/packages/ls` | `package ls`, its key id, `file bin/ls`, its manifest |
+| `tools/pkgtool/target/release/pkgtool key /tmp/mine` then `pkgtool show A.pkg --trust /tmp/mine.pub` | `signed by a key not trusted` |
+
+Automated: `cargo test --features audited` in `pkg/`, `cargo test` in `tools/pkgtool`; `make boot64-test`.
