@@ -1,0 +1,314 @@
+/* The `window` protocol, version 1. The window protocol (gui::protocol): how programs open and use windows. OPEN and NOTIFY go on the window server's channel ("windows"); after OPEN, a window's own channel carries the program's requests one way and the server's events the other. Numbers little-endian. The three sets reuse the same first bytes, and the IDL allows a byte once, so only the program's requests on a window's channel are requests here; OPEN, NOTIFY and the events are replies whose first field, `kind`, is their first byte.
+ * Written by tools/idl from idl/window.idl: change that, not this. */
+#ifndef TAAJ_PROTOCOL_WINDOW_H
+#define TAAJ_PROTOCOL_WINDOW_H
+
+#include <taaj/wire.h>
+
+#define WINDOW_VERSION 1
+#define WINDOW_OP_VERSION 0
+#define WINDOW_OP_DAMAGE 1
+#define WINDOW_OP_TITLE 2
+#define WINDOW_OP_WROTE 3
+#define WINDOW_OP_COPIED 4
+#define WINDOW_OP_RESIZED 5
+#define WINDOW_OP_ATTENTION 6
+#define WINDOW_OP_SETTING 7
+
+/* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 0))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, version))
+        return 0;
+    return at;
+}
+
+/* Program to server: this part of the window has new pixels. Each 0 to SIZE_MAX. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_damage_encode(unsigned char *out, size_t room, uint16_t x, uint16_t y, uint16_t width, uint16_t height)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 1))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, y))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, height))
+        return 0;
+    return at;
+}
+
+/* Program to server: a new title, at most TITLE_MAX bytes. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_title_encode(unsigned char *out, size_t room, const void *title, size_t title_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 2))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, title, title_length))
+        return 0;
+    return at;
+}
+
+/* Program to server: the next damage shows this many new characters (K44, K114). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_wrote_encode(unsigned char *out, size_t room, uint32_t count)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 3))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, count))
+        return 0;
+    return at;
+}
+
+/* Program to server: the answer to Copy, `length` bytes of text in the memory object. Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t window_copied_encode(unsigned char *out, size_t room, uint32_t length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 4))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, length))
+        return 0;
+    return at;
+}
+
+/* Program to server: the answer to Resize, the window now this size (1 to SIZE_MAX each), its pixels in the memory object. Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t window_resized_encode(unsigned char *out, size_t room, uint32_t width, uint32_t height)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 5))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, height))
+        return 0;
+    return at;
+}
+
+/* Program to server: the window asks for the user's attention. Nothing follows. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_attention_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 6))
+        return 0;
+    return at;
+}
+
+/* Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_setting_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t value)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 7))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, value))
+        return 0;
+    return at;
+}
+
+/* Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes. Handles: channel, memory. Its length, or 0 if it does not fit. */
+static inline size_t window_open_encode(unsigned char *out, size_t room, uint8_t kind, uint16_t width, uint16_t height, const void *title, size_t title_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, height))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, title, title_length))
+        return 0;
+    return at;
+}
+
+/* Program to server, on "windows": kind 2 (NOTIFY), a notification of 1 to NOTICE_MAX bytes of UTF-8. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_notify_encode(unsigned char *out, size_t room, uint8_t kind, const void *text, size_t text_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_text(out, room, &at, text, text_length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 1 (OPENED), the window's number and the screen's pixel format. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_opened_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t id, uint8_t red_size, uint8_t red_shift, uint8_t green_size, uint8_t green_shift, uint8_t blue_size, uint8_t blue_shift)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, id))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, red_size))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, red_shift))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, green_size))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, green_shift))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, blue_size))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, blue_shift))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 2 (REFUSED), why, in words for a person. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_refused_encode(unsigned char *out, size_t room, uint8_t kind, const void *why, size_t why_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, why, why_length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 3 (KEY), the bytes a terminal sends for the keys typed; at least one. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_key_encode(unsigned char *out, size_t room, uint8_t kind, const void *bytes, size_t bytes_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, bytes, bytes_length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 4 (POINTER), where (x and y are i32, here u32 of the same bits) and the buttons held. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_pointer_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t x, uint32_t y, uint8_t buttons)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, y))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, buttons))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 5 (FOCUS), 1 got the focus, 0 lost it. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_focus_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t focused)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, focused))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 6 (CLOSE), its close box was clicked. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_close_encode(unsigned char *out, size_t room, uint8_t kind)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 7 (KEY_CODE), a key code (Linux's), 1 down or 0 up, and the modifiers held (1 SHIFT, 2 CONTROL, 4 ALT). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_key_code_encode(unsigned char *out, size_t room, uint8_t kind, uint16_t code, uint8_t down, uint8_t modifiers)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, code))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, down))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, modifiers))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 8 (WHEEL), where (i32s, here u32 of the same bits) and the clicks (an i8, here u8 of the same bits). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_wheel_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t x, uint32_t y, uint8_t clicks)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, y))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, clicks))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 9 (COPY), the user asked to copy. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_copy_encode(unsigned char *out, size_t room, uint8_t kind)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 10 (PASTE), `length` bytes of text in the read-only memory object. Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t window_paste_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 11 (RESIZE), draw at this size and answer Resized. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_resize_encode(unsigned char *out, size_t room, uint8_t kind, uint32_t width, uint32_t height)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, height))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 12 (CUT), as Copy, and the program takes the selection out. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_cut_encode(unsigned char *out, size_t room, uint8_t kind)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    return at;
+}
+
+/* Server to program, to the terminal only: kind 13 (LAUNCH), the name of a program to start, 1 to TITLE_MAX bytes. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_launch_encode(unsigned char *out, size_t room, uint8_t kind, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 14 (CONTRAST), high contrast 1 on, 0 off. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_contrast_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+#endif

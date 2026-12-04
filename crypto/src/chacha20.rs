@@ -1,0 +1,69 @@
+//! ChaCha20 (RFC 8439): a stream cipher. A 64-byte block of key stream
+//! comes from the key, a 12-byte nonce and a 32-bit block counter,
+//! mixed by 20 rounds of additions, rotations and xors (no tables, so
+//! nothing to time); the data is xored with it. The kernel's random
+//! generator is the same function (TheKernel's `chacha.rs`); this is the
+//! library's own, for programs.
+
+const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]; // "expand 32-byte k"
+
+fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(12);
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] = (s[d] ^ s[a]).rotate_left(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_left(7);
+}
+
+/// One 64-byte block of key stream.
+pub fn block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    block_into(key, nonce, counter, &mut out);
+    out
+}
+
+/// The same, into `out`: no copy of it is returned through the stack,
+/// and the working state - which holds the key - is wiped (K179).
+pub fn block_into(key: &[u8; 32], nonce: &[u8; 12], counter: u32, out: &mut [u8; 64]) {
+    let mut input = [0u32; 16];
+    input[..4].copy_from_slice(&CONSTANTS);
+    for (word, bytes) in input[4..12].iter_mut().zip(key.chunks_exact(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
+    }
+    input[12] = counter;
+    for (word, bytes) in input[13..].iter_mut().zip(nonce.chunks_exact(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
+    }
+    let mut s = input;
+    for _ in 0..10 {
+        quarter(&mut s, 0, 4, 8, 12);
+        quarter(&mut s, 1, 5, 9, 13);
+        quarter(&mut s, 2, 6, 10, 14);
+        quarter(&mut s, 3, 7, 11, 15);
+        quarter(&mut s, 0, 5, 10, 15);
+        quarter(&mut s, 1, 6, 11, 12);
+        quarter(&mut s, 2, 7, 8, 13);
+        quarter(&mut s, 3, 4, 9, 14);
+    }
+    for ((bytes, word), first) in out.chunks_exact_mut(4).zip(s).zip(input) {
+        bytes.copy_from_slice(&word.wrapping_add(first).to_le_bytes());
+    }
+    crate::ct::wipe_value(&mut input, [0; 16]);
+    crate::ct::wipe_value(&mut s, [0; 16]);
+}
+
+/// Encrypts or decrypts `data` in place (the same thing: an xor), from
+/// block `counter` on.
+pub fn xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [u8]) {
+    for (n, chunk) in data.chunks_mut(64).enumerate() {
+        let mut stream = [0u8; 64];
+        block_into(key, nonce, counter.wrapping_add(n as u32), &mut stream);
+        for (byte, k) in chunk.iter_mut().zip(stream) {
+            *byte ^= k;
+        }
+        crate::ct::wipe(&mut stream);
+    }
+}

@@ -84,6 +84,9 @@ fn admin(table: &mut Table<Handle>, message: &[u8], handles: &[Handle]) {
     }
 }
 
+/// The audit log's channel (K113): 0 if none was given.
+static AUDIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Answers one request from the client whose namespace is at `index`.
 /// `reply` is where the answer goes; it is closed by the caller.
 fn serve(table: &mut Table<Handle>, index: usize, message: &[u8], reply: Handle) {
@@ -133,6 +136,13 @@ fn serve(table: &mut Table<Handle>, index: usize, message: &[u8], reply: Handle)
             match made {
                 Some(theirs) => {
                     println!("[registry] {} gave {label}:{line}", table.label(index));
+                    // And the audit log (K113): who was given what.
+                    let audit = AUDIT.load(core::sync::atomic::Ordering::Relaxed);
+                    if audit != 0 {
+                        let mut record = alloc::vec![abi::audit::RECORD];
+                        record.extend_from_slice(alloc::format!("registry: {} gave {label}:{line}", table.label(index)).as_bytes());
+                        let _ = taaj::send(audit, &record, &[]);
+                    }
                     if taaj::send(reply, &[OK], &[theirs]).is_err() {
                         // Not sent: closing it leaves the new
                         // namespace with no client, and it is
@@ -157,6 +167,11 @@ fn serve(table: &mut Table<Handle>, index: usize, message: &[u8], reply: Handle)
 }
 
 fn main() -> i64 {
+    // The audit log's channel (K113), if given: the names it hands out
+    // are said there.
+    if let Some(audit) = taaj::startup_handle(1) {
+        AUDIT.store(audit, core::sync::atomic::Ordering::Relaxed);
+    }
     let Some(init) = taaj::startup_handle(0) else {
         println!("[registry] started without its channel from init");
         return 1;

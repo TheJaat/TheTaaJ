@@ -1,0 +1,6 @@
+# ln: it makes names for files - a second name, or a symbolic link.
+uses files
+uses tmp
+uses mnt
+uses dev
+uses proc

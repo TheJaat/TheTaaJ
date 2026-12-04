@@ -54,6 +54,21 @@ mkdir -p "$OUT/cross" "$OUT/native" "$OUT/helpers" "$OUT/lib/tcc"
 OUT=$(cd "$OUT" && pwd)
 LIBC_DIR=$(cd "$(dirname "$LIBC_A")" && pwd)
 
+# Nothing to do when nothing it is made of is newer than its last build
+# (OUT/.built, which also keeps the arguments it was built with): TCC's
+# sources, the C library and its headers, this script. libc.a keeps its
+# time when it comes out the same (the Makefile's replace-if-changed),
+# so make test64 no longer builds TCC twice, 11 seconds, every run
+# (journal entry 138).
+STAMP="$OUT/.built"
+SAID="$ARCH $LIBC_A $CFLAGS $LDFLAGS ${HOST_CC:-cc}"
+if [ -f "$OUT/tcc" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$SAID" ] \
+   && [ -z "$(find "$SRC" "$ROOT/libc/include" "$LIBC_A" "$0" -newer "$STAMP" -print -quit)" ]; then
+    echo "  tcc ($ARCH) is up to date"
+    exit 0
+fi
+rm -f "$STAMP"
+
 # The configuration upstream's configure script would write. Both say
 # TARGETOS_TheTaaJ (the paths, no crt files, static only, __TAAJ__ and
 # not __linux__: ports/tcc/tcc.h, tccpp.c); the cross compiler's paths
@@ -103,7 +118,11 @@ echo "  LD      libc-rust.o ($ARCH)"
 rm -rf "$OUT/rust"
 mkdir -p "$OUT/rust"
 (cd "$OUT/rust" && ar x "$LIBC_DIR/$(basename "$LIBC_A")")
-C_PARTS=$(cd "$ROOT/libc/c" && ls ./*.c ./libm/*.c | sed -e 's|^.*/||' -e 's/\.c$/.o/')
+# The C objects tcc makes are those libc/build.taaj compiles: every other
+# member - musl's, and C files tcc is not given (threads.c, the newer
+# libm files, ...) - goes into libc-rust.o as clang built it, so that the
+# library tcc builds has everything a program asks of it.
+C_PARTS=$(grep '^tcc -c ' "$ROOT/libc/build.taaj" | tr ' ' '\n' | grep '\.c$' | sed 's/\.c$/.o/')
 RUST_PARTS=$(ar t "$LIBC_A" | grep -vxF "$C_PARTS")
 # shellcheck disable=SC2086 # one word per member
 (cd "$OUT/rust" && ld.lld -r $RUST_PARTS -o "$OUT/libc-rust.o")
@@ -114,3 +133,4 @@ clang $(echo " $CFLAGS " | sed -e 's/ -Wall / /' -e 's/ -Wextra / /' -e 's/ -Wer
     -D$TARGET -I"$OUT/native" -c "$SRC/tcc.c" -o "$OUT/native/tcc.o"
 # shellcheck disable=SC2086
 ld.lld $LDFLAGS "$OUT/native/tcc.o" "$LIBC_A" -o "$OUT/tcc"
+echo "$SAID" > "$STAMP"

@@ -1,0 +1,10 @@
+# Virtio keyboards and pointers: keys to the shell, movements to the
+# display.
+when inputs
+unless serial-terminal
+grant hid.devices.rx receive
+grant keys.out send
+grant display.tx send
+grant hid.ping.rx receive
+watch hid.ping.tx ping 200
+priority interactive

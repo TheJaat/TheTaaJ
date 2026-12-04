@@ -1,0 +1,1112 @@
+//! TLS 1.3 (RFC 8446; K37): a connection's two ends, client and server,
+//! as bytes in and bytes out - no channels, no clock, no randomness of
+//! its own: whoever uses it gives it the bytes that came, sends the
+//! bytes it has, and gives it random bytes and the time to start with.
+//! So all of it runs on the host, against RFC 8448's trace and against
+//! OpenSSL, and on the machine over `taaj::net`'s TCP.
+//!
+//! What it speaks:
+//!
+//!   - **key exchange**: X25519, the one group it offers and accepts;
+//!   - **cipher suites**: TLS_AES_128_GCM_SHA256 and
+//!     TLS_CHACHA20_POLY1305_SHA256, in that order;
+//!   - **certificates**: Ed25519 (RFC 8410) - the server's key, and every
+//!     signature up its chain to a trust anchor (`x509`);
+//!   - after the handshake: application data, KeyUpdate both ways (and
+//!     one sent before 2^24 records under a key), NewSessionTicket taken
+//!     and passed over, close_notify.
+//!
+//! What it does not: pre-shared keys, resumption and 0-RTT; answering a
+//! HelloRetryRequest; client certificates (asked for, it sends none, as
+//! the standard allows); certificates with RSA or ECDSA keys; record
+//! padding. Each, met, ends the connection with an alert that says so.
+//!
+//! The cryptography is a `crypto::Suite`'s: ours or the audited
+//! libraries', by naming one (`Connection<crypto::Audited>`).
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+pub mod codec;
+pub mod keys;
+pub mod x509;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+
+use codec::{Reader, Writer};
+use crypto::Suite;
+use keys::{Cipher, Protection, HASH};
+
+pub use x509::Anchors;
+
+// Record content types (5.1).
+pub const CHANGE_CIPHER_SPEC: u8 = 20;
+pub const ALERT: u8 = 21;
+pub const HANDSHAKE: u8 = 22;
+pub const APPLICATION_DATA: u8 = 23;
+
+// Handshake message types (4).
+const CLIENT_HELLO: u8 = 1;
+const SERVER_HELLO: u8 = 2;
+const NEW_SESSION_TICKET: u8 = 4;
+const ENCRYPTED_EXTENSIONS: u8 = 8;
+const CERTIFICATE: u8 = 11;
+const CERTIFICATE_REQUEST: u8 = 13;
+const CERTIFICATE_VERIFY: u8 = 15;
+const FINISHED: u8 = 20;
+const KEY_UPDATE: u8 = 24;
+
+// Extensions (4.2).
+const SERVER_NAME: u16 = 0;
+const SUPPORTED_GROUPS: u16 = 10;
+const SIGNATURE_ALGORITHMS: u16 = 13;
+const PRE_SHARED_KEY: u16 = 41;
+const SUPPORTED_VERSIONS: u16 = 43;
+const KEY_SHARE: u16 = 51;
+
+const TLS13: u16 = 0x0304;
+const LEGACY_VERSION: u16 = 0x0303;
+const X25519: u16 = 0x001D;
+const ED25519: u16 = 0x0807;
+
+/// A ServerHello whose random is this is a HelloRetryRequest (4.1.3).
+const RETRY_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
+    0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
+
+/// The most bytes of content in a record (5.1).
+pub const RECORD_MAX: usize = 1 << 14;
+/// The most a handshake message may be here: a chain of certificates
+/// fits many times over.
+pub const MESSAGE_MAX: usize = 1 << 16;
+/// How many random bytes a client needs (its random, its session id,
+/// its X25519 secret) and a server (its random and its secret).
+pub const CLIENT_RANDOM: usize = 96;
+pub const SERVER_RANDOM: usize = 64;
+
+/// Alerts (6): what went wrong, as the standard names it. In TLS 1.3
+/// every alert but close_notify (and user_canceled, which comes before
+/// one) ends the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alert {
+    CloseNotify = 0,
+    UnexpectedMessage = 10,
+    BadRecordMac = 20,
+    RecordOverflow = 22,
+    HandshakeFailure = 40,
+    BadCertificate = 42,
+    UnsupportedCertificate = 43,
+    CertificateExpired = 45,
+    CertificateUnknown = 46,
+    IllegalParameter = 47,
+    UnknownCa = 48,
+    DecodeError = 50,
+    DecryptError = 51,
+    ProtocolVersion = 70,
+    InternalError = 80,
+    UserCanceled = 90,
+    MissingExtension = 109,
+    UnsupportedExtension = 110,
+}
+
+impl Alert {
+    /// What it says, in a few words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Alert::CloseNotify => "closed",
+            Alert::UnexpectedMessage => "a message out of turn",
+            Alert::BadRecordMac => "a record that was changed, or not made with the key",
+            Alert::RecordOverflow => "a record too long",
+            Alert::HandshakeFailure => "nothing both sides can speak",
+            Alert::BadCertificate => "a certificate that is not good, or not for this name",
+            Alert::UnsupportedCertificate => "a certificate of a kind not understood (only Ed25519 here)",
+            Alert::CertificateExpired => "a certificate not valid now",
+            Alert::CertificateUnknown => "a certificate not accepted",
+            Alert::IllegalParameter => "a value not allowed there",
+            Alert::UnknownCa => "a certificate signed by no one trusted",
+            Alert::DecodeError => "a message that does not read",
+            Alert::DecryptError => "a signature or Finished that does not check",
+            Alert::ProtocolVersion => "not TLS 1.3",
+            Alert::InternalError => "a fault of its own",
+            Alert::UserCanceled => "given up",
+            Alert::MissingExtension => "an extension it must have is missing",
+            Alert::UnsupportedExtension => "an extension it did not ask for",
+        }
+    }
+}
+
+/// Why a connection ended, or cannot do what was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// This side found the fault, and told the other with this alert.
+    Sent(Alert),
+    /// The other side ended it with this alert (its number).
+    Received(u8),
+    /// Application data before the handshake is done.
+    NotReady,
+    /// Written after close().
+    Closed,
+}
+
+/// Whom a client trusts to say who a server is.
+pub enum Trust {
+    /// A chain that ends at one of these, for the name asked for.
+    Anchors(Anchors),
+    /// Anyone, unchecked: only this crate's test of RFC 8448's trace,
+    /// whose certificate is RSA's.
+    #[cfg(test)]
+    Anyone,
+}
+
+pub struct ClientConfig {
+    /// The server's name, as the certificate must say it (a DNS name or
+    /// an IPv4 address); sent as server_name if it is a DNS name.
+    pub name: String,
+    pub trust: Trust,
+    /// Seconds since 1970, for the certificates' validity.
+    pub now: i64,
+    /// CLIENT_RANDOM random bytes, from the kernel's generator.
+    pub random: [u8; CLIENT_RANDOM],
+}
+
+pub struct ServerConfig {
+    /// Its certificates, DER, the leaf first, whose key is `seed`'s.
+    pub chain: Vec<Vec<u8>>,
+    /// The leaf's Ed25519 private key (RFC 8032's 32-byte seed).
+    pub seed: [u8; 32],
+    pub random: [u8; SERVER_RANDOM],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    // A client's.
+    WaitServerHello,
+    WaitEncryptedExtensions,
+    WaitCertificateOrRequest,
+    WaitCertificate,
+    WaitCertificateVerify,
+    WaitServerFinished,
+    // A server's.
+    WaitClientHello,
+    WaitClientFinished,
+    // Either's.
+    Connected,
+    Failed(Error),
+}
+
+/// What only a client keeps.
+struct ClientSide {
+    name: String,
+    trust: Trust,
+    now: i64,
+    secret: [u8; 32],
+    session_id: Vec<u8>,
+    /// The server's key, once its chain is checked.
+    key: Option<[u8; 32]>,
+    /// The context of a CertificateRequest, if the server sent one.
+    requested: Option<Vec<u8>>,
+    /// The extensions its ClientHello offered: the only ones a server
+    /// may answer with (4.2).
+    offered: Vec<u16>,
+}
+
+/// The extensions a client of this crate offers.
+const OFFERED: [u16; 5] = [SERVER_NAME, SUPPORTED_GROUPS, SIGNATURE_ALGORITHMS, SUPPORTED_VERSIONS, KEY_SHARE];
+/// Extensions that may not be in EncryptedExtensions, offered or not (4.2's
+/// table): what belongs to the hellos, and to resumption.
+const NOT_ENCRYPTED: [u16; 8] = [SIGNATURE_ALGORITHMS, SUPPORTED_VERSIONS, KEY_SHARE, PRE_SHARED_KEY, 42, 44, 45, 47];
+
+struct ServerSide {
+    chain: Vec<Vec<u8>>,
+    seed: [u8; 32],
+    random: [u8; 32],
+    secret: [u8; 32],
+    /// The client's application traffic secret, once the server's
+    /// Finished is sent; its keys once the client's Finished checks.
+    client_traffic: [u8; HASH],
+}
+
+enum Side {
+    Client(ClientSide),
+    Server(ServerSide),
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        match self {
+            Side::Client(client) => keys::wipe(&mut client.secret),
+            Side::Server(server) => {
+                keys::wipe(&mut server.seed);
+                keys::wipe(&mut server.secret);
+                keys::wipe(&mut server.client_traffic);
+            }
+        }
+    }
+}
+
+/// One end of a TLS 1.3 connection.
+pub struct Connection<S: Suite> {
+    side: Side,
+    state: State,
+    cipher: Cipher,
+    /// Every handshake message so far, for their hash.
+    transcript: Vec<u8>,
+    /// The handshake traffic secrets, until both Finished are done.
+    client_handshake: [u8; HASH],
+    server_handshake: [u8; HASH],
+    master: [u8; HASH],
+    read: Option<Protection>,
+    write: Option<Protection>,
+    /// Bytes that came and are not yet a whole record.
+    incoming: Vec<u8>,
+    /// Handshake bytes not yet a whole message.
+    messages: Vec<u8>,
+    /// What is to be sent.
+    outgoing: Vec<u8>,
+    /// Application data that came: `plaintext[taken..]` not yet read.
+    plaintext: Vec<u8>,
+    taken: usize,
+    /// close_notify sent; received.
+    closed: bool,
+    peer_closed: bool,
+    _suite: PhantomData<S>,
+}
+
+impl<S: Suite> Drop for Connection<S> {
+    fn drop(&mut self) {
+        keys::wipe(&mut self.client_handshake);
+        keys::wipe(&mut self.server_handshake);
+        keys::wipe(&mut self.master);
+    }
+}
+
+/// The content a CertificateVerify signs (4.4.3).
+fn verify_content(role: &[u8], transcript_hash: &[u8; HASH]) -> Vec<u8> {
+    let mut content = alloc::vec![0x20u8; 64];
+    content.extend_from_slice(role);
+    content.push(0);
+    content.extend_from_slice(transcript_hash);
+    content
+}
+
+/// A handshake message: its type, its length (3) and `body`.
+fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.push(kind);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    out.extend_from_slice(body);
+    out
+}
+
+impl<S: Suite> Connection<S> {
+    fn new(side: Side, state: State) -> Connection<S> {
+        Connection {
+            side,
+            state,
+            cipher: Cipher::Aes128Gcm,
+            transcript: Vec::new(),
+            client_handshake: [0; HASH],
+            server_handshake: [0; HASH],
+            master: [0; HASH],
+            read: None,
+            write: None,
+            incoming: Vec::new(),
+            messages: Vec::new(),
+            outgoing: Vec::new(),
+            plaintext: Vec::new(),
+            taken: 0,
+            closed: false,
+            peer_closed: false,
+            _suite: PhantomData,
+        }
+    }
+
+    /// A client: its ClientHello is ready to send at once (`take_output`).
+    /// None if the name cannot be one a certificate has.
+    pub fn client(config: ClientConfig) -> Option<Connection<S>> {
+        let name = config.name.strip_suffix('.').unwrap_or(&config.name);
+        let labels_ok = name.split('.').all(|label| !label.is_empty() && label.len() <= 63);
+        if name.is_empty() || name.len() > 253 || !labels_ok || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
+            return None;
+        }
+        let mut random = config.random;
+        let secret: [u8; 32] = random[64..].try_into().ok()?;
+        let side = ClientSide {
+            name: String::from(name),
+            trust: config.trust,
+            now: config.now,
+            secret,
+            session_id: random[32..64].to_vec(),
+            key: None,
+            requested: None,
+            offered: OFFERED.to_vec(),
+        };
+        let mut connection = Connection::new(Side::Client(side), State::WaitServerHello);
+        let hello = connection.client_hello(&random[..32].try_into().ok()?);
+        keys::wipe(&mut random);
+        connection.transcript.extend_from_slice(&hello);
+        connection.plain_record(HANDSHAKE, &hello);
+        Some(connection)
+    }
+
+    /// A server, waiting for a ClientHello. None if the chain's leaf is not
+    /// a certificate whose key is `seed`'s.
+    pub fn server(config: ServerConfig) -> Option<Connection<S>> {
+        let leaf = x509::Certificate::parse(config.chain.first()?).ok()?;
+        if leaf.key != S::ed25519_public(&config.seed) || config.chain.iter().any(|der| der.is_empty() || der.len() >= 1 << 24) {
+            return None;
+        }
+        let mut random = config.random;
+        let side = ServerSide {
+            chain: config.chain,
+            seed: config.seed,
+            random: random[..32].try_into().ok()?,
+            secret: random[32..].try_into().ok()?,
+            client_traffic: [0; HASH],
+        };
+        keys::wipe(&mut random);
+        Some(Connection::new(Side::Server(side), State::WaitClientHello))
+    }
+
+    /// Whether the handshake is done: application data may go both ways.
+    pub fn is_connected(&self) -> bool {
+        self.state == State::Connected
+    }
+
+    /// Why it ended, if it ended with a fault.
+    pub fn error(&self) -> Option<Error> {
+        match self.state {
+            State::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// The other side said close_notify: nothing more will come.
+    pub fn peer_closed(&self) -> bool {
+        self.peer_closed
+    }
+
+    /// The cipher suite agreed (once it is).
+    pub fn cipher(&self) -> Cipher {
+        self.cipher
+    }
+
+    /// The bytes to send, taken.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.outgoing)
+    }
+
+    /// Whether there are bytes to send.
+    pub fn wants_write(&self) -> bool {
+        !self.outgoing.is_empty()
+    }
+
+    /// Application data that came, up to `out.len()` bytes of it: how
+    /// many. 0 if none is there now.
+    pub fn read(&mut self, out: &mut [u8]) -> usize {
+        let there = &self.plaintext[self.taken..];
+        let n = there.len().min(out.len());
+        out[..n].copy_from_slice(&there[..n]);
+        self.taken += n;
+        if self.taken == self.plaintext.len() {
+            self.plaintext.clear();
+            self.taken = 0;
+        }
+        n
+    }
+
+    /// Whether application data is waiting to be read.
+    pub fn readable(&self) -> usize {
+        self.plaintext.len() - self.taken
+    }
+
+    /// Application data, sealed into records to send.
+    pub fn write(&mut self, data: &[u8]) -> Result<(), Error> {
+        match self.state {
+            State::Failed(error) => return Err(error),
+            State::Connected if self.closed => return Err(Error::Closed),
+            State::Connected => {}
+            _ => return Err(Error::NotReady),
+        }
+        for piece in data.chunks(RECORD_MAX) {
+            self.seal(APPLICATION_DATA, piece)?;
+        }
+        Ok(())
+    }
+
+    /// close_notify, sent: nothing more will be written. What the other
+    /// side still sends may be read.
+    pub fn close(&mut self) {
+        if !self.closed && !matches!(self.state, State::Failed(_)) {
+            self.closed = true;
+            let _ = self.send_alert(Alert::CloseNotify);
+        }
+    }
+
+    /// Bytes that came from the other side: every whole record among
+    /// them (and those before) taken in. What it says to answer is then
+    /// in `take_output`; application data, for `read`.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if let State::Failed(error) = self.state {
+            return Err(error);
+        }
+        // After close_notify, nothing more is read (6.1).
+        if self.peer_closed {
+            return Ok(());
+        }
+        self.incoming.extend_from_slice(bytes);
+        let mut at = 0;
+        let result = loop {
+            let Some(header) = self.incoming.get(at..at + 5) else { break Ok(()) };
+            let header: [u8; 5] = header.try_into().unwrap_or([0; 5]);
+            let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            // A protected record may be 256 bytes longer than its
+            // content; one in the clear, not (5.1, 5.2).
+            let protected = header[0] == APPLICATION_DATA && self.read.is_some();
+            if length > RECORD_MAX + if protected { 256 } else { 0 } {
+                break Err(Alert::RecordOverflow);
+            }
+            if self.incoming.len() < at + 5 + length {
+                break Ok(());
+            }
+            let mut body = self.incoming[at + 5..at + 5 + length].to_vec();
+            at += 5 + length;
+            let handled = self.record(&header, &mut body);
+            keys::wipe(&mut body);
+            if let Err(alert) = handled {
+                break Err(alert);
+            }
+            if self.peer_closed || matches!(self.state, State::Failed(_)) {
+                break Ok(());
+            }
+        };
+        self.incoming.drain(..at.min(self.incoming.len()));
+        match result {
+            Ok(()) => match self.state {
+                State::Failed(error) => Err(error),
+                _ => Ok(()),
+            },
+            Err(alert) => Err(self.fail(alert)),
+        }
+    }
+
+    /// Ends the connection over `alert`: said to the other side.
+    fn fail(&mut self, alert: Alert) -> Error {
+        let _ = self.send_alert(alert);
+        let error = Error::Sent(alert);
+        self.state = State::Failed(error);
+        self.incoming.clear();
+        self.messages.clear();
+        error
+    }
+
+    fn send_alert(&mut self, alert: Alert) -> Result<(), Error> {
+        let level = if matches!(alert, Alert::CloseNotify | Alert::UserCanceled) { 1 } else { 2 };
+        let body = [level, alert as u8];
+        if self.write.is_some() {
+            self.seal(ALERT, &body)
+        } else {
+            self.plain_record(ALERT, &body);
+            Ok(())
+        }
+    }
+
+    /// A record not protected: the hellos, and alerts before keys.
+    fn plain_record(&mut self, kind: u8, content: &[u8]) {
+        for piece in content.chunks(RECORD_MAX) {
+            // A ClientHello's legacy_record_version is 0x0301, for old
+            // middleboxes; 0x0303 after (5.1).
+            let version = if kind == HANDSHAKE && self.state == State::WaitServerHello { 1 } else { 3 };
+            self.outgoing.extend_from_slice(&[kind, 3, version]);
+            self.outgoing.extend_from_slice(&(piece.len() as u16).to_be_bytes());
+            self.outgoing.extend_from_slice(piece);
+        }
+    }
+
+    /// A protected record of `kind`: the write keys moved on first if
+    /// they have protected as many as they may.
+    fn seal(&mut self, kind: u8, content: &[u8]) -> Result<(), Error> {
+        if kind == APPLICATION_DATA && self.write.as_ref().is_some_and(|write| write.sequence() >= keys::RECORDS_PER_KEY) {
+            self.seal(HANDSHAKE, &message(KEY_UPDATE, &[0]))?;
+            if let Some(write) = self.write.as_mut() {
+                write.update::<S>();
+            }
+        }
+        let Some(write) = self.write.as_mut() else { return Err(Error::Sent(Alert::InternalError)) };
+        write.seal::<S>(kind, content, &mut self.outgoing).map_err(Error::Sent)
+    }
+
+    /// Handshake messages, sealed in as few records as they fit.
+    fn seal_handshake(&mut self, bytes: &[u8]) -> Result<(), Alert> {
+        for piece in bytes.chunks(RECORD_MAX) {
+            self.seal(HANDSHAKE, piece).map_err(|_| Alert::InternalError)?;
+        }
+        Ok(())
+    }
+
+    fn handshaking(&self) -> bool {
+        !matches!(self.state, State::Connected | State::Failed(_))
+    }
+
+    /// One record.
+    fn record(&mut self, header: &[u8; 5], body: &mut [u8]) -> Result<(), Alert> {
+        // A handshake message begun goes on in the next record, with
+        // nothing else between (5.1).
+        let mid_message = !self.messages.is_empty();
+        match header[0] {
+            // Sent by middleboxes' friends (D.4): one byte, 1, during the
+            // handshake, unprotected; passed over.
+            CHANGE_CIPHER_SPEC => {
+                let begun = !matches!(self.state, State::WaitClientHello);
+                if body != [1] || !self.handshaking() || !begun || mid_message {
+                    return Err(Alert::UnexpectedMessage);
+                }
+                Ok(())
+            }
+            APPLICATION_DATA => {
+                let Some(read) = self.read.as_mut() else { return Err(Alert::UnexpectedMessage) };
+                let (kind, length) = read.open::<S>(header, body)?;
+                let content = &body[..length];
+                if mid_message && kind != HANDSHAKE {
+                    return Err(Alert::UnexpectedMessage);
+                }
+                match kind {
+                    HANDSHAKE => self.handshake_bytes(content),
+                    ALERT => self.alert(content),
+                    APPLICATION_DATA if self.state == State::Connected => {
+                        self.plaintext.extend_from_slice(content);
+                        Ok(())
+                    }
+                    _ => Err(Alert::UnexpectedMessage),
+                }
+            }
+            // Unprotected: only before there are keys to read with - but
+            // an alert may come in the clear from a peer that failed before
+            // it had them, during the handshake: its reason is kept.
+            HANDSHAKE if self.read.is_none() => self.handshake_bytes(body),
+            ALERT if !mid_message && (self.read.is_none() || self.handshaking()) => self.alert(body),
+            _ => Err(Alert::UnexpectedMessage),
+        }
+    }
+
+    fn alert(&mut self, content: &[u8]) -> Result<(), Alert> {
+        let &[_level, description] = content else { return Err(Alert::DecodeError) };
+        match description {
+            0 => {
+                self.peer_closed = true;
+                Ok(())
+            }
+            // Given up: a close_notify follows; nothing ends yet.
+            90 => Ok(()),
+            _ => {
+                self.state = State::Failed(Error::Received(description));
+                self.incoming.clear();
+                Ok(())
+            }
+        }
+    }
+
+    /// Handshake bytes: each whole message among them handled.
+    fn handshake_bytes(&mut self, content: &[u8]) -> Result<(), Alert> {
+        if content.is_empty() {
+            return Err(Alert::UnexpectedMessage);
+        }
+        self.messages.extend_from_slice(content);
+        loop {
+            if self.messages.len() < 4 {
+                return Ok(());
+            }
+            let length = usize::from(self.messages[1]) << 16 | usize::from(self.messages[2]) << 8 | usize::from(self.messages[3]);
+            if length > MESSAGE_MAX {
+                return Err(Alert::DecodeError);
+            }
+            if self.messages.len() < 4 + length {
+                return Ok(());
+            }
+            let whole: Vec<u8> = self.messages.drain(..4 + length).collect();
+            let changed_read = self.handle(&whole)?;
+            // Messages may not span a change of keys (5.1).
+            if changed_read && !self.messages.is_empty() {
+                return Err(Alert::UnexpectedMessage);
+            }
+            if matches!(self.state, State::Failed(_)) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// One handshake message, whole. Returns whether the keys it is read
+    /// with changed.
+    fn handle(&mut self, whole: &[u8]) -> Result<bool, Alert> {
+        let kind = whole[0];
+        let body = &whole[4..];
+        match (self.state, kind) {
+            (State::WaitServerHello, SERVER_HELLO) => self.server_hello(whole).map(|()| true),
+            (State::WaitEncryptedExtensions, ENCRYPTED_EXTENSIONS) => {
+                let mut reader = Reader::new(body);
+                let extensions = codec::extensions(&mut reader)?;
+                reader.end()?;
+                let Side::Client(client) = &self.side else { return Err(Alert::InternalError) };
+                for &(kind, data) in &extensions {
+                    if NOT_ENCRYPTED.contains(&kind) {
+                        return Err(Alert::IllegalParameter);
+                    }
+                    if !client.offered.contains(&kind) {
+                        return Err(Alert::UnsupportedExtension);
+                    }
+                    // server_name, answered: empty (RFC 6066, 3).
+                    if kind == SERVER_NAME && !data.is_empty() {
+                        return Err(Alert::DecodeError);
+                    }
+                }
+                self.transcript.extend_from_slice(whole);
+                self.state = State::WaitCertificateOrRequest;
+                Ok(false)
+            }
+            (State::WaitCertificateOrRequest, CERTIFICATE_REQUEST) => {
+                let mut reader = Reader::new(body);
+                let context = reader.vec8()?.rest().to_vec();
+                let extensions = codec::extensions(&mut reader)?;
+                reader.end()?;
+                // During the handshake its context is empty, and it says
+                // which signatures it takes (4.3.2).
+                if !context.is_empty() {
+                    return Err(Alert::IllegalParameter);
+                }
+                if !extensions.iter().any(|&(kind, _)| kind == SIGNATURE_ALGORITHMS) {
+                    return Err(Alert::MissingExtension);
+                }
+                if let Side::Client(client) = &mut self.side {
+                    client.requested = Some(context);
+                }
+                self.transcript.extend_from_slice(whole);
+                self.state = State::WaitCertificate;
+                Ok(false)
+            }
+            (State::WaitCertificateOrRequest | State::WaitCertificate, CERTIFICATE) => self.server_certificate(whole).map(|()| false),
+            (State::WaitCertificateVerify, CERTIFICATE_VERIFY) => self.certificate_verify(whole).map(|()| false),
+            (State::WaitServerFinished, FINISHED) => self.server_finished(whole).map(|()| true),
+            (State::WaitClientHello, CLIENT_HELLO) => self.client_hello_came(whole).map(|()| true),
+            (State::WaitClientFinished, FINISHED) => self.client_finished(whole).map(|()| true),
+            (State::Connected, NEW_SESSION_TICKET) if matches!(self.side, Side::Client(_)) => {
+                // Resumption is not done here: read, and passed over.
+                let mut reader = Reader::new(body);
+                reader.take(8)?; // lifetime, age_add
+                reader.vec8()?;
+                if reader.vec16()?.is_empty() {
+                    return Err(Alert::DecodeError);
+                }
+                codec::extensions(&mut reader)?;
+                reader.end()?;
+                Ok(false)
+            }
+            (State::Connected, KEY_UPDATE) => {
+                let requested = match body {
+                    [0] => false,
+                    [1] => true,
+                    [_] => return Err(Alert::IllegalParameter),
+                    _ => return Err(Alert::DecodeError),
+                };
+                if let Some(read) = self.read.as_mut() {
+                    read.update::<S>();
+                }
+                // Asked for one back: sent under the old key, then the new.
+                if requested && !self.closed {
+                    self.seal(HANDSHAKE, &message(KEY_UPDATE, &[0])).map_err(|_| Alert::InternalError)?;
+                    if let Some(write) = self.write.as_mut() {
+                        write.update::<S>();
+                    }
+                }
+                Ok(true)
+            }
+            _ => Err(Alert::UnexpectedMessage),
+        }
+    }
+
+    fn transcript_hash(&self) -> [u8; HASH] {
+        S::sha256(&self.transcript)
+    }
+
+    /// The handshake secrets from the shared secret, and the keys of the
+    /// handshake's protected part: the transcript now ends with the
+    /// ServerHello.
+    fn handshake_keys(&mut self, mut shared: [u8; 32]) {
+        let mut handshake = keys::handshake_secret::<S>(&shared);
+        keys::wipe(&mut shared);
+        let hash = self.transcript_hash();
+        self.client_handshake = keys::derive_secret::<S>(&handshake, b"c hs traffic", &hash);
+        self.server_handshake = keys::derive_secret::<S>(&handshake, b"s hs traffic", &hash);
+        self.master = keys::master_secret::<S>(&handshake);
+        keys::wipe(&mut handshake);
+        let (mine, theirs) = match self.side {
+            Side::Client(_) => (self.client_handshake, self.server_handshake),
+            Side::Server(_) => (self.server_handshake, self.client_handshake),
+        };
+        self.write = Some(Protection::new::<S>(self.cipher, &mine));
+        self.read = Some(Protection::new::<S>(self.cipher, &theirs));
+    }
+
+    // The client's side.
+
+    fn client_hello(&self, random: &[u8; 32]) -> Vec<u8> {
+        let Side::Client(client) = &self.side else { return Vec::new() };
+        let mut w = Writer::new();
+        w.u16(LEGACY_VERSION);
+        w.bytes(random);
+        w.vector(1, |w| w.bytes(&client.session_id));
+        w.vector(2, |w| {
+            for cipher in Cipher::ALL {
+                w.u16(cipher.code());
+            }
+        });
+        w.vector(1, |w| w.u8(0));
+        let public = S::x25519_public(&client.secret);
+        w.vector(2, |w| {
+            // server_name: a DNS name only, never an address (RFC 6066, 3).
+            if !client.name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                w.u16(SERVER_NAME);
+                w.vector(2, |w| {
+                    w.vector(2, |w| {
+                        w.u8(0);
+                        w.vector(2, |w| w.bytes(client.name.as_bytes()));
+                    })
+                });
+            }
+            w.u16(SUPPORTED_GROUPS);
+            w.vector(2, |w| w.vector(2, |w| w.u16(X25519)));
+            w.u16(SIGNATURE_ALGORITHMS);
+            w.vector(2, |w| w.vector(2, |w| w.u16(ED25519)));
+            w.u16(SUPPORTED_VERSIONS);
+            w.vector(2, |w| w.vector(1, |w| w.u16(TLS13)));
+            w.u16(KEY_SHARE);
+            w.vector(2, |w| {
+                w.vector(2, |w| {
+                    w.u16(X25519);
+                    w.vector(2, |w| w.bytes(&public));
+                })
+            });
+        });
+        message(CLIENT_HELLO, &w.bytes)
+    }
+
+    fn server_hello(&mut self, whole: &[u8]) -> Result<(), Alert> {
+        let Side::Client(client) = &mut self.side else { return Err(Alert::InternalError) };
+        let our_session_id = core::mem::take(&mut client.session_id);
+        let mut secret = client.secret;
+        keys::wipe(&mut client.secret);
+        let result = self.server_hello_with(whole, &our_session_id, &secret);
+        keys::wipe(&mut secret);
+        result
+    }
+
+    fn server_hello_with(&mut self, whole: &[u8], our_session_id: &[u8], secret: &[u8; 32]) -> Result<(), Alert> {
+        let mut reader = Reader::new(&whole[4..]);
+        if reader.u16()? != LEGACY_VERSION {
+            return Err(Alert::ProtocolVersion);
+        }
+        let random = reader.take(32)?;
+        let session_id = reader.vec8()?.rest();
+        let cipher = reader.u16()?;
+        let compression = reader.u8()?;
+        let extensions = codec::extensions(&mut reader)?;
+        reader.end()?;
+        let version = extensions.iter().find(|&&(kind, _)| kind == SUPPORTED_VERSIONS);
+        if version.map(|&(_, data)| data) != Some(&[0x03, 0x04][..]) {
+            return Err(Alert::ProtocolVersion);
+        }
+        if random == RETRY_RANDOM {
+            // A HelloRetryRequest: X25519 was offered with its share, so
+            // only a cookie could be asked for - not answered here.
+            return Err(Alert::HandshakeFailure);
+        }
+        if session_id != our_session_id || compression != 0 {
+            return Err(Alert::IllegalParameter);
+        }
+        self.cipher = Cipher::from_code(cipher).ok_or(Alert::IllegalParameter)?;
+        let mut public = None;
+        for &(kind, data) in &extensions {
+            match kind {
+                SUPPORTED_VERSIONS => {}
+                KEY_SHARE => {
+                    let mut share = Reader::new(data);
+                    if share.u16()? != X25519 {
+                        return Err(Alert::IllegalParameter);
+                    }
+                    let key: [u8; 32] = share.vec16()?.rest().try_into().map_err(|_| Alert::IllegalParameter)?;
+                    share.end()?;
+                    public = Some(key);
+                }
+                // Not offered (pre_shared_key among them): not to be sent.
+                _ => return Err(Alert::UnsupportedExtension),
+            }
+        }
+        let public = public.ok_or(Alert::MissingExtension)?;
+        let shared = S::x25519_shared(secret, &public).map_err(|_| Alert::IllegalParameter)?;
+        self.transcript.extend_from_slice(whole);
+        self.handshake_keys(shared);
+        self.state = State::WaitEncryptedExtensions;
+        Ok(())
+    }
+
+    fn server_certificate(&mut self, whole: &[u8]) -> Result<(), Alert> {
+        let mut reader = Reader::new(&whole[4..]);
+        if !reader.vec8()?.is_empty() {
+            return Err(Alert::IllegalParameter);
+        }
+        let mut list = reader.vec24()?;
+        reader.end()?;
+        let mut chain: Vec<&[u8]> = Vec::new();
+        while !list.is_empty() {
+            let certificate = list.vec24()?.rest();
+            list.vec16()?;
+            if certificate.is_empty() {
+                return Err(Alert::DecodeError);
+            }
+            chain.push(certificate);
+        }
+        if chain.is_empty() {
+            return Err(Alert::DecodeError);
+        }
+        let Side::Client(client) = &mut self.side else { return Err(Alert::InternalError) };
+        let key = match &client.trust {
+            Trust::Anchors(anchors) => anchors.check::<S>(&chain, &client.name, client.now)?,
+            #[cfg(test)]
+            Trust::Anyone => [0; 32],
+        };
+        client.key = Some(key);
+        self.transcript.extend_from_slice(whole);
+        self.state = State::WaitCertificateVerify;
+        Ok(())
+    }
+
+    fn certificate_verify(&mut self, whole: &[u8]) -> Result<(), Alert> {
+        let mut reader = Reader::new(&whole[4..]);
+        let scheme = reader.u16()?;
+        let signature = reader.vec16()?.rest();
+        reader.end()?;
+        let content = verify_content(b"TLS 1.3, server CertificateVerify", &self.transcript_hash());
+        let Side::Client(client) = &self.side else { return Err(Alert::InternalError) };
+        match &client.trust {
+            Trust::Anchors(_) => {
+                if scheme != ED25519 {
+                    return Err(Alert::IllegalParameter);
+                }
+                let key = client.key.ok_or(Alert::InternalError)?;
+                let signature: &[u8; 64] = signature.try_into().map_err(|_| Alert::DecryptError)?;
+                S::ed25519_verify(&key, &content, signature).map_err(|_| Alert::DecryptError)?;
+            }
+            #[cfg(test)]
+            Trust::Anyone => {}
+        }
+        self.transcript.extend_from_slice(whole);
+        self.state = State::WaitServerFinished;
+        Ok(())
+    }
+
+    fn server_finished(&mut self, whole: &[u8]) -> Result<(), Alert> {
+        let expected = keys::finished::<S>(&self.server_handshake, &self.transcript_hash());
+        if !crypto::ct::equal(&whole[4..], &expected) {
+            return Err(Alert::DecryptError);
+        }
+        self.transcript.extend_from_slice(whole);
+        let hash = self.transcript_hash();
+        let mut client_traffic = keys::derive_secret::<S>(&self.master, b"c ap traffic", &hash);
+        let mut server_traffic = keys::derive_secret::<S>(&self.master, b"s ap traffic", &hash);
+        self.read = Some(Protection::new::<S>(self.cipher, &server_traffic));
+        // The client's flight, under its handshake keys: a Certificate
+        // with none if one was asked for, then its Finished.
+        let mut flight = Vec::new();
+        if let Side::Client(ClientSide { requested: Some(context), .. }) = &self.side {
+            let mut w = Writer::new();
+            w.vector(1, |w| w.bytes(context));
+            w.vector(3, |_| {});
+            let certificate = message(CERTIFICATE, &w.bytes);
+            self.transcript.extend_from_slice(&certificate);
+            flight.extend_from_slice(&certificate);
+        }
+        let finished = keys::finished::<S>(&self.client_handshake, &self.transcript_hash());
+        let finished = message(FINISHED, &finished);
+        self.transcript.extend_from_slice(&finished);
+        flight.extend_from_slice(&finished);
+        self.seal_handshake(&flight)?;
+        self.write = Some(Protection::new::<S>(self.cipher, &client_traffic));
+        keys::wipe(&mut client_traffic);
+        keys::wipe(&mut server_traffic);
+        self.forget_handshake();
+        self.state = State::Connected;
+        Ok(())
+    }
+
+    fn forget_handshake(&mut self) {
+        keys::wipe(&mut self.client_handshake);
+        keys::wipe(&mut self.server_handshake);
+        keys::wipe(&mut self.master);
+        self.transcript = Vec::new();
+    }
+
+    // The server's side.
+
+    fn client_hello_came(&mut self, whole: &[u8]) -> Result<(), Alert> {
+        let mut reader = Reader::new(&whole[4..]);
+        reader.u16()?; // legacy_version: supported_versions says
+        reader.take(32)?;
+        let session_id = reader.vec8()?.rest();
+        if session_id.len() > 32 {
+            return Err(Alert::IllegalParameter);
+        }
+        let mut suites = reader.vec16()?;
+        let mut offered = Vec::new();
+        while !suites.is_empty() {
+            offered.push(suites.u16()?);
+        }
+        if reader.vec8()?.rest() != [0] {
+            return Err(Alert::IllegalParameter);
+        }
+        let extensions = codec::extensions(&mut reader)?;
+        reader.end()?;
+        // pre_shared_key, if there, is the last (4.2.11).
+        if extensions.iter().position(|&(kind, _)| kind == PRE_SHARED_KEY).is_some_and(|at| at + 1 != extensions.len()) {
+            return Err(Alert::IllegalParameter);
+        }
+        let find = |kind: u16| extensions.iter().find(|&&(found, _)| found == kind).map(|&(_, data)| data);
+        let mut versions = Reader::new(find(SUPPORTED_VERSIONS).ok_or(Alert::ProtocolVersion)?).vec8()?;
+        let mut tls13 = false;
+        while !versions.is_empty() {
+            tls13 |= versions.u16()? == TLS13;
+        }
+        if !tls13 {
+            return Err(Alert::ProtocolVersion);
+        }
+        self.cipher = Cipher::ALL.into_iter().find(|cipher| offered.contains(&cipher.code())).ok_or(Alert::HandshakeFailure)?;
+        let list16 = |data: Option<&[u8]>| -> Result<Vec<u16>, Alert> {
+            let mut reader = Reader::new(data.ok_or(Alert::MissingExtension)?);
+            let mut list = reader.vec16()?;
+            reader.end()?;
+            let mut values = Vec::new();
+            while !list.is_empty() {
+                values.push(list.u16()?);
+            }
+            Ok(values)
+        };
+        if !list16(find(SIGNATURE_ALGORITHMS))?.contains(&ED25519) {
+            return Err(Alert::HandshakeFailure);
+        }
+        if !list16(find(SUPPORTED_GROUPS))?.contains(&X25519) {
+            return Err(Alert::HandshakeFailure);
+        }
+        let mut shares = Reader::new(find(KEY_SHARE).ok_or(Alert::MissingExtension)?);
+        let mut list = shares.vec16()?;
+        shares.end()?;
+        let (mut groups, mut public) = (Vec::new(), None);
+        while !list.is_empty() {
+            let group = list.u16()?;
+            let key = list.vec16()?.rest();
+            if groups.contains(&group) {
+                return Err(Alert::IllegalParameter);
+            }
+            groups.push(group);
+            if group == X25519 {
+                public = Some(<[u8; 32]>::try_from(key).map_err(|_| Alert::IllegalParameter)?);
+            }
+        }
+        // X25519 supported but no share of it: a HelloRetryRequest would
+        // ask for one - not sent here.
+        let public = public.ok_or(Alert::HandshakeFailure)?;
+        let session_id = session_id.to_vec();
+        let Side::Server(server) = &mut self.side else { return Err(Alert::InternalError) };
+        let shared = S::x25519_shared(&server.secret, &public).map_err(|_| Alert::IllegalParameter)?;
+        let our_public = S::x25519_public(&server.secret);
+        keys::wipe(&mut server.secret);
+        let random = server.random;
+        self.transcript.extend_from_slice(whole);
+
+        // ServerHello, in the clear.
+        let mut w = Writer::new();
+        w.u16(LEGACY_VERSION);
+        w.bytes(&random);
+        w.vector(1, |w| w.bytes(&session_id));
+        w.u16(self.cipher.code());
+        w.u8(0);
+        w.vector(2, |w| {
+            w.u16(SUPPORTED_VERSIONS);
+            w.vector(2, |w| w.u16(TLS13));
+            w.u16(KEY_SHARE);
+            w.vector(2, |w| {
+                w.u16(X25519);
+                w.vector(2, |w| w.bytes(&our_public));
+            });
+        });
+        let hello = message(SERVER_HELLO, &w.bytes);
+        self.transcript.extend_from_slice(&hello);
+        self.plain_record(HANDSHAKE, &hello);
+        self.handshake_keys(shared);
+
+        // EncryptedExtensions (none), Certificate, CertificateVerify,
+        // Finished: protected.
+        let mut flight = message(ENCRYPTED_EXTENSIONS, &[0, 0]);
+        self.transcript.extend_from_slice(&flight);
+        let Side::Server(server) = &self.side else { return Err(Alert::InternalError) };
+        let mut w = Writer::new();
+        w.vector(1, |_| {});
+        w.vector(3, |w| {
+            for certificate in &server.chain {
+                w.vector(3, |w| w.bytes(certificate));
+                w.vector(2, |_| {});
+            }
+        });
+        if w.bytes.len() > MESSAGE_MAX {
+            return Err(Alert::InternalError);
+        }
+        let certificate = message(CERTIFICATE, &w.bytes);
+        self.transcript.extend_from_slice(&certificate);
+        flight.extend_from_slice(&certificate);
+        let content = verify_content(b"TLS 1.3, server CertificateVerify", &self.transcript_hash());
+        let signature = S::ed25519_sign(&server.seed, &content);
+        let mut w = Writer::new();
+        w.u16(ED25519);
+        w.vector(2, |w| w.bytes(&signature));
+        let verify = message(CERTIFICATE_VERIFY, &w.bytes);
+        self.transcript.extend_from_slice(&verify);
+        flight.extend_from_slice(&verify);
+        let finished = keys::finished::<S>(&self.server_handshake, &self.transcript_hash());
+        let finished = message(FINISHED, &finished);
+        self.transcript.extend_from_slice(&finished);
+        flight.extend_from_slice(&finished);
+        self.seal_handshake(&flight)?;
+
+        // The application traffic secrets: the server's keys now; the
+        // client's once its Finished checks.
+        let hash = self.transcript_hash();
+        let mut server_traffic = keys::derive_secret::<S>(&self.master, b"s ap traffic", &hash);
+        let client_traffic = keys::derive_secret::<S>(&self.master, b"c ap traffic", &hash);
+        self.write = Some(Protection::new::<S>(self.cipher, &server_traffic));
+        keys::wipe(&mut server_traffic);
+        if let Side::Server(server) = &mut self.side {
+            server.client_traffic = client_traffic;
+        }
+        self.state = State::WaitClientFinished;
+        Ok(())
+    }
+
+    fn client_finished(&mut self, whole: &[u8]) -> Result<(), Alert> {
+        let expected = keys::finished::<S>(&self.client_handshake, &self.transcript_hash());
+        if !crypto::ct::equal(&whole[4..], &expected) {
+            return Err(Alert::DecryptError);
+        }
+        let Side::Server(server) = &mut self.side else { return Err(Alert::InternalError) };
+        self.read = Some(Protection::new::<S>(self.cipher, &server.client_traffic));
+        keys::wipe(&mut server.client_traffic);
+        self.forget_handshake();
+        self.state = State::Connected;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rfc8448;
+#[cfg(test)]
+mod tests;

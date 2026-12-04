@@ -27,9 +27,18 @@ div_t div(int numerator, int denominator);
 ldiv_t ldiv(long numerator, long denominator);
 lldiv_t lldiv(long long numerator, long long denominator);
 
-/* The most bytes one character can take in the current locale. The
- * only locale is "C", where every character is one byte. */
-#define MB_CUR_MAX ((size_t)1)
+/* The most bytes one character can take in the locale now: 1 in "C",
+ * where a program starts; 4 in UTF-8, which setlocale chooses (J87). */
+size_t __ctype_get_mb_cur_max(void);
+#define MB_CUR_MAX (__ctype_get_mb_cur_max())
+
+/* One character between UTF-8 and wide (wchar.h has the restartable
+ * ones, mbrtowc and the rest), and whole strings. */
+int mblen(const char *text, size_t length);
+int mbtowc(wchar_t *out, const char *text, size_t length);
+int wctomb(char *out, wchar_t c);
+size_t mbstowcs(wchar_t *out, const char *text, size_t length);
+size_t wcstombs(char *out, const wchar_t *text, size_t length);
 
 /* Ends the program. Returning from main does the same. */
 _Noreturn void exit(int code);
@@ -90,6 +99,8 @@ double atof(const char *text);
 char *getenv(const char *name);
 int setenv(const char *name, const char *value, int overwrite);
 int unsetenv(const char *name);
+/* Every variable gone (J86). */
+int clearenv(void);
 int putenv(char *entry);
 
 /* Runs a command and waits for it; its status, as waitpid's. A plain
@@ -125,6 +136,32 @@ _Noreturn void _Exit(int code);
 #define RAND_MAX 32767
 int rand(void);
 void srand(unsigned seed);
+/* J86, musl's: random (a better generator than rand, with a state you
+ * may give it), and the rand48 family (48-bit, the old Unix one). Not
+ * for secrets either: arc4random and getrandom are (sys/random.h). */
+long random(void);
+void srandom(unsigned seed);
+char *initstate(unsigned seed, char *state, size_t size);
+char *setstate(char *state);
+double drand48(void);
+double erand48(unsigned short state[3]);
+long lrand48(void);
+long nrand48(unsigned short state[3]);
+long mrand48(void);
+long jrand48(unsigned short state[3]);
+void srand48(long seed);
+unsigned short *seed48(unsigned short seed[3]);
+void lcong48(unsigned short parameters[7]);
+
+/* Files made under a name no other has (J86): `pattern` ends in six X,
+ * which become letters and digits; the file is made only if new (O_EXCL),
+ * so two programs never get one. mkostemp also takes open's flags;
+ * mkdtemp makes a directory. The name is written into `pattern`. (Not
+ * POSIX's word, `template`: C++ includes this header too, and there it
+ * is a keyword.) */
+int mkstemp(char *pattern);
+int mkostemp(char *pattern, int flags);
+char *mkdtemp(char *pattern);
 
 /* Random numbers from the kernel's generator (BSD's, and glibc's since
  * 2.36): unpredictable, unlike rand. arc4random_uniform's numbers below
@@ -155,6 +192,9 @@ void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, c
  * is none. */
 void *bsearch(const void *key, const void *base, size_t count, size_t size,
               int (*compare)(const void *, const void *));
+
+/* The program's name: argv[0] without its directories (BSD's). */
+const char *getprogname(void);
 
 #ifdef __cplusplus
 }

@@ -6,3 +6,5 @@ description = "The network protocols: Ethernet, ARP, IPv4, ICMP and UDP as bytes
 publish = false
 
 [dependencies]
+# K29: the connections' first numbers are a keyed BLAKE2s (RFC 6528).
+crypto = { path = "../crypto" }

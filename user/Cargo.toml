@@ -15,18 +15,36 @@ abi = { path = "../kernel/abi" }
 input = { path = "../input" }
 gfx = { path = "../gfx" }
 gui = { path = "../gui" }
+# The screen lock's passphrase, hashed (K125); swap's pages sealed by the
+# audited library (K183, the Era's rule for real secrets).
+crypto = { path = "../crypto", features = ["audited"] }
+# Pictures: the image viewer and the file manager (K121, K122).
+image = { path = "../image" }
 console = { path = "../console" }
+script = { path = "../script" }
 heap = { path = "../heap" }
 fileserver = { path = "../fileserver" }
 registry = { path = "../registry" }
+# The services init starts, described in files (K143).
+servicefile = { path = "../servicefile" }
+# The protocols written out from idl/ (K151).
+protocols = { path = "../protocols" }
+# Frames through memory both sides map, not messages (K54).
+ring = { path = "../ring" }
 taajfs = { path = "../taajfs" }
+fat = { path = "../fat" }
 virtio = { path = "../virtio" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 e1000 = { path = "../e1000" }
+hda = { path = "../hda" }
 usb = { path = "../usb" }
+# The device manager's table: which driver takes which device (K76).
+devices = { path = "../devices" }
 acpi = { path = "../acpi" }
 net = { path = "../net" }
+tls = { path = "../tls" }
+syslog = { path = "../syslog" }
 
 [profile.dev]
 panic = "abort"

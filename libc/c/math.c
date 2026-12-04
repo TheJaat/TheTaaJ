@@ -7,6 +7,9 @@
  * at all (floor, fmod, frexp: the true result is a double already); the
  * square root rounds once, to the nearest.
  *
+ * The flags C asks for - inexact, underflow and the rest - are raised by
+ * a floating-point operation that raises them (raise_inexact below).
+ *
  * Everything is done on the bits, with integer arithmetic, rather than
  * with the CPU's own instructions (SSE's roundsd and sqrtsd, AArch64's
  * frintm and fsqrt): it is the same C for both CPUs, and TCC, which
@@ -22,6 +25,7 @@
  * (fraction 0) or NaN. */
 
 #include <limits.h>
+#include <fenv.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -70,6 +74,13 @@ double copysign(double x, double y)
     return from_bits((bits(x) & ~SIGN) | (bits(y) & SIGN));
 }
 
+/* From fabsl and the sign bit: no long double operation the CPU may lack
+ * (AArch64's 128-bit long double is software, fp128.c). */
+long double copysignl(long double x, long double y)
+{
+    return signbit(y) ? -fabsl(x) : fabsl(x);
+}
+
 float copysignf(float x, float y)
 {
     return (float)copysign(x, y);
@@ -93,17 +104,19 @@ double trunc(double x)
 /* floor and ceil from trunc: they differ from it only for a number
  * with a fraction, by one, on one side of zero. t - 1 and t + 1 are
  * exact - t is a whole number under 2^52. A NaN fails every
- * comparison and comes back as it is. */
+ * comparison and comes back as it is - quietly: isgreater and isless,
+ * not > and <, which (libc compiled with the exceptions kept, J34) are
+ * the hardware's signalling comparisons, and a NaN raises "invalid". */
 double floor(double x)
 {
     double t = trunc(x);
-    return t > x ? t - 1.0 : t;
+    return isgreater(t, x) ? t - 1.0 : t;
 }
 
 double ceil(double x)
 {
     double t = trunc(x);
-    return t < x ? t + 1.0 : t;
+    return isless(t, x) ? t + 1.0 : t;
 }
 
 /* Halves away from zero. x - t is exact (the fraction of x), so this
@@ -111,11 +124,15 @@ double ceil(double x)
  * to 1. */
 double round(double x)
 {
+    /* Infinite, NaN, or so big it is whole: as it is (and x - t below
+     * would be inf - inf, "invalid", for an infinity). */
+    if (exponent_field(bits(x)) - 1023 >= 52)
+        return x;
     double t = trunc(x);
     double fraction = x - t;
-    if (fraction >= 0.5)
+    if (isgreaterequal(fraction, 0.5))
         return t + 1.0;
-    if (fraction <= -0.5)
+    if (islessequal(fraction, -0.5))
         return t - 1.0;
     return t;
 }
@@ -134,9 +151,15 @@ double rint(double x)
     return copysign(y, x); /* -0.3 is -0, not 0 */
 }
 
+/* rint without the "inexact" rint raises when x had a fraction: C's one
+ * difference between them. */
 double nearbyint(double x)
 {
-    return rint(x);
+    int before = fetestexcept(FE_INEXACT);
+    double y = rint(x);
+    if (!before)
+        feclearexcept(FE_INEXACT);
+    return y;
 }
 
 long lround(double x) { return (long)round(x); }
@@ -149,7 +172,7 @@ float floorf(float x) { return (float)floor(x); }
 float ceilf(float x) { return (float)ceil(x); }
 float roundf(float x) { return (float)round(x); }
 float rintf(float x) { return (float)rint(x); }
-float nearbyintf(float x) { return (float)rint(x); }
+float nearbyintf(float x) { return (float)nearbyint(x); } /* without inexact, as nearbyint */
 long lroundf(float x) { return (long)round(x); }
 long long llroundf(float x) { return (long long)round(x); }
 long lrintf(float x) { return (long)rint(x); }
@@ -262,7 +285,10 @@ double fmin(double x, double y)
         return y;
     if (isnan(y))
         return x;
-    return x <= y ? x : y;
+    /* -0 and +0 are equal, but C's fmin gives -0 (and fmax +0). */
+    if (x == y)
+        return signbit(x) ? x : y;
+    return x < y ? x : y;
 }
 
 double fmax(double x, double y)
@@ -271,7 +297,9 @@ double fmax(double x, double y)
         return y;
     if (isnan(y))
         return x;
-    return x >= y ? x : y;
+    if (x == y)
+        return signbit(x) ? y : x;
+    return x > y ? x : y;
 }
 
 double fdim(double x, double y)
@@ -317,6 +345,8 @@ float frexpf(float x, int *exponent)
 
 double scalbn(double x, int n) { return ldexp(x, n); }
 float scalbnf(float x, int n) { return ldexpf(x, n); }
+/* The radix is 2, so scaling by it is ldexp (float.c has ldexpl). */
+long double scalbnl(long double x, int n) { return ldexpl(x, n); }
 
 double scalbln(double x, long n)
 {
@@ -329,15 +359,62 @@ double scalbln(double x, long n)
 
 float scalblnf(float x, long n) { return (float)scalbln(x, n); }
 
+/* The exception flags, raised as the hardware raises them: by an
+ * operation that does what the flag says. `volatile` keeps a compiler
+ * (clang, or TCC on TheTaaJ) from working the answer out first, and the
+ * flag with it. (fenv.h's feraiseexcept would do too, but is assembly
+ * per CPU; these are the same C everywhere.) */
+static void raise_inexact(void)
+{
+    volatile double one = 1.0, tiny = 0x1p-80;
+    volatile double sum = one + tiny;
+    (void)sum;
+}
+
+static void raise_underflow(void) /* and inexact, as an underflow is */
+{
+    volatile double tiny = 0x1p-1000;
+    volatile double product = tiny * tiny;
+    (void)product;
+}
+
+static void raise_overflow(void) /* and inexact */
+{
+    volatile double huge = 0x1p1000;
+    volatile double product = huge * huge;
+    (void)product;
+}
+
+static void raise_invalid(void)
+{
+    volatile double zero = 0.0;
+    volatile double quotient = zero / zero;
+    (void)quotient;
+}
+
+static void raise_divbyzero(void)
+{
+    volatile double one = 1.0, zero = 0.0;
+    volatile double quotient = one / zero;
+    (void)quotient;
+}
+
 /* The exponent, as in x = 1.f * 2^exponent. */
 int ilogb(double x)
 {
-    if (isnan(x))
+    /* No exponent to give: C says "invalid", besides the value. */
+    if (isnan(x)) {
+        raise_invalid();
         return FP_ILOGBNAN;
-    if (isinf(x))
+    }
+    if (isinf(x)) {
+        raise_invalid();
         return INT_MAX;
-    if (x == 0)
+    }
+    if (x == 0) {
+        raise_invalid();
         return FP_ILOGB0;
+    }
     int e;
     frexp(x, &e);
     return e - 1;
@@ -349,8 +426,10 @@ double logb(double x)
         return x;
     if (isinf(x))
         return fabs(x);
-    if (x == 0)
-        return -HUGE_VAL; /* and C says: a division by zero */
+    if (x == 0) {
+        raise_divbyzero(); /* C says: a division by zero */
+        return -HUGE_VAL;
+    }
     return (double)ilogb(x);
 }
 
@@ -379,6 +458,26 @@ double nan(const char *tag) { (void)tag; return NAN; }
 float nanf(const char *tag) { (void)tag; return NAN; }
 long double nanl(const char *tag) { (void)tag; return NAN; }
 
+/* What C asks of a step: from a finite number to infinity is an
+ * overflow; to a subnormal or zero, an underflow (both inexact). */
+static double stepped(double from, double to)
+{
+    if (isinf(to) && !isinf(from))
+        raise_overflow();
+    else if (fabs(to) < 0x1p-1022)
+        raise_underflow();
+    return to;
+}
+
+static float stepped_float(float from, float to)
+{
+    if (isinf(to) && !isinf(from))
+        raise_overflow();
+    else if (fabsf(to) < 0x1p-126f)
+        raise_underflow();
+    return to;
+}
+
 /* The next double after x, towards y: one more or one less in the
  * bits, which for doubles of one sign is the next number along. */
 double nextafter(double x, double y)
@@ -388,13 +487,13 @@ double nextafter(double x, double y)
     if (x == y)
         return y;
     if (x == 0)
-        return copysign(from_bits(1), y); /* the smallest subnormal */
+        return stepped(x, copysign(from_bits(1), y)); /* the smallest subnormal */
     uint64_t u = bits(x);
     if ((x < y) == (x > 0))
         u++;
     else
         u--;
-    return from_bits(u);
+    return stepped(x, from_bits(u));
 }
 
 float nextafterf(float x, float y)
@@ -406,14 +505,14 @@ float nextafterf(float x, float y)
         return y;
     if (x == 0) {
         v.u = 1;
-        return y > 0 ? v.f : -v.f;
+        return stepped_float(x, y > 0 ? v.f : -v.f);
     }
     v.f = x;
     if ((x < y) == (x > 0))
         v.u++;
     else
         v.u--;
-    return v.f;
+    return stepped_float(x, v.f);
 }
 
 /* ---- the square root ---- */
@@ -477,11 +576,20 @@ double sqrt(double x)
      * is root * 2^((e - 56) / 2). One bit more than the 54 wanted:
      * drop it, and anything it held makes no difference (only a tie
      * could, and there are none). */
+    /* Exact only if nothing was left over and the two bits about to go
+     * are 0; otherwise the root is rounded, and C says so (inexact). */
+    int inexact = rest != 0 || (root & 3) != 0;
+    if (inexact)
+        raise_inexact();
     int exponent = (e - 56) / 2 + 1;
     root >>= 1;
-    /* Now value = root * 2^exponent, root of 54 bits. Round off the
-     * last one: up if it is 1. */
-    uint64_t result = (root >> 1) + (root & 1);
+    /* Now value = root * 2^exponent, root of 54 bits. Round off the last
+     * one as the current rounding mode says (C asks for it): to nearest,
+     * up if it is 1; upward, up if anything at all was cut off; downward
+     * and toward zero - the same, for a root is positive - never up. */
+    int round = fegetround();
+    uint64_t up = round == FE_UPWARD ? (uint64_t)inexact : round == FE_TONEAREST ? (root & 1) : 0;
+    uint64_t result = (root >> 1) + up;
     exponent++;
     if (result >> 53) { /* rounding carried into a new bit */
         result >>= 1;
@@ -515,7 +623,13 @@ double hypot(double x, double y)
     }
     if (b == 0)
         return a;
-    if (a > b * 1152921504606846976.0) /* 2^60: b is lost in a's rounding */
+    /* b is lost in a's rounding when a is over 2^60 times b - compared
+     * by exponents: b * 2^60 itself could overflow, and C does not want
+     * that said (J34). */
+    int ea, eb;
+    frexp(a, &ea);
+    frexp(b, &eb);
+    if (ea - eb > 61)
         return a + b;
     int scale = 0;
     /* a * a must stay between the smallest normal double and the

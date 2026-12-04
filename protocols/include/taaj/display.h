@@ -1,0 +1,257 @@
+/* The `display` protocol, version 1. The display protocol (abi::display): what init, the drivers of keyboards and pointing devices, and the shell send to the display, and to the terminal behind it (term, or the serial port's driver where there is no screen). One message each, its first byte saying what it is; numbers little-endian.
+ * Written by tools/idl from idl/display.idl: change that, not this. */
+#ifndef TAAJ_PROTOCOL_DISPLAY_H
+#define TAAJ_PROTOCOL_DISPLAY_H
+
+#include <taaj/wire.h>
+
+#define DISPLAY_VERSION 1
+#define DISPLAY_OP_VERSION 0
+#define DISPLAY_OP_INFO 1
+#define DISPLAY_OP_TEXT 2
+#define DISPLAY_OP_STALL 3
+#define DISPLAY_OP_POINTER 4
+#define DISPLAY_OP_BENCH 5
+#define DISPLAY_OP_KEYS 6
+#define DISPLAY_OP_KEY 7
+#define DISPLAY_OP_LAYOUT 8
+#define DISPLAY_OP_CRASH_TERMINAL 9
+#define DISPLAY_OP_SIZE 10
+#define DISPLAY_OP_DEAF 11
+#define DISPLAY_OP_MODE 12
+#define DISPLAY_OP_READ 13
+#define DISPLAY_OP_CRASH_WM 14
+#define DISPLAY_OP_ACCEL 15
+#define DISPLAY_OP_CONTRAST 16
+#define DISPLAY_OP_ZOOM 17
+
+/* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 0))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, version))
+        return 0;
+    return at;
+}
+
+/* From init, first: what to draw on, an abi::FramebufferInfo of 19 bytes. To the display it may bring one handle, the channel of a virtio GPU's flushes (K123), when there is one; the IDL has no optional handle, so it is not listed. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_info_encode(unsigned char *out, size_t room, uint32_t width, uint32_t height, uint32_t pitch, uint8_t bpp, uint8_t red_size, uint8_t red_shift, uint8_t green_size, uint8_t green_shift, uint8_t blue_size, uint8_t blue_shift)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 1))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, width))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, height))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, pitch))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, bpp))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, red_size))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, red_shift))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, green_size))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, green_shift))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, blue_size))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, blue_shift))
+        return 0;
+    return at;
+}
+
+/* Terminal bytes to show, passed on in order to the terminal. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_text_encode(unsigned char *out, size_t room, const void *bytes, size_t bytes_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 2))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, bytes, bytes_length))
+        return 0;
+    return at;
+}
+
+/* A test: the display does nothing for this many ticks (at most STALL_MAX). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_stall_encode(unsigned char *out, size_t room, uint64_t ticks)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 3))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, ticks))
+        return 0;
+    return at;
+}
+
+/* From a pointing device's driver: absolute 0 (moved by x, y) or 1 (at x, y, each 0 to 0x7FFF); x and y are i32, here u32 of the same bits; buttons a bit each (1 left, 2 right, 4 middle); wheel an i8, here u8 of the same bits. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_pointer_encode(unsigned char *out, size_t room, uint8_t absolute, uint32_t x, uint32_t y, uint8_t buttons, uint8_t wheel)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 4))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, absolute))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, x))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, y))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, buttons))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, wheel))
+        return 0;
+    return at;
+}
+
+/* The desktop benchmark: one composition and a drag, timed. Nothing follows. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_bench_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 5))
+        return 0;
+    return at;
+}
+
+/* Time the next `count` keys to the screen (at most KEYS_MAX). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_keys_encode(unsigned char *out, size_t room, uint32_t count)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 6))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, count))
+        return 0;
+    return at;
+}
+
+/* From a keyboard's driver: a key code (Linux's numbering), and 1 down or 0 up. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_key_encode(unsigned char *out, size_t room, uint16_t code, uint8_t down)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 7))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, code))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, down))
+        return 0;
+    return at;
+}
+
+/* The keyboard layout's name, ASCII, 1 to LAYOUT_NAME_MAX bytes ("us", "dvorak"). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_layout_encode(unsigned char *out, size_t room, const void *name, size_t name_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 8))
+        return 0;
+    if (!taaj_put_text(out, room, &at, name, name_length))
+        return 0;
+    return at;
+}
+
+/* A test: passed on to the terminal, which crashes on it. Nothing follows. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_crash_terminal_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 9))
+        return 0;
+    return at;
+}
+
+/* To the terminal: its size, answered SizeAnswer on the handle. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t display_size_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 10))
+        return 0;
+    return at;
+}
+
+/* A test: the display reads no messages for this many ticks (at most STALL_MAX), but answers init's pings. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_deaf_encode(unsigned char *out, size_t room, uint64_t ticks)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 11))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, ticks))
+        return 0;
+    return at;
+}
+
+/* To the terminal: the mode flags, 1 CANONICAL, 2 ECHO, 4 SIGNALS. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_mode_encode(unsigned char *out, size_t room, uint8_t flags)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 12))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, flags))
+        return 0;
+    return at;
+}
+
+/* To the terminal: the reader waits for the next line, or key in a raw mode. Nothing follows. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_read_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 13))
+        return 0;
+    return at;
+}
+
+/* A test: passed on to the window manager, which crashes on it. Nothing follows. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_crash_wm_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 14))
+        return 0;
+    return at;
+}
+
+/* The pointer's acceleration, 0 (off) to ACCEL_MAX. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_accel_encode(unsigned char *out, size_t room, uint8_t level)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 15))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, level))
+        return 0;
+    return at;
+}
+
+/* High contrast: 1 on, 0 off. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_contrast_encode(unsigned char *out, size_t room, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 16))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* The magnifier, 1 (none) to 3. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_zoom_encode(unsigned char *out, size_t room, uint8_t zoom)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 17))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, zoom))
+        return 0;
+    return at;
+}
+
+/* The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t display_size_answer_encode(unsigned char *out, size_t room, uint8_t kind, uint16_t columns, uint16_t rows)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, columns))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, rows))
+        return 0;
+    return at;
+}
+
+#endif

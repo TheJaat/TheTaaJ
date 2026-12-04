@@ -1,0 +1,20 @@
+# The network service. Not in a recovery start (K133).
+when card
+unless recovery
+# Its requests, its names, net.admin's requests (K56), and the clock
+# (K156: network time).
+grant net.in receive
+grant names send
+grant net.admin.in receive
+grant system write
+# Its crash record (K148) - unused, but the hold is found right after
+# it - and its hold (K146): where its sockets and listeners wait while
+# it is started again (K59).
+grant crashes read write
+grant hold send receive
+uses nic nic.2
+serves net net.out send
+serves net.admin net.admin.out send
+# The longer patience, as for fs: it waits on the card's driver.
+watch net.out net-info 400
+priority watched

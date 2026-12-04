@@ -22,7 +22,8 @@
 //! channel, and with it the window - as does the program ending, however
 //! it ends.
 
-use abi::rights::{READ, TRANSFER};
+use abi::rights::{DUPLICATE, READ, TRANSFER};
+use core::cell::Cell;
 use gfx::{Format, Rect, Surface};
 use gui::protocol::{Event, Open, Request};
 
@@ -73,6 +74,24 @@ pub struct Window {
     height: u32,
     id: u32,
     format: Format,
+    /// The memory that came with the last `Event::Paste`, until `pasted`
+    /// reads it (K120).
+    paste: Cell<Option<Handle>>,
+    /// The server's copy of new pixels after `resize` (K40), handed over
+    /// with the next `damage` - once they are drawn.
+    resized: Cell<Option<Handle>>,
+}
+
+/// A notification (K126): `text` shown by the window server for a while,
+/// at the screen's top right - from any program that may open windows,
+/// with one or not.
+pub fn notify(text: &str) -> Result<(), WindowError> {
+    let mut message = [0u8; 1 + gui::protocol::NOTICE_MAX];
+    let length = gui::protocol::Notice { text }.encode(&mut message).ok_or(WindowError::Invalid)?;
+    let server = crate::services().ok_or(WindowError::NoServer)?.lookup("windows").map_err(|_| WindowError::NoServer)?;
+    let sent = crate::send(server, &message[..length], &[]);
+    let _ = crate::close(server);
+    sent.map_err(|_| WindowError::NoServer)
 }
 
 impl Window {
@@ -83,14 +102,27 @@ impl Window {
         let mut message = [0u8; 64];
         let length = request.encode(&mut message).ok_or(WindowError::Invalid)?;
         let server = crate::services().ok_or(WindowError::NoServer)?.lookup("windows").map_err(|_| WindowError::NoServer)?;
-        let result = Self::open_with(server, &message[..length], &request);
+        let result = Self::open_with(server, &message[..length], &request, OPEN_WAIT);
         let _ = crate::close(server);
         result
     }
 
-    fn open_with(server: Handle, message: &[u8], request: &Open) -> Result<Window, WindowError> {
+    /// As `open`, but on `server` - a channel to the window server this
+    /// program was given, not the registry's "windows" - and waiting up
+    /// to `wait` ticks for the answer. The terminal opens its window so
+    /// (K115): on a channel of its own, which tells the server the
+    /// window is the terminal's, and patiently - a window server being
+    /// replaced takes longer than OPEN_WAIT to come back.
+    pub fn open_on(server: Handle, title: &[u8], width: u32, height: u32, wait: u64) -> Result<Window, WindowError> {
+        let request = Open { width, height, title };
+        let mut message = [0u8; 64];
+        let length = request.encode(&mut message).ok_or(WindowError::Invalid)?;
+        Self::open_with(server, &message[..length], &request, wait)
+    }
+
+    fn open_with(server: Handle, message: &[u8], request: &Open, wait: u64) -> Result<Window, WindowError> {
         // The pixels: whole pages, mapped here to draw in.
-        let size = request.bytes().div_ceil(4096) * 4096;
+        let size = request.bytes().next_multiple_of(crate::page_size());
         let memory = crate::memory_create(size)?;
         let pixels = match crate::memory_map(memory, true) {
             Ok(pixels) => pixels.cast::<u32>(),
@@ -101,7 +133,7 @@ impl Window {
         };
         // From here on, a failure must undo the mapping and the memory:
         // `Window`'s Drop does, so build one now with what there is.
-        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888 };
+        let mut window = Window { channel: 0, memory, pixels, width: request.width, height: request.height, id: 0, format: Format::XRGB8888, paste: Cell::new(None), resized: Cell::new(None) };
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.
@@ -118,7 +150,7 @@ impl Window {
             return Err(error.into());
         }
         let mut answer = [0u8; MESSAGE];
-        let deadline = crate::ticks() + OPEN_WAIT;
+        let deadline = crate::ticks() + wait;
         if crate::object_wait_until(&[ours], deadline)?.is_none() {
             return Err(WindowError::System(Error::TimedOut));
         }
@@ -173,13 +205,71 @@ impl Window {
         Surface::new(pixels, self.width, self.height, self.width as usize).expect("exactly width x height pixels")
     }
 
+    /// Makes the window `width` x `height` (K40), as asked by
+    /// `Event::Resize` - or near it, as suits the program: new pixels,
+    /// blank, to draw on (`surface`). The server goes on showing the old
+    /// ones until the next `damage`, which hands the new ones over first
+    /// - so nothing half drawn is ever seen. Each side at least 1, at
+    /// most SIZE_MAX.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), WindowError> {
+        if !(1..=gui::protocol::SIZE_MAX).contains(&width) || !(1..=gui::protocol::SIZE_MAX).contains(&height) {
+            return Err(WindowError::Invalid);
+        }
+        let size = (width as u64 * height as u64 * 4).next_multiple_of(crate::page_size());
+        let memory = crate::memory_create(size)?;
+        let pixels = match crate::memory_map(memory, true) {
+            Ok(pixels) => pixels.cast::<u32>(),
+            Err(error) => {
+                let _ = crate::close(memory);
+                return Err(error.into());
+            }
+        };
+        let seen = match crate::duplicate(memory, READ | TRANSFER) {
+            Ok(seen) => seen,
+            Err(error) => {
+                let _ = crate::memory_unmap(pixels.cast());
+                let _ = crate::close(memory);
+                return Err(error.into());
+            }
+        };
+        // The old pixels: the server has its own handle to them, and shows
+        // them until it has the new.
+        let _ = crate::memory_unmap(self.pixels.cast());
+        let _ = crate::close(self.memory);
+        if let Some(earlier) = self.resized.replace(Some(seen)) {
+            let _ = crate::close(earlier);
+        }
+        (self.memory, self.pixels, self.width, self.height) = (memory, pixels, width, height);
+        Ok(())
+    }
+
     /// Tells the server this part changed. If its queue is full, the
     /// damage is lost for now - the next damage, or the next time the
-    /// server draws the window, shows it.
+    /// server draws the window, shows it. After `resize`, it hands the
+    /// new pixels over first (`Request::Resized`).
     pub fn damage(&self, rect: Rect) {
+        if let Some(seen) = self.resized.take() {
+            let mut message = [0u8; 16];
+            let sent = Request::Resized { width: self.width, height: self.height }
+                .encode(&mut message)
+                .map(|n| crate::send(self.channel, &message[..n], &[seen]));
+            if !matches!(sent, Some(Ok(()))) {
+                let _ = crate::close(seen);
+            }
+        }
         let rect = rect.clip(&Rect::new(0, 0, self.width, self.height));
         let mut message = [0u8; 16];
         if let Some(n) = Request::Damage(rect).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// Tells the server the next damage shows `count` new characters of
+    /// text (K44): what a terminal says, for the desktop benchmark's key
+    /// to screen. Lost, like damage, if the server's queue is full.
+    pub fn wrote(&self, count: u32) {
+        let mut message = [0u8; 8];
+        if let Some(n) = Request::Wrote(count).encode(&mut message) {
             let _ = crate::send(self.channel, &message[..n], &[]);
         }
     }
@@ -191,8 +281,72 @@ impl Window {
         }
     }
 
+    /// Answers `Event::Copy` (K120): `text` is what is selected. It goes
+    /// to the server in a memory object of its own, which the server
+    /// keeps as the clipboard and hands read-only copies of to whoever
+    /// the user pastes into.
+    pub fn copy(&self, text: &[u8]) -> Result<(), Error> {
+        let length = text.len().min(gui::protocol::CLIPBOARD_MAX as usize);
+        let memory = crate::memory_create((length.max(1) as u64).next_multiple_of(crate::page_size()))?;
+        let result = (|| {
+            let base = crate::memory_map(memory, true)?;
+            // SAFETY: a fresh mapping of at least `length` bytes.
+            unsafe { base.copy_from_nonoverlapping(text.as_ptr(), length) };
+            let _ = crate::memory_unmap(base);
+            let given = crate::duplicate(memory, READ | DUPLICATE | TRANSFER)?;
+            let mut message = [0u8; 8];
+            let n = Request::Copied(length as u32).encode(&mut message).ok_or(Error::InvalidArgument)?;
+            crate::send(self.channel, &message[..n], &[given]).inspect_err(|_| {
+                let _ = crate::close(given);
+            })
+        })();
+        let _ = crate::close(memory);
+        result
+    }
+
+    /// The text of the last `Event::Paste` (K120), into `out` - as much as
+    /// fits - and the memory it came in closed. Empty if there was none.
+    pub fn pasted<'b>(&self, length: u32, out: &'b mut [u8]) -> &'b [u8] {
+        let Some(memory) = self.paste.take() else { return &[] };
+        let size = crate::memory_size(memory).unwrap_or(0);
+        let n = (length as usize).min(size as usize).min(out.len());
+        if let Ok(base) = crate::memory_map(memory, false) {
+            // SAFETY: a mapping of at least `n` bytes (its size, checked).
+            unsafe { out.as_mut_ptr().copy_from_nonoverlapping(base, n) };
+            let _ = crate::memory_unmap(base);
+        }
+        let _ = crate::close(memory);
+        &out[..n]
+    }
+
+    /// Asks for the user's attention (K126): the window's task bar button
+    /// is marked until the window has the focus - which it does not take.
+    pub fn attention(&self) {
+        let mut message = [0u8; 4];
+        if let Some(n) = Request::Attention.encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// One of the user's settings (K121's `settings`): `kind` is the
+    /// display's message for it (`abi::display::ACCEL`...), `value` its
+    /// value.
+    pub fn setting(&self, kind: u8, value: u8) {
+        let mut message = [0u8; 4];
+        if let Some(n) = (Request::Setting { kind, value }).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
+    /// Whether an event comes before tick `at`: waits until one does, or
+    /// until then (a program with something to do at a time).
+    pub fn event_by(&self, at: u64) -> bool {
+        matches!(crate::object_wait_until(&[self.channel], at), Ok(Some(_)))
+    }
+
     /// Waits for the next event about the window. `Err(PeerClosed)`:
-    /// the server is gone, and the window with it.
+    /// the server is gone, and the window with it. After `Event::Paste`,
+    /// `pasted` has its text.
     pub fn event<'b>(&self, buffer: &'b mut [u8; MESSAGE]) -> Result<Event<'b>, Error> {
         loop {
             let n = self.receive(buffer)?;
@@ -204,11 +358,19 @@ impl Window {
         }
     }
 
-    /// One message, its handles (there should be none) closed.
+    /// One message. Its handles are closed - but for the memory a PASTE
+    /// brings, kept for `pasted`.
     fn receive(&self, buffer: &mut [u8]) -> Result<usize, Error> {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         let (n, count) = crate::receive(self.channel, buffer, &mut handles)?;
-        for &handle in &handles[..count] {
+        let mut handles = &handles[..count];
+        if let (Some(Event::Paste(_)), [memory, rest @ ..]) = (Event::decode(&buffer[..n]), handles) {
+            if let Some(old) = self.paste.replace(Some(*memory)) {
+                let _ = crate::close(old);
+            }
+            handles = rest;
+        }
+        for &handle in handles {
             let _ = crate::close(handle);
         }
         Ok(n)
@@ -217,6 +379,12 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        if let Some(memory) = self.paste.take() {
+            let _ = crate::close(memory);
+        }
+        if let Some(memory) = self.resized.take() {
+            let _ = crate::close(memory);
+        }
         if self.channel != 0 {
             let _ = crate::close(self.channel);
         }

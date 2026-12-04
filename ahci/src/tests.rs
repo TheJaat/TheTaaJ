@@ -2,9 +2,9 @@
 //!
 //! `Sim` is a controller with a disk: registers that behave as the
 //! standard says (write-1-to-clear status bits, CR following ST and FR
-//! following FRE, COMRESET), and a command engine that reads slot 0's
-//! header, table and PRD out of the same memory the driver wrote them
-//! to, checks every field the standard constrains, and moves data
+//! following FRE, COMRESET), and a command engine that reads each issued
+//! slot's header, table and PRD out of the same memory the driver wrote
+//! them to, checks every field the standard constrains, and moves data
 //! between that memory and a disk held in a Vec. What it finds wrong it
 //! panics on, so a test fails at the first rule the driver breaks.
 
@@ -13,13 +13,79 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 const PHYSICAL: u64 = 0x0012_3000;
-const DISK_SECTORS: u64 = 4096;
+// Smaller under Miri, which interprets every byte copied: 2 MiB of disk
+// made each test take minutes there (K187).
+const DISK_SECTORS: u64 = if cfg!(miri) { 256 } else { 4096 };
+
+
+/// The DMA memory: bytes, page-aligned as real DMA memory is. The driver
+/// reads and writes it in 32- and 64-bit words; in a `Vec<u8>` those were
+/// at any address, and a misaligned word is undefined behaviour, which
+/// Miri found (K187), as in usb's.
+///
+/// And one base pointer for everyone: the driver's `Dma` and the
+/// simulator's slices both come from it. With the driver's pointer taken
+/// through a `&mut [u8]`, each slice the simulator took afterwards was a
+/// new exclusive borrow that made the driver's pointer invalid - Rust's
+/// aliasing rules, which Miri checks: the simulator plays a device, which
+/// on a real machine is outside Rust altogether.
+pub struct Memory {
+    pages: Vec<Page>,
+    length: usize,
+    base: *mut u8,
+}
+
+impl Default for Memory {
+    fn default() -> Memory {
+        Memory::new(0)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C, align(4096))]
+struct Page([u8; 4096]);
+
+impl Memory {
+    pub fn new(length: usize) -> Memory {
+        let mut pages = std::vec![Page([0; 4096]); length.div_ceil(4096)];
+        // From the Vec's buffer, with no reference in between; the pages
+        // never move (the Vec is never grown).
+        let base = pages.as_mut_ptr().cast();
+        Memory { pages, length, base }
+    }
+
+    /// The memory's start, for the driver's `Dma`.
+    pub fn base(&self) -> *mut u8 {
+        self.base
+    }
+
+    /// Makes it `length` bytes long, if that is shorter (as Vec::truncate).
+    pub fn truncate(&mut self, length: usize) {
+        self.length = self.length.min(length);
+    }
+}
+
+impl core::ops::Deref for Memory {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the pages are `length` bytes and more, one after another,
+        // owned by `self`.
+        unsafe { core::slice::from_raw_parts(self.base, self.length) }
+    }
+}
+
+impl core::ops::DerefMut for Memory {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as for `deref`, and borrowed mutably.
+        unsafe { core::slice::from_raw_parts_mut(self.base, self.length) }
+    }
+}
 
 #[derive(Default)]
 struct State {
     global: [u32; 0x20],
     ports: [[u32; 0x20]; 32],
-    memory: Vec<u8>,
+    memory: Memory,
     physical: u64,
     disk: Vec<u8>,
     identify: Vec<u8>,
@@ -40,9 +106,29 @@ struct State {
     /// (None: never).
     bios_lets_go_after: Option<u64>,
     bios_asked_at: Option<u64>,
+    /// No firmware set the ports up (K167): each port's signature, held
+    /// back until it receives FISes.
+    unsaid: [Option<u32>; 32],
     /// How often an enabled interrupt would have been raised.
     interrupts: u32,
     link_resets: u32,
+    /// Queued commands (NCQ) are taken and kept, not finished, until
+    /// `finish_held` (K9): the order the disk finishes them in is its own.
+    hold_queued: bool,
+    held: Vec<Queued>,
+    /// The most queued commands that were in flight at once.
+    most_queued: u32,
+}
+
+/// A queued command the disk has taken and not finished.
+#[derive(Clone, Copy)]
+struct Queued {
+    port: usize,
+    slot: usize,
+    write: bool,
+    lba: u64,
+    count: u32,
+    buffer: u64,
 }
 
 #[derive(Clone)]
@@ -76,8 +162,8 @@ impl State {
         }
     }
 
-    /// Slot 0 of port `n` was issued: do what it says.
-    fn execute(&mut self, n: usize) {
+    /// Slot `slot` of port `n` was issued: do what it says.
+    fn execute(&mut self, n: usize, slot: usize) {
         let p = self.ports[n];
         assert!(p[reg(port::CMD)] & port::CMD_ST != 0, "a command issued on a stopped port");
         assert!(p[reg(port::CMD)] & port::CMD_FRE != 0, "a command issued with FIS receiving off");
@@ -87,7 +173,8 @@ impl State {
         assert_eq!(received % 256, 0, "the received-FIS area must be 256-byte aligned");
         assert!(self.at(received, 256).len() == 256);
 
-        let header: Vec<u32> = (0..8).map(|i| self.word(list + 4 * i)).collect();
+        let entry = list + 32 * slot as u64;
+        let header: Vec<u32> = (0..8).map(|i| self.word(entry + 4 * i)).collect();
         assert_eq!(header[0] & 0x1F, 5, "the FIS is five words long");
         let write = header[0] & (1 << 6) != 0;
         let prds = header[0] >> 16;
@@ -113,6 +200,11 @@ impl State {
             return; // CI stays set; nothing ever happens
         }
         let command = fis[2];
+        if matches!(command, ata::READ_FPDMA_QUEUED | ata::WRITE_FPDMA_QUEUED) {
+            return self.take_queued(n, slot, &fis, write, buffer, bytes);
+        }
+        assert_eq!(p[reg(port::SACT)], 0, "a command that is not queued, with queued ones in flight");
+        assert_eq!(self.ports[n][reg(port::CI)], 1 << slot, "a command that is not queued, with another in flight");
         let (lba, count) = match command {
             ata::READ_DMA_EXT | ata::WRITE_DMA_EXT => {
                 let lba = u64::from_le_bytes([fis[4], fis[5], fis[6], fis[8], fis[9], fis[10], 0, 0]);
@@ -134,6 +226,10 @@ impl State {
             ata::FLUSH_CACHE_EXT | ata::FLUSH_CACHE => {
                 assert!(!write && bytes == 0, "a flush moves no data");
                 self.flushes += 1;
+                None
+            }
+            ata::STANDBY_IMMEDIATE => {
+                assert!(!write && bytes == 0, "STANDBY IMMEDIATE moves no data");
                 None
             }
             ata::IDENTIFY => {
@@ -171,11 +267,99 @@ impl State {
             None => {
                 self.done.push((command, lba, count));
                 let moved = (bytes as u32).to_le_bytes();
-                self.at(list + 4, 4).copy_from_slice(&moved);
+                self.at(entry + 4, 4).copy_from_slice(&moved);
                 self.ports[n][reg(port::TFD)] = 0x50;
-                self.ports[n][reg(port::CI)] &= !1;
+                self.ports[n][reg(port::CI)] &= !(1 << slot);
                 self.raise(n, if command == ata::IDENTIFY { port::IS_PSS } else { port::IS_DHRS });
             }
+        }
+    }
+}
+
+impl State {
+    /// A READ or WRITE FPDMA QUEUED: the disk takes it (CI's bit clears,
+    /// a register FIS comes back), then finishes it now or, holding, when
+    /// `finish_held` says.
+    fn take_queued(&mut self, n: usize, slot: usize, fis: &[u8], write: bool, buffer: u64, bytes: usize) {
+        let p = self.ports[n];
+        assert_ne!(p[reg(port::SACT)] & 1 << slot, 0, "a queued command whose SACT bit is not set");
+        assert_eq!(usize::from(fis[12] >> 3), slot, "the tag is the slot");
+        assert_eq!(fis[12] & 7, 0, "the count register holds only the tag");
+        assert_eq!(fis[7], ata::DEVICE_LBA, "the device register: LBA, nothing else");
+        assert_eq!(write, fis[2] == ata::WRITE_FPDMA_QUEUED, "the header's direction matches the command");
+        let lba = u64::from_le_bytes([fis[4], fis[5], fis[6], fis[8], fis[9], fis[10], 0, 0]);
+        let count = u32::from(fis[3]) | u32::from(fis[11]) << 8;
+        let count = if count == 0 { 65536 } else { count };
+        assert_eq!(bytes, count as usize * SECTOR, "the PRD covers the sectors");
+        if self.hang_next {
+            self.hang_next = false;
+            return; // CI stays set; nothing ever happens
+        }
+        self.ports[n][reg(port::CI)] &= !(1 << slot);
+        self.raise(n, port::IS_DHRS);
+        let command = Queued { port: n, slot, write, lba, count, buffer };
+        let queued = self.ports[n][reg(port::SACT)].count_ones();
+        self.most_queued = self.most_queued.max(queued);
+        if self.hold_queued {
+            self.held.push(command);
+        } else {
+            self.finish(command);
+        }
+    }
+
+    /// The disk finishes a queued command: the data moves, and a Set
+    /// Device Bits FIS clears its SACT bit - or, failing, says ERR and
+    /// leaves every SACT bit as it is (NCQ's error aborts them all).
+    fn finish(&mut self, q: Queued) {
+        let n = q.port;
+        if self.ports[n][reg(port::SACT)] & 1 << q.slot == 0 {
+            return; // the port was stopped meanwhile: forgotten
+        }
+        let sectors = (self.disk.len() / SECTOR) as u64;
+        let error = match self.fail_next.take() {
+            Some(error) => Some(error),
+            None if q.lba + u64::from(q.count) > sectors => Some(0x10),
+            None => None,
+        };
+        if let Some(error) = error {
+            // The disk aborts everything else it holds: nothing more
+            // finishes until the port is restarted.
+            self.held.clear();
+            self.ports[n][reg(port::TFD)] = 0x41 | u32::from(error) << 8;
+            self.raise(n, port::IS_TFES | port::IS_SDBS);
+            return;
+        }
+        let range = q.lba as usize * SECTOR..(q.lba as usize + q.count as usize) * SECTOR;
+        let bytes = range.len();
+        if q.write {
+            let data = self.at(q.buffer, bytes).to_vec();
+            self.disk[range].copy_from_slice(&data);
+        } else {
+            let data = self.disk[range].to_vec();
+            self.at(q.buffer, bytes).copy_from_slice(&data);
+        }
+        let command = if q.write { ata::WRITE_FPDMA_QUEUED } else { ata::READ_FPDMA_QUEUED };
+        self.done.push((command, q.lba, q.count));
+        self.ports[n][reg(port::SACT)] &= !(1 << q.slot);
+        self.raise(n, port::IS_SDBS);
+    }
+}
+
+impl Sim {
+    /// Finishes the held queued commands, the last taken first.
+    fn finish_held(&self) {
+        while self.finish_one() {}
+    }
+
+    /// Finishes the last held queued command taken. Whether there was one.
+    fn finish_one(&self) -> bool {
+        let mut s = self.0.borrow_mut();
+        match s.held.pop() {
+            Some(q) => {
+                s.finish(q);
+                true
+            }
+            None => false,
         }
     }
 }
@@ -222,10 +406,16 @@ impl Hba for Sim {
                 } else if s.stuck_running {
                     command |= port::CMD_CR;
                 } else {
-                    s.ports[n][reg(port::CI)] = 0; // stopping forgets what was issued
+                    // Stopping forgets what was issued, queued or not.
+                    s.ports[n][reg(port::CI)] = 0;
+                    s.ports[n][reg(port::SACT)] = 0;
+                    s.held.retain(|q| q.port != n);
                 }
                 if value & port::CMD_FRE != 0 {
                     command |= port::CMD_FR;
+                    if let Some(signature) = s.unsaid[n].take() {
+                        s.ports[n][reg(port::SIG)] = signature;
+                    }
                 }
                 s.ports[n][reg(port::CMD)] = command;
                 if value & port::CMD_ST != 0 && s.ports[n][reg(port::TFD)] & 0x01 != 0 {
@@ -235,9 +425,14 @@ impl Hba for Sim {
             port::CI => {
                 assert_eq!(s.ports[n][reg(port::CI)] & value, 0, "a slot issued twice");
                 s.ports[n][reg(port::CI)] |= value;
-                if value & 1 != 0 {
-                    s.execute(n);
+                for slot in (0..32).filter(|slot| value & 1 << slot != 0) {
+                    s.execute(n, slot);
                 }
+            }
+            port::SACT => {
+                assert!(s.ports[n][reg(port::CMD)] & port::CMD_ST != 0, "SACT set on a stopped port");
+                assert_eq!(s.ports[n][reg(port::CI)] & value, 0, "SACT set after CI");
+                s.ports[n][reg(port::SACT)] |= value;
             }
             port::SCTL => {
                 if value & 0xF == port::SCTL_DET_RESET {
@@ -299,7 +494,7 @@ fn identify_data(sectors: u64, lba48: bool, model: &str) -> Vec<u8> {
 /// drive on port 1, and memory for 16 sectors at a time.
 fn machine(disk_on: Option<usize>) -> Sim {
     let mut s = State {
-        memory: vec![0; layout::needed(16 * SECTOR)],
+        memory: Memory::new(layout::needed(16 * SECTOR)),
         physical: PHYSICAL,
         disk: (0..DISK_SECTORS as usize * SECTOR).map(|i| (i * 7 + i / SECTOR) as u8).collect(),
         identify: identify_data(DISK_SECTORS, true, "QEMU HARDDISK"),
@@ -319,10 +514,51 @@ fn machine(disk_on: Option<usize>) -> Sim {
     Sim(Rc::new(RefCell::new(s)))
 }
 
+/// IDENTIFY's answer from a disk that does NCQ, `depth` deep.
+fn ncq_identify(depth: u16) -> Vec<u8> {
+    let mut data = identify_data(DISK_SECTORS, true, "QEMU HARDDISK");
+    data[2 * 75..2 * 75 + 2].copy_from_slice(&(depth - 1).to_le_bytes());
+    data[2 * 76..2 * 76 + 2].copy_from_slice(&(1u16 << 8).to_le_bytes());
+    data
+}
+
+/// `machine(Some(0))` with NCQ: the HBA and the disk both do it, 32
+/// deep, and memory for `slots` slots.
+fn ncq_machine(slots: usize) -> Sim {
+    let sim = machine(Some(0));
+    {
+        let mut s = sim.0.borrow_mut();
+        s.global[reg(hba::CAP)] |= hba::CAP_SNCQ;
+        s.identify = ncq_identify(32);
+        s.memory = Memory::new(layout::needed_for(slots));
+    }
+    sim
+}
+
+fn slot_data(disk: &mut Disk<Sim>, slot: usize, length: usize) -> &mut [u8] {
+    let (base, size) = disk.slot_data(slot);
+    assert!(length <= size);
+    // SAFETY: the slot's buffer; its command is not in flight.
+    unsafe { core::slice::from_raw_parts_mut(base, length) }
+}
+
+/// Polls until `count` commands have ended: their slots and results, in
+/// the order `poll` gave them.
+fn ended(sim: &Sim, disk: &mut Disk<Sim>, count: usize) -> Vec<(usize, Result<(), Failure>)> {
+    let mut ended = Vec::new();
+    while ended.len() < count {
+        match disk.poll() {
+            Some(end) => ended.push(end),
+            None => sim.clone().pause(),
+        }
+    }
+    ended
+}
+
 fn start(sim: &Sim, interrupts: bool) -> Result<Disk<Sim>, &'static str> {
     let (base, size) = {
         let mut s = sim.0.borrow_mut();
-        (s.memory.as_mut_ptr(), s.memory.len())
+        (s.memory.base(), s.memory.len())
     };
     // SAFETY: the Vec stays alive (and is never resized) as long as the
     // Sim, which the Disk holds.
@@ -369,6 +605,7 @@ fn without_an_interrupt_nothing_is_enabled() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "sectors past the smaller disk Miri gets (K187)")]
 fn sectors_go_to_the_disk_and_come_back() {
     let sim = machine(Some(0));
     let mut disk = start(&sim, true).unwrap();
@@ -494,9 +731,9 @@ fn memory_above_4_gib_needs_64_bit_dma() {
         let mut s = sim.0.borrow_mut();
         s.global[reg(hba::CAP)] &= !hba::CAP_S64A;
     }
-    let mut memory = vec![0u8; layout::needed(SECTOR)];
+    let memory = Memory::new(layout::needed(SECTOR));
     // SAFETY: as in `start`; never handed to the HBA (refused first).
-    let dma = unsafe { Dma::new(memory.as_mut_ptr(), 0xFFFF_F000, memory.len()) };
+    let dma = unsafe { Dma::new(memory.base(), 0xFFFF_F000, memory.len()) };
     assert_eq!(
         Disk::start(sim.clone(), dma, true).err(),
         Some("the DMA memory is above 4 GiB, which this controller cannot reach")
@@ -504,6 +741,7 @@ fn memory_above_4_gib_needs_64_bit_dma() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "sectors past the smaller disk Miri gets (K187)")]
 fn a_28_bit_disk_gets_the_old_commands() {
     let sim = machine(Some(0));
     sim.0.borrow_mut().identify = identify_data(DISK_SECTORS, false, "OLD DISK");
@@ -632,4 +870,199 @@ fn identify_answers_are_read_and_checked() {
     let mut data = identify_data(1000, true, "X");
     data[54] = 0x01;
     assert_eq!(answer(data), Err("the disk's name is not text"));
+}
+
+/// K8: before power-off, a flush and then STANDBY IMMEDIATE, in that
+/// order; the disk still answers afterwards.
+#[test]
+fn shutting_down_flushes_then_stands_the_disk_by() {
+    let sim = machine(Some(0));
+    let mut disk = start(&sim, true).unwrap();
+    disk.shut_down().unwrap();
+    let done = sim.0.borrow().done.clone();
+    assert_eq!(&done[done.len() - 2..], &[(ata::FLUSH_CACHE_EXT, 0, 0), (ata::STANDBY_IMMEDIATE, 0, 0)]);
+    disk.transfer(false, 1, 1).unwrap();
+}
+
+/// K167: a machine no firmware started - no port has a signature until
+/// it receives FISes. The CD drive on port 1 says what it is when asked,
+/// and is passed over; the disk on port 3 then found.
+#[test]
+fn ports_no_firmware_set_up_say_what_they_hold_when_asked() {
+    let sim = machine(Some(3));
+    {
+        let mut s = sim.0.borrow_mut();
+        for n in [1, 3] {
+            s.unsaid[n] = Some(s.ports[n][reg(port::SIG)]);
+            s.ports[n][reg(port::SIG)] = port::SIG_NONE;
+        }
+    }
+    let disk = start(&sim, true).unwrap();
+    assert_eq!(disk.port(), 3);
+    assert_eq!(disk.identity.model(), "QEMU HARDDISK");
+    assert_eq!(sim.0.borrow().ports[1][reg(port::SIG)], port::SIG_ATAPI, "port 1 was asked");
+
+    // Only a CD drive: no disk, after asking.
+    let sim = machine(None);
+    {
+        let mut s = sim.0.borrow_mut();
+        s.unsaid[1] = Some(port::SIG_ATAPI);
+        s.ports[1][reg(port::SIG)] = port::SIG_NONE;
+    }
+    assert_eq!(start(&sim, false).err(), Some("no disk is attached"));
+}
+
+#[test]
+fn ncq_is_used_when_the_hba_the_disk_and_the_memory_allow() {
+    let sim = ncq_machine(8);
+    let disk = start(&sim, true).unwrap();
+    assert!(disk.queued());
+    assert_eq!(disk.depth(), 8);
+    assert_eq!(disk.sectors_max(), 256, "a slot's buffer: 128 KiB");
+    assert_eq!(disk.identity.queue_depth, 32);
+
+    // The least of the four decides; any one short of two: no NCQ.
+    let depth = |sim: Sim| {
+        let disk = start(&sim, true).unwrap();
+        (disk.queued(), disk.depth())
+    };
+    let sim = ncq_machine(3);
+    assert_eq!(depth(sim), (true, 3), "the memory has room for 3");
+    let sim = ncq_machine(8);
+    sim.0.borrow_mut().identify = ncq_identify(4);
+    assert_eq!(depth(sim), (true, 4), "the disk takes 4");
+    let sim = ncq_machine(8);
+    sim.0.borrow_mut().global[reg(hba::CAP)] &= !(31 << 8);
+    sim.0.borrow_mut().global[reg(hba::CAP)] |= 4 << 8;
+    assert_eq!(depth(sim), (true, 5), "the HBA has 5 slots");
+    let sim = ncq_machine(8);
+    sim.0.borrow_mut().global[reg(hba::CAP)] &= !hba::CAP_SNCQ;
+    assert_eq!(depth(sim), (false, 1), "the HBA cannot");
+    let sim = ncq_machine(8);
+    sim.0.borrow_mut().identify = identify_data(DISK_SECTORS, true, "QEMU HARDDISK");
+    assert_eq!(depth(sim), (false, 1), "the disk cannot");
+    let sim = ncq_machine(8);
+    sim.0.borrow_mut().identify = ncq_identify(1);
+    assert_eq!(depth(sim), (false, 1), "the disk takes one at a time");
+    let sim = ncq_machine(1);
+    assert_eq!(depth(sim), (false, 1), "room for one slot");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "sectors past the smaller disk Miri gets (K187)")]
+fn queued_reads_finish_in_the_disks_order_each_in_its_own_slot() {
+    let sim = ncq_machine(8);
+    let mut disk = start(&sim, true).unwrap();
+    sim.0.borrow_mut().hold_queued = true;
+    for slot in 0..8 {
+        disk.begin(slot, false, 100 + 40 * slot as u64, 32);
+    }
+    assert_eq!(disk.poll(), None, "the disk has taken them all and finished none");
+    assert_eq!(sim.0.borrow().most_queued, 8);
+    assert_eq!(sim.0.borrow().ports[0][reg(port::CI)], 0, "taken");
+    sim.finish_held();
+    let order: Vec<usize> = ended(&sim, &mut disk, 8).iter().map(|&(slot, result)| {
+        assert_eq!(result, Ok(()));
+        slot
+    }).collect();
+    let mut sorted = order.clone();
+    sorted.sort();
+    assert_eq!(sorted, (0..8).collect::<Vec<_>>(), "each once");
+    for slot in 0..8 {
+        let start = (100 + 40 * slot) * SECTOR;
+        let expected = sim.0.borrow().disk[start..start + 32 * SECTOR].to_vec();
+        assert_eq!(slot_data(&mut disk, slot, 32 * SECTOR), &expected[..], "slot {slot}");
+    }
+    // The disk finished them last first.
+    let done: Vec<u64> = sim.0.borrow().done[1..].iter().map(|&(_, lba, _)| lba).collect();
+    assert_eq!(done, (0..8).rev().map(|n| 100 + 40 * n).collect::<Vec<_>>());
+    assert_eq!(disk.poll(), None);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "sectors past the smaller disk Miri gets (K187)")]
+fn queued_writes_from_several_slots_land_and_a_flush_follows() {
+    let sim = ncq_machine(4);
+    let mut disk = start(&sim, false).unwrap();
+    for slot in 0..4 {
+        slot_data(&mut disk, slot, 8 * SECTOR).fill(0xA0 + slot as u8);
+        disk.begin(slot, true, 2000 + 8 * slot as u64, 8);
+    }
+    let ended = ended(&sim, &mut disk, 4);
+    assert!(ended.iter().all(|&(_, result)| result == Ok(())));
+    disk.flush().unwrap();
+    let s = sim.0.borrow();
+    for slot in 0..4 {
+        let start = (2000 + 8 * slot) * SECTOR;
+        assert!(s.disk[start..start + 8 * SECTOR].iter().all(|&b| b == 0xA0 + slot as u8), "slot {slot}");
+    }
+    assert_eq!(s.flushes, 1);
+    assert!(s.done[1..5].iter().all(|&(command, _, _)| command == ata::WRITE_FPDMA_QUEUED));
+}
+
+#[test]
+fn an_error_fails_what_the_disk_had_not_finished_and_the_port_recovers() {
+    let sim = ncq_machine(4);
+    let mut disk = start(&sim, true).unwrap();
+    sim.0.borrow_mut().hold_queued = true;
+    for slot in 0..4 {
+        disk.begin(slot, false, 10 * slot as u64, 1);
+    }
+    assert!(sim.finish_one(), "slot 3 finishes");
+    sim.0.borrow_mut().fail_next = Some(0x40); // UNC
+    sim.finish_held(); // slot 2 fails; the disk aborts 1 and 0
+    let mut ended = ended(&sim, &mut disk, 4);
+    ended.sort_by_key(|&(slot, _)| slot);
+    assert_eq!(ended[3], (3, Ok(())), "finished before the error: not undone");
+    let failures: Vec<Failure> = ended[..3].iter().map(|&(_, result)| result.unwrap_err()).collect();
+    assert_eq!(failures.iter().filter(|f| matches!(f, Failure::Disk { error: 0x40, .. })).count(), 1);
+    assert_eq!(failures.iter().filter(|f| **f == Failure::Aborted).count(), 2);
+    assert_eq!(disk.poll(), None);
+    // The port was restarted: the next ones work.
+    sim.0.borrow_mut().hold_queued = false;
+    disk.begin(2, false, 20, 1);
+    disk.begin(0, false, 0, 1);
+    assert!(ended_ok(&sim, &mut disk, 2));
+    let expected = sim.0.borrow().disk[20 * SECTOR..21 * SECTOR].to_vec();
+    assert_eq!(slot_data(&mut disk, 2, SECTOR), &expected[..]);
+}
+
+fn ended_ok(sim: &Sim, disk: &mut Disk<Sim>, count: usize) -> bool {
+    ended(sim, disk, count).iter().all(|&(_, result)| result == Ok(()))
+}
+
+#[test]
+fn queued_commands_that_never_end_time_out_and_the_port_recovers() {
+    let sim = ncq_machine(4);
+    let mut disk = start(&sim, true).unwrap();
+    sim.0.borrow_mut().hold_queued = true;
+    disk.begin(0, false, 0, 1);
+    disk.begin(1, false, 1, 1);
+    let before = sim.0.borrow().time;
+    let ended = ended(&sim, &mut disk, 2);
+    assert!(ended.iter().all(|&(_, result)| result == Err(Failure::TimedOut)));
+    let waited = sim.0.borrow().time - before;
+    assert!((COMMAND_WAIT..COMMAND_WAIT + 3).contains(&waited), "waited {waited} ticks");
+    assert!(sim.0.borrow().held.is_empty(), "the port was stopped: the disk forgot them");
+    sim.0.borrow_mut().hold_queued = false;
+    disk.begin(1, false, 1, 1);
+    assert!(ended_ok(&sim, &mut disk, 1));
+}
+
+#[test]
+fn a_disk_without_ncq_goes_one_command_at_a_time_through_begin() {
+    let sim = machine(Some(0));
+    let mut disk = start(&sim, true).unwrap();
+    assert_eq!((disk.queued(), disk.depth()), (false, 1));
+    disk.begin(0, false, 5, 2);
+    assert!(ended_ok(&sim, &mut disk, 1));
+    assert_eq!(sim.0.borrow().done[1], (ata::READ_DMA_EXT, 5, 2));
+}
+
+#[test]
+fn a_queued_command_is_laid_out_as_the_standard_says() {
+    let fis = queued_fis(true, 0x0605_0403_0201, 300, 7);
+    assert_eq!(fis[..4], [ata::FIS_H2D, ata::FIS_COMMAND, ata::WRITE_FPDMA_QUEUED, 300u32 as u8]);
+    assert_eq!(fis[4..14], [0x01, 0x02, 0x03, ata::DEVICE_LBA, 0x04, 0x05, 0x06, 1, 7 << 3, 0]);
+    assert_eq!(queued_fis(false, 0, 65536, 0)[2..12], [ata::READ_FPDMA_QUEUED, 0, 0, 0, 0, ata::DEVICE_LBA, 0, 0, 0, 0]);
 }

@@ -1,0 +1,80 @@
+//! A service's hold (K146): its clients' channels, left with init, and
+//! taken back when the service is started again.
+//!
+//! A client's open file is a channel whose receiving end is in the file
+//! service. When the service ended, that end went with it, and the
+//! client's file was gone - though the file was still on the disk. With
+//! a hold, the service leaves a copy of each such end with init (and a
+//! few bytes saying what it is), forgets it when the client is done, and
+//! a service started again takes them all back and goes on serving them:
+//! the client never knows.
+//!
+//! The hold is the startup handle right after the service's crash record
+//! (K148: `grant crashes read write`, then `grant hold send receive`).
+//! Its protocol is keeper's (abi::keeper), answered by init.
+
+use crate::{Error, Handle};
+use abi::keeper::{FORGET, KEEP, LIST, OK, TAKE};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+pub struct Hold {
+    channel: Handle,
+}
+
+impl Hold {
+    /// This service's hold, if it was given one: the channel right after
+    /// its crash record.
+    pub fn find() -> Option<Hold> {
+        let page = (0..abi::SPAWN_HANDLES_MAX).find(|&n| crate::startup_handle(n).is_some_and(|handle| crate::memory_size(handle) == Ok(crate::page_size())))?;
+        let channel = crate::startup_handle(page + 1).filter(|&handle| crate::memory_size(handle).is_err())?;
+        Some(Hold { channel })
+    }
+
+    fn request(&self, op: u8, name: &str, data: &[u8], handles: &[Handle]) -> Result<(), Error> {
+        let length = u8::try_from(name.len()).map_err(|_| Error::InvalidArgument)?;
+        let mut message = alloc::vec![op, length];
+        message.extend_from_slice(name.as_bytes());
+        message.extend_from_slice(data);
+        crate::send(self.channel, &message, handles)
+    }
+
+    /// Keeps copies of `handles`, and `data`, under `name`; whatever was
+    /// kept under it before is let go.
+    pub fn keep(&self, name: &str, data: &[u8], handles: &[Handle]) {
+        let copies: Vec<Handle> = handles.iter().filter_map(|&handle| crate::duplicate(handle, crate::rights_of(handle)).ok()).collect();
+        if self.request(KEEP, name, data, &copies).is_err() {
+            for copy in copies {
+                let _ = crate::close(copy);
+            }
+        }
+    }
+
+    /// Lets go of what is kept under `name`.
+    pub fn forget(&self, name: &str) {
+        let _ = self.request(FORGET, name, &[], &[]);
+    }
+
+    /// What is kept under `name`: its bytes and copies of its handles.
+    pub fn take(&self, name: &str) -> Option<(Vec<u8>, Vec<Handle>)> {
+        self.request(TAKE, name, &[], &[]).ok()?;
+        let mut reply = [0u8; 1 + abi::keeper::DATA_MAX];
+        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+        let (n, count) = crate::receive_until(self.channel, &mut reply, &mut handles, crate::ticks() + crate::ANSWER_WAIT).ok()?;
+        (n >= 1 && reply[0] == OK).then(|| (reply[1..n].to_vec(), handles[..count].to_vec()))
+    }
+
+    /// The names kept that begin with `prefix`.
+    pub fn list(&self, prefix: &str) -> Vec<String> {
+        if self.request(LIST, prefix, &[], &[]).is_err() {
+            return Vec::new();
+        }
+        let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+        match crate::receive_until(self.channel, &mut reply, &mut [], crate::ticks() + crate::ANSWER_WAIT) {
+            Ok((n, _)) if n >= 1 && reply[0] == OK => {
+                core::str::from_utf8(&reply[1..n]).unwrap_or("").lines().map(String::from).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}

@@ -1,0 +1,8 @@
+# record: the sound card's microphone (K48), and the file it records
+# to, which it writes.
+uses audio
+uses files
+uses tmp
+uses mnt
+uses dev
+uses proc

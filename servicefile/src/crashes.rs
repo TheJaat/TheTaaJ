@@ -1,0 +1,115 @@
+//! Requests that crashed a service (K148, E2).
+//!
+//! init restarts a service that ends, and keeps its request channel, so
+//! a client that sends the same request again finds the new process.
+//! If that request is what crashed it - a bug the request reaches - the
+//! new one crashes the same way, and the next, until init gives up on
+//! the service altogether, and every other client loses it with it.
+//!
+//! So each service keeps a record that outlives it: a page of memory
+//! from init (`grant crashes read write`), the same one for every
+//! process init starts as that service. Before a request is served its
+//! hash is written there, and cleared once it has been. A process that
+//! starts and finds a hash still there knows its predecessor died
+//! serving that request, and counts it. A request that has died with
+//! the service twice is refused from then on, unserved: one client gets
+//! an error, and the service stays up for everyone else.
+//!
+//! The record is words of memory: a mark, the request being served (0:
+//! none), then (hash, deaths) pairs. A hash is FNV-1a's, of the
+//! request's bytes; the same bytes again are the same request.
+
+/// The record's size in words: the mark, the current request, and
+/// ENTRIES pairs.
+pub const WORDS: usize = 2 + 2 * ENTRIES;
+
+/// How many requests' deaths are kept: the newest replace the oldest.
+pub const ENTRIES: usize = 31;
+
+/// Deaths after which a request is refused.
+pub const REFUSED_AFTER: u64 = 2;
+
+/// Says the memory holds a record (and not the zeros of a new page).
+const MARK: u64 = u64::from_le_bytes(*b"crashes1");
+
+/// FNV-1a, 64 bits: never 0, which means "no request".
+pub fn hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash.max(1)
+}
+
+/// A service's record, in memory that outlives the process.
+pub struct Crashes<'a> {
+    words: &'a mut [u64; WORDS],
+}
+
+impl<'a> Crashes<'a> {
+    /// Opens the record. If the last process died serving a request,
+    /// that death is counted: the request's hash and how many times it
+    /// has died now.
+    pub fn open(words: &'a mut [u64; WORDS]) -> (Crashes<'a>, Option<(u64, u64)>) {
+        let mut crashes = Crashes { words };
+        if crashes.words[0] != MARK {
+            crashes.words.fill(0);
+            crashes.store(0, MARK);
+            return (crashes, None);
+        }
+        let current = crashes.words[1];
+        if current == 0 {
+            return (crashes, None);
+        }
+        crashes.store(1, 0);
+        let deaths = crashes.died(current);
+        (crashes, Some((current, deaths)))
+    }
+
+    /// One more death for `hash`; how many it has now.
+    fn died(&mut self, hash: u64) -> u64 {
+        let slot = (0..ENTRIES).find(|&n| self.words[2 + 2 * n] == hash);
+        let slot = slot.unwrap_or_else(|| {
+            // A new one, in a free place or in the place of the one with
+            // the fewest deaths.
+            let n = (0..ENTRIES).min_by_key(|&n| self.words[3 + 2 * n]).unwrap_or(0);
+            self.store(2 + 2 * n, hash);
+            self.store(3 + 2 * n, 0);
+            n
+        });
+        let deaths = self.words[3 + 2 * slot] + 1;
+        self.store(3 + 2 * slot, deaths);
+        deaths
+    }
+
+    /// How many times `hash` has died with the service.
+    pub fn deaths(&self, hash: u64) -> u64 {
+        (0..ENTRIES).find(|&n| self.words[2 + 2 * n] == hash).map_or(0, |n| self.words[3 + 2 * n])
+    }
+
+    /// Before a request is served: Err(deaths) if it is to be refused,
+    /// else Ok, and it is the request being served until `end`.
+    pub fn begin(&mut self, request: &[u8]) -> Result<(), u64> {
+        let hash = hash(request);
+        let deaths = self.deaths(hash);
+        if deaths >= REFUSED_AFTER {
+            return Err(deaths);
+        }
+        self.store(1, hash);
+        Ok(())
+    }
+
+    /// The request was served: the service lived.
+    pub fn end(&mut self) {
+        self.store(1, 0);
+    }
+
+    /// A word written to the memory now, not later: the process may die
+    /// in the next instruction, and what it wrote must be there.
+    fn store(&mut self, at: usize, value: u64) {
+        // SAFETY: a valid, aligned, exclusively borrowed word of the
+        // record.
+        unsafe { core::ptr::write_volatile(&mut self.words[at], value) };
+    }
+}

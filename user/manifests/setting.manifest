@@ -1,0 +1,2 @@
+# setting: it reads, changes and watches the machine's settings (K150).
+uses settings from settings.change

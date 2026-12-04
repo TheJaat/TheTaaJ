@@ -1,0 +1,1177 @@
+//! Checking a volume whole, and repairing it (E1: fsck).
+//!
+//! The check reads the blocks itself, as `tfstool dump` always did, and
+//! believes nothing it has not checked: both superblock slots; every
+//! block of the live tree - its magic, that it is inside the volume and
+//! reached once, the CRC32 its pointer carries (version 8), counts and
+//! sizes that hold together, depths, loops; and the free map on the disk
+//! against what the tree reaches. Each problem comes with the path it is
+//! under. A `Volume` stops at the first damage it reads; this goes on
+//! past it, so that one run says everything that is wrong.
+//!
+//! The walk (`Walker`) is the one `tfstool dump` prints from: it says
+//! what it meets, in order, to whoever asks (`Event`).
+//!
+//! Repairing (`repair`) is ordinary copy-on-write commits through the
+//! volume, nothing written over: a directory with damage under it is
+//! written again without the entries that lead to the damage (their data
+//! is lost - it could not be read anyway) and with what of it can still
+//! be read; the free map is written again from the tree, so blocks that
+//! nothing reaches - left by removing a damaged file, whose blocks could
+//! not be read to be freed - are free again; and if the live tree cannot
+//! be read from its root but the other slot's tree can, that one is
+//! made the volume's.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::device::BlockDevice;
+use crate::format::{
+    block_check, dir_meta, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
+    valid_buckets, Block, DirBlock, DirEntry, Inode, Meta, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
+    HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
+    MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
+    TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS,
+};
+use crate::volume::{Bitmap, Volume, MAX_DEPTH};
+
+/// A block's number and the CRC32 its pointer carries (0: none).
+pub type Ptr = (u32, u32);
+
+/// The most blocks one chain of directory blocks has (the volume's
+/// MAX_DIR_BLOCKS): more is a loop.
+const MAX_CHAIN: usize = 64;
+
+/// What is wrong, and what repair does about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// What the entry at the path leads to cannot be read whole - a file
+    /// with a damaged block, a directory whose first block is: repair
+    /// removes the entry, and with it what could not be read.
+    Damaged,
+    /// Part of the directory at the path cannot be read - a block of its
+    /// chain, a bucket: repair writes it again with the names that can.
+    Directory,
+    /// The directory says one size, the inode (which is right: it is the
+    /// file's own) another: repair writes the inode's into the entry.
+    Size(u64),
+    /// Blocks the free map marks used that nothing reaches - lost, not
+    /// dangerous: repair frees them.
+    Leaked,
+    /// A block the tree reaches that the free map says is free: the next
+    /// change could be given it, and write over live data. Repair writes
+    /// the map again.
+    Unmarked,
+    /// The free map on the disk cannot be read (a mount then walks the
+    /// tree instead): repair writes one.
+    Map,
+    /// The live tree cannot be read from its root.
+    Root,
+    /// A file in the inode table (J109) whose inode says another number
+    /// of names than it has: `names`. Repair writes the count.
+    Links { number: u32, names: u16 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// Where: the path of the entry or directory ("" is the root; "-"
+    /// for the free map, which is no path).
+    pub path: String,
+    pub block: Option<u32>,
+    pub what: String,
+    pub kind: Kind,
+}
+
+/// What a walk meets, in order, for whoever prints it.
+pub enum Event<'a> {
+    /// A hashed directory's index: its block, buckets used and in all.
+    HashIndex { depth: usize, block: u32, used: usize, buckets: usize, meta: Option<(Meta, u64)> },
+    /// A block of a directory (`first`: the directory's first, which on
+    /// version 8 holds its metadata).
+    DirBlock { depth: usize, block: u32, dir: &'a DirBlock, first: bool },
+    /// An entry that is a directory, before what is in it.
+    Directory { depth: usize, entry: &'a DirEntry },
+    /// A file or a symbolic link, its inode as read, and how many of its
+    /// blocks are holes.
+    File { depth: usize, entry: &'a DirEntry, inode: &'a Inode, holes: u64 },
+    /// One of the names of a file in the inode table (J109): its number.
+    Linked { depth: usize, entry: &'a DirEntry },
+    /// Something wrong, at the place in the walk it was met.
+    Problem { depth: usize, problem: &'a Problem },
+}
+
+/// A walk of one tree, block by block, keeping count.
+pub struct Walker<'d, D: BlockDevice> {
+    device: &'d mut D,
+    sb: Superblock,
+    /// Whether data blocks are read to have their checks verified
+    /// (version 8) - the whole volume read; else only the tree's own.
+    pub verify_data: bool,
+    reached: Bitmap,
+    pub problems: Vec<Problem>,
+    pub files: u64,
+    pub directories: u64,
+    pub links: u64,
+    /// Blocks whose check was verified, and found as written.
+    pub checked: u64,
+    /// The newest time an inode holds.
+    pub newest: u64,
+    /// Blocks whose owner is wanted (`owners`), and who it is.
+    wanted: BTreeSet<u32>,
+    owners: BTreeMap<u32, String>,
+    /// Hard links (J109): each number named, and the paths of its names;
+    /// each file in the inode table, its link count and path; the
+    /// number of the table's file being walked.
+    named: BTreeMap<u32, Vec<String>>,
+    table: BTreeMap<u32, (u16, String)>,
+    in_table: Option<u32>,
+}
+
+/// A path under `directory`.
+fn join(directory: &str, name: &str) -> String {
+    if directory.is_empty() { name.to_string() } else { format!("{directory}/{name}") }
+}
+
+impl<'d, D: BlockDevice> Walker<'d, D> {
+    pub fn new(device: &'d mut D, sb: Superblock) -> Walker<'d, D> {
+        Walker {
+            device,
+            reached: Bitmap::new(sb.total_blocks as usize),
+            sb,
+            verify_data: true,
+            problems: Vec::new(),
+            files: 0,
+            directories: 0,
+            links: 0,
+            checked: 0,
+            newest: 0,
+            wanted: BTreeSet::new(),
+            owners: BTreeMap::new(),
+            named: BTreeMap::new(),
+            table: BTreeMap::new(),
+            in_table: None,
+        }
+    }
+
+    /// How many blocks the tree reaches.
+    pub fn reached_count(&self) -> u64 {
+        u64::from(self.reached.count())
+    }
+
+    /// The device the walk reads.
+    pub fn device(&mut self) -> &mut D {
+        self.device
+    }
+
+    /// Whether the walk so far reached block `number`.
+    pub fn is_reached(&self, number: u32) -> bool {
+        self.reached.get(number as usize) == Some(true)
+    }
+
+    fn eight(&self) -> bool {
+        self.sb.version >= VERSION_CHECKSUMS
+    }
+
+    fn problem(&mut self, depth: usize, path: &str, block: Option<u32>, what: String, kind: Kind, visit: &mut dyn FnMut(Event)) {
+        let problem = Problem { path: path.to_string(), block, what, kind };
+        visit(Event::Problem { depth, problem: &problem });
+        self.problems.push(problem);
+    }
+
+    /// A block read through its pointer: inside the volume, readable,
+    /// and - with a check - what was written.
+    fn read(&mut self, (number, check): Ptr) -> core::result::Result<Block, String> {
+        if number < FIRST_DATA || number >= self.sb.total_blocks {
+            return Err(format!("block {number} is outside the volume"));
+        }
+        let mut block = empty_block();
+        self.device.read_block(number, &mut block).map_err(|e| format!("block {number} cannot be read: {e}"))?;
+        if check != 0 {
+            if block_check(&block) != check {
+                return Err(format!("block {number} is not what was written (its checksum does not match)"));
+            }
+            self.checked += 1;
+        }
+        Ok(block)
+    }
+
+    /// Marks block `number` reached by `path`; false if it was already -
+    /// by another file, or another directory.
+    fn mark(&mut self, number: u32, path: &str) -> bool {
+        if self.wanted.contains(&number) {
+            self.owners.entry(number).or_insert_with(|| path.to_string());
+        }
+        self.reached.set(number as usize, true)
+    }
+
+    /// Walks the tree whose root directory starts at `root`. False if
+    /// its root cannot be read at all (a `Kind::Root` problem).
+    pub fn walk(&mut self, root: Ptr, visit: &mut dyn FnMut(Event)) -> bool {
+        let before = self.problems.len();
+        if self.directory(root, "", 0, visit) {
+            self.check_links(visit);
+            return true;
+        }
+        // The root's own damage is the root's: no entry to remove.
+        for problem in &mut self.problems[before..] {
+            if problem.path.is_empty() && problem.kind == Kind::Damaged {
+                problem.kind = Kind::Root;
+            }
+        }
+        false
+    }
+
+    /// The directory at `first`, `path`, and all under it. False if it
+    /// cannot be read at all - a Damaged problem, for its entry to go.
+    fn directory(&mut self, first: Ptr, path: &str, depth: usize, visit: &mut dyn FnMut(Event)) -> bool {
+        if depth > MAX_DEPTH {
+            self.problem(depth, path, None, format!("directories nest deeper than {MAX_DEPTH}"), Kind::Damaged, visit);
+            return false;
+        }
+        let block = match self.read(first) {
+            Ok(block) => block,
+            Err(why) => {
+                self.problem(depth, path, Some(first.0), format!("its first block: {why}"), Kind::Damaged, visit);
+                return false;
+            }
+        };
+        let magic = get_u32(&block, 0);
+        if magic != HASH_MAGIC && magic != HASH_MAGIC8 {
+            return self.chain(first, Some(block), path, depth, true, visit);
+        }
+        let count = get_u32(&block, 4) as usize;
+        let fits = if magic == HASH_MAGIC8 {
+            self.eight() && count <= HASH8_BUCKETS_MAX
+        } else {
+            self.sb.version >= VERSION_FREE_MAP
+        };
+        if !fits || !valid_buckets(count) {
+            self.problem(depth, path, Some(first.0), format!("block {} is a hashed index of {count} buckets, which this volume cannot hold", first.0), Kind::Damaged, visit);
+            return false;
+        }
+        if !self.mark(first.0, path) {
+            self.problem(depth, path, Some(first.0), format!("directory block {} is reached twice: a loop, or two names for one directory", first.0), Kind::Damaged, visit);
+            return false;
+        }
+        let buckets: Vec<Ptr> = (0..count)
+            .map(|b| match magic {
+                HASH_MAGIC8 => get_pointer(&block, HASH8_HEADER + POINTER * b).unwrap_or((u32::MAX, 0)),
+                _ => (get_u32(&block, HASH_HEADER + 4 * b), 0),
+            })
+            .collect();
+        let used = buckets.iter().filter(|b| b.0 != 0).count();
+        visit(Event::HashIndex { depth, block: first.0, used, buckets: count, meta: dir_meta(&block) });
+        for bucket in buckets.into_iter().filter(|b| b.0 != 0) {
+            self.chain(bucket, None, path, depth, false, visit);
+        }
+        true
+    }
+
+    /// One chain of directory blocks from `start` - a plain directory
+    /// (`whole`: then its first block failing is the directory's), or a
+    /// bucket - and the entries in it. False if not even its first block
+    /// can be read.
+    fn chain(&mut self, start: Ptr, read: Option<Block>, path: &str, depth: usize, whole: bool, visit: &mut dyn FnMut(Event)) -> bool {
+        let mut read = read;
+        let mut next = start;
+        let mut blocks = 0;
+        while next.0 != 0 {
+            let first = blocks == 0;
+            blocks += 1;
+            // A failure at the directory's own first block: it is gone
+            // whole. Anywhere after: the names from there on.
+            let kind = if first && whole { Kind::Damaged } else { Kind::Directory };
+            let lost = if kind == Kind::Damaged { "" } else { "; the names in it and after it are lost" };
+            if blocks > MAX_CHAIN {
+                self.problem(depth, path, Some(next.0), format!("directory chain loops: more than {MAX_CHAIN} blocks{lost}"), kind, visit);
+                return !first;
+            }
+            let block = match read.take() {
+                Some(block) => block,
+                None => match self.read(next) {
+                    Ok(block) => block,
+                    Err(why) => {
+                        self.problem(depth, path, Some(next.0), format!("{why}{lost}"), kind, visit);
+                        return !(first && whole);
+                    }
+                },
+            };
+            let dir = DirBlock::parse(&block);
+            if dir.magic != MAGIC && !(dir.magic == MAGIC_DIR8 && self.eight()) {
+                self.problem(depth, path, Some(next.0), format!("block {} is not a directory block{lost}", next.0), kind, visit);
+                return !(first && whole);
+            }
+            if !self.mark(next.0, path) {
+                self.problem(depth, path, Some(next.0), format!("directory block {} is reached twice: a loop, or two names for one directory{lost}", next.0), kind, visit);
+                return !(first && whole);
+            }
+            visit(Event::DirBlock { depth, block: next.0, dir: &dir, first: first && whole });
+            for entry in dir.entries.iter().filter(|e| e.inode != 0) {
+                self.entry(entry, path, depth, visit);
+            }
+            next = (dir.next, dir.next_check);
+        }
+        true
+    }
+
+    fn entry(&mut self, entry: &DirEntry, directory: &str, depth: usize, visit: &mut dyn FnMut(Event)) {
+        let path = join(directory, &entry.name_lossy());
+        let at = depth + 1;
+        let links = self.sb.version >= VERSION_LINKS;
+        // A file of the inode table (J109): named by its number.
+        if links && directory == TABLE_NAME {
+            let number = u32::from_str_radix(&entry.name_lossy(), 16).ok().filter(|&n| n != 0);
+            let Some(number) = number.filter(|_| entry.kind == TYPE_FILE || entry.kind == TYPE_SYMLINK) else {
+                self.problem(at, &path, Some(entry.inode), "the inode table holds what is not a numbered file".into(), Kind::Damaged, visit);
+                return;
+            };
+            self.in_table = Some(number);
+            self.file(entry, &path, at, visit);
+            self.in_table = None;
+            return;
+        }
+        match entry.kind {
+            TYPE_DIR => {
+                // (The inode table is no directory of the user's.)
+                if !(links && path == TABLE_NAME) {
+                    self.directories += 1;
+                }
+                visit(Event::Directory { depth, entry });
+                self.directory((entry.inode, entry.check), &path, depth + 1, visit);
+            }
+            TYPE_FILE => self.file(entry, &path, at, visit),
+            TYPE_SYMLINK if self.eight() => self.file(entry, &path, at, visit),
+            TYPE_LINKED if links => {
+                visit(Event::Linked { depth, entry });
+                self.named.entry(entry.inode).or_default().push(path);
+            }
+            kind => self.problem(at, &path, Some(entry.inode), format!("an entry of a kind this volume does not hold ({kind})"), Kind::Damaged, visit),
+        }
+    }
+
+    /// Hard links (J109), once the whole tree is walked: every number a
+    /// name has is a file in the inode table, every file there has a
+    /// name, and its inode says how many.
+    fn check_links(&mut self, visit: &mut dyn FnMut(Event)) {
+        let named = core::mem::take(&mut self.named);
+        let table = core::mem::take(&mut self.table);
+        for (number, paths) in &named {
+            if !table.contains_key(number) {
+                for path in paths {
+                    self.problem(0, path, None, format!("a name for file {number}, which the inode table has not"), Kind::Damaged, visit);
+                }
+            }
+        }
+        for (number, (links, path)) in &table {
+            match named.get(number) {
+                None => self.problem(0, path, None, format!("file {number} of the inode table has no name"), Kind::Damaged, visit),
+                Some(paths) if usize::from(*links) != paths.len() => {
+                    let names = u16::try_from(paths.len()).unwrap_or(u16::MAX);
+                    self.problem(0, path, None, format!("file {number} has {names} names, and its inode says {links}"), Kind::Links { number: *number, names }, visit);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn file(&mut self, entry: &DirEntry, path: &str, depth: usize, visit: &mut dyn FnMut(Event)) {
+        let raw = match self.read((entry.inode, entry.check)) {
+            Ok(raw) => raw,
+            Err(why) => {
+                self.problem(depth, path, Some(entry.inode), format!("its inode: {why}"), Kind::Damaged, visit);
+                return;
+            }
+        };
+        if !self.mark(entry.inode, path) {
+            self.problem(depth, path, Some(entry.inode), format!("its inode, block {}, is another name's too", entry.inode), Kind::Damaged, visit);
+            return;
+        }
+        let inode = Inode::parse(&raw);
+        let valid = inode.is_valid() && (!inode.is_v8() || self.eight());
+        if !valid {
+            visit(Event::File { depth: depth - 1, entry, inode: &inode, holes: 0 });
+            self.problem(depth, path, Some(entry.inode), format!("block {} is not an inode", entry.inode), Kind::Damaged, visit);
+            return;
+        }
+        if inode.kind == TYPE_SYMLINK {
+            self.links += 1;
+        } else {
+            self.files += 1;
+        }
+        self.newest = self.newest.max(inode.time);
+        if let Some(number) = self.in_table {
+            self.table.insert(number, (inode.links, path.to_string()));
+        }
+        let layout = self.layout(&inode, path);
+        visit(Event::File { depth: depth - 1, entry, inode: &inode, holes: layout.as_ref().map_or(0, |h| *h) });
+        if let Err((block, why)) = layout {
+            self.problem(depth, path, block, why, Kind::Damaged, visit);
+            return;
+        }
+        if inode.kind != entry.kind {
+            let says = |kind| if kind == TYPE_SYMLINK { "symbolic link" } else { "file" };
+            self.problem(depth, path, Some(entry.inode), format!("the directory says a {}, its inode a {}", says(entry.kind), says(inode.kind)), Kind::Damaged, visit);
+            return;
+        }
+        if inode.kind == TYPE_SYMLINK {
+            if inode.size == 0 || inode.size as usize > SYMLINK_MAX || inode.block_count != 0 {
+                self.problem(depth, path, Some(entry.inode), format!("a symbolic link of {} bytes and {} blocks", inode.size, inode.block_count), Kind::Damaged, visit);
+                return;
+            }
+        } else if inode.size > inode.block_count.saturating_mul(BLOCK_SIZE as u64) {
+            self.problem(depth, path, Some(entry.inode), format!("its size, {}, is past its {} blocks", inode.size, inode.block_count), Kind::Damaged, visit);
+            return;
+        }
+        if inode.size != entry.size {
+            self.problem(depth, path, Some(entry.inode), format!("inode says {}, directory says {}", inode.size, entry.size), Kind::Size(inode.size), visit);
+        }
+    }
+
+    /// The index and data blocks of a file, each marked reached, checked
+    /// and - `verify_data` - its data read through its check. How many
+    /// holes; or the block that is wrong, and why.
+    fn layout(&mut self, inode: &Inode, path: &str) -> core::result::Result<u64, (Option<u32>, String)> {
+        if inode.kind == TYPE_SYMLINK {
+            return Ok(0);
+        }
+        let count = inode.block_count;
+        let mut data: Vec<Ptr> = Vec::new();
+        if !inode.is_v8() {
+            if !inode.is_big() {
+                data = inode.blocks.iter().map(|&b| (b, 0)).collect();
+            } else {
+                if count > (inode.slots() * INDEX_BLOCKS) as u64 || inode.blocks.len() as u64 != count.div_ceil(INDEX_BLOCKS as u64) {
+                    return Err((None, format!("it says it has {count} blocks, which its index cannot")));
+                }
+                for &index in &inode.blocks {
+                    let block = self.read((index, 0)).map_err(|why| (Some(index), format!("an index block: {why}")))?;
+                    if !self.mark(index, path) {
+                        return Err((Some(index), format!("its index block {index} is another file's too")));
+                    }
+                    let here = (count as usize - data.len()).min(INDEX_BLOCKS);
+                    data.extend((0..here).map(|i| (get_u32(&block, i * 4), 0)));
+                }
+            }
+        } else {
+            let depth = u32::from(inode.depth);
+            let per = INDEX8_POINTERS as u64;
+            if depth > 2 || count > INODE8_POINTERS as u64 * per.pow(depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) {
+                return Err((None, format!("it says it has {count} blocks under {depth} levels of index, which its pointers cannot")));
+            }
+            let mut level: Vec<Ptr> = inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect();
+            for below in (0..depth).rev() {
+                let wanted = count.div_ceil(per.pow(below)) as usize;
+                let mut next = Vec::with_capacity(wanted);
+                for &pointer in &level {
+                    let here = (wanted - next.len()).min(INDEX8_POINTERS);
+                    if pointer.0 == 0 {
+                        next.resize(next.len() + here, (0, 0));
+                        continue;
+                    }
+                    let block = self.read(pointer).map_err(|why| (Some(pointer.0), format!("an index block: {why}")))?;
+                    if !self.mark(pointer.0, path) {
+                        return Err((Some(pointer.0), format!("its index block {} is another file's too", pointer.0)));
+                    }
+                    for i in 0..here {
+                        let p = get_pointer(&block, i * POINTER).ok_or((Some(pointer.0), format!("index block {} names a block past the volume", pointer.0)))?;
+                        next.push(p);
+                    }
+                }
+                level = next;
+            }
+            data = level;
+        }
+        let mut holes = 0;
+        for &(number, check) in &data {
+            if number == 0 {
+                holes += 1;
+                continue;
+            }
+            if number < FIRST_DATA || number >= self.sb.total_blocks {
+                return Err((Some(number), format!("a data block, {number}, is outside the volume")));
+            }
+            if !self.mark(number, path) {
+                return Err((Some(number), format!("a data block, {number}, is another file's too")));
+            }
+            if self.verify_data && check != 0 {
+                self.read((number, check)).map_err(|why| (Some(number), format!("a data block: {why}")))?;
+            }
+        }
+        Ok(holes)
+    }
+}
+
+/// One superblock slot, as the check found it.
+#[derive(Debug, Clone, Copy)]
+pub struct Slot {
+    pub letter: char,
+    pub number: u32,
+    pub sb: Option<Superblock>,
+}
+
+/// The free map on the disk, read: the blocks it marks, its own blocks.
+pub struct Map {
+    pub(crate) marked: Bitmap,
+    pub blocks: Vec<u32>,
+    pub eight: bool,
+}
+
+impl Map {
+    /// Whether the map marks block `number` in use.
+    pub fn is_marked(&self, number: u32) -> bool {
+        self.marked.get(number as usize) == Some(true)
+    }
+}
+
+/// Reads the free map the superblock `sb` names (version 7 or 8),
+/// through its checks.
+pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<Map, String> {
+    let total = sb.total_blocks;
+    let read = |device: &mut D, number: u32, check: u32| -> core::result::Result<Block, String> {
+        if !(FIRST_DATA..total).contains(&number) {
+            return Err(format!("block {number} is outside the volume"));
+        }
+        let mut block = empty_block();
+        device.read_block(number, &mut block).map_err(|e| format!("block {number} cannot be read: {e}"))?;
+        if check != 0 && block_check(&block) != check {
+            return Err(format!("block {number} is not what was written (its checksum does not match)"));
+        }
+        Ok(block)
+    };
+    let index_number = sb.free_map();
+    let index = read(device, index_number, sb.map_check)?;
+    let eight = get_u32(&index, 0) == MAP_MAGIC8 && sb.version >= VERSION_CHECKSUMS;
+    if !eight && get_u32(&index, 0) != MAP_MAGIC {
+        return Err(format!("block {index_number} is not a free map's index"));
+    }
+    let chunks = if eight { map8_chunks(total) } else { map_chunks(total) };
+    if get_u32(&index, 4) as usize != chunks {
+        return Err(format!("its index says {} chunks; a volume this size has {chunks}", get_u32(&index, 4)));
+    }
+    let range = |chunk| if eight { map8_range(chunk) } else { map_range(chunk) };
+    let mut marked = Bitmap::new(total as usize);
+    let header = if eight { MAP8_HEADER } else { MAP_HEADER };
+    marked.read_bits(range(0), &index[header..]).map_err(|()| "it marks a block past the end".to_string())?;
+    let mut blocks = vec![index_number];
+    for chunk in 1..=chunks {
+        let (number, check) = if eight {
+            get_pointer(&index, 16 + POINTER * (chunk - 1)).unwrap_or((u32::MAX, 0))
+        } else {
+            (get_u32(&index, 16 + 4 * (chunk - 1)), 0)
+        };
+        let block = read(device, number, check)?;
+        marked.read_bits(range(chunk), &block).map_err(|()| "it marks a block past the end".to_string())?;
+        blocks.push(number);
+    }
+    Ok(Map { marked, blocks, eight })
+}
+
+/// What a check found.
+pub struct Report {
+    pub slots: [Slot; 2],
+    /// Which of `slots` is live: the newest valid one.
+    pub live: usize,
+    pub version: u32,
+    pub total: u32,
+    pub problems: Vec<Problem>,
+    pub files: u64,
+    pub directories: u64,
+    pub links: u64,
+    pub checked: u64,
+    /// Blocks in use: the tree's, the superblocks, the map's own.
+    pub in_use: u64,
+    pub newest: u64,
+    /// The blocks the live tree reaches (with the superblocks).
+    pub(crate) reached: Bitmap,
+    /// Whether the other slot's tree reads whole, and its root - for a
+    /// live tree that cannot be read from its root.
+    pub fallback: Option<usize>,
+}
+
+impl Report {
+    pub fn is_clean(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
+/// Reads both superblock slots, and which is live: the newest valid
+/// one (on a tie, slot A, as a mount takes). Err: no valid one.
+pub fn slots<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize), String> {
+    let mut slots = [Slot { letter: 'A', number: SUPER_A, sb: None }, Slot { letter: 'B', number: SUPER_B, sb: None }];
+    for slot in slots.iter_mut() {
+        let mut block = empty_block();
+        if device.read_block(slot.number, &mut block).is_ok() && Superblock::block_is_valid(&block) {
+            slot.sb = Some(Superblock::parse(&block));
+        }
+    }
+    match (slots[0].sb, slots[1].sb) {
+        (Some(a), Some(b)) => Ok((slots, if b.generation > a.generation { 1 } else { 0 })),
+        (Some(_), None) => Ok((slots, 0)),
+        (None, Some(_)) => Ok((slots, 1)),
+        (None, None) => Err("no valid superblock in either slot".to_string()),
+    }
+}
+
+/// Checks the volume on `device`: everything the live tree reaches, and
+/// the free map. Err: it cannot be checked at all (no valid superblock).
+pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, String> {
+    let (slots, live) = slots(device)?;
+    let sb = slots[live].sb.expect("the live slot is valid");
+    let mut walker = Walker::new(device, sb);
+    let whole = walker.walk((sb.root_dir, sb.root_check), &mut |_| {});
+    let mut problems = core::mem::take(&mut walker.problems);
+    let (files, directories, links, checked, newest) = (walker.files, walker.directories, walker.links, walker.checked, walker.newest);
+    let mut reached = core::mem::replace(&mut walker.reached, Bitmap::new(0));
+    reached.set(SUPER_A as usize, true);
+    reached.set(SUPER_B as usize, true);
+    let mut in_use = u64::from(reached.count());
+
+    // The free map against the tree.
+    if sb.free_map() != 0 {
+        match read_map(device, &sb) {
+            Err(why) => problems.push(Problem { path: "-".into(), block: Some(sb.free_map()), what: format!("the free map cannot be read: {why}"), kind: Kind::Map }),
+            Ok(map) if whole => {
+                in_use += map.blocks.len() as u64;
+                let mut expected = reached.clone();
+                for &number in &map.blocks {
+                    expected.set(number as usize, true);
+                }
+                let mut leaked = Vec::new();
+                let mut unmarked = BTreeSet::new();
+                for n in 0..sb.total_blocks as usize {
+                    match (map.marked.get(n), expected.get(n)) {
+                        (Some(true), Some(false)) => leaked.push(n as u32),
+                        (Some(false), Some(true)) => {
+                            unmarked.insert(n as u32);
+                        }
+                        _ => {}
+                    }
+                }
+                // Damage hides what is under it: its blocks are not
+                // reached, and are not lost but the damage's own - and
+                // repair, writing the map again, frees them anyway.
+                let damaged = problems.iter().any(|p| matches!(p.kind, Kind::Damaged | Kind::Directory));
+                if !leaked.is_empty() && !damaged {
+                    problems.push(Problem {
+                        path: "-".into(),
+                        block: leaked.first().copied(),
+                        what: format!("{} blocks marked used that nothing reaches (lost): {}", leaked.len(), ranges(&leaked)),
+                        kind: Kind::Leaked,
+                    });
+                }
+                if !unmarked.is_empty() {
+                    // Who has them: walked again, asking.
+                    let mut again = Walker::new(device, sb);
+                    again.verify_data = false;
+                    again.wanted = unmarked.clone();
+                    again.walk((sb.root_dir, sb.root_check), &mut |_| {});
+                    for number in unmarked {
+                        let path = again.owners.get(&number).cloned().unwrap_or_default();
+                        problems.push(Problem { path, block: Some(number), what: format!("block {number} is in use, and the free map says it is free"), kind: Kind::Unmarked });
+                    }
+                }
+            }
+            Ok(map) => in_use += map.blocks.len() as u64,
+        }
+    }
+
+    // A live tree that cannot be read from its root: is the other one
+    // sound?
+    let mut fallback = None;
+    if !whole {
+        let other = 1 - live;
+        if let Some(other_sb) = slots[other].sb {
+            let mut walker = Walker::new(device, other_sb);
+            let sound = walker.walk((other_sb.root_dir, other_sb.root_check), &mut |_| {})
+                && walker.problems.iter().all(|p| matches!(p.kind, Kind::Size(_)));
+            if sound {
+                fallback = Some(other);
+            }
+        }
+    }
+    Ok(Report {
+        slots,
+        live,
+        version: sb.version,
+        total: sb.total_blocks,
+        problems,
+        files,
+        directories,
+        links,
+        checked,
+        in_use,
+        newest,
+        reached,
+        fallback,
+    })
+}
+
+/// Block numbers as ranges: "3-7, 12, 40-41", the first few.
+fn ranges(numbers: &[u32]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < numbers.len() && out.len() < 8 {
+        let start = numbers[i];
+        let mut end = start;
+        while i + 1 < numbers.len() && numbers[i + 1] == end + 1 {
+            i += 1;
+            end += 1;
+        }
+        out.push(if start == end { format!("{start}") } else { format!("{start}-{end}") });
+        i += 1;
+    }
+    let more = if i < numbers.len() { ", ..." } else { "" };
+    format!("{}{more}", out.join(", "))
+}
+
+/// Repairs the volume on `device` (see the module's notes), and checks
+/// it again. Returns the device, what was done (one line each), and the
+/// check after. Err: it could not be repaired - nothing committed then.
+pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<String>, Report), (D, String)> {
+    let mut done = Vec::new();
+    for _round in 0..3 {
+        let report = match check(&mut device) {
+            Ok(report) => report,
+            Err(why) => return Err((device, why)),
+        };
+        if report.is_clean() {
+            return Ok((device, done, report));
+        }
+        // The live tree unreadable at its root: the other slot's, if it
+        // reads whole, becomes the volume's.
+        if report.problems.iter().any(|p| p.kind == Kind::Root) {
+            let Some(other) = report.fallback else {
+                return Err((device, "the live tree cannot be read from its root, and the other slot's is not sound either: not repaired".into()));
+            };
+            let slot = report.slots[other];
+            let sb = slot.sb.expect("a sound slot is valid");
+            let reached = {
+                let mut walker = Walker::new(&mut device, sb);
+                walker.verify_data = false;
+                walker.walk((sb.root_dir, sb.root_check), &mut |_| {});
+                core::mem::replace(&mut walker.reached, Bitmap::new(0))
+            };
+            let mut volume = match Volume::open_for_repair(device, slot.number, &reached, report.newest) {
+                Ok(volume) => volume,
+                Err((device, error)) => return Err((device, format!("cannot open the volume to repair it: {error}"))),
+            };
+            let result = volume.finish_repair();
+            device = volume.into_device();
+            if let Err(error) = result {
+                return Err((device, format!("taking slot {}'s tree: {error}", slot.letter)));
+            }
+            done.push(format!(
+                "the live tree cannot be read from its root: slot {}'s tree (generation {}) is the volume's now - what changed after it is lost",
+                slot.letter, sb.generation
+            ));
+            continue;
+        }
+        // Each directory to write again: by depth, shallowest first, so
+        // the way down to a deeper one reads whole by the time it is
+        // written.
+        let mut fixes: BTreeMap<(usize, String), (Vec<Vec<u8>>, Vec<(Vec<u8>, u64)>)> = BTreeMap::new();
+        let parent = |path: &str| -> (String, Vec<u8>) {
+            match path.rfind('/') {
+                Some(at) => (path[..at].to_string(), path.as_bytes()[at + 1..].to_vec()),
+                None => (String::new(), path.as_bytes().to_vec()),
+            }
+        };
+        let depth_of = |path: &str| if path.is_empty() { 0 } else { path.split('/').count() };
+        for problem in &report.problems {
+            match problem.kind {
+                Kind::Damaged => {
+                    let (directory, name) = parent(&problem.path);
+                    fixes.entry((depth_of(&directory), directory)).or_default().0.push(name);
+                    done.push(format!("removed {}: {} - its data is lost", problem.path, problem.what));
+                }
+                Kind::Directory => {
+                    fixes.entry((depth_of(&problem.path), problem.path.clone())).or_default();
+                    done.push(format!("wrote {} again with what of it can be read: {}", display(&problem.path), problem.what));
+                }
+                Kind::Size(size) => {
+                    let (directory, name) = parent(&problem.path);
+                    fixes.entry((depth_of(&directory), directory)).or_default().1.push((name, size));
+                    done.push(format!("{}: the directory now says the inode's size, {size}", problem.path));
+                }
+                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root | Kind::Links { .. } => {}
+            }
+        }
+        // A directory that goes with its parent needs no repair of its own.
+        let removed: Vec<String> = report.problems.iter().filter(|p| p.kind == Kind::Damaged).map(|p| p.path.clone()).collect();
+        fixes.retain(|(_, path), _| !removed.iter().any(|gone| path == gone || path.starts_with(&format!("{gone}/"))));
+
+        let mut volume = match Volume::open_for_repair(device, report.slots[report.live].number, &report.reached, report.newest) {
+            Ok(volume) => volume,
+            Err((device, error)) => return Err((device, format!("cannot open the volume to repair it: {error}"))),
+        };
+        let mut failed = None;
+        for ((_, path), (remove, sizes)) in &fixes {
+            let names: Vec<&str> = path.split('/').filter(|n| !n.is_empty()).collect();
+            if let Err(error) = volume.repair_directory(&names, remove, sizes) {
+                failed = Some(format!("{}: {error}", display(path)));
+                break;
+            }
+        }
+        // A link count that is not the number of names (J109) - unless
+        // the file went with a damaged name, which the next round sees.
+        for problem in &report.problems {
+            if let (Kind::Links { number, names }, None) = (problem.kind, &failed) {
+                if removed.iter().any(|gone| problem.path == *gone) {
+                    continue;
+                }
+                match volume.repair_links(number, names) {
+                    Ok(()) => done.push(format!("{}: its inode says {names} names now, as it has", problem.path)),
+                    Err(error) => failed = Some(format!("{}: {error}", problem.path)),
+                }
+            }
+        }
+        if failed.is_none() {
+            match volume.finish_repair() {
+                Ok(_) => {
+                    if report.problems.iter().any(|p| matches!(p.kind, Kind::Leaked | Kind::Unmarked | Kind::Map)) {
+                        done.push("wrote the free map again from the tree".to_string());
+                    }
+                }
+                Err(error) => failed = Some(format!("the commit: {error}")),
+            }
+        }
+        device = volume.into_device();
+        if let Some(why) = failed {
+            return Err((device, format!("not repaired: {why}")));
+        }
+    }
+    match check(&mut device) {
+        Ok(report) => Ok((device, done, report)),
+        Err(why) => Err((device, why)),
+    }
+}
+
+/// The root's path, said.
+fn display(path: &str) -> &str {
+    if path.is_empty() { "the root" } else { path }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::MemDevice;
+    use crate::format::{INLINE8_BITS, TIMED_BLOCKS};
+    use crate::volume::{format, format8};
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    fn clock() -> u64 {
+        7_000
+    }
+
+    /// A volume of 4096 blocks at `version`, with every kind of thing on
+    /// it that version holds.
+    fn populated(version: u32) -> Volume<MemDevice> {
+        let mut device = MemDevice::new(4096);
+        format(&mut device, 4096).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.set_clock(clock);
+        match version {
+            1 => {}
+            4 => v.allow_stamps().unwrap(),
+            7 => v.allow_free_map().unwrap(),
+            _ => v.allow_checksums().unwrap(),
+        }
+        v.put("small", &pattern(3 * BLOCK_SIZE + 9, 1)).unwrap();
+        v.put("empty", b"").unwrap();
+        if version >= 4 {
+            v.make_directory("d").unwrap();
+            v.make_directory("d/e").unwrap();
+            v.put("d/e/deep", b"deep").unwrap();
+            v.put("d/big", &pattern((TIMED_BLOCKS + 400) * BLOCK_SIZE, 2)).unwrap();
+            v.make_directory("h").unwrap();
+            for n in 0..400 {
+                v.put(&format!("h/n{n}"), &[n as u8]).unwrap();
+            }
+        }
+        if version >= 8 {
+            v.create("holes").unwrap();
+            v.write_at("holes", 100 * BLOCK_SIZE as u64, b"end").unwrap();
+            v.symlink("link", b"d/e/deep").unwrap();
+            v.set_mode("d", 0o700).unwrap();
+        }
+        v
+    }
+
+    fn checked(device: &mut MemDevice) -> Report {
+        check(device).expect("checkable")
+    }
+
+    fn flip(device: &mut MemDevice, number: u32) {
+        device.blocks[number as usize][100] ^= 0x40;
+    }
+
+    fn inode_at(device: &MemDevice, number: u32) -> Inode {
+        Inode::parse(&device.blocks[number as usize])
+    }
+
+    /// The problems' paths and kinds.
+    fn found(report: &Report) -> Vec<(String, Kind)> {
+        report.problems.iter().map(|p| (p.path.clone(), p.kind)).collect()
+    }
+
+    fn read(v: &mut Volume<MemDevice>, path: &str) -> Vec<u8> {
+        let file = v.lookup(path).unwrap();
+        v.read_all(&file).unwrap()
+    }
+
+    /// Repairs, and says the volume then checks clean and mounts.
+    fn repaired(device: MemDevice) -> (Volume<MemDevice>, Vec<String>) {
+        let (device, done, report) = repair(device).map_err(|(_, why)| why).expect("repaired");
+        assert!(report.is_clean(), "after repair: {:?}", report.problems);
+        (Volume::mount(device).expect("mounts after repair"), done)
+    }
+
+    #[test]
+    fn volumes_of_every_version_check_clean() {
+        for version in [1, 4, 7, 8] {
+            let v = populated(version);
+            let used = v.superblock().total_blocks - v.free_blocks();
+            let mut device = v.into_device();
+            let report = checked(&mut device);
+            assert!(report.is_clean(), "version {version}: {:?}", report.problems);
+            assert_eq!(report.version, version);
+            assert_eq!(report.in_use, u64::from(used), "version {version}: the blocks in use are the volume's");
+        }
+        // Made as version 8 straight away, its map past the index's bits.
+        let total = (INLINE8_BITS + 500) as u32;
+        let mut device = MemDevice::new(total);
+        format8(&mut device, total).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.put("f", &pattern(9000, 3)).unwrap();
+        let mut device = v.into_device();
+        let report = checked(&mut device);
+        assert!(report.is_clean(), "{:?}", report.problems);
+        assert!(report.checked > 3, "checks verified: {}", report.checked);
+        // Repairing a clean volume does nothing.
+        let generation = report.slots[report.live].sb.unwrap().generation;
+        let (v, done) = repaired(device);
+        assert!(done.is_empty());
+        assert_eq!(v.superblock().generation, generation);
+    }
+
+    #[test]
+    fn no_valid_superblock_cannot_be_checked() {
+        let mut device = MemDevice::new(64);
+        assert!(check(&mut device).is_err());
+    }
+
+    #[test]
+    fn damage_is_found_with_its_path_and_repaired() {
+        let mut v = populated(8);
+        let small = v.lookup("small").unwrap().inode;
+        let deep = v.lookup("d/e/deep").unwrap().inode;
+        let big = v.lookup("d/big").unwrap().inode;
+        let h = v.lookup("h").unwrap();
+        let mut device = v.into_device();
+        let index = inode_at(&device, big).blocks[0];
+        let data = inode_at(&device, deep).blocks[0];
+        // A bucket of h: the first one in use.
+        let bucket = (0..256)
+            .filter_map(|b| get_pointer(&device.blocks[h.inode as usize], HASH8_HEADER + POINTER * b))
+            .find(|p| p.0 != 0)
+            .unwrap();
+        let bucket_names: Vec<String> = DirBlock::parse(&device.blocks[bucket.0 as usize]).entries.iter().filter(|e| e.inode != 0).map(|e| e.name_lossy()).collect();
+        for block in [small, data, index, bucket.0] {
+            flip(&mut device, block);
+        }
+        let report = checked(&mut device);
+        let problems = found(&report);
+        assert!(problems.contains(&("small".into(), Kind::Damaged)), "{problems:?}");
+        assert!(problems.contains(&("d/e/deep".into(), Kind::Damaged)), "a data block: {problems:?}");
+        assert!(problems.contains(&("d/big".into(), Kind::Damaged)), "an index block: {problems:?}");
+        assert!(problems.contains(&("h".into(), Kind::Directory)), "a bucket: {problems:?}");
+        assert!(report.problems.iter().any(|p| p.block == Some(index) && p.what.contains("not what was written")));
+
+        let (mut v, done) = repaired(device);
+        assert!(done.iter().any(|line| line.starts_with("removed small")), "{done:?}");
+        // What was damaged is gone; everything else is there.
+        for gone in ["small", "d/e/deep", "d/big"] {
+            assert!(v.lookup(gone).is_err(), "{gone}");
+        }
+        assert_eq!(v.list_in("h").unwrap().len(), 400 - bucket_names.len());
+        for n in 0..400 {
+            let name = format!("n{n}");
+            if !bucket_names.contains(&name) {
+                assert_eq!(read(&mut v, &format!("h/{name}")), [n as u8]);
+            }
+        }
+        assert_eq!(read(&mut v, "holes").len(), 100 * BLOCK_SIZE + 3);
+        assert_eq!(v.read_link("link").unwrap(), b"d/e/deep");
+        assert_eq!(v.metadata("d").unwrap().mode, 0o700, "a directory written again keeps its metadata");
+        assert!(v.lookup("d/e").is_ok());
+    }
+
+    #[test]
+    fn a_live_root_that_cannot_be_read_falls_back_to_the_other_slot() {
+        let mut v = populated(8);
+        v.put("before", b"in both trees").unwrap();
+        v.put("after", b"only in the newest").unwrap();
+        let root = v.superblock().root_dir;
+        let mut device = v.into_device();
+        flip(&mut device, root);
+        let report = checked(&mut device);
+        assert_eq!(found(&report), [(String::new(), Kind::Root)]);
+        assert!(report.fallback.is_some());
+        let (mut v, done) = repaired(device);
+        assert!(done[0].contains("is the volume's now"), "{done:?}");
+        assert_eq!(read(&mut v, "before"), b"in both trees");
+        assert!(v.lookup("after").is_err(), "the newest change is lost");
+        // Both slots unreadable at the root: nothing to fall back to.
+        let mut v = populated(8);
+        v.put("x", b"x").unwrap();
+        let newest = v.superblock().root_dir;
+        let mut device = v.into_device();
+        let older = (0..2).map(|s| Superblock::parse(&device.blocks[s])).find(|sb| sb.root_dir != newest).unwrap().root_dir;
+        flip(&mut device, newest);
+        flip(&mut device, older);
+        assert!(repair(device).is_err());
+    }
+
+    #[test]
+    fn a_directory_partly_damaged_keeps_what_can_be_read() {
+        // A plain chain of three blocks (version 7: no checks - damage is
+        // a block that is not a directory block), its second gone.
+        let mut v = populated(7);
+        v.make_directory("chain").unwrap();
+        for n in 0..250 {
+            v.create(&format!("chain/f{n:03}")).unwrap();
+        }
+        let first = v.lookup("chain").unwrap().inode;
+        let mut device = v.into_device();
+        let second = DirBlock::parse(&device.blocks[first as usize]).next;
+        let third = DirBlock::parse(&device.blocks[second as usize]).next;
+        assert_ne!(third, 0);
+        let kept: Vec<String> = DirBlock::parse(&device.blocks[first as usize]).entries.iter().map(|e| e.name_lossy()).collect();
+        device.blocks[second as usize] = empty_block();
+        let report = checked(&mut device);
+        assert_eq!(found(&report), [("chain".into(), Kind::Directory)], "{:?}", report.problems);
+        assert!(report.problems[0].what.contains("not a directory block"));
+        let (mut v, _) = repaired(device);
+        assert_eq!(v.list_in("chain").unwrap().len(), kept.len(), "the first block's names, and none after the damage");
+        assert!(v.lookup(&format!("chain/{}", kept[0])).is_ok());
+        assert_eq!(read(&mut v, "small"), pattern(3 * BLOCK_SIZE + 9, 1));
+    }
+
+    #[test]
+    fn a_loop_and_a_directory_unreadable_at_its_start_are_removed() {
+        let mut v = populated(7);
+        v.make_directory("gone").unwrap();
+        v.put("gone/inside", b"lost").unwrap();
+        let d = v.lookup("d").unwrap().inode;
+        let gone = v.lookup("gone").unwrap().inode;
+        let root = v.superblock().root_dir;
+        let mut device = v.into_device();
+        // d/e becomes a name for the root: a loop.
+        let mut dir = DirBlock::parse(&device.blocks[d as usize]);
+        for entry in dir.entries.iter_mut().filter(|e| e.is_named("e")) {
+            entry.inode = root;
+        }
+        device.blocks[d as usize] = dir.to_block();
+        device.blocks[gone as usize] = [0xEE; BLOCK_SIZE];
+        let report = checked(&mut device);
+        let problems = found(&report);
+        assert!(problems.contains(&("d/e".into(), Kind::Damaged)), "{problems:?}");
+        assert!(problems.contains(&("gone".into(), Kind::Damaged)), "{problems:?}");
+        assert!(report.problems.iter().any(|p| p.what.contains("reached twice")));
+        let (mut v, _) = repaired(device);
+        assert!(v.lookup("d/e").is_err() && v.lookup("gone").is_err());
+        assert_eq!(read(&mut v, "d/big").len(), (TIMED_BLOCKS + 400) * BLOCK_SIZE);
+    }
+
+    #[test]
+    fn blocks_lost_by_removing_a_damaged_file_are_reclaimed() {
+        let mut healthy = populated(8);
+        healthy.delete("d/big").unwrap();
+        let free = healthy.free_blocks();
+
+        let mut v = populated(8);
+        let big = v.lookup("d/big").unwrap().inode;
+        flip(v.device_mut(), big);
+        v.delete("d/big").unwrap();
+        assert!(v.free_blocks() < free, "its blocks could not be read to be freed");
+        let mut device = v.into_device();
+        let report = checked(&mut device);
+        assert_eq!(found(&report), [("-".into(), Kind::Leaked)], "{:?}", report.problems);
+        let (v, done) = repaired(device);
+        assert!(done.iter().any(|line| line.contains("free map")), "{done:?}");
+        assert_eq!(v.free_blocks(), free, "every one of them free again");
+    }
+
+    #[test]
+    fn a_map_that_marks_a_used_block_free_or_cannot_be_read() {
+        // Version 7: the map's bits carry no check to catch it.
+        let mut v = populated(7);
+        let sb = *v.superblock();
+        let free = v.free_blocks();
+        let file = v.lookup("small").unwrap().inode;
+        let mut device = v.into_device();
+        let index = sb.free_map() as usize;
+        let at = crate::format::MAP_HEADER + file as usize / 8;
+        device.blocks[index][at] &= !(1 << (file % 8));
+        let report = checked(&mut device);
+        assert_eq!(found(&report), [("small".into(), Kind::Unmarked)], "{:?}", report.problems);
+        let (v, _) = repaired(device);
+        assert_eq!(v.free_blocks(), free);
+
+        // Version 8: a map whose index is not what was written.
+        let v = populated(8);
+        let index = v.superblock().free_map();
+        let free = v.free_blocks();
+        let mut device = v.into_device();
+        flip(&mut device, index);
+        let report = checked(&mut device);
+        assert_eq!(found(&report), [("-".into(), Kind::Map)]);
+        let (v, _) = repaired(device);
+        assert_eq!(v.free_blocks(), free);
+    }
+
+    #[test]
+    fn a_size_the_directory_has_wrong_is_the_inodes_again() {
+        let v = populated(4);
+        let root = v.superblock().root_dir;
+        let mut device = v.into_device();
+        let mut dir = DirBlock::parse(&device.blocks[root as usize]);
+        for entry in dir.entries.iter_mut().filter(|e| e.is_named("small")) {
+            entry.size = 5;
+        }
+        device.blocks[root as usize] = dir.to_block();
+        let report = checked(&mut device);
+        assert_eq!(found(&report), [("small".into(), Kind::Size(3 * BLOCK_SIZE as u64 + 9))]);
+        let (mut v, _) = repaired(device);
+        assert_eq!(read(&mut v, "small"), pattern(3 * BLOCK_SIZE + 9, 1));
+    }
+
+    #[test]
+    fn an_upgraded_volume_has_every_block_checked() {
+        let v = populated(7);
+        let free = v.free_blocks();
+        let mut device = v.into_device();
+        let before = checked(&mut device);
+        assert_eq!(before.checked, 0, "version 7 carries no checks");
+        let mut v = Volume::mount(device).unwrap();
+        v.upgrade().unwrap();
+        // The same blocks of data; the tree's own written again, a few
+        // more (version 8's blocks hold fewer pointers and names).
+        assert!(v.free_blocks() < free && v.free_blocks() + 64 > free, "{} free, {free} before", v.free_blocks());
+        let mut device = v.into_device();
+        let after = checked(&mut device);
+        assert!(after.is_clean(), "{:?}", after.problems);
+        // Every block the tree reaches, checked: all but the superblocks
+        // and the free map's index (the superblock checks that one).
+        assert_eq!(after.checked, after.in_use - 3);
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(read(&mut v, "d/big"), pattern((TIMED_BLOCKS + 400) * BLOCK_SIZE, 2));
+        assert_eq!(read(&mut v, "h/n77"), [77]);
+    }
+}

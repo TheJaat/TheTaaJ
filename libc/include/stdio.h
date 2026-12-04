@@ -97,6 +97,9 @@ int pclose(FILE *stream);
  * fopen's (which must suit how the descriptor was opened; it is not
  * checked). fclose closes the descriptor too. */
 FILE *fdopen(int descriptor, const char *mode);
+/* A file of its own, removed already (J86): it goes when it is closed, or
+ * when the program ends. In /tmp, which is in memory. */
+FILE *tmpfile(void);
 
 /* Sends what waits, and gives the stream up. 0, or EOF if what waited
  * could not be written: for a file being written, this is the call
@@ -131,6 +134,14 @@ int ungetc(int byte, FILE *stream);
  * line too long for that is returned in pieces. NULL at the end, when
  * nothing was read. */
 char *fgets(char *to, int size, FILE *stream);
+/* A line of any length into *line, made or grown with realloc (POSIX
+ * 2008): the bytes read, or -1 at the end or on an error. */
+#ifndef __TAAJ_SSIZE_T
+#define __TAAJ_SSIZE_T
+typedef long ssize_t;
+#endif
+ssize_t getdelim(char **line, size_t *size, int delim, FILE *stream);
+ssize_t getline(char **line, size_t *size, FILE *stream);
 
 /* count items of size bytes each. Returns how many whole items were
  * read or written: fewer than count means the end, or a failure. */
@@ -145,6 +156,10 @@ size_t fwrite(const void *from, size_t size, size_t count, FILE *stream);
 #define SEEK_END 2
 int fseek(FILE *stream, long offset, int whence);
 long ftell(FILE *stream);
+/* The same with an off_t (POSIX), which is a long here: files of any
+ * size fit either way. */
+int fseeko(FILE *stream, long offset, int whence);
+long ftello(FILE *stream);
 void rewind(FILE *stream);
 
 /* Whether a read has met the end; whether anything has failed. Both
@@ -184,6 +199,8 @@ int remove(const char *path);
 /* Gives a file or a directory a new name or place. Nothing is
  * replaced: if `to` is there already, this fails with EEXIST. */
 int rename(const char *from, const char *to);
+/* rename, each name from its own directory descriptor (fcntl.h). */
+int renameat(int fromfd, const char *from, int tofd, const char *to);
 
 /* Each returns how many bytes the text came to, or EOF. The compiler
  * is told which argument is the format, and checks the others against
@@ -213,6 +230,12 @@ int vasprintf(char **to, const char *format, va_list arguments) __attribute__((f
  * first. Only from strings so far. (scan.c) */
 int sscanf(const char *text, const char *format, ...) __attribute__((format(scanf, 2, 3)));
 int vsscanf(const char *text, const char *format, va_list arguments) __attribute__((format(scanf, 2, 0)));
+/* The same from a stream (J32): at most one character read too far, and
+ * given back to the stream. scanf reads standard input. */
+int fscanf(FILE *stream, const char *format, ...) __attribute__((format(scanf, 2, 3)));
+int vfscanf(FILE *stream, const char *format, va_list arguments) __attribute__((format(scanf, 2, 0)));
+int scanf(const char *format, ...) __attribute__((format(scanf, 1, 2)));
+int vscanf(const char *format, va_list arguments) __attribute__((format(scanf, 1, 0)));
 
 /* Says on standard error why the last call failed: "doing: reason". */
 void perror(const char *doing);

@@ -1,0 +1,9 @@
+# The machine's settings (K150): kept in /etc/settings, and told to
+# whoever watches when one changes. "settings" reads and watches;
+# "settings.change" changes them too.
+grant settings.in receive
+grant settings.change.in receive
+grant files.out send
+serves settings settings.out send
+serves settings.change settings.change.out send
+watch settings.out ping 200

@@ -125,11 +125,19 @@ impl Disk {
 
     /// (sectors, read-only)
     pub fn info(&self) -> Result<(u64, bool), DiskError> {
+        self.info_depth().map(|(sectors, read_only, _)| (sectors, read_only))
+    }
+
+    /// (sectors, read-only, how many requests the driver takes at once -
+    /// K10). A driver from before K10 said only the first two: 1.
+    pub fn info_depth(&self) -> Result<(u64, bool, usize), DiskError> {
         let mut reply = [0u8; REPLY_MAX];
-        match self.call(&[block::INFO], &mut reply)? {
-            9 => Ok((u64::from_le_bytes(reply[1..9].try_into().unwrap_or([0; 8])), reply[9] != 0)),
-            _ => Err(DiskError::Refused(block::BAD_REQUEST)),
+        let n = self.call(&[block::INFO], &mut reply)?;
+        if n < 9 {
+            return Err(DiskError::Refused(block::BAD_REQUEST));
         }
+        let depth = if n >= block::INFO_SIZE { usize::from(reply[10]).max(1) } else { 1 };
+        Ok((u64::from_le_bytes(reply[1..9].try_into().unwrap_or([0; 8])), reply[9] != 0, depth))
     }
 
     pub fn read(&self, sector: u64, out: &mut [u8; block::SECTOR]) -> Result<(), DiskError> {
@@ -170,6 +178,50 @@ impl Disk {
         self.many(block::WRITE_MANY, window, sector, count)
     }
 
+    /// READ_MANY, sent and not waited for (K10): answered later, through
+    /// the `Pending` - several can be out at once, up to the driver's
+    /// depth (`info_depth`), each with a window of its own. `window`
+    /// must not be read until the answer came.
+    pub fn send_read_many(&self, window: &Window, sector: u64, count: u32) -> Result<Pending, DiskError> {
+        self.send_many(block::READ_MANY, window, sector, count)
+    }
+
+    /// WRITE_MANY, sent and not waited for (K10). Two writes in flight
+    /// together, or a write and a read, must not overlap: the disk may do
+    /// them in either order (`abi::block::INFO`).
+    pub fn send_write_many(&self, window: &Window, sector: u64, count: u32) -> Result<Pending, DiskError> {
+        self.send_many(block::WRITE_MANY, window, sector, count)
+    }
+
+    fn send_many(&self, op: u8, window: &Window, sector: u64, count: u32) -> Result<Pending, DiskError> {
+        if count == 0 || count > window.sectors {
+            return Err(DiskError::Refused(block::BAD_REQUEST));
+        }
+        let mut request = [0u8; block::MANY_REQUEST_SIZE];
+        request[0] = op;
+        request[1..9].copy_from_slice(&sector.to_le_bytes());
+        request[9..].copy_from_slice(&count.to_le_bytes());
+        let rights = match op {
+            block::READ_MANY => crate::rights::READ | crate::rights::WRITE,
+            _ => crate::rights::READ,
+        };
+        let lent = crate::duplicate(window.memory, rights | crate::rights::TRANSFER).map_err(DiskError::Unreachable)?;
+        let (answer, theirs) = match crate::channel_create() {
+            Ok(ends) => ends,
+            Err(error) => {
+                let _ = crate::close(lent);
+                return Err(DiskError::Unreachable(error));
+            }
+        };
+        if let Err(error) = crate::send(self.requests, &request, &[theirs, lent]) {
+            let _ = crate::close(theirs);
+            let _ = crate::close(lent);
+            let _ = crate::close(answer);
+            return Err(DiskError::Unreachable(error));
+        }
+        Ok(Pending { answer, deadline: crate::ticks() + crate::ANSWER_WAIT })
+    }
+
     fn many(&self, op: u8, window: &mut Window, sector: u64, count: u32) -> Result<(), DiskError> {
         if count == 0 || count > window.sectors {
             return Err(DiskError::Refused(block::BAD_REQUEST));
@@ -196,5 +248,312 @@ impl Disk {
         request[9..].copy_from_slice(data);
         let mut reply = [0u8; REPLY_MAX];
         self.call(&request, &mut reply).map(|_| ())
+    }
+}
+
+/// A request sent and not answered yet (K10): the end of its reply
+/// channel. Dropped unanswered, the answer is thrown away when it comes.
+pub struct Pending {
+    answer: Handle,
+    /// As `call_with`'s: past it, the driver is taken as not answering.
+    deadline: u64,
+}
+
+impl Pending {
+    /// The channel the answer comes on: to wait for several at once with
+    /// `object_wait` (whichever is answered first).
+    pub fn handle(&self) -> Handle {
+        self.answer
+    }
+
+    /// Until it is answered: Ok if the disk did it.
+    pub fn wait(self) -> Result<(), DiskError> {
+        let mut reply = [0u8; REPLY_MAX];
+        let received = crate::receive_until(self.answer, &mut reply, &mut [], self.deadline);
+        match received.map_err(DiskError::Unreachable)? {
+            (0, _) => Err(DiskError::Refused(block::BAD_REQUEST)),
+            _ if reply[0] == block::OK => Ok(()),
+            _ => Err(DiskError::Refused(reply[0])),
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = crate::close(self.answer);
+    }
+}
+
+/// A stretch of a disk - the whole of it, or a partition - as the file
+/// systems' code sees a device: TaajFS's 4 KiB blocks (`fs`), and FAT's
+/// sectors (K12's installer, writing an EFI system partition). Each
+/// request goes through `window`: one request to the driver for a
+/// block, or for a run of them as long as the window.
+pub struct Region {
+    pub disk: Disk,
+    window: Window,
+    /// Where it is: from sector `start`, `sectors` long.
+    pub start: u64,
+    pub sectors: u64,
+    /// More windows, for reads and writes in flight together (J78):
+    /// made the first time a long run is read or runs are written, as
+    /// many as the driver takes at once (its depth, asked then) and
+    /// IN_FLIGHT at most.
+    spare: alloc::vec::Vec<Window>,
+    depth: Option<usize>,
+}
+
+/// The most requests a Region keeps in flight at once.
+const IN_FLIGHT: usize = 4;
+
+const BLOCK_SECTORS: u64 = (taajfs::format::BLOCK_SIZE / block::SECTOR) as u64;
+
+fn device_error(what: &'static str) -> impl Fn(DiskError) -> taajfs::DeviceError {
+    move |error| taajfs::DeviceError {
+        what,
+        code: match error {
+            DiskError::Refused(status) => Some(i64::from(status)),
+            DiskError::Unreachable(_) => None,
+        },
+    }
+}
+
+impl Region {
+    pub fn new(disk: Disk, window: Window, start: u64, sectors: u64) -> Region {
+        Region { disk, window, start, sectors, spare: alloc::vec::Vec::new(), depth: None }
+    }
+
+    /// The window numbered `n`: 0 the first, then the spares.
+    fn window_mut(&mut self, n: usize) -> &mut Window {
+        if n == 0 { &mut self.window } else { &mut self.spare[n - 1] }
+    }
+
+    /// The window numbered `n`, to lend.
+    fn window_ref(&self, n: usize) -> &Window {
+        if n == 0 { &self.window } else { &self.spare[n - 1] }
+    }
+
+    /// How many windows reads and writes may use at once: the driver's depth, and
+    /// IN_FLIGHT, at most - as many as could be made.
+    fn windows_at_once(&mut self) -> usize {
+        let depth = *self.depth.get_or_insert_with(|| self.disk.info_depth().map_or(1, |(_, _, depth)| depth.max(1)));
+        let wanted = depth.min(IN_FLIGHT);
+        while 1 + self.spare.len() < wanted {
+            match Window::new(self.window.sectors()) {
+                Ok(window) => self.spare.push(window),
+                // No memory for another: fewer at once.
+                Err(_) => break,
+            }
+        }
+        (1 + self.spare.len()).min(wanted)
+    }
+
+    fn first_sector(&self, number: u32) -> Result<u64, taajfs::DeviceError> {
+        let first = u64::from(number) * BLOCK_SECTORS;
+        if first + BLOCK_SECTORS > self.sectors {
+            return Err(taajfs::DeviceError::new("block past the end of the disk"));
+        }
+        Ok(self.start + first)
+    }
+
+    /// Sectors `first...` of the region, to or from `buffer` (a whole
+    /// number of sectors), as many requests as the window needs.
+    fn sectors_io(&mut self, write: bool, first: u64, buffer: &mut [u8]) -> Result<(), DiskError> {
+        let count = (buffer.len() / block::SECTOR) as u64;
+        if buffer.len() % block::SECTOR != 0 || first.checked_add(count).is_none_or(|end| end > self.sectors) {
+            return Err(DiskError::Refused(block::BAD_REQUEST));
+        }
+        let per = self.window.sectors() as usize * block::SECTOR;
+        for (n, part) in buffer.chunks_mut(per).enumerate() {
+            let at = self.start + first + (n * per / block::SECTOR) as u64;
+            let sectors = (part.len() / block::SECTOR) as u32;
+            if write {
+                self.window.bytes()[..part.len()].copy_from_slice(part);
+                self.disk.write_many(&mut self.window, at, sectors)?;
+            } else {
+                self.disk.read_many(&mut self.window, at, sectors)?;
+                part.copy_from_slice(&self.window.bytes()[..part.len()]);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl taajfs::BlockDevice for Region {
+    fn read_block(&mut self, number: u32, buffer: &mut taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        let first = self.first_sector(number)?;
+        self.disk.read_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk read"))?;
+        buffer.copy_from_slice(&self.window.bytes()[..taajfs::format::BLOCK_SIZE]);
+        Ok(())
+    }
+
+    /// A run longer than a window: its pieces read with several in
+    /// flight at once (J78), as `write_runs` writes them; each copied out
+    /// in order as its answer comes. Every request sent is waited for.
+    fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), taajfs::DeviceError> {
+        const BLOCK: usize = taajfs::format::BLOCK_SIZE;
+        let per_request = (self.window.sectors() as usize * block::SECTOR / BLOCK).max(1);
+        let mut pieces = alloc::vec::Vec::new();
+        for (n, part) in buffer.chunks_mut(per_request * BLOCK).enumerate() {
+            let blocks = (part.len() / BLOCK) as u32;
+            let start = self.first_sector(first + (n * per_request) as u32)?;
+            if start + u64::from(blocks) * BLOCK_SECTORS > self.start + self.sectors {
+                return Err(taajfs::DeviceError::new("block past the end of the disk"));
+            }
+            pieces.push((start, blocks * BLOCK_SECTORS as u32, part));
+        }
+        if pieces.len() == 1 {
+            let (start, sectors, part) = pieces.pop().expect("one");
+            self.disk.read_many(&mut self.window, start, sectors).map_err(device_error("disk read"))?;
+            part.copy_from_slice(&self.window.bytes()[..part.len()]);
+            return Ok(());
+        }
+        let windows = self.windows_at_once();
+        // (window, pending, the piece it fills)
+        let mut out: alloc::collections::VecDeque<(usize, Pending, &mut [u8])> = alloc::collections::VecDeque::new();
+        let mut failed = None;
+        let take = |region: &mut Region, (window, pending, part): (usize, Pending, &mut [u8]), failed: &mut Option<DiskError>| match pending.wait() {
+            Ok(()) => part.copy_from_slice(&region.window_mut(window).bytes()[..part.len()]),
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
+        };
+        for (start, sectors, part) in pieces {
+            let free = (0..windows).find(|w| !out.iter().any(|(busy, _, _)| busy == w));
+            let window = match free {
+                Some(window) => window,
+                None => {
+                    let Some(oldest) = out.pop_front() else { break };
+                    let window = oldest.0;
+                    take(self, oldest, &mut failed);
+                    if failed.is_some() {
+                        break;
+                    }
+                    window
+                }
+            };
+            match self.disk.send_read_many(self.window_ref(window), start, sectors) {
+                Ok(pending) => out.push_back((window, pending, part)),
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        for piece in out {
+            take(self, piece, &mut failed);
+        }
+        match failed {
+            Some(error) => Err(device_error("disk read")(error)),
+            None => Ok(()),
+        }
+    }
+
+    fn write_block(&mut self, number: u32, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
+        let first = self.first_sector(number)?;
+        self.window.bytes()[..taajfs::format::BLOCK_SIZE].copy_from_slice(buffer);
+        self.disk.write_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk write"))
+    }
+
+    fn write_blocks(&mut self, first: u32, buffer: &[u8]) -> Result<(), taajfs::DeviceError> {
+        self.write_runs(&[(first, buffer)])
+    }
+
+    /// Each run cut into pieces as long as a window, and the pieces
+    /// written with several in flight at once (J78) - each in a window
+    /// of its own, sent without waiting, the oldest waited for when every
+    /// window is out. Runs never overlap (the cache's are of distinct
+    /// blocks), which is what writes in flight together must not do.
+    /// Every request sent is waited for before this returns, an error or
+    /// not: a window is not reused, nor this returned from, while the
+    /// driver may still read it.
+    fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), taajfs::DeviceError> {
+        const BLOCK: usize = taajfs::format::BLOCK_SIZE;
+        let per = self.window.sectors() as usize / BLOCK_SECTORS as usize * BLOCK;
+        if per == 0 {
+            return Err(taajfs::DeviceError::new("a window smaller than a block"));
+        }
+        // Every piece checked before anything is sent.
+        let mut pieces = alloc::vec::Vec::new();
+        for &(first, buffer) in runs {
+            if buffer.len() % BLOCK != 0 {
+                return Err(taajfs::DeviceError::new("a run that is not whole blocks"));
+            }
+            for (n, part) in buffer.chunks(per).enumerate() {
+                let start = self.first_sector(first + (n * per / BLOCK) as u32)?;
+                let sectors = (part.len() / block::SECTOR) as u64;
+                if start + sectors > self.start + self.sectors {
+                    return Err(taajfs::DeviceError::new("block past the end of the disk"));
+                }
+                pieces.push((start, part));
+            }
+        }
+        let windows = self.windows_at_once();
+        let mut out: alloc::collections::VecDeque<(usize, Pending)> = alloc::collections::VecDeque::new();
+        let mut failed = None;
+        for (start, part) in pieces {
+            let free = (0..windows).find(|w| !out.iter().any(|(busy, _)| busy == w));
+            let window = match free {
+                Some(window) => window,
+                None => {
+                    let Some((window, pending)) = out.pop_front() else { break };
+                    if let Err(error) = pending.wait() {
+                        failed = Some(error);
+                        break;
+                    }
+                    window
+                }
+            };
+            let target = self.window_mut(window);
+            target.bytes()[..part.len()].copy_from_slice(part);
+            let sectors = (part.len() / block::SECTOR) as u32;
+            match self.disk.send_write_many(self.window_ref(window), start, sectors) {
+                Ok(pending) => out.push_back((window, pending)),
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        for (_, pending) in out {
+            if let Err(error) = pending.wait() {
+                failed.get_or_insert(error);
+            }
+        }
+        match failed {
+            Some(error) => Err(device_error("disk write")(error)),
+            None => Ok(()),
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), taajfs::DeviceError> {
+        self.disk.flush().map_err(device_error("disk flush"))
+    }
+}
+
+impl fat::device::Sectors for Region {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), fat::device::DeviceError> {
+        self.sectors_io(false, first, buffer).map_err(|_| fat::device::DeviceError::new("disk read"))
+    }
+
+    fn write(&mut self, first: u64, buffer: &[u8]) -> Result<(), fat::device::DeviceError> {
+        // `sectors_io` takes the buffer mutably (it reads into it too):
+        // a write goes through a copy, a window's length at a time.
+        let per = self.window.sectors() as usize * block::SECTOR;
+        let mut copy = alloc::vec![0u8; per.min(buffer.len())];
+        for (n, part) in buffer.chunks(per).enumerate() {
+            copy[..part.len()].copy_from_slice(part);
+            let at = first + (n * per / block::SECTOR) as u64;
+            self.sectors_io(true, at, &mut copy[..part.len()]).map_err(|_| fat::device::DeviceError::new("disk write"))?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), fat::device::DeviceError> {
+        self.disk.flush().map_err(|_| fat::device::DeviceError::new("disk flush"))
     }
 }

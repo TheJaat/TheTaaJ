@@ -23,6 +23,8 @@
 //!     standard input, though, unless a file action gives it one: a
 //!     keyboard is read by whoever asked for the line;
 //!   - this program's services;
+//!   - this program's namespace: each directory it mounted, at the same
+//!     place (J62, namespace.rs), with the descriptors;
 //!   - the environment, `envp` (abi::init::ENVIRONMENT), which libc's
 //!     start makes `environ` (lib.rs).
 //!
@@ -81,6 +83,10 @@ pub(crate) enum Action {
     Close(c_int),
     /// `to` a copy of `from`.
     Dup2 { from: c_int, to: c_int },
+    /// The new program's whole tree is the directory `path` names
+    /// (posix_spawn_file_actions_addroot_np, J63): not an action on a
+    /// descriptor, but on its namespace.
+    Root(String),
 }
 
 /// `posix_spawnattr_t` (spawn.h).
@@ -98,6 +104,12 @@ static NEXT_ID: AtomicI32 = AtomicI32::new(2);
 
 fn children<R>(f: impl FnOnce(&mut Vec<(c_int, Handle)>) -> R) -> R {
     f(&mut CHILDREN.lock())
+}
+
+/// The process handle of the child numbered `id`, not yet waited for
+/// (sched.rs: setpriority and sched_setaffinity on a child).
+pub(crate) fn child_process(id: c_int) -> Option<Handle> {
+    children(|list| list.iter().find(|&&(other, _)| other == id).map(|&(_, handle)| handle))
 }
 
 /// `posix_spawn_file_actions_init(actions)`: no actions. 0.
@@ -142,6 +154,7 @@ unsafe fn add(actions: *mut FileActions, action: Action) -> c_int {
         Action::Open { descriptor, .. } => bad(*descriptor),
         Action::Close(fd) => bad(*fd),
         Action::Dup2 { from, to } => bad(*from) || bad(*to),
+        Action::Root(_) => false,
     } {
         return EBADF;
     }
@@ -206,6 +219,47 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addclose(actions: *mut FileAct
 pub unsafe extern "C" fn posix_spawn_file_actions_adddup2(actions: *mut FileActions, from: c_int, to: c_int) -> c_int {
     // SAFETY: the caller's promise.
     unsafe { add(actions, Action::Dup2 { from, to }) }
+}
+
+/// `posix_spawn_file_actions_addroot_np(actions, path)` (spawn.h,
+/// TheTaaJ's own, as glibc's addchdir_np is glibc's): the new program's
+/// whole tree is the directory `path` names - "/" is that directory,
+/// its current directory too - and nothing else (J63, a sandbox).
+///
+/// It is a sandbox because of what the program is given, not because of
+/// what it is asked not to do: the directory's channel, mounted at "/"
+/// (J62), and a registry without "files", "files.look", /tmp's "tmp", /dev's "dev" or /proc's "proc" in it, so it
+/// holds no channel to anything outside that directory, whatever it
+/// does - a program written without libc included. The service lets no
+/// name on a directory's channel out of it (".." is refused there). The
+/// directory is mounted to change, if this program may change it, and
+/// to read otherwise. Its other services and its descriptors it gets as
+/// any program would: what it is handed, it has.
+///
+/// # Safety
+/// `actions` made by posix_spawn_file_actions_init; `path` a string.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawn_file_actions_addroot_np(actions: *mut FileActions, path: *const c_char) -> c_int {
+    if path.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise: a string.
+    let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+    // SAFETY: the caller's promise.
+    unsafe { add(actions, Action::Root(path)) }
+}
+
+/// The directory a Root action names, open: to change if it may be,
+/// to read if not. ENOTDIR, ENOENT and the rest as open says them.
+fn open_root(path: &str) -> Result<taaj::files::File, c_int> {
+    use taaj::files::{open, FileError, Status};
+    let files = with(|state| state.files().cloned()).ok_or(EACCES)?;
+    let wanted = open::DIRECTORY | open::READ;
+    match files.open(path, wanted | open::WRITE) {
+        Err(FileError::Refused(Status::ReadOnly)) => files.open(path, wanted),
+        opened => opened,
+    }
+    .map_err(reason)
 }
 
 /// `posix_spawnattr_init(attributes)`: none. 0.
@@ -283,6 +337,7 @@ unsafe fn spawn(
     // SAFETY: the caller's promise: null, or made by
     // posix_spawn_file_actions_init and added to.
     let actions: &[Action] = match unsafe { actions.as_ref() } {
+        // SAFETY: the list the add functions made and `actions` keeps, live until `posix_spawn_file_actions_destroy`.
         Some(actions) if !actions.list.is_null() => unsafe { &*actions.list },
         _ => &[],
     };
@@ -296,7 +351,9 @@ unsafe fn spawn(
         let mut at = argv;
         // SAFETY: an array of strings ending in null, as promised.
         while let Some(word) = unsafe { at.read().as_ref() } {
+            // SAFETY: a string of the array, which ends in a zero byte, as promised.
             words.push(unsafe { CStr::from_ptr(word) }.to_string_lossy().into_owned());
+            // SAFETY: not past the null that ends the array: the entry at `at` was not it.
             at = unsafe { at.add(1) };
         }
     }
@@ -319,8 +376,13 @@ unsafe fn spawn(
 /// (posix_spawn, and system and popen, which build their own actions.)
 pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: bool, environment: &[u8]) -> Result<c_int, c_int> {
     let name = words.first().cloned().unwrap_or_else(|| String::from(path));
+    // The last Root action, if any: the new program's tree.
+    let root = match actions.iter().rev().find_map(|action| if let Action::Root(path) = action { Some(path) } else { None }) {
+        Some(path) => Some(open_root(path)?),
+        None => None,
+    };
     let standard = standard_for(actions)?;
-    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment)?;
+    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root)?;
     Ok(adopt(process))
 }
 
@@ -353,11 +415,13 @@ pub(crate) unsafe fn environment_of(list: *const *const c_char) -> Vec<u8> {
     let mut out = Vec::new();
     // SAFETY: the caller's promise, or environ's.
     while let Some(entry) = unsafe { at.read().as_ref() } {
+        // SAFETY: an entry of the environment: a string ending in a zero byte.
         let entry = unsafe { CStr::from_ptr(entry) }.to_bytes();
         if entry.contains(&b'=') {
             out.extend_from_slice(entry);
             out.push(0);
         }
+        // SAFETY: not past the null that ends the array: the entry at `at` was not it.
         at = unsafe { at.add(1) };
     }
     out
@@ -373,16 +437,22 @@ enum Source {
     /// A channel end: a pipe's, or a stream opened for the new program;
     /// `reads` for one to read from.
     Channel { handle: Handle, reads: bool },
-    /// A file: its name from the root, the place, open's flags.
-    File { path: String, offset: u64, flags: c_int },
+    /// A file: its channel (with the descriptors that share it), the
+    /// name it was opened by, the place, open's flags.
+    File { file: crate::descriptors::SharedFile, offset: u64, flags: c_int },
 }
 
 /// One of the new program's descriptors beyond 0, 1 and 2, as it is
 /// handed down (abi::descriptors): a handle of its own for a stream.
 enum Given {
-    File { path: String, offset: u64, flags: c_int },
+    /// A file: a copy of its channel, and the rest abi::descriptors's
+    /// Entry::File says.
+    File { handle: Handle, path: String, offset: u64, flags: c_int },
     Read(Handle),
     Write(Handle),
+    /// A directory mounted in this program's namespace (J62): a copy of
+    /// its channel, and where.
+    Mount { handle: Handle, path: String },
 }
 
 /// The new program's descriptors: its standard input, output and error,
@@ -404,9 +474,8 @@ impl Standard {
             let _ = taaj::close(handle);
         }
         for (_, given) in self.rest {
-            if let Given::Read(handle) | Given::Write(handle) = given {
-                let _ = taaj::close(handle);
-            }
+            let (Given::Read(handle) | Given::Write(handle) | Given::File { handle, .. } | Given::Mount { handle, .. }) = given;
+            let _ = taaj::close(handle);
         }
     }
 }
@@ -439,9 +508,12 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 Some(Open::Error) => Some(Source::Error),
                 Some(Open::PipeRead(end)) => Some(Source::Channel { handle: end.channel.0, reads: true }),
                 Some(Open::PipeWrite(end)) => Some(Source::Channel { handle: end.0, reads: false }),
-                Some(Open::File(file)) => {
-                    let file = file.lock();
-                    Some(Source::File { path: file.path.clone(), offset: file.offset, flags: file.flags })
+                Some(Open::File(shared)) => {
+                    let (offset, flags) = {
+                        let file = shared.lock();
+                        (file.offset, file.flags)
+                    };
+                    Some(Source::File { file: shared.clone(), offset, flags })
                 }
                 Some(Open::Socket(_)) | None => None,
             };
@@ -457,6 +529,8 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         };
         for action in actions {
             match action {
+                // The namespace's, done by `run`.
+                Action::Root(_) => {}
                 Action::Close(fd) => set(&mut table, *fd, None),
                 Action::Dup2 { from, to } => {
                     let source = table.iter().find(|(n, _, _)| n == from).map(|(_, source, _)| source.clone());
@@ -470,23 +544,14 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     set(&mut table, *to, Some(source));
                 }
                 Action::Open { descriptor, path, flags } if *descriptor > 2 => {
-                    // Beyond 0, 1 and 2 a file stays a file: made ready
-                    // here, as open would, and handed down by name.
+                    // Beyond 0, 1 and 2 a file stays a file: opened here,
+                    // as open would, and its channel handed down.
                     let files = state.files().ok_or(EACCES)?;
+                    let flags = flags & !crate::pipes::O_CLOEXEC;
+                    let file = files.open(path, crate::descriptors::open_flags(flags)).map_err(reason)?;
                     let from_root = alloc::format!("/{}", files.resolve(path));
-                    match files.stat(&from_root) {
-                        Ok((taaj::files::Kind::Directory, _)) => return Err(crate::errno::EISDIR),
-                        Ok(_) if flags & O_TRUNC != 0 && flags & O_ACCMODE != O_RDONLY => {
-                            files.write(&from_root, &[]).map_err(reason)?;
-                        }
-                        Ok(_) => {}
-                        Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)) if flags & O_CREAT != 0 => {
-                            files.append(&from_root, &[]).map_err(reason)?;
-                        }
-                        Err(error) => return Err(reason(error)),
-                    }
-                    let source = Source::File { path: from_root, offset: 0, flags: flags & !crate::pipes::O_CLOEXEC };
-                    set(&mut table, *descriptor, Some(source));
+                    let file = crate::descriptors::shared(crate::descriptors::File { file, path: from_root, offset: 0, flags });
+                    set(&mut table, *descriptor, Some(Source::File { file, offset: 0, flags }));
                 }
                 Action::Open { descriptor, path, flags } => {
                     let files = state.files().ok_or(EACCES)?;
@@ -520,10 +585,13 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         // read from where the descriptor had got to.
         let mut streams = Vec::new();
         for (fd, source, _) in &mut table {
-            if let (0..=2, Source::File { path, offset, flags }) = (*fd, &*source) {
-                let files = state.files().ok_or(EACCES)?;
+            if let (0..=2, Source::File { file, offset, flags }) = (*fd, &*source) {
                 let reads = flags & O_ACCMODE == O_RDONLY;
-                let stream = if reads { files.stream_in_from(path, *offset) } else { files.stream_out(path, true) };
+                // The file's lock let go before `source` is replaced.
+                let stream = {
+                    let file = file.lock();
+                    if reads { file.file.stream_in_from(*offset) } else { file.file.stream_out() }
+                };
                 let stream = stream.map_err(reason)?;
                 streams.push(stream);
                 *source = Source::Channel { handle: stream, reads };
@@ -567,8 +635,15 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 (fd, Some((handle, reads)), _) => {
                     standard.rest.push((fd as u8, if reads { Given::Read(handle) } else { Given::Write(handle) }))
                 }
-                (fd, None, Source::File { path, offset, flags }) => {
-                    standard.rest.push((fd as u8, Given::File { path: path.clone(), offset: *offset, flags: *flags }))
+                (fd, None, Source::File { file, offset, flags }) => {
+                    let file = file.lock();
+                    match file.file.share() {
+                        Ok(handle) => standard.rest.push((fd as u8, Given::File { handle, path: file.path.clone(), offset: *offset, flags: *flags })),
+                        Err(_) => {
+                            standard.close();
+                            return Err(crate::errno::EMFILE);
+                        }
+                    }
                 }
                 (_, None, _) => {}
             }
@@ -586,19 +661,24 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
 /// them; the far end closed, so that the program reads them all and
 /// does not wait. None if there are none. The handles in `rest` go
 /// with the messages, or are closed.
-fn descriptors_channel(rest: Vec<(u8, Given)>) -> Result<Option<Handle>, c_int> {
+fn descriptors_channel(rest: Vec<(u8, Given)>, mounts: Vec<(String, Handle)>) -> Result<Option<Handle>, c_int> {
     use abi::descriptors::Entry;
-    if rest.is_empty() {
+    if rest.is_empty() && mounts.is_empty() {
         return Ok(None);
     }
     let channel = taaj::channel_create();
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut failed = channel.is_err();
-    for (descriptor, given) in rest {
+    // The mounts first, in the order they were made (a later one at the
+    // same place, or deeper, is seen over an earlier one): the namespace
+    // (J62, namespace.rs).
+    let mounts = mounts.into_iter().map(|(path, handle)| (0u8, Given::Mount { handle, path }));
+    for (descriptor, given) in mounts.chain(rest) {
         let (entry, handle) = match &given {
-            Given::File { path, offset, flags } => (Entry::File { descriptor, flags: *flags, offset: *offset, path }, None),
+            Given::File { handle, path, offset, flags } => (Entry::File { descriptor, flags: *flags, offset: *offset, path }, Some(*handle)),
             Given::Read(handle) => (Entry::Read { descriptor }, Some(*handle)),
             Given::Write(handle) => (Entry::Write { descriptor }, Some(*handle)),
+            Given::Mount { handle, path } => (Entry::Mount { path }, Some(*handle)),
         };
         let sent = match (&channel, entry.encode(&mut message)) {
             (Ok((tx, _)), Some(length)) if !failed => taaj::send(*tx, &message[..length], handle.as_slice()).is_ok(),
@@ -626,7 +706,15 @@ fn descriptors_channel(rest: Vec<(u8, Given)>) -> Result<Option<Handle>, c_int> 
 
 /// Reads the program and asks init to start it: the new process, or an
 /// error number.
-fn start(path: &str, name: &str, arguments: &[String], command: bool, standard: Standard, environment: &[u8]) -> Result<Handle, c_int> {
+fn start(
+    path: &str,
+    name: &str,
+    arguments: &[String],
+    command: bool,
+    standard: Standard,
+    environment: &[u8],
+    root: Option<taaj::files::File>,
+) -> Result<Handle, c_int> {
     // The file, as a path from the root ("" is the root): a command is
     // a file in the root; anything else is a path from here.
     let search = command && !path.contains('/');
@@ -661,7 +749,13 @@ fn start(path: &str, name: &str, arguments: &[String], command: bool, standard: 
         }
         let memory = taaj::memory_create(size).map_err(|_| ENOMEM)?;
         match files.read_into(&from_root, memory) {
-            Ok(got) if got == size => Ok((file, String::from(files.directory()), memory)),
+            Ok(got) if got == size => {
+                // Read-only for good: the kernel may then use its pages as
+                // they are (J58). If the file service still has it mapped
+                // writable, it stays as it was, which is no error.
+                let _ = taaj::memory_seal(memory);
+                Ok((file, String::from(files.directory()), memory))
+            }
             _ => {
                 let _ = taaj::close(memory);
                 Err(EIO)
@@ -669,7 +763,11 @@ fn start(path: &str, name: &str, arguments: &[String], command: bool, standard: 
         }
     });
     match found {
-        Ok((file, directory, memory)) => ask_init(&file, &directory, memory, name, arguments, standard, environment),
+        // In its own tree, it starts at its root.
+        Ok((file, directory, memory)) => {
+            let directory = if root.is_some() { String::new() } else { directory };
+            ask_init(&file, &directory, memory, name, arguments, standard, environment, root.as_ref())
+        }
         Err(code) => {
             standard.close();
             Err(code)
@@ -696,6 +794,22 @@ fn search_path() -> Vec<String> {
     }
 }
 
+/// A registry for a program in a tree of its own: this program's names,
+/// each meaning what it means here, but the file services - "files",
+/// "files.look", /tmp's "tmp" and "tmp.look" (J64), /dev's "dev" (J65)
+/// and /proc's "proc" (J66): every file service, so every way out of
+/// the tree - and /dev and /proc too, though nothing there leads out: a
+/// box is what it was given, and it was given one directory. None if
+/// nothing is left.
+fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<Option<Handle>, c_int> {
+    let names = services.list().map_err(|_| EPERM)?;
+    let kept: Vec<(&str, &str)> = names.iter().map(String::as_str).filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc")).map(|name| (name, name)).collect();
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    services.narrow(name, &kept).map(Some).map_err(|_| EPERM)
+}
+
 /// The request to init, with the image and the handles handed down
 /// (abi::init); init's reply comes on a channel of this request's own
 /// (abi::init::REPLY), so that it is not some other program's.
@@ -707,6 +821,7 @@ fn ask_init(
     arguments: &[String],
     standard: Standard,
     environment: &[u8],
+    root: Option<&taaj::files::File>,
 ) -> Result<Handle, c_int> {
     use abi::startup::{SCREEN, SERVICES, STDERR, STDIN, STDOUT};
     let mut given = alloc::vec![image];
@@ -727,7 +842,20 @@ fn ask_init(
     };
     // A copy to hand down, which the new program may hand down again.
     use taaj::rights::{DUPLICATE, SEND, TRANSFER};
-    let registry = taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok();
+    let registry = match root {
+        None => taaj::duplicate(services.handle(), SEND | DUPLICATE | TRANSFER).ok(),
+        // In a tree of its own: every name this program has, but the
+        // files. None at all if those were all.
+        Some(_) => match sandbox_registry(&services, name) {
+            Ok(registry) => registry,
+            Err(code) => {
+                close_given(&given);
+                standard.close();
+                let _ = taaj::close(init);
+                return Err(code);
+            }
+        },
+    };
     let Standard { input, output, error, screen, rest } = standard;
     let mut flags = 0u8;
     // In the order of their bits: stdout, services, stdin, stderr.
@@ -740,8 +868,25 @@ fn ask_init(
     if output.is_some() && screen {
         flags |= SCREEN as u8;
     }
-    // Then the descriptors from 3 on, if there are any: one channel.
-    let descriptors = match descriptors_channel(rest) {
+    // This program's mounts, each directory's channel shared: the child
+    // sees the same names (J62). A mount whose channel can't be copied
+    // is left out.
+    let mounts = match root {
+        // Its tree: the one directory, at "/".
+        Some(root) => root.share().ok().map(|handle| (String::from("/"), handle)).into_iter().collect(),
+        None => with(|state| state.files().cloned())
+            .map(|files| {
+                files
+                    .mounts()
+                    .iter()
+                    .filter_map(|mount| mount.directory.share().ok().map(|handle| (alloc::format!("/{}", mount.at), handle)))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    // Then the descriptors from 3 on, and the mounts, if there are any:
+    // one channel.
+    let descriptors = match descriptors_channel(rest, mounts) {
         Ok(descriptors) => descriptors,
         Err(code) => {
             close_given(&given);
@@ -775,6 +920,8 @@ fn ask_init(
         (abi::init::IMAGE | abi::init::REPLY | abi::init::ENVIRONMENT | with_descriptors, &packed[..size])
     };
     let whole = alloc::format!("/{file}");
+    // The kernel's log (K111): passed on only if this program may write it.
+    let kind = if taaj::may_log() { kind | abi::init::LOG } else { kind };
     let request = abi::init::Run { kind, flags, name, directory, file: &whole, arguments };
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(size) = request.encode(&mut message) else {
@@ -839,7 +986,9 @@ unsafe fn exec(path: *const c_char, argv: *const *const c_char, envp: *const *co
         let mut at = argv;
         // SAFETY: an array of strings ending in null, as promised.
         while let Some(word) = unsafe { at.read().as_ref() } {
+            // SAFETY: a string of the array, which ends in a zero byte, as promised.
             words.push(unsafe { CStr::from_ptr(word) }.to_string_lossy().into_owned());
+            // SAFETY: not past the null that ends the array: the entry at `at` was not it.
             at = unsafe { at.add(1) };
         }
     }
@@ -1261,7 +1410,7 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
                 complain(&alloc::format!("{who}: {name}: a redirection's file cannot be opened: {}\n", describe(code)));
             })
             .and_then(|standard| {
-                start(&job.path, name, &job.words[1..], true, standard, &job.environment).inspect_err(|&code| {
+                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None).inspect_err(|&code| {
                     // system says nothing of EPERM: its -1 says it.
                     if code != EPERM || who != "system" {
                         complain(&alloc::format!("{who}: {name}: {}\n", describe(code)));

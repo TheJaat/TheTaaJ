@@ -25,17 +25,18 @@ impl FileDevice {
         FileDevice { file, start: 0 }
     }
 
-    /// The volume in the file's MBR partition of type 0x7F, if its
-    /// first sector lists one (`taajfs::partition`); else the whole
+    /// The volume in the file's TaajFS partition, if it has a partition
+    /// table that lists one - an MBR partition of type 0x7F, or a GPT
+    /// partition of TaajFS's type (`taajfs::partition`); else the whole
     /// file. The second value is the partition's first sector, if any.
     pub fn find(mut file: File) -> io::Result<(FileDevice, Option<u64>)> {
-        let mut sector0 = [0u8; taajfs::partition::SECTOR];
+        const SECTOR: u64 = taajfs::partition::SECTOR as u64;
         let length = file.metadata()?.len();
-        file.seek(SeekFrom::Start(0))?;
-        let partition = match file.read_exact(&mut sector0) {
-            Ok(()) => taajfs::partition::find_taajfs(&sector0, length / taajfs::partition::SECTOR as u64),
-            Err(_) => None, // shorter than a sector: no partition table
-        };
+        // A file shorter than a sector has no partition table: reading
+        // sector 0 fails, and the volume is the whole file.
+        let partition = taajfs::partition::find_volume(length / SECTOR, &mut |lba, out| {
+            file.seek(SeekFrom::Start(lba * SECTOR)).is_ok() && file.read_exact(out).is_ok()
+        });
         let start = partition.map_or(0, |(first, _)| first * taajfs::partition::SECTOR as u64);
         Ok((FileDevice { file, start }, partition.map(|(first, _)| first)))
     }

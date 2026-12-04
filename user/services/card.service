@@ -1,0 +1,12 @@
+# The network card's driver: virtio's (nic) or Intel's (e1000). Not in a
+# recovery start (K133).
+program $card
+when card
+unless recovery
+grant card.device none
+grant card.dma read write
+grant card.info.rx receive
+grant card.in receive
+serves nic card.out send
+watch card.out nic-info 200
+priority watched

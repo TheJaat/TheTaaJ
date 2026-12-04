@@ -1,0 +1,197 @@
+/* audited.c - the audited libraries (K177) under one flat interface, for
+ * the crypto crate's `Audited` (src/audited.rs): pointers and lengths
+ * in, 0 or -1 out - no library's structures cross into Rust, so their
+ * layout is C's business alone.
+ *
+ * Monocypher (ports/monocypher): BLAKE2b, SHA-512, HMAC-SHA-512,
+ * HKDF-SHA-512, ChaCha20-Poly1305, X25519, Ed25519, Argon2id.
+ * BearSSL (ports/bearssl): SHA-256, HMAC-SHA-256, HKDF-SHA-256,
+ * AES-GCM (aes_ct64 and ghash_ctmul64: constant time, 64-bit). */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bearssl.h"
+#include "monocypher-ed25519.h"
+#include "monocypher.h"
+
+/* ---- BearSSL ---- */
+
+void __taaj_audited_sha256(uint8_t out[32], const uint8_t *data, size_t length)
+{
+    br_sha256_context context;
+    br_sha256_init(&context);
+    br_sha256_update(&context, data, length);
+    br_sha256_out(&context, out);
+}
+
+void __taaj_audited_hmac_sha256(uint8_t out[32], const uint8_t *key, size_t key_length, const uint8_t *data, size_t length)
+{
+    br_hmac_key_context keyed;
+    br_hmac_context context;
+    br_hmac_key_init(&keyed, &br_sha256_vtable, key, key_length);
+    br_hmac_init(&context, &keyed, 0);
+    br_hmac_update(&context, data, length);
+    br_hmac_out(&context, out);
+    crypto_wipe(&keyed, sizeof keyed);
+    crypto_wipe(&context, sizeof context);
+}
+
+/* -1 for more than 255 outputs of SHA-256, as RFC 5869 says. */
+int __taaj_audited_hkdf_sha256(uint8_t *out, size_t out_length, const uint8_t *salt, size_t salt_length, const uint8_t *ikm, size_t ikm_length,
+                             const uint8_t *info, size_t info_length)
+{
+    if (out_length > 255 * 32)
+        return -1;
+    br_hkdf_context context;
+    br_hkdf_init(&context, &br_sha256_vtable, salt, salt_length);
+    br_hkdf_inject(&context, ikm, ikm_length);
+    br_hkdf_flip(&context);
+    br_hkdf_produce(&context, info, info_length, out, out_length);
+    crypto_wipe(&context, sizeof context);
+    return 0;
+}
+
+static int gcm_start(br_aes_ct64_ctr_keys *keys, br_gcm_context *gcm, const uint8_t *key, size_t key_length, const uint8_t *nonce,
+                     size_t nonce_length, const uint8_t *aad, size_t aad_length)
+{
+    if ((key_length != 16 && key_length != 24 && key_length != 32) || nonce_length == 0)
+        return -1;
+    br_aes_ct64_ctr_init(keys, key, key_length);
+    br_gcm_init(gcm, &keys->vtable, br_ghash_ctmul64);
+    br_gcm_reset(gcm, nonce, nonce_length);
+    br_gcm_aad_inject(gcm, aad, aad_length);
+    br_gcm_flip(gcm);
+    return 0;
+}
+
+int __taaj_audited_aes_gcm_seal(const uint8_t *key, size_t key_length, const uint8_t *nonce, size_t nonce_length, const uint8_t *aad,
+                              size_t aad_length, uint8_t *data, size_t length, uint8_t tag[16])
+{
+    br_aes_ct64_ctr_keys keys;
+    br_gcm_context gcm;
+    if (gcm_start(&keys, &gcm, key, key_length, nonce, nonce_length, aad, aad_length) != 0)
+        return -1;
+    br_gcm_run(&gcm, 1, data, length);
+    br_gcm_get_tag(&gcm, tag);
+    crypto_wipe(&keys, sizeof keys);
+    crypto_wipe(&gcm, sizeof gcm);
+    return 0;
+}
+
+/* BearSSL decrypts while it hashes, so the tag is known only after:
+ * on a wrong one, the data is encrypted again - counter mode is its own
+ * inverse - and given back as it came. */
+int __taaj_audited_aes_gcm_open(const uint8_t *key, size_t key_length, const uint8_t *nonce, size_t nonce_length, const uint8_t *aad,
+                              size_t aad_length, uint8_t *data, size_t length, const uint8_t tag[16])
+{
+    br_aes_ct64_ctr_keys keys;
+    br_gcm_context gcm;
+    if (gcm_start(&keys, &gcm, key, key_length, nonce, nonce_length, aad, aad_length) != 0)
+        return -1;
+    br_gcm_run(&gcm, 0, data, length);
+    int good = (int)br_gcm_check_tag(&gcm, tag);
+    if (!good) {
+        br_gcm_reset(&gcm, nonce, nonce_length);
+        br_gcm_aad_inject(&gcm, aad, aad_length);
+        br_gcm_flip(&gcm);
+        br_gcm_run(&gcm, 1, data, length);
+    }
+    crypto_wipe(&keys, sizeof keys);
+    crypto_wipe(&gcm, sizeof gcm);
+    return good ? 0 : -1;
+}
+
+/* ---- Monocypher ---- */
+
+int __taaj_audited_blake2b(uint8_t *out, size_t out_length, const uint8_t *key, size_t key_length, const uint8_t *data, size_t length)
+{
+    if (out_length < 1 || out_length > 64 || key_length > 64)
+        return -1;
+    crypto_blake2b_keyed(out, out_length, key, key_length, data, length);
+    return 0;
+}
+
+void __taaj_audited_sha512(uint8_t out[64], const uint8_t *data, size_t length)
+{
+    crypto_sha512(out, data, length);
+}
+
+void __taaj_audited_hmac_sha512(uint8_t out[64], const uint8_t *key, size_t key_length, const uint8_t *data, size_t length)
+{
+    crypto_sha512_hmac(out, key, key_length, data, length);
+}
+
+int __taaj_audited_hkdf_sha512(uint8_t *out, size_t out_length, const uint8_t *salt, size_t salt_length, const uint8_t *ikm, size_t ikm_length,
+                             const uint8_t *info, size_t info_length)
+{
+    if (out_length > 255 * 64)
+        return -1;
+    crypto_sha512_hkdf(out, out_length, ikm, ikm_length, salt, salt_length, info, info_length);
+    return 0;
+}
+
+void __taaj_audited_chacha20poly1305_seal(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad, size_t aad_length, uint8_t *data,
+                                        size_t length, uint8_t tag[16])
+{
+    crypto_aead_ctx context;
+    crypto_aead_init_ietf(&context, key, nonce);
+    crypto_aead_write(&context, data, tag, aad, aad_length, data, length);
+    crypto_wipe(&context, sizeof context);
+}
+
+int __taaj_audited_chacha20poly1305_open(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *aad, size_t aad_length, uint8_t *data,
+                                       size_t length, const uint8_t tag[16])
+{
+    crypto_aead_ctx context;
+    crypto_aead_init_ietf(&context, key, nonce);
+    int mismatch = crypto_aead_read(&context, data, tag, aad, aad_length, data, length);
+    crypto_wipe(&context, sizeof context);
+    return mismatch ? -1 : 0;
+}
+
+void __taaj_audited_x25519_raw(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32])
+{
+    crypto_x25519(out, scalar, point);
+}
+
+void __taaj_audited_x25519_public(uint8_t public_key[32], const uint8_t secret[32])
+{
+    crypto_x25519_public_key(public_key, secret);
+}
+
+void __taaj_audited_ed25519_public(uint8_t public_key[32], const uint8_t seed[32])
+{
+    uint8_t copy[32], secret[64];
+    for (int i = 0; i < 32; i++)
+        copy[i] = seed[i];
+    crypto_ed25519_key_pair(secret, public_key, copy); /* wipes `copy` */
+    crypto_wipe(secret, sizeof secret);
+}
+
+void __taaj_audited_ed25519_sign(uint8_t signature[64], const uint8_t seed[32], const uint8_t *message, size_t length)
+{
+    uint8_t copy[32], secret[64], public_key[32];
+    for (int i = 0; i < 32; i++)
+        copy[i] = seed[i];
+    crypto_ed25519_key_pair(secret, public_key, copy);
+    crypto_ed25519_sign(signature, secret, message, length);
+    crypto_wipe(secret, sizeof secret);
+}
+
+int __taaj_audited_ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32], const uint8_t *message, size_t length)
+{
+    return crypto_ed25519_check(signature, public_key, message, length) == 0 ? 0 : -1;
+}
+
+/* `work` must be `memory_kib` KiB, 8-byte aligned: the caller's, as
+ * Monocypher asks (it allocates nothing). */
+void __taaj_audited_argon2id(uint8_t *out, uint32_t out_length, void *work, uint32_t passes, uint32_t memory_kib, uint32_t lanes,
+                           const uint8_t *password, uint32_t password_length, const uint8_t *salt, uint32_t salt_length,
+                           const uint8_t *secret, uint32_t secret_length, const uint8_t *ad, uint32_t ad_length)
+{
+    crypto_argon2_config config = {CRYPTO_ARGON2_ID, memory_kib, passes, lanes};
+    crypto_argon2_inputs inputs = {password, salt, password_length, salt_length};
+    crypto_argon2_extras extras = {secret, ad, secret_length, ad_length};
+    crypto_argon2(out, out_length, work, config, inputs, extras);
+}

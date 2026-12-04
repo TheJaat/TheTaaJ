@@ -11,15 +11,25 @@ extern crate alloc;
 
 mod allocator;
 pub mod block_service;
+pub mod device;
 pub mod disk;
+pub mod audio;
 pub mod files;
+pub mod hold;
+pub mod fonts;
+pub mod keys;
 pub mod net;
 pub mod nic;
 pub mod nic_service;
 pub mod services;
+pub mod start;
+pub mod swap;
 pub mod sync;
+pub mod pool;
 pub mod thread;
 pub mod window;
+/// What every application with a window does (K121).
+pub mod app;
 
 use core::arch::asm;
 use core::fmt::{self, Write};
@@ -170,9 +180,20 @@ pub fn output_is_screen() -> bool {
 }
 
 /// Writes raw bytes to the kernel's debug log, whatever standard
-/// output is.
+/// output is: in pieces of DEBUG_WRITE_MAX, the most the kernel takes at
+/// once. (A file's 16 KiB read, K63, is more than that; a write of it to
+/// the screen was refused whole from the log, until this cut it.)
+/// Whether this program may write the kernel's log (K111): if it was
+/// given the right, a write of nothing succeeds.
+pub fn may_log() -> bool {
+    abi::decode(syscall(call::DEBUG_WRITE, 0, 0, 0)).is_ok()
+}
+
 pub fn debug_write(bytes: &[u8]) -> Result<u64, Error> {
-    abi::decode(syscall(call::DEBUG_WRITE, bytes.as_ptr() as u64, bytes.len() as u64, 0))
+    for piece in bytes.chunks(abi::DEBUG_WRITE_MAX as usize) {
+        abi::decode(syscall(call::DEBUG_WRITE, piece.as_ptr() as u64, piece.len() as u64, 0))?;
+    }
+    Ok(bytes.len() as u64)
 }
 
 /// Sends `bytes` on `channel` as a stream (abi::stream): every byte, in
@@ -182,24 +203,21 @@ pub fn debug_write(bytes: &[u8]) -> Result<u64, Error> {
 /// end may be a file. It ends early only if the other end is closed -
 /// nobody is reading any more - and says so.
 ///
-/// (Stepping aside is a loop that asks again: the kernel has no "wake
-/// me when there is room" yet. It yields at first, since a reader with
-/// a full queue is ready to run, and then sleeps a tick at a time, so
-/// that a reader that is itself waiting for a disk is not raced.)
+/// (Stepping aside is a wait until there is room: the kernel wakes the
+/// writer when the reader takes a message, K64.)
 pub fn write_to_stream(channel: Handle, bytes: &[u8]) -> Result<(), Error> {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     message[0] = abi::stream::DATA;
     for chunk in bytes.chunks(abi::stream::DATA_MAX) {
         message[1..=chunk.len()].copy_from_slice(chunk);
-        let mut tries = 0u32;
         loop {
             match send(channel, &message[..=chunk.len()], &[]) {
                 Ok(()) => break,
-                Err(Error::QueueFull) if tries < 64 => yield_now(),
-                Err(Error::QueueFull) => sleep(1),
+                Err(Error::QueueFull) => {
+                    wait_writable(channel, None)?;
+                }
                 Err(error) => return Err(error),
             }
-            tries += 1;
         }
     }
     Ok(())
@@ -364,9 +382,12 @@ pub fn write_to_display(channel: Handle, bytes: &[u8]) {
         loop {
             match send(channel, &message[..=chunk.len()], &[]) {
                 Err(Error::QueueFull) if ticks() - started < PATIENCE && !STALLED.load(Ordering::Relaxed) => {
-                    // A full queue means the display has work, so it is
-                    // ready to run: giving up the CPU lets it.
-                    yield_now();
+                    // Woken when the display takes a message (K64); a
+                    // wait that ends with no room is the patience gone.
+                    if !wait_writable(channel, Some(started + PATIENCE)).unwrap_or(false) {
+                        STALLED.store(true, Ordering::Relaxed);
+                        break; // dropped
+                    }
                 }
                 Err(Error::QueueFull) => {
                     STALLED.store(true, Ordering::Relaxed);
@@ -405,6 +426,13 @@ pub fn sleep_unless_signalled(ticks: u64) -> bool {
     abi::decode(syscall(call::SLEEP, ticks, 0, 0)).is_ok()
 }
 
+/// Sleeps until the monotonic clock (`monotonic_ns`) reads at least
+/// `nanoseconds`, to the nanosecond the timer gives (journal entry 128).
+/// False if a signal cut it short (its handler has run by now).
+pub fn sleep_until_ns(nanoseconds: u64) -> bool {
+    abi::decode(syscall(call::SLEEP_UNTIL, nanoseconds, 0, 0)).is_ok()
+}
+
 /// A call that waits, made again for as long as a signal cuts it short.
 ///
 /// A signal a program catches ends whatever wait one of its threads is
@@ -441,6 +469,30 @@ pub fn monotonic_ns() -> u64 {
 /// machine's real-time clock at boot, plus the time since.
 pub fn realtime_ns() -> u64 {
     abi::decode(syscall(call::CLOCK, abi::clock::REALTIME, 0, 0)).unwrap_or(0)
+}
+
+/// Sets the time of day to `nanoseconds` since 1970 (K156): needs the
+/// system with WRITE - init's, or what init handed on (the network
+/// service's, for network time). AccessDenied with a copy to look.
+pub fn clock_set(system: Handle, nanoseconds: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::CLOCK_SET, system, nanoseconds, 0)).map(|_| ())
+}
+
+/// SCHED_SET: a thread's or a process's priority (as a level, see
+/// abi::sched), CPUs, or a process's ceiling (journal entry 124).
+pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<(), Error> {
+    abi::decode(syscall5(call::SCHED_SET, target, id, what, value, 0)).map(|_| ())
+}
+
+/// SCHED_GET: what SCHED_SET sets, and the calling thread's number.
+pub fn sched_get(target: u64, id: u64, what: u64) -> Result<u64, Error> {
+    abi::decode(syscall(call::SCHED_GET, target, id, what))
+}
+
+/// The CPU time this process has used, all its threads together, in
+/// nanoseconds: the time they were on a CPU (clock::PROCESS_CPU).
+pub fn process_cpu_ns() -> u64 {
+    abi::decode(syscall(call::CLOCK, abi::clock::PROCESS_CPU, 0, 0)).unwrap_or(0)
 }
 
 /// A new channel: the handles of its two ends.
@@ -655,6 +707,82 @@ pub fn object_wait_until(handles: &[Handle], deadline: u64) -> Result<Option<usi
     }
 }
 
+/// Waits until any entry is ready, for what it says (K64): each is a
+/// handle and one of `abi::wait`'s - READY, as `object_wait`, or WRITABLE,
+/// a channel a send would not find full. Until the tick count reaches
+/// `deadline`, if there is one: None if nothing was ready by then.
+pub fn object_wait_for(entries: &[[Handle; 2]], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    let deadline = deadline.unwrap_or(abi::wait::FOREVER);
+    match restarting(|| syscall(call::OBJECT_WAIT_FOR, entries.as_ptr() as u64, entries.len() as u64, deadline)) {
+        Ok(index) => Ok(Some(index as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Waits until a send on `channel` would not find its queue full (room,
+/// or a closed peer), until `deadline` if there is one: false if it
+/// did not come by then (K64).
+pub fn wait_writable(channel: Handle, deadline: Option<u64>) -> Result<bool, Error> {
+    object_wait_for(&[[channel, abi::wait::WRITABLE]], deadline).map(|ready| ready.is_some())
+}
+
+/// A port (K?-port): one wait for any number of channels, which costs
+/// as many as are ready, not as many as are bound.
+pub fn port_create() -> Result<Handle, Error> {
+    abi::decode(syscall(call::PORT_CREATE, 0, 0, 0))
+}
+
+/// The port hands out `key` when `channel` is ready for `what`
+/// (`abi::wait::READY` or `WRITABLE`). Once handed out, a key sleeps
+/// until bound again: call this again to hear of it again.
+pub fn port_bind(port: Handle, channel: Handle, key: u64, what: u64) -> Result<(), Error> {
+    abi::decode(syscall5(call::PORT_BIND, port, channel, key, what, 0)).map(|_| ())
+}
+
+/// The port forgets `key`.
+pub fn port_unbind(port: Handle, key: u64) -> Result<(), Error> {
+    abi::decode(syscall5(call::PORT_BIND, port, 0, key, abi::port::UNBIND, 0)).map(|_| ())
+}
+
+/// Waits until a bound key is ready; writes the ready keys into `keys`
+/// and returns how many, each now asleep until bound again. None if
+/// `deadline` passed first.
+pub fn port_wait(port: Handle, keys: &mut [u64], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    let deadline = deadline.unwrap_or(abi::wait::FOREVER);
+    match restarting(|| syscall5(call::PORT_WAIT, port, keys.as_mut_ptr() as u64, keys.len() as u64, deadline, 0)) {
+        Ok(count) => Ok(Some(count as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Sends a request on `channel` and waits for the next message at the
+/// same end, its reply, in one call (K61): as `send`, then `receive`.
+/// Until `deadline`, if there is one (TimedOut, the request sent).
+pub fn call(
+    channel: Handle,
+    request: &[u8],
+    handles: &[Handle],
+    reply: &mut [u8],
+    reply_handles: &mut [Handle],
+    deadline: Option<u64>,
+) -> Result<(usize, usize), Error> {
+    let words: [u64; abi::CALL_REQUEST_WORDS] = [
+        request.as_ptr() as u64,
+        request.len() as u64,
+        handles.as_ptr() as u64,
+        handles.len() as u64,
+        reply.as_mut_ptr() as u64,
+        reply.len() as u64,
+        reply_handles.as_mut_ptr() as u64,
+        reply_handles.len() as u64,
+        deadline.unwrap_or(abi::wait::FOREVER),
+    ];
+    let packed = abi::decode(syscall(call::CHANNEL_CALL, channel, words.as_ptr() as u64, 0))?;
+    Ok(((packed & 0xffff_ffff) as usize, (packed >> 32) as usize))
+}
+
 /// As `object_wait_until` (or `object_wait`, with no deadline), but a
 /// signal that runs a handler ends the wait: `Err(Interrupted)`, after
 /// the handler ran. For the calls POSIX says fail with EINTR whatever
@@ -665,6 +793,31 @@ pub fn object_wait_or_signal(handles: &[Handle], deadline: Option<u64>) -> Resul
         None => syscall(call::OBJECT_WAIT, handles.as_ptr() as u64, handles.len() as u64, 0),
     };
     match abi::decode(made) {
+        Ok(index) => Ok(Some(index as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// As `object_wait_for` (K64: each entry a handle and what to wait for),
+/// but a signal's handler ends the wait (Interrupted) instead of being
+/// waited through: for poll and select (libc, K49).
+pub fn object_wait_for_or_signal(entries: &[[Handle; 2]], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    let deadline = deadline.unwrap_or(abi::wait::FOREVER);
+    match abi::decode(syscall(call::OBJECT_WAIT_FOR, entries.as_ptr() as u64, entries.len() as u64, deadline)) {
+        Ok(index) => Ok(Some(index as usize)),
+        Err(Error::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// `object_wait_for_or_signal`, the deadline in nanoseconds of the
+/// monotonic clock (`monotonic_ns`) rather than a tick: exact to the
+/// one-shot timer (K191). None waits for ever.
+pub fn object_wait_for_or_signal_ns(entries: &[[Handle; 2]], deadline: Option<u64>) -> Result<Option<usize>, Error> {
+    // 0 is "no deadline" to the kernel; a deadline of 0 has passed.
+    let deadline = deadline.map_or(0, |at| at.max(1));
+    match abi::decode(syscall(call::OBJECT_WAIT_FOR_NS, entries.as_ptr() as u64, entries.len() as u64, deadline)) {
         Ok(index) => Ok(Some(index as usize)),
         Err(Error::TimedOut) => Ok(None),
         Err(error) => Err(error),
@@ -704,6 +857,12 @@ pub fn wait_any(processes: &[Handle]) -> Result<(usize, i64), Error> {
 /// Asks the kernel to end `process` (the handle needs the KILL right).
 /// It ends soon, not at once: wait for it, as for any other. Its exit
 /// code will be abi::STOPPED.
+/// The debugger's call (K142, abi::debug): `op` on `process`, a handle
+/// with DEBUG - which only whoever started it holds.
+pub fn process_debug(process: Handle, op: u64, a: u64, b: u64, c: u64) -> Result<u64, Error> {
+    abi::decode(syscall5(call::PROCESS_DEBUG, process, op, a, b, c))
+}
+
 pub fn kill(process: Handle) -> Result<(), Error> {
     abi::decode(syscall(call::PROCESS_KILL, process, 0, 0)).map(|_| ())
 }
@@ -735,6 +894,38 @@ pub fn signal_stack(base: u64, size: u64) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNAL_STACK, base, size, 0)).map(|_| ())
 }
 
+/// SIGNALS_REFUSE: whether this thread refuses its process's signals
+/// (a library's helper thread; abi says why).
+pub fn signals_refuse(refuse: bool) -> Result<(), Error> {
+    abi::decode(syscall(call::SIGNALS_REFUSE, refuse as u64, 0, 0)).map(|_| ())
+}
+
+/// THREAD_INTERRUPT (J59): thread `thread` of this process (its kernel
+/// number) stops its wait - now, or its next if it waits for nothing -
+/// which ends with Interrupted.
+pub fn thread_interrupt(thread: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::THREAD_INTERRUPT, thread, 0, 0)).map(|_| ())
+}
+
+/// A scheduling context (K97): `priority` (-20 to 19, no more important
+/// than this process's ceiling), and `capacity_ns` of running in each
+/// `period_ns`. A handle, which may be sent to another program.
+pub fn sched_context_create(priority: i64, capacity_ns: u64, period_ns: u64) -> Result<Handle, Error> {
+    abi::decode(syscall(call::SCHED_CONTEXT_CREATE, abi::sched::level(priority), capacity_ns, period_ns))
+}
+
+/// The calling thread runs on `context` from now on (K97): at its
+/// priority, and within its budget.
+pub fn sched_context_bind(context: Handle) -> Result<(), Error> {
+    abi::decode(syscall(call::SCHED_CONTEXT_BIND, context, 0, 0)).map(|_| ())
+}
+
+/// The calling thread leaves its scheduling context, and gets back its
+/// own priority.
+pub fn sched_context_leave() -> Result<(), Error> {
+    abi::decode(syscall(call::SCHED_CONTEXT_BIND, 0, 1, 0)).map(|_| ())
+}
+
 /// `signal` to this process when `process` ends.
 pub fn process_notify(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::PROCESS_NOTIFY, process, signal, 0)).map(|_| ())
@@ -746,10 +937,34 @@ pub fn alarm(nanoseconds: u64) -> Result<u64, Error> {
     abi::decode(syscall(call::ALARM, nanoseconds, 0, 0))
 }
 
+/// `alarm`, and then again every `interval` nanoseconds if that is not 0
+/// (journal entry 128); the nanoseconds the one before had left.
+pub fn alarm_every(nanoseconds: u64, interval: u64) -> Result<u64, Error> {
+    abi::decode(syscall(call::ALARM, nanoseconds, interval, 0))
+}
+
+/// The nanoseconds this process's alarm has left, or 0: nothing changes.
+pub fn alarm_left() -> u64 {
+    abi::decode(syscall(call::ALARM, 0, 0, 1)).unwrap_or(0)
+}
+
 /// Sends `signal` to `process` (a handle with the KILL right, or
 /// abi::signal::SELF).
 pub fn signal_send(process: Handle, signal: u64) -> Result<(), Error> {
     abi::decode(syscall(call::SIGNAL_SEND, process, signal, 0)).map(|_| ())
+}
+
+/// A handle that is ready, for `object_wait`, while memory is running
+/// low (K86): a program keeping a cache gives some back. It stays ready
+/// until there is room again.
+pub fn memory_pressure() -> Result<Handle, Error> {
+    abi::decode(syscall(call::MEMORY_PRESSURE, 0, 0, 0))
+}
+
+/// Makes a memory object read-only for good (J58): nobody maps it
+/// writable again. AccessDenied while a writable mapping of it exists.
+pub fn memory_seal(memory: Handle) -> Result<(), Error> {
+    abi::decode(syscall(call::MEMORY_SEAL, memory, 0, 0)).map(|_| ())
 }
 
 /// A new memory object of at least `size` bytes, zeroed.
@@ -757,9 +972,51 @@ pub fn memory_create(size: u64) -> Result<Handle, Error> {
     abi::decode(syscall(call::MEMORY_CREATE, size, 0, 0))
 }
 
+/// The size of a page on this machine, in bytes (K161): what memory
+/// objects, reservations and protections are counted in. Asked of the
+/// kernel once, then remembered.
+pub fn page_size() -> u64 {
+    static KNOWN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let known = KNOWN.load(core::sync::atomic::Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let size = abi::decode(syscall(call::PAGE_SIZE, 0, 0, 0)).unwrap_or(abi::PAGE_SIZE_MIN);
+    KNOWN.store(size, core::sync::atomic::Ordering::Relaxed);
+    size
+}
+
+/// A paged memory object of `size` bytes (K88): each page is asked of
+/// this program - the pager - with an `abi::pager::FILL` message on the
+/// channel whose other end is `channel`, the first time it is touched,
+/// and answered with `memory_supply`. `key` comes back in every message.
+/// `swap`: its pages are written by whoever maps it, and each is sent
+/// to the pager (`abi::pager::STORE`) before memory short takes it (E5).
+pub fn memory_paged(size: u64, channel: Handle, key: u64, swap: bool) -> Result<Handle, Error> {
+    let flags = if swap { abi::pager::SWAP } else { 0 };
+    abi::decode(syscall5(call::MEMORY_PAGED, size, channel, key, flags, 0))
+}
+
+/// The pager's answer (K88): the page at `offset` of a paged object
+/// becomes a copy of `page`, a page's bytes.
+pub fn memory_supply(memory: Handle, offset: u64, page: &[u8]) -> Result<(), Error> {
+    if page.len() as u64 != page_size() {
+        return Err(Error::InvalidArgument);
+    }
+    abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64)).map(|_| ())
+}
+
 /// Maps a memory object; returns where.
 pub fn memory_map(memory: Handle, writable: bool) -> Result<*mut u8, Error> {
     abi::decode(syscall(call::MEMORY_MAP, memory, u64::from(writable), 0)).map(|a| a as *mut u8)
+}
+
+/// Maps a memory object copy-on-write (K201): its pages read until
+/// written, and a page written becomes this program's own copy - the
+/// object, and everyone else's mapping of it, never change. Sealed
+/// objects too; plain memory only. Returns where.
+pub fn memory_map_private(memory: Handle) -> Result<*mut u8, Error> {
+    abi::decode(syscall(call::MEMORY_MAP, memory, abi::memory_map::PRIVATE, 0)).map(|a| a as *mut u8)
 }
 
 /// Asks the firmware, through a power handle (only `power` is given
@@ -792,9 +1049,37 @@ pub fn futex_wait(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), 
     restarting(|| syscall(call::FUTEX_WAIT, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
 }
 
+/// futex_wait with the deadline in nanoseconds of the monotonic clock
+/// (`monotonic_ns`; 0: none), exact to the one-shot timer (K191).
+pub fn futex_wait_ns(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
+    restarting(|| syscall(call::FUTEX_WAIT_NS, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
+}
+
+/// `futex_wait_ns` made once (J59): Err(Interrupted) is returned, not
+/// waited through - for a wait that is a cancellation point, which
+/// looks whether its thread was cancelled (THREAD_INTERRUPT) and, if
+/// not, waits again itself.
+pub fn futex_wait_ns_once(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::FUTEX_WAIT_NS, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
+}
+
 /// Wakes up to `count` threads waiting on `word`; how many it woke.
 pub fn futex_wake(word: &AtomicU32, count: u32) -> u64 {
     abi::decode(syscall(call::FUTEX_WAKE, word as *const AtomicU32 as u64, u64::from(count), 0)).unwrap_or(0)
+}
+
+/// If `word` still holds `expected`: wakes up to `wake` threads waiting
+/// on it and moves up to `more` of the rest to wait on `to` (K70); how
+/// many it woke and moved. Err(Changed) if `word` changed.
+pub fn futex_requeue(word: &AtomicU32, wake: u32, more: u32, to: &AtomicU32, expected: u32) -> Result<u64, Error> {
+    abi::decode(syscall5(
+        call::FUTEX_REQUEUE,
+        word as *const AtomicU32 as u64,
+        u64::from(wake),
+        u64::from(more),
+        to as *const AtomicU32 as u64,
+        u64::from(expected),
+    ))
 }
 
 pub fn power(handle: Handle, action: u8) -> Result<(), Error> {
@@ -865,15 +1150,32 @@ pub fn descriptors() -> Option<Handle> {
     flagged_handle(abi::startup::DESCRIPTORS)
 }
 
-/// Standard output's channel, if the parent gave one.
+/// Standard output's channel, if the parent gave one (and it was not
+/// taken, `take_standard_streams`).
 pub fn stdout() -> Option<Handle> {
-    flagged_handle(abi::startup::STDOUT)
+    flagged_handle(abi::startup::STDOUT).filter(|_| !STREAMS_TAKEN.load(Ordering::Relaxed))
 }
 
-/// Standard input's channel, if the parent gave one. (To read it, use
-/// `input`; this is the handle, to hand on.)
+/// Standard input's channel, if the parent gave one (and it was not
+/// taken). (To read it, use `input`; this is the handle, to hand on.)
 pub fn stdin() -> Option<Handle> {
-    flagged_handle(abi::startup::STDIN)
+    flagged_handle(abi::startup::STDIN).filter(|_| !STREAMS_TAKEN.load(Ordering::Relaxed))
+}
+
+static STREAMS_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Standard input's and output's channels, taken by a program that uses
+/// them as something else: an extra terminal and its shell
+/// (K?-more-terminals), joined by them - the terminal's input is the text
+/// it shows, its output the keys it sends, and the shell's the other way
+/// round. From here on this program has none: `write` and `println!` go
+/// to the kernel's log, as for a service, and not into the other
+/// program's channel as a stream (the first try's `term` sent its
+/// greeting to the shell as keys, bug 1).
+pub fn take_standard_streams() -> (Option<Handle>, Option<Handle>) {
+    let streams = (stdin(), stdout());
+    STREAMS_TAKEN.store(true, Ordering::Relaxed);
+    streams
 }
 
 /// Standard error's channel, if the parent gave one.
@@ -940,7 +1242,8 @@ pub fn services() -> Option<services::Services> {
 /// given mean what they meant to whoever typed them. The directory
 /// arrives as one message, like the arguments: call this once.
 pub fn file_service() -> Option<files::Files> {
-    let channel = services()?.lookup("files").ok()?;
+    let services = services()?;
+    let channel = services.lookup("files").ok()?;
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let length = match flagged_handle(abi::startup::DIRECTORY).map(|from| receive(from, &mut message, &mut [])) {
         Some(Ok((length, _))) => length,
@@ -949,11 +1252,58 @@ pub fn file_service() -> Option<files::Files> {
     // Not text? Then the root: a wrong directory would send every name
     // somewhere the user did not mean.
     let directory = core::str::from_utf8(&message[..length]).unwrap_or("");
-    Some(files::Files::in_directory(channel, directory))
+    let files = files::Files::in_directory(channel, directory);
+    // /tmp (J64), if this program was given it: another file service,
+    // its files in memory, mounted at /tmp in this program's namespace
+    // (J62). Without it, /tmp is whatever the disk has there.
+    // And /dev (J65) and /proc (J66), the same way: the devices' service
+    // at /dev, the kernel's numbers at /proc.
+    let mount = |files: files::Files, at: &str, name: &str| match services.lookup(name).ok().and_then(|service| files::File::from_handle(service).ok()) {
+        Some(service) => files.mounted(at, service).unwrap_or(files),
+        None => files,
+    };
+    let files = mount(files, "/tmp", "tmp");
+    // /mnt (J67): the FAT volume on the disk, by the mnt service.
+    let files = mount(files, "/mnt", "mnt");
+    let files = mount(files, "/dev", "dev");
+    Some(mount(files, "/proc", "proc"))
 }
 
 /// Startup handle `n` (counting from 0), if the parent gave that many.
 /// They are numbered 1..=count by the ABI.
+/// The rights `handle` carries, found out (K147): a copy with one right
+/// can be made only if the handle has it, and DUPLICATE. Each test copy
+/// is closed at once. 0 for a handle that cannot be copied at all.
+pub fn rights_of(handle: Handle) -> u32 {
+    let mut held = 0;
+    for bit in 0..8 {
+        let right = 1u32 << bit;
+        if right & abi::rights::ALL != 0 {
+            if let Ok(copy) = duplicate(handle, right) {
+                let _ = close(copy);
+                held |= right;
+            }
+        }
+    }
+    held
+}
+
+/// The record of requests this service died serving (K148,
+/// servicefile::crashes): the one page of memory among its startup
+/// handles (`grant crashes read write` in its file), mapped for good.
+/// With it, whether the last process died serving a request: its hash,
+/// and how many times it has died so now.
+pub fn crash_record() -> Option<(servicefile::crashes::Crashes<'static>, Option<(u64, u64)>)> {
+    let record = (0..abi::SPAWN_HANDLES_MAX).filter_map(startup_handle).find(|&handle| memory_size(handle) == Ok(page_size()))?;
+    let base = memory_map(record, true).ok()?;
+    const _: () = assert!(servicefile::crashes::WORDS * 8 <= abi::PAGE_SIZE_MIN as usize);
+    // SAFETY: a page, mapped writable for as long as the process runs
+    // (never unmapped), page-aligned, and the only reference to it made
+    // in this process: room for the record's words.
+    let words = unsafe { &mut *base.cast::<[u64; servicefile::crashes::WORDS]>() };
+    Some(servicefile::crashes::Crashes::open(words))
+}
+
 pub fn startup_handle(n: u64) -> Option<Handle> {
     (n < STARTUP_HANDLES.load(Ordering::Relaxed)).then_some(n + 1)
 }
@@ -968,6 +1318,13 @@ pub fn bootstrap() -> Handle {
 pub fn set_startup(count: u64, argument: u64) {
     STARTUP_HANDLES.store(count, Ordering::Relaxed);
     STARTUP_ARGUMENT.store(argument, Ordering::Relaxed);
+    // The version of the system calls this program was built against
+    // (K153), stated first. A kernel too old for it refuses: then nothing
+    // the program does would mean what it meant.
+    if abi::decode(syscall(call::ABI_VERSION, abi::SYSCALLS_VERSION, 0, 0)).is_err() {
+        let _ = debug_write(b"this program was built for newer system calls than this kernel has\n");
+        exit(-60);
+    }
 }
 
 pub struct Console;

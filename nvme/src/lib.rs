@@ -38,9 +38,19 @@
 //! (`tests.rs`). The program that drives a real one is
 //! `user/src/bin/nvme.rs`.
 //!
-//! One I/O queue pair, one command at a time: fs sends one request at a
-//! time anyway. Many queues - one per CPU, many commands in each - are
-//! what NVMe is for; later.
+//! Several commands in flight (K10), in up to QUEUES_MAX I/O queue
+//! pairs (K79): one per CPU the driver has an interrupt for, each
+//! completion queue raising an MSI-X vector of its own, which the kernel
+//! sends to a CPU of its own. Slot n's commands go to queue n % queues;
+//! commands started start to finish (`transfer`, `flush`) to the first.
+//!
+//! Namespaces of 4 KiB blocks (K8) are served as 512-byte sectors, like
+//! every other disk: a request that does not cover whole blocks reads
+//! the blocks at its ends first, and keeps the bytes it was not asked
+//! to write (`transfer`). Before the machine is switched off the driver
+//! tells the controller (`shut_down`, K8): it then writes out what it
+//! keeps in its own memory - the mapping tables of its flash - and an
+//! SSD that was told needs no long check at the next power-on.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -81,6 +91,12 @@ pub mod reg {
     pub const CC_ENTRY_SIZES: u32 = 6 << 16 | 4 << 20;
     pub const CSTS_READY: u32 = 1 << 0;
     pub const CSTS_FATAL: u32 = 1 << 1;
+    /// CC.SHN (bits 15:14), 01: "a normal shutdown is coming" (K8).
+    pub const CC_SHUTDOWN_NORMAL: u32 = 1 << 14;
+    pub const CC_SHUTDOWN: u32 = 3 << 14;
+    /// CSTS.SHST (bits 3:2): 10 when the shutdown is done.
+    pub const CSTS_SHUTDOWN: u32 = 3 << 2;
+    pub const CSTS_SHUTDOWN_DONE: u32 = 2 << 2;
 
     /// The most entries a queue may have (MQES is that, minus one).
     pub const fn queue_entries_max(cap: u64) -> u32 {
@@ -118,6 +134,11 @@ pub mod admin {
     pub const CREATE_SQ: u8 = 0x01;
     pub const CREATE_CQ: u8 = 0x05;
     pub const IDENTIFY: u8 = 0x06;
+    /// SET FEATURES, and its feature "number of queues" (K79): how many
+    /// I/O queues the driver will make. A controller may refuse to make
+    /// more than it was told it would be asked for.
+    pub const SET_FEATURES: u8 = 0x09;
+    pub const FEATURE_QUEUES: u32 = 0x07;
     /// IDENTIFY's CNS (what to identify): a namespace, the controller,
     /// the list of active namespaces.
     pub const CNS_NAMESPACE: u32 = 0;
@@ -148,17 +169,44 @@ pub mod layout {
     /// The data: what a read brings, what a write sends. Also where
     /// IDENTIFY answers land (4 KiB each).
     pub const DATA: usize = 0x5000;
+    /// More than `data_max`, for a namespace of blocks bigger than a
+    /// sector (K8): room for a block's worth more at each end of a
+    /// request, and a page for the block whose bytes a write keeps.
+    pub const BIG_BLOCKS: usize = 3 * PAGE;
 
     /// How much DMA memory moving `data_max` bytes at once needs.
     pub const fn needed(data_max: usize) -> usize {
-        DATA + data_max
+        DATA + data_max + BIG_BLOCKS
+    }
+
+    /// Pages a slot's data has when there are several (K10): 128 KiB,
+    /// and a block's room at each end for 4 KiB blocks (K8).
+    pub const SLOT_PAGES: usize = 32 + 2;
+
+    /// The I/O queue pairs after the first (K79): at the end of the DMA
+    /// memory, an SQ page and a CQ page each - a queue the controller is
+    /// given by one address must start a page.
+    pub const MORE_QUEUES: usize = 2 * (super::QUEUES_MAX - 1) * PAGE;
+
+    /// How much DMA memory `slots` commands in flight at once need, each
+    /// moving 128 KiB: the queues and list, a slot each, the page a
+    /// write of part of a block keeps the rest of the block in, and the
+    /// more queues. One slot is `needed(128 KiB)`.
+    pub const fn needed_for(slots: usize) -> usize {
+        DATA + slots * SLOT_PAGES * PAGE + PAGE + MORE_QUEUES
     }
 }
 
+/// The most commands in flight at once (K10): as many as the DMA memory
+/// has slots for, up to this - taaj's `block_service::DEPTH_MAX`.
+pub const SLOTS_MAX: usize = 8;
+
 /// Entries per queue: a page of commands holds 64; the driver uses 16.
 pub const QUEUE_ENTRIES: u32 = 16;
-/// The I/O queue pair's number.
+/// The first I/O queue pair's number.
 pub const IO_QUEUE: u16 = 1;
+/// The most I/O queue pairs (K79): one per CPU, up to this.
+pub const QUEUES_MAX: usize = 4;
 pub const SECTOR: usize = 512;
 
 /// A command: sixteen little-endian words.
@@ -312,6 +360,8 @@ pub trait Bus {
 
 /// How long a command may take, in ticks.
 pub const COMMAND_WAIT: u64 = 500;
+/// How long a shutdown may take, in ticks: 10 s (K8).
+pub const SHUTDOWN_WAIT: u64 = 1000;
 
 /// Memory both the driver and the controller use: where it is mapped
 /// here, and where it is for the controller.
@@ -324,9 +374,11 @@ pub struct Dma {
 impl Dma {
     /// # Safety
     /// `base` must be a mapping of `size` bytes, writable, that nothing
-    /// else uses for as long as the `Dma` lives; `physical` is where
+    /// else uses for as long as the `Dma` lives, aligned to 8 bytes (it is
+    /// read and written in words: a page, as DMA memory always is); `physical` is where
     /// those bytes are for the device (one unbroken range), page-aligned.
     pub unsafe fn new(base: *mut u8, physical: u64, size: usize) -> Dma {
+        assert!((base as usize).is_multiple_of(8), "DMA memory must be aligned to 8 bytes");
         Dma { base, physical, size }
     }
 
@@ -335,20 +387,22 @@ impl Dma {
     }
 
     /// Volatile, every access: the controller reads and writes this
-    /// memory behind the compiler's back.
+    /// memory behind the compiler's back. Little-endian, as NVMe's
+    /// commands, completions and lists all are: on a big-endian CPU each
+    /// word is swapped (K163).
     fn write_words(&mut self, offset: usize, words: &[u32]) {
         assert!(offset + 4 * words.len() <= self.size);
         for (n, &word) in words.iter().enumerate() {
             // SAFETY: inside the mapping (checked above), which is ours;
             // every offset used is a multiple of four.
-            unsafe { self.base.add(offset + 4 * n).cast::<u32>().write_volatile(word) };
+            unsafe { self.base.add(offset + 4 * n).cast::<u32>().write_volatile(word.to_le()) };
         }
     }
 
     fn read_words<const N: usize>(&self, offset: usize) -> [u32; N] {
         assert!(offset + 4 * N <= self.size);
         // SAFETY: as in `write_words`.
-        core::array::from_fn(|n| unsafe { self.base.add(offset + 4 * n).cast::<u32>().read_volatile() })
+        core::array::from_fn(|n| u32::from_le(unsafe { self.base.add(offset + 4 * n).cast::<u32>().read_volatile() }))
     }
 
     fn zero(&mut self, offset: usize, length: usize) {
@@ -401,6 +455,18 @@ impl Pair {
     }
 }
 
+/// I/O queue pair `q`: the first where it always was, the others at the
+/// end of the DMA memory (`layout::MORE_QUEUES`).
+fn io_pair(q: usize, more_at: usize, entries: u32) -> Pair {
+    match q {
+        0 => Pair::new(usize::from(IO_QUEUE), layout::IO_SQ, layout::IO_CQ, entries),
+        _ => {
+            let at = more_at + 2 * (q - 1) * layout::PAGE;
+            Pair::new(usize::from(IO_QUEUE) + q, at, at + layout::PAGE, entries)
+        }
+    }
+}
+
 /// One namespace of an NVMe controller, set up and ready.
 pub struct Disk<B: Bus> {
     bus: B,
@@ -408,16 +474,45 @@ pub struct Disk<B: Bus> {
     cap: u64,
     stride: usize,
     admin: Pair,
-    io: Pair,
+    /// The I/O queue pairs (K79): `queues` of them in use.
+    io: [Pair; QUEUES_MAX],
+    queues: usize,
+    /// How many the driver asked for, which the memory has room for.
+    asked: usize,
+    /// Where the pairs after the first are, in the DMA memory.
+    more_at: usize,
+    /// Where `poll` looks first: round the queues, so none waits behind
+    /// another that is always busy.
+    next_poll: usize,
     next_id: u16,
-    interrupts: bool,
+    /// MSI-X vectors the driver has a line for: 0 polled, else queue q
+    /// raises vector q % vectors.
+    vectors: usize,
     pub controller: Controller,
     pub namespace: Namespace,
-    /// The most sectors one command moves: what the DMA memory holds,
+    /// The most blocks one command moves: what the DMA memory holds,
     /// and the controller's own limit.
-    sectors_per_command: u32,
+    blocks_per_command: u32,
+    /// The data's bytes; for big blocks, the page after them is the
+    /// one block a write keeps bytes of (`scratch`).
     data_max: usize,
+    /// Sectors (512 bytes) per block: 1, or 8 for 4 KiB blocks.
+    per_block: u32,
+    /// Told it is going off (`shut_down`): it must be started again
+    /// before the next command.
+    shut: bool,
     pub version: (u32, u32),
+    /// K10: how many slots - commands in flight at once - and how far
+    /// apart their data is; where the scratch page (`transfer`) is.
+    depth: usize,
+    slot_stride: usize,
+    scratch: usize,
+    /// Each slot's command in flight: its identifier, and the tick it
+    /// was sent at (`poll` fails it after COMMAND_WAIT).
+    flight: [Option<(u16, u64)>; SLOTS_MAX],
+    /// Slots' commands finished while `run` waited for one of its own:
+    /// kept for `poll` to give.
+    stash: [Option<(usize, Result<(), Failure>)>; SLOTS_MAX],
 }
 
 impl<B: Bus> Disk<B> {
@@ -431,10 +526,21 @@ impl<B: Bus> Disk<B> {
     ///   3. IDENTIFY the controller, find the first active namespace,
     ///      IDENTIFY that;
     ///   4. create one I/O completion queue, then one submission queue.
-    pub fn start(bus: B, mut dma: Dma, interrupts: bool) -> Result<Disk<B>, &'static str> {
-        if dma.size < layout::needed(layout::PAGE) || !dma.physical.is_multiple_of(layout::PAGE as u64) {
+    pub fn start(bus: B, dma: Dma, interrupts: bool) -> Result<Disk<B>, &'static str> {
+        Disk::start_queues(bus, dma, usize::from(interrupts), 1)
+    }
+
+    /// `start`, with up to `queues` I/O queue pairs (K79), as many as
+    /// the controller allows, and `vectors` MSI-X vectors (0: polled):
+    /// queue q's answers raise vector q % vectors.
+    pub fn start_queues(bus: B, mut dma: Dma, vectors: usize, queues: usize) -> Result<Disk<B>, &'static str> {
+        let asked = queues.clamp(1, QUEUES_MAX);
+        let more = 2 * (asked - 1) * layout::PAGE;
+        if dma.size < layout::needed(layout::PAGE) + more || !dma.physical.is_multiple_of(layout::PAGE as u64) {
             return Err("too little DMA memory, or not page-aligned");
         }
+        // The more queues at the end, whole pages.
+        let more_at = dma.size / layout::PAGE * layout::PAGE - more;
         let mut bus = bus;
         let cap = bus.read64(reg::CAP);
         if !reg::has_nvm_commands(cap) {
@@ -449,7 +555,14 @@ impl<B: Bus> Disk<B> {
         }
         let vs = bus.read(reg::VS);
         // The data's pages after the first, listed once: they never move.
-        let data_pages = (dma.size - layout::DATA) / layout::PAGE;
+        // Every slot's are in the one list, so commands in flight at once
+        // share it, read-only.
+        let data_pages = (more_at - layout::DATA) / layout::PAGE;
+        // K10: slots of SLOT_PAGES, and the scratch page after them - as
+        // many as fit, at most SLOTS_MAX. Too little for two: one slot,
+        // all the data, as before K10.
+        let depth = if data_pages > 2 * layout::SLOT_PAGES { ((data_pages - 1) / layout::SLOT_PAGES).min(SLOTS_MAX) } else { 1 };
+        let slot_pages = if depth > 1 { layout::SLOT_PAGES } else { data_pages - 1 };
         let list: [u64; 512] = core::array::from_fn(|n| dma.physical(layout::DATA + (n + 1) * layout::PAGE));
         let list_words: [u32; 1024] = core::array::from_fn(|n| (list[n / 2] >> (32 * (n % 2))) as u32);
         dma.write_words(layout::PRP_LIST, &list_words[..2 * data_pages.min(512)]);
@@ -461,14 +574,25 @@ impl<B: Bus> Disk<B> {
             cap,
             stride: reg::doorbell_stride(cap),
             admin: Pair::new(0, layout::ADMIN_SQ, layout::ADMIN_CQ, entries),
-            io: Pair::new(usize::from(IO_QUEUE), layout::IO_SQ, layout::IO_CQ, entries),
+            io: core::array::from_fn(|q| io_pair(q, more_at, entries)),
+            queues: 1,
+            asked,
+            more_at,
+            next_poll: 0,
             next_id: 0,
-            interrupts,
+            vectors,
             controller: unknown_controller,
             namespace: Namespace { id: 0, blocks: 0, block_size: 0 },
-            sectors_per_command: 1,
-            data_max: data_pages * layout::PAGE,
+            blocks_per_command: 1,
+            data_max: slot_pages * layout::PAGE,
+            per_block: 1,
+            shut: false,
             version: (vs >> 16, (vs >> 8) & 0xFF),
+            depth,
+            slot_stride: slot_pages * layout::PAGE,
+            scratch: layout::DATA + depth * slot_pages * layout::PAGE,
+            flight: [None; SLOTS_MAX],
+            stash: [None; SLOTS_MAX],
         };
         disk.enable()?;
 
@@ -482,14 +606,25 @@ impl<B: Bus> Disk<B> {
         };
         let page = disk.identify(admin::CNS_NAMESPACE, id)?;
         disk.namespace = identify_namespace(id, &page)?;
-        if disk.namespace.block_size as usize != SECTOR {
-            return Err("the namespace's blocks are not 512 bytes");
+        // 512 bytes or 4 KiB (K8); bigger blocks would need more than a
+        // page to keep a block's bytes in.
+        let block = disk.namespace.block_size as usize;
+        if !(SECTOR..=layout::PAGE).contains(&block) {
+            return Err("the namespace's blocks are bigger than 4 KiB");
+        }
+        disk.per_block = (block / SECTOR) as u32;
+        if block == SECTOR {
+            // Sectors are blocks: the room kept for big blocks' edges is
+            // not data. (Counted as data, a request could be 140 KiB and
+            // the driver said so - `nvme64-test` caught it.) The scratch
+            // page is after the slots, never in one (`scratch`).
+            disk.data_max -= 2 * layout::PAGE;
         }
         let limit = match disk.controller.transfer_max {
-            Some(power) if power < 20 => (layout::PAGE << power) / SECTOR,
+            Some(power) if power < 20 => (layout::PAGE << power) / block,
             _ => usize::MAX,
         };
-        disk.sectors_per_command = (disk.data_max / SECTOR).min(limit) as u32;
+        disk.blocks_per_command = (disk.data_max / block).min(limit).max(1) as u32;
         disk.create_io_queues()?;
         Ok(disk)
     }
@@ -506,8 +641,10 @@ impl<B: Bus> Disk<B> {
             return Err("the controller would not turn off");
         }
         self.dma.zero(0, layout::PRP_LIST);
+        self.dma.zero(self.more_at, 2 * (self.asked - 1) * layout::PAGE);
         self.admin = Pair::new(0, layout::ADMIN_SQ, layout::ADMIN_CQ, self.admin.entries);
-        self.io = Pair::new(usize::from(IO_QUEUE), layout::IO_SQ, layout::IO_CQ, self.io.entries);
+        let (more_at, entries) = (self.more_at, self.io[0].entries);
+        self.io = core::array::from_fn(|q| io_pair(q, more_at, entries));
         let size = self.admin.entries - 1;
         self.bus.write(reg::AQA, size << 16 | size);
         let (sq, cq) = (self.dma.physical(layout::ADMIN_SQ), self.dma.physical(layout::ADMIN_CQ));
@@ -521,20 +658,45 @@ impl<B: Bus> Disk<B> {
         Ok(())
     }
 
-    /// The I/O queue pair: its CQ first (the SQ names it), interrupting
-    /// on MSI-X vector 0 if the driver has an interrupt.
+    /// The I/O queue pairs, each its CQ first (the SQ names it), queue q
+    /// interrupting on MSI-X vector q % vectors if the driver has any.
+    /// More than one: the controller told first how many (K79) - and
+    /// given as many as it says it allows, at least one.
     fn create_io_queues(&mut self) -> Result<(), &'static str> {
-        let size = self.io.entries - 1;
-        let id = u32::from(IO_QUEUE);
-        let contiguous = 1;
-        let interrupts = if self.interrupts { 1 << 1 } else { 0 };
-        let cq = self.dma.physical(layout::IO_CQ);
-        let own = [size << 16 | id, interrupts | contiguous, 0, 0, 0, 0];
-        self.admin_command(admin::CREATE_CQ, 0, cq, own).map_err(|_| "the controller would not create an I/O completion queue")?;
-        let sq = self.dma.physical(layout::IO_SQ);
-        let own = [size << 16 | id, id << 16 | contiguous, 0, 0, 0, 0];
-        self.admin_command(admin::CREATE_SQ, 0, sq, own).map_err(|_| "the controller would not create an I/O submission queue")?;
+        let mut queues = self.asked;
+        if queues > 1 {
+            let n = (queues - 1) as u32; // both counts zero-based
+            match self.admin_command(admin::SET_FEATURES, 0, 0, [admin::FEATURE_QUEUES, n | n << 16, 0, 0, 0, 0]) {
+                Ok(answer) => {
+                    let (sqs, cqs) = ((answer.result & 0xFFFF) as usize + 1, (answer.result >> 16) as usize + 1);
+                    queues = queues.min(sqs).min(cqs);
+                }
+                Err(_) => queues = 1,
+            }
+        }
+        self.queues = queues;
+        for q in 0..queues {
+            let pair = self.io[q];
+            let size = pair.entries - 1;
+            let id = pair.id as u32;
+            let contiguous = 1;
+            let interrupts = match self.vectors {
+                0 => 0,
+                vectors => ((q % vectors) as u32) << 16 | 1 << 1,
+            };
+            let cq = self.dma.physical(pair.cq);
+            let own = [size << 16 | id, interrupts | contiguous, 0, 0, 0, 0];
+            self.admin_command(admin::CREATE_CQ, 0, cq, own).map_err(|_| "the controller would not create an I/O completion queue")?;
+            let sq = self.dma.physical(pair.sq);
+            let own = [size << 16 | id, id << 16 | contiguous, 0, 0, 0, 0];
+            self.admin_command(admin::CREATE_SQ, 0, sq, own).map_err(|_| "the controller would not create an I/O submission queue")?;
+        }
         Ok(())
+    }
+
+    /// How many I/O queue pairs it has (K79).
+    pub fn queues(&self) -> usize {
+        self.queues
     }
 
     fn identify(&mut self, cns: u32, namespace: u32) -> Result<[u8; 4096], &'static str> {
@@ -576,7 +738,12 @@ impl<B: Bus> Disk<B> {
                 }
                 self.bus.write(reg::cq_head(pair.id, self.stride), pair.head);
                 if answer.id != id {
-                    continue; // an answer to something older: not ours
+                    // A slot's command (K10), finished meanwhile: kept for
+                    // `poll`. Anything else is older, and nobody's.
+                    if pair.id != 0 {
+                        self.keep(answer.id, answer.status);
+                    }
+                    continue;
                 }
                 return if answer.status == 0 { Ok(answer) } else { Err(Failure::Status(answer.status)) };
             }
@@ -606,42 +773,231 @@ impl<B: Bus> Disk<B> {
     /// The data buffer, and how long it is: what a read left there, or
     /// what a write is to send. The controller's only during `transfer`.
     pub fn data(&mut self) -> (*mut u8, usize) {
-        // SAFETY: DATA is inside the memory, `new`'s promise.
-        (unsafe { self.dma.base.add(layout::DATA) }, self.data_max)
+        self.slot_data(0)
     }
 
-    /// The most sectors one `transfer` moves.
+    /// Slot `slot`'s data buffer (K10), as `data`.
+    pub fn slot_data(&mut self, slot: usize) -> (*mut u8, usize) {
+        let at = self.slot_at(slot.min(self.depth - 1));
+        // SAFETY: the slot's data is inside the memory (`start`'s layout).
+        (unsafe { self.dma.base.add(at) }, self.sectors_max() as usize * SECTOR)
+    }
+
+    fn slot_at(&self, slot: usize) -> usize {
+        layout::DATA + slot * self.slot_stride
+    }
+
+    /// How many commands it can have in flight at once (K10).
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Whether `begin` can send this transfer as one command, without
+    /// waiting: whole blocks (always, with 512-byte ones), no more than
+    /// one command moves. Else `transfer_in` does it, start to finish.
+    pub fn one_command(&self, sector: u64, count: u32) -> bool {
+        let per = self.per_block;
+        let whole = per == 1 || (sector.is_multiple_of(u64::from(per)) && count.is_multiple_of(per));
+        whole && count / per <= self.blocks_per_command
+    }
+
+    /// Sends slot `slot`'s transfer (`one_command` must hold) and returns
+    /// at once: `poll` says when it is done (K10).
+    pub fn begin(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
+        assert!(slot < self.depth && self.flight[slot].is_none(), "slot {slot} is not free");
+        assert!(count >= 1 && self.one_command(sector, count), "not one command: {count} at {sector}");
+        self.awake()?;
+        let per = u64::from(self.per_block);
+        let (lba, blocks) = (sector / per, count / self.per_block);
+        let at = self.slot_at(slot);
+        let first = self.dma.physical(at);
+        let list = self.dma.physical(layout::PRP_LIST + 8 * ((at - layout::DATA) / layout::PAGE).min(511));
+        let prps = prps(first, list, blocks as usize * self.namespace.block_size as usize);
+        let own = [lba as u32, (lba >> 32) as u32, blocks - 1, 0, 0, 0];
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let entry = command(if write { io::WRITE } else { io::READ }, id, self.namespace.id, prps.0, prps.1, own);
+        // The slot's queue (K79): slots spread over the queues.
+        let q = slot % self.queues;
+        let mut pair = self.io[q];
+        self.dma.write_words(pair.sq + 64 * pair.tail as usize, &entry);
+        pair.tail = (pair.tail + 1) % pair.entries;
+        self.io[q] = pair;
+        self.flight[slot] = Some((id, self.bus.ticks()));
+        // The command is in memory before the controller is told.
+        fence(Ordering::SeqCst);
+        self.bus.write(reg::sq_tail(pair.id, self.stride), pair.tail);
+        Ok(())
+    }
+
+    /// A slot whose command has finished, and how (K10); None if none
+    /// has yet. A command past COMMAND_WAIT, or a controller that says it
+    /// failed: the controller is reset, and every slot in flight fails.
+    pub fn poll(&mut self) -> Option<(usize, Result<(), Failure>)> {
+        if let Some(kept) = self.stash.iter_mut().find_map(Option::take) {
+            return Some(kept);
+        }
+        if self.flight.iter().all(Option::is_none) {
+            return None;
+        }
+        // Each queue's CQ, round from where the last look stopped (K79).
+        for k in 0..self.queues {
+            let q = (self.next_poll + k) % self.queues;
+            let mut pair = self.io[q];
+            let answer = Completion::from_words(self.dma.read_words::<4>(pair.cq + 16 * pair.head as usize));
+            if answer.phase == pair.phase {
+                // As in `run`: the rest only after the phase said it is new.
+                fence(Ordering::SeqCst);
+                pair.head = (pair.head + 1) % pair.entries;
+                if pair.head == 0 {
+                    pair.phase = !pair.phase;
+                }
+                self.io[q] = pair;
+                self.next_poll = q + 1;
+                self.bus.write(reg::cq_head(pair.id, self.stride), pair.head);
+                self.keep(answer.id, answer.status);
+                return self.stash.iter_mut().find_map(Option::take);
+            }
+        }
+        let now = self.bus.ticks();
+        let late = self.flight.iter().flatten().any(|&(_, sent)| now >= sent + COMMAND_WAIT);
+        let failure = if self.bus.read(reg::CSTS) & reg::CSTS_FATAL != 0 {
+            Failure::Fatal
+        } else if late {
+            Failure::TimedOut
+        } else {
+            return None;
+        };
+        // Every slot in flight fails; `reset` stashes them.
+        let _ = self.reset_failing(failure);
+        self.stash.iter_mut().find_map(Option::take)
+    }
+
+    /// An answer to `id`: if it is a slot's command, kept for `poll`.
+    fn keep(&mut self, id: u16, status: u16) {
+        let Some(slot) = self.flight.iter().position(|f| matches!(f, Some((cid, _)) if *cid == id)) else { return };
+        self.flight[slot] = None;
+        let result = if status == 0 { Ok(()) } else { Err(Failure::Status(status)) };
+        if let Some(free) = self.stash.iter_mut().find(|s| s.is_none()) {
+            *free = Some((slot, result));
+        }
+    }
+
+    /// `reset`, with every slot in flight failed by `failure` - the reset
+    /// forgets the queues, and so their commands.
+    fn reset_failing(&mut self, failure: Failure) -> Result<(), &'static str> {
+        for slot in 0..SLOTS_MAX {
+            if self.flight[slot].take().is_some() {
+                if let Some(free) = self.stash.iter_mut().find(|s| s.is_none()) {
+                    *free = Some((slot, Err(failure)));
+                }
+            }
+        }
+        self.enable()?;
+        self.create_io_queues()
+    }
+
+    /// The disk's size in sectors of 512 bytes.
+    pub fn sectors(&self) -> u64 {
+        self.namespace.blocks * u64::from(self.per_block)
+    }
+
+    /// The most sectors one `transfer` moves. With big blocks, a block
+    /// less at each end: a request's first and last may be partly
+    /// outside it (K8).
     pub fn sectors_max(&self) -> u32 {
-        (self.data_max / SECTOR) as u32
+        let edges = 2 * (self.per_block as usize - 1) * SECTOR;
+        ((self.data_max - edges) / SECTOR) as u32
     }
 
-    /// The most one command moves; `transfer` uses as many as it needs.
+    /// The most one command moves, in sectors; `transfer` uses as many
+    /// as it needs.
     pub fn sectors_per_command(&self) -> u32 {
-        self.sectors_per_command
+        self.blocks_per_command * self.per_block
     }
 
     /// `count` sectors from `sector` on, between the disk and the data
     /// buffer - in as many commands as the controller's limit needs. The
-    /// caller checks the range against `namespace.blocks`.
+    /// caller checks the range against `sectors()`.
+    ///
+    /// With big blocks (K8), the request covers blocks `first..=last`.
+    /// A read reads them all, then moves what was asked for to the
+    /// buffer's start. A write moves the data up by its offset in the
+    /// first block, fills the bytes before and after it from the disk's
+    /// own blocks (read into `scratch`), and writes the whole blocks.
     ///
     /// After a timeout or a fatal error the controller is reset and its
     /// queues made again, so that the next request has a chance.
     pub fn transfer(&mut self, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
+        self.transfer_in(0, write, sector, count)
+    }
+
+    /// `transfer`, with slot `slot`'s data (K10). Other slots' commands
+    /// may be in flight meanwhile: their answers are kept (`run`).
+    pub fn transfer_in(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> Result<(), Failure> {
         assert!(count >= 1 && count <= self.sectors_max(), "a transfer of {count} sectors");
+        assert!(slot < self.depth, "slot {slot} of {}", self.depth);
+        let data_at = self.slot_at(slot);
+        self.awake()?;
+        let per = u64::from(self.per_block);
+        let (first, last) = (sector / per, (sector + u64::from(count) - 1) / per);
+        let blocks = (last - first + 1) as u32;
+        let block = self.namespace.block_size as usize;
+        let head = (sector % per) as usize * SECTOR;
+        let length = count as usize * SECTOR;
+        let tail = head + length; // where the data ends in the blocks
+        let whole = blocks as usize * block;
+        if write && (head != 0 || tail != whole) {
+            // SAFETY: the slot's data is inside the memory (`start`'s
+            // layout, `new`'s promise).
+            let data = unsafe { self.dma.base.add(data_at) };
+            // SAFETY: `head + length` is at most `data_max` (`sectors_max`
+            // leaves a block's room at each end); `copy` allows overlap.
+            unsafe { core::ptr::copy(data, data.add(head), length) };
+            let scratch = self.scratch;
+            if head != 0 {
+                self.blocks(false, first, 1, scratch)?;
+                // SAFETY: `scratch` holds a block, and `head` is less.
+                unsafe { core::ptr::copy_nonoverlapping(self.dma.base.add(scratch), data, head) };
+            }
+            if tail != whole {
+                self.blocks(false, last, 1, scratch)?;
+                let at = tail - (blocks as usize - 1) * block; // in the last block
+                // SAFETY: `at..block` of `scratch`, to `tail..whole` of
+                // the data: both inside, and apart.
+                unsafe { core::ptr::copy_nonoverlapping(self.dma.base.add(scratch + at), data.add(tail), whole - tail) };
+            }
+        }
+        self.blocks(write, first, blocks, data_at)?;
+        if !write && head != 0 {
+            // SAFETY: as above.
+            let data = unsafe { self.dma.base.add(data_at) };
+            // SAFETY: `head + length` is inside the data, as above.
+            unsafe { core::ptr::copy(data.add(head), data, length) };
+        }
+        Ok(())
+    }
+
+    /// `count` blocks from `lba` on, between the disk and the DMA
+    /// memory at `offset` (the data, or `scratch`), in commands of at
+    /// most `blocks_per_command`.
+    fn blocks(&mut self, write: bool, lba: u64, count: u32, offset: usize) -> Result<(), Failure> {
+        let block = self.namespace.block_size as usize;
         let mut done = 0;
         while done < count {
-            let n = (count - done).min(self.sectors_per_command);
-            let offset = layout::DATA + done as usize * SECTOR;
-            let first = self.dma.physical(offset);
-            // The list entry for the page after `first`.
-            let list = self.dma.physical(layout::PRP_LIST + 8 * (done as usize * SECTOR / layout::PAGE));
-            let prps = prps(first, list, n as usize * SECTOR);
-            let lba = sector + u64::from(done);
-            let own = [lba as u32, (lba >> 32) as u32, n - 1, 0, 0, 0];
+            let n = (count - done).min(self.blocks_per_command);
+            let at = offset + done as usize * block;
+            let first = self.dma.physical(at);
+            // The list entry for the page after `first`'s (the data's
+            // only; `scratch` is one page and needs none).
+            let list = self.dma.physical(layout::PRP_LIST + 8 * ((at - layout::DATA) / layout::PAGE).min(511));
+            let prps = prps(first, list, n as usize * block);
+            let start = lba + u64::from(done);
+            let own = [start as u32, (start >> 32) as u32, n - 1, 0, 0, 0];
             let opcode = if write { io::WRITE } else { io::READ };
-            let mut pair = self.io;
+            let mut pair = self.io[0];
             let result = self.run(&mut pair, opcode, self.namespace.id, prps, own);
-            self.io = pair;
+            self.io[0] = pair;
             match result {
                 Ok(_) => done += n,
                 Err(failure) => {
@@ -658,9 +1014,13 @@ impl<B: Bus> Disk<B> {
     /// Everything written onto the medium: one FLUSH command for the
     /// namespace. Reset after a timeout or fatal error, as `transfer`.
     pub fn flush(&mut self) -> Result<(), Failure> {
-        let mut pair = self.io;
+        self.awake()?;
+        // On the first queue. A flush covers what the controller has
+        // finished, whichever queue it came by; the service flushes only
+        // with nothing in flight.
+        let mut pair = self.io[0];
         let result = self.run(&mut pair, io::FLUSH, self.namespace.id, (0, 0), [0; 6]);
-        self.io = pair;
+        self.io[0] = pair;
         if let Err(failure) = result {
             if matches!(failure, Failure::TimedOut | Failure::Fatal) {
                 let _ = self.reset();
@@ -670,10 +1030,34 @@ impl<B: Bus> Disk<B> {
         Ok(())
     }
 
+    /// Before the power goes (K8): a flush, then CC.SHN "normal
+    /// shutdown", and a wait until CSTS.SHST says it is done - the
+    /// controller has saved what it keeps in its own memory. The
+    /// standard gives no limit but RTD3E; ten seconds, as Linux's
+    /// default. A request after this starts the controller again.
+    pub fn shut_down(&mut self) -> Result<(), &'static str> {
+        self.flush().map_err(|_| "the flush before shutting down failed")?;
+        let config = self.bus.read(reg::CC);
+        self.bus.write(reg::CC, (config & !reg::CC_SHUTDOWN) | reg::CC_SHUTDOWN_NORMAL);
+        self.shut = true;
+        if !self.wait(SHUTDOWN_WAIT, |bus| bus.read(reg::CSTS) & reg::CSTS_SHUTDOWN == reg::CSTS_SHUTDOWN_DONE) {
+            return Err("the controller did not say its shutdown was done");
+        }
+        Ok(())
+    }
+
+    /// After `shut_down`, started again for the next request.
+    fn awake(&mut self) -> Result<(), Failure> {
+        if self.shut {
+            self.reset().map_err(|_| Failure::Fatal)?;
+            self.shut = false;
+        }
+        Ok(())
+    }
+
     /// Off and on again, with fresh queues: what follows a controller
     /// that stopped answering.
     pub fn reset(&mut self) -> Result<(), &'static str> {
-        self.enable()?;
-        self.create_io_queues()
+        self.reset_failing(Failure::TimedOut)
     }
 }

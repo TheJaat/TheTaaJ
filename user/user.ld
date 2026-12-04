@@ -1,6 +1,8 @@
 /* user.ld - where a TheTaaJ user program lives in its address space.
  *
- * At 4 MiB, far above the unmapped null region. Each kind of content in
+ * At 4 MiB, far above the unmapped null region - or, built
+ * position-independent (the Rust programs: K25), wherever the kernel
+ * puts it, at random; 4 MiB is then only where it is with "aslr=off". Each kind of content in
  * its own page-aligned segment, so the kernel can map code read+execute,
  * constants read-only and data read+write - never writable and
  * executable at once (the kernel's loader refuses that outright). */
@@ -16,6 +18,10 @@ PHDRS
      * size, inside the data segment. libc's start makes each thread's
      * copy from it (libc/src/threads.rs). */
     tls    PT_TLS;
+    /* A position-independent program's .dynamic: where the kernel's
+     * loader finds its relocations (kernel64/src/elf.rs). Empty in a
+     * program built for a fixed address. */
+    dynamic PT_DYNAMIC;
 }
 
 SECTIONS
@@ -43,10 +49,20 @@ SECTIONS
         __fini_array_end = .;
     } :rodata
 
+    /* A position-independent program's relocations, and the symbol
+     * tables the linker puts beside them. The kernel reads them as it
+     * loads; the program never does. */
+    .dynsym : { *(.dynsym) } :rodata
+    .gnu.hash : { *(.gnu.hash) } :rodata
+    .hash : { *(.hash) } :rodata
+    .dynstr : { *(.dynstr) } :rodata
+    .rela.dyn : { *(.rela.dyn) *(.rela.*) } :rodata
+
     . = ALIGN(4K);
     .tdata : { *(.tdata .tdata.*) } :data :tls
     .tbss : { *(.tbss .tbss.*) *(.tcommon) } :data :tls
     .data : { *(.data .data.*) *(.got .got.*) } :data
+    .dynamic : { *(.dynamic) } :data :dynamic
     .bss : { *(.bss .bss.*) *(COMMON) } :data
 
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr) *(.comment) *(.note .note.*) }

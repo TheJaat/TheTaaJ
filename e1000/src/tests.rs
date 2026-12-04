@@ -36,6 +36,48 @@ struct State {
     missed: u32,
     /// Frames bigger than one buffer are split across descriptors.
     split_big: bool,
+    /// The last context descriptor (K58), as a card keeps it.
+    context: [u8; 16],
+    /// The bytes of a frame whose last data descriptor is still to come.
+    gathering: Vec<u8>,
+    /// Whether the frame being gathered is extended, and its options.
+    options: u8,
+    segmenting: bool,
+    /// Every received frame's status and errors, as the card wrote them.
+    rx_status: Vec<(u8, u8)>,
+}
+
+/// The Internet checksum of `data` (the simulator's own).
+fn sum(data: &[u8]) -> u16 {
+    let mut total = 0u32;
+    for pair in data.chunks(2) {
+        total += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+    }
+    while total > 0xFFFF {
+        total = (total & 0xFFFF) + (total >> 16);
+    }
+    !(total as u16)
+}
+
+/// A frame's IPv4 and TCP or UDP checksums, both right: what a card
+/// that checks finds.
+fn sums_right(frame: &[u8]) -> Option<bool> {
+    if frame.len() < 34 || frame[12..14] != [0x08, 0x00] {
+        return None;
+    }
+    let header = usize::from(frame[14] & 0xF) * 4;
+    let protocol = frame[23];
+    if protocol != 6 && protocol != 17 {
+        return None;
+    }
+    let total = usize::from(u16::from_be_bytes([frame[16], frame[17]]));
+    let segment = &frame[14 + header..14 + total];
+    let mut pseudo = std::vec::Vec::new();
+    pseudo.extend_from_slice(&frame[26..34]);
+    pseudo.extend_from_slice(&[0, protocol]);
+    pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+    pseudo.extend_from_slice(segment);
+    Some(sum(&frame[14..14 + header]) == 0 && sum(&pseudo) == 0)
 }
 
 #[derive(Clone)]
@@ -96,17 +138,114 @@ impl State {
             let address = u64::from_le_bytes(descriptor[0..8].try_into().unwrap());
             let length = usize::from(u16::from_le_bytes([descriptor[8], descriptor[9]]));
             let command = descriptor[desc::TX_COMMAND];
-            assert!(command & desc::CMD_EOP != 0, "a frame in more than one descriptor");
-            assert!(command & desc::CMD_IFCS != 0, "a frame sent without its CRC");
             assert!(command & desc::CMD_RS != 0, "no status asked for: the driver would never know it was sent");
-            assert!((WIRE_MIN..=1514).contains(&length), "a frame of {length} bytes on the wire");
-            let frame = self.at(address, length).to_vec();
-            self.wire.push(frame);
+            let extended = command & desc::CMD_DEXT != 0;
+            if extended && descriptor[10] & 0xF0 == 0 {
+                // A context (K58): kept for the frames after it.
+                self.context.copy_from_slice(&descriptor);
+                self.at(d + desc::TX_STATUS as u64, 1)[0] |= desc::DD;
+                head = (head + 1) % count;
+                continue;
+            }
+            assert!(command & desc::CMD_IFCS != 0, "a frame sent without its CRC");
+            if extended {
+                assert_eq!(descriptor[10] & 0xF0, desc::DTYP_DATA, "an extended descriptor of no kind known");
+                self.options = descriptor[13];
+                self.segmenting = command & desc::CMD_TSE != 0;
+            }
+            assert!(length <= BUFFER, "a descriptor of {length} bytes");
+            let bytes = self.at(address, length).to_vec();
+            self.gathering.extend_from_slice(&bytes);
             self.at(d + desc::TX_STATUS as u64, 1)[0] |= desc::DD;
             head = (head + 1) % count;
+            if command & desc::CMD_EOP == 0 {
+                assert!(extended, "a legacy frame in more than one descriptor");
+                continue;
+            }
+            let frame = core::mem::take(&mut self.gathering);
+            if !extended {
+                assert!((WIRE_MIN..=1514).contains(&frame.len()), "a frame of {} bytes on the wire", frame.len());
+                self.wire.push(frame);
+                continue;
+            }
+            // The card pads a short frame after the sums (TCTL.PSP).
+            let pad = self.register(reg::TCTL) & reg::TCTL_PSP != 0;
+            let frames = self.offloaded(frame).into_iter().map(|mut f| {
+                if pad && f.len() < WIRE_MIN {
+                    f.resize(WIRE_MIN, 0);
+                }
+                f
+            });
+            self.wire.extend(frames);
         }
         self.registers.insert(reg::TDH, head as u32);
         self.cause(reg::INT_TXDW);
+    }
+
+    /// What the card makes of an extended frame (K58), as the context
+    /// says: its TCP or UDP sum finished - or, a segment, cut into frames
+    /// of MSS bytes of data, each with its IP length, its IP sum, its
+    /// TCP sequence number, its flags and its sum right.
+    fn offloaded(&self, frame: Vec<u8>) -> Vec<Vec<u8>> {
+        let c = self.context;
+        let (ipcss, ipcso, tucss, tucso) = (usize::from(c[0]), usize::from(c[1]), usize::from(c[4]), usize::from(c[5]));
+        let tucmd = c[11];
+        assert_eq!((ipcss, ipcso), (14, 24), "the IP sum's place");
+        assert!(tucmd & desc::TUCMD_IP != 0, "not IPv4");
+        let finish = |frame: &mut Vec<u8>| {
+            // The field holds the pseudo-header's sum: summed with the
+            // rest and inverted, as `sum` does.
+            let s = sum(&frame[tucss..]);
+            let s = if s == 0 && tucmd & desc::TUCMD_TCP == 0 { 0xFFFF } else { s };
+            frame[tucso..tucso + 2].copy_from_slice(&s.to_be_bytes());
+        };
+        if !self.segmenting {
+            assert!(self.options & desc::POPTS_TXSM != 0, "an extended frame with no sum to finish");
+            assert!((14..=1514).contains(&frame.len()), "a frame of {} bytes on the wire", frame.len());
+            let mut frame = frame;
+            finish(&mut frame);
+            return std::vec![frame];
+        }
+        assert!(tucmd & desc::CMD_TSE != 0 && tucmd & desc::TUCMD_TCP != 0, "a segment, but the context is not TCP and TSE");
+        assert_eq!(self.options & (desc::POPTS_TXSM | desc::POPTS_IXSM), desc::POPTS_TXSM | desc::POPTS_IXSM, "a segment's sums not both asked for");
+        let headers = usize::from(c[13]);
+        let mss = usize::from(u16::from_le_bytes([c[14], c[15]]));
+        let payload = usize::from(u16::from_le_bytes([c[8], c[9]])) | usize::from(c[10] & 0xF) << 16;
+        assert_eq!(frame.len(), headers + payload, "PAYLEN and HDRLEN do not add up to the frame");
+        assert!(mss > 0 && headers + mss <= 1514);
+        let (head, data) = frame.split_at(headers);
+        let sequence = u32::from_be_bytes(head[tucss + 4..tucss + 8].try_into().unwrap());
+        let identification = u16::from_be_bytes([head[18], head[19]]);
+        let pieces: Vec<&[u8]> = data.chunks(mss).collect();
+        let mut out = Vec::new();
+        for (n, piece) in pieces.iter().enumerate() {
+            let mut f = head.to_vec();
+            f.extend_from_slice(piece);
+            let ip_length = (f.len() - 14) as u16;
+            f[16..18].copy_from_slice(&ip_length.to_be_bytes());
+            f[18..20].copy_from_slice(&identification.wrapping_add(n as u16).to_be_bytes());
+            // As the card does: the sum over the header as it is - a
+            // field the driver did not zero is summed in, and wrong.
+            let ip = sum(&f[14..tucss]);
+            f[24..26].copy_from_slice(&ip.to_be_bytes());
+            f[tucss + 4..tucss + 8].copy_from_slice(&sequence.wrapping_add((n * mss) as u32).to_be_bytes());
+            // FIN and PSH only on the last.
+            if n + 1 < pieces.len() {
+                f[tucss + 13] &= !(0x01 | 0x08);
+            }
+            // The pseudo-header's sum came without the length: add it.
+            let tcp_length = (f.len() - tucss) as u16;
+            let partial = u16::from_be_bytes([f[tucso], f[tucso + 1]]);
+            let mut total = u32::from(partial) + u32::from(tcp_length);
+            while total > 0xFFFF {
+                total = (total & 0xFFFF) + (total >> 16);
+            }
+            f[tucso..tucso + 2].copy_from_slice(&(total as u16).to_be_bytes());
+            let s = sum(&f[tucss..]);
+            f[tucso..tucso + 2].copy_from_slice(&s.to_be_bytes());
+            out.push(f);
+        }
+        out
     }
 
     /// A frame from the wire: filtered as the card filters, then put in
@@ -116,7 +255,13 @@ impl State {
         if rctl & reg::RCTL_EN == 0 {
             return;
         }
-        let ours = frame[..6] == MAC || (frame[..6] == [0xFF; 6] && rctl & reg::RCTL_BAM != 0);
+        // A group's frame: if its bit in the multicast table is set, as
+        // QEMU works it out (e1000x_rx_group_filter, offset 0).
+        let group = frame[0] & 1 != 0 && frame[..6] != [0xFF; 6] && {
+            let hash = ((usize::from(frame[5]) << 8 | usize::from(frame[4])) >> 4) & 0xFFF;
+            self.register(reg::MTA + 4 * (hash >> 5)) & (1 << (hash & 0x1F)) != 0
+        };
+        let ours = frame[..6] == MAC || (frame[..6] == [0xFF; 6] && rctl & reg::RCTL_BAM != 0) || group;
         if !ours {
             return;
         }
@@ -146,6 +291,20 @@ impl State {
             descriptor[0..2].copy_from_slice(&(piece.len() as u16).to_le_bytes());
             descriptor[4] = desc::DD | if n + 1 == pieces.len() { desc::EOP } else { 0 };
             descriptor[5] = 0;
+            // The sums checked (K58), if the driver asked: IP and TCP or
+            // UDP, each right or wrong; else "ignore this".
+            let checking = self.register(reg::RXCSUM) & (reg::RXCSUM_IPOFLD | reg::RXCSUM_TUOFLD) == reg::RXCSUM_IPOFLD | reg::RXCSUM_TUOFLD;
+            match (n + 1 == pieces.len(), checking, sums_right(frame)) {
+                (true, true, Some(right)) => {
+                    self.at(d + 8, 8)[4] |= desc::RX_IPCS | desc::RX_TCPCS;
+                    if !right {
+                        self.at(d + 8, 8)[5] = desc::RX_TCPE;
+                    }
+                }
+                _ => self.at(d + 8, 8)[4] |= desc::RX_IXSM,
+            }
+            let written = self.at(d + 8, 8).to_vec();
+            self.rx_status.push((written[4], written[5]));
             head = (head + 1) % count;
         }
         self.registers.insert(reg::RDH, head as u32);
@@ -230,8 +389,30 @@ fn frame(to: [u8; 6], length: usize, seed: u8) -> Vec<u8> {
 
 fn received(card: &mut Card<Sim>) -> Vec<Option<Vec<u8>>> {
     let mut out = Vec::new();
-    card.receive(|frame| out.push(frame.map(<[u8]>::to_vec)));
+    card.receive(|frame, _| out.push(frame.map(<[u8]>::to_vec)));
     out
+}
+
+#[test]
+fn the_groups_asked_for_are_taken_and_no_others() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    let solicited = [0x33, 0x33, 0xFF, 0x12, 0x34, 0x56];
+    let everyone6 = [0x33, 0x33, 0, 0, 0, 1];
+    let other = [0x33, 0x33, 0xFF, 0x12, 0x34, 0x57];
+    sim.0.borrow_mut().arrive(&frame(solicited, 60, 1));
+    assert!(received(&mut card).is_empty(), "no group before it is asked for");
+    card.set_groups(&[solicited, everyone6]);
+    for to in [solicited, everyone6, other] {
+        sim.0.borrow_mut().arrive(&frame(to, 60, 1));
+    }
+    let got: Vec<[u8; 6]> = received(&mut card).into_iter().map(|frame| frame.unwrap()[..6].try_into().unwrap()).collect();
+    assert_eq!(got, [solicited, everyone6]);
+    // Asked for none: none again.
+    card.set_groups(&[]);
+    sim.0.borrow_mut().arrive(&frame(solicited, 60, 1));
+    assert!(received(&mut card).is_empty());
+    assert!((0..reg::MTA_WORDS).all(|n| sim.0.borrow().register(reg::MTA + 4 * n) == 0));
 }
 
 #[test]
@@ -404,4 +585,149 @@ fn a_second_driver_starts_over() {
     assert_eq!(received(&mut second), std::vec![Some(frame(MAC, 60, 42))]);
     assert!(second.send(&frame([0xFF; 6], 60, 43)));
     assert_eq!(sim.0.borrow().wire.last().unwrap()[14], 43);
+}
+
+/// An IPv4 frame from 10.0.2.2 to 10.0.2.15 carrying `segment` (UDP or
+/// TCP, `protocol`), its IP sum right; the segment's own sum as given.
+fn ip_frame(protocol: u8, segment: &[u8]) -> Vec<u8> {
+    let mut f = MAC.to_vec();
+    f.extend_from_slice(&[0x02, 0, 0, 0, 0, 1, 0x08, 0x00]);
+    let total = (20 + segment.len()) as u16;
+    f.extend_from_slice(&[0x45, 0]);
+    f.extend_from_slice(&total.to_be_bytes());
+    f.extend_from_slice(&[0x12, 0x34, 0, 0, 64, protocol, 0, 0, 10, 0, 2, 2, 10, 0, 2, 15]);
+    let ip = sum(&f[14..34]);
+    f[24..26].copy_from_slice(&ip.to_be_bytes());
+    f.extend_from_slice(segment);
+    f
+}
+
+/// The pseudo-header's sum, folded and not inverted (what the stack
+/// leaves in the field for the card); `length` 0 for a segment to cut.
+fn pseudo(protocol: u8, length: usize) -> [u8; 2] {
+    let mut bytes = std::vec![10, 0, 2, 2, 10, 0, 2, 15, 0, protocol];
+    bytes.extend_from_slice(&(length as u16).to_be_bytes());
+    (!sum(&bytes)).to_be_bytes()
+}
+
+#[test]
+fn the_card_finishes_a_checksum() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    let mut udp = std::vec![0x13, 0x88, 0, 53, 0, 18, 0, 0];
+    udp.extend_from_slice(b"ten bytes!");
+    udp[6..8].copy_from_slice(&pseudo(17, 18));
+    let frame = ip_frame(17, &udp);
+    assert_eq!(sums_right(&frame), Some(false), "as the stack leaves it");
+    assert!(card.send_offloaded(&frame, Offload { checksum_start: 34, checksum_offset: 6, segment: 0 }));
+    sim.0.borrow_mut().transmit();
+    let s = sim.0.borrow();
+    assert_eq!(s.wire.len(), 1);
+    assert_eq!(sums_right(&s.wire[0][..frame.len()]), Some(true));
+    drop(s);
+    // A segment to cut up, before the driver said there may be: refused.
+    assert!(!card.send_offloaded(&frame, Offload { checksum_start: 34, checksum_offset: 16, segment: 1460 }));
+}
+
+#[test]
+fn a_short_frame_is_summed_here_and_padded() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    // A SYN with its MSS option: 24 bytes of TCP, a frame of 58.
+    let mut tcp = std::vec![0xC0, 0x00, 0, 80, 0, 0, 0x10, 0, 0, 0, 0, 0, 0x60, 0x02, 0x20, 0, 0, 0, 0, 0, 2, 4, 0x05, 0xB4];
+    tcp[16..18].copy_from_slice(&pseudo(6, 24));
+    let frame = ip_frame(6, &tcp);
+    assert_eq!(frame.len(), 58);
+    assert!(card.send_offloaded(&frame, Offload { checksum_start: 34, checksum_offset: 16, segment: 0 }));
+    sim.0.borrow_mut().transmit();
+    let s = sim.0.borrow();
+    assert_eq!(s.wire[0].len(), WIRE_MIN);
+    assert_eq!(sums_right(&s.wire[0]), Some(true));
+    // Sent the ordinary way: no context descriptor for it.
+    assert_eq!(s.context, [0; 16]);
+}
+
+#[test]
+fn the_card_cuts_a_segment_into_frames() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    card.allow_segments();
+    // A TCP header (20 bytes, ACK and PSH and FIN), then 5000 bytes.
+    let mut tcp = std::vec![0xC0, 0x00, 0, 80, 0, 0, 0x10, 0, 0, 0, 0, 1, 0x50, 0x19, 0x20, 0, 0, 0, 0, 0];
+    tcp.extend((0..5000u32).map(|n| (n * 13) as u8));
+    tcp[16..18].copy_from_slice(&pseudo(6, 0));
+    let frame = ip_frame(6, &tcp);
+    assert_eq!(frame.len(), 54 + 5000);
+    assert!(card.send_offloaded(&frame, Offload { checksum_start: 34, checksum_offset: 16, segment: 1460 }));
+    sim.0.borrow_mut().transmit();
+    let s = sim.0.borrow();
+    // 1460, 1460, 1460 and 620 bytes of data, each frame whole and right.
+    assert_eq!(s.wire.iter().map(|f| f.len() - 54).collect::<Vec<_>>(), [1460, 1460, 1460, 620]);
+    let mut data = Vec::new();
+    for (n, f) in s.wire.iter().enumerate() {
+        assert_eq!(sums_right(f), Some(true), "frame {n}");
+        let sequence = u32::from_be_bytes(f[38..42].try_into().unwrap());
+        assert_eq!(sequence, 0x1000 + (n as u32) * 1460);
+        let fin_psh = f[47] & 0x09;
+        assert_eq!(fin_psh, if n == 3 { 0x09 } else { 0 }, "FIN and PSH on the last only");
+        data.extend_from_slice(&f[54..]);
+    }
+    assert_eq!(data, tcp[20..]);
+    drop(s);
+    // Room for the longest is kept: with fewer descriptors free than it
+    // takes, the ring is full.
+    sim.0.borrow_mut().hold_transmit = true;
+    assert!(!card.transmit_full());
+    let big = ip_frame(6, &std::vec![0u8; SEGMENTED_MAX - 34]);
+    let mut sent = 0;
+    while !card.transmit_full() {
+        let mut segment = big.clone();
+        segment[46] = 0x50;
+        assert!(card.send_offloaded(&segment, Offload { checksum_start: 34, checksum_offset: 16, segment: 1460 }));
+        sent += 1;
+    }
+    assert_eq!(sent, 1, "one longest frame, and then not another");
+}
+
+#[test]
+fn what_the_card_checked_is_said() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    let mut udp = std::vec![0, 53, 0x13, 0x88, 0, 12, 0, 0, 1, 2, 3, 4];
+    let mut pseudo_and = std::vec![10, 0, 2, 2, 10, 0, 2, 15, 0, 17, 0, 12];
+    pseudo_and.extend_from_slice(&udp);
+    udp[6..8].copy_from_slice(&sum(&pseudo_and).to_be_bytes());
+    let good = ip_frame(17, &udp);
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 0xFF;
+    sim.0.borrow_mut().arrive(&good);
+    sim.0.borrow_mut().arrive(&bad);
+    sim.0.borrow_mut().arrive(&frame(MAC, 60, 1));
+    let mut seen = Vec::new();
+    card.receive(|frame, checked| seen.push((frame.map(<[u8]>::to_vec), checked)));
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], (Some(good.clone()), true), "checked, and right");
+    assert_eq!(seen[1], (Some(bad.clone()), false), "a wrong sum: passed on, not checked - the stack sums it again");
+    assert_eq!(seen[2].1, false, "not IP: not checked");
+}
+
+#[test]
+fn too_little_or_misaligned_dma_memory_is_refused() {
+    let sim = sim();
+    let base = sim.0.borrow_mut().memory.as_mut_ptr();
+    // SAFETY: the simulator's memory, as in `start`; the card is refused
+    // before it would touch it.
+    let short = unsafe { Dma::new(base, PHYSICAL, layout::NEEDED - 1) };
+    assert!(Card::start(sim.clone(), short).is_err());
+    // SAFETY: as above.
+    let odd = unsafe { Dma::new(base, PHYSICAL + 8, layout::NEEDED) };
+    assert!(Card::start(sim.clone(), odd).is_err());
+}
+
+#[test]
+fn a_short_frame_whose_checksum_would_fall_outside_it_is_not_sent() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    let frame = frame(MAC, 40, 1);
+    assert!(!card.send_offloaded(&frame, Offload { checksum_start: 34, checksum_offset: 6, segment: 0 }));
 }

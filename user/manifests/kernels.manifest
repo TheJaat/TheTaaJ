@@ -1,0 +1,4 @@
+# kernels: the system disk's kernels (K132): the disk, for its EFI
+# system partition only, and the files, to read a new kernel from.
+uses boot.disk
+uses files from files.look

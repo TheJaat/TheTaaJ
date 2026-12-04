@@ -10,13 +10,37 @@
  *                                    it was sent, in upper case what
  *                                    they were, and closes. After
  *                                    COUNT connections it ends.
+ *   cnet resolve NAME [SERVER:PORT]  NAME's addresses, by getaddrinfo
+ *                                    (K31) - from the name server
+ *                                    SERVER:PORT if given (set as
+ *                                    TAAJ_NAMESERVER), else the one the
+ *                                    network named
+ *   cnet self                        this machine talking to itself
+ *                                    (K33, K49, K55): UDP and TCP to
+ *                                    127.0.0.1, non-blocking calls,
+ *                                    poll, and more sockets than the
+ *                                    service had: "cnet: self: N
+ *                                    checks, all passed"
+ *   cnet six PORT                    IPv6 (K36): addresses as text and
+ *                                    from getaddrinfo, a connection to
+ *                                    [fec0::2]:PORT (QEMU's host, which
+ *                                    sends it back), datagrams over ::1,
+ *                                    and an IPv6 socket that takes an
+ *                                    IPv4 machine's connection: "cnet:
+ *                                    six: N checks, all passed"
  *
  * The same source compiles on Linux unchanged (try `cc cnet.c`): that
  * is the point of these calls. A program is given the network only by
  * whoever starts it - the shell gives it to this one. */
 
+/* (glibc names EAI_ADDRFAMILY only for GNU's programs.) */
+#define _GNU_SOURCE 1
+
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -156,8 +180,299 @@ static int serve(int port, long count)
     return 0;
 }
 
+static int checks, failures;
+
+static void check(int held, const char *what)
+{
+    checks++;
+    if (!held) {
+        failures++;
+        printf("cnet: failed: %s (errno %d)\n", what, errno);
+    }
+}
+
+/* 127.0.0.1, at `port`. */
+static struct sockaddr_in loopback(int port)
+{
+    struct sockaddr_in at;
+    memset(&at, 0, sizeof at);
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    at.sin_port = htons(port);
+    return at;
+}
+
+#define ADDRESS(a) ((struct sockaddr *)&(a))
+
+/* Datagrams to itself (K33), and what does not wait (K33, K49). */
+static void datagrams(void)
+{
+    char buffer[64];
+    struct sockaddr_in to = loopback(9001), from;
+    socklen_t length = sizeof from;
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    check(a >= 0 && b >= 0, "two datagram sockets");
+    check(bind(a, ADDRESS(to), sizeof to) == 0, "one bound to port 9001");
+    check(sendto(b, "ping", 4, 0, ADDRESS(to), sizeof to) == 4, "sendto 127.0.0.1:9001");
+    ssize_t n = recvfrom(a, buffer, sizeof buffer, 0, ADDRESS(from), &length);
+    check(n == 4 && memcmp(buffer, "ping", 4) == 0 && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK), "recvfrom: it, from 127.0.0.1");
+    check(connect(a, ADDRESS(from), sizeof from) == 0 && send(a, "pong", 4, 0) == 4, "connect and send back");
+    n = recv(b, buffer, sizeof buffer, 0);
+    check(n == 4 && memcmp(buffer, "pong", 4) == 0, "the answer");
+    errno = 0;
+    check(recv(b, buffer, sizeof buffer, MSG_DONTWAIT) == -1 && errno == EAGAIN, "MSG_DONTWAIT with nothing: EAGAIN");
+    check(fcntl(b, F_SETFL, O_NONBLOCK) == 0 && (fcntl(b, F_GETFL) & O_NONBLOCK), "O_NONBLOCK set");
+    errno = 0;
+    check(recvfrom(b, buffer, sizeof buffer, 0, NULL, NULL) == -1 && errno == EAGAIN, "O_NONBLOCK with nothing: EAGAIN");
+    struct pollfd waiting = {b, POLLIN, 0};
+    check(poll(&waiting, 1, 0) == 0, "poll: nothing come");
+    check(send(a, "x", 1, 0) == 1, "one more");
+    check(poll(&waiting, 1, 2000) == 1 && (waiting.revents & POLLIN), "poll: a datagram come");
+    struct pollfd out = {a, POLLOUT, 0};
+    check(poll(&out, 1, 0) == 1 && (out.revents & POLLOUT), "poll: room to send");
+    close(a);
+    close(b);
+}
+
+/* K34: a datagram bigger than a frame, in pieces and put together; and
+ * the ICMP error a datagram to a port nobody has brings back, which a
+ * connected socket's next receive reports. */
+static void pieces(void)
+{
+    static char big[5000], back[6000];
+    struct sockaddr_in to = loopback(9004), closed = loopback(9005);
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    for (size_t i = 0; i < sizeof big; i++)
+        big[i] = (char)(i * 7 + 3);
+    check(a >= 0 && b >= 0 && bind(a, ADDRESS(to), sizeof to) == 0, "a datagram socket on 9004");
+    check(sendto(b, big, sizeof big, 0, ADDRESS(to), sizeof to) == (ssize_t)sizeof big, "5000 bytes to it in one datagram");
+    ssize_t n = recv(a, back, sizeof back, 0);
+    check(n == (ssize_t)sizeof big && memcmp(back, big, sizeof big) == 0, "the 5000 bytes, whole");
+    check(connect(b, ADDRESS(closed), sizeof closed) == 0 && send(b, "anyone?", 7, 0) == 7, "a datagram to 9005, which nobody has");
+    errno = 0;
+    check(recv(b, back, sizeof back, 0) == -1 && errno == ECONNREFUSED, "the next receive: ECONNREFUSED");
+    close(a);
+    close(b);
+}
+
+/* A TCP connection to itself, its listener non-blocking (K33, K49). */
+static void streams(void)
+{
+    char buffer[64];
+    struct sockaddr_in at = loopback(9002);
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    check(listener >= 0 && bind(listener, ADDRESS(at), sizeof at) == 0 && listen(listener, 16) == 0, "listen on 9002");
+    errno = 0;
+    check(accept(listener, NULL, NULL) == -1 && errno == EAGAIN, "accept with nobody: EAGAIN");
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(client, ADDRESS(at), sizeof at) == 0, "connect to 127.0.0.1:9002");
+    struct pollfd come = {listener, POLLIN, 0};
+    check(poll(&come, 1, 2000) == 1 && (come.revents & POLLIN), "poll: a connection to accept");
+    int server = accept(listener, NULL, NULL);
+    check(server >= 0, "accept it");
+    check(write(client, "hello", 5) == 5, "write");
+    struct pollfd bytes = {server, POLLIN, 0};
+    check(poll(&bytes, 1, 2000) == 1 && (bytes.revents & POLLIN), "poll: bytes come");
+    check(read(server, buffer, sizeof buffer) == 5 && memcmp(buffer, "hello", 5) == 0, "read them");
+    check(fcntl(server, F_SETFL, O_NONBLOCK) == 0, "O_NONBLOCK on the connection");
+    errno = 0;
+    check(read(server, buffer, sizeof buffer) == -1 && errno == EAGAIN, "read with nothing: EAGAIN");
+    struct pollfd room = {server, POLLOUT, 0};
+    check(poll(&room, 1, 0) == 1 && (room.revents & POLLOUT), "poll: room to write");
+    close(client);
+    check(poll(&bytes, 1, 2000) == 1 && read(server, buffer, sizeof buffer) == 0, "the end, when the other side closes");
+    close(server);
+    close(listener);
+}
+
+/* More than the service had room for (K55): 10 datagram sockets and 16
+ * connections at most before. (Within the 32 descriptors a program has
+ * here: 24 sockets; 12 connections, each two to the service.) */
+static void many(void)
+{
+    enum { SOCKETS = 24, CONNECTIONS = 12 };
+    int sockets[SOCKETS], made = 0;
+    struct sockaddr_in any = loopback(0);
+    for (int n = 0; n < SOCKETS; n++) {
+        sockets[n] = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sockets[n] >= 0 && bind(sockets[n], ADDRESS(any), sizeof any) == 0)
+            made++;
+    }
+    check(made == SOCKETS, "24 datagram sockets at once");
+    for (int n = 0; n < SOCKETS; n++)
+        close(sockets[n]);
+    struct sockaddr_in at = loopback(9003);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    check(listener >= 0 && bind(listener, ADDRESS(at), sizeof at) == 0 && listen(listener, 16) == 0, "listen on 9003");
+    int clients[CONNECTIONS], servers[CONNECTIONS], connected = 0;
+    for (int n = 0; n < CONNECTIONS; n++) {
+        clients[n] = socket(AF_INET, SOCK_STREAM, 0);
+        servers[n] = -1;
+        if (connect(clients[n], ADDRESS(at), sizeof at) == 0 && (servers[n] = accept(listener, NULL, NULL)) >= 0)
+            connected++;
+    }
+    check(connected == CONNECTIONS, "12 connections at once, 24 to the service");
+    for (int n = 0; n < CONNECTIONS; n++) {
+        close(clients[n]);
+        if (servers[n] >= 0)
+            close(servers[n]);
+    }
+    close(listener);
+}
+
+/* NAME's addresses, as getaddrinfo gives them, one a line. */
+static int resolve(const char *name, const char *server)
+{
+    if (server && setenv("TAAJ_NAMESERVER", server, 1) != 0)
+        return 1;
+    struct addrinfo hints, *found;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int code = getaddrinfo(name, "80", &hints, &found);
+    if (code != 0) {
+        printf("cnet: %s: %s\n", name, gai_strerror(code));
+        return 1;
+    }
+    for (struct addrinfo *at = found; at; at = at->ai_next) {
+        struct sockaddr_in *address = (struct sockaddr_in *)at->ai_addr;
+        printf("cnet: %s is %s, port %d\n", name, inet_ntoa(address->sin_addr), ntohs(address->sin_port));
+    }
+    freeaddrinfo(found);
+    return 0;
+}
+
+/* IPv6 (K36). The host sends back what it is sent on `port`. */
+static int six(int port)
+{
+    /* Addresses as text. */
+    struct in6_addr host;
+    check(inet_pton(AF_INET6, "fec0::2", &host) == 1, "inet_pton of fec0::2");
+    char text[INET6_ADDRSTRLEN];
+    check(inet_ntop(AF_INET6, &host, text, sizeof text) != NULL && strcmp(text, "fec0::2") == 0, "inet_ntop gives it back");
+    check(inet_pton(AF_INET6, "fec0::2::1", &host) == 0, "inet_pton of what is not one");
+
+    /* getaddrinfo: an address written as one, localhost, the other
+     * family. */
+    struct addrinfo hints, *found = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_socktype = SOCK_STREAM;
+    check(getaddrinfo("::1", "80", &hints, &found) == 0 && found != NULL && found->ai_family == AF_INET6 &&
+              found->ai_addrlen == sizeof(struct sockaddr_in6),
+          "getaddrinfo of ::1");
+    if (found) {
+        const struct sockaddr_in6 *at = (const struct sockaddr_in6 *)found->ai_addr;
+        check(IN6_IS_ADDR_LOOPBACK(&at->sin6_addr) && ntohs(at->sin6_port) == 80, "is ::1, port 80");
+        freeaddrinfo(found);
+        found = NULL;
+    }
+    hints.ai_family = AF_INET6;
+    check(getaddrinfo("localhost", NULL, &hints, &found) == 0 && found != NULL &&
+              IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)found->ai_addr)->sin6_addr),
+          "localhost, for IPv6, is ::1");
+    if (found)
+        freeaddrinfo(found);
+    found = NULL;
+    check(getaddrinfo("10.0.2.2", NULL, &hints, &found) == EAI_ADDRFAMILY, "an IPv4 address is not one of IPv6's");
+
+    /* A connection to the host, and its bytes back. */
+    int s = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 to;
+    memset(&to, 0, sizeof to);
+    to.sin6_family = AF_INET6;
+    to.sin6_port = htons((uint16_t)port);
+    inet_pton(AF_INET6, "fec0::2", &to.sin6_addr);
+    check(s >= 0 && connect(s, (struct sockaddr *)&to, sizeof to) == 0, "a connection to [fec0::2]");
+    const char line[] = "hello over IPv6, from C\n";
+    check(write_all(s, line, sizeof line - 1) == 0 && shutdown(s, SHUT_WR) == 0, "a line sent");
+    char back[64];
+    size_t got = 0;
+    for (;;) {
+        ssize_t count = read(s, back + got, sizeof back - got);
+        if (count <= 0)
+            break;
+        got += (size_t)count;
+    }
+    check(got == sizeof line - 1 && memcmp(back, line, got) == 0, "and back whole");
+    close(s);
+    /* An IPv4 socket takes no IPv6 address. */
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    check(connect(s, (struct sockaddr *)&to, sizeof to) == -1 && errno == EAFNOSUPPORT, "an IPv4 socket refuses an IPv6 address");
+    close(s);
+
+    /* Datagrams over ::1. */
+    int u = socket(AF_INET6, SOCK_DGRAM, 0), v = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 any;
+    memset(&any, 0, sizeof any);
+    any.sin6_family = AF_INET6;
+    any.sin6_addr = in6addr_any;
+    check(bind(u, (struct sockaddr *)&any, sizeof any) == 0, "an IPv6 datagram socket bound");
+    struct sockaddr_in6 named;
+    socklen_t length = sizeof named;
+    check(getsockname(u, (struct sockaddr *)&named, &length) == 0 && named.sin6_family == AF_INET6 && length == sizeof named &&
+              named.sin6_port != 0,
+          "getsockname says its port");
+    struct sockaddr_in6 there = named;
+    there.sin6_addr = in6addr_loopback;
+    check(sendto(v, "six", 3, 0, (struct sockaddr *)&there, sizeof there) == 3, "a datagram to ::1");
+    struct sockaddr_in6 from;
+    length = sizeof from;
+    char datagram[8];
+    check(recvfrom(u, datagram, sizeof datagram, 0, (struct sockaddr *)&from, &length) == 3 && memcmp(datagram, "six", 3) == 0 &&
+              IN6_IS_ADDR_LOOPBACK(&from.sin6_addr) && from.sin6_family == AF_INET6,
+          "arrives, from ::1");
+    close(u);
+    close(v);
+
+    /* An IPv6 listener, an IPv4 machine's connection. */
+    int l = socket(AF_INET6, SOCK_STREAM, 0), off = 0, on = 1;
+    check(setsockopt(l, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off) == 0, "IPV6_V6ONLY 0: IPv4 machines too");
+    check(setsockopt(l, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on) == -1 && errno == ENOPROTOOPT, "IPV6_V6ONLY 1 is not offered");
+    check(bind(l, (struct sockaddr *)&any, sizeof any) == 0 && listen(l, 4) == 0, "an IPv6 socket listens");
+    length = sizeof named;
+    getsockname(l, (struct sockaddr *)&named, &length);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in four = loopback(ntohs(named.sin6_port));
+    check(connect(c, (struct sockaddr *)&four, sizeof four) == 0, "connected to from 127.0.0.1");
+    length = sizeof from;
+    int a = accept(l, (struct sockaddr *)&from, &length);
+    unsigned char mapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1};
+    check(a >= 0 && from.sin6_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&from.sin6_addr) && memcmp(&from.sin6_addr, mapped, 16) == 0,
+          "accepted, from ::ffff:127.0.0.1");
+    check(write_all(c, "4to6", 4) == 0 && read(a, datagram, sizeof datagram) == 4 && memcmp(datagram, "4to6", 4) == 0, "and its bytes come");
+    close(a);
+    close(c);
+    close(l);
+    if (failures) {
+        printf("cnet: six: %d of %d checks failed\n", failures, checks);
+        return 1;
+    }
+    printf("cnet: six: %d checks, all passed\n", checks);
+    return 0;
+}
+
+static int self(void)
+{
+    datagrams();
+    pieces();
+    streams();
+    many();
+    if (failures) {
+        printf("cnet: self: %d of %d checks failed\n", failures, checks);
+        return 1;
+    }
+    printf("cnet: self: %d checks, all passed\n", checks);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "self") == 0)
+        return self();
+    if (argc == 3 && strcmp(argv[1], "six") == 0)
+        return six(atoi(argv[2]));
+    if ((argc == 3 || argc == 4) && strcmp(argv[1], "resolve") == 0)
+        return resolve(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc >= 5 && strcmp(argv[1], "send") == 0) {
         int port = atoi(argv[3]);
         if (port <= 0 || port > 65535)

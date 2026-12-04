@@ -30,8 +30,18 @@
 //! more requests are read. They stay in the channel, and when that is
 //! full the client is told so (QueueFull) - the client that sends
 //! faster than the wire takes is the one that waits.
+//!
+//! A listener may instead take its frames through shared rings (K54,
+//! LISTEN_RING): memory both map, a ring of the frames it gets and one
+//! of the frames it sends, and no message for a frame - only a doorbell,
+//! when the other side has said it sleeps. A ring that is full drops
+//! the frame, as a full channel does; one to send waits in its ring
+//! while the card has no room, as pieces wait in the channel.
 
-use abi::nic::{self, Assembler, Fed, Listeners, Stats};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use abi::nic::{self, Assembler, Fed, Hint, Listeners, Stats};
+use ring::{Consumer, Producer};
 
 use crate::{println, Error, Handle};
 
@@ -43,15 +53,40 @@ pub trait Card {
     fn link_up(&mut self) -> bool;
     /// Every frame the card has received since the last call, in order,
     /// to `pass` - the frame (without anything the card puts in front
-    /// of it), or None for one that could not be used. Each buffer goes
-    /// back to the card after `pass` has seen it.
-    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>));
+    /// of it), or None for one that could not be used, and whether the
+    /// card checked its checksums and found them right (K58). Each
+    /// buffer goes back to the card after `pass` has seen it.
+    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool));
     /// Puts `frame` (FRAME_MIN to FRAME_MAX bytes: checked before this
     /// is called) on the wire, filled up to WIRE_MIN. False if the card
     /// has no room.
     fn send(&mut self, frame: &[u8]) -> bool;
+    /// What the card does itself (abi::nic's OFFLOAD_ bits, K58).
+    fn offloads(&self) -> u8 {
+        0
+    }
+    /// As `send`, with a HINT (K58): the checksum the card is to finish,
+    /// and perhaps the segment it is to cut up (a frame of up to
+    /// SEGMENTED_MAX then). A card that cannot: the checksum finished
+    /// here, in software, and a segment refused - the client was told
+    /// what the card does, and should not have sent one.
+    fn send_hinted(&mut self, frame: &[u8], hint: Hint) -> bool {
+        if hint.segment != 0 || frame.len() > nic::FRAME_MAX {
+            return false;
+        }
+        let mut copy = [0u8; nic::FRAME_MAX];
+        copy[..frame.len()].copy_from_slice(frame);
+        hint.finish(&mut copy[..frame.len()]) && self.send(&copy[..frame.len()])
+    }
     /// Takes back what the card has finished sending.
     fn take_sent(&mut self);
+
+    /// The groups whose frames the card is to take (K36). A card that
+    /// takes every frame on the wire (virtio's) need do nothing: the
+    /// driver keeps back those of other groups itself.
+    fn set_groups(&mut self, groups: &[[u8; nic::ADDRESS]]) {
+        let _ = groups;
+    }
     /// True if the card has no room for another frame - and then, if it
     /// interrupts, it has been asked to say when it has.
     fn transmit_full(&mut self) -> bool;
@@ -59,23 +94,120 @@ pub trait Card {
     fn interrupt_seen(&mut self);
 }
 
+/// A listener's rings (K54): the frames it gets, and the frames it sends.
+struct Rings {
+    /// The listener: its channel, where the doorbells go.
+    who: Handle,
+    memory: Handle,
+    base: *mut u8,
+    frames_in: Producer,
+    frames_out: Consumer,
+}
+
+impl Rings {
+    /// The rings in `memory`, mapped and said taken (RING_TAKEN) - or
+    /// None, and the memory let go, if it is not RING_MEMORY bytes of
+    /// fresh rings.
+    fn take(who: Handle, memory: Handle) -> Option<Rings> {
+        let big_enough = crate::memory_size(memory).is_ok_and(|size| size >= nic::RING_MEMORY as u64);
+        let base = if big_enough { crate::memory_map(memory, true).ok() } else { None };
+        let Some(base) = base else {
+            let _ = crate::close(memory);
+            return None;
+        };
+        // SAFETY: the mapping is RING_MEMORY bytes or more (its size,
+        // above), page-aligned, and kept until `release`. RING_TAKEN_AT
+        // is 4-aligned, and both sides reach that word only atomically.
+        let taken = unsafe { &*(base.add(nic::RING_TAKEN_AT) as *const AtomicU32) };
+        // SAFETY: RING_IN and RING_OUT are 64-aligned, and each ring's
+        // `ring::size(RING_CAPACITY)` bytes lie inside the mapping (the
+        // layout's sums, RING_MEMORY at most). This driver is the one
+        // producer of the frames in, and the one consumer of those out:
+        // the client's channel is its own, and a second LISTEN_RING
+        // brings another memory object.
+        let rings = unsafe {
+            Producer::new(base.add(nic::RING_IN), nic::RING_CAPACITY).zip(Consumer::new(base.add(nic::RING_OUT), nic::RING_CAPACITY))
+        };
+        match rings {
+            // Fresh: never taken before (a client's mistake, or a test).
+            Some((frames_in, frames_out)) if taken.load(Ordering::Acquire) == 0 => {
+                taken.store(nic::RING_TAKEN, Ordering::Release);
+                Some(Rings { who, memory, base, frames_in, frames_out })
+            }
+            _ => {
+                let _ = crate::memory_unmap(base);
+                let _ = crate::close(memory);
+                None
+            }
+        }
+    }
+
+    /// The memory let go: unmapped and closed. (The channel is the
+    /// listener's, closed with it.)
+    fn release(self) {
+        let _ = crate::memory_unmap(self.base);
+        let _ = crate::close(self.memory);
+    }
+}
+
 /// What the service keeps besides the card.
 struct Service {
     stats: Stats,
     /// Who gets the frames that arrive: by the type of each.
     listeners: Listeners<Handle, { nic::LISTENERS_MAX }>,
+    /// The listeners that take their frames through rings (K54).
+    rings: [Option<Rings>; nic::LISTENERS_MAX],
     /// The frame a client is sending, as its pieces arrive.
     outgoing: Assembler,
+    /// A frame to send, out of a ring: its hint's bytes and the frame.
+    from_ring: alloc::vec::Vec<u8>,
+    /// Frames to send until the driver dies in one (K82), 0 for never.
+    crash_in: u64,
+    /// The groups whose frames are taken (K36).
+    groups: alloc::vec::Vec<[u8; nic::ADDRESS]>,
+}
+
+/// Sends one whole frame a client gave, from its pieces or its ring.
+/// True if it was the frame the driver is to die in (K82, CRASH): it is
+/// not sent, and the caller dies.
+fn send_frame(stats: &mut Stats, crash_in: &mut u64, card: &mut impl Card, frame: &[u8], hint: Option<Hint>) -> bool {
+    if *crash_in > 0 {
+        *crash_in -= 1;
+        if *crash_in == 0 {
+            return true;
+        }
+    }
+    let sent = match hint {
+        Some(hint) => frame.len() >= nic::FRAME_MIN && card.send_hinted(frame, hint),
+        None => (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()) && card.send(frame),
+    };
+    if sent {
+        stats.sent += 1;
+    } else {
+        stats.refused += 1;
+    }
+    false
+}
+
+/// Lets go of `who`'s rings, if it had any.
+fn release_rings(rings: &mut [Option<Rings>], who: Handle) {
+    for slot in rings {
+        if slot.as_ref().is_some_and(|r| r.who == who) {
+            if let Some(r) = slot.take() {
+                r.release();
+            }
+        }
+    }
 }
 
 impl Service {
     /// One frame from the card: passed on, or dropped and counted.
-    fn arrived(&mut self, frame: Option<&[u8]>, address: &[u8; nic::ADDRESS]) {
+    fn arrived(&mut self, frame: Option<&[u8]>, checked: bool, address: &[u8; nic::ADDRESS]) {
         self.stats.received += 1;
         match frame {
             Some(frame) if (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()) => {
-                if nic::for_us(frame, address) {
-                    self.pass_on(frame);
+                if nic::for_us(frame, address) || frame.get(..nic::ADDRESS).is_some_and(|to| self.groups.iter().any(|group| to == group)) {
+                    self.pass_on(frame, checked);
                 } else {
                     self.stats.not_ours += 1;
                 }
@@ -85,13 +217,40 @@ impl Service {
         }
     }
 
-    /// Sends `frame` to whoever listens for frames of its type.
-    fn pass_on(&mut self, frame: &[u8]) {
+    /// Sends `frame` to whoever listens for frames of its type - its
+    /// last piece CHECKED, if the card checked it (K58).
+    fn pass_on(&mut self, frame: &[u8], checked: bool) {
         let Some(listener) = nic::frame_type(frame).and_then(|kind| self.listeners.find(kind)) else {
             self.stats.dropped += 1;
             return;
         };
         let to = listener.who;
+        if let Some(rings) = self.rings.iter_mut().flatten().find(|r| r.who == to) {
+            let tag = if checked { nic::RING_CHECKED } else { 0 };
+            let outcome = match rings.frames_in.push(tag, &[frame]) {
+                Ok(()) if rings.frames_in.wake_needed() => match crate::send(to, &[nic::RING_READY], &[]) {
+                    // A full channel holds doorbells enough already.
+                    Ok(()) | Err(Error::QueueFull) => Ok(()),
+                    Err(error) => Err(error),
+                },
+                Ok(()) => Ok(()),
+                Err(ring::Error::Full) => Err(Error::QueueFull),
+                // Too long cannot be (FRAME_MAX here); broken: the
+                // listener's mistake, and the end of it.
+                Err(_) => Err(Error::PeerClosed),
+            };
+            match outcome {
+                Ok(()) => self.stats.delivered += 1,
+                Err(Error::QueueFull) => self.stats.dropped += 1,
+                Err(_) => {
+                    self.stats.dropped += 1;
+                    self.listeners.remove(to);
+                    release_rings(&mut self.rings, to);
+                    let _ = crate::close(to);
+                }
+            }
+            return;
+        }
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut send = |op: u8, piece: &[u8]| {
             message[0] = op;
@@ -105,6 +264,8 @@ impl Service {
         }
         if outcome.is_ok() {
             for (n, (op, piece)) in nic::split(frame).enumerate() {
+                // The card checked it (K58): said by the last piece.
+                let op = if op == nic::LAST && checked { nic::CHECKED } else { op };
                 outcome = send(op, piece);
                 if outcome.is_err() {
                     listener.torn = n > 0;
@@ -125,20 +286,79 @@ impl Service {
         }
     }
 
-    /// One message with no handle: a piece of a frame to send.
-    fn piece(&mut self, card: &mut impl Card, message: &[u8]) {
-        let frame = match self.outgoing.feed(message) {
-            Fed::Frame(whole) => whole,
-            Fed::More => return,
+    /// One message with no handle: a piece of a frame to send. True if
+    /// that made the frame the driver is to die in (K82, CRASH): it is
+    /// not sent, and the caller dies.
+    fn piece(&mut self, card: &mut impl Card, message: &[u8]) -> bool {
+        let (fed, hint, _) = self.outgoing.feed_with(message);
+        match fed {
+            Fed::Frame(whole) => send_frame(&mut self.stats, &mut self.crash_in, card, whole, hint),
+            Fed::More => false,
             Fed::TooLong | Fed::NotAFrame => {
                 self.stats.refused += 1;
-                return;
+                false
             }
-        };
-        if (nic::FRAME_MIN..=nic::FRAME_MAX).contains(&frame.len()) && card.send(frame) {
-            self.stats.sent += 1;
-        } else {
-            self.stats.refused += 1;
+        }
+    }
+
+    /// The frames waiting in the listeners' rings (K54), sent while the
+    /// card has room. True if one was the frame to die in (K82).
+    fn send_from_rings(&mut self, card: &mut impl Card) -> bool {
+        for slot in &mut self.rings {
+            let Some(rings) = slot else { continue };
+            while !card.transmit_full() {
+                let (tag, length) = match rings.frames_out.next(&mut self.from_ring) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => break,
+                    Err(ring::Error::TooLong) => {
+                        self.stats.refused += 1;
+                        continue;
+                    }
+                    // The client's mistake: its rings are given up, and
+                    // it is a listener no longer (it finds its channel
+                    // closed, and asks again).
+                    Err(_) => {
+                        let who = rings.who;
+                        self.listeners.remove(who);
+                        if let Some(r) = slot.take() {
+                            r.release();
+                        }
+                        let _ = crate::close(who);
+                        break;
+                    }
+                };
+                let record = &self.from_ring[..length];
+                let (hint, frame) = if tag & nic::RING_HINTED != 0 && length >= Hint::SIZE {
+                    let mut message = [nic::HINT; 1 + Hint::SIZE];
+                    message[1..].copy_from_slice(&record[..Hint::SIZE]);
+                    (Hint::from_message(&message), &record[Hint::SIZE..])
+                } else {
+                    (None, record)
+                };
+                if send_frame(&mut self.stats, &mut self.crash_in, card, frame, hint) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a ring holds a frame to send; if none does, each has
+    /// been told this driver sleeps - a client that writes rings.
+    fn rings_sleep(&self) -> bool {
+        let mut asleep = true;
+        for rings in self.rings.iter().flatten() {
+            asleep &= rings.frames_out.sleep();
+        }
+        if !asleep {
+            self.rings_awake();
+        }
+        asleep
+    }
+
+    fn rings_awake(&self) {
+        for rings in self.rings.iter().flatten() {
+            rings.frames_out.awake();
         }
     }
 
@@ -150,6 +370,7 @@ impl Service {
                 reply[0] = nic::OK;
                 reply[1..=nic::ADDRESS].copy_from_slice(&card.address());
                 reply[1 + nic::ADDRESS] = u8::from(card.link_up());
+                reply[2 + nic::ADDRESS] = card.offloads();
                 1 + nic::INFO_SIZE
             }
             [nic::STATS] => {
@@ -157,12 +378,35 @@ impl Service {
                 reply[1..=Stats::SIZE].copy_from_slice(&self.stats.to_bytes());
                 1 + Stats::SIZE
             }
+            [nic::GROUPS, groups @ ..] => {
+                let (groups, rest) = groups.as_chunks::<{ nic::ADDRESS }>();
+                if !rest.is_empty() || groups.len() > nic::GROUPS_MAX || !groups.iter().all(nic::is_group) {
+                    reply[0] = nic::BAD_REQUEST;
+                    return 1;
+                }
+                self.groups = groups.to_vec();
+                card.set_groups(groups);
+                reply[0] = nic::OK;
+                1
+            }
             _ => {
                 reply[0] = nic::BAD_REQUEST;
                 1
             }
         }
     }
+}
+
+/// The test of a driver killed mid-I/O (K82): a frame whole and not
+/// sent, frames before it perhaps still in the card's ring, no goodbye.
+/// init restarts the driver; the stack's frames meanwhile are lost, as
+/// on any wire, and TCP sends them again.
+fn die_mid_send(name: &str) -> ! {
+    println!("[{name}] dying mid-send, as asked: a frame not sent");
+    // SAFETY: none - this is the test: a driver that faults mid-I/O.
+    // Address 0 is never mapped.
+    unsafe { core::ptr::read_volatile(core::ptr::null::<u8>()) };
+    unreachable!("address 0 was read")
 }
 
 /// An Ethernet address, written the usual way.
@@ -180,7 +424,15 @@ impl core::fmt::Display for Address {
 /// it is polled, a tick at a time. `name` is the driver's, for its log
 /// lines.
 pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Option<Handle>) -> i64 {
-    let mut service = Service { stats: Stats::default(), listeners: Listeners::new(), outgoing: Assembler::new() };
+    let mut service = Service {
+        stats: Stats::default(),
+        listeners: Listeners::new(),
+        rings: core::array::from_fn(|_| None),
+        outgoing: Assembler::new(),
+        from_ring: alloc::vec![0; Hint::SIZE + nic::SEGMENTED_MAX],
+        crash_in: 0,
+        groups: alloc::vec::Vec::new(),
+    };
     let address = card.address();
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut reply = [0u8; abi::MESSAGE_MAX as usize];
@@ -188,14 +440,24 @@ pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Opti
         // What the card has done since the last look, first: frames in,
         // send buffers back. Before waiting again the card must have
         // been looked at *after* the interrupt was answered.
-        card.receive(&mut |frame| service.arrived(frame, &address));
+        card.receive(&mut |frame, checked| service.arrived(frame, checked, &address));
         card.take_sent();
+        // And what the clients with rings have to send (K54).
+        if service.send_from_rings(card) {
+            die_mid_send(name);
+        }
 
         // The card, or a client - or the card alone, while it has no
         // room for another frame to send. Without an interrupt the
         // card is asked again each tick (it polls): slower, and correct.
+        // With room, and frames still in a ring (written since the
+        // look above): the card and the clients only if they are ready
+        // now, and round again.
         let full = card.transmit_full();
+        let pending = !full && !service.rings_sleep();
         let ready = match interrupt {
+            Some(line) if pending => crate::poll(&[line, requests]),
+            None if pending => crate::poll(&[requests, requests]),
             Some(line) if full => crate::object_wait(&[line, line]).map(|_| Some(0)),
             Some(line) => crate::object_wait(&[line, requests]).map(Some),
             None if full => {
@@ -204,6 +466,7 @@ pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Opti
             }
             None => crate::object_wait_until(&[requests, requests], crate::ticks() + 1),
         };
+        service.rings_awake();
         match (ready, interrupt) {
             (Ok(Some(0)), Some(line)) => {
                 // Taken, so that the next one can come; answered, so
@@ -231,14 +494,23 @@ pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Opti
         };
         let request = &message[..n];
         match (request.first().copied(), count) {
+            // A doorbell (K54): frames to send in a ring - sent above,
+            // the next time round.
+            (Some(nic::RING_SEND), 0) if n == 1 => {}
             // A piece of a frame to send: no handle, no answer.
-            (_, 0) => service.piece(card, request),
+            (_, 0) => {
+                if service.piece(card, request) {
+                    die_mid_send(name);
+                }
+            }
             // A new listener: for the frame types it names, in place
             // of whoever listened for them. (Closing a channel is how a
             // listener is told that it is one no longer.)
             (Some(nic::LISTEN), 1) => match nic::listen_types(&request[1..]) {
                 Some((types, count)) => {
+                    let rings = &mut service.rings;
                     service.listeners.add(handles[0], &types[..count], |ended| {
+                        release_rings(rings, ended);
                         let _ = crate::close(ended);
                     });
                 }
@@ -246,6 +518,38 @@ pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Opti
                     let _ = crate::close(handles[0]);
                 }
             },
+            // A new listener with rings (K54): as LISTEN, its frames
+            // through the memory it brought. Rings that cannot be taken:
+            // both handles closed, and the client listens with messages.
+            (Some(nic::LISTEN_RING), 2) => {
+                let taken = match nic::listen_types(&request[1..]) {
+                    Some(types) => Rings::take(handles[0], handles[1]).map(|rings| (types, rings)),
+                    None => {
+                        let _ = crate::close(handles[1]);
+                        None
+                    }
+                };
+                match taken {
+                    Some(((types, count), rings)) => match service.rings.iter().position(Option::is_none) {
+                        Some(free) => {
+                            service.rings[free] = Some(rings);
+                            let slots = &mut service.rings;
+                            service.listeners.add(handles[0], &types[..count], |ended| {
+                                release_rings(slots, ended);
+                                let _ = crate::close(ended);
+                            });
+                        }
+                        // (No room: there are as many as listeners.)
+                        None => {
+                            rings.release();
+                            let _ = crate::close(handles[0]);
+                        }
+                    },
+                    None => {
+                        let _ = crate::close(handles[0]);
+                    }
+                }
+            }
             // A question, with the channel to answer on.
             (_, 1) => {
                 // The test of a driver that has stopped: answered first.
@@ -254,6 +558,11 @@ pub fn serve(card: &mut impl Card, name: &str, requests: Handle, interrupt: Opti
                     stall = u64::from_le_bytes(request[1..9].try_into().unwrap_or([0; 8]));
                 }
                 let length = if (1..=abi::STALL_MAX).contains(&stall) {
+                    reply[0] = nic::OK;
+                    1
+                } else if let Some(frames) = nic::crash_count(request) {
+                    service.crash_in = frames;
+                    println!("[{name}] asked to die in the middle of sending frame {frames} from now");
                     reply[0] = nic::OK;
                     1
                 } else {

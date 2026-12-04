@@ -1,0 +1,7 @@
+# ls: its whole job is files, and it only reads them: the channel that
+# cannot change anything.
+uses files from files.look
+uses tmp from tmp.look
+uses mnt from mnt.look
+uses dev
+uses proc

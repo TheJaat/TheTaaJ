@@ -15,7 +15,72 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 const PHYSICAL: u64 = 0x0040_0000;
-const BLOCKS: u64 = 8192;
+// Smaller under Miri, which interprets every byte copied (K187).
+const BLOCKS: u64 = if cfg!(miri) { 512 } else { 8192 };
+
+
+/// The DMA memory: bytes, page-aligned as real DMA memory is. The driver
+/// reads and writes it in 32- and 64-bit words; in a `Vec<u8>` those were
+/// at any address, and a misaligned word is undefined behaviour, which
+/// Miri found (K187), as in usb's.
+///
+/// And one base pointer for everyone: the driver's `Dma` and the
+/// simulator's slices both come from it. With the driver's pointer taken
+/// through a `&mut [u8]`, each slice the simulator took afterwards was a
+/// new exclusive borrow that made the driver's pointer invalid - Rust's
+/// aliasing rules, which Miri checks: the simulator plays a device, which
+/// on a real machine is outside Rust altogether.
+pub struct Memory {
+    pages: Vec<Page>,
+    length: usize,
+    base: *mut u8,
+}
+
+impl Default for Memory {
+    fn default() -> Memory {
+        Memory::new(0)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C, align(4096))]
+struct Page([u8; 4096]);
+
+impl Memory {
+    pub fn new(length: usize) -> Memory {
+        let mut pages = std::vec![Page([0; 4096]); length.div_ceil(4096)];
+        // From the Vec's buffer, with no reference in between; the pages
+        // never move (the Vec is never grown).
+        let base = pages.as_mut_ptr().cast();
+        Memory { pages, length, base }
+    }
+
+    /// The memory's start, for the driver's `Dma`.
+    pub fn base(&self) -> *mut u8 {
+        self.base
+    }
+
+    /// Makes it `length` bytes long, if that is shorter (as Vec::truncate).
+    pub fn truncate(&mut self, length: usize) {
+        self.length = self.length.min(length);
+    }
+}
+
+impl core::ops::Deref for Memory {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the pages are `length` bytes and more, one after another,
+        // owned by `self`.
+        unsafe { core::slice::from_raw_parts(self.base, self.length) }
+    }
+}
+
+impl core::ops::DerefMut for Memory {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as for `deref`, and borrowed mutably.
+        unsafe { core::slice::from_raw_parts_mut(self.base, self.length) }
+    }
+}
 
 #[derive(Clone, Copy, Default, Debug)]
 struct SubmissionQueue {
@@ -34,7 +99,12 @@ struct CompletionQueue {
     head: u32,
     phase: bool,
     interrupts: bool,
+    /// The MSI-X vector it raises (K79).
+    vector: u32,
 }
+
+/// Queues a simulated controller can have: the admin pair and seven.
+const SIM_QUEUES: usize = 8;
 
 #[derive(Default)]
 struct State {
@@ -44,9 +114,18 @@ struct State {
     aqa: u32,
     asq: u64,
     acq: u64,
-    sqs: [Option<SubmissionQueue>; 4],
-    cqs: [Option<CompletionQueue>; 4],
-    memory: Vec<u8>,
+    sqs: [Option<SubmissionQueue>; SIM_QUEUES],
+    cqs: [Option<CompletionQueue>; SIM_QUEUES],
+    /// How many I/O queues SET FEATURES allows (K79); None: the
+    /// controller refuses the command.
+    queues_max: Option<u32>,
+    /// The I/O queues SET FEATURES was asked for, as it answered.
+    queues_allowed: Option<u32>,
+    /// Word 0 of the next answer posted.
+    result_next: u32,
+    /// Interrupts raised, by vector (K79).
+    by_vector: [u32; SIM_QUEUES],
+    memory: Memory,
     disk: Vec<u8>,
     model: String,
     /// MDTS: the most one command moves, a power of two of 4 KiB pages.
@@ -63,6 +142,12 @@ struct State {
     interrupts: u32,
     /// How many times CC.EN went from 0 to 1.
     enables: u32,
+    /// How many times CC.SHN asked for a normal shutdown (K8).
+    shutdowns: u32,
+    /// K10: the I/O queue's commands are not run when its doorbell rings
+    /// but kept, up to this tail, until `release_reversed`.
+    hold_io: bool,
+    held_tail: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -110,7 +195,8 @@ impl State {
     fn post(&mut self, cq: u16, sq: u16, sq_head: u32, id: u16, status: u16) {
         let mut q = self.cqs[usize::from(cq)].expect("an answer for a queue that does not exist");
         assert_ne!((q.tail + 1) % q.entries, q.head, "the completion queue is full: the driver did not read it");
-        let words = [0u32, 0, sq_head | u32::from(sq) << 16, u32::from(id) | u32::from(q.phase) << 16 | u32::from(status) << 17];
+        let result = core::mem::take(&mut self.result_next);
+        let words = [result, 0, sq_head | u32::from(sq) << 16, u32::from(id) | u32::from(q.phase) << 16 | u32::from(status) << 17];
         let address = q.address + 16 * u64::from(q.tail);
         for (n, word) in words.iter().enumerate() {
             self.at(address + 4 * n as u64, 4).copy_from_slice(&word.to_le_bytes());
@@ -121,8 +207,28 @@ impl State {
         }
         if q.interrupts {
             self.interrupts += 1;
+            self.by_vector[q.vector as usize] += 1;
         }
         self.cqs[usize::from(cq)] = Some(q);
+    }
+
+    /// K10: what the I/O queue held, run last first - a controller that
+    /// finishes commands in its own order, as real ones do.
+    fn release_reversed(&mut self) {
+        let Some(tail) = self.held_tail.take() else { return };
+        let mut sq = self.sqs[1].expect("no I/O queue");
+        let mut commands = Vec::new();
+        while sq.head != tail {
+            let address = sq.address + 64 * u64::from(sq.head);
+            commands.push((0..16).map(|i| self.word(address + 4 * i)).collect::<Vec<u32>>());
+            sq.head = (sq.head + 1) % sq.entries;
+        }
+        self.sqs[1] = Some(sq);
+        for c in commands.iter().rev() {
+            let (opcode, id) = (c[0] as u8, (c[0] >> 16) as u16);
+            let status = self.execute(1, opcode, c);
+            self.post(sq.cq, 1, sq.head, id, status);
+        }
     }
 
     /// Runs what queue `n`'s SQ holds, up to `tail`.
@@ -191,15 +297,31 @@ impl State {
                     self.at(prp1, 4096).copy_from_slice(&page);
                     0
                 }
+                admin::SET_FEATURES => {
+                    assert_eq!(c[10] & 0xFF, admin::FEATURE_QUEUES, "only the number of queues is set");
+                    assert!(self.cqs[1].is_none(), "the number of queues set after queues were made");
+                    let Some(max) = self.queues_max else { return 0x02 }; // invalid field
+                    let (sqs, cqs) = ((c[11] & 0xFFFF) + 1, (c[11] >> 16) + 1);
+                    assert_eq!(sqs, cqs, "as many SQs as CQs");
+                    let allowed = sqs.min(max);
+                    self.queues_allowed = Some(allowed);
+                    self.result_next = (allowed - 1) | (allowed - 1) << 16;
+                    0
+                }
                 admin::CREATE_CQ => {
                     let (id, entries) = ((c[10] & 0xFFFF) as usize, (c[10] >> 16) + 1);
                     assert_eq!(c[11] & 1, 1, "physically contiguous");
-                    assert_eq!(c[11] >> 16, 0, "interrupt vector 0");
+                    let (interrupts, vector) = (c[11] & 2 != 0, c[11] >> 16);
+                    assert!(interrupts || vector == 0, "a vector for a queue that does not interrupt");
                     assert!(entries <= reg::queue_entries_max(self.cap) && entries >= 2);
                     assert_eq!(prp1 % layout::PAGE as u64, 0);
-                    assert!(id >= 1 && self.cqs[id].is_none(), "a CQ made twice, or as the admin one");
-                    let interrupts = c[11] & 2 != 0;
-                    self.cqs[id] = Some(CompletionQueue { address: prp1, entries, tail: 0, head: 0, phase: true, interrupts });
+                    assert!(id >= 1 && id < SIM_QUEUES && self.cqs[id].is_none(), "a CQ made twice, or as the admin one");
+                    // More than one I/O queue only as many as SET FEATURES
+                    // allowed (K79); one always.
+                    assert!(id == 1 || self.queues_allowed.is_some_and(|n| id as u32 <= n), "CQ {id}: more queues than were allowed");
+                    let clash = self.cqs.iter().flatten().any(|q| q.address == prp1) || self.sqs.iter().flatten().any(|q| q.address == prp1);
+                    assert!(!clash, "two queues in one page");
+                    self.cqs[id] = Some(CompletionQueue { address: prp1, entries, tail: 0, head: 0, phase: true, interrupts, vector });
                     0
                 }
                 admin::CREATE_SQ => {
@@ -287,18 +409,28 @@ impl Bus for Sim {
                     assert_eq!(s.acq % layout::PAGE as u64, 0, "the admin CQ must be a page");
                     let (sq_entries, cq_entries) = ((s.aqa & 0xFFF) + 1, ((s.aqa >> 16) & 0xFFF) + 1);
                     assert!(sq_entries >= 2 && cq_entries >= 2);
-                    s.sqs = [None; 4];
-                    s.cqs = [None; 4];
+                    s.sqs = [None; SIM_QUEUES];
+                    s.cqs = [None; SIM_QUEUES];
+                    s.queues_allowed = None;
                     s.sqs[0] = Some(SubmissionQueue { address: s.asq, entries: sq_entries, head: 0, cq: 0 });
-                    let interrupts = true; // the admin CQ always may
-                    s.cqs[0] = Some(CompletionQueue { address: s.acq, entries: cq_entries, tail: 0, head: 0, phase: true, interrupts });
+                    let interrupts = true; // the admin CQ always may, on vector 0
+                    s.cqs[0] = Some(CompletionQueue { address: s.acq, entries: cq_entries, tail: 0, head: 0, phase: true, interrupts, vector: 0 });
                     s.csts = reg::CSTS_READY;
                     s.enables += 1;
                 } else if !enable {
-                    // Off: a reset. Every queue is gone, every error too.
-                    s.sqs = [None; 4];
-                    s.cqs = [None; 4];
+                    // Off: a reset. Every queue is gone, every error too,
+                    // and what SET FEATURES said.
+                    s.sqs = [None; SIM_QUEUES];
+                    s.cqs = [None; SIM_QUEUES];
+                    s.queues_allowed = None;
                     s.csts = 0;
+                }
+                // A shutdown asked of a controller that is on: done at
+                // once (CSTS.SHST 10). The queues stay; the next command
+                // would be refused until it is reset (not simulated).
+                if enable && value & reg::CC_SHUTDOWN == reg::CC_SHUTDOWN_NORMAL && s.cc & reg::CC_SHUTDOWN == 0 {
+                    s.csts |= reg::CSTS_SHUTDOWN_DONE;
+                    s.shutdowns += 1;
                 }
                 s.cc = value;
             }
@@ -307,7 +439,9 @@ impl Bus for Sim {
                 let n = (register - reg::DOORBELLS) / stride;
                 assert_eq!((register - reg::DOORBELLS) % stride, 0, "a doorbell between doorbells");
                 assert!(s.csts & reg::CSTS_READY != 0, "a doorbell rung while the controller is off");
-                if n.is_multiple_of(2) {
+                if n == 2 && s.hold_io {
+                    s.held_tail = Some(value);
+                } else if n.is_multiple_of(2) {
                     s.run(n / 2, value);
                 } else {
                     let mut q = s.cqs[n / 2].expect("a head doorbell for a queue that does not exist");
@@ -338,12 +472,13 @@ fn cap(entries: u32, stride: u64) -> u64 {
 fn machine() -> Sim {
     let s = State {
         cap: cap(64, 0),
-        memory: vec![0; layout::needed(32 * layout::PAGE)],
+        memory: Memory::new(layout::needed(32 * layout::PAGE)),
         disk: (0..BLOCKS as usize * SECTOR).map(|i| (i * 13 + i / SECTOR) as u8).collect(),
         model: "QEMU NVMe Ctrl".into(),
         mdts: 7,
         namespaces: Some(vec![1]),
         block_shift: 9,
+        queues_max: Some(64), // QEMU's default
         ..State::default()
     };
     Sim(Rc::new(RefCell::new(s)))
@@ -352,7 +487,7 @@ fn machine() -> Sim {
 fn start(sim: &Sim, interrupts: bool) -> Result<Disk<Sim>, &'static str> {
     let (base, size) = {
         let mut s = sim.0.borrow_mut();
-        (s.memory.as_mut_ptr(), s.memory.len())
+        (s.memory.base(), s.memory.len())
     };
     // SAFETY: the Vec stays alive (and is never resized) as long as the
     // Sim, which the Disk holds.
@@ -378,8 +513,12 @@ fn the_controller_is_set_up_and_its_namespace_found() {
     assert_eq!(disk.controller.model(), "QEMU NVMe Ctrl");
     assert_eq!(disk.namespace, Namespace { id: 1, blocks: BLOCKS, block_size: 512 });
     assert_eq!(disk.version, (1, 4));
-    assert_eq!(disk.sectors_max(), 256);
-    assert_eq!(disk.sectors_per_command(), 256, "MDTS 7 is 512 KiB: more than the memory holds");
+    // 128 KiB, and with 512-byte blocks the room kept for big ones too.
+    // 128 KiB: the pages kept for big blocks are not data with 512-byte
+    // sectors.
+    let sectors = (32 * layout::PAGE / SECTOR) as u32;
+    assert_eq!(disk.sectors_max(), sectors);
+    assert_eq!(disk.sectors_per_command(), sectors, "MDTS 7 is 512 KiB: more than the memory holds");
     let s = sim.0.borrow();
     assert_eq!((s.asq, s.acq), (PHYSICAL, PHYSICAL + 0x1000));
     assert_eq!(s.aqa, 15 << 16 | 15);
@@ -406,7 +545,9 @@ fn every_shape_of_transfer_goes_and_comes_back() {
     // One sector; a page; a page and a sector (PRP2 a page); two pages;
     // two and a bit (PRP2 a list); all 256 sectors (a list of 31).
     for (n, &count) in [1u32, 8, 9, 16, 17, 256].iter().enumerate() {
-        let at = 1000 + 300 * n as u64;
+        // On the disk whatever its size (smaller under Miri); with 8192
+        // blocks, 1000 to 2500 as always.
+        let at = (1000 + 300 * n as u64) % (BLOCKS - 256);
         let pattern: Vec<u8> = (0..count as usize * SECTOR).map(|i| (i % 253) as u8 ^ n as u8).collect();
         data(&mut disk, pattern.len()).copy_from_slice(&pattern);
         disk.transfer(true, at, count).unwrap();
@@ -541,8 +682,8 @@ fn the_first_active_namespace_is_used() {
 #[test]
 fn what_cannot_be_driven_is_refused() {
     let sim = machine();
-    sim.0.borrow_mut().block_shift = 12;
-    assert_eq!(start(&sim, true).err(), Some("the namespace's blocks are not 512 bytes"));
+    sim.0.borrow_mut().block_shift = 13;
+    assert_eq!(start(&sim, true).err(), Some("the namespace's blocks are bigger than 4 KiB"));
     let sim = machine();
     sim.0.borrow_mut().cap &= !(1 << 37);
     assert_eq!(start(&sim, true).err(), Some("the controller does not speak the NVM command set"));
@@ -604,4 +745,322 @@ fn identify_answers_are_read() {
     assert!(identify_namespace(5, &ns).is_err());
     assert_eq!(identify_namespace(5, &[0; 4096]), Err("the namespace has no blocks"));
     assert_eq!(first_namespace(&[0; 4096]), None);
+}
+
+/// K8: a namespace of 4 KiB blocks, served as 512-byte sectors. Reads
+/// and writes that start and end inside blocks change exactly the
+/// sectors asked for, and nothing around them: the disk is compared
+/// with a copy changed the same way, after each of many requests.
+#[test]
+fn a_namespace_of_4k_blocks_is_served_in_sectors() {
+    let sim = machine();
+    sim.0.borrow_mut().block_shift = 12;
+    let mut disk = start(&sim, true).unwrap();
+    assert_eq!(disk.namespace.block_size, 4096);
+    assert_eq!(disk.sectors(), BLOCKS);
+    assert!(disk.sectors_max() >= 256, "a request of the protocol's most must fit: {}", disk.sectors_max());
+    let mut model = sim.0.borrow().disk.clone();
+    let mut seed = 7u64;
+    let mut next = |below: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % below
+    };
+    for round in 0..200u32 {
+        let count = 1 + next(u64::from(disk.sectors_max().min(40))) as u32;
+        let sector = next(BLOCKS - u64::from(count));
+        let length = count as usize * SECTOR;
+        let range = sector as usize * SECTOR..sector as usize * SECTOR + length;
+        if round % 2 == 0 {
+            let bytes: Vec<u8> = (0..length).map(|i| (i as u32 * 7 + round) as u8).collect();
+            data(&mut disk, length).copy_from_slice(&bytes);
+            disk.transfer(true, sector, count).unwrap();
+            model[range].copy_from_slice(&bytes);
+            assert!(sim.0.borrow().disk == model, "round {round}: writing {count} at {sector} changed other sectors");
+        } else {
+            disk.transfer(false, sector, count).unwrap();
+            assert_eq!(data(&mut disk, length), &model[range], "round {round}: reading {count} at {sector}");
+        }
+    }
+    // Every command named whole blocks of 4 KiB.
+    let blocks = (BLOCKS / 8) as u64;
+    assert!(sim.0.borrow().done.iter().all(|&(_, _, lba, n)| lba + u64::from(n) <= blocks));
+    // The most at once, from the middle of a block to the middle of one.
+    let most = disk.sectors_max();
+    let bytes: Vec<u8> = (0..most as usize * SECTOR).map(|i| (i % 251) as u8).collect();
+    data(&mut disk, bytes.len()).copy_from_slice(&bytes);
+    disk.transfer(true, 3, most).unwrap();
+    model[3 * SECTOR..3 * SECTOR + bytes.len()].copy_from_slice(&bytes);
+    assert!(sim.0.borrow().disk == model);
+}
+
+/// K8: before the power goes, a flush and CC.SHN; the controller says
+/// it is done. A request after that starts it again and works.
+#[test]
+fn shutting_down_flushes_tells_the_controller_and_can_be_undone() {
+    let sim = machine();
+    let mut disk = start(&sim, true).unwrap();
+    disk.shut_down().unwrap();
+    {
+        let s = sim.0.borrow();
+        assert_eq!(s.shutdowns, 1);
+        assert_eq!(s.csts & reg::CSTS_SHUTDOWN, reg::CSTS_SHUTDOWN_DONE);
+        assert_eq!(s.done.last().map(|d| d.0), Some(io::FLUSH), "the flush first");
+    }
+    disk.transfer(false, 5, 2).unwrap();
+    assert_eq!(data(&mut disk, 2 * SECTOR), &disk_bytes(&sim, 5, 2)[..]);
+    assert_eq!(sim.0.borrow().enables, 2, "started again after the shutdown");
+    // A controller that never says it is done: an error, after the wait.
+    let sim = machine();
+    let mut disk = start(&sim, true).unwrap();
+    // Already asked, so the simulator does nothing when asked again.
+    sim.0.borrow_mut().cc |= reg::CC_SHUTDOWN_NORMAL;
+    assert_eq!(disk.shut_down(), Err("the controller did not say its shutdown was done"));
+}
+
+// ---- K10: several commands in flight ----------------------------------------
+
+/// A machine with DMA memory for `slots` commands in flight.
+fn machine_for(slots: usize) -> Sim {
+    let sim = machine();
+    sim.0.borrow_mut().memory = Memory::new(layout::needed_for(slots));
+    sim
+}
+
+fn slot(disk: &mut Disk<Sim>, n: usize, length: usize) -> &mut [u8] {
+    let (base, size) = disk.slot_data(n);
+    assert!(length <= size);
+    // SAFETY: the slot's data, not the controller's while nothing is in
+    // flight in it.
+    unsafe { core::slice::from_raw_parts_mut(base, length) }
+}
+
+#[test]
+fn the_dma_memory_decides_how_many_slots() {
+    // One slot's worth: as before K10.
+    let sim = machine();
+    assert_eq!(start(&sim, true).unwrap().depth(), 1);
+    for slots in [2, 5, 8] {
+        let sim = machine_for(slots);
+        let disk = start(&sim, true).unwrap();
+        assert_eq!(disk.depth(), slots);
+        assert_eq!(disk.sectors_max(), 256, "each slot moves 128 KiB");
+    }
+    // More memory than 8 slots need: still 8.
+    let sim = machine_for(11);
+    assert_eq!(start(&sim, true).unwrap().depth(), SLOTS_MAX);
+}
+
+#[test]
+fn commands_in_flight_finish_in_any_order_and_each_lands_in_its_slot() {
+    let sim = machine_for(8);
+    let mut disk = start(&sim, true).unwrap();
+    sim.0.borrow_mut().hold_io = true;
+    // Eight reads, each of a different place, each in its own slot -
+    // places across the disk, whatever its size (BLOCKS: a small one
+    // under Miri).
+    let apart = BLOCKS / 8;
+    for n in 0..8 {
+        slot(&mut disk, n, 64 * SECTOR).fill(0xEE);
+        disk.begin(n, false, apart * n as u64, 64).unwrap();
+    }
+    assert_eq!(disk.poll(), None, "nothing is done before the controller does it");
+    sim.0.borrow_mut().release_reversed();
+    let mut order = Vec::new();
+    while let Some((n, result)) = disk.poll() {
+        assert_eq!(result, Ok(()));
+        order.push(n);
+    }
+    assert_eq!(order, (0..8).rev().collect::<Vec<_>>(), "answered last first, as the controller did them");
+    for n in 0..8 {
+        let want = disk_bytes(&sim, apart * n as u64, 64);
+        assert_eq!(slot(&mut disk, n, 64 * SECTOR), &want[..], "slot {n} holds its own sectors");
+    }
+    // Writes from two slots at once, then read back.
+    sim.0.borrow_mut().hold_io = false;
+    slot(&mut disk, 3, SECTOR).fill(3);
+    slot(&mut disk, 6, SECTOR).fill(6);
+    disk.begin(3, true, BLOCKS - 2, 1).unwrap();
+    disk.begin(6, true, BLOCKS - 1, 1).unwrap();
+    let mut done = [disk.poll().unwrap().0, disk.poll().unwrap().0];
+    done.sort();
+    assert_eq!(done, [3, 6]);
+    assert_eq!(disk_bytes(&sim, BLOCKS - 2, 2), [[3u8; SECTOR], [6u8; SECTOR]].concat());
+}
+
+#[test]
+fn a_transfer_start_to_finish_keeps_the_answers_of_commands_in_flight() {
+    let sim = machine_for(4);
+    let mut disk = start(&sim, true).unwrap();
+    disk.begin(1, false, 10, 8).unwrap();
+    disk.begin(2, false, 20, 8).unwrap();
+    // Their answers are in the queue when `transfer_in` waits for its
+    // own: kept, not lost.
+    disk.transfer_in(0, false, 30, 8).unwrap();
+    assert_eq!(slot(&mut disk, 0, 8 * SECTOR), &disk_bytes(&sim, 30, 8)[..]);
+    let mut done = [disk.poll().unwrap(), disk.poll().unwrap()];
+    done.sort_by_key(|d| d.0);
+    assert_eq!(done, [(1, Ok(())), (2, Ok(()))]);
+    assert_eq!(disk.poll(), None);
+    assert_eq!(slot(&mut disk, 2, 8 * SECTOR), &disk_bytes(&sim, 20, 8)[..]);
+}
+
+#[test]
+fn commands_in_flight_that_never_end_fail_and_the_controller_is_reset() {
+    let sim = machine_for(4);
+    let mut disk = start(&sim, true).unwrap();
+    sim.0.borrow_mut().hold_io = true;
+    disk.begin(0, false, 0, 1).unwrap();
+    disk.begin(3, false, 9, 1).unwrap();
+    // Not yet late: nothing.
+    sim.0.borrow_mut().time += COMMAND_WAIT - 1;
+    assert_eq!(disk.poll(), None);
+    sim.0.borrow_mut().time += 1;
+    let mut failed = [disk.poll().unwrap(), disk.poll().unwrap()];
+    failed.sort_by_key(|f| f.0);
+    assert_eq!(failed, [(0, Err(Failure::TimedOut)), (3, Err(Failure::TimedOut))]);
+    assert_eq!(sim.0.borrow().enables, 2, "the controller was reset");
+    // And works again.
+    sim.0.borrow_mut().hold_io = false;
+    sim.0.borrow_mut().held_tail = None;
+    disk.begin(3, false, 9, 1).unwrap();
+    assert_eq!(disk.poll(), Some((3, Ok(()))));
+    assert_eq!(slot(&mut disk, 3, SECTOR), &disk_bytes(&sim, 9, 1)[..]);
+}
+
+#[test]
+fn four_k_blocks_go_in_flight_whole_and_parts_go_start_to_finish() {
+    let sim = machine_for(4);
+    sim.0.borrow_mut().block_shift = 12;
+    let disk = start(&sim, true).unwrap();
+    assert!(disk.one_command(8, 16), "two whole blocks");
+    assert!(!disk.one_command(9, 8), "a block's worth, not on a block");
+    assert!(!disk.one_command(8, 3), "part of a block");
+}
+
+fn start_queues(sim: &Sim, vectors: usize, queues: usize) -> Result<Disk<Sim>, &'static str> {
+    let (base, size) = {
+        let mut s = sim.0.borrow_mut();
+        (s.memory.base(), s.memory.len())
+    };
+    // SAFETY: as in `start`.
+    let dma = unsafe { Dma::new(base, PHYSICAL, size) };
+    Disk::start_queues(sim.clone(), dma, vectors, queues)
+}
+
+#[test]
+fn four_queues_each_with_its_own_page_and_vector() {
+    let sim = machine_for(8);
+    let mut disk = start_queues(&sim, 4, 4).unwrap();
+    assert_eq!(disk.queues(), 4);
+    assert_eq!(disk.depth(), 8, "the more queues' pages cost no slot");
+    {
+        let s = sim.0.borrow();
+        assert_eq!(s.queues_allowed, Some(4), "the controller told first");
+        let size = layout::needed_for(8) as u64;
+        for q in 1..=4 {
+            let (sq, cq) = (s.sqs[q].unwrap(), s.cqs[q].unwrap());
+            assert_eq!((sq.cq, cq.vector, cq.interrupts), (q as u16, q as u32 - 1, true), "queue {q}");
+            if q > 1 {
+                // The more queues at the memory's end, past the scratch page.
+                let at = PHYSICAL + size - layout::MORE_QUEUES as u64 + 2 * (q as u64 - 2) * layout::PAGE as u64;
+                assert_eq!((sq.address, cq.address), (at, at + layout::PAGE as u64));
+            }
+        }
+    }
+    // Eight reads in flight: slot n on queue n % 4, each answer raising
+    // its queue's vector, each landing in its slot.
+    let before = sim.0.borrow().by_vector;
+    sim.0.borrow_mut().hold_io = false;
+    let apart = BLOCKS / 8;
+    for n in 0..8 {
+        slot(&mut disk, n, 8 * SECTOR).fill(0xEE);
+        disk.begin(n, false, apart * n as u64, 8).unwrap();
+    }
+    let mut done = Vec::new();
+    while let Some((n, result)) = disk.poll() {
+        assert_eq!(result, Ok(()));
+        done.push(n);
+    }
+    done.sort();
+    assert_eq!(done, (0..8).collect::<Vec<_>>());
+    let after = sim.0.borrow().by_vector;
+    for v in 0..4 {
+        assert_eq!(after[v] - before[v], 2, "two answers on vector {v}");
+    }
+    for n in 0..8 {
+        let want = disk_bytes(&sim, apart * n as u64, 8);
+        assert_eq!(slot(&mut disk, n, 8 * SECTOR), &want[..], "slot {n} holds its own sectors");
+    }
+    // A transfer start to finish and a flush: on the first queue.
+    disk.transfer(false, 3, 2).unwrap();
+    disk.flush().unwrap();
+}
+
+#[test]
+fn fewer_vectors_than_queues_share_them_and_none_means_polled() {
+    let sim = machine_for(8);
+    let disk = start_queues(&sim, 2, 4).unwrap();
+    let s = sim.0.borrow();
+    let vectors: Vec<u32> = (1..=4).map(|q| s.cqs[q].unwrap().vector).collect();
+    assert_eq!(vectors, [0, 1, 0, 1]);
+    drop(s);
+    drop(disk);
+    let sim = machine_for(8);
+    let _disk = start_queues(&sim, 0, 3).unwrap();
+    let s = sim.0.borrow();
+    assert!((1..=3).all(|q| !s.cqs[q].unwrap().interrupts && s.cqs[q].unwrap().vector == 0));
+}
+
+#[test]
+fn the_controller_decides_how_many_queues() {
+    // It allows two: two.
+    let sim = machine_for(8);
+    sim.0.borrow_mut().queues_max = Some(2);
+    let disk = start_queues(&sim, 4, 4).unwrap();
+    assert_eq!(disk.queues(), 2);
+    assert!(sim.0.borrow().cqs[3].is_none());
+    // It refuses SET FEATURES: one, as before K79.
+    let sim = machine_for(8);
+    sim.0.borrow_mut().queues_max = None;
+    let disk = start_queues(&sim, 4, 4).unwrap();
+    assert_eq!(disk.queues(), 1);
+    // One asked for: SET FEATURES is not sent at all.
+    let sim = machine_for(8);
+    let disk = start_queues(&sim, 1, 1).unwrap();
+    assert_eq!((disk.queues(), sim.0.borrow().queues_allowed), (1, None));
+    // Too little memory for the more queues' pages: refused.
+    let sim = machine();
+    sim.0.borrow_mut().memory = Memory::new(layout::needed(layout::PAGE));
+    assert!(start_queues(&sim, 4, 4).is_err());
+}
+
+#[test]
+fn a_reset_makes_every_queue_again() {
+    let sim = machine_for(8);
+    let mut disk = start_queues(&sim, 4, 4).unwrap();
+    // A command in flight on queue 2 that never ends.
+    sim.0.borrow_mut().hang_next = true;
+    disk.begin(2, false, 0, 1).unwrap();
+    let mut failed = None;
+    for _ in 0..(COMMAND_WAIT + 10) {
+        if let Some(answer) = disk.poll() {
+            failed = Some(answer);
+            break;
+        }
+        sim.0.borrow_mut().time += 1;
+    }
+    assert_eq!(failed, Some((2, Err(Failure::TimedOut))));
+    let s = sim.0.borrow();
+    assert_eq!(s.enables, 2, "reset");
+    assert!((1..=4).all(|q| s.cqs[q].is_some() && s.sqs[q].is_some()), "all four made again");
+    drop(s);
+    // And they work: a read on each.
+    for n in 0..4 {
+        disk.begin(n, false, n as u64, 1).unwrap();
+    }
+    let mut done = 0;
+    while disk.poll().is_some() {
+        done += 1;
+    }
+    assert_eq!(done, 4);
 }

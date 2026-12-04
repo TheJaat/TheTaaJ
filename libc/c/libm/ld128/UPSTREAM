@@ -1,0 +1,26 @@
+AArch64's 128-bit long double functions (J106, TheTaaJ libc-1), in place
+of musl's, which compute these in double:
+
+  FreeBSD src, commit 07ae7601c303aae33ba468a95407dfbce507888a:
+    lib/msun/ld128/s_logl.c      logl log1pl log2l log10l
+    lib/msun/ld128/s_expl.c      expl expm1l (and k_expl.h)
+    lib/msun/ld128/e_powl.c      powl
+    lib/msun/ld128/s_erfl.c      erfl erfcl
+    lib/msun/ld128/e_lgammal_r.c lgammal_r
+    lib/msun/ld128/b_tgammal.c   tgammal, from:
+    lib/msun/src/e_lgammal.c     lgammal
+    lib/msun/src/e_coshl.c e_sinhl.c s_tanhl.c s_asinhl.c e_acoshl.c e_atanhl.c
+  contrib/arm-optimized-routines/math/tgamma128.c and .h (Arm's; MIT OR
+  Apache-2.0 WITH LLVM-exception: LICENSE.arm-optimized-routines)
+
+Each file keeps its own copyright notice (Sun's, the FreeBSD authors').
+freebsd.h is what they took from FreeBSD's math_private.h and fpmath.h.
+
+Changed here (each marked "TheTaaJ, J106"):
+  - their includes: freebsd.h for math_private.h and fpmath.h;
+  - s_logl.c, log1pl: d_lo in long double, not double - it lost the low
+    bits of 1 + x for tiny x, thousands of ulps near 0;
+  - s_erfl.c, erfl: x + efx*x only below 2**-57, not 2**-40 (the 64-bit
+    format's bound) - up to 2**33 ulps out between the two.
+
+Checked on the host against libquadmath: make ld128-test.

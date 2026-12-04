@@ -1,0 +1,214 @@
+# The file protocol: what a file service (fs, tmp, dev, proc) is asked, on the root channels init makes and on each opened file's own. Every request is laid out the same: its byte, a path (from the channel's directory), a number and data, whose meaning depends on the request; and a channel for the answer first among its handles.
+protocol files 1
+
+# The entries of the directory `name`, from entry `number` on: an Answer whose payload is, for each, a text8 name, its kind (u8) and size (u64), as many as fit; an empty payload is the end.
+request List 1
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# Up to READ_MAX bytes of `name` from offset `number`: fewer means the end of the file.
+request Read 2
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# `data` written into `name` at offset `number` (or APPEND), made if not there: a Written.
+request Write 3
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# `name`'s size set to `number`, made if not there; growing fills with zeros.
+request Truncate 4
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# `name` removed; a directory only if empty.
+request Remove 5
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# What `name` is: a Described. `number` 1 (STAT_FOLLOW) follows a symbolic link it ends in.
+request Stat 6
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# A test: answered, then nothing for `number` ticks (STALL_MAX at most). Only where files may be changed.
+request Stall 7
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# What this channel allows: an Answer of one byte, 1 if it is read-only.
+request Access 8
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# An empty directory made at `name`, in a directory that exists.
+request Mkdir 9
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# `name` given the path in `data` instead, in one step, replacing what is there as POSIX's rename does.
+request Rename 10
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# The memory object fills with `name`'s bytes from offset `number`, at the same offset in it, up to READ_INTO_MAX: a Written of how many.
+request ReadInto 11
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+    handle memory
+
+# `name` marked changed now, nothing in it changed.
+request Touch 12
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# `name` as a program's output: each stream DATA on `stream` added to its end until it closes; `number` 0 empties it first, 1 keeps it.
+request StreamOut 13
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+    handle stream
+
+# `name` as a program's input: its bytes from offset `number` sent on `stream` as DATA, which closes at the end.
+request StreamIn 14
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+    handle stream
+
+# Bytes from the memory object written into `name` at offset `number` (or APPEND): `data` is where in the object, u64, and how many, u64; up to WRITE_FROM_MAX. A Written.
+request WriteFrom 15
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+    handle memory
+
+# What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it.
+request Open 16
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+    handle node
+
+# Each change to `name`, told on `events` after it is on the disk (J69). A Described of it.
+request Watch 17
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+    handle events
+
+# `name`'s mode set to `number` (0o7777 at most; kept, not enforced).
+request Chmod 18
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# `name`'s owner set to `number`'s low 32 bits, its group to the high.
+request Chown 19
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# `name`'s times set: `data` is when it was read, then when it changed, u64 nanoseconds since 1970 each; TIME_LEAVE leaves one.
+request Utimes 20
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# A symbolic link made at `name`, pointing at `data` (1 to SYMLINK_MAX bytes).
+request Symlink 21
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# What the symbolic link `name` points at: an Answer of those bytes; BadRequest if it is no link.
+request Readlink 22
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# A test of K148: the service dies serving it, unanswered; refused (Poisoned) after it has twice. Only where files may be changed.
+request Crash 23
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# `name`'s file given a second name (J109), the path in `data`: as Rename. Not a directory (IsDirectory); NotPermitted where the store has no hard links.
+request Link 24
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# `name`'s bytes from offset `number` (a multiple of 4096), for the length in `data` (u64 LE, at most 4 MiB), as a sealed memory object - the same one for everyone asking for the same bytes of the same, unchanged file (J79): a Written of how many of its bytes are the file's, and the object. NotPermitted where the store keeps none; Busy when the service holds all it may.
+request Map 25
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# What most requests are answered: a Status (0 Ok ... 18 NotPermitted), then what the request says.
+reply Answer
+    status: u8
+    payload: bytes
+
+# What Write, WriteFrom and ReadInto are answered: the new size, or how many bytes.
+reply Written
+    status: u8
+    count: u64
+
+# What Stat, Open and Watch are answered: the kind 0 file, 1 directory, 2 symbolic link; the change stamp and its time (ns); then the owner, group, mode, the times changed and read (ns), and the link count. An older service sends the first 26 bytes.
+reply Described
+    status: u8
+    size: u64
+    kind: u8
+    stamp: u64
+    modified: u64
+    owner: u32
+    group: u32
+    mode: u32
+    changed: u64
+    accessed: u64
+    links: u32
+
+# What a request through a symbolic link is answered (status 16, Link): how many bytes of the name sent reach the link, then its target, for the client to go on from (J77).
+reply Linked
+    status: u8
+    consumed: u16
+    length: u16
+    target: bytes

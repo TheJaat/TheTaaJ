@@ -53,7 +53,8 @@ use abi::{MmioDeviceInfo, PciDeviceInfo};
 use taaj::port::{in16, in32, in8, out16, out32, out8};
 use taaj::nic_service::{self, Address};
 use taaj::{println, Handle};
-use virtio::net::{self, HEADER_SIZE, QUEUE_RECEIVE, QUEUE_TRANSMIT};
+use virtio::modern::{self, Given, Mapped, Registers as _, Structures, Wanted};
+use virtio::net::{self, HEADER_SIZE, HEADER_SIZE_MODERN, QUEUE_RECEIVE, QUEUE_TRANSMIT};
 use virtio::{legacy, mmio, Buffer, Layout, Queue};
 
 taaj::program!(main);
@@ -64,7 +65,12 @@ const RECEIVE_QUEUE: usize = 0;
 const TRANSMIT_QUEUE: usize = QUEUE_AREA;
 const BUFFER: usize = 2048;
 const RECEIVE_BUFFERS: usize = 32;
-const TRANSMIT_BUFFERS: usize = 8;
+/// 16 (K58): a segment the card cuts up (TSO) takes up to 9 of them,
+/// chained - and 40 pages of DMA memory hold exactly this many.
+const TRANSMIT_BUFFERS: usize = 16;
+/// The most buffers one frame to send takes: a HINT's segment of up
+/// to SEGMENTED_MAX bytes, with the header in front.
+const BUFFERS_PER_FRAME: usize = (HEADER_SIZE_MODERN + nic::SEGMENTED_MAX).div_ceil(BUFFER);
 const RECEIVE_AREA: usize = 2 * QUEUE_AREA;
 const TRANSMIT_AREA: usize = RECEIVE_AREA + RECEIVE_BUFFERS * BUFFER;
 const DMA_NEEDED: u64 = (TRANSMIT_AREA + TRANSMIT_BUFFERS * BUFFER) as u64;
@@ -72,7 +78,7 @@ const DMA_NEEDED: u64 = (TRANSMIT_AREA + TRANSMIT_BUFFERS * BUFFER) as u64;
 const DESCRIPTORS_MAX: usize = 1024;
 
 // A frame and its note fit a buffer.
-const _: () = assert!(HEADER_SIZE + nic::FRAME_MAX <= BUFFER);
+const _: () = assert!(HEADER_SIZE + nic::FRAME_MAX <= BUFFER && HEADER_SIZE_MODERN + nic::FRAME_MAX <= BUFFER);
 
 /// How the card's registers are reached.
 #[derive(Clone, Copy)]
@@ -81,8 +87,14 @@ enum Registers {
     /// bus. `config` is where the card's own configuration begins.
     #[cfg(target_arch = "x86_64")]
     Ports { base: u16, config: u16 },
-    /// Memory: where the registers are mapped here (`virtio::mmio`).
+    /// Memory: where the registers are mapped here (`virtio::mmio`) -
+    /// a legacy place's or a modern one's: they notify, take interrupts
+    /// and hold the configuration the same way.
     Memory(*mut u32),
+    /// A modern card on a PCI bus (K81): each queue's notify register,
+    /// and the card's configuration, in the mapped BAR. Its interrupts
+    /// are MSI-X messages, or none.
+    Modern { notify: [*mut u16; 2], config: *mut u8 },
 }
 
 impl Registers {
@@ -91,15 +103,16 @@ impl Registers {
     /// registers and `offset` one of them.
     unsafe fn read(registers: *mut u32, offset: u32) -> u32 {
         // SAFETY: the caller's promise. Volatile: a read is a question
-        // put to the device, never to be skipped or repeated.
-        unsafe { registers.byte_add(offset as usize).read_volatile() }
+        // put to the device, never to be skipped or repeated. Little-
+        // endian, as every virtio-mmio register is (K163).
+        u32::from_le(unsafe { registers.byte_add(offset as usize).read_volatile() })
     }
 
     /// # Safety
     /// As for `read`.
     unsafe fn write(registers: *mut u32, offset: u32, value: u32) {
         // SAFETY: as for `read`.
-        unsafe { registers.byte_add(offset as usize).write_volatile(value) }
+        unsafe { registers.byte_add(offset as usize).write_volatile(value.to_le()) }
     }
 
     /// "Queue `queue` has new buffers."
@@ -110,6 +123,10 @@ impl Registers {
             Registers::Ports { base, .. } => unsafe { out16(base + legacy::QUEUE_NOTIFY, queue) },
             // SAFETY: the same register, in memory.
             Registers::Memory(registers) => unsafe { Registers::write(registers, mmio::QUEUE_NOTIFY, u32::from(queue)) },
+            // SAFETY: the queue's own notify register, inside the notify
+            // area (checked in `start_modern`); told which queue by the
+            // value.
+            Registers::Modern { notify, .. } => unsafe { notify[usize::from(queue) & 1].write_volatile(queue.to_le()) },
         }
     }
 
@@ -119,6 +136,7 @@ impl Registers {
         match self {
             #[cfg(target_arch = "x86_64")]
             Registers::Ports { .. } => {}
+            Registers::Modern { .. } => {}
             // SAFETY: the two interrupt registers.
             Registers::Memory(registers) => unsafe {
                 let why = Registers::read(registers, mmio::INTERRUPT_STATUS);
@@ -139,6 +157,9 @@ impl Registers {
             Registers::Memory(registers) => unsafe {
                 registers.cast::<u8>().add((mmio::CONFIG + offset) as usize).read_volatile()
             },
+            // SAFETY: a byte of the device structure, which is at least
+            // as long as the fields read (checked in `start_modern`).
+            Registers::Modern { config, .. } => unsafe { config.add(offset as usize).read_volatile() },
         }
     }
 }
@@ -160,12 +181,19 @@ impl Carried {
     }
 }
 
+/// Which transmit buffers each chain sent holds, by its first
+/// descriptor: a bit each (K58: a frame may take several).
+struct Sent([u32; DESCRIPTORS_MAX]);
+
 struct Card {
     registers: Registers,
     receive: Queue,
     transmit: Queue,
     received_in: Carried,
-    sent_in: Carried,
+    sent_in: Sent,
+    /// The features the card and this driver agreed on (K58: which
+    /// offloads).
+    accepted: u32,
     /// Transmit buffers not in the card's hands: a bit each.
     transmit_free: u32,
     /// Where the DMA memory is mapped here, and where it is for the card.
@@ -173,6 +201,9 @@ struct Card {
     physical: u64,
     address: [u8; nic::ADDRESS],
     link_up: bool,
+    /// The bytes before each frame: HEADER_SIZE on a legacy card,
+    /// HEADER_SIZE_MODERN on a modern one.
+    header: usize,
 }
 
 impl Card {
@@ -185,6 +216,7 @@ impl Card {
         memory: *mut u8,
         physical: u64,
         accepted: u32,
+        header: usize,
     ) -> Card {
         let mut address = [0u8; nic::ADDRESS];
         if accepted & net::FEATURE_MAC != 0 {
@@ -198,12 +230,14 @@ impl Card {
             receive,
             transmit,
             received_in: Carried([0; DESCRIPTORS_MAX]),
-            sent_in: Carried([0; DESCRIPTORS_MAX]),
+            sent_in: Sent([0; DESCRIPTORS_MAX]),
+            accepted,
             transmit_free: (1 << TRANSMIT_BUFFERS) - 1,
             memory,
             physical,
             address,
             link_up: net::link_up(accepted, status),
+            header,
         };
         // Sent frames are looked for when a buffer is wanted, not when
         // the card says so: no interrupt needed for them.
@@ -221,7 +255,7 @@ impl Card {
     fn start(info: &PciDeviceInfo, memory: *mut u8) -> Result<Card, &'static str> {
         let ports = info.io_base;
         let register = |offset: u16| ports + offset;
-        // SAFETY (each port access below): the device's own registers,
+        // SAFETY: (each port access below) the device's own registers,
         // enabled for this process, used as the virtio spec says.
         unsafe {
             out8(register(legacy::STATUS), 0); // reset: forget any old queues
@@ -266,7 +300,7 @@ impl Card {
             out8(register(legacy::STATUS), legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
             let registers = Registers::Ports { base: ports, config: register(legacy::device_config(info.msix)) };
-            Ok(Card::finish(registers, receive, transmit, memory, info.dma_physical, accepted))
+            Ok(Card::finish(registers, receive, transmit, memory, info.dma_physical, accepted, HEADER_SIZE))
         }
     }
 
@@ -280,7 +314,7 @@ impl Card {
         registers: *mut u32,
         memory: *mut u8,
     ) -> Result<Card, &'static str> {
-        // SAFETY (each register access below): the caller's promise.
+        // SAFETY: (each register access below) the caller's promise.
         unsafe {
             let read = |offset| Registers::read(registers, offset);
             let write = |offset, value| Registers::write(registers, offset, value);
@@ -291,8 +325,18 @@ impl Card {
             if read(mmio::MAGIC) != mmio::MAGIC_VALUE || read(mmio::DEVICE_ID) != mmio::DEVICE_NETWORK {
                 return Err("these are not a virtio network card's registers");
             }
-            if read(mmio::VERSION) != 1 {
-                return Err("only the legacy register interface is spoken here");
+            match read(mmio::VERSION) {
+                1 => {}
+                // The modern interface (K81): the same registers for the
+                // most part, the queues given their parts' addresses.
+                2 => {
+                    // SAFETY: as in `start_modern`: not yet the card's.
+                    memory.write_bytes(0, 2 * QUEUE_AREA);
+                    let place = Mapped::new(registers.cast(), info.registers_size);
+                    let (receive, transmit, accepted) = Card::modern_queues(&mut modern::Mmio(place), memory, info.dma_physical, None)?;
+                    return Ok(Card::finish(Registers::Memory(registers), receive, transmit, memory, info.dma_physical, accepted, HEADER_SIZE_MODERN));
+                }
+                _ => return Err("a version of the register interface not known here"),
             }
             status(0); // reset: forget any old queues, let go of the interrupt
             status(legacy::ACKNOWLEDGE);
@@ -328,8 +372,85 @@ impl Card {
             };
             status(legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
 
-            Ok(Card::finish(Registers::Memory(registers), receive, transmit, memory, info.dma_physical, accepted))
+            Ok(Card::finish(Registers::Memory(registers), receive, transmit, memory, info.dma_physical, accepted, HEADER_SIZE))
         }
+    }
+
+    /// The modern sequence (K81, `virtio::modern::start`), on either
+    /// transport: the features this driver takes, both queues, each in
+    /// its QUEUE_AREA of the DMA memory; both interrupt with MSI-X
+    /// message `vector`, if there is one. The queues, and the features
+    /// accepted.
+    ///
+    /// # Safety
+    /// `memory` must be the DMA memory, mapped, at `physical` for the card.
+    unsafe fn modern_queues(
+        transport: &mut impl modern::Transport,
+        memory: *mut u8,
+        physical: u64,
+        vector: Option<u16>,
+    ) -> Result<(Queue, Queue, u32), &'static str> {
+        // Every feature `accepted` would take (K58: checksums and TSO).
+        let wanted = u64::from(net::accepted(u32::MAX));
+        let queues = [
+            Wanted { index: QUEUE_RECEIVE, physical: physical + RECEIVE_QUEUE as u64, room: QUEUE_AREA, vector },
+            Wanted { index: QUEUE_TRANSMIT, physical: physical + TRANSMIT_QUEUE as u64, room: QUEUE_AREA, vector },
+        ];
+        let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }; 2];
+        let accepted = modern::start(transport, wanted, &queues, &mut given)?;
+        if given.iter().any(|given| usize::from(given.layout.size) > DESCRIPTORS_MAX) {
+            return Err("a queue bigger than this driver keeps track of");
+        }
+        // SAFETY: each in its own QUEUE_AREA of the DMA memory, zeroed
+        // before the card was given it.
+        let (receive, transmit) = unsafe { (Queue::modern(memory.add(RECEIVE_QUEUE), given[0].layout), Queue::modern(memory.add(TRANSMIT_QUEUE), given[1].layout)) };
+        Ok((receive, transmit, accepted as u32))
+    }
+
+    /// A modern card on a PCI bus (K81): its structures all in one BAR,
+    /// mapped at `bar` (`bar_size` bytes).
+    ///
+    /// # Safety
+    /// `bar` must be a mapping of the BAR, `bar_size` bytes, and `memory`
+    /// one of the DMA memory `info` describes.
+    unsafe fn start_modern(
+        info: &PciDeviceInfo,
+        structures: &Structures,
+        bar: *mut u8,
+        bar_size: u64,
+        memory: *mut u8,
+        interrupt: bool,
+    ) -> Result<Card, &'static str> {
+        let inside = |r: modern::Region, needed: u64| u64::from(r.offset) + u64::from(r.length) <= bar_size && u64::from(r.length) >= needed && r.offset.is_multiple_of(8);
+        // The configuration's fields read: the address and the status.
+        let device = structures.device.filter(|&r| inside(r, u64::from(net::CONFIG_STATUS) + 2));
+        let (true, Some(device)) = (inside(structures.common, 0x38), device) else {
+            return Err("its structures are not inside its BAR");
+        };
+        // SAFETY: inside the mapping (just checked), aligned.
+        let common = unsafe { Mapped::new(bar.add(structures.common.offset as usize), structures.common.length) };
+        // SAFETY: the DMA memory, both queues' areas: not yet the card's.
+        unsafe { memory.write_bytes(0, 2 * QUEUE_AREA) };
+        let mut pci = modern::Pci(common);
+        let vector = interrupt.then_some(0);
+        // SAFETY: the caller's promise, passed on.
+        let (receive, transmit, accepted) = unsafe { Card::modern_queues(&mut pci, memory, info.dma_physical, vector) }?;
+        // Each queue's notify register: inside the notify area, or not at all.
+        let mut notify = [core::ptr::null_mut(); 2];
+        for (queue, slot) in [QUEUE_RECEIVE, QUEUE_TRANSMIT].into_iter().zip(notify.iter_mut()) {
+            pci.0.write16(modern::common::QUEUE_SELECT, queue);
+            let at = u64::from(pci.0.read16(modern::common::QUEUE_NOTIFY_OFF)) * u64::from(structures.notify_multiplier);
+            if at + 2 > u64::from(structures.notify.length) || u64::from(structures.notify.offset) + at + 2 > bar_size {
+                return Err("a queue's notify register is outside the notify area");
+            }
+            // SAFETY: inside the BAR (just checked); 2-aligned, as the
+            // spec's offsets and multipliers are even.
+            *slot = unsafe { bar.add((u64::from(structures.notify.offset) + at) as usize).cast::<u16>() };
+        }
+        // SAFETY: inside the BAR (checked above).
+        let config = unsafe { bar.add(device.offset as usize) };
+        let registers = Registers::Modern { notify, config };
+        Ok(Card::finish(registers, receive, transmit, memory, info.dma_physical, accepted, HEADER_SIZE_MODERN))
     }
 
     /// Offers the card receive buffer `buffer`, empty. (Not notified
@@ -343,7 +464,7 @@ impl Card {
 
     /// Every frame the card has handed over, to `pass`; its buffer
     /// offered again.
-    fn take_received(&mut self, pass: &mut dyn FnMut(Option<&[u8]>)) {
+    fn take_received(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
         let mut offered = false;
         while let Some((descriptor, length)) = self.receive.take_used() {
             let buffer = self.received_in.get(descriptor);
@@ -351,9 +472,19 @@ impl Card {
             // SAFETY: a receive buffer, inside the DMA memory; the card
             // handed it back and does not touch it until it is offered
             // again, below.
-            let filled = unsafe { core::slice::from_raw_parts(self.memory.add(RECEIVE_AREA + buffer * BUFFER), length) };
+            let filled = unsafe { core::slice::from_raw_parts_mut(self.memory.add(RECEIVE_AREA + buffer * BUFFER), length) };
+            // The note's flags (K58): checked by the card, or - from
+            // another guest of the same host - its checksum still to be
+            // finished, here, which makes it checked too.
+            let flags = filled.first().copied().unwrap_or(0);
+            let mut checked = self.accepted & net::FEATURE_GUEST_CSUM != 0 && flags & net::FLAG_DATA_VALID != 0;
+            if self.accepted & net::FEATURE_GUEST_CSUM != 0 && flags & net::FLAG_NEEDS_CSUM != 0 && length >= self.header {
+                let field = |at: usize| u16::from_le_bytes([filled[at], filled[at + 1]]);
+                let hint = nic::Hint { checksum_start: field(net::HEADER_CSUM_START), checksum_offset: field(net::HEADER_CSUM_OFFSET), segment: 0 };
+                checked = hint.finish(&mut filled[self.header..]);
+            }
             // After virtio's note; shorter than the note is no frame.
-            pass(filled.get(HEADER_SIZE..));
+            pass(filled.get(self.header..).map(|frame| &*frame), checked);
             self.offer(buffer);
             offered = true;
         }
@@ -367,57 +498,106 @@ impl Card {
     /// (Asked first and looked at after: a buffer handed back between
     /// the two would otherwise be one nobody is told about.)
     fn transmit_full(&mut self) -> bool {
-        if self.transmit_free != 0 {
+        if self.room() {
             return false;
         }
         self.transmit.quiet(false);
         self.take_sent();
-        if self.transmit_free != 0 {
+        if self.room() {
             self.transmit.quiet(true);
             return false;
         }
         true
     }
 
+    /// Whether the next frame, whatever it is, has the buffers it needs:
+    /// one, or with TSO (K58) as many as the longest segment takes.
+    fn room(&self) -> bool {
+        let needed = if self.accepted & net::FEATURE_HOST_TSO4 != 0 { BUFFERS_PER_FRAME } else { 1 };
+        self.transmit_free.count_ones() as usize >= needed
+    }
+
     /// Takes back the transmit buffers the card has finished with.
     fn take_sent(&mut self) {
-        let was_full = self.transmit_free == 0;
+        let was_full = !self.room();
         while let Some((descriptor, _)) = self.transmit.take_used() {
-            self.transmit_free |= 1 << self.sent_in.get(descriptor);
+            if let Some(held) = self.sent_in.0.get_mut(descriptor as usize) {
+                self.transmit_free |= core::mem::take(held);
+            }
         }
-        if was_full && self.transmit_free != 0 {
+        if was_full && self.room() {
             self.transmit.quiet(true);
         }
     }
 
-    /// Puts `frame` on the wire. False if the card has no room.
-    fn send(&mut self, frame: &[u8]) -> bool {
+    /// Puts `frame` on the wire, with a HINT for the card (K58) if
+    /// there is one. False if the card has no room.
+    fn send(&mut self, frame: &[u8], hint: Option<nic::Hint>) -> bool {
         self.take_sent();
-        if self.transmit_free == 0 {
-            return false;
-        }
-        let buffer = self.transmit_free.trailing_zeros() as usize;
         // On the wire a frame is at least WIRE_MIN bytes: a shorter one
         // is filled up with zeroes.
         let length = frame.len().max(nic::WIRE_MIN);
-        // SAFETY: a transmit buffer, inside the DMA memory, not in the
-        // card's hands (its bit is set). Volatile is not needed: the
-        // card reads it only after the notify below.
-        unsafe {
-            let at = self.memory.add(TRANSMIT_AREA + buffer * BUFFER);
-            at.write_bytes(0, HEADER_SIZE + length);
-            at.add(HEADER_SIZE).copy_from_nonoverlapping(frame.as_ptr(), frame.len());
+        let header = self.header;
+        let total = header + length;
+        let needed = total.div_ceil(BUFFER);
+        if (self.transmit_free.count_ones() as usize) < needed || needed > BUFFERS_PER_FRAME {
+            return false;
         }
-        let out = Buffer {
-            physical: self.physical + (TRANSMIT_AREA + buffer * BUFFER) as u64,
-            length: (HEADER_SIZE + length) as u32,
-            device_writes: false,
-        };
-        let Some(descriptor) = self.transmit.submit(&[out]) else {
+        // The note in front (K58): the checksum the card is to finish,
+        // and the segment it is to cut up - TCP over IPv4, its headers
+        // ending where its data begins (`checksum_start` and the TCP
+        // header's length).
+        let mut note = [0u8; HEADER_SIZE_MODERN];
+        if let Some(hint) = hint {
+            note[net::HEADER_FLAGS] = net::FLAG_NEEDS_CSUM;
+            note[net::HEADER_CSUM_START..][..2].copy_from_slice(&hint.checksum_start.to_le_bytes());
+            note[net::HEADER_CSUM_OFFSET..][..2].copy_from_slice(&hint.checksum_offset.to_le_bytes());
+            if hint.segment != 0 {
+                let start = usize::from(hint.checksum_start);
+                let tcp_header = frame.get(start + 12).map_or(0, |&byte| usize::from(byte >> 4) * 4);
+                note[net::HEADER_GSO_TYPE] = net::GSO_TCPV4;
+                note[net::HEADER_HDR_LEN..][..2].copy_from_slice(&((start + tcp_header) as u16).to_le_bytes());
+                note[net::HEADER_GSO_SIZE..][..2].copy_from_slice(&hint.segment.to_le_bytes());
+            }
+        }
+        // The note and the frame, across as many buffers as it takes,
+        // chained.
+        let mut buffers = [Buffer { physical: 0, length: 0, device_writes: false }; BUFFERS_PER_FRAME];
+        let mut free = self.transmit_free;
+        let mut held = 0u32;
+        for (n, chunk) in buffers.iter_mut().enumerate().take(needed) {
+            let buffer = free.trailing_zeros() as usize;
+            free &= !(1 << buffer);
+            held |= 1 << buffer;
+            let from = n * BUFFER;
+            let size = BUFFER.min(total - from);
+            // SAFETY: a transmit buffer, inside the DMA memory, not in the
+            // card's hands (its bit is set). Volatile is not needed: the
+            // card reads it only after the notify below.
+            unsafe {
+                let at = self.memory.add(TRANSMIT_AREA + buffer * BUFFER);
+                at.write_bytes(0, size);
+                let end = from + size;
+                // The note's part of this buffer...
+                if from < header {
+                    let count = header.min(end) - from;
+                    at.copy_from_nonoverlapping(note[from..].as_ptr(), count);
+                }
+                // ...and the frame's (what is past it is padding: zeroes).
+                let (first, last) = (from.max(header) - header, end.saturating_sub(header).min(frame.len()));
+                if last > first {
+                    at.add(header + first - from).copy_from_nonoverlapping(frame[first..].as_ptr(), last - first);
+                }
+            }
+            *chunk = Buffer { physical: self.physical + (TRANSMIT_AREA + buffer * BUFFER) as u64, length: size as u32, device_writes: false };
+        }
+        let Some(descriptor) = self.transmit.submit(&buffers[..needed]) else {
             return false;
         };
-        self.sent_in.set(descriptor, buffer);
-        self.transmit_free &= !(1 << buffer);
+        if let Some(slot) = self.sent_in.0.get_mut(descriptor as usize) {
+            *slot = held;
+        }
+        self.transmit_free = free;
         self.registers.notify(QUEUE_TRANSMIT);
         true
     }
@@ -429,16 +609,46 @@ impl nic_service::Card for Card {
     }
 
     /// Read once, at start: the card's status is not watched.
+    /// Read from the card each time (K32): a cable pulled out shows at
+    /// once, where the card says (STATUS accepted).
     fn link_up(&mut self) -> bool {
+        let status = u16::from(self.registers.config(net::CONFIG_STATUS)) | u16::from(self.registers.config(net::CONFIG_STATUS + 1)) << 8;
+        self.link_up = net::link_up(self.accepted, status);
         self.link_up
     }
 
-    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>)) {
+    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
         self.take_received(pass);
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
-        Card::send(self, frame)
+        Card::send(self, frame, None)
+    }
+
+    fn offloads(&self) -> u8 {
+        let mut offloads = 0;
+        if self.accepted & net::FEATURE_CSUM != 0 {
+            offloads |= nic::OFFLOAD_CHECKSUM;
+        }
+        if self.accepted & net::FEATURE_GUEST_CSUM != 0 {
+            offloads |= nic::OFFLOAD_CHECKED;
+        }
+        if self.accepted & net::FEATURE_HOST_TSO4 != 0 {
+            offloads |= nic::OFFLOAD_SEGMENT;
+        }
+        offloads
+    }
+
+    /// The card does it (K58) - as far as it was agreed to.
+    fn send_hinted(&mut self, frame: &[u8], hint: nic::Hint) -> bool {
+        let segmenting = hint.segment != 0;
+        if self.accepted & net::FEATURE_CSUM == 0 || (segmenting && self.accepted & net::FEATURE_HOST_TSO4 == 0) {
+            return false;
+        }
+        if !segmenting && frame.len() > nic::FRAME_MAX {
+            return false;
+        }
+        Card::send(self, frame, Some(hint))
     }
 
     fn take_sent(&mut self) {
@@ -497,6 +707,40 @@ fn start_on_pci(_: &PciDeviceInfo, _: Handle, _: Handle, _: Option<Handle>) -> R
     Err(2)
 }
 
+/// A modern virtio card on a PCI bus (K81): its structures in the BAR
+/// `registers` maps (`structures` says where).
+fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Card, i64> {
+    // Where the BAR begins in the mapping, and how much of it there is:
+    // asked of the kernel, not taken from the description.
+    let offset = (info.registers % 4096) as usize;
+    let mapped = taaj::memory_size(registers).unwrap_or(0);
+    let size = info.registers_size.min(mapped.saturating_sub(offset as u64));
+    if info.dma_size < DMA_NEEDED || !info.registers_in_memory() || size == 0 {
+        println!("[nic] no usable device description");
+        return Err(2);
+    }
+    let page = map(registers, "the card's registers")?;
+    let memory = map(dma, "the DMA memory")?;
+    // SAFETY: the BAR, `size` bytes from `offset` in the mapping; the
+    // DMA memory `info` describes.
+    let card = unsafe { Card::start_modern(info, structures, page.add(offset), size, memory, interrupt.is_some()) }.map_err(|why| {
+        println!("[nic] the card would not start: {why}");
+        5
+    })?;
+    println!(
+        "[nic] virtio network card at {:02x}:{:02x}.{}, the modern interface: address {}, link {}, queues of {} and {}, {}",
+        info.bus,
+        info.device,
+        info.function,
+        Address(card.address),
+        if card.link_up { "up" } else { "down" },
+        card.receive.size(),
+        card.transmit.size(),
+        if interrupt.is_some() { "MSI-X interrupts" } else { "polled" }
+    );
+    Ok(card)
+}
+
 /// The description is of a device in memory.
 fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Card, i64> {
     // What must hold for the register accesses to be inside what gets
@@ -525,8 +769,10 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
         5
     })?;
     println!(
-        "[nic] virtio network card at {:#x}: address {}, link {}, queues of {} and {}, {}",
+        "[nic] virtio network card at {:#x}{}: address {}, link {}, queues of {} and {}, {}",
         info.registers,
+        // The header's size says which interface it speaks (K81).
+        if card.header == HEADER_SIZE_MODERN { ", the modern interface" } else { "" },
         Address(card.address),
         if card.link_up { "up" } else { "down" },
         card.receive.size(),
@@ -536,25 +782,75 @@ fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interr
     Ok(card)
 }
 
+/// Whether this CPU has no instructions for I/O ports (K167: PCI on
+/// AArch64): a transitional virtio card - legacy ports and the modern
+/// structures both - is then driven the modern way, through memory.
+const NO_PORTS: bool = cfg!(not(target_arch = "x86_64"));
+
 fn main() -> i64 {
-    let (Some(registers), Some(dma), Some(device), Some(requests)) =
+    // The device's handle (K75: its registers and interrupt are asked
+    // of it), its DMA memory (init's), its description, and requests.
+    let (Some(handle), Some(dma), Some(device), Some(requests)) =
         (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2), taaj::startup_handle(3))
     else {
         println!("[nic] started without its device");
         return 1;
     };
-    let interrupt = taaj::startup_handle(4);
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let described = match taaj::receive(device, &mut message, &mut []) {
         Ok((n, _)) => &message[..n],
         Err(_) => &[],
     };
-    // Which kind of device: the two descriptions differ in length.
-    let started = if let Some(info) = PciDeviceInfo::from_bytes(described) {
-        start_on_pci(&info, registers, dma, interrupt)
+    // Which kind of device: the two descriptions differ in length. A
+    // legacy virtio card: its ports in BAR 0, MSI-X or no interrupt.
+    let mut interrupt = None;
+    let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_NETWORK || (NO_PORTS && info.device_id == virtio::PCI_DEVICE_NETWORK)) {
+        // A modern one (K81): its structures, from its capability list,
+        // all in one BAR - its interrupt MSI-X, or none.
+        let read = |at: u8| taaj::device::config_read(handle, u64::from(at), 1).map_or(0, |byte| byte as u8);
+        match modern::structures(read).map(|found| (found, found.one_bar())) {
+            Ok((structures, Some(bar))) => match taaj::device::claim_pci(handle, &mut info, u64::from(bar), &[abi::device::MSIX], "nic") {
+                Ok((registers, line)) => {
+                    interrupt = line;
+                    start_modern_on_pci(&info, &structures, registers, dma, interrupt)
+                }
+                Err(error) => {
+                    println!("[nic] the card's registers or interrupt: {error:?}");
+                    Err(2)
+                }
+            },
+            Ok((_, None)) => {
+                println!("[nic] the card's structures are in more than one BAR: not driven yet");
+                Err(2)
+            }
+            Err(missing) => {
+                println!("[nic] not a modern virtio card: {missing:?}");
+                Err(2)
+            }
+        }
+    } else if let Some(mut info) = PciDeviceInfo::from_bytes(described) {
+        match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX], "nic") {
+            Ok((ports, line)) => {
+                interrupt = line;
+                start_on_pci(&info, ports, dma, interrupt)
+            }
+            Err(error) => {
+                println!("[nic] the card's ports or interrupt: {error:?}");
+                Err(2)
+            }
+        }
     } else if let Some(info) = MmioDeviceInfo::from_bytes(described) {
-        start_in_memory(&info, registers, dma, interrupt)
+        match taaj::device::claim_mmio(handle, &info, "nic") {
+            Ok((registers, line)) => {
+                interrupt = line;
+                start_in_memory(&info, registers, dma, interrupt)
+            }
+            Err(error) => {
+                println!("[nic] the card's registers or interrupt: {error:?}");
+                Err(2)
+            }
+        }
     } else {
         println!("[nic] no usable device description");
         Err(2)
@@ -563,5 +859,10 @@ fn main() -> i64 {
         Ok(card) => card,
         Err(code) => return code,
     };
+    // A card whose DMA does not see the CPUs' caches (K164): both queues
+    // and every frame's buffer synced around each use.
+    if taaj::device::sync_queues(handle, dma, card.memory, card.physical, &mut [&mut card.receive, &mut card.transmit]) {
+        println!("[nic] its DMA does not see the caches: memory synced around every frame (K164)");
+    }
     nic_service::serve(&mut card, "nic", requests, interrupt)
 }

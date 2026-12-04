@@ -15,6 +15,11 @@ test = false
 [dependencies]
 taaj = { package = "user", path = "../user" }
 abi = { path = "../kernel/abi" }
+# malloc's size classes and per-thread caches (heap::pieces, J88).
+heap = { path = "../heap" }
+# TheTaaJ's own cryptography (K176) and the audited libraries beside it
+# (K177): their C names, include/taaj/crypto.h.
+crypto = { path = "../crypto", features = ["c", "audited"] }
 
 [profile.dev]
 panic = "abort"

@@ -77,10 +77,21 @@ fn main() -> i64 {
     check!(taaj::receive(b, &mut buffer, &mut []) == Ok((4, 0)), "the message is still there");
     // Waiting with a limit: asking without waiting, and giving up on time.
     check!(taaj::poll(&[b]) == Ok(None), "poll found a message in an empty channel");
-    let before = taaj::ticks();
-    check!(taaj::object_wait_until(&[b], before + 3) == Ok(None), "a timed wait on an empty channel");
-    let waited = taaj::ticks() - before;
-    check!((3..=5).contains(&waited), "the timed wait did not last its 3 ticks");
+    // Never shorter than 3 ticks; at most 5, tried up to three times - a
+    // host that stops this virtual machine for a moment makes one wait
+    // late, a kernel that ends waits late does it every time (journal
+    // entry 105).
+    let mut waited = 0;
+    for _ in 0..3 {
+        let before = taaj::ticks();
+        check!(taaj::object_wait_until(&[b], before + 3) == Ok(None), "a timed wait on an empty channel");
+        waited = taaj::ticks() - before;
+        check!(waited >= 3, "the timed wait ended before its 3 ticks");
+        if waited <= 5 {
+            break;
+        }
+    }
+    check!(waited <= 5, "the timed wait of 3 ticks lasted over 5, three times");
     check!(taaj::send(a, b"pong", &[]) == Ok(()), "send for poll");
     check!(taaj::poll(&[boot, b]) == Ok(Some(1)), "poll missed the ready channel");
     check!(taaj::object_wait_until(&[b], taaj::ticks() + 500) == Ok(Some(0)), "a timed wait with a message waiting");
@@ -90,10 +101,14 @@ fn main() -> i64 {
         check!(taaj::send(a, &[n as u8; 5], &[]) == Ok(()), "send within the limit");
     }
     check!(taaj::send(a, b"one more", &[]) == Err(Error::QueueFull), "the queue grew without bound");
+    // K64: a full channel is not writable; it is once a message is taken.
+    check!(taaj::wait_writable(a, Some(taaj::ticks())) == Ok(false), "a full channel said it had room");
     let mut small = [0u8; 2];
     check!(taaj::receive(b, &mut small, &mut []) == Err(Error::BufferTooSmall), "small buffer");
     check!(taaj::receive(b, &mut buffer, &mut []) == Ok((5, 0)), "the message stayed queued");
     check!(buffer[..5] == [0; 5], "the first message first");
+    check!(taaj::wait_writable(a, Some(taaj::ticks())) == Ok(true), "no room after a receive");
+    check!(taaj::object_wait_for(&[[b, abi::wait::WRITABLE + 7]], None) == Err(Error::InvalidArgument), "an unknown wait");
     check!(taaj::receive(b, &mut buffer, &mut []) == Ok((5, 0)) && buffer[0] == 1, "in order");
     check!(taaj::receive(0x7000_0000_0000, &mut buffer, &mut []) == Err(Error::InvalidHandle), "bad handle");
     // A buffer in unmapped memory: an error, and the message survives.
@@ -124,12 +139,12 @@ fn main() -> i64 {
     check!(taaj::memory_create(0) == Err(Error::InvalidArgument), "an empty memory object");
     check!(taaj::memory_create(abi::MEMORY_MAX + 1) == Err(Error::InvalidArgument), "an oversized one");
     check!(taaj::memory_map(boot, false) == Err(Error::WrongType), "mapped a channel");
-    let Ok(memory) = taaj::memory_create(3 * 4096) else { return 104 };
+    let Ok(memory) = taaj::memory_create(3 * taaj::page_size()) else { return 104 };
     check!(taaj::object_wait(&[memory]) == Err(Error::WrongType), "waited on memory");
     let Ok(base) = taaj::memory_map(memory, true) else { return 105 };
     let sentence = b"shared memory, no copies";
     // SAFETY: the mapping is three pages; this writes into the third.
-    let text = unsafe { core::slice::from_raw_parts_mut(base.add(2 * 4096), sentence.len()) };
+    let text = unsafe { core::slice::from_raw_parts_mut(base.add(2 * taaj::page_size() as usize), sentence.len()) };
     check!(text.iter().all(|&b| b == 0), "a new memory object is zeroed");
     text.copy_from_slice(sentence);
     let Ok(lent) = taaj::duplicate(memory, rights::READ | rights::WRITE | rights::TRANSFER) else { return 106 };
@@ -137,12 +152,13 @@ fn main() -> i64 {
     let reply = taaj::receive(boot, &mut buffer, &mut []);
     check!(reply.map(|(n, _)| &buffer[..n]) == Ok(b"done"), "echod finished");
     // SAFETY: re-reading the mapping, which echod wrote to.
-    let text = unsafe { core::slice::from_raw_parts(base.add(2 * 4096), sentence.len()) };
+    let text = unsafe { core::slice::from_raw_parts(base.add(2 * taaj::page_size() as usize), sentence.len()) };
     check!(text == b"SHARED MEMORY, NO COPIES", "echod's writes are visible here");
     // The handle can go while the mapping stays: the mapping keeps the
     // pages alive.
     check!(taaj::close(memory) == Ok(()), "close the memory handle");
-    check!(unsafe { base.add(2 * 4096).read_volatile() } == b'S', "the mapping outlives the handle");
+    // SAFETY: the same third page, still mapped: only the handle is gone.
+    check!(unsafe { base.add(2 * taaj::page_size() as usize).read_volatile() } == b'S', "the mapping outlives the handle");
     check!(taaj::memory_unmap(base) == Ok(()), "unmap");
     check!(taaj::memory_unmap(base) == Err(Error::InvalidArgument), "unmapped twice");
     println!("[echoc] shared three pages with echod; it wrote, we read - no copies");
@@ -162,7 +178,95 @@ fn main() -> i64 {
     check!(taaj::close(chain) == Ok(()), "close the chain");
     println!("[echoc] built and destroyed a chain of 2000 nested channels");
 
-    // 8. The service crashes. The kernel kills it and closes its handles;
+    // 8. No cycles (K66): an end may not go where its channel would be
+    //    kept alive by its own inbox - here, channel 1's end into
+    //    channel 2, which channel 1 already holds an end of. Nobody could
+    //    ever free the two.
+    let (Ok((a1, b1)), Ok((a2, b2)), Ok((a3, b3))) = (taaj::channel_create(), taaj::channel_create(), taaj::channel_create()) else {
+        return 107;
+    };
+    check!(taaj::send(a1, b"", &[a2]) == Ok(()), "an end into another channel");
+    check!(taaj::send(b2, b"", &[b1]) == Err(Error::InvalidArgument), "a cycle of two channels was let form");
+    check!(taaj::send(b2, b"", &[a3]) == Ok(()), "a chain: 1 holds 2's end, 2 holds 3's");
+    check!(taaj::send(b3, b"", &[b1]) == Err(Error::InvalidArgument), "a cycle of three channels was let form");
+    for end in [a1, b1, b2, b3] {
+        check!(taaj::close(end) == Ok(()), "close what is left");
+    }
+    println!("[echoc] cycles of two and three channels refused; a chain let through");
+
+    // 9. A request and its reply in one call (K61).
+    let n = taaj::call(boot, b"one call", &[], &mut buffer, &mut [], None);
+    check!(n.map(|(n, _)| &buffer[..n]) == Ok(b"ONE CALL"), "channel_call's reply");
+    println!("[echoc] a request and its reply in one call");
+
+    // 10. Sealed memory (J58): read-only for good, and only once nobody
+    //     can write it.
+    let Ok(sealed) = taaj::memory_create(2 * taaj::page_size()) else { return 108 };
+    let Ok(writing) = taaj::memory_map(sealed, true) else { return 109 };
+    // SAFETY: two pages, mapped writable just above.
+    unsafe { writing.write_volatile(b'J') };
+    check!(taaj::memory_seal(sealed) == Err(Error::AccessDenied), "sealed while mapped writable");
+    check!(taaj::memory_unmap(writing) == Ok(()), "unmap the writable mapping");
+    let Ok(read_only) = taaj::duplicate(sealed, rights::READ) else { return 110 };
+    check!(taaj::memory_seal(read_only) == Err(Error::AccessDenied), "sealed through a handle without WRITE");
+    check!(taaj::memory_seal(sealed) == Ok(()), "seal");
+    check!(taaj::memory_seal(sealed) == Ok(()), "a second seal");
+    check!(taaj::memory_map(sealed, true) == Err(Error::AccessDenied), "a sealed object mapped writable");
+    let Ok(reading) = taaj::memory_map(sealed, false) else { return 111 };
+    // SAFETY: mapped readable just above.
+    check!(unsafe { reading.read_volatile() } == b'J', "a sealed object keeps its bytes");
+    check!(taaj::memory_unmap(reading) == Ok(()), "unmap the sealed object");
+    check!(taaj::close(read_only) == Ok(()) && taaj::close(sealed) == Ok(()), "close the sealed object");
+    println!("[echoc] sealed memory: refused while writable, then never writable again");
+
+    // 11. A port (K?-port): one wait for more channels than object_wait
+    //     takes (WAIT_HANDLES_MAX), each key handed out once until bound
+    //     again.
+    const PORTED: usize = abi::WAIT_HANDLES_MAX as usize + 44;
+    let Ok(port) = taaj::port_create() else { return 112 };
+    let mut senders = [0 as Handle; PORTED];
+    let mut receivers = [0 as Handle; PORTED];
+    for n in 0..PORTED {
+        let Ok((a, b)) = taaj::channel_create() else { return 113 };
+        senders[n] = a;
+        receivers[n] = b;
+        check!(taaj::port_bind(port, b, n as u64, abi::wait::READY) == Ok(()), "bind a channel to the port");
+    }
+    let mut keys = [0u64; 8];
+    let now = || Some(taaj::ticks());
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(None), "a port with nothing ready");
+    check!(taaj::send(senders[297], b"port", &[]) == Ok(()), "send on the 298th channel");
+    check!(taaj::port_wait(port, &mut keys, None) == Ok(Some(1)) && keys[0] == 297, "the port named the ready channel");
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(None), "a key handed out twice without being bound again");
+    check!(taaj::port_bind(port, receivers[297], 297, abi::wait::READY) == Ok(()), "bind again");
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(Some(1)) && keys[0] == 297, "bound again, still ready, named again");
+    check!(taaj::receive(receivers[297], &mut buffer, &mut []) == Ok((4, 0)), "take the message");
+    check!(taaj::port_bind(port, receivers[297], 297, abi::wait::READY) == Ok(()), "bind again once more");
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(None), "an empty channel named");
+    check!(taaj::send(senders[5], b"a", &[]) == Ok(()) && taaj::send(senders[250], b"b", &[]) == Ok(()), "two sends");
+    let two = taaj::port_wait(port, &mut keys, None);
+    check!(two == Ok(Some(2)) && keys[..2].contains(&5) && keys[..2].contains(&250), "two ready keys in one wait");
+    check!(taaj::port_bind(port, senders[0], 1000, abi::wait::WRITABLE) == Ok(()), "bind for room to send");
+    check!(taaj::port_wait(port, &mut keys, None) == Ok(Some(1)) && keys[0] == 1000, "room to send named");
+    check!(taaj::port_bind(port, receivers[250], 250, abi::wait::READY) == Ok(()), "bind again a channel with a message");
+    check!(taaj::close(receivers[250]) == Ok(()), "close a bound end");
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(None), "a closed end named");
+    check!(taaj::send(senders[7], b"w", &[]) == Ok(()), "send for object_wait");
+    check!(taaj::object_wait_until(&[port], taaj::ticks() + 500) == Ok(Some(0)), "object_wait on a port");
+    check!(taaj::port_unbind(port, 7) == Ok(()), "unbind");
+    check!(taaj::port_wait(port, &mut keys, now()) == Ok(None), "an unbound key named");
+    check!(taaj::port_bind(port, port, 9, abi::wait::READY) == Err(Error::WrongType), "a port bound to a port");
+    check!(taaj::port_bind(port, senders[1], 9, 7) == Err(Error::InvalidArgument), "an unknown what");
+    for n in 0..PORTED {
+        let _ = taaj::close(senders[n]);
+        if n != 250 {
+            let _ = taaj::close(receivers[n]);
+        }
+    }
+    check!(taaj::close(port) == Ok(()), "close the port");
+    println!("[echoc] a port: {PORTED} channels in one wait; a key handed out once, again when bound again");
+
+    // 12. The service crashes. The kernel kills it and closes its handles;
     //    this client gets PeerClosed - an error to handle, not a hang and
     //    not a crash of its own.
     check!(taaj::send(boot, b"crash", &[]) == Ok(()), "send crash");

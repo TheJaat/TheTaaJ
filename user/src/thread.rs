@@ -34,7 +34,7 @@ pub struct JoinHandle {
 
 /// Runs `work` on a new thread with a stack of `stack_size` bytes.
 pub fn spawn_with(stack_size: usize, work: impl FnOnce() + Send + 'static) -> Result<JoinHandle, Error> {
-    let size = stack_size.max(16 * 1024).next_multiple_of(4096) as u64;
+    let size = (stack_size.max(16 * 1024) as u64).next_multiple_of(crate::page_size());
     let stack = crate::memory_reserve(size, true)?;
     let start = Box::into_raw(Box::new(Start { running: AtomicU32::new(1), work: Some(Box::new(work)) }));
     let top = stack as u64 + size; // a whole number of pages: 16-byte aligned
@@ -66,6 +66,12 @@ extern "C" fn trampoline(start: *mut Start) -> ! {
 }
 
 impl JoinHandle {
+    /// Whether the thread has ended: `join` would not wait.
+    pub fn is_finished(&self) -> bool {
+        // SAFETY: as in `trampoline`.
+        unsafe { (*self.start).running.load(Ordering::Acquire) == 0 }
+    }
+
     /// Waits for the thread to end, then frees its stack.
     pub fn join(self) {
         // SAFETY: as in `trampoline`.

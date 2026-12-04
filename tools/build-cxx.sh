@@ -29,9 +29,9 @@
 #     libc++      the standard library: strings, containers,
 #                 algorithms, iostreams, ...
 #
-# The parts of libc++ that need what TheTaaJ does not have yet -
-# directories, entropy, wide characters, time zones - are left out (see
-# ports/llvm/taaj/__config_site). Upstream's own build is CMake; the
+# The part of libc++ that needs what TheTaaJ does not have yet - time
+# zones - is left out (see ports/llvm/taaj/__config_site). <filesystem>,
+# std::random_device and wide characters came in with J40. Upstream's own build is CMake; the
 # lists of sources here follow its CMakeLists.txt for that configuration.
 # Threads are in, on the C library's pthreads (libc/include/pthread.h,
 # libc/src/threads.rs); thread_local variables are ELF thread-local
@@ -55,20 +55,38 @@ esac
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-rm -rf "$OUT/include" "$OUT/obj"
-mkdir -p "$OUT/include/c++/v1" "$OUT/obj/unwind" "$OUT/obj/cxxabi" "$OUT/obj/cxx"
+rm -rf "$OUT/obj" "$OUT/include.new"
+mkdir -p "$OUT/include.new/c++/v1" "$OUT/obj/unwind" "$OUT/obj/cxxabi" "$OUT/obj/cxx"
 
-# The headers, as a program sees them.
-cp -r "$LLVM/libcxx/include/." "$OUT/include/c++/v1/"
-rm -f "$OUT/include/c++/v1/CMakeLists.txt" "$OUT/include/c++/v1/__config_site.in"
-cp "$LLVM/taaj/__config_site" "$OUT/include/c++/v1/"
+# The headers, as a program sees them: made in include.new, then put in
+# include file by file, only where one is new or its words changed. The
+# LLVM port includes them in every file it compiles (tools/build-llvm.py
+# compiles a file again when a header it read is newer): copied afresh
+# each time libc++ was built - for any change to libc/include - they made
+# all of LLVM compile again, about 13 minutes of each night test's 24.
+cp -r "$LLVM/libcxx/include/." "$OUT/include.new/c++/v1/"
+rm -f "$OUT/include.new/c++/v1/CMakeLists.txt" "$OUT/include.new/c++/v1/__config_site.in"
+cp "$LLVM/taaj/__config_site" "$OUT/include.new/c++/v1/"
 # What a failed check inside libc++ does (none are on: hardening is
 # off in __config_site): upstream's default, as CMake would put it.
-cp "$LLVM/libcxx/vendor/llvm/default_assertion_handler.in" "$OUT/include/c++/v1/__assertion_handler"
-cp "$LLVM/libcxxabi/include/cxxabi.h" "$LLVM/libcxxabi/include/__cxxabi_config.h" "$OUT/include/c++/v1/"
+cp "$LLVM/libcxx/vendor/llvm/default_assertion_handler.in" "$OUT/include.new/c++/v1/__assertion_handler"
+cp "$LLVM/libcxxabi/include/cxxabi.h" "$LLVM/libcxxabi/include/__cxxabi_config.h" "$OUT/include.new/c++/v1/"
 for f in unwind.h unwind_arm_ehabi.h unwind_itanium.h libunwind.h __libunwind_config.h; do
-    cp "$LLVM/libunwind/include/$f" "$OUT/include/"
+    cp "$LLVM/libunwind/include/$f" "$OUT/include.new/"
 done
+(cd "$OUT/include.new" && find . -type f) | while IFS= read -r f; do
+    if ! cmp -s "$OUT/include.new/$f" "$OUT/include/$f"; then
+        mkdir -p "$(dirname "$OUT/include/$f")"
+        cp "$OUT/include.new/$f" "$OUT/include/$f"
+    fi
+done
+# And none left that libc++ no longer has.
+if [ -d "$OUT/include" ]; then
+    (cd "$OUT/include" && find . -type f) | while IFS= read -r f; do
+        [ -e "$OUT/include.new/$f" ] || rm -f "$OUT/include/$f"
+    done
+fi
+rm -rf "$OUT/include.new"
 
 INCLUDES="-nostdinc++ -isystem $OUT/include/c++/v1 -isystem $OUT/include -isystem $ROOT/libc/include"
 # shellcheck disable=SC2086 # the flags are words
@@ -128,7 +146,10 @@ for src in algorithm.cpp any.cpp bind.cpp call_once.cpp charconv.cpp chrono.cpp 
            fstream.cpp ios.cpp ios.instantiations.cpp iostream.cpp locale.cpp ostream.cpp regex.cpp \
            strstream.cpp text_encoding.cpp \
            atomic.cpp barrier.cpp condition_variable_destructor.cpp condition_variable.cpp future.cpp \
-           mutex_destructor.cpp mutex.cpp shared_mutex.cpp thread.cpp; do
+           mutex_destructor.cpp mutex.cpp shared_mutex.cpp thread.cpp \
+           random.cpp \
+           filesystem/directory_entry.cpp filesystem/directory_iterator.cpp filesystem/filesystem_clock.cpp \
+           filesystem/filesystem_error.cpp filesystem/operations.cpp filesystem/path.cpp; do
     compile "$OUT/obj/cxx" "$LLVM/libcxx/src/$src" \
         -I"$LLVM/libcxx/src" -I"$LLVM/libcxxabi/include" -isystem "$LLVM/libc" \
         -DLIBC_NAMESPACE=__llvm_libc_common_utils \

@@ -1,0 +1,95 @@
+//! TheTaaJ's own cryptography (K176, Era 29): every algorithm written
+//! here, to learn it, and checked three ways in the host tests - the
+//! standards' own examples (FIPS 180-4 and 197, RFCs 4231, 5869, 7693,
+//! 7748, 8032, 8439, 9106), Google's Wycheproof cases (the edge cases
+//! that have broken real implementations), and a few hundred more cases
+//! made by OpenSSL for the same inputs (`tools/vectors.py`).
+//!
+//! | Module | What |
+//! |---|---|
+//! | `sha2` | SHA-256, SHA-512 |
+//! | `blake2` | BLAKE2b, BLAKE2s, keyed or not, any output length |
+//! | `hmac`, `hkdf` | HMAC and HKDF over any `Hash` |
+//! | `chacha20`, `poly1305`, `chacha20poly1305` | RFC 8439's AEAD |
+//! | `aes`, `gcm` | AES-128, -192, -256, and GCM over it |
+//! | `x25519` | key agreement (RFC 7748) |
+//! | `ed25519` | signatures (RFC 8032) |
+//! | `argon2` | Argon2id, for passwords (RFC 9106) |
+//! | `suite` | one interface over both libraries: `Ours` and `Audited` |
+//! | `audited` | Monocypher and BearSSL, with the `audited` feature (K177) |
+//! | `c` | the C names, with the `c` feature: `include/taaj/crypto.h` |
+//!
+//! **Not yet for real secrets.** The Era's rule (the user's decision,
+//! 2026-11-26): real secrets are protected by an audited library (K177)
+//! until this one has also passed the differential tests (K178) and the
+//! checks of constant time and wiping (K179); then it takes over, an
+//! algorithm at a time (K180).
+//!
+//! Written for constant time all the same: no branch and no table
+//! lookup on a secret. AES computes its S-box rather than look it up,
+//! GHASH multiplies with masks, the curves swap with masks. Whether the
+//! compiler kept it that way is K179's to check.
+//!
+//! `no_std`; `alloc` only for Argon2id's memory. No `unsafe` but the C
+//! names' pointers, the calls into the audited libraries, and `ct::wipe`.
+
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_code)]
+
+extern crate alloc;
+
+pub mod aes;
+pub mod argon2;
+#[cfg(feature = "audited")]
+#[allow(unsafe_code)]
+pub mod audited;
+pub mod blake2;
+#[cfg(feature = "c")]
+#[allow(unsafe_code)]
+pub mod c;
+pub mod chacha20;
+pub mod chacha20poly1305;
+pub mod ct;
+pub mod ed25519;
+mod field25519;
+pub mod gcm;
+pub mod hkdf;
+pub mod hmac;
+pub mod poly1305;
+mod scalar25519;
+pub mod sha2;
+pub mod suite;
+pub mod x25519;
+
+#[cfg(feature = "audited")]
+pub use audited::Audited;
+pub use suite::{Ours, Suite};
+
+/// What can go wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// A length the algorithm does not allow: a key, a nonce, an output.
+    Length,
+    /// The tag or the signature does not match: the data was changed, or
+    /// was never made with this key. Nothing was decrypted.
+    Forged,
+    /// A public key or a point that is not one, or one that makes the
+    /// result worthless (X25519's all-zero secret).
+    BadKey,
+    /// Argon2's parameters out of range.
+    Parameters,
+    /// Not in this suite: the audited libraries have no BLAKE2s.
+    Unsupported,
+}
+
+/// A hash function, for HMAC and HKDF to be built on.
+pub trait Hash: Clone {
+    /// Its block, in bytes: HMAC pads the key to it.
+    const BLOCK: usize;
+    /// Its output, in bytes.
+    const OUTPUT: usize;
+    fn new() -> Self;
+    fn update(&mut self, data: &[u8]);
+    /// The digest's first `out.len()` bytes (at most `OUTPUT`).
+    fn finish_into(self, out: &mut [u8]);
+}

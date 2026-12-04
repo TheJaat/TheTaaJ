@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""vectors.py WYCHEPROOF_DIR - the crypto crate's test vectors (K176),
+written to crypto/tests/vectors/ as one test a line, hex fields
+separated by spaces, "-" for an empty one.
+
+Two kinds:
+  - wycheproof-*.txt: Google's Wycheproof cases (github.com/C2SP/
+    wycheproof, testvectors_v1/, Apache 2.0), converted from their JSON.
+    Each line ends with its result: valid, invalid or acceptable.
+  - host-*.txt: made here, with Python's hashlib and the `cryptography`
+    package (OpenSSL underneath): what an audited implementation says
+    for the same inputs. Deterministic: the inputs come from a seeded
+    generator, so running this again gives the same files.
+
+Run it again only to change the vectors; the tests read the files.
+"""
+
+import hashlib
+import json
+import os
+import random
+import sys
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives import hmac as chmac
+from cryptography.hazmat.primitives import serialization
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "..", "tests", "vectors")
+
+
+def h(data):
+    return data.hex() if data else "-"
+
+
+def write(name, lines):
+    with open(os.path.join(OUT, name), "w") as out:
+        out.write("".join(line + "\n" for line in lines))
+    print(f"{name}: {len(lines)} tests")
+
+
+def wycheproof(directory):
+    def load(name):
+        with open(os.path.join(directory, name + ".json")) as f:
+            return json.load(f)
+
+    def hx(text):
+        return text if text else "-"
+
+    for name, out in [("hmac_sha256_test", "wycheproof-hmac-sha256.txt"), ("hmac_sha512_test", "wycheproof-hmac-sha512.txt")]:
+        lines = []
+        for group in load(name)["testGroups"]:
+            for t in group["tests"]:
+                lines.append(f"{group['tagSize']} {hx(t['key'])} {hx(t['msg'])} {hx(t['tag'])} {t['result']}")
+        write(out, lines)
+    for name, out in [("hkdf_sha256_test", "wycheproof-hkdf-sha256.txt"), ("hkdf_sha512_test", "wycheproof-hkdf-sha512.txt")]:
+        lines = []
+        for group in load(name)["testGroups"]:
+            for t in group["tests"]:
+                lines.append(f"{hx(t['ikm'])} {hx(t['salt'])} {hx(t['info'])} {t['size']} {hx(t['okm'])} {t['result']}")
+        write(out, lines)
+    for name, out in [("chacha20_poly1305_test", "wycheproof-chacha20-poly1305.txt"), ("aes_gcm_test", "wycheproof-aes-gcm.txt")]:
+        lines = []
+        for group in load(name)["testGroups"]:
+            for t in group["tests"]:
+                lines.append(f"{hx(t['key'])} {hx(t['iv'])} {hx(t['aad'])} {hx(t['msg'])} {hx(t['ct'])} {hx(t['tag'])} {t['result']}")
+        write(out, lines)
+    lines = []
+    for group in load("x25519_test")["testGroups"]:
+        for t in group["tests"]:
+            flags = ",".join(t["flags"]) or "-"
+            lines.append(f"{t['public']} {t['private']} {t['shared']} {t['result']} {flags}")
+    write("wycheproof-x25519.txt", lines)
+    lines = []
+    for group in load("ed25519_test")["testGroups"]:
+        for t in group["tests"]:
+            flags = ",".join(t["flags"]) or "-"
+            lines.append(f"{group['publicKey']['pk']} {hx(t['msg'])} {hx(t['sig'])} {t['result']} {flags}")
+    write("wycheproof-ed25519.txt", lines)
+
+
+def host():
+    rng = random.Random(176)
+
+    def data(n):
+        return bytes(rng.getrandbits(8) for _ in range(n))
+
+    # SHA-2: every length around the block and padding edges, and more.
+    lengths = sorted(set(list(range(0, 260)) + [300, 511, 512, 513, 1000, 4096]))
+    lines = []
+    for n in lengths:
+        msg = data(n)
+        lines.append(f"sha256 {h(msg)} {hashlib.sha256(msg).hexdigest()}")
+        lines.append(f"sha512 {h(msg)} {hashlib.sha512(msg).hexdigest()}")
+    write("host-sha2.txt", lines)
+
+    # BLAKE2b and BLAKE2s: lengths, keys, and every output size.
+    lines = []
+    for n in [0, 1, 3, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1000]:
+        for out in [1, 16, 20, 31, 32]:
+            for keylen in [0, 1, 16, 32]:
+                msg, key = data(n), data(keylen)
+                lines.append(f"s {out} {h(key)} {h(msg)} {hashlib.blake2s(msg, digest_size=out, key=key).hexdigest()}")
+        for out in [1, 20, 32, 48, 63, 64]:
+            for keylen in [0, 1, 32, 64]:
+                msg, key = data(n), data(keylen)
+                lines.append(f"b {out} {h(key)} {h(msg)} {hashlib.blake2b(msg, digest_size=out, key=key).hexdigest()}")
+    write("host-blake2.txt", lines)
+
+    # HMAC and HKDF, with keys longer than a block.
+    lines = []
+    for algorithm, name in [(hashes.SHA256(), "sha256"), (hashes.SHA512(), "sha512")]:
+        for keylen in [0, 1, 32, 63, 64, 65, 127, 128, 129, 200]:
+            key, msg = data(keylen), data(rng.randrange(0, 300))
+            mac = chmac.HMAC(key, algorithm)
+            mac.update(msg)
+            lines.append(f"hmac-{name} {h(key)} {h(msg)} {h(mac.finalize())}")
+        for size in [1, 32, 42, 64, 100, 255]:
+            ikm, salt, info = data(22), data(rng.randrange(0, 80)), data(rng.randrange(0, 40))
+            okm = HKDF(algorithm=algorithm, length=size, salt=salt or None, info=info).derive(ikm)
+            lines.append(f"hkdf-{name} {h(ikm)} {h(salt)} {h(info)} {h(okm)}")
+    write("host-hmac-hkdf.txt", lines)
+
+    # The AEADs at lengths a test of 16-byte blocks could get wrong.
+    lines = []
+    for n in [0, 1, 15, 16, 17, 63, 64, 65, 255, 256, 1000]:
+        for aadlen in [0, 1, 16, 33]:
+            key, nonce, aad, msg = data(32), data(12), data(aadlen), data(n)
+            sealed = ChaCha20Poly1305(key).encrypt(nonce, msg, aad or None)
+            lines.append(f"chacha20-poly1305 {h(key)} {h(nonce)} {h(aad)} {h(msg)} {h(sealed[:-16])} {h(sealed[-16:])}")
+            for keylen in [16, 24, 32]:
+                key = data(keylen)
+                sealed = AESGCM(key).encrypt(nonce, msg, aad or None)
+                lines.append(f"aes-gcm {h(key)} {h(nonce)} {h(aad)} {h(msg)} {h(sealed[:-16])} {h(sealed[-16:])}")
+    write("host-aead.txt", lines)
+
+    # X25519 and Ed25519: keys from seeds, shared secrets, signatures.
+    raw = serialization.Encoding.Raw
+    lines = []
+    for _ in range(40):
+        a, b = data(32), data(32)
+        pa = x25519.X25519PrivateKey.from_private_bytes(a)
+        pb = x25519.X25519PrivateKey.from_private_bytes(b)
+        public_b = pb.public_key().public_bytes(raw, serialization.PublicFormat.Raw)
+        public_a = pa.public_key().public_bytes(raw, serialization.PublicFormat.Raw)
+        lines.append(f"x25519 {h(a)} {h(public_a)} {h(public_b)} {h(pa.exchange(pb.public_key()))}")
+    for n in [0, 1, 32, 64, 100, 1023]:
+        for _ in range(4):
+            seed, msg = data(32), data(n)
+            key = ed25519.Ed25519PrivateKey.from_private_bytes(seed)
+            public = key.public_key().public_bytes(raw, serialization.PublicFormat.Raw)
+            lines.append(f"ed25519 {h(seed)} {h(public)} {h(msg)} {h(key.sign(msg))}")
+    write("host-25519.txt", lines)
+
+    # Argon2id: passes, memory, lanes, lengths, and the secret and the
+    # associated data.
+    lines = []
+    for t, m, p, size in [(1, 8, 1, 32), (2, 16, 2, 32), (3, 32, 4, 32), (1, 64, 1, 64), (2, 64, 1, 100), (1, 65, 1, 16), (4, 24, 3, 4), (1, 256, 2, 65)]:
+        for with_extras in [False, True]:
+            password, salt = data(rng.randrange(0, 40)), data(16)
+            secret, ad = (data(8), data(12)) if with_extras else (b"", b"")
+            tag = Argon2id(salt=salt, length=size, iterations=t, lanes=p, memory_cost=m, ad=ad or None, secret=secret or None).derive(password)
+            lines.append(f"argon2id {t} {m} {p} {h(password)} {h(salt)} {h(secret)} {h(ad)} {h(tag)}")
+    write("host-argon2id.txt", lines)
+
+
+def rfc():
+    """The standards' own examples: their inputs, and what OpenSSL says
+    for them (each matches the output printed in its standard)."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    lines = []
+    for msg in [b"abc", b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"]:  # FIPS 180-4's
+        lines.append(f"sha256 {h(msg)} {hashlib.sha256(msg).hexdigest()}")
+        lines.append(f"sha512 {h(msg)} {hashlib.sha512(msg).hexdigest()}")
+    # RFC 7693, appendices A and B.
+    lines.append(f"blake2b {h(b'abc')} {hashlib.blake2b(b'abc').hexdigest()}")
+    lines.append(f"blake2s {h(b'abc')} {hashlib.blake2s(b'abc').hexdigest()}")
+    # RFC 4231's test cases 1, 2 and 6.
+    for key, msg in [(b"\x0b" * 20, b"Hi There"), (b"Jefe", b"what do ya want for nothing?"), (b"\xaa" * 131, b"Test Using Larger Than Block-Size Key - Hash Key First")]:
+        for algorithm, name in [(hashes.SHA256(), "sha256"), (hashes.SHA512(), "sha512")]:
+            mac = chmac.HMAC(key, algorithm)
+            mac.update(msg)
+            lines.append(f"hmac-{name} {h(key)} {h(msg)} {h(mac.finalize())}")
+    # RFC 5869's test case 1.
+    ikm, salt, info = b"\x0b" * 22, bytes(range(13)), bytes(range(0xF0, 0xFA))
+    lines.append(f"hkdf-sha256 {h(ikm)} {h(salt)} {h(info)} {h(HKDF(algorithm=hashes.SHA256(), length=42, salt=salt, info=info).derive(ikm))}")
+    # FIPS 197's appendix C: one block, AES-128, -192 and -256.
+    block = bytes.fromhex("00112233445566778899aabbccddeeff")
+    for size in [16, 24, 32]:
+        key = bytes(range(size))
+        encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+        lines.append(f"aes {h(key)} {h(block)} {h(encryptor.update(block) + encryptor.finalize())}")
+    # RFC 8439's 2.8.2: the AEAD example.
+    key = bytes(range(0x80, 0xA0))
+    nonce = bytes.fromhex("070000004041424344454647")
+    aad = bytes.fromhex("50515253c0c1c2c3c4c5c6c7")
+    msg = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    sealed = ChaCha20Poly1305(key).encrypt(nonce, msg, aad)
+    lines.append(f"chacha20-poly1305 {h(key)} {h(nonce)} {h(aad)} {h(msg)} {h(sealed[:-16])} {h(sealed[-16:])}")
+    # RFC 7748's 5.2 (the first) and 6.1 (Alice and Bob).
+    raw = serialization.Encoding.Raw
+    scalar = bytes.fromhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    u = bytes.fromhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    lines.append(f"x25519 {h(scalar)} {h(u)} {h(x25519.X25519PrivateKey.from_private_bytes(scalar).exchange(x25519.X25519PublicKey.from_public_bytes(u)))}")
+    alice = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    lines.append(f"x25519-base {h(alice)} {h(x25519.X25519PrivateKey.from_private_bytes(alice).public_key().public_bytes(raw, serialization.PublicFormat.Raw))}")
+    # RFC 8032's 7.1, tests 1 and 2.
+    for seed, msg in [("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", b""), ("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", b"\x72")]:
+        key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed))
+        public = key.public_key().public_bytes(raw, serialization.PublicFormat.Raw)
+        lines.append(f"ed25519 {seed} {h(public)} {h(msg)} {h(key.sign(msg))}")
+    # RFC 9106's 5.3: Argon2id.
+    tag = Argon2id(salt=b"\x02" * 16, length=32, iterations=3, lanes=4, memory_cost=32, ad=b"\x04" * 12, secret=b"\x03" * 8).derive(b"\x01" * 32)
+    lines.append(f"argon2id 3 32 4 {h(b'\x01' * 32)} {h(b'\x02' * 16)} {h(b'\x03' * 8)} {h(b'\x04' * 12)} {h(tag)}")
+    write("rfc.txt", lines)
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    os.makedirs(OUT, exist_ok=True)
+    wycheproof(sys.argv[1])
+    host()
+    rfc()
+
+
+main()

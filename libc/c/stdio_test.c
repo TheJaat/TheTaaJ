@@ -48,6 +48,8 @@ int taaj_fgetc(taaj_FILE *stream);
 int taaj_getchar(void);
 int taaj_ungetc(int byte, taaj_FILE *stream);
 char *taaj_fgets(char *to, int size, taaj_FILE *stream);
+long taaj_getline(char **line, size_t *size, taaj_FILE *stream);
+long taaj_getdelim(char **line, size_t *size, int delim, taaj_FILE *stream);
 size_t taaj_fread(void *to, size_t size, size_t count, taaj_FILE *stream);
 size_t taaj_fwrite(const void *from, size_t size, size_t count, taaj_FILE *stream);
 int taaj_fputc(int byte, taaj_FILE *stream);
@@ -58,6 +60,8 @@ int taaj_fprintf(taaj_FILE *stream, const char *format, ...);
 void taaj_perror(const char *doing);
 int taaj_fseek(taaj_FILE *stream, long offset, int whence);
 long taaj_ftell(taaj_FILE *stream);
+int taaj_fseeko(taaj_FILE *stream, long offset, int whence);
+long taaj_ftello(taaj_FILE *stream);
 void taaj_rewind(taaj_FILE *stream);
 int taaj_feof(taaj_FILE *stream);
 int taaj_ferror(taaj_FILE *stream);
@@ -453,6 +457,27 @@ int main(void)
         taaj_fclose(file);
     }
 
+    /* Appending: what is waiting goes to the end, and ftell says so
+     * before and after it is written (libc-test's
+     * regression/ftello-unflushed-append, J40). */
+    {
+        taaj_FILE *file = taaj_fopen("thousand", "a");
+        CHECK(taaj_fputs("xyz", file) >= 0 && taaj_ftell(file) == 1003, "appending: ftell counts from the end");
+        CHECK(taaj_fflush(file) == 0 && taaj_ftell(file) == 1003, "and after it is written");
+        taaj_fclose(file);
+        CHECK(size_of("thousand") == 1003, "the file grew by what was appended");
+        truncate("thousand", 1000);
+    }
+
+    /* fseeko and ftello (J40): fseek and ftell with an off_t. */
+    {
+        taaj_FILE *file = taaj_fopen("thousand", "r");
+        CHECK(taaj_fseeko(file, 500, SEEK_SET) == 0 && taaj_ftello(file) == 500, "fseeko to 500, and ftello says so");
+        CHECK(taaj_fgetc(file) == pattern[500], "the byte there");
+        CHECK(taaj_fseeko(file, -1, SEEK_END) == 0 && taaj_fgetc(file) == pattern[999], "fseeko from the end");
+        taaj_fclose(file);
+    }
+
     /* fflush on a stream being read puts the descriptor where the
      * program is. */
     {
@@ -810,11 +835,43 @@ int main(void)
 
     /* Clearing up: only if all is well, so that a failure leaves the
      * files to be looked at. */
+    /* getline and getdelim (J47): lines longer than any buffer given,
+     * the last one with no new line, and the end. */
+    {
+        taaj_FILE *file = taaj_fopen("lines2", "w");
+        static char long_line[10000];
+        memset(long_line, 'x', sizeof long_line - 1);
+        taaj_fputs("short\n", file);
+        taaj_fputs(long_line, file);
+        taaj_fputs("\n\nno new line", file);
+        taaj_fclose(file);
+        file = taaj_fopen("lines2", "r");
+        char *line = NULL;
+        size_t size = 0;
+        CHECK(taaj_getline(&line, &size, file) == 6 && strcmp(line, "short\n") == 0 && size >= 7, "getline makes the buffer for a line");
+        long got = taaj_getline(&line, &size, file);
+        CHECK(got == 10000 && line[9998] == 'x' && line[9999] == '\n' && line[10000] == 0 && size > 10000, "and grows it for one of 10000 bytes");
+        CHECK(taaj_getline(&line, &size, file) == 1 && strcmp(line, "\n") == 0, "an empty line is its new line");
+        CHECK(taaj_getline(&line, &size, file) == 11 && strcmp(line, "no new line") == 0, "the last line, with no new line, is still a line");
+        CHECK(taaj_getline(&line, &size, file) == -1 && taaj_feof(file) && !taaj_ferror(file), "then -1, at the end, with no error");
+        taaj_fclose(file);
+        file = taaj_fopen("lines2", "r");
+        CHECK(taaj_getdelim(&line, &size, 'o', file) == 3 && strcmp(line, "sho") == 0, "getdelim stops after its own delimiter");
+        free(line);
+        size = 5;
+        line = NULL;
+        CHECK(taaj_getline(&line, &size, file) == 3 && strcmp(line, "rt\n") == 0, "a NULL buffer is made, whatever its size said");
+        free(line);
+        taaj_errno = 0;
+        CHECK(taaj_getline(NULL, &size, file) == -1 && taaj_errno == EINVAL, "no place for the buffer: EINVAL");
+        taaj_fclose(file);
+    }
+
     if (failures != 0) {
         printf("stdio: %d of %d checks FAILED (files left in %s)\n", failures, checks, directory);
         return 1;
     }
-    const char *made[] = { "thousand", "lines", "big", "pieces", "failing", "seek-theirs", "seek-ours", "turn", "push",
+    const char *made[] = { "thousand", "lines", "lines2", "big", "pieces", "failing", "seek-theirs", "seek-ours", "turn", "push",
                            "log", "newlog", "modes", "exit-1", "exit-2", "exit-3" };
     for (size_t n = 0; n < sizeof made / sizeof made[0]; n++)
         unlink(made[n]);

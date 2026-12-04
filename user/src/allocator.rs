@@ -34,7 +34,6 @@ use heap::Heap;
 
 const REGION_MIN: u64 = 1 << 20;
 const REGION_MAX: u64 = 4 << 30;
-const PAGE: u64 = 4096;
 /// The smallest free whose pages go back to the kernel.
 const GIVE_BACK_MIN: usize = 64 << 10;
 
@@ -64,7 +63,7 @@ impl UserHeap {
 
 /// Reserves a new region of at least `bytes` and gives it to `heap`.
 fn grow(heap: &mut Heap, bytes: u64) -> bool {
-    let Some(rounded) = bytes.checked_next_multiple_of(PAGE) else { return false };
+    let Some(rounded) = bytes.checked_next_multiple_of(crate::page_size()) else { return false };
     let size = rounded.max(heap.total() as u64).clamp(REGION_MIN, REGION_MAX).max(rounded);
     if size > abi::RESERVE_MAX {
         return false; // bigger than any reservation can be
@@ -75,6 +74,11 @@ fn grow(heap: &mut Heap, bytes: u64) -> bool {
     true
 }
 
+// SAFETY: `alloc` returns null or a block of the heap of at least
+// `layout`'s size and alignment, handed to no one else until `dealloc`
+// gives it back (heap crate, tested on the host); `dealloc` is given only
+// what `alloc` returned, with its layout - GlobalAlloc's contract on the
+// caller. `with` keeps two threads out of the heap at once.
 unsafe impl GlobalAlloc for UserHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.with(|heap| loop {
@@ -98,7 +102,7 @@ unsafe impl GlobalAlloc for UserHeap {
             // be handed these pages, and what it wrote would be lost.
             if layout.size() >= GIVE_BACK_MIN {
                 let freed = (pointer as usize, layout.size());
-                if let Some((start, length)) = heap::pages_to_give_back(merged, freed, PAGE as usize) {
+                if let Some((start, length)) = heap::pages_to_give_back(merged, freed, crate::page_size() as usize) {
                     let _ = crate::memory_discard(start as *mut u8, length as u64);
                 }
             }

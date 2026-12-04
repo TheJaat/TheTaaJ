@@ -1,0 +1,200 @@
+//! pkgtool as the Makefile uses it: keys made, packages packed and
+//! shown, installed into a TaajFS image, upgraded, and every refusal.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn pkgtool(dir: &Path, arguments: &[&str]) -> (bool, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_pkgtool")).args(arguments).current_dir(dir).output().unwrap();
+    let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+    said.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.success(), said)
+}
+
+fn ok(dir: &Path, arguments: &[&str]) -> String {
+    let (done, said) = pkgtool(dir, arguments);
+    assert!(done, "pkgtool {arguments:?}: {said}");
+    said
+}
+
+fn refused(dir: &Path, arguments: &[&str], why: &str) {
+    let (done, said) = pkgtool(dir, arguments);
+    assert!(!done && said.contains(why), "pkgtool {arguments:?} should say {why:?}: {said}");
+}
+
+/// A directory of its own for one test, empty.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A fresh TaajFS image of 1024 blocks.
+fn image(dir: &Path) {
+    let file = std::fs::File::create(dir.join("img")).unwrap();
+    file.set_len(1024 * 4096).unwrap();
+    let mut device = tfstool::device::FileDevice::find(std::fs::OpenOptions::new().read(true).write(true).open(dir.join("img")).unwrap()).unwrap().0;
+    taajfs::format_volume(&mut device, 1024).unwrap();
+}
+
+fn get(dir: &Path, path: &str) -> Option<Vec<u8>> {
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("img")).unwrap();
+    let (device, _) = tfstool::device::FileDevice::find(file).unwrap();
+    let mut volume = taajfs::volume::Volume::mount(device).unwrap();
+    let found = volume.lookup(path).ok()?;
+    volume.read_all(&found).ok()
+}
+
+#[test]
+fn packed_installed_upgraded_and_refused() {
+    let dir = scratch("install");
+    std::fs::write(dir.join("hello.txt"), "hello\n").unwrap();
+    std::fs::write(dir.join("v2.txt"), "v2\n").unwrap();
+    std::fs::write(dir.join("m.manifest"), "uses net\n").unwrap();
+    ok(&dir, &["key", "k"]);
+    ok(&dir, &["key", "other"]);
+    refused(&dir, &["key", "k"], "never written over");
+    ok(&dir, &["pack", "a.pkg", "--key", "k.seed", "--name", "alpha", "--version", "1.0.0", "--summary", "the first", "--manifest", "m.manifest",
+        "--file", "share/alpha/hello.txt=hello.txt", "--file", "bin/alpha=hello.txt:755", "--link", "bin/a=alpha"]);
+    let shown = ok(&dir, &["show", "a.pkg", "--trust", "k.pub"]);
+    for line in ["package alpha", "version 1.0.0", "summary the first", "file 0755         6 bin/alpha", "link 0777         5 bin/a", "dir  0755         0 share/alpha", "uses net"] {
+        assert!(shown.contains(line), "{line:?} in {shown}");
+    }
+    refused(&dir, &["show", "a.pkg"], "no key");
+    refused(&dir, &["show", "a.pkg", "--trust", "other.pub"], "not trusted");
+
+    image(&dir);
+    ok(&dir, &["install", "img", "--trust", "k.pub", "a.pkg"]);
+    assert_eq!(ok(&dir, &["installed", "img"]), "alpha 1.0.0\n");
+    assert_eq!(get(&dir, "share/alpha/hello.txt").unwrap(), b"hello\n");
+    let record = String::from_utf8(get(&dir, "var/packages/alpha").unwrap()).unwrap();
+    assert!(record.starts_with("package alpha\nversion 1.0.0\n") && record.contains("\nfile bin/alpha\n") && record.ends_with("manifest\nuses net\n"), "{record}");
+
+    // Upgraded: what the new version has not, gone.
+    ok(&dir, &["pack", "a2.pkg", "--key", "k.seed", "--name", "alpha", "--version", "1.1.0", "--file", "bin/alpha=v2.txt:755"]);
+    ok(&dir, &["install", "img", "--trust", "k.pub", "a2.pkg"]);
+    assert_eq!(ok(&dir, &["installed", "img"]), "alpha 1.1.0\n");
+    assert_eq!(get(&dir, "bin/alpha").unwrap(), b"v2\n");
+    assert!(get(&dir, "share/alpha/hello.txt").is_none() && get(&dir, "bin/a").is_none());
+
+    // What is refused.
+    ok(&dir, &["pack", "b.pkg", "--key", "k.seed", "--name", "beta", "--version", "1.0.0", "--needs", "alpha:2.0.0", "--file", "x=hello.txt"]);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "b.pkg"], "needs alpha 2.0.0 at least; there is 1.1.0");
+    ok(&dir, &["pack", "c.pkg", "--key", "k.seed", "--name", "gamma", "--version", "1.0.0", "--file", "bin/alpha=hello.txt"]);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "c.pkg"], "bin/alpha is alpha's, not gamma's");
+    refused(&dir, &["install", "img", "--trust", "other.pub", "a.pkg"], "not trusted");
+    refused(&dir, &["install", "img", "a.pkg"], "no key to trust");
+    refused(&dir, &["install", "img", "--trust", "k.pub", "a.pkg", "a2.pkg"], "given twice");
+    ok(&dir, &["pack", "d.pkg", "--key", "k.seed", "--name", "delta", "--version", "1.0.0", "--needs", "none", "--file", "y=hello.txt"]);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "d.pkg"], "needs none, which is not installed");
+    // A need met by another in the same install.
+    ok(&dir, &["pack", "e.pkg", "--key", "k.seed", "--name", "epsilon", "--version", "1.0.0", "--needs", "zeta:1.0.0", "--file", "e=hello.txt"]);
+    ok(&dir, &["pack", "z.pkg", "--key", "k.seed", "--name", "zeta", "--version", "1.0.0", "--file", "z=hello.txt"]);
+    ok(&dir, &["install", "img", "--trust", "k.pub", "e.pkg", "z.pkg"]);
+    assert_eq!(ok(&dir, &["installed", "img"]), "alpha 1.1.0\nepsilon 1.0.0\nzeta 1.0.0\n");
+    // A file there already that no package put there.
+    std::fs::write(dir.join("loose"), "x").unwrap();
+    ok(&dir, &["pack", "f.pkg", "--key", "k.seed", "--name", "phi", "--version", "1.0.0", "--file", "z2=hello.txt"]);
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("img")).unwrap();
+        let (device, _) = tfstool::device::FileDevice::find(file).unwrap();
+        let mut volume = taajfs::volume::Volume::mount(device).unwrap();
+        volume.put("z2", b"loose").unwrap();
+    }
+    refused(&dir, &["install", "img", "--trust", "k.pub", "f.pkg"], "z2 is there already, and is no package's");
+    // A package changed after it was signed.
+    let mut bytes = std::fs::read(dir.join("a.pkg")).unwrap();
+    bytes[40] ^= 1;
+    std::fs::write(dir.join("bad.pkg"), bytes).unwrap();
+    refused(&dir, &["install", "img", "--trust", "k.pub", "bad.pkg"], "does not check");
+}
+
+#[test]
+fn programs_as_the_disk_is_made() {
+    let dir = scratch("programs");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("manifests")).unwrap();
+    std::fs::write(dir.join("bin/one"), "\x7fELF one").unwrap();
+    std::fs::write(dir.join("bin/two"), "\x7fELF two").unwrap();
+    std::fs::write(dir.join("manifests/one.manifest"), "uses net\n").unwrap();
+    ok(&dir, &["key", "k"]);
+    ok(&dir, &["programs", "out", "--key", "k.seed", "--version", "0.1.0", "--bin", "bin", "--manifests", "manifests", "one", "two"]);
+    image(&dir);
+    ok(&dir, &["install", "img", "--trust", "k.pub", "out/one.pkg", "out/two.pkg"]);
+    assert_eq!(get(&dir, "bin/one").unwrap(), b"\x7fELF one");
+    assert_eq!(get(&dir, "bin/two").unwrap(), b"\x7fELF two");
+    assert!(String::from_utf8(get(&dir, "var/packages/one").unwrap()).unwrap().ends_with("manifest\nuses net\n"));
+    assert!(String::from_utf8(get(&dir, "var/packages/two").unwrap()).unwrap().ends_with("manifest\n"));
+    refused(&dir, &["programs", "out", "--key", "k.seed", "--version", "0.1.0", "--bin", "bin", "three"], "bin/three");
+    refused(&dir, &["programs", "out", "--key", "k.seed", "--version", "1", "--bin", "bin", "one"], "not a version");
+    refused(&dir, &["pack", "x.pkg", "--key", "k.seed", "--name", "x", "--version", "1.0.0", "--bogus", "1"], "not an option");
+    refused(&dir, &["pack", "x.pkg", "--key", "k.seed", "--name", "x", "--version", "1.0.0", "--file", "a=bin/one:999"], "not a mode");
+    refused(&dir, &["pack", "x.pkg", "--key", "k.seed", "--name", "x", "--version", "1.0.0", "--file", "../a=bin/one"], "not allowed");
+}
+
+/// What the review found: a package that would write the records, a record
+/// under another name, and clashes only a whole batch shows.
+#[test]
+fn records_and_clashes() {
+    let dir = scratch("records");
+    std::fs::write(dir.join("x.txt"), "x\n").unwrap();
+    std::fs::write(dir.join("fake"), "package evil2\nversion 1.0.0\nsigner 00\nfile bin/sh\nmanifest\n").unwrap();
+    ok(&dir, &["key", "k"]);
+    // No package may have anything where the records are, nor a "var" that
+    // is a file.
+    refused(&dir, &["pack", "e.pkg", "--key", "k.seed", "--name", "evil", "--version", "1.0.0", "--file", "var/packages/zz=fake"], "not allowed");
+    refused(&dir, &["pack", "e.pkg", "--key", "k.seed", "--name", "evil", "--version", "1.0.0", "--file", "var=fake"], "not allowed");
+    // A batch: a file in one, something inside it in another.
+    ok(&dir, &["pack", "a.pkg", "--key", "k.seed", "--name", "a", "--version", "1.0.0", "--file", "x=x.txt"]);
+    ok(&dir, &["pack", "b.pkg", "--key", "k.seed", "--name", "b", "--version", "1.0.0", "--file", "x/y=x.txt"]);
+    image(&dir);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "a.pkg", "b.pkg"], "x is in both a and b");
+    assert!(get(&dir, "x").is_none() && get(&dir, "var/packages/a").is_none(), "nothing written");
+    // A directory where a file is.
+    ok(&dir, &["install", "img", "--trust", "k.pub", "a.pkg"]);
+    ok(&dir, &["pack", "c.pkg", "--key", "k.seed", "--name", "c", "--version", "1.0.0", "--dir", "x"]);
+    refused(&dir, &["install", "img", "--trust", "k.pub", "c.pkg"], "x is a file there; c has a directory");
+    refused(&dir, &["install", "img", "--trust", "k.pub", "b.pkg"], "x is a file there; b has a directory");
+    // A record put there under another name: the image's records are not
+    // trusted, and nothing is installed.
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("img")).unwrap();
+        let (device, _) = tfstool::device::FileDevice::find(file).unwrap();
+        let mut volume = taajfs::volume::Volume::mount(device).unwrap();
+        volume.put("var/packages/zz", &std::fs::read(dir.join("fake")).unwrap()).unwrap();
+    }
+    refused(&dir, &["installed", "img"], "under another name");
+    refused(&dir, &["install", "img", "--trust", "k.pub", "c.pkg"], "cannot be trusted");
+}
+
+/// An install stopped after its record was written and before its files
+/// were: every file is still a package's, and the same install again
+/// finishes it.
+#[test]
+fn an_install_finished_after_it_stopped() {
+    let dir = scratch("stopped");
+    std::fs::write(dir.join("one"), "1\n").unwrap();
+    std::fs::write(dir.join("two"), "2\n").unwrap();
+    ok(&dir, &["key", "k"]);
+    ok(&dir, &["pack", "v1.pkg", "--key", "k.seed", "--name", "p", "--version", "1.0.0", "--file", "old=one", "--file", "both=one"]);
+    ok(&dir, &["pack", "v2.pkg", "--key", "k.seed", "--name", "p", "--version", "2.0.0", "--file", "new=two", "--file", "both=two"]);
+    image(&dir);
+    ok(&dir, &["install", "img", "--trust", "k.pub", "v1.pkg"]);
+    // As the upgrade leaves it if stopped at once: the record says all
+    // of old, both and new; new is not there yet; old is gone.
+    {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("img")).unwrap();
+        let (device, _) = tfstool::device::FileDevice::find(file).unwrap();
+        let mut volume = taajfs::volume::Volume::mount(device).unwrap();
+        volume.put("var/packages/p", b"package p\nversion 2.0.0\nsigner 00\nfile new\nfile both\nfile old\nmanifest\n").unwrap();
+        volume.delete("old").unwrap();
+    }
+    ok(&dir, &["install", "img", "--trust", "k.pub", "v2.pkg"]);
+    assert_eq!(get(&dir, "new").unwrap(), b"2\n");
+    assert_eq!(get(&dir, "both").unwrap(), b"2\n");
+    assert!(get(&dir, "old").is_none());
+    assert_eq!(ok(&dir, &["installed", "img"]), "p 2.0.0\n");
+    let record = String::from_utf8(get(&dir, "var/packages/p").unwrap()).unwrap();
+    assert!(!record.contains("file old"), "{record}");
+}

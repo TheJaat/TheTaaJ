@@ -7,12 +7,22 @@ name = "abi"
 version = "0.1.0"
 
 [[package]]
+name = "fat"
+version = "0.1.0"
+
+[[package]]
 name = "fileserver"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "fat",
+ "protocols",
  "taajfs",
 ]
+
+[[package]]
+name = "protocols"
+version = "0.1.0"
 
 [[package]]
 name = "taajfs"

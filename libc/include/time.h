@@ -55,15 +55,26 @@ double difftime(time_t end, time_t start);
  * many it wrote without it, or 0 if they did not fit. All of C99's
  * conversions, with "C"'s English names. (time.c) */
 size_t strftime(char *to, size_t size, const char *format, const struct tm *t);
+/* strftime the other way: text, read by a format, into a struct tm
+ * (J86; musl's). Returns where reading stopped, or NULL. */
+char *strptime(const char *text, const char *format, struct tm *t);
+
+/* Time zones: there are none - TheTaaJ keeps UTC (J103 is to change
+ * that). tzset does nothing, tzname says "UTC", and the rest are 0. */
+void tzset(void);
+extern char *tzname[2];
+extern long timezone;
+extern int daylight;
 
 /* "Sun Nov 22 17:40:00 2026\n": asctime of a calendar time, ctime of
  * seconds. The string is the library's, overwritten by the next call. */
 char *asctime(const struct tm *t);
 char *ctime(const time_t *when);
 
-/* The processor time the program has used, in units of CLOCKS_PER_SEC
- * a second. Here, the time since the system started: TheTaaJ does not
- * yet tell a program its own share. (system.rs) */
+/* The processor time the program has used, all its threads together,
+ * in units of CLOCKS_PER_SEC a second: CLOCK_PROCESS_CPUTIME_ID's time.
+ * (system.rs) Defined once, whichever header comes first (sys/types.h
+ * too, as libc++ 23 includes both). */
 #ifndef _CLOCK_T_DEFINED
 #define _CLOCK_T_DEFINED
 typedef long clock_t;
@@ -77,14 +88,16 @@ struct timespec {
     long tv_nsec;
 };
 
-/* clock_gettime(clock, t): the time on one of two clocks, to the
+/* clock_gettime(clock, t): the time on one of three clocks, to the
  * nanosecond the CPU's counter gives: CLOCK_REALTIME, since 1970 (UTC,
- * from the real-time clock at boot), or CLOCK_MONOTONIC, since the
- * system started. Neither is ever set back. 0, or -1 with errno EINVAL
- * for another clock. (system.rs) */
+ * from the real-time clock at boot); CLOCK_MONOTONIC, since the system
+ * started; or CLOCK_PROCESS_CPUTIME_ID, the CPU time this program has
+ * used, all its threads together. None is ever set back. 0, or -1 with
+ * errno EINVAL for another clock. (system.rs) */
 typedef int clockid_t;
 #define CLOCK_REALTIME  0
 #define CLOCK_MONOTONIC 1
+#define CLOCK_PROCESS_CPUTIME_ID 2
 int clock_gettime(clockid_t clock, struct timespec *t);
 
 /* timespec_get(t, TIME_UTC): C11's way to the same time as
@@ -92,11 +105,35 @@ int clock_gettime(clockid_t clock, struct timespec *t);
 #define TIME_UTC 1
 int timespec_get(struct timespec *t, int base);
 
-/* Sleeps for at least *wanted: in whole ticks of the system's clock
- * (TICKS_PER_SECOND, 100 a second), rounded up. Nothing can wake the
- * sleeper early (there are no signals), so *left, if given, is set to
- * zero. */
+/* Sleeps for at least *wanted, to the nanosecond the kernel's one-shot
+ * timer gives (journal entry 128; it was whole 10 ms ticks before). A
+ * signal handler cuts it short: -1 with EINTR, the time not slept in
+ * *left if given. */
 int nanosleep(const struct timespec *wanted, struct timespec *left);
+
+/* nanosleep on CLOCK_MONOTONIC or CLOCK_REALTIME; with TIMER_ABSTIME,
+ * until *wanted on that clock. Returns an error number, not -1: EINTR
+ * (with *left set if relative), or EINVAL. */
+#define TIMER_ABSTIME 1
+int clock_nanosleep(clockid_t clock, int flags, const struct timespec *wanted, struct timespec *left);
+
+/* POSIX timers (libc's timers.rs, K191): up to 32 a program, apart from
+ * alarm() and setitimer(). Each notifies as its sigevent says:
+ * SIGEV_SIGNAL (NULL: SIGALRM) sends the signal to the process;
+ * SIGEV_THREAD calls the function on libc's one timer thread, one call
+ * at a time; SIGEV_NONE does nothing (timer_gettime counts down).
+ * timer_getoverrun: the intervals missed at the last ring. */
+typedef void *timer_t;
+struct sigevent;
+struct itimerspec {
+    struct timespec it_interval; /* then every this long; 0: once */
+    struct timespec it_value;    /* first after this long; 0: stopped */
+};
+int timer_create(clockid_t clock, struct sigevent *event, timer_t *timer);
+int timer_settime(timer_t timer, int flags, const struct itimerspec *new_value, struct itimerspec *old_value);
+int timer_gettime(timer_t timer, struct itimerspec *now);
+int timer_getoverrun(timer_t timer);
+int timer_delete(timer_t timer);
 
 #ifdef __cplusplus
 }

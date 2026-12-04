@@ -21,8 +21,31 @@
 //!      │◀──────── KEY bytes ───────────────────│   typed while it has the focus
 //!      │◀──────── FOCUS yes/no ────────────────│
 //!      │◀──────── CLOSE ───────────────────────│   its close box was clicked
+//!      │◀──────── COPY ────────────────────────│   the user pressed Ctrl+Shift+C
+//!      │── COPIED length, + memory ──────────▶│   what is selected, if anything
+//!      │◀──────── CUT ─────────────────────────│   Ctrl+Shift+X: as COPY, and the
+//!      │── COPIED length, + memory ──────────▶│   program takes the selection out
+//!      │◀──────── PASTE length, + memory ──────│   the user pressed Ctrl+Shift+V
+//!      │◀──────── RESIZE width, height ────────│   its corner was dragged (K40)
+//!      │── RESIZED width, height, + memory ──▶│   drawn at that size, or near it
 //!      │── (closes its end) ─────────────────▶│   the window goes
 //! ```
+//!
+//! Resizing (K40): the user drags a window's corner; the server asks its
+//! program to draw at the size the window manager chose (RESIZE). The
+//! program makes a new memory object of the size it will draw at - that
+//! one, or one near it that suits it better (a terminal, whole cells) -
+//! draws, and hands it over (RESIZED); from then on the window is that
+//! size and those pixels. A program that does not answer keeps its size.
+//!
+//! Copy and paste (K120, K41): the server holds the clipboard, and moves
+//! text only on the user's keys - Ctrl+Shift+C asks the window with the
+//! focus for what is selected in it (a COPIED answers only a COPY just
+//! asked), Ctrl+Shift+X the same but the program takes it out of its
+//! text too (CUT, J49), Ctrl+Shift+V hands that window a read-only copy
+//! of it. The
+//! text travels as a memory object, never through the messages, so it
+//! can be longer than one.
 //!
 //! The pixels never travel in messages: they are shared memory, and a
 //! DAMAGE message only says which part changed. A window is closed by
@@ -81,6 +104,41 @@ impl<'a> Open<'a> {
     }
 }
 
+/// On the server's channel: a notification (K126) - a line of text the
+/// server shows for a while at the screen's top right, over everything,
+/// from any program that may open windows, with a window or not.
+pub const NOTIFY: u8 = 2;
+/// The longest notification, in bytes of UTF-8.
+pub const NOTICE_MAX: usize = 120;
+
+/// A notification: NOTIFY, then its text - 1 to NOTICE_MAX bytes of
+/// UTF-8.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Notice<'a> {
+    pub text: &'a str,
+}
+
+impl<'a> Notice<'a> {
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let text = self.text.as_bytes();
+        if text.is_empty() || text.len() > NOTICE_MAX {
+            return None;
+        }
+        let out = out.get_mut(..1 + text.len())?;
+        out[0] = NOTIFY;
+        out[1..].copy_from_slice(text);
+        Some(1 + text.len())
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> Option<Notice<'a>> {
+        let (&NOTIFY, text) = bytes.split_first()? else { return None };
+        if text.is_empty() || text.len() > NOTICE_MAX {
+            return None;
+        }
+        core::str::from_utf8(text).ok().map(|text| Notice { text })
+    }
+}
+
 fn valid_size(width: u32, height: u32) -> bool {
     (1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height)
 }
@@ -92,6 +150,22 @@ const KEY: u8 = 3;
 const POINTER: u8 = 4;
 const FOCUS: u8 = 5;
 const CLOSE: u8 = 6;
+const KEY_CODE: u8 = 7;
+const WHEEL: u8 = 8;
+const COPY: u8 = 9;
+const PASTE: u8 = 10;
+const RESIZE: u8 = 11;
+const CUT: u8 = 12;
+const LAUNCH: u8 = 13;
+const CONTRAST: u8 = 14;
+
+/// The most text the clipboard holds, in bytes (K120).
+pub const CLIPBOARD_MAX: u32 = 64 * 1024;
+
+/// The modifier keys held, in `Event::KeyCode` (K42).
+pub const SHIFT: u8 = 1;
+pub const CONTROL: u8 = 2;
+pub const ALT: u8 = 4;
 
 /// What the server tells a program about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,6 +190,40 @@ pub enum Event<'a> {
     /// Its close box was clicked: the program is asked to close it. It
     /// decides - a program with unsaved work may ask first.
     Close,
+    /// A key went down or up while the window has the focus (K42): which
+    /// key - Linux's key codes, which name keys, not characters (42 left
+    /// Shift, 30 the A key) - and the modifiers held after it (SHIFT,
+    /// CONTROL, ALT). Besides `Key`'s bytes, not instead: a key that
+    /// makes no byte - Shift alone, any key going up - is seen only here.
+    KeyCode { code: u16, down: bool, modifiers: u8 },
+    /// The scroll wheel turned while the pointer was over the window
+    /// (K46) - over it, not with the focus, as desktops do: where, as
+    /// for `Pointer`, and by how many clicks, positive away from the
+    /// user (scrolling up).
+    Wheel { x: i32, y: i32, clicks: i8 },
+    /// The user asked to copy (Ctrl+Shift+C) while the window has the
+    /// focus: the program answers `Request::Copied` with what is
+    /// selected, or not at all if nothing is (K120).
+    Copy,
+    /// The user asked to cut (Ctrl+Shift+X): as `Copy`, and the program
+    /// takes what it gave out of its text (J49).
+    Cut,
+    /// To the terminal only (K119): the panel's menu asked to start this
+    /// program - the terminal passes it on to its shell, which may start
+    /// programs (`abi::stream::LAUNCH`). Its name, at most TITLE_MAX.
+    Launch(&'a [u8]),
+    /// The user asked to paste (Ctrl+Shift+V): `length` bytes of text,
+    /// in the memory object that comes with this message - read-only,
+    /// the program's to close (K120).
+    Paste(u32),
+    /// The window was dragged to this size by its corner (K40): draw at
+    /// it - or near it - and answer `Request::Resized`.
+    Resize { width: u32, height: u32 },
+    /// High contrast turned on or off (K127, `display contrast`): the
+    /// program draws in black, white and yellow (`Theme::high_contrast`),
+    /// or in its usual colours. Sent to every window when it changes,
+    /// and to a new one after `Opened` while it is on.
+    Contrast(bool),
 }
 
 impl<'a> Event<'a> {
@@ -147,6 +255,40 @@ impl<'a> Event<'a> {
                 writer.byte(u8::from(focused))?;
             }
             Event::Close => writer.byte(CLOSE)?,
+            Event::KeyCode { code, down, modifiers } => {
+                writer.byte(KEY_CODE)?;
+                writer.bytes(&code.to_le_bytes())?;
+                writer.byte(u8::from(down))?;
+                writer.byte(modifiers)?;
+            }
+            Event::Wheel { x, y, clicks } => {
+                writer.byte(WHEEL)?;
+                writer.bytes(&x.to_le_bytes())?;
+                writer.bytes(&y.to_le_bytes())?;
+                writer.byte(clicks as u8)?;
+            }
+            Event::Copy => writer.byte(COPY)?,
+            Event::Cut => writer.byte(CUT)?,
+            Event::Launch(name) => {
+                if name.is_empty() || name.len() > TITLE_MAX {
+                    return None;
+                }
+                writer.byte(LAUNCH)?;
+                writer.bytes(name)?;
+            }
+            Event::Paste(length) => {
+                writer.byte(PASTE)?;
+                writer.bytes(&length.to_le_bytes())?;
+            }
+            Event::Resize { width, height } => {
+                writer.byte(RESIZE)?;
+                writer.bytes(&width.to_le_bytes())?;
+                writer.bytes(&height.to_le_bytes())?;
+            }
+            Event::Contrast(on) => {
+                writer.byte(CONTRAST)?;
+                writer.byte(u8::from(on))?;
+            }
         }
         Some(writer.length)
     }
@@ -169,6 +311,25 @@ impl<'a> Event<'a> {
             }),
             (FOCUS, 1) if rest[0] <= 1 => Some(Event::Focus(rest[0] == 1)),
             (CLOSE, 0) => Some(Event::Close),
+            (WHEEL, 9) => Some(Event::Wheel {
+                x: i32::from_le_bytes(rest[0..4].try_into().ok()?),
+                y: i32::from_le_bytes(rest[4..8].try_into().ok()?),
+                clicks: rest[8] as i8,
+            }),
+            (KEY_CODE, 4) if rest[2] <= 1 => Some(Event::KeyCode {
+                code: u16::from_le_bytes([rest[0], rest[1]]),
+                down: rest[2] == 1,
+                modifiers: rest[3],
+            }),
+            (COPY, 0) => Some(Event::Copy),
+            (CUT, 0) => Some(Event::Cut),
+            (LAUNCH, 1..=TITLE_MAX) => Some(Event::Launch(rest)),
+            (CONTRAST, 1) if rest[0] <= 1 => Some(Event::Contrast(rest[0] == 1)),
+            (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
+            (RESIZE, 8) => Some(Event::Resize {
+                width: u32::from_le_bytes(rest[0..4].try_into().ok()?),
+                height: u32::from_le_bytes(rest[4..8].try_into().ok()?),
+            }),
             _ => None,
         }
     }
@@ -177,6 +338,11 @@ impl<'a> Event<'a> {
 // What a program sends on its window's channel.
 const DAMAGE: u8 = 1;
 const TITLE: u8 = 2;
+const WROTE: u8 = 3;
+const COPIED: u8 = 4;
+const RESIZED: u8 = 5;
+const ATTENTION: u8 = 6;
+const SETTING: u8 = 7;
 
 /// What a program asks of the server about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -186,6 +352,31 @@ pub enum Request<'a> {
     Damage(Rect),
     /// A new title.
     Title(&'a [u8]),
+    /// The next damage shows this many new characters of text - what a
+    /// terminal says before the damage that draws them (K44). The
+    /// desktop benchmark's key to screen (K114) counts a key's echo as
+    /// shown when the damage after it is: the terminal draws in a
+    /// process of its own, so only it knows what its damage holds.
+    Wrote(u32),
+    /// The answer to `Event::Copy`: `length` bytes of text, in the memory
+    /// object that comes with this message - with READ, DUPLICATE and
+    /// TRANSFER, so that the server can hand out read-only copies of it
+    /// (K120).
+    Copied(u32),
+    /// The answer to `Event::Resize` (K40): the window is now `width` x
+    /// `height`, its pixels in the memory object that comes with this
+    /// message - READ and TRANSFER, as at OPEN. Each side at most
+    /// SIZE_MAX.
+    Resized { width: u32, height: u32 },
+    /// The window asks for the user's attention (K126) without taking
+    /// the focus: its task bar button is marked until it has the focus.
+    Attention,
+    /// One of the user's settings (K121's `settings`): `kind` is the
+    /// display's message for it (`abi::display::ACCEL`, `CONTRAST`,
+    /// `ZOOM`, `LAYOUT`) and `value` its value - for LAYOUT, the place
+    /// in `input::Layout::ALL`. What the shell's `display` commands do,
+    /// from a window: preferences, not powers - any window may ask.
+    Setting { kind: u8, value: u8 },
 }
 
 impl<'a> Request<'a> {
@@ -212,6 +403,28 @@ impl<'a> Request<'a> {
                 writer.byte(TITLE)?;
                 writer.bytes(title)?;
             }
+            Request::Wrote(count) => {
+                writer.byte(WROTE)?;
+                writer.bytes(&count.to_le_bytes())?;
+            }
+            Request::Copied(length) => {
+                writer.byte(COPIED)?;
+                writer.bytes(&length.to_le_bytes())?;
+            }
+            Request::Resized { width, height } => {
+                if !(1..=SIZE_MAX).contains(&width) || !(1..=SIZE_MAX).contains(&height) {
+                    return None;
+                }
+                writer.byte(RESIZED)?;
+                writer.bytes(&width.to_le_bytes())?;
+                writer.bytes(&height.to_le_bytes())?;
+            }
+            Request::Attention => writer.byte(ATTENTION)?,
+            Request::Setting { kind, value } => {
+                writer.byte(SETTING)?;
+                writer.byte(kind)?;
+                writer.byte(value)?;
+            }
         }
         Some(writer.length)
     }
@@ -224,6 +437,15 @@ impl<'a> Request<'a> {
                 Some(Request::Damage(Rect::new(i32::from(field(0)), i32::from(field(1)), u32::from(field(2)), u32::from(field(3)))))
             }
             (TITLE, 0..=TITLE_MAX) => Some(Request::Title(rest)),
+            (WROTE, 4) => Some(Request::Wrote(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
+            (COPIED, 4) => Some(Request::Copied(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
+            (RESIZED, 8) => {
+                let width = u32::from_le_bytes(rest[0..4].try_into().ok()?);
+                let height = u32::from_le_bytes(rest[4..8].try_into().ok()?);
+                ((1..=SIZE_MAX).contains(&width) && (1..=SIZE_MAX).contains(&height)).then_some(Request::Resized { width, height })
+            }
+            (ATTENTION, 0) => Some(Request::Attention),
+            (SETTING, 2) => Some(Request::Setting { kind: rest[0], value: rest[1] }),
             _ => None,
         }
     }
@@ -285,6 +507,18 @@ mod tests {
     }
 
     #[test]
+    fn a_resized_window_has_a_size() {
+        let mut out = [0u8; 16];
+        // Nothing, or more than the largest window: not said, not read.
+        assert_eq!(Request::Resized { width: 0, height: 10 }.encode(&mut out), None);
+        assert_eq!(Request::Resized { width: 10, height: SIZE_MAX + 1 }.encode(&mut out), None);
+        let mut bytes = [RESIZED, 0, 0, 0, 0, 10, 0, 0, 0];
+        assert_eq!(Request::decode(&bytes), None);
+        bytes[1] = 7;
+        assert_eq!(Request::decode(&bytes), Some(Request::Resized { width: 7, height: 10 }));
+    }
+
+    #[test]
     fn every_event_goes_there_and_back() {
         let events = [
             Event::Opened { id: 7, format: Format::XRGB8888 },
@@ -294,16 +528,29 @@ mod tests {
             Event::Focus(true),
             Event::Focus(false),
             Event::Close,
+            Event::KeyCode { code: 42, down: true, modifiers: SHIFT },
+            Event::KeyCode { code: 30, down: false, modifiers: CONTROL },
+            Event::Wheel { x: -5, y: 300, clicks: -2 },
+            Event::Wheel { x: 0, y: 0, clicks: 127 },
+            Event::Copy,
+            Event::Cut,
+            Event::Launch(b"terminal"),
+            Event::Paste(0),
+            Event::Paste(CLIPBOARD_MAX),
+            Event::Resize { width: 480, height: 312 },
+            Event::Contrast(true),
+            Event::Contrast(false),
         ];
         let mut out = [0u8; 64];
         for event in events {
             let n = event.encode(&mut out).unwrap();
             assert_eq!(Event::decode(&out[..n]), Some(event), "{event:?}");
         }
-        // Too small a buffer: None, not a panic. Only CLOSE fits in one byte.
+        // Too small a buffer: None, not a panic. Only CLOSE, COPY and CUT
+        // fit in one byte.
         for event in events {
             let fits = event.encode(&mut out[..1]).is_some();
-            assert_eq!(fits, event == Event::Close, "{event:?}");
+            assert_eq!(fits, matches!(event, Event::Close | Event::Copy | Event::Cut), "{event:?}");
         }
     }
 
@@ -316,7 +563,14 @@ mod tests {
             b"\x04\x00\x00\x00\x00\x00\x00\x00", // POINTER cut short
             b"\x05\x02",                         // focus neither yes nor no
             b"\x06\x00",                         // CLOSE with something after it
-            b"\x09",                             // no such event
+            b"\x07\x2a\x00\x01",                 // KEY_CODE cut short
+            b"\x07\x2a\x00\x02\x00",             // a key neither down nor up
+            b"\x08\x00\x00\x00\x00\x00\x00\x00\x00",     // WHEEL cut short
+            b"\x09\x00",                         // COPY with something after it
+            b"\x0a\x05\x00",                     // PASTE cut short
+            b"\x0e\x02",                         // contrast neither on nor off
+            b"\x0e",                             // CONTRAST cut short
+            b"\x0b",                             // no such event
         ] {
             assert_eq!(Event::decode(bytes), None, "{bytes:?}");
         }
@@ -325,7 +579,7 @@ mod tests {
     #[test]
     fn requests_go_there_and_back_and_out_of_range_ones_do_not() {
         let mut out = [0u8; 64];
-        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b"")] {
+        for request in [Request::Damage(Rect::new(4, 5, 100, 30)), Request::Title(b"counter: 3"), Request::Title(b""), Request::Wrote(0), Request::Wrote(u32::MAX), Request::Copied(12), Request::Resized { width: 480, height: 312 }, Request::Attention, Request::Setting { kind: 15, value: 2 }] {
             let n = request.encode(&mut out).unwrap();
             assert_eq!(Request::decode(&out[..n]), Some(request));
         }
@@ -338,5 +592,27 @@ mod tests {
         long.extend_from_slice(&[b'x'; TITLE_MAX + 1]);
         assert_eq!(Request::decode(&long), None);
         assert_eq!(Request::decode(b"\x03"), None);
+    }
+
+    #[test]
+    fn a_notice_is_a_line_of_utf8() {
+        let mut out = [0u8; 200];
+        let n = Notice { text: "Grüße: the build is done" }.encode(&mut out).unwrap();
+        assert_eq!(out[0], NOTIFY);
+        assert_eq!(Notice::decode(&out[..n]), Some(Notice { text: "Grüße: the build is done" }));
+        // Empty, too long, too small a buffer, not UTF-8, not a notice.
+        assert_eq!(Notice { text: "" }.encode(&mut out), None);
+        assert_eq!(Notice { text: &"x".repeat(NOTICE_MAX + 1) }.encode(&mut out), None);
+        assert_eq!(Notice { text: "hello" }.encode(&mut out[..3]), None);
+        assert_eq!(Notice::decode(&[NOTIFY]), None);
+        assert_eq!(Notice::decode(&[NOTIFY, 0xFF]), None);
+        assert_eq!(Notice::decode(b"\x01hello"), None);
+        assert_eq!(Notice::decode(&[]), None);
+        let mut long = vec![NOTIFY];
+        long.extend_from_slice(&[b'x'; NOTICE_MAX + 1]);
+        assert_eq!(Notice::decode(&long), None);
+        // Not an OPEN either.
+        assert_eq!(Open::decode(&out[..n]), None);
+        assert_eq!(Request::decode(&[ATTENTION, 0]), None, "Attention has nothing after it");
     }
 }

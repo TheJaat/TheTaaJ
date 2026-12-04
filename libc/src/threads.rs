@@ -58,11 +58,11 @@ use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use taaj::sync::Mutex;
 
-use crate::errno::{EAGAIN, EBUSY, EDEADLK, EINVAL, EPERM, ESRCH, ETIMEDOUT};
+use crate::errno::{EAGAIN, EBUSY, EDEADLK, EINVAL, ENOTRECOVERABLE, EOWNERDEAD, EPERM, ESRCH, ETIMEDOUT};
 
 /// pthread.h's PTHREAD_KEYS_MAX.
 const KEYS_MAX: usize = 128;
@@ -78,7 +78,14 @@ const STACK_DEFAULT: usize = 8 * 1024 * 1024;
 /// reservation is left unmapped (the kernel's memory_reserve), so
 /// running off the end faults. pthread_attr_setguardsize is remembered
 /// and said back, but the guard is always that page.
-const GUARD_DEFAULT: usize = 4096;
+/// The guard asked for by default: a page, whatever its size (K161) -
+/// told as the page size when asked.
+const GUARD_DEFAULT: usize = usize::MAX;
+
+/// A guard size as told: the default as a page's bytes.
+fn guard_told(size: usize) -> usize {
+    if size == GUARD_DEFAULT { crate::system::page_size() } else { size }
+}
 
 type Start = extern "C" fn(*mut c_void) -> *mut c_void;
 type Destructor = unsafe extern "C" fn(*mut c_void);
@@ -100,8 +107,24 @@ pub struct Thread {
     id: u32,
     /// 1 while the thread runs; the kernel sets it to 0 at its end.
     running: AtomicU32,
+    /// The kernel's number for the thread (THREAD_CREATE's, or
+    /// SCHED_GET's THREAD_ID), for pthread_setaffinity_np and the like on
+    /// another thread; 0 until known. The thread writes it itself as it
+    /// starts, and pthread_create when the kernel says it: whichever is
+    /// first, the same number (journal entry 124).
+    kernel: AtomicU64,
     /// What its start function returned, or pthread_exit was given.
     result: *mut c_void,
+    /// pthread_cancel asked it to end (J59): it does at its next
+    /// cancellation point, unless it said it may not be cancelled.
+    cancel_asked: AtomicU32,
+    /// pthread_setcancelstate: PTHREAD_CANCEL_ENABLE (0) or DISABLE.
+    cancel_state: AtomicU32,
+    /// pthread_cleanup_push's handlers (J59), the last pushed first: a
+    /// list through records on the thread's own stack, each the frame of
+    /// the push/pop pair that made it. pthread_exit - and so a cancel -
+    /// runs them all.
+    cleanup: *mut Cleanup,
     start: Option<Start>,
     argument: *mut c_void,
     /// Its stack, a mapping of its own; null for the main thread, whose
@@ -119,7 +142,20 @@ pub struct Thread {
     /// C++'s thread_local variables: this thread's copy of each, by
     /// index (see `__emutls_get_address`).
     copies: Vec<*mut c_void>,
+    /// The robust mutexes it holds (J59): marked "owner died", and their
+    /// waiters woken, if it ends holding them.
+    robust: Vec<*mut PthreadMutex>,
+    /// malloc's free blocks kept for this thread alone (memory.rs, J88):
+    /// taken and given without a lock. Given back at its end.
+    cache: heap::pieces::Cache,
+    /// uselocale's locale for this thread (locale.c): LC_GLOBAL_LOCALE,
+    /// the program's, until it says another. Here, not in C's
+    /// _Thread_local, which tcc's AArch64 linker cannot place.
+    locale: *mut c_void,
 }
+
+/// locale.h's LC_GLOBAL_LOCALE: ((locale_t)-1).
+const LC_GLOBAL_LOCALE: *mut c_void = usize::MAX as *mut c_void;
 
 impl Thread {
     const fn new(id: u32) -> Thread {
@@ -130,7 +166,11 @@ impl Thread {
             signal_stack: (0, 0),
             id,
             running: AtomicU32::new(1),
+            kernel: AtomicU64::new(0),
             result: ptr::null_mut(),
+            cancel_asked: AtomicU32::new(0),
+            cancel_state: AtomicU32::new(0),
+            cleanup: core::ptr::null_mut(),
             start: None,
             argument: ptr::null_mut(),
             stack: ptr::null_mut(),
@@ -138,6 +178,9 @@ impl Thread {
             guard: GUARD_DEFAULT,
             values: [ptr::null_mut(); KEYS_MAX],
             copies: Vec::new(),
+            robust: Vec::new(),
+            cache: heap::pieces::Cache::new(),
+            locale: LC_GLOBAL_LOCALE,
         }
     }
 }
@@ -291,11 +334,36 @@ pub(crate) fn init() {
                 (*main).tls_layout = layout;
             }
             let _ = taaj::set_thread_pointer(tp as u64);
+            // SAFETY: nothing else runs yet.
+            unsafe { record_kernel_id(main) };
         }
         // No memory at all: the program cannot run, and saying so needs
         // nothing thread-local.
         None => taaj::exit(127),
     }
+}
+
+/// Writes the running thread's kernel number into its record.
+///
+/// # Safety
+/// `thread` must be the running thread's record.
+unsafe fn record_kernel_id(thread: *mut Thread) {
+    let id = taaj::sched_get(abi::sched::THREAD, 0, abi::sched::THREAD_ID).unwrap_or(0);
+    // SAFETY: the caller's promise.
+    unsafe { (*thread).kernel.store(id, Ordering::Release) };
+}
+
+/// The kernel's number for the thread `pthread`, one of the program's
+/// own; None if it is not, or has not started (sched.rs).
+pub(crate) fn kernel_id(pthread: usize) -> Option<u64> {
+    let thread = pthread as *mut Thread;
+    let known = thread == MAIN.0.get() || THREADS.lock().0.contains(&thread);
+    if !known {
+        return None;
+    }
+    // SAFETY: one of the program's records, alive until joined.
+    let id = unsafe { (*thread).kernel.load(Ordering::Acquire) };
+    (id != 0).then_some(id)
 }
 
 /// The running thread's record.
@@ -308,6 +376,8 @@ pub(crate) fn current() -> *mut Thread {
     unsafe {
         core::arch::asm!("mov {}, fs:8", out(reg) pointer, options(nostack, readonly, preserves_flags))
     };
+    // SAFETY: AArch64's way of the same: TPIDR_EL0 is 0 or a live TCB,
+    // whose first word says where the record is.
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let tp: usize;
@@ -315,6 +385,14 @@ pub(crate) fn current() -> *mut Thread {
         pointer = if tp == 0 { 0 } else { *(tp as *const usize) };
     }
     if pointer == 0 { MAIN.0.get() } else { pointer as *mut Thread }
+}
+
+/// The running thread's malloc cache (memory.rs): its own, so used
+/// with no lock - by this thread alone, and never from a signal handler
+/// (malloc is not async-signal-safe).
+pub(crate) fn malloc_cache() -> *mut heap::pieces::Cache {
+    // SAFETY: the running thread's own record, alive while it runs.
+    unsafe { &raw mut (*current()).cache }
 }
 
 /// The running thread's signal stack (sigaltstack): base and size.
@@ -407,6 +485,8 @@ impl Attributes {
     }
 }
 
+/// # Safety
+/// `attr` must point to writable room for a `pthread_attr_t`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_init(attr: *mut Attributes) -> c_int {
     // SAFETY: the caller's promise.
@@ -419,6 +499,8 @@ pub extern "C" fn pthread_attr_destroy(_attr: *mut Attributes) -> c_int {
     0
 }
 
+/// # Safety
+/// `attr` must point to an attributes object from `pthread_attr_init`, not yet destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setdetachstate(attr: *mut Attributes, state: c_int) -> c_int {
     // SAFETY: the caller's promise.
@@ -430,6 +512,8 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(attr: *mut Attributes, stat
     0
 }
 
+/// # Safety
+/// `attr` must point to an attributes object from `pthread_attr_init`, not yet destroyed; `state` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_getdetachstate(attr: *const Attributes, state: *mut c_int) -> c_int {
     // SAFETY: the caller's promise.
@@ -437,6 +521,8 @@ pub unsafe extern "C" fn pthread_attr_getdetachstate(attr: *const Attributes, st
     0
 }
 
+/// # Safety
+/// `attr` must point to an attributes object from `pthread_attr_init`, not yet destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setstacksize(attr: *mut Attributes, size: usize) -> c_int {
     if size < STACK_MIN {
@@ -447,6 +533,8 @@ pub unsafe extern "C" fn pthread_attr_setstacksize(attr: *mut Attributes, size: 
     0
 }
 
+/// # Safety
+/// `attr` must point to an attributes object from `pthread_attr_init`, not yet destroyed; `size` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_getstacksize(attr: *const Attributes, size: *mut usize) -> c_int {
     // SAFETY: the caller's promise.
@@ -458,6 +546,9 @@ pub unsafe extern "C" fn pthread_attr_getstacksize(attr: *const Attributes, size
 /// the program's own memory, `size` bytes from `address` (its lowest),
 /// which the program frees after the thread has ended. EINVAL below
 /// PTHREAD_STACK_MIN.
+///
+/// # Safety
+/// `attr` must point to an attributes object from `pthread_attr_init`, not yet destroyed; `address` must be the lowest of `size` bytes the program owns and keeps until the thread made with them has ended.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setstack(attr: *mut Attributes, address: *mut c_void, size: usize) -> c_int {
     if size < STACK_MIN || address.is_null() {
@@ -473,6 +564,9 @@ pub unsafe extern "C" fn pthread_attr_setstack(attr: *mut Attributes, address: *
 /// `pthread_attr_getstack(attr, address, size)`: the stack's lowest
 /// address and size - 0 and the size for a stack pthread_create is to
 /// make; the thread's own, from pthread_getattr_np.
+///
+/// # Safety
+/// `attr` must point to an attributes object from `pthread_attr_init`, not yet destroyed; `address` and `size` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_getstack(attr: *const Attributes, address: *mut *mut c_void, size: *mut usize) -> c_int {
     // SAFETY: the caller's promise.
@@ -483,6 +577,8 @@ pub unsafe extern "C" fn pthread_attr_getstack(attr: *const Attributes, address:
     0
 }
 
+/// # Safety
+/// `attr` must point to an attributes object from `pthread_attr_init`, not yet destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_setguardsize(attr: *mut Attributes, size: usize) -> c_int {
     // SAFETY: the caller's promise.
@@ -490,16 +586,28 @@ pub unsafe extern "C" fn pthread_attr_setguardsize(attr: *mut Attributes, size: 
     0
 }
 
+/// # Safety
+/// `attr` must point to an attributes object from `pthread_attr_init`, not yet destroyed; `size` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_attr_getguardsize(attr: *const Attributes, size: *mut usize) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { *size = (*attr).guard_size };
+    unsafe { *size = guard_told((*attr).guard_size) };
     0
 }
 
-/// The main thread's stack, (lowest address, size): it ends at
-/// abi::stack::TOP, and is as big as the program's PT_GNU_STACK asked
-/// (the kernel's rule, abi::stack::size).
+/// Where the main thread's stack ends: a page boundary at most a page
+/// above an address in `_start`'s frame (K25: the kernel lowers it by a
+/// random number of pages). 0 until `_start` says.
+static STACK_TOP: AtomicUsize = AtomicUsize::new(0);
+
+/// `_start`: an address in its own frame, near the stack's top.
+pub(crate) fn stack_top_near(address: usize) {
+    STACK_TOP.store((address + 4095) & !4095, Ordering::Relaxed);
+}
+
+/// The main thread's stack, (lowest address, size): it ends where
+/// `_start` found (K25; abi::stack::TOP if it did not), and is as big as
+/// the program's PT_GNU_STACK asked (the kernel's rule, abi::stack::size).
 fn main_stack() -> (usize, usize) {
     let mut headers = [0u8; 56 * 32];
     let total = taaj::program_headers(&mut headers).unwrap_or(0).min(headers.len());
@@ -510,13 +618,20 @@ fn main_stack() -> (usize, usize) {
         }
     }
     let size = abi::stack::size(wanted).unwrap_or(abi::stack::DEFAULT);
-    ((abi::stack::TOP - size) as usize, size as usize)
+    let top = match STACK_TOP.load(Ordering::Relaxed) {
+        0 => abi::stack::TOP as usize,
+        top => top,
+    };
+    (top - size as usize, size as usize)
 }
 
 /// `pthread_getattr_np(thread, attr)`: `thread`'s attributes as they
 /// are now - detached or not, and where its stack is: what Rust's std
 /// asks to find the bottom of the main thread's stack, for its overflow
 /// message. ESRCH for a thread that is not one of the program's.
+///
+/// # Safety
+/// `thread` must be a `pthread_t` this program got from `pthread_create` (or `pthread_self`) that is still running; `attr` must point to writable room for a `pthread_attr_t`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_getattr_np(thread: usize, attr: *mut Attributes) -> c_int {
     let thread = thread as *mut Thread;
@@ -540,6 +655,8 @@ pub unsafe extern "C" fn pthread_getattr_np(thread: usize, attr: *mut Attributes
 
 /// Where every thread pthread_create makes begins.
 extern "C" fn begin(thread: *mut Thread) -> ! {
+    // SAFETY: the record is this thread's own.
+    unsafe { record_kernel_id(thread) };
     // SAFETY: pthread_create made the record for this thread.
     let (start, argument) = unsafe { ((*thread).start, (*thread).argument) };
     let result = start.map_or(ptr::null_mut(), |start| start(argument));
@@ -550,6 +667,9 @@ extern "C" fn begin(thread: *mut Thread) -> ! {
 /// `pthread_create(thread, attr, start, argument)`: runs `start(argument)`
 /// on a new thread. 0, or EAGAIN (no more threads, or no memory for
 /// its stack).
+///
+/// # Safety
+/// `out` must be writable; `attr` null or from `pthread_attr_init`; `start` must be safe to call with `argument` on another thread.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_create(
     out: *mut usize,
@@ -565,7 +685,7 @@ pub unsafe extern "C" fn pthread_create(
         // The program's own stack: used as it is, never unmapped here.
         (ptr::null_mut(), given, attr.map_or(0, Attributes::stack_size))
     } else {
-        let size = attr.map_or(STACK_DEFAULT, Attributes::stack_size).next_multiple_of(4096);
+        let size = attr.map_or(STACK_DEFAULT, Attributes::stack_size).next_multiple_of(crate::system::page_size());
         let Ok(stack) = taaj::memory_reserve(size as u64, true) else { return EAGAIN };
         (stack, stack as usize, size)
     };
@@ -598,7 +718,11 @@ pub unsafe extern "C" fn pthread_create(
     // The stack pointer starts 16-byte aligned, as both ABIs want.
     let top = (base + size) as u64 & !15;
     match taaj::thread_create(begin as *const () as u64, top, thread as u64, tp as u64) {
-        Ok(_) => 0,
+        Ok(id) => {
+            // SAFETY: the record lives until the thread is joined.
+            unsafe { (*thread).kernel.store(id, Ordering::Release) };
+            0
+        }
         Err(_) => {
             if detached {
                 DETACHED.lock().0.retain(|&t| t != thread);
@@ -615,10 +739,31 @@ pub unsafe extern "C" fn pthread_create(
 /// destructors of its pthread_setspecific values. The program ends
 /// when its last thread does - and at once, with all of them, if any
 /// thread calls `exit` or returns from `main`.
+///
+/// # Safety
+/// Ends the calling thread: nothing may use what lives on its stack after this, as with C's `pthread_exit`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_exit(result: *mut c_void) -> ! {
     let thread = current();
+    // Cleanup handlers first, the last pushed first (POSIX), then the
+    // thread-specific data's destructors.
+    // SAFETY: the running thread's own list, of records on its stack
+    // that are live until popped - and a thread that exits pops none.
+    unsafe {
+        while let Some(top) = (*thread).cleanup.as_mut() {
+            (*thread).cleanup = top.next;
+            (top.routine)(top.argument);
+        }
+    }
     run_destructors(thread);
+    // Robust mutexes still held (J59): each one's next locker gets it
+    // with EOWNERDEAD; whoever waits is woken to be that one.
+    // SAFETY: the running thread's own list, of mutexes it holds.
+    for mutex in unsafe { core::mem::take(&mut (*thread).robust) } {
+        // SAFETY: a robust mutex this thread holds is live (POSIX: a
+        // mutex is not destroyed while locked).
+        unsafe { (*mutex).owner_died() };
+    }
     if LIVE.fetch_sub(1, Ordering::AcqRel) == 1 {
         crate::exit(0);
     }
@@ -628,6 +773,8 @@ pub unsafe extern "C" fn pthread_exit(result: *mut c_void) -> ! {
         for copy in (*thread).copies.drain(..) {
             crate::memory::free(copy.cast());
         }
+        // The last malloc or free this thread does: its cache back.
+        crate::memory::thread_ends(&mut (*thread).cache);
         taaj::thread_exit(&(*thread).running)
     }
 }
@@ -635,8 +782,12 @@ pub unsafe extern "C" fn pthread_exit(result: *mut c_void) -> ! {
 /// `pthread_join(thread, result)`: waits for `thread` to end; what it
 /// returned, in `*result` unless null. Its stack and record are freed:
 /// a thread is joined once.
+///
+/// # Safety
+/// `thread` must be a `pthread_t` this program got from `pthread_create` (or `pthread_self`), not yet joined or detached; `result` null or writable.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_join(thread: usize, result: *mut *mut c_void) -> c_int {
+    pthread_testcancel();
     let record = thread as *mut Thread;
     if record == current() {
         return EDEADLK;
@@ -652,7 +803,8 @@ pub unsafe extern "C" fn pthread_join(thread: usize, result: *mut *mut c_void) -
     // SAFETY: a joinable thread's record lives until it is joined.
     let running = unsafe { &(*record).running };
     while running.load(Ordering::Acquire) != 0 {
-        let _ = taaj::futex_wait(running, 1, 0);
+        let _ = taaj::futex_wait_ns_once(running, 1, 0);
+        pthread_testcancel(); // cancelled while waiting (J59)
     }
     if !result.is_null() {
         // SAFETY: the caller's promise; the record is still there.
@@ -667,6 +819,9 @@ pub unsafe extern "C" fn pthread_join(thread: usize, result: *mut *mut c_void) -
 
 /// `pthread_detach(thread)`: nobody will join it; its stack and record
 /// are freed once it has ended.
+///
+/// # Safety
+/// `thread` must be a `pthread_t` this program got from `pthread_create` (or `pthread_self`), not yet joined or detached.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_detach(thread: usize) -> c_int {
     let record = thread as *mut Thread;
@@ -689,6 +844,139 @@ pub extern "C" fn pthread_self() -> usize {
     current() as usize
 }
 
+// ---- cancelling, and signals to a thread (J59) ------------------------
+
+/// What a cancelled thread ends with: PTHREAD_CANCELED, (void *)-1.
+pub const PTHREAD_CANCELED: *mut c_void = usize::MAX as *mut c_void;
+const CANCEL_DISABLE: c_int = 1;
+
+/// pthread_cancel: asks `thread` to end. Deferred, the only kind here:
+/// it ends at its next cancellation point - pthread_testcancel, and
+/// pthread_cond_wait, pthread_join and sem_wait, at their start or
+/// inside a wait already begun: the kernel stops that one thread's wait
+/// (THREAD_INTERRUPT, J59), and it looks again. A thread that has
+/// cancelling disabled is not interrupted: it would only look, find
+/// itself not to end, and wait again.
+#[no_mangle]
+pub extern "C" fn pthread_cancel(thread: usize) -> c_int {
+    let record = thread as *mut Thread;
+    // SAFETY: a thread from pthread_create or pthread_self, which the
+    // caller has not joined: its record is live.
+    let enabled = unsafe {
+        (*record).cancel_asked.store(1, Ordering::SeqCst);
+        (*record).cancel_state.load(Ordering::SeqCst) == 0
+    };
+    // Asked first, then interrupted: its wait, woken, finds it asked.
+    if enabled && record != current() {
+        if let Some(id) = kernel_id(thread) {
+            let _ = taaj::thread_interrupt(id);
+        }
+    }
+    0
+}
+
+/// A cleanup handler's record (J59): `struct __taaj_cleanup` in
+/// pthread.h, which pthread_cleanup_push makes on the caller's stack.
+#[repr(C)]
+pub struct Cleanup {
+    routine: extern "C" fn(*mut c_void),
+    argument: *mut c_void,
+    next: *mut Cleanup,
+}
+
+/// pthread_cleanup_push's work: `record`, on the caller's stack, on top
+/// of the running thread's handlers.
+///
+/// # Safety
+/// `record` must stay where it is until `__taaj_cleanup_pop` takes it -
+/// the macros' block keeps it so.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_cleanup_push(record: *mut Cleanup, routine: extern "C" fn(*mut c_void), argument: *mut c_void) {
+    let thread = current();
+    // SAFETY: the caller's promise; the running thread's own record.
+    unsafe {
+        (*record).routine = routine;
+        (*record).argument = argument;
+        (*record).next = (*thread).cleanup;
+        (*thread).cleanup = record;
+    }
+}
+
+/// pthread_cleanup_pop's work: takes `record` off; runs it if `execute`.
+///
+/// # Safety
+/// `record` must be the one the matching push gave: the top.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_cleanup_pop(record: *mut Cleanup, execute: c_int) {
+    let thread = current();
+    // SAFETY: as above.
+    unsafe {
+        (*thread).cleanup = (*record).next;
+        if execute != 0 {
+            ((*record).routine)((*record).argument);
+        }
+    }
+}
+
+/// A cancellation point: ends the thread if it was cancelled and may be.
+#[no_mangle]
+pub extern "C" fn pthread_testcancel() {
+    let thread = current();
+    // SAFETY: the running thread's own record.
+    let (asked, state) = unsafe { ((*thread).cancel_asked.load(Ordering::Acquire), (*thread).cancel_state.load(Ordering::Relaxed)) };
+    if asked != 0 && state == 0 {
+        // SAFETY: ends this thread, as POSIX has a cancelled one end.
+        unsafe { pthread_exit(PTHREAD_CANCELED) }
+    }
+}
+
+/// # Safety
+/// `old` must be null or point to a writable int.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_setcancelstate(state: c_int, old: *mut c_int) -> c_int {
+    if state != 0 && state != CANCEL_DISABLE {
+        return EINVAL;
+    }
+    // SAFETY: the running thread's own record.
+    let before = unsafe { (*current()).cancel_state.swap(state as u32, Ordering::Relaxed) };
+    if !old.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { *old = before as c_int };
+    }
+    0
+}
+
+/// Deferred (0) is the only type; asynchronous (1) is refused, rather
+/// than said yes to and not done.
+///
+/// # Safety
+/// `old` must be null or point to a writable int.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_setcanceltype(kind: c_int, old: *mut c_int) -> c_int {
+    if !old.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { *old = 0 };
+    }
+    if kind == 0 { 0 } else { EINVAL }
+}
+
+/// pthread_kill: signal 0 asks whether `thread` still runs (ESRCH if
+/// not). Any other signal goes to the process - TheTaaJ's signals are a
+/// process's, taken by whichever of its threads next heads for user
+/// mode - so a handler may run on another thread than the one named.
+#[no_mangle]
+pub extern "C" fn pthread_kill(thread: usize, signal: c_int) -> c_int {
+    let thread = thread as *mut Thread;
+    // SAFETY: as for pthread_cancel.
+    if unsafe { (*thread).running.load(Ordering::Acquire) } == 0 {
+        return ESRCH;
+    }
+    if signal == 0 {
+        return 0;
+    }
+    if crate::signals::__taaj_signal_self(signal) == 0 { 0 } else { EINVAL }
+}
+
 #[no_mangle]
 pub extern "C" fn pthread_equal(a: usize, b: usize) -> c_int {
     c_int::from(a == b)
@@ -706,8 +994,21 @@ pub struct PthreadMutex {
 const NORMAL: c_int = 0;
 const RECURSIVE: c_int = 1;
 const ERRORCHECK: c_int = 2;
+/// In a mutex's kind, with the type: robust (J59,
+/// pthread_mutexattr_setrobust).
+const ROBUST: c_int = 0x80;
 /// In a mutex's state, with the owner's id: someone may be waiting.
 const WAITING: u32 = 1 << 31;
+/// Robust mutexes' states (J59). OWNER_DEAD: its owner ended holding it,
+/// nobody holds it; the next to lock it gets EOWNERDEAD.
+const OWNER_DEAD: u32 = 1 << 30;
+/// Held, after an EOWNERDEAD, and not yet said consistent: unlocked so,
+/// it can never be locked again.
+const INCONSISTENT: u32 = 1 << 29;
+/// Unlocked while inconsistent: every lock fails with ENOTRECOVERABLE.
+const NOT_RECOVERABLE: u32 = 1 << 28;
+/// The owner's id, below the flags.
+const OWNER: u32 = NOT_RECOVERABLE - 1;
 
 fn me() -> u32 {
     // SAFETY: the running thread's own record.
@@ -716,7 +1017,11 @@ fn me() -> u32 {
 
 impl PthreadMutex {
     fn kind(&self) -> c_int {
-        self.kind & 0xFF
+        self.kind & 0x7F
+    }
+
+    fn robust(&self) -> bool {
+        self.kind & ROBUST != 0
     }
 
     fn depth(&self) -> c_int {
@@ -724,26 +1029,89 @@ impl PthreadMutex {
     }
 
     fn set_depth(&mut self, depth: c_int) {
-        self.kind = self.kind() | (depth << 8);
+        self.kind = (self.kind & 0xFF) | (depth << 8);
     }
 
     fn owner(&self) -> u32 {
-        self.state.load(Ordering::Relaxed) & !WAITING
+        self.state.load(Ordering::Relaxed) & OWNER
     }
 
     /// Takes it, waiting as long as it takes (see sync.rs's Lock: the
-    /// same three states, with the owner's id for "held").
-    fn acquire(&self, me: u32) {
+    /// same three states, with the owner's id for "held"). 0, or - a
+    /// robust one only - EOWNERDEAD (held now, its last owner died) or
+    /// ENOTRECOVERABLE (not held).
+    fn acquire(&self, me: u32) -> c_int {
         if self.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            return;
+            self.held();
+            return 0;
         }
+        self.acquire_waited(me)
+    }
+
+    /// A robust mutex just taken goes on the running thread's list.
+    fn held(&self) {
+        if self.robust() {
+            // SAFETY: the running thread's own record.
+            unsafe { (*current()).robust.push(self as *const PthreadMutex as *mut PthreadMutex) };
+        }
+    }
+
+    /// And off it, let go.
+    fn let_go(&self) {
+        if self.robust() {
+            let me = self as *const PthreadMutex as *mut PthreadMutex;
+            // SAFETY: as above.
+            let list = unsafe { &mut (*current()).robust };
+            if let Some(at) = list.iter().rposition(|&m| m == me) {
+                list.swap_remove(at);
+            }
+        }
+    }
+
+    /// Its owner ended holding it (J59): nobody holds it now, and every
+    /// waiter is woken - the first to take it gets EOWNERDEAD.
+    fn owner_died(&self) {
+        self.state.store(OWNER_DEAD, Ordering::Release);
+        taaj::futex_wake(&self.state, u32::MAX);
+    }
+
+    /// For a robust mutex (J59), what a lock does with a state that
+    /// holds a flag: Some(the answer) if it took it or must fail.
+    fn take_flagged(&self, state: u32, me: u32) -> Option<c_int> {
+        if state & NOT_RECOVERABLE != 0 {
+            return Some(ENOTRECOVERABLE);
+        }
+        if state & OWNER_DEAD != 0 {
+            // Others may be waiting: kept marked, so the unlock wakes one.
+            let taken = me | INCONSISTENT | WAITING;
+            return self.state.compare_exchange(state, taken, Ordering::Acquire, Ordering::Relaxed).is_ok().then(|| {
+                self.held();
+                EOWNERDEAD
+            });
+        }
+        None
+    }
+
+    /// Takes it as one that others wait for: its release wakes one.
+    /// After a condition variable's wait, which may have been moved to
+    /// this mutex with others behind it (K70's requeue): taken without
+    /// the mark, the release would wake none of them, and they would
+    /// sleep for ever.
+    fn acquire_waited(&self, me: u32) -> c_int {
         loop {
             let state = self.state.load(Ordering::Relaxed);
             if state == 0 {
                 // Free: taken as "waited for" - this thread waited, so
                 // others may be waiting too, and the unlock must look.
                 if self.state.compare_exchange(0, me | WAITING, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                    return;
+                    self.held();
+                    return 0;
+                }
+                continue;
+            }
+            if state & (OWNER_DEAD | NOT_RECOVERABLE) != 0 {
+                if let Some(answer) = self.take_flagged(state, me) {
+                    return answer;
                 }
                 continue;
             }
@@ -757,9 +1125,26 @@ impl PthreadMutex {
     }
 
     fn release(&self) {
+        self.let_go();
+        // Let go still inconsistent (J59): broken for good - every
+        // waiter is told so.
+        if self.state.load(Ordering::Relaxed) & INCONSISTENT != 0 {
+            self.state.store(NOT_RECOVERABLE, Ordering::Release);
+            taaj::futex_wake(&self.state, u32::MAX);
+            return;
+        }
         if self.state.swap(0, Ordering::Release) & WAITING != 0 {
             taaj::futex_wake(&self.state, 1);
         }
+    }
+
+    /// Let go for a condition's wait: as `release`, but an inconsistent
+    /// one stays so - the thread takes it back as it was, and has still
+    /// to say it consistent (J59).
+    fn release_for_wait(&self) -> bool {
+        let inconsistent = self.state.fetch_and(!INCONSISTENT, Ordering::Relaxed) & INCONSISTENT != 0;
+        self.release();
+        inconsistent
     }
 }
 
@@ -768,6 +1153,8 @@ pub struct MutexAttributes {
     kind: c_int,
 }
 
+/// # Safety
+/// `attr` must point to writable room for a `pthread_mutexattr_t`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutexattr_init(attr: *mut MutexAttributes) -> c_int {
     // SAFETY: the caller's promise.
@@ -780,23 +1167,75 @@ pub extern "C" fn pthread_mutexattr_destroy(_attr: *mut MutexAttributes) -> c_in
     0
 }
 
+/// # Safety
+/// `attr` must point to a `pthread_mutexattr_t` from `pthread_mutexattr_init`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutexattr_settype(attr: *mut MutexAttributes, kind: c_int) -> c_int {
     if !(NORMAL..=ERRORCHECK).contains(&kind) {
         return EINVAL;
     }
     // SAFETY: the caller's promise.
-    unsafe { (*attr).kind = kind };
+    unsafe { (*attr).kind = ((*attr).kind & ROBUST) | kind };
     0
 }
 
+/// pthread_mutexattr_setrobust (J59): PTHREAD_MUTEX_STALLED (0) or
+/// PTHREAD_MUTEX_ROBUST (1). Robust within this program: its threads'
+/// mutexes. (Between programs a mutex in shared memory would need the
+/// kernel to know who holds it: not done.)
+///
+/// # Safety
+/// `attr` must point to a `pthread_mutexattr_t` from `pthread_mutexattr_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_setrobust(attr: *mut MutexAttributes, robust: c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    let attr = unsafe { &mut *attr };
+    match robust {
+        0 => attr.kind &= !ROBUST,
+        1 => attr.kind |= ROBUST,
+        _ => return EINVAL,
+    }
+    0
+}
+
+/// # Safety
+/// `attr` must point to a `pthread_mutexattr_t` from `pthread_mutexattr_init`; `robust` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_getrobust(attr: *const MutexAttributes, robust: *mut c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { *robust = c_int::from((*attr).kind & ROBUST != 0) };
+    0
+}
+
+/// pthread_mutex_consistent (J59): the thread that got a robust mutex
+/// with EOWNERDEAD says it has put right what it guards; it is then an
+/// ordinary mutex again. EINVAL for any other.
+///
+/// # Safety
+/// `mutex` must point to a mutex from `pthread_mutex_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutex_consistent(mutex: *mut PthreadMutex) -> c_int {
+    // SAFETY: the caller's promise.
+    let mutex = unsafe { &*mutex };
+    let state = mutex.state.load(Ordering::Relaxed);
+    if !mutex.robust() || state & INCONSISTENT == 0 || state & OWNER != me() {
+        return EINVAL;
+    }
+    mutex.state.fetch_and(!INCONSISTENT, Ordering::Relaxed);
+    0
+}
+
+/// # Safety
+/// `attr` must point to a `pthread_mutexattr_t` from `pthread_mutexattr_init`; `kind` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutexattr_gettype(attr: *const MutexAttributes, kind: *mut c_int) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { *kind = (*attr).kind };
+    unsafe { *kind = (*attr).kind & !ROBUST };
     0
 }
 
+/// # Safety
+/// `mutex` must point to writable room for a `pthread_mutex_t` that no thread is using; `attr` null or from `pthread_mutexattr_init`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutex_init(mutex: *mut PthreadMutex, attr: *const MutexAttributes) -> c_int {
     // SAFETY: the caller's promise.
@@ -806,6 +1245,8 @@ pub unsafe extern "C" fn pthread_mutex_init(mutex: *mut PthreadMutex, attr: *con
     0
 }
 
+/// # Safety
+/// `mutex` must point to a mutex from `PTHREAD_MUTEX_INITIALIZER` or `pthread_mutex_init`, not destroyed, and locked by nobody.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutex_destroy(mutex: *mut PthreadMutex) -> c_int {
     // SAFETY: the caller's promise.
@@ -815,6 +1256,9 @@ pub unsafe extern "C" fn pthread_mutex_destroy(mutex: *mut PthreadMutex) -> c_in
 /// `pthread_mutex_lock(mutex)`: waits for it. A normal mutex locked
 /// again by its owner is the deadlock POSIX describes: EDEADLK, rather
 /// than waiting for ever. A recursive one counts.
+///
+/// # Safety
+/// `mutex` must point to a mutex from `PTHREAD_MUTEX_INITIALIZER` or `pthread_mutex_init`, not destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutex_lock(mutex: *mut PthreadMutex) -> c_int {
     // SAFETY: the caller's promise.
@@ -830,10 +1274,11 @@ pub unsafe extern "C" fn pthread_mutex_lock(mutex: *mut PthreadMutex) -> c_int {
             _ => EDEADLK,
         };
     }
-    mutex.acquire(me);
-    0
+    mutex.acquire(me)
 }
 
+/// # Safety
+/// `mutex` must point to a mutex from `PTHREAD_MUTEX_INITIALIZER` or `pthread_mutex_init`, not destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutex_trylock(mutex: *mut PthreadMutex) -> c_int {
     // SAFETY: the caller's promise.
@@ -844,13 +1289,20 @@ pub unsafe extern "C" fn pthread_mutex_trylock(mutex: *mut PthreadMutex) -> c_in
         return unsafe { pthread_mutex_lock(mutex as *mut PthreadMutex) };
     }
     match mutex.state.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
-        Ok(_) => 0,
+        Ok(_) => {
+            mutex.held();
+            0
+        }
+        Err(state) if mutex.robust() && state & (OWNER_DEAD | NOT_RECOVERABLE) != 0 => mutex.take_flagged(state, me).unwrap_or(EBUSY),
         Err(_) => EBUSY,
     }
 }
 
 /// `pthread_mutex_unlock(mutex)`: EPERM unless the running thread holds
 /// it.
+///
+/// # Safety
+/// `mutex` must point to a mutex from `PTHREAD_MUTEX_INITIALIZER` or `pthread_mutex_init`, not destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutex_unlock(mutex: *mut PthreadMutex) -> c_int {
     // SAFETY: the caller's promise.
@@ -875,6 +1327,9 @@ pub unsafe extern "C" fn pthread_mutex_unlock(mutex: *mut PthreadMutex) -> c_int
 #[repr(C)]
 pub struct Condition {
     sequence: AtomicU32,
+    /// The mutex its waiters last gave back (K70): where a broadcast
+    /// moves them. Null until one waits.
+    mutex: AtomicPtr<PthreadMutex>,
 }
 
 #[no_mangle]
@@ -887,10 +1342,12 @@ pub extern "C" fn pthread_condattr_destroy(_attr: *mut c_int) -> c_int {
     0
 }
 
+/// # Safety
+/// `cond` must point to writable room for a `pthread_cond_t` that no thread waits on.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_init(cond: *mut Condition, _attr: *const c_int) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { cond.write(Condition { sequence: AtomicU32::new(0) }) };
+    unsafe { cond.write(Condition { sequence: AtomicU32::new(0), mutex: AtomicPtr::new(ptr::null_mut()) }) };
     0
 }
 
@@ -899,6 +1356,8 @@ pub extern "C" fn pthread_cond_destroy(_cond: *mut Condition) -> c_int {
     0
 }
 
+/// # Safety
+/// `cond` must point to a condition from `PTHREAD_COND_INITIALIZER` or `pthread_cond_init`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_signal(cond: *mut Condition) -> c_int {
     // SAFETY: the caller's promise.
@@ -908,35 +1367,62 @@ pub unsafe extern "C" fn pthread_cond_signal(cond: *mut Condition) -> c_int {
     0
 }
 
+/// # Safety
+/// `cond` must point to a condition from `PTHREAD_COND_INITIALIZER` or `pthread_cond_init`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_broadcast(cond: *mut Condition) -> c_int {
     // SAFETY: the caller's promise.
     let cond = unsafe { &*cond };
-    cond.sequence.fetch_add(1, Ordering::Release);
-    taaj::futex_wake(&cond.sequence, u32::MAX);
+    let sequence = cond.sequence.fetch_add(1, Ordering::Release).wrapping_add(1);
+    // One woken; the rest moved to the mutex, each woken by the unlock
+    // before it (K70) - not all woken at once to fight for the mutex,
+    // all but one to sleep again on it. If the sequence moved on
+    // meanwhile, or no one has waited yet, everyone is woken.
+    let mutex = cond.mutex.load(Ordering::Acquire);
+    // SAFETY: a mutex a waiter of this condition held; POSIX has it
+    // live while anyone waits with it.
+    let moved = !mutex.is_null()
+        && taaj::futex_requeue(&cond.sequence, 1, u32::MAX, unsafe { &(*mutex).state }, sequence).is_ok();
+    if !moved {
+        taaj::futex_wake(&cond.sequence, u32::MAX);
+    }
     0
 }
 
-/// The wait itself: `deadline` in ticks, 0 for none. The mutex is let
+/// The wait itself: `deadline` in the monotonic clock's nanoseconds
+/// (K191; ticks until then), 0 for none. The mutex is let
 /// go however deep a recursive one is held, and taken back as deep.
 fn wait(cond: &Condition, mutex: &mut PthreadMutex, deadline: u64) -> c_int {
+    pthread_testcancel();
     let me = me();
     if mutex.owner() != me {
         return EPERM;
     }
     let sequence = cond.sequence.load(Ordering::Acquire);
+    cond.mutex.store(mutex as *mut PthreadMutex, Ordering::Release);
     let depth = mutex.depth();
     mutex.set_depth(0);
-    mutex.release();
-    let waited = taaj::futex_wait(&cond.sequence, sequence, deadline);
-    mutex.acquire(me);
+    let inconsistent = mutex.release_for_wait();
+    // Once, not restarted: a cancel cuts it short (J59). For a signal
+    // the caller looks again and waits again, as POSIX lets it.
+    let waited = taaj::futex_wait_ns_once(&cond.sequence, sequence, deadline);
+    let taken = mutex.acquire_waited(me);
+    if inconsistent && taken == 0 {
+        mutex.state.fetch_or(INCONSISTENT, Ordering::Relaxed);
+    }
     mutex.set_depth(depth);
+    // Cancelled while waiting (J59): POSIX ends the thread with the
+    // mutex taken back, as here, so its cleanup handlers may use it.
+    pthread_testcancel();
     match waited {
+        _ if taken != 0 => taken, // a robust mutex: EOWNERDEAD, ENOTRECOVERABLE
         Err(taaj::Error::TimedOut) => ETIMEDOUT,
         _ => 0, // woken, changed already, or woken for nothing: the caller looks again
     }
 }
 
+/// # Safety
+/// `cond` must point to a condition from `PTHREAD_COND_INITIALIZER` or `pthread_cond_init`; `mutex` must point to a mutex from `PTHREAD_MUTEX_INITIALIZER` or `pthread_mutex_init`, not destroyed, and locked by this thread.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_wait(cond: *mut Condition, mutex: *mut PthreadMutex) -> c_int {
     // SAFETY: the caller's promise.
@@ -949,18 +1435,23 @@ pub struct Timespec {
     tv_nsec: c_long,
 }
 
-/// A CLOCK_REALTIME time as the kernel's tick count, which counts from
-/// boot: `boot` is the time of day boot was at, in nanoseconds since
-/// 1970. Tick n is when the time since boot reaches n ticks, so the
-/// deadline is rounded up - never early. At least 1: 0 is "no deadline"
-/// to the kernel.
-fn ticks_at(time: &Timespec, boot: u64) -> Option<u64> {
+/// A CLOCK_REALTIME time as the monotonic clock's nanoseconds, which
+/// count from boot: `boot` is the time of day boot was at, in
+/// nanoseconds since 1970. To the nanosecond (K191): until then it was
+/// a tick, the deadline rounded up to the next 10 ms. At least 1: 0 is
+/// "no deadline" to the kernel.
+fn ns_at(time: &Timespec, boot: u64) -> Option<u64> {
     if !(0..1_000_000_000).contains(&time.tv_nsec) {
         return None;
     }
     let at = u64::try_from(time.tv_sec).unwrap_or(0).saturating_mul(1_000_000_000).saturating_add(time.tv_nsec as u64);
-    let tick = 1_000_000_000 / abi::TICKS_PER_SECOND;
-    Some(at.saturating_sub(boot).div_ceil(tick).max(1))
+    Some(at.saturating_sub(boot).max(1))
+}
+
+/// A CLOCK_REALTIME deadline as the monotonic clock's nanoseconds (for
+/// futex_wait_ns), from now's time of boot.
+pub(crate) fn ns_at_realtime(time: &Timespec) -> Option<u64> {
+    ns_at(time, boot_time())
 }
 
 /// The time of day at boot, in nanoseconds since 1970. Read as the time
@@ -972,6 +1463,8 @@ fn boot_time() -> u64 {
     now.saturating_sub(taaj::monotonic_ns())
 }
 
+/// # Safety
+/// `cond` must point to a condition from `PTHREAD_COND_INITIALIZER` or `pthread_cond_init`; `mutex` must point to a mutex from `PTHREAD_MUTEX_INITIALIZER` or `pthread_mutex_init`, not destroyed, and locked by this thread; `deadline` must point to a `timespec`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_timedwait(
     cond: *mut Condition,
@@ -979,13 +1472,13 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
     deadline: *const Timespec,
 ) -> c_int {
     // SAFETY: the caller's promise.
-    let Some(ticks) = ticks_at(unsafe { &*deadline }, boot_time()) else { return EINVAL };
-    if ticks <= taaj::ticks() {
+    let Some(at) = ns_at(unsafe { &*deadline }, boot_time()) else { return EINVAL };
+    if at <= taaj::monotonic_ns() {
         // SAFETY: the caller's promise.
         return if unsafe { (*mutex).owner() } == me() { ETIMEDOUT } else { EPERM };
     }
     // SAFETY: the caller's promise.
-    unsafe { wait(&*cond, &mut *mutex, ticks) }
+    unsafe { wait(&*cond, &mut *mutex, at) }
 }
 
 // ---- read-write locks ---------------------------------------------------
@@ -1021,6 +1514,8 @@ impl ReadWriteLock {
     }
 }
 
+/// # Safety
+/// `lock` must point to writable room for a `pthread_rwlock_t` that no thread is using.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_init(lock: *mut ReadWriteLock, _attr: *const c_int) -> c_int {
     // SAFETY: the caller's promise.
@@ -1028,12 +1523,16 @@ pub unsafe extern "C" fn pthread_rwlock_init(lock: *mut ReadWriteLock, _attr: *c
     0
 }
 
+/// # Safety
+/// `lock` must point to a lock from `PTHREAD_RWLOCK_INITIALIZER` or `pthread_rwlock_init`, held by nobody.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_destroy(lock: *mut ReadWriteLock) -> c_int {
     // SAFETY: the caller's promise.
     if unsafe { (*lock).state.load(Ordering::Relaxed) } != 0 { EBUSY } else { 0 }
 }
 
+/// # Safety
+/// `lock` must point to a lock from `PTHREAD_RWLOCK_INITIALIZER` or `pthread_rwlock_init`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_rdlock(lock: *mut ReadWriteLock) -> c_int {
     // SAFETY: the caller's promise.
@@ -1044,12 +1543,16 @@ pub unsafe extern "C" fn pthread_rwlock_rdlock(lock: *mut ReadWriteLock) -> c_in
     0
 }
 
+/// # Safety
+/// `lock` must point to a lock from `PTHREAD_RWLOCK_INITIALIZER` or `pthread_rwlock_init`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_tryrdlock(lock: *mut ReadWriteLock) -> c_int {
     // SAFETY: the caller's promise.
     if unsafe { (*lock).try_read() } { 0 } else { EBUSY }
 }
 
+/// # Safety
+/// `lock` must point to a lock from `PTHREAD_RWLOCK_INITIALIZER` or `pthread_rwlock_init`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_wrlock(lock: *mut ReadWriteLock) -> c_int {
     // SAFETY: the caller's promise.
@@ -1060,12 +1563,16 @@ pub unsafe extern "C" fn pthread_rwlock_wrlock(lock: *mut ReadWriteLock) -> c_in
     0
 }
 
+/// # Safety
+/// `lock` must point to a lock from `PTHREAD_RWLOCK_INITIALIZER` or `pthread_rwlock_init`.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_trywrlock(lock: *mut ReadWriteLock) -> c_int {
     // SAFETY: the caller's promise.
     if unsafe { (*lock).try_write() } { 0 } else { EBUSY }
 }
 
+/// # Safety
+/// `lock` must point to a lock from `PTHREAD_RWLOCK_INITIALIZER` or `pthread_rwlock_init`, held by this thread.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_rwlock_unlock(lock: *mut ReadWriteLock) -> c_int {
     // SAFETY: the caller's promise.
@@ -1089,6 +1596,9 @@ pub unsafe extern "C" fn pthread_rwlock_unlock(lock: *mut ReadWriteLock) -> c_in
 
 /// `pthread_once(once, function)`: runs `function` the first time any
 /// thread gets here; the others wait until it has returned.
+///
+/// # Safety
+/// `once` must point to a `pthread_once_t` from `PTHREAD_ONCE_INIT`, used for this `function` only.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_once(once: *mut c_int, function: extern "C" fn()) -> c_int {
     // SAFETY: the caller's promise: an int, used for nothing else.
@@ -1113,6 +1623,8 @@ pub unsafe extern "C" fn pthread_once(once: *mut c_int, function: extern "C" fn(
 /// The keys in use, and each one's destructor.
 static KEYS: Mutex<[Option<Option<Destructor>>; KEYS_MAX]> = Mutex::new([None; KEYS_MAX]);
 
+/// # Safety
+/// `key` must be writable; `destructor`, if given, must be safe to call with any value set for the key.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_key_create(key: *mut u32, destructor: Option<Destructor>) -> c_int {
     let mut keys = KEYS.lock();
@@ -1139,6 +1651,21 @@ pub extern "C" fn pthread_key_delete(key: u32) -> c_int {
             0
         }
         _ => EINVAL,
+    }
+}
+
+/// uselocale's half (locale.c): the calling thread's locale made
+/// `locale`, unless it is 0 (only asking); the one before returned.
+#[no_mangle]
+pub extern "C" fn __taaj_uselocale(locale: *mut c_void) -> *mut c_void {
+    // SAFETY: the running thread's own record.
+    unsafe {
+        let thread = current();
+        let before = (*thread).locale;
+        if !locale.is_null() {
+            (*thread).locale = locale;
+        }
+        before
     }
 }
 
@@ -1200,6 +1727,9 @@ static NEXT_INDEX: AtomicUsize = AtomicUsize::new(1);
 
 /// The running thread's copy of the variable `control` describes: made
 /// the first time this thread asks, from the bytes it starts with.
+///
+/// # Safety
+/// `control` must be the compiler's control block for one thread-local variable (`__emutls_v.NAME`), as Clang emits it.
 #[no_mangle]
 pub unsafe extern "C" fn __emutls_get_address(control: *mut EmutlsControl) -> *mut c_void {
     // SAFETY: the compiler's record.
@@ -1242,11 +1772,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deadlines_round_up_to_ticks() {
-        let at = |s, ns| ticks_at(&Timespec { tv_sec: s, tv_nsec: ns }, 0);
-        assert_eq!(at(2, 0), Some(200));
-        assert_eq!(at(2, 1), Some(201), "never early");
-        assert_eq!(at(2, 10_000_000), Some(201));
+    fn deadlines_are_kept_to_the_nanosecond() {
+        let at = |s, ns| ns_at(&Timespec { tv_sec: s, tv_nsec: ns }, 0);
+        assert_eq!(at(2, 0), Some(2_000_000_000));
+        assert_eq!(at(2, 1), Some(2_000_000_001), "not rounded to a tick (K191)");
         assert_eq!(at(0, 0), Some(1), "0 means no deadline to the kernel");
         assert_eq!(at(1, 1_000_000_000), None);
         assert_eq!(at(1, -1), None);
@@ -1256,9 +1785,9 @@ mod tests {
     fn deadlines_count_from_boot() {
         // Booted at 2026-11-25 13:45:30.25 UTC.
         let boot = 1_795_614_330 * 1_000_000_000 + 250_000_000;
-        let at = |s, ns| ticks_at(&Timespec { tv_sec: s, tv_nsec: ns }, boot);
-        assert_eq!(at(1_795_614_331, 250_000_000), Some(100), "a second after boot");
-        assert_eq!(at(1_795_614_331, 250_000_001), Some(101));
+        let at = |s, ns| ns_at(&Timespec { tv_sec: s, tv_nsec: ns }, boot);
+        assert_eq!(at(1_795_614_331, 250_000_000), Some(1_000_000_000), "a second after boot");
+        assert_eq!(at(1_795_614_331, 250_000_001), Some(1_000_000_001));
         assert_eq!(at(1_795_614_330, 0), Some(1), "before boot: due at once");
         assert_eq!(at(0, 0), Some(1));
     }
@@ -1268,7 +1797,7 @@ mod tests {
 fn _sizes() {
     // The sizes pthread.h gives these types.
     const _: () = assert!(core::mem::size_of::<PthreadMutex>() == 8);
-    const _: () = assert!(core::mem::size_of::<Condition>() == 4);
+    const _: () = assert!(core::mem::size_of::<Condition>() == 16); // with its mutex (K70)
     const _: () = assert!(core::mem::size_of::<ReadWriteLock>() == 8);
     const _: () = assert!(core::mem::size_of::<Attributes>() == 56);
 }

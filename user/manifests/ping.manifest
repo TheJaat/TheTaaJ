@@ -1,0 +1,2 @@
+# ping: it uses the network.
+uses net

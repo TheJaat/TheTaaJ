@@ -3868,3 +3868,3610 @@ make pages64-test
 make aarch64-pages-test
 make test64
 ```
+
+---
+
+## 104 · Tests at full speed: KVM for the test scripts, and the boot test's two typing races
+
+[The entry](journal/104-tests-at-full-speed.md)
+
+On MaK (KVM):
+
+```
+make boot64-test
+```
+
+| Look for | Meaning |
+|---|---|
+| `four copies of cprimes at once: took 8.33 s; the 4 CPUs worked for 27.78 s in all` (times vary) | The four copies ran at once under KVM; worked is well over 1.5 times took |
+| `boot64-test passed` | Every expected line was found, the cfloat lines wherever they were |
+
+On either machine:
+
+```
+make --eval='show-accel: ; @echo $$TAAJ_ACCEL' show-accel
+make test64
+make test64 TAAJ_ACCEL=tcg
+```
+
+| Look for | Meaning |
+|---|---|
+| `kvm` on MaK, `tcg` on The-Jat | The accelerator the tests use |
+| `test64: all passed`, twice | Every part, at full speed and emulated |
+
+---
+
+## 105 · The race hunt: twenty rounds under KVM, a SIGCHLD that came late, and tests that timed the host
+
+[The entry](journal/105-the-race-hunt.md)
+
+On MaK (KVM):
+
+```
+make ground64-test
+```
+
+| Look for | Meaning |
+|---|---|
+| `ground: 52 checks, all passed` | Every SIGCHLD of the hundred children was handled before its `waitid` returned |
+
+On either machine:
+
+```
+make test64
+make test64 TAAJ_ACCEL=tcg
+```
+
+| Look for | Meaning |
+|---|---|
+| `test64: all passed`, twice | Every part, at full speed and emulated |
+
+To hunt for races (run `make test64-shared` first; each round takes about seven minutes on MaK):
+
+```
+tools/race-hunt.sh 20
+```
+
+| Look for in `build/race-hunt/summary.txt` | Meaning |
+|---|---|
+| `round N: exit 0, ... failed: none` | A clean round |
+| `failed: <part>` | That part failed; `build/race-hunt/round-N/` holds every file the round wrote |
+
+---
+
+## 106 · How we work: pull requests, one reviewer, and the one who merges
+
+[The entry](journal/106-how-we-work.md)
+
+With the reviewer running (in WSL on the laptop):
+
+```
+gh pr list --repo TheJaat/TheTaaJ
+```
+
+| Look for | Meaning |
+|---|---|
+| A pull request labelled `review:pass` or `review:changes`, with a comment headed **Review** | The reviewer has looked at it |
+| After `merge-ok`: the pull request merged, its branch gone, its journal entry numbered in `docs/journal/README.md` | The reviewer merged it as `how-we-work.md` says |
+
+---
+
+## 107 · Back to branches: no pull requests, conflicts avoided at merge, three machines named
+
+[The entry](journal/107-back-to-branches.md)
+
+From the root of TheTaaJ:
+
+```
+ls docs/how-we-work.md docs/review.md
+grep -c "pull request\|reviewer" docs/who-does-what.md
+make -s test64-list | wc -w
+grep -c "^### Now: " docs/who-does-what.md
+```
+
+| Look for | Meaning |
+|---|---|
+| `No such file or directory`, twice | 106's pull-request files are gone |
+| `2` | Only rule 14's two lines about pull requests from outside |
+| `58` | All of test64's parts, as before |
+| `3` | One "Now" table per machine |
+
+---
+
+## 108 · The 20-CPU boot first: test64's parts in 573 s instead of 940
+
+[The entry](journal/108-smp-boot-first.md)
+
+From the root of TheTaaJ, with nothing else booting on the machine:
+
+```
+make test64
+```
+
+| Look for | Meaning |
+|---|---|
+| `test64: all passed`, in about 10 minutes under KVM (before: about 16) | The suite no longer stands still |
+| `boot64-test passed` and `boot64-uefi-test passed` within seconds of each other, at the end | The two typed boots ran side by side |
+
+---
+
+## 109 · The typed boots wait for the right thing: test64 in 6½ minutes
+
+[The entry](journal/109-typed-boots.md)
+
+From the root of TheTaaJ, with nothing else booting on the machine:
+
+```
+make test64 2>&1 | tee build/test64.out
+grep "did not run" build/test64.out
+```
+
+| Look for | Meaning |
+|---|---|
+| `test64: all passed`, about 6½ minutes under KVM (before: about 10½) | The waits end when their lines have run |
+| Nothing from the `grep` | No typer waited out its time for a line |
+
+---
+
+## 110 · The IPC items: measuring and speeding up messages, and the cycle leak
+
+[The entry](journal/110-ipc-items.md)
+
+Nothing to boot: this changes only `docs/`. To see the items:
+
+```
+grep -n '^| K60 \|^| K66 ' docs/who-does-what.md
+```
+
+| Look for | You should see |
+|---|---|
+| `K60` ... `K66` | seven rows under "IPC: speed and the cycle leak", in Era 13 (entry 112 moved them there) |
+
+---
+
+## 111 · The TaajFS items: speed, scale and checking
+
+[The entry](journal/111-fs-items.md)
+
+Nothing to boot: this changes only `docs/`. To see the items:
+
+```
+grep -n '^| J70 \|^| J79 ' docs/who-does-what.md
+```
+
+| Look for | You should see |
+|---|---|
+| `J70` ... `J79` | ten rows under "TaajFS version 7", in Era 14 (entry 112 moved them there) |
+
+---
+
+## 112 · Goals, and Eras 13 to 29: every part of TheTaaJ reviewed and given an era
+
+[The entry](journal/112-new-eras.md)
+
+Nothing to boot: this changes only `docs/`. To see the eras and items:
+
+```
+grep -n '^## Goals\|^## Era\|kernel stays pure' docs/who-does-what.md
+```
+
+| Look for | You should see |
+|---|---|
+| `## Era 13 · A fast core` | the IPC section (7 items) and the threads section (9 items) |
+| `## Goals` | ten goals, before "The machines" |
+| `The kernel stays pure` | a line in "Before merging" |
+| `## Era 14 · Files: a VFS and TaajFS version 7` | 10 items (J60-J69), then 10 items (J70-J79) |
+| `K53` ... `K59` | 7 rows in "Network (Era 12's ground)", after K49 |
+| `## Era 15 · Devices: a device manager and confined drivers` | 9 items (K75-K83) and K27 |
+| `## Era 16 · Memory: sharing, reclaim and hardening` | 11 items (K84-K94) |
+| `## Era 17 · Scheduling: contexts, classes and fairness` | 8 items (K95-K102) and `J80` |
+| `## Era 18 · Security: hardening, trust and people` | 11 items (K103-K113) |
+| `## Era 19 · Desktop: applications people can use daily` | 14 items (K114-K127) |
+| `## Era 20 · The command line and libc` | 11 items (J81-J90 and J82-J91) |
+| `## Era 21 · Boot: recoverable, verified and unlimited` | 8 items (K128-K135), MaK-WSL's |
+| `## Era 22` ... `## Era 28` | Observability; Services, recovery and configuration; Protocols and the ABI; Build, toolchain and tests; Packages and updates; Time and power; Portability: every architecture (with its tiers table) |
+| `## Era 29 · Cryptography and encryption` | 10 items (K176-K185) |
+| `## Later eras` | Eras 13 to 29, and the assistant as 30 |
+
+---
+
+## 113 · Fourteen lanes: the eras worked in parallel, and a brief for every new session
+
+[The entry](journal/113-lanes.md)
+
+Nothing to boot: this changes `docs/` and adds two tools.
+
+```
+python3 tools/lanes-check.py
+sh tools/new-session.sh --help
+sh tools/new-session.sh nope
+sh tools/new-session.sh crypto
+git -C ../TheTaaJ-crypto status --short
+grep -n '^15\. \|^16\. ' docs/who-does-what.md
+```
+
+| Do | You should see |
+|---|---|
+| `python3 tools/lanes-check.py` | `270 open items; 258 rows in 14 lanes; 12 named as not in a lane`, then `lanes-check: every open item is in one lane` (the counts change as items are done or added) |
+| `sh tools/new-session.sh --help` | the script's comment: what it makes and why |
+| `sh tools/new-session.sh nope` | `no lane 'nope'`, then the fourteen lanes, `ipc` to `arch` |
+| `sh tools/new-session.sh crypto` | `Lane 'crypto' has its tree: .../TheTaaJ-crypto` and the next steps, or `already there` |
+| `git -C ../TheTaaJ-crypto status --short` | nothing |
+| the `grep` for rules 15 and 16 | "When `main` moved after `make test64` passed" and "Numbers in code are given at merge too" |
+| `docs/start-here.md` | eight parts, from "Who you are" to "When something is unclear" |
+| `docs/lanes.md` | "Starting a session", the machines and their lanes, "Across lanes", then fourteen lanes, each with a table of items and waves |
+
+Automated: none (`make test64` doesn't read these files).
+
+---
+
+## 114 · CPU time: what each process has used, in `ps`, `clock()` and `CLOCK_PROCESS_CPUTIME_ID`
+
+[The entry](journal/114-cpu-time.md)
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `ps` | A CPU column: `init`, `shell` and the services with small times, each `N.NNN s` |
+| `cprimes 24000000 &` then, after a few seconds, `ps` | `cprimes` with a CPU time that grows each time you look |
+
+```
+make boot64-test
+```
+
+| Look for | Meaning |
+|---|---|
+| `library: N checks, all passed` | clib's CPU-time checks passed with the rest |
+| `boot64-test passed` | `ps` printed the CPU column the test expects |
+
+Automated: `make test64`
+
+---
+
+## 115 · Open files as handles: a descriptor is the file, not its name
+
+[The entry](journal/115-file-handles.md)
+
+Start TheTaaJ:
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `with programs handles` | `handles: 45 checks, all passed` |
+| `ls` | no `.taaj-removed`, and none of the test's files (`a`, `b`, `d`, `doomed`, `x`, `moved`, `f`, `g`) left |
+| `echo hello > note` then `cat note` | `hello`: the shell's streams work as before |
+| `mv note memo` then `cat memo` | `hello` |
+| `rm memo` then `ls` | `memo` is gone, and there is no `.taaj-removed` |
+
+The same on AArch64 with `make run-aarch64`: `with programs handles` gives the same line.
+
+On the host:
+
+```
+cd fileserver && cargo test
+```
+
+| Look for | You should see |
+|---|---|
+| `nodes::tests::open_files_follow_their_file_in_memory` | `ok` |
+| `nodes::tests::open_files_follow_their_file_on_disk` | `ok` |
+| `nodes::tests::a_removed_open_file_left_by_a_stop_is_removed_at_the_start` | `ok` |
+| `nodes::tests::listing_the_root_pages_past_the_hidden_directory` | `ok` |
+| `nodes::tests::open_files_are_counted` | `ok` |
+| the last line | `test result: ok. 48 passed` |
+
+Automated: `make handles64-test aarch64-handles-test`, and `make test64`.
+
+---
+
+## 116 · The threads and scheduling benchmark: what a switch, a wake-up and a fair share cost today
+
+[The entry](journal/116-sched-bench.md)
+
+```
+make schedbench64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `schedbench (kvm):` or `schedbench (tcg):` and a table | A column for 1, 2 and 4 CPUs, every row filled |
+| The last row, `4 busy programs, 2 s: CPU each` | About 500 ms each with 1 CPU, 1000 with 2, 2000 with 4 |
+| `schedbench64-test passed` | Every measurement ran and every program ended cleanly |
+
+By hand, after `make schedbench64-test` has put `schedbench` on its disk (or with `schedbench` on your own disk):
+
+| Type | You should see |
+|---|---|
+| `with programs schedbench all 4` | One `schedbench:` line per measurement, ending `schedbench: done in N ms, M ms cpu` |
+
+Automated: `make test64`
+
+---
+
+## 117 · A faster make test64, part 3: nothing built twice, and two failures under load gone
+
+[The entry](journal/117-faster-test64.md)
+
+From the root of TheTaaJ:
+
+```
+make test64 2>&1 | tee build/test64.out
+awk '/smp64-test passed/ { t = 1 } t && /LD +(clang|lld)/' build/test64.out
+grep -l "blk has not answered" build/times-64.log build/aarch64/times.log
+```
+
+| Look for | Meaning |
+|---|---|
+| `test64: all passed` | Every part passed |
+| Nothing from the `awk` | No LLVM tool linked in the test phase (after `smp64-test`): only in `test64-shared`, before it |
+| Nothing from the `grep` | The disk driver was not stopped as hung during the file-time tests |
+
+Automated: `make test64`.
+
+---
+
+## 118 · A namespace per process: a directory seen where a program chooses
+
+[The entry](journal/118-namespaces.md)
+
+Start TheTaaJ:
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `with programs namespace` | `namespace: 38 checks, all passed` |
+| `with programs handles` | `handles: 45 checks, all passed`: entry 115's checks, unchanged |
+| `ls` | no `ns`, `shadow`, `m` or `ro` left behind |
+
+The same on AArch64 with `make run-aarch64`: `with programs namespace` gives the same line.
+
+On the host:
+
+```
+cd kernel/abi && cargo test
+```
+
+| Look for | You should see |
+|---|---|
+| `tests::a_mount_goes_with_the_descriptors` | `ok` |
+| the last line | `test result: ok. 35 passed` |
+
+Automated: `make handles64-test aarch64-handles-test`, and `make test64`.
+
+---
+
+## 119 · Rules 1 and 3 of threads.rs, tested - and a panic that a 20-CPU machine swallowed
+
+[The entry](journal/119-thread-rules.md)
+
+`make run64` boots as before; the checks say nothing while they hold. To see them:
+
+| Do | You should see |
+|---|---|
+| `make test64` | `fault-page@20: ok (kernel read at 0x4000000000: page not present)` among the fault tests, and `test64: all passed` |
+| In `kernel/kernel64/src/threads.rs`, change `core::mem::forget(guard);` in `schedule` to `drop(guard);`, then `make smp64-test` | `KERNEL PANIC: panicked at src/threads.rs:...: rule 1 of threads.rs: the lock was released before the switch` in `build/smp64-20.log`. Change it back |
+| In `WaitQueue::wake_all`, take the waiters out (`core::mem::take(&mut *self.waiters.lock())`), then `make smp64-test` | `rule 3 of threads.rs: a wake-up took a waiter out of its queue` in the log - with 20 CPUs too. Change it back |
+
+Automated: `make test64`.
+
+---
+
+## 120 · Names from a directory, and a program given one directory
+
+[The entry](journal/120-openat.md)
+
+Start TheTaaJ:
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `with programs at` | `at: 30 checks, all passed` |
+| `with programs namespace` | `namespace: 38 checks, all passed` (entry 118's) |
+| `with programs handles` | `handles: 45 checks, all passed` (entry 115's) |
+| `ls` | no `atdir`, `moved`, `box` or `outside` left behind |
+
+The same on AArch64 with `make run-aarch64`: `with programs at` gives the same line.
+
+Automated: `make handles64-test aarch64-handles-test`, and `make test64`.
+
+---
+
+## 121 · Every unsafe with a reason, checked
+
+[The entry](journal/121-unsafe-reasons.md)
+
+From the root of TheTaaJ:
+
+| Do | You should see |
+|---|---|
+| `make unsafe-check` | `unsafe-check: every unsafe block, impl and public unsafe fn says why` |
+| Add `pub fn f(p: *const u8) -> u8 { unsafe { *p } }` to `heap/src/lib.rs`, then `make unsafe-check` | `error: unsafe block missing a safety comment` and the place, and `make` fails. Take it out again |
+
+Automated: `make test64` (its `unsafe-check` part).
+
+---
+
+## 122 · A panic that says where: backtraces in the kernel's own words
+
+[The entry](journal/122-backtrace.md)
+
+`make run64` boots as before: nothing is printed until something goes wrong. To see a backtrace:
+
+| Do | You should see |
+|---|---|
+| `make fault64-test` | `fault-page: ok`, and in `build/fault64-page.log`, after the registers: `backtrace:`, then `#0 ... kernel64::run_fault_test+0x...` and `#1 ... kernel64::kernel_main+0x...` |
+| In `kernel/kernel64/src/threads.rs`, `WaitQueue::wake_all`, take the waiters out (`core::mem::take(&mut *self.waiters.lock())`), then `make smp64-test` | `KERNEL PANIC ... rule 3 of threads.rs ...`, then `in thread "boot" (1)` and a backtrace through `kernel64::selftest::threads` and `kernel64::kernel_main`. Change it back |
+| `python3 kernel/kernel64/scripts/fill-symbols.py kernel/kernel64/target/x86_64-unknown-none/release/kernel64` | `SYMBOLS 642 functions` (about that many) |
+
+Automated: `make test64` (`fault64-test` and `aarch64-test` require the backtraces).
+
+---
+
+## 123 · A system-call fuzzer: random calls from programs with nothing
+
+[The entry](journal/123-fuzz.md)
+
+From the root of TheTaaJ, put `fuzz` on the disk `make run64` boots (it is not one of the disk's usual programs), then boot:
+
+```
+make run-disk
+tools/tfstool-rs/target/release/tfstool put build/taaj-disk.img fuzz user/target/x86_64-unknown-none/release/fuzz
+make run64
+```
+
+Then:
+
+| Type | You should see |
+|---|---|
+| `with programs fuzz 20 2000` | `fuzz: 20 children, 2000 calls each, seeds 1 to 20`, then after some seconds `fuzz: 18 made all their calls, 2 were killed for breaking a rule, ...` (about the same numbers each time with the same seed) and `fuzz: done - 20 programs with no handles, ... the kernel still here` |
+| `echo still here` | `still here` |
+| `with programs fuzz 5 2000 random` | Different seeds, and the same `done` line |
+| `fuzz` | `fuzz: it starts programs: run it as `with programs fuzz`` |
+
+Automated: `make test64` (`fuzz64-test`, `aarch64-fuzz-test`).
+
+---
+
+## 124 · Priorities and affinity: who runs first, and where
+
+[The entry](journal/124-priorities.md)
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `cprimes 24000000 &` four times, then type at the prompt | The letters appear at once: the shell and the keyboard driver run before the busy programs |
+| `ps` | The four `cprimes` with growing CPU times |
+
+```
+make schedbench64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `same, two at nice 10: CPU each (nice)` | With 1 and 2 CPUs: about 1000 (1 CPU) or 2000 ms (2 CPUs) for each at nice 0, and 0 ms for each at nice 10 |
+| `2 threads pinned to CPU 0 / free: CPU` | About 1000 ms pinned, 2000 free |
+| `wake, every CPU busy at nice 10` | A median of a few microseconds; at nice 0, milliseconds |
+| `schedbench64-test passed` | |
+
+```
+make boot64-test
+```
+
+| Look for | Meaning |
+|---|---|
+| `library: 135 checks, all passed` | J80's calls, with the rest |
+
+Automated: `make test64`
+
+---
+
+## 125 · A merge script, after a merge that went half wrong
+
+[The entry](journal/125-merge-script.md)
+
+From a session's tree, on an item's branch that is ready (tested, the user's yes):
+
+| Do | You should see |
+|---|---|
+| `python3 tools/merge-item.py` | `merge-item: usage: merge-item.py "README ROW" (the row's text)` |
+| `python3 tools/merge-item.py "What the item did"` | `merge-item: entry N`, `TheKernel's main is ...` (if it changed TheKernel), `TheTaaJ's main is ...`, `entry N merged: ...` |
+| The same, after another session merged first | `merge-item: TheKernel's push was refused ...` or `TheTaaJ's push was refused ...`, and the trees as they were |
+
+Automated: `make test64` does not run it; `sh tools/merge-item-test.sh SCRATCH` tests it, without touching the server.
+
+---
+
+## 126 · /tmp in memory
+
+[The entry](journal/126-tmp.md)
+
+Start TheTaaJ:
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `with programs tmptest` | `tmp: 11 checks, all passed` |
+| `echo hi > /tmp/x` then `ls /tmp` | `x` (and `a`, which `tmptest` leaves there) |
+| `ls /` | `tmp/` among the directories |
+| reboot, then `ls /tmp` | empty: nothing in `/tmp` survives |
+
+The same on AArch64 with `make run-aarch64`: `with programs tmptest` gives the same line.
+
+Automated: `make handles64-test aarch64-handles-test`, and `make test64`.
+
+---
+
+## 127 · /dev
+
+[The entry](journal/127-dev.md)
+
+Start TheTaaJ:
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `with programs devtest` | `dev: 24 checks, all passed` |
+| `echo hi > /dev/null` | nothing printed |
+| `ls /dev` | `full`, `null`, `random`, `urandom`, `zero` |
+| `ls /` | `dev/` among the directories |
+
+The same on AArch64 with `make run-aarch64`: `with programs devtest` gives the same line.
+
+Automated: `cargo test` in `fileserver`, `make handles64-test aarch64-handles-test`, and `make test64`.
+
+---
+
+## 128 · Timers finer than a tick: one-shot timers, sorted sleepers, and late interrupts
+
+[The entry](journal/128-timers.md)
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `with files clib` | Among the checks: `clib: nanosleep(1 ms) took 1... us at least, of twenty` (about a millisecond, not ten), `clib: setitimer every 5 ms rang 12 times in 60 ms` (about twelve), and `library: 156 checks, all passed` |
+
+```
+make smp64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `[selftest] late interrupts` in `build/smp64-*.out` | `35 ms without any, then 1 came; the tick count moved on by 3` (or 4): the time kept, however late the interrupt |
+
+Automated: `make test64`
+
+---
+
+## 129 · A run queue per CPU (part 1): where a thread waits, and who takes it
+
+[The entry](journal/129-run-queues.md)
+
+```
+make schedbench64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `4 busy programs, 2 s: CPU each` | On 2 CPUs about 1000 ms each, all four - not three at about 830 and one at 1500 |
+| `schedbench64-test passed` | |
+
+Automated: `make test64`
+
+---
+
+## 130 · A child takes its parent's nice
+
+[The entry](journal/130-nice-inherit.md)
+
+```
+make schedbench64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `schedbench: inherit:` | `a child of a program at nice 7 runs at nice 7` |
+
+Automated: `make test64`
+
+---
+
+## 131 · One commit per merge: the README row's commits written in the merge itself
+
+[The entry](journal/131-one-merge-commit.md)
+
+From a session's tree:
+
+| Do | You should see |
+|---|---|
+| `sh tools/merge-item-test.sh /tmp/mit` | A and D `exit 0`; `second commits: 0`; `the row's commit ... is in main: yes`; B and C stopped as before |
+
+Automated: not part of `make test64` - it is the merge script's own test.
+
+---
+
+## 132 · The work list split: the rules in one file, the items a file per era, rows merged one at a time
+
+[The entry](journal/132-work-list-split.md)
+
+In a session's tree:
+
+| Do | You should see |
+|---|---|
+| `wc -l docs/who-does-what.md docs/items/*.md` | The hub about 173 lines; an era file 15 to 51 |
+| `python3 tools/lanes-check.py` | `every open item is in one lane` |
+| Two branches marking two neighbouring items done, merged | No conflict (with the driver set up: `git config --get merge.rows.driver`) |
+| A branch from before the split: `git merge origin/main`, then `python3 tools/work-list-move.py` | `changed docs/items/...`, `every change made`; `git diff --cached` shows the rows in their era files |
+
+Automated: not part of `make test64`; `merge-item-test.sh` covers the merge script on it.
+
+---
+
+## 133 · A clean build from a fresh clone, in a container, with one command
+
+[The entry](journal/133-clean-build.md)
+
+From any directory (it needs `uidmap`, `curl`, `gpgv`, and a range in `/etc/subuid`; about 35 minutes):
+
+| Do | You should see |
+|---|---|
+| `sh tools/clean-build.sh` | `ubuntu-base-24.04.5-base-amd64.tar.gz: signature and checksum good`, then after about 35 minutes `test64: all passed` and `a fresh clone of main builds and passes on a clean Ubuntu 24.04` |
+| `ls ~/.cache/taaj-clean-build/logs` | The run's log; `grep "LLVM:\|QEMU:" it` shows `18.1.3` and `-accel kvm` |
+
+Automated: not part of `make test64` - it runs `make test64` itself, in the clean machine.
+
+---
+
+## 134 · Miri over the host tests: undefined behaviour in three simulators
+
+[The entry](journal/134-miri.md)
+
+From the root of TheTaaJ (the first run installs the nightly; then 20 to 30 minutes):
+
+| Do | You should see |
+|---|---|
+| `make miri` | A table: the eight crates with `unsafe` and `ok. N passed; 0 failed; M ignored`, the others `skipped: no unsafe` |
+| In `usb/src/tests/mod.rs`, `start`, hand the driver a misaligned base: `(s.memory.base().wrapping_add(1), s.memory.len() - 1)`; then `cd usb && cargo test` | The tests that start the controller (23 of 25) panic: `DMA memory must be aligned to 8 bytes` - the check `Dma::new` now makes. Put it back |
+
+Automated: not part of `make test64`; `make miri` is a night job.
+
+---
+
+## 135 · Night tests: develop by day, run the full test at night
+
+[The entry](journal/135-night-test.md)
+
+From a session's tree (`~/Projects/TheTaaJ-ci`, say), with a queue in `~/.cache/taaj-night/queue`:
+
+| Do | You should see |
+|---|---|
+| `NIGHT_TEST=true python3 tools/night-test.py` | `night-test: BRANCH on main` for each, and a report table, every branch **passed** (nothing is pushed) |
+| `python3 tools/night-test.py` | The same with `make test64`, about 7 minutes a branch on TheJat-WSL; the report in `~/.cache/taaj-night/reports/` |
+
+Automated: not part of `make test64` - it runs `make test64` itself.
+
+## Files
+
+- `tools/night-test.py`: the runner.
+- `Makefile`: `unsafe-check: user64 user-aarch64`.
+
+---
+
+## 136 · Our own CI: every branch of ours tested, the result beside it on GitHub; night tests that wait for the fix
+
+[The entry](journal/136-ci.md)
+
+From a session's tree (`~/Projects/TheTaaJ-ci`, say), logged in with `gh`:
+
+| Do | You should see |
+|---|---|
+| `NIGHT_TEST=true python3 tools/night-test.py --all` | A report headed `CI`: `main`, then each branch `main` does not contain - passed, or `does not merge`; nothing posted |
+| `TAAJ_MACHINE=TheJat-WSL python3 tools/night-test.py --all` | `make test64` on each; on GitHub, each branch's newest commit shows `TheJat-WSL test64` - success or failure; a second run right after tests nothing |
+
+And for part two, the wait for a fix:
+
+From a session's tree, with a queue of stacked branches:
+
+| Do | You should see |
+|---|---|
+| `NIGHT_TEST="sh -c 'exit 1' -" python3 tools/night-test.py --wait 1` | The first branch FAILED, `waiting for a fix (up to 1 min)`, then `no fix pushed for 1 min`, and the branches after it `not run` |
+| `python3 tools/night-test.py --wait 60`, a branch failing; push a fix to it | Within a minute `BRANCH on ... (try 2)`; when it passes, the next branch starts |
+
+Automated: not part of `make test64` - it runs `make test64` itself.
+
+---
+
+## 137 · Coverage of the host tests, and a floor that only rises; make test64 reports every failure, make test64-again runs only those
+
+[The entry](journal/137-coverage.md)
+
+From a session's tree, with rustup (the first run installs `llvm-tools` for Rust 1.100.0):
+
+| Do | You should see |
+|---|---|
+| `make coverage` | A table of 17 crates - lines, functions, lines counted, floor - and `coverage: every crate at or above its floor`, in about 20 seconds |
+| Set a crate's floor in `tools/coverage-floor` above its number, `python3 tools/coverage.py CRATE` | `BELOW ITS FLOOR` and `coverage: FAILED`, exit 1; put the floor back |
+
+And for part two, `make test64-again`:
+
+In a session's tree, after a `make test64`:
+
+| Do | You should see |
+|---|---|
+| `make test64` with a part failing | Every other part still run, then `test64: FAILED: PART - after fixing, make test64-again runs only these`; `cat build/test64-failed` lists it |
+| `make test64-again` | `test64-again: PART`, the shared builds, only that part, and `test64: all passed` once it does |
+| `make test64-again` again | `test64-again: nothing failed in the last make test64` |
+
+Automated: a part of `make test64` (`coverage`); part two is `make test64` itself.
+
+---
+
+## 138 · make test64 no longer rebuilds what has not changed: 51 s to 17 s
+
+[The entry](journal/138-no-rebuild.md)
+
+In a session's tree:
+
+| Do | You should see |
+|---|---|
+| `make test64-shared` twice | The second: `libc.a is up to date`, `libc.a (AArch64) is up to date`, `tcc (x86_64) is up to date`, `tcc (aarch64) is up to date`, no `LD` lines, about 17 s on TheJat-WSL |
+| `touch libc/c/stdio.c`, `make libc64` | `CC libc/c/...` and thin-archive again; `stat build/c/libc.a` shows its old time |
+
+Automated: `make test64` runs it first.
+
+---
+
+## 139 · Stacks kept stacked, merges rehearsed by day, and the night runner merges what passed
+
+[The entry](journal/139-merge-tools.md)
+
+From a session's tree:
+
+| Do | You should see |
+|---|---|
+| `sh tools/merge-rehearsal.sh` | A row per queued branch, `passed`, then `merged: merge-item: entry N merged`; at the end `N of N merged; second commits 0; unnumbered entries on main 0` |
+| `python3 tools/restack.py --check` | `stacked` for every branch, or what each would take in |
+| `TAAJ_SESSION=TheJat-WSL/ci python3 tools/night-test.py --wait 60 --merge` | The night: each branch tested, `merged`, the next on `main` |
+
+Automated: not part of `make test64`.
+
+---
+
+## 140 · The first night: nine items tested and merged, and what it found
+
+[The entry](journal/140-night-2026-11-27.md)
+
+From a session's tree, on a branch not in the queue:
+
+| Do | You should see |
+|---|---|
+| `python3 tools/night-test.py --merge QUEUE` with a queued branch checked out in another tree | `night-test: --merge, but these queued branches are checked out in other trees:` and the branch and tree; exit 1; nothing tested |
+| `sh tools/merge-rehearsal.sh` | Each queued branch `passed`, then `merged`; `N of N merged` |
+
+Automated: not part of `make test64`.
+
+---
+
+## 141 · Other sessions' finished branches in the night queue
+
+[The entry](journal/141-queue-sessions.md)
+
+| Do | You should see |
+|---|---|
+| A queue line `BRANCH session=MaK-WSL/LANE`, `sh tools/merge-rehearsal.sh` | `BRANCH ... merged`; in the sandbox's main, the README row ends `(MaK-WSL/LANE, merged after its night test)` |
+
+Automated: not part of `make test64`.
+
+---
+
+## 142 · Stage 2 on the host: tests for the ISO reader, the ELF loader and the page tables
+
+[The entry](journal/142-stage2-tests.md)
+
+```
+make stage2-test
+```
+
+| Look for | You should see |
+|---|---|
+| `stage2 host tests:` | `152 checks, 0 failed` |
+| `stage2-test passed` | |
+
+On their own, without TheTaaJ's build (no real ISO or kernel: their checks are skipped and say so):
+
+```
+make -C bootloader test
+```
+
+| Look for | You should see |
+|---|---|
+| `iso: no real ISO given, its checks skipped` | |
+| `stage2 host tests:` | `142 checks, 0 failed` |
+
+Automated: `make test64`
+
+---
+
+## 143 · A fast BIOS read: sixteen sectors per trip to real mode
+
+[The entry](journal/143-fast-bios-read.md)
+
+```
+tools/boot-time.sh build/image64.iso tcg
+```
+
+| Look for | You should see |
+|---|---|
+| `boot-time (tcg): median` | About half of what the same command gives on the ISO of `main` before this change |
+
+```
+make stage2-test
+```
+
+| Look for | You should see |
+|---|---|
+| `stage2 host tests:` | `167 checks, 0 failed` (with the build's ISO and kernel) |
+
+Automated: `make test64`
+
+---
+
+## 144 · Boot time, measured and cut: the loader was copying a byte at a time and talking to the screen
+
+[The entry](journal/144-boot-time.md)
+
+```
+python3 -I tools/boot-timeline.py build/image64.iso --accel tcg
+```
+
+| Look for | You should see |
+|---|---|
+| `[stage2] started` ... `Hello from TheTaaJ!` | Each of the loader's steps with its time; the kernel's first line well under a second after `[stage2] started` |
+| `tcg:` | The whole boot to the shell, in seconds |
+
+```
+make run64
+```
+
+| Do | You should see |
+|---|---|
+| Watch the screen while it boots | Stage 2's few lines - the mount, the kernel loading - not a scroll of file names |
+
+Automated: `make test64`
+
+---
+
+## 145 · Using TheTaaJ: a page for the people who run it
+
+[The entry](journal/145-using-taaj.md)
+
+```
+make run64
+```
+
+| Do | You should see |
+|---|---|
+| Follow `docs/using-taaj.md` from the top | Each command doing what the page says |
+
+Automated: none - a document. `make test64` checks the commands it shows, among much else.
+
+---
+
+## 146 · A kernel of any size: the 3 MiB wall is gone
+
+[The entry](journal/146-any-size-kernel.md)
+
+```
+make big64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `[test] big image:` | `the kernel ends at 0x69c000, above 3 MiB; 4096 KiB of it ... is byte for byte what was built`, in both the BIOS and the UEFI log |
+| `ramdisk` (BIOS log) | `0x2000 bytes at 0x69c000` - on the page after the kernel |
+| `big64-test passed` | |
+
+```
+make stage2-test
+```
+
+| Look for | You should see |
+|---|---|
+| `stage2 host tests:` | `181 checks, 0 failed` |
+
+Automated: `make test64`
+
+---
+
+## 147 · The desktop benchmark: what a frame costs, and how long a key takes to show
+
+[The entry](journal/147-desktop-bench.md)
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `display bench` | `[display] one composition of the 1024x768 screen: median ... us` and `[display] dragging a window a pixel at a time: 200 frames in ... ms, ... frames/s` in the log; on the screen, the terminal slides right and back |
+| `display keys 5`, then `abcde` | `[display] key to screen: timing the next 5 keys`, then `[display] key to screen: 5 keys, median ... us, worst ... us` |
+| `display keys 0` | `usage: display keys COUNT (1 to 200)` |
+
+Automated: `make deskbench64-test` (part of `make test64`)
+
+---
+
+## 148 · The night tree builds TheBootloader from nothing when its commit changes
+
+[The entry](journal/148-bootloader-fresh.md)
+
+| Do | You should see |
+|---|---|
+| A night queue with two branches pointing at different TheBootloader commits, the second changing an `.inc` | The second builds TheBootloader from nothing and passes |
+
+Automated: not part of `make test64`.
+
+---
+
+## 149 · The night, faster and fairer: parts ordered by their times, a retry before a failure, --from, and the rehearsal's toolchain link
+
+[The entry](journal/149-night-speed.md)
+
+| Do | You should see |
+|---|---|
+| `make test64` twice | The second run's parts given longest first; `test64: the longest parts (s): ...` at the end; `build/test64-times` |
+| A night where a part fails once and passes again | `passed on a retry of PART (failed once: flaky?)` in the report |
+| `night-test.py --from BRANCH` | The branches before it `passed over`; those on main `on main already` |
+| `sh tools/merge-rehearsal.sh` | `toolchain/i686` in the sandbox's trees |
+
+Automated: not part of `make test64`.
+
+---
+
+## 150 · The second night: MaK-WSL's finished branches through TheJat-WSL's queue
+
+[The entry](journal/150-night-2.md)
+
+| Do | You should see |
+|---|---|
+| `git log --oneline origin/main` | entries 141 to 148, one commit each |
+| The night's reports, `~/.cache/taaj-night/reports/` | two: the first pass and the second |
+
+Automated: not part of `make test64`.
+
+---
+
+## 151 · Keys, not only bytes: a window is told when Shift goes down
+
+[The entry](journal/151-key-events.md)
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `counter &` | counter's window, with the focus |
+| Press and release Shift alone | In the log: `[counter] key code 42 down (modifiers 1)`, then `[counter] key code 42 up (modifiers 0)` |
+| Press and release Control alone | `[counter] key code 29 down (modifiers 2)`, then `up (modifiers 0)` |
+| Type `a` | `[counter] key a` (the byte, as before), and `key code 30 down` and `up` |
+
+Automated: `make gui64-test`, `make aarch64-gui-test` (both part of `make test64`)
+
+---
+
+## 152 · The scroll wheel, and two more buttons
+
+[The entry](journal/152-wheel.md)
+
+```
+make run64
+```
+
+| Do | You should see |
+|---|---|
+| Watch the log as it boots | `[kbd] PS/2 keyboard ready ...; the mouse too, with a wheel and five buttons` |
+| `counter &`, then turn the mouse's wheel over its window | `[counter] wheel 1 at (...)` for each click up, `wheel -1` down |
+| Turn it over the terminal | Nothing: the terminal has nothing to scroll yet |
+
+Automated: `make gui64-test`, `make aarch64-gui-test` (both part of `make test64`)
+
+---
+
+## 153 · A lock per CPU's run queue: the switch stops waiting for the other CPUs
+
+[The entry](journal/153-cpu-locks.md)
+
+```
+make schedbench64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `yield (a switch)` | On 2 and 4 CPUs about 300-500 ns - about half of the 1-CPU number, where before K193 it was more |
+| `4 busy programs, 2 s: CPU each` | On 2 CPUs about 1000 ms each, all four |
+| `wake, every CPU busy at nice 0: median/worst` | On 4 CPUs a median of a few ms - not about 15 000 us (bug 6) |
+| `schedbench64-test passed` | |
+
+On the host, the policy's tests, CPUs at once among them:
+
+```
+cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu sched::
+```
+
+| Look for | You should see |
+|---|---|
+| `test result:` | `ok. 47 passed; 0 failed` |
+
+Automated: `make test64`
+
+---
+
+## 154 · TheBootloader rebuilds what an edited include file touches
+
+[The entry](journal/154-bootloader-deps.md)
+
+```
+make build-bootloader
+touch bootloader/headers/boot/stage2/asm_includes/datastructure.inc
+make build-bootloader
+```
+
+| Look for | You should see |
+|---|---|
+| The second build | `Assembling stage2.asm`, then `Linking .../stage2.bin` - and no other file assembled or compiled |
+| `make build-bootloader` once more, nothing touched | nothing assembled, compiled or linked |
+
+Automated: `make test64` builds TheBootloader; the replay above is by hand.
+
+---
+
+## 155 · The third night: four branches, four passes, and the first parts ordered by their times
+
+[The entry](journal/155-night-3.md)
+
+| Do | You should see |
+|---|---|
+| `cat ../TheTaaJ-night/build/test64-times` | Each part's seconds in the last run, longest first |
+
+Automated: not part of `make test64`.
+
+---
+
+## 156 · No flaky tests, part one: the q35's power test fixed, the TCP test's packets kept, and a race hunt night after night
+
+[The entry](journal/156-no-flaky.md)
+
+| Do | You should see |
+|---|---|
+| `make power64-test` | `power64-test passed`; in `build/power64.log.q35-off`, the give-up line before `poweroff` |
+| `make tcp64-test`, then `python3 kernel/kernel64/scripts/tcp-resets.py build/tcp64.log.pcap` | The test passes; the script prints nothing |
+| `ONLY=power64-test tools/race-hunt.sh 2`, twice | Rounds 1-2, then 3-4; `build/race-hunt/tally.txt` says 4 rounds |
+| `night-test.py --hunt 10` | After the queue, "The race hunt (J95)" in the report, with the night's rounds and the tally |
+
+Automated: `power64-test`, `tcp64-test` and `aarch64-tcp-test` are parts of `make test64`; the hunt is not.
+
+---
+
+## 157 · Real keys: one keyboard, its layout and its repeat, in the display
+
+[The entry](journal/157-real-keys.md)
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| Hold a letter key | It types once, then after half a second repeats steadily, about 25 a second |
+| `display layout` | `usage: display layout NAME - the layouts: us dvorak` |
+| `display layout dvorak`, then type on the keys labelled `dijs h.soav` | The line reads `echo dvorak`; Enter prints `dvorak` |
+| On the keys labelled `hg;rpat patsfk f;`, then Enter | `display: keyboard layout us`: the keys type as labelled again |
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 158 · The fourth night: two branches merged, and the race hunt's first ten rounds, all passed
+
+[The entry](journal/158-night-4.md)
+
+| Do | You should see |
+|---|---|
+| `cat ../TheTaaJ-night/build/race-hunt/tally.txt` | `race-hunt: 10 rounds in all`, and no part failed |
+
+Automated: not part of `make test64`.
+
+---
+
+## 159 · The two longest parts split into twelve, and the race hunt measured
+
+[The entry](journal/159-split-long-parts.md)
+
+| Do | You should see |
+|---|---|
+| `make -j12 fault64-test e1000-64-test` | Eight `fault-...: ok` lines and four `e1000-64-...-test passed`, then `e1000-64-test passed`, in about a minute |
+| `make test64` | The twelve new parts among the others; `build/test64-times` has their seconds |
+| `ONLY=fault64-nx-test tools/race-hunt.sh 1` | `build/race-hunt/round-N.times`; a `longest:` line in the summary |
+
+Automated: the twelve parts are parts of `make test64`.
+
+---
+
+## 160 · Drivers killed mid-I/O: the system recovers, and nothing acknowledged is lost
+
+[The entry](journal/160-kill-drivers.md)
+
+```
+make kill64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `blk:`, `ahci:`, `nvme:`, `usb:` | `killed mid-write 3 times and restarted; 36 writes acked, 3 tried again; all on the disk as written` |
+| `net:` | `nic killed mid-send and restarted while a download was under way; it and the next arrived whole (1048576 bytes each)` |
+| `kill64-test passed` | |
+
+By hand, in `make run64` with a disk: `disk crash 5`, then `with files killcheck write x 10` - one write fails, is tried again, and all ten are acked; `with files killcheck check x 10` says all as written.
+
+Automated: `make kill64-test`, `make test64`
+
+---
+
+## 161 · The fifth night: the split parts merged, a 20-CPU boot that held up the others, and race-hunt rounds 11 to 20
+
+[The entry](journal/161-night-5.md)
+
+| Do | You should see |
+|---|---|
+| `make fault64-page-20-test` | `fault-page-20: ok` in a few seconds |
+| A race-hunt round | `fault64-page-20-test` a few seconds in `round-N.times` |
+
+Automated: the fault parts are parts of `make test64`.
+
+---
+
+## 162 · Fuzzing the parsers on the host: nine targets, LLVM's libFuzzer, and two bugs in the first minute
+
+[The entry](journal/162-fuzzing.md)
+
+| Do | You should see |
+|---|---|
+| `tools/fuzz.sh run 20 elf` | `fuzz: elf: 20 s, cov: ...` over 100, `crashes 0` |
+| `tools/fuzz.sh run 30 usb_descriptors` | `crashes` many, and one place: `usb/src/descriptor.rs:135:45: index out of bounds` (until K197 is fixed) |
+| `make fuzz FUZZ_SECONDS=10` | Each of the nine targets, its edges and corpus |
+
+Automated: not part of `make test64`.
+
+---
+
+## 163 · The system log: the kernel's ring, logd, and a `log` command
+
+[The entry](journal/163-log-service.md)
+
+| Do | You should see |
+|---|---|
+| Boot with a disk, then `log` | The last 20 lines: date, writer, level, text |
+| `log -l warn` after F12 (the keyboard driver crashes) | `init ... kbd ended ... - restarting it` as `warn` |
+| `log -s kernel -n 5` | The kernel's last five lines |
+| `poweroff`, boot again, `log -a -s logd` | `--- the system started ---` once for each boot |
+
+Automated: `make log64-test` (part of `make test64`).
+
+---
+
+## 164 · The crash record: a kernel's last words, found by the next boot
+
+[The entry](journal/164-crash-record.md)
+
+| Do | You should see |
+|---|---|
+| `make crash64-test` | `crash64-test passed`; in `build/crash64.log`, the panic, `[test] resetting...`, then `[kernel] the boot before this one stopped: ...` and the `crash` lines from `log -s crash` |
+| After any panic, a warm reset (QEMU: `system_reset` in the monitor), then `log -s crash` | The last boot's last words, `crit` |
+
+Automated: `make crash64-test` (part of `make test64`).
+
+---
+
+## 165 · A crash report per program
+
+[The entry](journal/165-crash-report.md)
+
+| Do | You should see |
+|---|---|
+| Boot, then `ls /var/log/crashes` | A report for each program the self-test made break a rule |
+| `log -s peek` | Its report as `error` lines: what it did, its registers, its stack, its memory |
+| `cat /var/log/crashes/latest` | The newest report, with the last lines its program printed |
+
+Automated: `make log64-test` (part of `make test64`).
+
+---
+
+## 166 · The sixth night: five branches merged, the 20-CPU boot fixed, and the first retry's finding
+
+[The entry](journal/166-night-6.md)
+
+| Do | You should see |
+|---|---|
+| `make boot64-uefi-test` | `disk check: all 9 checks passed`, with logd writing the system log meanwhile |
+
+Automated: `boot64-test` and `boot64-uefi-test` (part of `make test64`).
+
+---
+
+## 167 · top
+
+[The entry](journal/167-top.md)
+
+| Do | You should see |
+|---|---|
+| `forever spin &`, then `top` | `forever` first, near 100%; Ctrl+C ends `top` (and `jobs` and `kill` the `forever` job) |
+| `top -n 1 -d 2` | One frame, its CPU% over two seconds |
+
+Automated: `make top64-test` (part of `make test64`).
+
+---
+
+## 168 · Tracing: what the kernel does, on every CPU, as it does it
+
+[The entry](journal/168-tracing.md)
+
+| Do | You should see |
+|---|---|
+| `trace` | One second: every kind counted, by CPU and by process, and the last 20 events |
+| `trace -s 2 &`, then `ls` | `ls` among the processes; sends and receives with `fs` |
+| Two `trace` at once | The second says tracing is on already |
+
+Automated: `make trace64-test` (part of `make test64`).
+
+---
+
+## 169 · A profiler: where the CPUs spend their time
+
+[The entry](journal/169-profiler.md)
+
+| Do | You should see |
+|---|---|
+| `forever spin &`, then `profile` | `forever` about half the time on two CPUs, at one or two addresses; `kernel64::threads::idle_loop` the other half |
+| `profile -s 10 -n 30` | Ten seconds, the 30 busiest places |
+
+Automated: `make profile64-test` (part of `make test64`).
+
+---
+
+## 170 · A debugger: stop a program, read its registers and memory, catch it at a breakpoint
+
+[The entry](journal/170-debugger.md)
+
+| Do | You should see |
+|---|---|
+| `debug forever spin`, then `stop`, `regs` | Where it is, its registers |
+| `break pc`, `cont`, `wait` | Stopped at the breakpoint |
+| `cont`, then `quit` | It goes on past it; then it ends |
+
+Automated: `make debug64-test` (part of `make test64`).
+
+---
+
+## 171 · Every device handed out the same way
+
+[The entry](journal/171-devices-alike.md)
+
+```
+make boot64-test ahci64-test nvme64-test usb64-test e1000-64-test aarch64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `[pci] N of N functions handed to init` | every function on the bus, each with a device handle |
+| `[ahci] ... (BAR 5), 132 KiB DMA ..., MSI` | the driver's own choice of BAR and interrupt |
+| `[nvme] ... +0x2000 (BAR 0) ... MSI-X` | the BAR short of the MSI-X table |
+| `[virtio] 0xa003e00: interrupt 79 set up for its driver` | on AArch64, the line set up when blk asks |
+
+Automated: `make test64`
+
+---
+
+## 172 · Bus mastering tied to a handle
+
+[The entry](journal/172-bus-master.md)
+
+```
+make kill64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/kill64.log.blk` | `bus mastering off - its driver's last handle for it closed` after each `[init] blk ended with code -1000`, and `bus mastering on, for its driver` before each new `[blk] ... virtio disk at` |
+
+Automated: `make kill64-test`, `make test64`
+
+---
+
+## 173 · Whose handles: `ps` shows them, and the boot tests print both tables
+
+[The entry](journal/173-ps-handles.md)
+
+```
+make aarch64-keys-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/keys.log`, after `ps` | a HANDLES column, a count for each process |
+| `build/aarch64/keys.log.out`, if the totals differ | `the first ps:` and `the last ps:`, each table whole |
+
+Automated: `make test64`
+
+---
+
+## 174 · The kill test's deaths at fixed places again
+
+[The entry](journal/174-kill-points.md)
+
+```
+make kill64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/kill64.log.blk` (and `.ahci`, `.nvme`, `.usb`) | `dying mid-write, as asked: 4 of 8 sectors from sector 0 written`, and the same from sector 8 |
+
+By hand, in `make run64` with a disk: `disk crash at 0`, then `with files killcheck write x 3` - the driver dies in the first commit's write to sector 0, init restarts it, and killcheck tries that file again and has all three acked.
+
+Automated: `make kill64-test`, `make test64`
+
+---
+
+## 175 · The terminal, a program of its own
+
+[The entry](journal/175-display-split.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `[term] console 81x31, in window 1` |
+| | after `display stall 6`: `[term] the display was replaced: 31 lines shown again in window 1` |
+| | after `display crash terminal`: `[term] asked to crash`, `[init] term ended with code -2 - restarting it`, `[term] the text on the screen was kept: 30 lines shown again` |
+
+By hand, in `make run64`: type `display crash terminal` - the terminal's window goes for a moment and comes back with the same text, and the prompt takes keys again.
+
+Automated: `make boot64-test`, `make gui64-test`, `make test64`
+
+---
+
+## 176 · The terminal's own channel, and its size
+
+[The entry](journal/176-terminal-channel.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | after `stty size`: `31 81` (1024x768) |
+| `build/aarch64/keys.log` | after `stty size`: `24 80` |
+
+By hand, in `make run64`: `stty size`.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 177 · Keys held, not dropped
+
+[The entry](journal/177-held-keys.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `[display] asked not to listen: reading nothing for 300 ticks`, `[display] listening again`, then `abcdefghijklmnopqrstuvwxyzabcd` on a line of its own |
+| | no `keys dropped` |
+
+By hand, in `make run64`: `display deaf 5`, and type a long line at once - it shows up whole when the 5 s are over.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 178 · Copy and paste
+
+[The entry](journal/178-clipboard.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[counter] copied "clicks: 2"`, `[display] copied 9 bytes from window 2 "counter"`, `[display] pasted 9 bytes into window 1`, `[shell] line: "echo clicks: 2"` |
+| | `[term] copied 7 bytes`, `[shell] line: "echo Welcome"` |
+
+By hand, in `make run64`: drag across text in the terminal, Ctrl+Shift+C; type `echo ` and Ctrl+Shift+V, Enter.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 179 · Channels counted while the log is being written
+
+[The entry](journal/179-ps-log-write.md)
+
+```
+make aarch64-keys-test
+```
+
+| Look for | You should see |
+|---|---|
+| its output | nothing about channels - or, now and then, `check-boot: the channels differ by a log write on its way at ...` |
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 180 · virtio's modern interface
+
+[The entry](journal/180-virtio-modern.md)
+
+```
+make virtio-modern64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/modern64.log` | `[blk] virtio disk at ..., the modern interface: ...` and `[nic] virtio network card at ..., the modern interface: ...` |
+| `build/aarch64/modern.log` | the same, at `0x...` places |
+
+By hand, with `make run64`'s QEMU line: `-device virtio-blk-pci,disable-legacy=on,...`.
+
+Automated: `make virtio-modern64-test`, `make test64`
+
+---
+
+## 181 · Waking a thread on another CPU under KVM: measured, not fixed
+
+[The entry](journal/181-kvm-wake.md)
+
+```
+make schedbench64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/schedbench64.log.2.text` | `schedbench: wake median N us, ...` - on MaK-WSL tonight, 21 to 39 |
+
+Automated: `make schedbench64-test`
+
+---
+
+## 182 · The night of 2026-11-29
+
+[The entry](journal/182-night-2026-11-29.md)
+
+| Do | You should see |
+|---|---|
+| The night's report, `~/.cache/taaj-night/reports/` | each branch tested with the TheKernel commit its tree points at |
+
+Automated: the night test itself (`tools/night-test.py`).
+
+---
+
+## 183 · The seventh night: five branches merged, and logd's writes caught by a leak check
+
+[The entry](journal/183-night-7.md)
+
+| Do | You should see |
+|---|---|
+| `ps`, then programs that end, then `ps` | The same processes, threads and channels, with logd writing the log meanwhile |
+
+Automated: `aarch64-keys-test`, `boot64-test` (part of `make test64`).
+
+---
+
+## 184 · A gdb stub: gdb debugging the kernel through a serial line
+
+[The entry](journal/184-gdb-stub.md)
+
+| Do | You should see |
+|---|---|
+| `make gdb64-test` | `gdb64-test passed`; gdb's session in `build/gdb64.log.gdb` |
+| A `gdb-stub` kernel in QEMU with `-serial tcp:127.0.0.1:1234,server=on,wait=off` as the second serial port; `gdb kernel64 -ex 'target remote :1234'` | Stopped in `wait_at_boot`; `bt`, `break`, `continue`, `detach` |
+
+Automated: `make gdb64-test` (part of `make test64`).
+
+---
+
+## 185 · SMEP, SMAP and PAN: the kernel cannot run or touch a program's memory by mistake
+
+[The entry](journal/185-smep-smap-pan.md)
+
+| Do | You should see |
+|---|---|
+| `make run64` on a CPU with SMEP and SMAP (QEMU `-cpu max`; an Intel CPU from Broadwell, 2014, or an AMD one from Zen, 2017, on) | `[memory] SMEP and SMAP on: ...` |
+| `make fault64-smep-test fault64-smap-test` | `fault-smep: ok (kernel instruction fetch at 0x1000000000: protection violation)`, and `fault-smap`'s read |
+
+Automated: `make protect64-test`, `make fault64-smep-test`, `make fault64-smap-test` (all part of `make test64`).
+
+---
+
+## 186 · The IPC benchmark: what a message costs, and where the time goes on two CPUs
+
+[The entry](journal/186-ipc-benchmark.md)
+
+| Do | You should see |
+|---|---|
+| `with programs ipcbench all`, with `ipcbench` put on the disk (`tfstool put DISK ipcbench user/target/x86_64-unknown-none/release/ipcbench`) | Four measurements and `done in ... ms` |
+| `make ipcbench64-test` | The table, for 1 and 2 CPUs, a PC and AArch64 |
+
+Automated: `make ipcbench64-test` (part of `make test64`).
+
+---
+
+## 187 · Programs in /bin
+
+[The entry](journal/187-bin.md)
+
+Start TheTaaJ:
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `ls /` | `bin/` among the directories, and no programs |
+| `ls /bin` | `cat`, `ls`, `edit`, `tcc`, `chello`, `sh` and the rest |
+| `ls` and `chello` | they run as before: found in `/bin` |
+
+On a disk from before this change, the first `make run64` moves the programs. Your own files in the root stay.
+
+The same on AArch64 with `make run-aarch64`.
+
+Automated: `make boot64-test`, and `make test64`.
+
+## Taken over by TheJat-WSL (2026-11-28)
+
+TheJat-VM became unavailable, and the user moved its lanes to TheJat-WSL. TheJat-WSL/files took this branch as it was - written, its quick checks run, "untested: test64 waits for the night" - and:
+
+- **merged in the queue of the day** (`night-7`, K198, K84, K60, and main with them: entries 141 to 175), so that it merges after them at night. The one conflict was the boot test's expectations in the `Makefile`: the root's count stays 4 (the programs those branches added - `log`, `top`, `trace`, `profile`, `debug` - go in `/bin` like the rest), the root has `var/` too (K136's log), so **6 directories**, and the shell's names include `trace trace.symbols` (K139, K140);
+- **`taaj::start`** (K60's, which `debug` and `ipcbench` start programs with) now looks for `/NAME`, then `/bin/NAME`, as the shell and libc do: `debug forever` found no `/forever` any more;
+- **checked:** `boot64-test`, `boot64-uefi-test`, `aarch64-keys-test`, `debug64-test`, `log64-test`, `kill64-test`, `crash64-test`, `top64-test`, `tcc64-test`, `aarch64-tcc-test`, `stick64-test`, `ipcbench64-test` - every part that reads programs from a disk. The full `make test64` is for the night.
+
+`j66-proc` (J66, `/proc`), TheJat-VM's next, stands on this branch; it is TheJat-WSL/files' next too.
+
+---
+
+## 188 · /proc
+
+[The entry](journal/188-proc.md)
+
+Start TheTaaJ:
+
+```
+make run64
+```
+
+| Type | You should see |
+|---|---|
+| `cat /proc/uptime` | two numbers, like `18.67 1.93` |
+| `cat /proc/meminfo` | `MemTotal`, `MemFree`, `HeapUsed`, `HeapTotal` |
+| `ls /proc` | the processes' numbers as directories, then `cpuinfo meminfo stat uptime` |
+| `ps`, then `cat /proc/PID/status` with a number it shows | that process's `Name`, `Pid`, `State` and numbers |
+
+The same on AArch64 with `make run-aarch64`.
+
+Automated: `cargo test` in `fileserver`, `make handles64-test aarch64-handles-test`, and `make test64`.
+
+---
+
+## 189 · Our crypto library
+
+[The entry](journal/189-crypto.md)
+
+| Do | You should see |
+|---|---|
+| `cd crypto && cargo test --release` | 12 tests passed: the standards' examples, Wycheproof, OpenSSL's answers |
+| `ccrypto` at TheTaaJ's prompt | `crypto: 25 checks, all passed` |
+| `python3 -I crypto/tools/vectors.py DIR` (DIR: Wycheproof's `testvectors_v1`) | The vector files again, byte for byte the same |
+
+Automated: `make kernel64-test` (the host tests), `make boot64-test` and `make aarch64-keys-test` (`ccrypto`), all part of `make test64`.
+
+---
+
+## 190 · The file-system benchmark: what file work costs, and where TaajFS spends it
+
+[The entry](journal/190-fsbench.md)
+
+| Do | You should see |
+|---|---|
+| `with files fsbench all`, with `fsbench` on the disk (`tfstool put DISK bin/fsbench user/target/x86_64-unknown-none/release/fsbench`) | The three measurements and `done in ... ms` |
+| A boot with a TaajFS disk | `[fs] ready: TaajFS on the disk, ...; mounted in N ms` |
+| `cd fileserver && cargo run --release --example blocks` | The table of blocks per request |
+| `make fsbench64-test` | The tables, for 1 and 2 CPUs, a PC and AArch64 |
+
+Automated: `make fsbench64-test` (part of `make test64`).
+
+---
+
+## 191 · libc's overview brought up to date
+
+[The entry](journal/191-libc-overview.md)
+
+| Do | You should see |
+|---|---|
+| Read the top of `libc/src/lib.rs` | A table for each half of the library: each file, and what it holds |
+| `make libc-test` | libc's host tests, all passing: only comments changed |
+
+Automated: nothing new; `make libc-test` is part of `make test64`.
+
+---
+
+## 192 · The port contract written down
+
+[The entry](journal/192-port-contract.md)
+
+| Do | You should see |
+|---|---|
+| Read `docs/port-contract.md` | What a CPU's `arch/` must provide and may call, what is per CPU outside it, and a checklist for a new CPU |
+| `grep -rc target_arch kernel/kernel64/src --include=*.rs`, outside `arch/` | The counts in the contract's section 3 (until an item moves one) |
+
+Automated: none; a document.
+
+---
+
+## 193 · The night of 2026-11-29, continued: the kernel after merge-main
+
+[The entry](journal/193-night-2026-11-29b.md)
+
+| Do | You should see |
+|---|---|
+| A night in which main moves while a branch with no TheKernel branch is tested | the branch merged, not "has changes not committed: M kernel" |
+
+Automated: the night test itself (`tools/night-test.py`).
+
+---
+
+## 194 · The audited libraries beside ours: Monocypher and BearSSL
+
+[The entry](journal/194-audited-crypto.md)
+
+| Do | You should see |
+|---|---|
+| `cd crypto && cargo test --release --features c,audited` | 12 tests passed, each for both suites |
+| `ccrypto` at TheTaaJ's prompt | `crypto: 50 checks, all passed` |
+| `sha256sum` and `sha512sum` of the two tarballs | The sums in `ports/bearssl/UPSTREAM` and `ports/monocypher/UPSTREAM` |
+
+Automated: `make kernel64-test` (the host tests, both suites), `make boot64-test` and `make aarch64-keys-test` (`ccrypto`), all part of `make test64`.
+
+---
+
+## 195 · Differential tests: ours against the audited libraries, on random inputs
+
+[The entry](journal/195-differential.md)
+
+| Do | You should see |
+|---|---|
+| `cd crypto && cargo test --release --features c,audited --test differential` | 8 passed: a new seed each time |
+| `CRYPTO_ROUNDS=20000` before it | The same, with 100 times as many cases (about 10 s) |
+| `CRYPTO_SEED=` and a seed a failure named | That failure again |
+
+Automated: `make kernel64-test` (part of `make test64`).
+
+---
+
+## 196 · Constant time and wiping, checked: a branch on the secret bit, found and fixed
+
+[The entry](journal/196-constant-time.md)
+
+| Do | You should see |
+|---|---|
+| `make crypto-ct-test` | A table of 15 functions on both CPUs, each "as reviewed" (or "inlined"), and `crypto-ct-test passed` |
+| `make crypto-timing` | The control **leaks**; every other row "no leak seen" |
+| `cd crypto && cargo test --release --features c,audited --test wiping -- --nocapture` | The table: nothing left on the stack, no unwiped Argon2id memory |
+
+Automated: `make crypto-ct-test` and `make kernel64-test` (the wiping test), both part of `make test64`.
+
+---
+
+## 197 · libc-test on TheTaaJ: the C library's first pass rate
+
+[The entry](journal/197-conformance.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | The table: 419 tests, 12.9%, and `conformance64-test passed` |
+| `make aarch64-conformance-test` | The same for AArch64: 13.1% |
+| `CONFORMANCE_UPDATE=1 make conformance64-test` | The baseline rewritten (`tools/conformance-x86_64.txt`), after a libc change that makes more tests pass |
+| `with programs ctrun /ct/list` on a disk with the tests (the test makes it: `build/conformance/x86_64.log.disk`) | One `ct:` line per test, then `ct: done 58` |
+
+Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).
+
+---
+
+## 198 · fenv.h: the floating-point environment, and libc-test from 13% to 28% and 40%
+
+[The entry](journal/198-fenv.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 119 of 419, 28.4% |
+| `make aarch64-conformance-test` | 167 of 419, 39.9% |
+| A C program: `fesetround(FE_UPWARD)`, then `fegetround() == FE_UPWARD`; `feraiseexcept(FE_INEXACT)`, then `fetestexcept(FE_INEXACT)` | Both true (libc-test's `math/fenv` checks these and more) |
+
+Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).
+
+---
+
+## 199 · Hexadecimal floating point: %a, and 0x1.8p3 read back
+
+[The entry](journal/199-hex-float.md)
+
+| Do | You should see |
+|---|---|
+| A C program: `printf("%a %.1a %La\n", 0.1, 1.96875, 1.0L)` | `0x1.999999999999ap-4 0x2.0p+0 0x1p+0` |
+| `strtod("0x1.8p3", NULL)` | 12 |
+| `make conformance64-test` | 123 of 419, 29.4% |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 200 · math.h's exception flags and edge cases: libc-test from 29% to 38% and 49%
+
+[The entry](journal/200-math-flags.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 162 of 419, 38.7% |
+| `make aarch64-conformance-test` | 208 of 419, 49.6% |
+| A C program: `feclearexcept(FE_ALL_EXCEPT); sqrt(2.0);` then `fetestexcept(FE_INEXACT)` | Non-zero: the root of 2 is not a double |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 201 · The rest of math.h: libc-test's math from half to 96%
+
+[The entry](journal/201-math-rest.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 250 of 419, 59.7%; math 192 of 199 |
+| `make aarch64-conformance-test` | 245 of 419, 58.5% |
+| A C program printing `tgamma(5.0)`, `erf(1.0)` and `sinl(1.0L)` | `24`, `0.842701`, and sin 1 to the x87's 64 bits |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 202 · Keys typed while the display is replaced
+
+[The entry](journal/202-replaced-display-keys.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `[display] asked to stall`, init replacing the display, `[display] N key events from before the screen was set up taken, 0 lost`, then `unseen` on a line of its own |
+
+By hand, in `make run64`: `display stall 6`, then type `echo hello` and Enter at once. When the display comes back (about 2 s later), `hello` is printed.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 203 · The terminal edits the line
+
+[The entry](journal/203-line-discipline.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/serial64.log` | `stty: reading 3 keys, raw`, then `raw: 61 \| 09 \| 0a` |
+| | every command line on its own line after a prompt, none in the middle of a program's output |
+
+By hand, in `make run64`: type a line with mistakes and Backspace them; Ctrl+U to wipe a line; `stty raw 5` and press keys (arrows show their escape sequences); `cat` and type lines, then Ctrl+D; and while `cprimes 100000000` runs, type `echo hi` and Enter - it shows up after the program ends, at the prompt.
+
+Automated: `make boot64-test`, `make aarch64-keys-test`, `make test64`
+
+---
+
+## 204 · The small missing pieces: search.h, temporary files, strtok and the rest
+
+[The entry](journal/204-missing-small.md)
+
+| Do | You should see |
+|---|---|
+| `make conformance64-test` | 266 of 419, 63.5% |
+| A C program: `char t[] = "/tmp/xXXXXXX"; int fd = mkstemp(t);` | A new file, its name in `t` |
+| `strtok` over "a,b,,c" with "," | "a", "b", "c" |
+
+Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`).
+
+---
+
+## 205 · Wide characters and a UTF-8 locale
+
+[The entry](journal/205-wide-utf8.md)
+
+| Do | You should see |
+|---|---|
+| A C program: `setlocale(LC_ALL, "");` then `mbrtowc` on "é" (2 bytes) | 2 bytes read, the character 0xe9 |
+| The same without `setlocale` | 1 byte read, the code unit 0xdfc3 ("C" is one byte a character) |
+| `make conformance64-test` | 277 of 419, 66.1% |
+
+Automated: `make conformance64-test` and `make aarch64-conformance-test` (both part of `make test64`); `clib` in `boot64-test`.
+
+---
+
+## 206 · scanf from streams, and numbers read as C reads them
+
+[The entry](journal/206-fscanf.md)
+
+| Do | You should see |
+|---|---|
+| `echo 12 3.5 > /tmp/n`, then a C program: `fscanf(fopen("/tmp/n", "r"), "%d %lf", &i, &d)` | 2: `i` 12, `d` 3.5 |
+| `sscanf("10e", "%lf", &d)` | 0: "10e" is not a number |
+| `make conformance64-test` | 279 of 419, 66.6% |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 207 · More than one terminal
+
+[The entry](journal/207-more-terminals.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `terminal: opened, with a shell of its own`, `[term] another terminal 64x20, in window 3`, `[shell] ready in another terminal (process N)` |
+| | `[shell] line: "echo two" (process N)` - not the first shell's number |
+| | `[term] window 3: its shell has ended - closing`, then `[display] focus: window 1 "terminal"` |
+
+By hand, in `make run64`: type `terminal` - a second terminal opens; type there, click the first one and type there; `cprimes 100000000` in one while `ls` runs in the other; `exit` or the close box ends it.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 208 · A faster malloc: size classes to 8 KiB, a cache per thread, and mistakes caught
+
+[The entry](journal/208-malloc.md)
+
+| Do | You should see |
+|---|---|
+| `cmem` | `memory: 20 checks, all passed` |
+| `cmem twice` | `malloc: free or realloc of a block already freed (the block at 0x…)`, then `cmem was ended by signal 6 (SIGABRT)` |
+| `with programs sh -c "TAAJ_MALLOC_CHECK=1 cmem past"` | `malloc: something wrote past the end of a block (…)`, and SIGABRT |
+| `cmem past` (no check) | `cmem: wrote past a block, and nobody saw` |
+| `cmem bench 4` | `bench: 4 threads, 8000000 rounds, …`: about 230 ms under KVM |
+
+Automated: `heap`'s `cargo test` (in `make kernel64-test`), and `cmem` and `cmem twice` in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 209 · Long doubles to the last bit: decimal strtold and %Lf
+
+[The entry](journal/209-long-double.md)
+
+| Do | You should see |
+|---|---|
+| A C program: `printf("%.25Lg\n", strtold("0.1", 0))` on x86_64 | `0.1000000000000000000013553` (the x87's nearest; a double's would be `0.1000000000000000055511151`) |
+| `printf("%Le\n", strtold("1e4000", 0))` | `1.000000e+4000`, not `inf` |
+| `printf("%Lg\n", 1e-4940L)` | `1e-4940`: a subnormal, beyond any double |
+| `make libc-test` | `strtold: 76052 checks, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`), `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 210 · The window manager, a program of its own
+
+[The entry](journal/210-window-manager.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[wm] window manager ready`, `[display] a window manager said hello: told it 0 windows` at the start |
+| | after `display crash wm`: `[wm] asked to crash`, `[init] wm ended with code -2 - restarting it`, `[display] a window manager said hello: told it 2 windows` |
+| | then `[display] window 1 moved to (519, 330)` - the new manager's drag |
+
+By hand, in `make run64`: `counter &`, drag it about; `display crash wm` - the windows stay, and a second later they can be dragged again.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 211 · The stack protector and stack probes in C programs
+
+[The entry](journal/211-stack-protector.md)
+
+| Do | You should see |
+|---|---|
+| `clib smash` | `stack protector: a function's stack frame was overwritten (stack smashing)`, then `clib was ended by signal 6 (SIGABRT)` |
+| `with files clib` | `library: N checks, all passed`, the guard check among them |
+| `make libc-test` | `stack: the stack protector and the probes, in both CPUs' C` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `clib smash` in `boot64-test` and `aarch64-keys-test`; `bigmem64-test` and `aarch64-bigmem-test` (all part of `make test64`).
+
+---
+
+## 212 · Regular expressions and iconv
+
+[The entry](journal/212-regex-iconv.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: N checks, all passed`, regex among them |
+| A C program: `regcomp(&re, "([a-z]+)-([0-9]+)", REG_EXTENDED)`, then `regexec` on `"id: abc-123."` | 0; the match from 4 to 11, the groups 4-7 and 8-11 |
+| `iconv_open("UTF-8", "ISO-8859-1")`, then `"caf\xe9"` through it | `café` in UTF-8, 5 bytes |
+| `make conformance64-test` | 290 of 419, 69.2% |
+
+Automated: clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 213 · Minimise, and a task bar
+
+[The entry](journal/213-minimise-task-bar.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] window 2 minimised`, then `[display] window 2 restored` |
+| `build/gui64.log.ppm` | the band with a button for the terminal, navy |
+
+By hand, in `make run64`: `counter &`; click the `_` box in its title bar - it goes, and its button in the band is outlined; click the button - it comes back. Click the terminal's button while the terminal is in front - it is put away.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 214 · The tests' disk: 8 MiB
+
+[The entry](journal/214-test-disk-8m.md)
+
+| Do | You should see |
+|---|---|
+| `make boot64-test`, then the log's `[fs] ready` line | `TaajFS on the disk, … of 2048 blocks free` |
+| `disk` in the boot test's session | `disk: 16384 sectors of 512 bytes (8192 KiB)` |
+
+Automated: `boot64-test`, `aarch64-keys-test`, `ahci64-test`, `nvme64-test`, `usb64-test` and `stick64-test` (all part of `make test64`).
+
+---
+
+## 215 · C11 threads, nftw, syslog and ioctl
+
+[The entry](journal/215-more-headers.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: 185 checks, all passed` |
+| `log -n 50`, after `with files clib` | `[clib:N] error: syslog says: no such file or directory`, level `error` |
+| A C program: `ioctl(1, TIOCGWINSZ, &ws)` | -1, errno ENOTTY |
+
+Automated: clib, and its line in the log, in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 216 · complex.h, complex arithmetic, and AArch64's long double functions
+
+[The entry](journal/216-complex.md)
+
+| Do | You should see |
+|---|---|
+| `with files clib` | `library: 201 checks, all passed`, on either CPU |
+| A C program on AArch64 calling `logl(2.0L)` | it links; 0.69314718055994530… to a double's 16 digits |
+| `make libc-test` | `complex: 914244 checks, all the same as compiler-rt's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 217 · wordexp, and J86 done
+
+[The entry](journal/217-wordexp.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 212 checks, all passed` |
+| `with files clib` | the same, after `clib: wordexp's command substitution not checked: ...` |
+| A C program: `wordexp("a $HOME '$x' *.c", &we, 0)` | `a`, your home directory, `$x`, the .c files |
+| `wordexp("a | b", &we, 0)` | WRDE_BADCHAR |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test`; `make conformance64-test` and `make aarch64-conformance-test` (all part of `make test64`).
+
+---
+
+## 218 · Time zones: TZ as POSIX writes it
+
+[The entry](journal/218-time-zones.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 218 checks, all passed` |
+| A C program with `TZ=IST-5:30`: `strftime(..., "%H:%M %z %Z", localtime(&t))` for t = 0 | `05:30 +0530 IST` |
+| `make libc-test` | `time: 1800015 checks of 15 time zones, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 219 · Zone files: TZ=Asia/Kolkata, and J103 done
+
+[The entry](journal/219-zone-files.md)
+
+| Do | You should see |
+|---|---|
+| `with programs clib` | `library: 221 checks, all passed` |
+| A C program with `TZ=Asia/Kolkata`: `localtime` of 0 | 05:30, IST |
+| `tools/put-zoneinfo.sh DISK` | `put-zoneinfo: 435 zones in /share/zoneinfo` |
+| `make libc-test` | `time: 2640843 checks of 15 time zones and 28 zone files, all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); clib in `boot64-test` and `aarch64-keys-test` (all part of `make test64`).
+
+---
+
+## 220 · Windows resized by their corner
+
+[The entry](journal/220-resize.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] window 2: its program is asked to draw at 300x150`, `[display] window 2 resized to 300x150`, `[counter] resized to 300x150` |
+| | `[term] window 3: now 39x15`, then `[term] window 3: told its size, 39x15` |
+
+By hand, in `make run64`: `terminal`, then drag the new window's bottom-right corner; let go - the terminal fits as many cells as there is room for; `stty size` says how many.
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 221 · The shell's words: braces, ${NAME?word}, and set -u
+
+[The entry](journal/221-shell-words.md)
+
+| Do | You should see |
+|---|---|
+| `sh -c 'set -u; echo $NOPE'` | `sh: NOPE: parameter not set`, status 2 |
+| `sh -c 'echo ${NOPE?no such}; echo never'` | `sh: NOPE: no such`, and nothing else |
+| `sh -c 'echo "${NOPE-\'}"'` | `\'` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `boot64-test`, `aarch64-keys-test` and `make64-test` (all part of `make test64`).
+
+---
+
+## 222 · What tcc can compile: time.c's lock, clib's complex numbers
+
+[The entry](journal/222-tcc-compat.md)
+
+| Do | You should see |
+|---|---|
+| `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/time.c` | no output |
+| `make libc-test` | `time: ... all the same as the host's` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `boot64-test` and `aarch64-keys-test` (part of `make test64`).
+
+---
+
+## 223 · tcc builds the C library again
+
+[The entry](journal/223-tcc-builds-libc.md)
+
+| Do | You should see |
+|---|---|
+| `make tcc64-test` | `tcc64-test passed` |
+| `make libc-test` | `format: 4147 checks ...` and `strtold: 76052 checks ...`, each twice |
+| `build/tcc/x86_64/cross/taaj-tcc -I libc/include -c libc/c/format.c` | no output |
+
+Automated: `make libc-test` (in `make kernel64-test`); `tcc64-test`, `libmake64-test` and their AArch64 twins (part of `make test64`).
+
+---
+
+## 224 · The night of 2026-11-29, continued: the network, and what the TCC tests found
+
+[The entry](journal/224-night-2026-11-29c.md)
+
+| Do | You should see |
+|---|---|
+| The network down for a minute while the night test fetches or pushes | `night-test: git ls-remote: the network failed (...) - again in 60 s`, and the night going on |
+| `python3 -c 'import importlib.util as u; s = u.spec_from_file_location("n", "tools/night-test.py"); s.loader.exec_module(u.module_from_spec(s))'` | nothing: no night starts |
+
+Automated: the night test itself (`tools/night-test.py`).
+
+---
+
+## 225 · libc++'s headers kept: LLVM compiled again only for a real change
+
+[The entry](journal/225-cxx-headers-kept.md)
+
+| Do | You should see |
+|---|---|
+| `make cxx64`, `touch libc/include/complex.h`, `make cxx64`, then `find build/cxx/x86_64/include -newer libc/include/complex.h` | nothing |
+
+Automated: the night test (`make test64` builds libc++ and LLVM).
+
+---
+
+## 226 · Group commits: the requests waiting together, on the disk together
+
+[The entry](journal/226-group-commits.md)
+
+| Do | You should see |
+|---|---|
+| `make fsbench64-test` | `fsbench: small files, 1 KiB, 200 of them from 4 threads at once: made and written N us each`, and a column for it in the table |
+| `cd fileserver && cargo run --release --example blocks` | `8 programs at once` rows with 0.5 and 0.2 flushes per file |
+| `cd taajfs && cargo test held` | the group-commit tests pass |
+
+Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`); `fsbench64-test`, `boot64-test` and the rest (part of `make test64`).
+
+---
+
+## 227 · A faster pointer, and the screen at its own size
+
+[The entry](journal/227-pointer-and-screen.md)
+
+```
+make screen64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/screen64.log` | `[display] pointer acceleration 2`, then the last click `left button at (819, 527)` |
+| `build/screen64.log.big` | `framebuffer    2560x1600`, `[display] a screen of many pixels: the desktop is 1280x800, each of its pixels 2x2` |
+
+By hand: `make run64`, then `display accel 3` and move the mouse fast; `display accel 0` for one pixel a count. A big screen: `make run64 RUN_SCREEN=2560x1600` (new: QEMU's screen says it is that size) - everything twice as big, and sharp; `RUN_SCREEN=1920x1080` is taken as it is.
+
+Automated: `make screen64-test`, `make test64`
+
+---
+
+## 228 · The editor grows up, and text beyond ASCII
+
+[The entry](journal/228-editor-and-text.md)
+
+```
+make edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/edit64.log` | `[edit] copied 26 bytes`, `[edit] undone: cursor at line 2, column 1`, `[edit] found: cursor at line 3, column 6`, `[edit] cut 10 bytes`, `[edit] saved utf8: 65 bytes, 3 lines` |
+| | `[term] characters beyond ASCII: DejaVu Sans Mono, then DejaVu Sans, 19 pixels per em` |
+
+By hand: `make run64`, `edit notes`; type, Shift and the arrows, Ctrl+Z; `cat` a file with accents in the terminal.
+
+Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
+
+---
+
+## 229 · The panel, notifications, and keys the system keeps
+
+[The entry](journal/229-panel-and-trusted-path.md)
+
+```
+make gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] menu: start counter, asked of the terminal's shell`, `[shell] the panel asked for counter: "counter &"` |
+| | `[display] notification: hello from the panel`, `[display] window 5 "counter" asks for attention` |
+| | `[display] Ctrl+Alt+Delete: the system's own screen`, `... a passphrase chosen: the screen is locked`, `... unlocked` |
+
+By hand: `make run64`; click "TheTaaJ" in the band; Alt+Tab; `notify hello`; Ctrl+Alt+Delete, L (QEMU's own Ctrl+Alt is taken by its window: use its monitor's `sendkey ctrl-alt-delete`, or a real keyboard on a PC).
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`
+
+---
+
+## 230 · TaajFS version 7: the free map on the disk, and hashed directories
+
+[The entry](journal/230-taajfs-7.md)
+
+| Do | You should see |
+|---|---|
+| `cd fileserver && cargo run --release --example blocks` | `Mounting ... 3` blocks read; a new name in a directory of 2000: about 6 blocks written |
+| `make boot64-test`, then `tfstool dump build/serial64.log.disk` | `format version 7`, `free map: index at block N, 0 chunks` |
+| `make fsbench64-test` | the mount of a full volume in about 2 ms under KVM |
+
+Automated: `cargo test` in taajfs and fileserver (in `make kernel64-test`), `make tfscheck`; the boot tests and `fsbench64-test` (part of `make test64`).
+
+---
+
+## 231 · A toolkit, pictures, and the first applications
+
+[The entry](journal/231-toolkit-and-applications.md)
+
+```
+make edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/edit64.log` | `[calc] 12+3*4 = 24`, `[view] pic.jpg: 37x29, shown at 37x29`, `[fileman] removed pics/pic.jpg`, `[display] a window asked for a setting: 15 0` |
+
+By hand: `make run64`, click "TheTaaJ" in the band, choose calc, fileman or settings; `view` a picture copied in with `tfstool put`.
+
+Automated: `make edit64-test`, `make aarch64-edit-test`, `make test64`
+
+---
+
+## 232 · Byte order: every device's structures little-endian, and a big-endian CPU to prove it
+
+[The entry](journal/232-byte-order.md)
+
+| Do | You should see |
+|---|---|
+| `make -j12 bigendian-test` | `bigendian-test passed: every crate's tests as s390x` (or `skipped` without Miri) |
+| `cd nvme && MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target s390x-unknown-linux-gnu` | 14 passed |
+
+Automated: `make bigendian-test` (part of `make test64`).
+
+---
+
+## 233 · Change notification: a channel that is told what changed
+
+[The entry](journal/233-watch.md)
+
+| Do | You should see |
+|---|---|
+| `make watch64-test` | `change notification (x86_64): watchcheck: 17 checks passed`, and the same for aarch64 |
+| `with files watchcheck` in TheTaaJ's shell | `watchcheck: 17 checks passed` |
+
+Automated: `cargo test` in fileserver (in `make kernel64-test`); `watch64-test` (part of `make test64`).
+
+---
+
+## 234 · The everyday tools: grep, find, diff, sort, head, tail; cp -r, rm -r
+
+[The entry](journal/234-tools.md)
+
+| Do | You should see |
+|---|---|
+| `make tools-check` | `tools-check: 199 cases, all the same as GNU's` |
+| `make tools64-test` | `the everyday tools (x86_64): 9 commands as the host's build says, and cp -r, mv, rm -r`, and the same for aarch64 |
+| In TheTaaJ's shell: `with readonly grep -n apple docs/readme` | the lines with `apple`, numbered |
+
+Automated: `make tools-check` and `tools64-test` (part of `make test64`); `make libc-test` (getline).
+
+---
+
+## 235 · A virtio GPU for a screen
+
+[The entry](journal/235-virtio-gpu.md)
+
+```
+make screen64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/screen64.log.gpu` | `[gpu] virtio GPU at 00:..: a 800x600 screen`, `[display] painted the 800x600 screen from ring 3`, `[gpu] the display's first flush shown` |
+
+By hand: `qemu-system-x86_64 -cdrom build/image64.iso -vga none -device virtio-gpu-pci -serial stdio`.
+
+Automated: `make screen64-test`, `make test64`
+
+---
+
+## 236 · GPT: TaajFS in a partition of its own type, as on a PC's own disk
+
+[The entry](journal/236-gpt.md)
+
+| Do | You should see |
+|---|---|
+| `make tfscheck` | `gpt-check passed` (or a `skip` line without sgdisk) |
+| `make gpt64-test` | `GPT (x86_64): fs found the TaajFS partition at sectors 2048 to 18431 ...` and the same for aarch64 |
+| `tfstool gpt disk.img volume.img`, then `sgdisk -p disk.img` | one partition from 2048, code `63269D6B-...`, named TaajFS |
+
+Automated: `make tfscheck` (taajfs' tests in `make kernel64-test`); `gpt64-test` (part of `make test64`).
+
+---
+
+## 237 · The shell's words, second part: a case in $( ), and arithmetic expanded first
+
+[The entry](journal/237-shell-words-2.md)
+
+| Do | You should see |
+|---|---|
+| `make libc-test` | `test result: ok. 38 passed` for sh.rs |
+| In TheTaaJ's shell: `sh -c 'A=a; echo $(case $A in a) echo x;; *) echo y;; esac) $((1+$((2))))'` | `x 3` |
+
+Automated: `make libc-test` (in `make kernel64-test`); `conformance64-test` (functional/wordexp) and `make64-test` (part of `make test64`).
+
+---
+
+## 238 · sed, awk, tar and xargs
+
+[The entry](journal/238-text-tools.md)
+
+| Do | You should see |
+|---|---|
+| `make tools-check` | `tools-check: 644 cases, all the same as GNU's` |
+| `make tools64-test` | `the everyday tools (x86_64): 18 commands as the host's build says, tar -x, and cp -r, mv, rm -r`, and the same for aarch64 |
+| In TheTaaJ's shell: `with readonly awk '{ n += $2 } END { print n }' docs/readme` | the sum of the second words |
+| In TheTaaJ's shell: `with files tar -cf all.tar docs`, then `with readonly tar -tf all.tar` | the archive made, then its names |
+
+Automated: `make tools-check` and `tools64-test` (part of `make test64`).
+
+---
+
+## 239 · Windows moved by keys, a menu bar and a tree, dialogs that ask, icons
+
+[The entry](journal/239-keys-and-toolkit.md)
+
+```
+make gui64-test edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] key for the window manager: KeyMove`, `[display] moving or resizing by keys: arrows, Enter, Escape`, `[display] window 1 moved to (551, 330)`, `[display] window 1: its program is asked to draw at 1000x648` |
+| `build/edit64.log` | `[edit] asked in a dialog: find`, `[edit] the dialog answered: third`, `[edit] the menu bar opened`, `[edit] menu: Search Go to line`, `[fileman] icons from PNGs: 3 decoded (16x16, 16x16, 16x16)` |
+| `build/edit64.log.menu.ppm`, `.dialog.ppm`, `.fileman.ppm` | The Search menu open, the go-to dialog, `fileman` with its icons |
+
+By hand: in a window, Alt+F7, then the arrows, then Enter. `edit note`, then F10. `fileman /`.
+
+Automated: `make gui64-test`, `make edit64-test`, `make test64`.
+
+---
+
+## 240 · High contrast inside the windows
+
+[The entry](journal/240-app-contrast.md)
+
+```
+make gui64-test edit64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/gui64.log` | `[display] high contrast told to 2 windows`, `[counter] high contrast on`, `[term] window 1: high contrast on`, and `off` for each after it |
+| `build/gui64.log.contrast.ppm` | The counter and the terminal black inside, not only their frames |
+| `build/edit64.log.calc.ppm` | `calc` in black, white and yellow |
+
+By hand: `display contrast on`, then open `calc` or `edit note`.
+
+Automated: `make gui64-test`, `make edit64-test`, `make test64`.
+
+---
+
+## 241 · The web-site test disks were full
+
+[The entry](journal/241-fix-kill64.md)
+
+```
+make kill64-test http64-test aarch64-http-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/kill64.log.net` | `[fs] ready: TaajFS on the disk, 2085 of 4096 blocks free`, and no `file system is full` |
+| `build/http64.log` | The same: 2085 of 4096 free |
+
+Automated: `make kill64-test`, `make http64-test`, `make test64`.
+
+---
+
+## 242 · Pictures taken before, or during, the drawing
+
+[The entry](journal/242-zoom-tear.md)
+
+```
+make aarch64-gui-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/gui.log.zoom.ppm`, `.zoom-b.ppm`, `.zoom-c.ppm` | The magnified desktop, three times |
+| the test's output | `aarch64-gui-test passed`; a torn picture, if one was taken, as `zoom: torn, and another picture whole: ...` |
+
+Automated: `make gui64-test`, `make aarch64-gui-test`, `make test64`.
+
+---
+
+## 243 · Text in every language
+
+[The entry](journal/243-k117-scripts.md)
+
+```
+make languages64-test aarch64-languages-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/languages64.log` | `[term] loaded NotoSansCJK-Regular.ttf: 13155 glyphs`, and one line for each of the ten other fonts, for `term` and for `edit` |
+| the test's output | `terminal: term.1.ppm at (x, y)` for rows 1-7, `editor: edit.2.ppm at ...` for rows 2-7, `languages64-test passed` |
+| `build/languages64.log.term.ppm` | the terminal with the seven lines: CJK, Hindi, Tamil, Bengali, Punjabi, Gujarati, Oriya, Telugu, Kannada, Malayalam, Hebrew, Arabic, Thai |
+
+By hand: `make run64`, then `cat` a file in any of those languages, or `edit` it.
+
+Automated: `make languages64-test`, `make aarch64-languages-test`, `make test64`.
+
+---
+
+## 244 · A thread on its last CPU: not needed, and entry 129's unfairness explained
+
+[The entry](journal/244-k101-last-cpu.md)
+
+```
+make kernel64-test
+```
+
+| Look for | You should see |
+|---|---|
+| the output of `cargo test --lib` in kernel/kernel64 | `busy_threads_share_the_cpus_though_services_keep_one_queue_never_empty ... ok` |
+
+Automated: `make kernel64-test`, `make test64`.
+
+---
+
+## 245 · make install on TheTaaJ, and J45 closed
+
+[The entry](journal/245-make-install.md)
+
+| Do | You should see |
+|---|---|
+| `make libmake64-test` | `libmake64-test passed`; its line ends `... and installed them over /lib's and into /bin; all N files byte for byte the host's tcc's` |
+| In TheTaaJ's shell: `cd /src/libc/c`, `with programs make install`, then `with programs /bin/sh -c 'echo $((6 * 7))'` | `make` ends with code 0; `42` |
+
+Automated: `libmake64-test` and `aarch64-libmake-test` (part of `make test64`).
+
+---
+
+## 246 · C++: <filesystem>, std::random_device and wide characters
+
+[The entry](journal/246-cxx-files.md)
+
+| Do | You should see |
+|---|---|
+| `make cxx64-test` | `cxx64-test passed`; in its log, `c++ files: 35 checks, all passed` |
+| `make libc-test` | `format: 4154 checks, all the same as the host's printf`, `stdio: 132 checks, all passed`, `wide: 15 checks, all the same as the host's swprintf` |
+| In TheTaaJ's shell: `with files cxxfs` | `c++ files: 35 checks, all passed` |
+
+Automated: `cxx64-test` and `aarch64-cxx-test` (part of `make test64`); `make libc-test`.
+
+---
+
+## 247 · Interrupt controllers and timers behind one interface
+
+[The entry](journal/247-interrupt-controllers.md)
+
+| Do | You should see |
+|---|---|
+| `make boot64-test`, and its log | `[irq] the interrupt controller: local APIC; the timer: TSC and local APIC timer` |
+| `make aarch64-test`, and its log | `[irq] the interrupt controller: GICv3; the timer: generic timer` (or `GICv2`) |
+
+Automated: every boot test, as before (`make test64`).
+
+---
+
+## 248 · FAT: USB sticks made elsewhere, and the EFI partition
+
+[The entry](journal/248-fat.md)
+
+| Do | You should see |
+|---|---|
+| `make fatcheck` | the crate's 16 tests pass, then `fat-check: 40 checks, mtools and fsck.fat agree` |
+| `cd fileserver && cargo test fat::` | 4 tests pass |
+
+Automated: `make fatcheck` (part of `make test64`).
+
+---
+
+## 249 · Wake-ups without the directory lock
+
+[The entry](journal/249-k194-wake-lockless.md)
+
+```
+make kernel64-test
+```
+
+| Look for | You should see |
+|---|---|
+| the output of `cargo test --lib` in kernel/kernel64 | `wakes_by_waker_and_by_the_clock_need_no_directory ... ok` and `a_waker_outliving_its_thread_wakes_nothing ... ok` |
+
+Automated: `make kernel64-test`, `make test64`.
+
+---
+
+## 250 · Tests that pass under load: typing, fscheck, kills, the disk's interrupts, blk
+
+[The entry](journal/250-sched-under-load.md)
+
+```
+make usb64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/usb-64.pc`, the shell's lines | `echo aaaaaaaaaaaaaa` (the held key, repeated) and `display accel 0` whole |
+
+Automated: `make test64`.
+
+---
+
+## 251 · More CPUs: 256, sets of any size, and the x2APIC
+
+[The entry](journal/251-sched-cpus.md)
+
+```
+make smp64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/smp64-20.log` | `[smp] CPU 19 awake`, and no "left asleep" |
+
+Automated: `make kernel64-test` (`smp`, `sched`, `acpi` tests), `make smp64-test`, `make test64`.
+
+---
+
+## 252 · Idle CPUs stop ticking
+
+[The entry](journal/252-sched-wake-idle.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/boot64.log` | `[selftest] idle CPUs: at most N timer interrupts each in 50 ticks (K72)`, N well under 25 |
+
+```
+make aarch64-gui-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/gui.log` | `[shell] line: "echo Welcome"`: the terminal's first row is the greeting, with nothing typed in front of it (bug 2) |
+
+---
+
+## 253 · Futexes by bucket, a broadcast that moves waiters, semaphores and barriers, and timed waits to the nanosecond
+
+[The entry](journal/253-sched-posix.md)
+
+```
+make thread64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/thread64.log` | `threads: N checks, all passed`, among them "500 broadcasts to 8 waiters" and the J59 checks |
+
+Automated: `make thread64-test` (x86 and AArch64 `threads.c`), `make test64`.
+
+---
+
+## 254 · Budgets, classes and fair shares, tested before they schedule anything
+
+[The entry](journal/254-sched-contexts.md)
+
+```
+cd kernel/kernel64 && cargo test --lib --target x86_64-unknown-linux-gnu policy
+```
+
+| Look for | You should see |
+|---|---|
+| the test output | 6 tests, all ok |
+
+---
+
+## 255 · ASLR: a program's stack and memory at random places
+
+[The entry](journal/255-boot-aslr.md)
+
+```
+make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/boot64.log` | `[selftest] aslr: one program loaded 8 times: 8 stack tops, 8 memory bases` (7 is possible, rarely) |
+
+Automated: `make kernel64-test` (`regions`), the boot tests (the self-test), `make test64`.
+
+---
+
+## 256 · A boot menu in the UEFI loader
+
+[The entry](journal/256-boot-menu.md)
+
+```
+make uefi-menu64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/uefi-menu64/boot-2.log` | the menu's three lines, `booting Recovery`, and the kernel's `command line   recovery` |
+
+To try it by hand: put a `menu.cfg` in the ESP's `\kernel\` and `make run64-uefi`.
+
+---
+
+## 257 · The installer, and the kernel on the EFI system partition
+
+[The entry](journal/257-boot-install.md)
+
+`make install64-test` (part of test64) boots two machines in turn:
+1. QEMU's PC from the ISO, with the test disk (`/boot` on it) and an empty 64 MiB NVMe disk. `install`, then `install --erase-target`.
+2. The host reads that disk: `sgdisk -v` (if installed) finds the table whole; mtools reads the loader and kernel back byte for byte; tfstool reads TaajFS's files.
+3. A q35 with OVMF boots from the NVMe disk alone, with no CD. fs finds TaajFS in the second partition, files written by the installer are read, and a file written there is read back by the host.
+
+---
+
+## 258 · Two kernels, A and B, and the rest of the boot menu
+
+[The entry](journal/258-boot-ab.md)
+
+`make ab64-test` (part of test64): a disk made on the host (`tfstool gpt` with a 16 MiB EFI system partition: the loader, kernel A, kernel B, `boot.state` "good=a try=b left=1"), booted alone on a q35 with OVMF, four times:
+1. B is tried, comes up and is marked good. `kernels` lists A and B, and `kernels try boot/kernel.elf` puts a new A to be tried.
+2. The host makes A junk. The loader takes the try first ("left=0") and cannot load it.
+3. The next start gives up on A and boots B by itself.
+4. A menu entry `default | recovery`: no network, nothing marked.
+
+After each, the host reads `boot.state` with mtools. `uefi-menu64-test` gained a fourth boot that edits a command line at the menu.
+
+---
+
+## 259 · The BIOS loader built with clang
+
+[The entry](journal/259-boot-secure.md)
+
+```
+rm -rf bootloader/build/stage2 && make boot64-test
+```
+
+| Look for | You should see |
+|---|---|
+| the build's output | `clang ... --target=i686-elf ...` for each of stage2's C files |
+| `build/boot64.log` | the BIOS boot as before |
+
+---
+
+## 260 · The device manager's table, USB hubs, and two of the fuzzer's finds
+
+[The entry](journal/260-devices-manager.md)
+
+```
+make usb64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/usb-64.pc` | `[usb] port N: a hub (0409:55aa, full speed), 8 ports` |
+| `build/usb-64.q35` | `[usb] port N.1: disk "QEMU QEMU HARDDISK" (46f4:0001, full speed), 24576 sectors (12 MiB) ready` |
+
+Automated: `make kernel64-test` (the `devices` and `usb` crates' tests), `make usb64-test`, `make test64`.
+
+---
+
+## 261 · Devices plugged into a USB hub while the system runs
+
+[The entry](journal/261-devices-usb-hub.md)
+
+`usb64-test` gained a sixth machine, `hothub`: an xHCI controller with a hub on port 1 and nothing else. Once the hub is driven, the monitor adds a keyboard on its third port (`device_add usb-kbd,bus=xhci.0,port=1.3`). It must be enumerated as "port N.3", typed on, removed (`device_del`), seen to go, and the PS/2 keyboard must type again.
+
+---
+
+## 262 · Disks told before the power goes, and NVMe disks of 4 KiB blocks
+
+[The entry](journal/262-devices-storage.md)
+
+```
+make nvme64-test power64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/nvme64.log.q35` | `blocks of 4096 bytes`, `disk check: all 9 checks passed`, and at the end `[nvme] shut down: the controller has saved its state`, `[init] the disk: shut down` |
+| `build/power64.log.pc-off` | `[init] the disk: shut down` before `[init] stopped blk` |
+
+Automated: `cargo test` in `nvme/` (`a_namespace_of_4k_blocks_is_served_in_sectors`: 200 reads and writes at random sectors, the disk compared with a copy; `shutting_down_flushes_tells_the_controller_and_can_be_undone`) and in `ahci/` (`shutting_down_flushes_then_stands_the_disk_by`), `make nvme64-test`, `make power64-test`, `make test64`.
+
+---
+
+## 263 · Programs' output on a busy AArch64 machine, no longer 3200 bytes a second
+
+[The entry](journal/263-devices-interrupts.md)
+
+```
+make aarch64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/aarch64/*.log` | the same output as before; on a busy machine it comes out sooner |
+
+Automated: the AArch64 boot tests (`make test64`).
+
+---
+
+## 264 · The power button
+
+[The entry](journal/264-devices-acpi.md)
+
+```
+make power64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/power64.log.pc-button` | `[power] the power button: armed (PM1 events at 0x600, the SCI)`, then `[power] the power button was pressed - telling init`, `[init] the power button was pressed: switching off`, and last `[power] switching off: ...` |
+
+To try it by hand: `make run64`, and in QEMU's monitor (Ctrl-A C on the serial console) `system_powerdown`.
+
+---
+
+## 265 · Sound: an Intel HD Audio driver
+
+[The entry](journal/265-devices-audio.md)
+
+```
+make audio64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `build/audio64.log` | `[audio] Intel HD Audio 1.0: codec 0, DAC N to pin N, a ring of 64 KiB`, then `beep: 440 Hz for 500 ms, played` |
+| `build/audio64.log.tones` | `tone at ... ms: 500 ms, 440 Hz` and `tone at ... ms: 300 ms, 1000 Hz` |
+| `build/audio64.log.wav` | play it on the host: two beeps |
+
+To hear it: run QEMU with `-audiodev pa,id=snd0 -device intel-hda -device hda-output,audiodev=snd0` (or `sdl`) added, and type `beep`.
+
+---
+
+## 266 · Keys typed before the shell's greeting
+
+[The entry](journal/266-term-first-keys.md)
+
+```
+cd input && cargo test
+make aarch64-gui-test gui64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `cargo test` | `a_new_reader_sees_keys_typed_before_it_asked_after_its_own_text` passes |
+| `build/aarch64/gui.log`, `build/gui64.log` | `[shell] line: "echo Welcome"`, never with letters of `counter` in front |
+
+---
+
+## 267 · ab64-test and uefi-menu64-test under load: a boot's time counted from QEMU's start
+
+[The entry](journal/267-ab-test-slots.md)
+
+```
+make ab64-test uefi-menu64-test
+```
+
+| Look for | You should see |
+|---|---|
+| `ab64-test passed` | also during a full `make test64`; each `build/ab64.log.*.text` is from this run (its time) |
+
+---
+
+## 268 · Memory: no panic for want of it, objects counted, and a signal before it runs out
+
+[The entry](journal/268-memory-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[memory] the kernel's reserve: ... frames (... KiB) programs cannot take` and `[selftest] memory pressure: a waiter woken when memory ran low, and the signal gone when it came back` |
+| `make bigmem64-test`, its log's `== exhaust ==` part | `bigmem: hold: memory is running low - the signal came`, `bigmem: exhaust: memory low after ... MiB`, `"bigmem" killed: out of memory - the machine has none left`, then the next steps |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`; `cd heap && cargo test`.
+
+Automated: `make test64`.
+
+---
+
+## 269 · Channels: a call in one step, a wait for room, and no cycles
+
+[The entry](journal/269-ipc-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] cycles of two and three channels refused; a chain let through` and `[echoc] a request and its reply in one call` |
+| `with programs ipcbench all` | `ipcbench: round trip, two programs, one channel: send and receive median ... ns, ...; channel_call median ... ns, ...` - the two about the same |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`.
+
+Automated: `make test64`.
+
+---
+
+## 270 · Sealed memory, and programs that share their code with their file
+
+[The entry](journal/270-memory-2.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] sealed memory: refused while writable, then never writable again` |
+| `with programs pages` | `pages: held at the start of main: ... KiB started by the shell, ... KiB by posix_spawn` - the second smaller - and `pages: N checks, all passed` |
+
+Automated: `make test64`.
+
+---
+
+## 271 · A buddy allocator, each CPU's own frames, and 2 MiB pages
+
+[The entry](journal/271-memory-3.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free` |
+| `with programs pages` | `pages: N checks, all passed` |
+
+Host checks: `cd kernel/kernel64 && cargo test --lib`.
+
+Automated: `make bigmem64-test`, `make test64`.
+
+---
+
+## 272 · Memory objects up to 4 GiB, and a program's data copied only when written
+
+[The entry](journal/272-memory-4.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `with programs pages` | `pages: cow: a written page of the file's data cost 4 KiB; every byte as written` and `pages: 82 checks, all passed` |
+
+Automated: `make bigmem64-test` (`bigobj: all passed`), `make pages64-test`, `make test64`.
+
+---
+
+## 273 · The shared zero page, and a TLB that survives a switch
+
+[The entry](journal/273-memory-5.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[selftest] spaces: every TLB tag given back; N switches kept what the TLB held, M forgot it` - with ` (no PCIDs on this CPU: every switch forgets)` on QEMU's own CPU |
+| (the boot, `make run64 TAAJ_CPU=max`) | `[memory] PCIDs on: a switch between programs keeps what the TLB remembers of each` |
+| `with programs pages` | `pages: 91 checks, all passed` |
+
+Automated: `make pages64-test`, `TAAJ_CPU=max make smp64-test`, `make test64`.
+
+---
+
+## 274 · Speculation mitigations, and separate tables for programs
+
+[The entry](journal/274-memory-6.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot) | `[cpu] speculation: ...`, and on QEMU's own PC CPU `[memory] separate tables for programs (K94): this CPU leaks kernel memory (Meltdown)` |
+| (the boot, `make run64 TAAJ_CPU=max`) | `[memory] separate tables for programs: not needed (the CPU does not leak kernel memory)`, and `[selftest] speculation: branch guesses dropped N times between programs (K110)` |
+
+Automated: `make test64`; `make KERNEL64_FEATURES=separate-tables TAAJ_CPU=max boot64-test`.
+
+---
+
+## 275 · Ports, and services with several threads
+
+[The entry](journal/275-ipc-2.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (the boot, `echoc`) | `[echoc] a port: 300 channels in one wait; a key handed out once, again when bound again` |
+| `with programs ipcbench all` | `ipcbench: 4 clients, 50 us of work a request: a server with 1 thread N requests/s, with 4 threads M requests/s; every reply its own request's, no client served by two threads at once: yes` |
+
+Automated: `make ipcbench64-test`, `make test64`.
+
+---
+
+## 276 · Messages of 16 KiB
+
+[The entry](journal/276-ipc-3.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `with programs fsbench` | its rates, against the entry before's |
+
+Automated: `make fsbench64-test`, `make test64`.
+
+---
+
+## 277 · The rest of wordexp, and AArch64's long double to its last bits
+
+[The entry](journal/277-libc-1.md)
+
+| Do | You should see |
+|---|---|
+| `make libc-test` | `ld128: 17 functions within their bounds of libquadmath's (2 ulps, more for 4), and their special values` |
+| `make aarch64-keys-test` | `library: N checks, all passed` |
+| In TheTaaJ's shell: `sh -c 'printf "%s-%03d\n" a 7'` | `a-007` |
+
+Automated: `make libc-test`; `make conformance64-test`, `make aarch64-conformance-test`, `make test64`.
+
+---
+
+## 278 · Loopback, UDP and non-blocking sockets from C, poll on sockets, more sockets
+
+[The entry](journal/278-net-1.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `cnet self` | `cnet: self: 28 checks, all passed` |
+
+Automated: `make tcp64-test`, `make test64`.
+
+---
+
+## 279 · DHCP, DNS, and the network measured
+
+[The entry](journal/279-net-2.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| (nothing; in the log) | `[net] the address is DHCP's, from 10.0.2.2, for 86400 s; the name server is 10.0.2.3` |
+| `netinfo` | a `dns      10.0.2.3` line |
+| `cnet resolve localhost` | `cnet: localhost is 127.0.0.1, port 80` |
+
+Automated: `make tcp64-test` (DHCP and getaddrinfo), `make netbench64-test` (the numbers), `make test64`.
+
+---
+
+## 280 · Random first numbers, IP fragments and ICMP errors, and who may listen where
+
+[The entry](journal/280-net-3.md)
+
+Start: `make run64`.
+
+| Type | You should see |
+|---|---|
+| `udpsend 10.0.2.2 9 hello` | `udpsend: 10.0.2.2:9: nothing is listening on that port there` |
+| `cnet serve 80 1` | `cnet: port 80: this program was not given that (the files, or a port below 1024)` |
+| `netfilter drop 10.0.2.2 icmp` | `netfilter: 1 rules` |
+| `ping 10.0.2.2 1` | `no answer from 10.0.2.2: seq=1` |
+| `netfilter clear`, then `ping 10.0.2.2 1` | the ping answered |
+| `netinfo` | `pieces` and `filtered` lines |
+
+Automated: `make ip64-test`, `make tcp64-test`, `make test64`.
+
+---
+
+## 281 · The card's own work, and the time from the network
+
+[The entry](journal/281-net-4.md)
+
+Start: `make run64 RUN_NIC=e1000e` (an Intel card: QEMU's virtio card offers no offloads over its own network).
+
+| Type | You should see |
+|---|---|
+| (nothing; in the log, with an Intel card) | `[net] the card finishes checksums, checks them, cuts segments` |
+| `timesync 10.0.2.2:PORT` (a time server on the host) | `timesync: the clock is now ...` and the kernel's `[clock] set to ...` line |
+
+Automated: `make e1000-64-test`, `make tcp64-test`, `make netbench64-test`, `make test64`.
+
+---
+
+## 282 · TaajFS version 8: checked blocks, big files, owners and symbolic links
+
+[The entry](journal/282-taajfs-8.md)
+
+Start: `make run64`. There's no `ln` program yet, so links are made by programs (libc's `symlink`), as times.c does.
+
+| Type | You should see |
+|---|---|
+| `ls -l /` | the names, sizes and times as before (the disk was raised to version 8 at mount) |
+
+On the host, after a run: `tools/tfstool-rs/target/release/tfstool fsck build/taaj-disk.img` should say the volume is clean (exit 0); `tfstool dump` shows `format version 8` and each file's mode and owner.
+
+Automated: `make times64-test` (links, modes, owners and times, 73 checks), `make fsbench64-test`, `make test64`.
+
+---
+
+## 283 · What 2026-12-01's night tests taught: half the time was waste
+
+[The entry](journal/283-test-lessons.md)
+
+Nothing to boot. `python3 tools/ready-check.py` in a branch says what would stop its night test (about a second); `flock /tmp/taaj-test64.lock python3 tools/ready-check.py --full` adds `unsafe-check`. On a night test, the report shows "**not ready** (ready-check)" for a branch it stops, "**passed, but the tree changed**" for one whose build changed a tracked file, and the runner's output says how many files kept their time.
+
+---
+
+## 284 · The desktop lane's last items: not built, and why
+
+[The entry](journal/284-desktop-rest.md)
+
+Nothing to test: nothing was built. This entry only records what K45, K125's rest and K127's rest wait for.
+
+(The entry had no testing note at first. The night test of 2026-12-01 passed it, and then merge-item stopped: `tools/testing-notes.py` takes every entry's "Testing note", and found none here.)
+
+---
+
+## 285 · K?-blk-stall measured: gone since K91, and a fix that made no difference
+
+[The entry](journal/285-blk-stall.md)
+
+Nothing to boot. Running the night runner: after changing `tools/night-test.py`, stop the runner and start it again - a running runner keeps the code it started with. Its report's "ready-checks" time now counts only the checks, not the wait for the test64 lock.
+
+---
+
+## 286 · K?-watchdog-under-load: a memory object was zeroed with interrupts off
+
+[The entry](journal/286-watchdog-under-load.md)
+
+A new kernel log line, `[clock] CPU 0 had no tick for N ms`: CPU 0 went more than 250 ms without a timer interrupt. In a log beside `has not answered`, it says the machine (or CPU 0) stood still, and the lines before it say what was running. To stop a test by hand: kill its process group, not just its script, and check `lsof /tmp/taaj-test64.lock` is empty afterwards: a left-over test script holds the lock, and the next test waits for it without a word.
+
+---
+
+## 287 · K10: several disk requests at once; K?-watchdog-under-load closed
+
+[The entry](journal/287-disk-queue.md)
+
+`[blk] virtio disk ... queue of N, 8 at once` and `[nvme] ... KiB a command, 8 at once` say how many requests the driver takes at once. `blkcheck`'s line `in flight at once: 8 reads, N answered before one sent earlier; the driver takes 8 at a time; A us together, B us one at a time` gives the measurement: B against A is what several at once gains on that machine. The disk test's counts are now 390 checks (writable) and 365 (read-only).
+
+---
+
+## 288 · K9: NCQ - a SATA disk with 8 commands in flight
+
+[The entry](journal/288-ahci-ncq.md)
+
+`[ahci] AHCI 1.0 controller ... (12 MiB), 8 at once (NCQ), MSI interrupts`: NCQ is on, 8 deep. A controller or disk without it says "one at a time". `disk check` has 10 checks now (was 9) in `ahci-test`, `nvme-test` and `usb-test`. Its new line `disk check: 8 reads in flight: A us together, B us one at a time` is what several requests at once gain through that driver: B against A. Through `usb`, which serves one at a time, the two are about the same.
+
+---
+
+## 289 · K?-night-keep-logs: a failed try's logs kept before the retry
+
+[The entry](journal/289-night-keep-logs.md)
+
+When a night test retries a part, `~/.cache/taaj-night/logs/STAMP/BRANCH-N-first/` holds what the first try wrote. Look there first for a part that "failed once: flaky?".
+
+---
+
+## 290 · K76, K12: several disks, and the installer chooses among them
+
+[The entry](journal/290-devices-disks.md)
+
+`make install64-test`: `build/install64.log.live` has `[init] the third disk (nvme, ...): for the installer, as "install.disk.2"` and the `== list ==`, `== choose ==` steps. A machine with more than one disk besides the system's now starts a driver for each of them, up to three.
+
+---
+
+## 291 · K195 measured and closed; K191's several timers
+
+[The entry](journal/291-sched-2.md)
+
+`clib: N raises in 50 ms beside a 1 ms timer, M handled late` must say 0 late: a signal `raise`d is handled on the raising thread, never on libc's timer thread (SIGNALS_REFUSE).
+
+`clib: in 60 ms, a timer every 4 ms rang N times, one every 5 ms called M times` and `clib: a 2 ms timer held 12 ms: overrun N at its next ring` in the boot logs. `SCHEDBENCH_CPUS="8 12" make schedbench64-test` runs the scheduling benchmark on other machines than 1, 2 and 4 CPUs.
+
+---
+
+## 292 · K48's microphone and K47's audio service: recording, and several programs at once
+
+[The entry](journal/292-audio-2.md)
+
+`audio64-test` now has two codecs, the second (`hda-micro`) on QEMU's "none" audio. The driver's description line ends `; in: codec 1, pin 5 to ADC 4`. `[mixer] stream N: R Hz, C channel(s)` is each program's sound, with `, with others playing` when it is mixed with another. The driver now always plays at 44.1 kHz stereo, whatever the programs' rates: those are the mixer's. `build/audio64.log.tones` has `mixed-tones.py`'s line for the two beeps at once, and `build/audio64.log.mic.wav` is the recording read off the disk.
+
+---
+
+## 293 · K191's last part: `poll` and `select` wait to the nanosecond
+
+[The entry](journal/293-poll-ns.md)
+
+`clib: poll(2 ms) took N us at least, of ten` in the boot logs: a 2 ms `poll` waited to the nanosecond (K191), not to the tick.
+
+---
+
+## 294 · K133 on AArch64: the boot menu, its command line through the device tree
+
+[The entry](journal/294-boot-menu-a64.md)
+
+`make aarch64-menu-test`: `build/aarch64/menu/boot-{1,2,3}.log`. On AArch64 a command line from the menu is in the device tree's `/chosen` `bootargs`; the kernel prints `  command line   ...` after `[tree] machine`.
+
+---
+
+## 295 · The night of 2026-12-01: fifteen grouped branches, and what only the night's checks saw
+
+[The entry](journal/295-night-2026-12-01.md)
+
+| Do | You should see |
+|---|---|
+| `make unsafe-check` and `make coverage` on a branch before it goes in the queue | `every unsafe block ... says why` and `every crate at or above its floor` |
+
+Automated: the night test itself (`tools/night-test.py`); its report is in `~/.cache/taaj-night/reports/20261201-190556.md` on TheJat-WSL.
+
+---
+
+## 296 · Services described in files, `service`, and shutdown in order
+
+[The entry](journal/296-services-1.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `service list` | a line per service: `fs running, watched`, `tmp running (the fs program)`... |
+| `service stop dev` then `service status dev` | `dev stopped` twice, and `[init] stopped dev, when asked` in the log |
+| `service start dev` | `dev started` |
+| `service stop registry` | `service: registry cannot be stopped: the system runs on it` |
+| `poweroff` | the services stopped in the reverse of the `[init] started:` line |
+
+Automated: `make boot64-test`, `make power64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 297 · Every service watched, and a request that kills one refused
+
+[The entry](journal/297-services-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `poisoned` | died twice, refused the third time, `the file service is there` |
+| `service list` | `registry running, watched`, `tmp running (the fs program), watched`, `dev running, watched`, `proc running, watched` |
+
+Automated: `make boot64-test`, `make aarch64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 298 · Switching off asked apart, and a manifest per program
+
+[The entry](journal/298-services-3.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs askoff` | `askoff: init said: error: switching off is not asked on this channel` |
+| `poweroff` | the machine switches off, as before |
+| `ls`, `cat`, `ping 10.0.2.2`, `httpd` | each works as before: each now gets what its manifest says |
+
+Automated: `make boot64-test`, `make power64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 299 · init started again: keeper, the first process
+
+[The entry](journal/299-services-4.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `service restart init` | `init is starting again`, then `[keeper] init ended (code 0) - starting it again` and `[init] adopted, still running: ...` in the log |
+| `service list`, `ls` | answered as before: the same services, the same files |
+
+Automated: `make boot64-test`, `make power64-test`, `make test64`.
+
+---
+
+## 300 · Open files and watches outlive the file service
+
+[The entry](journal/300-services-5.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files survive` | `the open file was read through the same handle: kept` and `the watch heard of survive/new` |
+
+Automated: `make boot64-test`, `cargo test` in `fileserver/`, `make test64`.
+
+---
+
+## 301 · The machine's settings, and an audit log
+
+[The entry](journal/301-services-6.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `setting set time.zone utc`, then `setting get time.zone` | `setting: time.zone=utc`, then `utc` |
+| `setting list` | every setting, `name=value` |
+| `service stop dev`, `service start dev`, then `audit` | numbered records: the names programs were given, and `init: stopped dev, when asked` |
+
+Automated: `make boot64-test`, `cargo test` in `servicefile/`, `make test64`.
+
+---
+
+## 302 · The kernel's log behind a right, and one copy per message
+
+[The entry](journal/302-ipc-4.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs logcheck` | `may write the kernel log: yes`, then the child's `no; its write refused: yes` |
+| `with programs ipcbench all` | round trips as above |
+
+Automated: `make boot64-test`, `make ipcbench64-test`, `make test64`.
+
+---
+
+## 303 · An interface description language, versions, an ABI check, and pages
+
+[The entry](journal/303-ipc-5.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `audit`, `setting get time.zone` | as before: the services speak the written-out protocols, byte for byte the same |
+
+On the host: `make idl` (writes `protocols/`, `docs/protocols/`), `make idl-check`. Change a field's type in `idl/audit.idl` and run `make idl-check`: it says the layout changed and a new version is needed.
+
+Automated: `make idl-check`, `cargo test` in `tools/idl/` and `protocols/`, `make test64`.
+
+---
+
+## 304 · Every protocol described
+
+[The entry](journal/304-ipc-6.md)
+
+On the host: `make idl-check`; `cargo test` in `protocols/`; the pages in `docs/protocols/`.
+
+Automated: `make idl-check` (in `make test64`).
+
+---
+
+## 305 · Each CPU's own small blocks in the kernel heap, and private mappings copied on write
+
+[The entry](journal/305-memory-7.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with programs pages` | `pages: private file mapping: the second cost 0 KiB, a written page 4 KiB`, then `pages: N checks, all passed` |
+
+Automated: `cargo test` in `heap/`, `make pages64-test`, `make aarch64-pages-test`, `make smp64-test`, `make test64`.
+
+---
+
+## 306 · Page tables of any shape, the page size asked, PCI Express on AArch64, and DMA that does not see the caches
+
+[The entry](journal/306-arch-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `top` | memory in MiB, from the page size the kernel answers |
+
+On AArch64, with a disk on NVMe: `make aarch64-pci-test` boots three machines whose disks are on AHCI, NVMe and a USB stick, each on the PCI bus the kernel found in the device tree.
+
+Automated: `cargo test` in `kernel/kernel64/`, `virtio/`, `ahci/`; `make aarch64-pci-test`, `make aarch64-e1000-test`, `make aarch64-test`, `make test64`.
+
+---
+
+## 307 · A generic pager, pages given back when memory is short, and swap
+
+[The entry](journal/307-memory-8.md)
+
+Start: `make run64`, then (with less memory to see swap work) as the test does.
+
+| Type | You should see |
+|---|---|
+| `pagecheck` | `512 pages read: 512 asked of the pager`, then after memory ran short `512 pages given back meanwhile and asked of the pager again; every byte as the pager gave it` |
+| `swapcheck 64` | `64 MiB of swap memory: 16384 pages written and read back ...; every page as written` |
+
+Automated: `make swap64-test`, `make aarch64-swap-test`, `make test64`.
+
+---
+
+## 308 · K65: a server lent its client's priority for a call
+
+[The entry](journal/308-lent-priority.md)
+
+`[selftest] timer` and its panic `the clock counted N ticks in M ms`: since this entry, the ticks are checked against the time the ten interrupts took, not against the ten. A host that stalls QEMU bunches the interrupts; that fails only if their rate is off by more than 2 or 3 times.
+
+
+`threadcheck: a server at nice 19, 4 threads busy at nice 5: ...` in `build/thread64.log` and `build/aarch64/thread.log`. A plain request not answered is the expected inversion; the call's times are the loan working. SCHED_GET reads a thread's own priority, never a loan; the scheduler's `running_priority` is what it runs at.
+
+---
+
+## 309 · The night test's lessons of 2026-12-03: a part's mark after the prompt, and the menu test's slot
+
+[The entry](journal/309-test-lessons.md)
+
+`FAIL: <machine>: <why>` from a part not found, with the line in the log: since this entry, a part's mark is found after the prompt too (`taaj:/> == info ==`).
+
+---
+
+## 310 · The link noticed, a web server for more than one at a time, and a routing table
+
+[The entry](journal/310-net-5.md)
+
+Start: `make run64` (one card), or as `route-test.sh` does with two.
+
+| Type | You should see |
+|---|---|
+| `httpd 8080` | serving; a browser on the host (port 8080 forwarded) loads a page and its files on one connection |
+| `ping 192.168.7.2` (two cards) | answers, through the second card |
+
+Automated: `cargo test` in `net/`, `make route64-test`, `make aarch64-route-test`, `make http64-test`, `make net64-test`.
+
+---
+
+## 311 · TCP's window scale, timestamps, selective acknowledgments and keepalive
+
+[The entry](journal/311-net-6.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `netfilter loss 10` (with net.admin), then `httpd 80` and a browser on a forwarded port | pages still load, a little slower; `netinfo` counts segments sent again |
+
+Automated: `cargo test` in `net/`, `make lossy64-test`, `make netbench64-test`.
+
+---
+
+## 312 · Frames through shared rings
+
+[The entry](journal/312-net-6b.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `niccheck` (with a peer: `make net64-test`) | `[niccheck] N checks, all passed`, the rings' among them |
+| `netbench` against `netbench-host.py` | TCP out and in about twice what net-6 showed |
+
+Automated: `cargo test --release` in `ring/`, `make net64-test`, `make netbench64-test`.
+
+---
+
+## 313 · Swap, encrypted
+
+[The entry](journal/313-crypto-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| (at boot, in the log) | `[swapd] ready: memory swapped to /var/swap, up to 1024 MiB, each page encrypted with a key made at boot` |
+| `swapcheck` | `swapcheck: ... every page as written` |
+
+Automated: `make swap64-test`, `make aarch64-swap-test` (both read `/var/swap` from the disk afterwards).
+
+---
+
+## 314 · A call on the caller's CPU both ways (K192, K199), the night's stalls explained, and the firmware that hangs
+
+[The entry](journal/314-sched-5.md)
+
+`threads: N checks` in `thread64-test` and `aarch64-thread-test`: 59 since this entry (cancels inside waits, cleanup handlers, robust mutexes). `ipcbench`'s `channel_call` line on 2 CPUs: about what it is on 1 since this entry (K192, K199); the plain send-and-receive round trips are not calls, and cross CPUs as before.
+
+`the firmware stopped before starting the loader: booted again` in `aarch64-uefi-test`'s output: AAVMF hung after its banner under multi-threaded TCG (this entry); the boot was made again.
+
+---
+
+## 315 · Scheduling contexts, classes and shares between processes (K97-K100)
+
+[The entry](journal/315-sched-contexts-2.md)
+
+`threadcheck: on one CPU, nice 0 and nice 5 ...` and the context, client and share lines in `thread64-test` and `aarch64-thread-test`: the classes, budgets and shares (K97-K100) seen working.
+
+---
+
+## 316 · A kernel that runs where it is put, programs at random places, and installed disks that boot by BIOS (K135, K25, K132/K134)
+
+[The entry](journal/316-boot-3.md)
+
+- `uefi-place64-test` (new):
+  - "a relocatable kernel (K135): at its linked place ... with place=random at ..." - the kernel booted where the UEFI loader put it.
+- `[selftest] aslr: ... N places for its code` (`boot64-test`, `aarch64-test`): programs' code at random places.
+- `ab64-test`'s last line:
+  - "by BIOS too: A tried and marked good, B broken and given up on after one try, A booted by itself" - the A/B rules by the BIOS loader.
+- `install64-test`'s last line:
+  - "... and by BIOS too" - an installed disk boots without UEFI.
+
+---
+
+## 317 · The serial port's own interrupt, a queue per CPU, and an IOMMU (K22, K79, K27, K80)
+
+[The entry](journal/317-devices-irq-dma.md)
+
+- `iommu64-test` (new): a q35 with QEMU's VT-d, the disk on NVMe and QEMU's edu device. Its last line:
+  - "the IOMMU confined each device: NVMe's disk worked through it, edu reached its own memory and a page mapped for it, and its write after the mapping closed was refused".
+- `nvme64-test`: "8 at once in 4 queue(s)", and "[pci] ...: MSI-X entry N, a line of its own, message to 0xfee0N000" - the queues' interrupts round the CPUs (K79).
+- `[selftest] serial: N bytes by M transmit interrupts` (every PC boot): programs' output written by COM1's interrupt (K22).
+- A typed line that did not run now leaves `$LOG.cpus`: each CPU's RIP, RSP and CS, twice a second apart (`qemu-boot.sh`).
+
+---
+
+## 318 · USB as a bus, and USB 3 hubs (K78, K2)
+
+[The entry](journal/318-devices-usb-2.md)
+
+- `usb64-test`: the tests wait for `usbhid`'s "[usbhid] port N: keys from 0627:0001", not `usb`'s "keyboard ... ready" (bug 2). The sticks are `usbstorage`'s: "[usb] port N: a stick (...) - to usbstorage", then "[usbstorage] port N: disk "QEMU QEMU HARDDISK" ... ready" (a second: "... ready - another stick, not the disk"). The stick machine's `disk stall` restarts `usbstorage`, not `usb`; the keyboard typing the steps is a USB one on the same controller.
+- `stick64-test`: the stick is named by `usbstorage`.
+- At poweroff with a stick as the disk: "usbhid kbd shell fs usbstorage usb" in that order.
+
+---
+
+## 319 · IPv6
+
+[The entry](journal/319-net-7.md)
+
+Start: `make run64` (QEMU's network advertises `fec0::/64`)
+
+| Type | You should see |
+|---|---|
+| (at boot, in the log) | `[net] IPv6: fe80::5054:ff:fe12:3456 on the wire`, `the router is fe80::2`, `this machine is fec0::5054:ff:fe12:3456/64` |
+| `ping fec0::2` | `56 bytes from fec0::2: seq=1 ttl=255 ...` |
+| `netinfo` | `ipv6     fec0::5054:ff:fe12:3456/64`, `router6  fe80::2` |
+
+Automated: `cargo test` in `net/`, `make ipv6-64-test`, `make e1000-64-ipv6-test`, `make aarch64-ipv6-test`.
+
+---
+
+## 320 · /mnt: a FAT volume on a second disk
+
+[The entry](journal/320-files-1.md)
+
+Start: `make run64` with a second disk that is FAT (e.g. `mkfs.fat -C stick.img 65536` and `-drive file=stick.img,format=raw,if=none,id=m0 -device virtio-blk-pci,drive=m0`)
+
+| Type | You should see |
+|---|---|
+| (at boot, in the log) | `[mnt] ready: install.disk's Fat32 at sectors 0 to ..., at /mnt` |
+| `ls /mnt` | the volume's files |
+| `write /mnt/note.txt hello`, then `cat /mnt/note.txt` | `hello` |
+
+Automated: `make mnt64-test`.
+
+---
+
+## 321 · Hard links: TaajFS version 9
+
+[The entry](journal/321-taajfs-9.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `write a one` then `ln a b`, then `append b two` and `cat a` | `one` and `two` |
+| `rm a`, then `cat b` | still both lines |
+| `ln docs d2` | `ln: docs as d2: is a directory` |
+
+Automated: `cargo test` in `taajfs/` and `fileserver/`; `make boot64-test`.
+
+---
+
+## 322 · Several disk requests in flight, and a page cache shared with programs
+
+[The entry](journal/322-taajfs-10.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| (nothing new to type: every `mmap` of a file by a C program uses it) | |
+
+Automated: `cargo test` in `taajfs/` and `fileserver/`; `make pages64-test`, `make fsbench64-test`.
+
+---
+
+## 323 · Sockets that outlive the network service, and TLS 1.3
+
+[The entry](journal/323-net-8.md)
+
+Start: `make run64` with a server on the host: `openssl s_server -www -tls1_3 -accept 4433 -cert tls/tests/certs/leaf.pem -key tls/tests/certs/leaf.key.pem -cert_chain tls/tests/certs/intermediate.pem`, and root.der on the disk (`tfstool put DISK root.der tls/tests/certs/root.der`)
+
+| Type | You should see |
+|---|---|
+| `tlsget 10.0.2.2 4433 taaj.test root.der` | `tlsget: TLS 1.3 with taaj.test, ...; its certificate checked`, then `HTTP/1.0 200 ok` and OpenSSL's page |
+| `tlsget 10.0.2.2 4433 other.test root.der` | `tlsget: refused: a certificate that is not good, or not for this name` |
+| `netsurvive` | `[netsurvive] 13 checks, all passed` |
+
+Automated: `cargo test --features audited` in `tls/`; `make tcp64-test`.
+
+---
+
+## 324 · Packages: a signed format, and the test disks made of them
+
+[The entry](journal/324-crypto-1.md)
+
+Start: on the host, after a build (`make user64`)
+
+| Type | You should see |
+|---|---|
+| `tools/pkgtool/target/release/pkgtool installed build/serial64.log.disk` | each program, `0.1.0` |
+| `tools/tfstool-rs/target/release/tfstool get build/serial64.log.disk var/packages/ls` | `package ls`, its key id, `file bin/ls`, its manifest |
+| `tools/pkgtool/target/release/pkgtool key /tmp/mine` then `pkgtool show A.pkg --trust /tmp/mine.pub` | `signed by a key not trusted` |
+
+Automated: `cargo test --features audited` in `pkg/`, `cargo test` in `tools/pkgtool`; `make boot64-test`.
+
+---
+
+## 325 · Tier 1 on both CPUs: the table, and six tests more on AArch64
+
+[The entry](journal/325-arch-3.md)
+
+Automated: `make aarch64-top-test aarch64-trace-test aarch64-profile-test`.
+
+---
+
+## 326 · What the night of 2026-12-04 taught: a full disk, a sleeping machine, and six parts that failed once
+
+[The entry](journal/326-test-lessons-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files basics speed` | `basics: 4 MiB in 64 writes took N ms: N KiB/s` |
+| `ls /mnt` (with a FAT disk as the second disk) | its files, on the first try after boot |
+
+Automated: `cargo test` in `syslog/`; `make crash64-test mnt64-test basics64-test aarch64-basics-test`.

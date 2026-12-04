@@ -12,7 +12,7 @@ use std::vec::Vec;
 fn start(sim: &Sim) -> Result<Controller<Sim>, &'static str> {
     let (base, size) = {
         let mut s = sim.0.borrow_mut();
-        (s.memory.as_mut_ptr(), s.memory.len())
+        (s.memory.base(), s.memory.len())
     };
     // SAFETY: the simulator's memory, which lives as long as `sim`.
     let dma = unsafe { Dma::new(base, PHYSICAL, size) };
@@ -90,7 +90,7 @@ fn a_keyboard_on_a_usb2_port_is_enumerated_and_reports() {
     let kbd = sim.plug(1, make::keyboard(1));
     let mut controller = start(&sim).unwrap();
     assert_eq!(events(&mut controller), [Event::Port { port: 1 }]);
-    let attached = device::attach(&mut controller, 1, true).expect("the keyboard attaches");
+    let attached = device::attach(&mut controller, 1).expect("the keyboard attaches");
     assert_eq!((attached.slot, attached.port, attached.speed), (1, 1, Speed::Full));
     assert_eq!((attached.vendor, attached.product), (0x0627, 0x0001));
     let f = attached.functions[0].expect("a keyboard");
@@ -121,7 +121,7 @@ fn hundreds_of_reports_go_round_every_ring() {
     let kbd = sim.plug(2, make::keyboard(1));
     let mut controller = start(&sim).unwrap();
     events(&mut controller);
-    let attached = device::attach(&mut controller, 2, true).unwrap();
+    let attached = device::attach(&mut controller, 2).unwrap();
     // 300: the endpoint's 32-TRB ring nine times, the event ring once.
     let mut got = Vec::new();
     for n in 0..300u32 {
@@ -139,7 +139,7 @@ fn a_device_with_bigger_packets_gets_endpoint_0_resized() {
     let sim = Sim::new(2, 2);
     let mouse = sim.plug(1, make::mouse(1, 64));
     let mut controller = start(&sim).unwrap();
-    let attached = device::attach(&mut controller, 1, true).expect("the mouse attaches");
+    let attached = device::attach(&mut controller, 1).expect("the mouse attaches");
     assert_eq!(attached.functions[0].map(|f| (f.kind, f.packet)), Some((Kind::Mouse, 4)));
     assert!(sim.0.borrow().commands.iter().any(|&(kind, _)| kind == trb::EVALUATE_CONTEXT));
     // A three-byte report into a four-byte request: a short packet.
@@ -153,7 +153,7 @@ fn usb3_ports_and_64_byte_contexts() {
     sim.0.borrow_mut().context_size = 64;
     let kbd = sim.plug(3, make::keyboard(4));
     let mut controller = start(&sim).unwrap();
-    let attached = device::attach(&mut controller, 3, true).unwrap();
+    let attached = device::attach(&mut controller, 3).unwrap();
     assert_eq!(attached.speed, Speed::Super);
     assert_eq!(sim.0.borrow().ports[2].resets, 0, "a USB 3 port is not reset");
     sim.report(kbd, 0x81, &[0, 0, 0x05, 0, 0, 0, 0, 0]);
@@ -172,7 +172,7 @@ fn a_keyboard_and_mouse_in_one_device_are_both_used() {
     };
     let d = sim.plug(1, combo);
     let mut controller = start(&sim).unwrap();
-    let attached = device::attach(&mut controller, 1, true).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
     let kinds: Vec<(Kind, u8)> = attached.functions.iter().flatten().map(|f| (f.kind, f.dci)).collect();
     assert_eq!(kinds, [(Kind::Keyboard, 3), (Kind::Mouse, 5)]);
     let configures = sim.0.borrow().commands.iter().filter(|&&(kind, _)| kind == trb::CONFIGURE_ENDPOINT).count();
@@ -195,7 +195,7 @@ fn a_device_that_is_not_a_keyboard_or_mouse_is_left_alone() {
     };
     let d = sim.plug(1, disk);
     let mut controller = start(&sim).unwrap();
-    let attached = device::attach(&mut controller, 1, true).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
     assert_eq!(attached.class, descriptor::CLASS_STORAGE);
     assert!(attached.functions.iter().all(Option::is_none));
     assert_eq!(sim.0.borrow().devices[d].configured, None, "not configured");
@@ -210,7 +210,7 @@ fn a_refused_request_halts_endpoint_0_and_it_is_recovered() {
     kbd.idle_stall = true;
     let d = sim.plug(1, kbd);
     let mut controller = start(&sim).unwrap();
-    let attached = device::attach(&mut controller, 1, true).expect("SET_IDLE refused is not fatal");
+    let attached = device::attach(&mut controller, 1).expect("SET_IDLE refused is not fatal");
     let commands = sim.0.borrow().commands.clone();
     assert!(commands.contains(&(trb::RESET_ENDPOINT, attached.slot)) && commands.contains(&(trb::SET_DEQUEUE, attached.slot)));
     // Endpoint 0 works again.
@@ -227,7 +227,7 @@ fn devices_come_and_go() {
     assert!(events(&mut controller).is_empty());
     let kbd = sim.plug(2, make::keyboard(2)); // low speed
     assert_eq!(events(&mut controller), [Event::Port { port: 2 }]);
-    let attached = device::attach(&mut controller, 2, true).unwrap();
+    let attached = device::attach(&mut controller, 2).unwrap();
     assert_eq!(attached.speed, Speed::Low);
     sim.report(kbd, 0x81, &[0, 0, 0x08, 0, 0, 0, 0, 0]);
     assert_eq!(reports(&mut controller, &attached).len(), 1);
@@ -239,7 +239,7 @@ fn devices_come_and_go() {
     // Plugged in again: a slot again (the same number, free once more).
     sim.plug(2, make::keyboard(1));
     events(&mut controller);
-    let again = device::attach(&mut controller, 2, true).unwrap();
+    let again = device::attach(&mut controller, 2).unwrap();
     assert_eq!(again.slot, attached.slot);
 }
 
@@ -248,12 +248,12 @@ fn events_that_come_while_waiting_are_kept() {
     let sim = Sim::new(2, 2);
     let kbd = sim.plug(1, make::keyboard(1));
     let mut controller = start(&sim).unwrap();
-    let attached = device::attach(&mut controller, 1, true).unwrap();
+    let attached = device::attach(&mut controller, 1).unwrap();
     // A report arrives, then a second device is plugged in: its
     // enumeration's commands wait past the report's event.
     sim.report(kbd, 0x81, &[0, 0, 0x09, 0, 0, 0, 0, 0]);
     sim.plug(2, make::mouse(1, 8));
-    let second = device::attach(&mut controller, 2, true).unwrap();
+    let second = device::attach(&mut controller, 2).unwrap();
     assert_eq!(second.slot, 2);
     let kept: Vec<Event> = events(&mut controller);
     assert!(kept.iter().any(|e| matches!(e, Event::Transfer { slot: 1, endpoint: 3, .. })), "the report's event was kept: {kept:?}");
@@ -299,4 +299,218 @@ fn intervals_are_converted() {
     assert_eq!(xhci::xhci_interval(Speed::High, 4), 3); // 1 ms
     assert_eq!(xhci::xhci_interval(Speed::High, 0), 0);
     assert_eq!(layout::device(1), layout::DEVICES);
+}
+
+/// K197: the fuzzer's smallest input - a configuration whose total
+/// length (2) is under its own descriptor's 9 bytes. It panicked.
+#[test]
+fn a_configuration_shorter_than_its_own_descriptor_is_refused() {
+    use crate::descriptor::configuration;
+    assert!(configuration(&[0x09, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).is_none());
+    assert!(configuration(&[0x09, 0x02, 0x08, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32]).is_none());
+    assert!(configuration(&[0x09, 0x02, 0x09, 0x00, 0x00, 0x01, 0x00, 0x80, 0x32]).is_some());
+}
+
+/// K2: a hub descriptor gives its ports, and route strings grow a
+/// nibble a tier (xHCI 8.9), never past five tiers.
+#[test]
+fn hubs_say_their_ports_and_routes_grow_a_tier_at_a_time() {
+    use crate::descriptor::{hub, route_below};
+    // QEMU's usb-hub: 9 bytes, 8 ports, power on in 0 * 2 ms.
+    assert_eq!(hub(&[0x09, 0x29, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]), Some((8, 0)));
+    assert_eq!(hub(&[0x09, 0x02, 0x08, 0x00, 0x00, 0x00, 0x00]), None);
+    assert_eq!(hub(&[0x09, 0x29]), None);
+    assert_eq!(route_below(0, 3), Some(0x3));
+    assert_eq!(route_below(0x3, 2), Some(0x23));
+    assert_eq!(route_below(0x23, 20), Some(0xF23));
+    assert_eq!(route_below(0x1_2345, 1), None, "five tiers is the most");
+}
+
+/// K2: a hub on a root port is configured, told to the controller,
+/// its ports powered; a keyboard on its third port is reset through it,
+/// addressed with route string 3, and reports as one on a root port.
+#[test]
+fn a_keyboard_behind_a_hub_is_enumerated_through_it() {
+    let sim = Sim::new(4, 2);
+    let hub = sim.plug(1, sim::make::hub(4));
+    let kbd = sim.plug_below(hub, 3, sim::make::keyboard(1));
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 1).expect("the hub attaches");
+    assert_eq!((attached.hub_ports, attached.route), (4, 0));
+    assert!(attached.functions.iter().all(Option::is_none));
+    {
+        let s = sim.0.borrow();
+        assert!(s.devices[hub].hub.iter().all(|p| p.powered), "every port powered");
+    }
+    for empty in [1, 2, 4] {
+        assert_eq!(device::attach_below(&mut controller, &attached, empty).err(), Some("nothing on the port"));
+    }
+    let below = device::attach_below(&mut controller, &attached, 3).expect("the keyboard behind it attaches");
+    assert_eq!((below.port, below.route, below.speed), (1, 0x3, Speed::Full));
+    assert_eq!(controller.place(below.slot), Some((1, 0x3)));
+    assert_eq!(sim.0.borrow().devices[hub].hub[2].resets, 1, "the hub's port was reset");
+    sim.report(kbd, 0x81, &[0, 0, 0x04, 0, 0, 0, 0, 0]);
+    assert_eq!(reports(&mut controller, &below), [(Kind::Keyboard, std::vec![0, 0, 0x04, 0, 0, 0, 0, 0])]);
+}
+
+/// K2: a device plugged into a hub after the hub was enumerated. The
+/// hub's status-change endpoint is set up and asked; its report names
+/// the port; the port's change is read and cleared, the device behind it
+/// enumerated - and when it is taken out, the next report and the port
+/// say so.
+#[test]
+fn a_hub_reports_a_device_plugged_in_later_and_taken_out() {
+    let sim = Sim::new(4, 2);
+    let hub = sim.plug(1, sim::make::hub(4));
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 1).expect("the hub attaches");
+    assert_ne!(attached.hub_status, 0, "the hub's status-change endpoint was set up");
+    assert_eq!(device::hub_bitmap_bytes(4), 1);
+    assert_eq!(device::hub_bitmap_bytes(8), 2, "bit 0 is the hub's own: 8 ports need a second byte");
+    for port in 1..=4 {
+        assert_eq!(device::hub_port_change(&mut controller, &attached, port), Ok((false, false)), "port {port}: nothing yet");
+    }
+
+    // Plugged in: the hub's report names port 2.
+    let kbd = sim.plug_below(hub, 2, sim::make::keyboard(1));
+    sim.report(hub, 0x81, &[1 << 2]);
+    let changed: Vec<u8> = events(&mut controller)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Transfer { slot, endpoint, remaining, .. } if slot == attached.slot && endpoint == attached.hub_status => {
+                let length = device::hub_bitmap_bytes(attached.hub_ports) - remaining as usize;
+                Some(controller.endpoint_data(slot, endpoint, length).to_vec())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(changed, [1 << 2]);
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((true, true)));
+    assert!(!sim.0.borrow().devices[hub].hub[1].changed, "the connection change was cleared");
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((true, false)), "seen once");
+    let below = device::attach_below(&mut controller, &attached, 2).expect("the keyboard plugged in later attaches");
+    assert_eq!((below.port, below.route), (1, 0x2));
+    sim.report(kbd, 0x81, &[0, 0, 0x05, 0, 0, 0, 0, 0]);
+    assert_eq!(reports(&mut controller, &below), [(Kind::Keyboard, std::vec![0, 0, 0x05, 0, 0, 0, 0, 0])]);
+
+    // Asked again, the hub reports the next change: taken out.
+    controller.queue_in(attached.slot, attached.hub_status, 1).unwrap();
+    sim.unplug_below(hub, 2);
+    sim.report(hub, 0x81, &[1 << 2]);
+    assert!(events(&mut controller).iter().any(|e| matches!(e, Event::Transfer { slot, .. } if *slot == attached.slot)));
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((false, true)));
+}
+
+/// K2: behind a high-speed hub, a low-speed mouse goes through the
+/// hub's translator and a high-speed keyboard does not; a device whose
+/// descriptor is refused gives its slot back, and a port that a reset
+/// never enables is given up on.
+#[test]
+fn behind_a_high_speed_hub_slow_devices_use_its_translator() {
+    let sim = Sim::new(4, 2);
+    let mut hub = sim::make::hub(4);
+    hub.speed = 3;
+    hub.descriptor[7] = 64;
+    let hub = sim.plug(2, hub);
+    sim.plug_below(hub, 1, sim::make::mouse(2, 8));
+    sim.plug_below(hub, 2, sim::make::keyboard(3));
+    // Endpoint 0 packets of 7 bytes: no size USB allows.
+    sim.plug_below(hub, 3, sim::Device { speed: 1, descriptor: std::vec![18, 1, 0, 2, 0, 0, 0, 7], ..sim::Device::default() });
+    sim.plug_below(hub, 4, sim::make::keyboard(1));
+    sim.0.borrow_mut().devices[hub].hub[3].stuck = true;
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 2).expect("the hub attaches");
+    assert_eq!(attached.speed, Speed::High);
+    let mouse = device::attach_below(&mut controller, &attached, 1).expect("the mouse");
+    assert_eq!((mouse.speed.name(), mouse.route), ("low speed", 1));
+    let keyboard = device::attach_below(&mut controller, &attached, 2).expect("the keyboard");
+    assert_eq!((keyboard.speed.name(), keyboard.route), ("high speed", 2));
+    let slots = sim.0.borrow().commands.iter().filter(|c| c.0 == trb::ENABLE_SLOT).count();
+    assert_eq!(
+        device::attach_below(&mut controller, &attached, 3).err(),
+        Some("the device's endpoint 0 packet size is not one USB allows")
+    );
+    assert_eq!(
+        sim.0.borrow().commands.iter().filter(|c| c.0 == trb::DISABLE_SLOT).count(),
+        1,
+        "its slot given back"
+    );
+    assert_eq!(sim.0.borrow().commands.iter().filter(|c| c.0 == trb::ENABLE_SLOT).count(), slots + 1);
+    assert_eq!(device::attach_below(&mut controller, &attached, 4).err(), Some("the port did not enable after its reset"));
+    assert_eq!((Speed::Full.name(), Speed::Super.name(), Speed::Unknown(9).name()), ("full speed", "SuperSpeed", "unknown speed"));
+}
+
+/// A SuperSpeed stick: what goes on a USB 3 hub's port (K2).
+fn ss_stick() -> sim::Device {
+    let mut stick = make::stick(64);
+    stick.speed = 4;
+    stick.descriptor[7] = 9; // endpoint 0: 512 bytes
+    stick
+}
+
+/// K2, USB 3: a SuperSpeed hub on a USB 3 root port. Its own descriptor
+/// (0x2A) is asked for, it is told its depth (0) before its ports are
+/// touched, and a stick on its second port is reset through it and
+/// addressed as SuperSpeed, with route string 2 and no translator. The
+/// simulator stalls a USB 2 hub descriptor asked of it, refuses USB 2's
+/// port features, and powers a port at bit 9 - which a USB 2 hub's
+/// reading would have taken for low speed.
+#[test]
+fn a_usb3_hub_is_told_its_depth_and_its_stick_is_superspeed() {
+    let sim = Sim::new(4, 2);
+    let hub = sim.plug(3, make::ss_hub(4));
+    let stick = sim.plug_below(hub, 2, ss_stick());
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let attached = device::attach(&mut controller, 3).expect("the USB 3 hub attaches");
+    assert_eq!((attached.hub_ports, attached.speed), (4, Speed::Super));
+    {
+        let s = sim.0.borrow();
+        assert_eq!(s.devices[hub].hub_depth, Some(0), "told it is on a root port");
+        assert!(s.devices[hub].hub.iter().all(|p| p.powered), "every port powered");
+    }
+    for empty in [1, 3, 4] {
+        assert_eq!(device::attach_below(&mut controller, &attached, empty).err(), Some("nothing on the port"));
+    }
+    // A change seen and cleared with USB 3's features only.
+    assert_eq!(device::hub_port_change(&mut controller, &attached, 2), Ok((true, true)));
+    let below = device::attach_below(&mut controller, &attached, 2).expect("the stick behind it attaches");
+    assert_eq!((below.port, below.route, below.speed), (3, 0x2, Speed::Super));
+    assert!(below.storage.is_some(), "configured, its bulk pipes ready");
+    assert_eq!(sim.0.borrow().devices[hub].hub[1].resets, 1, "the hub's port was reset");
+    assert!(sim.0.borrow().devices[stick].configured.is_some());
+}
+
+/// K2, USB 3: a hub behind a hub. The inner one is told depth 1, and the
+/// stick on its third port gets route string 0x31 - the outer hub's port
+/// in the low nibble.
+#[test]
+fn a_usb3_hub_behind_a_usb3_hub_is_one_tier_deeper() {
+    let sim = Sim::new(4, 2);
+    let outer = sim.plug(4, make::ss_hub(4));
+    let inner = sim.plug_below(outer, 1, make::ss_hub(4));
+    sim.plug_below(inner, 3, ss_stick());
+    let mut controller = start(&sim).unwrap();
+    events(&mut controller);
+    let top = device::attach(&mut controller, 4).expect("the outer hub");
+    let middle = device::attach_below(&mut controller, &top, 1).expect("the inner hub");
+    assert_eq!((middle.hub_ports, middle.route), (4, 0x1));
+    assert_eq!(sim.0.borrow().devices[inner].hub_depth, Some(1));
+    let below = device::attach_below(&mut controller, &middle, 3).expect("the stick two hubs down");
+    assert_eq!((below.port, below.route, below.speed), (4, 0x31, Speed::Super));
+    assert_eq!(controller.place(below.slot), Some((4, 0x31)));
+}
+
+#[test]
+fn hub_depth_is_the_route_strings_tiers() {
+    assert_eq!(descriptor::tiers(0), 0);
+    assert_eq!(descriptor::tiers(0x3), 1);
+    assert_eq!(descriptor::tiers(0x31), 2);
+    assert_eq!(descriptor::tiers(0x5_4321), 5);
+    assert_eq!(descriptor::set_hub_depth(2).to_u64(), 0x20 | 12 << 8 | 2 << 16);
+    assert_eq!(descriptor::hub(&[12, 0x2A, 7, 0, 0, 50, 0, 0, 0, 0, 0, 0]), Some((7, 50)));
 }

@@ -46,13 +46,14 @@ impl Bus for Registers {
         // SAFETY: inside the mapping (checked above), a 32-bit register
         // at a multiple of four (every offset in the crate is). Volatile:
         // each read is a question to the card - and reading ICR clears it.
-        unsafe { self.base.add(register).cast::<u32>().read_volatile() }
+        // Little-endian, as every 82540EM/82574L register is (TheTaaJ K163).
+        u32::from_le(unsafe { self.base.add(register).cast::<u32>().read_volatile() })
     }
 
     fn write(&mut self, register: usize, value: u32) {
         assert!(register + 4 <= self.size, "register {register:#x} is past the card's");
         // SAFETY: as for `read`.
-        unsafe { self.base.add(register).cast::<u32>().write_volatile(value) }
+        unsafe { self.base.add(register).cast::<u32>().write_volatile(value.to_le()) }
     }
 
     fn pause(&mut self) {
@@ -64,7 +65,9 @@ impl Bus for Registers {
     }
 }
 
-struct Intel(e1000::Card<Registers>);
+/// The card, and whether it cuts segments up (K58: every model here
+/// but the 82543GC, which is older than TSO).
+struct Intel(e1000::Card<Registers>, bool);
 
 impl nic_service::Card for Intel {
     fn address(&self) -> [u8; nic::ADDRESS] {
@@ -76,8 +79,18 @@ impl nic_service::Card for Intel {
         self.0.link_up()
     }
 
-    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>)) {
-        self.0.receive(pass);
+    fn receive(&mut self, pass: &mut dyn FnMut(Option<&[u8]>, bool)) {
+        self.0.receive(&mut |frame: Option<&[u8]>, checked: bool| pass(frame, checked));
+    }
+
+    /// Checksums both ways; segments too, on all but the oldest (K58).
+    fn offloads(&self) -> u8 {
+        nic::OFFLOAD_CHECKSUM | nic::OFFLOAD_CHECKED | if self.1 { nic::OFFLOAD_SEGMENT } else { 0 }
+    }
+
+    fn send_hinted(&mut self, frame: &[u8], hint: nic::Hint) -> bool {
+        let offload = e1000::Offload { checksum_start: usize::from(hint.checksum_start), checksum_offset: usize::from(hint.checksum_offset), segment: usize::from(hint.segment) };
+        self.0.send_offloaded(frame, offload)
     }
 
     fn send(&mut self, frame: &[u8]) -> bool {
@@ -86,6 +99,10 @@ impl nic_service::Card for Intel {
 
     fn take_sent(&mut self) {
         self.0.take_sent();
+    }
+
+    fn set_groups(&mut self, groups: &[[u8; nic::ADDRESS]]) {
+        self.0.set_groups(groups);
     }
 
     /// The card interrupts for every frame it sends (TXDW), so when it
@@ -112,7 +129,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     let model = e1000::model(info.vendor_id, info.device_id);
     // Where the registers begin in the mapping, and whether they all
     // fit in it: asked of the kernel, not taken from the description.
-    let offset = (info.registers % 4096) as usize;
+    let offset = (info.registers % taaj::page_size()) as usize;
     let size = info.registers_size as usize;
     let fits = taaj::memory_size(registers).is_ok_and(|mapped| (offset + size) as u64 <= mapped);
     if model.is_none() || !info.registers_in_memory() || !fits || size < REGISTERS_NEEDED || (info.dma_size as usize) < layout::NEEDED {
@@ -133,6 +150,10 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     if interrupt.is_some() {
         card.enable_interrupts();
     }
+    let segments = model.is_some_and(|name| name != "82543GC");
+    if segments {
+        card.allow_segments();
+    }
     println!(
         "[e1000] Intel {} at {:02x}:{:02x}.{}: address {}, link {}, rings of {} and {}, {}",
         model.unwrap_or("?"),
@@ -149,26 +170,38 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
             (true, true) => "MSI-X interrupts", // not given to this card (devices.rs), but said if it were
         }
     );
-    Ok(Intel(card))
+    Ok(Intel(card, segments))
 }
 
 fn main() -> i64 {
-    let (Some(registers), Some(dma), Some(device), Some(requests)) =
+    // The device's handle (K75: its registers and interrupt are asked
+    // of it), its DMA memory (init's), its description, and requests.
+    let (Some(handle), Some(dma), Some(device), Some(requests)) =
         (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2), taaj::startup_handle(3))
     else {
         println!("[e1000] started without its device");
         return 1;
     };
-    let interrupt = taaj::startup_handle(4);
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let described = match taaj::receive(device, &mut message, &mut []) {
         Ok((n, _)) => &message[..n],
         Err(_) => &[],
     };
-    let Some(info) = PciDeviceInfo::from_bytes(described) else {
+    let Some(mut info) = PciDeviceInfo::from_bytes(described) else {
         println!("[e1000] no usable device description");
         return 2;
+    };
+    // Its registers in BAR 0; MSI, or no interrupt. Not MSI-X, which an
+    // 82574L has: in MSI-X mode it routes each cause to a vector of its
+    // own (IVAR), which this driver does not set up; with MSI it
+    // behaves as the 82540EM does. (Until K75 the kernel knew this.)
+    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI], "e1000") {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            println!("[e1000] the card's registers or interrupt: {error:?}");
+            return 2;
+        }
     };
     let mut card = match start(&info, registers, dma, interrupt) {
         Ok(card) => card,

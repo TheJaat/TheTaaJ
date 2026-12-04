@@ -1,0 +1,259 @@
+# Lanes: Eras 12 to 29 worked on in parallel
+
+Fourteen **lanes**, each worked by one session on one machine, so that the eras of `docs/who-does-what.md` move forward at the same time. A lane is a set of items that change the same files; two lanes rarely change the same file, so their branches rarely conflict.
+
+A new session reads `docs/start-here.md` first; it says how to work. This file says **what** each lane does, in which order, which files are its own, and what it waits for from other lanes.
+
+**Status lives in the work list (`docs/items/*.md`, indexed in `docs/who-does-what.md`), not here.** An item's Notes there say when it is done ("**Done (entry 132)**"). This file holds each lane's order, and a lane's table is changed only by that lane's session (rule 6). `python3 tools/lanes-check.py` says which open items are in no lane, or in two.
+
+## The week (from 2026-11-27)
+
+There are about 270 open items, and many are L-sized (a week or more alone), so not all of them can be finished in a week. What a week can do:
+
+- every lane started, its benchmark (where it has one) merged first, so every speed item after it says what it moved;
+- each lane's **first wave** (the rows marked **1** below) merged: the ground the rest of its era builds on;
+- the items other lanes wait for done first (see "Across lanes").
+
+The second and later waves follow on the same lanes in the weeks after, in the same order.
+
+## The machines and their lanes
+
+| Machine | Lanes (one session each) | Why there |
+|---|---|---|
+| **TheJat-WSL** (KVM, 24 CPUs, 15 GiB; `make test64` 389 s, entry 109) | `ipc`, `memory`, `ci`, `network`, `services` | The kernel's hot paths and the network need fast, real-time boots; the most CPUs for five sessions; Era 25's CI suits it |
+| **MaK-WSL** (KVM, laptop, the real PC, owns TheBootloader) | `sched`, `boot`, `devices`, `desktop` | `sched` continues step A (K20); `boot` is TheBootloader's (rule 7); `devices` and `desktop` need the real PC now and then |
+| **TheJat-VM** (no KVM, 16 CPUs, 15 GB, the reference host versions) - **unavailable from 2026-11-28: its lanes are run from TheJat-WSL** (the user's choice), as `TheJat-WSL/files` and so on, until it is back | `files`, `taajfs`, `libc`, `crypto`, `arch` | Mostly user space and host-tested crates, where emulated boots cost least; `arch`'s new CPUs are emulated on every machine |
+
+**Starting a session.** Open a new session on the machine, in its first TheTaaJ checkout, and type one line:
+
+```
+You are TheJat-WSL/ipc. Read docs/start-here.md.
+```
+
+with the machine and lane changed. The session makes its own tree (`sh tools/new-session.sh ipc`), reads its lane below and starts on the lane's first open item. It asks the user only before merging.
+
+A machine may run fewer sessions than it has lanes: then it starts them in the order listed, and a session that finishes its lane's first wave may start the next lane of its machine (in its own worktree).
+
+**Not in a lane this week:**
+- Era 8 (the AI engine), waiting for U5;
+- Era 9 (rustc: J14-J16, J21, J22, J24, J25), paused at step E (`llvm-23`): to be finished when the user says;
+- Era 10 and 11 (sound and voice), apart from the two sound items in `devices`' last wave;
+- Era 30 (the assistant);
+- E6-E8, J50, J97, which come later or wait for the user.
+- J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
+- K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
+- K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
+
+## Across lanes
+
+What one lane waits for from another. When an item's dependency isn't merged yet, the session takes the next ready item of its own lane; it never does the other lane's item in its branch (rule 11 allows only small fixes).
+
+| Waiting | For | From lane |
+|---|---|---|
+| `sched` K98 | K97 scheduling contexts (K61 done, K65 entry 308) | `sched` |
+| `ipc` K73 services with several threads; `taajfs` J78's reads during a commit | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs`; J78's disk half done (`taajfs-10`) |
+| ~~`taajfs` J79 a shared page cache~~ | ~~K88 a generic pager~~, J58 sealed objects | done (`taajfs-10`) |
+| `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
+| `files` J63-J67, `services` ~~K105~~ (done in `services-3`), `crypto` J99 | J62 a namespace per process | `files` |
+| ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
+| `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
+| ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
+| ~~`arch` K161/K162 (page size, page-table shape)~~ | ~~`memory`'s K90/K91 merged (both change `paging.rs`)~~ | `memory` - done (`arch-2`) |
+| `crypto` K106 signed programs, `boot` K107 (~~`network` K37 TLS~~: done, `net-8`) | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
+| ~~`network` K156 NTP~~ | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`); K156 itself done (`net-4`) |
+| `crypto` J102 system updates | K132 kernels A and B | `boot` |
+| `files` K108 users | J62 (its own), ~~J76 owners~~ | `taajfs` - J76 done (`taajfs-8`) |
+| ~~`ci` K141 `top`~~ | ~~K21 CPU time per process~~ | `sched` - done (entry 114); K141 done (entry 167) |
+| `desktop` K45 job control, `libc` J84/J85 | ~~K?-line-discipline (K44's rest: entry 176 did the terminal's own channel)~~ | `desktop` - done (entry 203): abi::display::MODE and READ for J85's `tcsetattr` |
+| **Every lane that adds kernel tests** | ~~J51 test programs out of the kernel image, or K130 a kernel of any size~~ - K130 (entry 146) ended the 3 MiB wall: the BIOS loader takes a kernel up to 1 GiB | `boot` - done; J51 is `ci`'s to order |
+
+## Lanes
+
+Each lane's table is its order. **Wave 1** is this week's aim. An item marked "with" another goes in the same branch when that is smaller than two.
+
+### `ipc` - TheJat-WSL/ipc · Era 13's IPC, then Era 24 (the IDL)
+
+Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and handle parts of `kernel/abi`, `user/src/services.rs`, and a new `tools/idl` for Era 24. Repos: TheKernel, TheTaaJ.
+
+| Item | Wave | Note |
+|---|---|---|
+
+### `memory` - TheJat-WSL/memory · Era 16, and the memory parts of Eras 9 and 18
+
+Its files: `kernel/kernel64/src/memory/`, `mm.rs`, `memory_object.rs`, `paging.rs`, `protections.rs`, `regions.rs`, the memory part of `kernel/abi`. Repos: TheKernel, TheTaaJ (tests).
+
+| Item | Wave | Note |
+|---|---|---|
+| K208 | 3 | Every program's own memory swappable (after K89, E5) |
+
+### `ci` - TheJat-WSL/ci · Era 25, the test suite, then Era 22 (observability)
+
+Its files: the test rules of the `Makefile`, `kernel/kernel64/scripts/*-test.sh`, `tools/`, CI scripts; for Era 22 `logring.rs`, `lastwords.rs` and a new log service. Repos: TheTaaJ, TheKernel.
+
+| Item | Wave | Note |
+|---|---|---|
+| J95 | 2 | No flaky tests (every part 50 times) |
+| K50 | 2 | `bigmem64-test` once did not finish under KVM |
+| K52 | 2 | `aarch64-tcp-test`'s late segment |
+
+### `network` - TheJat-WSL/network · Era 12's network items
+
+Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, `nic_service.rs`, `e1000/`, `libc/src/sockets.rs`. Repos: TheTaaJ, TheKernel (tests). Taken over from MaK-WSL's step D, so that MaK-WSL's sessions are free for the real PC, the bootloader and the scheduler.
+
+| Item | Wave | Note |
+|---|---|---|
+| K203 | 3 | The network service with a pool of threads (K73's other half): the stack's connections served apart (the user, 2026-12-02); a branch of its own after `net-6b`, whose journal says what it needs |
+| K209 | 3 | Routes and interfaces from a program (after K57) |
+| K210 | 3 | A stream's bytes through shared rings, the service and a program (after K54) |
+
+### `services` - TheJat-WSL/services · Era 23, and the service parts of Era 18
+
+Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers/init`, `servers/regsrv`, service description files. `user/src/services.rs` is shared with `ipc`: keep changes there small. Repos: TheTaaJ.
+
+| Item | Wave | Note |
+|---|---|---|
+| E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147); left: a hung init, and the shell |
+| K204 | 3 | The display's windows survive its restart (K146's hold; the display is the desktop lane's) |
+
+### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
+
+Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `clock.rs`, the thread parts of `kernel/abi` and of `libc/src/threads.rs`. Repos: TheKernel, TheTaaJ.
+
+| Item | Wave | Note |
+|---|---|---|
+| K?-blk-stall | 2 | **Not seen since K91; watched** (entry 285): main at entry 282 - with K91's unmap_range, which no longer flushes pages never mapped - had 0 stalls in 7 runs of `aarch64-bigmem-test` (4 alone, 3 beside 12 busy loops), where main at entry 264 had 1 in 3. A further fix (one flush of everything past 32 pages) made no difference measured, and was left out. Closed if the night tests to 2026-12-09 see no `blk has not answered`. Likely the same cause as K?-watchdog-under-load's (entry 286): `bigobj`, in bigmem, zeroed 1.5 GiB with interrupts off **2026-12-03 (`sched-5`, entry 314):** the night tests' machine-wide stalls were MaK-WSL's host - memory, and QEMU's vCPUs compacting it for huge pages (eight machines silent in the same second); 280 boots of main to the SMP self-test without one. The host's setting changed (the user's choice). |
+| K?-cpu2-idle | 2 | AArch64's 4-CPU boot: CPU 2 ran none of the self-test's spinning threads in 2 s (`{0, 1, 3}`), twice (entry 283, entry 315); not reproduced in 60 boots. Look at an idle CPU claimed (`reschedule`) whose interrupt is lost: later offers pass it over, and its ticks are stopped |
+| K?-cat-stall | 2 | The PC's `boot64-test`: after `cat long`, the shell never came back and the serial line said nothing more - twice in about twenty boots (entry 317, `devices-irq-dma`), before and after its bug 3's fix. `qemu-boot.sh` now leaves every CPU's registers (`$LOG.cpus`) for the next one; whether it is older than COM1's transmit interrupt is not known |
+| K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
+| J59 | 2 | More on `sched-5` (entry 314): cancels inside waits, cleanup handlers, robust mutexes in a program; named semaphores wait for K211 |
+| K211 | 2 | Futexes in shared memory: named semaphores, robust mutexes between programs (J59's rest) |
+| K100 | 3 | **Done for processes (entry 315)**; groups of processes not yet |
+| K157 | 3 | CPU idle states and frequency (Era 27): after K13's AML (`_CST`) |
+
+### `boot` - MaK-WSL/boot · Era 21, the bootloader (MaK-WSL's alone, rule 7)
+
+Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, the linker scripts. Repos: TheBootloader, TheKernel, TheTaaJ.
+
+| Item | Wave | Note |
+|---|---|---|
+| K135 | 2 | A relocatable kernel: done for the UEFI loader on `boot-3` (entry 316) - 2 MiB steps, `place=random`; the BIOS loader still puts it at 1 MiB |
+| K25 | 2 | ASLR: stack and memory (entry 255); programs' code and data on `boot-3` (entry 316), Rust programs as static PIEs relocated by the kernel, `aslr=off`. Left: the C and C++ programs built position-independent |
+| K133 | 2 | A boot menu: UEFI part on branch `boot-menu`; editing and recovery on `boot-ab` |
+| K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it; by BIOS too on `boot-3` (entry 316) |
+| K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab`; read by the BIOS loader too, an installed disk bootable without UEFI, on `boot-3` (entry 316) |
+| K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
+| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half): on branch `boot-secure` |
+
+### `devices` - MaK-WSL/devices · Era 15, the real PC, ACPI, then sound
+
+Its files: `kernel/kernel64/src/pci.rs`, `devices.rs`, `interrupts.rs`, `mmio_devices.rs`, `acpi.rs`, `devicetree.rs`, `power.rs`, and the drivers: `ahci/`, `nvme/`, `virtio/`, `usb/`, `e1000/` (shared with `network`: the card's protocol is `network`'s, the hardware is `devices`'), `acpi/`. Repos: TheKernel, TheTaaJ.
+
+The real-PC items need the user at the PC (U4): done whenever the user is there, ahead of the rest.
+
+| Item | Wave | Note |
+|---|---|---|
+| K76 | 1 | The device manager: several cards and USB controllers, a manager program of its own (several disks done, entry 290) |
+| K1 | real PC | R7: boot from a USB stick |
+| K7 | real PC | x2APIC: branch `sched-cpus` (in QEMU) |
+| K3 | real PC | A day on the real PC |
+| K4 | real PC | What K1-K3 find |
+| K9 | 2 | AHCI: more than one disk, 4Kn disks (NCQ done, entry 288) |
+| K2 | 2 | USB hubs (with K78): branch `devices-manager`; plugging in later on `devices-usb-hub`; USB 3 hubs on `devices-usb-2` (entry 318, the simulator). Left: real hardware, a hub behind a hub in a boot test |
+| K78 | 2 | USB as a bus: `usb`, `usbhid`, `usbstorage` on `devices-usb-2` (entry 318). Left: a second stick served as a disk, more classes |
+| K5 | 2 | Intel I219 |
+| K6 | 2 | Realtek |
+| K79 | 2 | MSI-X queues (K68 done, entry 129): several vectors per device, each on a CPU of its own, and NVMe with four queues, on `devices-irq-dma` (entry 317). Left: the network cards' rings |
+| K22 | 2 | A transmit-interrupt serial writer: the tick's part on branch `devices-interrupts`; the PC's COM1 written by its own interrupt on `devices-irq-dma` (entry 317). Left: AArch64 (the line is the `serial` driver's) |
+| K13 | 2 | The AML interpreter |
+| K14 | 2 | `_PRT` |
+| K16 | 2 | A clean shutdown's driver half (`services`' K149, done in `services-1`, has the rest) |
+| K159 | 3 | Power button, lid and battery as events (is K15, K17) |
+| K17 | 3 | Battery and lid |
+| K12 | 3 | The installer: BIOS boot of the installed disk, a real PC (choosing among disks done, entry 290) |
+| K27 | 3 | An IOMMU: Intel VT-d, one unit, every device in a domain of its own, on `devices-irq-dma` (entry 317). Left: several units, AMD-Vi, the SMMU |
+| K80 | 3 | DMA into a program's memory (with K27): DMA_MAP on `devices-irq-dma` (entry 317). Left: the disk drivers using it |
+| K83 | 3 | Device power states |
+| K158 | 3 | Suspend and resume (is K18) |
+| K18 | 3 | Suspend to RAM |
+
+### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
+
+Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src/bin/display.rs`, `term.rs` (entry 175), `edit.rs`, `shell.rs`'s terminal side. Repos: TheTaaJ, TheKernel (tests).
+
+| Item | Wave | Note |
+|---|---|---|
+| K?-boot-console | 2 | The boot console as a program of its own: K?-window-manager's rest (entry 210 made the window manager one) - what it covers is to be agreed with the user first |
+| K45 | 2 | Job control (after K44; with `libc`'s J84) |
+| K125 | 3 | A trusted path: a window limit per program, after a channel per program (`services`), and the lock's passphrase the user's after K108 (its first part, entry 229) |
+| K127 | 3 | Accessibility: the screen reader (Era 11's voice) (its first part, entry 229; keys to move and resize, entry 239; programs' content in high contrast, entry 240) |
+
+### `files` - TheJat-VM/files · Era 14's VFS, then users
+
+Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crate, `user/src/bin/fs.rs`'s protocol side, the file-protocol part of `kernel/abi`, `servers/fat32`, new services for `/tmp`, `/dev`, `/proc`. Repos: TheTaaJ, TheKernel (`abi`, tests).
+
+| Item | Wave | Note |
+|---|---|---|
+| K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
+| K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
+
+### `taajfs` - TheJat-VM/taajfs · TaajFS version 7 (Era 14's other half)
+
+Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/bin/fs.rs`. The file protocol is `files`': a new operation (links, owners) is added there, or in this lane's branch after asking that session through who-does-what.md. Repos: TheTaaJ, TheKernel (tests).
+
+| Item | Wave | Note |
+|---|---|---|
+| K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
+
+Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9. J78's other half - reads served while a commit is written - needs a service with several threads (`ipc`'s K73): in the waiting table above.
+
+### `libc` - TheJat-VM/libc · Era 20, and the libc items of Era 9's list
+
+Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`network`'s), `libc/c`, `libc/include`, `libc/programs`, `servers/sh`, `libc/src/sh*.rs`, the C ports in `ports/` other than LLVM. Repos: TheTaaJ, TheKernel (tests).
+
+| Item | Wave | Note |
+|---|---|---|
+| J82 | 2 | One shell language (supersedes J43, J44) |
+| J43 | 2 | Done by J82 |
+| J44 | 2 | Done by J82 |
+| J83 | 2 | Line editing |
+| J85 | 2 | `termios` (after `desktop`'s K44) |
+| J84 | 2 | `&` and job control (with `desktop`'s K45) |
+| J91 | 3 | The everyday tools: J47 done (the tools entry), sed, awk, tar, xargs done (the text tools entry); J48 left |
+| J48 | 3 | The pager and help for each command: after J85 (the terminal's raw mode) and the desktop lane's shell work |
+| J57 | 3 | exec without the go-between |
+| J56 | 3 | zlib on TheTaaJ's disk |
+| J90 | 3 | A shared libc (after `memory`'s J29, K87) |
+
+### `crypto` - TheJat-VM/crypto · Era 29, then Era 26 (packages)
+
+Its files: new crates (`crypto/`, `pkg/`) and their tools (`tools/pkgtool`). J98 and J100 done (`crypto-1`). It is the lane least in anyone's way: start it on any machine with a free slot. Repos: TheTaaJ.
+
+| Item | Wave | Note |
+|---|---|---|
+| K106 | 2 | Signed programs (after `services`' K105, and MaK-WSL's `shell-1`: the shell is what grants a manifest - its files are MaK-WSL's until then; the signature format is written down, docs/signatures.md) |
+| J99 | 2 | The package service (after `files`' J62, and `shell-1`: the shell must take an installed package's manifest from var/packages, not only its built-in ones) |
+| J101 | 3 | A repository (after `network`'s K31, K37) |
+| J102 | 3 | System updates (after `boot`'s K132) |
+| K182 | 3 | The key service (after `files`' K108) |
+| K185 | 3 | SSH (after `network`'s K37 and K182) |
+| K181 | 3 | The CPU's crypto instructions (after Era 8's XSAVE) |
+| K180 | 3 | Ours takes over: last |
+
+### `arch` - TheJat-VM/arch · Era 28, every architecture
+
+Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scripts, the per-CPU files of libc, the Makefile's per-CPU rules, the toolchain scripts. `paging.rs` is `memory`'s until its K90 and K91 are merged. Repos: TheKernel, TheTaaJ.
+
+| Item | Wave | Note |
+|---|---|---|
+| K166 | 1 | The toolchain for every target |
+| K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
+| K168 | 2 | Every Tier 1 test on both Tier 1 CPUs |
+| K205 | 3 | Bigger pages and five levels, booted (after K161, K162) |
+| K206 | 2 | Non-coherent DMA in every driver (after K164) |
+| K207 | 2 | PCI on AArch64: bridges, the ITS, I/O BARs (after K167) |
+| K170 | 3 | LoongArch64 |
+| K171 | 3 | PowerPC64 |
+| K172 | 3 | s390x |
+| K173 | 3 | MIPS64 and SPARC64 |
+| K174 | 3 | Real boards: only if the user wants them (U6) |
+| K175 | 3 | A 32-bit build: decide with the user (E7) |

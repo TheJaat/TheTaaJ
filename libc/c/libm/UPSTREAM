@@ -21,6 +21,35 @@ call in turn, all from musl's src/math:
 and the four tables' headers (exp_data.h, log_data.h, log2_data.h,
 pow_data.h).
 
+And since J34 (journal entry 201), from the same release:
+
+  erf lgamma lgamma_r tgamma remquo sincos exp10 scalb j0 j1 jn signgam
+  nexttoward nexttowardf fmaf                              (both CPUs)
+
+  the long double functions and their helpers, for the x87's 80 bits:
+  __rem_pio2l __sinl __cosl __tanl __polevll __invtrigl(.h)
+  __math_invalidl sqrt_data(.h) sqrtl truncl tgammal tanl tanhl sinl
+  sinhl sincosl scalblnl roundl rintl remquol remainderl powl exp10l
+  nexttowardl nextafterl nearbyintl modfl lroundl lrintl logl logbl
+  log2l log1pl log10l llroundl llrintl lgammal ilogbl hypotl frexpl
+  fmodl fminl fmaxl fmal floorl fdiml expm1l expl exp2l erfl cosl coshl
+  ceill cbrtl atanl atanhl atan2l asinl asinhl acosl acoshl
+                                          (both CPUs, since J86)
+
+  On AArch64, for the 128-bit long double, musl computes 15 of them in
+  double ("TODO: broken implementation"): sinhl log2l acoshl coshl
+  lgammal tanhl asinhl expm1l expl powl erfl tgammal log10l log1pl logl.
+  Until J86 AArch64 had only seven, the Rust half's support library
+  thought to have the rest: it does not (LIBC_RUST_PRIVATE hides what
+  it has), and a C program calling logl there did not link.
+
+And since J86, complex.h: every file of musl's src/complex, and its
+complex_impl.h (68 files: cabs ... ctanl, __cexp, __cexpf). musl's long
+double complex functions mostly call the double ones (its FIXMEs).
+
+The float versions of the new double functions are floats.c's, as the
+others are.
+
 TheTaaJ's own, not musl's:
 
   libm.h    what musl's src/internal/libm.h gives these files (its
@@ -35,6 +64,9 @@ TheTaaJ's changes to musl's files:
                    for x below -2 (journal entry 074)
   *_data.h         include libm.h, for `hidden`, instead of <features.h>
   fma.c            includes libm.h, for a_clz_64, instead of atomic.h
+  exp10.c          includes libm.h, for weak_alias (musl: <features.h>)
+  __invtrigl.h,
+  sqrt_data.h      include libm.h, for hidden, instead of <features.h>
 
 Tested on the host against glibc's long double functions by
 libc/c/libm_test.c (`make libc-test`).

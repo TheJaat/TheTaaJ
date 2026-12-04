@@ -107,7 +107,10 @@ typedef struct {
 #define SS_ONSTACK 1
 #define SS_DISABLE 2
 #define MINSIGSTKSZ 4096
-#define SIGSTKSZ 16384
+/* Room for a handler that does I/O: one message is up to 16 KiB (K63),
+ * and a write or a printf in a handler keeps one on the stack, with the
+ * kernel's frame on top. */
+#define SIGSTKSZ 65536
 
 int sigaltstack(const stack_t *stack, stack_t *old);
 
@@ -147,6 +150,25 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old);
 int sigpending(sigset_t *set);
 int sigsuspend(const sigset_t *mask);
 int pthread_sigmask(int how, const sigset_t *set, sigset_t *old);
+int pthread_kill(unsigned long thread, int signal); /* J59: see pthread.h */
+
+/* What a timer does when it runs out (timer_create, time.h): signal
+ * the process, call a function, or nothing. Linux's layout. */
+#define SIGEV_SIGNAL 0
+#define SIGEV_NONE   1
+#define SIGEV_THREAD 2
+union sigval {
+    int sival_int;
+    void *sival_ptr;
+};
+struct sigevent {
+    union sigval sigev_value;
+    int sigev_signo;
+    int sigev_notify;
+    void (*sigev_notify_function)(union sigval);
+    void *sigev_notify_attributes;
+    char _rest[32];
+};
 
 #ifdef __cplusplus
 }

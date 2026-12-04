@@ -65,6 +65,23 @@ impl Counter {
         self.window.damage(button.rect);
     }
 
+    /// Everything, at the window's size now - then shown in one damage:
+    /// after a resize (K40) that damage hands the new pixels over, so
+    /// they go whole.
+    fn draw_all(&mut self) {
+        let (width, height) = (self.window.width(), self.window.height());
+        let theme = self.theme;
+        let mut text = Buffer::<32>::new();
+        let _ = write!(text, "clicks: {}", self.count);
+        self.label.rect = Rect::new(16, 14, width.saturating_sub(32).max(1), 24);
+        let mut surface = self.window.surface();
+        surface.fill(Rect::new(0, 0, width, height), theme.panel);
+        self.label.draw(&mut surface, text.as_bytes(), &theme);
+        self.add.draw(&mut surface, &theme);
+        self.quit.draw(&mut surface, &theme);
+        self.window.damage(Rect::new(0, 0, width, height));
+    }
+
     fn add_one(&mut self) {
         self.count += 1;
         log!("clicks: {}", self.count);
@@ -95,15 +112,25 @@ fn main() -> i64 {
         add: Button::new(Rect::new(16, 56, 96, 36), b"+1"),
         quit: Button::new(Rect::new(128, 56, 96, 36), b"quit"),
     };
-    counter.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), theme.panel);
-    counter.window.damage(Rect::new(0, 0, WIDTH, HEIGHT));
-    counter.draw_label();
-    counter.draw_button(Which::Add);
-    counter.draw_button(Which::Quit);
+    counter.draw_all();
     log!("window {} open, {}x{}", counter.window.id(), WIDTH, HEIGHT);
 
+    // `counter attention SECONDS` (K126): after that long, the window asks
+    // for the user's attention - without taking the focus.
+    let mut attention_at = match taaj::arguments().as_slice() {
+        [word, seconds] if word == "attention" => seconds.parse::<u64>().ok().map(|s| taaj::ticks() + s * 100),
+        _ => None,
+    };
     let mut buffer = [0u8; MESSAGE];
     loop {
+        if let Some(at) = attention_at {
+            if !counter.window.event_by(at) {
+                counter.window.attention();
+                log!("asked for attention");
+                attention_at = None;
+                continue;
+            }
+        }
         let event = match counter.window.event(&mut buffer) {
             Ok(event) => event,
             Err(_) => {
@@ -147,11 +174,47 @@ fn main() -> i64 {
                 }
             }
             Event::Focus(focused) => log!("{}", if focused { "has the focus" } else { "lost the focus" }),
+            Event::Wheel { x, y, clicks } => log!("wheel {clicks} at ({x}, {y})"),
+            Event::KeyCode { code, down, modifiers } => {
+                log!("key code {code} {} (modifiers {modifiers})", if down { "down" } else { "up" });
+            }
             Event::Close => {
                 log!("closed by its close box");
                 return 0;
             }
-            Event::Opened { .. } | Event::Refused(_) => {}
+            // Copy (K120): what it shows - the whole label is "selected".
+            // Cut (J49) copies too: a count is not taken out of a counter.
+            Event::Copy | Event::Cut => {
+                let mut text = Buffer::<32>::new();
+                let _ = write!(text, "clicks: {}", counter.count);
+                match counter.window.copy(text.as_bytes()) {
+                    Ok(()) => log!("copied \"{}\"", core::str::from_utf8(text.as_bytes()).unwrap_or("?")),
+                    Err(error) => log!("could not copy: {error:?}"),
+                }
+            }
+            // Paste: a counter takes no text; it says what it was given.
+            Event::Paste(length) => {
+                let mut text = [0u8; 64];
+                let text = counter.window.pasted(length, &mut text);
+                log!("pasted {} bytes: \"{}\"", length, core::str::from_utf8(text).unwrap_or("?"));
+            }
+            // Its corner dragged (K40): that size, drawn again.
+            Event::Resize { width, height } => match counter.window.resize(width, height) {
+                Ok(()) => {
+                    counter.draw_all();
+                    log!("resized to {width}x{height}");
+                }
+                Err(error) => log!("could not resize: {}", error.describe()),
+            },
+            // (Launch is for the terminal alone, K119.)
+            // High contrast (K127): its window drawn again in it.
+            Event::Contrast(on) => {
+                let format = counter.window.format();
+                counter.theme = if on { Theme::high_contrast(format) } else { Theme::new(format) };
+                counter.draw_all();
+                log!("high contrast {}", if on { "on" } else { "off" });
+            }
+            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) => {}
         }
     }
 }

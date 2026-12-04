@@ -1,0 +1,5 @@
+# The grid is about 220 KB since K117 (a table of marks beside its
+# cells), and the tests make several on the stack: a test thread's
+# 2 MiB default is not enough for them in a debug build.
+[env]
+RUST_MIN_STACK = "33554432"

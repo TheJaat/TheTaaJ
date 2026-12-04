@@ -1,0 +1,14 @@
+[package]
+name = "protocols"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's protocols, written by tools/idl from idl/ (K151)"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+# The hand-written layouts the written-out code is held to (K152).
+abi = { path = "../kernel/abi" }
+gfx = { path = "../gfx" }
+gui = { path = "../gui" }

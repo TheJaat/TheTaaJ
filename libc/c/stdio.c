@@ -56,6 +56,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,7 @@
 #define BY_LINE    0x040u /* send at the end of every line */
 #define ASK_SCREEN 0x080u /* not decided yet: BY_LINE if it is the screen */
 #define ALLOCATED  0x100u /* made by fopen: fclose gives the memory back */
+#define APPENDING  0x200u /* "a": every write goes to the end of the file */
 
 struct _FILE {
     int descriptor;
@@ -414,10 +416,12 @@ static int parse_mode(const char *mode, unsigned *flags)
         }
     }
     if (both) {
-        *flags = CAN_READ | CAN_WRITE;
+        *flags = CAN_READ | CAN_WRITE | (mode[0] == 'a' ? APPENDING : 0);
         return how | O_RDWR;
     }
     *flags = mode[0] == 'r' ? CAN_READ : CAN_WRITE;
+    if (mode[0] == 'a')
+        *flags |= APPENDING;
     return how | (mode[0] == 'r' ? O_RDONLY : O_WRONLY);
 }
 
@@ -469,6 +473,14 @@ FILE *fdopen(int descriptor, const char *mode)
     if (parse_mode(mode, &flags) < 0) {
         errno = EINVAL;
         return NULL;
+    }
+    /* "a" on a descriptor not opened to append: it is made to, so that
+     * every write goes to the end, as fopen's would (musl does the same;
+     * libc-test's regression/ftello-unflushed-append). */
+    if (flags & APPENDING) {
+        int now = fcntl(descriptor, F_GETFL);
+        if (now >= 0 && !(now & O_APPEND))
+            fcntl(descriptor, F_SETFL, now | O_APPEND);
     }
     FILE *stream = malloc(sizeof *stream + BUFSIZ);
     if (stream == NULL)
@@ -610,6 +622,56 @@ char *fgets_unlocked(char *to, int size, FILE *stream)
         return NULL;
     to[kept] = '\0';
     return to;
+}
+
+/* getdelim (POSIX 2008): a line of any length - up to and with `delim`,
+ * or to the end - into *line, which is made, or made bigger, with
+ * realloc; *size says how big it is. Returns the bytes read, the NUL
+ * after them not counted; -1 at the end with nothing read, or on an
+ * error (errno EINVAL with nowhere to put it, ENOMEM, EOVERFLOW past
+ * SSIZE_MAX). What fgets cannot do: a line longer than any buffer
+ * fixed before reading it (J47's tools read with it). */
+static ssize_t getdelim_unlocked(char **line, size_t *size, int delim, FILE *stream)
+{
+    if (!*line)
+        *size = 0;
+    size_t used = 0;
+    for (;;) {
+        int byte = fgetc_unlocked(stream);
+        if (byte == EOF) {
+            /* Half a line and then a failure is not a line. */
+            if (used == 0 || (stream->flags & FAILED))
+                return -1;
+            break;
+        }
+        /* Room for this byte and the NUL after the line. */
+        if (used + 2 > *size) {
+            if (*size > SIZE_MAX / 2) {
+                errno = EOVERFLOW;
+                stream->flags |= FAILED;
+                return -1;
+            }
+            size_t bigger = *size < 64 ? 64 : *size * 2;
+            char *grown = realloc(*line, bigger);
+            if (!grown) {
+                errno = ENOMEM;
+                stream->flags |= FAILED;
+                return -1;
+            }
+            *line = grown;
+            *size = bigger;
+        }
+        (*line)[used++] = (char)byte;
+        if (byte == delim)
+            break;
+        if (used >= SSIZE_MAX) {
+            errno = EOVERFLOW;
+            stream->flags |= FAILED;
+            return -1;
+        }
+    }
+    (*line)[used] = '\0';
+    return (ssize_t)used;
 }
 
 /* size times count into *total; false if it does not fit in a size_t
@@ -805,7 +867,9 @@ static int fseek_unlocked(FILE *stream, long offset, int whence)
 
 static long ftell_unlocked(FILE *stream)
 {
-    off_t place = lseek(stream->descriptor, 0, SEEK_CUR);
+    /* Appending, with bytes not yet written: they will go to the end,
+     * wherever the descriptor is now. */
+    off_t place = lseek(stream->descriptor, 0, (stream->flags & (APPENDING | WRITING)) == (APPENDING | WRITING) ? SEEK_END : SEEK_CUR);
     if (place < 0)
         return -1;
     if (stream->flags & WRITING)
@@ -886,6 +950,20 @@ char *fgets(char *to, int size, FILE *stream)
     LOCKED(stream, fgets_unlocked(to, size, stream));
 }
 
+ssize_t getdelim(char **line, size_t *size, int delim, FILE *stream)
+{
+    if (!line || !size || !stream) {
+        errno = EINVAL;
+        return -1;
+    }
+    LOCKED(stream, getdelim_unlocked(line, size, delim, stream));
+}
+
+ssize_t getline(char **line, size_t *size, FILE *stream)
+{
+    return getdelim(line, size, '\n', stream);
+}
+
 size_t fread(void *to, size_t size, size_t count, FILE *stream)
 {
     LOCKED(stream, fread_unlocked(to, size, count, stream));
@@ -931,6 +1009,18 @@ int fseek(FILE *stream, long offset, int whence)
 long ftell(FILE *stream)
 {
     LOCKED(stream, ftell_unlocked(stream));
+}
+
+/* fseek and ftell with an off_t (J40: libc++'s fstream uses them). An
+ * off_t is a long on TheTaaJ, so they are the same. */
+int fseeko(FILE *stream, long offset, int whence)
+{
+    return fseek(stream, offset, whence);
+}
+
+long ftello(FILE *stream)
+{
+    return ftell(stream);
 }
 
 int feof(FILE *stream)

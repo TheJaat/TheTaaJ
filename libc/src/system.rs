@@ -116,8 +116,8 @@ pub unsafe extern "C" fn __taaj_parse_float(text: *const c_char, end: *mut *mut 
 /// `struct timeval`, as sys/time.h declares it.
 #[repr(C)]
 pub struct Timeval {
-    tv_sec: c_long,
-    tv_usec: c_long,
+    pub(crate) tv_sec: c_long,
+    pub(crate) tv_usec: c_long,
 }
 
 /// Seconds and microseconds since 1 January 1970, UTC: the kernel's
@@ -162,24 +162,26 @@ pub unsafe extern "C" fn gettimeofday(tv: *mut Timeval, _tz: *mut u8) -> c_int {
 /// `struct timespec`, as time.h declares it.
 #[repr(C)]
 pub struct Timespec {
-    tv_sec: c_long,
-    tv_nsec: c_long,
+    pub(crate) tv_sec: c_long,
+    pub(crate) tv_nsec: c_long,
 }
 
 /// The two clocks time.h names: the time of day, and the time since
 /// boot.
 const CLOCK_REALTIME: c_int = 0;
 const CLOCK_MONOTONIC: c_int = 1;
+const CLOCK_PROCESS_CPUTIME_ID: c_int = 2;
 /// timespec_get's one time base.
 const TIME_UTC: c_int = 1;
 
 /// Nanoseconds as a timespec.
-fn timespec(nanoseconds: u64) -> Timespec {
+pub(crate) fn timespec(nanoseconds: u64) -> Timespec {
     Timespec { tv_sec: (nanoseconds / 1_000_000_000) as c_long, tv_nsec: (nanoseconds % 1_000_000_000) as c_long }
 }
 
-/// `clock_gettime(clock, t)`: the time on CLOCK_REALTIME (since 1970)
-/// or CLOCK_MONOTONIC (since boot), to the nanosecond. 0, or -1 with
+/// `clock_gettime(clock, t)`: the time on CLOCK_REALTIME (since 1970),
+/// CLOCK_MONOTONIC (since boot) or CLOCK_PROCESS_CPUTIME_ID (the CPU
+/// time this program has used), to the nanosecond. 0, or -1 with
 /// errno EINVAL for any other clock.
 ///
 /// # Safety
@@ -189,6 +191,7 @@ pub unsafe extern "C" fn clock_gettime(clock: c_int, t: *mut Timespec) -> c_int 
     let nanoseconds = match clock {
         CLOCK_REALTIME => taaj::realtime_ns(),
         CLOCK_MONOTONIC => taaj::monotonic_ns(),
+        CLOCK_PROCESS_CPUTIME_ID => taaj::process_cpu_ns(),
         _ => {
             crate::errno::errno.store(crate::errno::EINVAL, core::sync::atomic::Ordering::Relaxed);
             return -1;
@@ -214,13 +217,13 @@ pub unsafe extern "C" fn timespec_get(t: *mut Timespec, base: c_int) -> c_int {
     base
 }
 
-/// `clock()`: the processor time used, in microseconds
-/// (CLOCKS_PER_SEC). TheTaaJ does not tell a program its own share of
-/// the CPU yet, so this is the time since boot - which, measured twice
-/// and subtracted, is at least an upper bound on the time used between.
+/// `clock()`: the processor time this program has used, all its
+/// threads together, in microseconds (CLOCKS_PER_SEC): the kernel's
+/// CPU-time clock (journal entry 114). Until then it was the time since
+/// boot, which counted every other program's time too.
 #[no_mangle]
 pub extern "C" fn clock() -> c_long {
-    (taaj::monotonic_ns() / 1000) as c_long
+    (taaj::process_cpu_ns() / 1000) as c_long
 }
 
 /// `nanosleep(wanted, left)`: sleeps for at least `*wanted` - unless a
@@ -228,13 +231,9 @@ pub extern "C" fn clock() -> c_long {
 /// slept in `*left`. 0, or -1 with EINVAL if the time is negative or its
 /// nanoseconds are not below a second.
 ///
-/// The kernel sleeps in ticks, and "n ticks" means until its tick count
-/// is n more than it is now - which, called a moment before a tick, is
-/// barely n - 1 ticks of time. So the sleep is worked out from the
-/// counter instead: the end is now plus `wanted`; the tick to wake at
-/// is the first one at or after it (tick k is when k ticks' time has
-/// passed since boot, clock.rs); and if the program wakes before the
-/// end all the same, it sleeps again.
+/// The end is now plus `wanted`, on the monotonic clock, and the kernel
+/// sleeps until then (SLEEP_UNTIL): to the nanosecond its one-shot timer
+/// gives, not to the next 10 ms tick, as before journal entry 128.
 ///
 /// # Safety
 /// `wanted` must be valid for reading, `left` null or valid for writing.
@@ -259,17 +258,10 @@ pub unsafe extern "C" fn nanosleep(wanted: *const Timespec, left: *mut Timespec)
 
 /// Sleeps until the time since boot is at least `end` nanoseconds.
 /// False if a signal's handler ran first, and the sleep was cut short.
+/// The kernel sleeps to that nanosecond (SLEEP_UNTIL, journal entry
+/// 128), as far as its timer can; it used to be to the tick after.
 pub(crate) fn sleep_until(end: u64) -> bool {
-    let tick = 1_000_000_000 / abi::TICKS_PER_SECOND;
-    // The kernel's longest sleep, ten minutes; a longer one is a few.
-    let longest = 10 * 60 * abi::TICKS_PER_SECOND;
-    while taaj::monotonic_ns() < end {
-        let wake_at = end.div_ceil(tick);
-        if !taaj::sleep_unless_signalled(wake_at.saturating_sub(taaj::ticks()).clamp(1, longest)) {
-            return false;
-        }
-    }
-    true
+    taaj::sleep_until_ns(end)
 }
 
 /// `sched_yield()`: lets the kernel run something else now.
@@ -294,14 +286,14 @@ const SC_NPROCESSORS_CONF: c_int = 83;
 const SC_NPROCESSORS_ONLN: c_int = 84;
 const SC_GETPW_R_SIZE_MAX: c_int = 70;
 
-/// `sysconf(name)`: a few facts about the system. The page is 4096
-/// bytes on both CPUs TheTaaJ runs on. A program has one thread, so as
+/// `sysconf(name)`: a few facts about the system. The page size is the
+/// kernel's (K161). A program has one thread, so as
 /// far as it can use them there is one processor. -1 with EINVAL for a
 /// question not answered here.
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
     match name {
-        SC_PAGESIZE => 4096,
+        SC_PAGESIZE => page_size() as c_long,
         // POSIX's least: a C program cannot start another yet anyway.
         SC_ARG_MAX => 4096,
         SC_CLK_TCK => abi::TICKS_PER_SECOND as c_long,
@@ -314,10 +306,60 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
     }
 }
 
+// pathconf's questions, with Linux's numbers (unistd.h says the same).
+const PC_LINK_MAX: c_int = 0;
+const PC_MAX_CANON: c_int = 1;
+const PC_MAX_INPUT: c_int = 2;
+const PC_NAME_MAX: c_int = 3;
+const PC_PATH_MAX: c_int = 4;
+const PC_PIPE_BUF: c_int = 5;
+const PC_CHOWN_RESTRICTED: c_int = 6;
+const PC_NO_TRUNC: c_int = 7;
+const PC_VDISABLE: c_int = 8;
+
+/// What every file system TheTaaJ has allows (J40: libc++'s filesystem
+/// asks PATH_MAX). The same for any path: limits.h's. No links, so a
+/// file has one name. A name too long is refused, not cut (NO_TRUNC). A
+/// pipe's writes are whole up to a message's data.
+fn path_limit(name: c_int) -> c_long {
+    match name {
+        PC_LINK_MAX => 1,
+        PC_MAX_CANON | PC_MAX_INPUT => 255,
+        PC_NAME_MAX => 64,
+        PC_PATH_MAX => 4096,
+        // A write of up to one stream message's data is one message,
+        // so it is never split (POSIX's least is 512).
+        PC_PIPE_BUF => abi::stream::DATA_MAX as c_long,
+        PC_CHOWN_RESTRICTED | PC_NO_TRUNC => 1,
+        PC_VDISABLE => 0,
+        _ => crate::descriptors::fail(crate::errno::EINVAL),
+    }
+}
+
+/// `pathconf(path, name)`: a limit of the file system `path` is on.
+/// Every one TheTaaJ has gives the same answers (`path_limit`); the path
+/// itself is not looked at.
+#[no_mangle]
+pub extern "C" fn pathconf(_path: *const c_char, name: c_int) -> c_long {
+    path_limit(name)
+}
+
+/// `fpathconf(fd, name)`: the same, for an open file.
+#[no_mangle]
+pub extern "C" fn fpathconf(_fd: c_int, name: c_int) -> c_long {
+    path_limit(name)
+}
+
 /// `getpagesize()`: sysconf(_SC_PAGESIZE), the old way of asking.
 #[no_mangle]
 pub extern "C" fn getpagesize() -> c_int {
-    4096
+    page_size() as c_int
+}
+
+/// The page size, asked of the kernel (K161): 4096 on both CPUs today,
+/// more on an AArch64 kernel with bigger pages.
+pub fn page_size() -> usize {
+    taaj::page_size() as usize
 }
 
 /// `fork()`: copying a running program is not how TheTaaJ starts

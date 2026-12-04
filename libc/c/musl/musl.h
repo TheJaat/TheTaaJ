@@ -1,0 +1,25 @@
+/* musl.h - what musl's own internal headers give the files in this
+ * directory (UPSTREAM lists them), and nothing else: `hidden`,
+ * `weak_alias`, and the lock random.c takes (LOCK, UNLOCK). */
+#ifndef _TAAJ_MUSL_H
+#define _TAAJ_MUSL_H
+
+#define hidden __attribute__((__visibility__("hidden")))
+#define weak_alias(old, new) extern __typeof(old) new __attribute__((__weak__, __alias__(#old)))
+
+/* A lock of one int, spun on: random() holds it for a few instructions.
+ * musl's is the same word with a futex behind it; nothing here holds
+ * one long enough for a sleep to pay. */
+#define LOCK(x)                                                        \
+    do {                                                               \
+        while (__atomic_exchange_n((x), 1, __ATOMIC_ACQUIRE))          \
+            _taaj_spin_hint();                         \
+    } while (0)
+#define UNLOCK(x) __atomic_store_n((x), 0, __ATOMIC_RELEASE)
+#if defined(__x86_64__)
+#define _taaj_spin_hint() __builtin_ia32_pause()
+#else
+#define _taaj_spin_hint() __asm__ volatile("yield")
+#endif
+
+#endif

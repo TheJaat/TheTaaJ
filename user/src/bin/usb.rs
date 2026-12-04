@@ -1,56 +1,50 @@
-//! usb - the USB driver: an xHCI host controller, and the keyboards and
-//! mice plugged into it.
+//! usb - the USB bus driver: an xHCI host controller, its hubs, and
+//! what is plugged into them, handed to their class drivers (K78).
 //!
 //! What the driver does with the controller is in the `usb` crate,
 //! tested there against a simulated controller and devices; this program
 //! gives it the controller's real registers, its real DMA memory and a
-//! way to wait, and passes on what the devices say:
+//! way to wait. It enumerates every device - behind hubs too (K2) - and
+//! keeps none of their classes' work: each is handed over (`usb::class`)
+//! on a channel to the program for its class,
 //!
-//!   - a keyboard's reports become key presses and releases
-//!     (`input::usb::BootKeyboard`), then the same set-1 scancodes the
-//!     PS/2 keyboard sends, through the same decoder - so the layout,
-//!     Shift and Ctrl are the PS/2 keyboard's - and the terminal bytes go
-//!     to the keys' channel, as kbd's and hid's do. A held key repeats
-//!     here (a USB keyboard does not repeat by itself);
-//!   - a mouse's reports go to the display as pointer reports;
-//!   - a USB stick (the first one) is a disk: the disk protocol's
-//!     requests (`taaj::block_service`, as blk, ahci and nvme serve
-//!     them) become SCSI READs and WRITEs (`usb::storage`). When init
-//!     has no other disk, it gives this program the disk's channels, and
-//!     fs reads TaajFS from the stick. With no stick in, every request
-//!     is answered "nothing in the drive".
+//!   - keyboards and mice (boot protocol) to `usbhid`, with every report
+//!     their interrupt endpoints send - asked for again here;
+//!   - sticks (SCSI over the Bulk-Only Transport) to `usbstorage`,
+//!     configured, with a buffer of DMA memory of their own: the bulk
+//!     transfers and the two control requests the class needs are asked
+//!     of this program, checked against what was handed out, and done.
+//!
+//! So a bug in a class driver costs it a restart, not the bus and every
+//! other device on it: when `usbstorage` stopped answering (`disk
+//! stall`), before K78 init restarted this whole program and the
+//! keyboard went with the stick.
 //!
 //! Devices may come and go: a port change is an event, and a device
-//! plugged in later is enumerated then; one pulled out loses its slot.
+//! plugged in later is enumerated then; one pulled out loses its slot,
+//! and its class driver hears so.
 //!
 //! Startup handles, from init:
 //!   0  the controller's registers: the memory of its BAR 0, uncached
 //!   1  its DMA memory: physically contiguous, its address known
-//!   2  the device channel: the PciDeviceInfo comes first
-//!   3  the keys' channel (send only)
-//!   4  the display's channel: pointer reports (send only)
+//!   2  the device channel: the PciDeviceInfo comes first, then the
+//!      sticks' buffer's physical address, with the buffer
+//!   3  the channel to usbhid (send and receive)
+//!   4  the channel to usbstorage (send and receive)
 //!   5  pings from init (abi::PING)
 //!   6  the controller's interrupt (MSI or MSI-X), if it has one - else
 //!      polled
-//!
-//! The description on 2 comes with two handles when the stick is the
-//! system's disk: the disk's request channels, the one that may write
-//! and the read-only one (receive only).
 
 #![no_std]
 #![no_main]
 
-use abi::display::Pointer;
 use abi::PciDeviceInfo;
-use input::pointer::Report;
-use input::usb::{boot_mouse, BootKeyboard, Repeat};
-use input::{evdev, terminal_bytes, Decoder};
-use taaj::block_service::{self, Served};
 use taaj::{println, Error, Handle};
+use usb::class::{self, Message, Place, What, MESSAGE_MAX};
 use usb::descriptor;
 use usb::device::{self, Attached, Kind};
-use usb::storage::Storage;
-use usb::xhci::{self, layout, Bus, Controller, Dma, Event};
+use usb::storage::{self, Pipes};
+use usb::xhci::{self, layout, Bus, Controller, Dma, Event, Failure};
 
 taaj::program!(main);
 
@@ -67,13 +61,14 @@ impl Bus for Registers {
         // SAFETY: inside the mapping (checked above), a 32-bit register
         // at a multiple of four (every offset in the crate is).
         // Volatile: each read is a question to the controller.
-        unsafe { self.base.add(register).cast::<u32>().read_volatile() }
+        // Little-endian, as every xHCI register is (TheTaaJ K163).
+        u32::from_le(unsafe { self.base.add(register).cast::<u32>().read_volatile() })
     }
 
     fn write(&mut self, register: usize, value: u32) {
         assert!(register + 4 <= self.size, "register {register:#x} is past the controller's");
         // SAFETY: as for `read`.
-        unsafe { self.base.add(register).cast::<u32>().write_volatile(value) }
+        unsafe { self.base.add(register).cast::<u32>().write_volatile(value.to_le()) }
     }
 
     /// With an interrupt: until it fires, or the next tick. The kernel
@@ -99,23 +94,34 @@ impl Bus for Registers {
     }
 }
 
-/// A device in use, and what its keyboard (if it has one) is doing.
+/// A device in use.
 struct InUse {
     attached: Attached,
-    keyboard: BootKeyboard,
-    decoder: Decoder,
-    repeat: Repeat,
     /// Failed transfers in a row: a device that only fails is let go.
     errors: u32,
+}
+
+/// A class driver's channel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassOf {
+    Hid,
+    Storage,
+}
+
+/// The buffer handed to usbstorage for its sticks' commands: DMA memory
+/// of the controller's (the IOMMU lets the controller reach it, K27), of
+/// `storage::BUFFER` bytes at least - init's, given with the controller.
+struct Buffer {
+    memory: Handle,
+    physical: u64,
 }
 
 struct Driver {
     controller: Controller<Registers>,
     devices: [Option<InUse>; xhci::SLOTS as usize],
-    keys_out: Handle,
-    pointer_out: Handle,
-    /// The slot of the stick that is the disk.
-    disk: Option<u8>,
+    hid: Handle,
+    storage: Handle,
+    buffer: Option<Buffer>,
     /// Ports whose device was looked at and is not driven (a hub, a
     /// pointer without the boot protocol, ...), one bit each: left
     /// alone until it is unplugged. Enumerating a device resets its
@@ -138,12 +144,120 @@ impl Driver {
             self.not_driven[word] &= !bit;
         }
     }
+
+    fn channel(&self, class: ClassOf) -> Handle {
+        match class {
+            ClassOf::Hid => self.hid,
+            ClassOf::Storage => self.storage,
+        }
+    }
+
+    /// Tells a class driver; one that is not running (yet, or any more)
+    /// hears it all again when it says Hello.
+    fn tell(&self, class: ClassOf, message: Message, handles: &[Handle]) {
+        let mut out = [0u8; MESSAGE_MAX];
+        let n = message.encode(&mut out);
+        if taaj::send(self.channel(class), &out[..n], handles).is_err() {
+            for &handle in handles {
+                let _ = taaj::close(handle);
+            }
+        }
+    }
+
+    /// What a class driver is handed of a device: one message per
+    /// keyboard or mouse in it, or its stick.
+    fn hand_over(&self, attached: &Attached, class: ClassOf) {
+        let device = |what| class::Device {
+            slot: attached.slot,
+            port: attached.port,
+            route: attached.route,
+            speed: attached.speed.id(),
+            vendor: attached.vendor,
+            product: attached.product,
+            what,
+        };
+        match class {
+            ClassOf::Hid => {
+                for function in attached.functions.iter().flatten() {
+                    let what = match function.kind {
+                        Kind::Keyboard => What::Keyboard { dci: function.dci, packet: function.packet },
+                        Kind::Mouse => What::Mouse { dci: function.dci, packet: function.packet },
+                    };
+                    self.tell(ClassOf::Hid, Message::Attached(device(what)), &[]);
+                }
+            }
+            ClassOf::Storage => {
+                if let Some(pipes) = attached.storage {
+                    self.tell(ClassOf::Storage, Message::Attached(device(What::Stick(pipes))), &[]);
+                }
+            }
+        }
+    }
+
+    /// A class driver says it has (re)started: Welcome - with its
+    /// buffer, to usbstorage - and every device of its class.
+    fn welcome(&self, class: ClassOf, nonce: u32) {
+        let mut given = [0u64; 1];
+        let count = match (class, &self.buffer) {
+            (ClassOf::Storage, Some(buffer)) => match taaj::duplicate(buffer.memory, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) {
+                Ok(copy) => {
+                    given[0] = copy;
+                    1
+                }
+                Err(_) => 0,
+            },
+            _ => 0,
+        };
+        self.tell(class, Message::Welcome { nonce }, &given[..count]);
+        for in_use in self.devices.iter().flatten() {
+            self.hand_over(&in_use.attached, class);
+        }
+    }
+
+    /// The stick in `slot`, if usbstorage was handed one there.
+    fn stick(&self, slot: u8) -> Option<Pipes> {
+        self.devices.get(usize::from(slot).wrapping_sub(1))?.as_ref()?.attached.storage
+    }
+
+    /// A message from a class driver: Hello, or a stick's request -
+    /// checked against what was handed out, then done and answered.
+    fn from_class(&mut self, class: ClassOf, message: Message) {
+        let (seq, result) = match (class, message) {
+            (_, Message::Hello { nonce }) => return self.welcome(class, nonce),
+            (ClassOf::Storage, Message::Bulk { seq, slot, dci, at, length }) => {
+                let result = match (self.stick(slot), &self.buffer) {
+                    (Some(pipes), Some(buffer)) if class::bulk_allowed(&pipes, dci, at, length) => {
+                        self.controller.bulk_at(slot, dci, buffer.physical + u64::from(at), length as usize).map(|n| n as u32)
+                    }
+                    _ => Err(refused(slot, "a transfer that is not its own")),
+                };
+                (seq, result)
+            }
+            (ClassOf::Storage, Message::ClearStall { seq, slot, dci }) => {
+                let result = match self.stick(slot) {
+                    Some(pipes) if pipes.has(dci) => storage::clear_stall_on(&mut self.controller, &pipes, dci).map(|()| 0),
+                    _ => Err(refused(slot, "an endpoint that is not its own")),
+                };
+                (seq, result)
+            }
+            (ClassOf::Storage, Message::Reset { seq, slot }) => {
+                let result = match self.stick(slot) {
+                    Some(pipes) => storage::reset_on(&mut self.controller, &pipes).map(|()| 0),
+                    None => Err(refused(slot, "a device that is not its own")),
+                };
+                (seq, result)
+            }
+            _ => return,
+        };
+        self.tell(class, Message::Done { seq, result }, &[]);
+    }
 }
 
-/// A name as INQUIRY gives it: ASCII, padded with spaces.
-fn trimmed(name: &[u8]) -> &str {
-    let name = core::str::from_utf8(name).unwrap_or("?");
-    name.trim_end_matches([' ', '\0'])
+/// A request a class driver had no business asking: said, and answered
+/// as a transfer that failed.
+fn refused(slot: u8, what: &str) -> Failure {
+    println!("[usb] usbstorage asked for {what} (slot {slot}) - refused");
+    Failure::Code(0)
 }
 
 /// Classes worth a word in the log, for devices not driven.
@@ -166,25 +280,43 @@ impl Driver {
         if self.is_not_driven(port) || self.devices.iter().flatten().any(|d| d.attached.port == port) {
             return;
         }
-        let attached = match device::attach(&mut self.controller, port, self.disk.is_none()) {
+        let attached = match device::attach(&mut self.controller, port) {
             Ok(attached) => attached,
             Err(why) => {
                 println!("[usb] port {port}: {why}");
                 return;
             }
         };
+        self.adopt(attached);
+    }
+
+    /// Says what an enumerated device is, keeps it if it is driven, and
+    /// hands it to its class driver. A hub is kept here, and each device
+    /// on its ports enumerated and adopted in turn (K2, journal entry
+    /// 260).
+    fn adopt(&mut self, attached: Attached) {
+        let port = Place(attached.port, attached.route);
         let (vendor, product, speed) = (attached.vendor, attached.product, attached.speed.name());
-        if let Some(storage) = attached.storage {
-            println!(
-                "[usb] port {port}: disk \"{} {}\" ({vendor:04x}:{product:04x}, {speed}), {} sectors ({} MiB){} ready",
-                trimmed(&storage.vendor),
-                trimmed(&storage.product),
-                storage.sectors,
-                storage.sectors / 2048,
-                if storage.read_only { ", read-only" } else { "" }
-            );
-            self.disk = Some(attached.slot);
-        } else if attached.functions.iter().all(Option::is_none) {
+        let slot = usize::from(attached.slot) - 1;
+        if attached.hub_ports > 0 {
+            println!("[usb] port {port}: a hub ({vendor:04x}:{product:04x}, {speed}), {} ports", attached.hub_ports);
+            self.devices[slot] = Some(InUse { attached, errors: 0 });
+            for below in 1..=attached.hub_ports {
+                match device::attach_below(&mut self.controller, &attached, below) {
+                    Ok(child) => self.adopt(child),
+                    Err("nothing on the port") => {}
+                    Err(why) => println!("[usb] port {}: {why}", Place(attached.port, descriptor::route_below(attached.route, below).unwrap_or(0))),
+                }
+            }
+            return;
+        }
+        if attached.storage.is_some() {
+            println!("[usb] port {port}: a stick ({vendor:04x}:{product:04x}, {speed}) - to usbstorage");
+            self.devices[slot] = Some(InUse { attached, errors: 0 });
+            self.hand_over(&attached, ClassOf::Storage);
+            return;
+        }
+        if attached.functions.iter().all(Option::is_none) {
             match attached.storage_problem {
                 Some(why) => println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, mass storage - not driven: {why}"),
                 None => println!(
@@ -194,7 +326,9 @@ impl Driver {
                 ),
             }
             self.controller.disable_slot(attached.slot);
-            self.set_not_driven(port, true);
+            if attached.route == 0 {
+                self.set_not_driven(attached.port, true);
+            }
             return;
         }
         for function in attached.functions.iter().flatten() {
@@ -204,23 +338,38 @@ impl Driver {
             };
             println!("[usb] port {port}: {what} ({vendor:04x}:{product:04x}, {speed}) ready");
         }
-        let slot = usize::from(attached.slot) - 1;
-        self.devices[slot] =
-            Some(InUse { attached, keyboard: BootKeyboard::new(), decoder: Decoder::new(), repeat: Repeat::new(), errors: 0 });
+        self.devices[slot] = Some(InUse { attached, errors: 0 });
+        self.hand_over(&attached, ClassOf::Hid);
     }
 
-    /// The device on `port` is gone.
+    /// The device on root port `port` is gone - and, if it was a hub,
+    /// every device behind it (K2).
     fn detach(&mut self, port: u8) {
-        let Some(slot) = self.devices.iter().flatten().find(|d| d.attached.port == port).map(|d| d.attached.slot) else {
-            return;
-        };
+        self.detach_below(port, 0);
+    }
+
+    /// The device at `route` below root port `port` is gone, and every
+    /// device behind it if it was a hub: those whose route starts with
+    /// `route`'s tiers (route 0: everything on the root port).
+    fn detach_below(&mut self, port: u8, route: u32) {
+        let tiers = (0..5).take_while(|n| route >> (4 * n) & 0xF != 0).count();
+        let mask = (1u32 << (4 * tiers)) - 1;
+        let within = |d: &&InUse| d.attached.port == port && d.attached.route & mask == route;
+        while let Some(attached) = self.devices.iter().flatten().find(within).map(|d| d.attached) {
+            self.let_go(&attached);
+            println!("[usb] port {}: unplugged", Place(port, attached.route));
+        }
+    }
+
+    /// A device's slot given back, and its class driver told.
+    fn let_go(&mut self, attached: &Attached) {
+        let slot = attached.slot;
         self.devices[usize::from(slot) - 1] = None;
         self.controller.disable_slot(slot);
-        if self.disk == Some(slot) {
-            self.disk = None;
-            println!("[usb] port {port}: unplugged - the disk is gone");
-        } else {
-            println!("[usb] port {port}: unplugged");
+        if attached.storage.is_some() {
+            self.tell(ClassOf::Storage, Message::Detached { slot }, &[]);
+        } else if attached.functions.iter().any(Option::is_some) {
+            self.tell(ClassOf::Hid, Message::Detached { slot }, &[]);
         }
     }
 
@@ -243,39 +392,31 @@ impl Driver {
         }
     }
 
-    /// A report from a device's interrupt endpoint: passed on, and the
-    /// next one asked for.
+    /// A report from a device's interrupt endpoint: passed on to usbhid,
+    /// and the next one asked for.
     fn report(&mut self, slot: u8, dci: u8, code: u8, remaining: u32) {
         let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else { return };
+        if in_use.attached.hub_ports > 0 && dci == in_use.attached.hub_status {
+            let hub = in_use.attached;
+            self.hub_report(hub, code, remaining);
+            return;
+        }
         let Some(function) = in_use.attached.function(dci) else { return };
         let asked = usize::from(function.packet).min(device::REPORT_MAX);
         if code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET {
             in_use.errors = 0;
             let length = asked.saturating_sub(remaining as usize);
-            let data = self.controller.endpoint_data(slot, dci, length);
-            match function.kind {
-                Kind::Keyboard => {
-                    let mut report = [0u8; 8];
-                    let n = data.len().min(8);
-                    report[..n].copy_from_slice(&data[..n]);
-                    let (decoder, keys_out) = (&mut in_use.decoder, self.keys_out);
-                    in_use.keyboard.feed(&report[..n], |code, pressed| press(decoder, keys_out, code, pressed));
-                    in_use.repeat.held(in_use.keyboard.held(), taaj::ticks());
-                }
-                Kind::Mouse => {
-                    if let Some(Report::Relative { dx, dy, buttons }) = boot_mouse(data) {
-                        let message = Pointer { absolute: false, x: dx, y: dy, buttons };
-                        let _ = taaj::send(self.pointer_out, &message.to_message(), &[]);
-                    }
-                }
-            }
+            let got = self.controller.endpoint_data(slot, dci, length);
+            let mut data = [0u8; class::REPORT_MAX];
+            let n = got.len().min(class::REPORT_MAX);
+            data[..n].copy_from_slice(&got[..n]);
+            self.tell(ClassOf::Hid, Message::Report { slot, dci, length: n as u8, data }, &[]);
         } else {
             in_use.errors += 1;
             if in_use.errors > 10 {
-                let port = in_use.attached.port;
-                println!("[usb] port {port}: endpoint {dci} fails every time (code {code}) - let go");
-                self.devices[usize::from(slot) - 1] = None;
-                self.controller.disable_slot(slot);
+                let attached = in_use.attached;
+                println!("[usb] port {}: endpoint {dci} fails every time (code {code}) - let go", attached.port);
+                self.let_go(&attached);
                 return;
             }
             self.controller.recover_endpoint(slot, dci);
@@ -285,88 +426,45 @@ impl Driver {
         }
     }
 
-    /// Held keys whose time to repeat has come; and when to look next.
-    fn repeat(&mut self) -> Option<u64> {
-        let now = taaj::ticks();
-        let mut next: Option<u64> = None;
-        for in_use in self.devices.iter_mut().flatten() {
-            if let Some(code) = in_use.repeat.due(now) {
-                press(&mut in_use.decoder, self.keys_out, code, true);
-            }
-            if let Some(at) = in_use.repeat.next() {
-                next = Some(next.map_or(at, |n| n.min(at)));
-            }
-        }
-        next
-    }
-}
-
-/// The stick, as the block service sees a disk.
-impl block_service::Device for Driver {
-    fn sectors(&self) -> u64 {
-        self.storage().map_or(0, |s| s.sectors)
-    }
-
-    fn read_only(&self) -> bool {
-        self.storage().is_none_or(|s| s.read_only)
-    }
-
-    fn present(&self) -> bool {
-        self.storage().is_some()
-    }
-
-    fn transfer(&mut self, write: bool, sector: u64, count: u32) -> u8 {
-        let Some(slot) = self.disk else { return abi::block::NO_MEDIUM };
-        let Some(storage) = self.devices[usize::from(slot) - 1].as_mut().and_then(|d| d.attached.storage.as_mut()) else {
-            return abi::block::NO_MEDIUM;
-        };
-        match storage.transfer(&mut self.controller, write, sector, count) {
-            Ok(()) => abi::block::OK,
-            Err(error) => {
-                println!("[usb] the disk: {} sectors at {sector}: {}", if write { "writing" } else { "reading" }, error.describe());
-                match error {
-                    usb::storage::Error::Failed { key: 0x7, .. } => abi::block::READ_ONLY,
-                    _ => abi::block::IO_ERROR,
+    /// A hub's status-change report (K2): a bit per port whose state
+    /// changed since it was enumerated. Each is looked at - a device
+    /// plugged in is enumerated and adopted, one taken out let go, with
+    /// whatever was behind it - and the hub asked for its next report.
+    fn hub_report(&mut self, hub: Attached, code: u8, remaining: u32) {
+        let asked = device::hub_bitmap_bytes(hub.hub_ports);
+        if code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET {
+            let length = asked.saturating_sub(remaining as usize);
+            let mut bitmap = [0u8; 2];
+            let data = self.controller.endpoint_data(hub.slot, hub.hub_status, length);
+            let n = data.len().min(2);
+            bitmap[..n].copy_from_slice(&data[..n]);
+            for port in 1..=hub.hub_ports {
+                if bitmap[usize::from(port / 8)] & 1 << (port % 8) == 0 {
+                    continue;
+                }
+                let Some(route) = descriptor::route_below(hub.route, port) else { continue };
+                let place = Place(hub.port, route);
+                let present = self.devices.iter().flatten().any(|d| d.attached.port == hub.port && d.attached.route == route);
+                match device::hub_port_change(&mut self.controller, &hub, port) {
+                    Ok((true, _)) if !present => match device::attach_below(&mut self.controller, &hub, port) {
+                        Ok(child) => self.adopt(child),
+                        Err(why) => println!("[usb] port {place}: {why}"),
+                    },
+                    Ok((false, _)) if present => self.detach_below(hub.port, route),
+                    // Plugged in and out between two looks: it is not
+                    // there now, and nothing was kept of it.
+                    Ok(_) => {}
+                    Err(why) => println!("[usb] port {place}: {why}"),
                 }
             }
+        } else {
+            self.controller.recover_endpoint(hub.slot, hub.hub_status);
         }
-    }
-
-    fn flush(&mut self) -> u8 {
-        let Some(slot) = self.disk else { return abi::block::NO_MEDIUM };
-        let Some(storage) = self.devices[usize::from(slot) - 1].as_mut().and_then(|d| d.attached.storage.as_mut()) else {
-            return abi::block::NO_MEDIUM;
-        };
-        match storage.synchronize(&mut self.controller) {
-            Ok(()) => abi::block::OK,
-            Err(error) => {
-                println!("[usb] the disk: flushing: {}", error.describe());
-                abi::block::IO_ERROR
-            }
-        }
-    }
-
-    fn data(&mut self, length: usize) -> &mut [u8] {
-        self.controller.storage_data_mut(length)
-    }
-}
-
-impl Driver {
-    fn storage(&self) -> Option<&Storage> {
-        let slot = self.disk?;
-        self.devices[usize::from(slot) - 1].as_ref()?.attached.storage.as_ref()
-    }
-}
-
-/// One key going down or up: through the PS/2 decoder, out as terminal
-/// bytes.
-fn press(decoder: &mut Decoder, keys_out: Handle, code: u16, pressed: bool) {
-    let Some((bytes, length)) = evdev::scancode(code, pressed) else { return };
-    for &byte in &bytes[..length] {
-        let Some(event) = decoder.feed(byte) else { continue };
-        if let Some(text) = terminal_bytes(event, decoder.control_held()) {
-            // A reader that lags loses keys, not the driver.
-            let _ = taaj::send(keys_out, text.as_bytes(), &[]);
+        // The hub may have been let go above (its own root port gone).
+        if self.devices.get(usize::from(hub.slot) - 1).is_some_and(Option::is_some)
+            && self.controller.queue_in(hub.slot, hub.hub_status, asked).is_err()
+        {
+            println!("[usb] port {}: the hub cannot be asked for changes again", Place(hub.port, hub.route));
         }
     }
 }
@@ -382,7 +480,7 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     let is_xhci = (info.class, info.subclass, info.interface) == (xhci::CLASS, xhci::SUBCLASS, xhci::INTERFACE);
     // Where the registers begin in the mapping, and whether they all fit
     // in it: asked of the kernel, not taken from the description.
-    let offset = (info.registers % 4096) as usize;
+    let offset = (info.registers % taaj::page_size()) as usize;
     let size = info.registers_size as usize;
     let fits = taaj::memory_size(registers).is_ok_and(|mapped| (offset + size) as u64 <= mapped);
     let needed = layout::needed(xhci::SLOTS, 0);
@@ -420,7 +518,10 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
 }
 
 fn main() -> i64 {
-    let (Some(registers), Some(dma), Some(described), Some(keys_out), Some(pointer_out)) = (
+    // The controller's handle (K75: its registers and interrupt are
+    // asked of it), its DMA memory (init's), its description, and the
+    // class drivers' channels.
+    let (Some(handle), Some(dma), Some(described), Some(hid), Some(storage_link)) = (
         taaj::startup_handle(0),
         taaj::startup_handle(1),
         taaj::startup_handle(2),
@@ -431,33 +532,65 @@ fn main() -> i64 {
         return 1;
     };
     let mut pings = taaj::startup_handle(5);
-    let interrupt = taaj::startup_handle(6);
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-    let (description, given) = match taaj::receive(described, &mut message, &mut handles) {
-        Ok((n, count)) => (&message[..n], count),
-        Err(_) => (&[][..], 0),
-    };
-    // The disk's two channels, while they have clients.
-    let mut disk_channels = match given {
-        2 => [Some(handles[0]), Some(handles[1])],
-        _ => {
-            for &handle in &handles[..given] {
-                let _ = taaj::close(handle);
-            }
-            [None, None]
+    // Its description, then the sticks' buffer's physical address, with
+    // the buffer (K78; init's, kept across restarts of this program).
+    let (description, buffer) = match taaj::receive(described, &mut message, &mut handles) {
+        Ok((n, given)) => {
+            let buffer = match (message.get(PciDeviceInfo::SIZE..n), given) {
+                (Some(&[a, b, c, d, e, f, g, h]), 1) => Some(Buffer { memory: handles[0], physical: u64::from_le_bytes([a, b, c, d, e, f, g, h]) }),
+                _ => {
+                    for &handle in &handles[..given] {
+                        let _ = taaj::close(handle);
+                    }
+                    None
+                }
+            };
+            (&message[..n.min(PciDeviceInfo::SIZE)], buffer)
         }
+        Err(_) => (&[][..], None),
     };
-    let Some(info) = PciDeviceInfo::from_bytes(description) else {
+    let buffer = buffer.filter(|b| taaj::memory_size(b.memory).is_ok_and(|size| size as usize >= storage::BUFFER));
+    if buffer.is_none() {
+        println!("[usb] no buffer for sticks: sticks not driven");
+    }
+    let Some(mut info) = PciDeviceInfo::from_bytes(description) else {
         println!("[usb] no usable device description");
         return 2;
+    };
+    // Its registers in BAR 0; MSI first, else MSI-X, else polled. MSI
+    // first: an xHCI controller's MSI-X table is usually in BAR 0 among
+    // its registers, and with MSI the kernel hands the whole BAR over
+    // (MSI-X then stays off for good). Only a controller without MSI
+    // (QEMU's `qemu-xhci`) gets MSI-X, and the BAR cut short at the
+    // table; `start` checks that its registers are all before the cut.
+    // (Until K75 the kernel knew this.)
+    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSI, abi::device::MSIX], "usb") {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            println!("[usb] the controller's registers or interrupt: {error:?}");
+            return 2;
+        }
     };
     let controller = match start(&info, registers, dma, interrupt) {
         Ok(controller) => controller,
         Err(code) => return code,
     };
-    let mut driver = Driver { controller, devices: [const { None }; xhci::SLOTS as usize], keys_out, pointer_out, disk: None, not_driven: [0; 4] };
+    let mut driver = Driver {
+        controller,
+        devices: [const { None }; xhci::SLOTS as usize],
+        hid,
+        storage: storage_link,
+        buffer,
+        not_driven: [0; 4],
+    };
+    // A class driver still running from before this program started
+    // again: everything it was handed is gone (nonce 0: not an answer).
+    // One starting now says Hello and is welcomed in turn.
+    driver.welcome(ClassOf::Hid, 0);
+    driver.welcome(ClassOf::Storage, 0);
 
     // What is plugged in already. A controller may say so with a port
     // event for each once it runs, or may not (QEMU's drops the events
@@ -474,54 +607,40 @@ fn main() -> i64 {
         while let Some(event) = driver.controller.next_event() {
             driver.event(event);
         }
-        let repeat_at = driver.repeat();
 
-        // The controller, init's pings, or the disk's requests; a
-        // polled controller every tick, a held key when it repeats.
-        let mut waiting = [0u64; 4];
-        let mut length = 0;
-        if let Some(line) = interrupt {
-            waiting[length] = line;
-            length += 1;
-        }
+        // The controller, the class drivers, or init's pings; a polled
+        // controller every tick.
+        let mut waiting = [hid, storage_link, 0, 0];
+        let mut length = 2;
         let ping_at = length;
         if let Some(channel) = pings {
             waiting[length] = channel;
             length += 1;
         }
-        let disk_at = length;
-        let mut disk_which = [0usize; 2];
-        for (n, channel) in disk_channels.iter().enumerate() {
-            if let Some(channel) = *channel {
-                disk_which[length - disk_at] = n;
-                waiting[length] = channel;
-                length += 1;
-            }
+        if let Some(line) = interrupt {
+            waiting[length] = line;
+            length += 1;
         }
-        let until = match (interrupt, repeat_at) {
-            (None, _) => Some(taaj::ticks() + 1),
-            (Some(_), at) => at,
-        };
-        let ready = match (length, until) {
-            (0, at) => {
-                taaj::sleep(at.map_or(1, |at| at.saturating_sub(taaj::ticks()).max(1)));
-                continue;
-            }
-            (_, Some(at)) => taaj::object_wait_until(&waiting[..length], at),
-            (_, None) => taaj::object_wait(&waiting[..length]).map(Some),
+        let ready = match interrupt {
+            None => taaj::object_wait_until(&waiting[..length], taaj::ticks() + 1),
+            Some(_) => taaj::object_wait(&waiting[..length]).map(Some),
         };
         match ready {
-            Ok(Some(n)) if n >= disk_at => {
-                let which = disk_which[n - disk_at];
-                let Some(channel) = disk_channels[which] else { continue };
-                // 6 may write; 7 only reads.
-                match block_service::serve_one(&mut driver, "usb", channel, which == 0) {
-                    Served::Answered => {}
-                    Served::Closed => {
-                        let _ = taaj::close(channel);
-                        disk_channels[which] = None;
+            Ok(Some(n)) if n < 2 => {
+                let (class, channel) = if n == 0 { (ClassOf::Hid, hid) } else { (ClassOf::Storage, storage_link) };
+                match taaj::receive(channel, &mut message, &mut handles) {
+                    Ok((got, given)) => {
+                        for &handle in &handles[..given] {
+                            let _ = taaj::close(handle);
+                        }
+                        if let Some(m) = Message::decode(&message[..got]) {
+                            driver.from_class(class, m);
+                        }
                     }
-                    Served::Failed => return 6,
+                    // init keeps both ends: closed only as the system
+                    // goes down.
+                    Err(Error::PeerClosed) => return 0,
+                    Err(_) => return 3,
                 }
             }
             Ok(Some(n)) if n == ping_at && pings.is_some() => {

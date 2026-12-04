@@ -269,9 +269,12 @@ pub struct Dma {
 impl Dma {
     /// # Safety
     /// `base` must be a mapping of `size` bytes, writable, that nothing
-    /// else uses for as long as the `Dma` lives; `physical` is where
-    /// those bytes are for the controller (one unbroken range).
+    /// else uses for as long as the `Dma` lives, aligned to 8 bytes (it is
+    /// read and written in words: a page, as DMA memory always is);
+    /// `physical` is where those bytes are for the controller (one
+    /// unbroken range).
     pub unsafe fn new(base: *mut u8, physical: u64, size: usize) -> Dma {
+        assert!((base as usize).is_multiple_of(8), "DMA memory must be aligned to 8 bytes");
         Dma { base, physical, size }
     }
 
@@ -280,17 +283,19 @@ impl Dma {
     }
 
     /// Volatile, every access: the controller reads and writes this
-    /// memory behind the compiler's back.
+    /// memory behind the compiler's back. Little-endian, as xHCI's
+    /// rings, contexts and tables all are: on a big-endian CPU each word
+    /// is swapped (K163).
     pub fn write32(&mut self, offset: usize, value: u32) {
         assert!(offset + 4 <= self.size && offset.is_multiple_of(4));
         // SAFETY: inside the mapping (checked above), aligned, ours.
-        unsafe { self.base.add(offset).cast::<u32>().write_volatile(value) }
+        unsafe { self.base.add(offset).cast::<u32>().write_volatile(value.to_le()) }
     }
 
     pub fn read32(&self, offset: usize) -> u32 {
         assert!(offset + 4 <= self.size && offset.is_multiple_of(4));
         // SAFETY: as in `write32`.
-        unsafe { self.base.add(offset).cast::<u32>().read_volatile() }
+        u32::from_le(unsafe { self.base.add(offset).cast::<u32>().read_volatile() })
     }
 
     pub fn write64(&mut self, offset: usize, value: u64) {
@@ -514,7 +519,16 @@ pub enum Failure {
 /// What the driver keeps for each slot.
 #[derive(Clone, Copy)]
 struct Slot {
+    /// The root port the device is under, directly or through hubs.
     port: u8,
+    /// Its route string below that port: a nibble per hub (K2); 0 on
+    /// the root port itself.
+    route: u32,
+    /// A low- or full-speed device behind a high-speed hub: that hub's
+    /// slot and port, whose transaction translator carries its traffic.
+    translator: Option<(u8, u8)>,
+    /// A hub: its number of ports (0 for any other device).
+    hub_ports: u8,
     speed: Speed,
     ep0_packet: u16,
     control: Ring,
@@ -820,6 +834,15 @@ impl<B: Bus> Controller<B> {
     }
 
     /// A command that does nothing: is the controller listening?
+    /// Waits `ticks` of the bus's clock: a hub port's power-up, or its
+    /// device's recovery after a reset.
+    pub fn pause_for(&mut self, ticks: u64) {
+        let until = self.bus.ticks() + ticks;
+        while self.bus.ticks() < until {
+            self.bus.pause();
+        }
+    }
+
     pub fn noop(&mut self) -> Result<(), Failure> {
         self.command(0, trb::NOOP_COMMAND << 10).map(|_| ())
     }
@@ -861,8 +884,12 @@ impl<B: Bus> Controller<B> {
         self.dma.zero(base, layout::PAGE);
         self.dma.write32(base + 4, add);
         let ctx = self.input(slot, 1);
-        self.dma.write32(ctx, u32::from(s.speed.id()) << 20 | u32::from(s.last_dci) << 27);
-        self.dma.write32(ctx + 4, u32::from(s.port) << 16);
+        let hub = u32::from(s.hub_ports > 0) << 26;
+        self.dma.write32(ctx, s.route & 0xF_FFFF | u32::from(s.speed.id()) << 20 | hub | u32::from(s.last_dci) << 27);
+        self.dma.write32(ctx + 4, u32::from(s.port) << 16 | u32::from(s.hub_ports) << 24);
+        if let Some((hub_slot, hub_port)) = s.translator {
+            self.dma.write32(ctx + 8, u32::from(hub_slot) | u32::from(hub_port) << 8);
+        }
         let ep0 = self.input(slot, 2);
         // Three retries on error; a control endpoint; its packet size.
         self.dma.write32(ep0 + 4, 3 << 1 | ep::CONTROL << 3 | u32::from(s.ep0_packet) << 16);
@@ -874,10 +901,27 @@ impl<B: Bus> Controller<B> {
     /// Gives the device in `slot` (on `port`, at `speed`) its address,
     /// with endpoint 0 ready for control transfers.
     pub fn address_device(&mut self, slot: u8, port: u8, speed: Speed) -> Result<(), &'static str> {
+        self.address_device_behind(slot, port, 0, None, speed)
+    }
+
+    /// `address_device` for a device behind hubs (K2): under root port
+    /// `port`, at `route` below it, and - a low- or full-speed device
+    /// behind a high-speed hub - through that hub's `translator`.
+    pub fn address_device_behind(&mut self, slot: u8, port: u8, route: u32, translator: Option<(u8, u8)>, speed: Speed) -> Result<(), &'static str> {
         let index = usize::from(slot) - 1;
         let control = Ring::new(layout::device(slot) + 2 * layout::PAGE, RING_PAGE);
-        self.slots[index] =
-            Some(Slot { port, speed, ep0_packet: speed.default_packet(), control, endpoints: [None; 2], last_dci: 1, halted: 0 });
+        self.slots[index] = Some(Slot {
+            port,
+            route,
+            translator,
+            hub_ports: 0,
+            speed,
+            ep0_packet: speed.default_packet(),
+            control,
+            endpoints: [None; 2],
+            last_dci: 1,
+            halted: 0,
+        });
         self.dma.zero(layout::device(slot), layout::DEVICE_PAGES * layout::PAGE);
         let output = self.dma.physical(layout::device(slot));
         self.dma.write64(layout::DCBAA + 8 * usize::from(slot), output);
@@ -886,6 +930,26 @@ impl<B: Bus> Controller<B> {
         self.command(input, trb::ADDRESS_DEVICE << 10 | u32::from(slot) << 24)
             .map(|_| ())
             .map_err(|_| "the device would not take an address")
+    }
+
+    /// The route string and root port of the device in `slot`.
+    pub fn place(&self, slot: u8) -> Option<(u8, u32)> {
+        self.slot(slot).map(|s| (s.port, s.route))
+    }
+
+    /// The device in `slot` is a hub with `ports` ports: the controller
+    /// is told (Hub and Number of Ports, in the slot context), so that
+    /// it knows the hub's place in the tree (xHCI 4.6.6).
+    pub fn make_hub(&mut self, slot: u8, ports: u8) -> Result<(), &'static str> {
+        let Some(s) = self.slots.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else {
+            return Err("no such slot");
+        };
+        s.hub_ports = ports;
+        self.input_slot_and_ep0(slot, 0b1);
+        let input = self.dma.physical(self.input(slot, 0));
+        self.command(input, trb::CONFIGURE_ENDPOINT << 10 | u32::from(slot) << 24)
+            .map(|_| ())
+            .map_err(|_| "the controller would not take the hub")
     }
 
     /// Endpoint 0's real packet size, once the device has said it.
@@ -1067,12 +1131,11 @@ impl<B: Bus> Controller<B> {
         self.dma.bytes_mut(layout::STORAGE_DATA, length.min(layout::STORAGE_DATA_SIZE))
     }
 
-    pub(crate) fn dma_write(&mut self, offset: usize, bytes: &[u8]) {
-        self.dma.write_bytes(offset, bytes);
-    }
-
-    pub(crate) fn dma_read(&self, offset: usize, length: usize) -> &[u8] {
-        self.dma.bytes(offset, length)
+    /// The whole storage buffer - CBW, CSW and data, as
+    /// `storage::BUFFER` lays it out - for a stick driven in this
+    /// program (`storage::OnController`).
+    pub fn storage_buffer_mut(&mut self) -> &mut [u8] {
+        self.dma.bytes_mut(layout::STORAGE_CBW, layout::STORAGE_END - layout::STORAGE_CBW)
     }
 
     /// Sets up a bulk OUT and a bulk IN endpoint (address and packet
@@ -1123,9 +1186,18 @@ impl<B: Bus> Controller<B> {
     /// packet nothing more is given, so the next thing the device sends
     /// (a status, say) is not taken for data.
     pub fn bulk(&mut self, slot: u8, dci: u8, offset: usize, length: usize) -> Result<usize, Failure> {
+        assert!(offset + length <= self.dma.size, "a bulk transfer past the DMA memory");
+        self.bulk_at(slot, dci, self.dma.physical(offset), length)
+    }
+
+    /// As `bulk`, but of memory at the physical address `start` - memory
+    /// that is not the controller's own: a class driver's buffer (K78),
+    /// physically contiguous, which the caller checked the transfer
+    /// stays inside.
+    pub fn bulk_at(&mut self, slot: u8, dci: u8, start: u64, length: usize) -> Result<usize, Failure> {
         let mut moved = 0;
         while moved < length {
-            let physical = self.dma.physical(offset + moved);
+            let physical = start + moved as u64;
             let piece = (length - moved).min(TRB_MAX - (physical as usize & (TRB_MAX - 1)));
             let Some(mut s) = self.slot(slot).copied() else { return Err(Failure::Code(0)) };
             let Some((_, ring)) = s.endpoints.iter_mut().flatten().find(|(d, _)| *d == dci) else {

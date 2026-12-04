@@ -1,0 +1,221 @@
+//! The audited libraries beside ours (K177): Monocypher 4.0.3 and the
+//! parts of BearSSL 0.6 the crate uses (ports/monocypher, ports/bearssl;
+//! their UPSTREAM files say what was copied and from where), compiled by
+//! build.rs and reached through c/audited.c's flat interface.
+//!
+//! | Algorithm | From |
+//! |---|---|
+//! | SHA-256, HMAC-SHA-256, HKDF-SHA-256, AES-GCM | BearSSL (`aes_ct64`, `ghash_ctmul64`) |
+//! | SHA-512, HMAC-SHA-512, HKDF-SHA-512, BLAKE2b, ChaCha20-Poly1305, X25519, Ed25519, Argon2id | Monocypher |
+//! | BLAKE2s | neither: `Error::Unsupported` |
+//!
+//! The lengths each refuses are checked here, before C is called, so
+//! that both suites refuse the same things - the libraries assume their
+//! callers are right.
+
+use alloc::vec;
+
+use crate::argon2::Params;
+use crate::suite::Suite;
+use crate::Error;
+
+extern "C" {
+    fn __taaj_audited_sha256(out: *mut u8, data: *const u8, length: usize);
+    fn __taaj_audited_sha512(out: *mut u8, data: *const u8, length: usize);
+    fn __taaj_audited_blake2b(out: *mut u8, out_length: usize, key: *const u8, key_length: usize, data: *const u8, length: usize) -> i32;
+    fn __taaj_audited_hmac_sha256(out: *mut u8, key: *const u8, key_length: usize, data: *const u8, length: usize);
+    fn __taaj_audited_hmac_sha512(out: *mut u8, key: *const u8, key_length: usize, data: *const u8, length: usize);
+    fn __taaj_audited_hkdf_sha256(out: *mut u8, out_length: usize, salt: *const u8, salt_length: usize, ikm: *const u8, ikm_length: usize, info: *const u8, info_length: usize) -> i32;
+    fn __taaj_audited_hkdf_sha512(out: *mut u8, out_length: usize, salt: *const u8, salt_length: usize, ikm: *const u8, ikm_length: usize, info: *const u8, info_length: usize) -> i32;
+    fn __taaj_audited_chacha20poly1305_seal(key: *const u8, nonce: *const u8, aad: *const u8, aad_length: usize, data: *mut u8, length: usize, tag: *mut u8);
+    fn __taaj_audited_chacha20poly1305_open(key: *const u8, nonce: *const u8, aad: *const u8, aad_length: usize, data: *mut u8, length: usize, tag: *const u8) -> i32;
+    fn __taaj_audited_aes_gcm_seal(key: *const u8, key_length: usize, nonce: *const u8, nonce_length: usize, aad: *const u8, aad_length: usize, data: *mut u8, length: usize, tag: *mut u8) -> i32;
+    fn __taaj_audited_aes_gcm_open(key: *const u8, key_length: usize, nonce: *const u8, nonce_length: usize, aad: *const u8, aad_length: usize, data: *mut u8, length: usize, tag: *const u8) -> i32;
+    fn __taaj_audited_x25519_raw(out: *mut u8, scalar: *const u8, point: *const u8);
+    fn __taaj_audited_x25519_public(out: *mut u8, secret: *const u8);
+    fn __taaj_audited_ed25519_public(out: *mut u8, seed: *const u8);
+    fn __taaj_audited_ed25519_sign(signature: *mut u8, seed: *const u8, message: *const u8, length: usize);
+    fn __taaj_audited_ed25519_verify(signature: *const u8, public: *const u8, message: *const u8, length: usize) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn __taaj_audited_argon2id(
+        out: *mut u8,
+        out_length: u32,
+        work: *mut u64,
+        passes: u32,
+        memory_kib: u32,
+        lanes: u32,
+        password: *const u8,
+        password_length: u32,
+        salt: *const u8,
+        salt_length: u32,
+        secret: *const u8,
+        secret_length: u32,
+        ad: *const u8,
+        ad_length: u32,
+    );
+}
+
+fn status(code: i32, error: Error) -> Result<(), Error> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// Monocypher and BearSSL.
+pub struct Audited;
+
+// SAFETY (for every call below): each pointer comes from a slice or an
+// array of the length passed with it, or of the length the C function
+// takes for it (32, 64 or 16 bytes, from the Rust array types), valid for
+// the call; outputs are exclusive borrows. The C functions keep no
+// pointer after they return.
+impl Suite for Audited {
+    const NAME: &'static str = "audited";
+
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        // SAFETY: see above.
+        unsafe { __taaj_audited_sha256(out.as_mut_ptr(), data.as_ptr(), data.len()) };
+        out
+    }
+    fn sha512(data: &[u8]) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        // SAFETY: see above.
+        unsafe { __taaj_audited_sha512(out.as_mut_ptr(), data.as_ptr(), data.len()) };
+        out
+    }
+    fn blake2b(out: &mut [u8], key: &[u8], data: &[u8]) -> Result<(), Error> {
+        if out.is_empty() || out.len() > 64 || key.len() > 64 {
+            return Err(Error::Length);
+        }
+        // SAFETY: see above.
+        status(unsafe { __taaj_audited_blake2b(out.as_mut_ptr(), out.len(), key.as_ptr(), key.len(), data.as_ptr(), data.len()) }, Error::Length)
+    }
+    fn blake2s(_out: &mut [u8], _key: &[u8], _data: &[u8]) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        // SAFETY: see above.
+        unsafe { __taaj_audited_hmac_sha256(out.as_mut_ptr(), key.as_ptr(), key.len(), data.as_ptr(), data.len()) };
+        out
+    }
+    fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        // SAFETY: see above.
+        unsafe { __taaj_audited_hmac_sha512(out.as_mut_ptr(), key.as_ptr(), key.len(), data.as_ptr(), data.len()) };
+        out
+    }
+    fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), Error> {
+        // SAFETY: see above.
+        status(
+            unsafe { __taaj_audited_hkdf_sha256(okm.as_mut_ptr(), okm.len(), salt.as_ptr(), salt.len(), ikm.as_ptr(), ikm.len(), info.as_ptr(), info.len()) },
+            Error::Length,
+        )
+    }
+    fn hkdf_sha512(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), Error> {
+        // SAFETY: see above.
+        status(
+            unsafe { __taaj_audited_hkdf_sha512(okm.as_mut_ptr(), okm.len(), salt.as_ptr(), salt.len(), ikm.as_ptr(), ikm.len(), info.as_ptr(), info.len()) },
+            Error::Length,
+        )
+    }
+    fn chacha20poly1305_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+        let mut tag = [0u8; 16];
+        // SAFETY: see above.
+        unsafe { __taaj_audited_chacha20poly1305_seal(key.as_ptr(), nonce.as_ptr(), aad.as_ptr(), aad.len(), data.as_mut_ptr(), data.len(), tag.as_mut_ptr()) };
+        tag
+    }
+    fn chacha20poly1305_open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error> {
+        // SAFETY: see above.
+        status(
+            unsafe { __taaj_audited_chacha20poly1305_open(key.as_ptr(), nonce.as_ptr(), aad.as_ptr(), aad.len(), data.as_mut_ptr(), data.len(), tag.as_ptr()) },
+            Error::Forged,
+        )
+    }
+    fn aes_gcm_seal(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8]) -> Result<[u8; 16], Error> {
+        if !matches!(key.len(), 16 | 24 | 32) || nonce.is_empty() {
+            return Err(Error::Length);
+        }
+        let mut tag = [0u8; 16];
+        // SAFETY: see above.
+        let code = unsafe {
+            __taaj_audited_aes_gcm_seal(key.as_ptr(), key.len(), nonce.as_ptr(), nonce.len(), aad.as_ptr(), aad.len(), data.as_mut_ptr(), data.len(), tag.as_mut_ptr())
+        };
+        status(code, Error::Length).map(|()| tag)
+    }
+    fn aes_gcm_open(key: &[u8], nonce: &[u8], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> Result<(), Error> {
+        if !matches!(key.len(), 16 | 24 | 32) || nonce.is_empty() {
+            return Err(Error::Length);
+        }
+        // SAFETY: see above.
+        let code = unsafe {
+            __taaj_audited_aes_gcm_open(key.as_ptr(), key.len(), nonce.as_ptr(), nonce.len(), aad.as_ptr(), aad.len(), data.as_mut_ptr(), data.len(), tag.as_ptr())
+        };
+        status(code, Error::Forged)
+    }
+    fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        // SAFETY: see above.
+        unsafe { __taaj_audited_x25519_raw(out.as_mut_ptr(), scalar.as_ptr(), point.as_ptr()) };
+        out
+    }
+    fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        // SAFETY: see above.
+        unsafe { __taaj_audited_x25519_public(out.as_mut_ptr(), secret.as_ptr()) };
+        out
+    }
+    fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        // SAFETY: see above.
+        unsafe { __taaj_audited_ed25519_public(out.as_mut_ptr(), seed.as_ptr()) };
+        out
+    }
+    fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+        let mut signature = [0u8; 64];
+        // SAFETY: see above.
+        unsafe { __taaj_audited_ed25519_sign(signature.as_mut_ptr(), seed.as_ptr(), message.as_ptr(), message.len()) };
+        signature
+    }
+    fn ed25519_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), Error> {
+        // SAFETY: see above.
+        status(unsafe { __taaj_audited_ed25519_verify(signature.as_ptr(), public.as_ptr(), message.as_ptr(), message.len()) }, Error::Forged)
+    }
+    fn argon2id(params: Params, password: &[u8], salt: &[u8], secret: &[u8], ad: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        let Params { passes, memory, lanes } = params;
+        // The same refusals as ours (argon2.rs), and lengths C's u32 holds.
+        let fits = |n: usize| u32::try_from(n).is_ok();
+        if passes == 0 || lanes == 0 || lanes >= 1 << 24 || memory < 8 * lanes || out.len() < 4 || salt.len() < 8 {
+            return Err(Error::Parameters);
+        }
+        if ![out.len(), password.len(), salt.len(), secret.len(), ad.len()].into_iter().all(fits) {
+            return Err(Error::Length);
+        }
+        // Monocypher's work area: `memory` blocks of 1 KiB, 8-byte aligned.
+        let mut work = vec![0u64; memory as usize * 128];
+        // SAFETY: see above; `work` is `memory` KiB of u64s.
+        unsafe {
+            __taaj_audited_argon2id(
+                out.as_mut_ptr(),
+                out.len() as u32,
+                work.as_mut_ptr(),
+                passes,
+                memory,
+                lanes,
+                password.as_ptr(),
+                password.len() as u32,
+                salt.as_ptr(),
+                salt.len() as u32,
+                secret.as_ptr(),
+                secret.len() as u32,
+                ad.as_ptr(),
+                ad.len() as u32,
+            )
+        };
+        work.fill(0);
+        Ok(())
+    }
+}

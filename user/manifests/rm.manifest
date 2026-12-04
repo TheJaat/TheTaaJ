@@ -1,0 +1,7 @@
+# rm: it changes files (the C compiler too: it reads sources, headers
+# and libraries and writes what it makes of them).
+uses files
+uses tmp
+uses mnt
+uses dev
+uses proc

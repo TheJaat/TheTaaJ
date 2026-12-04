@@ -1,0 +1,86 @@
+# The display protocol (abi::display): what init, the drivers of keyboards and pointing devices, and the shell send to the display, and to the terminal behind it (term, or the serial port's driver where there is no screen). One message each, its first byte saying what it is; numbers little-endian.
+protocol display 1
+
+# From init, first: what to draw on, an abi::FramebufferInfo of 19 bytes. To the display it may bring one handle, the channel of a virtio GPU's flushes (K123), when there is one; the IDL has no optional handle, so it is not listed.
+request Info 1
+    width: u32
+    height: u32
+    pitch: u32
+    bpp: u8
+    red_size: u8
+    red_shift: u8
+    green_size: u8
+    green_shift: u8
+    blue_size: u8
+    blue_shift: u8
+
+# Terminal bytes to show, passed on in order to the terminal.
+request Text 2
+    bytes: bytes
+
+# A test: the display does nothing for this many ticks (at most STALL_MAX).
+request Stall 3
+    ticks: u64
+
+# From a pointing device's driver: absolute 0 (moved by x, y) or 1 (at x, y, each 0 to 0x7FFF); x and y are i32, here u32 of the same bits; buttons a bit each (1 left, 2 right, 4 middle); wheel an i8, here u8 of the same bits.
+request Pointer 4
+    absolute: u8
+    x: u32
+    y: u32
+    buttons: u8
+    wheel: u8
+
+# The desktop benchmark: one composition and a drag, timed. Nothing follows.
+request Bench 5
+
+# Time the next `count` keys to the screen (at most KEYS_MAX).
+request Keys 6
+    count: u32
+
+# From a keyboard's driver: a key code (Linux's numbering), and 1 down or 0 up.
+request Key 7
+    code: u16
+    down: u8
+
+# The keyboard layout's name, ASCII, 1 to LAYOUT_NAME_MAX bytes ("us", "dvorak").
+request Layout 8
+    name: text
+
+# A test: passed on to the terminal, which crashes on it. Nothing follows.
+request CrashTerminal 9
+
+# To the terminal: its size, answered SizeAnswer on the handle.
+request Size 10
+    handle answer
+
+# A test: the display reads no messages for this many ticks (at most STALL_MAX), but answers init's pings.
+request Deaf 11
+    ticks: u64
+
+# To the terminal: the mode flags, 1 CANONICAL, 2 ECHO, 4 SIGNALS.
+request Mode 12
+    flags: u8
+
+# To the terminal: the reader waits for the next line, or key in a raw mode. Nothing follows.
+request Read 13
+
+# A test: passed on to the window manager, which crashes on it. Nothing follows.
+request CrashWm 14
+
+# The pointer's acceleration, 0 (off) to ACCEL_MAX.
+request Accel 15
+    level: u8
+
+# High contrast: 1 on, 0 off.
+request Contrast 16
+    on: u8
+
+# The magnifier, 1 (none) to 3.
+request Zoom 17
+    zoom: u8
+
+# The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
+reply SizeAnswer
+    kind: u8
+    columns: u16
+    rows: u16

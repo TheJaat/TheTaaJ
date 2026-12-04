@@ -23,6 +23,10 @@
 
 use core::sync::atomic::{fence, Ordering};
 
+pub mod modern;
+/// The GPU's 2D commands (K123).
+pub mod gpu;
+
 /// Vendor id of every virtio PCI device; and the transitional device
 /// ids, 0x1000 + the device type.
 pub const PCI_VENDOR: u16 = 0x1AF4;
@@ -222,11 +226,15 @@ pub mod block {
     /// byte (device writes).
     pub const HEADER_SIZE: usize = 16;
 
-    pub fn header(kind: u32, sector: u64) -> [u8; HEADER_SIZE] {
+    /// The header, in the device's byte order: little-endian for one
+    /// that speaks the modern interface, the CPU's own for a legacy one
+    /// (K163) - the same on a little-endian CPU.
+    pub fn header(kind: u32, sector: u64, little_endian: bool) -> [u8; HEADER_SIZE] {
         let mut header = [0u8; HEADER_SIZE];
-        header[0..4].copy_from_slice(&kind.to_le_bytes());
+        let (kind, sector) = if little_endian { (kind.to_le_bytes(), sector.to_le_bytes()) } else { (kind.to_ne_bytes(), sector.to_ne_bytes()) };
+        header[0..4].copy_from_slice(&kind);
         // 4..8 reserved
-        header[8..16].copy_from_slice(&sector.to_le_bytes());
+        header[8..16].copy_from_slice(&sector);
         header
     }
 }
@@ -239,17 +247,51 @@ pub mod net {
     pub const QUEUE_RECEIVE: u16 = 0;
     pub const QUEUE_TRANSMIT: u16 = 1;
 
+    /// Feature bit: the card finishes a frame's checksum, as the
+    /// header's NEEDS_CSUM says (K58).
+    pub const FEATURE_CSUM: u32 = 1 << 0;
+    /// Feature bit: the card checks what it receives, and says so in
+    /// the header's DATA_VALID (K58).
+    pub const FEATURE_GUEST_CSUM: u32 = 1 << 1;
     /// Feature bit: the card has an address of its own, in its
     /// configuration.
     pub const FEATURE_MAC: u32 = 1 << 5;
+    /// Feature bit: the card cuts TCP segments over IPv4 into frames
+    /// (TSO, K58). Needs FEATURE_CSUM.
+    pub const FEATURE_HOST_TSO4: u32 = 1 << 11;
     /// Feature bit: the configuration says whether the link is up.
     pub const FEATURE_STATUS: u32 = 1 << 16;
-    /// What this driver asks for, of what a card offers. Nothing else:
-    /// no checksums left to the card, no frames merged or split - each
-    /// buffer is one whole frame, exactly as it is on the wire.
+    /// What this driver asks for, of what a card offers: its address,
+    /// its link, checksums both ways and TSO (K58). Never frames merged
+    /// on receive: each receive buffer is one whole frame.
     pub const fn accepted(offered: u32) -> u32 {
-        offered & (FEATURE_MAC | FEATURE_STATUS)
+        let wanted = offered & (FEATURE_MAC | FEATURE_STATUS | FEATURE_CSUM | FEATURE_GUEST_CSUM | FEATURE_HOST_TSO4);
+        // TSO without the checksum is not allowed.
+        if wanted & FEATURE_CSUM == 0 {
+            wanted & !FEATURE_HOST_TSO4
+        } else {
+            wanted
+        }
     }
+
+    /// The header's fields (K58): flags, then what kind of segment it
+    /// is, the headers' length, the segment's data in each frame, where
+    /// the checksum starts and where it goes from there - each little-
+    /// endian, from the header's start.
+    pub const HEADER_FLAGS: usize = 0;
+    pub const HEADER_GSO_TYPE: usize = 1;
+    pub const HEADER_HDR_LEN: usize = 2;
+    pub const HEADER_GSO_SIZE: usize = 4;
+    pub const HEADER_CSUM_START: usize = 6;
+    pub const HEADER_CSUM_OFFSET: usize = 8;
+    /// Flags: the checksum is the card's to finish (going out), or still
+    /// to be finished (coming in, from another guest of the same host).
+    pub const FLAG_NEEDS_CSUM: u8 = 1;
+    /// Flags, coming in: the card checked the checksums.
+    pub const FLAG_DATA_VALID: u8 = 2;
+    /// The segment kinds: none, and TCP over IPv4.
+    pub const GSO_NONE: u8 = 0;
+    pub const GSO_TCPV4: u8 = 1;
 
     /// In the configuration: the address, six bytes from here...
     pub const CONFIG_MAC: u32 = 0;
@@ -263,6 +305,10 @@ pub mod net {
     /// features accepted it is all zeroes going out, and ignored
     /// coming in.
     pub const HEADER_SIZE: usize = 10;
+    /// The same header on a modern card (VERSION_1 accepted, K81): two
+    /// bytes more, `num_buffers`, which the legacy interface has only
+    /// with merged receive buffers - the modern one always.
+    pub const HEADER_SIZE_MODERN: usize = 12;
 
     /// Whether the link is up, from what was accepted and the status
     /// in the configuration. A card that does not say is taken to be
@@ -411,6 +457,15 @@ pub struct Queue {
     next_available: u16,
     /// The used-ring index already looked at.
     last_used: u16,
+    /// The rings are little-endian: the modern interface's (virtio 1.0,
+    /// `Queue::modern`). A legacy device reads them in the CPU's own
+    /// order (`Queue::new`). The same on a little-endian CPU; on a big-
+    /// endian one, a byte swap for every field (K163).
+    little_endian: bool,
+    /// For a device that does not see the CPUs' caches (K164): the
+    /// physical address of `base`, and what makes a stretch of memory
+    /// agree with them - (physical, length, before the device reads).
+    sync: Option<(u64, fn(u64, u32, bool))>,
 }
 
 // SAFETY: the pointer is to memory the queue owns; it can move between
@@ -425,8 +480,26 @@ impl Queue {
     /// `base` must be valid for `layout.total` bytes, 4096-aligned, and
     /// used for nothing else while the queue (or the device) uses it.
     pub unsafe fn new(base: *mut u8, layout: Layout) -> Queue {
+        // SAFETY: the caller's promise.
+        unsafe { Queue::in_order(base, layout, false) }
+    }
+
+    /// The same, for a device that speaks the modern interface (virtio
+    /// 1.0, VERSION_1 accepted): its rings are little-endian, whatever
+    /// the CPU's order. A legacy device's are the CPU's: `new`.
+    ///
+    /// # Safety
+    /// As for `new`.
+    pub unsafe fn modern(base: *mut u8, layout: Layout) -> Queue {
+        // SAFETY: the caller's promise.
+        unsafe { Queue::in_order(base, layout, true) }
+    }
+
+    /// # Safety
+    /// As for `new`.
+    unsafe fn in_order(base: *mut u8, layout: Layout, little_endian: bool) -> Queue {
         base.write_bytes(0, layout.total);
-        let mut queue = Queue { base, layout, free_head: 0, free_count: layout.size, next_available: 0, last_used: 0 };
+        let mut queue = Queue { base, layout, free_head: 0, free_count: layout.size, next_available: 0, last_used: 0, little_endian, sync: None };
         for n in 0..layout.size {
             queue.write16(n as usize * DESC_SIZE + 14, n.wrapping_add(1)); // next: the one after
         }
@@ -435,6 +508,28 @@ impl Queue {
 
     pub fn size(&self) -> u16 {
         self.layout.size
+    }
+
+    /// Where the queue's memory starts (`new`'s `base`).
+    pub fn base(&self) -> *mut u8 {
+        self.base
+    }
+
+    /// For a device that does not see the CPUs' caches (K164): `sync`
+    /// is called on the rings and on each request's buffers - before the
+    /// device reads what the driver wrote (true), and around its writing
+    /// (false). `physical` is the queue memory's physical address.
+    pub fn sync_with(&mut self, physical: u64, sync: fn(u64, u32, bool)) {
+        self.sync = Some((physical, sync));
+        // The rings as `new` left them.
+        sync(physical, self.layout.total as u32, true);
+    }
+
+    /// Calls the sync on `length` bytes at `offset` of the queue memory.
+    fn sync_rings(&self, offset: usize, length: usize, to_device: bool) {
+        if let Some((physical, sync)) = self.sync {
+            sync(physical + offset as u64, length as u32, to_device);
+        }
     }
 
     /// Asks the device not to interrupt when it has finished with a
@@ -452,27 +547,36 @@ impl Queue {
 
     // Volatile: the device reads and writes this memory behind the
     // compiler's back.
+    // In the device's byte order (`little_endian`), every field.
     fn write16(&mut self, offset: usize, value: u16) {
+        let value = if self.little_endian { value.to_le() } else { value };
         // SAFETY: `new`'s contract; every offset is inside the layout.
         unsafe { (self.base.add(offset) as *mut u16).write_volatile(value) }
     }
 
     fn read16(&self, offset: usize) -> u16 {
         // SAFETY: as for write16.
-        unsafe { (self.base.add(offset) as *const u16).read_volatile() }
+        let value = unsafe { (self.base.add(offset) as *const u16).read_volatile() };
+        if self.little_endian { u16::from_le(value) } else { value }
     }
 
     fn read32(&self, offset: usize) -> u32 {
         // SAFETY: as for write16.
-        unsafe { (self.base.add(offset) as *const u32).read_volatile() }
+        let value = unsafe { (self.base.add(offset) as *const u32).read_volatile() };
+        if self.little_endian { u32::from_le(value) } else { value }
     }
 
     fn write_descriptor(&mut self, index: u16, buffer: &Buffer, next: Option<u16>) {
         let at = index as usize * DESC_SIZE;
+        let (physical, length) = if self.little_endian {
+            (buffer.physical.to_le(), buffer.length.to_le())
+        } else {
+            (buffer.physical, buffer.length)
+        };
         // SAFETY: as for write16.
         unsafe {
-            (self.base.add(at) as *mut u64).write_volatile(buffer.physical);
-            (self.base.add(at + 8) as *mut u32).write_volatile(buffer.length);
+            (self.base.add(at) as *mut u64).write_volatile(physical);
+            (self.base.add(at + 8) as *mut u32).write_volatile(length);
         }
         let flags = if buffer.device_writes { DESC_WRITE } else { 0 } | if next.is_some() { DESC_NEXT } else { 0 };
         self.write16(at + 12, flags);
@@ -507,14 +611,28 @@ impl Queue {
         self.write16(slot, head);
         self.next_available = self.next_available.wrapping_add(1);
         fence(Ordering::SeqCst);
+        // A device that does not see the caches (K164): what it will read
+        // written back - the buffers, the descriptors and the ring entry -
+        // before the index tells it to; and the buffers it will write
+        // forgotten, so that no line the CPU held lands on them later.
+        if let Some((_, sync)) = self.sync {
+            for buffer in buffers {
+                sync(buffer.physical, buffer.length, !buffer.device_writes);
+            }
+            self.sync_rings(0, self.layout.available + 4 + 2 * self.layout.size as usize, true);
+        }
         self.write16(self.layout.available + 2, self.next_available);
         fence(Ordering::SeqCst);
+        self.sync_rings(self.layout.available + 2, 2, true);
         Some(head)
     }
 
     /// A request the device has finished: (its id, bytes it wrote). Its
     /// descriptors are free again.
     pub fn take_used(&mut self) -> Option<(u16, u32)> {
+        // What the device wrote, read from memory rather than from a
+        // line the CPU still held (K164).
+        self.sync_rings(self.layout.used, 4 + 8 * self.layout.size as usize, false);
         if self.read16(self.layout.used + 2) == self.last_used {
             return None;
         }
@@ -523,11 +641,24 @@ impl Queue {
         let (id, length) = (self.read32(entry) as u16, self.read32(entry + 4));
         self.last_used = self.last_used.wrapping_add(1);
 
-        // Back onto the free list: walk to the chain's end, link it in.
+        // Back onto the free list: walk to the chain's end, link it in -
+        // and, for a device that does not see the caches (K164), forget
+        // what the CPU held of each buffer it wrote.
         let mut tail = id;
         let mut count = 1;
-        while self.read16(tail as usize * DESC_SIZE + 12) & DESC_NEXT != 0 {
-            tail = self.read16(tail as usize * DESC_SIZE + 14);
+        loop {
+            let at = tail as usize * DESC_SIZE;
+            let flags = self.read16(at + 12);
+            if let (Some((_, sync)), true) = (self.sync, flags & DESC_WRITE != 0) {
+                // SAFETY: as for write16.
+                let (physical, length) = unsafe { ((self.base.add(at) as *const u64).read_volatile(), (self.base.add(at + 8) as *const u32).read_volatile()) };
+                let (physical, length) = if self.little_endian { (u64::from_le(physical), u32::from_le(length)) } else { (physical, length) };
+                sync(physical, length, false);
+            }
+            if flags & DESC_NEXT == 0 {
+                break;
+            }
+            tail = self.read16(at + 14);
             count += 1;
         }
         let free_head = self.free_head;
@@ -758,7 +889,7 @@ mod tests {
     #[test]
     fn write_then_read_back() {
         let (_memory, mut queue, mut disk) = setup(8);
-        let mut write = Request { header: block::header(block::WRITE, 5), data: [0xAB; 512], status: 0xFF };
+        let mut write = Request { header: block::header(block::WRITE, 5, false), data: [0xAB; 512], status: 0xFF };
         let id = queue.submit(&buffers(&mut write, false)).unwrap();
         assert_eq!(queue.free(), 5);
         assert_eq!(queue.take_used(), None, "not done before the device runs");
@@ -767,17 +898,53 @@ mod tests {
         assert_eq!((write.status, queue.free()), (block::OK, 8));
         assert_eq!(disk.sectors[5], [0xAB; 512]);
 
-        let mut read = Request { header: block::header(block::READ, 5), data: [0; 512], status: 0xFF };
+        let mut read = Request { header: block::header(block::READ, 5, false), data: [0; 512], status: 0xFF };
         queue.submit(&buffers(&mut read, true)).unwrap();
         disk.run();
         assert_eq!(queue.take_used().map(|(_, n)| n), Some(513));
         assert_eq!((read.status, read.data), (block::OK, [0xAB; 512]));
     }
 
+    /// What the queue asked to be synced (K164): (physical, length, to the device).
+    static SYNCED: std::sync::Mutex<Vec<(u64, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+
+    fn record(physical: u64, length: u32, to_device: bool) {
+        SYNCED.lock().unwrap().push((physical, length, to_device));
+    }
+
+    #[test]
+    fn a_device_that_does_not_see_the_caches_is_synced_around_each_request() {
+        let (memory, mut queue, mut disk) = setup(8);
+        let base = memory.0 as u64;
+        queue.sync_with(base, record);
+        let mut read = Request { header: block::header(block::READ, 5, false), data: [0; 512], status: 0xFF };
+        let asked = buffers(&mut read, true);
+        let rings = Layout::legacy(8);
+        assert_eq!(SYNCED.lock().unwrap().drain(..).collect::<Vec<_>>(), [(base, rings.total as u32, true)], "the rings, as set up");
+        queue.submit(&asked).unwrap();
+        assert_eq!(
+            SYNCED.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            [
+                (asked[0].physical, 16, true),   // the header: the device reads it
+                (asked[1].physical, 512, false), // the data: the device writes it
+                (asked[2].physical, 1, false),   // the status, the same
+                (base, (rings.available + 4 + 2 * 8) as u32, true),
+                (base + rings.available as u64 + 2, 2, true), // the index, last
+            ]
+        );
+        disk.run();
+        assert!(queue.take_used().is_some());
+        assert_eq!(
+            SYNCED.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            [(base + rings.used as u64, 4 + 8 * 8, false), (asked[1].physical, 512, false), (asked[2].physical, 1, false)],
+            "the used ring, then the buffers the device wrote"
+        );
+    }
+
     #[test]
     fn errors_come_back_in_the_status() {
         let (_memory, mut queue, mut disk) = setup(8);
-        let mut read = Request { header: block::header(block::READ, 1000), data: [0; 512], status: 0xFF };
+        let mut read = Request { header: block::header(block::READ, 1000, false), data: [0; 512], status: 0xFF };
         queue.submit(&buffers(&mut read, true)).unwrap();
         disk.run();
         assert!(queue.take_used().is_some());
@@ -788,7 +955,7 @@ mod tests {
     fn a_full_queue_refuses_and_recovers() {
         let (_memory, mut queue, mut disk) = setup(8);
         let mut requests: Vec<Request> =
-            (0..3).map(|n| Request { header: block::header(block::WRITE, n), data: [n as u8; 512], status: 0xFF }).collect();
+            (0..3).map(|n| Request { header: block::header(block::WRITE, n, false), data: [n as u8; 512], status: 0xFF }).collect();
         // 8 descriptors: two requests of three fit, a third does not.
         let ids: Vec<Option<u16>> = requests.iter_mut().map(|r| queue.submit(&buffers(r, false))).collect();
         assert!(ids[0].is_some() && ids[1].is_some() && ids[2].is_none());
@@ -801,13 +968,16 @@ mod tests {
     }
 
     #[test]
+    // 70,000 requests: minutes under Miri, and how indexes wrap does not
+    // depend on the byte order, which is what `make bigendian-test` asks.
+    #[cfg_attr(miri, ignore)]
     fn indexes_wrap_around() {
         // The ring indexes are 16-bit and run forever: past 65535 they
         // wrap, and slot = index % size must keep working.
         let (_memory, mut queue, mut disk) = setup(4);
         let mut r = Request { header: [0; 16], data: [0; 512], status: 0 };
         for n in 0..70_000u32 {
-            r.header = block::header(block::WRITE, u64::from(n % 64));
+            r.header = block::header(block::WRITE, u64::from(n % 64), false);
             r.data[0] = n as u8;
             queue.submit(&buffers(&mut r, false)).unwrap();
             assert_eq!(disk.run(), 1);
@@ -819,6 +989,40 @@ mod tests {
     /// A card that hands buffers back in an order of its own: what a
     /// receive queue sees, where every buffer is offered ahead of time
     /// and comes back when a frame happens to arrive.
+    #[test]
+    fn a_modern_queue_is_little_endian_whatever_the_cpu() {
+        // Its rings in memory, byte by byte: the device's order (K163).
+        // On a little-endian CPU the same as a legacy queue; run on a
+        // big-endian one (`make bigendian-test`: s390x, under Miri) this
+        // is what tells the two apart.
+        let layout = Layout::legacy(8);
+        let memory = Memory::new(layout.total);
+        // SAFETY: `memory` is page-aligned, zeroed, and big enough.
+        let mut queue = unsafe { Queue::modern(memory.0, layout) };
+        let id = queue.submit(&[Buffer { physical: 0x0102_0304_0506_0708, length: 0x1122_3344, device_writes: true }]).unwrap();
+        // SAFETY: the test's queue memory.
+        let bytes = unsafe { core::slice::from_raw_parts(memory.0, layout.total) };
+        let descriptor = &bytes[id as usize * DESC_SIZE..][..DESC_SIZE];
+        assert_eq!(&descriptor[..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&descriptor[8..12], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(&descriptor[12..14], &DESC_WRITE.to_le_bytes(), "flags");
+        // The available ring: its index is now 1, and its first entry
+        // the descriptor's.
+        let available = &bytes[layout.available..];
+        assert_eq!(&available[2..4], &1u16.to_le_bytes());
+        assert_eq!(&available[4..6], &id.to_le_bytes());
+        // The device returns it, writing little-endian: the queue reads
+        // what it wrote.
+        // SAFETY: the test's queue memory.
+        unsafe {
+            let used = memory.0.add(layout.used);
+            used.add(4).cast::<[u8; 4]>().write(u32::from(id).to_le_bytes());
+            used.add(8).cast::<[u8; 4]>().write(512u32.to_le_bytes());
+            used.add(2).cast::<[u8; 2]>().write(1u16.to_le_bytes());
+        }
+        assert_eq!(queue.take_used(), Some((id, 512)));
+    }
+
     #[test]
     fn single_buffers_come_back_in_any_order_and_are_reusable() {
         let layout = Layout::legacy(8);
@@ -876,9 +1080,13 @@ mod tests {
     #[test]
     fn a_network_card_is_asked_for_its_address_and_its_link_and_nothing_more() {
         // QEMU offers a long list (checksums, merged buffers, a control
-        // queue...): only two of them are taken.
+        // queue...): the address, the link and the offloads (K58) are
+        // taken, nothing else.
         let offered = 0x79bf_ffe7;
-        assert_eq!(net::accepted(offered), net::FEATURE_MAC | net::FEATURE_STATUS);
+        let offloads = net::FEATURE_CSUM | net::FEATURE_GUEST_CSUM | net::FEATURE_HOST_TSO4;
+        assert_eq!(net::accepted(offered), net::FEATURE_MAC | net::FEATURE_STATUS | offloads);
+        // Cutting segments without finishing checksums is not allowed.
+        assert_eq!(net::accepted(net::FEATURE_MAC | net::FEATURE_HOST_TSO4), net::FEATURE_MAC);
         assert_eq!(net::accepted(net::FEATURE_MAC), net::FEATURE_MAC);
         assert_eq!(net::accepted(0), 0);
         // The link: what the status says, if the card says at all.

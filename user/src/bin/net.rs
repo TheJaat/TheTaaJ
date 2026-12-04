@@ -33,23 +33,35 @@
 //!     other machine shrinks to nothing: the sender across the network
 //!     has to wait. The program's slowness travels all the way back.
 //!
-//! The address is fixed, for now: 10.0.2.15 in the network 10.0.2.0/24
-//! with its router at 10.0.2.2 - what QEMU's own little network gives a
-//! machine. Asking the network for an address (DHCP) is not written.
+//! The address is asked of the network first (K30, DHCP): what its
+//! server gives - address, network, router, name server - is taken. If
+//! no server answers in a second and a half, the fixed one: 10.0.2.15
+//! in the network 10.0.2.0/24 with its router at 10.0.2.2, what QEMU's
+//! own little network gives a machine.
 //!
 //! When the card's driver is replaced, the frames stop coming (the
 //! channel they came on closes): this service asks the new driver for
-//! them again. When this service is replaced, its sockets are gone:
-//! the programs that had them are told by their channels closing.
+//! them again. When this service is replaced (K59), its UDP sockets and
+//! the ports listened on go on: each is left in its hold (K146) - the
+//! channel, the port, how many connections its program will take - and
+//! a service started again takes them all back. Its programs never know;
+//! datagrams that came meanwhile are lost, as a network may lose any. A
+//! connection cannot go on - what was sent and acknowledged went with
+//! the old process - and its program is told the network went away:
+//! its channel closes without a word (`taaj::net`: ENETDOWN in C).
 
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use abi::net::{self as protocol, Info, Ping};
-use net::stack::{Config, Received, Sent, Stack, Wire, TCP_CONNECTIONS};
+use net::{dhcp, ntp};
+use net::stack::{Config, Hint, Offloads, Received, Rule, Sent, Stack, State6, Wire, TCP_CONNECTIONS};
 use net::tcp::{Failure, State};
 use net::wire::ethernet;
-use net::Ipv4;
+use net::{Ip, Ipv4, Ipv6};
+use taaj::hold::Hold;
 use taaj::nic::{Frames, Nic};
 use taaj::services::Services;
 use taaj::{println, Error, Handle};
@@ -60,16 +72,19 @@ const ADDRESS: Ipv4 = Ipv4([10, 0, 2, 15]);
 const PREFIX: u8 = 24;
 const GATEWAY: Ipv4 = Ipv4([10, 0, 2, 2]);
 
-/// The frame types this service takes from the card.
-const TYPES: [u16; 2] = [ethernet::TYPE_IPV4, ethernet::TYPE_ARP];
+/// The frame types this service takes from the card (IPv6's too, K36).
+const TYPES: [u16; 3] = [ethernet::TYPE_IPV4, ethernet::TYPE_ARP, net::wire::ipv6::ETHERTYPE];
 
 /// How many UDP ports, and how many TCP ports listened on, there can
 /// be at once. (With the connections, the card and the requests they
 /// are everything this service waits on, and one wait takes at most
 /// `abi::WAIT_HANDLES_MAX` things.)
-const SOCKETS: usize = 10;
-const LISTENERS: usize = 4;
-const _: () = assert!(2 + SOCKETS + LISTENERS + TCP_CONNECTIONS <= abi::WAIT_HANDLES_MAX as usize);
+const SOCKETS: usize = 64;
+const LISTENERS: usize = 16;
+// Every channel is waited on through one port (K55, TheTaaJ net-1): not
+// WAIT_HANDLES_MAX at most, as in one object_wait (10 sockets, 4
+// listeners and 16 connections before), but the service's handles.
+const _: () = assert!(2 + SOCKETS + LISTENERS + TCP_CONNECTIONS + 64 <= abi::HANDLES_MAX);
 const PINGS: usize = 8;
 /// Where ports given out to programs that asked for "any" begin (the
 /// range set aside for that: 49152 to 65535).
@@ -85,6 +100,9 @@ const FRAMES_AT_ONCE: usize = 16;
 struct Socket {
     port: u16,
     channel: Handle,
+    /// Its messages carry IPv6's addresses (K36: UDP_BIND6), and IPv4's
+    /// as ::ffff:a.b.c.d; else IPv4's alone.
+    six: bool,
 }
 
 /// A TCP port that is listened on.
@@ -94,6 +112,9 @@ struct Listener {
     channel: Handle,
     /// How many connections its program has said it will take.
     wanted: u32,
+    /// Connections from either kind of machine, handed over with IPv6's
+    /// addresses (K36: TCP_LISTEN6); else from IPv4's alone.
+    six: bool,
 }
 
 /// A TCP connection's other half: the channel to its program. (Which
@@ -118,14 +139,68 @@ enum Watched {
     Stream(usize),
 }
 
+// The port's keys (K55): the card's frames, the requests, then each kind
+// of slot in its own range.
+const KEY_FRAMES: u64 = 0;
+const KEY_REQUESTS: u64 = 1;
+/// "net.admin"'s requests (K56): the same, and more allowed.
+const KEY_ADMIN: u64 = 2;
+const KEY_SOCKET: u64 = 1 << 16;
+const KEY_LISTENER: u64 = 2 << 16;
+const KEY_STREAM: u64 = 3 << 16;
+
+impl Watched {
+    fn key(self) -> u64 {
+        match self {
+            Watched::Socket(n) => KEY_SOCKET | n as u64,
+            Watched::Listener(n) => KEY_LISTENER | n as u64,
+            Watched::Stream(n) => KEY_STREAM | n as u64,
+        }
+    }
+
+    fn of(key: u64) -> Option<Watched> {
+        let n = (key & 0xFFFF) as usize;
+        match key & !0xFFFF {
+            KEY_SOCKET => Some(Watched::Socket(n)),
+            KEY_LISTENER => Some(Watched::Listener(n)),
+            KEY_STREAM => Some(Watched::Stream(n)),
+            _ => None,
+        }
+    }
+}
+
+/// The port's bindings: each key bound and armed now, with its channel.
+/// Each turn of the loop brings them to what is to be waited on: a key
+/// handed out, or whose channel changed, is bound again; one no longer
+/// waited on is unbound.
+struct Bindings {
+    port: Handle,
+    armed: alloc::collections::BTreeMap<u64, Handle>,
+}
+
+impl Bindings {
+    fn update(&mut self, wanted: &[(u64, Handle)]) {
+        for &(key, channel) in wanted {
+            if self.armed.get(&key) != Some(&channel) && taaj::port_bind(self.port, channel, key, abi::wait::READY).is_ok() {
+                self.armed.insert(key, channel);
+            }
+        }
+        let gone: alloc::vec::Vec<u64> = self.armed.keys().copied().filter(|key| !wanted.iter().any(|(k, _)| k == key)).collect();
+        for key in gone {
+            let _ = taaj::port_unbind(self.port, key);
+            self.armed.remove(&key);
+        }
+    }
+}
+
 /// A ping on its way: who to tell, and what its answer must look like.
 #[derive(Clone, Copy)]
 struct Waiting {
     reply: Handle,
-    to: Ipv4,
+    to: Ip,
     /// The machine on this wire it was handed to: if nobody has *that*
     /// address, the ping went nowhere.
-    hop: Option<Ipv4>,
+    hop: Option<Ip>,
     identifier: u16,
     sequence: u16,
     length: usize,
@@ -150,9 +225,12 @@ fn ping_data(identifier: u16, n: usize) -> u8 {
 /// stuck, and frames are dropped (and counted) at once until one gets
 /// through.
 struct Card<'a> {
-    card: &'a mut Nic,
+    /// The cards, by interface (K57).
+    cards: &'a mut [Nic],
     lost: &'a mut u64,
     stuck: &'a mut bool,
+    /// Frames dropped on purpose, in a hundred, and the dice (K35's test).
+    loss: (u8, &'a mut u64),
 }
 
 /// How long a frame waits for the driver to have room, in ticks.
@@ -160,9 +238,44 @@ const CARD_WAIT: u64 = 2;
 
 impl Wire for Card<'_> {
     fn send(&mut self, frame: &[u8]) {
+        self.send_with(0, frame, None);
+    }
+
+    /// Interface `on`'s card (K57).
+    fn send_on(&mut self, on: usize, frame: &[u8]) {
+        self.send_with(on, frame, None);
+    }
+
+    /// The card finishes the checksum (K58).
+    fn send_hinted(&mut self, frame: &[u8], hint: Hint) {
+        self.send_hinted_on(0, frame, hint);
+    }
+
+    fn send_hinted_on(&mut self, on: usize, frame: &[u8], hint: Hint) {
+        let hint = abi::nic::Hint { checksum_start: hint.checksum_start, checksum_offset: hint.checksum_offset, segment: hint.segment };
+        self.send_with(on, frame, Some(hint));
+    }
+}
+
+impl Card<'_> {
+    fn send_with(&mut self, on: usize, frame: &[u8], hint: Option<abi::nic::Hint>) {
+        // Dropped on purpose (K35's test): as if lost on the wire.
+        if self.loss.0 > 0 {
+            let dice = &mut *self.loss.1;
+            *dice ^= *dice << 13;
+            *dice ^= *dice >> 7;
+            *dice ^= *dice << 17;
+            if *dice % 100 < u64::from(self.loss.0) {
+                return;
+            }
+        }
         let deadline = taaj::ticks() + CARD_WAIT;
+        let Some(card) = self.cards.get_mut(on) else {
+            *self.lost += 1;
+            return;
+        };
         loop {
-            match self.card.send(frame) {
+            match card.send_hinted(frame, hint) {
                 Ok(()) => {
                     *self.stuck = false;
                     return;
@@ -179,8 +292,31 @@ impl Wire for Card<'_> {
     }
 }
 
+/// A time server being asked (K156): who, who wants to know (None: the
+/// service itself, for DHCP's server), when the question left by this
+/// clock, how many times it has, and until when the answer is waited
+/// for (ticks).
+#[derive(Clone, Copy)]
+struct TimeQuery {
+    reply: Option<Handle>,
+    server: Ipv4,
+    port: u16,
+    sent: u64,
+    tries: u8,
+    deadline: u64,
+}
+
+/// Where the question to a time server goes from: NTP's own port.
+const NTP_FROM: u16 = ntp::PORT;
+
 struct Service {
     stack: Stack,
+    /// The system with WRITE, to set the clock with (K156); None if init
+    /// gave none.
+    system: Option<Handle>,
+    time: Option<TimeQuery>,
+    /// The name server DHCP named (K30, for K31's lookups); NONE if none.
+    dns: Ipv4,
     sockets: [Option<Socket>; SOCKETS],
     listeners: [Option<Listener>; LISTENERS],
     streams: [Option<Stream>; TCP_CONNECTIONS],
@@ -200,7 +336,69 @@ struct Service {
     lost: u64,
     /// The driver has not taken a frame however long it was waited for.
     stuck: bool,
+    /// Whether each card had a link at the last look (K32), and when to
+    /// look again.
+    link_up: [bool; CARDS_MAX],
+    link_look: u64,
+    /// Frames dropped on purpose, in a hundred, each way (K35's test).
+    loss: u8,
+    /// Its dice.
+    dice: u64,
+    /// The stack's IPv6 groups as the cards were last told them (K36):
+    /// `generation6` then. None: to be told.
+    groups_told: Option<u32>,
+    /// The IPv6 addresses and router said in the log so far.
+    said6: alloc::vec::Vec<Ipv6>,
+    /// Where its sockets and listeners are left (K59, K146), if init
+    /// gave it a hold.
+    hold: Option<Hold>,
+    /// Asked to end (RESTART, K59's test): after this turn.
+    ending: bool,
 }
+
+/// Socket `socket` left in the hold (K59): under its port, whether it is
+/// IPv6's, and its channel.
+fn keep_socket(hold: Option<&Hold>, socket: &Socket) {
+    if let Some(hold) = hold {
+        hold.keep(&alloc::format!("udp.{}", socket.port), &[u8::from(socket.six)], &[socket.channel]);
+    }
+}
+
+/// Listener `listener` left in the hold (K59): under its port, whether
+/// it is IPv6's and how many connections its program will take, and its
+/// channel. Kept again whenever that number changes.
+fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
+    if let Some(hold) = hold {
+        let [a, b, c, d] = listener.wanted.to_le_bytes();
+        hold.keep(&alloc::format!("listen.{}", listener.port), &[u8::from(listener.six), a, b, c, d], &[listener.channel]);
+    }
+}
+
+fn forget(hold: Option<&Hold>, kind: &str, port: u16) {
+    if let Some(hold) = hold {
+        hold.forget(&alloc::format!("{kind}.{port}"));
+    }
+}
+
+impl Service {
+    /// Whether this frame is one dropped on purpose (K35's test).
+    fn lose(&mut self) -> bool {
+        if self.loss == 0 {
+            return false;
+        }
+        self.dice ^= self.dice << 13;
+        self.dice ^= self.dice >> 7;
+        self.dice ^= self.dice << 17;
+        self.dice % 100 < u64::from(self.loss)
+    }
+}
+
+/// How often the card's link is looked at (K32): a second.
+const LINK_LOOK: u64 = 100;
+/// Cards at most (K57): "nic", and "nic.2".
+const CARDS_MAX: usize = 2;
+/// The second card's frames, on the port (K57).
+const KEY_FRAMES_2: u64 = 3;
 
 fn answer(reply: Handle, message: &[u8]) {
     let _ = taaj::send(reply, message, &[]);
@@ -226,28 +424,248 @@ impl Service {
         counters[protocol::SEGMENTS_IN] = counted.segments_in;
         counters[protocol::SEGMENTS_AGAIN] = counted.segments_again;
         counters[protocol::SEGMENTS_REFUSED] = counted.refused;
-        Info { mac: config.mac, address: config.address.0, prefix: config.prefix, gateway: config.gateway.0, counters }
+        counters[protocol::REASSEMBLED] = counted.reassembled;
+        counters[protocol::PIECES_DROPPED] = counted.pieces_dropped;
+        counters[protocol::ICMP_ERRORS] = counted.icmp_errors;
+        counters[protocol::FILTERED] = counted.filtered;
+        Info { mac: config.mac, address: config.address.0, prefix: config.prefix, gateway: config.gateway.0, counters, dns: self.dns.0 }
+    }
+
+    /// IPv6's side of `info` (K36): the first card's router, the name
+    /// server a router named, and every card's addresses.
+    fn info6(&self) -> protocol::Info6 {
+        let mut info = protocol::Info6 { router: self.stack.router6(0).unwrap_or_default().0, dns: self.stack.dns6().unwrap_or_default().0, ..protocol::Info6::default() };
+        for on in 0..self.stack.interfaces().len() {
+            for address in self.stack.addresses6(on) {
+                if info.count == protocol::INFO6_ADDRESSES_MAX {
+                    return info;
+                }
+                let state = match address.state {
+                    State6::Tentative { .. } => protocol::ADDRESS_TENTATIVE,
+                    State6::Preferred => protocol::ADDRESS_PREFERRED,
+                    State6::Duplicate => protocol::ADDRESS_DUPLICATE,
+                };
+                info.addresses[info.count] = (address.address.0, address.prefix, state);
+                info.count += 1;
+            }
+        }
+        info
+    }
+
+    /// The cards told the IPv6 groups the stack wants frames for, when
+    /// they have changed (K36); and each address said in the log once
+    /// it is this machine's, or someone else's.
+    fn sync6(&mut self, card: &mut [Nic]) {
+        let generation = self.stack.generation6();
+        if self.groups_told != Some(generation) {
+            self.groups_told = Some(generation);
+            for (on, nic) in card.iter_mut().enumerate() {
+                if nic.groups(&self.stack.groups6(on)).is_err() {
+                    println!("[net] the card's driver takes no groups: IPv6 cannot find its neighbours");
+                }
+            }
+        }
+        for on in 0..self.stack.interfaces().len() {
+            for address in self.stack.addresses6(on) {
+                if self.said6.contains(&address.address) {
+                    continue;
+                }
+                match address.state {
+                    State6::Preferred if address.address.is_link_local() => println!("[net] IPv6: {} on the wire", address.address),
+                    State6::Preferred => println!("[net] IPv6: this machine is {}/{}, from a router's prefix", address.address, address.prefix),
+                    State6::Duplicate => println!("[net] IPv6: {} is someone else's on the wire: not used", address.address),
+                    State6::Tentative { .. } => continue,
+                }
+                self.said6.push(address.address);
+            }
+        }
+        if let Some(router) = self.stack.router6(0).filter(|router| !self.said6.contains(router)) {
+            println!("[net] IPv6: the router is {router}{}", self.stack.dns6().map_or(alloc::string::String::new(), |dns| alloc::format!("; the name server is {dns}")));
+            self.said6.push(router);
+        }
     }
 
     fn close_socket(&mut self, n: usize) {
         if let Some(socket) = self.sockets[n].take() {
+            forget(self.hold.as_ref(), "udp", socket.port);
             let _ = taaj::close(socket.channel);
         }
     }
 
+    /// What the last process left in the hold (K59), taken back: each
+    /// socket and listener served again under its port - and kept anew,
+    /// for the next. One that cannot be (its port taken meanwhile, no
+    /// room, what was kept not understood) is let go: its program finds
+    /// its channel closed.
+    fn take_back(&mut self) {
+        let Some(hold) = self.hold.take() else { return };
+        let (mut sockets, mut listeners, mut lost) = (0, 0, 0);
+        let taken = |name: &str| {
+            let kept = hold.take(name);
+            hold.forget(name);
+            kept
+        };
+        let mut held = alloc::vec::Vec::new();
+        for name in hold.list("udp.") {
+            held.extend(taken(&name).map(|kept| (true, name, kept)));
+        }
+        for name in hold.list("listen.") {
+            held.extend(taken(&name).map(|kept| (false, name, kept)));
+        }
+        for (udp, name, (data, handles)) in held {
+            let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);
+            let back = match (port, &data[..], &handles[..]) {
+                (Some(port), &[six @ (0 | 1)], &[channel]) if udp => {
+                    let free = !self.sockets.iter().flatten().any(|socket| socket.port == port);
+                    match self.sockets.iter().position(Option::is_none).filter(|_| free) {
+                        Some(slot) => {
+                            let socket = Socket { port, channel, six: six == 1 };
+                            self.sockets[slot] = Some(socket);
+                            keep_socket(Some(&hold), &socket);
+                            sockets += 1;
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                (Some(port), &[six @ (0 | 1), a, b, c, d], &[channel]) if !udp => {
+                    let slot = self.listeners.iter().position(Option::is_none);
+                    match slot.filter(|_| self.stack.tcp_port_free(port) && self.stack.tcp_listen(port)) {
+                        Some(slot) => {
+                            let listener = Listener { port, channel, wanted: u32::from_le_bytes([a, b, c, d]), six: six == 1 };
+                            self.listeners[slot] = Some(listener);
+                            keep_listener(Some(&hold), &listener);
+                            listeners += 1;
+                            true
+                        }
+                        None => false,
+                    }
+                }
+                _ => false,
+            };
+            if !back {
+                for handle in handles {
+                    let _ = taaj::close(handle);
+                }
+                lost += 1;
+            }
+        }
+        if sockets + listeners + lost > 0 {
+            println!("[net] taken back from the last one: sockets {sockets}, listeners {listeners}; gone {lost}");
+        }
+        self.hold = Some(hold);
+    }
+
+    /// Asks the network for an address (K30): DISCOVER, up to three
+    /// times half a second apart, until a server offers one; REQUEST it,
+    /// and its ACK is the lease. None if no server answered, or the
+    /// driver went.
+    /// DHCP on interface `on`'s card, its frames from `frames`.
+    fn ask_dhcp(&mut self, card: &mut [Nic], on: usize, frames: &mut Frames) -> Option<dhcp::Lease> {
+        let mac = self.stack.interfaces().get(on)?.mac;
+        // Random (K29), so that another machine cannot answer first with
+        // a lease of its own; else the clock and the card.
+        let mut random = [0u8; 4];
+        let xid = match taaj::random(&mut random) {
+            Ok(()) => u32::from_le_bytes(random),
+            Err(_) => (taaj::ticks() as u32).wrapping_mul(0x9E37_79B9) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]),
+        };
+        let mut out = [0u8; dhcp::MESSAGE_MAX];
+        let mut frame = [0u8; abi::nic::FRAME_MAX];
+        let mut offered: Option<(Ipv4, Ipv4)> = None;
+        let mut discovers = 0;
+        for _ in 0..6 {
+            let length = match offered {
+                None => {
+                    if discovers == 3 {
+                        return None;
+                    }
+                    discovers += 1;
+                    dhcp::discover(&mut out, mac, xid)
+                }
+                Some((address, server)) => dhcp::request(&mut out, mac, xid, address, server),
+            };
+            let now = taaj::ticks();
+            {
+                let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
+                self.stack.send_udp_on(on, dhcp::CLIENT_PORT, Ipv4::BROADCAST, dhcp::SERVER_PORT, &out[..length], now * MS_PER_TICK, &mut wire);
+            }
+            let until = now + 500 / MS_PER_TICK;
+            loop {
+                let (length, checked) = match frames.next_checked_until(&mut frame, until) {
+                    Ok(Some(arrived)) => arrived,
+                    Ok(None) => break,
+                    Err(_) => return None,
+                };
+                let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
+                let Received::Udp { to_port: dhcp::CLIENT_PORT, payload, .. } = self.stack.receive_on(on, &frame[..length], checked, taaj::ticks() * MS_PER_TICK, &mut wire) else {
+                    continue;
+                };
+                match (dhcp::parse(payload, mac, xid), offered) {
+                    (Some(dhcp::Reply::Offer { address, server }), None) => {
+                        offered = Some((address, server));
+                        break;
+                    }
+                    (Some(dhcp::Reply::Ack(lease)), Some(_)) => return Some(lease),
+                    (Some(dhcp::Reply::Nak), Some(_)) => {
+                        offered = None;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
     /// One frame from the card, through the stack; what comes out for
     /// a program is passed on.
-    fn frame(&mut self, frame: &[u8], card: &mut Nic, now: u64) {
-        let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
-        match self.stack.receive(frame, now * MS_PER_TICK, &mut wire) {
+    /// `checked`: the card checked its checksums (K58).
+    /// From interface `on`'s card (K57).
+    fn frame(&mut self, on: usize, frame: &[u8], checked: bool, card: &mut [Nic], now: u64) {
+        if self.lose() {
+            return;
+        }
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
+        match self.stack.receive_on(on, frame, checked, now * MS_PER_TICK, &mut wire) {
+            // The time server's answer (K156): the clock set, and whoever
+            // asked told.
+            Received::Udp { from, from_port, to_port: NTP_FROM, payload, .. }
+                if self.time.is_some_and(|query| Ip::V4(query.server) == from && query.port == from_port) =>
+            {
+                let Some(query) = self.time else { return };
+                let Some(said) = ntp::answer(payload, query.sent) else { return };
+                let back = taaj::realtime_ns();
+                let offset = said.offset(query.sent, back);
+                let now_is = (back as i64).saturating_add(offset).max(0) as u64;
+                let set = self.system.map(|system| taaj::clock_set(system, now_is));
+                self.time = None;
+                let mut message = [0u8; protocol::TIME_SYNC_REPLY];
+                message[0] = if matches!(set, Some(Ok(()))) { protocol::OK } else { protocol::NOT_ALLOWED };
+                message[1..9].copy_from_slice(&taaj::realtime_ns().to_le_bytes());
+                message[9..17].copy_from_slice(&offset.to_le_bytes());
+                message[17] = said.stratum;
+                println!("[net] the time from {}:{} (stratum {}): the clock moved {} ms", query.server, query.port, said.stratum, offset / 1_000_000);
+                if let Some(reply) = query.reply {
+                    answer(reply, &message);
+                }
+            }
             Received::Udp { from, from_port, to_port, payload, packet } => {
-                let Some(n) = self.sockets.iter().position(|socket| socket.is_some_and(|socket| socket.port == to_port)) else {
+                // (An IPv4 socket has no way to say an IPv6 address: to
+                // it, that datagram is for a port nobody has.)
+                let takes = |socket: &Socket| socket.port == to_port && (socket.six || matches!(from, Ip::V4(_)));
+                let Some(n) = self.sockets.iter().position(|socket| socket.as_ref().is_some_and(takes)) else {
                     self.no_such_port += 1;
                     self.stack.refuse_udp(packet, now * MS_PER_TICK, &mut wire);
                     return;
                 };
                 let mut message = [0u8; abi::MESSAGE_MAX as usize];
-                let Some(length) = protocol::datagram_encode(&mut message, from.0, from_port, payload) else {
+                let encoded = match (self.sockets[n].is_some_and(|socket| socket.six), from) {
+                    (true, from) => protocol::datagram6_encode(&mut message, from.to_ipv6().0, from_port, payload),
+                    (false, Ip::V4(from)) => protocol::datagram_encode(&mut message, from.0, from_port, payload),
+                    (false, Ip::V6(_)) => None,
+                };
+                let Some(length) = encoded else {
                     self.not_taken += 1; // more than a message carries
                     return;
                 };
@@ -273,20 +691,42 @@ impl Service {
                 };
                 if let Some(slot) = self.pings.iter_mut().find(|slot| slot.as_ref().is_some_and(matches)) {
                     if let Some(ping) = slot.take() {
-                        answer(ping.reply, &[protocol::OK, from.0[0], from.0[1], from.0[2], from.0[3], ttl]);
+                        match from {
+                            Ip::V4(from) => answer(ping.reply, &[protocol::OK, from.0[0], from.0[1], from.0[2], from.0[3], ttl]),
+                            Ip::V6(from) => {
+                                let mut message = [0u8; 1 + protocol::PING6_REPLY_SIZE];
+                                message[0] = protocol::OK;
+                                message[1..17].copy_from_slice(&from.0);
+                                message[17] = ttl;
+                                answer(ping.reply, &message);
+                            }
+                        }
                     }
                 }
             }
-            Received::Handled | Received::Dropped(_) => {}
+            // An ICMP error about a datagram (K34): its program is told,
+            // on its socket's channel. Not a datagram, so not counted as
+            // one if it cannot be taken.
+            Received::UdpError { from_port, to, to_port, refused } => {
+                if let Some(socket) = self.sockets.iter().flatten().find(|socket| socket.port == from_port) {
+                    let status = if refused { protocol::REFUSED } else { protocol::UNREACHABLE };
+                    let _ = match (socket.six, to) {
+                        (true, to) => taaj::send(socket.channel, &protocol::datagram6_error_encode(status, to.to_ipv6().0, to_port), &[]),
+                        (false, Ip::V4(to)) => taaj::send(socket.channel, &protocol::datagram_error_encode(status, to.0, to_port), &[]),
+                        (false, Ip::V6(_)) => Ok(()),
+                    };
+                }
+            }
+            Received::Handled | Received::Piece | Received::Dropped(_) => {}
         }
     }
 
     /// The clock: questions asked again or given up, pings waited for
     /// long enough.
-    fn tick(&mut self, card: &mut Nic, now: u64) {
+    fn tick(&mut self, card: &mut [Nic], now: u64) {
         let mut gone = [None; 4];
         let mut count = 0;
-        self.stack.tick(now * MS_PER_TICK, &mut Card { card, lost: &mut self.lost, stuck: &mut self.stuck }, &mut |hop| {
+        self.stack.tick(now * MS_PER_TICK, &mut Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) }, &mut |hop| {
             if count < gone.len() {
                 gone[count] = Some(hop);
                 count += 1;
@@ -296,7 +736,7 @@ impl Service {
             let Some(ping) = *slot else { continue };
             // Nobody has the address it was to be handed to: given up
             // on, or - when the wait is over first - not heard of yet.
-            let nobody = |hop: Ipv4| self.stack.neighbour(hop, now * MS_PER_TICK).is_none();
+            let nobody = |hop: Ip| self.stack.neighbour(hop, now * MS_PER_TICK).is_none();
             let status = if ping.hop.is_some() && gone[..count].contains(&ping.hop) {
                 protocol::UNREACHABLE
             } else if now >= ping.deadline {
@@ -313,33 +753,110 @@ impl Service {
     fn next_timer(&self) -> u64 {
         let stack = self.stack.next_timer().map(|ms| ms.div_ceil(MS_PER_TICK));
         let pings = self.pings.iter().flatten().map(|ping| ping.deadline).min();
-        stack.into_iter().chain(pings).chain(self.retry).min().unwrap_or(u64::MAX)
+        let time = self.time.map(|query| query.deadline);
+        stack.into_iter().chain(pings).chain(self.retry).chain(time).chain([self.link_look]).min().unwrap_or(u64::MAX)
     }
 
-    fn ping(&mut self, ping: Ping, reply: Handle, card: &mut Nic, now: u64) {
+    /// Each card's link, looked at once a second (K32): said when it
+    /// goes down - a cable pulled, a switch off - and when it comes back;
+    /// and then DHCP asked again, since the network at the other end may
+    /// be another one. Without an answer the address stays as it was.
+    fn link(&mut self, card: &mut [Nic], frames: &mut [Frames], now: u64) {
+        if now < self.link_look {
+            return;
+        }
+        self.link_look = now + LINK_LOOK;
+        for on in 0..card.len().min(frames.len()) {
+            let Ok(info) = card[on].info() else { continue };
+            if info.link_up == self.link_up[on] {
+                continue;
+            }
+            self.link_up[on] = info.link_up;
+            let which = if card.len() > 1 { alloc::format!(" (card {})", on + 1) } else { alloc::string::String::new() };
+            if !info.link_up {
+                println!("[net] the link is down{which}: nothing reaches the network until it is back");
+                continue;
+            }
+            println!("[net] the link is back{which}: asking DHCP again");
+            let config = self.stack.interfaces()[on];
+            match self.ask_dhcp(card, on, &mut frames[on]) {
+                Some(lease) => {
+                    self.stack.set_interface(on, Config { mac: config.mac, address: lease.address, prefix: lease.prefix, gateway: lease.router.unwrap_or(Ipv4::NONE) });
+                    if let Some(dns) = lease.dns.filter(|_| on == 0) {
+                        self.dns = dns;
+                    }
+                    println!("[net] this machine is {}/{} again{which}, from {}, for {} s", lease.address, lease.prefix, lease.server, lease.seconds);
+                }
+                None => println!("[net] no DHCP server answered: still {}/{}", config.address, config.prefix),
+            }
+        }
+    }
+
+    /// Asks the time server at `port` on `server` (K156); `reply` is told
+    /// when the clock is set, or why not.
+    fn time_sync(&mut self, server: Ipv4, port: u16, reply: Option<Handle>, card: &mut [Nic], now: u64) {
+        let refuse = |status: u8| {
+            if let Some(reply) = reply {
+                answer(reply, &[status]);
+            }
+        };
+        if self.system.is_none() {
+            return refuse(protocol::NOT_ALLOWED);
+        }
+        if self.time.is_some() {
+            return refuse(protocol::NO_ROOM);
+        }
+        if self.sockets.iter().flatten().any(|socket| socket.port == NTP_FROM) {
+            return refuse(protocol::IN_USE);
+        }
+        self.time = Some(TimeQuery { reply, server, port, sent: 0, tries: 0, deadline: 0 });
+        self.ask_time(card, now);
+    }
+
+    /// The question to the time server, once more.
+    fn ask_time(&mut self, card: &mut [Nic], now: u64) {
+        let Some(query) = self.time.as_mut() else { return };
+        query.tries += 1;
+        query.sent = taaj::realtime_ns();
+        query.deadline = now + abi::TICKS_PER_SECOND;
+        let (server, port, question) = (query.server, query.port, ntp::question(query.sent));
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
+        self.stack.send_udp(NTP_FROM, server, port, &question, now * MS_PER_TICK, &mut wire);
+    }
+
+    /// No answer from the time server in time: asked again, once, then
+    /// given up on.
+    fn time_tick(&mut self, card: &mut [Nic], now: u64) {
+        let Some(query) = self.time else { return };
+        if now < query.deadline {
+            return;
+        }
+        if query.tries < 2 {
+            return self.ask_time(card, now);
+        }
+        self.time = None;
+        println!("[net] the time server {}:{} did not answer", query.server, query.port);
+        if let Some(reply) = query.reply {
+            answer(reply, &[protocol::TIMED_OUT]);
+        }
+    }
+
+    /// A ping to `to` (PING, or PING6 for an IPv6 address: K36).
+    fn ping(&mut self, to: Ip, sequence: u16, length: u16, wait: u32, reply: Handle, card: &mut [Nic], now: u64) {
         let Some(slot) = self.pings.iter().position(|slot| slot.is_none()) else {
             return answer(reply, &[protocol::NO_ROOM]);
         };
         self.identifier = self.identifier.wrapping_add(1);
         let identifier = self.identifier;
-        let to = Ipv4(ping.to);
         let mut data = [0u8; protocol::PING_DATA_MAX as usize];
-        let length = usize::from(ping.length);
+        let length = usize::from(length);
         for (n, byte) in data[..length].iter_mut().enumerate() {
             *byte = ping_data(identifier, n);
         }
-        let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
-        match self.stack.send_echo(to, identifier, ping.sequence, &data[..length], now * MS_PER_TICK, &mut wire) {
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
+        match self.stack.send_echo(to, identifier, sequence, &data[..length], now * MS_PER_TICK, &mut wire) {
             Sent::Sent | Sent::Waiting => {
-                self.pings[slot] = Some(Waiting {
-                    reply,
-                    to,
-                    hop: self.stack.next_hop(to),
-                    identifier,
-                    sequence: ping.sequence,
-                    length,
-                    deadline: now + u64::from(ping.wait),
-                });
+                self.pings[slot] = Some(Waiting { reply, to, hop: self.stack.next_hop(to), identifier, sequence, length, deadline: now + u64::from(wait) });
             }
             Sent::NoRoom => answer(reply, &[protocol::NO_ROOM]),
             Sent::TooBig => answer(reply, &[protocol::TOO_BIG]),
@@ -360,9 +877,9 @@ impl Service {
         }
     }
 
-    fn connect(&mut self, to: Ipv4, to_port: u16, reply: Handle, channel: Handle, card: &mut Nic, now: u64) {
+    fn connect(&mut self, to: Ip, to_port: u16, reply: Handle, channel: Handle, card: &mut [Nic], now: u64) {
         let port = self.free_tcp_port();
-        let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         match self.stack.tcp_connect(port, to, to_port, now * MS_PER_TICK, &mut wire) {
             // The answer comes when the connection is made, or is
             // known not to be (`pump`).
@@ -374,11 +891,14 @@ impl Service {
         }
     }
 
-    fn listen(&mut self, asked: u16, reply: Handle, channel: Handle) {
+    fn listen(&mut self, asked: u16, reply: Handle, channel: Handle, admin: bool, six: bool) {
         let refuse = |status: u8| {
             let _ = taaj::close(channel);
             answer(reply, &[status]);
         };
+        if !may_use(asked, admin) {
+            return refuse(protocol::NOT_ALLOWED);
+        }
         let Some(slot) = self.listeners.iter().position(|listener| listener.is_none()) else {
             return refuse(protocol::NO_ROOM);
         };
@@ -389,14 +909,16 @@ impl Service {
         if !self.stack.tcp_listen(port) {
             return refuse(protocol::NO_ROOM);
         }
-        self.listeners[slot] = Some(Listener { port, channel, wanted: 0 });
+        let listener = Listener { port, channel, wanted: 0, six };
+        self.listeners[slot] = Some(listener);
+        keep_listener(self.hold.as_ref(), &listener);
         let [low, high] = port.to_le_bytes();
         answer(reply, &[protocol::OK, low, high]);
     }
 
     /// Listener `n` has something: its program will take one more
     /// connection, or has gone.
-    fn listener(&mut self, n: usize, card: &mut Nic, now: u64) {
+    fn listener(&mut self, n: usize, card: &mut [Nic], now: u64) {
         let Some(listener) = self.listeners[n].as_mut() else { return };
         let mut message = [0u8; 8];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -407,24 +929,26 @@ impl Service {
                 }
                 if message[..length] == [protocol::LISTENER_ACCEPT] {
                     listener.wanted = listener.wanted.saturating_add(1);
+                    keep_listener(self.hold.as_ref(), listener);
                 }
             }
             Err(_) => {
                 let _ = taaj::close(listener.channel);
                 let port = listener.port;
+                forget(self.hold.as_ref(), "listen", port);
                 self.listeners[n] = None;
-                self.stack.tcp_unlisten(port, now * MS_PER_TICK, &mut Card { card, lost: &mut self.lost, stuck: &mut self.stuck });
+                self.stack.tcp_unlisten(port, now * MS_PER_TICK, &mut Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) });
             }
         }
     }
 
     /// Stream `n`'s program has sent something - bytes to send, or "no
     /// more" - or has gone.
-    fn stream(&mut self, n: usize, card: &mut Nic, now: u64) {
+    fn stream(&mut self, n: usize, card: &mut [Nic], now: u64) {
         let Some(stream) = self.streams[n].as_mut() else { return };
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         match taaj::receive(stream.channel, &mut message, &mut handles) {
             Ok((length, count)) => {
                 for &handle in &handles[..count] {
@@ -457,19 +981,36 @@ impl Service {
     /// connection is made, the bytes that arrived, that the other side
     /// is done, that it is over. Called after anything that may have
     /// changed a connection - a frame, the clock, a program's message.
-    fn pump(&mut self, card: &mut Nic, now: u64) {
+    fn pump(&mut self, card: &mut [Nic], now: u64) {
         let ms = now * MS_PER_TICK;
-        let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
+        let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
         self.retry = None;
 
         // New connections, to the listeners that will take them.
         for listener in self.listeners.iter_mut().flatten() {
+            let wanted = listener.wanted;
             while listener.wanted > 0 {
                 let Some((n, from, from_port)) = self.stack.tcp_accept(listener.port) else { break };
+                // From an IPv6 machine, to a program listening for
+                // IPv4's alone: nobody here for it.
+                let message = match (listener.six, from) {
+                    (true, from) => {
+                        let mut message = [0u8; protocol::DATAGRAM6_HEADER];
+                        let _ = protocol::datagram6_encode(&mut message, from.to_ipv6().0, from_port, &[]);
+                        message.to_vec()
+                    }
+                    (false, Ip::V4(from)) => {
+                        let mut message = [0u8; protocol::DATAGRAM_HEADER];
+                        let _ = protocol::datagram_encode(&mut message, from.0, from_port, &[]);
+                        message.to_vec()
+                    }
+                    (false, Ip::V6(_)) => {
+                        self.stack.tcp_abort(n, ms, &mut wire);
+                        continue;
+                    }
+                };
                 listener.wanted -= 1;
-                let mut message = [0u8; protocol::DATAGRAM_HEADER];
                 let handed = taaj::channel_create().and_then(|(ours, theirs)| {
-                    let _ = protocol::datagram_encode(&mut message, from.0, from_port, &[]);
                     taaj::send(listener.channel, &message, &[theirs]).map(|()| ours).inspect_err(|_| {
                         let _ = taaj::close(ours);
                         let _ = taaj::close(theirs);
@@ -481,6 +1022,9 @@ impl Service {
                     // `listener` will notice): nobody to give it to.
                     Err(_) => self.stack.tcp_abort(n, ms, &mut wire),
                 }
+            }
+            if listener.wanted != wanted {
+                keep_listener(self.hold.as_ref(), listener);
             }
         }
 
@@ -572,7 +1116,7 @@ impl Service {
     /// message (or expects none: then it is watched for its program
     /// going away) - that is what makes a program wait when the
     /// network is slower than it is.
-    fn watched(&self, handles: &mut [Handle], which: &mut [Watched]) -> usize {
+    fn watched(&self, wanted: &mut alloc::vec::Vec<(u64, Handle)>) {
         let sockets = self.sockets.iter().enumerate().filter_map(|(n, socket)| Some((socket.as_ref()?.channel, Watched::Socket(n))));
         let listeners = self.listeners.iter().enumerate().filter_map(|(n, listener)| Some((listener.as_ref()?.channel, Watched::Listener(n))));
         let streams = self.streams.iter().enumerate().filter_map(|(n, stream)| {
@@ -580,21 +1124,18 @@ impl Service {
             let room = self.stack.tcp(n).map_or(0, |connection| connection.writable());
             (stream.connecting.is_none() && (stream.shut || room >= protocol::STREAM_DATA_MAX)).then_some((stream.channel, Watched::Stream(n)))
         });
-        let mut count = 0;
-        for (handle, what) in sockets.chain(listeners).chain(streams) {
-            handles[count] = handle;
-            which[count] = what;
-            count += 1;
-        }
-        count
+        wanted.extend(sockets.chain(listeners).chain(streams).map(|(handle, what)| (what.key(), handle)));
     }
 
-    fn bind(&mut self, asked: u16, reply: Handle, channel: Handle) {
+    fn bind(&mut self, asked: u16, reply: Handle, channel: Handle, admin: bool, six: bool) {
         let taken = |sockets: &[Option<Socket>; SOCKETS], port: u16| sockets.iter().flatten().any(|socket| socket.port == port);
         let refuse = |status: u8| {
             let _ = taaj::close(channel);
             answer(reply, &[status]);
         };
+        if !may_use(asked, admin) {
+            return refuse(protocol::NOT_ALLOWED);
+        }
         let Some(slot) = self.sockets.iter().position(|socket| socket.is_none()) else {
             return refuse(protocol::NO_ROOM);
         };
@@ -613,14 +1154,54 @@ impl Service {
             self.next_port = port.checked_add(1).unwrap_or(FIRST_FREE_PORT);
             port
         };
-        self.sockets[slot] = Some(Socket { port, channel });
+        let socket = Socket { port, channel, six };
+        self.sockets[slot] = Some(socket);
+        keep_socket(self.hold.as_ref(), &socket);
         let [low, high] = port.to_le_bytes();
         answer(reply, &[protocol::OK, low, high]);
     }
 
-    /// One message on the request channel.
-    fn request(&mut self, request: &[u8], handles: &[Handle], card: &mut Nic, now: u64) {
+    /// One message on a request channel: "net"'s, or "net.admin"'s
+    /// (`admin`, K56).
+    fn request(&mut self, request: &[u8], handles: &[Handle], card: &mut [Nic], now: u64, admin: bool) {
         match (request, handles) {
+            // Frames dropped on purpose (K35's test of a lossy network).
+            (&[protocol::LOSS_SET, percent], &[reply]) => {
+                if !admin {
+                    answer(reply, &[protocol::NOT_ALLOWED]);
+                } else if percent > protocol::LOSS_MAX {
+                    answer(reply, &[protocol::BAD_REQUEST]);
+                } else {
+                    self.loss = percent;
+                    println!("[net] {percent} frames in a hundred dropped on purpose from now on, each way");
+                    answer(reply, &[protocol::OK]);
+                }
+            }
+            ([protocol::FILTER_GET], &[reply]) => {
+                let mut message = [0u8; 1 + protocol::FILTER_RULES_MAX * protocol::FilterRule::SIZE];
+                let rules = self.stack.filter();
+                for (n, rule) in rules.iter().enumerate() {
+                    let rule = protocol::FilterRule { address: rule.from.0, prefix: rule.prefix, protocol: rule.protocol, port: rule.port };
+                    message[1 + n * protocol::FilterRule::SIZE..][..protocol::FilterRule::SIZE].copy_from_slice(&rule.to_bytes());
+                }
+                answer(reply, &message[..1 + rules.len() * protocol::FilterRule::SIZE]);
+            }
+            ([protocol::FILTER_SET, rules @ ..], &[reply]) => {
+                let decoded: Option<alloc::vec::Vec<Rule>> = rules
+                    .chunks(protocol::FilterRule::SIZE)
+                    .map(|bytes| protocol::FilterRule::from_bytes(bytes).map(|rule| Rule { from: Ipv4(rule.address), prefix: rule.prefix, protocol: rule.protocol, port: rule.port }))
+                    .collect();
+                let status = match decoded {
+                    _ if !admin => protocol::NOT_ALLOWED,
+                    None => protocol::BAD_REQUEST,
+                    Some(rules) if self.stack.set_filter(&rules) => {
+                        println!("[net] the filter has {} rules now", rules.len());
+                        protocol::OK
+                    }
+                    Some(_) => protocol::NO_ROOM,
+                };
+                answer(reply, &[status]);
+            }
             ([protocol::INFO], &[reply]) => {
                 let mut message = [0u8; 1 + Info::SIZE];
                 message[0] = protocol::OK;
@@ -628,18 +1209,52 @@ impl Service {
                 answer(reply, &message);
             }
             ([protocol::PING, ..], &[reply]) => match Ping::from_bytes(request) {
-                Some(ping) => self.ping(ping, reply, card, now),
+                Some(ping) => self.ping(Ip::V4(Ipv4(ping.to)), ping.sequence, ping.length, ping.wait, reply, card, now),
                 None => answer(reply, &[protocol::BAD_REQUEST]),
             },
-            (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel),
-            (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel),
-            ([protocol::TCP_CONNECT, ..], &[reply, channel]) => match protocol::connect_decode(request) {
-                Some((to, port)) => self.connect(Ipv4(to), port, reply, channel, card, now),
-                None => {
-                    let _ = taaj::close(channel);
-                    answer(reply, &[protocol::BAD_REQUEST]);
-                }
+            ([protocol::PING6, ..], &[reply]) => match protocol::Ping6::from_bytes(request) {
+                Some(ping) => self.ping(Ip::from_ipv6(Ipv6(ping.to)), ping.sequence, ping.length, ping.wait, reply, card, now),
+                None => answer(reply, &[protocol::BAD_REQUEST]),
             },
+            // K59's test: answered, then this service ends; init starts
+            // another, which takes back the sockets and listeners.
+            (&[protocol::RESTART], &[reply]) => {
+                if admin {
+                    answer(reply, &[protocol::OK]);
+                    self.ending = true;
+                } else {
+                    answer(reply, &[protocol::NOT_ALLOWED]);
+                }
+            }
+            ([protocol::INFO6], &[reply]) => {
+                let mut message = [0u8; 1 + 32 + protocol::INFO6_ADDRESSES_MAX * protocol::INFO6_ADDRESS];
+                message[0] = protocol::OK;
+                let length = self.info6().write(&mut message[1..]);
+                answer(reply, &message[..1 + length]);
+            }
+            (&[protocol::TIME_SYNC, a, b, c, d, low, high], &[reply]) => {
+                if admin {
+                    self.time_sync(Ipv4([a, b, c, d]), u16::from_le_bytes([low, high]), Some(reply), card, now);
+                } else {
+                    answer(reply, &[protocol::NOT_ALLOWED]);
+                }
+            }
+            (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin, false),
+            (&[protocol::UDP_BIND6, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin, true),
+            (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, admin, false),
+            (&[protocol::TCP_LISTEN6, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, admin, true),
+            ([protocol::TCP_CONNECT | protocol::TCP_CONNECT6, ..], &[reply, channel]) => {
+                let to = protocol::connect_decode(request)
+                    .map(|(to, port)| (Ip::V4(Ipv4(to)), port))
+                    .or_else(|| protocol::connect6_decode(request).map(|(to, port)| (Ip::from_ipv6(Ipv6(to)), port)));
+                match to {
+                    Some((to, port)) => self.connect(to, port, reply, channel, card, now),
+                    None => {
+                        let _ = taaj::close(channel);
+                        answer(reply, &[protocol::BAD_REQUEST]);
+                    }
+                }
+            }
             // Not a request: answered if there is somewhere to answer,
             // and whatever else came with it is not kept.
             (_, handles) => {
@@ -655,7 +1270,7 @@ impl Service {
 
     /// Socket `n` has something: a datagram to send, or its program
     /// has gone.
-    fn socket(&mut self, n: usize, card: &mut Nic, now: u64) {
+    fn socket(&mut self, n: usize, card: &mut [Nic], now: u64) {
         let Some(socket) = self.sockets[n] else { return };
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -665,11 +1280,16 @@ impl Service {
                 for &handle in &handles[..count] {
                     let _ = taaj::close(handle);
                 }
-                if let Some((to, port, data)) = protocol::datagram_decode(&message[..length]) {
-                    let mut wire = Card { card, lost: &mut self.lost, stuck: &mut self.stuck };
+                let decoded = if socket.six {
+                    protocol::datagram6_decode(&message[..length]).map(|(to, port, data)| (Ip::from_ipv6(Ipv6(to)), port, data))
+                } else {
+                    protocol::datagram_decode(&message[..length]).map(|(to, port, data)| (Ip::V4(Ipv4(to)), port, data))
+                };
+                if let Some((to, port, data)) = decoded {
+                    let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice) };
                     // What became of it is counted by the stack; the
                     // program is not told, as on any network.
-                    self.stack.send_udp(socket.port, Ipv4(to), port, data, now * MS_PER_TICK, &mut wire);
+                    self.stack.send_udp(socket.port, to, port, data, now * MS_PER_TICK, &mut wire);
                 }
             }
             Err(_) => self.close_socket(n),
@@ -677,11 +1297,19 @@ impl Service {
     }
 }
 
+/// Whether a program may bind or listen on port `asked` (K56): any
+/// port above the first 1024 (0 is "any free one", which is), and
+/// those only with "net.admin".
+fn may_use(asked: u16, admin: bool) -> bool {
+    admin || asked == 0 || asked >= protocol::PORTS_FOR_ALL
+}
+
 /// Asks the card's driver for this service's frames, for as long as it
-/// takes: a driver being replaced answers when the new one runs.
-fn listen(card: &Nic) -> Frames {
+/// takes: a driver being replaced answers when the new one runs. Both
+/// ways through shared rings (K54), where the driver takes them.
+fn listen(card: &mut Nic) -> Frames {
     loop {
-        if let Ok(frames) = card.listen(&TYPES) {
+        if let Ok(frames) = card.listen_ring(&TYPES) {
             return frames;
         }
         taaj::sleep(10);
@@ -693,33 +1321,30 @@ fn main() -> i64 {
         println!("[net] started without its channels");
         return 1;
     };
+    // "net.admin"'s requests (K56), if init gave them.
+    let mut admin_requests = taaj::startup_handle(2);
     let Ok(driver) = Services::new(registry).lookup("nic") else {
         println!("[net] no network card's driver to be found");
         return 2;
     };
-    let mut card = Nic::new(driver);
-    let described = match card.info() {
+    // The cards (K57): the first, and a second if there is one.
+    let mut card = alloc::vec![Nic::new(driver)];
+    let described = match card[0].info() {
         Ok(info) => info,
         Err(error) => {
             println!("[net] {}", error.describe());
             return 3;
         }
     };
-    let mut frames = listen(&card);
+    let mut frames = alloc::vec![listen(&mut card[0])];
     let mac = described.address;
-    println!(
-        "[net] this machine is {ADDRESS}/{PREFIX} on card {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, with its router at {GATEWAY}{}",
-        mac[0],
-        mac[1],
-        mac[2],
-        mac[3],
-        mac[4],
-        mac[5],
-        if described.link_up { "" } else { " - the link is down" }
-    );
+    // What the card does itself (K58).
+    let offloads = described.offloads;
 
     let mut service = Service {
-        stack: Stack::new(Config { mac, address: ADDRESS, prefix: PREFIX, gateway: GATEWAY }),
+        // No address until DHCP has said (K30): asked from 0.0.0.0.
+        stack: Stack::new(Config { mac, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE }),
+        dns: Ipv4::NONE,
         sockets: [None; SOCKETS],
         listeners: [None; LISTENERS],
         streams: [None; TCP_CONNECTIONS],
@@ -732,62 +1357,213 @@ fn main() -> i64 {
         not_taken: 0,
         lost: 0,
         stuck: false,
+        system: taaj::startup_handle(3),
+        time: None,
+        link_up: [described.link_up, false],
+        loss: 0,
+        dice: taaj::ticks() | 1,
+        link_look: taaj::ticks() + LINK_LOOK,
+        groups_told: None,
+        said6: alloc::vec::Vec::new(),
+        hold: Hold::find(),
+        ending: false,
     };
 
-    // Where the connections' numbering starts should be a secret. This
-    // machine has nothing random to make one from: the clock, the
-    // card's address and this process's number are the best there is,
-    // and anyone on the same wire can guess all three.
-    service.stack.seed((taaj::ticks() as u32).wrapping_mul(0x9E37_79B9) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ (taaj::process_id() as u32) << 20);
+    // Where the connections' numbering starts is a secret (K29): a key
+    // from the kernel's random numbers, which nobody on the wire can
+    // guess. Without them, the clock and the card - which anyone on the
+    // wire can - and it is said.
+    let mut secret = [0u8; net::stack::SECRET];
+    if taaj::random(&mut secret).is_err() {
+        println!("[net] no random numbers from the kernel: connections' first numbers can be guessed");
+        secret[..8].copy_from_slice(&taaj::ticks().to_le_bytes());
+        secret[8..14].copy_from_slice(&mac);
+    }
+    service.stack.seed(secret);
+    // The sockets and listeners the last process had (K59).
+    service.take_back();
+    // What the card does, the stack leaves to it (K58).
+    let checksum = offloads & abi::nic::OFFLOAD_CHECKSUM != 0;
+    service.stack.set_offloads(Offloads { checksum, segment: checksum && offloads & abi::nic::OFFLOAD_SEGMENT != 0 });
+    if offloads != 0 {
+        let does = [(abi::nic::OFFLOAD_CHECKSUM, "finishes checksums"), (abi::nic::OFFLOAD_CHECKED, "checks them"), (abi::nic::OFFLOAD_SEGMENT, "cuts segments")];
+        let said: alloc::vec::Vec<&str> = does.iter().filter(|(bit, _)| offloads & bit != 0).map(|(_, what)| *what).collect();
+        println!("[net] the card {}", said.join(", "));
+    }
+
+    // An address (K30): the network's, or the fixed one.
+    let lease = service.ask_dhcp(&mut card, 0, &mut frames[0]);
+    let (address, prefix, gateway) = match lease {
+        Some(lease) => (lease.address, lease.prefix, lease.router.unwrap_or(Ipv4::NONE)),
+        None => (ADDRESS, PREFIX, GATEWAY),
+    };
+    service.stack.set_config(Config { mac, address, prefix, gateway });
+    service.dns = lease.and_then(|lease| lease.dns).unwrap_or(Ipv4::NONE);
+    // The network's time server, if DHCP named one (K156): the clock set
+    // from it now.
+    if let Some(server) = lease.and_then(|lease| lease.ntp) {
+        let now = taaj::ticks();
+        service.time_sync(server, ntp::PORT, None, &mut card, now);
+    }
+    println!(
+        "[net] this machine is {address}/{prefix} on card {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, with its router at {gateway}{}",
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5],
+        if described.link_up { "" } else { " - the link is down" }
+    );
+    match lease {
+        Some(lease) => println!(
+            "[net] the address is DHCP's, from {}, for {} s; the name server is {}",
+            lease.server,
+            lease.seconds,
+            lease.dns.map_or(alloc::string::String::from("not named"), |dns| alloc::format!("{dns}"))
+        ),
+        None => println!("[net] no DHCP server answered: the address is the fixed one"),
+    }
+    // A second card (K57), if init found one: a second network, its own
+    // address from its own DHCP server; the routing table then has both.
+    if let Ok(second) = Services::new(registry).lookup("nic.2") {
+        let mut second = Nic::new(second);
+        if let Ok(info) = second.info() {
+            let listened = listen(&mut second);
+            card.push(second);
+            frames.push(listened);
+            service.link_up[1] = info.link_up;
+            let on = service.stack.add_interface(Config { mac: info.address, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE }).unwrap_or(1);
+            let lease = service.ask_dhcp(&mut card, on, &mut frames[on]);
+            if let Some(lease) = lease {
+                service.stack.set_interface(on, Config { mac: info.address, address: lease.address, prefix: lease.prefix, gateway: lease.router.unwrap_or(Ipv4::NONE) });
+            }
+            let config = service.stack.interfaces()[on];
+            let mac = info.address;
+            println!(
+                "[net] and {}/{} on a second card {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, with its router at {}{}",
+                config.address,
+                config.prefix,
+                mac[0],
+                mac[1],
+                mac[2],
+                mac[3],
+                mac[4],
+                mac[5],
+                config.gateway,
+                if lease.is_some() { "" } else { " - no DHCP server answered there" }
+            );
+        }
+    }
+
+    // IPv6 (K36), on every card: each checks its link-local address and
+    // asks for routers from here on (the stack's clock does it).
+    for on in 0..card.len() {
+        service.stack.enable_ipv6(on, taaj::ticks() * MS_PER_TICK);
+    }
 
     let mut frame = [0u8; abi::nic::FRAME_MAX];
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
+    let Ok(port) = taaj::port_create() else {
+        println!("[net] no port to wait on");
+        return 4;
+    };
+    let mut bindings = Bindings { port, armed: alloc::collections::BTreeMap::new() };
+    let mut wanted: alloc::vec::Vec<(u64, Handle)> = alloc::vec::Vec::new();
     loop {
         let now = taaj::ticks();
+        service.link(&mut card, &mut frames, now);
         service.tick(&mut card, now);
+        service.sync6(&mut card);
+        service.time_tick(&mut card, now);
         service.pump(&mut card, now);
+        // What this machine sent itself (K33): received as from the card,
+        // and its programs given what came - which may send more to
+        // itself, an answer or an acknowledgment: a few rounds of it,
+        // and the rest after the next wait, which is then no wait.
+        for _ in 0..8 {
+            let mut any = false;
+            while let Some(looped) = service.stack.take_looped() {
+                service.frame(0, &looped, false, &mut card, now);
+                any = true;
+            }
+            if !any {
+                break;
+            }
+            service.pump(&mut card, now);
+        }
 
         // The card, a request, a socket, a listener or a stream - or
-        // the clock.
-        let mut watched = [0u64; abi::WAIT_HANDLES_MAX as usize];
-        let mut which = [Watched::Socket(0); abi::WAIT_HANDLES_MAX as usize];
-        watched[0] = frames.channel();
-        watched[1] = requests;
-        let count = 2 + service.watched(&mut watched[2..], &mut which[2..]);
-        let ready = match taaj::object_wait_until(&watched[..count], service.next_timer()) {
-            Ok(Some(ready)) => ready,
-            Ok(None) => continue,
+        // the clock: through the port (K55).
+        wanted.clear();
+        wanted.push((KEY_FRAMES, frames[0].channel()));
+        if let Some(second) = frames.get(1) {
+            wanted.push((KEY_FRAMES_2, second.channel()));
+        }
+        wanted.push((KEY_REQUESTS, requests));
+        if let Some(admin) = admin_requests {
+            wanted.push((KEY_ADMIN, admin));
+        }
+        service.watched(&mut wanted);
+        bindings.update(&wanted);
+        let mut keys = [0u64; 1];
+        // Frames already in a card's ring (K54) come without a doorbell
+        // while this service is awake: then only what is ready now is
+        // taken from the port, and else those frames. (Looked at in the
+        // rings' memory: the port says what came on the channels.)
+        let ringed = frames.iter().any(Frames::pending);
+        let asleep = !ringed && frames.iter().fold(true, |all, f| f.sleep() && all);
+        let deadline = if service.stack.has_looped() || !asleep { now } else { service.next_timer() };
+        let waited = taaj::port_wait(port, &mut keys, Some(deadline));
+        for f in &frames {
+            f.awake();
+        }
+        let key = match waited {
+            Ok(Some(_)) => {
+                // Handed out: asleep until bound again, next turn.
+                bindings.armed.remove(&keys[0]);
+                keys[0]
+            }
+            // (Not from the port: its binding stays armed.)
+            Ok(None) => match frames.iter().position(Frames::pending) {
+                Some(1) => KEY_FRAMES_2,
+                Some(_) => KEY_FRAMES,
+                None => continue,
+            },
             Err(error) => {
                 println!("[net] cannot wait: {error:?}");
                 return 4;
             }
         };
         let now = taaj::ticks();
-        match ready {
-            0 => {
+        match key {
+            KEY_FRAMES | KEY_FRAMES_2 => {
+                let on = usize::from(key == KEY_FRAMES_2);
                 for _ in 0..FRAMES_AT_ONCE {
-                    if !matches!(taaj::poll(&[frames.channel()]), Ok(Some(_))) {
+                    if !frames[on].ready() {
                         break;
                     }
                     // (A long frame is two messages: the second is on
                     // its way if it is not there yet.)
-                    match frames.next_until(&mut frame, now + 2) {
-                        Ok(Some(length)) => service.frame(&frame[..length], &mut card, now),
+                    match frames[on].next_checked_until(&mut frame, now + 2) {
+                        Ok(Some((length, checked))) => service.frame(on, &frame[..length], checked, &mut card, now),
                         Ok(None) => {}
                         // The driver has gone, and init is starting
                         // another: ask that one.
                         Err(_) => {
-                            frames = listen(&card);
+                            frames[on] = listen(&mut card[on]);
                             println!("[net] the card's driver was replaced: listening to the new one");
+                            // (Which knows none of the groups.)
+                            service.groups_told = None;
                             break;
                         }
                     }
                 }
             }
-            1 => {
+            KEY_REQUESTS => {
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
                 match taaj::receive(requests, &mut message, &mut handles) {
-                    Ok((length, handed)) => service.request(&message[..length], &handles[..handed], &mut card, now),
+                    Ok((length, handed)) => service.request(&message[..length], &handles[..handed], &mut card, now, false),
                     Err(Error::PeerClosed) => return 0, // no clients left, and none can come
                     Err(error) => {
                         println!("[net] cannot receive: {error:?}");
@@ -795,11 +1571,29 @@ fn main() -> i64 {
                     }
                 }
             }
-            n => match which[n] {
-                Watched::Socket(n) => service.socket(n, &mut card, now),
-                Watched::Listener(n) => service.listener(n, &mut card, now),
-                Watched::Stream(n) => service.stream(n, &mut card, now),
+            KEY_ADMIN => {
+                let Some(admin) = admin_requests else { continue };
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                match taaj::receive(admin, &mut message, &mut handles) {
+                    Ok((length, handed)) => service.request(&message[..length], &handles[..handed], &mut card, now, true),
+                    // Nobody can send on it any more: not waited on.
+                    Err(Error::PeerClosed) => admin_requests = None,
+                    Err(error) => {
+                        println!("[net] cannot receive: {error:?}");
+                        return 4;
+                    }
+                }
+            }
+            key => match Watched::of(key) {
+                Some(Watched::Socket(n)) => service.socket(n, &mut card, now),
+                Some(Watched::Listener(n)) => service.listener(n, &mut card, now),
+                Some(Watched::Stream(n)) => service.stream(n, &mut card, now),
+                None => {}
             },
+        }
+        if service.ending {
+            println!("[net] asked to end (K59's test): its sockets and listeners are in its hold");
+            return 5;
         }
     }
 }

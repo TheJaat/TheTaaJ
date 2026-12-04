@@ -1,10 +1,12 @@
-//! cp: copies a file - a program on the disk, not part of the shell.
-//! `cp FROM TO`.
+//! cp: copies files - a program on the disk, not part of the shell.
+//! `cp [-r] FROM... TO`.
 //!
-//! If TO is a directory, the copy goes into it under FROM's name;
-//! otherwise TO is the copy's path. A directory is not copied (there is
-//! no copying of trees yet), and nothing is replaced: if TO names
-//! something, cp says so and stops.
+//! If TO is a directory, each copy goes into it under its own name;
+//! otherwise TO is the copy's path, and there is one FROM. Nothing is
+//! replaced: if a copy's path names something, cp says so and goes on
+//! with the next (exit status 1). With -r, a directory is copied with
+//! everything in it (J47); without, it is refused. A directory is never
+//! copied into itself.
 //!
 //! Unlike mv, this is not one step. The file service has no "copy": cp
 //! reads the file a message's worth at a time, gathers the pieces, and
@@ -19,61 +21,43 @@
 
 extern crate alloc;
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 #[path = "common/target.rs"]
 mod target;
 
 use fileserver::protocol::{self, Status};
-use taaj::files::{FileError, Kind};
+use taaj::files::{FileError, Files, Kind};
 use taaj::{eprintln, println};
 
 taaj::program!(main);
 
-fn main() -> i64 {
-    let arguments = taaj::arguments();
-    let Some(files) = taaj::file_service() else {
-        eprintln!("cp: started without the file service");
-        return 2;
-    };
-    // A slice pattern: exactly two arguments, and names for both.
-    let [from, to] = &arguments[..] else {
-        eprintln!("usage: cp FROM TO");
-        return 2;
-    };
-    match files.stat(from) {
-        Ok((Kind::File, _)) => {}
-        Ok((Kind::Directory, _)) => {
-            eprintln!("cp: {from}: is a directory");
-            return 1;
-        }
-        Err(error) => {
-            eprintln!("cp: {from}: {}", error.describe());
-            return 1;
-        }
-    }
-    let to = target::target(&files, from, to);
-    // Free, or cp stops: looked at first, because writing is how a file
-    // is replaced. (Looked at and then written are two requests: a
-    // program that made the file in between would have it overwritten.
-    // The file service would need a "make, only if new" to close that.)
-    match files.stat(&to) {
+/// Copies the file `from` to the new path `to`; says what it did.
+fn copy_file(files: &Files, from: &str, to: &str) -> bool {
+    // Free, or nothing is copied: looked at first, because writing is
+    // how a file is replaced. (Looked at and then written are two
+    // requests: a program that made the file in between would have it
+    // overwritten. The file service would need a "make, only if new" to
+    // close that.)
+    match files.stat(to) {
         Err(FileError::Refused(Status::NotFound)) => {}
         Ok(_) => {
             eprintln!("cp: {to}: {}", Status::Exists.describe());
-            return 1;
+            return false;
         }
         Err(error) => {
             eprintln!("cp: {to}: {}", error.describe());
-            return 1;
+            return false;
         }
     }
     // An empty file first - so an empty file can be copied at all, and
     // so a bad path is found out before anything is read.
-    let mut copied = files.write(&to, &[]);
+    let mut copied = files.write(to, &[]);
     if let Err(error) = copied {
         eprintln!("cp: {to}: {}", error.describe());
-        return 1;
+        return false;
     }
     // `read` hands over the file piece by piece; the pieces are gathered
     // and appended when a megabyte is held, and at the end: a commit a
@@ -84,18 +68,18 @@ fn main() -> i64 {
         if copied.is_ok() {
             held.extend_from_slice(piece);
             if held.len() >= protocol::WRITE_FROM_MAX {
-                copied = files.append(&to, &held);
+                copied = files.append(to, &held);
                 held.clear();
             }
         }
     });
     if copied.is_ok() && !held.is_empty() {
-        copied = files.append(&to, &held);
+        copied = files.append(to, &held);
     }
     match (read, copied) {
         (Ok(_), Ok(size)) => {
             println!("{to}: {size} bytes");
-            0
+            true
         }
         (read, copied) => {
             // Which of the two failed says whose name goes in the message.
@@ -104,10 +88,97 @@ fn main() -> i64 {
                 (_, Err(error)) => eprintln!("cp: {to}: {}", error.describe()),
                 _ => {}
             }
-            if files.remove(&to).is_err() {
+            if files.remove(to).is_err() {
                 eprintln!("cp: {to}: is incomplete, and could not be removed");
             }
-            1
+            false
         }
     }
+}
+
+/// Copies the directory `from` to the new path `to`, and everything in
+/// it (-r): the directory made, then each name in it, files and
+/// directories alike. Goes on past a name that fails; true if none did.
+fn copy_tree(files: &Files, from: &str, to: &str) -> bool {
+    if let Err(error) = files.make_directory(to) {
+        eprintln!("cp: {to}: {}", error.describe());
+        return false;
+    }
+    let mut names: Vec<(String, Kind)> = Vec::new();
+    if let Err(error) = files.list(from, |name, kind, _| names.push((String::from(name), kind))) {
+        eprintln!("cp: {from}: {}", error.describe());
+        return false;
+    }
+    let mut ok = true;
+    for (name, kind) in names {
+        let (inner_from, inner_to) = (format!("{from}/{name}"), format!("{to}/{name}"));
+        ok &= match kind {
+            Kind::File => copy_file(files, &inner_from, &inner_to),
+            Kind::Directory => copy_tree(files, &inner_from, &inner_to),
+            // A symbolic link inside a tree: copied as a link (as cp -R
+            // does), pointing where it pointed (J77).
+            Kind::Symlink => match files.read_link(&inner_from).and_then(|target| files.symlink(&target, &inner_to)) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("cp: {inner_from}: {}", error.describe());
+                    false
+                }
+            },
+        };
+    }
+    ok
+}
+
+/// Whether `inside` is `outer` or under it, as paths from the root.
+fn within(files: &Files, outer: &str, inside: &str) -> bool {
+    let (outer, inside) = (files.resolve(outer), files.resolve(inside));
+    inside == outer || inside.starts_with(&format!("{outer}/")) || outer.is_empty()
+}
+
+fn main() -> i64 {
+    let mut arguments = taaj::arguments();
+    let Some(files) = taaj::file_service() else {
+        eprintln!("cp: started without the file service");
+        return 2;
+    };
+    let recursive = arguments.first().is_some_and(|a| a == "-r" || a == "-R");
+    if recursive {
+        arguments.remove(0);
+    }
+    let Some((to, sources)) = arguments.split_last() else {
+        eprintln!("usage: cp [-r] FROM... TO");
+        return 2;
+    };
+    if sources.is_empty() {
+        eprintln!("usage: cp [-r] FROM... TO");
+        return 2;
+    }
+    // Several: into a directory, each under its own name.
+    if sources.len() > 1 && !matches!(files.stat(to), Ok((Kind::Directory, _))) {
+        eprintln!("cp: {to}: {}", Status::NotDirectory.describe());
+        return 1;
+    }
+    let mut failed = false;
+    for from in sources {
+        let destination = target::target(&files, from, to);
+        let ok = match files.stat(from) {
+            // (A link is followed by stat: what it names is copied.)
+            Ok((Kind::File | Kind::Symlink, _)) => copy_file(&files, from, &destination),
+            Ok((Kind::Directory, _)) if !recursive => {
+                eprintln!("cp: {from}: is a directory (with -r, it and all in it)");
+                false
+            }
+            Ok((Kind::Directory, _)) if within(&files, from, &destination) => {
+                eprintln!("cp: {from}: cannot be copied into itself ({destination})");
+                false
+            }
+            Ok((Kind::Directory, _)) => copy_tree(&files, from, &destination),
+            Err(error) => {
+                eprintln!("cp: {from}: {}", error.describe());
+                false
+            }
+        };
+        failed |= !ok;
+    }
+    i64::from(failed)
 }

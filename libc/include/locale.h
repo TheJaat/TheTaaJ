@@ -22,10 +22,13 @@ extern "C" {
 #define LC_ALL      6 /* all of them */
 
 /* setlocale(part, name): makes `name` the locale for `part`, and says
- * which locale that is now - or, with name NULL, only says. "C",
- * "POSIX" and "" (the user's choice: there is none) are all "C"; any
- * other name is refused with NULL, and nothing changes. */
+ * which locale that is now - or, with name NULL, only says. "C" and
+ * "POSIX" are the one-byte locale; a UTF-8 name (C.UTF-8, en_US.utf8)
+ * TheTaaJ's UTF-8 one (J87); "" the environment's (LC_ALL, the part's
+ * variable, LANG; C.UTF-8 with none). Any other name is refused with
+ * NULL, and nothing changes. */
 char *setlocale(int part, const char *name);
+
 
 /* What localeconv describes: how this locale writes numbers and money.
  * A char of CHAR_MAX means "not given". */
@@ -59,13 +62,14 @@ struct lconv {
 struct lconv *localeconv(void);
 
 /* Locale objects (POSIX 2008): a locale a program holds and hands to
- * the *_l functions, or makes its thread's own with uselocale, instead
- * of changing the whole program's with setlocale. There is one, "C",
- * so newlocale gives the same object for "C", "POSIX" and "" (the
- * user's locale, which is "C" too) and fails with ENOENT for any other
- * name; freelocale has nothing to free. libc++ is built on these
+ * the *_l functions (iswalpha_l and the rest), or makes its thread's
+ * own with uselocale, instead of changing the whole program's with
+ * setlocale. There is one object: newlocale gives it for every name
+ * setlocale takes ("C", "POSIX", "", a UTF-8 one) and fails with ENOENT
+ * for any other; the *_l functions ignore it, and use the program's
+ * LC_CTYPE. freelocale has nothing to free. libc++ is built on these
  * (ports/llvm/libcxx/include/__locale_dir/support/taaj.h). */
-typedef struct __locale *locale_t;
+typedef struct __locale_struct *locale_t;
 
 #define LC_CTYPE_MASK    (1 << LC_CTYPE)
 #define LC_NUMERIC_MASK  (1 << LC_NUMERIC)

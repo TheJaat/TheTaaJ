@@ -1,0 +1,8 @@
+# The service registry: who answers to which name, and who may ask.
+# Started first: everything after it may ask it for something.
+grant admin.rx receive
+# Watched (K145): asked on init's own names channel, with nothing on it,
+# what it may ask for - nothing, at once.
+watch init.names.tx names-list 200
+# The audit log (K113): every name it gives a program is said there.
+grant audit.out send

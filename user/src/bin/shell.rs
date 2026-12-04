@@ -20,13 +20,26 @@
 //! with a handle to the new process, which lets the shell wait for it
 //! to end - and end it: Ctrl+C stops the program in the foreground.
 //!
-//! Keys typed while a program runs belong to whoever reads next. A
+//! The line being typed is not the shell's to edit: the terminal does
+//! that (K?-line-discipline - `term`, or the serial port's driver, with
+//! `input::discipline`), shows it as it is typed, and sends it whole at
+//! Enter. So what comes from the keyboard is lines, and Ctrl+C alone
+//! (the terminal has dropped the line and shown "^C"), and Ctrl+D alone
+//! on an empty line. And it does so when the shell says it waits for
+//! the next line (abi::display::READ): a line typed while a program runs
+//! is kept by the terminal, unseen, and shows up after the program's
+//! output, at the next prompt - as when the shell edited it.
+//!
+//! Lines typed while a program runs belong to whoever reads next. A
 //! program in the foreground that was given no other input has the
 //! keyboard as its standard input - but only when it asks: it says it
 //! is about to wait for input (abi::stream::WANT), and the shell then
-//! lets a line be typed for it, shown and corrected as the shell's own
-//! lines are, and sends it at Enter. Ctrl+D ends that input. Keys a
-//! program never asks for are kept, and read as the shell's next line.
+//! sends it the next line. Ctrl+D ends that input. Lines a program
+//! never asks for are kept, and read as the shell's next commands. A
+//! program may ask the terminal for every key instead (abi::display::
+//! MODE, termios's raw mode): each then comes as typed, and goes to it
+//! the same way; the shell puts the terminal back as it was when the
+//! program ends.
 //!
 //! A word that is not one of the shell's own commands is looked for as
 //! a file: `ls`, `cat`, `write`, `append`, `rm`, `mv` and `cp` are
@@ -96,37 +109,38 @@ use taaj::{println, Buffer, Error, Handle};
 
 taaj::program!(main);
 
-const LINE_MAX: usize = 256;
+const LINE_MAX: usize = input::discipline::LINE_MAX;
+/// The most the terminal sends at once: a whole line and its "\n".
+const PIECE_MAX: usize = input::discipline::PIECE_MAX;
 const CTRL_C: &[u8] = b"\x03";
 /// "No more input": the end of what is being typed to a program.
 const CTRL_D: &[u8] = b"\x04";
-/// Keys kept while a program runs; more than this are dropped.
+/// What the terminal sent while a program ran (lines; keys, in a raw
+/// mode), kept; more than this are dropped.
 const TYPED_AHEAD_MAX: usize = 256;
+/// How long a READ waits for room on the screen before it is kept to
+/// send again, in ticks (`Shell::ask_to_read`).
+const READ_PATIENCE: u64 = 20;
+/// The most keys `stty raw N` reads.
+const RAW_KEYS_MAX: usize = 16;
 
-/// The programs that are given the file service when run by name:
-/// the ones whose whole job is files - and each only as much of it as
-/// that job takes. These read; they get the channel that cannot change
-/// anything.
-const LOOK_PROGRAMS: &[&str] = &["ls", "cat", "wc"];
-/// And these change files - the C compiler too, which reads sources,
-/// headers and libraries and writes what it makes of them.
-const CHANGE_PROGRAMS: &[&str] = &["write", "append", "rm", "mkdir", "mv", "cp", "tcc"];
-/// The one program given the network card: the check of its driver.
-const CARD_PROGRAMS: &[&str] = &["niccheck"];
-/// And these are given the network.
-const NET_PROGRAMS: &[&str] = &["ping", "netinfo", "udpecho", "udpsend", "tcpecho", "tcpsend", "cnet"];
-/// And these are given both: the network, and the files to read only -
-/// a web server, which gives files out and must never change one.
-const WEB_PROGRAMS: &[&str] = &["httpd"];
-/// And these open windows: they are given the window server.
-const WINDOW_PROGRAMS: &[&str] = &["counter"];
-/// And these open windows on files they change: the editor.
-const EDIT_PROGRAMS: &[&str] = &["edit"];
+// What each program on the disk is given when run by name (K105): its
+// manifest, `user/manifests/NAME.manifest`, built in - MANIFESTS, each
+// program's name and its text. A program without one is given nothing.
+include!(concat!(env!("OUT_DIR"), "/manifests.rs"));
+
+/// The names `name`'s manifest gives it: each as (its name for it, the
+/// registry's). None if it has none, or one the shell cannot read.
+fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
+    let Some(&(_, text)) = MANIFESTS.iter().find(|&&(program, _)| program == name) else { return Vec::new() };
+    servicefile::manifest(text).unwrap_or_default()
+}
+
 /// The shell's own commands - the words `run_words` knows, and must be
 /// kept the same as. They read no input, so in a pipeline one may only
 /// stand first.
 const OWN_COMMANDS: &[&str] =
-    &["help", "echo", "cd", "pwd", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "source", "poweroff", "reboot"];
+    &["help", "echo", "cd", "pwd", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "source", "poweroff", "reboot", "stty", "terminal", "exit"];
 /// The largest script `source` reads.
 const SCRIPT_MAX: u64 = 64 * 1024;
 /// How deep scripts may run scripts: deep enough for any real use, and
@@ -173,20 +187,28 @@ enum Grant {
     /// (posix_spawn), handing them what it was given and no more. clang
     /// needs it to run ld.lld.
     Programs,
+    /// The window server: an extra terminal (K?-more-terminals).
+    Terminal,
+    /// Every name this shell has but its keys and its screen: the shell
+    /// of an extra terminal, whose keys and screen are that terminal's
+    /// (K?-more-terminals).
+    Shell,
 }
 
 struct Shell {
     /// Where the shell asks for services by name.
     services: Services,
     keys: Handle,
-    /// Keys that arrived while a program was running and not asking
-    /// for input, oldest first. They go to whoever reads next: the
-    /// program, if it asks after all, or else the shell's next line.
+    /// What the terminal sent while a program was running and not
+    /// asking for input (lines, or keys in a raw mode), oldest first. It
+    /// goes to whoever reads next: the program, if it asks after all, or
+    /// else the shell, as its next commands.
     typed_ahead: RefCell<VecDeque<Vec<u8>>>,
-    /// The line being typed to the program in the foreground.
-    typing: RefCell<Typing>,
     screen: Option<Handle>,
     init: Option<Handle>,
+    /// Switching off and resetting (K28): this shell's alone, never given
+    /// to a program.
+    power: Option<Handle>,
     system: Option<Handle>,
     files: Option<Files>,
     /// The file service again, by its read-only channel: what the shell
@@ -211,6 +233,19 @@ struct Shell {
     failed: Cell<bool>,
     /// How many scripts are running inside one another.
     sourcing: Cell<u32>,
+    /// This shell is an extra terminal's (K?-more-terminals), started by
+    /// another shell: `exit` ends it. The first terminal's shell is
+    /// init's, which would only start it again.
+    extra: bool,
+    /// `exit` was typed: the shell ends after this line.
+    exiting: Cell<bool>,
+    /// A READ that found the screen's queue full, to send again
+    /// (`ask_to_read`).
+    read_unsent: Cell<bool>,
+    /// The extra terminals this shell opened, and their shells: their
+    /// processes, kept - not waited for, and not jobs: each ends when its
+    /// window is closed, or its shell exits.
+    terminals: RefCell<Vec<Handle>>,
 }
 
 /// Programs the shell started and has not finished with: one program,
@@ -313,54 +348,6 @@ enum Supply {
     /// The keyboard: what is typed while the program is asking for
     /// input, a line at a time.
     Keyboard,
-}
-
-/// A line as it is typed: the bytes so far. Used for the shell's own
-/// command line, and for a line typed to a program - the same keys do
-/// the same things in both.
-struct Typing {
-    line: [u8; LINE_MAX],
-    length: usize,
-}
-
-impl Typing {
-    const fn new() -> Typing {
-        Typing { line: [0; LINE_MAX], length: 0 }
-    }
-
-    fn bytes(&self) -> &[u8] {
-        &self.line[..self.length]
-    }
-
-    fn clear(&mut self) {
-        self.length = 0;
-    }
-
-    /// A key that changes the line: a character is added, Backspace
-    /// takes the last one away. `show` is given what to put on the
-    /// screen for it. (Enter, Ctrl+C and Ctrl+D are the caller's: what
-    /// they mean depends on whose line this is.)
-    fn key(&mut self, key: &[u8], show: impl FnOnce(&[u8])) {
-        match key {
-            b"\x08" => {
-                if self.length > 0 {
-                    // Drop the whole last character, however many bytes.
-                    self.length -= 1;
-                    while self.length > 0 && self.line[self.length] & 0xC0 == 0x80 {
-                        self.length -= 1;
-                    }
-                    show(b"\x08 \x08"); // back, blank, back
-                }
-            }
-            [first, ..] if *first < 0x20 => {} // other control keys, escapes: not yet
-            text if self.length + text.len() <= LINE_MAX => {
-                self.line[self.length..self.length + text.len()].copy_from_slice(text);
-                self.length += text.len();
-                show(text);
-            }
-            _ => {} // line full
-        }
-    }
 }
 
 /// A line's redirections.
@@ -502,7 +489,7 @@ impl Shell {
                 return false;
             };
             match files.stat(&path) {
-                Ok((Kind::File, _)) => {}
+                Ok((Kind::File | Kind::Symlink, _)) => {}
                 Ok((Kind::Directory, _)) => {
                     tell!(self, "{name}: is a directory\n");
                     return false;
@@ -561,7 +548,7 @@ impl Shell {
         };
         match files.stat(&wanted) {
             Ok((Kind::Directory, _)) => return *self.directory.borrow_mut() = wanted,
-            Ok((Kind::File, _)) => say!(self, "cd: {argument}: not a directory\n"),
+            Ok((Kind::File | Kind::Symlink, _)) => say!(self, "cd: {argument}: not a directory\n"),
             Err(error) => say!(self, "cd: {argument}: {}\n", error.describe()),
         }
         self.failed.set(true);
@@ -583,7 +570,7 @@ impl Shell {
             return tell!(self, "source: no file service\n");
         };
         let size = match files.stat(&path) {
-            Ok((Kind::File, size)) => size,
+            Ok((Kind::File | Kind::Symlink, size)) => size,
             Ok((Kind::Directory, _)) => {
                 self.failed.set(true);
                 return tell!(self, "source: {name}: is a directory\n");
@@ -867,6 +854,10 @@ impl Shell {
                   \x20              job N, wait waits for them all\n\
                   \x20 cd [DIR], pwd    go to DIR (to the root); say where this is\n\
                   \x20 time COMMAND     run COMMAND, and say how long it took\n\
+                  \x20 stty size        the terminal's rows and columns\n\
+                  \x20 stty raw N       the next N keys as a program in raw mode gets them\n\
+                  \x20 terminal         another terminal, in a window, with a shell of its own\n\
+                  \x20 exit             end this shell, in a terminal opened by `terminal`\n\
                   \x20 source FILE      run FILE's lines as commands; stop at one that fails\n\
                   \x20 run NAME ARGS    run a program: a file, or hello, peek (Ctrl+C stops it)\n\
                   \x20 NAME ARGS    the same, for a file in the root (./NAME, or a\n\
@@ -886,9 +877,16 @@ impl Shell {
                   \x20 disk stall SECONDS, display stall SECONDS   the same,\n\
                   \x20              for the disk driver and the display\n\
                   \x20 (F11 hangs the keyboard driver, F12 crashes it)\n\
+                  \x20 display layout NAME   the keyboard's layout: us, dvorak\n\
+                  \x20 display accel LEVEL   the mouse's acceleration: 0 (off) to 3\n\
+                  \x20 display contrast on|off, display zoom N   high contrast; a magnifier\n\
+                  \x20 display crash terminal   a test: the terminal crashes, the screen stays\n\
+                  \x20 display crash wm   a test: the window manager crashes, the windows stay\n\
                   \x20 services [NAME]   the services the shell can ask for; ask for one\n\
                   \x20 disk, disk read N, disk write N TEXT   size; show sector N; set it\n\
                   \x20 disk check        test the disk driver\n\
+                  \x20 disk crash N      a test: the disk driver dies in the middle of its Nth write\n\
+                  \x20 disk crash at S   a test: ... in the middle of the next write to sector S\n\
                   \x20 poweroff, reboot  stop the services, then switch the machine off or reset it\n",
             ),
             "echo" => say!(self, "{rest}\n"),
@@ -901,13 +899,27 @@ impl Shell {
             "pwd" => say!(self, "{}\n", path::display(&self.directory.borrow())),
             "clear" => self.screen_only(b"\x0c"),
             "uptime" => self.uptime(),
+            "terminal" => self.open_terminal(),
+            "exit" if self.extra => {
+                println!("[shell] exit: this terminal's shell ends (process {})", taaj::process_id());
+                self.exiting.set(true);
+            }
+            "exit" => self.write(b"exit: this is the first terminal's shell - it stays\n"),
+            "stty" => match arguments {
+                [word] if word == "size" => self.terminal_size(),
+                [word, count] if word == "raw" => match count.parse::<usize>() {
+                    Ok(count @ 1..=RAW_KEYS_MAX) => self.raw_keys(count),
+                    _ => say!(self, "usage: stty raw N (1 to {RAW_KEYS_MAX} keys)\n"),
+                },
+                _ => self.write(b"usage: stty size, stty raw N\n"),
+            },
             "mem" => self.mem(),
             "ps" => self.ps(),
             "jobs" => self.list_jobs(),
             // Until every background job is over, or Ctrl+C. The next
             // prompt says how each ended.
             "wait" => {
-                let _ = self.attend(Until::Jobs, &mut [0u8; 16]);
+                let _ = self.attend(Until::Jobs, &mut [0u8; PIECE_MAX]);
             }
             "kill" => match arguments {
                 // `%1` is how a Unix shell writes job 1; allowed.
@@ -976,7 +988,113 @@ impl Shell {
                     let _ = taaj::send(screen, &message, &[]);
                 }
                 (Some(1..=30), None) => self.write(b"no display\n"),
-                _ => self.write(b"usage: display stall SECONDS (1 to 30)\n"),
+                // The test of keys typed while the display lags
+                // (K?-lost-key): it reads nothing for that long, but
+                // answers init. On the serial terminal there is no display
+                // to ask; the keys go straight to the shell anyway.
+                _ if rest.starts_with("deaf ") => match (rest["deaf ".len()..].trim().parse::<u64>().ok().filter(|s| (1..=10).contains(s)), self.screen) {
+                    (Some(seconds), Some(screen)) => {
+                        say!(self, "display: it will read no keys for {seconds} s\n");
+                        let mut message = [0u8; 9];
+                        message[0] = abi::display::DEAF;
+                        message[1..].copy_from_slice(&(seconds * 100).to_le_bytes());
+                        let _ = taaj::send(screen, &message, &[]);
+                    }
+                    (Some(_), None) => self.write(b"no display\n"),
+                    (None, _) => self.write(b"usage: display deaf SECONDS (1 to 10)\n"),
+                },
+                // The desktop benchmark (K114): composing and dragging,
+                // timed by the display itself.
+                _ if rest.trim() == "bench" => match self.screen {
+                    Some(screen) => {
+                        let _ = taaj::send(screen, &[abi::display::BENCH], &[]);
+                    }
+                    None => self.write(b"no display\n"),
+                },
+                // ... and key to screen: the next N keys, from their
+                // arrival at the display to their echo on the screen.
+                _ if rest.starts_with("keys ") => {
+                    match (rest["keys ".len()..].trim().parse::<u32>().ok().filter(|n| (1..=abi::display::KEYS_MAX).contains(n)), self.screen) {
+                        (Some(count), Some(screen)) => {
+                            let mut message = [0u8; 5];
+                            message[0] = abi::display::KEYS;
+                            message[1..].copy_from_slice(&count.to_le_bytes());
+                            let _ = taaj::send(screen, &message, &[]);
+                        }
+                        (Some(_), None) => self.write(b"no display\n"),
+                        (None, _) => say!(self, "usage: display keys COUNT (1 to {})\n", abi::display::KEYS_MAX),
+                    }
+                }
+                // The pointer's acceleration (K46): a mouse moved fast goes
+                // further. 0 is off - what the tests that click at exact
+                // pixels set first.
+                _ if rest.starts_with("accel") => {
+                    match (rest["accel".len()..].trim().parse::<u8>().ok().filter(|level| *level <= abi::display::ACCEL_MAX), self.screen) {
+                        (Some(level), Some(screen)) => {
+                            let _ = taaj::send(screen, &[abi::display::ACCEL, level], &[]);
+                            say!(self, "display: pointer acceleration {level}\n");
+                        }
+                        (Some(_), None) => self.write(b"no display\n"),
+                        (None, _) => say!(self, "usage: display accel LEVEL (0, off, to {})\n", abi::display::ACCEL_MAX),
+                    }
+                }
+                // High contrast and the magnifier (K127).
+                _ if rest.starts_with("contrast") => match (rest["contrast".len()..].trim(), self.screen) {
+                    (on @ ("on" | "off"), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::CONTRAST, u8::from(on == "on")], &[]);
+                        say!(self, "display: high contrast {on}\n");
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display contrast on|off\n"),
+                },
+                _ if rest.starts_with("zoom") => match (rest["zoom".len()..].trim().parse::<u8>().ok().filter(|zoom| (1..=3).contains(zoom)), self.screen) {
+                    (Some(zoom), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::ZOOM, zoom], &[]);
+                        say!(self, "display: zoom {zoom}\n");
+                    }
+                    (Some(_), None) => self.write(b"no display\n"),
+                    (None, _) => self.write(b"usage: display zoom N (1, none, to 3)\n"),
+                },
+                // The keyboard layout (K116): the display makes every
+                // keyboard's characters, in the layout chosen here.
+                _ if rest.trim() == "layout" || rest.starts_with("layout ") => {
+                    let name = rest["layout".len()..].trim();
+                    match (input::Layout::from_name(name.as_bytes()), self.screen) {
+                        (Some(layout), Some(screen)) => {
+                            if let Some((message, n)) = abi::display::layout_message(layout.name().as_bytes()) {
+                                let _ = taaj::send(screen, &message[..n], &[]);
+                                say!(self, "display: keyboard layout {}\n", layout.name());
+                            }
+                        }
+                        (Some(_), None) => self.write(b"no display: the serial terminal's keys are the host's\n"),
+                        (None, _) => {
+                            self.write(b"usage: display layout NAME - the layouts:");
+                            for layout in input::Layout::ALL {
+                                say!(self, " {}", layout.name());
+                            }
+                            self.write(b"\n");
+                        }
+                    }
+                }
+                // The test of a terminal that crashes (K115): the display
+                // passes it on, in order after the text before it.
+                _ if rest.trim() == "crash terminal" => match self.screen {
+                    Some(screen) => {
+                        self.write(b"display: the terminal will crash\n");
+                        let _ = taaj::send(screen, &[abi::display::CRASH_TERMINAL], &[]);
+                    }
+                    None => self.write(b"no display\n"),
+                },
+                // The test of a window manager that crashes
+                // (K?-window-manager): through the terminal and the display.
+                _ if rest.trim() == "crash wm" => match self.screen {
+                    Some(screen) => {
+                        self.write(b"display: the window manager will crash\n");
+                        let _ = taaj::send(screen, &[abi::display::CRASH_WM], &[]);
+                    }
+                    None => self.write(b"no display\n"),
+                },
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display keys COUNT, display layout NAME, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),
@@ -1015,6 +1133,36 @@ impl Shell {
         }
     }
 
+    /// `terminal` (K?-more-terminals): another terminal and a shell for
+    /// it, joined by two new channels - the keys, from the terminal to
+    /// the shell, and the screen, from the shell (and what it runs) to
+    /// the terminal. Both are programs, started through init like any
+    /// other: `term`, whose standard input is the text it shows and whose
+    /// output the keys it sends, and which opens an ordinary window; and
+    /// `shell`, whose standard input is the keys and whose output is its
+    /// screen. Neither is waited for: the window's close box ends the
+    /// terminal, and its shell with it; `exit` ends the shell, and the
+    /// terminal with it.
+    fn open_terminal(&self) {
+        let (Ok((keys_out, keys_in)), Ok((screen_out, screen_in))) = (taaj::channel_create(), taaj::channel_create()) else {
+            return self.write(b"terminal: no channels for it\n");
+        };
+        let Some(terminal) = self.start("term", &[], None, Grant::Terminal, Output::Channel(keys_out), Stdin { channel: Some(screen_in), keyboard: false })
+        else {
+            close_all([keys_in, screen_out]);
+            return;
+        };
+        let Some(shell) = self.start("shell", &[], None, Grant::Shell, Output::Channel(screen_out), Stdin { channel: Some(keys_in), keyboard: false })
+        else {
+            // A terminal with no shell: its screen's other end is gone,
+            // and it ends by itself.
+            self.terminals.borrow_mut().push(terminal);
+            return;
+        };
+        self.terminals.borrow_mut().extend([terminal, shell]);
+        self.write(b"terminal: opened, with a shell of its own\n");
+    }
+
     fn system_info(&self) -> Option<abi::SystemInfo> {
         match self.system.map(taaj::system_info) {
             Some(Ok(info)) => Some(info),
@@ -1026,6 +1174,99 @@ impl Shell {
                 self.write(b"no system handle: this shell may not look\n");
                 None
             }
+        }
+    }
+
+    /// `stty raw N`: the terminal asked for every key as it comes, with
+    /// no echo and Ctrl+C a key like any other (K?-line-discipline), and
+    /// the next N keys' bytes said in hex, one key's apart from the
+    /// next's - then the terminal put back. What a program asking for
+    /// raw keys (termios, J85) would get; the test of the raw mode.
+    fn raw_keys(&self, count: usize) {
+        if !self.set_mode(0) {
+            return self.write(b"stty: there is no terminal\n");
+        }
+        say!(self, "stty: reading {count} keys, raw\n");
+        let mut said = String::new();
+        let mut piece = [0u8; PIECE_MAX];
+        for _ in 0..count {
+            let Ok(n) = self.next_key(&mut piece) else { break };
+            if !said.is_empty() {
+                said.push_str(" |");
+            }
+            for byte in &piece[..n] {
+                let _ = write!(said, " {byte:02x}");
+            }
+        }
+        self.set_mode(abi::display::MODE_DEFAULT);
+        say!(self, "raw:{said}\n");
+    }
+
+    /// Tells the terminal that the shell waits for the next piece
+    /// (abi::display::READ): until then it keeps what is typed, unseen,
+    /// so that a command typed ahead shows up here, after the output of
+    /// the one before - not in the middle of it (K?-line-discipline).
+    ///
+    /// It must arrive: a terminal not told takes no keys at all. A screen
+    /// whose queue is full - a program's output still being shown, `ls`
+    /// on a serial line - is waited for a while; past that the READ is
+    /// kept (`read_unsent`) and sent again from `attend` each tick until
+    /// it goes. (It was sent once and forgotten: after a long `ls` the
+    /// serial terminal took nothing more, K40's bug 2.)
+    fn ask_to_read(&self) {
+        let Some(screen) = self.screen else { return };
+        let started = taaj::ticks();
+        loop {
+            match taaj::send(screen, &[abi::display::READ], &[]) {
+                Err(Error::QueueFull) if taaj::ticks() - started < READ_PATIENCE => taaj::yield_now(),
+                Err(Error::QueueFull) => {
+                    self.read_unsent.set(true);
+                    return;
+                }
+                // Sent - or no terminal at all, and nothing to wait for.
+                _ => {
+                    self.read_unsent.set(false);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Asks the terminal to treat the keys so (abi::display::MODE);
+    /// false if there is no terminal to ask.
+    fn set_mode(&self, mode: u8) -> bool {
+        self.screen.is_some_and(|screen| taaj::send(screen, &[abi::display::MODE, mode], &[]).is_ok())
+    }
+
+    /// `stty size` (K44): the terminal's rows and columns, as Unix's
+    /// prints them - asked of the terminal, which is the shell's screen:
+    /// `term` where there is a display, the serial port's driver where
+    /// there is not.
+    fn terminal_size(&self) {
+        let Some(screen) = self.screen else {
+            self.write(b"stty: there is no terminal\n");
+            return;
+        };
+        let Ok((answer_to, answers)) = taaj::channel_create() else {
+            self.write(b"stty: no channel for the answer\n");
+            return;
+        };
+        if taaj::send(screen, &[abi::display::SIZE], &[answer_to]).is_err() {
+            let _ = taaj::close(answer_to);
+            let _ = taaj::close(answers);
+            self.write(b"stty: the terminal cannot be asked\n");
+            return;
+        }
+        let mut answer = [0u8; abi::display::SIZE_ANSWER];
+        // A second: a terminal being started again answers once it runs.
+        let size = match taaj::receive_until(answers, &mut answer, &mut [], taaj::ticks() + 100) {
+            Ok((n, _)) => abi::display::size_of_answer(&answer[..n]),
+            Err(_) => None,
+        };
+        let _ = taaj::close(answers);
+        match size {
+            Some((columns, rows)) => say!(self, "{rows} {columns}\n"),
+            None => self.write(b"stty: the terminal did not say how big it is\n"),
         }
     }
 
@@ -1063,12 +1304,27 @@ impl Shell {
             Ok(total) => total,
             Err(error) => return say!(self, "cannot list processes: {error:?}\n"),
         };
-        self.write(b"  PID  NAME        STATE\n");
+        // CPU: the time the process's threads were on a CPU (journal
+        // entry 114), in seconds to the millisecond. HANDLES: what it
+        // holds (K141's count) - when the channels' total grows, whose
+        // handles grew with it (K?-ps-channels, TheTaaJ entry 173).
+        self.write(b"  PID  NAME        STATE           CPU  HANDLES\n");
         for entry in &entries[..total.min(entries.len())] {
-            match entry.exit_code {
-                None => say!(self, "{:>5}  {:<10}  running\n", entry.pid, entry.name()),
-                Some(code) => say!(self, "{:>5}  {:<10}  ended ({code})\n", entry.pid, entry.name()),
-            }
+            let state = match entry.exit_code {
+                None => alloc::string::String::from("running"),
+                Some(code) => alloc::format!("ended ({code})"),
+            };
+            let millis = entry.cpu_ns / 1_000_000;
+            say!(
+                self,
+                "{:>5}  {:<10}  {:<12}  {:>3}.{:03} s  {:>7}\n",
+                entry.pid,
+                entry.name(),
+                state,
+                millis / 1000,
+                millis % 1000,
+                entry.handles
+            );
         }
         if let Some(info) = self.system_info() {
             say!(self, "{} processes, {} threads, {} channels\n", info.processes, info.threads, info.channels);
@@ -1080,15 +1336,15 @@ impl Shell {
     /// this returns only if init says it cannot.
     fn power(&self, off: bool) {
         self.write(if off { b"Switching off...\n" } else { b"Resetting...\n" });
-        let Some(init) = self.init else {
+        let Some(power) = self.power else {
             return self.write(b"cannot reach init\n");
         };
         let ask = if off { abi::power::ASK_OFF } else { abi::power::ASK_RESET };
-        if taaj::send(init, ask, &[]).is_err() {
+        if taaj::send(power, ask, &[]).is_err() {
             return self.write(b"cannot reach init\n");
         }
         let mut reply = [0u8; 128];
-        if let Ok((n, _)) = taaj::receive(init, &mut reply, &mut []) {
+        if let Ok((n, _)) = taaj::receive(power, &mut reply, &mut []) {
             self.write(&reply[..n]);
             self.write(b"\n");
         }
@@ -1113,7 +1369,8 @@ impl Shell {
             return self.write(b"no disk service\n");
         };
         let mut words = arguments.splitn(3, ' ');
-        let (action, sector, text) = (words.next().unwrap_or(""), words.next().map(str::parse::<u64>), words.next());
+        let (action, second, text) = (words.next().unwrap_or(""), words.next(), words.next());
+        let sector = second.map(str::parse::<u64>);
         match (action, sector, text) {
             ("", None, None) => match disk.info() {
                 Ok((sectors, read_only)) => say!(
@@ -1149,20 +1406,45 @@ impl Shell {
                     Err(error) => say!(self, "disk: {}\n", error.describe()),
                 }
             }
+            // The test of a driver killed mid-I/O (K82): it dies in the
+            // middle of its Nth write from now, half of it written.
+            ("crash", Some(Ok(writes)), None) => match abi::block::crash_request(writes) {
+                Some(request) => match disk.raw(&request, None) {
+                    Ok(()) => say!(self, "disk: the driver will die in the middle of write {writes} from now\n"),
+                    Err(error) => say!(self, "disk: {}\n", error.describe()),
+                },
+                None => say!(self, "usage: disk crash WRITES (1 to {})\n", abi::block::CRASH_MAX),
+            },
+            // The same at a place (K?-kill-points): it dies in the next
+            // write to SECTOR, whoever's - 0 and 8, TaajFS's two
+            // superblock slots, are written by every other commit.
+            ("crash", Some(Err(_)), Some(place)) if second == Some("at") => match place.parse::<u64>() {
+                Ok(sector) => match disk.raw(&abi::block::crash_at_request(sector), None) {
+                    Ok(()) => say!(self, "disk: the driver will die in the middle of the next write to sector {sector}\n"),
+                    Err(error) => say!(self, "disk: {}\n", error.describe()),
+                },
+                Err(_) => self.write(b"usage: disk crash at SECTOR\n"),
+            },
             ("check", None, None) => match self.disk_check(disk) {
-                Ok(checks) => say!(self, "disk check: all {checks} checks passed\n"),
+                Ok((checks, together, alone)) => {
+                    say!(self, "disk check: all {checks} checks passed\n");
+                    // Check 2's measurement: what several requests at
+                    // once gain on this disk (K9, K10).
+                    say!(self, "disk check: 8 reads in flight: {} us together, {} us one at a time\n", together / 1000, alone / 1000);
+                }
                 Err(failed) => say!(self, "disk check: FAILED - {failed}\n"),
             },
-            _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS\n"),
+            _ => self.write(b"usage: disk, disk read N, disk write N TEXT, disk check, disk stall SECONDS, disk crash WRITES, disk crash at SECTOR\n"),
         }
     }
 
     /// Tests the driver's many-sector requests through this shell's own
     /// (read-only) channel: that they return what single reads do, and
     /// that every wrong request is refused - by an answer, with the
-    /// driver still running afterwards. Returns how many checks passed,
-    /// or which one failed.
-    fn disk_check(&self, disk: &Disk) -> Result<u32, &'static str> {
+    /// driver still running afterwards. Returns how many checks passed
+    /// and check 2's times in nanoseconds (its reads in flight together,
+    /// and one at a time), or which check failed.
+    fn disk_check(&self, disk: &Disk) -> Result<(u32, u64, u64), &'static str> {
         use abi::block::{self, BAD_REQUEST, OUT_OF_RANGE, READ_MANY, READ_ONLY, SECTOR, SECTORS_MAX, WRITE_MANY};
         use taaj::disk::{DiskError, Window};
         use taaj::rights::{READ, TRANSFER, WRITE};
@@ -1193,15 +1475,80 @@ impl Shell {
         // 1. Many sectors at once are the same bytes as one at a time.
         let mut window = Window::new(SECTORS_MAX).map_err(|_| "no memory for a window")?;
         let count = SECTORS_MAX.min(sectors as u32);
-        let many = disk.read_many(&mut window, 0, count).is_ok();
-        let mut same = many;
+        // The disk may be written meanwhile - these are the file system's
+        // own tables, and logd appends to the system log (K136): read them
+        // together again after, and only a try in which they did not
+        // change counts. A few tries; a disk that changes every time is
+        // not one to judge the driver by.
         let mut single = [0u8; SECTOR];
-        for n in 0..count as usize {
-            same = same && disk.read(n as u64, &mut single).is_ok() && window.bytes()[n * SECTOR..][..SECTOR] == single;
+        let mut again = Window::new(SECTORS_MAX).map_err(|_| "no memory for a window")?;
+        let mut same = false;
+        for _ in 0..5 {
+            let many = disk.read_many(&mut window, 0, count).is_ok();
+            let mut matched = many;
+            for n in 0..count as usize {
+                matched = matched && disk.read(n as u64, &mut single).is_ok() && window.bytes()[n * SECTOR..][..SECTOR] == single;
+            }
+            let length = count as usize * SECTOR;
+            let unchanged = disk.read_many(&mut again, 0, count).is_ok() && again.bytes()[..length] == window.bytes()[..length];
+            same = matched;
+            // The same: passed. Different, and the disk did not change
+            // meanwhile: the driver's fault. Else written meanwhile:
+            // once more.
+            if matched || unchanged {
+                break;
+            }
         }
         check(same, "sectors read together differ from sectors read one by one")?;
 
-        // 2-5. Requests the driver must refuse without touching memory.
+        // 2. Several reads in flight at once (K10, K9): each the same
+        // bytes as those sectors read together. A driver that takes them
+        // at once - NVMe's queue, a SATA disk's NCQ - may finish them in
+        // any order; each answer comes on its own reply channel. Tried
+        // as check 1 is: the disk may be written meanwhile.
+        const PIECES: usize = 8;
+        let piece = (count / PIECES as u32).max(1);
+        let pieces = (count / piece) as usize;
+        let mut windows: [Option<Window>; PIECES] = core::array::from_fn(|_| Window::new(piece).ok());
+        let bytes = piece as usize * SECTOR;
+        let mut same = false;
+        let mut together = 0;
+        for _ in 0..5 {
+            let before = disk.read_many(&mut window, 0, count).is_ok();
+            for w in windows.iter_mut().flatten() {
+                w.bytes().fill(0xEE);
+            }
+            let started = taaj::monotonic_ns();
+            let pending: [Option<taaj::disk::Pending>; PIECES] = core::array::from_fn(|n| {
+                let w = windows[n].as_ref().filter(|_| n < pieces)?;
+                disk.send_read_many(w, (n as u32 * piece).into(), piece).ok()
+            });
+            let mut matched = before && pending.iter().take(pieces).all(Option::is_some);
+            for p in pending {
+                matched = matched && p.is_some_and(|p| p.wait().is_ok());
+            }
+            together = taaj::monotonic_ns().saturating_sub(started);
+            for (n, w) in windows.iter_mut().take(pieces).enumerate() {
+                matched = matched && w.as_mut().is_some_and(|w| w.bytes()[..bytes] == window.bytes()[n * bytes..][..bytes]);
+            }
+            let length = count as usize * SECTOR;
+            let unchanged = disk.read_many(&mut again, 0, count).is_ok() && again.bytes()[..length] == window.bytes()[..length];
+            same = matched;
+            if matched || unchanged {
+                break;
+            }
+        }
+        check(same, "reads in flight together differ from the sectors read at once")?;
+        // The same reads, one at a time: the time to compare with.
+        let started = taaj::monotonic_ns();
+        for (n, w) in windows.iter_mut().take(pieces).enumerate() {
+            if let Some(w) = w {
+                let _ = disk.read_many(w, (n as u32 * piece).into(), piece);
+            }
+        }
+        let alone = taaj::monotonic_ns().saturating_sub(started);
+
+        // 3-7. Requests the driver must refuse without touching memory.
         let small = memory(4096, READ | WRITE).ok_or("no memory")?;
         check(refused(disk.raw(&request(READ_MANY, 0, 16), Some(small)), BAD_REQUEST), "a memory object too small was accepted")?;
         let (ours, theirs) = taaj::channel_create().map_err(|_| "no channel")?;
@@ -1214,19 +1561,19 @@ impl Shell {
         let many = memory(2 * full, READ | WRITE).ok_or("no memory")?;
         check(refused(disk.raw(&request(READ_MANY, 0, SECTORS_MAX + 1), Some(many)), BAD_REQUEST), "more sectors than the limit were accepted")?;
 
-        // 6. Starting on the disk and running off its end.
+        // 8-9. Starting on the disk and running off its end.
         let past = memory(full, READ | WRITE).ok_or("no memory")?;
         check(refused(disk.raw(&request(READ_MANY, sectors.saturating_sub(4), 8), Some(past)), OUT_OF_RANGE), "a read past the end was accepted")?;
         let wrapped = memory(full, READ | WRITE).ok_or("no memory")?;
         check(refused(disk.raw(&request(READ_MANY, u64::MAX, 8), Some(wrapped)), OUT_OF_RANGE), "a sector number that wraps was accepted")?;
 
-        // 7. This channel may look, not change.
+        // 10. This channel may look, not change.
         let data = memory(full, READ).ok_or("no memory")?;
         check(refused(disk.raw(&request(WRITE_MANY, 0, 8), Some(data)), READ_ONLY), "a write was accepted on the read-only channel")?;
 
         // And the driver is still there.
         disk.info().map_err(|_| "the driver did not survive the checks")?;
-        Ok(passed)
+        Ok((passed, together, alone))
     }
 
     /// A sector as hex and text, 16 bytes a line, up to the last line
@@ -1461,24 +1808,30 @@ impl Shell {
         let arguments = &encoded[..length];
         // The program's services: the names that will exist for it,
         // and what each means here. Every program that uses files asks
-        // for "files"; what it gets by that name is decided on this
-        // line - the channel that can change them, or the one that can
-        // only read. (The files go only to a program from a file: "ls"
-        // built into the kernel image would be another program of the
-        // same name.)
-        let on_disk = |list: &[&str]| image.is_some() && list.contains(&name);
+        // for "files"; what it gets by that name is decided by its
+        // manifest (K105) - the channel that can change them, or the one
+        // that can only read. (A manifest is for a program from a file:
+        // "ls" built into the kernel image would be another program of
+        // the same name.)
+        let from_manifest = if image.is_some() { manifest(name) } else { Vec::new() };
+        // An extra terminal's shell gets every name this one has but the
+        // keys and the screen: its own come as its standard input and
+        // output (K?-more-terminals).
+        let listed = if matches!(grant, Grant::Shell) { self.services.list().unwrap_or_default() } else { Vec::new() };
+        let shell_names: Vec<(&str, &str)> =
+            listed.iter().map(String::as_str).filter(|&name| name != "keys" && name != "display").map(|name| (name, name)).collect();
         let names: &[(&str, &str)] = match grant {
-            Grant::Files => &[("files", "files")],
-            Grant::Programs => &[("files", "files"), ("init", "init")],
-            Grant::ReadOnly => &[("files", "files.look")],
-            Grant::Usual if on_disk(CHANGE_PROGRAMS) => &[("files", "files")],
-            Grant::Usual if on_disk(LOOK_PROGRAMS) => &[("files", "files.look")],
-            Grant::Usual if on_disk(CARD_PROGRAMS) => &[("nic", "nic")],
-            Grant::Usual if on_disk(NET_PROGRAMS) => &[("net", "net")],
-            Grant::Usual if on_disk(WEB_PROGRAMS) => &[("net", "net"), ("files", "files.look")],
-            Grant::Usual if on_disk(WINDOW_PROGRAMS) => &[("windows", "windows")],
-            Grant::Usual if on_disk(EDIT_PROGRAMS) => &[("windows", "windows"), ("files", "files")],
-            Grant::Usual => &[],
+            Grant::Terminal => &[("windows", "windows")],
+            Grant::Shell => &shell_names,
+            // With the files, /tmp (J64): to change if the files may be
+            // changed, to read if not; and /dev (J65) and /proc (J66),
+            // which are the same for both - writing to /dev/null changes
+            // nothing, and nothing in /proc can be written.
+            Grant::Files => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc")],
+            Grant::Programs => &[("files", "files"), ("tmp", "tmp"), ("dev", "dev"), ("proc", "proc"), ("init", "init")],
+            Grant::ReadOnly => &[("files", "files.look"), ("tmp", "tmp.look"), ("dev", "dev"), ("proc", "proc")],
+            // A program run by name, from the disk: what its manifest says.
+            Grant::Usual => &from_manifest,
         };
         // The registry makes a channel on which only those names exist,
         // and the program gets it. With no names there is nothing to
@@ -1531,7 +1884,9 @@ impl Shell {
         // built into the kernel image has none.
         let file = if image.is_some() { alloc::format!("/{}", self.program_path(name)) } else { String::new() };
         let request = abi::init::Run {
-            kind: if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN },
+            // The programs it runs may write the kernel's log too (K111):
+            // the window programs say what they do there.
+            kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN }) | abi::init::LOG,
             flags,
             name,
             directory: &directory,
@@ -1584,7 +1939,12 @@ impl Shell {
             feed,
             failed: None,
         });
-        match self.attend(Until::Foreground, &mut [0u8; 16]) {
+        let attended = self.attend(Until::Foreground, &mut [0u8; PIECE_MAX]);
+        // The terminal as it was, whatever the programs asked of it (a
+        // raw mode, no echo): the shell's next line is typed as usual -
+        // as a Unix shell puts the terminal back (K?-line-discipline).
+        self.set_mode(abi::display::MODE_DEFAULT);
+        match attended {
             Ok(Attended::Ended(codes)) => Ok(codes),
             result => {
                 // The wait itself failed: the job is given up.
@@ -1636,7 +1996,7 @@ impl Shell {
     /// channel. That is why there is one loop and not two: a
     /// background job must be served while a foreground one runs, and
     /// while the shell is idle at its prompt.
-    fn attend(&self, until: Until, input: &mut [u8; 16]) -> Result<Attended, Error> {
+    fn attend(&self, until: Until, input: &mut [u8; PIECE_MAX]) -> Result<Attended, Error> {
         #[derive(Clone, Copy)]
         enum Source {
             Keys,
@@ -1711,10 +2071,16 @@ impl Shell {
                     watch(*to, Source::Asking(at));
                 }
             }
+            // A READ that found the screen's queue full (K40's bug 2):
+            // again, until it goes - the terminal takes no keys until it
+            // has it.
+            if self.read_unsent.get() {
+                self.ask_to_read();
+            }
             // With input still to send, the wait is short: there is no
             // way to wait for room in a channel, so the shell looks
-            // again a tick later.
-            let ready = if feeding {
+            // again a tick later. So with a READ still to send.
+            let ready = if feeding || self.read_unsent.get() {
                 taaj::object_wait_until(&handles, taaj::ticks() + 1)?
             } else {
                 Some(taaj::object_wait(&handles)?)
@@ -1743,21 +2109,45 @@ impl Shell {
                             // program's - starting with whatever was
                             // typed before it asked (`type_to`, at the
                             // top of the loop).
-                            Ok((1, _)) if message[0] == abi::stream::WANT => asking.wanted = true,
+                            Ok((1, _)) if message[0] == abi::stream::WANT => {
+                                asking.wanted = true;
+                                // Nothing kept for it here: the terminal
+                                // is told someone waits, and takes the
+                                // keys typed meanwhile now.
+                                if self.typed_ahead.borrow().is_empty() {
+                                    self.ask_to_read();
+                                }
+                            }
                             Ok(_) => {}
                             // The program has let go of its input.
                             Err(_) => {
                                 let _ = taaj::close(asking.to);
                                 job.feed = None;
-                                self.typing.borrow_mut().clear();
                             }
                         }
                     }
                 }
                 Some(Source::Keys) => match taaj::receive(self.keys, input, &mut []) {
+                    // The panel's menu (K119), through the terminal: the
+                    // program's command line, as if typed - run at the
+                    // prompt, or after the program running now.
+                    Ok((n, _)) if abi::stream::launched(&input[..n]).is_some() => {
+                        let name = abi::stream::launched(&input[..n]).unwrap_or("");
+                        let line = if name == "terminal" { alloc::format!("{name}\n") } else { alloc::format!("{name} &\n") };
+                        println!("[shell] the panel asked for {name}: \"{}\"", line.trim_end());
+                        if until == Until::Key && line.len() <= input.len() {
+                            input[..line.len()].copy_from_slice(line.as_bytes());
+                            return Ok(Attended::Key(line.len()));
+                        }
+                        let mut typed = self.typed_ahead.borrow_mut();
+                        if typed.len() < TYPED_AHEAD_MAX {
+                            typed.push_back(line.into_bytes());
+                        }
+                    }
                     Ok((n, _)) if until == Until::Key => return Ok(Attended::Key(n)),
+                    // The terminal has shown "^C" (and dropped the line
+                    // being typed): nothing to show here.
                     Ok((n, _)) if &input[..n] == CTRL_C => {
-                        self.tell(b"^C\n");
                         if until == Until::Jobs {
                             return Ok(Attended::Ended(Vec::new()));
                         }
@@ -1765,7 +2155,6 @@ impl Shell {
                         // was meant for the program being stopped,
                         // not for the shell's next line.
                         self.typed_ahead.borrow_mut().clear();
-                        self.typing.borrow_mut().clear();
                         // The foreground job only: a background job is
                         // ended by name, with `kill`.
                         for job in jobs.iter().filter(|job| job.number == 0) {
@@ -1815,51 +2204,31 @@ impl Shell {
         }
         if let Some(feed) = job.feed.take() {
             let _ = taaj::close(feed.to);
-            // Half a line typed to a program that has ended is nobody's.
-            if matches!(feed.from, Supply::Keyboard) {
-                self.typing.borrow_mut().clear();
-            }
         }
     }
 
-    /// Gives the keyboard to a program that has asked for input: the
-    /// keys typed - before it asked, and since - go into a line, shown
-    /// as they are typed, and Enter sends the line. Then the program
-    /// has what it asked for, and what is typed next waits again, for
-    /// whoever reads next.
+    /// Gives the keyboard to a program that has asked for input: what
+    /// the terminal sent - before it asked, and since - goes to it, one
+    /// piece for each time it asks. A piece is a line, as the terminal
+    /// edited it (K?-line-discipline); in a raw mode, a key. Then the
+    /// program has what it asked for, and what comes next waits again,
+    /// for whoever reads next. (Unix has the same division: the terminal's
+    /// line discipline makes the lines, the program reads them.)
     ///
-    /// This is the shell doing for a program what it does for itself
-    /// at its prompt: the program never sees a key, a Backspace or a
-    /// half-typed line - only whole lines. (Unix has the same division,
-    /// with the kernel's terminal driver in the shell's place.)
-    ///
-    /// Ctrl+D ends the input: at the start of a line the channel is
-    /// closed, which is how any input ends - false is returned for
-    /// that, and when the program is no longer there to be sent to. In
-    /// the middle of a line it sends what has been typed, with no new
-    /// line after it.
+    /// Ctrl+D alone ends the input - the channel is closed, which is how
+    /// any input ends: false is returned for that, and when the program
+    /// is no longer there to be sent to. (Ctrl+D in the middle of a line
+    /// is the terminal's: it sends the half line, with no new line after
+    /// it.)
     fn type_to(&self, feed: &mut Feed) -> bool {
         while feed.wanted {
-            let Some(key) = self.typed_ahead.borrow_mut().pop_front() else { break };
-            let mut typing = self.typing.borrow_mut();
-            let end: &[u8] = match key.as_slice() {
-                b"\n" => {
-                    self.tell(b"\n");
-                    b"\n"
-                }
-                CTRL_D if typing.bytes().is_empty() => return false,
-                CTRL_D => b"",
-                key => {
-                    typing.key(key, |shown| self.tell(shown));
-                    continue;
-                }
-            };
-            let line = typing.bytes();
-            let length = 1 + line.len() + end.len();
+            let Some(piece) = self.typed_ahead.borrow_mut().pop_front() else { break };
+            if piece == CTRL_D {
+                return false;
+            }
+            let length = 1 + piece.len();
             feed.message[0] = abi::stream::DATA;
-            feed.message[1..=line.len()].copy_from_slice(line);
-            feed.message[1 + line.len()..length].copy_from_slice(end);
-            typing.clear();
+            feed.message[1..length].copy_from_slice(&piece);
             feed.wanted = false;
             if taaj::send(feed.to, &feed.message[..length], &[]).is_err() {
                 return false;
@@ -2011,11 +2380,12 @@ impl Shell {
     /// The next key: one typed while a program ran, if any are left,
     /// else one from the keyboard driver - waiting for it, and looking
     /// after the background jobs meanwhile.
-    fn next_key(&self, input: &mut [u8; 16]) -> Result<usize, Error> {
+    fn next_key(&self, input: &mut [u8; PIECE_MAX]) -> Result<usize, Error> {
         if let Some(key) = self.typed_ahead.borrow_mut().pop_front() {
             input[..key.len()].copy_from_slice(&key);
             return Ok(key.len());
         }
+        self.ask_to_read();
         match self.attend(Until::Key, input)? {
             Attended::Key(n) => Ok(n),
             Attended::Ended(_) => Err(Error::InvalidArgument), // not asked for
@@ -2048,43 +2418,82 @@ fn close_all(handles: impl IntoIterator<Item = Handle>) {
     }
 }
 
+/// `files` with each service given mounted where it goes - /tmp's
+/// (J64), /dev's (J65), /proc's (J66) - if there is one.
+fn with_mounts(files: Files, mounts: [(&str, Option<Handle>); 3]) -> Files {
+    mounts.into_iter().fold(files, |files, (at, service)| match service.and_then(|service| taaj::files::File::from_handle(service).ok()) {
+        Some(service) => files.mounted(at, service).unwrap_or(files),
+        None => files,
+    })
+}
+
 fn main() -> i64 {
     // Everything the shell works with, asked for by name. Only the
     // keyboard is needed: without the others there is less it can do,
     // and it says so when asked to.
-    let services = Services::new(taaj::bootstrap());
+    //
+    // An extra terminal's shell (K?-more-terminals) was started by
+    // another shell, with its services as a flagged handle, and its keys
+    // and screen as its standard input and output: its names have no
+    // "keys" or "display".
+    // Taken: what the shell says for the record (`println!`) goes to the
+    // log, as the first shell's does, not onto its screen.
+    let (own_keys, own_screen) = taaj::take_standard_streams();
+    let extra = own_keys.is_some() && own_screen.is_some();
+    let services = if extra { taaj::services() } else { None }.unwrap_or_else(|| Services::new(taaj::bootstrap()));
     let service = |name: &str| services.lookup(name).ok();
-    let keys = match services.lookup("keys") {
-        Ok(keys) => keys,
-        Err(error) => {
-            println!("[shell] no keyboard: {}", error.describe());
+    let keys = match if extra { own_keys } else { services.lookup("keys").ok() } {
+        Some(keys) => keys,
+        None => {
+            println!("[shell] no keyboard");
             return 1;
         }
     };
     let shell = Shell {
         keys,
         typed_ahead: RefCell::new(VecDeque::new()),
-        typing: RefCell::new(Typing::new()),
-        screen: service("display"),
+        screen: if extra { own_screen } else { service("display") },
         init: service("init"),
+        power: service("init.power"),
         system: service("system"),
-        files: service("files").map(Files::new),
+        // Each with /tmp mounted (J64), to change or to read, /dev (J65)
+        // and /proc (J66), as the programs it starts have them: `cd /tmp`,
+        // `> /dev/null`, `cat /proc/uptime` here mean what they mean
+        // there.
+        files: service("files").map(|files| with_mounts(Files::new(files), [("/tmp", service("tmp")), ("/dev", service("dev")), ("/proc", service("proc"))])),
         disk: service("disk.look").map(Disk::new),
-        look: service("files.look").map(Files::new),
+        look: service("files.look").map(|look| with_mounts(Files::new(look), [("/tmp", service("tmp.look")), ("/dev", service("dev")), ("/proc", service("proc"))])),
         directory: RefCell::new(String::new()),
         redirection: RefCell::new(Redirection::default()),
         jobs: RefCell::new(Vec::new()),
         failed: Cell::new(false),
         sourcing: Cell::new(0),
+        extra,
+        exiting: Cell::new(false),
+        read_unsent: Cell::new(false),
+        terminals: RefCell::new(Vec::new()),
         // Last: the lookups above borrow it, and this moves it.
         services,
     };
-    println!("[shell] ready - type a command (try help)");
+    // The greeting and the prompt first, then "ready" in the log: the
+    // tests start typing when they see "ready", and the terminal shows
+    // what is typed at once. Said the other way round, a key could reach
+    // the screen before the greeting - "cWelcome to TheTaaJ" on its
+    // first row, which gui-test.sh selects (sched-wake-idle's bug 3).
     shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
     shell.prompt();
+    if extra {
+        println!("[shell] ready in another terminal (process {})", taaj::process_id());
+    } else {
+        println!("[shell] ready - type a command (try help)");
+    }
 
-    let mut line = Typing::new();
-    let mut input = [0u8; 16];
+    // What the terminal sends: a line, ending in "\n", is run. Ctrl+C
+    // (the terminal dropped the line and showed "^C") gives a new
+    // prompt. A piece with no "\n" - Ctrl+D in the middle of a line - is
+    // the start of the next line, as typed; Ctrl+D alone is nothing here.
+    let mut line: Vec<u8> = Vec::new();
+    let mut input = [0u8; PIECE_MAX];
     loop {
         let n = match shell.next_key(&mut input) {
             Ok(n) => n,
@@ -2094,25 +2503,29 @@ fn main() -> i64 {
             }
             Err(_) => return 1,
         };
-        // The driver sends one key per message: a character (as UTF-8),
-        // a control code, or an escape sequence.
         match &input[..n] {
-            b"\n" => {
-                shell.tell(b"\n");
-                let text = core::str::from_utf8(line.bytes()).unwrap_or("(not UTF-8)");
+            CTRL_C => {
+                shell.prompt();
+                line.clear();
+            }
+            CTRL_D => {}
+            [typed @ .., b'\n'] => {
+                line.extend_from_slice(typed);
+                line.truncate(LINE_MAX);
+                let text = core::str::from_utf8(&line).unwrap_or("(not UTF-8)");
                 println!("[shell] line: {text:?} (process {})", taaj::process_id());
                 shell.run(text);
                 println!("[shell] ran {text:?}");
+                if shell.exiting.get() {
+                    return 0;
+                }
                 shell.prompt();
                 line.clear();
             }
-            CTRL_C => {
-                // Abandon the line.
-                shell.tell(b"^C\n");
-                shell.prompt();
-                line.clear();
+            typed => {
+                line.extend_from_slice(typed);
+                line.truncate(LINE_MAX);
             }
-            key => line.key(key, |shown| shell.tell(shown)),
         }
     }
 }

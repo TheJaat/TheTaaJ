@@ -1,0 +1,3 @@
+# niccheck: the check of the network card's driver: the one program
+# given the card itself.
+uses nic

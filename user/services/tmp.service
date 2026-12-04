@@ -1,0 +1,14 @@
+# /tmp: the fs program with no registry, and so no disk - its files in
+# memory. Restarted empty, as /tmp is after a reboot.
+program fs
+grant tmp.in receive
+grant tmp.look.in receive
+# The requests it died serving (K148): one that did twice is refused.
+grant crashes read write
+# Where it leaves its clients' channels - open files, watches - to
+# take back when it is started again (K146). Right after `crashes`.
+grant hold send receive
+serves tmp tmp.out send delegable
+serves tmp.look tmp.look.out send delegable
+# Watched (K145), as fs is: "what does this channel allow?"
+watch tmp.look.out files-access 200

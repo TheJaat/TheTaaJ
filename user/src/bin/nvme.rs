@@ -18,6 +18,20 @@
 //!   6  the controller's interrupt (MSI-X or MSI), if it has one -
 //!      else the driver polls
 //!
+//! Several I/O queues (K79): with MSI-X, up to nvme::QUEUES_MAX, each
+//! answering on an MSI-X entry of its own, which the kernel raises on a
+//! CPU of its own - the controller's answers taken, and this driver
+//! woken, by whichever CPU is the queue's. As many as the controller's
+//! table has entries and it allows queues; with MSI, or none, one.
+//!
+//! Several commands in flight at once (K10): as many slots as the DMA
+//! memory has (`nvme::layout::needed_for`; the device table gives 8),
+//! each a command of its own in the one I/O queue, answered in whatever
+//! order the controller finishes them (`taaj::block_service::
+//! serve_queued`). A write of part of a 4 KiB block still goes start to
+//! finish (it reads the block first); the crate keeps the answers of the
+//! others meanwhile.
+//!
 //! On a restart init gives the new driver the same memory and
 //! registers. The crate's `Disk::start` turns the controller off before
 //! giving it new queues, which makes it forget the old driver's.
@@ -27,20 +41,19 @@
 
 use abi::{block, PciDeviceInfo};
 use nvme::{layout, reg, Bus, Dma, Failure};
-use taaj::block_service::{self, Device};
+use taaj::block_service::{self, Queued, DEPTH_MAX};
 use taaj::{println, Handle};
 
 taaj::program!(main);
 
-/// The DMA memory must hold the queues and the PRP list, then the most
-/// one request of the protocol moves.
-const DATA_MAX: usize = block::SECTORS_MAX as usize * block::SECTOR;
-
-/// The controller's registers, mapped here, and its interrupt.
+/// The controller's registers, mapped here, and its interrupts: the
+/// first (entry 0), and the more queues' (K79).
 struct Registers {
     base: *mut u8,
     size: usize,
     interrupt: Option<Handle>,
+    more: [Handle; nvme::QUEUES_MAX - 1],
+    more_count: usize,
 }
 
 impl Bus for Registers {
@@ -49,23 +62,27 @@ impl Bus for Registers {
         // SAFETY: inside the mapping (checked above), a 32-bit register
         // at a multiple of four (every offset in the crate is). Volatile:
         // each read is a question to the controller.
-        unsafe { self.base.add(register).cast::<u32>().read_volatile() }
+        // Little-endian, as every NVMe register is (TheTaaJ K163).
+        u32::from_le(unsafe { self.base.add(register).cast::<u32>().read_volatile() })
     }
 
     fn write(&mut self, register: usize, value: u32) {
         assert!(register + 4 <= self.size, "register {register:#x} is past the controller's");
         // SAFETY: as for `read`.
-        unsafe { self.base.add(register).cast::<u32>().write_volatile(value) }
+        unsafe { self.base.add(register).cast::<u32>().write_volatile(value.to_le()) }
     }
 
-    /// With an interrupt: until it fires, or the next tick. The count of
-    /// interrupts is the kernel's, so one that fired before the wait is
-    /// not lost - the wait returns at once. Polled: give the CPU away.
+    /// With an interrupt: until one fires, or the next tick. The count
+    /// of interrupts is the kernel's, so one that fired before the wait
+    /// is not lost - the wait returns at once. Polled: give the CPU away.
     fn pause(&mut self) {
         match self.interrupt {
             Some(line) => {
-                if let Ok(Some(_)) = taaj::object_wait_until(&[line], taaj::ticks() + 1) {
-                    let _ = taaj::interrupt_wait(line); // pending: returns at once
+                let mut lines = [line; nvme::QUEUES_MAX];
+                lines[1..=self.more_count].copy_from_slice(&self.more[..self.more_count]);
+                let lines = &lines[..=self.more_count];
+                if let Ok(Some(n)) = taaj::object_wait_until(lines, taaj::ticks() + 1) {
+                    let _ = taaj::interrupt_wait(lines[n]); // pending: returns at once
                 }
             }
             None => taaj::yield_now(),
@@ -79,38 +96,101 @@ impl Bus for Registers {
 
 struct Nvme {
     disk: nvme::Disk<Registers>,
+    interrupt: Option<Handle>,
+    /// The more queues' interrupts (K79), as many as there are queues
+    /// after the first.
+    more: [Handle; nvme::QUEUES_MAX - 1],
+    more_count: usize,
+    /// Transfers done start to finish (`start`), their answers not yet
+    /// given (`finished`).
+    done: [Option<(usize, u8)>; DEPTH_MAX],
 }
 
-impl Device for Nvme {
+/// A transfer's or a flush's failure, said on the log; its block status.
+fn status(what: &str, sector: u64, count: u32, result: Result<(), Failure>) -> u8 {
+    match result {
+        Ok(()) => block::OK,
+        Err(Failure::Status(status)) => {
+            println!(
+                "[nvme] {what} of sector {sector} (+{count}) failed: status type {}, code {:#04x}",
+                status >> 8,
+                status & 0xFF
+            );
+            block::IO_ERROR
+        }
+        Err(Failure::TimedOut) => {
+            println!("[nvme] {what} of sector {sector} (+{count}): no answer - the controller was reset");
+            block::IO_ERROR
+        }
+        Err(Failure::Fatal) => {
+            println!("[nvme] {what} of sector {sector} (+{count}): the controller failed - it was reset");
+            block::IO_ERROR
+        }
+    }
+}
+
+impl Queued for Nvme {
     fn sectors(&self) -> u64 {
-        self.disk.namespace.blocks
+        self.disk.sectors() // 512 bytes each, whatever the blocks (K8)
     }
 
     fn read_only(&self) -> bool {
         false // a write-protected namespace refuses each write itself
     }
 
-    fn transfer(&mut self, write: bool, sector: u64, count: u32) -> u8 {
+    fn depth(&self) -> usize {
+        self.disk.depth().min(DEPTH_MAX)
+    }
+
+    fn slot_data(&mut self, slot: usize, length: usize) -> &mut [u8] {
+        let (base, size) = self.disk.slot_data(slot);
+        // SAFETY: the slot's data buffer, inside the DMA memory; the
+        // service asks only for a slot with nothing in flight, and this
+        // borrow ends before the next call.
+        unsafe { core::slice::from_raw_parts_mut(base, length.min(size)) }
+    }
+
+    /// One command, sent - or, for part of a 4 KiB block, the whole
+    /// transfer now, its answer given by `finished` like the others'.
+    fn start(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> u8 {
         let what = if write { "write" } else { "read" };
-        match self.disk.transfer(write, sector, count) {
-            Ok(()) => block::OK,
-            Err(Failure::Status(status)) => {
-                println!(
-                    "[nvme] {what} of sector {sector} (+{count}) failed: status type {}, code {:#04x}",
-                    status >> 8,
-                    status & 0xFF
-                );
-                block::IO_ERROR
-            }
-            Err(Failure::TimedOut) => {
-                println!("[nvme] {what} of sector {sector} (+{count}): no answer - the controller was reset");
-                block::IO_ERROR
-            }
-            Err(Failure::Fatal) => {
-                println!("[nvme] {what} of sector {sector} (+{count}): the controller failed - it was reset");
-                block::IO_ERROR
-            }
+        if self.disk.one_command(sector, count) {
+            return match self.disk.begin(slot, write, sector, count) {
+                Ok(()) => block::OK,
+                Err(failure) => status(what, sector, count, Err(failure)),
+            };
         }
+        let result = status(what, sector, count, self.disk.transfer_in(slot, write, sector, count));
+        match self.done.iter_mut().find(|d| d.is_none()) {
+            Some(free) => {
+                *free = Some((slot, result));
+                block::OK
+            }
+            None => result, // cannot be: a slot each, DEPTH_MAX of them
+        }
+    }
+
+    fn finished(&mut self) -> Option<(usize, u8)> {
+        if let Some(done) = self.done.iter_mut().find_map(Option::take) {
+            return Some(done);
+        }
+        let (slot, result) = self.disk.poll()?;
+        let answer = match result {
+            Ok(()) => block::OK,
+            Err(failure) => {
+                println!("[nvme] the command in flight in slot {slot} failed: {failure:?}");
+                block::IO_ERROR
+            }
+        };
+        Some((slot, answer))
+    }
+
+    fn interrupt(&self) -> Option<Handle> {
+        self.interrupt
+    }
+
+    fn more_interrupts(&self) -> &[Handle] {
+        &self.more[..self.more_count]
     }
 
     fn flush(&mut self) -> u8 {
@@ -127,12 +207,18 @@ impl Device for Nvme {
         }
     }
 
-    fn data(&mut self, length: usize) -> &mut [u8] {
-        let (base, size) = self.disk.data();
-        // SAFETY: the data buffer, inside the DMA memory; the controller
-        // uses it only during `transfer`, and this borrow ends before
-        // the next one.
-        unsafe { core::slice::from_raw_parts_mut(base, length.min(size)) }
+    /// K8: a flush, then the controller told the power is going.
+    fn shut_down(&mut self) -> u8 {
+        match self.disk.shut_down() {
+            Ok(()) => {
+                println!("[nvme] shut down: the controller has saved its state");
+                block::OK
+            }
+            Err(why) => {
+                println!("[nvme] shutting down: {why}");
+                block::IO_ERROR
+            }
+        }
     }
 }
 
@@ -143,14 +229,14 @@ fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
     })
 }
 
-fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Nvme, i64> {
+fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>, device: Handle) -> Result<Nvme, i64> {
     let is_nvme = (info.class, info.subclass, info.interface) == (nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE);
     // Where the registers begin in the mapping, and whether they all
     // fit in it: asked of the kernel, not taken from the description.
-    let offset = (info.registers % 4096) as usize;
+    let offset = (info.registers % taaj::page_size()) as usize;
     let size = info.registers_size as usize;
     let fits = taaj::memory_size(registers).is_ok_and(|mapped| (offset + size) as u64 <= mapped);
-    if !is_nvme || !info.registers_in_memory() || !fits || (info.dma_size as usize) < layout::needed(DATA_MAX) {
+    if !is_nvme || !info.registers_in_memory() || !fits || (info.dma_size as usize) < layout::needed_for(1) {
         println!("[nvme] no usable device description");
         return Err(2);
     }
@@ -158,21 +244,39 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
     let memory = map(dma, "the DMA memory")?;
     // SAFETY: inside the mapping (checked above).
     let base = unsafe { page.add(offset) };
-    let mut bus = Registers { base, size, interrupt };
+    let mut bus = Registers { base, size, interrupt, more: [0; nvme::QUEUES_MAX - 1], more_count: 0 };
 
-    // The doorbells of both queue pairs must be in what the kernel gave:
+    // The doorbells of the queue pairs must be in what the kernel gave:
     // it keeps the MSI-X table, which may follow them in the same BAR.
+    // As many queues as have room, and (with MSI-X) an entry each (K79).
     let stride = reg::doorbell_stride(bus.read64(reg::CAP));
-    let last = reg::cq_head(usize::from(nvme::IO_QUEUE), stride);
-    if last + 4 > size {
+    let fits = |queues: usize| reg::cq_head(usize::from(nvme::IO_QUEUE) + queues - 1, stride) + 4 <= size;
+    if !fits(1) {
         println!("[nvme] the doorbells ({stride} bytes apart) are past the {size:#x} bytes of registers given");
         return Err(5);
     }
+    let mut queues = 1;
+    if info.msix {
+        while queues < nvme::QUEUES_MAX && fits(queues + 1) {
+            match taaj::device::interrupt_entry(device, queues as u16) {
+                Ok(line) => {
+                    bus.more[queues - 1] = line;
+                    queues += 1;
+                }
+                Err(_) => break, // its table has no more entries, or the kernel no lines
+            }
+        }
+        bus.more_count = queues - 1;
+    }
+    let (more, more_count) = (bus.more, bus.more_count);
 
     // SAFETY: the DMA memory, all of it, mapped here and used for
     // nothing else; `dma_physical` is where the kernel says it is.
-    let dma = unsafe { Dma::new(memory, info.dma_physical, layout::needed(DATA_MAX)) };
-    let disk = nvme::Disk::start(bus, dma, interrupt.is_some()).map_err(|why| {
+    // All of it (K10): the more slots it holds, the more commands in
+    // flight at once.
+    let dma = unsafe { Dma::new(memory, info.dma_physical, info.dma_size as usize) };
+    let vectors = if interrupt.is_some() { queues } else { 0 };
+    let disk = nvme::Disk::start_queues(bus, dma, vectors, queues).map_err(|why| {
         println!("[nvme] the controller would not start: {why}");
         5
     })?;
@@ -181,9 +285,9 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         return Err(5);
     }
     let (major, minor) = disk.version;
-    let sectors = disk.namespace.blocks;
+    let sectors = disk.sectors();
     println!(
-        "[nvme] NVMe {major}.{minor} controller at {:02x}:{:02x}.{}: {}; namespace {}, {} sectors ({} MiB), {} KiB a command, {}",
+        "[nvme] NVMe {major}.{minor} controller at {:02x}:{:02x}.{}: {}; namespace {}, {} sectors ({} MiB), blocks of {} bytes, {} KiB a command, {} at once in {} queue(s), {}",
         info.bus,
         info.device,
         info.function,
@@ -191,18 +295,25 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle, interrupt: Option
         disk.namespace.id,
         sectors,
         sectors / 2048,
+        disk.namespace.block_size,
         disk.sectors_per_command() / 2,
+        disk.depth().min(DEPTH_MAX),
+        disk.queues(),
         match (info.msix, info.msi) {
             (true, _) => "MSI-X interrupts",
             (_, true) => "MSI interrupts",
             _ => "polled",
         }
     );
-    Ok(Nvme { disk })
+    // Queues the controller did not allow: their lines stay unused.
+    let more_count = more_count.min(disk.queues() - 1);
+    Ok(Nvme { disk, interrupt, more, more_count, done: [None; DEPTH_MAX] })
 }
 
 fn main() -> i64 {
-    let (Some(registers), Some(dma), Some(device), Some(writers), Some(readers)) = (
+    // The device's handle (K75: its registers and interrupt are asked
+    // of it), its DMA memory (init's), its description, and requests.
+    let (Some(handle), Some(dma), Some(device), Some(writers), Some(readers)) = (
         taaj::startup_handle(0),
         taaj::startup_handle(1),
         taaj::startup_handle(2),
@@ -212,20 +323,27 @@ fn main() -> i64 {
         println!("[nvme] started without its device");
         return 1;
     };
-    let interrupt = taaj::startup_handle(5);
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let described = match taaj::receive(device, &mut message, &mut []) {
         Ok((n, _)) => &message[..n],
         Err(_) => &[],
     };
-    let Some(info) = PciDeviceInfo::from_bytes(described) else {
+    let Some(mut info) = PciDeviceInfo::from_bytes(described) else {
         println!("[nvme] no usable device description");
         return 2;
     };
-    let mut nvme = match start(&info, registers, dma, interrupt) {
+    // An NVMe controller: its registers in BAR 0, MSI-X if it has it, else MSI, else none.
+    let (registers, interrupt) = match taaj::device::claim_pci(handle, &mut info, 0, &[abi::device::MSIX, abi::device::MSI], "nvme") {
+        Ok(claimed) => claimed,
+        Err(error) => {
+            println!("[nvme] the controller's registers or interrupt: {error:?}");
+            return 2;
+        }
+    };
+    let mut nvme = match start(&info, registers, dma, interrupt, handle) {
         Ok(nvme) => nvme,
         Err(code) => return code,
     };
-    block_service::serve(&mut nvme, "nvme", writers, readers)
+    block_service::serve_queued(&mut nvme, "nvme", writers, readers)
 }

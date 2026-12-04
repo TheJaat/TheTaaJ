@@ -1,0 +1,8 @@
+# play: the sound card (K48), and the file it plays, which it may not
+# change.
+uses audio
+uses files from files.look
+uses tmp from tmp.look
+uses mnt from mnt.look
+uses dev
+uses proc

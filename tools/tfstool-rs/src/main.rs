@@ -6,6 +6,7 @@
 //!
 //!   tfstool mkfs  <image> [blocks]
 //!   tfstool dump  <image>
+//!   tfstool fsck  <image> [--repair] [--upgrade]   check every block; exit 0 clean, 1 problems, 2 not checkable
 //!   tfstool ls    <image> [dir]
 //!   tfstool mkdir <image> <dir>               in a directory that exists
 //!   tfstool put   <image> <name> <file>       create or replace, one commit
@@ -13,6 +14,8 @@
 //!   tfstool rm    <image> <name>
 //!   tfstool touch <image> <name>              an empty file, or a newer stamp for one that is there
 //!   tfstool write <image> <name> <offset> <file>
+//!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
+//!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
 //!
 //! A name is a path from the root: `docs/notes`. The C tool knows no
 //! directories; a volume that has had one made on it is marked (format
@@ -20,25 +23,29 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 
 use tfstool::device::FileDevice;
 use tfstool::dump::dump;
-use tfstool::format::{BLOCK_SIZE, TYPE_DIR};
+use tfstool::format::{BLOCK_SIZE, TYPE_DIR, TYPE_SYMLINK};
 use tfstool::volume::{self, Volume};
 
 const USAGE: &str = "\
 usage: tfstool mkfs  <image> [blocks]
        tfstool dump  <image>
+       tfstool fsck  <image> [--repair] [--upgrade]
        tfstool ls    <image> [dir]
        tfstool mkdir <image> <dir>
        tfstool put   <image> <name> <file>
        tfstool get   <image> <name>
        tfstool rm    <image> <name>
        tfstool mv    <image> <from> <to>
+       tfstool link  <image> <from> <to>   a second name for a file (version 9)
        tfstool touch <image> <name>
-       tfstool write <image> <name> <offset> <file>";
+       tfstool write <image> <name> <offset> <file>
+       tfstool gpt   <disk> <image> [esp]
+       tfstool bios  <disk> <mbr> <stage1> <stage2>";
 
 fn main() -> ExitCode {
     let owned: Vec<String> = env::args().skip(1).collect();
@@ -62,6 +69,9 @@ fn main() -> ExitCode {
 fn run(args: &[&str]) -> Result<ExitCode, String> {
     match args {
         ["mkfs", image] => mkfs(image, 4096),
+        ["gpt", disk, image] => gpt(disk, image, None),
+        ["gpt", disk, image, esp] => gpt(disk, image, Some(esp)),
+        ["bios", disk, mbr, stage1, stage2] => bios(disk, mbr, stage1, stage2),
         ["mkfs", image, blocks] => {
             let blocks = blocks
                 .parse::<u32>()
@@ -78,6 +88,10 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             } else {
                 ExitCode::FAILURE
             })
+        }
+
+        ["fsck", image, flags @ ..] if flags.iter().all(|f| matches!(*f, "--repair" | "--upgrade")) => {
+            fsck(image, flags.contains(&"--repair"), flags.contains(&"--upgrade"))
         }
 
         ["ls", image] => ls(image, ""),
@@ -126,6 +140,15 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
+        // A second name for a file (J109): the volume becomes version 9.
+        ["link", image, from, to] => {
+            open(image)?
+                .link(from, to)
+                .map_err(|e| format!("link: {from} as {to}: {e}"))?;
+            println!("link: ok");
+            Ok(ExitCode::SUCCESS)
+        }
+
         ["touch", image, name] => {
             // As Unix's touch: a file that is there is marked changed (a
             // new stamp, on a volume that keeps them); one that is not is
@@ -142,7 +165,7 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
 
         ["write", image, name, offset, source] => {
             let offset = offset
-                .parse::<u32>()
+                .parse::<u64>()
                 .map_err(|_| format!("write: '{offset}' is not an offset"))?;
             let data = fs::read(source).map_err(|e| format!("cannot read {source}: {e}"))?;
             let written = open(image)?
@@ -156,6 +179,20 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
     }
 }
 
+/// `tfstool fsck`: see tfstool::fsck. Read-only unless repairing or
+/// upgrading; a volume in a partition is found as the other commands
+/// find it.
+fn fsck(image: &str, repair: bool, upgrade: bool) -> Result<ExitCode, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(repair || upgrade)
+        .open(image)
+        .map_err(|e| format!("cannot open {image}: {e}"))?;
+    let (device, _) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+    let (_, status) = tfstool::fsck::fsck(device, repair, upgrade, &mut io::stdout().lock()).map_err(|e| format!("fsck: {e}"))?;
+    Ok(ExitCode::from(status))
+}
+
 /// What is in one directory. Without directories in it, the output is
 /// what it always was - and what the C tool prints.
 fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
@@ -166,6 +203,11 @@ fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
         if entry.kind == TYPE_DIR {
             println!("  {:<24} {:>8}", format!("{}/", entry.name), "dir");
             directories += 1;
+        } else if entry.kind == TYPE_SYMLINK {
+            // A symbolic link (version 8): what it names.
+            let path = if directory.is_empty() { entry.name.clone() } else { format!("{directory}/{}", entry.name) };
+            let target = v.read_link(&path).map_err(|e| format!("ls: {path}: {e}"))?;
+            println!("  {:<24} {:>8} -> {}", entry.name, "link", String::from_utf8_lossy(&target));
         } else {
             println!("  {:<24} {:>8}", entry.name, entry.size);
         }
@@ -175,6 +217,98 @@ fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
         println!("  {files} files, {} blocks free", v.free_blocks());
     } else {
         println!("  {directories} directories, {files} files, {} blocks free", v.free_blocks());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Makes `disk` a GPT disk (K11) with one partition, of TaajFS's type,
+/// holding the volume in `image`: 1 MiB in, where partitioning tools put
+/// the first one. TheTaaJ's file service finds the volume there, and so
+/// do this tool's other commands (`taajfs::partition`). Its GUIDs - the
+/// disk's and the partition's - are random, as every tool makes them.
+///
+/// With `esp`, an EFI system partition holding that FAT image comes
+/// first, and TaajFS after it (at a whole MiB): the disk K12's installer
+/// makes, made on the host - for K132's test of A and B kernels.
+fn gpt(disk: &str, image: &str, esp: Option<&str>) -> Result<ExitCode, String> {
+    use taajfs::partition::{gpt_table, Partition, ESP_GUID, GPT_FIRST, SECTOR, TAAJFS_GUID};
+    let volume = fs::read(image).map_err(|e| format!("gpt: cannot read {image}: {e}"))?;
+    let esp_image = match esp {
+        Some(path) => Some(fs::read(path).map_err(|e| format!("gpt: cannot read {path}: {e}"))?),
+        None => None,
+    };
+    let esp_count = esp_image.as_ref().map_or(0, |bytes| (bytes.len() as u64).div_ceil(SECTOR as u64));
+    let first = if esp_image.is_some() { (GPT_FIRST + esp_count).div_ceil(GPT_FIRST) * GPT_FIRST } else { GPT_FIRST };
+    let count = (volume.len() as u64).div_ceil(SECTOR as u64);
+    // The partitions, then the copy of the table: 33 sectors at the end.
+    let total = first + count + 33;
+    let mut random = [0u8; 48];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut random))
+        .map_err(|e| format!("gpt: no random numbers for the GUIDs: {e}"))?;
+    // A version-4 GUID: random but for its version and variant bits (the
+    // version in byte 7, the third field being stored little-endian).
+    let guid = |bytes: &[u8]| {
+        let mut g = [0u8; 16];
+        g.copy_from_slice(bytes);
+        g[7] = (g[7] & 0x0F) | 0x40;
+        g[8] = (g[8] & 0x3F) | 0x80;
+        g
+    };
+    let mut partitions = Vec::new();
+    if esp_image.is_some() {
+        partitions.push(Partition { kind: ESP_GUID, guid: guid(&random[32..]), first: GPT_FIRST, count: esp_count, name: "EFI system partition" });
+    }
+    partitions.push(Partition { kind: TAAJFS_GUID, guid: guid(&random[16..32]), first, count, name: "TaajFS" });
+    let sectors = gpt_table(total, guid(&random[..16]), &partitions)
+        .ok_or_else(|| format!("gpt: {image} does not fit a disk of {total} sectors"))?;
+    let mut file = File::create(disk).map_err(|e| format!("gpt: cannot create {disk}: {e}"))?;
+    file.set_len(total * SECTOR as u64).map_err(|e| format!("gpt: {e}"))?;
+    let mut write_at = |offset: u64, bytes: &[u8]| file.seek(SeekFrom::Start(offset)).and_then(|_| file.write_all(bytes));
+    for (lba, sector) in &sectors {
+        write_at(lba * SECTOR as u64, sector).map_err(|e| format!("gpt: {e}"))?;
+    }
+    if let Some(bytes) = &esp_image {
+        write_at(GPT_FIRST * SECTOR as u64, bytes).map_err(|e| format!("gpt: {e}"))?;
+    }
+    write_at(first * SECTOR as u64, &volume).map_err(|e| format!("gpt: {e}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Puts the BIOS loader's boot code on a GPT disk (K134's BIOS half):
+/// mbr.bin's code in the protective MBR, the disk's stage1 and stage2 in
+/// the gap before the first partition (taajfs::partition::bios_boot,
+/// which `install` uses too).
+fn bios(disk: &str, mbr: &str, stage1: &str, stage2: &str) -> Result<ExitCode, String> {
+    use taajfs::partition::{bios_boot, SECTOR};
+    let read = |path: &str| fs::read(path).map_err(|e| format!("bios: cannot read {path}: {e}"));
+    let (mbr, stage1, stage2) = (read(mbr)?, read(stage1)?, read(stage2)?);
+    let mut file = File::options().read(true).write(true).open(disk).map_err(|e| format!("bios: cannot open {disk}: {e}"))?;
+    let mut head = vec![0u8; 2 * SECTOR];
+    file.read_exact(&mut head).map_err(|e| format!("bios: {disk}: {e}"))?;
+    if &head[SECTOR..SECTOR + 8] != b"EFI PART" {
+        return Err(format!("bios: {disk} has no GPT"));
+    }
+    let at = |o: usize, n: usize| head[SECTOR + o..SECTOR + o + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b));
+    let (table, count, size) = (at(72, 8), at(80, 4), at(84, 4));
+    let mut entries = vec![0u8; (count * size) as usize];
+    file.seek(SeekFrom::Start(table * SECTOR as u64))
+        .and_then(|_| file.read_exact(&mut entries))
+        .map_err(|e| format!("bios: {disk}: {e}"))?;
+    // The first sector any partition uses: the boot code must end before it.
+    let first = entries
+        .chunks(size as usize)
+        .filter(|e| e[..16].iter().any(|&b| b != 0))
+        .map(|e| u64::from_le_bytes(e[32..40].try_into().unwrap()))
+        .min()
+        .ok_or_else(|| format!("bios: {disk} has no partitions"))?;
+    let mut sector0: [u8; SECTOR] = head[..SECTOR].try_into().unwrap();
+    let writes = bios_boot(&mut sector0, first, &mbr, &stage1, &stage2)
+        .ok_or("bios: the boot code is not mbr.bin, diskboot.bin and stage2.bin, or does not fit before the first partition")?;
+    let mut write_at = |lba: u64, bytes: &[u8]| file.seek(SeekFrom::Start(lba * SECTOR as u64)).and_then(|_| file.write_all(bytes));
+    write_at(0, &sector0).map_err(|e| format!("bios: {e}"))?;
+    for (lba, bytes) in &writes {
+        write_at(*lba, bytes).map_err(|e| format!("bios: {e}"))?;
     }
     Ok(ExitCode::SUCCESS)
 }

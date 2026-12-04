@@ -1,0 +1,21 @@
+[package]
+name = "crypto"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's own cryptography (K176): hashes, MACs, key derivation, authenticated encryption, X25519, Ed25519 and Argon2id, written to learn them and tested against the standards, Wycheproof and OpenSSL"
+publish = false
+
+[features]
+# The C names (taaj_sha256 and the rest, include/taaj/crypto.h), for
+# libc to export.
+c = []
+# Monocypher and BearSSL beside ours (K177, ports/): `crypto::Audited`.
+# build.rs compiles them; it needs clang (or $CC) and llvm-ar (or ar).
+audited = []
+
+[dependencies]
+
+# The timing check (K179) compares both suites.
+[[example]]
+name = "constant_time"
+required-features = ["audited"]

@@ -1,0 +1,187 @@
+//! constant_time - does the time a secret-dependent function takes say
+//! anything about the secret? (K179). dudect's method (Reparaz, Balasch
+//! and Verbauwhede, 2017): run the function many times, each time with
+//! either a fixed secret (all zeros) or a random one, the two classes
+//! interleaved at random, and time every call. If the time does not
+//! depend on the secret, the two classes' times are samples of one
+//! distribution, and Welch's t-test says so: |t| stays small. A leak
+//! makes |t| grow with the number of samples.
+//!
+//!   cargo run --release --features audited --example constant_time [SECONDS]
+//!
+//! SECONDS (default 2) is each function's budget. The times are the
+//! CPU's cycle counter where there is one (x86_64's `rdtsc`), else the
+//! clock in nanoseconds. As dudect does, the test is also run on only the
+//! fastest calls (below several percentiles): noise from interrupts and
+//! the other programs lands in the slow tail, and a leak often shows
+//! better without it. The biggest |t| of those is reported.
+//!
+//! |t| above 10: it leaks. 4.5 to 10: perhaps - run it longer. Below 4.5:
+//! no leak seen in this many samples - which is evidence, not proof.
+//! A deliberately leaky comparison is the first row: the control, to
+//! show the method sees a leak when there is one.
+
+use std::time::{Duration, Instant};
+
+use crypto::{Audited, Ours, Suite};
+
+/// A cycle count, or nanoseconds.
+#[inline(always)]
+fn now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: rdtsc reads a counter; lfence keeps it in order with
+        // the code around it.
+        unsafe {
+            core::arch::x86_64::_mm_lfence();
+            let t = core::arch::x86_64::_rdtsc();
+            core::arch::x86_64::_mm_lfence();
+            t
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        use std::sync::OnceLock;
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+}
+
+/// SplitMix64.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+/// Welch's t for two samples.
+fn welch(a: &[u64], b: &[u64]) -> f64 {
+    let stats = |x: &[u64]| {
+        let n = x.len() as f64;
+        let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let variance = x.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        (n, mean, variance)
+    };
+    let ((na, ma, va), (nb, mb, vb)) = (stats(a), stats(b));
+    let spread = (va / na + vb / nb).sqrt();
+    if spread == 0.0 {
+        0.0
+    } else {
+        (ma - mb) / spread
+    }
+}
+
+/// The biggest |t|: all the samples, and those below each percentile.
+fn biggest_t(times: &[(u8, u64)]) -> f64 {
+    let mut sorted: Vec<u64> = times.iter().map(|&(_, t)| t).collect();
+    sorted.sort_unstable();
+    let mut biggest = 0f64;
+    for percentile in [100, 99, 95, 90, 75, 50] {
+        let limit = sorted[(sorted.len() - 1) * percentile / 100];
+        let class = |c: u8| times.iter().filter(|&&(k, t)| k == c && t <= limit).map(|&(_, t)| t).collect::<Vec<_>>();
+        let (fixed, random) = (class(0), class(1));
+        if fixed.len() > 100 && random.len() > 100 {
+            biggest = biggest.max(welch(&fixed, &random).abs());
+        }
+    }
+    biggest
+}
+
+/// Times `function` on secrets of each class until `budget` is spent.
+fn measure(what: &str, suite: &str, budget: Duration, mut function: impl FnMut(&[u8; 32])) {
+    let mut random = Random(0x179);
+    let mut times: Vec<(u8, u64)> = Vec::new();
+    let start = Instant::now();
+    // In rounds of 1000: the inputs made first, so that making them is
+    // not in what is timed.
+    while start.elapsed() < budget {
+        let round: Vec<(u8, [u8; 32])> = (0..1000)
+            .map(|_| {
+                let class = (random.next() & 1) as u8;
+                let secret = if class == 0 { [0u8; 32] } else { core::array::from_fn(|_| random.next() as u8) };
+                (class, secret)
+            })
+            .collect();
+        for (class, secret) in &round {
+            let secret = core::hint::black_box(secret);
+            let before = now();
+            function(secret);
+            let after = now();
+            times.push((*class, after - before));
+        }
+    }
+    let t = biggest_t(&times);
+    let verdict = if t > 10.0 {
+        "**leaks**"
+    } else if t > 4.5 {
+        "perhaps: run it longer"
+    } else {
+        "no leak seen"
+    };
+    println!("| {what} | {suite} | {} | {t:.1} | {verdict} |", times.len());
+}
+
+/// The control: a comparison that stops at the first difference. The
+/// fixed secret (zeros) matches the public value all the way; a random
+/// one, at once. It must show as a leak.
+#[inline(never)]
+fn early_exit_equal(a: &[u8], b: &[u8]) -> bool {
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            return false;
+        }
+    }
+    true
+}
+
+fn suite<S: Suite>(budget: Duration) {
+    let name = S::NAME;
+    let message = [7u8; 64];
+    let mut sink = 0u8;
+    measure("HMAC-SHA-256, the key", name, budget, |key| sink ^= S::hmac_sha256(key, &message)[0]);
+    measure("BLAKE2b keyed, the key", name, budget, |key| {
+        let mut out = [0u8; 32];
+        let _ = S::blake2b(&mut out, key, &message);
+        sink ^= out[0];
+    });
+    measure("ChaCha20-Poly1305 seal, the key", name, budget, |key| {
+        let mut data = message;
+        sink ^= S::chacha20poly1305_seal(key, &[1; 12], b"ad", &mut data)[0];
+    });
+    measure("AES-128-GCM seal, the key", name, budget, |key| {
+        let mut data = message;
+        sink ^= S::aes_gcm_seal(&key[..16], &[1; 12], b"ad", &mut data).map_or(0, |t| t[0]);
+    });
+    measure("AES-256-GCM seal, the key", name, budget, |key| {
+        let mut data = message;
+        sink ^= S::aes_gcm_seal(key, &[1; 12], b"ad", &mut data).map_or(0, |t| t[0]);
+    });
+    measure("X25519, the scalar", name, budget, |scalar| sink ^= S::x25519(scalar, &[9; 32])[0]);
+    measure("Ed25519 sign, the seed", name, budget, |seed| sink ^= S::ed25519_sign(seed, &message)[0]);
+    core::hint::black_box(sink);
+}
+
+fn main() {
+    let seconds: f64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    let budget = Duration::from_secs_f64(seconds);
+    println!("| Function, what is secret | Suite | Samples | max \\|t\\| | Verdict |");
+    println!("|---|---|---|---|---|");
+    let public = [0u8; 32];
+    measure("control: a comparison that stops early, the value compared", "-", budget, |secret| {
+        core::hint::black_box(early_exit_equal(secret, &public));
+    });
+    measure("ct::equal, the value compared", "ours", budget, |secret| {
+        core::hint::black_box(crypto::ct::equal(secret, &public));
+    });
+    measure("Poly1305, the key", "ours", budget, |key| {
+        core::hint::black_box(crypto::poly1305::poly1305(key, &[3; 64]));
+    });
+    suite::<Ours>(budget);
+    suite::<Audited>(budget);
+}

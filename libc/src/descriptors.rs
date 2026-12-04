@@ -8,25 +8,29 @@
 //! start: standard input, output and error. `open` hands out the rest.
 //!
 //! On Unix the kernel keeps the table those numbers index, and for an
-//! open file it remembers where the program has got to. Here neither
-//! the kernel nor the file service knows any of that. The file service
-//! remembers nothing between requests: each one says the whole path
-//! and the offset - "512 bytes of /docs/notes from 1024". So the table
-//! is here, in the program's own memory, and an open file is no more
-//! than
+//! open file it remembers where the program has got to. Here the kernel
+//! knows nothing of files, so the table is here, in the program's own
+//! memory, and an open file is
 //!
-//!     the path    as text, from the root
+//!     a channel   to the file service, for that one file (J60): the
+//!                 service knows which file it is, so the requests on
+//!                 it name nothing
 //!     an offset   where the next read or write starts
 //!     the flags   it was opened with
+//!     the path    it was opened by, for the few calls that want a name
+//!                 (fchdir, fdopendir)
 //!
-//! `read` asks the service for bytes of that path from that offset,
-//! and moves the offset on. `lseek` only changes a number. `close`
-//! forgets the three; the service is not even told.
+//! `read` asks for bytes from that offset on the file's channel, and
+//! moves the offset on. `lseek` only changes a number. `close` closes
+//! the channel when no `dup` of the descriptor is left, and the service
+//! lets the file go.
 //!
-//! That has consequences a Unix program would not expect, because the
-//! descriptor is tied to the *name* and not to the file: rename a file
-//! while it is open and the descriptor reads whatever has that name
-//! now, or fails; remove it and the next write makes a new one.
+//! Because the channel is the file and not its name, a descriptor
+//! behaves as Unix's does: rename the file while it is open, and the
+//! descriptor still reads and writes it; remove it, and the descriptor
+//! keeps it - the name is gone, the file is not, until it is closed.
+//! And the channel can be handed to another program (spawn.rs), which
+//! then has that file, whatever happens to its name.
 
 use alloc::format;
 use alloc::string::String;
@@ -101,8 +105,12 @@ fn file(file: File) -> Open {
 }
 
 pub(crate) struct File {
-    /// From the root, with the '/' in front: what it meant when it was
-    /// opened, whatever directory that was said in.
+    /// The file's own channel to the file service: closed when the last
+    /// descriptor sharing this File is closed.
+    pub(crate) file: taaj::files::File,
+    /// From the root, with the '/' in front: the name it was opened by,
+    /// whatever directory that was said in. Only for the calls that need
+    /// a name - it is not kept up to date if the file is renamed.
     pub(crate) path: String,
     pub(crate) offset: u64,
     pub(crate) flags: c_int,
@@ -164,15 +172,10 @@ impl State {
         self.files.get_or_insert_with(|| taaj::file_service().map(Arc::new)).as_ref()
     }
 
-    /// What descriptor `fd` stands for, and the file service: a copy
-    /// to use once the table is let go.
-    fn entry(&mut self, fd: c_int) -> Option<(Open, Option<Arc<Files>>)> {
-        let open = usize::try_from(fd).ok().and_then(|fd| self.table.get(fd)).and_then(Option::as_ref)?.clone();
-        let files = match open {
-            Open::File(_) => self.files().cloned(),
-            _ => None,
-        };
-        Some((open, files))
+    /// What descriptor `fd` stands for: a copy to use once the table is
+    /// let go.
+    fn entry(&mut self, fd: c_int) -> Option<Open> {
+        usize::try_from(fd).ok().and_then(|fd| self.table.get(fd)).and_then(Option::as_ref).cloned()
     }
 
     fn new() -> State {
@@ -185,8 +188,8 @@ impl State {
 
     /// The descriptors beyond 0, 1 and 2 whoever started this program
     /// handed down (abi::startup::DESCRIPTORS, abi::descriptors): a
-    /// file as its name, place and flags; a pipe's end, or another
-    /// stream, as the channel itself. The parent filled the channel and
+    /// file as its channel, with its name, place and flags; a pipe's
+    /// end, or another stream, as the channel itself. The parent filled the channel and
     /// closed its end before this program started, so reading stops at
     /// the last message instead of waiting.
     fn inherit(&mut self) {
@@ -194,9 +197,17 @@ impl State {
         let Some(channel) = taaj::descriptors() else { return };
         let mut message = [0u8; abi::MESSAGE_MAX as usize];
         let mut handles = [0u64; 1];
+        let mut mounts = Vec::new();
         while let Ok((length, count)) = taaj::receive(channel, &mut message, &mut handles) {
             let handle = (count == 1).then_some(handles[0]);
             let entry = Entry::decode(&message[..length]).filter(|entry| entry.has_handle() == handle.is_some());
+            // One of the parent's mounts: kept for the namespace, below.
+            if let (Some(Entry::Mount { path }), Some(handle)) = (&entry, handle) {
+                if let Ok(directory) = taaj::files::File::from_handle(handle) {
+                    mounts.push((String::from(*path), directory));
+                }
+                continue;
+            }
             let slot = entry.as_ref().map(|entry| usize::from(entry.descriptor())).filter(|&slot| (3..OPEN_MAX).contains(&slot));
             let (Some(entry), Some(slot)) = (entry, slot) else {
                 // Not one this library can use: dropped, its handle closed.
@@ -206,11 +217,12 @@ impl State {
                 continue;
             };
             let open = match (entry, handle) {
-                // read and write find the file service already asked
-                // for, as open leaves it: asked for here, then. A
-                // program given no file service cannot use the file.
-                (Entry::File { .. }, _) if self.files().is_none() => continue,
-                (Entry::File { flags, offset, path, .. }, _) => file(File { path: String::from(path), offset, flags }),
+                // The file itself: a program given no file service can
+                // still use one it was handed.
+                (Entry::File { flags, offset, path, .. }, Some(handle)) => match taaj::files::File::from_handle(handle) {
+                    Ok(handle) => file(File { file: handle, path: String::from(path), offset, flags }),
+                    Err(_) => continue, // from_handle's File closed it
+                },
                 (Entry::Read { .. }, Some(handle)) => Open::PipeRead(Arc::new(crate::pipes::Reader::new(handle))),
                 (_, Some(handle)) => Open::PipeWrite(Arc::new(crate::pipes::Channel(handle))),
                 (_, None) => continue, // ruled out above
@@ -221,6 +233,25 @@ impl State {
             self.table[slot] = Some(open);
         }
         let _ = taaj::close(channel);
+        if !mounts.is_empty() {
+            self.namespace(mounts);
+        }
+    }
+
+    /// The parent's namespace (J62), its mounts in the order they were
+    /// made: the files this program reaches by name. Made now, not when
+    /// first used, so that the directories are this program's from the
+    /// start. A program given mounts and no file service still has
+    /// what is mounted (handle 0 for the root: every request there
+    /// fails).
+    fn namespace(&mut self, mounts: Vec<(String, taaj::files::File)>) {
+        let mut files = taaj::file_service().unwrap_or_else(|| Files::new(0));
+        for (path, directory) in mounts {
+            if let Ok(mounted) = files.mounted(&path, directory) {
+                files = mounted;
+            }
+        }
+        self.files = Some(Some(Arc::new(files)));
     }
 
     /// The lowest number not in use: what C promises `open` returns.
@@ -301,7 +332,13 @@ pub(crate) fn reason(error: FileError) -> c_int {
         FileError::Refused(No::NotEmpty) => ENOTEMPTY,
         FileError::Refused(No::Exists) => EEXIST,
         FileError::Refused(No::Busy) => ENFILE,
-        FileError::Refused(No::BadRequest | No::DiskError | No::Ok) => EIO,
+        FileError::Refused(No::CrossMount) => crate::errno::EXDEV,
+        FileError::Refused(No::MountPoint) => crate::errno::EBUSY,
+        // No hard links on this file system (J109): as Linux says of FAT.
+        FileError::Refused(No::NotPermitted) => crate::errno::EPERM,
+        // Still a link after LINKS_MAX of them were followed (J77).
+        FileError::Refused(No::Link) => crate::errno::ELOOP,
+        FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned) => EIO,
         FileError::Unreachable(Error::TimedOut) => ETIMEDOUT,
         FileError::Unreachable(_) => EIO,
     }
@@ -337,6 +374,18 @@ pub const NAME_MAX: usize = taaj::files::COMPONENT_MAX;
 /// `path` must be null or point to a string that ends in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn __taaj_open(path: *const c_char, flags: c_int) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { __taaj_openat(crate::at::AT_FDCWD, path, flags) }
+}
+
+/// `openat(dirfd, path, flags)`: open, with `path` taken from the
+/// directory `dirfd` is open on (at.rs) - what the C function `openat`
+/// calls (libc/c/fcntl.c).
+///
+/// # Safety
+/// `path` must be null or point to a string that ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_openat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
     // SAFETY: the caller's promise.
     let name = match unsafe { text(path) } {
         Ok(name) => name,
@@ -345,48 +394,96 @@ pub unsafe extern "C" fn __taaj_open(path: *const c_char, flags: c_int) -> c_int
     if flags & O_ACCMODE == O_ACCMODE {
         return fail(EINVAL);
     }
+    // A directory is opened to read it, never to write (POSIX's EISDIR).
+    if flags & O_DIRECTORY != 0 && flags & O_ACCMODE != O_RDONLY {
+        return fail(EISDIR);
+    }
     with(|state| {
         let Some(slot) = state.free_slot() else { return fail(EMFILE) };
-        let Some(files) = state.files() else {
-            return fail(EACCES);
+        let place = match crate::at::place(state, dirfd, name) {
+            Ok(place) => place,
+            Err(code) => return fail(code),
         };
-        let file = File { path: format!("/{}", files.resolve(name)), offset: 0, flags };
-        // To write, the channel must be one that can change files. Asked
-        // now, so that the program hears at `open` - where it expects to
-        // - and not at its first `write`.
-        if file.writes() {
-            match files.read_only() {
-                Ok(false) => {}
-                Ok(true) => return fail(EROFS),
-                Err(error) => return fail(reason(error)),
-            }
+        if let Some(standard) = standard_device(state, &place.shown, flags) {
+            return match standard {
+                Ok(open) => {
+                    state.table[slot] = Some(open);
+                    state.set_cloexec(slot, flags & O_CLOEXEC != 0);
+                    slot as c_int
+                }
+                Err(code) => fail(code),
+            };
         }
-        let made_ready = match files.stat(&file.path) {
-            // A directory opens only when asked for as one, to read:
-            // a descriptor for fchdir, fdopendir and the like (its read
-            // gives EISDIR). Without O_DIRECTORY, EISDIR at once, as
-            // TheTaaJ always said.
-            Ok((Kind::Directory, _)) if flags & O_DIRECTORY != 0 && !file.writes() => Ok(()),
-            Ok((Kind::Directory, _)) => return fail(EISDIR),
-            Ok((Kind::File, _)) if flags & O_DIRECTORY != 0 => return fail(ENOTDIR),
-            Ok((Kind::File, _)) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => return fail(EEXIST),
-            // Writing nothing over a file leaves it empty.
-            Ok((Kind::File, _)) if flags & O_TRUNC != 0 && file.writes() => files.write(&file.path, &[]).map(|_| ()),
-            Ok((Kind::File, _)) => Ok(()),
-            // Adding nothing to a file that is not there makes it.
-            Err(FileError::Refused(taaj::files::Status::NotFound)) if flags & O_CREAT != 0 => {
-                files.append(&file.path, &[]).map(|_| ())
-            }
-            Err(error) => Err(error),
+        // One request does all of it - the checks, making, emptying - in
+        // the service, so nothing can change in between.
+        // A directory is opened to read it, but what it gives is the
+        // right to name things in it (the *at calls): to change them too,
+        // if this program may - POSIX asks only what the program may do,
+        // never how the directory was opened.
+        let wanted = open_flags(flags);
+        let opened = match flags & O_DIRECTORY {
+            0 => place.files.open(&place.name, wanted),
+            _ => match place.files.open(&place.name, wanted | taaj::files::open::WRITE) {
+                Err(FileError::Refused(taaj::files::Status::ReadOnly)) => place.files.open(&place.name, wanted),
+                opened => opened,
+            },
         };
-        if let Err(error) = made_ready {
-            return fail(reason(error));
-        }
-        let cloexec = file.flags & O_CLOEXEC != 0;
-        state.table[slot] = Some(self::file(File { flags: file.flags & !O_CLOEXEC, ..file }));
-        state.set_cloexec(slot, cloexec);
+        let opened = opened.map(|handle| File {
+            file: handle,
+            path: place.shown.clone(),
+            offset: 0,
+            flags: flags & !O_CLOEXEC,
+        });
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) => return fail(reason(error)),
+        };
+        state.table[slot] = Some(self::file(file));
+        state.set_cloexec(slot, flags & O_CLOEXEC != 0);
         slot as c_int
     })
+}
+
+/// /dev/stdin, /dev/stdout, /dev/stderr and /dev/tty (J65), and
+/// /proc/self/fd/N (J66; `shown` already says /proc/PID/fd/N, at.rs):
+/// not a service's, but this program's own. Each is what the program
+/// already holds, so only libc can open it - as on Linux, where the first
+/// three are links into /proc/self/fd, and opening one is close to a dup.
+///   - stdin, stdout, stderr, /proc/self/fd/N: a second descriptor for
+///     0, 1, 2 or N (EBADF if that one is closed);
+///   - tty, the terminal: the keyboard to read (ENXIO if this program
+///     has none: its input is a file or another program), the screen to
+///     write - standard error's, which is always the screen.
+/// None for any other name.
+fn standard_device(state: &State, shown: &str, flags: c_int) -> Option<Result<Open, c_int>> {
+    let own_fd = format!("/proc/{}/fd/", taaj::process_id());
+    let fd = match shown {
+        "/dev/stdin" => 0,
+        "/dev/stdout" => 1,
+        "/dev/stderr" => 2,
+        _ if shown.starts_with(&own_fd) => shown[own_fd.len()..].parse::<c_int>().ok()?,
+        "/dev/tty" if flags & O_ACCMODE != O_RDONLY => return Some(Ok(Open::Error)),
+        "/dev/tty" if taaj::input_is_keyboard() => return Some(Ok(Open::Input)),
+        "/dev/tty" => return Some(Err(ENXIO)),
+        _ => return None,
+    };
+    Some(copy_of(state, fd))
+}
+
+/// C's open flags, as the file service's (fileserver's protocol::open).
+pub(crate) fn open_flags(flags: c_int) -> u64 {
+    use taaj::files::open;
+    let mut wanted = match flags & O_ACCMODE {
+        O_RDONLY => open::READ,
+        O_WRONLY => open::WRITE,
+        _ => open::READ | open::WRITE,
+    };
+    for (c, service) in [(O_CREAT, open::CREATE), (O_EXCL, open::EXCLUSIVE), (O_TRUNC, open::TRUNCATE), (O_DIRECTORY, open::DIRECTORY)] {
+        if flags & c != 0 {
+            wanted |= service;
+        }
+    }
+    wanted
 }
 
 /// `close(fd)`: the number is free to be given out again. (A socket's
@@ -414,7 +511,7 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
     if buffer.is_null() && count != 0 {
         return fail(EFAULT);
     }
-    let Some((open, files)) = with(|state| state.entry(fd)) else { return fail(EBADF) };
+    let Some(open) = with(|state| state.entry(fd)) else { return fail(EBADF) };
     if count == 0 {
         return 0;
     }
@@ -430,16 +527,8 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> i
             if !file.reads() {
                 return fail(EBADF);
             }
-            // A file can only be in the table if the service was there
-            // to open it.
-            let Some(files) = files else { return fail(EIO) };
-            let mut taken = 0;
-            let read = files.read_from(&file.path, file.offset, |piece| {
-                taken = piece.len().min(out.len());
-                out[..taken].copy_from_slice(&piece[..taken]);
-            });
-            match read {
-                Ok(_) => {
+            match file.file.read_at(file.offset, out) {
+                Ok(taken) => {
                     file.offset += taken as u64;
                     taken as isize
                 }
@@ -461,7 +550,7 @@ pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -
     if buffer.is_null() && count != 0 {
         return fail(EFAULT);
     }
-    let Some((open, files)) = with(|state| state.entry(fd)) else { return fail(EBADF) };
+    let Some(open) = with(|state| state.entry(fd)) else { return fail(EBADF) };
     if count == 0 {
         return 0;
     }
@@ -479,14 +568,14 @@ pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -
             if !file.writes() {
                 return fail(EBADF);
             }
-            let Some(files) = files else { return fail(EIO) };
             let written = if file.flags & O_APPEND != 0 {
                 // The service finds the end itself, at the moment it
                 // writes: two programs appending to one file cannot
                 // write over each other.
-                files.append(&file.path, bytes).map(|size| file.offset = size)
+                file.file.append(bytes).map(|size| file.offset = size)
             } else {
-                files.write_from(&file.path, file.offset, bytes).map(|_| file.offset += count as u64)
+                let at = file.offset;
+                file.file.write_at(at, bytes).map(|_| file.offset += count as u64)
             };
             match written {
                 Ok(()) => count as isize,
@@ -508,7 +597,7 @@ pub unsafe extern "C" fn pread(fd: c_int, buffer: *mut c_void, count: usize, off
     if buffer.is_null() && count != 0 {
         return fail(EFAULT);
     }
-    let Some((open, files)) = with(|state| state.entry(fd)) else { return fail(EBADF) };
+    let Some(open) = with(|state| state.entry(fd)) else { return fail(EBADF) };
     let Open::File(file) = open else { return fail(ESPIPE) };
     let Ok(offset) = u64::try_from(offset) else { return fail(EINVAL) };
     if count == 0 {
@@ -520,15 +609,48 @@ pub unsafe extern "C" fn pread(fd: c_int, buffer: *mut c_void, count: usize, off
     if !file.reads() {
         return fail(EBADF);
     }
-    let Some(files) = files else { return fail(EIO) };
-    let mut taken = 0;
-    let read = files.read_from(&file.path, offset, |piece| {
-        taken = piece.len().min(out.len());
-        out[..taken].copy_from_slice(&piece[..taken]);
-    });
-    match read {
-        Ok(_) => taken as isize,
+    match file.file.read_at(offset, out) {
+        Ok(taken) => taken as isize,
         Err(error) => fail(reason(error)),
+    }
+}
+
+/// `__taaj_file_map(fd, offset, length, object, file_bytes)` (for
+/// mmap.c, J79): `length` bytes of the file `fd` reads, from `offset`,
+/// as the file service's sealed copy (`taaj::files::File::map`) - the
+/// one everyone mapping the same bytes of the same, unchanged file is
+/// given. 0 with the object's handle in `*object` and how many of its
+/// bytes are the file's in `*file_bytes`; -1 if there is none to have
+/// - not a file read through this descriptor, not where the service
+/// keeps copies, more than it gives at once, the service holding all it
+/// may - and errno untouched: the caller reads the file itself.
+///
+/// # Safety
+/// `object` and `file_bytes` must be valid for a write each.
+#[no_mangle]
+pub unsafe extern "C" fn __taaj_file_map(fd: c_int, offset: i64, length: u64, object: *mut u64, file_bytes: *mut u64) -> c_int {
+    if object.is_null() || file_bytes.is_null() {
+        return -1;
+    }
+    let Some(Open::File(file)) = with(|state| state.entry(fd)) else { return -1 };
+    let Ok(offset) = u64::try_from(offset) else { return -1 };
+    if offset % taaj::files::MAP_ALIGN != 0 || length == 0 || length > taaj::files::MAP_MAX {
+        return -1;
+    }
+    let file = file.lock();
+    if !file.reads() {
+        return -1;
+    }
+    match file.file.map(offset, length) {
+        Ok((handle, bytes)) => {
+            // SAFETY: the caller's promise; neither is null.
+            unsafe {
+                object.write(handle);
+                file_bytes.write(bytes);
+            }
+            0
+        }
+        Err(_) => -1,
     }
 }
 
@@ -544,7 +666,7 @@ pub unsafe extern "C" fn pwrite(fd: c_int, buffer: *const c_void, count: usize, 
     if buffer.is_null() && count != 0 {
         return fail(EFAULT);
     }
-    let Some((open, files)) = with(|state| state.entry(fd)) else { return fail(EBADF) };
+    let Some(open) = with(|state| state.entry(fd)) else { return fail(EBADF) };
     let Open::File(file) = open else { return fail(ESPIPE) };
     let Ok(offset) = u64::try_from(offset) else { return fail(EINVAL) };
     if count == 0 {
@@ -556,8 +678,7 @@ pub unsafe extern "C" fn pwrite(fd: c_int, buffer: *const c_void, count: usize, 
     if !file.writes() {
         return fail(EBADF);
     }
-    let Some(files) = files else { return fail(EIO) };
-    match files.write_from(&file.path, offset, bytes) {
+    match file.file.write_at(offset, bytes) {
         Ok(_) => count as isize,
         Err(error) => fail(reason(error)),
     }
@@ -570,8 +691,8 @@ pub unsafe extern "C" fn pwrite(fd: c_int, buffer: *const c_void, count: usize, 
 /// zeros in between.
 #[no_mangle]
 pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
-    let (file, files) = match with(|state| state.entry(fd)) {
-        Some((Open::File(file), files)) => (file, files),
+    let file = match with(|state| state.entry(fd)) {
+        Some(Open::File(file)) => file,
         Some(_) => return fail(ESPIPE),
         None => return fail(EBADF),
     };
@@ -581,8 +702,7 @@ pub extern "C" fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
             SEEK_SET => 0,
             SEEK_CUR => file.offset,
             SEEK_END => {
-                let Some(files) = files else { return fail(EIO) };
-                match files.size(&file.path) {
+                match file.file.size() {
                     Ok(size) => size,
                     Err(error) => return fail(reason(error)),
                 }
@@ -694,25 +814,42 @@ const PATH_MAX: usize = 4096;
 /// `path` must be null or point to a string that ends in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { unlinkat(crate::at::AT_FDCWD, path, 0) }
+}
+
+/// `unlinkat(dirfd, path, flags)`: unlink, or with AT_REMOVEDIR rmdir,
+/// with `path` taken from the directory `dirfd` is open on (at.rs).
+///
+/// # Safety
+/// `path` must be null or point to a string that ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    use crate::at::AT_REMOVEDIR;
     // SAFETY: the caller's promise.
     let name = match unsafe { text(path) } {
         Ok(name) => name,
         Err(code) => return fail(code),
     };
-    with(|state| {
-        let Some(files) = state.files() else {
-            return fail(EACCES);
-        };
-        match files.stat(name) {
-            Ok((Kind::Directory, _)) => return fail(EISDIR),
-            Ok((Kind::File, _)) => {}
-            Err(error) => return fail(reason(error)),
-        }
-        match files.remove(name) {
-            Ok(()) => 0,
-            Err(error) => fail(reason(error)),
-        }
-    })
+    if flags & !AT_REMOVEDIR != 0 {
+        return fail(EINVAL);
+    }
+    let place = match with(|state| crate::at::place(state, dirfd, name)) {
+        Ok(place) => place,
+        Err(code) => return fail(code),
+    };
+    // Asked with the table let go: the service may take its time.
+    let directory = flags & AT_REMOVEDIR != 0;
+    match place.files.stat(&place.name) {
+        Ok((Kind::Directory, _)) if !directory => return fail(EISDIR),
+        Ok((Kind::File, _)) if directory => return fail(crate::errno::ENOTDIR),
+        Ok(_) => {}
+        Err(error) => return fail(reason(error)),
+    }
+    match place.files.remove(&place.name) {
+        Ok(()) => 0,
+        Err(error) => fail(reason(error)),
+    }
 }
 
 /// `rename(from, to)`: gives a file or a directory a new name, a new
@@ -731,15 +868,80 @@ pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int
         (Ok(from), Ok(to)) => (from, to),
         (Err(code), _) | (_, Err(code)) => return fail(code),
     };
-    with(|state| {
-        let Some(files) = state.files() else {
-            return fail(EACCES);
-        };
-        match files.rename(from, to) {
-            Ok(()) => 0,
-            Err(error) => fail(reason(error)),
+    // SAFETY: the strings are ones; passed on as they came.
+    unsafe { rename_places(crate::at::AT_FDCWD, from, crate::at::AT_FDCWD, to) }
+}
+
+/// `renameat(fromfd, from, tofd, to)`: rename, each name taken from its
+/// own directory descriptor (at.rs). Both on one directory's channel -
+/// the same descriptor, or AT_FDCWD for both - is one request there;
+/// anything else goes by name, in the namespace, where `Files::rename`
+/// says EXDEV for two mounts.
+///
+/// # Safety
+/// Both names must be null or point to strings that end in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn renameat(fromfd: c_int, from: *const c_char, tofd: c_int, to: *const c_char) -> c_int {
+    // SAFETY: the caller's promise, for each.
+    let (from, to) = match unsafe { (text(from), text(to)) } {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(code), _) | (_, Err(code)) => return fail(code),
+    };
+    // SAFETY: as above.
+    unsafe { rename_places(fromfd, from, tofd, to) }
+}
+
+/// The two names placed, and the rename asked where both are.
+///
+/// # Safety
+/// Nothing but the names, which are Rust's.
+unsafe fn rename_places(fromfd: c_int, from: &str, tofd: c_int, to: &str) -> c_int {
+    let places = with(|state| Ok((crate::at::place(state, fromfd, from)?, crate::at::place(state, tofd, to)?)));
+    let (from, to) = match places {
+        Ok(places) => places,
+        Err(code) => return fail(code),
+    };
+    // One place - the namespace for both, or one directory's channel
+    // for both: one request there.
+    let done = if from.on == to.on {
+        from.files.rename(&from.name, &to.name)
+    } else {
+        // Two places: by their names, in the namespace.
+        match with(|state| state.files().cloned()) {
+            Some(files) => files.rename(&from.shown, &to.shown),
+            None => return fail(EACCES),
         }
-    })
+    };
+    match done {
+        Ok(()) => 0,
+        Err(error) => fail(reason(error)),
+    }
+}
+
+/// The two names placed, and a second name given where both are
+/// (J109): one request on one place; else by their names in the
+/// namespace, where `Files::link` says EXDEV for two mounts.
+/// 0, or -1 and errno: EPERM for a directory, as Linux says of a hard
+/// link to one.
+pub(crate) fn link_places(fromfd: c_int, from: &str, tofd: c_int, to: &str) -> c_int {
+    let places = with(|state| Ok((crate::at::place(state, fromfd, from)?, crate::at::place(state, tofd, to)?)));
+    let (from, to) = match places {
+        Ok(places) => places,
+        Err(code) => return fail(code),
+    };
+    let done = if from.on == to.on {
+        from.files.link(&from.name, &to.name)
+    } else {
+        match with(|state| state.files().cloned()) {
+            Some(files) => files.link(&from.shown, &to.shown),
+            None => return fail(EACCES),
+        }
+    };
+    match done {
+        Ok(()) => 0,
+        Err(FileError::Refused(taaj::files::Status::IsDirectory)) => fail(crate::errno::EPERM),
+        Err(error) => fail(reason(error)),
+    }
 }
 
 /// `isatty(fd)`: 1 if the descriptor is the screen - somebody is
@@ -884,11 +1086,21 @@ pub extern "C" fn __taaj_fcntl(fd: c_int, command: c_int, argument: c_long) -> c
             (F_GETFL, Open::File(file)) => file.lock().flags,
             (F_GETFL, Open::Input) => O_RDONLY,
             (F_GETFL, Open::Output | Open::Error) => O_WRONLY,
-            (F_GETFL, Open::Socket(_)) => 2, // O_RDWR
+            (F_GETFL, Open::Socket(socket)) => 2 | if socket.lock().nonblocking { O_NONBLOCK } else { 0 }, // O_RDWR
+            // A pipe's ends: one way each. O_NONBLOCK is not kept for
+            // them (pipes.rs: they wait), so it is never said.
+            (F_GETFL, Open::PipeRead(_)) => O_RDONLY,
+            (F_GETFL, Open::PipeWrite(_)) => O_WRONLY,
             (F_SETFL, Open::File(file)) => {
                 let mut file = file.lock();
                 let changeable = O_APPEND | O_NONBLOCK;
                 file.flags = (file.flags & !changeable) | (argument as c_int & changeable);
+                0
+            }
+            // A socket's reads, writes and accepts fail with EAGAIN
+            // rather than wait (K33).
+            (F_SETFL, Open::Socket(socket)) => {
+                socket.lock().nonblocking = argument as c_int & O_NONBLOCK != 0;
                 0
             }
             (F_SETFL, _) => 0,

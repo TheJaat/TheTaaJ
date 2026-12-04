@@ -31,7 +31,28 @@
 //!     the program is asked to close the window;
 //!   - on its content: the press goes to the program, and so does
 //!     everything the pointer does until every button is up (a grab -
-//!     a drag that leaves the window still belongs to it).
+//!     a drag that leaves the window still belongs to it);
+//!   - on its grip, the content's bottom-right corner (K40): the button
+//!     let go somewhere else asks the window's program for that size -
+//!     the window becomes it when the program answers (`set_size`);
+//!   - on its minimise box (K40): the window is put away - not drawn, not
+//!     under the pointer - and the focus goes to the top window left;
+//!   - on its maximise box (K119): the window fills the screen below the
+//!     panel - moved there, its program asked for that size - and a
+//!     second press puts it back where it was, as big as it was.
+//!
+//! The panel (K119, K125): the band at the top of the screen, which no
+//! window covers - a window is kept below the task bar's foot, however
+//! it is dragged or placed - so the system's own controls are always
+//! there: the menu of programs to start (under the system's name), the
+//! task bar, the clock. What the panel shows can't be imitated by a
+//! window drawn over it.
+//!
+//! And the task bar (K40), in the band at the top of the screen: a
+//! button for every window, in the order they opened. A press on one
+//! brings a minimised window back (on top, with the focus), puts away
+//! the window that has the focus and is on top, and raises and focuses
+//! any other.
 
 use gfx::Rect;
 
@@ -53,6 +74,24 @@ pub const KEEP_VISIBLE: u32 = 48;
 pub const CASCADE: (i32, i32) = (200, 150);
 pub const CASCADE_STEP: i32 = 32;
 
+/// The task bar's buttons (K40): at most this wide, this far apart.
+pub const TASK_WIDTH: u32 = 180;
+pub const TASK_GAP: u32 = 8;
+/// The panel's menu of programs to start (K119): its entries, under the
+/// system's name, each this big.
+pub const MENU_WIDTH: u32 = 200;
+pub const MENU_ENTRY_HEIGHT: u32 = 28;
+/// The most entries the menu has.
+pub const MENU_MAX: usize = 9;
+/// The panel's clock (K119): at the band's right end, this wide.
+pub const CLOCK_WIDTH: u32 = 104;
+
+/// The grip (K40): a square this wide in the content's bottom-right
+/// corner, and the smallest content a window can be dragged to.
+pub const GRIP: u32 = 12;
+pub const MIN_WIDTH: u32 = 64;
+pub const MIN_HEIGHT: u32 = 32;
+
 /// The left button: the one that raises, drags and closes.
 pub const LEFT: u8 = 1;
 
@@ -67,6 +106,12 @@ pub struct Window {
     pub content: Rect,
     /// Whether it has a close box.
     pub closable: bool,
+    /// Put away by its minimise box (K40): not drawn, not under the
+    /// pointer; its task bar button brings it back.
+    pub minimised: bool,
+    /// Maximised (K119): its frame's corner and its content's size
+    /// before, to go back to.
+    pub maximised: Option<(i32, i32, u32, u32)>,
     title: [u8; TITLE_MAX],
     title_length: usize,
 }
@@ -76,6 +121,9 @@ pub struct Window {
 pub enum Part {
     Title,
     Close,
+    Minimise,
+    Maximise,
+    Grip,
     Content,
     Border,
 }
@@ -112,9 +160,51 @@ impl Window {
         })
     }
 
-    /// Which part of the window (x, y) is on, if any.
+    /// The maximise box (K119): as the close box, left of it - or where
+    /// the close box would be, on a window with none. None on a window
+    /// too narrow for it beside the title.
+    pub fn maximise_box(&self) -> Option<Rect> {
+        let right = match self.close_box() {
+            Some(close) => close.x,
+            None => self.title_bar().x + self.title_bar().width as i32,
+        };
+        self.box_left_of(right)
+    }
+
+    /// The minimise box (K40): left of the maximise box.
+    pub fn minimise_box(&self) -> Option<Rect> {
+        self.box_left_of(self.maximise_box()?.x)
+    }
+
+    /// A box of the title bar, its right side a gap left of `right`;
+    /// None if it would leave too little of the bar for the title.
+    fn box_left_of(&self, right: i32) -> Option<Rect> {
+        let bar = self.title_bar();
+        let inset = (TITLE_HEIGHT - CLOSE_SIZE) / 2;
+        let x = right - inset as i32 - CLOSE_SIZE as i32;
+        (x >= bar.x + (4 * CLOSE_SIZE) as i32).then(|| Rect::new(x, bar.y + inset as i32, CLOSE_SIZE, CLOSE_SIZE))
+    }
+
+    /// The grip (K40): the content's bottom-right corner - drawn over
+    /// what the program drew. None on a window too small for it.
+    pub fn grip(&self) -> Option<Rect> {
+        let c = self.content;
+        (c.width >= 2 * GRIP && c.height >= 2 * GRIP)
+            .then(|| Rect::new(c.x + (c.width - GRIP) as i32, c.y + (c.height - GRIP) as i32, GRIP, GRIP))
+    }
+
+    /// Which part of the window (x, y) is on, if any - none of a
+    /// minimised one.
     pub fn part(&self, x: i32, y: i32) -> Option<Part> {
-        if self.close_box().is_some_and(|close| close.contains(x, y)) {
+        if self.minimised {
+            None
+        } else if self.minimise_box().is_some_and(|minimise| minimise.contains(x, y)) {
+            Some(Part::Minimise)
+        } else if self.maximise_box().is_some_and(|maximise| maximise.contains(x, y)) {
+            Some(Part::Maximise)
+        } else if self.grip().is_some_and(|grip| grip.contains(x, y)) {
+            Some(Part::Grip)
+        } else if self.close_box().is_some_and(|close| close.contains(x, y)) {
             Some(Part::Close)
         } else if self.title_bar().contains(x, y) {
             Some(Part::Title)
@@ -180,6 +270,28 @@ pub struct Response {
     pub moved: Option<(Id, i32, i32)>,
     /// This window's close box was clicked.
     pub close: Option<Id>,
+    /// This window was minimised, or brought back (K40).
+    pub minimised: Option<Id>,
+    pub restored: Option<Id>,
+    /// Its grip was dragged (K40): ask its program for this content size.
+    pub resize: Option<(Id, u32, u32)>,
+    /// Its maximise box was pressed (K119): `toggle_maximise` says how.
+    pub maximise: Option<Id>,
+    /// The panel's menu was opened or closed (K119), and which entry was
+    /// chosen, if one was.
+    pub menu: Option<bool>,
+    pub launch: Option<usize>,
+}
+
+/// A drag of a window's grip (K40): which, where the pointer went down,
+/// and the content's size then.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Resizing {
+    id: Id,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
 }
 
 /// A drag of a window by its title bar: which, and where the pointer
@@ -225,6 +337,12 @@ pub struct Desktop {
     grab: Option<Id>,
     /// The close box the left button went down on.
     closing: Option<Id>,
+    /// The grip the left button went down on (K40).
+    resizing: Option<Resizing>,
+    /// The panel's menu (K119): how many entries it has, and whether it
+    /// is open.
+    menu_entries: usize,
+    menu_open: bool,
 }
 
 impl Desktop {
@@ -240,6 +358,9 @@ impl Desktop {
             drag: None,
             grab: None,
             closing: None,
+            resizing: None,
+            menu_entries: 0,
+            menu_open: false,
         }
     }
 
@@ -252,10 +373,11 @@ impl Desktop {
             return Err(Refusal::Full);
         }
         let (frame_width, frame_height) = (width + 2 * BORDER, height + TITLE_HEIGHT + 2 * BORDER);
-        if width == 0 || height == 0 || frame_width > self.screen.width || frame_height > self.screen.height {
+        if width == 0 || height == 0 || frame_width > self.screen.width || frame_height > self.screen.height.saturating_sub(self.panel_foot()) {
             return Err(Refusal::TooBig);
         }
-        let (x, y) = at.unwrap_or_else(|| {
+        let top = self.panel_foot();
+        let (x, y) = at.map(|(x, y)| (x, y.max(top as i32))).unwrap_or_else(|| {
             let step = (self.cascaded % 8) * CASCADE_STEP;
             self.cascaded += 1;
             // Pushed back in if the step would take it off the screen.
@@ -265,11 +387,58 @@ impl Desktop {
         });
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        Ok((id, self.insert(id, title, width, height, closable, x, y)))
+    }
+
+    /// Opens a window whose number is `id`, given by whoever numbers the
+    /// windows - the window server - for the window manager's copy of the
+    /// screen (K?-window-manager): the same numbers on both sides. Placed
+    /// as `open` places one. None if that number is in use.
+    pub fn open_as(&mut self, id: Id, title: &[u8], width: u32, height: u32, closable: bool, at: Option<(i32, i32)>) -> Result<Response, Refusal> {
+        if id == 0 || self.index(id).is_some() {
+            return Err(Refusal::Full);
+        }
+        let next = self.next_id;
+        self.next_id = id;
+        let opened = self.open(title, width, height, closable, at);
+        // The numbers this side would give next stay past every one in use.
+        self.next_id = next.max(id.checked_add(1).unwrap_or(1));
+        opened.map(|(_, response)| response)
+    }
+
+    /// Moves a window's frame to (x, y), kept where its title bar can be
+    /// reached: what the window manager decided (K?-window-manager).
+    pub fn place(&mut self, id: Id, x: i32, y: i32) -> Response {
+        let mut response = Response::default();
+        self.move_window(id, x, y, &mut response);
+        response
+    }
+
+    /// Puts a window on top: what the window manager decided.
+    pub fn bring_to_top(&mut self, id: Id) -> Response {
+        let mut response = Response::default();
+        self.raise(id, &mut response);
+        response
+    }
+
+    /// Gives a window the focus: what the window manager decided.
+    pub fn focus_on(&mut self, id: Id) -> Response {
+        let mut response = Response::default();
+        if self.index(id).is_some() {
+            self.give_focus(id, &mut response);
+        }
+        response
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(&mut self, id: Id, title: &[u8], width: u32, height: u32, closable: bool, x: i32, y: i32) -> Response {
         let b = BORDER as i32;
         let mut window = Window {
             id,
             content: Rect::new(x + b, y + b + TITLE_HEIGHT as i32, width, height),
             closable,
+            minimised: false,
+            maximised: None,
             title: [0; TITLE_MAX],
             title_length: 0,
         };
@@ -278,8 +447,9 @@ impl Desktop {
         self.count += 1;
         let mut response = Response::default();
         response.damage.add(window.frame());
+        response.damage.add(self.task_bar());
         self.give_focus(id, &mut response);
-        Ok((id, response))
+        response
     }
 
     /// Closes a window: what was under it must be drawn, and if it had
@@ -301,13 +471,206 @@ impl Desktop {
         if self.closing == Some(id) {
             self.closing = None;
         }
+        if self.resizing.is_some_and(|resizing| resizing.id == id) {
+            self.resizing = None;
+        }
         if self.focus == Some(id) {
             self.focus = None;
-            if let Some(top) = self.stack().last() {
-                let top = top.id;
+            if let Some(top) = self.top_shown() {
                 self.give_focus(top, &mut response);
             }
         }
+        // Its task bar button is gone.
+        response.damage.add(self.task_bar());
+        response
+    }
+
+    /// The top window that is not minimised.
+    fn top_shown(&self) -> Option<Id> {
+        self.stack().rev().find(|window| !window.minimised).map(|window| window.id)
+    }
+
+    /// The panel's foot (K125): no window goes above it - the band's
+    /// controls (the menu, the task bar, the clock) stay in sight. The
+    /// task bar's bottom edge; a window's frame may lie in the band
+    /// below it (the terminal's does, on most screens).
+    pub fn panel_foot(&self) -> u32 {
+        let bar = self.task_bar();
+        (bar.y + bar.height as i32) as u32
+    }
+
+    /// The menu's button (K119): the system's name, at the band's left
+    /// end - as far as the task bar.
+    pub fn menu_button(&self) -> Rect {
+        let bar = self.task_bar();
+        Rect::new(TASK_GAP as i32, bar.y, (bar.x as u32).saturating_sub(2 * TASK_GAP), bar.height)
+    }
+
+    /// How many entries the menu has: the server's list (K119), at most
+    /// MENU_MAX.
+    pub fn set_menu_entries(&mut self, count: usize) {
+        self.menu_entries = count.min(MENU_MAX);
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.menu_open
+    }
+
+    /// The menu's entries, when it is open: under its button, over every
+    /// window, one under the other.
+    pub fn menu(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
+        let button = self.menu_button();
+        let top = self.panel_foot() as i32;
+        let count = if self.menu_open { self.menu_entries } else { 0 };
+        (0..count).map(move |n| (n, Rect::new(button.x, top + (n as u32 * MENU_ENTRY_HEIGHT) as i32, MENU_WIDTH, MENU_ENTRY_HEIGHT)))
+    }
+
+    /// Everything the open menu covers: its entries.
+    pub fn menu_area(&self) -> Rect {
+        let button = self.menu_button();
+        Rect::new(button.x, self.panel_foot() as i32, MENU_WIDTH, self.menu_entries as u32 * MENU_ENTRY_HEIGHT)
+    }
+
+    /// Opens or closes the menu (K119): what the window manager decided,
+    /// or a key (Ctrl+Escape, K127). Where it is to be drawn again.
+    pub fn set_menu(&mut self, open: bool) -> Response {
+        let mut response = Response::default();
+        let open = open && self.menu_entries > 0;
+        if open != self.menu_open {
+            self.menu_open = open;
+            response.damage.add(self.menu_area());
+            response.damage.add(self.menu_button());
+            response.menu = Some(open);
+        }
+        response
+    }
+
+    /// The maximise box pressed (K119): a window that is not maximised
+    /// fills the screen below the panel - its frame moved to the panel's
+    /// foot at the left edge, its program asked for that size; one that
+    /// is goes back. `moved` and `resize` in the response say both;
+    /// `set_size` takes the size when the program answers.
+    pub fn toggle_maximise(&mut self, id: Id) -> Response {
+        let mut response = Response::default();
+        let top = self.panel_foot() as i32;
+        let (room_width, room_height) = (
+            self.screen.width - 2 * BORDER,
+            self.screen.height.saturating_sub(self.panel_foot() + TITLE_HEIGHT + 2 * BORDER),
+        );
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        let frame = window.frame();
+        let (x, y, width, height) = match window.maximised.take() {
+            Some(before) => before,
+            None => {
+                window.maximised = Some((frame.x, frame.y, window.content.width, window.content.height));
+                (0, top, room_width, room_height)
+            }
+        };
+        self.move_window(id, x, y, &mut response);
+        if let Some(window) = self.window(id) {
+            let frame = window.frame();
+            response.moved = Some((id, frame.x, frame.y));
+            if (window.content.width, window.content.height) != (width, height) {
+                response.resize = Some((id, width, height));
+            }
+        }
+        response
+    }
+
+    /// The window after the focused one, by number, round to the first
+    /// (Alt+Tab, K127) - minimised ones too: it is brought back.
+    pub fn next_window(&self) -> Option<Id> {
+        let mut ids: alloc::vec::Vec<Id> = self.stack().map(|window| window.id).collect();
+        ids.sort_unstable();
+        let after = self.focus.and_then(|focus| ids.iter().position(|&id| id == focus)).map_or(0, |at| at + 1);
+        ids.get(after % ids.len().max(1)).copied()
+    }
+
+    /// The task bar (K40): in the band at the top of the screen, right of
+    /// the system's name.
+    pub fn task_bar(&self) -> Rect {
+        let band = crate::terminal::band_end(self.screen.height);
+        let x = self.screen.width * 3 / 10;
+        Rect::new(x as i32, (band / 4) as i32, self.screen.width.saturating_sub(x + 2 * TASK_GAP + CLOCK_WIDTH), band / 2)
+    }
+
+    /// The clock (K119): right of the task bar, at the band's right end.
+    pub fn clock(&self) -> Rect {
+        let bar = self.task_bar();
+        Rect::new(bar.x + (bar.width + TASK_GAP) as i32, bar.y, CLOCK_WIDTH, bar.height)
+    }
+
+    /// The task bar's buttons: every window's, in the order they opened
+    /// (their numbers), as wide as TASK_WIDTH or as fit.
+    pub fn tasks(&self) -> impl Iterator<Item = (Id, Rect)> + '_ {
+        let bar = self.task_bar();
+        let mut ids = [0 as Id; WINDOWS_MAX];
+        for (slot, window) in ids.iter_mut().zip(self.stack()) {
+            *slot = window.id;
+        }
+        ids[..self.count].sort_unstable();
+        let count = self.count as u32;
+        let width = if count == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(TASK_GAP * (count - 1)) / count) };
+        (0..self.count).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + TASK_GAP)) as i32, bar.y, width, bar.height)))
+    }
+
+    /// A window's content is now `width` x `height` (K40): its program
+    /// answered a resize. Its corner stays where it is; what it covered
+    /// and covers is drawn again.
+    pub fn set_size(&mut self, id: Id, width: u32, height: u32) -> Response {
+        let mut response = Response::default();
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        if (window.content.width, window.content.height) == (width, height) || width == 0 || height == 0 {
+            return response;
+        }
+        response.damage.add(window.frame());
+        window.content = Rect::new(window.content.x, window.content.y, width, height);
+        response.damage.add(window.frame());
+        response
+    }
+
+    /// Puts a window away (K40): not drawn, not under the pointer; the
+    /// focus, if it had it, to the top window left - or kept, if there is
+    /// none (the keys go on to it; nothing else could take them).
+    pub fn minimise(&mut self, id: Id) -> Response {
+        let mut response = Response::default();
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        if window.minimised {
+            return response;
+        }
+        window.minimised = true;
+        let frame = window.frame();
+        response.damage.add(frame);
+        response.damage.add(self.task_bar());
+        response.minimised = Some(id);
+        if self.drag.is_some_and(|drag| drag.id == id) {
+            self.drag = None;
+        }
+        if self.focus == Some(id) {
+            if let Some(top) = self.top_shown() {
+                self.give_focus(top, &mut response);
+            }
+        }
+        response
+    }
+
+    /// Brings a minimised window back (K40): on top, with the focus.
+    pub fn restore(&mut self, id: Id) -> Response {
+        let mut response = Response::default();
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        if !window.minimised {
+            return response;
+        }
+        window.minimised = false;
+        response.damage.add(window.frame());
+        response.damage.add(self.task_bar());
+        response.restored = Some(id);
+        self.raise(id, &mut response);
+        self.give_focus(id, &mut response);
         response
     }
 
@@ -316,11 +679,24 @@ impl Desktop {
         let index = self.index(id)?;
         let window = self.windows[index].as_mut().expect("inside the count");
         window.set_title(title);
+        // (Its task bar button too - the caller's to draw, K40.)
         Some(window.title_bar())
     }
 
     pub fn window(&self, id: Id) -> Option<&Window> {
         self.index(id).and_then(|index| self.windows[index].as_ref())
+    }
+
+    /// How many windows the cascade has placed: where the next goes.
+    pub fn cascaded(&self) -> u32 {
+        self.cascaded as u32
+    }
+
+    /// Carries on a cascade another `Desktop` began: a window manager
+    /// started again places the next window where the one before it would
+    /// have (K40's bug 1: it began again at the first place).
+    pub fn set_cascaded(&mut self, cascaded: u32) {
+        self.cascaded = (cascaded % 8) as i32;
     }
 
     /// The windows, bottom first - the order to draw them in.
@@ -369,6 +745,20 @@ impl Desktop {
             }
             return response;
         }
+        if let Some(resizing) = self.resizing {
+            if released & LEFT != 0 {
+                self.resizing = None;
+                let screen = self.screen;
+                let grow = |from: u32, by: i32, least: u32, most: u32| (from as i64 + by as i64).clamp(least as i64, most.max(least) as i64) as u32;
+                let width = grow(resizing.width, x - resizing.x, MIN_WIDTH, screen.width - 2 * BORDER);
+                let room = screen.height.saturating_sub(self.panel_foot() + TITLE_HEIGHT + 2 * BORDER);
+                let height = grow(resizing.height, y - resizing.y, MIN_HEIGHT, room);
+                if (width, height) != (resizing.width, resizing.height) && self.index(resizing.id).is_some() {
+                    response.resize = Some((resizing.id, width, height));
+                }
+            }
+            return response;
+        }
         if let Some(id) = self.closing {
             if released & LEFT != 0 {
                 self.closing = None;
@@ -381,11 +771,51 @@ impl Desktop {
         if pressed == 0 {
             return response;
         }
+        // The menu (K119): open, any press closes it - on an entry,
+        // having chosen it. Its button opens it.
+        if self.menu_open {
+            let chosen = self.menu().find(|(_, entry)| entry.contains(x, y)).map(|(n, _)| n);
+            response = self.set_menu(false);
+            response.launch = chosen.filter(|_| pressed & LEFT != 0);
+            return response;
+        }
+        if pressed & LEFT != 0 && self.menu_button().contains(x, y) && self.at(x, y).is_none() {
+            return self.set_menu(true);
+        }
+        // The task bar (K40), in the band, which no window covers (K125).
+        if pressed & LEFT != 0 && self.at(x, y).is_none() {
+            let task = self.tasks().find(|(_, button)| button.contains(x, y)).map(|(id, _)| id);
+            if let Some(id) = task {
+                let window = *self.window(id).expect("a task is a window");
+                if window.minimised {
+                    return self.restore(id);
+                }
+                if self.focus == Some(id) && self.top_shown() == Some(id) {
+                    return self.minimise(id);
+                }
+                self.raise(id, &mut response);
+                self.give_focus(id, &mut response);
+                return response;
+            }
+        }
         let Some((id, part)) = self.at(x, y) else { return response };
+        if part == Part::Minimise && pressed & LEFT != 0 {
+            return self.minimise(id);
+        }
+        if part == Part::Maximise && pressed & LEFT != 0 {
+            self.raise(id, &mut response);
+            self.give_focus(id, &mut response);
+            response.maximise = Some(id);
+            return response;
+        }
         self.raise(id, &mut response);
         self.give_focus(id, &mut response);
         let frame = self.window(id).expect("just found").frame();
         match part {
+            Part::Grip if pressed & LEFT != 0 => {
+                let content = self.window(id).expect("just found").content;
+                self.resizing = Some(Resizing { id, x, y, width: content.width, height: content.height });
+            }
             Part::Title if pressed & LEFT != 0 => self.drag = Some(Drag { id, dx: x - frame.x, dy: y - frame.y }),
             Part::Close if pressed & LEFT != 0 => self.closing = Some(id),
             Part::Content => {
@@ -429,6 +859,8 @@ impl Desktop {
         if let Some(new) = self.window(id) {
             response.damage.add(new.title_bar());
         }
+        // The task bar shows which window has the focus (K40).
+        response.damage.add(self.task_bar());
         self.focus = Some(id);
         response.focus = Some((from, id));
     }
@@ -437,12 +869,14 @@ impl Desktop {
     /// still be reached - drawing where it was and where it is.
     fn move_window(&mut self, id: Id, x: i32, y: i32, response: &mut Response) {
         let screen = self.screen;
+        let top = self.panel_foot();
         let Some(index) = self.index(id) else { return };
         let window = self.windows[index].as_mut().expect("inside the count");
         let frame = window.frame();
         let keep = KEEP_VISIBLE.min(frame.width) as i32;
         let x = x.clamp(keep - frame.width as i32, screen.width as i32 - keep);
-        let y = y.clamp(0, screen.height as i32 - (TITLE_HEIGHT + BORDER) as i32);
+        // Below the panel (K125): the system's controls stay in sight.
+        let y = y.clamp(top as i32, screen.height as i32 - (TITLE_HEIGHT + BORDER) as i32);
         let (dx, dy) = (x - frame.x, y - frame.y);
         if (dx, dy) == (0, 0) {
             return;
@@ -459,6 +893,184 @@ mod tests {
 
     fn desktop() -> Desktop {
         Desktop::new(1024, 768)
+    }
+
+    /// The 1024x768 screen of the gui test (K40): the terminal (1) and
+    /// counter (2).
+    fn terminal_and_counter() -> (Desktop, Id, Id) {
+        let mut d = desktop();
+        let (terminal, _) = d.open(b"terminal", 984, 632, false, Some((19, 80))).unwrap();
+        let (counter, _) = d.open(b"counter", 240, 110, true, None).unwrap();
+        (d, terminal, counter)
+    }
+
+    #[test]
+    fn the_task_bar_has_a_button_for_every_window_in_their_order() {
+        let (d, terminal, counter) = terminal_and_counter();
+        // The band ends at 64: the bar from 16, 32 high, from x 307 - to
+        // the clock's left (K119), which ends 8 from the screen's edge.
+        assert_eq!(d.task_bar(), Rect::new(307, 16, 597, 32));
+        assert_eq!(d.clock(), Rect::new(912, 16, CLOCK_WIDTH, 32));
+        assert_eq!(d.menu_button(), Rect::new(8, 16, 291, 32));
+        assert_eq!(d.panel_foot(), 48);
+        let tasks: Vec<(Id, Rect)> = d.tasks().collect();
+        assert_eq!(tasks, vec![(terminal, Rect::new(307, 16, 180, 32)), (counter, Rect::new(495, 16, 180, 32))]);
+    }
+
+    #[test]
+    fn many_windows_share_the_task_bar() {
+        let mut d = desktop();
+        for n in 0..WINDOWS_MAX {
+            d.open(b"w", 50, 50, true, Some((10 * n as i32, 100))).unwrap();
+        }
+        let tasks: Vec<Rect> = d.tasks().map(|(_, rect)| rect).collect();
+        assert_eq!(tasks.len(), WINDOWS_MAX);
+        let bar = d.task_bar();
+        assert!(tasks.iter().all(|rect| rect.width < TASK_WIDTH && rect.x + rect.width as i32 <= bar.x + bar.width as i32));
+    }
+
+    #[test]
+    fn the_minimise_box_puts_a_window_away_and_its_button_brings_it_back() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        // counter's frame at (200, 150): its close box at (423, 155), its
+        // maximise box left of it at (405, 155) (K119), its minimise box
+        // left of that at (387, 155).
+        assert_eq!(d.window(counter).unwrap().maximise_box(), Some(Rect::new(405, 155, 14, 14)));
+        assert_eq!(d.window(counter).unwrap().minimise_box(), Some(Rect::new(387, 155, 14, 14)));
+        let r = d.pointer(394, 162, LEFT);
+        d.pointer(394, 162, 0);
+        assert_eq!(r.minimised, Some(counter));
+        assert!(d.window(counter).unwrap().minimised);
+        // The focus went to the terminal, the top window left.
+        assert_eq!(r.focus, Some((Some(counter), terminal)));
+        // Not under the pointer any more: the terminal is.
+        assert_eq!(d.at(300, 200).map(|(id, _)| id), Some(terminal));
+        // Its task bar button: back, on top, with the focus.
+        let r = d.pointer(585, 32, LEFT);
+        d.pointer(585, 32, 0);
+        assert_eq!(r.restored, Some(counter));
+        assert!(!d.window(counter).unwrap().minimised);
+        assert_eq!(d.focus(), Some(counter));
+        assert_eq!(d.stack().last().unwrap().id, counter);
+    }
+
+    #[test]
+    fn a_task_button_raises_focuses_or_puts_away() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        // The terminal's button: raised and focused.
+        let r = d.pointer(400, 32, LEFT);
+        d.pointer(400, 32, 0);
+        assert_eq!(r.focus, Some((Some(counter), terminal)));
+        assert_eq!(d.stack().last().unwrap().id, terminal);
+        // Again, now that it is on top with the focus: put away.
+        let r = d.pointer(400, 32, LEFT);
+        d.pointer(400, 32, 0);
+        assert_eq!(r.minimised, Some(terminal));
+        assert_eq!(d.focus(), Some(counter));
+    }
+
+    #[test]
+    fn the_last_window_put_away_keeps_the_focus() {
+        let mut d = desktop();
+        let (only, _) = d.open(b"only", 200, 100, true, Some((100, 100))).unwrap();
+        let r = d.minimise(only);
+        assert_eq!(r.focus, None);
+        assert_eq!(d.focus(), Some(only));
+        // Putting away twice, or bringing back one that is not away: nothing.
+        assert_eq!(d.minimise(only), Response::default());
+        d.restore(only);
+        assert_eq!(d.restore(only), Response::default());
+    }
+
+    #[test]
+    fn a_closed_window_gives_the_focus_to_the_top_one_shown() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        let (third, _) = d.open(b"third", 100, 100, true, Some((600, 400))).unwrap();
+        d.minimise(counter);
+        // counter is above the terminal, but away: the terminal gets it.
+        let r = d.close(third);
+        assert_eq!(r.focus, Some((None, terminal)));
+    }
+
+    #[test]
+    fn the_grip_asks_for_a_size_and_set_size_gives_it() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        // counter's content: 240x110 at (201, 173); its grip the last 12.
+        assert_eq!(d.window(counter).unwrap().grip(), Some(Rect::new(429, 271, 12, 12)));
+        assert_eq!(d.at(435, 277), Some((counter, Part::Grip)));
+        // Pressed, dragged 60 right and 40 down, let go: that size asked.
+        let r = d.pointer(435, 277, LEFT);
+        assert_eq!(r.deliver, None);
+        assert_eq!(d.pointer(495, 317, LEFT).resize, None);
+        let r = d.pointer(495, 317, 0);
+        assert_eq!(r.resize, Some((counter, 300, 150)));
+        // Nothing changed until the program answers.
+        assert_eq!(d.window(counter).unwrap().content.width, 240);
+        let r = d.set_size(counter, 300, 150);
+        let window = d.window(counter).unwrap();
+        assert_eq!((window.content.x, window.content.y, window.content.width, window.content.height), (201, 173, 300, 150));
+        assert!(!r.damage.is_empty());
+        // The same size again: nothing to draw.
+        assert_eq!(d.set_size(counter, 300, 150), Response::default());
+        // Not smaller than the least, not bigger than the screen.
+        d.pointer(495, 317, LEFT);
+        assert_eq!(d.pointer(0, 0, 0).resize, Some((counter, MIN_WIDTH, MIN_HEIGHT)));
+        d.pointer(495, 317, LEFT);
+        // (Below the panel, K125: 48 rows of the 768 are its.)
+        assert_eq!(d.pointer(5000, 5000, 0).resize, Some((counter, 1024 - 2, 768 - 48 - TITLE_HEIGHT - 2)));
+        // Let go where it went down: nothing asked.
+        d.pointer(495, 317, LEFT);
+        assert_eq!(d.pointer(495, 317, 0).resize, None);
+        // A window closed while its grip is held: nothing asked.
+        let window = *d.window(terminal).unwrap();
+        let grip = window.grip().unwrap();
+        d.pointer(grip.x + 2, grip.y + 2, LEFT);
+        d.close(terminal);
+        assert_eq!(d.pointer(grip.x - 100, grip.y - 100, 0).resize, None);
+    }
+
+    #[test]
+    fn open_as_uses_the_number_given_and_numbers_on_past_it() {
+        let mut desktop = desktop();
+        desktop.open_as(5, b"five", 100, 80, true, None).unwrap();
+        assert!(desktop.window(5).is_some());
+        assert_eq!(desktop.focus(), Some(5));
+        // In use: refused.
+        assert!(desktop.open_as(5, b"again", 100, 80, true, None).is_err());
+        // The next number this side gives is past it.
+        let (id, _) = desktop.open(b"next", 100, 80, true, None).unwrap();
+        assert_eq!(id, 6);
+    }
+
+    #[test]
+    fn open_as_places_as_open_does() {
+        let (mut a, mut b) = (desktop(), desktop());
+        let (id, _) = a.open(b"a", 240, 110, true, None).unwrap();
+        b.open_as(id, b"a", 240, 110, true, None).unwrap();
+        assert_eq!(a.window(id).unwrap().frame(), b.window(id).unwrap().frame());
+    }
+
+    #[test]
+    fn place_bring_to_top_and_focus_on_do_what_the_pointer_would() {
+        let mut desktop = desktop();
+        let (first, _) = desktop.open(b"first", 200, 100, true, Some((10, 10))).unwrap();
+        let (second, _) = desktop.open(b"second", 200, 100, true, Some((300, 300))).unwrap();
+        let moved = desktop.place(first, 50, 60);
+        assert_eq!(desktop.window(first).unwrap().frame().x, 50);
+        assert!(!moved.damage.is_empty());
+        // Not on the screen at all: kept where its title bar can be reached.
+        desktop.place(first, 5000, 5000);
+        let frame = desktop.window(first).unwrap().frame();
+        assert!(frame.x < 1024 && frame.y < 768);
+        let raised = desktop.bring_to_top(first);
+        assert_eq!(desktop.stack().last().unwrap().id, first);
+        assert!(!raised.damage.is_empty());
+        let focused = desktop.focus_on(first);
+        assert_eq!(focused.focus, Some((Some(second), first)));
+        // Again: nothing changes.
+        assert_eq!(desktop.focus_on(first).focus, None);
+        // No such window: nothing.
+        assert_eq!(desktop.focus_on(99), Response::default());
     }
 
     /// A press and a release of the left button at (x, y).
@@ -486,11 +1098,15 @@ mod tests {
         assert_eq!(w.part(150, 100), Some(Part::Content));
         assert_eq!(w.part(100, 100), Some(Part::Border));
         assert_eq!(w.part(99, 100), None);
-        // One that cannot be closed has no close box: that corner is title.
+        // One that cannot be closed has no close box: its maximise box
+        // (K119) is where that would be, its minimise box (K40) left of
+        // that, and left of both is title.
         let (other, _) = d.open(b"terminal", 200, 100, false, Some((500, 50))).unwrap();
         let t = d.window(other).unwrap();
         assert_eq!(t.close_box(), None);
-        assert_eq!(t.part(690, 60), Some(Part::Title));
+        assert_eq!(t.part(690, 60), Some(Part::Maximise));
+        assert_eq!(t.part(670, 60), Some(Part::Minimise));
+        assert_eq!(t.part(650, 60), Some(Part::Title));
         // Too narrow for a box: none.
         let (narrow, _) = d.open(b"", 10, 10, true, Some((0, 300))).unwrap();
         assert_eq!(d.window(narrow).unwrap().close_box(), None);
@@ -503,9 +1119,11 @@ mod tests {
         let (b, _) = d.open(b"b", 100, 50, true, None).unwrap();
         assert_eq!((d.window(a).unwrap().frame().x, d.window(a).unwrap().frame().y), CASCADE);
         assert_eq!(d.window(b).unwrap().frame().x, CASCADE.0 + CASCADE_STEP);
-        // A big one is pushed back so it fits.
-        let (big, _) = d.open(b"big", 1000, 700, true, None).unwrap();
-        assert_eq!(d.window(big).unwrap().frame(), Rect::new(1024 - 1002, 768 - 724, 1002, 724));
+        // A big one is pushed back so it fits - below the panel (K125):
+        // 720 of the 768 rows are below the task bar's foot.
+        let (big, _) = d.open(b"big", 1000, 690, true, None).unwrap();
+        assert_eq!(d.window(big).unwrap().frame(), Rect::new(1024 - 1002, 768 - 714, 1002, 714));
+        assert_eq!(d.open(b"taller", 1000, 700, true, None).err(), Some(Refusal::TooBig));
         // Bigger than the screen, or nothing at all: refused.
         assert_eq!(d.open(b"huge", 1023, 100, true, None).err(), Some(Refusal::TooBig));
         assert_eq!(d.open(b"none", 0, 100, true, None).err(), Some(Refusal::TooBig));
@@ -606,7 +1224,8 @@ mod tests {
         d.pointer(105, 105, LEFT);
         d.pointer(-5000, -5000, LEFT);
         let frame = d.window(id).unwrap().frame();
-        assert_eq!((frame.x, frame.y), (KEEP_VISIBLE as i32 - 202, 0));
+        // Not over the panel (K125): its foot, the task bar's, at 48.
+        assert_eq!((frame.x, frame.y), (KEEP_VISIBLE as i32 - 202, 48));
         d.pointer(5000, 5000, LEFT);
         let frame = d.window(id).unwrap().frame();
         assert_eq!((frame.x, frame.y), (1024 - KEEP_VISIBLE as i32, 768 - 23));
@@ -643,7 +1262,8 @@ mod tests {
         // Closing one that has no focus moves nothing.
         let r = d.close(a);
         assert_eq!(r.focus, None);
-        assert_eq!(r.damage.rects(), &[Rect::new(0, 100, 102, 124)]);
+        // Where it was, and the task bar (K40), its button gone.
+        assert_eq!(r.damage.rects(), &[Rect::new(0, 100, 102, 124), d.task_bar()]);
         // Closing the focused one: the one now on top gets it.
         let r = d.close(c);
         assert_eq!(r.focus, Some((None, b)));

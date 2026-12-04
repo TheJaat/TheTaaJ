@@ -1,0 +1,12 @@
+[package]
+name = "pkg"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's packages (J98): the format - a program's files, its manifest, its version and what it needs - signed with Ed25519 as docs/formats/signatures.md says; read strictly, written by tools/pkgtool"
+publish = false
+
+[features]
+audited = ["crypto/audited"]
+
+[dependencies]
+crypto = { path = "../crypto" }

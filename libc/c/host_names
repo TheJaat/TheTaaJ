@@ -24,6 +24,8 @@ printf taaj_printf
 perror taaj_perror
 fseek taaj_fseek
 ftell taaj_ftell
+fseeko taaj_fseeko
+ftello taaj_ftello
 rewind taaj_rewind
 feof taaj_feof
 ferror taaj_ferror
@@ -73,6 +75,8 @@ inet_aton taaj_inet_aton
 inet_ntoa taaj_inet_ntoa
 inet_pton taaj_inet_pton
 inet_ntop taaj_inet_ntop
+in6addr_any taaj_in6addr_any
+in6addr_loopback taaj_in6addr_loopback
 vasprintf taaj_vasprintf
 asprintf taaj_asprintf
 __errno_location taaj___errno_location
@@ -101,3 +105,5 @@ fflush_unlocked taaj_fflush_unlocked
 feof_unlocked taaj_feof_unlocked
 ferror_unlocked taaj_ferror_unlocked
 clearerr_unlocked taaj_clearerr_unlocked
+getline taaj_getline
+getdelim taaj_getdelim

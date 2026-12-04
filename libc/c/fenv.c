@@ -1,251 +1,224 @@
-/* fenv.c - the floating-point environment (fenv.h), in the CPU's own
- * registers.
+/* fenv.c - the floating-point environment (fenv.h): the hardware's
+ * rounding mode and exception flags, read and written directly.
  *
- * x86_64 has two floating-point units, and both take part: SSE (MXCSR),
- * which does float and double, and the x87 (its control and status
- * words), which does long double. The rounding mode is set in both and
- * read from SSE; a flag is set if either has it, and cleared in both.
+ * x86_64 has two units, each with its own: SSE (float and double, MXCSR)
+ * and the x87 (long double, its control and status words). The flags a
+ * program tests are both units' together; a flag is raised, and a saved
+ * set put back, in MXCSR alone - the x87's flags can only be cleared,
+ * not set, without rewriting its whole environment - which fetestexcept,
+ * reading both, cannot tell apart. Rounding is set in both.
  *
- * AArch64 has one: FPCR holds the rounding mode (bits 22-23), FPSR the
- * flags (bits 0-4). */
+ * AArch64 has one: FPCR (rounding in bits 22-23, the traps, off) and
+ * FPSR (the flags in bits 0-4).
+ *
+ * Nothing traps: every exception stays masked, as at a program's start,
+ * so raising one only sets its flag. musl's fenv does the same, and the
+ * constants are musl's for each CPU. */
 
 #include <fenv.h>
 
 #if defined(__x86_64__)
 
-#define MXCSR_ROUND_SHIFT 3 /* MXCSR's rounding bits are the x87's << 3 */
-#define ROUNDING          0xc00
-
-static unsigned int get_mxcsr(void)
+static unsigned int mxcsr(void)
 {
-    unsigned int mxcsr;
-    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
-    return mxcsr;
+    unsigned int value;
+    __asm__ volatile("stmxcsr %0" : "=m"(value));
+    return value;
 }
 
-static void set_mxcsr(unsigned int mxcsr)
+static void set_mxcsr(unsigned int value)
 {
-    __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
+    __asm__ volatile("ldmxcsr %0" : : "m"(value));
 }
 
-static unsigned short get_x87_control(void)
+static unsigned short x87_status(void)
 {
-    unsigned short control;
-    __asm__ volatile("fnstcw %0" : "=m"(control));
-    return control;
+    unsigned short value;
+    __asm__ volatile("fnstsw %0" : "=m"(value));
+    return value;
 }
 
-static void set_x87_control(unsigned short control)
+static unsigned short x87_control(void)
 {
-    __asm__ volatile("fldcw %0" : : "m"(control));
+    unsigned short value;
+    __asm__ volatile("fnstcw %0" : "=m"(value));
+    return value;
 }
 
-static unsigned short get_x87_status(void)
+static void set_x87_control(unsigned short value)
 {
-    unsigned short status;
-    __asm__ volatile("fnstsw %0" : "=m"(status));
-    return status;
+    __asm__ volatile("fldcw %0" : : "m"(value));
 }
 
-/* The x87's flags are cleared only all at once (fnclex), or by
- * rewriting its environment: fnstenv, change the status word, fldenv. */
-static void clear_x87(int exceptions)
+/* The x87's flags cleared (all of them: fnclex knows no other way), and
+ * those not asked to be cleared kept, in MXCSR. */
+static void clear_x87(int keep)
 {
-    struct {
-        unsigned short control, unused1, status, unused2;
-        unsigned int rest[5];
-    } environment;
-    __asm__ volatile("fnstenv %0" : "=m"(environment));
-    environment.status &= (unsigned short)~exceptions;
-    __asm__ volatile("fldenv %0" : : "m"(environment));
+    __asm__ volatile("fnclex");
+    if (keep)
+        set_mxcsr(mxcsr() | (unsigned int)keep);
 }
 
-int feclearexcept(int exceptions)
+int feclearexcept(int excepts)
 {
-    if (exceptions & ~FE_ALL_EXCEPT)
-        return 1;
-    clear_x87(exceptions);
-    set_mxcsr(get_mxcsr() & ~(unsigned int)exceptions);
+    excepts &= FE_ALL_EXCEPT;
+    int x87 = x87_status() & FE_ALL_EXCEPT;
+    if (x87 & excepts)
+        clear_x87(x87 & ~excepts);
+    set_mxcsr(mxcsr() & ~(unsigned int)excepts);
     return 0;
 }
 
-/* Raised in SSE: its flags are set as an instruction would set them.
- * (The exceptions are all masked, so nothing traps.) */
-int feraiseexcept(int exceptions)
+int feraiseexcept(int excepts)
 {
-    if (exceptions & ~FE_ALL_EXCEPT)
-        return 1;
-    set_mxcsr(get_mxcsr() | (unsigned int)exceptions);
+    set_mxcsr(mxcsr() | (unsigned int)(excepts & FE_ALL_EXCEPT));
     return 0;
 }
 
-int fetestexcept(int exceptions)
+int fetestexcept(int excepts)
 {
-    return (int)((get_mxcsr() | get_x87_status()) & (unsigned int)exceptions & FE_ALL_EXCEPT);
+    return (int)((x87_status() | mxcsr()) & (unsigned int)(excepts & FE_ALL_EXCEPT));
 }
 
 int fegetround(void)
 {
-    return (int)((get_mxcsr() >> MXCSR_ROUND_SHIFT) & ROUNDING);
+    /* MXCSR's rounding bits are 13-14; the x87's, 10-11 - the values. */
+    return (int)((mxcsr() >> 3) & FE_TOWARDZERO);
 }
 
-int fesetround(int mode)
+int fesetround(int round)
 {
-    if (mode & ~ROUNDING)
-        return 1;
-    set_x87_control((unsigned short)((get_x87_control() & ~ROUNDING) | mode));
-    set_mxcsr((get_mxcsr() & ~(ROUNDING << MXCSR_ROUND_SHIFT)) | ((unsigned int)mode << MXCSR_ROUND_SHIFT));
+    if (round != FE_TONEAREST && round != FE_DOWNWARD && round != FE_UPWARD && round != FE_TOWARDZERO)
+        return -1;
+    set_x87_control((unsigned short)((x87_control() & ~FE_TOWARDZERO) | round));
+    set_mxcsr((mxcsr() & ~(FE_TOWARDZERO << 3)) | ((unsigned int)round << 3));
     return 0;
 }
 
-int fegetenv(fenv_t *environment)
+int fegetenv(fenv_t *env)
 {
-    environment->control = get_x87_control();
-    environment->status = get_x87_status() & FE_ALL_EXCEPT;
-    environment->mxcsr = get_mxcsr();
+    env->__control = x87_control();
+    env->__status = x87_status();
+    env->__mxcsr = mxcsr();
     return 0;
 }
 
-int fesetenv(const fenv_t *environment)
+int fesetenv(const fenv_t *env)
 {
-    /* What a program starts with: every exception masked, to nearest,
-     * no flags; the x87 at 64-bit precision (control word 0x37f). */
-    fenv_t start = { 0x37f, 0, 0x1f80 };
-    if (environment == FE_DFL_ENV)
-        environment = &start;
-    set_x87_control(environment->control);
-    clear_x87(FE_ALL_EXCEPT & ~environment->status);
-    if (environment->status & FE_ALL_EXCEPT) {
-        /* fldenv can set the x87's flags too, but a set flag with its
-         * exception masked is all a flag is: SSE holds it as well. */
-        set_mxcsr(environment->mxcsr | (environment->status & FE_ALL_EXCEPT));
-    } else {
-        set_mxcsr(environment->mxcsr);
+    /* The default: every exception masked, the x87 at extended precision,
+     * rounding to nearest, no flag set. */
+    unsigned short control = 0x37f;
+    unsigned int sse = 0x1f80;
+    if (env != FE_DFL_ENV) {
+        control = env->__control;
+        /* The x87's saved flags go to MXCSR: see the top of the file. */
+        sse = env->__mxcsr | (env->__status & FE_ALL_EXCEPT);
     }
-    return 0;
-}
-
-int fegetexceptflag(fexcept_t *flags, int exceptions)
-{
-    if (exceptions & ~FE_ALL_EXCEPT)
-        return 1;
-    *flags = (fexcept_t)fetestexcept(exceptions);
+    __asm__ volatile("fnclex");
+    set_x87_control(control);
+    set_mxcsr(sse);
     return 0;
 }
 
 #elif defined(__aarch64__)
 
-#define ROUNDING 0xc00000
-
-static unsigned long get_fpcr(void)
+static unsigned long fpcr(void)
 {
-    unsigned long fpcr;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return fpcr;
+    unsigned long value;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(value));
+    return value;
 }
 
-static void set_fpcr(unsigned long fpcr)
+static void set_fpcr(unsigned long value)
 {
-    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+    __asm__ volatile("msr fpcr, %0" : : "r"(value));
 }
 
-static unsigned long get_fpsr(void)
+static unsigned long fpsr(void)
 {
-    unsigned long fpsr;
-    __asm__ volatile("mrs %0, fpsr" : "=r"(fpsr));
-    return fpsr;
+    unsigned long value;
+    __asm__ volatile("mrs %0, fpsr" : "=r"(value));
+    return value;
 }
 
-static void set_fpsr(unsigned long fpsr)
+static void set_fpsr(unsigned long value)
 {
-    __asm__ volatile("msr fpsr, %0" : : "r"(fpsr));
+    __asm__ volatile("msr fpsr, %0" : : "r"(value));
 }
 
-int feclearexcept(int exceptions)
+int feclearexcept(int excepts)
 {
-    if (exceptions & ~FE_ALL_EXCEPT)
-        return 1;
-    set_fpsr(get_fpsr() & ~(unsigned long)exceptions);
+    set_fpsr(fpsr() & ~(unsigned long)(excepts & FE_ALL_EXCEPT));
     return 0;
 }
 
-/* The trap bits in FPCR are all off, so this only sets flags. */
-int feraiseexcept(int exceptions)
+int feraiseexcept(int excepts)
 {
-    if (exceptions & ~FE_ALL_EXCEPT)
-        return 1;
-    set_fpsr(get_fpsr() | (unsigned long)exceptions);
+    set_fpsr(fpsr() | (unsigned long)(excepts & FE_ALL_EXCEPT));
     return 0;
 }
 
-int fetestexcept(int exceptions)
+int fetestexcept(int excepts)
 {
-    return (int)(get_fpsr() & (unsigned long)exceptions & FE_ALL_EXCEPT);
+    return (int)(fpsr() & (unsigned long)(excepts & FE_ALL_EXCEPT));
 }
 
 int fegetround(void)
 {
-    return (int)(get_fpcr() & ROUNDING);
+    return (int)(fpcr() & FE_TOWARDZERO);
 }
 
-int fesetround(int mode)
+int fesetround(int round)
 {
-    if (mode & ~ROUNDING)
-        return 1;
-    set_fpcr((get_fpcr() & ~(unsigned long)ROUNDING) | (unsigned long)mode);
+    if (round != FE_TONEAREST && round != FE_DOWNWARD && round != FE_UPWARD && round != FE_TOWARDZERO)
+        return -1;
+    set_fpcr((fpcr() & ~(unsigned long)FE_TOWARDZERO) | (unsigned long)round);
     return 0;
 }
 
-int fegetenv(fenv_t *environment)
+int fegetenv(fenv_t *env)
 {
-    environment->fpcr = (unsigned int)get_fpcr();
-    environment->fpsr = (unsigned int)get_fpsr();
+    env->__fpcr = (unsigned int)fpcr();
+    env->__fpsr = (unsigned int)fpsr();
     return 0;
 }
 
-int fesetenv(const fenv_t *environment)
+int fesetenv(const fenv_t *env)
 {
-    /* What a thread starts with (the kernel zeroes both). */
-    fenv_t start = { 0, 0 };
-    if (environment == FE_DFL_ENV)
-        environment = &start;
-    set_fpcr(environment->fpcr);
-    set_fpsr(environment->fpsr);
-    return 0;
-}
-
-int fegetexceptflag(fexcept_t *flags, int exceptions)
-{
-    if (exceptions & ~FE_ALL_EXCEPT)
-        return 1;
-    *flags = (fexcept_t)fetestexcept(exceptions);
+    set_fpcr(env == FE_DFL_ENV ? 0 : env->__fpcr);
+    set_fpsr(env == FE_DFL_ENV ? 0 : env->__fpsr);
     return 0;
 }
 
 #endif
 
-/* The same on both: in terms of the above. */
+/* The rest is the same on both, built on the above. */
 
-int fesetexceptflag(const fexcept_t *flags, int exceptions)
+int fegetexceptflag(fexcept_t *flags, int excepts)
 {
-    if (exceptions & ~FE_ALL_EXCEPT)
-        return 1;
-    feclearexcept(exceptions & ~(int)*flags);
-    feraiseexcept(exceptions & (int)*flags);
+    *flags = (fexcept_t)fetestexcept(excepts);
     return 0;
 }
 
-int feholdexcept(fenv_t *environment)
+int fesetexceptflag(const fexcept_t *flags, int excepts)
 {
-    fegetenv(environment);
+    excepts &= FE_ALL_EXCEPT;
+    feclearexcept(excepts);
+    feraiseexcept(*flags & excepts);
+    return 0;
+}
+
+int feholdexcept(fenv_t *env)
+{
+    fegetenv(env);
     feclearexcept(FE_ALL_EXCEPT);
     return 0;
 }
 
-int feupdateenv(const fenv_t *environment)
+int feupdateenv(const fenv_t *env)
 {
     int raised = fetestexcept(FE_ALL_EXCEPT);
-    fesetenv(environment);
+    fesetenv(env);
     feraiseexcept(raised);
     return 0;
 }

@@ -4,6 +4,8 @@
  * point, the long long conversions, strpbrk, the time and the calendar, getcwd, realpath,
  * fdopen, getenv and execvp - and of what C++'s library needs of it:
  * sscanf, asprintf, strftime and mktime, the exact parts of math.h,
+ * regular expressions, C11 threads, nftw, syslog and ioctl, complex.h,
+ * wordexp,
  * aligned_alloc, the locale, constructors and atexit - and of what
  * LLVM needs of it: stat and directories, chdir, truncate, dup2 and
  * fcntl, mmap, signals, pthreads, sysconf, nanosleep,
@@ -13,18 +15,37 @@
  *                       then, from the atexit handlers, "library: atexit
  *                       ran its handlers, newest first"
  *   clib assert         a false assert: the message, and exit code 134
+ *   clib smash          writes past an array on the stack: the stack
+ *                       protector ends the program, by SIGABRT (K26)
  *
  * The files checks read `welcome` and `docs/`, which every test disk
  * has, and make and remove a directory `clibtmp` with a file in it. */
 
 #include <assert.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <wordexp.h>
+/* Complex numbers are optional in C11: a compiler without them (tcc, which
+ * compiles this in the TCC test) skips those checks. */
+#if !defined(__STDC_NO_COMPLEX__) && !defined(__TINYC__)
+#define CLIB_COMPLEX 1
+#include <complex.h>
+#endif
+#include <ftw.h>
+#include <sys/ioctl.h>
+#include <syslog.h>
+#include <threads.h>
+#include <regex.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -32,10 +53,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+/* The stack protector's guard (libc/src/stack.rs, K26). */
+extern uintptr_t __stack_chk_guard;
 #include <utime.h>
 
 static int checks;
@@ -177,6 +202,369 @@ static int is_date(time_t when, int year, int mon, int mday, int hour, int min, 
         && t->tm_sec == sec && t->tm_wday == wday && t->tm_yday == yday && t->tm_isdst == 0;
 }
 
+static long long nanoseconds(struct timespec t)
+{
+    return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+/* CPU time (journal entry 114): the time this program was on a CPU.
+ * Busy, it grows with the time; asleep, it hardly does. The limits are
+ * generous on purpose - a busy host or another program on the same CPU
+ * takes some of the time - but they still tell the CPU time apart from
+ * the time since boot, which clock() used to be. */
+static void cpu_time(void)
+{
+    struct timespec cpu0, cpu1, wall0, wall1;
+    check(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu0) == 0, "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)");
+    clock_t clock0 = clock();
+    clock_gettime(CLOCK_MONOTONIC, &wall0);
+    volatile unsigned long spins = 0;
+    do {
+        spins++;
+        clock_gettime(CLOCK_MONOTONIC, &wall1);
+    } while (nanoseconds(wall1) - nanoseconds(wall0) < 200000000LL);
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu1);
+    clock_t clock1 = clock();
+    long long wall = nanoseconds(wall1) - nanoseconds(wall0);
+    long long cpu = nanoseconds(cpu1) - nanoseconds(cpu0);
+    check(cpu >= wall / 2 && cpu <= wall + 20000000LL, "busy for 200 ms: about as much CPU time");
+    check((long long)(clock1 - clock0) >= wall / 2000, "clock() counts the busy time");
+
+    struct timespec nap = {0, 200000000};
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu0);
+    clock0 = clock();
+    nanosleep(&nap, NULL);
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu1);
+    check(nanoseconds(cpu1) - nanoseconds(cpu0) < 50000000LL && clock() - clock0 < 50000,
+          "asleep for 200 ms: almost no CPU time");
+}
+
+/* Priorities and CPUs (journal entry 124): this program may make itself
+ * less important, not more - its ceiling is the default - and may choose
+ * the CPUs it runs on. Run last of the checks that care, and put back:
+ * the rest of clib runs at the default on every CPU. */
+/* Timers (journal entry 128): sleeps and alarms to the nanosecond the
+ * kernel's one-shot timer gives, not to the 10 ms tick. */
+static volatile sig_atomic_t rang;
+
+static void ring(int signal)
+{
+    (void)signal;
+    rang++;
+}
+
+static long long now_ns(clockid_t clock)
+{
+    struct timespec t;
+    clock_gettime(clock, &t);
+    return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+/* Waits `ms` milliseconds whatever signals come: to an absolute end. */
+static void wait_ms(long ms)
+{
+    long long end = now_ns(CLOCK_MONOTONIC) + ms * 1000000LL;
+    struct timespec until = { (time_t)(end / 1000000000LL), (long)(end % 1000000000LL) };
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR) {
+    }
+}
+
+/* K191's several timers: each notifies its own way. */
+static volatile int usr1_rang, called, called_value, slow_calls, seen_overrun;
+static timer_t late_timer;
+
+static void on_usr1(int signal)
+{
+    (void)signal;
+    usr1_rang++;
+}
+
+static void on_timer(union sigval value)
+{
+    called++;
+    called_value = value.sival_int;
+}
+
+/* Late on purpose: its first call keeps the timer thread 12 ms, so the
+ * next ring of its 2 ms interval comes several intervals late - and that
+ * call reads the overrun, which the ring after it sets again. */
+static void slow(union sigval value)
+{
+    (void)value;
+    int n = slow_calls++;
+    if (n == 0)
+        wait_ms(12);
+    else if (n == 1)
+        seen_overrun = timer_getoverrun(late_timer);
+}
+
+static void timer_delete_check(void)
+{
+    errno = 0;
+    check(timer_delete((timer_t)0) == -1 && errno == EINVAL, "timer_delete of no timer: EINVAL");
+    struct sigevent bad = {0};
+    bad.sigev_notify = SIGEV_SIGNAL;
+    bad.sigev_signo = 99;
+    timer_t timer;
+    errno = 0;
+    check(timer_create(CLOCK_MONOTONIC, &bad, &timer) == -1 && errno == EINVAL, "timer_create with signal 99: EINVAL");
+    bad.sigev_notify = SIGEV_THREAD;
+    bad.sigev_notify_function = NULL;
+    errno = 0;
+    check(timer_create(CLOCK_MONOTONIC, &bad, &timer) == -1 && errno == EINVAL, "SIGEV_THREAD without a function: EINVAL");
+}
+
+static volatile sig_atomic_t usr2_seen;
+static void on_usr2(int signal)
+{
+    (void)signal;
+    usr2_seen = 1;
+}
+static void nothing_to_do(union sigval value)
+{
+    (void)value;
+}
+
+/* raise() beside the timer thread: the handler runs on the thread that
+ * raised, before raise returns. A timer every 1 ms keeps libc's timer
+ * thread coming back to the program, and before it refused signals
+ * (SIGNALS_REFUSE) it sometimes took the signal itself - the handler
+ * then ran there, after raise had returned (the night test of
+ * 2026-12-02: "signal and raise"). */
+static void raise_beside_the_timer_thread(void)
+{
+    signal(SIGUSR2, on_usr2);
+    struct sigevent by_call = {0};
+    by_call.sigev_notify = SIGEV_THREAD;
+    by_call.sigev_notify_function = nothing_to_do;
+    timer_t busy = 0;
+    struct itimerspec every1 = { { 0, 1000000 }, { 0, 1000000 } };
+    check(timer_create(CLOCK_MONOTONIC, &by_call, &busy) == 0 && timer_settime(busy, 0, &every1, NULL) == 0,
+          "a timer every 1 ms");
+    int missed = 0;
+    long long until = now_ns(CLOCK_MONOTONIC) + 50000000;
+    int raised = 0;
+    while (now_ns(CLOCK_MONOTONIC) < until) {
+        usr2_seen = 0;
+        raise(SIGUSR2);
+        missed += !usr2_seen;
+        raised++;
+    }
+    check(timer_delete(busy) == 0, "the 1 ms timer deleted");
+    signal(SIGUSR2, SIG_DFL);
+    printf("clib: %d raises in 50 ms beside a 1 ms timer, %d handled late\n", raised, missed);
+    check(raised > 0 && missed == 0, "raise beside the timer thread: each handler before raise returned");
+}
+
+static void several_timers(void)
+{
+    /* Three at once, each its own: SIGUSR1 every 4 ms, a function every
+     * 5 ms with its value, and one that only counts down (SIGEV_NONE). */
+    signal(SIGUSR1, on_usr1);
+    usr1_rang = called = called_value = 0;
+    struct sigevent by_signal = {0}, by_call = {0}, by_none = {0};
+    by_signal.sigev_notify = SIGEV_SIGNAL;
+    by_signal.sigev_signo = SIGUSR1;
+    by_call.sigev_notify = SIGEV_THREAD;
+    by_call.sigev_notify_function = on_timer;
+    by_call.sigev_value.sival_int = 42;
+    by_none.sigev_notify = SIGEV_NONE;
+    timer_t a = 0, b = 0, c = 0;
+    check(timer_create(CLOCK_MONOTONIC, &by_signal, &a) == 0 && timer_create(CLOCK_MONOTONIC, &by_call, &b) == 0
+              && timer_create(CLOCK_MONOTONIC, &by_none, &c) == 0,
+          "three timers: SIGEV_SIGNAL, SIGEV_THREAD, SIGEV_NONE");
+    struct itimerspec every4 = { { 0, 4000000 }, { 0, 4000000 } }, every5 = { { 0, 5000000 }, { 0, 5000000 } };
+    struct itimerspec in_a_second = { { 0, 0 }, { 1, 0 } }, state;
+    check(timer_settime(a, 0, &every4, NULL) == 0 && timer_settime(b, 0, &every5, NULL) == 0
+              && timer_settime(c, 0, &in_a_second, NULL) == 0,
+          "the three set");
+    wait_ms(60);
+    struct itimerspec stop = { { 0, 0 }, { 0, 0 } };
+    check(timer_settime(a, 0, &stop, NULL) == 0 && timer_settime(b, 0, &stop, NULL) == 0, "two stopped");
+    int by_a = usr1_rang, by_b = called;
+    printf("clib: in 60 ms, a timer every 4 ms rang %d times, one every 5 ms called %d times\n", by_a, by_b);
+    check(by_a >= 6 && by_a <= 16, "SIGUSR1 every 4 ms: about fifteen in 60 ms");
+    check(by_b >= 5 && by_b <= 13 && called_value == 42, "a function every 5 ms, given its value: about twelve");
+    check(timer_gettime(c, &state) == 0 && state.it_value.tv_sec == 0 && state.it_value.tv_nsec > 800000000,
+          "SIGEV_NONE: nothing rang, and it counts down");
+    /* A ring the timer thread chose just before the stop may still come
+     * after timer_settime returned: it chooses under the table's lock and
+     * signals or calls after (POSIX: a signal already generated stays
+     * pending). At most one each, so: a moment for those, then none. */
+    wait_ms(10);
+    int settled_a = usr1_rang, settled_b = called;
+    check(settled_a <= by_a + 1 && settled_b <= by_b + 1, "stopped: at most the ring already chosen");
+    wait_ms(15);
+    check(usr1_rang == settled_a && called == settled_b, "stopped: no more");
+    check(timer_delete(a) == 0 && timer_delete(b) == 0 && timer_delete(c) == 0, "the three deleted");
+    signal(SIGUSR1, SIG_DFL);
+
+    /* Overruns: a 2 ms timer whose first call holds the timer thread 12
+     * ms rings once for the intervals it missed, and says how many. */
+    struct sigevent late = {0};
+    late.sigev_notify = SIGEV_THREAD;
+    late.sigev_notify_function = slow;
+    slow_calls = 0;
+    seen_overrun = -1;
+    struct itimerspec every2 = { { 0, 2000000 }, { 0, 2000000 } };
+    check(timer_create(CLOCK_MONOTONIC, &late, &late_timer) == 0 && timer_settime(late_timer, 0, &every2, NULL) == 0,
+          "a 2 ms timer, late");
+    wait_ms(30);
+    check(timer_delete(late_timer) == 0, "deleted");
+    printf("clib: a 2 ms timer held 12 ms: overrun %d at its next ring\n", seen_overrun);
+    check(seen_overrun >= 3, "timer_getoverrun: the intervals missed, at the ring after them");
+
+    /* As many as there may be: 32, then EAGAIN. */
+    timer_t many[33];
+    int made = 0;
+    while (made < 33 && timer_create(CLOCK_MONOTONIC, &by_none, &many[made]) == 0)
+        made++;
+    check(made == 32 && errno == EAGAIN, "32 timers, then EAGAIN");
+    for (int i = 0; i < made; i++)
+        timer_delete(many[i]);
+}
+
+static void timers(void)
+{
+    /* A 1 ms sleep takes at least 1 ms, and - the least of twenty - far
+     * less than the 10 ms tick it was rounded up to before. */
+    long long least = -1;
+    int short_sleep = 0;
+    for (int i = 0; i < 20; i++) {
+        struct timespec ms = { 0, 1000000 };
+        long long start = now_ns(CLOCK_MONOTONIC);
+        nanosleep(&ms, NULL);
+        long long took = now_ns(CLOCK_MONOTONIC) - start;
+        short_sleep |= took < 1000000;
+        if (least < 0 || took < least)
+            least = took;
+    }
+    check(!short_sleep, "nanosleep(1 ms) never shorter");
+    check(least < 5000000, "nanosleep(1 ms): under 5 ms, not a whole tick");
+    printf("clib: nanosleep(1 ms) took %lld us at least, of twenty\n", least / 1000);
+
+    /* poll's timeout to the nanosecond too (K191): 2 ms on a pipe with
+     * nothing in it is at least 2 ms, and - the least of ten - well
+     * under the tick it was rounded up to before. */
+    int ends[2];
+    check(pipe(ends) == 0, "a pipe to poll");
+    long long poll_least = -1;
+    int poll_short = 0, poll_nothing = 1;
+    for (int i = 0; i < 10; i++) {
+        struct pollfd nothing = { ends[0], POLLIN, 0 };
+        long long start = now_ns(CLOCK_MONOTONIC);
+        poll_nothing &= poll(&nothing, 1, 2) == 0;
+        long long took = now_ns(CLOCK_MONOTONIC) - start;
+        poll_short |= took < 2000000;
+        if (poll_least < 0 || took < poll_least)
+            poll_least = took;
+    }
+    close(ends[0]);
+    close(ends[1]);
+    check(poll_nothing && !poll_short, "poll(2 ms) on an empty pipe: nothing, and never shorter");
+    check(poll_least < 6000000, "poll(2 ms): under 6 ms, not a whole tick");
+    printf("clib: poll(2 ms) took %lld us at least, of ten\n", poll_least / 1000);
+
+    struct timespec two = { 0, 2000000 }, left;
+    long long start = now_ns(CLOCK_MONOTONIC);
+    check(clock_nanosleep(CLOCK_MONOTONIC, 0, &two, &left) == 0 && now_ns(CLOCK_MONOTONIC) - start >= 2000000,
+          "clock_nanosleep: 2 ms relative");
+    long long end = now_ns(CLOCK_MONOTONIC) + 3000000;
+    struct timespec until = { (time_t)(end / 1000000000LL), (long)(end % 1000000000LL) };
+    check(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == 0 && now_ns(CLOCK_MONOTONIC) >= end,
+          "clock_nanosleep: until a time on CLOCK_MONOTONIC");
+    end = now_ns(CLOCK_REALTIME) + 3000000;
+    struct timespec until_day = { (time_t)(end / 1000000000LL), (long)(end % 1000000000LL) };
+    check(clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &until_day, NULL) == 0 && now_ns(CLOCK_REALTIME) >= end,
+          "clock_nanosleep: until a time of day");
+    check(clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID, 0, &two, NULL) == EINVAL, "clock_nanosleep on CPU time: EINVAL");
+    struct timespec bad = { 0, 1000000000 };
+    check(clock_nanosleep(CLOCK_MONOTONIC, 0, &bad, NULL) == EINVAL, "clock_nanosleep: a second of nanoseconds is EINVAL");
+
+    /* setitimer: every 5 ms, for 60 ms - about twelve - then stopped. */
+    signal(SIGALRM, ring);
+    rang = 0;
+    struct itimerval every = { { 0, 5000 }, { 0, 5000 } }, was, now;
+    check(setitimer(ITIMER_REAL, &every, &was) == 0 && was.it_value.tv_sec == 0 && was.it_value.tv_usec == 0,
+          "setitimer every 5 ms; none before");
+    check(getitimer(ITIMER_REAL, &now) == 0 && now.it_interval.tv_usec == 5000 && now.it_value.tv_usec > 0
+              && now.it_value.tv_usec <= 5000,
+          "getitimer: the interval, and up to 5 ms left");
+    wait_ms(60);
+    struct itimerval stop = { { 0, 0 }, { 0, 0 } };
+    check(setitimer(ITIMER_REAL, &stop, &was) == 0 && was.it_interval.tv_usec == 5000, "setitimer stopped; it said its interval");
+    int counted = rang;
+    printf("clib: setitimer every 5 ms rang %d times in 60 ms\n", counted);
+    check(counted >= 6 && counted <= 13, "setitimer every 5 ms: about twelve in 60 ms");
+    wait_ms(20);
+    check(rang == counted, "stopped: no more");
+    check(setitimer(ITIMER_VIRTUAL, &every, NULL) == -1 && errno == EINVAL, "ITIMER_VIRTUAL: EINVAL");
+
+    /* timer_create (K191): several timers, each its own; once in 3 ms;
+     * at once for a time past. */
+    timer_t timer, second;
+    check(timer_create(CLOCK_MONOTONIC, NULL, &timer) == 0, "timer_create");
+    check(timer_create(CLOCK_MONOTONIC, NULL, &second) == 0 && second != timer, "a second timer, of its own");
+    check(timer_delete(second) == 0, "timer_delete of the second");
+    rang = 0;
+    struct itimerspec once = { { 0, 0 }, { 0, 3000000 } }, state;
+    check(timer_settime(timer, 0, &once, NULL) == 0, "timer_settime: once, in 3 ms");
+    wait_ms(30);
+    check(rang == 1 && timer_gettime(timer, &state) == 0 && state.it_value.tv_nsec == 0 && state.it_value.tv_sec == 0,
+          "it rang once, and is stopped");
+    struct itimerspec past = { { 0, 0 }, { 1, 0 } };
+    check(timer_settime(timer, TIMER_ABSTIME, &past, NULL) == 0, "timer_settime: a time long past");
+    wait_ms(10);
+    check(rang == 2, "a time past rings at once");
+    check(timer_getoverrun(timer) == 0 && timer_delete(timer) == 0, "timer_delete");
+    check(timer_create(CLOCK_REALTIME, NULL, &timer) == 0 && timer_delete(timer) == 0, "and made again, on CLOCK_REALTIME");
+    signal(SIGALRM, SIG_DFL);
+    timer_delete_check();
+    several_timers();
+    raise_beside_the_timer_thread();
+}
+
+static void scheduling(void)
+{
+    errno = 0;
+    check(getpriority(PRIO_PROCESS, 0) == 0 && errno == 0, "getpriority: the default, 0");
+    check(nice(5) == 5 && getpriority(PRIO_PROCESS, 0) == 5, "nice(5): priority 5");
+    errno = 0;
+    check(nice(-10) == -1 && errno == EPERM, "nice(-10) past the ceiling: EPERM");
+    errno = 0;
+    check(setpriority(PRIO_PROCESS, 0, -1) == -1 && errno == EACCES, "setpriority above the ceiling: EACCES");
+    check(setpriority(PRIO_PROCESS, 0, 0) == 0 && getpriority(PRIO_PROCESS, 0) == 0, "back to 0: setpriority");
+    errno = 0;
+    check(getpriority(PRIO_PROCESS, 99999) == -1 && errno == ESRCH, "getpriority of nobody: ESRCH");
+    errno = 0;
+    check(getpriority(PRIO_PGRP, 0) == -1 && errno == EINVAL, "PRIO_PGRP: EINVAL");
+
+    cpu_set_t all, one, read;
+    check(sched_getaffinity(0, sizeof all, &all) == 0 && CPU_ISSET(0, &all), "sched_getaffinity: CPU 0 is there");
+    CPU_ZERO(&one);
+    CPU_SET(0, &one);
+    check(sched_setaffinity(0, sizeof one, &one) == 0, "sched_setaffinity: CPU 0 alone");
+    check(sched_getaffinity(0, sizeof read, &read) == 0 && CPU_COUNT(&read) == 1 && CPU_ISSET(0, &read),
+          "sched_getaffinity: CPU 0 alone, read back");
+    CPU_ZERO(&one);
+    CPU_SET(63, &one);
+    errno = 0;
+    check(sched_setaffinity(0, sizeof one, &one) == -1 && errno == EINVAL, "sched_setaffinity to no CPU there: EINVAL");
+    check(pthread_setaffinity_np(pthread_self(), sizeof all, &all) == 0
+              && pthread_getaffinity_np(pthread_self(), sizeof read, &read) == 0 && CPU_COUNT(&read) == CPU_COUNT(&all),
+          "pthread_setaffinity_np: every CPU again");
+
+    struct sched_param param = {0};
+    check(sched_getscheduler(0) == SCHED_OTHER && sched_setscheduler(0, SCHED_OTHER, &param) == 0, "SCHED_OTHER");
+    param.sched_priority = 10;
+    errno = 0;
+    check(sched_setscheduler(0, SCHED_FIFO, &param) == -1 && errno == EPERM, "SCHED_FIFO: EPERM");
+    int policy = -1;
+    check(pthread_getschedparam(pthread_self(), &policy, &param) == 0 && policy == SCHED_OTHER && param.sched_priority == 0,
+          "pthread_getschedparam: SCHED_OTHER, 0");
+    check(sched_get_priority_min(SCHED_OTHER) == 0 && sched_get_priority_max(SCHED_FIFO) == 99, "sched_get_priority_*");
+}
+
 static void times(void)
 {
     time_t first = time(NULL);
@@ -300,7 +688,11 @@ static void for_cxx(void)
     check(aligned != NULL && ((uintptr_t)aligned & 255) == 0, "aligned_alloc");
     free(aligned);
 
-    check(strcmp(setlocale(LC_ALL, ""), "C") == 0 && setlocale(LC_ALL, "fr_FR") == NULL, "setlocale");
+    /* "" is the environment's locale, C.UTF-8 when it names none (J87);
+     * "C" back again; a language TheTaaJ does not have, refused. */
+    check(strcmp(setlocale(LC_ALL, ""), "C.UTF-8") == 0 && MB_CUR_MAX == 4 && strcmp(setlocale(LC_ALL, "C"), "C") == 0 &&
+              MB_CUR_MAX == 1 && setlocale(LC_ALL, "fr_FR") == NULL,
+          "setlocale");
     check(strcmp(localeconv()->decimal_point, ".") == 0 && strcoll("a", "b") < 0, "localeconv and strcoll");
     /* Locale objects (entry 104): one for "C", "POSIX" and "", none
      * for another name; a thread's own locale and back. */
@@ -333,6 +725,434 @@ static void *plus_one(void *argument)
 static void once_function(void)
 {
     once_calls++;
+}
+
+/* Regular expressions (J86): what grep, sed and awk need. */
+static void text(void)
+{
+    regex_t re;
+    regmatch_t parts[3];
+    check(regcomp(&re, "([a-z]+)-([0-9]+)", REG_EXTENDED) == 0 && re.re_nsub == 2, "regcomp, extended, two groups");
+    check(regexec(&re, "id: abc-123.", 3, parts, 0) == 0 && parts[0].rm_so == 4 && parts[0].rm_eo == 11 &&
+              parts[1].rm_so == 4 && parts[1].rm_eo == 7 && parts[2].rm_so == 8 && parts[2].rm_eo == 11,
+          "regexec says where the match and each group are");
+    check(regexec(&re, "no digits-here", 0, NULL, 0) == REG_NOMATCH, "regexec: no match");
+    regfree(&re);
+    check(regcomp(&re, "^a\\(b*\\)c$", 0) == 0 && regexec(&re, "abbbc", 2, parts, 0) == 0 && parts[1].rm_eo - parts[1].rm_so == 3,
+          "regcomp, basic: \\( \\) and anchors");
+    regfree(&re);
+    check(regcomp(&re, "hello", REG_ICASE | REG_NOSUB) == 0 && regexec(&re, "Say HeLLo", 0, NULL, 0) == 0, "REG_ICASE");
+    regfree(&re);
+    char message[64];
+    int bad = regcomp(&re, "a(b", REG_EXTENDED);
+    check(bad == REG_EPAREN && regerror(bad, &re, message, sizeof message) > 1 && message[0] != 0,
+          "regcomp refuses an open parenthesis, and regerror says why");
+
+    /* iconv is not here: its tables are 200 KiB, which every boot
+     * test's disk would have to hold. libc-test's functional/iconv_open
+     * and regression/iconv-roundtrips check it, on both CPUs. */
+}
+
+/* ---- C11 threads, nftw, syslog, ioctl (J86) ---- */
+
+static int c11_count;
+static mtx_t c11_lock;
+
+static int c11_add(void *times)
+{
+    for (int i = 0; i < *(int *)times; i++) {
+        mtx_lock(&c11_lock);
+        c11_count++;
+        mtx_unlock(&c11_lock);
+    }
+    return 42;
+}
+
+/* Holds the lock until told to let go: the main thread's mtx_timedlock
+ * must time out meanwhile. */
+static mtx_t c11_held;
+static cnd_t c11_told;
+static int c11_go, c11_holding;
+
+static int c11_hold(void *unused)
+{
+    (void)unused;
+    mtx_lock(&c11_held);
+    mtx_lock(&c11_lock);
+    c11_holding = 1;
+    cnd_broadcast(&c11_told);
+    while (!c11_go)
+        cnd_wait(&c11_told, &c11_lock);
+    mtx_unlock(&c11_lock);
+    mtx_unlock(&c11_held);
+    return 0;
+}
+
+static int c11_once_runs;
+static void c11_once(void)
+{
+    c11_once_runs++;
+}
+
+static int c11_freed;
+static void c11_free(void *value)
+{
+    if (value != NULL)
+        c11_freed++;
+}
+
+static int c11_tss_thread(void *key)
+{
+    return tss_set(*(tss_t *)key, &c11_freed) == thrd_success ? 0 : 1;
+}
+
+static int walk_files, walk_dirs, walk_depth_ok;
+static int walk_one(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+    (void)st;
+    if (type == FTW_F)
+        walk_files++;
+    if (type == FTW_DP)
+        walk_dirs++;
+    /* Depth first: clibwalk itself, at level 0, comes last. */
+    if (type == FTW_DP && ftw->level == 0 && strcmp(path + ftw->base, "clibwalk") == 0 && walk_files == 2)
+        walk_depth_ok = 1;
+    return 0;
+}
+
+static int ftw_entries;
+static int ftw_one(const char *path, const struct stat *st, int type)
+{
+    (void)path, (void)st, (void)type;
+    ftw_entries++;
+    return 0;
+}
+
+static void more_headers(void)
+{
+    /* Threads: two adding 1000 each under one mutex, and what they
+     * return coming back through thrd_join. */
+    check(mtx_init(&c11_lock, mtx_plain) == thrd_success, "mtx_init");
+    thrd_t a, b;
+    int times = 1000, ra = 0, rb = 0;
+    check(thrd_create(&a, c11_add, &times) == thrd_success && thrd_create(&b, c11_add, &times) == thrd_success &&
+              thrd_join(a, &ra) == thrd_success && thrd_join(b, &rb) == thrd_success,
+          "thrd_create and thrd_join");
+    check(ra == 42 && rb == 42 && c11_count == 2000, "two C11 threads, one mutex: every addition, and their results");
+    check(thrd_equal(thrd_current(), thrd_current()) && !thrd_equal(thrd_current(), a), "thrd_current and thrd_equal");
+
+    /* A recursive mutex is taken twice; a plain one, held, is busy. */
+    mtx_t again;
+    check(mtx_init(&again, mtx_plain | mtx_recursive) == thrd_success && mtx_lock(&again) == thrd_success &&
+              mtx_trylock(&again) == thrd_success && mtx_unlock(&again) == thrd_success && mtx_unlock(&again) == thrd_success,
+          "a recursive mutex, taken twice");
+    mtx_destroy(&again);
+
+    /* mtx_timedlock times out while another thread holds the lock, and
+     * cnd_timedwait times out with nobody to signal. */
+    check(mtx_init(&c11_held, mtx_timed) == thrd_success && cnd_init(&c11_told) == thrd_success, "mtx_init timed, cnd_init");
+    thrd_t holder;
+    thrd_create(&holder, c11_hold, NULL);
+    mtx_lock(&c11_lock);
+    while (!c11_holding)
+        cnd_wait(&c11_told, &c11_lock);
+    mtx_unlock(&c11_lock);
+    struct timespec start, deadline;
+    timespec_get(&start, TIME_UTC);
+    deadline = start;
+    deadline.tv_nsec += 50 * 1000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    int timed = mtx_timedlock(&c11_held, &deadline);
+    struct timespec now;
+    timespec_get(&now, TIME_UTC);
+    long waited = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+    check(timed == thrd_timedout && waited >= 50, "mtx_timedlock times out while another thread holds it");
+    mtx_lock(&c11_lock);
+    c11_go = 1;
+    cnd_broadcast(&c11_told);
+    mtx_unlock(&c11_lock);
+    thrd_join(holder, NULL);
+    check(mtx_trylock(&c11_held) == thrd_success && mtx_unlock(&c11_held) == thrd_success, "the mutex is free once let go");
+    timespec_get(&deadline, TIME_UTC);
+    deadline.tv_nsec += 20 * 1000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    mtx_lock(&c11_lock);
+    check(cnd_timedwait(&c11_told, &c11_lock, &deadline) == thrd_timedout, "cnd_timedwait times out");
+    mtx_unlock(&c11_lock);
+
+    /* call_once runs once; a thread's tss value is given to its
+     * destructor as the thread ends. */
+    static once_flag flag = ONCE_FLAG_INIT;
+    call_once(&flag, c11_once);
+    call_once(&flag, c11_once);
+    check(c11_once_runs == 1, "call_once");
+    tss_t key;
+    thrd_t keeper;
+    int kept = 1;
+    check(tss_create(&key, c11_free) == thrd_success && tss_set(key, &kept) == thrd_success && tss_get(key) == &kept,
+          "tss_create, tss_set, tss_get");
+    check(thrd_create(&keeper, c11_tss_thread, &key) == thrd_success && thrd_join(keeper, NULL) == thrd_success && c11_freed == 1,
+          "a thread's tss value goes to its destructor as it ends");
+    tss_delete(key);
+    struct timespec nap = {0, 1000000};
+    check(thrd_sleep(&nap, NULL) == 0, "thrd_sleep");
+
+    /* nftw: clibwalk/one, clibwalk/deep/two - two files and two
+     * directories, the directories after what is in them (FTW_DEPTH). */
+    mkdir("clibwalk", 0755);
+    mkdir("clibwalk/deep", 0755);
+    FILE *one = fopen("clibwalk/one", "w"), *two = fopen("clibwalk/deep/two", "w");
+    if (one)
+        fclose(one);
+    if (two)
+        fclose(two);
+    check(nftw("clibwalk", walk_one, 8, FTW_DEPTH | FTW_PHYS) == 0 && walk_files == 2 && walk_dirs == 2 && walk_depth_ok,
+          "nftw: every file and directory, depth first");
+    check(ftw("clibwalk", ftw_one, 8) == 0 && ftw_entries == 4, "ftw");
+    unlink("clibwalk/deep/two");
+    unlink("clibwalk/one");
+    rmdir("clibwalk/deep");
+    check(rmdir("clibwalk") == 0, "the walked tree is gone again");
+
+    /* ioctl: FIONBIO on a file, as fcntl would; a terminal's question on
+     * a pipe, which is not one; a descriptor not open. And fcntl's
+     * F_GETFL of a pipe's ends. */
+    int on = 1, off = 0;
+    int file = open("clibioctl", O_CREAT | O_RDWR, 0644);
+    check(file >= 0 && ioctl(file, FIONBIO, &on) == 0 && (fcntl(file, F_GETFL) & O_NONBLOCK) &&
+              ioctl(file, FIONBIO, &off) == 0 && !(fcntl(file, F_GETFL) & O_NONBLOCK),
+          "ioctl FIONBIO");
+    close(file);
+    unlink("clibioctl");
+    int ends[2];
+    struct winsize size;
+    check(pipe(ends) == 0 && (fcntl(ends[0], F_GETFL) & O_ACCMODE) == O_RDONLY && (fcntl(ends[1], F_GETFL) & O_ACCMODE) == O_WRONLY,
+          "fcntl F_GETFL of a pipe's two ends");
+    errno = 0;
+    check(ioctl(ends[0], TIOCGWINSZ, &size) == -1 && errno == ENOTTY, "ioctl TIOCGWINSZ of a pipe: ENOTTY");
+    close(ends[0]);
+    close(ends[1]);
+    errno = 0;
+    check(ioctl(99, FIONBIO, &on) == -1 && errno == EBADF, "ioctl of a descriptor not open: EBADF");
+
+    /* syslog: a line in the system log - the boot test looks for it -
+     * with the process's number, the level's word, and %m. */
+    openlog("clib", LOG_PID, LOG_USER);
+    errno = ENOENT;
+    syslog(LOG_ERR, "syslog says: %m");
+    check(errno == ENOENT, "syslog leaves errno as it was");
+    int before = setlogmask(LOG_UPTO(LOG_WARNING));
+    syslog(LOG_DEBUG, "syslog: this line is masked and must not be in the log");
+    check(setlogmask(0) == LOG_UPTO(LOG_WARNING) && before == 0xff, "setlogmask");
+    setlogmask(before);
+    closelog();
+}
+
+/* complex.h, and long double's functions on both CPUs (J86). Volatile,
+ * so the compiler cannot work the answers out itself. */
+static int close_to(long double x, long double y, long double within)
+{
+    return fabsl(x - y) <= within;
+}
+
+static void complex_numbers(void)
+{
+#if CLIB_COMPLEX
+    volatile double complex z = 3.0 + 4.0 * I, w = 1.0 - 2.0 * I;
+    check(cabs(z) == 5.0 && creal(conj(z)) == 3.0 && cimag(conj(z)) == -4.0, "cabs, conj");
+    double complex q = z / w; /* (3+4i)/(1-2i) = -1+2i */
+    check(close_to(creal(q), -1.0, 1e-15) && close_to(cimag(q), 2.0, 1e-15), "double complex division");
+    volatile double complex half_turn = I * 3.14159265358979323846;
+    double complex e = cexp(half_turn);
+    check(close_to(creal(e), -1.0, 1e-15) && close_to(cimag(e), 0.0, 1e-15), "cexp: e to the i pi is -1");
+    volatile double complex minus_four = -4.0;
+    double complex root = csqrt(minus_four);
+    check(creal(root) == 0.0 && cimag(root) == 2.0, "csqrt of -4 is 2i");
+    double complex back = cexp(clog(z));
+    check(close_to(creal(back), 3.0, 1e-14) && close_to(cimag(back), 4.0, 1e-14), "clog undoes cexp");
+    volatile float complex zf = 3.0f + 4.0f * I, wf = 1.0f - 2.0f * I;
+    float complex qf = zf / wf;
+    check(close_to(crealf(qf), -1.0f, 1e-6f) && close_to(cimagf(qf), 2.0f, 1e-6f), "float complex division");
+    volatile long double complex zl = 3.0L + 4.0L * I, wl = 1.0L - 2.0L * I;
+    long double complex ml = zl * wl, ql = zl / wl;
+    check(creall(ml) == 11.0L && cimagl(ml) == -2.0L, "long double complex multiplication");
+    check(close_to(creall(ql), -1.0L, 1e-18L) && close_to(cimagl(ql), 2.0L, 1e-18L), "long double complex division");
+    volatile long double complex infinite = INFINITY + 1.0L * I, zero = 0.0L;
+    long double complex big = infinite * wl, by_zero = wl / zero;
+    check(isinf(creall(big)) || isinf(cimagl(big)), "infinity times a number is infinite (Annex G)");
+    check(isinf(creall(by_zero)) || isinf(cimagl(by_zero)), "a number over zero is infinite (Annex G)");
+    check(close_to(cabsl(zl), 5.0L, 1e-18L), "cabsl");
+
+#else
+    printf("clib: complex numbers not checked: this compiler has none\n");
+#endif
+
+    /* Long double's own functions: on AArch64 these did not link before
+     * (the J86 journal entry). There logl, expl, powl and thirteen others
+     * are FreeBSD's and Arm's 113-bit code since J106 (musl computed
+     * them in double); atan2l, sqrtl and hypotl are musl's own. */
+    /* The constants in hexadecimal - the x87's nearest to ln 2, e, pi and
+     * the square root of 2 - and the tolerances powers of two: exact in
+     * both long doubles. A decimal one is read by the compiler with its
+     * own long double, and TCC's cross compiler on the host (80 bits)
+     * would write other bytes than TCC on AArch64 (128): the TCC test
+     * holds the two to the same bytes. */
+    /* Against the x87's constants: they are right to 64 bits only. */
+    const long double as_double = 0x1p-59L; /* 1.7e-18 */
+    volatile long double two = 2.0L, one = 1.0L;
+    check(logl(one) == 0.0L && close_to(logl(two), 0xb.17217f7d1cf79acp-4L, as_double), "logl");
+    check(close_to(expl(one), 0xa.df85458a2bb4a9bp-2L, as_double), "expl");
+    check(close_to(atan2l(one, one) * 4.0L, 0xc.90fdaa22168c235p-2L, 0x1p-59L), "atan2l");
+    check(sqrtl(two * two) == 2.0L && hypotl(3.0L, 4.0L) == 5.0L, "sqrtl, hypotl");
+    check(close_to(powl(two, 0.5L), 0xb.504f333f9de6484p-3L, as_double), "powl");
+#if LDBL_MANT_DIG == 113
+    /* To 113 bits (J106): what holds only if each is right to its last
+     * bits - in double they were out by 2^-53 of the answer. No constant
+     * past the x87's 64 bits: TCC's cross compiler on the host reads them
+     * in 80 bits (above). */
+    volatile long double three = 3.0L;
+    const long double to113 = 0x1p-106L;
+    check(close_to(expl(logl(three)), three, 3 * to113), "expl(logl(3)) to 113 bits");
+    check(close_to(powl(two, 0.5L) * powl(two, 0.5L), two, 2 * to113), "powl to 113 bits");
+    check(close_to(coshl(one) + sinhl(one), expl(one), 3 * to113), "coshl + sinhl = expl to 113 bits");
+    check(close_to(log2l(expl(one)) * logl(two), one, to113), "log2l and logl to 113 bits");
+    check(close_to(tgammal(three + one), 6.0L, 6 * to113) && close_to(expl(lgammal(three + one)), 6.0L, 6 * to113), "tgammal, lgammal to 113 bits");
+    check(close_to(erfl(one / 1024) + erfcl(one / 1024), one, to113), "erfl + erfcl to 113 bits");
+#endif
+}
+
+extern char **environ;
+
+/* Whether this program may start programs: `with programs` gives it the
+ * right, `with files` does not (the boot tests use the first, the TCC
+ * test the second). Asked by starting one - sh, which does nothing. */
+static int may_start_programs(void)
+{
+    char *arguments[] = {"sh", "-c", "true", NULL};
+    pid_t child;
+    if (posix_spawnp(&child, "sh", NULL, NULL, arguments, environ) != 0)
+        return 0;
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* wordexp (J86): words as the shell expands them. */
+static int fields_are(const wordexp_t *we, size_t first, const char *const *wanted, size_t count)
+{
+    if (we->we_wordc != count || we->we_wordv[first + count] != NULL)
+        return 0;
+    for (size_t n = 0; n < count; n++)
+        if (we->we_wordv[first + n] == NULL || strcmp(we->we_wordv[first + n], wanted[n]) != 0)
+            return 0;
+    return 1;
+}
+
+static void words(void)
+{
+    setenv("CLIBWORD", "two words", 1);
+    setenv("HOME", "/home/ada", 1);
+    unsetenv("CLIBNOSUCH");
+    wordexp_t we;
+    static const char *const plain[] = {"a", "two", "words", "c  d", "/home/ada/x", "3"};
+    check(wordexp("a $CLIBWORD 'c  d' ~/x $((1+2))", &we, 0) == 0 && fields_are(&we, 0, plain, 6),
+          "wordexp: a variable split, quotes kept, ~, arithmetic");
+    wordfree(&we);
+
+    /* Two nulls first, then one call's fields and another's after. */
+    we.we_offs = 2;
+    static const char *const both[] = {"one", "two", "three"};
+    check(wordexp("one", &we, WRDE_DOOFFS) == 0 && wordexp("two three", &we, WRDE_DOOFFS | WRDE_APPEND) == 0 &&
+              we.we_wordv[0] == NULL && we.we_wordv[1] == NULL && fields_are(&we, 2, both, 3),
+          "wordexp: WRDE_DOOFFS and WRDE_APPEND");
+    static const char *const again[] = {"four"};
+    check(wordexp("four", &we, WRDE_DOOFFS | WRDE_REUSE) == 0 && fields_are(&we, 2, again, 1), "wordexp: WRDE_REUSE");
+    wordfree(&we);
+    check(we.we_wordv == NULL && we.we_wordc == 0, "wordfree");
+
+    check(wordexp("a|b", &we, 0) == WRDE_BADCHAR && wordexp("x; y", &we, 0) == WRDE_BADCHAR, "wordexp refuses | and ;");
+    check(wordexp("${CLIBWORD} 'a|b'", &we, WRDE_NOCMD) == 0 && we.we_wordc == 3, "wordexp: ${NAME} and a quoted | are words");
+    wordfree(&we);
+    check(wordexp("$(echo x)", &we, WRDE_NOCMD) == WRDE_CMDSUB, "wordexp: WRDE_NOCMD refuses $( )");
+    check(wordexp("$CLIBNOSUCH", &we, WRDE_UNDEF) == WRDE_BADVAL, "wordexp: WRDE_UNDEF refuses a variable not set");
+    check(wordexp("'open", &we, 0) == WRDE_SYNTAX, "wordexp: a quote left open");
+
+    /* Wildcards, against files made for it. */
+    mkdir("clibglob", 0755);
+    FILE *a = fopen("clibglob/a.c", "w"), *b = fopen("clibglob/b.c", "w"), *h = fopen("clibglob/c.h", "w");
+    if (a)
+        fclose(a);
+    if (b)
+        fclose(b);
+    if (h)
+        fclose(h);
+    static const char *const sources[] = {"clibglob/a.c", "clibglob/b.c"};
+    check(wordexp("clibglob/*.c", &we, 0) == 0 && fields_are(&we, 0, sources, 2), "wordexp: wildcards");
+    wordfree(&we);
+    unlink("clibglob/a.c");
+    unlink("clibglob/b.c");
+    unlink("clibglob/c.h");
+    rmdir("clibglob");
+
+    /* A command substitution: sh runs it, as for system() - if this
+     * program may start one. */
+    if (may_start_programs()) {
+        static const char *const said[] = {"hi", "there"};
+        check(wordexp("$(echo hi there)", &we, 0) == 0 && fields_are(&we, 0, said, 2), "wordexp: command substitution, by sh");
+        wordfree(&we);
+    } else {
+        printf("clib: wordexp's command substitution not checked: this program may not start programs\n");
+    }
+}
+
+/* Time zones (J103): TZ as POSIX writes it. */
+static void zones(void)
+{
+    char text[64];
+    time_t zero = 0;
+    struct tm t;
+    setenv("TZ", "IST-5:30", 1);
+    tzset();
+    check(localtime_r(&zero, &t) && t.tm_hour == 5 && t.tm_min == 30 && t.tm_isdst == 0 && timezone == -19800 && daylight == 0 &&
+              strcmp(tzname[0], "IST") == 0,
+          "TZ=IST-5:30: localtime, timezone, tzname");
+    check(strftime(text, sizeof text, "%H:%M %z %Z", &t) && strcmp(text, "05:30 +0530 IST") == 0, "strftime %z %Z");
+    setenv("TZ", "EST5EDT,M3.2.0,M11.1.0", 1);
+    tzset();
+    time_t july = 1720000000; /* 2024-07-03 09:46:40 UTC */
+    check(localtime_r(&july, &t) && t.tm_hour == 5 && t.tm_isdst == 1 && daylight == 1 && strcmp(tzname[1], "EDT") == 0,
+          "TZ with daylight time: summer");
+    struct tm spring = {0, 30, 2, 10, 2, 124, 0, 0, -1}; /* 2024-03-10 02:30: never happens */
+    check(mktime(&spring) == 1710055800 && spring.tm_hour == 3 && spring.tm_isdst == 1, "mktime of the hour that never happens");
+    struct tm back = {0, 30, 1, 3, 10, 124, 0, 0, 0}; /* 2024-11-03 01:30 EST: the second time */
+    check(mktime(&back) == 1730615400 && back.tm_isdst == 0, "mktime of the hour that happens twice, standard time's");
+    /* A zone file (/share/zoneinfo, tools/put-zoneinfo.sh), if the disk
+     * has them: India's history, and New York's. */
+    if (access("/share/zoneinfo/Asia/Kolkata", R_OK) == 0) {
+        setenv("TZ", "Asia/Kolkata", 1);
+        tzset();
+        time_t war = -800000000; /* 1944-08-25: India's summer time then */
+        check(localtime_r(&zero, &t) && t.tm_hour == 5 && t.tm_min == 30 && localtime_r(&war, &t) && t.tm_isdst == 1 &&
+                  daylight == 1 && strcmp(tzname[0], "IST") == 0,
+              "TZ=Asia/Kolkata: a zone file, with its history");
+        setenv("TZ", ":America/New_York", 1);
+        tzset();
+        check(localtime_r(&july, &t) && t.tm_hour == 5 && t.tm_isdst == 1 && strftime(text, sizeof text, "%Z %z", &t) &&
+                  strcmp(text, "EDT -0400") == 0,
+              "TZ=:America/New_York: a zone file, and its footer's rules");
+        setenv("TZ", "No/Such_Zone", 1);
+        check(localtime_r(&zero, &t) && t.tm_hour == 0, "a zone there is no file for: UTC");
+    } else {
+        printf("clib: zone files not checked: no /share/zoneinfo on this disk\n");
+    }
+    unsetenv("TZ");
+    tzset();
+    check(localtime_r(&zero, &t) && t.tm_hour == 0 && strcmp(tzname[0], "UTC") == 0, "no TZ: UTC");
 }
 
 static void for_llvm(void)
@@ -381,7 +1201,7 @@ static void for_llvm(void)
         close(fd);
 
     /* Change times, for make: what changed later is newer, a touch
-     * makes a file newer, and a time cannot be set to a given one. The
+     * makes a file newer, and a time can be set to a given one. The
      * whole st_mtim is compared, as make does: two changes in the same
      * second differ only in the nanoseconds (TaajFS version 6). */
     struct stat note, later;
@@ -400,7 +1220,8 @@ static void for_llvm(void)
           "UTIME_OMIT changes nothing");
     struct timespec given[2] = {{5, 0}, {5, 0}};
     errno = 0;
-    check(utimensat(AT_FDCWD, "later", given, 0) == -1 && errno == EPERM, "a stamp cannot be set to a time: EPERM");
+    check(utimensat(AT_FDCWD, "later", given, 0) == 0 && stat("later", &later) == 0 && later.st_mtime == 5 && later.st_atime == 5,
+          "a stamp set to a time (TaajFS version 8)");
     errno = 0;
     check(utimensat(AT_FDCWD, "nothere", NULL, 0) == -1 && errno == ENOENT, "touching nothing: ENOENT");
     check(utime("note", NULL) == 0 && stat("note", &note) == 0 && newer(&note, &later), "utime with no times");
@@ -465,21 +1286,47 @@ static void for_llvm(void)
           "a second thread, joined, with its answer");
 
     /* The rest. */
-    check(sysconf(_SC_PAGESIZE) == 4096 && getpagesize() == 4096 && sysconf(_SC_NPROCESSORS_ONLN) == 1, "sysconf");
+    /* The page size is the kernel's, asked at run time (K161): 4 KiB at
+     * least, a power of two, and the same however it is asked. */
+    long page = sysconf(_SC_PAGESIZE);
+    check(page >= 4096 && (page & (page - 1)) == 0 && getpagesize() == page && sysconf(_SC_NPROCESSORS_ONLN) == 1, "sysconf");
     struct timespec before, after, nap = {0, 20000000};
     clock_gettime(CLOCK_MONOTONIC, &before);
     check(nanosleep(&nap, NULL) == 0, "nanosleep");
     clock_gettime(CLOCK_MONOTONIC, &after);
     long slept = (after.tv_sec - before.tv_sec) * 1000000000L + (after.tv_nsec - before.tv_nsec);
     check(slept >= 20000000, "nanosleep sleeps at least that long");
+    /* Made at random as the program started, its lowest byte 0 - not the
+     * fixed value it has before (K26). */
+    check(__stack_chk_guard != 0 && (__stack_chk_guard & 0xff) == 0 && __stack_chk_guard != (uintptr_t)0x595e9fbd94fda700u,
+          "the stack protector's guard is made at random");
     srand(1);
     int first = rand();
     srand(1);
     check(rand() == first && first == 16838, "rand: the C standard's own sequence");
 }
 
+/* 16 bytes of room, and `length` written into it: past the end, the
+ * copy of the guard the function keeps above its locals. The length is
+ * volatile and the room's address is kept where anyone could read it, so
+ * the compiler can neither see the overflow coming nor leave the writes
+ * out. (No inline assembly: tcc compiles this too, on both CPUs.) */
+char *volatile clib_room;
+
+static __attribute__((noinline)) void smash(volatile size_t length)
+{
+    char room[16];
+    clib_room = room;
+    memset(clib_room, 'x', length);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "smash") == 0) {
+        smash(48);
+        printf("clib: wrote past an array on the stack, and nobody saw\n");
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "assert") == 0) {
         int number = 1;
         assert(number == 2);
@@ -488,9 +1335,17 @@ int main(int argc, char **argv)
     jumps();
     numbers();
     times();
+    cpu_time();
+    scheduling();
+    timers();
     files();
     for_cxx();
     for_llvm();
+    text();
+    more_headers();
+    complex_numbers();
+    words();
+    zones();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

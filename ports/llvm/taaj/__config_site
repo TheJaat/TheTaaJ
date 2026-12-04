@@ -6,12 +6,11 @@
 // What TheTaaJ's C library cannot do yet is switched off here, and
 // libc++ leaves out what depends on it:
 //
-//   filesystem       libc has no opendir: no <filesystem>, no <fstream>
-//   random device    std::random_device is left out (getrandom is there
-//                    since entry 099; switching it on is a later step)
-//   wide characters  no wchar_t functions in libc: no std::wstring,
-//                    std::wcout and the like
-//   time zones       no tz database: no std::chrono::zoned_time
+//   time zones       no tz database libc++ reads: no std::chrono::zoned_time
+//
+// <filesystem>, std::random_device (arc4random: __config, by __TAAJ__)
+// and wide characters (std::wstring, wide streams) are on since J40,
+// when the C library had what they need.
 //
 // Threads are on, through the C library's pthread (libc/include/
 // pthread.h): real threads, mutexes and condition variables.
@@ -37,11 +36,11 @@
 #define _LIBCPP_HAS_THREAD_API_WIN32 0
 #define _LIBCPP_HAS_THREAD_API_C11 0
 #define _LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS 0
-#define _LIBCPP_HAS_FILESYSTEM 0
-#define _LIBCPP_HAS_RANDOM_DEVICE 0
+#define _LIBCPP_HAS_FILESYSTEM 1
+#define _LIBCPP_HAS_RANDOM_DEVICE 1
 #define _LIBCPP_HAS_LOCALIZATION 1
 #define _LIBCPP_HAS_UNICODE 1
-#define _LIBCPP_HAS_WIDE_CHARACTERS 0
+#define _LIBCPP_HAS_WIDE_CHARACTERS 1
 #define _LIBCPP_HAS_TIME_ZONE_DATABASE 0
 #define _LIBCPP_INSTRUMENTED_WITH_ASAN 0
 

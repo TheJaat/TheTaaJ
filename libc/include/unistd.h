@@ -51,9 +51,15 @@ off_t lseek(int fd, off_t offset, int whence);
 
 /* Removes a file. */
 int unlink(const char *path);
+/* unlink, or rmdir with AT_REMOVEDIR, from the directory dirfd. */
+int unlinkat(int dirfd, const char *path, int flags);
 
 /* Sleeps for at least that many microseconds (nanosleep, time.h). */
 int usleep(unsigned microseconds);
+
+/* The program's priority moved by `increment` (positive: less
+ * important); the new one, or -1 with EPERM past its ceiling. */
+int nice(int increment);
 
 /* Names that do not start with '/' are taken from path from now on;
  * getcwd says it. For this program only. */
@@ -65,16 +71,24 @@ int fchdir(int fd);
 int truncate(const char *path, off_t length);
 int ftruncate(int fd, off_t length);
 
-/* Links: TheTaaJ's files have one name each and there are no symbolic
- * links. link and symlink fail with EPERM; readlink with EINVAL ("not
- * a link") for anything that is there. */
+/* Links: a file may have more than one name (TaajFS version 9, J109; not
+ * on /tmp or a FAT volume, where link fails with EPERM, nor for a
+ * directory), and there are symbolic links (TaajFS version 8, J77; not
+ * on /tmp, where symlink fails with EPERM). readlink gives EINVAL ("not
+ * a link") for anything else that is there. linkat takes no flags. */
 int link(const char *from, const char *to);
+int linkat(int fromfd, const char *from, int tofd, const char *to, int flags);
 int symlink(const char *target, const char *path);
+int symlinkat(const char *target, int dirfd, const char *path);
 ssize_t readlink(const char *path, char *buffer, size_t size);
+ssize_t readlinkat(int dirfd, const char *path, char *buffer, size_t size);
 
-/* Files have no owners: these change nothing, and succeed for what is
- * there. */
+/* Owners and groups (TaajFS version 8, J76): kept, not yet enforced -
+ * that waits for users. A store with none (/tmp) says yes and forgets.
+ * lchown of a symbolic link sets the link's own. */
 int chown(const char *path, uid_t owner, gid_t group);
+int lchown(const char *path, uid_t owner, gid_t group);
+int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags);
 int fchown(int fd, uid_t owner, gid_t group);
 
 /* Removes an empty directory. */
@@ -88,6 +102,7 @@ int rmdir(const char *path);
 #define W_OK 2
 #define R_OK 4
 int access(const char *path, int mode);
+int faccessat(int dirfd, const char *path, int mode, int flags);
 
 /* 1 if the descriptor is the screen; 0 if it is a file or another
  * program (errno ENOTTY), or not open at all (EBADF). */
@@ -123,6 +138,22 @@ int getentropy(void *buffer, size_t length);
 /* The least room for a program's arguments POSIX lets a system give. */
 #define _POSIX_ARG_MAX 4096
 long sysconf(int name);
+
+/* A file system's limits (J40): the same on every one TheTaaJ has -
+ * limits.h's PATH_MAX and NAME_MAX, one name a file (no links), names
+ * too long refused (NO_TRUNC). -1 with EINVAL for anything else. The
+ * numbers are Linux's. */
+#define _PC_LINK_MAX 0
+#define _PC_MAX_CANON 1
+#define _PC_MAX_INPUT 2
+#define _PC_NAME_MAX 3
+#define _PC_PATH_MAX 4
+#define _PC_PIPE_BUF 5
+#define _PC_CHOWN_RESTRICTED 6
+#define _PC_NO_TRUNC 7
+#define _PC_VDISABLE 8
+long pathconf(const char *path, int name);
+long fpathconf(int fd, int name);
 int getpagesize(void);
 
 /* SIGALRM in `seconds` (to the tick, 10 ms), in place of any alarm set

@@ -1,0 +1,12 @@
+[package]
+name = "pkgtool"
+version = "0.1.0"
+edition = "2021"
+description = "Packages on the host (J98, J100): keys made, packages packed, shown and checked, and installed into a TaajFS image - the disk made of packages"
+publish = false
+
+[dependencies]
+pkg = { path = "../../pkg", features = ["audited"] }
+crypto = { path = "../../crypto", features = ["audited"] }
+taajfs = { path = "../../taajfs" }
+tfstool = { path = "../tfstool-rs" }

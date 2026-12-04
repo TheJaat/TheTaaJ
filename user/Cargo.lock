@@ -17,9 +17,33 @@ version = "0.1.0"
 [[package]]
 name = "console"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
+
+[[package]]
+name = "crypto"
+version = "0.1.0"
+
+[[package]]
+name = "devices"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "ahci",
+ "e1000",
+ "hda",
+ "nvme",
+ "usb",
+ "virtio",
+]
 
 [[package]]
 name = "e1000"
+version = "0.1.0"
+
+[[package]]
+name = "fat"
 version = "0.1.0"
 
 [[package]]
@@ -27,6 +51,7 @@ name = "fileserver"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "fat",
  "taajfs",
 ]
 
@@ -42,22 +67,42 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "script",
+ "ttf",
 ]
+
+[[package]]
+name = "hda"
+version = "0.1.0"
 
 [[package]]
 name = "heap"
 version = "0.1.0"
 
 [[package]]
+name = "image"
+version = "0.1.0"
+
+[[package]]
 name = "input"
 version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "net"
 version = "0.1.0"
+dependencies = [
+ "crypto",
+]
 
 [[package]]
 name = "nvme"
+version = "0.1.0"
+
+[[package]]
+name = "protocols"
 version = "0.1.0"
 
 [[package]]
@@ -68,8 +113,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "ring"
+version = "0.1.0"
+
+[[package]]
+name = "script"
+version = "0.1.0"
+
+[[package]]
+name = "servicefile"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "syslog"
+version = "0.1.0"
+
+[[package]]
 name = "taajfs"
 version = "0.1.0"
+
+[[package]]
+name = "tls"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "ttf"
+version = "0.1.0"
+dependencies = [
+ "script",
+]
 
 [[package]]
 name = "usb"
@@ -83,16 +161,27 @@ dependencies = [
  "acpi",
  "ahci",
  "console",
+ "crypto",
+ "devices",
  "e1000",
+ "fat",
  "fileserver",
  "gfx",
  "gui",
+ "hda",
  "heap",
+ "image",
  "input",
  "net",
  "nvme",
+ "protocols",
  "registry",
+ "ring",
+ "script",
+ "servicefile",
+ "syslog",
  "taajfs",
+ "tls",
  "usb",
  "virtio",
 ]

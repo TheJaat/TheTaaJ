@@ -1,0 +1,424 @@
+# libc-test on TheTaaJ (aarch64): tools/conformance.py's results, one line a test.
+api/aio build src/api/aio.c:1:10: fatal error: 'aio.h' file not found
+api/arpa_inet build src/api/arpa_inet.c:14:3: error: use of undeclared identifier 'INET6_ADDRSTRLEN'
+api/assert api
+api/complex build src/api/complex.c:5:9: error: complex numbers are an extension in a freestanding C99 implementation [-Werror,-Wpedantic]
+api/cpio build src/api/cpio.c:1:10: fatal error: 'cpio.h' file not found
+api/ctype build src/api/ctype.c:23:3: error: use of undeclared identifier 'locale_t'
+api/dirent build src/api/dirent.c:19:57: error: use of undeclared identifier 'alphasort'
+api/dlfcn api
+api/errno api
+api/fcntl build src/api/fcntl.c:17:3: error: use of undeclared identifier 'F_GETOWN'
+api/fenv api
+api/float api
+api/fmtmsg api
+api/fnmatch api
+api/ftw api
+api/glob api
+api/grp build src/api/grp.c:1:10: fatal error: 'grp.h' file not found
+api/iconv api
+api/inttypes build src/api/inttypes.c:7:3: error: use of undeclared identifier 'imaxdiv_t'
+api/iso646 api
+api/langinfo build src/api/langinfo.c:6:3: error: use of undeclared identifier 'locale_t'
+api/libgen api
+api/limits build src/api/limits.c:6:3: error: use of undeclared identifier 'BC_BASE_MAX'
+api/locale build src/api/locale.c:46:3: error: use of undeclared identifier 'LC_ALL_MASK'
+api/main build src/api/main.c:1:13: error: non-void function does not return a value [-Werror,-Wreturn-type]
+api/math build src/api/math.c:37:3: error: use of undeclared identifier 'MAXFLOAT'
+api/monetary build src/api/monetary.c:1:10: fatal error: 'monetary.h' file not found
+api/mqueue build src/api/mqueue.c:37:1: error: ISO C requires a translation unit to contain at least one declaration [-Werror,-Wempty-translation-unit]
+api/ndbm api
+api/net_if build src/api/net_if.c:1:10: fatal error: 'net/if.h' file not found
+api/netdb build src/api/netdb.c:1:10: fatal error: 'netdb.h' file not found
+api/netinet_in build src/api/netinet_in.c:24:17: error: variable has incomplete type 'struct in6_addr'
+api/netinet_tcp build src/api/netinet_tcp.c:1:10: fatal error: 'netinet/tcp.h' file not found
+api/nl_types build src/api/nl_types.c:1:10: fatal error: 'nl_types.h' file not found
+api/poll api
+api/pthread build src/api/pthread.c:7:3: error: use of undeclared identifier 'pthread_barrier_t'; did you mean 'pthread_attr_t'?
+api/pwd build src/api/pwd.c:22:19: error: use of undeclared identifier 'endpwent'
+api/regex api
+api/sched build src/api/sched.c:33:36: error: use of undeclared identifier 'sched_rr_get_interval'
+api/search api
+api/semaphore build src/api/semaphore.c:1:10: fatal error: 'semaphore.h' file not found
+api/setjmp api
+api/signal build src/api/signal.c:12:18: error: use of undeclared identifier 'SIG_HOLD'
+api/spawn build src/api/spawn.c:11:3: error: use of undeclared identifier 'sigset_t'
+api/stdarg api
+api/stdbool api
+api/stddef build src/api/stddef.c:7:12: error: defining a type within '__builtin_offsetof' is a C23 extension [-Werror,-Wc23-extensions]
+api/stdint build src/api/stdint.c:80:3: error: use of undeclared identifier 'SIG_ATOMIC_MIN'
+api/stdio build src/api/stdio.c:8:3: error: use of undeclared identifier 'fpos_t'
+api/stdlib build src/api/stdlib.c:19:3: error: call to undeclared function 'WEXITSTATUS'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+api/string build src/api/string.c:31:3: error: use of undeclared identifier 'locale_t'
+api/strings build src/api/strings.c:6:3: error: use of undeclared identifier 'locale_t'
+api/sys_ipc build src/api/sys_ipc.c:1:10: fatal error: 'sys/ipc.h' file not found
+api/sys_mman build src/api/sys_mman.c:24:3: error: use of undeclared identifier 'MCL_CURRENT'
+api/sys_msg build src/api/sys_msg.c:1:10: fatal error: 'sys/msg.h' file not found
+api/sys_resource build src/api/sys_resource.c:8:3: error: use of undeclared identifier 'id_t'
+api/sys_select build src/api/sys_select.c:8:3: error: use of undeclared identifier 'suseconds_t'
+api/sys_sem build src/api/sys_sem.c:1:10: fatal error: 'sys/sem.h' file not found
+api/sys_shm build src/api/sys_shm.c:1:10: fatal error: 'sys/shm.h' file not found
+api/sys_socket build src/api/sys_socket.c:17:25: error: variable has incomplete type 'struct sockaddr_storage'
+api/sys_stat build src/api/sys_stat.c:77:10: error: call to undeclared function 'S_TYPEISMQ'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+api/sys_statvfs api
+api/sys_time build src/api/sys_time.c:8:3: error: use of undeclared identifier 'suseconds_t'
+api/sys_times build src/api/sys_times.c:1:10: fatal error: 'sys/times.h' file not found
+api/sys_types build src/api/sys_types.c:8:3: error: use of undeclared identifier 'clock_t'
+api/sys_uio build src/api/sys_uio.c:1:10: fatal error: 'sys/uio.h' file not found
+api/sys_un api
+api/sys_utsname api
+api/sys_wait build src/api/sys_wait.c:20:3: error: call to undeclared function 'WIFCONTINUED'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+api/syslog api
+api/tar build src/api/tar.c:1:10: fatal error: 'tar.h' file not found
+api/termios build src/api/termios.c:1:10: fatal error: 'termios.h' file not found
+api/tgmath api
+api/time build src/api/time.c:13:3: error: use of undeclared identifier 'locale_t'
+api/unistd build src/api/unistd.c:9:3: error: use of undeclared identifier '_POSIX_VERSION'
+api/utmpx build src/api/utmpx.c:1:10: fatal error: 'utmpx.h' file not found
+api/wchar build src/api/wchar.c:28:54: error: use of undeclared identifier 'fwscanf'; did you mean 'fscanf'?
+api/wctype api
+api/wordexp api
+functional/argv pass
+functional/basename pass
+functional/clocale_mbfuncs pass
+functional/clock_gettime pass
+functional/crypt build src/functional/crypt.c:2:10: fatal error: 'crypt.h' file not found
+functional/dirname pass
+functional/dlopen dynamic
+functional/env pass
+functional/fcntl build src/functional/fcntl.c:41:48: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/fdopen pass
+functional/fnmatch fail 1
+functional/fscanf pass
+functional/fwscanf build src/functional/fwscanf.c:45:11: error: call to undeclared function 'fwscanf'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/iconv_open pass
+functional/inet_pton build src/functional/inet_pton.c:127:1: error: use of undeclared identifier 'AF_INET6'
+functional/ipc_msg build src/functional/ipc_msg.c:9:10: fatal error: 'sys/msg.h' file not found
+functional/ipc_sem build src/functional/ipc_sem.c:9:10: fatal error: 'sys/sem.h' file not found
+functional/ipc_shm build src/functional/ipc_shm.c:9:10: fatal error: 'sys/shm.h' file not found
+functional/mbc pass
+functional/memstream build src/functional/memstream.c:32:13: error: call to undeclared function 'open_memstream'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/mntent build src/functional/mntent.c:5:10: fatal error: 'mntent.h' file not found
+functional/popen fail 1
+functional/pthread_cancel build src/functional/pthread_cancel.c:2:10: fatal error: 'semaphore.h' file not found
+functional/pthread_cancel-points build src/functional/pthread_cancel-points.c:4:10: fatal error: 'semaphore.h' file not found
+functional/pthread_cond pass
+functional/pthread_mutex build src/functional/pthread_mutex.c:3:10: fatal error: 'semaphore.h' file not found
+functional/pthread_mutex_pi build src/functional/pthread_mutex_pi.c:3:10: fatal error: 'semaphore.h' file not found
+functional/pthread_robust build src/functional/pthread_robust.c:21:2: error: call to undeclared function 'pthread_barrier_wait'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/pthread_tsd pass
+functional/qsort pass
+functional/random pass
+functional/search_hsearch pass
+functional/search_insque pass
+functional/search_lsearch pass
+functional/search_tsearch pass
+functional/sem_init build src/functional/sem_init.c:3:10: fatal error: 'semaphore.h' file not found
+functional/sem_open build src/functional/sem_open.c:6:10: fatal error: 'semaphore.h' file not found
+functional/setjmp pass
+functional/snprintf pass
+functional/socket build src/functional/socket.c:24:34: error: use of undeclared identifier 'SO_RCVTIMEO'
+functional/spawn fail 1
+functional/sscanf pass
+functional/sscanf_long fail 1
+functional/stat fail 1
+functional/strftime fail 1
+functional/string build src/functional/string.c:83:10: error: call to undeclared function 'strlcpy'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/string_memcpy pass
+functional/string_memmem pass
+functional/string_memset pass
+functional/string_strchr pass
+functional/string_strcspn pass
+functional/string_strstr pass
+functional/strptime build src/functional/strptime.c:48:16: error: no member named 'tm_gmtoff' in 'struct tm'
+functional/strtod pass
+functional/strtod_long pass
+functional/strtod_simple pass
+functional/strtof pass
+functional/strtol pass
+functional/strtold pass
+functional/swprintf pass
+functional/tgmath pass
+functional/time pass
+functional/tls_align pass
+functional/tls_align_dlopen dynamic
+functional/tls_init pass
+functional/tls_init_dlopen dynamic
+functional/tls_local_exec pass
+functional/udiv pass
+functional/ungetc fail 1
+functional/utime fail 1
+functional/vfork build src/functional/vfork.c:26:12: error: call to undeclared function 'vfork'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+functional/wcsstr pass
+functional/wcstol pass
+functional/wordexp pass
+math/acos pass
+math/acosf pass
+math/acosh pass
+math/acoshf pass
+math/acoshl pass
+math/acosl pass
+math/asin pass
+math/asinf pass
+math/asinh pass
+math/asinhf pass
+math/asinhl pass
+math/asinl pass
+math/atan pass
+math/atan2 pass
+math/atan2f pass
+math/atan2l pass
+math/atanf pass
+math/atanh pass
+math/atanhf pass
+math/atanhl pass
+math/atanl pass
+math/cbrt pass
+math/cbrtf pass
+math/cbrtl pass
+math/ceil pass
+math/ceilf pass
+math/ceill pass
+math/copysign pass
+math/copysignf pass
+math/copysignl pass
+math/cos pass
+math/cosf pass
+math/cosh pass
+math/coshf pass
+math/coshl pass
+math/cosl pass
+math/drem pass
+math/dremf pass
+math/erf pass
+math/erfc pass
+math/erfcf pass
+math/erfcl pass
+math/erff pass
+math/erfl pass
+math/exp pass
+math/exp10 pass
+math/exp10f pass
+math/exp10l pass
+math/exp2 pass
+math/exp2f pass
+math/exp2l pass
+math/expf pass
+math/expl pass
+math/expm1 pass
+math/expm1f pass
+math/expm1l pass
+math/fabs pass
+math/fabsf pass
+math/fabsl pass
+math/fdim pass
+math/fdimf pass
+math/fdiml pass
+math/fenv pass
+math/floor pass
+math/floorf pass
+math/floorl pass
+math/fma fail 1
+math/fmaf fail 1
+math/fmal pass
+math/fmax pass
+math/fmaxf pass
+math/fmaxl pass
+math/fmin pass
+math/fminf pass
+math/fminl pass
+math/fmod pass
+math/fmodf pass
+math/fmodl pass
+math/fpclassify pass
+math/frexp pass
+math/frexpf pass
+math/frexpl pass
+math/hypot fail 1
+math/hypotf pass
+math/hypotl pass
+math/ilogb pass
+math/ilogbf pass
+math/ilogbl pass
+math/isless pass
+math/j0 pass
+math/j0f pass
+math/j1 pass
+math/j1f pass
+math/jn pass
+math/jnf pass
+math/ldexp fail 1
+math/ldexpf fail 1
+math/ldexpl pass
+math/lgamma pass
+math/lgamma_r pass
+math/lgammaf pass
+math/lgammaf_r pass
+math/lgammal pass
+math/lgammal_r pass
+math/llrint pass
+math/llrintf pass
+math/llrintl pass
+math/llround pass
+math/llroundf pass
+math/llroundl pass
+math/log pass
+math/log10 pass
+math/log10f pass
+math/log10l pass
+math/log1p pass
+math/log1pf pass
+math/log1pl pass
+math/log2 pass
+math/log2f pass
+math/log2l pass
+math/logb pass
+math/logbf pass
+math/logbl pass
+math/logf pass
+math/logl pass
+math/lrint pass
+math/lrintf pass
+math/lrintl pass
+math/lround pass
+math/lroundf pass
+math/lroundl pass
+math/modf pass
+math/modff pass
+math/modfl pass
+math/nearbyint pass
+math/nearbyintf pass
+math/nearbyintl pass
+math/nextafter pass
+math/nextafterf pass
+math/nextafterl pass
+math/nexttoward pass
+math/nexttowardf pass
+math/nexttowardl pass
+math/pow pass
+math/pow10 pass
+math/pow10f pass
+math/pow10l pass
+math/powf fail 1
+math/powl pass
+math/remainder pass
+math/remainderf pass
+math/remainderl pass
+math/remquo pass
+math/remquof pass
+math/remquol pass
+math/rint pass
+math/rintf pass
+math/rintl pass
+math/round pass
+math/roundf pass
+math/roundl pass
+math/scalb fail 1
+math/scalbf fail 1
+math/scalbln fail 1
+math/scalblnf fail 1
+math/scalblnl pass
+math/scalbn fail 1
+math/scalbnf fail 1
+math/scalbnl pass
+math/sin pass
+math/sincos pass
+math/sincosf pass
+math/sincosl pass
+math/sinf pass
+math/sinh pass
+math/sinhf pass
+math/sinhl pass
+math/sinl pass
+math/sqrt pass
+math/sqrtf pass
+math/sqrtl pass
+math/tan pass
+math/tanf pass
+math/tanh pass
+math/tanhf pass
+math/tanhl pass
+math/tanl pass
+math/tgamma pass
+math/tgammaf pass
+math/tgammal pass
+math/trunc pass
+math/truncf pass
+math/truncl pass
+math/y0 pass
+math/y0f pass
+math/y1 pass
+math/y1f pass
+math/yn pass
+math/ynf pass
+musl/pleval build src/musl/pleval.c:53:9: error: chained comparison 'X <= Y >= Z' does not behave the same as a mathematical expression [-Wparentheses]
+regression/daemon-failure build src/regression/daemon-failure.c:53:26: error: call to undeclared function 'getppid'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/dn_expand-empty build src/regression/dn_expand-empty.c:4:10: fatal error: 'resolv.h' file not found
+regression/dn_expand-ptr-0 build src/regression/dn_expand-ptr-0.c:4:10: fatal error: 'resolv.h' file not found
+regression/execle-env pass
+regression/fflush-exit fail 1
+regression/fgets-eof build src/regression/fgets-eof.c:15:14: error: call to undeclared function 'fmemopen'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/fgetwc-buffering pass
+regression/flockfile-list build ld.lld: error: duplicate symbol: aligned_alloc
+regression/fpclassify-invalid-ld80 pass
+regression/ftello-unflushed-append pass
+regression/getpwnam_r-crash pass
+regression/getpwnam_r-errno pass
+regression/iconv-roundtrips pass
+regression/inet_ntop-v4mapped build src/regression/inet_ntop-v4mapped.c:12:16: error: use of undeclared identifier 'AF_INET6'
+regression/inet_pton-empty-last-field build src/regression/inet_pton-empty-last-field.c:25:16: error: use of undeclared identifier 'AF_INET6'
+regression/iswspace-null pass
+regression/lrand48-signextend pass
+regression/lseek-large pass
+regression/malloc-0 pass
+regression/malloc-brk-fail timeout
+regression/malloc-oom nostart 2
+regression/mbsrtowcs-overflow pass
+regression/memmem-oob pass
+regression/memmem-oob-read pass
+regression/mkdtemp-failure pass
+regression/mkstemp-failure pass
+regression/printf-1e9-oob pass
+regression/printf-fmt-g-round pass
+regression/printf-fmt-g-zeros pass
+regression/printf-fmt-n fail 1
+regression/pthread-robust-detach build src/regression/pthread-robust-detach.c:13:8: error: unknown type name 'pthread_barrier_t'; did you mean 'pthread_attr_t'?
+regression/pthread_atfork-errno-clobber build src/regression/pthread_atfork-errno-clobber.c:20:2: error: call to undeclared function 'pthread_atfork'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaratio
+regression/pthread_cancel-sem_wait build src/regression/pthread_cancel-sem_wait.c:3:10: fatal error: 'semaphore.h' file not found
+regression/pthread_cond-smasher pass
+regression/pthread_cond_wait-cancel_ignored build src/regression/pthread_cond_wait-cancel_ignored.c:26:2: error: call to undeclared function 'pthread_cleanup_push'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-
+regression/pthread_condattr_setclock build src/regression/pthread_condattr_setclock.c:22:6: error: call to undeclared function 'pthread_condattr_setclock'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-de
+regression/pthread_create-oom nostart 2
+regression/pthread_exit-cancel build src/regression/pthread_exit-cancel.c:16:2: error: call to undeclared function 'pthread_cleanup_push'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/pthread_exit-dtor fail 1
+regression/pthread_once-deadlock build src/regression/pthread_once-deadlock.c:4:10: fatal error: 'semaphore.h' file not found
+regression/pthread_rwlock-ebusy pass
+regression/putenv-doublefree pass
+regression/raise-race build src/regression/raise-race.c:35:13: error: use of undeclared identifier 'SIGRTMIN'
+regression/regex-backref-0 pass
+regression/regex-backref-oob fail 1
+regression/regex-bracket-icase pass
+regression/regex-ere-backref pass
+regression/regex-escaped-high-byte pass
+regression/regex-negated-range pass
+regression/regexec-backref fail 1
+regression/regexec-nosub pass
+regression/rewind-clear-error pass
+regression/rlimit-open-files fail 1
+regression/scanf-bytes-consumed pass
+regression/scanf-match-literal-eof pass
+regression/scanf-nullbyte-char pass
+regression/sem_close-unmap build src/regression/sem_close-unmap.c:5:10: fatal error: 'semaphore.h' file not found
+regression/setenv-oom nostart 2
+regression/setvbuf-unget pass
+regression/sigaltstack pass
+regression/sigprocmask-internal build src/regression/sigprocmask-internal.c:16:19: error: use of undeclared identifier 'SIGRTMIN'
+regression/sigreturn pass
+regression/sscanf-eof pass
+regression/statvfs fail 1
+regression/strverscmp pass
+regression/syscall-sign-extend build src/regression/syscall-sign-extend.c:7:10: fatal error: 'sys/syscall.h' file not found
+regression/tls_get_new-dtv dynamic
+regression/uselocale-0 build src/regression/uselocale-0.c:8:15: error: call to undeclared function 'newlocale'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
+regression/wcsncpy-read-overflow pass
+regression/wcsstr-false-negative pass

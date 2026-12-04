@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 int taaj_snprintf(char *to, size_t size, const char *format, ...);
 int taaj_sprintf(char *to, const char *format, ...);
@@ -54,8 +55,33 @@ static void expect(const char *what, const char *ours, const char *wanted)
     }
 }
 
+/* The wide conversions (J40), where the host's C locale cannot say:
+ * text past ASCII is UTF-8 on TheTaaJ. */
+static void wide_conversions(void)
+{
+    char out[64];
+    taaj_snprintf(out, sizeof out, "[%ls|%lc|%lc|%lc]", L"\u00fc\u20ac\U0001F600", (wint_t)0xFC, (wint_t)0x20AC, (wint_t)0x1F600);
+    expect("%ls and %lc past ASCII", out, "[\xc3\xbc\xe2\x82\xac\xf0\x9f\x98\x80|\xc3\xbc|\xe2\x82\xac|\xf0\x9f\x98\x80]");
+    /* A precision is bytes, and a character that does not fit whole is
+     * left out: of "ü€", 4 bytes hold only the ü. */
+    taaj_snprintf(out, sizeof out, "[%.4ls][%6ls]", L"\u00fc\u20ac", L"\u00fc");
+    expect("%.4ls and %6ls", out, "[\xc3\xbc][    \xc3\xbc]");
+    checks++;
+    if (taaj_snprintf(out, sizeof out, "%lc", (wint_t)0xD800) != -1) {
+        failures++;
+        printf("%%lc of a surrogate: not refused\n");
+    }
+}
+
 int main(void)
 {
+    wide_conversions();
+    /* Wide strings and characters, ASCII: as the host's. */
+    SAME("%ls", L"wide");
+    SAME("[%8ls][%-8ls][%.2ls]", L"wide", L"wide", L"wide");
+    SAME("%ls", L"");
+    SAME("[%lc][%3lc][%-3lc]", (wint_t)'w', (wint_t)'x', (wint_t)'y');
+
     /* Plain text, and the percent sign. */
     SAME("%s", "");
     SAME("hello");
@@ -264,13 +290,56 @@ int main(void)
             SAME("%.17g|%e|%.25e|%g|%.0e", value, value, value, value, value);
             if (value < 1e300 && value > -1e300)
                 SAME("%.3f", value);
+            /* %a (J33): every bit, and rounded to a few hex digits.
+             * Normal numbers only: a subnormal is printed normalised
+             * here, as musl prints it, and the host's library does not. */
+            if (value > 0x1p-1022 || value < -0x1p-1022)
+                SAME("%a|%A|%.3a|%.0a|%#.0a|%.1a|[%30a]|[%-30a]|[%030a]|%+a|% a", value, value, value, value, value, value, value, value, value,
+                     value, value);
         }
+        SAME("%a %a %a %a %a %.2a %.13a %.20a", 1.0, -0.5, 0.0, -0.0, 0.1, 1.0, 0.1, 0.1);
+
+        /* Long doubles (J33): every digit of the x87's 64 bits, as the
+         * host prints them - its long double is the same. Random bits
+         * from all over the range, a leading 1 written out (one without
+         * is not a number to the x87), and the extremes. */
+        for (int i = 0; i < 1000; i++) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            unsigned char bytes[16] = {0};
+            uint64_t mantissa = state | 1ull << 63;
+            memcpy(bytes, &mantissa, 8);
+            unsigned field = (unsigned)(state >> 17) % 32767;
+            bytes[8] = (unsigned char)field;
+            bytes[9] = (unsigned char)(field >> 8 | (state & 1) << 7);
+            long double value;
+            memcpy(&value, bytes, sizeof value);
+            SAME("%.21Lg|%Le|%.40Le|%Lg|%.0Le|%#.3Lg|[%30.10Le]", value, value, value, value, value, value, value);
+            if (field > 16383 - 200 && field < 16383 + 200)
+                SAME("%.3Lf|%.30Lf|%Lf", value, value, value);
+        }
+        SAME("%.0Lf", 1.18973149535723176502e+4932L);
+        SAME("%.30Le %.25Lg", 3.64519953188247460253e-4951L, 3.64519953188247460253e-4951L);
+        SAME("%.400Le", 3.36210314311209350626e-4932L);
+        SAME("%.21Lf %.3Lf %.0Lf %.0Lf", 0.1L, 9.9995L, 2.5L, 3.5L);
+        SAME("%Lf %Le %Lg %LF", 1.0L / 0.0L, -1.0L / 0.0L, (long double)__builtin_nan(""), 1.0L / 0.0L);
+        SAME("%a %A %a %10a %-10A|", 1.0 / 0.0, -1.0 / 0.0, __builtin_nan(""), 1.0 / 0.0, -1.0 / 0.0);
     }
 
     /* Where this library says what it does and the host need not
      * agree: checked against what is written down, not the host. */
     {
         char ours[64];
+        /* A subnormal and a long double for %a, written as musl writes
+         * them: normalised, with a leading 1. (glibc: 0x0.0000000000001p-1022,
+         * and on the PC 0x8p-3 for 1.0L.) */
+        taaj_snprintf(ours, sizeof ours, "%a %a", 0x1p-1074, 0x1.8p-1030);
+        expect("subnormals with %a", ours, "0x1p-1074 0x1.8p-1030");
+        taaj_snprintf(ours, sizeof ours, "%La %La %La %.1La", 1.0L, -0.75L, 0.0L, 1.96875L);
+        expect("long doubles with %La", ours, "0x1p+0 -0x1.8p-1 0x0p+0 0x2.0p+0");
+        taaj_snprintf(ours, sizeof ours, "%.0a %.0a %.0a", 1.5, 2.5, 3.5);
+        expect("%.0a's ties to even", ours, "0x2p+0 0x1p+1 0x2p+1");
         taaj_snprintf(ours, sizeof ours, "%s", (char *)NULL);
         expect("a null string", ours, "(null)");
         taaj_snprintf(ours, sizeof ours, "%p", NULL);

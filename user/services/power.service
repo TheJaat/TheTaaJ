@@ -1,0 +1,6 @@
+# Switching off and resetting, when init asks: nobody else can. It is
+# what switches off, so it runs to the end.
+when power
+grant power.asked receive send
+grant power.info.rx receive
+stop never

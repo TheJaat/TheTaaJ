@@ -2,8 +2,9 @@
  * across the network.
  *
  * The functions are in libc.a (libc/src/descriptors.rs). A socket is a
- * descriptor like a file's: read, write and close work on it. What is
- * here so far is TCP over IPv4 - a stream - and nothing else:
+ * descriptor like a file's: read, write and close work on it. TCP (a
+ * stream) and UDP (datagrams), over IPv4 (AF_INET) or IPv6 (AF_INET6,
+ * K36 - which reaches IPv4 machines too, as ::ffff:a.b.c.d):
  *
  *   a client                     a server
  *     s = socket(AF_INET,          s = socket(AF_INET, SOCK_STREAM, 0)
@@ -28,19 +29,38 @@ typedef unsigned int socklen_t;
 typedef unsigned short sa_family_t;
 
 /* An address of any kind: what the functions take, so that one
- * function serves every kind. The real thing is a struct sockaddr_in
- * (netinet/in.h), and a pointer to it is cast to this. */
+ * function serves every kind. The real thing is a struct sockaddr_in or
+ * sockaddr_in6 (netinet/in.h), and a pointer to it is cast to this. */
 struct sockaddr {
     sa_family_t sa_family;
     char sa_data[14];
 };
 
+/* Room for an address of any family, aligned for each: what a program
+ * that takes either kind keeps one in (as Linux lays it out). */
+struct sockaddr_storage {
+    sa_family_t ss_family;
+    char __ss_padding[128 - sizeof(sa_family_t) - sizeof(unsigned long)];
+    unsigned long __ss_align;
+};
+
+#define AF_UNSPEC 0
 #define AF_UNIX 1      /* names in the file system: not here (socket fails) */
 #define AF_LOCAL AF_UNIX
-#define AF_INET 2      /* IPv4 - the only family here */
+#define AF_INET 2      /* IPv4 */
+#define AF_INET6 10    /* IPv6 (K36) */
+#define PF_UNSPEC AF_UNSPEC
 #define PF_INET AF_INET
+#define PF_INET6 AF_INET6
 #define SOCK_STREAM 1  /* a connection: TCP */
-#define SOCK_DGRAM 2   /* datagrams: UDP (not from C yet) */
+#define SOCK_DGRAM 2   /* datagrams: UDP */
+/* Or'd into socket()'s type: what would wait fails with EAGAIN; the
+ * descriptor is closed in a program this one starts. */
+#define SOCK_NONBLOCK 04000
+#define SOCK_CLOEXEC 02000000
+
+/* send's and recv's flag: this call does not wait (EAGAIN). */
+#define MSG_DONTWAIT 0x40
 
 /* The one option there is: asked for by most servers, so that a port
  * can be listened on again at once. Here that is always so. */
@@ -70,9 +90,15 @@ int listen(int socket, int backlog);
  * it. If `address` is not NULL, who connected is written there. */
 int accept(int socket, struct sockaddr *address, socklen_t *length);
 
-/* read and write, with flags - of which there are none yet: 0. */
+/* read and write, with flags: 0 or MSG_DONTWAIT. */
 ssize_t send(int socket, const void *buffer, size_t length, int flags);
 ssize_t recv(int socket, void *buffer, size_t length, int flags);
+
+/* A datagram to `address` (a struct sockaddr_in; NULL: the address the
+ * socket was connected to), and one from anyone, who written to
+ * `address` if it is not NULL. On a stream socket, as send and recv. */
+ssize_t sendto(int socket, const void *buffer, size_t length, int flags, const struct sockaddr *address, socklen_t address_length);
+ssize_t recvfrom(int socket, void *buffer, size_t length, int flags, struct sockaddr *address, socklen_t *address_length);
 
 /* SHUT_WR: nothing more will be written - the other side reads to the
  * end. Reading goes on. */

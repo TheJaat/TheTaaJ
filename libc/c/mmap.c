@@ -9,7 +9,9 @@
  * is read into such memory: a copy - for MAP_SHARED with PROT_WRITE,
  * one written back to the file on msync, munmap and exit. mprotect, madvise's
  * MADV_DONTNEED and munmap of part of a mapping are the kernel's
- * MEMORY_PROTECT and MEMORY_DISCARD on that memory. */
+ * MEMORY_PROTECT and MEMORY_DISCARD on that memory. A private mapping
+ * of a file one may read is instead a sealed memory object mapped
+ * copy-on-write (K201, map_private below). */
 
 #include <errno.h>
 #include <pthread.h>
@@ -17,14 +19,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-#define PAGE 4096
+/* The page size, the kernel's (K161). */
+#define PAGE ((size_t)getpagesize())
 
 void *__taaj_reserve(size_t size);
 int __taaj_unmap(void *start);
 int __taaj_protect(void *start, size_t length, int access);
 int __taaj_discard(void *start, size_t length);
+void *__taaj_object_begin(size_t size, unsigned long long *handle);
+void *__taaj_object_private(unsigned long long handle, void *filled, int writable);
+void *__taaj_object_map(unsigned long long handle, int writable);
+void __taaj_object_close(unsigned long long handle);
+int __taaj_file_map(int fd, long long offset, unsigned long long length, unsigned long long *handle,
+                    unsigned long long *file_bytes);
+
+/* No memory object behind a mapping. */
+#define NO_OBJECT (~0ULL)
 
 /* MEMORY_PROTECT's access for a protection: PROT_WRITE means reading
  * too, as on every CPU TheTaaJ runs on. */
@@ -48,6 +61,16 @@ static struct mapping {
     int fd;
     off_t offset;
     size_t file_bytes;
+    /* A private mapping of a file (K201): the sealed memory object its
+     * pages are until written, and which file and version it was read
+     * from - another private mapping of the same, unchanged, shares it.
+     * NO_OBJECT for any other. */
+    unsigned long long object;
+    dev_t dev;
+    ino_t ino;
+    struct timespec changed;
+    off_t size;
+    int writable;
 } *mappings;
 static size_t mapping_count, mapping_room;
 
@@ -79,6 +102,141 @@ static void write_all_back(void)
     pthread_mutex_unlock(&lock);
 }
 
+/* Adds `m` to the list. 0, or -1 if there is no room. The caller holds
+ * the lock. */
+static int remember_locked(const struct mapping *m)
+{
+    if (mapping_count == mapping_room) {
+        size_t room = mapping_room ? mapping_room * 2 : 16;
+        struct mapping *more = realloc(mappings, room * sizeof *more);
+        if (more == NULL)
+            return -1;
+        mappings = more;
+        mapping_room = room;
+    }
+    mappings[mapping_count++] = *m;
+    return 0;
+}
+
+/* The mapping `from` is in, or NULL. The caller holds the lock. */
+static struct mapping *find_locked(const char *from)
+{
+    for (size_t i = 0; i < mapping_count; i++) {
+        const char *start = mappings[i].start;
+        if (from >= start && from < start + mappings[i].length)
+            return &mappings[i];
+    }
+    return NULL;
+}
+
+/* A private mapping of a regular file, read-only or writable (K201):
+ * the file's bytes in a sealed memory object, mapped - copy-on-write if
+ * writable, so a page takes memory of its own only once it is written.
+ * The object is the file service's (J79) when it gives one: the same
+ * for every program mapping the same bytes of the same file, unchanged
+ * since, and counted against the service, not against them. Otherwise
+ * it is this program's: the file read into it once. A second private
+ * mapping of the same file at the same place, unchanged since, maps the
+ * same object: its pages are shared until written. Either way the last
+ * page has the file's bytes to its end, zeros past the file's, as on
+ * Unix. MAP_FAILED with errno, or NULL if the file is not one to map
+ * this way (the caller then copies, as for any other). */
+static void *map_private(size_t rounded, int writable, int fd, off_t offset)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        return NULL;
+    struct mapping m = {
+        .length = rounded, .fd = -1, .offset = offset, .object = NO_OBJECT, .dev = st.st_dev,
+        .ino = st.st_ino, .changed = st.st_mtim, .size = st.st_size, .writable = writable,
+    };
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < mapping_count; i++) {
+        struct mapping *o = &mappings[i];
+        if (o->object != NO_OBJECT && o->dev == m.dev && o->ino == m.ino && o->size == m.size
+            && o->changed.tv_sec == m.changed.tv_sec && o->changed.tv_nsec == m.changed.tv_nsec
+            && o->offset == offset && o->length == rounded) {
+            m.object = o->object;
+            m.file_bytes = o->file_bytes;
+            m.start = __taaj_object_map(m.object, writable);
+            if (m.start == NULL || remember_locked(&m) != 0) {
+                if (m.start != NULL)
+                    __taaj_unmap(m.start);
+                pthread_mutex_unlock(&lock);
+                errno = ENOMEM;
+                return MAP_FAILED;
+            }
+            pthread_mutex_unlock(&lock);
+            return m.start;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    unsigned long long given, given_bytes;
+    if (__taaj_file_map(fd, offset, rounded, &given, &given_bytes) == 0) {
+        m.object = given;
+        m.file_bytes = given_bytes;
+        m.start = __taaj_object_map(m.object, writable);
+        pthread_mutex_lock(&lock);
+        if (m.start != NULL && remember_locked(&m) == 0) {
+            pthread_mutex_unlock(&lock);
+            return m.start;
+        }
+        pthread_mutex_unlock(&lock);
+        /* Not mapped, or not remembered: this program's own copy instead. */
+        if (m.start != NULL)
+            __taaj_unmap(m.start);
+        __taaj_object_close(m.object);
+        m.object = NO_OBJECT;
+    }
+    char *fill = __taaj_object_begin(rounded, &m.object);
+    if (fill == NULL) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    /* To the end of the last page - not only `length`: another mapping
+     * of the same pages, longer but within them, is given this object. */
+    size_t got = 0;
+    while (got < rounded) {
+        ssize_t n = pread(fd, fill + got, rounded - got, offset + (off_t)got);
+        if (n < 0) {
+            int why = errno;
+            __taaj_unmap(fill);
+            __taaj_object_close(m.object);
+            errno = why;
+            return MAP_FAILED;
+        }
+        if (n == 0)
+            break; /* past the end of the file: zeros, as on Unix */
+        got += (size_t)n;
+    }
+    m.file_bytes = got;
+    m.start = __taaj_object_private(m.object, fill, writable);
+    pthread_mutex_lock(&lock);
+    if (m.start == NULL || remember_locked(&m) != 0) {
+        pthread_mutex_unlock(&lock);
+        if (m.start != NULL)
+            __taaj_unmap(m.start);
+        __taaj_object_close(m.object);
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    pthread_mutex_unlock(&lock);
+    return m.start;
+}
+
+/* The object behind a mapping going: its handle is closed unless
+ * another mapping still has it. The caller holds the lock, and has
+ * taken `object`'s mapping out of the list. */
+static void object_gone_locked(unsigned long long object)
+{
+    if (object == NO_OBJECT)
+        return;
+    for (size_t i = 0; i < mapping_count; i++)
+        if (mappings[i].object == object)
+            return;
+    __taaj_object_close(object);
+}
+
 static int remember(void *start, size_t length, int fd, off_t offset, size_t file_bytes)
 {
     pthread_mutex_lock(&lock);
@@ -99,6 +257,7 @@ static int remember(void *start, size_t length, int fd, off_t offset, size_t fil
         mappings[mapping_count].fd = fd;
         mappings[mapping_count].offset = offset;
         mappings[mapping_count].file_bytes = file_bytes;
+        mappings[mapping_count].object = NO_OBJECT;
         mapping_count++;
     }
     pthread_mutex_unlock(&lock);
@@ -126,6 +285,13 @@ void *mmap(void *address, size_t length, int protection, int flags, int fd, off_
     if (rounded < length) {
         errno = ENOMEM;
         return MAP_FAILED;
+    }
+    /* A file, privately, read or read and written: copy-on-write over
+     * the file's bytes (K201). */
+    if (!(flags & MAP_ANONYMOUS) && (flags & MAP_PRIVATE) && (protection & PROT_READ)) {
+        void *mapped = map_private(rounded, (protection & PROT_WRITE) != 0, fd, offset);
+        if (mapped != NULL)
+            return mapped;
     }
     char *memory = __taaj_reserve(rounded);
     if (memory == NULL) {
@@ -211,7 +377,13 @@ int munmap(void *address, size_t length)
             if (mappings[i].fd >= 0)
                 close(mappings[i].fd);
             __taaj_unmap(address);
+            unsigned long long object = mappings[i].object;
             mappings[i] = mappings[--mapping_count];
+            object_gone_locked(object);
+        } else if (mappings[i].object != NO_OBJECT) {
+            /* Part of a private mapping of a file (K201): it stays, as
+             * it was, until the whole is unmapped - an object's mapping
+             * goes whole (sys/mman.h). */
         } else {
             /* Part of one: written back if it is shared, then its memory
              * goes back, and it is put out of reach, as an unmapped page
@@ -247,6 +419,19 @@ int mprotect(void *address, size_t length, int protection)
         errno = ENOMEM;
         return -1;
     }
+    /* A private mapping of a file (K201) keeps what it was mapped with:
+     * asked for that, nothing to do; for anything else, refused. */
+    pthread_mutex_lock(&lock);
+    struct mapping *m = find_locked(address);
+    if (m != NULL && m->object != NO_OBJECT) {
+        int same = access_for(protection) == (m->writable ? 2 : 1);
+        pthread_mutex_unlock(&lock);
+        if (same)
+            return 0;
+        errno = EACCES;
+        return -1;
+    }
+    pthread_mutex_unlock(&lock);
     /* The kernel checks the rest: whole pages of reserved memory, all
      * in one piece - what mmap gives, and what malloc and the thread
      * stacks are made of. */
@@ -289,6 +474,15 @@ int madvise(void *address, size_t length, int advice)
     }
     if (advice != MADV_DONTNEED || length == 0)
         return 0; /* the others are hints, and there is nothing to tune */
+    /* A private mapping of a file (K201): its pages are kept; Linux
+     * would read the file's bytes back into them, so what the program
+     * wrote there would be lost - here it is kept. */
+    pthread_mutex_lock(&lock);
+    struct mapping *m = find_locked(address);
+    int object = m != NULL && m->object != NO_OBJECT;
+    pthread_mutex_unlock(&lock);
+    if (object)
+        return 0;
     size_t rounded = (length + PAGE - 1) / PAGE * PAGE;
     return __taaj_discard(address, rounded);
 }
