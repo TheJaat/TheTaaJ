@@ -342,7 +342,7 @@ impl RingFile {
         }
         let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
         let (passes, memory, lanes) = (word(9), word(13), word(17));
-        if passes == 0 || passes > PASSES_MAX || lanes != 1 || memory < 8 || memory > MEMORY_MAX {
+        if !(1..=PASSES_MAX).contains(&passes) || lanes != 1 || !(8..=MEMORY_MAX).contains(&memory) {
             return Err(Error::Damaged);
         }
         let mut salt = [0u8; SALT];

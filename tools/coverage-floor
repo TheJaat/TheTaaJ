@@ -18,6 +18,7 @@ usb 92
 net 97
 tls 96
 pkg 99
+keyring 100
 gfx 100
 ttf 90
 gui 95
