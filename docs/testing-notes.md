@@ -7509,3 +7509,18 @@ Start: `make run64`
 | `with files killcheck check-times t 50` | `killcheck: 50 files of t, all as written, each with its time` |
 
 Automated: `make stall64-test aarch64-stall-test`.
+
+---
+
+## 329 · Flaky parts found before the night does, and a night that slept
+
+[The entry](journal/329-ci-2.md)
+
+Start: in a checkout, after `make test64`'s builds.
+
+| Type | You should see |
+|---|---|
+| `make repeat PARTS="crash64-test" TIMES=2` | `repeat: round 1/2: all 1 passed (N s)`, the same for round 2, then the table: `crash64-test`, 2 runs, 0 failed |
+| `make repeat` | `usage: make repeat PARTS="PART ..." TIMES=N ...` |
+
+Automated: none of its own. It is the tool the parts are checked with.

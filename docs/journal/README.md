@@ -336,6 +336,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 326 | [What the night of 2026-12-04 taught: a full disk, a sleeping machine, and six parts that failed once (TheJat-WSL/ci, merged after its night test)](326-test-lessons-2.md) | written | `a1771094` (TheKernel `b6dca27`) |
 | 327 | [The keyring: keys a program may use but never read (TheJat-WSL/ci, merged after its night test)](327-crypto-2b.md) | written | `4ae5ae36` (TheKernel `d49e7a2`) |
 | 328 | [Files while the disk's driver is stopped as hung (TheJat-WSL/ci, merged after its night test)](328-services-7.md) | written | `07935560` (TheKernel `1aa9ece`) |
+| 329 | [Flaky parts found before the night does, and a night that slept (TheJat-WSL/ci, merged after its night test)](329-ci-2.md) | written | `912a632e` |
 
 ## How to run what the entries describe
 
