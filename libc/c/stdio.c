@@ -925,6 +925,14 @@ int setvbuf(FILE *stream, char *buffer, int mode, size_t size)
     LOCKED(stream, setvbuf_unlocked(stream, buffer, mode, size));
 }
 
+/* setbuf(stream, buffer): setvbuf with BUFSIZ bytes, fully buffered -
+ * or, for a null buffer, not buffered (C99 7.21.5.5). libc++ 23's
+ * <fstream> uses it. */
+void setbuf(FILE *stream, char *buffer)
+{
+    (void)setvbuf(stream, buffer, buffer != NULL ? _IOFBF : _IONBF, BUFSIZ);
+}
+
 int fgetc(FILE *stream)
 {
     LOCKED(stream, fgetc_unlocked(stream));
