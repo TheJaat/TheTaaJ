@@ -57,6 +57,11 @@ request RingReady 12
 # A doorbell, from a client with rings: frames to send are in its ring (K54). Sent only when the driver has said it sleeps. No handle, no answer.
 request RingSend 13
 
+# The groups whose frames this card takes from now on (K36: IPv6's), as well as its own and everyone's, in place of those before: `groups` is six bytes each, abi::nic::GROUPS_MAX at most. Answered Answer: OK, or BAD_REQUEST for too many or an address that is not a group's.
+request Groups 14
+    groups: bytes
+    handle answer
+
 # What Stall and Crash are answered, and any request the driver does not know: 0 OK, 1 BAD_REQUEST.
 reply Answer
     status: u8

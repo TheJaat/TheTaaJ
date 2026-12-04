@@ -52,6 +52,43 @@ request LossSet 9
     percent: u8
     handle answer
 
+# IPv6 (K36): an address is sixteen bytes in order, written here as two u64s (u64::from_le_bytes of the first eight and of the last eight). A socket, connection or listener asked for by these speaks IPv6's addresses, and IPv4's as ::ffff:a.b.c.d. As Ping, to an IPv6 address: answered Pong6, or Status.
+request Ping6 10
+    to_first: u64
+    to_last: u64
+    sequence: u16
+    length: u16
+    wait: u32
+    handle answer
+
+# As UdpBind; the socket's messages are Datagram6 and Undelivered6.
+request UdpBind6 11
+    port: u16
+    handle answer
+    handle socket
+
+# As TcpConnect, to an address of either kind.
+request TcpConnect6 12
+    to_first: u64
+    to_last: u64
+    port: u16
+    handle answer
+    handle connection
+
+# As TcpListen; connections, from machines of either kind, arrive as Connection6.
+request TcpListen6 13
+    port: u16
+    handle answer
+    handle listener
+
+# IPv6's side of Info: answered Described6.
+request Info6 14
+    handle answer
+
+# net.admin's, a test (K59): answered Status OK, then the service ends and init starts it again; its sockets and listeners are taken back.
+request Restart 15
+    handle answer
+
 # What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED).
 reply Status
     status: u8
@@ -88,6 +125,46 @@ reply Described
     icmp_errors: u64
     filtered: u64
     dns: u32
+
+# What Ping6 is answered: OK, who answered and the hop limit its packet came with.
+reply Pong6
+    status: u8
+    from_first: u64
+    from_last: u64
+    hop_limit: u8
+
+# What Info6 is answered: OK, the router and the name server a router named (all zeros: none), then the addresses, abi::net::INFO6_ADDRESS (18) bytes each - the address (16), its prefix's length, its state (abi::net::ADDRESS_*).
+reply Described6
+    status: u8
+    router_first: u64
+    router_last: u64
+    dns_first: u64
+    dns_last: u64
+    addresses: bytes
+
+# On an IPv6 socket's channel, both ways: one datagram, as Datagram.
+reply Datagram6
+    address_first: u64
+    address_last: u64
+    port: u16
+    data: bytes
+
+# On an IPv6 socket's channel, as Undelivered: from ffff:...:ffff port 0.
+reply Undelivered6
+    from_first: u64
+    from_last: u64
+    from_port: u16
+    status: u8
+    to_first: u64
+    to_last: u64
+    to_port: u16
+
+# On an IPv6 listener's channel, to the program: as Connection.
+reply Connection6
+    address_first: u64
+    address_last: u64
+    port: u16
+    handle connection
 
 # What Ping is answered: OK, who answered and the time to live its packet came with.
 reply Pong

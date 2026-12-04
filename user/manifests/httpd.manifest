@@ -3,5 +3,6 @@
 uses net from net.admin
 uses files from files.look
 uses tmp from tmp.look
+uses mnt from mnt.look
 uses dev
 uses proc

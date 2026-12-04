@@ -117,6 +117,19 @@ impl Nic {
         Stats::from_bytes(&reply[1..1 + length]).ok_or(NicError::Refused(nic::BAD_REQUEST))
     }
 
+    /// The groups whose frames the card takes from now on (K36), as
+    /// well as this card's own and everyone's: IPv6's.
+    pub fn groups(&self, groups: &[[u8; nic::ADDRESS]]) -> Result<(), NicError> {
+        let mut request = [0u8; 1 + nic::GROUPS_MAX * nic::ADDRESS];
+        request[0] = nic::GROUPS;
+        let count = groups.len().min(nic::GROUPS_MAX);
+        for (bytes, group) in request[1..].chunks_exact_mut(nic::ADDRESS).zip(&groups[..count]) {
+            bytes.copy_from_slice(group);
+        }
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&request[..1 + count * nic::ADDRESS], &mut reply).map(|_| ())
+    }
+
     /// A request as raw bytes, answered or not - for checking what the
     /// driver makes of wrong ones.
     pub fn raw(&self, request: &[u8]) -> Result<(), NicError> {
