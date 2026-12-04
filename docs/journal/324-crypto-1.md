@@ -1,6 +1,6 @@
 # Packages: a signed format, and the test disks made of them
 
-*Journal entry #NNN · J98 and J100 of Era 26, in a branch (`crypto-1`) stacked on `net-8`. Written on TheJat-WSL/ci, the night of 2026-12-03 (the user asleep, building the planned items while MaK-WSL's night test ran). The branch's other two items wait: K106 and J99 need the shell to grant an installed program's manifest, and the shell is MaK-WSL's (`shell-1`, the agreement of 2026-12-03).*
+*Journal entry #324 · J98 and J100 of Era 26, in a branch (`crypto-1`) stacked on `net-8`. Written on TheJat-WSL/ci, the night of 2026-12-03 (the user asleep, building the planned items while MaK-WSL's night test ran). The branch's other two items wait: K106 and J99 need the shell to grant an installed program's manifest, and the shell is MaK-WSL's (`shell-1`, the agreement of 2026-12-03).*
 
 ## Why
 

@@ -7436,3 +7436,19 @@ Start: `make run64` with a server on the host: `openssl s_server -www -tls1_3 -a
 | `netsurvive` | `[netsurvive] 13 checks, all passed` |
 
 Automated: `cargo test --features audited` in `tls/`; `make tcp64-test`.
+
+---
+
+## 324 · Packages: a signed format, and the test disks made of them
+
+[The entry](journal/324-crypto-1.md)
+
+Start: on the host, after a build (`make user64`)
+
+| Type | You should see |
+|---|---|
+| `tools/pkgtool/target/release/pkgtool installed build/serial64.log.disk` | each program, `0.1.0` |
+| `tools/tfstool-rs/target/release/tfstool get build/serial64.log.disk var/packages/ls` | `package ls`, its key id, `file bin/ls`, its manifest |
+| `tools/pkgtool/target/release/pkgtool key /tmp/mine` then `pkgtool show A.pkg --trust /tmp/mine.pub` | `signed by a key not trusted` |
+
+Automated: `cargo test --features audited` in `pkg/`, `cargo test` in `tools/pkgtool`; `make boot64-test`.
