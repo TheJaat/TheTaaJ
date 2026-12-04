@@ -1,6 +1,6 @@
 # Hard links: TaajFS version 9
 
-*Journal entry #NNN · J109, in a branch (`taajfs-9`) stacked on `files-1`. Written on TheJat-WSL/ci, the night of 2026-12-03 (the user asleep, building the planned items while MaK-WSL's night test ran). K184, the other item planned for this branch, waits: its keys need users (K108, `files-2`) and the key service (K182).*
+*Journal entry #321 · J109, in a branch (`taajfs-9`) stacked on `files-1`. Written on TheJat-WSL/ci, the night of 2026-12-03 (the user asleep, building the planned items while MaK-WSL's night test ran). K184, the other item planned for this branch, waits: its keys need users (K108, `files-2`) and the key service (K182).*
 
 ## Why
 
