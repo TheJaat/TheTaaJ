@@ -3327,6 +3327,13 @@ test64:
 test64-again:
 	@MAKE="$(MAKE)" TEST_JOBS="$(TEST_JOBS)" TEST64_SHARED="$(TEST64_SHARED)" TEST64_PARTS="$(TEST64_PARTS)" sh tools/test64.sh again
 
+# Parts run again and again, to find the flaky ones (J95, tools/repeat.py):
+#   make repeat PARTS="crash64-test aarch64-thread-test" TIMES=20
+# build/repeat/report.md has each part's rate and its first failure.
+.PHONY: repeat
+repeat:
+	@MAKE="$(MAKE)" TEST_JOBS="$(TEST_JOBS)" TEST64_SHARED="$(TEST64_SHARED)" TEST64_PARTS="$(TEST64_PARTS)" PARTS="$(PARTS)" TIMES="$(TIMES)" python3 tools/repeat.py
+
 # What test64-shared builds is then not built again: the second step is
 # told it is up to date (make -o). Most of it is .PHONY, so make would
 # otherwise run it again before each part that names it - relinking
