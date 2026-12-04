@@ -7475,3 +7475,22 @@ Start: `make run64`
 | `ls /mnt` (with a FAT disk as the second disk) | its files, on the first try after boot |
 
 Automated: `cargo test` in `syslog/`; `make crash64-test mnt64-test basics64-test aarch64-basics-test`.
+
+---
+
+## 327 · The keyring: keys a program may use but never read
+
+[The entry](journal/327-crypto-2b.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `keyring state` | `keyring: locked` |
+| `keyring unlock < pass` (the file put on the run disk from the host first: `tfstool put build/run64.disk pass FILE`; `write pass ...` would put the passphrase in the log with its line) | `keyring: unlocked (a new ring, made with this passphrase)` the first time; `keyring: unlocked` after |
+| `keyring unlock` | `keyring: typed here, the passphrase would be shown ...` |
+| `keyring make sign mine` then `keyring public mine` | `keyring: made mine, a sign key`, then 64 hex digits |
+| `keyring list` / `keyring lock` / `keyring forget mine` | `mine` / `keyring: locked` / `keyring: forgot mine` |
+| `keycheck` | `[keycheck] 44 checks, all passed` (on a disk whose ring was made with keycheck's passphrase, or none) |
+
+Automated: `cargo test --features audited` in `keyring/`; `make keyring64-test aarch64-keyring-test`.
