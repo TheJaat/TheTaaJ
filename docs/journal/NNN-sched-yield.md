@@ -1,4 +1,4 @@
-# A yield gives the CPU away again, and three faults on main (sched-yield)
+# A yield gives the CPU away again, three faults on main, and a race in the log test (sched-yield)
 
 *Journal entry #NNN · MaK-WSL/sched, 2026-12-04. Branch `sched-yield`, from `main`; queued first in the night test, so that every branch after it is tested with it. Found by `dma-noncoherent`'s test64.*
 
@@ -184,6 +184,28 @@ put-tcc: cannot put lib/libc.a on build/vmware-disk.img
 #### Proof
 
 `make run-disk RUN_DISK=build/vmware-disk.img` with the new default made the disk whole: `tfstool fsck`: `33 directories, 525 files ... 7230 of 32768 blocks in use`, clean. That disk, with this branch's ISO, is the one given to the user for VMware.
+
+
+## Part 3: found by the night test of 2026-12-04
+
+### 1. The log test read the system log before it was written
+
+#### Evidence
+
+`aarch64-log-test` failed in the night test's run of this branch (main merged in), and again when it was run alone: `log -s hello did not show the self-test's two hellos`. In `build/aarch64/log.log.first`, `log` answered `no system log yet (/var/log/system.log not there: no disk, or the log service has not written)`. Meanwhile `logd` was still saying `crash report: ...` for the self-test's crashes. The host was loaded: six parts failed in that run, and the other five passed on the retry.
+
+#### Cause
+
+The test typed `log -s hello` as soon as the shell was ready. But `logd` writes in one pass: first the crash reports (eight files, each with `latest` again), then the system log. Under TCG on a loaded host, the shell was ready in the middle of that pass, so the file was not there yet. Nothing said when it was. It was a race in the test, waiting to happen on any slow machine.
+
+#### Fix
+
+- `logd` (`user/src/bin/logd.rs`) says once, when the system log is first on the disk: `[logd] the system log is on the disk: /var/log/system.log`.
+- `log-test.sh` (TheKernel) waits for that line (`see~~:`, 90 s at most) before its first key, in both boots, on both CPUs.
+
+#### Proof
+
+The night test's run of this branch, again, after the fix.
 
 ## Testing note
 
