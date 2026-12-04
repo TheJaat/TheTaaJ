@@ -7524,3 +7524,19 @@ Start: in a checkout, after `make test64`'s builds.
 | `make repeat` | `usage: make repeat PARTS="PART ..." TIMES=N ...` |
 
 Automated: none of its own. It is the tool the parts are checked with.
+
+---
+
+## 330 · Our own ISO writer
+
+[The entry](journal/330-iso-1.md)
+
+Start: on the host, after `make mkiso`
+
+| Type | You should see |
+|---|---|
+| `tools/mkiso/target/release/mkiso -b stage1.bin -o /tmp/t.iso build/iso64` | nothing, and `/tmp/t.iso` |
+| `xorriso -indev /tmp/t.iso -find /` | `'/STAGE1.BIN'`, `'/KERNEL/KERNEL.ELF'`, ... |
+| `make run64` | TheTaaJ booting from `image64.iso`, made by mkiso |
+
+Automated: `cargo test` in `tools/mkiso`; `make boot64-test stick64-test install64-test`.
