@@ -45,8 +45,8 @@ Every Rust program on TheTaaJ was `#![no_std]`, written against the `taaj` crate
   - `setgroups`, `setuid`, `setgid`, `setsid`, `setpgid` and `chroot`, as the system's model is - no users or groups yet, each process its own session and group, files by namespace (ENOSYS);
   - `sysconf`: `_SC_HOST_NAME_MAX`, and the processors the calling thread may run on (it said 1, from when a program had one thread);
   - `WIFCONTINUED` and `WCOREDUMP` (never true of a status here);
-  - `MSG_PEEK` and `SO_LINGER` named and refused;
-  - `_Unwind_Backtrace` and `_Unwind_GetIP` until J16: a backtrace with no frames, nothing made up.
+  - `MSG_PEEK` and `SO_LINGER` named and refused.
+- **The unwinder is the C++ port's own libunwind**: a Rust std program is linked as a C++ program is (`user/cxx.ld`, which keeps the unwind tables), with `libunwind.a` made from the port's libunwind objects. std's backtraces walk real frames, and there is one unwinder for both languages.
 - **`rusthello`** (`ports/rust/hello`), the boot test's program, 23 checks:
   - files, directories and their metadata;
   - the environment, the arguments, the current directory and the program's own file;
@@ -72,6 +72,7 @@ Every Rust program on TheTaaJ was `#![no_std]`, written against the `taaj` crate
   - std twice linked against a stale libc crate: `-Zbuild-std` treats std's sources as fixed. Now every rebuild is clean by construction (the stamp's directory).
   - The generator skipped its own crate (a path test matched `taaj-libc`), and wrote negative numbers into unsigned constants.
   - The first `getsockopt` had no C declaration.
+- **A stand-in unwinder in libc would have broken every C++ program.** The first std build took `_Unwind_Backtrace` and `_Unwind_GetIP` from a two-function stand-in in libc.a. libc++.a holds libunwind, with both; a C++ program that throws pulls them from there, and libc.a's - one global object with everything of libc's Rust in it - would have clashed ("duplicate symbol"). It was found by reading, before the C++ boots ran. The stand-in is gone; Rust std programs link libunwind as C++ programs do.
 - **`clib` assumed one processor**: its sysconf check said `== 1`; now the processors are counted, and it checks `>= 1` and that both questions agree.
 - **What the boot tests of `iso-1`, run from this tree, showed**: install and A/B boots failing for a stale bootloader checkout (MaK-WSL's boot-3 had added `diskboot.bin`) - the checkout updated to main's pointer, nothing changed in it.
 
@@ -85,7 +86,7 @@ Every Rust program on TheTaaJ was `#![no_std]`, written against the `taaj` crate
 
 ## Not done
 
-- **J16, unwinding**: backtraces have no frames until there is an unwinder (`_Unwind_*` from `.eh_frame_hdr`); `panic = "abort"` until then.
+- **J16, unwinding**: backtraces checked on TheTaaJ; `panic = "unwind"` (std built so, and libunwind made thread-safe - the port builds it `_LIBUNWIND_HAS_NO_THREADS`, from before programs had threads).
 - **Not in libc yet** - std's calls refuse them, and say so:
   - peeking at a socket;
   - socket timeouts (SO_RCVTIMEO/SNDTIMEO);

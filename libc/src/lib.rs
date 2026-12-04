@@ -127,7 +127,6 @@ pub mod signals;
 pub mod system;
 pub mod threads;
 pub mod timers;
-pub mod unwind;
 
 use alloc::string::String;
 use alloc::vec::Vec;

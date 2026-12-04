@@ -2124,24 +2124,29 @@ STD_A64_LOG   = $(BUILD_DIR)/aarch64/std.log
 rust-std:
 	@sh tools/build-std.sh
 
-# rust-hello ARCH LIBC_DIR: rusthello for ARCH, linked with LIBC_DIR's
-# libc.a (its -lm, -lrt and -lpthread empty: all of it is in libc.a).
+# rust-hello ARCH LIBC_DIR CXX_DIR: rusthello for ARCH, linked as a C++
+# program is (user/cxx.ld, which keeps the unwind tables), with LIBC_DIR's
+# libc.a (its -lm, -lrt and -lpthread empty: all of it is in libc.a) and
+# the C++ port's libunwind, from CXX_DIR (the unwinder std's backtraces
+# and panics use - one, the same as C++ programs': a stand-in in libc
+# clashed with it).
 define rust-hello
 	@mkdir -p $(RUST_STD_DIR)/$(1)
 	@ln -sf $(abspath $(2))/libc.a $(RUST_STD_DIR)/$(1)/libc.a
 	@for l in m rt pthread; do [ -f $(RUST_STD_DIR)/$(1)/lib$$l.a ] || $(LLVM_AR) rc $(RUST_STD_DIR)/$(1)/lib$$l.a; done
+	@rm -f $(RUST_STD_DIR)/$(1)/libunwind.a && $(LLVM_AR) rcs $(RUST_STD_DIR)/$(1)/libunwind.a $(3)/obj/unwind/*.o
 	cd ports/rust/hello && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc \
-	    RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/user.ld)" \
+	    RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/cxx.ld) -C link-arg=-lunwind" \
 	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q -Zbuild-std=std,panic_abort -Zjson-target-spec \
 	    --target ../$(1)-unknown-taaj.json --target-dir $(abspath $(RUST_STD_DIR))/target/$$(cut -c1-16 $(abspath $(RUST_TAAJ))/.taaj-stamp)
 	@cp $(RUST_STD_DIR)/target/$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp)/$(1)-unknown-taaj/release/rusthello $(RUST_STD_DIR)/rusthello-$(1)
 endef
 
-rusthello64: rust-std libc64
-	$(call rust-hello,x86_64,$(C_BIN))
+rusthello64: rust-std libc64 cxx64
+	$(call rust-hello,x86_64,$(C_BIN),$(CXX_X86_DIR))
 
-rusthello-aarch64: rust-std cprogs-aarch64
-	$(call rust-hello,aarch64,$(C_A64_BIN))
+rusthello-aarch64: rust-std cprogs-aarch64 cxx-aarch64
+	$(call rust-hello,aarch64,$(C_A64_BIN),$(CXX_A64_DIR))
 
 std64-test: iso64 cprogs64 tfstool-rs rusthello64
 	$(call make-test-disk,$(STD64_LOG).disk)
