@@ -62,7 +62,14 @@ impl Audio {
     /// else plays - or, if what "audio" names is the driver itself
     /// (which does not take OPEN), the driver.
     pub fn find() -> Result<Audio, AudioError> {
-        let service = crate::services().ok_or(AudioError::NoCard)?.lookup("audio").map_err(|_| AudioError::NoCard)?;
+        Audio::find_in(&crate::services().ok_or(AudioError::NoCard)?)
+    }
+
+    /// The same, in `services`: for a service, whose names are a channel
+    /// granted to it, not the startup's (the display's screen reader,
+    /// K127).
+    pub fn find_in(services: &crate::services::Services) -> Result<Audio, AudioError> {
+        let service = services.lookup("audio").map_err(|_| AudioError::NoCard)?;
         let shared = Audio { driver: service };
         let Ok((ours, theirs)) = crate::channel_create() else { return Ok(shared) };
         let (answer, answer_theirs) = match crate::channel_create() {

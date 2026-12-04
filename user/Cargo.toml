@@ -23,6 +23,8 @@ crypto = { path = "../crypto", features = ["audited"] }
 # Pictures: the image viewer and the file manager (K121, K122).
 image = { path = "../image" }
 console = { path = "../console" }
+# The voice: text to speech, for the screen reader (K127).
+speech = { path = "../speech" }
 script = { path = "../script" }
 heap = { path = "../heap" }
 fileserver = { path = "../fileserver" }

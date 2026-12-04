@@ -14,6 +14,7 @@
 #define WINDOW_OP_RESIZED 5
 #define WINDOW_OP_ATTENTION 6
 #define WINDOW_OP_SETTING 7
+#define WINDOW_OP_SAY 8
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t window_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -98,7 +99,7 @@ static inline size_t window_attention_encode(unsigned char *out, size_t room)
     return at;
 }
 
-/* Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT). Handles: none. Its length, or 0 if it does not fit. */
+/* Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT, READER). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t window_setting_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t value)
 {
     size_t at = 0;
@@ -107,6 +108,17 @@ static inline size_t window_setting_encode(unsigned char *out, size_t room, uint
     if (!taaj_put_u8(out, room, &at, kind))
         return 0;
     if (!taaj_put_u8(out, room, &at, value))
+        return 0;
+    return at;
+}
+
+/* Program to server: text for the screen reader to say (K127), 1 to SAY_MAX bytes - said only while the reader is on and the window has the focus. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_say_encode(unsigned char *out, size_t room, const void *text, size_t text_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 8))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, text, text_length))
         return 0;
     return at;
 }
@@ -307,6 +319,28 @@ static inline size_t window_contrast_encode(unsigned char *out, size_t room, uin
     if (!taaj_put_u8(out, room, &at, kind))
         return 0;
     if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* Server to program: kind 15 (READER), the screen reader 1 on, 0 off (K127). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_reader_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* Server to program, to the terminal only: kind 16 (SPEAK), what the screen reader's voice says, 0 to SAY_MAX bytes - none to stop (K127). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_speak_encode(unsigned char *out, size_t room, uint8_t kind, const void *text, size_t text_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, text, text_length))
         return 0;
     return at;
 }

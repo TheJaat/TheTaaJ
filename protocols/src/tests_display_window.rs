@@ -38,6 +38,7 @@ fn display_bytes_are_the_first_bytes_of_abi_display() {
         (display::OP_ACCEL, hand::ACCEL),
         (display::OP_CONTRAST, hand::CONTRAST),
         (display::OP_ZOOM, hand::ZOOM),
+        (display::OP_READER, hand::READER),
     ];
     for (described, real) in ops {
         assert_eq!(described, real);
@@ -122,6 +123,7 @@ fn display_messages_the_shell_writes() {
     assert_eq!(generated(|out| display::Accel { level: hand::ACCEL_MAX }.encode(out)), [hand::ACCEL, hand::ACCEL_MAX]);
     assert_eq!(generated(|out| display::Contrast { on: 1 }.encode(out)), [hand::CONTRAST, 1]);
     assert_eq!(generated(|out| display::Zoom { zoom: 3 }.encode(out)), [hand::ZOOM, 3]);
+    assert_eq!(generated(|out| display::Reader { on: 1 }.encode(out)), [hand::READER, 1]);
     // Nothing after it.
     assert_eq!(generated(|out| display::Bench.encode(out)), [hand::BENCH]);
     assert_eq!(generated(|out| display::Read.encode(out)), [hand::READ]);
@@ -133,7 +135,7 @@ fn display_messages_the_shell_writes() {
 
 #[test]
 fn window_requests_are_gui_s() {
-    let cases: [(gp::Request, window::Request); 9] = [
+    let cases: [(gp::Request, window::Request); 11] = [
         (gp::Request::Damage(Rect::new(4, 5, 100, 30)), window::Request::Damage(window::Damage { x: 4, y: 5, width: 100, height: 30 })),
         (gp::Request::Damage(Rect::new(0, 2048, 2048, 0)), window::Request::Damage(window::Damage { x: 0, y: 2048, width: 2048, height: 0 })),
         (gp::Request::Title(b"counter: 3"), window::Request::Title(window::Title { title: b"counter: 3" })),
@@ -143,6 +145,8 @@ fn window_requests_are_gui_s() {
         (gp::Request::Resized { width: 480, height: 312 }, window::Request::Resized(window::Resized { width: 480, height: 312 })),
         (gp::Request::Attention, window::Request::Attention(window::Attention)),
         (gp::Request::Setting { kind: hand::ACCEL, value: 2 }, window::Request::Setting(window::Setting { kind: hand::ACCEL, value: 2 })),
+        (gp::Request::Setting { kind: hand::READER, value: 1 }, window::Request::Setting(window::Setting { kind: hand::READER, value: 1 })),
+        (gp::Request::Say(b"bin  docs"), window::Request::Say(window::Say { text: b"bin  docs" })),
     ];
     for (real, described) in cases {
         let real_bytes = generated(|out| real.encode(out));
@@ -154,6 +158,7 @@ fn window_requests_are_gui_s() {
             window::Request::Resized(m) => m.encode(out),
             window::Request::Attention(m) => m.encode(out),
             window::Request::Setting(m) => m.encode(out),
+            window::Request::Say(m) => m.encode(out),
             window::Request::Version(m) => m.encode(out),
         });
         assert_eq!(described_bytes, real_bytes, "{real:?}");
@@ -201,6 +206,10 @@ fn window_events_are_gui_s() {
     check(gp::Event::Cut, &|o| window::Cut { kind: 12 }.encode(o));
     check(gp::Event::Launch(b"terminal"), &|o| window::Launch { kind: 13, name: b"terminal" }.encode(o));
     check(gp::Event::Contrast(true), &|o| window::Contrast { kind: 14, on: 1 }.encode(o));
+    check(gp::Event::Reader(true), &|o| window::Reader { kind: 15, on: 1 }.encode(o));
+    check(gp::Event::Reader(false), &|o| window::Reader { kind: 15, on: 0 }.encode(o));
+    check(gp::Event::Speak(b"terminal, window"), &|o| window::Speak { kind: 16, text: b"terminal, window" }.encode(o));
+    check(gp::Event::Speak(b""), &|o| window::Speak { kind: 16, text: b"" }.encode(o));
     assert_eq!(window::Paste::HANDLES, 1);
     // And back: what the server sends reads as the described reply.
     let n = gp::Event::Wheel { x: -5, y: 300, clicks: -2 }.encode(&mut out).unwrap();

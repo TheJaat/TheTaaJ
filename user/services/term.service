@@ -2,10 +2,14 @@
 # by its ending only: it answers no requests.
 when terminal
 # The link to the display, the shell's keys, its own channel (K44), the
-# files read-only for the fonts (K117), and its text, kept.
+# files read-only for the fonts (K117), its names - "audio" only, for
+# the screen reader's voice, which the terminal has (K127) - and its
+# text, kept. The text last: it is given only on some machines.
 grant term.link.term send receive
 grant shell.keys.out send
 grant term.text.rx receive
 grant files.look.out send delegable
+grant names send
 grant screen.text read write if screen-text
+uses audio
 priority interactive

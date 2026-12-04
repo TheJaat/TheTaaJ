@@ -78,15 +78,23 @@ impl Calc {
                     Err(error) => self.value = String::from(error.describe()),
                 }
                 log!("{} = {}", self.sum, self.value);
+                // The screen reader (K127): the answer.
+                let said = alloc::format!("equals {}", self.value);
+                self.app.say(&said);
             }
             "C" => {
                 self.sum.clear();
                 self.value = String::from("0");
+                self.app.say("clear");
             }
             "back" => {
                 self.sum.pop();
+                self.app.say("deleted");
             }
-            typed if self.sum.len() < 40 => self.sum.push_str(typed),
+            typed if self.sum.len() < 40 => {
+                self.sum.push_str(typed);
+                self.app.say(typed);
+            }
             _ => {}
         }
         self.show();
@@ -119,6 +127,8 @@ fn main() -> i64 {
                     calc.press(KEYS[(index - 2) / 4][(index - 2) % 4]);
                 } else {
                     calc.show();
+                    // Tab: the key now with the focus, said (K127).
+                    calc.app.read(&calc.form);
                 }
             }
             AppEvent::Pointer { x, y, buttons } => match calc.form.pointer(x, y, buttons) {

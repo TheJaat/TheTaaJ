@@ -74,6 +74,7 @@ use gui::protocol::{Event, Notice, Open, Request};
 use gui::trusted::{Outcome as Trusted_, Screen as TrustedScreen, Trusted};
 use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
 use gui::toolkit::{draw_frame, draw_grip, draw_menu_entry, draw_notice_box, draw_task, Theme, GLYPH_WIDTH, TEXT_SCALE};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -553,6 +554,13 @@ struct Server {
     /// Settings windows asked for (K121's `settings`), done after the
     /// batch as the shell's `display` commands are.
     settings: Vec<(u8, u8)>,
+    /// The screen reader (K127): on or off. What it says goes to the
+    /// terminal, which has the voice (`Event::Speak`).
+    reader: bool,
+    /// What the system's screen said last (its heading, the length of
+    /// what is typed): a passphrase's keys are said as "star", the
+    /// heading once.
+    trusted_last: (&'static str, usize),
 }
 
 /// The panel's menu (K119): the programs it starts, in its order - the
@@ -569,6 +577,7 @@ const NOTICE_HEIGHT: u32 = 36;
 const KEY_ESCAPE: u16 = 1;
 const KEY_TAB: u16 = 15;
 const KEY_L: u16 = 38;
+const KEY_S: u16 = 31;
 const KEY_F4: u16 = 62;
 const KEY_F7: u16 = 65;
 const KEY_F8: u16 = 66;
@@ -632,7 +641,9 @@ impl Server {
                 println!("[display] window {to}: its attention answered");
             }
             let title = self.title(to);
-            println!("[display] focus: window {to} \"{}\"", core::str::from_utf8(title.as_bytes()).unwrap_or("?"));
+            let title = core::str::from_utf8(title.as_bytes()).unwrap_or("?");
+            println!("[display] focus: window {to} \"{title}\"");
+            self.say(&format!("{title}, window"));
         }
         if let Some((id, x, y)) = response.moved {
             println!("[display] window {id} moved to ({x}, {y})");
@@ -645,6 +656,7 @@ impl Server {
         }
         if let Some(id) = response.minimised {
             println!("[display] window {id} minimised");
+            self.say("minimised");
         }
         if let Some(id) = response.restored {
             println!("[display] window {id} restored");
@@ -761,6 +773,13 @@ impl Server {
             self.trusted_said(outcome);
             return true;
         }
+        // Ctrl+Alt+S: the screen reader on or off (K127) - here, before
+        // the system's screen takes every key, so that it can be turned
+        // on at the lock too, where it is needed most.
+        if pressed && held(CONTROL | ALT) && code == KEY_S {
+            self.set_reader(!self.reader);
+            return true;
+        }
         if self.trusted.active() {
             // Its keys: a key's one byte (an arrow's three are not one).
             if let (true, Some(&[byte])) = (down, bytes) {
@@ -837,8 +856,90 @@ impl Server {
         if !said.is_empty() {
             println!("[display] the system's screen: {said}");
         }
+        // Aloud (K127): what changed, then the screen's heading when it
+        // is a new one - or, a passphrase being typed, "star" for each
+        // key, as the screen shows it; never the key itself.
+        let (heading, typed) = self.trusted.lines();
+        let typed = typed.len();
+        let (last_heading, last_typed) = core::mem::replace(&mut self.trusted_last, (heading, typed));
+        if heading != last_heading || !matches!(outcome, Trusted_::Changed) {
+            let mut aloud = String::from(said);
+            if heading != last_heading && !heading.is_empty() {
+                if !aloud.is_empty() {
+                    aloud.push_str(". ");
+                }
+                aloud.push_str(heading);
+                if matches!(self.trusted.screen(), TrustedScreen::Menu) {
+                    aloud.push_str(". L: lock the screen. Escape: back to the windows.");
+                }
+            }
+            self.say(&aloud);
+        } else if typed > last_typed {
+            self.say("star");
+        } else if typed < last_typed {
+            self.say("deleted");
+        }
         let screen = self.desktop.screen();
         self.damage.add(screen);
+    }
+
+    /// Says `text` if the screen reader is on (K127): the newest text
+    /// cuts off the one being said. To the terminal, which has the voice
+    /// (`Event::Speak`); without one, nothing is said. At most SAY_MAX
+    /// bytes, cut at a character's edge.
+    fn say(&self, text: &str) {
+        if self.reader && !text.is_empty() {
+            self.speak(text);
+        }
+    }
+
+    /// Whatever is being said, stopped: what it was about has gone.
+    fn hush(&self) {
+        if self.reader {
+            self.speak("");
+        }
+    }
+
+    fn speak(&self, text: &str) {
+        let mut end = text.len().min(gui::protocol::SAY_MAX);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if let Some(client) = self.terminal.and_then(|id| self.client(id)) {
+            client.send(Event::Speak(&text.as_bytes()[..end]));
+        }
+    }
+
+    /// The screen reader on or off (K127): Ctrl+Alt+S, `display reader`,
+    /// the settings window. Every window is told, as of high contrast,
+    /// so that the ones that have text to say say it.
+    fn set_reader(&mut self, on: bool) {
+        if on && self.terminal.is_none() {
+            println!("[display] the screen reader has no voice: there is no terminal to say it");
+        }
+        if self.reader == on {
+            return;
+        }
+        if !on {
+            // Said before it goes quiet: the user must know it went.
+            self.say("Screen reader off.");
+        }
+        self.reader = on;
+        println!("[display] screen reader {}", if on { "on" } else { "off" });
+        let mut told = 0;
+        for client in self.clients.iter().flatten() {
+            client.send(Event::Reader(on));
+            told += 1;
+        }
+        println!("[display] screen reader told to {told} windows");
+        if on {
+            let mut said = String::from("Screen reader on.");
+            if let Some(focus) = self.desktop.focus() {
+                let title = self.title(focus);
+                said.push_str(&format!(" {}, window.", core::str::from_utf8(title.as_bytes()).unwrap_or("")));
+            }
+            self.say(&said);
+        }
     }
 
     /// A notification (K126): shown at the top right, over everything,
@@ -850,6 +951,7 @@ impl Server {
         }
         self.notices.push((String::from(notice.text), taaj::ticks() + NOTICE_TICKS));
         println!("[display] notification: {}", notice.text);
+        self.say(&format!("Notification: {}", notice.text));
         let area = self.notice_area();
         self.damage.add(area);
     }
@@ -1091,6 +1193,9 @@ impl Server {
         if self.contrast {
             client.send(Event::Contrast(true));
         }
+        if self.reader {
+            client.send(Event::Reader(true));
+        }
         self.clients[slot] = Some(client);
         if terminal {
             self.terminal = Some(id);
@@ -1199,6 +1304,13 @@ impl Server {
             Some(Request::Setting { kind, value }) => {
                 if self.settings.len() < 8 {
                     self.settings.push((kind, value));
+                }
+            }
+            // Text to say (K127): from the window with the focus only - one
+            // behind it must not talk over the one being used.
+            Some(Request::Say(text)) => {
+                if self.desktop.focus() == Some(id) {
+                    self.say(&String::from_utf8_lossy(text));
                 }
             }
             Some(Request::Title(title)) => {
@@ -1329,6 +1441,16 @@ impl Server {
             // The panel's menu (K119).
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
+                if open {
+                    // Its entries with the digit that starts each.
+                    let mut said = String::from("Menu.");
+                    for (n, name) in LAUNCHERS.iter().enumerate() {
+                        said.push_str(&format!(" {}, {name}.", n + 1));
+                    }
+                    self.say(&said);
+                } else {
+                    self.hush();
+                }
                 self.desktop.set_menu(open)
             }
             Decision::Launch { entry } => {
@@ -1336,7 +1458,9 @@ impl Server {
                 return;
             }
             Decision::KeyMode { on } => {
-                println!("[display] {}", if on { "moving or resizing by keys: arrows, Enter, Escape" } else { "moving or resizing by keys ended" });
+                let said = if on { "moving or resizing by keys: arrows, Enter, Escape" } else { "moving or resizing by keys ended" };
+                println!("[display] {said}");
+                self.say(said);
                 self.key_mode = on;
                 return;
             }
@@ -1703,6 +1827,8 @@ fn main() -> i64 {
         zoom: 1,
         pointer_at: (width as i32 / 2, height as i32 / 2),
         settings: Vec::new(),
+        reader: false,
+        trusted_last: ("", 0),
     };
     server.desktop.set_menu_entries(LAUNCHERS.len());
     server.compose(server.desktop.screen());
@@ -1884,7 +2010,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -2037,6 +2163,7 @@ impl Server {
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
+            [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {
                 mouse.acceleration.set_level(level);

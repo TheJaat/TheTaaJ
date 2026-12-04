@@ -158,6 +158,8 @@ const RESIZE: u8 = 11;
 const CUT: u8 = 12;
 const LAUNCH: u8 = 13;
 const CONTRAST: u8 = 14;
+const READER: u8 = 15;
+const SPEAK: u8 = 16;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -224,6 +226,20 @@ pub enum Event<'a> {
     /// or in its usual colours. Sent to every window when it changes,
     /// and to a new one after `Opened` while it is on.
     Contrast(bool),
+    /// The screen reader turned on or off (K127, Ctrl+Alt+S): while it
+    /// is on, a window may ask for its new text to be said
+    /// (`Request::Say`). Sent as `Contrast` is: to every window when it
+    /// changes, and to a new one after `Opened` while it is on.
+    Reader(bool),
+    /// To the terminal only (K127): text for the screen reader's voice,
+    /// at most SAY_MAX bytes - empty to stop what is being said. The
+    /// terminal has the voice (`taaj::speaker`), as it has the shell:
+    /// the display has no room for another start-up handle, and the
+    /// synthesis is better outside the process that draws the screen.
+    /// The display decides what is said - its own words, and the
+    /// window with the focus's `Request::Say` - and the terminal says
+    /// it, its own text too only once the display has passed it back.
+    Speak(&'a [u8]),
 }
 
 impl<'a> Event<'a> {
@@ -289,6 +305,17 @@ impl<'a> Event<'a> {
                 writer.byte(CONTRAST)?;
                 writer.byte(u8::from(on))?;
             }
+            Event::Reader(on) => {
+                writer.byte(READER)?;
+                writer.byte(u8::from(on))?;
+            }
+            Event::Speak(text) => {
+                if text.len() > SAY_MAX {
+                    return None;
+                }
+                writer.byte(SPEAK)?;
+                writer.bytes(text)?;
+            }
         }
         Some(writer.length)
     }
@@ -325,6 +352,8 @@ impl<'a> Event<'a> {
             (CUT, 0) => Some(Event::Cut),
             (LAUNCH, 1..=TITLE_MAX) => Some(Event::Launch(rest)),
             (CONTRAST, 1) if rest[0] <= 1 => Some(Event::Contrast(rest[0] == 1)),
+            (READER, 1) if rest[0] <= 1 => Some(Event::Reader(rest[0] == 1)),
+            (SPEAK, 0..=SAY_MAX) => Some(Event::Speak(rest)),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (RESIZE, 8) => Some(Event::Resize {
                 width: u32::from_le_bytes(rest[0..4].try_into().ok()?),
@@ -343,6 +372,12 @@ const COPIED: u8 = 4;
 const RESIZED: u8 = 5;
 const ATTENTION: u8 = 6;
 const SETTING: u8 = 7;
+const SAY: u8 = 8;
+
+/// The most text one `Request::Say` carries (K127's screen reader): a
+/// line or two - what is said is the latest, and a long text would only
+/// be cut off by the next.
+pub const SAY_MAX: usize = 240;
 
 /// What a program asks of the server about its window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -377,6 +412,13 @@ pub enum Request<'a> {
     /// in `input::Layout::ALL`. What the shell's `display` commands do,
     /// from a window: preferences, not powers - any window may ask.
     Setting { kind: u8, value: u8 },
+    /// Text for the screen reader to say (K127), at most SAY_MAX bytes:
+    /// what the window has just shown - a terminal's new lines, the
+    /// characters typed as they are echoed. Said only while the reader
+    /// is on and the window has the focus, so that a window behind
+    /// cannot talk over the one being used; a newer text cuts off what
+    /// is being said.
+    Say(&'a [u8]),
 }
 
 impl<'a> Request<'a> {
@@ -425,6 +467,13 @@ impl<'a> Request<'a> {
                 writer.byte(kind)?;
                 writer.byte(value)?;
             }
+            Request::Say(text) => {
+                if text.is_empty() || text.len() > SAY_MAX {
+                    return None;
+                }
+                writer.byte(SAY)?;
+                writer.bytes(text)?;
+            }
         }
         Some(writer.length)
     }
@@ -446,6 +495,7 @@ impl<'a> Request<'a> {
             }
             (ATTENTION, 0) => Some(Request::Attention),
             (SETTING, 2) => Some(Request::Setting { kind: rest[0], value: rest[1] }),
+            (SAY, 1..=SAY_MAX) => Some(Request::Say(rest)),
             _ => None,
         }
     }
@@ -504,6 +554,31 @@ mod tests {
         assert_eq!(Open::decode(&long_message), None);
         assert_eq!(Open::decode(b"\x01\x0A\x00"), None);
         assert_eq!(Open::decode(b"\x02\x0A\x00\x0A\x00"), None);
+    }
+
+    #[test]
+    fn text_to_say_and_the_reader_go_there_and_back() {
+        let mut out = [0u8; SAY_MAX + 8];
+        let n = Request::Say(b"ls\nbin  docs").encode(&mut out).unwrap();
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Say(b"ls\nbin  docs")));
+        // Nothing to say, or more than the most: not sent, not read.
+        assert_eq!(Request::Say(b"").encode(&mut out), None);
+        assert_eq!(Request::Say(&[b'a'; SAY_MAX + 1]).encode(&mut out), None);
+        assert_eq!(Request::decode(&[SAY]), None);
+        let mut long = vec![SAY];
+        long.extend_from_slice(&[b'a'; SAY_MAX + 1]);
+        assert_eq!(Request::decode(&long), None);
+        for on in [false, true] {
+            let n = Event::Reader(on).encode(&mut out).unwrap();
+            assert_eq!(Event::decode(&out[..n]), Some(Event::Reader(on)));
+        }
+        assert_eq!(Event::decode(&[READER, 2]), None);
+        // What the terminal is to say; empty, to stop.
+        for text in [&b"terminal, window"[..], b""] {
+            let n = Event::Speak(text).encode(&mut out).unwrap();
+            assert_eq!(Event::decode(&out[..n]), Some(Event::Speak(text)));
+        }
+        assert_eq!(Event::Speak(&[b'a'; SAY_MAX + 1]).encode(&mut out), None);
     }
 
     #[test]

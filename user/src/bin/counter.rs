@@ -43,6 +43,8 @@ struct Counter {
     label: Label,
     add: Button,
     quit: Button,
+    /// The screen reader is on (K127): the new count is said.
+    reader: bool,
 }
 
 impl Counter {
@@ -86,6 +88,11 @@ impl Counter {
         self.count += 1;
         log!("clicks: {}", self.count);
         self.draw_label();
+        if self.reader {
+            let mut said = Buffer::<32>::new();
+            let _ = write!(said, "clicks: {}", self.count);
+            self.window.say(said.as_bytes());
+        }
     }
 }
 
@@ -111,6 +118,7 @@ fn main() -> i64 {
         label: Label { rect: Rect::new(16, 14, WIDTH - 32, 24) },
         add: Button::new(Rect::new(16, 56, 96, 36), b"+1"),
         quit: Button::new(Rect::new(128, 56, 96, 36), b"quit"),
+        reader: false,
     };
     counter.draw_all();
     log!("window {} open, {}x{}", counter.window.id(), WIDTH, HEIGHT);
@@ -214,7 +222,11 @@ fn main() -> i64 {
                 counter.draw_all();
                 log!("high contrast {}", if on { "on" } else { "off" });
             }
-            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) => {}
+            Event::Reader(on) => {
+                counter.reader = on;
+                log!("screen reader {}", if on { "on" } else { "off" });
+            }
+            Event::Opened { .. } | Event::Refused(_) | Event::Launch(_) | Event::Speak(_) => {}
         }
     }
 }

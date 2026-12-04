@@ -657,6 +657,8 @@ endef
 DISK_PROGRAMS += notify calc settings view fileman
 # The sound card's test tone (K47), and WAV files played (K48).
 DISK_PROGRAMS += beep play record
+# The voice (K127): text spoken, by the screen reader's synthesizer.
+DISK_PROGRAMS += say
 # The installer (K12), on a line of its own too, and the kernels' A and
 # B (K132).
 DISK_PROGRAMS += install kernels
@@ -1036,13 +1038,13 @@ RUN_MEMORY ?= 512M
 RUN_ACCEL ?= $(TAAJ_ACCEL)
 
 run64: iso64 run-disk
-	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(if $(TAAJ_CPU),-cpu $(TAAJ_CPU))
+	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS) $(if $(TAAJ_CPU),-cpu $(TAAJ_CPU))
 
 run64-uefi: iso64 run-disk
 ifneq ($(HAVE_CLANG),yes)
 	@echo "ERROR: no UEFI loader in the ISO - it needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
-	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS)
+	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -cdrom $(ISO64_IMG) -boot d -serial stdio $(RUN_DISK_ARGS) $(RUN_NET) $(RUN_USB_ARGS) $(RUN_SCREEN_ARGS) $(RUN_SOUND_ARGS)
 
 # Booted from the USB stick (make stick64), with no CD and no other
 # disk: a USB keyboard and mouse beside it. The files written land in
@@ -1053,6 +1055,12 @@ endif
 RUN_SCREEN ?=
 screen_comma := ,
 RUN_SCREEN_ARGS = $(if $(RUN_SCREEN),-vga none -device VGA$(screen_comma)edid=on$(screen_comma)xres=$(word 1,$(subst x, ,$(RUN_SCREEN)))$(screen_comma)yres=$(word 2,$(subst x, ,$(RUN_SCREEN)))$(screen_comma)vgamem_mb=64)
+# A sound card to hear (K47, K127's screen reader): `make run64
+# RUN_SOUND=pa` - QEMU's audio driver for the host's speakers (pa for
+# PulseAudio, which WSLg has; alsa, pipewire, coreaudio, dsound). None
+# unless asked for: a machine with no sound would not start.
+RUN_SOUND ?=
+RUN_SOUND_ARGS = $(if $(RUN_SOUND),-audiodev $(RUN_SOUND)$(screen_comma)id=snd0 -device intel-hda -device hda-output$(screen_comma)audiodev=snd0)
 RUN_STICK_ARGS = -device qemu-xhci,id=xhci -drive file=$(STICK64_IMG),format=raw,if=none,id=stick \
 	-device usb-storage,bus=xhci.0,drive=stick,bootindex=0 -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
 run64-stick: stick64
@@ -1156,6 +1164,17 @@ audio64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(AUDIO64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/audio-test.sh $(ISO64_IMG) $(AUDIO64_LOG).disk $(AUDIO64_LOG)
 	@echo "audio64-test passed"
+
+# The voice and the screen reader (K127): the same card, recorded; `say`
+# speaks, `display reader on` turns the screen reader on, and the
+# recording is measured on the host for a voice - its pitch, by
+# autocorrelation (scripts/speech-test.sh, speech-wav.py).
+SPEECH64_LOG = $(BUILD_DIR)/speech64.log
+.PHONY: speech64-test
+speech64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SPEECH64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/speech-test.sh $(ISO64_IMG) $(SPEECH64_LOG).disk $(SPEECH64_LOG)
+	@echo "speech64-test passed"
 
 # Each disk driver killed in the middle of its I/O (K82, Era 15's
 # measure): four PCs at once - virtio, SATA, NVMe and USB disks - each
@@ -1527,6 +1546,7 @@ kernel64-test:
 	cd ttf && cargo test
 	cd image && cargo test --release
 	cd gui && cargo test
+	cd speech && cargo test --release
 	$(MAKE) libc-test
 
 # Constant time, checked (K179). crypto-ct-test: the conditional branches
@@ -3284,6 +3304,7 @@ TEST64_PARTS = \
 	install64-test \
 	ab64-test \
 	audio64-test \
+	speech64-test \
 	kill64-test \
 	power64-test \
 	log64-test \

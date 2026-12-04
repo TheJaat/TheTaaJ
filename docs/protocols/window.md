@@ -80,13 +80,22 @@ Program to server: the window asks for the user's attention. Nothing follows.
 
 ## Setting (request 7)
 
-Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT).
+Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT, READER).
 
 | Byte | Field | Type |
 |---|---|---|
 | 0 | (what it is) | u8 = 7 |
 | 1 | kind | u8 |
 | 2 | value | u8 |
+
+## Say (request 8)
+
+Program to server: text for the screen reader to say (K127), 1 to SAY_MAX bytes - said only while the reader is on and the window has the focus.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 8 |
+| 1 | text | bytes |
 
 ## Open (a reply)
 
@@ -247,4 +256,22 @@ Server to program: kind 14 (CONTRAST), high contrast 1 on, 0 off.
 |---|---|---|
 | 0 | kind | u8 |
 | 1 | on | u8 |
+
+## Reader (a reply)
+
+Server to program: kind 15 (READER), the screen reader 1 on, 0 off (K127).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | on | u8 |
+
+## Speak (a reply)
+
+Server to program, to the terminal only: kind 16 (SPEAK), what the screen reader's voice says, 0 to SAY_MAX bytes - none to stop (K127).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | text | bytes |
 

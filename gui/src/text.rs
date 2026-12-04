@@ -271,6 +271,14 @@ pub struct Editor {
     action: Option<&'static str>,
 }
 
+/// The cursor's place and its line's length (`Editor::spot`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Spot {
+    pub row: usize,
+    pub column: usize,
+    pub length: usize,
+}
+
 impl Editor {
     /// An empty text - a new file - shown in `rows` x `columns`.
     pub fn new(rows: usize, columns: usize) -> Editor {
@@ -352,6 +360,38 @@ impl Editor {
     /// The cursor's line and column in the text, from 0.
     pub fn cursor(&self) -> (usize, usize) {
         (self.row, self.column)
+    }
+
+    /// Where the cursor is, for the screen reader (K127): its line and
+    /// column, and that line's length - what `spoken` compares with.
+    pub fn spot(&self) -> Spot {
+        Spot { row: self.row, column: self.column, length: self.lines[self.row].len() }
+    }
+
+    /// What the screen reader says after a key (K127), the cursor having
+    /// been at `before`: on another line, that line ("blank" if empty);
+    /// one character typed, that character; the cursor moved along the
+    /// line, the character it is on now ("end" past the last). Nothing
+    /// if nothing moved.
+    pub fn spoken(&self, before: Spot) -> Option<String> {
+        let now = self.spot();
+        let line = &self.lines[self.row];
+        if now.row != before.row {
+            if line.iter().all(|c| c.is_whitespace()) {
+                return Some(String::from("blank"));
+            }
+            return Some(line.iter().collect());
+        }
+        if now.length == before.length + 1 && now.column == before.column + 1 {
+            return Some(line[now.column - 1].into());
+        }
+        if now.column != before.column || now.length != before.length {
+            return Some(match line.get(now.column) {
+                Some(&c) => c.into(),
+                None => String::from("end"),
+            });
+        }
+        None
     }
 
     /// The view's first line, from 0.
@@ -1386,6 +1426,23 @@ mod tests {
     fn keys(bytes: &[u8]) -> Vec<Key> {
         let mut keys = Keys::new();
         bytes.iter().filter_map(|&b| keys.feed(b)).collect()
+    }
+
+    #[test]
+    fn the_screen_reader_says_the_line_the_character_or_the_key_typed() {
+        let mut e = editor("first\n\nthird");
+        let said = |e: &mut Editor, keys: &[u8]| {
+            let before = e.spot();
+            type_bytes(e, keys);
+            e.spoken(before)
+        };
+        assert_eq!(said(&mut e, b"\x1b[B").as_deref(), Some("blank"), "Down to the empty line");
+        assert_eq!(said(&mut e, b"\x1b[B").as_deref(), Some("third"));
+        assert_eq!(said(&mut e, b"\x1b[C").as_deref(), Some("h"), "Right: the character now under the cursor");
+        assert_eq!(said(&mut e, b"\x1b[F").as_deref(), Some("end"), "End: past the last");
+        assert_eq!(said(&mut e, b"!").as_deref(), Some("!"), "typed: the character typed");
+        assert_eq!(said(&mut e, b"\x7f").as_deref(), Some("end"), "Backspace: the cursor's place again");
+        assert_eq!(said(&mut e, b"\x1b[F"), None, "End again: nothing moved");
     }
 
     #[test]

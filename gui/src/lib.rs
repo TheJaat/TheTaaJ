@@ -33,6 +33,7 @@ pub mod desktop;
 pub mod glyphs;
 pub mod protocol;
 pub mod screen;
+pub mod spoken;
 pub mod terminal;
 pub mod text;
 pub mod toolkit;

@@ -181,6 +181,15 @@ The magnifier, 1 (none) to 3.
 | 0 | (what it is) | u8 = 17 |
 | 1 | zoom | u8 |
 
+## Reader (request 18)
+
+The screen reader (K127): 1 on, 0 off.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 18 |
+| 1 | on | u8 |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

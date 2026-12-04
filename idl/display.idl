@@ -79,6 +79,10 @@ request Contrast 16
 request Zoom 17
     zoom: u8
 
+# The screen reader (K127): 1 on, 0 off.
+request Reader 18
+    on: u8
+
 # The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 reply SizeAnswer
     kind: u8

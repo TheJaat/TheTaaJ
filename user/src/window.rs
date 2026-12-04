@@ -328,6 +328,21 @@ impl Window {
         }
     }
 
+    /// Text for the screen reader to say (K127): what the window has just
+    /// shown. The display says it only while the reader is on and this
+    /// window has the focus; a newer text cuts it off. Cut to SAY_MAX
+    /// bytes, at a character's edge.
+    pub fn say(&self, text: &[u8]) {
+        let mut end = text.len().min(gui::protocol::SAY_MAX);
+        while end > 0 && end < text.len() && (text[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        let mut message = [0u8; gui::protocol::SAY_MAX + 1];
+        if let Some(n) = Request::Say(&text[..end]).encode(&mut message) {
+            let _ = crate::send(self.channel, &message[..n], &[]);
+        }
+    }
+
     /// One of the user's settings (K121's `settings`): `kind` is the
     /// display's message for it (`abi::display::ACCEL`...), `value` its
     /// value.

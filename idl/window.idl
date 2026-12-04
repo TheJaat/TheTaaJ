@@ -30,10 +30,14 @@ request Resized 5
 # Program to server: the window asks for the user's attention. Nothing follows.
 request Attention 6
 
-# Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT).
+# Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT, READER).
 request Setting 7
     kind: u8
     value: u8
+
+# Program to server: text for the screen reader to say (K127), 1 to SAY_MAX bytes - said only while the reader is on and the window has the focus.
+request Say 8
+    text: bytes
 
 # Program to server, on "windows": kind 1 (OPEN), a window of this size (1 to SIZE_MAX each) and title (at most TITLE_MAX bytes). The handles: the window's channel, and its memory of width x height x 4 bytes.
 reply Open
@@ -129,3 +133,13 @@ reply Launch
 reply Contrast
     kind: u8
     on: u8
+
+# Server to program: kind 15 (READER), the screen reader 1 on, 0 off (K127).
+reply Reader
+    kind: u8
+    on: u8
+
+# Server to program, to the terminal only: kind 16 (SPEAK), what the screen reader's voice says, 0 to SAY_MAX bytes - none to stop (K127).
+reply Speak
+    kind: u8
+    text: bytes

@@ -136,6 +136,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "speech"
+version = "0.1.0"
+
+[[package]]
 name = "syslog"
 version = "0.1.0"
 
@@ -188,6 +192,7 @@ dependencies = [
  "ring",
  "script",
  "servicefile",
+ "speech",
  "syslog",
  "taajfs",
  "tls",

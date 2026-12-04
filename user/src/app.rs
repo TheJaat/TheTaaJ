@@ -3,6 +3,7 @@
 //! draw a `gui::widgets::Form` on it. Each application says what its
 //! window shows and does with them.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use gfx::{Format, Rect, Surface};
@@ -49,6 +50,11 @@ pub struct App {
     keys: Keys,
     /// Shift held, as last told.
     pub shift: bool,
+    /// The screen reader is on (K127): what the application shows as it
+    /// changes may be said, through `say`.
+    pub reader: bool,
+    /// What the screen reader was last given of the form (`read`).
+    read_last: Option<String>,
     pending: Vec<AppEvent>,
 }
 
@@ -56,7 +62,7 @@ impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), format, glyphs: None, keys: Keys::new(), shift: false, pending: Vec::new() })
+        Ok(App { window, theme: Theme::new(format), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new() })
     }
 
     /// The whole window, in its own coordinates.
@@ -109,8 +115,35 @@ impl App {
                     let _ = crate::debug_write(if on { b"[app] high contrast on\n" } else { b"[app] high contrast off\n" });
                     return AppEvent::Theme;
                 }
-                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) => {}
+                Event::Reader(on) => {
+                    self.reader = on;
+                    self.read_last = None;
+                }
+                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) => {}
             }
+        }
+    }
+
+    /// The screen reader (K127): the widget with the focus said, when
+    /// that has changed since it was last said - another widget, a
+    /// list's row moved, a field's text. Called after each event.
+    pub fn read(&mut self, form: &Form) {
+        if !self.reader {
+            return;
+        }
+        let spoken = form.spoken();
+        if spoken != self.read_last {
+            if let Some(text) = &spoken {
+                self.window.say(text.as_bytes());
+            }
+            self.read_last = spoken;
+        }
+    }
+
+    /// Says `text` if the screen reader is on (K127): what a click did.
+    pub fn say(&mut self, text: &str) {
+        if self.reader {
+            self.window.say(text.as_bytes());
         }
     }
 

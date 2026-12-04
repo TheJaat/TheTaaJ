@@ -1,0 +1,8 @@
+[package]
+name = "speech"
+version = "0.1.0"
+edition = "2021"
+description = "A small speech synthesizer (K127, Era 11's first voice): English text to sound, by rules"
+publish = false
+
+[dependencies]

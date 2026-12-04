@@ -15,6 +15,7 @@ pub const OP_COPIED: u8 = 4;
 pub const OP_RESIZED: u8 = 5;
 pub const OP_ATTENTION: u8 = 6;
 pub const OP_SETTING: u8 = 7;
+pub const OP_SAY: u8 = 8;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -233,7 +234,7 @@ impl Attention {
     }
 }
 
-/// Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT).
+/// Program to server: one of the user's settings; `kind` is the display's message for it (ACCEL, CONTRAST, ZOOM, LAYOUT, READER).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Setting {
     pub kind: u8,
@@ -262,6 +263,35 @@ impl Setting {
         let kind = get_u8(message, &mut at)?;
         let value = get_u8(message, &mut at)?;
         (at == message.len()).then_some(Setting { kind, value })
+    }
+}
+
+/// Program to server: text for the screen reader to say (K127), 1 to SAY_MAX bytes - said only while the reader is on and the window has the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Say<'a> {
+    pub text: &'a [u8],
+}
+
+impl<'a> Say<'a> {
+    pub const OP: u8 = 8;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.text)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let text = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Say { text })
     }
 }
 
@@ -737,6 +767,60 @@ impl Contrast {
     }
 }
 
+/// Server to program: kind 15 (READER), the screen reader 1 on, 0 off (K127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reader {
+    pub kind: u8,
+    pub on: u8,
+}
+
+impl Reader {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Reader { kind, on })
+    }
+}
+
+/// Server to program, to the terminal only: kind 16 (SPEAK), what the screen reader's voice says, 0 to SAY_MAX bytes - none to stop (K127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Speak<'a> {
+    pub kind: u8,
+    pub text: &'a [u8],
+}
+
+impl<'a> Speak<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_bytes(out, &mut at, self.text)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let text = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Speak { kind, text })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -748,6 +832,7 @@ pub enum Request<'a> {
     Resized(Resized),
     Attention(Attention),
     Setting(Setting),
+    Say(Say<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -762,6 +847,7 @@ impl<'a> Request<'a> {
             Resized::OP => Resized::decode(message).map(Request::Resized),
             Attention::OP => Attention::decode(message).map(Request::Attention),
             Setting::OP => Setting::decode(message).map(Request::Setting),
+            Say::OP => Say::decode(message).map(Request::Say),
             _ => None,
         }
     }
@@ -813,6 +899,10 @@ mod written_tests {
         assert_eq!(Setting::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Setting(sent)));
         assert_eq!(Setting::decode(&out[..n + 1]), None);
+        let sent = Say { text: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Say::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Say(sent)));
         let sent = Open { kind: 7, width: 0x1234, height: 0x1234, title: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Open::decode(&out[..n]), Some(sent));
@@ -872,5 +962,12 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Contrast::decode(&out[..n]), Some(sent));
         assert_eq!(Contrast::decode(&out[..n + 1]), None);
+        let sent = Reader { kind: 7, on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Reader::decode(&out[..n]), Some(sent));
+        assert_eq!(Reader::decode(&out[..n + 1]), None);
+        let sent = Speak { kind: 7, text: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Speak::decode(&out[..n]), Some(sent));
     }
 }

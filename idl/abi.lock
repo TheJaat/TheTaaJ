@@ -195,3 +195,7 @@ net 1 Connection6 reply address_first:u64 address_last:u64 port:u16 &connection
 files 1 Link 24 name:text8 number:u64 data:bytes &answer
 files 1 Map 25 name:text8 number:u64 data:bytes &answer
 net 1 Restart 15 &answer
+display 1 Reader 18 on:u8
+window 1 Say 8 text:bytes
+window 1 Reader reply kind:u8 on:u8
+window 1 Speak reply kind:u8 text:bytes

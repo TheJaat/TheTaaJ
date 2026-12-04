@@ -130,6 +130,8 @@ struct Edit {
     name: String,
     path: String,
     focused: bool,
+    /// The screen reader is on (K127): each key's effect is said.
+    reader: bool,
     buttons: u8,
     /// The menu bar (K118), and the question asked in a dialog (K121):
     /// while either is open, the keys are theirs.
@@ -509,7 +511,7 @@ fn main() -> i64 {
     let bounds = Rect::new(0, 0, WIDTH, HEIGHT);
     let bar = MenuBar::new(Rect::new(0, 0, WIDTH, BAR), bounds, MENUS);
     let glyphs = taaj::fonts::toolkit_glyphs(&files, "edit");
-    let mut edit = Edit { window, theme, glyphs, editor, files, name: name.clone(), path, focused: true, buttons: 0, bar, dialog: None, keys: Keys::new(), shift: false, whole: true };
+    let mut edit = Edit { window, theme, glyphs, editor, files, name: name.clone(), path, focused: true, reader: false, buttons: 0, bar, dialog: None, keys: Keys::new(), shift: false, whole: true };
     edit.window.surface().fill(bounds, theme.panel);
     edit.redraw();
     log!("window {} open, {}x{}: {} x {} characters", edit.window.id(), WIDTH, HEIGHT, COLUMNS, ROWS);
@@ -531,6 +533,8 @@ fn main() -> i64 {
                 return 2;
             }
         };
+        // Where the cursor was, for what the screen reader says after.
+        let before = edit.editor.spot();
         match event {
             Event::Key(bytes) => {
                 let bytes: Vec<u8> = bytes.to_vec();
@@ -609,7 +613,15 @@ fn main() -> i64 {
                 edit.whole = true;
                 log!("high contrast {}", if on { "on" } else { "off" });
             }
-            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) => {}
+            Event::Reader(on) => edit.reader = on,
+            Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) => {}
+        }
+        // The screen reader (K127): the line moved to, the character
+        // typed or moved over. Not while a dialog or a menu has the keys.
+        if edit.reader && edit.dialog.is_none() && edit.bar.open_menu().is_none() {
+            if let Some(said) = edit.editor.spoken(before) {
+                edit.window.say(said.as_bytes());
+            }
         }
         if edit.editor.top() != top {
             top = edit.editor.top();

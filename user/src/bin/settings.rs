@@ -25,11 +25,12 @@ const HEIGHT: u32 = 300;
 
 /// Each row: its name, and its buttons - their words, and the setting
 /// each asks for (the display's message, and its value).
-const ROWS: [(&str, &[(&str, u8, u8)]); 4] = [
+const ROWS: [(&str, &[(&str, u8, u8)]); 5] = [
     ("Pointer speed", &[("0", abi::display::ACCEL, 0), ("1", abi::display::ACCEL, 1), ("2", abi::display::ACCEL, 2), ("3", abi::display::ACCEL, 3)]),
     ("High contrast", &[("off", abi::display::CONTRAST, 0), ("on", abi::display::CONTRAST, 1)]),
     ("Magnifier", &[("1", abi::display::ZOOM, 1), ("2", abi::display::ZOOM, 2), ("3", abi::display::ZOOM, 3)]),
     ("Keyboard", &[("us", abi::display::LAYOUT, 0), ("dvorak", abi::display::LAYOUT, 1)]),
+    ("Screen reader", &[("off", abi::display::READER, 0), ("on", abi::display::READER, 1)]),
 ];
 
 macro_rules! log {
@@ -49,7 +50,7 @@ fn main() -> i64 {
             return 1;
         }
     };
-    let parts = column(inset(app.bounds(), 16), &[Size::Fill(1), Size::Fill(1), Size::Fill(1), Size::Fill(1), Size::Fixed(24)], 12);
+    let parts = column(inset(app.bounds(), 16), &[Size::Fill(1), Size::Fill(1), Size::Fill(1), Size::Fill(1), Size::Fill(1), Size::Fixed(24)], 12);
     let mut widgets = Vec::new();
     // Which (row, button) each widget is: labels are none.
     let mut what = Vec::new();
@@ -65,7 +66,7 @@ fn main() -> i64 {
         }
     }
     let status = widgets.len();
-    widgets.push(Widget::Label { rect: parts[4], text: String::from("Tab, Enter: from the keyboard") });
+    widgets.push(Widget::Label { rect: parts[ROWS.len()], text: String::from("Tab, Enter: from the keyboard") });
     what.push(None);
     let mut form = Form::new(widgets);
     app.draw(&form);
@@ -96,11 +97,13 @@ fn main() -> i64 {
                     if let Some(Widget::Label { text, .. }) = form.widgets.get_mut(status) {
                         *text = alloc::format!("{name}: {word}");
                     }
+                    app.say(&alloc::format!("{name}: {word}"));
                 }
                 app.draw(&form);
             }
             FormEvent::Nothing => {}
             _ => app.draw(&form),
         }
+        app.read(&form);
     }
 }

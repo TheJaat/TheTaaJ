@@ -24,7 +24,10 @@
 //!      KEYS, LAYOUT), passed on to it along the link, in order.
 //!   4  the file service, read-only (K117): the fonts in /fonts, read
 //!      the first time a character needs one (`taaj::fonts`)
-//!   5  memory init keeps for the text, if it had some
+//!   5  its names (K127): "audio" only, for the screen reader's voice,
+//!      which the terminal has - the display sends what to say
+//!      (`Event::Speak`), and a thread here (`taaj::speaker`) says it
+//!   6  memory init keeps for the text, if it had some
 //!
 //! The size of the window and of the cells comes from the screen's size
 //! alone (`gui::terminal::place`), which the display works out the same
@@ -58,6 +61,8 @@ use gui::glyphs::Glyphs;
 use gui::protocol::Event;
 use input::discipline::{Discipline, PIECE_MAX};
 use input::held::{Held, Sent};
+use gui::spoken::Spoken;
+use taaj::speaker::Speaker;
 use gui::terminal::Place;
 use taaj::window::Window;
 use taaj::{println, Error, Handle};
@@ -105,6 +110,12 @@ static mut GLYPHS: Option<Glyphs> = None;
 /// The file service the fonts on the disk are read through (K117): the
 /// read-only one init gives the terminal, taken by the first `glyphs`.
 static mut FONT_FILES: Option<taaj::files::Files> = None;
+
+/// The terminal's names (K127), until the screen reader first speaks:
+/// then they go to the voice's thread (`Speaker::start`). Like every
+/// static here, the main thread's alone: the voice's thread is the only
+/// other, and it is given what it needs.
+static mut NAMES: Option<taaj::Handle> = None;
 
 /// How long the terminal waits for the file service to answer for a
 /// font, in ticks: not long - it must go on drawing if the service is
@@ -531,8 +542,12 @@ fn paste(memory: Handle, length: u32, shell_keys: Handle, discipline: &mut Disci
 /// text, and - where the log is not the screen - written to the log too,
 /// as the shell did with its echo (the boot tests read what was typed
 /// there). Counts the printable characters, for `Request::Wrote`.
-fn show(grid: &mut Grid, wrote: &mut u32, bytes: &[u8]) {
+fn show(grid: &mut Grid, wrote: &mut u32, spoken: &mut Option<Spoken>, bytes: &[u8]) {
     grid.write_all(bytes, &mut |_| {});
+    // For the screen reader, while it is on (K127): the keys echoed.
+    if let Some(spoken) = spoken {
+        spoken.shown(bytes, taaj::ticks());
+    }
     *wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
     if !taaj::LOG_IS_SCREEN {
         let _ = taaj::write(bytes);
@@ -613,8 +628,16 @@ fn main() -> i64 {
         // it; one thread.
         unsafe { *(&raw mut FONT_FILES) = Some(taaj::files::Files::with_patience(files, FONT_PATIENCE)) };
     }
-    let kept = taaj::startup_handle(4)
-        .filter(|&memory| taaj::memory_size(memory).is_ok_and(|size| size >= core::mem::size_of::<Grid>() as u64))
+    // Its names (K127), for the voice: handle 5, a channel - not memory.
+    // SAFETY: the only reference to NAMES before `run` takes it. Only
+    // this, the terminal's main thread, touches NAMES (and the other
+    // statics here): the voice's thread is given the handle, never them.
+    unsafe { *(&raw mut NAMES) = taaj::startup_handle(4).filter(|&names| taaj::memory_size(names).is_err()) };
+    // The text kept: handle 6, when init gives it - looked for by what
+    // it is, memory as big as a grid.
+    let kept = (4..6)
+        .filter_map(taaj::startup_handle)
+        .find(|&memory| taaj::memory_size(memory).is_ok_and(|size| size >= core::mem::size_of::<Grid>() as u64))
         .and_then(|memory| taaj::memory_map(memory, true).ok());
     // Init's memory is blank the first time; a terminal that ran in it
     // and crashed left its text there, even text `adopt` cannot carry
@@ -672,11 +695,19 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // A first terminal waits for its shell to ask before showing keys:
     // the shell's greeting comes first (term-first-keys' bug 1).
     let mut discipline = if restarted { Discipline::new() } else { Discipline::not_asked() };
+    // What is shown, gathered for the screen reader while it is on
+    // (K127, `Event::Reader`): said when the output pauses.
+    let mut spoken: Option<Spoken> = None;
+    // The voice (K127): started the first time the display has something
+    // to say. None before, and for good if it could not be started.
+    let mut speaker: Option<Speaker> = None;
     loop {
         // Keys the shell had no room for, again first (K?-lost-key); while
         // any are held, the next tick is looked at too.
         keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
         let deadline = if keys.is_empty() { u64::MAX } else { taaj::ticks() + 1 };
+        // Or when the screen reader's text is due.
+        let deadline = deadline.min(spoken.as_ref().and_then(Spoken::due).unwrap_or(u64::MAX));
         if taaj::object_wait_until(&[text, window.handle()], deadline).is_err() {
             return 5;
         }
@@ -713,6 +744,9 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         }
                         grid.write_all(bytes, &mut |_| {});
                         wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
+                        if let Some(spoken) = spoken.as_mut() {
+                            spoken.shown(bytes, taaj::ticks());
+                        }
                     }
                     // How the keys are to be treated (K?-line-discipline).
                     // Half a line typed is sent if the new mode is raw.
@@ -722,7 +756,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                     // The shell waits for the next piece: the keys kept
                     // meanwhile are taken, and shown, now.
                     [abi::display::READ] => {
-                        discipline.read(&mut |shown: &[u8]| show(grid, &mut wrote, shown), &mut |piece: &[u8]| {
+                        discipline.read(&mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown), &mut |piece: &[u8]| {
                             keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])))
                         });
                     }
@@ -775,7 +809,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 if selection.any && !selection.dragging {
                                     selection = Selection::default();
                                 }
-                                discipline.key(bytes, &mut |shown: &[u8]| show(grid, &mut wrote, shown), &mut |piece: &[u8]| {
+                                discipline.key(bytes, &mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown), &mut |piece: &[u8]| {
                                     keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])))
                                 });
                             }
@@ -802,7 +836,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 if let [memory, rest @ ..] = handles {
                                     // The keys typed before it go first.
                                     keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
-                                    paste(*memory, length, shell_keys, &mut discipline, &mut |shown: &[u8]| show(grid, &mut wrote, shown));
+                                    paste(*memory, length, shell_keys, &mut discipline, &mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown));
                                     handles = rest;
                                 }
                             }
@@ -855,6 +889,31 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 paint(&mut window, &place, &colours, grid, shown, &selection);
                                 println!("[term] window {}: high contrast {}", window.id(), if on { "on" } else { "off" });
                             }
+                            // The screen reader (K127): from now, what is
+                            // shown is said.
+                            Some(Event::Reader(on)) => {
+                                spoken = on.then(Spoken::new);
+                                println!("[term] window {}: screen reader {}", window.id(), if on { "on" } else { "off" });
+                            }
+                            // What the screen reader says (K127), from the
+                            // display: said by the voice's thread, which
+                            // never makes this loop wait. Empty: stop.
+                            Some(Event::Speak(text)) => {
+                                if speaker.is_none() {
+                                    // SAFETY: as in `main`: the main thread's
+                                    // alone, and no reference to it is kept.
+                                    speaker = unsafe { (*(&raw mut NAMES)).take() }.and_then(|names| Speaker::start(taaj::services::Services::new(names)));
+                                    if speaker.is_none() {
+                                        println!("[term] the screen reader has no voice: no names, or no thread");
+                                    }
+                                }
+                                if let Some(speaker) = &speaker {
+                                    match core::str::from_utf8(text) {
+                                        Ok(text) if !text.is_empty() => speaker.say(text),
+                                        _ => speaker.hush(),
+                                    }
+                                }
+                            }
                             // Focus, key codes, the wheel: nothing for a
                             // terminal yet.
                             _ => {}
@@ -883,6 +942,8 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
             // A new display starts with high contrast off; it says so if
             // it is turned on again.
             colours.background = format.pixel(0x10, 0x18, 0x30);
+            // And with the screen reader off, as high contrast.
+            spoken = None;
             paint(&mut window, &place, &colours, grid, shown, &selection);
             println!("[term] the display was replaced: {} lines shown again in window {}", grid.rows_used(), window.id());
             continue;
@@ -892,6 +953,10 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         let dropped = discipline.take_dropped();
         if dropped > 0 {
             println!("[term] {dropped} keys dropped: typed while nothing read them, more than are kept");
+        }
+        // What was shown, said once the output has paused (K127).
+        if let Some(text) = spoken.as_mut().and_then(|spoken| spoken.take(taaj::ticks())) {
+            window.say(text.as_bytes());
         }
         let changed = sync(&mut window.surface(), &place, &colours, grid, shown, &selection);
         if !changed.is_empty() {

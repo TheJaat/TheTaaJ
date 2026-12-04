@@ -355,5 +355,8 @@ fn main() -> i64 {
         if form != FormEvent::Nothing {
             man.draw();
         }
+        // The screen reader (K127): the row or the field now with the
+        // focus, said when it changed.
+        man.app.read(&man.form);
     }
 }

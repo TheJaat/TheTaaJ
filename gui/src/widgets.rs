@@ -602,6 +602,34 @@ impl Form {
         self.focus
     }
 
+    /// The widget with the focus, as the screen reader says it (K127):
+    /// the label before it, if any - its row's name - then what it is
+    /// ("+1, button"; a field's text, "edit"; a list's row, "3 of 7").
+    pub fn spoken(&self) -> Option<String> {
+        let index = self.focus?;
+        let mut said = String::new();
+        if let Some(Widget::Label { text, .. }) = self.widgets[..index].iter().rev().find(|w| !matches!(w, Widget::Button(_))) {
+            said.push_str(text);
+            said.push_str(", ");
+        }
+        match &self.widgets[index] {
+            Widget::Button(button) => {
+                said.push_str(&String::from_utf8_lossy(button.label));
+                said.push_str(", button");
+            }
+            Widget::Field(field) => {
+                said.push_str(&field.text());
+                said.push_str(", edit");
+            }
+            Widget::List(list) => match list.selected() {
+                Some(row) => said.push_str(&alloc::format!("{}, {} of {}", list.items()[row], row + 1, list.items().len())),
+                None => said.push_str(&alloc::format!("list, {} items", list.items().len())),
+            },
+            Widget::Label { text, .. } => said.push_str(text),
+        }
+        Some(said)
+    }
+
     pub fn set_focus(&mut self, index: usize) {
         if self.widgets.get(index).is_some_and(Widget::focusable) {
             self.focus = Some(index);
@@ -1307,6 +1335,31 @@ mod tests {
 
     fn theme() -> Theme {
         Theme::new(Format::XRGB8888)
+    }
+
+    #[test]
+    fn the_focused_widget_is_said_with_its_row() {
+        let r = Rect::new(0, 0, 10, 10);
+        let mut form = Form::new(vec![
+            Widget::Label { rect: r, text: "High contrast".into() },
+            Widget::Button(Button::new(r, b"off")),
+            Widget::Button(Button::new(r, b"on")),
+            Widget::Field(TextField::new(r, 20)),
+        ]);
+        assert_eq!(form.spoken().as_deref(), Some("High contrast, off, button"));
+        form.move_focus(false);
+        assert_eq!(form.spoken().as_deref(), Some("High contrast, on, button"), "the row's name before each of its buttons");
+        form.move_focus(false);
+        if let Some(field) = form.field_mut(3) {
+            field.set_text("abc");
+        }
+        assert_eq!(form.spoken().as_deref(), Some("High contrast, abc, edit"));
+        let mut list = List::new(r);
+        list.set_items(vec!["one".into(), "two".into()]);
+        list.select_row(1);
+        let form = Form::new(vec![Widget::List(list)]);
+        assert_eq!(form.spoken().as_deref(), Some("two, 2 of 2"), "no label before it: none said");
+        assert_eq!(Form::new(vec![Widget::Label { rect: r, text: "x".into() }]).spoken(), None, "nothing focusable");
     }
 
     #[test]
