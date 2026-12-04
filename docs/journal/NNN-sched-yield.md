@@ -207,6 +207,24 @@ The test typed `log -s hello` as soon as the shell was ready. But `logd` writes 
 
 The night test's run of this branch, again, after the fix.
 
+### 2. `audio64-test` failed twice while the host stood still (not a fault in TheTaaJ)
+
+#### Evidence
+
+On the night test's fourth try of this branch (main moved: crypto-2b), nine parts failed on the first pass. 31 of the logs had `[clock] CPU 0 had no tick for N ms` (up to 1.2 s), against 5 on the third try. The host was swapping (1.1 GB) and its memory pressure was "full". On the retry only `audio64-test` failed again. In `build/audio64.log`, `beep 440 3000 &` opened mixer stream 5. Then came six stalls of 0.3 to 1.2 s in a row, and both that beep and the next `beep 1000 300` said `the sound card's driver is not answering` (no answer in 10 s).
+
+#### Cause
+
+The vCPUs stood still on the host, not in TheTaaJ: on an idle host, the same build passed `audio64-test` three times out of three, with no `no tick` line at all (`flock /tmp/taaj-test64.lock nice -n 19 make audio64-test`, 2026-12-04, 22:40). This branch changes only how a yield chooses the next thread. The mixer and the polled driver keep running.
+
+#### Fix
+
+None in this branch. The sound services' priority under load is test-day-fixes-2's change: `mixer` and `audio` at the interactive priority. That branch is later in the same night's queue.
+
+#### Proof
+
+The three runs on an idle host above, and the night test's next try.
+
 ## Testing note
 
 - `selftest::threads` checks a yield on real CPUs only roughly: after the start barrier, three in a row of one thread fails. The rule itself - a yielding fair thread gives way whatever its deadline - is checked exactly by the host test.
