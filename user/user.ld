@@ -24,12 +24,21 @@ PHDRS
     dynamic PT_DYNAMIC;
 }
 
+/* Between the segments: a new 4 KiB page - or, when the link defines
+ * TAAJ_SEGMENT_SPACING (AArch64's, as 64 KiB: K205), the address moves
+ * on to the next multiple of it, keeping its place inside a 4 KiB page,
+ * so the file needs no padding. Then no two segments share a page of
+ * any size up to 64 KiB, and a kernel with 16 or 64 KiB pages can give
+ * each its own permissions; the loader copies segments in, so their
+ * file offsets need only agree with their addresses within 4 KiB
+ * (-z max-page-size=4096). */
+
 SECTIONS
 {
     . = 0x400000;
     .text : { *(.text .text.*) } :text
 
-    . = ALIGN(4K);
+    . = DEFINED(TAAJ_SEGMENT_SPACING) ? ALIGN(TAAJ_SEGMENT_SPACING) + (. & 0xFFF) : ALIGN(4K);
     .rodata : { *(.rodata .rodata.*) } :rodata
 
     /* The constructors and destructors (libc/c/atexit.c calls them):
@@ -58,7 +67,7 @@ SECTIONS
     .dynstr : { *(.dynstr) } :rodata
     .rela.dyn : { *(.rela.dyn) *(.rela.*) } :rodata
 
-    . = ALIGN(4K);
+    . = DEFINED(TAAJ_SEGMENT_SPACING) ? ALIGN(TAAJ_SEGMENT_SPACING) + (. & 0xFFF) : ALIGN(4K);
     .tdata : { *(.tdata .tdata.*) } :data :tls
     .tbss : { *(.tbss .tbss.*) *(.tcommon) } :data :tls
     .data : { *(.data .data.*) *(.got .got.*) } :data

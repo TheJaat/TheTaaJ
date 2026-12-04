@@ -712,7 +712,7 @@ fn start_on_pci(_: &PciDeviceInfo, _: Handle, _: Handle, _: Option<Handle>) -> R
 fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Card, i64> {
     // Where the BAR begins in the mapping, and how much of it there is:
     // asked of the kernel, not taken from the description.
-    let offset = (info.registers % 4096) as usize;
+    let offset = (info.registers % taaj::page_size()) as usize; // the mapping starts on a page of the kernel's size (K205)
     let mapped = taaj::memory_size(registers).unwrap_or(0);
     let size = info.registers_size.min(mapped.saturating_sub(offset as u64));
     if info.dma_size < DMA_NEEDED || !info.registers_in_memory() || size == 0 {
