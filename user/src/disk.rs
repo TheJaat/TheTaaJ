@@ -295,7 +295,16 @@ pub struct Region {
     /// Where it is: from sector `start`, `sectors` long.
     pub start: u64,
     pub sectors: u64,
+    /// More windows, for reads and writes in flight together (J78):
+    /// made the first time a long run is read or runs are written, as
+    /// many as the driver takes at once (its depth, asked then) and
+    /// IN_FLIGHT at most.
+    spare: alloc::vec::Vec<Window>,
+    depth: Option<usize>,
 }
+
+/// The most requests a Region keeps in flight at once.
+const IN_FLIGHT: usize = 4;
 
 const BLOCK_SECTORS: u64 = (taajfs::format::BLOCK_SIZE / block::SECTOR) as u64;
 
@@ -311,7 +320,32 @@ fn device_error(what: &'static str) -> impl Fn(DiskError) -> taajfs::DeviceError
 
 impl Region {
     pub fn new(disk: Disk, window: Window, start: u64, sectors: u64) -> Region {
-        Region { disk, window, start, sectors }
+        Region { disk, window, start, sectors, spare: alloc::vec::Vec::new(), depth: None }
+    }
+
+    /// The window numbered `n`: 0 the first, then the spares.
+    fn window_mut(&mut self, n: usize) -> &mut Window {
+        if n == 0 { &mut self.window } else { &mut self.spare[n - 1] }
+    }
+
+    /// The window numbered `n`, to lend.
+    fn window_ref(&self, n: usize) -> &Window {
+        if n == 0 { &self.window } else { &self.spare[n - 1] }
+    }
+
+    /// How many windows reads and writes may use at once: the driver's depth, and
+    /// IN_FLIGHT, at most - as many as could be made.
+    fn windows_at_once(&mut self) -> usize {
+        let depth = *self.depth.get_or_insert_with(|| self.disk.info_depth().map_or(1, |(_, _, depth)| depth.max(1)));
+        let wanted = depth.min(IN_FLIGHT);
+        while 1 + self.spare.len() < wanted {
+            match Window::new(self.window.sectors()) {
+                Ok(window) => self.spare.push(window),
+                // No memory for another: fewer at once.
+                Err(_) => break,
+            }
+        }
+        (1 + self.spare.len()).min(wanted)
     }
 
     fn first_sector(&self, number: u32) -> Result<u64, taajfs::DeviceError> {
@@ -353,26 +387,143 @@ impl taajfs::BlockDevice for Region {
         Ok(())
     }
 
+    /// A run longer than a window: its pieces read with several in
+    /// flight at once (J78), as `write_runs` writes them; each copied out
+    /// in order as its answer comes. Every request sent is waited for.
     fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), taajfs::DeviceError> {
         const BLOCK: usize = taajfs::format::BLOCK_SIZE;
         let per_request = (self.window.sectors() as usize * block::SECTOR / BLOCK).max(1);
+        let mut pieces = alloc::vec::Vec::new();
         for (n, part) in buffer.chunks_mut(per_request * BLOCK).enumerate() {
             let blocks = (part.len() / BLOCK) as u32;
             let start = self.first_sector(first + (n * per_request) as u32)?;
             if start + u64::from(blocks) * BLOCK_SECTORS > self.start + self.sectors {
                 return Err(taajfs::DeviceError::new("block past the end of the disk"));
             }
-            let sectors = blocks * BLOCK_SECTORS as u32;
+            pieces.push((start, blocks * BLOCK_SECTORS as u32, part));
+        }
+        if pieces.len() == 1 {
+            let (start, sectors, part) = pieces.pop().expect("one");
             self.disk.read_many(&mut self.window, start, sectors).map_err(device_error("disk read"))?;
             part.copy_from_slice(&self.window.bytes()[..part.len()]);
+            return Ok(());
         }
-        Ok(())
+        let windows = self.windows_at_once();
+        // (window, pending, the piece it fills)
+        let mut out: alloc::collections::VecDeque<(usize, Pending, &mut [u8])> = alloc::collections::VecDeque::new();
+        let mut failed = None;
+        let take = |region: &mut Region, (window, pending, part): (usize, Pending, &mut [u8]), failed: &mut Option<DiskError>| match pending.wait() {
+            Ok(()) => part.copy_from_slice(&region.window_mut(window).bytes()[..part.len()]),
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
+        };
+        for (start, sectors, part) in pieces {
+            let free = (0..windows).find(|w| !out.iter().any(|(busy, _, _)| busy == w));
+            let window = match free {
+                Some(window) => window,
+                None => {
+                    let Some(oldest) = out.pop_front() else { break };
+                    let window = oldest.0;
+                    take(self, oldest, &mut failed);
+                    if failed.is_some() {
+                        break;
+                    }
+                    window
+                }
+            };
+            match self.disk.send_read_many(self.window_ref(window), start, sectors) {
+                Ok(pending) => out.push_back((window, pending, part)),
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        for piece in out {
+            take(self, piece, &mut failed);
+        }
+        match failed {
+            Some(error) => Err(device_error("disk read")(error)),
+            None => Ok(()),
+        }
     }
 
     fn write_block(&mut self, number: u32, buffer: &taajfs::format::Block) -> Result<(), taajfs::DeviceError> {
         let first = self.first_sector(number)?;
         self.window.bytes()[..taajfs::format::BLOCK_SIZE].copy_from_slice(buffer);
         self.disk.write_many(&mut self.window, first, BLOCK_SECTORS as u32).map_err(device_error("disk write"))
+    }
+
+    fn write_blocks(&mut self, first: u32, buffer: &[u8]) -> Result<(), taajfs::DeviceError> {
+        self.write_runs(&[(first, buffer)])
+    }
+
+    /// Each run cut into pieces as long as a window, and the pieces
+    /// written with several in flight at once (J78) - each in a window
+    /// of its own, sent without waiting, the oldest waited for when every
+    /// window is out. Runs never overlap (the cache's are of distinct
+    /// blocks), which is what writes in flight together must not do.
+    /// Every request sent is waited for before this returns, an error or
+    /// not: a window is not reused, nor this returned from, while the
+    /// driver may still read it.
+    fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), taajfs::DeviceError> {
+        const BLOCK: usize = taajfs::format::BLOCK_SIZE;
+        let per = self.window.sectors() as usize / BLOCK_SECTORS as usize * BLOCK;
+        if per == 0 {
+            return Err(taajfs::DeviceError::new("a window smaller than a block"));
+        }
+        // Every piece checked before anything is sent.
+        let mut pieces = alloc::vec::Vec::new();
+        for &(first, buffer) in runs {
+            if buffer.len() % BLOCK != 0 {
+                return Err(taajfs::DeviceError::new("a run that is not whole blocks"));
+            }
+            for (n, part) in buffer.chunks(per).enumerate() {
+                let start = self.first_sector(first + (n * per / BLOCK) as u32)?;
+                let sectors = (part.len() / block::SECTOR) as u64;
+                if start + sectors > self.start + self.sectors {
+                    return Err(taajfs::DeviceError::new("block past the end of the disk"));
+                }
+                pieces.push((start, part));
+            }
+        }
+        let windows = self.windows_at_once();
+        let mut out: alloc::collections::VecDeque<(usize, Pending)> = alloc::collections::VecDeque::new();
+        let mut failed = None;
+        for (start, part) in pieces {
+            let free = (0..windows).find(|w| !out.iter().any(|(busy, _)| busy == w));
+            let window = match free {
+                Some(window) => window,
+                None => {
+                    let Some((window, pending)) = out.pop_front() else { break };
+                    if let Err(error) = pending.wait() {
+                        failed = Some(error);
+                        break;
+                    }
+                    window
+                }
+            };
+            let target = self.window_mut(window);
+            target.bytes()[..part.len()].copy_from_slice(part);
+            let sectors = (part.len() / block::SECTOR) as u32;
+            match self.disk.send_write_many(self.window_ref(window), start, sectors) {
+                Ok(pending) => out.push_back((window, pending)),
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        for (_, pending) in out {
+            if let Err(error) = pending.wait() {
+                failed.get_or_insert(error);
+            }
+        }
+        match failed {
+            Some(error) => Err(device_error("disk write")(error)),
+            None => Ok(()),
+        }
     }
 
     fn flush(&mut self) -> Result<(), taajfs::DeviceError> {

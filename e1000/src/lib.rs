@@ -472,6 +472,22 @@ impl<B: Bus> Card<B> {
         taken
     }
 
+    /// The groups whose frames the card takes from now on (K36), as well
+    /// as its own and everyone's: a bit each in its multicast table, at
+    /// the place 12 bits of the address name (bits 36 to 47, the table's
+    /// usual offset). Two groups may share a bit, and so others' frames
+    /// may come too: the driver keeps those back.
+    pub fn set_groups(&mut self, groups: &[[u8; 6]]) {
+        let mut table = [0u32; reg::MTA_WORDS];
+        for group in groups {
+            let hash = (usize::from(group[5]) << 4 | usize::from(group[4]) >> 4) & 0xFFF;
+            table[hash >> 5] |= 1 << (hash & 31);
+        }
+        for (word, bits) in table.iter().enumerate() {
+            self.bus.write(reg::MTA + 4 * word, *bits);
+        }
+    }
+
     /// Takes back the transmit descriptors the card has finished with.
     pub fn take_sent(&mut self) {
         while self.tx_clean != self.tx_tail {

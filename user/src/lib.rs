@@ -1263,6 +1263,8 @@ pub fn file_service() -> Option<files::Files> {
         None => files,
     };
     let files = mount(files, "/tmp", "tmp");
+    // /mnt (J67): the FAT volume on the disk, by the mnt service.
+    let files = mount(files, "/mnt", "mnt");
     let files = mount(files, "/dev", "dev");
     Some(mount(files, "/proc", "proc"))
 }

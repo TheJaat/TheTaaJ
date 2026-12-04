@@ -2,8 +2,9 @@
  * across the network.
  *
  * The functions are in libc.a (libc/src/descriptors.rs). A socket is a
- * descriptor like a file's: read, write and close work on it. What is
- * here so far is TCP over IPv4 - a stream - and nothing else:
+ * descriptor like a file's: read, write and close work on it. TCP (a
+ * stream) and UDP (datagrams), over IPv4 (AF_INET) or IPv6 (AF_INET6,
+ * K36 - which reaches IPv4 machines too, as ::ffff:a.b.c.d):
  *
  *   a client                     a server
  *     s = socket(AF_INET,          s = socket(AF_INET, SOCK_STREAM, 0)
@@ -28,17 +29,29 @@ typedef unsigned int socklen_t;
 typedef unsigned short sa_family_t;
 
 /* An address of any kind: what the functions take, so that one
- * function serves every kind. The real thing is a struct sockaddr_in
- * (netinet/in.h), and a pointer to it is cast to this. */
+ * function serves every kind. The real thing is a struct sockaddr_in or
+ * sockaddr_in6 (netinet/in.h), and a pointer to it is cast to this. */
 struct sockaddr {
     sa_family_t sa_family;
     char sa_data[14];
 };
 
+/* Room for an address of any family, aligned for each: what a program
+ * that takes either kind keeps one in (as Linux lays it out). */
+struct sockaddr_storage {
+    sa_family_t ss_family;
+    char __ss_padding[128 - sizeof(sa_family_t) - sizeof(unsigned long)];
+    unsigned long __ss_align;
+};
+
+#define AF_UNSPEC 0
 #define AF_UNIX 1      /* names in the file system: not here (socket fails) */
 #define AF_LOCAL AF_UNIX
-#define AF_INET 2      /* IPv4 - the only family here */
+#define AF_INET 2      /* IPv4 */
+#define AF_INET6 10    /* IPv6 (K36) */
+#define PF_UNSPEC AF_UNSPEC
 #define PF_INET AF_INET
+#define PF_INET6 AF_INET6
 #define SOCK_STREAM 1  /* a connection: TCP */
 #define SOCK_DGRAM 2   /* datagrams: UDP */
 /* Or'd into socket()'s type: what would wait fails with EAGAIN; the

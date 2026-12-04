@@ -41,7 +41,9 @@ KERNEL = os.path.join(ROOT, "kernel")
 
 
 def git(*args, cwd=ROOT, check=True):
-    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    # (Bytes that are not UTF-8 - a file git takes for text - replaced, not
+    # fatal: a diff is read for what lines a branch added.)
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, errors="replace")
     if check and done.returncode != 0:
         stop(f"git {' '.join(args)} failed:\n{done.stderr.strip()}")
     return done.stdout.strip()

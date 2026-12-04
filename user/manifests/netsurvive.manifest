@@ -1,0 +1,3 @@
+# netsurvive: K59's check - it has the network service started again
+# (net.admin's RESTART), so it is given "net.admin" as its "net".
+uses net from net.admin

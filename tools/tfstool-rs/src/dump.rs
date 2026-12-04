@@ -72,7 +72,8 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             5 => "directories, big files, change stamps and names of up to 64 bytes",
             6 => "directories, big files, change stamps, long names and file times",
             7 => "directories, big files, change stamps, long names, file times and a free map",
-            _ => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, and symbolic links",
+            8 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, and symbolic links",
+            _ => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, and hard links",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
     }
@@ -178,12 +179,16 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
             };
             writeln!(out, "{pad}  dir block {block}: {} entries, next {}{meta}", dir.count, dir.next)
         }
+        Event::Directory { depth, entry } if depth == 0 && entry.is_named(taajfs::format::TABLE_NAME) => {
+            writeln!(out, "    (the inode table: the files with more than one name)/")
+        }
         Event::Directory { depth, entry } => writeln!(out, "{}    {}/", "  ".repeat(depth), entry.name_lossy()),
+        Event::Linked { depth, entry } => writeln!(out, "{}    {:<20} file {} of the inode table", "  ".repeat(depth), entry.name_lossy(), entry.inode),
         Event::File { depth, entry, inode, holes } => {
             let pad = "  ".repeat(depth);
             writeln!(
                 out,
-                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}",
+                "{pad}    {:<20} inode {:<5} size {:<7} blocks {}{}{}{}{}{}{}",
                 entry.name_lossy(),
                 entry.inode,
                 entry.size,
@@ -197,6 +202,7 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
                 },
                 if inode.is_v8() { meta_text(&inode.meta) } else { String::new() },
                 if holes > 0 { format!("  holes {holes}") } else { String::new() },
+                if inode.is_v8() && inode.links > 1 { format!("  links {}", inode.links) } else { String::new() },
                 if inode.is_v8() && inode.kind == TYPE_SYMLINK {
                     format!("  -> {}", String::from_utf8_lossy(&inode.target))
                 } else {
