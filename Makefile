@@ -1143,6 +1143,26 @@ keyring64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
 	@echo "keyring64-test passed"
 
+# Files while the disk's driver is stopped as hung (K186): written and
+# timed in the background, the driver silent until init replaces it,
+# every file and its time checked (scripts/stall-test.sh), on both CPUs.
+STALL64_LOG = $(BUILD_DIR)/stall64.log
+STALL_A64_LOG = $(BUILD_DIR)/aarch64/stall.log
+stall64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(STALL64_LOG).disk,32768)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/stall-test.sh x86_64 $(ISO64_IMG) $(STALL64_LOG).disk $(STALL64_LOG)
+	@echo "stall64-test passed"
+
+aarch64-stall-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(STALL_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),32768)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/stall-test.sh aarch64 $(KERNEL_A64_IMAGE) $(STALL_A64_LOG).disk $(STALL_A64_LOG)
+	@echo "aarch64-stall-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # The system log (K136): logd keeps what the kernel and the programs
 # write in /var/log/system.log, read with `log`, kept across a switch-off
 # (scripts/log-test.sh).
@@ -3242,6 +3262,8 @@ TEST64_PARTS = \
 	swap64-test \
 	keyring64-test \
 	aarch64-keyring-test \
+	stall64-test \
+	aarch64-stall-test \
 	route64-test \
 	lossy64-test \
 	aarch64-lossy-test \
