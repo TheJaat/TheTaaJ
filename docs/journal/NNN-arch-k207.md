@@ -1,6 +1,6 @@
-# PCI on AArch64 behind bridges, and messages through GICv3's ITS (arch-k207)
+# PCI on AArch64: bridges, messages through GICv3's ITS, and I/O ports (arch-k207)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. K207's first two parts. Stacked on `dma-noncoherent` (K206, the same file) and `sched-yield`.*
+*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. K207's first three parts. Stacked on `dma-noncoherent` (K206, the same file) and `sched-yield`.*
 
 ## What was missing
 
@@ -87,13 +87,60 @@ In the regression runs for part 2, `aarch64-test` failed once, in its 'modern' b
 - **Tried again:** `aarch64-test` passed when run again. 48 more boots of the 1-CPU kernel, eight at once, all finished.
 - **Open:** if it comes back, the log to compare is that boot's `build/aarch64/modern.log`.
 
-## What is left of K207
+## Part 3: I/O BARs on AArch64
 
-- I/O BARs through a bridge's I/O window.
+### What was missing
+
+Some PCI devices' registers are I/O ports, not memory: a legacy virtio device's, older network and disk controllers'. A PC reaches ports with `in` and `out`, and allows a driver its ports by a bitmap. AArch64 has no such instructions. A host bridge passes a window of the CPU's memory on as port addresses (QEMU's `virt`: ports 0 to 0xFFFF at 0x3EFF_0000). The kernel dropped every I/O BAR on AArch64, so these devices could not be driven at all. Bridges' I/O windows were left shut.
+
+### What was done
+
+- **Placing** (`pci.rs`, shared): `assign_bridges` takes the host bridge's I/O window too.
+  - Each I/O BAR behind a bridge gets a 4 KiB page of ports of its own (`IO_SLOT`), whatever its size (at most 256 ports).
+  - Each bridge's I/O window is sized for what is behind it: a power of two, at least 4 KiB, the bridge's granule.
+  - Windows are placed largest first as memory ones are. The bridge's I/O base and limit are written (16-bit ports; the upper halves 0), and its command gets I/O space.
+  - A bridge with no window open keeps its command as it was.
+  - Memory and I/O are placed in two passes over the same items, since one bridge needs both.
+- **The first bus's I/O BARs** (`devices.rs`, `arch::pci::place_io_bar`):
+  - On AArch64, always moved to a page of their own, even where firmware placed them: firmware packs several devices' ports into one page. Ports below 0x1000 are never given.
+  - A BAR behind a bridge keeps the page `assign_bridges` gave it (bug 1 below).
+  - On a PC, unchanged: an I/O BAR stays where firmware put it.
+- **A driver's ports, as memory** (`ipc::ioports_enable`, `process::map_ports`):
+  - On AArch64, allowing a process its ports also maps their pages, uncached, into a 64 KiB area reserved for it on the first call: port `p` is at that area + `p`. The call returns the area's address; on a PC it returns 0 as before.
+  - Only allowed pages are mapped. A port on any other page faults, and the process ends, as an `in` of a port not allowed does on a PC.
+  - If the program unmapped the area, a new one is made.
+- **The user library** (`user/src/lib.rs`): on AArch64, `ioports_enable` keeps that address. `port::in8`/`out8`/`in16`/`out16`/`in32`/`out32` read and write there, volatile. Drivers are written once for both.
+- **`blk`**: its legacy (port) path is no longer for PCs only. On AArch64 a transitional virtio disk is still driven the modern way, through memory. A legacy-only one, which has no modern structures, is driven through its ports.
+
+### How it was checked
+
+- **Host test** `io_bars_behind_bridges_get_a_page_each_in_the_bridges_io_windows` (`pci.rs`):
+  - a root port with a device (32 ports) and another port with a device (256);
+  - a second root port with memory only;
+  - checked: each I/O window (0x2000-0x3FFF and 0x3000-0x3FFF), each BAR's page, the commands, the memory-only port's I/O window shut, and what is left of the window;
+  - also: with no I/O window, the ports are not placed and counted as dropped.
+  All 333 host tests pass.
+- **`aarch64-pci-test`** has a fourth machine, `legacy`: a legacy-only virtio disk (`disable-modern=on,disable-legacy=off`) behind a root port.
+  - Checked: its ports at 0x1000 (the root port's I/O window, a page of their own), and `blk` driving the disk through them with MSI-X interrupts.
+  - Then the same steps as the other three: disk check, files, a program loaded, the host reading back what was written.
+  - `aarch64-noncoherent-test` and `aarch64-its-test` run the same script, so the legacy disk is also driven with uncached DMA memory, and with its messages through the ITS.
+  - All three passed, and so did `aarch64-test` and, on the PC (whose ports are unchanged), `boot64-test`.
+
+## Bugs
+
+1. **A legacy virtio disk behind a bridge refused its MSI-X vector** (found by the new `legacy` machine, first run).
+   - **Evidence:** `[blk] 01:00.0 1af4:1001: ports 0x2000+0x80 (BAR 0), ...`, then `the device would not start: the device refused the MSI-X vector`, again on each restart. The bridge line said its window was placed.
+   - **Cause:** the BAR was placed twice. `assign_bridges` put it at 0x1000, inside the root port's I/O window (0x1000-0x1FFF). Then `devices.rs`, sizing each device's BARs, moved every I/O BAR to a page of its own from the host bridge's window, as it must for the first bus, and gave this one 0x2000: outside the bridge's window. The driver's writes went nowhere, and its reads came back as all ones.
+   - **Fix:** `place_io_bar` takes the bus. Only the first bus's BARs are moved; one behind a bridge keeps the page `assign_bridges` gave it.
+   - **Proof:** the next run: `ports 0x1000+0x80`, `virtio disk at 01:00.0: 24576 sectors ...` and every step of the machine passed.
+
+## What is left of K207
 - The bus on a machine ACPI describes (MCFG) instead of a device tree.
 
 ## Testing note
 
 - `aarch64-pci-test`: AHCI behind a root port, NVMe behind a switch; their buses (`01:00.0`, `03:00.0`) and the kernel's count of bridges are checked.
 - `pci.rs`'s host tests `bridges_are_numbered_...` and `bridges_past_the_last_bus_...`.
-- `aarch64-its-test` (new): the same three on a GICv3, every driver's messages through the ITS as LPIs; no message refused.
+- `aarch64-its-test` (new): the same machines on a GICv3, every driver's messages through the ITS as LPIs; no message refused.
+- `aarch64-pci-test` (and its two variants): a fourth machine, a legacy-only virtio disk behind a root port, driven through I/O ports mapped as memory (ports at 0x1000).
+- `pci.rs`'s host test `io_bars_behind_bridges_get_a_page_each_...`.
