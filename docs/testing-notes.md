@@ -7358,3 +7358,19 @@ Automated: `make swap64-test`, `make aarch64-swap-test` (both read `/var/swap` f
 - `usb64-test`: the tests wait for `usbhid`'s "[usbhid] port N: keys from 0627:0001", not `usb`'s "keyboard ... ready" (bug 2). The sticks are `usbstorage`'s: "[usb] port N: a stick (...) - to usbstorage", then "[usbstorage] port N: disk "QEMU QEMU HARDDISK" ... ready" (a second: "... ready - another stick, not the disk"). The stick machine's `disk stall` restarts `usbstorage`, not `usb`; the keyboard typing the steps is a USB one on the same controller.
 - `stick64-test`: the stick is named by `usbstorage`.
 - At poweroff with a stick as the disk: "usbhid kbd shell fs usbstorage usb" in that order.
+
+---
+
+## 319 · IPv6
+
+[The entry](journal/319-net-7.md)
+
+Start: `make run64` (QEMU's network advertises `fec0::/64`)
+
+| Type | You should see |
+|---|---|
+| (at boot, in the log) | `[net] IPv6: fe80::5054:ff:fe12:3456 on the wire`, `the router is fe80::2`, `this machine is fec0::5054:ff:fe12:3456/64` |
+| `ping fec0::2` | `56 bytes from fec0::2: seq=1 ttl=255 ...` |
+| `netinfo` | `ipv6     fec0::5054:ff:fe12:3456/64`, `router6  fe80::2` |
+
+Automated: `cargo test` in `net/`, `make ipv6-64-test`, `make e1000-64-ipv6-test`, `make aarch64-ipv6-test`.
