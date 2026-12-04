@@ -209,6 +209,16 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
 const PING_EVERY: u64 = 100;
 /// And how soon a ping that could not be sent is tried again.
 const RETRY_EVERY: u64 = 10;
+/// The patience for a service's first answer after it is started: it may
+/// be mounting a disk, or waiting for a driver, before it serves at all.
+/// With the usual 2 s, `mnt` - reading its FAT volume from an NVMe disk
+/// while a dozen other machines ran beside it (test64) - was stopped as
+/// silent before it had begun, and the shell's `ls /mnt` failed. Still
+/// a limit: a service that never answers is stopped after it - and no
+/// longer than this, so that one stuck at its start, stopped and started
+/// again (1 s before its first ping, then this), still ends five times
+/// in a service file's usual 30 s, and init gives up on it.
+const START_PATIENCE: u64 = 500;
 
 /// The watchdog's view of one service.
 struct Watch {
@@ -232,6 +242,9 @@ struct Watch {
     deadline: Option<u64>,
     /// Whether that ping could be sent, or is still to be tried.
     sent: bool,
+    /// Whether the process has not answered once yet: then the time
+    /// limit is START_PATIENCE, if longer.
+    starting: bool,
 }
 
 impl Watch {
@@ -239,7 +252,7 @@ impl Watch {
         let (answers_tx, answers_rx) = taaj::channel_create().ok()?;
         let mut bytes = [0u8; 16];
         bytes[..ping.len()].copy_from_slice(ping);
-        Some(Watch { requests, ping: bytes, ping_length: ping.len(), answers_tx, answers_rx, patience, next_ping: 0, deadline: None, sent: false })
+        Some(Watch { requests, ping: bytes, ping_length: ping.len(), answers_tx, answers_rx, patience, next_ping: 0, deadline: None, sent: false, starting: true })
     }
 
     /// Sends a ping, if one is due. The time limit starts with the first
@@ -259,8 +272,13 @@ impl Watch {
             Err(_) => false,
         };
         if self.deadline.is_none() {
-            self.deadline = Some(now + self.patience);
+            self.deadline = Some(now + self.limit());
         }
+    }
+
+    /// Ticks the ping now asked may go unanswered.
+    fn limit(&self) -> u64 {
+        if self.starting { self.patience.max(START_PATIENCE) } else { self.patience }
     }
 
     /// Takes every answer that has come. Any answer means "alive" - also
@@ -280,6 +298,7 @@ impl Watch {
         if any {
             self.deadline = None;
             self.next_ping = now + PING_EVERY;
+            self.starting = false;
         }
     }
 
@@ -289,6 +308,7 @@ impl Watch {
         self.answered(now);
         self.deadline = None;
         self.next_ping = now + PING_EVERY;
+        self.starting = true;
     }
 
     /// The next tick at which there is something to do.
@@ -1655,7 +1675,7 @@ fn main() -> i64 {
             let Some(watch) = service.watch.as_mut().filter(|_| !service.given_up) else { continue };
             watch.ask(now);
             if watch.deadline.is_some_and(|deadline| now >= deadline) {
-                println!("[init] {name} has not answered for {} s - stopping it", watch.patience / 100);
+                println!("[init] {name} has not answered for {} s - stopping it", watch.limit() / 100);
                 audit(&alloc::format!("init: {name} did not answer its watchdog: stopped"));
                 let _ = taaj::kill(process);
                 // Until it has ended and been replaced: nothing to ask.

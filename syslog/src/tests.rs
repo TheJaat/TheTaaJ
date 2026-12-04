@@ -132,6 +132,24 @@ fn the_last_boots_words_are_crash_lines_every_one_crit() {
 }
 
 #[test]
+fn the_last_boots_words_end_where_the_kernel_stopped() {
+    let mut lines = Lines::new();
+    let mut out = Vec::new();
+    lines.piece(Source::Crash, 77, b"*** KERNEL PANIC: at x.rs:1\n[test] resetting, for the ne", &mut out);
+    lines.piece(Source::Program(9), 78, b"half of another", &mut out);
+    assert_eq!(out.len(), 1, "the unfinished line waits");
+    lines.close(Source::Crash, &mut out);
+    let got: Vec<(&str, &str)> = out.iter().map(|l| (l.source.as_str(), l.text.as_str())).collect();
+    assert_eq!(got, [("crash", "*** KERNEL PANIC: at x.rs:1"), ("crash", "[test] resetting, for the ne")]);
+    // Only that source's: another's open line still waits, and closing
+    // again finds nothing.
+    lines.close(Source::Crash, &mut out);
+    assert_eq!(out.len(), 2);
+    lines.close(Source::Program(9), &mut out);
+    assert_eq!(out.last().map(|l| l.text.as_str()), Some("half of another"));
+}
+
+#[test]
 fn a_crash_report_comes_with_the_programs_last_lines() {
     let mut lines = Lines::new();
     lines.started(41, "oops");

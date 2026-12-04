@@ -80,6 +80,10 @@ fn main() -> i64 {
     // The boot's backlog - all before logd, the self-tests' too - is
     // written at once: no shell runs yet to count anything.
     let mut first = true;
+    // The last boot's words (K188): whether some are read and their last
+    // line may be open, and whether they are to be said kept once on the
+    // disk - crash64-test waits for that before `log -s crash`.
+    let (mut crash_open, mut crash_to_say) = (false, false);
     loop {
         loop {
             let next = reader.next();
@@ -99,11 +103,20 @@ fn main() -> i64 {
                     keep_report(&mut lines, &mut out, &mut reports, done);
                 }
             }
+            // The kernel gives the last boot's words whole, at its start:
+            // after them, their last line will not be finished.
+            if crash_open && !matches!(&next, Next::Record(record) if record.kind == kind::CRASH) {
+                lines.close(Source::Crash, &mut out);
+                (crash_open, crash_to_say) = (false, true);
+            }
             match next {
                 Next::Record(record) => match record.kind {
                     kind::STARTED => lines.started(record.pid, core::str::from_utf8(record.name).unwrap_or("?")),
                     kind::KERNEL => lines.piece(Source::Kernel, record.time, record.text, &mut out),
-                    kind::CRASH => lines.piece(Source::Crash, record.time, record.text, &mut out),
+                    kind::CRASH => {
+                        lines.piece(Source::Crash, record.time, record.text, &mut out);
+                        crash_open = true;
+                    }
                     kind::REPORT => {
                         if let Some(done) = pieces.piece(record.pid, record.time, record.text) {
                             keep_report(&mut lines, &mut out, &mut reports, done);
@@ -158,7 +171,13 @@ fn main() -> i64 {
                 text.extend_from_slice(syslog::format(&line).as_bytes());
             }
             match keep(&files, &text) {
-                Ok(()) => kept_error = false,
+                Ok(()) => {
+                    kept_error = false;
+                    if crash_to_say {
+                        println!("[logd] the last boot's last words are in the system log");
+                        crash_to_say = false;
+                    }
+                }
                 Err(error) => {
                     // Said once, on the serial line - not in a loop of
                     // its own lines.

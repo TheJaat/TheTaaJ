@@ -285,6 +285,20 @@ impl Lines {
         }
     }
 
+    /// `source`'s line left open, if any, as it is: nothing more will
+    /// come for it. The last boot's words (`Source::Crash`) end where the
+    /// kernel stopped, often in the middle of a line; waiting OPEN_FOR
+    /// for the rest of it kept them out of the log for seconds after the
+    /// boot (crash64-test, under load).
+    pub fn close(&mut self, source: Source, out: &mut Vec<Line>) {
+        if let Some(n) = self.open.iter().position(|open| open.source == source && !open.text.is_empty()) {
+            let open = self.open.remove(n);
+            let line = self.line(open.source, open.time, &open.text);
+            self.remember(&line, open.source);
+            out.push(line);
+        }
+    }
+
     /// Lines left open for longer than `age` nanoseconds, as they are -
     /// a prompt waits for its Enter for ever, and the log must not.
     pub fn flush_older(&mut self, age: u64, out: &mut Vec<Line>) {
