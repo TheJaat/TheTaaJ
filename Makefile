@@ -1153,16 +1153,6 @@ stall64-test: iso64 cprogs64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/stall-test.sh x86_64 $(ISO64_IMG) $(STALL64_LOG).disk $(STALL64_LOG)
 	@echo "stall64-test passed"
 
-aarch64-stall-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
-ifeq ($(HAVE_A64),yes)
-	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(STALL_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),32768)
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/stall-test.sh aarch64 $(KERNEL_A64_IMAGE) $(STALL_A64_LOG).disk $(STALL_A64_LOG)
-	@echo "aarch64-stall-test passed"
-else
-	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
-endif
-
 # The system log (K136): logd keeps what the kernel and the programs
 # write in /var/log/system.log, read with `log`, kept across a switch-off
 # (scripts/log-test.sh).
@@ -2122,6 +2112,18 @@ else
 endif
 
 SWAP_A64_LOG = $(BUILD_DIR)/aarch64/swap.log
+# (Below HAVE_A64's definition: above it, `ifeq` reads it empty and the
+# part is skipped, saying so - as aarch64-stall-test first was.)
+aarch64-stall-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(STALL_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),32768)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/stall-test.sh aarch64 $(KERNEL_A64_IMAGE) $(STALL_A64_LOG).disk $(STALL_A64_LOG)
+	@echo "aarch64-stall-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 aarch64-keyring-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
