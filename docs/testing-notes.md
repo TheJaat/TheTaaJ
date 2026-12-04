@@ -7420,3 +7420,19 @@ Start: `make run64`
 | (nothing new to type: every `mmap` of a file by a C program uses it) | |
 
 Automated: `cargo test` in `taajfs/` and `fileserver/`; `make pages64-test`, `make fsbench64-test`.
+
+---
+
+## 323 · Sockets that outlive the network service, and TLS 1.3
+
+[The entry](journal/323-net-8.md)
+
+Start: `make run64` with a server on the host: `openssl s_server -www -tls1_3 -accept 4433 -cert tls/tests/certs/leaf.pem -key tls/tests/certs/leaf.key.pem -cert_chain tls/tests/certs/intermediate.pem`, and root.der on the disk (`tfstool put DISK root.der tls/tests/certs/root.der`)
+
+| Type | You should see |
+|---|---|
+| `tlsget 10.0.2.2 4433 taaj.test root.der` | `tlsget: TLS 1.3 with taaj.test, ...; its certificate checked`, then `HTTP/1.0 200 ok` and OpenSSL's page |
+| `tlsget 10.0.2.2 4433 other.test root.der` | `tlsget: refused: a certificate that is not good, or not for this name` |
+| `netsurvive` | `[netsurvive] 13 checks, all passed` |
+
+Automated: `cargo test --features audited` in `tls/`; `make tcp64-test`.
