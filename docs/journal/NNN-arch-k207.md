@@ -1,6 +1,6 @@
 # PCI on AArch64: bridges, messages through GICv3's ITS, and I/O ports (arch-k207)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. K207's first three parts. Stacked on `dma-noncoherent` (K206, the same file) and `sched-yield`.*
+*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. K207, all three parts. Stacked on `dma-noncoherent` (K206, the same file) and `sched-yield`.*
 
 ## What was missing
 
@@ -134,8 +134,11 @@ Some PCI devices' registers are I/O ports, not memory: a legacy virtio device's,
    - **Fix:** `place_io_bar` takes the bus. Only the first bus's BARs are moved; one behind a bridge keeps the page `assign_bridges` gave it.
    - **Proof:** the next run: `ports 0x1000+0x80`, `virtio disk at 01:00.0: 24576 sectors ...` and every step of the machine passed.
 
-## What is left of K207
-- The bus on a machine ACPI describes (MCFG) instead of a device tree.
+## What is left
+
+K207, as `lanes.md` gives it (bridges, the ITS, I/O BARs), is done.
+
+Not K207, but found on the way: **AArch64 on a machine ACPI describes.** With `acpi=on` (AAVMF's default) the firmware gives no device tree, and TheTaaJBoot stops (`aarch64-uefi-test` checks that it says so). The PCI bus would come from the MCFG table. So would everything else the device tree gives today: the GIC from the MADT, the timer from the GTDT, the console from the SPCR, PSCI from the FADT. It is proposed as a new item in `who-does-what.md`.
 
 ## Testing note
 
