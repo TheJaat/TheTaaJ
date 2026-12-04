@@ -101,6 +101,10 @@ impl nic_service::Card for Intel {
         self.0.take_sent();
     }
 
+    fn set_groups(&mut self, groups: &[[u8; nic::ADDRESS]]) {
+        self.0.set_groups(groups);
+    }
+
     /// The card interrupts for every frame it sends (TXDW), so when it
     /// is full the next interrupt is the one that says it has room.
     fn transmit_full(&mut self) -> bool {

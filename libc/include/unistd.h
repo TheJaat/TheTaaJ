@@ -71,11 +71,13 @@ int fchdir(int fd);
 int truncate(const char *path, off_t length);
 int ftruncate(int fd, off_t length);
 
-/* Links: TheTaaJ's files have one name each - link fails with EPERM -
- * but there are symbolic links (TaajFS version 8, J77; not on /tmp,
- * where symlink fails with EPERM). readlink gives EINVAL ("not a link")
- * for anything else that is there. */
+/* Links: a file may have more than one name (TaajFS version 9, J109; not
+ * on /tmp or a FAT volume, where link fails with EPERM, nor for a
+ * directory), and there are symbolic links (TaajFS version 8, J77; not
+ * on /tmp, where symlink fails with EPERM). readlink gives EINVAL ("not
+ * a link") for anything else that is there. linkat takes no flags. */
 int link(const char *from, const char *to);
+int linkat(int fromfd, const char *from, int tofd, const char *to, int flags);
 int symlink(const char *target, const char *path);
 int symlinkat(const char *target, int dirfd, const char *path);
 ssize_t readlink(const char *path, char *buffer, size_t size);

@@ -81,8 +81,16 @@ pub const VERSION_FREE_MAP: u32 = 7;
 /// them again. Older code would take a version-8 block for a damaged
 /// one; the superblock's version keeps it away.
 pub const VERSION_CHECKSUMS: u32 = 8;
+/// Version 9 (J109): a file may have more than one name - hard links.
+/// A file with two or more names keeps its inode in the volume's inode
+/// table (a hidden directory in the root, TABLE_NAME, whose entries are
+/// named by number), and each of its names is an entry of TYPE_LINKED
+/// holding that number. A file with one name is as before. Older code
+/// would take a linked entry's number for the block of an inode, and
+/// the table for a directory of the user's.
+pub const VERSION_LINKS: u32 = 9;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_CHECKSUMS;
+pub const VERSION_NEWEST: u32 = VERSION_LINKS;
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.
@@ -116,6 +124,22 @@ pub const TYPE_MORE: u32 = 3;
 /// A symbolic link (version 8): its inode holds the path it points to,
 /// `size` bytes of it, where a file's inode holds block pointers.
 pub const TYPE_SYMLINK: u32 = 4;
+/// One of a file's names, when it has more than one (version 9, J109):
+/// its `inode` is not a block but the file's number in the inode table
+/// (TABLE_NAME), where the entry with that number - its name the number
+/// in hex - points to the inode as any file's entry does. Its `size` is
+/// not kept: the table's entry has it. Never 0.
+pub const TYPE_LINKED: u32 = 5;
+/// The inode table's name in the root (version 9): a directory of the
+/// files that have more than one name, each entry named by its number
+/// in hex. A name nothing else may have (the DEL byte first, which no
+/// path may hold) and that no listing shows.
+pub const TABLE_NAME: &str = "\x7finodes";
+
+/// A number's name in the inode table.
+pub fn table_name(number: u32) -> String {
+    alloc::format!("{number:x}")
+}
 
 // ---- version 8: pointers, checksums, metadata -------------------------
 
@@ -1018,8 +1042,8 @@ pub struct Inode {
     pub depth: u16,
     /// Version 8: who owns it, its mode, when it changed and was read.
     pub meta: Meta,
-    /// Version 8: how many names it has (always 1: hard links are not
-    /// made yet).
+    /// Version 8: how many names it has - 1, but for a file of version
+    /// 9's inode table, which has two or more.
     pub links: u16,
     /// A symbolic link's target (version 8); empty for anything else.
     pub target: Vec<u8>,

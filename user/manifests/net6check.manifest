@@ -1,0 +1,2 @@
+# net6check: the check of IPv6 from a program (K36): it uses the network.
+uses net

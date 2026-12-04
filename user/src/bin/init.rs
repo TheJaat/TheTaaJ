@@ -186,9 +186,9 @@ const TICKS_PER_SECOND: u64 = 100;
 include!(concat!(env!("OUT_DIR"), "/services.rs"));
 
 /// The handles a service may be given with DELEGABLE - to copy and pass
-/// on: the shell's screen and the files (the disk's, /tmp's, /dev's and
-/// /proc's). A file that asks for it on any other is refused.
-const DELEGABLE_HANDLES: &[&str] = &["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "dev.out", "proc.out"];
+/// on: the shell's screen and the files (the disk's, /tmp's, /mnt's,
+/// /dev's and /proc's). A file that asks for it on any other is refused.
+const DELEGABLE_HANDLES: &[&str] = &["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "mnt.out", "mnt.look.out", "dev.out", "proc.out"];
 
 /// The file service's ping: "what does this channel allow?"
 const FILES_PING: [u8; 10] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1034,6 +1034,10 @@ fn main() -> i64 {
     // program's namespace mounts it at /tmp (taaj::file_service).
     let Ok((tmp_in, tmp_out)) = keeper.pair("tmp.in") else { return 2 };
     let Ok((tmp_look_in, tmp_look_out)) = keeper.pair("tmp.look.in") else { return 2 };
+    // /mnt's (J67): a third file service, for the FAT volume on another
+    // disk; the same two channels.
+    let Ok((mnt_in, mnt_out)) = keeper.pair("mnt.in") else { return 2 };
+    let Ok((mnt_look_in, mnt_look_out)) = keeper.pair("mnt.look.in") else { return 2 };
     // /dev's (J65): the devices - null, zero, full, random, urandom.
     // One channel: nothing there can be changed, so there is no
     // read-only one to give instead.
@@ -1113,7 +1117,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 99] = [
+    let named: [(&str, Handle); 103] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1208,6 +1212,10 @@ fn main() -> i64 {
         ("tmp.out", tmp_out),
         ("tmp.look.in", tmp_look_in),
         ("tmp.look.out", tmp_look_out),
+        ("mnt.in", mnt_in),
+        ("mnt.out", mnt_out),
+        ("mnt.look.in", mnt_look_in),
+        ("mnt.look.out", mnt_look_out),
         ("dev.in", dev_in),
         ("dev.out", dev_out),
         // The kernel's log ring, for logd (K136).
@@ -1486,7 +1494,9 @@ fn main() -> i64 {
         // namespaces - so that when it learns of a client it already
         // knows all that client may find.
         if service.name == "registry" {
-            let mut message = [0u8; 256];
+            // (A message's room: 256 bytes held the shell's namespace
+            // until J67's mnt and mnt.look made it 263.)
+            let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
             for &(name, handle, rights) in &registered {
                 // Nothing to give (no tracing: the kernel had no memory
                 // for it): no such name.
@@ -1763,6 +1773,7 @@ fn main() -> i64 {
             println!("[init] {} ended (code {code}) {recent} times in {seconds} s - giving up on it", service.name);
             audit(&alloc::format!("init: gave up on {}, ended {recent} times in {seconds} s", service.name));
             service.given_up = true;
+            let_go_of_hold(&keeper, service.name);
             // No disk driver will come: say so to whoever waits on one.
             // The requests' channels lose their reading end, every
             // request in them is dropped with its reply channel, and fs
@@ -1789,6 +1800,7 @@ fn main() -> i64 {
             Err(error) => {
                 println!("[init] could not restart {}: {error:?}", service.name);
                 service.given_up = true;
+                let_go_of_hold(&keeper, service.name);
             }
         }
         if let Some(watch) = service.watch.as_mut() {
@@ -2028,6 +2040,17 @@ fn serve_request(launcher: Handle, requests: Handle) {
 /// stop slips a request in after that, TaajFS's commits are whole or
 /// not at all. Then the disk driver, with nothing left to do; then the
 /// rest. `power` last: it is the one that does the switching.
+/// What a service left in its hold (K146), let go once it will not be
+/// started again (given up on): its clients find their channels closed
+/// - a file gone, the network gone - instead of waiting for a service
+/// that will not come. (One stopped when asked keeps it: it may be
+/// started again, and take it all back.)
+fn let_go_of_hold(keeper: &Keeper, service: &str) {
+    for held in keeper.list(&alloc::format!("held.{service}.")) {
+        keeper.forget(&held);
+    }
+}
+
 /// Answers one request on a service's hold (K146): what it keeps there
 /// is kept with keeper, as "held.SERVICE.NAME", so that it outlives an
 /// init started again too - and the service's own process, which is the
