@@ -64,10 +64,13 @@ const GPT_TAIL: u64 = 33;
 const BLOCK_SECTORS: u64 = taajfs::format::BLOCK_SIZE as u64 / SECTOR;
 
 /// What goes on the EFI system partition: from /boot, to where. The
-/// menu is optional (a loader without one boots the kernel).
-const BOOT_FILES: [(&str, &str, bool); 3] = [
+/// menu is optional (a loader without one boots the kernel). So is the
+/// kernel's signature (K107): without it the loader boots the kernel
+/// only with Secure Boot off, and says so.
+const BOOT_FILES: [(&str, &str, bool); 4] = [
     ("boot/BOOTX64.EFI", "EFI/BOOT/BOOTX64.EFI", true),
     ("boot/kernel.elf", "kernel/kernel.elf", true),
+    ("boot/kernel.elf.sig", "kernel/kernel.elf.sig", false),
     ("boot/menu.cfg", "kernel/menu.cfg", false),
 ];
 

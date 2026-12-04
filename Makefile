@@ -4,7 +4,7 @@ KERNEL_DIR = kernel
 
 .PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
-        uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
+        uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test secureboot64-test kernel-key uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test aarch64-secureboot-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test aarch64-noncoherent-test aarch64-its-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
@@ -717,9 +717,10 @@ endef
 # writes them in the gap before the EFI partition.
 define put-boot
 	@$(TFSTOOL_RS) mkdir $(1) boot > /dev/null 2>&1; true
-	@for file in BOOTX64.EFI kernel.elf mbr.bin diskboot.bin stage2.bin; do $(TFSTOOL_RS) rm $(1) boot/$$file > /dev/null 2>&1; done; true
+	@for file in BOOTX64.EFI kernel.elf kernel.elf.sig mbr.bin diskboot.bin stage2.bin; do $(TFSTOOL_RS) rm $(1) boot/$$file > /dev/null 2>&1; done; true
 	@$(TFSTOOL_RS) put $(1) boot/BOOTX64.EFI $(UEFI_EFI) > /dev/null \
 	    && $(TFSTOOL_RS) put $(1) boot/kernel.elf $(ISO64_DIR)/kernel/kernel.elf > /dev/null \
+	    && $(TFSTOOL_RS) put $(1) boot/kernel.elf.sig $(ISO64_DIR)/kernel/kernel.elf.sig > /dev/null \
 	    && $(TFSTOOL_RS) put $(1) boot/mbr.bin $(MBR_BIN) > /dev/null \
 	    && $(TFSTOOL_RS) put $(1) boot/diskboot.bin $(DISKBOOT_BIN) > /dev/null \
 	    && $(TFSTOOL_RS) put $(1) boot/stage2.bin $(STAGE2_BIN) > /dev/null
@@ -923,10 +924,32 @@ kernel64: user64
 	cd $(KERNEL64_DIR) && cargo build --release $(if $(KERNEL64_FEATURES),--features $(KERNEL64_FEATURES))
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL64_DIR)/target/x86_64-unknown-none/release/kernel64
 
-uefi-loader:
+# The kernel's signature (K107): TheTaaJBoot checks every kernel it
+# boots with the public key built into it; tools/kernel-sign.c signs
+# them. The key pair is made once in the build directory - never in the
+# repository, which is public - unless KERNEL_KEY names another: a real
+# installation keeps its own, somewhere safe. Its public half goes into
+# the loader as kernel-key.h. (`make clean` makes a new pair: a disk
+# installed before then has kernels the new loader will not take under
+# Secure Boot.)
+KERNEL_KEY      ?= $(BUILD_DIR)/keys/kernel.key
+KERNEL_KEY_DIR   = $(BUILD_DIR)/keys
+KERNEL_SIGN      = $(BUILD_DIR)/tools/kernel-sign
+MONOCYPHER_DIR   = ports/monocypher/src
+$(KERNEL_SIGN): tools/kernel-sign.c $(MONOCYPHER_DIR)/monocypher.c $(MONOCYPHER_DIR)/optional/monocypher-ed25519.c
+	@mkdir -p $(dir $@)
+	$(HOST_CC) -O2 -Wall -Wextra -I$(MONOCYPHER_DIR) -I$(MONOCYPHER_DIR)/optional -o $@ $^
+# Always run (cheap): it makes the key if there is none, and rewrites the
+# header only when the key changed - so the loader is rebuilt then only.
+kernel-key: $(KERNEL_SIGN)
+	@mkdir -p $(KERNEL_KEY_DIR) $(dir $(KERNEL_KEY))
+	@$(KERNEL_SIGN) keygen $(KERNEL_KEY)
+	@$(KERNEL_SIGN) header $(KERNEL_KEY) $(KERNEL_KEY_DIR)/kernel-key.h
+
+uefi-loader: kernel-key
 ifeq ($(HAVE_CLANG),yes)
 	@echo "Building the UEFI loader..."
-	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader)
+	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR))
 else
 	@echo "NOTE: clang/lld-link not found - skipping the UEFI loader (sudo apt install clang lld)"
 endif
@@ -963,6 +986,7 @@ iso64: build-bootloader kernel64 uefi-loader
 	mkdir -p $(ISO64_DIR)/kernel
 	cp $(STAGE1_BIN) $(STAGE2_BIN) $(ISO64_DIR)/
 	strip --strip-debug -o $(ISO64_DIR)/kernel/kernel.elf $(KERNEL64_ELF)
+	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(ISO64_DIR)/kernel/kernel.elf
 ifeq ($(HAVE_CLANG),yes)
 # 8 MiB, as the big disk's and AArch64's: the kernel, with the programs
 # it carries, outgrew 4 (4.1 MB with the NIC rings, K54: "Disk full";
@@ -972,6 +996,7 @@ ifeq ($(HAVE_CLANG),yes)
 	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
+	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf.sig ::/kernel/kernel.elf.sig
 	$(call hybrid64,$(ISO64_IMG),)
 else
 	xorriso -as mkisofs -R -J -b stage1.bin -iso-level 3 -no-emul-boot \
@@ -1230,6 +1255,17 @@ endif
 	@$(KERNEL64_DIR)/scripts/uefi-menu-test.sh $(ISO64_DIR) $(BUILD_DIR) $(OVMF)
 	@echo "uefi-menu64-test passed"
 
+# Secure Boot and measured boot (K107): OVMF's Secure Boot firmware with
+# its test key, a TPM from swtpm; the signed loader runs and the unsigned
+# one does not, the loader boots only a kernel whose signature is good,
+# and PCR 9 is the kernel's measurement (scripts/secureboot-test.sh).
+secureboot64-test: iso64
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@$(KERNEL64_DIR)/scripts/secureboot-test.sh x86_64 $(ISO64_DIR) $(BUILD_DIR) $(KERNEL_KEY).pub
+	@echo "secureboot64-test passed"
+
 # A relocatable kernel (K135): the UEFI loader puts the kernel where the
 # firmware has room, and at a random place with "place=random" - booted
 # four times to the kernel's idle loop, each finding its image whole
@@ -1285,12 +1321,14 @@ big64-test: build-bootloader user64 uefi-loader
 	mkdir -p $(BIG64_DIR)/kernel
 	cp $(STAGE1_BIN) $(STAGE2_BIN) $(BIG64_DIR)/
 	strip --strip-debug -o $(BIG64_DIR)/kernel/kernel.elf $(BIG64_ELF)
+	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(BIG64_DIR)/kernel/kernel.elf
 	head -c 8192 /dev/urandom > $(BIG64_DIR)/RAMDISK.MDR
 ifeq ($(HAVE_CLANG),yes)
 	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 8192 >/dev/null
 	mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
+	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf.sig ::/kernel/kernel.elf.sig
 	xorriso -as mkisofs -R -J -iso-level 3 \
 		-b stage1.bin -no-emul-boot -boot-load-size 4 \
 		-eltorito-alt-boot -e efiboot.img -no-emul-boot \
@@ -1958,15 +1996,17 @@ A64_ESP_IMG   = $(BUILD_DIR)/aarch64/esp.img
 AAVMF_DIR     = /usr/share/AAVMF
 HAVE_A64_UEFI := $(shell [ "$(HAVE_A64)" = yes ] && [ "$(HAVE_CLANG)" = yes ] && [ -f $(AAVMF_DIR)/AAVMF_CODE.fd ] && echo yes)
 
-aarch64-esp: kernel-aarch64
+aarch64-esp: kernel-aarch64 kernel-key
 ifeq ($(HAVE_A64_UEFI),yes)
 	@echo "Building the UEFI loader for AArch64, and a partition with it and the kernel..."
-	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) aarch64
+	$(MAKE) -C $(UEFI_DIR) ROOT_DIR=$(abspath bootloader) MONOCYPHER=$(abspath $(MONOCYPHER_DIR)) KEY_HEADER_DIR=$(abspath $(KERNEL_KEY_DIR)) aarch64
+	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(KERNEL_A64_IMAGE)
 	@rm -f $(A64_ESP_IMG)
 	$(MKFS_FAT) -C -n TAAJESP $(A64_ESP_IMG) 8192 >/dev/null
 	mmd -i $(A64_ESP_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(A64_ESP_IMG) $(UEFI_A64_EFI) ::/EFI/BOOT/BOOTAA64.EFI
 	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE) ::/kernel/Image
+	mcopy -i $(A64_ESP_IMG) $(KERNEL_A64_IMAGE).sig ::/kernel/Image.sig
 else
 	@echo "NOTE: no UEFI boot of AArch64 - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"
 endif
@@ -2003,6 +2043,17 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	@echo "aarch64-menu-test passed"
 else
 	@echo "NOTE: aarch64-menu-test skipped - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"
+endif
+
+# The same on AArch64 (K107): AAVMF's Secure Boot firmware, with the same
+# test key, and swtpm's TPM on virt's memory-mapped interface
+# (scripts/secureboot-test.sh aarch64).
+aarch64-secureboot-test: aarch64-esp
+ifeq ($(HAVE_A64_UEFI),yes)
+	@$(KERNEL64_DIR)/scripts/secureboot-test.sh aarch64 $(A64_ESP_IMG) $(BUILD_DIR) $(KERNEL_KEY).pub
+	@echo "aarch64-secureboot-test passed"
+else
+	@echo "NOTE: aarch64-secureboot-test skipped - it needs clang, lld and QEMU's firmware (sudo apt install clang lld qemu-efi-aarch64)"
 endif
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
@@ -3180,6 +3231,7 @@ TEST64_PARTS = \
 	boot64-test \
 	boot64-uefi-test \
 	uefi-menu64-test \
+	secureboot64-test \
 	uefi-place64-test \
 	ahci64-test \
 	nvme64-test \
@@ -3224,6 +3276,7 @@ TEST64_PARTS = \
 	aarch64-test \
 	aarch64-uefi-test \
 	aarch64-menu-test \
+	aarch64-secureboot-test \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \

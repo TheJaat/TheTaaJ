@@ -155,14 +155,29 @@ fn try_kernel(file: &str) -> Result<(), String> {
     let new = "kernel/new.elf";
     let _ = esp.remove(new);
     esp.write(new, 0, &data).map_err(|e| format!("copying {file} to the EFI system partition: {e}"))?;
+    // Its signature (K107), FILE.sig, goes with it - or the slot's old
+    // one goes: it is the old kernel's, and the loader would find it
+    // does not match. Without one, a Secure Boot machine does not boot
+    // the kernel, and the good one comes back (verify.h).
+    let mut signature = Vec::new();
+    let signed = files.read(&format!("{file}.sig"), |piece| signature.extend_from_slice(piece)).is_ok();
+    let sig = format!("{}.sig", slot_path(other));
+    let _ = esp.remove(&sig);
+    if signed {
+        let new_sig = "kernel/new.sig";
+        let _ = esp.remove(new_sig);
+        esp.write(new_sig, 0, &signature).map_err(|e| format!("copying {file}.sig to the EFI system partition: {e}"))?;
+        esp.rename(new_sig, &sig).map_err(|e| format!("naming the new kernel's signature: {e}"))?;
+    }
     let _ = esp.remove(slot_path(other));
     esp.rename(new, slot_path(other)).map_err(|e| format!("naming the new kernel: {e}"))?;
     write_state(&mut esp, State { good: state.good, trying: other, left: 1 })?;
     finish(esp)?;
     println!(
-        "kernels: kernel {} is now {file} ({} KiB): the next start tries it once, and kernel {} comes back if it does not come up",
+        "kernels: kernel {} is now {file} ({} KiB, {}): the next start tries it once, and kernel {} comes back if it does not come up",
         slot_name(other),
         data.len() / 1024,
+        if signed { "signed" } else { "not signed: under Secure Boot it will not start" },
         slot_name(state.good)
     );
     Ok(())
