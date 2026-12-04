@@ -30,7 +30,7 @@ On MaK-WSL, under the test lock:
 | `stage2-test` | passed (the loader's host tests) |
 | `thread64-test`, `aarch64-thread-test` | three runs of each in a row, passed: the K98 measure 300 ms on x86 and 299 on AArch64 every time, against the night's 149 to 300 (and once 30) |
 | `aarch64-tcc-test`, `boot64-test` | passed with the new settingsd: "[settings] ready" on both, and boot64's `setting set`, `get` and `list` |
-| `make test64` | FULLTEST |
+| `make test64` | all passed, the first time |
 
 ## Bugs
 
