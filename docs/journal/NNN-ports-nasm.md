@@ -22,7 +22,7 @@ Era 9 ends with TheTaaJ building itself (R6). The BIOS loader is written for NAS
   - `stage2.o` and `longmode.o` (`-f elf32`);
   - `mbr.bin` taken apart by ndisasm.
 
-  Then `nasm bad.asm` must say where the mistake is, and exit 1. On the host, the same script runs with `nasm-host`, and **all seven files must be byte for byte the same**. On AArch64 this is an x86 assembler running on an Arm machine.
+  Then `nasm bad.asm` must say where the mistake is, and exit 1. On the host, the same script runs with `nasm-host`, and **all seven files must be byte for byte the same** (the listing but for the clock's macros). On AArch64 this is an x86 assembler running on an Arm machine.
 - **The run disks** have `nasm` and `ndisasm`.
 - **Their manifests** (K105): `nasm` uses files (it writes the object and listing), as `tcc` does; `ndisasm` only reads them (`files.look`), as `cat` does.
 - **The C library, three gaps closed** (found by compiling and running NASM):
@@ -50,6 +50,7 @@ Era 9 ends with TheTaaJ building itself (R6). The BIOS loader is written for NAS
   - ndisasm first linked every object, and failed on the assembler's globals. It is now linked from `libnasm.a`, as upstream does.
 - **nasm could not write on TheTaaJ**: the first boot's nasm said "unable to open output file `stage1.bin'". A program is given the files only by its manifest, or by `with files`, and nasm had no manifest. It has one now, like tcc's. The host tests could not show this: there, every program can write.
 - **NASM opens its sources `"rt"`**, and TheTaaJ's `fopen` refused every letter it did not know: "unable to open input file ... not a valid argument" on the second boot. glibc and musl take `t` and pass over it. A port that runs on both should run here.
+- **The listing differs by the clock**: with `-Lm`, a listing shows NASM's own macros, `__?TIME?__` and `__?POSIX_TIME?__` among them, and NASM has no `SOURCE_DATE_EPOCH`. The third boot's `stage1.lst` differed from the host's in those five lines and nowhere else, on both CPUs. The test now leaves the clock's lines out of the listing's comparison, and checks they are there; the code itself is compared whole.
 - **The host's glibc says more than TheTaaJ's libc** (`htole16` and the like): a config.h true for one was false for the other. Fixed by compiling the host build in POSIX mode, not by two configurations.
 
 ## How I checked it
