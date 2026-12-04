@@ -7390,3 +7390,19 @@ Start: `make run64` with a second disk that is FAT (e.g. `mkfs.fat -C stick.img 
 | `write /mnt/note.txt hello`, then `cat /mnt/note.txt` | `hello` |
 
 Automated: `make mnt64-test`.
+
+---
+
+## 321 · Hard links: TaajFS version 9
+
+[The entry](journal/321-taajfs-9.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `write a one` then `ln a b`, then `append b two` and `cat a` | `one` and `two` |
+| `rm a`, then `cat b` | still both lines |
+| `ln docs d2` | `ln: docs as d2: is a directory` |
+
+Automated: `cargo test` in `taajfs/` and `fileserver/`; `make boot64-test`.

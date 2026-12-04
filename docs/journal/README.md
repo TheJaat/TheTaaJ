@@ -328,6 +328,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 318 | [USB as a bus, and USB 3 hubs (K78, K2) (MaK-WSL/sched, merged after its night test)](318-devices-usb-2.md) | written | `14ee9245` (TheKernel `bcdd79f`) |
 | 319 | [IPv6 (TheJat-WSL/ci, merged after its night test)](319-net-7.md) | written | `4095ac6f` (TheKernel `7eb422c`) |
 | 320 | [/mnt: a FAT volume on a second disk (TheJat-WSL/ci, merged after its night test)](320-files-1.md) | written | `0e359dd6` (TheKernel `1c25c77`) |
+| 321 | [Hard links: TaajFS version 9 (TheJat-WSL/ci, merged after its night test)](321-taajfs-9.md) | written | `cefd0c3b` |
 
 ## How to run what the entries describe
 
