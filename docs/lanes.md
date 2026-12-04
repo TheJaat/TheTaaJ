@@ -226,14 +226,12 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 ### `crypto` - TheJat-VM/crypto · Era 29, then Era 26 (packages)
 
-Its files: new crates (`crypto/`, `pkg/`) and their tools. It is the lane least in anyone's way: start it on any machine with a free slot. Repos: TheTaaJ.
+Its files: new crates (`crypto/`, `pkg/`) and their tools (`tools/pkgtool`). J98 and J100 done (`crypto-1`). It is the lane least in anyone's way: start it on any machine with a free slot. Repos: TheTaaJ.
 
 | Item | Wave | Note |
 |---|---|---|
-| J98 | 2 | A package format |
-| J100 | 2 | Packages built on the host |
-| K106 | 2 | Signed programs (after `services`' K105) |
-| J99 | 2 | The package service (after `files`' J62) |
+| K106 | 2 | Signed programs (after `services`' K105, and MaK-WSL's `shell-1`: the shell is what grants a manifest - its files are MaK-WSL's until then; the signature format is written down, docs/signatures.md) |
+| J99 | 2 | The package service (after `files`' J62, and `shell-1`: the shell must take an installed package's manifest from var/packages, not only its built-in ones) |
 | J101 | 3 | A repository (after `network`'s K31, K37) |
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K182 | 3 | The key service (after `files`' K108) |

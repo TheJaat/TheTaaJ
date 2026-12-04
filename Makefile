@@ -132,6 +132,10 @@ disk:
 tfstool-rs:
 	@echo "Building the Rust tfstool..."
 	cd tools/tfstool-rs && cargo build --release
+	@# pkgtool (J98, J100): every test disk is made of packages, signed
+	@# with this tree's own key - made once, never committed.
+	cd tools/pkgtool && cargo build --release
+	@mkdir -p $(BUILD_DIR) && { [ -f $(SIGNING_KEY).seed ] || $(PKGTOOL) key $(SIGNING_KEY) > /dev/null; }
 
 # Unit tests for the Rust tool, then a cross-check of the two tools
 # against each other, and of its GPT against gdisk's and util-linux's.
@@ -595,6 +599,12 @@ TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(E
 # and what must not run, or must not write.
 USER_BIN     = user/target/x86_64-unknown-none/release
 TFSTOOL_RS   = tools/tfstool-rs/target/release/tfstool
+# Packages (J98, J100): the tool, the key this tree signs its packages
+# with (build/signing.seed and .pub, made by the first build here,
+# docs/signatures.md), and the version every package of the build has.
+PKGTOOL         = tools/pkgtool/target/release/pkgtool
+SIGNING_KEY     = $(BUILD_DIR)/signing
+PACKAGE_VERSION = 0.1.0
 DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
@@ -654,9 +664,14 @@ TZ_RUN_ZONES  = UTC Etc/UTC Europe/London Europe/Dublin Europe/Lisbon Europe/Par
 define make-test-disk-from
 	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) $(or $(4),3072) > /dev/null && truncate -s $$(( $(or $(4),3072) * 4096 )) $(1)
 	@printf 'Hello from the host\n' > $(1).welcome && $(TFSTOOL_RS) put $(1) welcome $(1).welcome > /dev/null
-	@$(TFSTOOL_RS) mkdir $(1) bin > /dev/null
-	@for program in $(DISK_PROGRAMS); do $(TFSTOOL_RS) put $(1) bin/$$program $(2)/$$program > /dev/null || exit 1; done
-	@for program in $(C_PROGRAMS); do $(TFSTOOL_RS) put $(1) bin/$$program $(3)/$$program > /dev/null || exit 1; done
+	@# The programs, as packages (J100): one each, bin/NAME and its
+	@# manifest, signed with this tree's key and installed - each
+	@# recorded in var/packages.
+	@rm -rf $(1).packages
+	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(2) --manifests user/manifests $(DISK_PROGRAMS)
+	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(3) --manifests user/manifests $(C_PROGRAMS)
+	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub $(1).packages/*.pkg > /dev/null
+	@rm -rf $(1).packages
 	@head -c 300 $(2)/primes > $(1).broken && $(TFSTOOL_RS) put $(1) broken $(1).broken > /dev/null
 	@seq 300 | sed 's/.*/line & of 300/' > $(1).long && $(TFSTOOL_RS) put $(1) long $(1).long > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) docs > /dev/null && printf 'Read me, from the host\n' > $(1).readme \
@@ -1128,7 +1143,7 @@ swap64-test: iso64 cprogs64 tfstool-rs
 LOG64_LOG = $(BUILD_DIR)/log64.log
 log64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(LOG64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/log-test.sh $(ISO64_IMG) $(LOG64_LOG).disk $(LOG64_LOG)
+	@$(KERNEL64_DIR)/scripts/log-test.sh x86_64 $(ISO64_IMG) $(LOG64_LOG).disk $(LOG64_LOG)
 	@echo "log64-test passed"
 
 # `top` (K141): the processes' CPU, memory, threads and handles,
@@ -1136,24 +1151,27 @@ log64-test: iso64 cprogs64 tfstool-rs
 TOP64_LOG = $(BUILD_DIR)/top64.log
 top64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(TOP64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/top-test.sh $(ISO64_IMG) $(TOP64_LOG).disk $(TOP64_LOG)
+	@$(KERNEL64_DIR)/scripts/top-test.sh x86_64 $(ISO64_IMG) $(TOP64_LOG).disk $(TOP64_LOG)
 	@echo "top64-test passed"
+
 
 # Tracing (K139): `trace` records the kernel's events on every CPU for a
 # span, and shows them (scripts/trace-test.sh).
 TRACE64_LOG = $(BUILD_DIR)/trace64.log
 trace64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(TRACE64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/trace-test.sh $(ISO64_IMG) $(TRACE64_LOG).disk $(TRACE64_LOG)
+	@$(KERNEL64_DIR)/scripts/trace-test.sh x86_64 $(ISO64_IMG) $(TRACE64_LOG).disk $(TRACE64_LOG)
 	@echo "trace64-test passed"
+
 
 # The profiler (K140): the timer's samples of where each CPU is, by the
 # kernel's functions and the programs' addresses (scripts/profile-test.sh).
 PROFILE64_LOG = $(BUILD_DIR)/profile64.log
 profile64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(PROFILE64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/profile-test.sh $(ISO64_IMG) $(PROFILE64_LOG).disk $(PROFILE64_LOG)
+	@$(KERNEL64_DIR)/scripts/profile-test.sh x86_64 $(ISO64_IMG) $(PROFILE64_LOG).disk $(PROFILE64_LOG)
 	@echo "profile64-test passed"
+
 
 # The debugger (K142): stop a program, its registers and memory, a
 # breakpoint caught and gone past (scripts/debug-test.sh).
@@ -1398,6 +1416,8 @@ kernel64-test:
 	cd ring && cargo test --release
 	cd net && cargo test
 	cd tls && cargo test --features audited
+	cd pkg && cargo test --features audited
+	cd tools/pkgtool && cargo test
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited
 	cd gfx && cargo test
@@ -2128,6 +2148,19 @@ lossy64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/lossy-test.sh x86_64 $(ISO64_IMG) $(LOSSY64_LOG).disk $(LOSSY64_LOG) $(LOSSY64_LOG).disk.big
 	@echo "lossy64-test passed"
 
+# The same on AArch64 (K168): its script takes the CPU.
+LOSSY_A64_LOG = $(BUILD_DIR)/aarch64/lossy.log
+aarch64-lossy-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LOSSY_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(HTTP_DISK_BLOCKS))
+	$(call make-http-disk,$(LOSSY_A64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/lossy-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LOSSY_A64_LOG).disk $(LOSSY_A64_LOG) $(LOSSY_A64_LOG).disk.big
+	@echo "aarch64-lossy-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 E1000_A64_LOG = $(BUILD_DIR)/aarch64/e1000.log
 aarch64-e1000-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -2158,8 +2191,20 @@ endif
 MNT64_LOG = $(BUILD_DIR)/mnt64.log
 mnt64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(MNT64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/mnt-test.sh $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
+	@$(KERNEL64_DIR)/scripts/mnt-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
 	@echo "mnt64-test passed"
+
+# The same on AArch64 (K168).
+MNT_A64_LOG = $(BUILD_DIR)/aarch64/mnt.log
+aarch64-mnt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(MNT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/mnt-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG)
+	@echo "aarch64-mnt-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
 
 # The network service, on both machines: ARP, IPv4, ping and UDP against
 # a router made by hand (wire-ip.py) and against QEMU's own network
@@ -2839,6 +2884,52 @@ else
 	@echo "FAIL: the pages test needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# top, trace and profile on AArch64 too (K168) - here, below HAVE_A64,
+# which `ifeq` reads as the Makefile is read.
+TOP_A64_LOG = $(BUILD_DIR)/aarch64/top.log
+aarch64-top-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(TOP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/top-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TOP_A64_LOG).disk $(TOP_A64_LOG)
+	@echo "aarch64-top-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+TRACE_A64_LOG = $(BUILD_DIR)/aarch64/trace.log
+aarch64-trace-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(TRACE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/trace-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TRACE_A64_LOG).disk $(TRACE_A64_LOG)
+	@echo "aarch64-trace-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+PROFILE_A64_LOG = $(BUILD_DIR)/aarch64/profile.log
+aarch64-profile-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(PROFILE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/profile-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PROFILE_A64_LOG).disk $(PROFILE_A64_LOG)
+	@echo "aarch64-profile-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+LOG_A64_LOG = $(BUILD_DIR)/aarch64/log.log
+aarch64-log-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LOG_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/log-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LOG_A64_LOG).disk $(LOG_A64_LOG)
+	@echo "aarch64-log-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 aarch64-pages-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -3099,9 +3190,13 @@ TEST64_PARTS = \
 	kill64-test \
 	power64-test \
 	log64-test \
+	aarch64-log-test \
 	top64-test \
+	aarch64-top-test \
 	trace64-test \
+	aarch64-trace-test \
 	profile64-test \
+	aarch64-profile-test \
 	debug64-test \
 	aarch64-power-test \
 	aarch64-keys-test \
@@ -3145,6 +3240,7 @@ TEST64_PARTS = \
 	swap64-test \
 	route64-test \
 	lossy64-test \
+	aarch64-lossy-test \
 	aarch64-route-test \
 	aarch64-swap-test \
 	aarch64-e1000-test \
@@ -3155,6 +3251,7 @@ TEST64_PARTS = \
 	ipv6-64-test \
 	aarch64-ipv6-test \
 	mnt64-test \
+	aarch64-mnt-test \
 	netbench64-test \
 	http64-test \
 	aarch64-http-test \

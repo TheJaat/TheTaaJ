@@ -7436,3 +7436,42 @@ Start: `make run64` with a server on the host: `openssl s_server -www -tls1_3 -a
 | `netsurvive` | `[netsurvive] 13 checks, all passed` |
 
 Automated: `cargo test --features audited` in `tls/`; `make tcp64-test`.
+
+---
+
+## 324 · Packages: a signed format, and the test disks made of them
+
+[The entry](journal/324-crypto-1.md)
+
+Start: on the host, after a build (`make user64`)
+
+| Type | You should see |
+|---|---|
+| `tools/pkgtool/target/release/pkgtool installed build/serial64.log.disk` | each program, `0.1.0` |
+| `tools/tfstool-rs/target/release/tfstool get build/serial64.log.disk var/packages/ls` | `package ls`, its key id, `file bin/ls`, its manifest |
+| `tools/pkgtool/target/release/pkgtool key /tmp/mine` then `pkgtool show A.pkg --trust /tmp/mine.pub` | `signed by a key not trusted` |
+
+Automated: `cargo test --features audited` in `pkg/`, `cargo test` in `tools/pkgtool`; `make boot64-test`.
+
+---
+
+## 325 · Tier 1 on both CPUs: the table, and six tests more on AArch64
+
+[The entry](journal/325-arch-3.md)
+
+Automated: `make aarch64-top-test aarch64-trace-test aarch64-profile-test`.
+
+---
+
+## 326 · What the night of 2026-12-04 taught: a full disk, a sleeping machine, and six parts that failed once
+
+[The entry](journal/326-test-lessons-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files basics speed` | `basics: 4 MiB in 64 writes took N ms: N KiB/s` |
+| `ls /mnt` (with a FAT disk as the second disk) | its files, on the first try after boot |
+
+Automated: `cargo test` in `syslog/`; `make crash64-test mnt64-test basics64-test aarch64-basics-test`.
