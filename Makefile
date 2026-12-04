@@ -6,7 +6,7 @@ KERNEL_DIR = kernel
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
 
 # Default target
@@ -2654,6 +2654,22 @@ endif
 GROUND64_LOG   = $(BUILD_DIR)/ground64.log
 GROUND_A64_LOG = $(BUILD_DIR)/aarch64/ground.log
 GROUND_C       = $(KERNEL64_DIR)/scripts/ground.c
+# The vector registers kept per thread (sched-6, XSAVE): vector.c on
+# QEMU's usual CPU (fxsave, no AVX) and on -cpu max (xsave, AVX): every
+# YMM register kept across switches, and across signal handlers that use
+# AVX (vector-test.sh). x86_64 only: AArch64's switch saves all 32 q
+# registers already.
+VECTOR64_LOG = $(BUILD_DIR)/vector64.log
+VECTOR_C     = $(KERNEL64_DIR)/scripts/vector.c
+vector64-test: iso64 user64 libc64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@clang $(TAAJ_CFLAGS) -c $(VECTOR_C) -o $(C_BIN)/vector.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/vector.o $(LIBC_A) -o $(C_BIN)/vector
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/vector-test.sh $(ISO64_IMG) $(VECTOR64_LOG).disk $(VECTOR64_LOG) $(C_BIN)/vector
+	@echo "vector64-test passed"
+else
+	@echo "FAIL: the vector test needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
 ground64-test: iso64 user64 libc64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
 	@clang $(TAAJ_CFLAGS) -c $(GROUND_C) -o $(C_BIN)/ground.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/ground.o $(LIBC_A) -o $(C_BIN)/ground
@@ -3166,6 +3182,7 @@ TEST64_PARTS = \
 	aarch64-basics-test \
 	ground64-test \
 	aarch64-ground-test \
+	vector64-test \
 	ground2-64-test \
 	aarch64-ground2-test \
 	handles64-test \

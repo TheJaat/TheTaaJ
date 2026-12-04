@@ -69,9 +69,40 @@ static sigset_t load(sigset_t *set)
     return __atomic_load_n(set, __ATOMIC_SEQ_CST);
 }
 
+#if defined(__x86_64__)
+/* The bytes __taaj_signal_entry saves the vector registers in: xsave's
+ * block for the parts the kernel turned on (CPUID leaf 13's EBX), when
+ * it saves them with xsave (leaf 1's ECX bit 27, OSXSAVE) - which, with
+ * AVX, has the upper halves of the YMM registers that fxsave leaves
+ * out: a handler using AVX would otherwise change them under the code
+ * it interrupted. 0: fxsave's 512 bytes, all a CPU without XSAVE has.
+ * A multiple of 64, as xsave's alignment. Found once, before the first
+ * signal can come. CPUID is written as its bytes: TCC compiles this
+ * file too. */
+uint64_t __taaj_signal_xsave;
+
+static void find_xsave(void)
+{
+    static int found;
+    if (found)
+        return;
+    found = 1;
+    unsigned a, b, c, d;
+    __asm__ volatile(".byte 0x0f, 0xa2" /* cpuid */ : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (!(c & (1u << 27)))
+        return;
+    __asm__ volatile(".byte 0x0f, 0xa2" /* cpuid */ : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(13), "c"(0));
+    if (b >= 576)
+        __taaj_signal_xsave = ((uint64_t)b + 63) & ~(uint64_t)63;
+}
+#endif
+
 /* Tells the kernel which signals to deliver here and which to drop. */
 static void tell_kernel(void)
 {
+#if defined(__x86_64__)
+    find_xsave();
+#endif
     sigset_t caught = 0, ignored = 0, on_stack = 0;
     sigset_t now_blocked = load(&blocked);
     for (int signal = 1; signal < NSIG; signal++) {
@@ -172,10 +203,18 @@ void __taaj_signal_dispatch(int signal, void *context)
  * code, which may use them. Then signal_return (37) with the context:
  * the kernel puts everything back as it was, and never returns here.
  *
- * The instructions TCC's assemblers do not know - fxsave64 and
- * fxrstor64; AArch64's q registers, FPSR/FPCR, svc and brk - are
- * written as their encodings (what clang assembles them to), each
- * named beside it: TheTaaJ compiles this file with TCC too. */
+ * The instructions TCC's assemblers do not know - fxsave64, fxrstor64,
+ * xsave64 and xrstor64; AArch64's q registers, FPSR/FPCR, svc and brk -
+ * are written as their encodings (what clang assembles them to), each
+ * named beside it: TheTaaJ compiles this file with TCC too.
+ *
+ * On x86_64 with XSAVE on (__taaj_signal_xsave not 0) the block is
+ * xsave's, 64-byte aligned, every part the kernel turned on in it; its
+ * whole 64-byte header is zeroed first - this is the program's stack,
+ * with whatever was left on it, and xsave64 writes XSTATE_BV's bits
+ * only for the parts it saves (keeping the others) and leaves the rest
+ * of the header alone, while xrstor64 faults on a bit XCR0 lacks or on
+ * anything but 0 after XSTATE_BV. */
 #if defined(__x86_64__)
 __asm__(".text\n"
         ".global __taaj_signal_entry\n"
@@ -183,10 +222,34 @@ __asm__(".text\n"
         "__taaj_signal_entry:\n"
         "    cld\n"                     /* C code expects the direction flag clear */
         "    mov %rsi, %rbx\n"          /* the context, across the call (rbx is saved in it) */
+        "    mov __taaj_signal_xsave(%rip), %rcx\n"
+        "    test %rcx, %rcx\n"
+        "    jz __taaj_signal_fxsave\n"
+        "    sub %rcx, %rsp\n"          /* xsave's block, 64-byte aligned */
+        "    and $-64, %rsp\n"
+        "    xor %eax, %eax\n"          /* its whole header: 0 */
+        "    mov %rax, 512(%rsp)\n"
+        "    mov %rax, 520(%rsp)\n"
+        "    mov %rax, 528(%rsp)\n"
+        "    mov %rax, 536(%rsp)\n"
+        "    mov %rax, 544(%rsp)\n"
+        "    mov %rax, 552(%rsp)\n"
+        "    mov %rax, 560(%rsp)\n"
+        "    mov %rax, 568(%rsp)\n"
+        "    mov $-1, %eax\n"           /* every part the kernel turned on */
+        "    mov $-1, %edx\n"
+        "    .byte 0x48, 0x0f, 0xae, 0x24, 0x24\n" /* xsave64 (%rsp) */
+        "    call __taaj_signal_dispatch\n"
+        "    mov $-1, %eax\n"
+        "    mov $-1, %edx\n"
+        "    .byte 0x48, 0x0f, 0xae, 0x2c, 0x24\n" /* xrstor64 (%rsp) */
+        "    jmp __taaj_signal_back\n"
+        "__taaj_signal_fxsave:\n"
         "    sub $512, %rsp\n"          /* fxsave's 512 bytes, still 16-byte aligned */
         "    .byte 0x48, 0x0f, 0xae, 0x04, 0x24\n" /* fxsave64 (%rsp) */
         "    call __taaj_signal_dispatch\n"
         "    .byte 0x48, 0x0f, 0xae, 0x0c, 0x24\n" /* fxrstor64 (%rsp) */
+        "__taaj_signal_back:\n"
         "    mov %rbx, %rdi\n"
         "    mov $37, %eax\n"
         "    syscall\n"
