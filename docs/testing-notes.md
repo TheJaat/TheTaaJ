@@ -7452,3 +7452,11 @@ Start: on the host, after a build (`make user64`)
 | `tools/pkgtool/target/release/pkgtool key /tmp/mine` then `pkgtool show A.pkg --trust /tmp/mine.pub` | `signed by a key not trusted` |
 
 Automated: `cargo test --features audited` in `pkg/`, `cargo test` in `tools/pkgtool`; `make boot64-test`.
+
+---
+
+## 325 · Tier 1 on both CPUs: the table, and six tests more on AArch64
+
+[The entry](journal/325-arch-3.md)
+
+Automated: `make aarch64-top-test aarch64-trace-test aarch64-profile-test`.

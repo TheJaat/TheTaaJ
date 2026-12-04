@@ -332,6 +332,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 322 | [Several disk requests in flight, and a page cache shared with programs (TheJat-WSL/ci, merged after its night test)](322-taajfs-10.md) | written | `0498784b` (TheKernel `e09f3f4`) |
 | 323 | [Sockets that outlive the network service, and TLS 1.3 (TheJat-WSL/ci, merged after its night test)](323-net-8.md) | written | `e0461ca1` (TheKernel `66fc875`) |
 | 324 | [Packages: a signed format, and the test disks made of them (TheJat-WSL/ci, merged after its night test)](324-crypto-1.md) | written | `4c310991` |
+| 325 | [Tier 1 on both CPUs: the table, and six tests more on AArch64 (TheJat-WSL/ci, merged after its night test)](325-arch-3.md) | written | `1d288a12` (TheKernel `37f6582`) |
 
 ## How to run what the entries describe
 
