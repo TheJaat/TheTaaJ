@@ -6,7 +6,7 @@ KERNEL_DIR = kernel
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test aarch64-noncoherent-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test aarch64-noncoherent-test aarch64-its-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
 
 # Default target
@@ -2133,6 +2133,19 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# The same three on a GICv3 machine (K207): no v2m frame, but an ITS -
+# every driver's messages become LPIs, told apart by requester ID.
+PCI_ITS_A64_LOG = $(BUILD_DIR)/aarch64/pci-its.log
+aarch64-its-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(PCI_ITS_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@GIC=3 TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/aarch64-pci-test.sh $(KERNEL_A64_IMAGE) $(PCI_ITS_A64_LOG).disk $(PCI_ITS_A64_LOG)
+	@echo "aarch64-its-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # The same three, and the e1000e card, on a bridge whose devices do not
 # see the CPUs' caches (K206): the tree without its "dma-coherent"; the
 # kernel maps each driver's DMA memory uncached.
@@ -3221,6 +3234,7 @@ TEST64_PARTS = \
 	aarch64-net-test \
 	aarch64-pci-test \
 	aarch64-noncoherent-test \
+	aarch64-its-test \
 	swap64-test \
 	route64-test \
 	lossy64-test \

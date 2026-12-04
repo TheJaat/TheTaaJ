@@ -1,6 +1,6 @@
-# PCI on AArch64 behind bridges: the kernel numbers them and opens their windows (arch-k207)
+# PCI on AArch64 behind bridges, and messages through GICv3's ITS (arch-k207)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. K207's first part. Stacked on `dma-noncoherent` (K206, the same file) and `sched-yield`.*
+*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. K207's first two parts. Stacked on `dma-noncoherent` (K206, the same file) and `sched-yield`.*
 
 ## What was missing
 
@@ -34,9 +34,61 @@ The first bus's own devices are not placed here. As before, `devices.rs` places 
 - **`aarch64-pci-test`** now puts the AHCI controller behind a root port and the NVMe controller behind a switch behind a root port (three bridges, one inside another); the USB controller stays on the first bus. On each: the kernel's line with its bridges, the controller at its bus (`01:00.0`, `03:00.0`), the system's disk on it, `disk check`, files read and written, a program loaded from it, and what was written read back by the host. Passed. So did `aarch64-noncoherent-test` (the same three, DMA memory uncached), `aarch64-e1000-test` and `aarch64-test`.
 - **The same test on the kernel before this** (the test changed, the kernel's two files as they were): failed at once - `[pci] PCI Express: configuration space at 0x4010000000, bus 0; ...` with no bridge, and the AHCI disk behind the root port never seen (`[fs] ready: files in memory`).
 
+## Part 2: device messages through GICv3's ITS
+
+### What was missing
+
+On a GICv2 machine a PCI device's message (MSI, MSI-X) goes to the v2m frame, which raises a shared interrupt (K167). A GICv3 machine has no v2m frame. It has an ITS (Interrupt Translation Service): the device writes an event number to it, and the ITS looks up (device, event) in tables in memory and raises an LPI. An LPI is an interrupt numbered from 8192 whose state is a byte and a bit in tables in memory, not a line. The kernel set none of this up, so on a GICv3 machine `message` returned None and no driver got a message interrupt. Most ARM servers and newer boards are GICv3 with an ITS.
+
+### What was done
+
+- **The device tree** (`devicetree.rs`): `Machine::its`, the ITS's registers (`arm,gic-v3-its`). The PCI bus's `msi-map` is kept too (`PciHost::msi_map`): it says which device ID the ITS knows each requester ID by. `PciHost::device_id` translates one. With no map the two are the same, which is the binding's default and QEMU's map (`<0 &its 0 0x10000>`). A requester ID outside a map gets no messages. That is safer than messages the ITS would drop.
+- **Encodings** (`kernel64::gic`, shared and host-tested):
+  - the redistributor's LPI registers and the values for its two tables;
+  - the ITS's registers;
+  - its table and queue registers;
+  - the commands MAPD, MAPC, MAPTI, INV, INVALL and SYNC, each laid out as the architecture's specification gives them;
+  - `Kind::Lpi`.
+- **Set-up at boot** (`arch/aarch64/gic.rs`, `init_its`, only on a GICv3 with a PCI bus):
+  1. The GIC must say it has LPIs and the boot CPU's redistributor that it takes them. If a loader already let LPIs in, the ITS is not used: its tables cannot be moved, and they are not ours.
+  2. The ITS is switched off and waited for until quiet.
+  3. Its device and collection tables are allocated: flat, 4 KiB pages, enough for every 16-bit requester ID. A table register that does not keep what it was told (another page size, no valid bit) means an ITS this kernel does not know, and it is refused.
+  4. A command queue of one page is allocated.
+  5. The LPIs' configuration table (8 KiB, LPIs 8192 to 16383) and their pending table (64 KiB-aligned) are given to the boot CPU's redistributor, and LPIs are let in there.
+  6. The ITS is switched on. Collection 0 is mapped to the boot CPU's redistributor, by address or by processor number as the ITS asks.
+  7. All memory is zeroed and written back past the caches, as for a device that does not see them.
+  8. Each command is waited for: the ITS's read pointer passes it, with a limit, and a stalled ITS is reported, not waited on for ever.
+  The boot log says `[irq] ITS at 0x8080000: device messages raise LPIs 8192 to 16383`, or why the ITS was not used.
+- **A message** (`its_message`):
+  - The first time a device asks, it gets an interrupt translation table of 32 events (MAPD).
+  - Each message then gets the next event and the next LPI. The LPI's configuration byte is set (priority, enabled), then MAPTI, INV and SYNC are sent.
+  - The device is given the ITS's TRANSLATER address and the event number.
+  - Every LPI goes to the boot CPU, as every shared interrupt already does.
+  - Refusals are logged: `[irq] ITS: no message for device ...: why`. The driver then has no message interrupt, as before.
+- **The controller's `message`** now takes the function's requester ID (`pci::Address::requester`: bus << 8 | device << 3 | function), since the ITS tells devices apart by it. x86's local APIC ignores it.
+- **Dispatch** (`arch/aarch64/mod.rs`): an LPI is passed to its line and counted, and *not* switched off as a shared line is. A message is one event, so it cannot keep interrupting as a raised level would, and one more while its driver is busy is counted by the line. `enable` of an LPI does nothing (`rearm` calls it). `disable` of an LPI clears its configuration byte and sends INVALL. That is only for an LPI nothing handles.
+
+### How it was checked
+
+- **Host tests:** the command and register encodings checked word by word against the specification's layouts (`its_commands_are_encoded_...`, `its_registers_are_read_and_made`); `kind` of an LPI; the ITS and `msi-map` read from QEMU's GICv3 tree, and `device_id` with no map, a map that moves IDs, and one that leaves some out; `Address::requester`. All 332 of the kernel's host tests pass.
+- **`aarch64-its-test`** (new, in `make test64`): `aarch64-pci-test.sh` with `GIC=3`.
+  - The same three machines as `aarch64-pci-test`, on `virt,gic-version=3`: AHCI behind a root port (MSI, requester 01:00.0), NVMe behind a switch (MSI-X, 03:00.0) and xHCI on bus 0 (MSI-X).
+  - Checked: the ITS line in the log, and no message refused. Each driver says its interrupts are messages, then drives the system's disk: its size, `disk check`, files read and written, a program loaded, and the host reading back what was written.
+  - A driver whose interrupt never came would stop answering, and that is checked too.
+  - Passed on its first run.
+- **Unchanged:** `aarch64-pci-test` (GICv2, the v2m frame), `aarch64-test`, `aarch64-e1000-test`, and on x86 `usb64-test` (MSI-X through the local APIC).
+
+### Seen once, not reproduced: aarch64-test's 'modern' boot stopped
+
+In the regression runs for part 2, `aarch64-test` failed once, in its 'modern' boot: "the kernel did not finish within 20 seconds". This was a GICv2 machine with one CPU and no PCI messages, so the path changed here was not on it.
+- **What the log showed:** the self-tests ran up to "a thread that never yields was preempted", then `[clock] CPU 0 had no tick for 360 ms` (the host did not run the machine for that long), and nothing more.
+- **Where it stopped:** in `sleep(5)` or the 100-thread churn after it.
+- **The code read:** the timer's tick-stop and wake code (`timer.rs`'s `on_interrupt`, `stop_ticks`, `resume_ticks`, `wake_by`) loses no wake-up when a deadline has passed. The warning is printed under the console's IrqLock, which keeps interrupts off, so an interrupted thread cannot hold it.
+- **Tried again:** `aarch64-test` passed when run again. 48 more boots of the 1-CPU kernel, eight at once, all finished.
+- **Open:** if it comes back, the log to compare is that boot's `build/aarch64/modern.log`.
+
 ## What is left of K207
 
-- Messages through GICv3's ITS (a GICv3 machine without a v2m frame).
 - I/O BARs through a bridge's I/O window.
 - The bus on a machine ACPI describes (MCFG) instead of a device tree.
 
@@ -44,3 +96,4 @@ The first bus's own devices are not placed here. As before, `devices.rs` places 
 
 - `aarch64-pci-test`: AHCI behind a root port, NVMe behind a switch; their buses (`01:00.0`, `03:00.0`) and the kernel's count of bridges are checked.
 - `pci.rs`'s host tests `bridges_are_numbered_...` and `bridges_past_the_last_bus_...`.
+- `aarch64-its-test` (new): the same three on a GICv3, every driver's messages through the ITS as LPIs; no message refused.
