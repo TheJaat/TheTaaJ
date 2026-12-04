@@ -1,6 +1,6 @@
 # /mnt: a FAT volume on a second disk
 
-*Journal entry #NNN · J67 and J68's service, in a branch (`files-1`) stacked on `net-7`. Begun on 2026-11-29 (`j67-mnt`: finding FAT partitions, the `mnt` program) and then waiting for the desktop lane's shell work; finished on TheJat-WSL/ci, 2026-12-03, at the user's word ("start building files-1").*
+*Journal entry #320 · J67 and J68's service, in a branch (`files-1`) stacked on `net-7`. Begun on 2026-11-29 (`j67-mnt`: finding FAT partitions, the `mnt` program) and then waiting for the desktop lane's shell work; finished on TheJat-WSL/ci, 2026-12-03, at the user's word ("start building files-1").*
 
 ## Why
 
