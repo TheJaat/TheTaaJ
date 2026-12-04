@@ -39,7 +39,7 @@ On MaK-WSL, under the test lock:
 | `boot64-test` | passed: "ctty: a terminal: in 1 out 1 err 1", "ctty: size 31 81", "found: canonical echo signals", **"ctty: keys 61 03 09"** - the Ctrl+C read, the program not stopped - and "back: canonical echo signals"; J83's line editing (raw at the prompt, so Ctrl+D comes marked) as before |
 | `conformance64-test` | passed: `api/termios api` (it was "termios.h not found") |
 | `aarch64-tcc-test` | passed: `ctty.c` built by tcc on AArch64 too |
-| `make test64` | (below) |
+| `make test64` | **all passed** (136 parts), the first time |
 
 ## Bugs
 
