@@ -220,7 +220,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J83 | 2 | Line editing |
 | J85 | 2 | `termios` (after `desktop`'s K44) |
 | J84 | 2 | `&` and job control (with `desktop`'s K45) |
 | J91 | 3 | The everyday tools: J47 done (the tools entry), sed, awk, tar, xargs done (the text tools entry); J48 left |

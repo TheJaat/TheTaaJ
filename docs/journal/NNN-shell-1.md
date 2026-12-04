@@ -69,6 +69,9 @@ A whole line in one piece is not a key: the panel's menu asking for a program (K
 - `boot64-test`: failed the first time (bug 7), passed after its fix.
 - A full `make test64` on MaK-WSL under the test lock (KVM for the PC), with boot-3 and devices-usb-2 merged in: every part passed but `kill64-test` - "usb: was not asked three times to die mid-write". That was devices-usb-2's bug, not this branch's: the test looked for the stick's driver as `usb`, and since K78 it is `usbstorage` (devices-usb-2's journal, bug 4). Fixed there, merged here, and `make test64-again` passed: test64 all passed.
 
+- J83: `lineedit`'s 17 host tests (in `make kernel64-test`); `boot64-test` (the arrows, Home, Ctrl+R, Tab twice, a command's name by Tab) and `power64-test` (`/.sh_history` written before switching off).
+- J83's full `make test64`, with `test-day-fixes` merged in: the first run failed three parts and the second one, none of them J83's - each fixed on `test-day-fixes` (its journal entry: `place=random`, K98's charge, settingsd at a slow mount, the memory-pressure self-test against the tick, `qemu-boot.sh` after `poweroff`). The third: **test64 all passed** (136 parts).
+
 ## Bugs
 
 1. **A function that calls itself ended the shell.** sh.rs had no bound on function calls; each call is a few nested calls of the interpreter (`run_list`, `run_and_or`, `run_command`, `call`, ...) on the stack. In libc's `sh` program that ended the program; at the keyboard it would have ended the user's shell. Found reading sh.rs for what could stop the keyboard's shell, before it ran there. Fixed: CALLS_MAX (200), a message, and the script - or the line - ends. Proof: `functions_called_too_deep_stop` - 200 deep in the host test thread's 2 MiB stack, unoptimised; the keyboard's shell has 8 MiB.
