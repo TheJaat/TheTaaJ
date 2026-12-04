@@ -2325,9 +2325,12 @@ impl Shell {
             if piece == CTRL_D {
                 return false;
             }
+            // A raw key marked as a key (J85: Ctrl+C or Ctrl+D in a raw
+            // mode) goes to the program as the key it is.
+            let piece = abi::stream::as_typed(&piece);
             let length = 1 + piece.len();
             feed.message[0] = abi::stream::DATA;
-            feed.message[1..length].copy_from_slice(&piece);
+            feed.message[1..length].copy_from_slice(piece);
             feed.wanted = false;
             if taaj::send(feed.to, &feed.message[..length], &[]).is_err() {
                 return false;
@@ -2480,15 +2483,24 @@ impl Shell {
     /// else one from the keyboard driver - waiting for it, and looking
     /// after the background jobs meanwhile.
     fn next_key(&self, input: &mut [u8; PIECE_MAX]) -> Result<usize, Error> {
-        if let Some(key) = self.typed_ahead.borrow_mut().pop_front() {
+        let n = if let Some(key) = self.typed_ahead.borrow_mut().pop_front() {
             input[..key.len()].copy_from_slice(&key);
-            return Ok(key.len());
+            key.len()
+        } else {
+            self.ask_to_read();
+            match self.attend(Until::Key, input)? {
+                Attended::Key(n) => n,
+                Attended::Ended(_) => return Err(Error::InvalidArgument), // not asked for
+            }
+        };
+        // At the prompt the terminal is raw: Ctrl+D comes marked as a
+        // key (J85), and the line editor takes it as the key it is.
+        let key = abi::stream::as_typed(&input[..n]);
+        let length = key.len();
+        if length != n {
+            input.copy_within(n - length..n, 0);
         }
-        self.ask_to_read();
-        match self.attend(Until::Key, input)? {
-            Attended::Key(n) => Ok(n),
-            Attended::Ended(_) => Err(Error::InvalidArgument), // not asked for
-        }
+        Ok(length)
     }
 }
 

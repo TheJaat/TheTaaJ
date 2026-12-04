@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
 name = "input"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "script",
 ]
 
