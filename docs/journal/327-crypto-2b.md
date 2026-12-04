@@ -1,6 +1,6 @@
 # The keyring: keys a program may use but never read
 
-*Journal entry #NNN · K182, in a branch (`crypto-2b`) on main at entry 326. Written on TheJat-WSL/ci, the night of 2026-12-04, the user asleep ("keep developing ... do the recommended way. Complete all our lanes").*
+*Journal entry #327 · K182, in a branch (`crypto-2b`) on main at entry 326. Written on TheJat-WSL/ci, the night of 2026-12-04, the user asleep ("keep developing ... do the recommended way. Complete all our lanes").*
 
 ## Why
 
