@@ -24,6 +24,7 @@ Era 9 ends with TheTaaJ building itself (R6). The BIOS loader is written for NAS
 
   Then `nasm bad.asm` must say where the mistake is, and exit 1. On the host, the same script runs with `nasm-host`, and **all seven files must be byte for byte the same**. On AArch64 this is an x86 assembler running on an Arm machine.
 - **The run disks** have `nasm` and `ndisasm`.
+- **Their manifests** (K105): `nasm` uses files (it writes the object and listing), as `tcc` does; `ndisasm` only reads them (`files.look`), as `cat` does.
 - **The C library, two gaps closed** (both found by compiling NASM):
   - `time_t` and `clock_t` in `sys/types.h`, as POSIX asks. The same lines as `llvm-23b`, so the two branches merge cleanly whichever is first.
   - `FILENAME_MAX` and `FOPEN_MAX` in `stdio.h`, as C asks (4096, PATH_MAX; 32, OPEN_MAX), with `clib` asserting both at compile time.
@@ -46,6 +47,7 @@ Era 9 ends with TheTaaJ building itself (R6). The BIOS loader is written for NAS
 - **Mine, on the way**:
   - `-DZ_HAVE_UNISTD_H` on the command line redefined what `zconf.h` defines itself once `HAVE_UNISTD_H` is set (a warning, found by building once without `-w`). Gone: the config says it, as zlib's own build does.
   - ndisasm first linked every object, and failed on the assembler's globals. It is now linked from `libnasm.a`, as upstream does.
+- **nasm could not write on TheTaaJ**: the first boot's nasm said "unable to open output file `stage1.bin'". A program is given the files only by its manifest, or by `with files`, and nasm had no manifest. It has one now, like tcc's. The host tests could not show this: there, every program can write.
 - **The host's glibc says more than TheTaaJ's libc** (`htole16` and the like): a config.h true for one was false for the other. Fixed by compiling the host build in POSIX mode, not by two configurations.
 
 ## How I checked it
