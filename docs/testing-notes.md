@@ -7460,3 +7460,18 @@ Automated: `cargo test --features audited` in `pkg/`, `cargo test` in `tools/pkg
 [The entry](journal/325-arch-3.md)
 
 Automated: `make aarch64-top-test aarch64-trace-test aarch64-profile-test`.
+
+---
+
+## 326 · What the night of 2026-12-04 taught: a full disk, a sleeping machine, and six parts that failed once
+
+[The entry](journal/326-test-lessons-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files basics speed` | `basics: 4 MiB in 64 writes took N ms: N KiB/s` |
+| `ls /mnt` (with a FAT disk as the second disk) | its files, on the first try after boot |
+
+Automated: `cargo test` in `syslog/`; `make crash64-test mnt64-test basics64-test aarch64-basics-test`.

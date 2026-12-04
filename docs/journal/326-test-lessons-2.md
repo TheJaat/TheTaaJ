@@ -1,6 +1,6 @@
 # What the night of 2026-12-04 taught: a full disk, a sleeping machine, and six parts that failed once
 
-*Journal entry #NNN · a tooling step, TheJat-WSL/ci, 2026-12-04. The night test of TheJat-WSL's seven stacked branches (`net-7` ... `arch-3`, merged as entries 319-325), measured from the logs in `~/.cache/taaj-night/logs/20261204-*`. Rule 17: whatever cost time is found, fixed where it is ours, and written down for whoever it belongs to.*
+*Journal entry #326 · a tooling step, TheJat-WSL/ci, 2026-12-04. The night test of TheJat-WSL's seven stacked branches (`net-7` ... `arch-3`, merged as entries 319-325), measured from the logs in `~/.cache/taaj-night/logs/20261204-*`. Rule 17: whatever cost time is found, fixed where it is ours, and written down for whoever it belongs to.*
 
 ## Where the time went
 
