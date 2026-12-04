@@ -28,6 +28,18 @@ K186 is closed by the test that would have shown it: it runs in `make test64` on
 
 - **The first run filled the disk.** The default test disk had no room for 150 files of 8 KiB beside the programs: "the file system is full", 20 tries, given up. The stall itself came late too, with 124 of 150 already acked: typing `disk stall 3` takes longer than writing a hundred files. Now there are 400 files on a 32 MiB disk, and the test fails unless files are acked both before and after the stall.
 
+## Seen in its night test
+
+`aarch64-thread-test` failed on the first try and on the retry, both
+times on K98's `client_pays` (MaK-WSL's sched check; entries 324 and
+326): a client on 5 ms in 50 made three calls of 10 ms in less than the
+150 ms it must take. Nothing of this branch touches the scheduler.
+The load was partly mine: LLVM 23 was being built for TheTaaJ (J14), six
+compiles at a time at the lowest priority, beside the night test - and
+K98's check is the one that fails under load. From then on nothing heavy
+of this session's ran beside a night test; the branch was tested again
+on a quiet machine.
+
 ## How I checked it
 
 - `make stall64-test` (x86_64): passed - 400 files, 234 acked before the stall, 154 after, 1 try again.
