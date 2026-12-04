@@ -83,7 +83,7 @@ fn main() -> i64 {
     let mut kept: Vec<Entry> = Vec::new();
     let mut restarts: Vec<u64> = Vec::new();
     loop {
-        let init = match start_init(&given, &kept_devices, inits) {
+        let init = match start_init(&given, &kept_devices, inits, ours, &mut kept) {
             Ok(init) => init,
             Err(error) => {
                 println!("[keeper] could not start init: {error:?}");
@@ -115,21 +115,59 @@ fn main() -> i64 {
 
 /// Starts init: copies of the kernel's handles, a fresh channel of the
 /// kept device messages in the devices' place, and keeper's channel.
-fn start_init(given: &[(Handle, u32)], devices: &[(Vec<u8>, Vec<Kept>)], inits: Handle) -> Result<Handle, Error> {
+///
+/// init is started first and the device messages sent after, as it
+/// reads them: there may be more than a channel holds (CHANNEL_QUEUE_MAX,
+/// 32 - VMware has 32 PCI Express root ports alone). Sent first, the
+/// 33rd failed and init was never started. While the channel is full,
+/// keeper serves init's requests (`ours`): init asks keeper for each
+/// driver's DMA memory as it reads the devices, and would otherwise
+/// wait for keeper while keeper waited for room.
+fn start_init(given: &[(Handle, u32)], devices: &[(Vec<u8>, Vec<Kept>)], inits: Handle, ours: Handle, kept: &mut Vec<Entry>) -> Result<Handle, Error> {
     let (to_init, from_keeper) = taaj::channel_create()?;
-    for (bytes, handles) in devices {
+    let init = spawn_init(given, from_keeper, inits).inspect_err(|_| {
+        let _ = taaj::close(to_init);
+    })?;
+    'messages: for (bytes, handles) in devices {
         let mut copies = Vec::new();
         for &(handle, rights) in handles {
-            copies.push(taaj::duplicate(handle, rights)?);
-        }
-        if let Err(error) = taaj::send(to_init, bytes, &copies) {
-            for copy in copies {
-                let _ = taaj::close(copy);
+            match taaj::duplicate(handle, rights) {
+                Ok(copy) => copies.push(copy),
+                Err(error) => println!("[keeper] a device message's handle could not be copied: {error:?}"),
             }
-            return Err(error);
+        }
+        loop {
+            match taaj::send(to_init, bytes, &copies) {
+                Ok(()) => break,
+                Err(Error::QueueFull) => match taaj::object_wait_for(&[[to_init, abi::wait::WRITABLE], [ours, abi::wait::READY], [init, abi::wait::READY]], None) {
+                    Ok(Some(1)) => serve(ours, kept),
+                    // Room (or init gone: the next send says so).
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => {
+                        for copy in copies {
+                            let _ = taaj::close(copy);
+                        }
+                        break 'messages;
+                    }
+                },
+                // init ended while reading them: the caller sees it end,
+                // and starts it again.
+                Err(_) => {
+                    for copy in copies {
+                        let _ = taaj::close(copy);
+                    }
+                    break 'messages;
+                }
+            }
         }
     }
     let _ = taaj::close(to_init); // what was sent stays readable
+    Ok(init)
+}
+
+/// init itself: the kernel's handles, `from_keeper` in the devices'
+/// place, and keeper's channel.
+fn spawn_init(given: &[(Handle, u32)], from_keeper: Handle, inits: Handle) -> Result<Handle, Error> {
     let mut handles: Vec<(Handle, u32)> = Vec::new();
     for (n, &(handle, rights)) in given.iter().enumerate() {
         if n as u64 == DEVICES_AT {
