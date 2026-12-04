@@ -98,3 +98,18 @@ fn a_released_layout_changed_without_a_new_version_is_refused() {
     assert_eq!(Type::I64.word(), "i64");
     assert_eq!(Type::Bytes8.size(), None);
 }
+
+#[test]
+fn names_the_written_out_code_uses_are_refused() {
+    for name in ["message", "at", "out", "room", "type", "int", "fn", "self"] {
+        let text = format!("# A.\nprotocol p 1\n# B.\nrequest R 1\n    {name}: u8\n");
+        assert!(parse(&text).is_err(), "{name}");
+    }
+    for (first, second) in [("data: bytes8", "data_length: u8"), ("data_length: u8", "data: bytes")] {
+        let text = format!("# A.\nprotocol p 1\n# B.\nrequest R 1\n    {first}\n    {second}\n");
+        assert!(parse(&text).is_err(), "{first}, {second}");
+    }
+    // A fixed-size field's C parameter has no length: that name is free.
+    assert!(parse("# A.\nprotocol p 1\n# B.\nrequest R 1\n    size: u8\n    size_length: u8\n").is_ok());
+    assert!(parse("# A.\nprotocol p 1\n# B.\nrequest R 1\n    data: bytes\n").is_ok());
+}

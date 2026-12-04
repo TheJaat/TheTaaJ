@@ -1,0 +1,180 @@
+# The `keyring` protocol
+
+*Version 1. Written by `tools/idl` from `idl/keyring.idl`.*
+
+The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes and opens keys; "keyring.admin" also unlocks and locks the ring and lists and forgets its kept keys. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made).
+
+Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
+
+## Version (request 0)
+
+The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 0 |
+| 1 | version | u16 |
+
+Handles, in order: answer.
+
+## Ping (request 1)
+
+Init's watchdog asks: answered Answer with OK.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 1 |
+
+Handles, in order: answer.
+
+## Make (request 2)
+
+A new key of `kind`: kept as `name` (the ring unlocked), or, with no name, for as long as `key` is open. `key` is from then on the key's channel. Answered Answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 2 |
+| 1 | kind | u8 |
+| 2 | name | text |
+
+Handles, in order: answer, key.
+
+## Open (request 3)
+
+The kept key `name`, its channel `key`. Answered Answer, with its kind as the data.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 3 |
+| 1 | name | text |
+
+Handles, in order: answer, key.
+
+## List (request 4)
+
+keyring.admin's: the kept keys' names, a line each. Answered Answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 4 |
+
+Handles, in order: answer.
+
+## Forget (request 5)
+
+keyring.admin's: the kept key `name` removed. Channels to it already given keep working until closed. Answered Answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 5 |
+| 1 | name | text |
+
+Handles, in order: answer.
+
+## Unlock (request 6)
+
+keyring.admin's: the ring unlocked with `passphrase` - or, if there is none yet, made with it (answered MADE). Answered Answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 6 |
+| 1 | passphrase | bytes |
+
+Handles, in order: answer.
+
+## Lock (request 7)
+
+keyring.admin's: the master key forgotten, and every channel to a kept key, or one derived from it, closed. Answered Answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 7 |
+
+Handles, in order: answer.
+
+## State (request 8)
+
+Whether the ring is unlocked: answered Answer with OK and `locked` or `unlocked`.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 8 |
+
+Handles, in order: answer.
+
+## Seal (request 16)
+
+On a seal key's channel: `data` sealed, bound to `aad`. Answered Answer with the sealed bytes (24 of nonce, the data, 16 of tag).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 16 |
+| 1 | aad | bytes8 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## Unseal (request 17)
+
+On a seal key's channel: what Seal made, opened. Answered Answer with the data, or FORGED.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 17 |
+| 1 | aad | bytes8 |
+| after | sealed | bytes |
+
+Handles, in order: answer.
+
+## Sign (request 18)
+
+On a sign key's channel: an Ed25519 signature of `data`. Answered Answer with its 64 bytes.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 18 |
+| 1 | data | bytes |
+
+Handles, in order: answer.
+
+## Public (request 19)
+
+On a sign key's channel: answered Answer with its 32-byte public key.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 19 |
+
+Handles, in order: answer.
+
+## Derive (request 20)
+
+On a derive key's channel: the key of `kind` derived for `context` - the same each time - its channel `key`. Answered Answer.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 20 |
+| 1 | kind | u8 |
+| 2 | context | bytes |
+
+Handles, in order: answer, key.
+
+## Describe (request 21)
+
+On a key's channel: answered Answer with its kind, one byte, and whether it is kept or comes from one (1) or not (0).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 21 |
+
+Handles, in order: answer.
+
+## Answer (a reply)
+
+What a request is answered: its status, and what it asked for.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | data | bytes |
+

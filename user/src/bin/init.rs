@@ -1042,6 +1042,10 @@ fn main() -> i64 {
     let Ok((audit_in, audit_out)) = keeper.pair("audit.in") else { return 2 };
     let Ok((audit_look_in, audit_look_out)) = keeper.pair("audit.look.in") else { return 2 };
     let Ok((swap_in, swap_out)) = keeper.pair("swap.in") else { return 2 };
+    // The keyring's two (K182): keys made and used, and the ring
+    // unlocked, locked and its kept keys listed and forgotten too.
+    let Ok((keyring_in, keyring_out)) = keeper.pair("keyring.in") else { return 2 };
+    let Ok((keyring_admin_in, keyring_admin_out)) = keeper.pair("keyring.admin.in") else { return 2 };
     AUDIT.store(audit_out, core::sync::atomic::Ordering::Relaxed);
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
@@ -1137,7 +1141,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 103] = [
+    let named: [(&str, Handle); 107] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1163,6 +1167,11 @@ fn main() -> i64 {
         // Swap memory, asked of swapd (E5).
         ("swap.in", swap_in),
         ("swap.out", swap_out),
+        // The keyring (K182).
+        ("keyring.in", keyring_in),
+        ("keyring.out", keyring_out),
+        ("keyring.admin.in", keyring_admin_in),
+        ("keyring.admin.out", keyring_admin_out),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system),
         ("files.in", files_in),

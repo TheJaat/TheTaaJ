@@ -628,6 +628,8 @@ DISK_PROGRAMS += beep play record
 DISK_PROGRAMS += install kernels
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
+# The keyring (K182): the program, and its boot test's.
+DISK_PROGRAMS += keyring keycheck
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -1131,6 +1133,16 @@ swap64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/swap-test.sh x86_64 $(ISO64_IMG) $(SWAP64_LOG).disk $(SWAP64_LOG)
 	@echo "swap64-test passed"
 
+# The keyring (K182): keys used through keyd's channels, kept on the disk
+# sealed under a passphrase's key, found again at the next boot
+# (scripts/keyring-test.sh), on both CPUs.
+KEYRING64_LOG = $(BUILD_DIR)/keyring64.log
+KEYRING_A64_LOG = $(BUILD_DIR)/aarch64/keyring.log
+keyring64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(KEYRING64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
+	@echo "keyring64-test passed"
+
 # The system log (K136): logd keeps what the kernel and the programs
 # write in /var/log/system.log, read with `log`, kept across a switch-off
 # (scripts/log-test.sh).
@@ -1411,6 +1423,7 @@ kernel64-test:
 	cd net && cargo test
 	cd tls && cargo test --features audited
 	cd pkg && cargo test --features audited
+	cd keyring && cargo test --features audited
 	cd tools/pkgtool && cargo test
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited
@@ -2089,6 +2102,16 @@ else
 endif
 
 SWAP_A64_LOG = $(BUILD_DIR)/aarch64/swap.log
+aarch64-keyring-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(KEYRING_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/keyring-test.sh aarch64 $(KERNEL_A64_IMAGE) $(KEYRING_A64_LOG).disk $(KEYRING_A64_LOG)
+	@echo "aarch64-keyring-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 aarch64-swap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -3217,6 +3240,8 @@ TEST64_PARTS = \
 	aarch64-net-test \
 	aarch64-pci-test \
 	swap64-test \
+	keyring64-test \
+	aarch64-keyring-test \
 	route64-test \
 	lossy64-test \
 	aarch64-lossy-test \

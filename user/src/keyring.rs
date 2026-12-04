@@ -1,0 +1,303 @@
+//! The keyring (K182): keys a program may use but never read, kept by
+//! `keyd`. A program given "keyring" makes or opens a key and gets a
+//! `Key`: a channel to it, on which keyd seals, opens, signs and derives.
+//! "keyring.admin" - `keyring` the program's - also unlocks and locks the
+//! ring and lists and forgets its kept keys. The protocol is
+//! `idl/keyring.idl`; dropping a `Key` closes its channel, and keyd wipes
+//! its copy of the secret if it was the last.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+pub use keyring::{Kind, AAD_MAX, CONTEXT_MAX, DATA_MAX, NAME_MAX, PASSPHRASE_MAX, SEALED_EXTRA};
+use protocols::keyring as protocol;
+
+use crate::{Error, Handle};
+
+/// Why keyd said no, or could not be asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyError {
+    /// keyd's answer: its status (idl/keyring.idl) and what it said.
+    Refused(u8, String),
+    /// keyd could not be reached, or did not answer.
+    Unreachable(Error),
+}
+
+/// The statuses of idl/keyring.idl.
+pub const OK: u8 = 0;
+pub const REFUSED: u8 = 1;
+pub const FORGED: u8 = 2;
+pub const WRONG_KIND: u8 = 3;
+pub const LENGTH: u8 = 4;
+pub const BAD_NAME: u8 = 5;
+pub const DAMAGED: u8 = 6;
+pub const NO_SUCH: u8 = 7;
+pub const EXISTS: u8 = 8;
+pub const LOCKED: u8 = 9;
+pub const STORAGE: u8 = 10;
+pub const RANDOM: u8 = 11;
+pub const MADE: u8 = 12;
+
+impl KeyError {
+    pub fn describe(&self) -> &str {
+        match self {
+            KeyError::Refused(_, text) if !text.is_empty() => text,
+            KeyError::Refused(status, _) => match *status {
+                FORGED => "changed, not this key's, or a wrong passphrase",
+                WRONG_KIND => "not something this kind of key does",
+                LENGTH => "too long, or too short",
+                BAD_NAME => "not a name a key may have (1 to 64 of a-z 0-9 . _ -)",
+                DAMAGED => "a file in /var/keys is damaged",
+                NO_SUCH => "no key by that name",
+                EXISTS => "a key by that name already",
+                LOCKED => "the keyring is locked",
+                STORAGE => "the disk refused",
+                RANDOM => "no random bytes",
+                _ => "refused",
+            },
+            KeyError::Unreachable(Error::PeerClosed) => "keyd stopped before answering",
+            KeyError::Unreachable(_) => "keyd cannot be reached",
+        }
+    }
+
+    /// The status keyd answered with, if it answered.
+    pub fn status(&self) -> Option<u8> {
+        match self {
+            KeyError::Refused(status, _) => Some(*status),
+            KeyError::Unreachable(_) => None,
+        }
+    }
+}
+
+/// Sends `message` on `channel` with an answer channel first, then
+/// `extra`, and waits for the answer: its data when the status is OK
+/// (or MADE). `extra` is given away whatever happens.
+fn ask(channel: Handle, message: &[u8], extra: Option<Handle>) -> Result<(u8, Vec<u8>), KeyError> {
+    let close_extra = || {
+        if let Some(extra) = extra {
+            let _ = crate::close(extra);
+        }
+    };
+    let (ours, theirs) = match crate::channel_create() {
+        Ok(pair) => pair,
+        Err(error) => {
+            close_extra();
+            return Err(KeyError::Unreachable(error));
+        }
+    };
+    let sent = match extra {
+        Some(extra) => crate::send(channel, message, &[theirs, extra]),
+        None => crate::send(channel, message, &[theirs]),
+    };
+    if let Err(error) = sent {
+        let _ = crate::close(ours);
+        let _ = crate::close(theirs);
+        close_extra();
+        return Err(KeyError::Unreachable(error));
+    }
+    let mut reply = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+    let got = crate::receive(ours, &mut reply, &mut []);
+    let _ = crate::close(ours);
+    let (length, _) = got.map_err(KeyError::Unreachable)?;
+    let decoded = protocol::Answer::decode(&reply[..length]).map(|answer| (answer.status, answer.data.to_vec()));
+    // What was opened or derived is not left in this buffer.
+    crypto::ct::wipe(&mut reply[..length]);
+    match decoded {
+        Some((status @ (OK | MADE), data)) => Ok((status, data)),
+        Some((status, data)) => Err(KeyError::Refused(status, String::from_utf8(data).unwrap_or_default())),
+        None => Err(KeyError::Refused(REFUSED, String::new())),
+    }
+}
+
+/// The request channel to keyd: "keyring", or "keyring.admin".
+pub struct Keyring {
+    channel: Handle,
+}
+
+impl Keyring {
+    /// "keyring", if this program was given it.
+    pub fn new() -> Option<Keyring> {
+        Keyring::named("keyring")
+    }
+
+    /// "keyring.admin", if this program was given it.
+    pub fn admin() -> Option<Keyring> {
+        Keyring::named("keyring.admin")
+    }
+
+    fn named(name: &str) -> Option<Keyring> {
+        let channel = crate::services()?.lookup(name).ok()?;
+        Some(Keyring { channel })
+    }
+
+    /// On a channel already had.
+    pub fn on(channel: Handle) -> Keyring {
+        Keyring { channel }
+    }
+
+    fn key_request(&self, message: &[u8]) -> Result<Key, KeyError> {
+        let (ours, theirs) = crate::channel_create().map_err(KeyError::Unreachable)?;
+        match ask(self.channel, message, Some(theirs)) {
+            Ok((_, data)) => Ok(Key { channel: ours, kind: data.first().copied().and_then(Kind::from_u8).unwrap_or(Kind::Seal) }),
+            Err(error) => {
+                let _ = crate::close(ours);
+                Err(error)
+            }
+        }
+    }
+
+    /// A new key of `kind`, for as long as the `Key` lives.
+    pub fn make(&self, kind: Kind) -> Result<Key, KeyError> {
+        self.make_kept(kind, "")
+    }
+
+    /// A new key of `kind`, kept as `name` (the ring unlocked).
+    pub fn make_kept(&self, kind: Kind, name: &str) -> Result<Key, KeyError> {
+        let mut message = [0u8; 2 + NAME_MAX + 8];
+        let length = protocol::Make { kind: kind as u8, name }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        self.key_request(&message[..length])
+    }
+
+    /// The kept key `name`.
+    pub fn open(&self, name: &str) -> Result<Key, KeyError> {
+        let mut message = [0u8; 1 + NAME_MAX + 8];
+        let length = protocol::Open { name }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        self.key_request(&message[..length])
+    }
+
+    /// keyring.admin's: unlocked with `passphrase` - true if there was no
+    /// ring and one was made with it.
+    pub fn unlock(&self, passphrase: &[u8]) -> Result<bool, KeyError> {
+        let mut message = alloc::vec![0u8; 1 + PASSPHRASE_MAX + 1];
+        let length = protocol::Unlock { passphrase }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()));
+        let result = length.and_then(|length| ask(self.channel, &message[..length], None));
+        crypto::ct::wipe(&mut message);
+        result.map(|(status, _)| status == MADE)
+    }
+
+    /// keyring.admin's: the master key forgotten, kept keys' channels closed.
+    pub fn lock(&self) -> Result<(), KeyError> {
+        let mut message = [0u8; 4];
+        let length = protocol::Lock.encode(&mut message).unwrap_or(1);
+        ask(self.channel, &message[..length], None).map(|_| ())
+    }
+
+    /// Whether the ring is unlocked.
+    pub fn unlocked(&self) -> Result<bool, KeyError> {
+        let mut message = [0u8; 4];
+        let length = protocol::State.encode(&mut message).unwrap_or(1);
+        ask(self.channel, &message[..length], None).map(|(_, data)| data == b"unlocked")
+    }
+
+    /// keyring.admin's: the kept keys' names.
+    pub fn list(&self) -> Result<Vec<String>, KeyError> {
+        let mut message = [0u8; 4];
+        let length = protocol::List.encode(&mut message).unwrap_or(1);
+        let (_, data) = ask(self.channel, &message[..length], None)?;
+        Ok(core::str::from_utf8(&data).unwrap_or("").lines().map(String::from).collect())
+    }
+
+    /// keyring.admin's: the kept key `name` removed.
+    pub fn forget(&self, name: &str) -> Result<(), KeyError> {
+        let mut message = [0u8; 1 + NAME_MAX + 8];
+        let length = protocol::Forget { name }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        ask(self.channel, &message[..length], None).map(|_| ())
+    }
+}
+
+impl Drop for Keyring {
+    fn drop(&mut self) {
+        let _ = crate::close(self.channel);
+    }
+}
+
+/// A channel to a key in keyd.
+pub struct Key {
+    channel: Handle,
+    kind: Kind,
+}
+
+impl Key {
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// Its channel, to give to another program (`into_channel`) or wait on.
+    pub fn into_channel(self) -> Handle {
+        let channel = self.channel;
+        core::mem::forget(self);
+        channel
+    }
+
+    /// A key's channel given by another program.
+    pub fn from_channel(channel: Handle, kind: Kind) -> Key {
+        Key { channel, kind }
+    }
+
+    fn bytes(&self, message: &[u8]) -> Result<Vec<u8>, KeyError> {
+        ask(self.channel, message, None).map(|(_, data)| data)
+    }
+
+    /// `data` sealed, bound to `aad`: what `unseal` opens.
+    pub fn seal(&self, aad: &[u8], data: &[u8]) -> Result<Vec<u8>, KeyError> {
+        let mut message = alloc::vec![0u8; 2 + aad.len() + data.len()];
+        let length = protocol::Seal { aad, data }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()));
+        let result = length.and_then(|length| self.bytes(&message[..length]));
+        crypto::ct::wipe(&mut message);
+        result
+    }
+
+    /// What `seal` made, opened; FORGED if it was changed or is not this
+    /// key's.
+    pub fn unseal(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, KeyError> {
+        let mut message = alloc::vec![0u8; 2 + aad.len() + sealed.len()];
+        let length = protocol::Unseal { aad, sealed }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        self.bytes(&message[..length])
+    }
+
+    /// An Ed25519 signature of `message`.
+    pub fn sign(&self, message: &[u8]) -> Result<[u8; 64], KeyError> {
+        let mut request = alloc::vec![0u8; 1 + message.len()];
+        let length = protocol::Sign { data: message }.encode(&mut request).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        let bytes = self.bytes(&request[..length])?;
+        bytes.as_slice().try_into().map_err(|_| KeyError::Refused(LENGTH, String::new()))
+    }
+
+    /// Its Ed25519 public key.
+    pub fn public(&self) -> Result<[u8; 32], KeyError> {
+        let mut message = [0u8; 4];
+        let length = protocol::Public.encode(&mut message).unwrap_or(1);
+        let bytes = self.bytes(&message[..length])?;
+        bytes.as_slice().try_into().map_err(|_| KeyError::Refused(LENGTH, String::new()))
+    }
+
+    /// The key of `kind` derived from this one for `context`.
+    pub fn derive(&self, kind: Kind, context: &[u8]) -> Result<Key, KeyError> {
+        let mut message = alloc::vec![0u8; 2 + context.len()];
+        let length = protocol::Derive { kind: kind as u8, context }.encode(&mut message).ok_or(KeyError::Refused(LENGTH, String::new()))?;
+        let (ours, theirs) = crate::channel_create().map_err(KeyError::Unreachable)?;
+        match ask(self.channel, &message[..length], Some(theirs)) {
+            Ok(_) => Ok(Key { channel: ours, kind }),
+            Err(error) => {
+                let _ = crate::close(ours);
+                Err(error)
+            }
+        }
+    }
+
+    /// Its kind, and whether it is kept or derived from one kept.
+    pub fn describe(&self) -> Result<(Kind, bool), KeyError> {
+        let mut message = [0u8; 4];
+        let length = protocol::Describe.encode(&mut message).unwrap_or(1);
+        let bytes = self.bytes(&message[..length])?;
+        match bytes.as_slice() {
+            [kind, kept] => Ok((Kind::from_u8(*kind).ok_or(KeyError::Refused(LENGTH, String::new()))?, *kept == 1)),
+            _ => Err(KeyError::Refused(LENGTH, String::new())),
+        }
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        let _ = crate::close(self.channel);
+    }
+}
