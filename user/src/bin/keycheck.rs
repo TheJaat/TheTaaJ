@@ -117,7 +117,7 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     // with no ring yet, by this first unlock.
     let _ = admin.lock();
     checks.check(admin.unlocked().ok() == Some(false), "locked");
-    checks.check(refused(ring.make_kept(Kind::Seal, "keycheck"), LOCKED), "no kept key while locked");
+    checks.check(refused(admin.make_kept(Kind::Seal, "keycheck"), LOCKED), "no kept key while locked");
     checks.check(unlock(admin).is_ok(), "unlocked with keycheck's passphrase (the ring made, if there was none)");
     checks.check(admin.unlocked().ok() == Some(true), "unlocked");
     admin.lock().expect("locked again");
@@ -129,13 +129,16 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
 
     // Kept keys.
     let _ = admin.forget("keycheck");
-    let kept = ring.make_kept(Kind::Seal, "keycheck").expect("a kept key");
+    // Kept keys are keyring.admin's: names have no owner yet (K108).
+    checks.check(refused(ring.make_kept(Kind::Seal, "keycheck"), REFUSED), "a kept key is not made on keyring");
+    let kept = admin.make_kept(Kind::Seal, "keycheck").expect("a kept key");
     checks.check(kept.describe().ok() == Some((Kind::Seal, true)), "a kept key describes itself as kept");
-    checks.check(refused(ring.make_kept(Kind::Seal, "keycheck"), EXISTS), "a name kept already is EXISTS");
-    checks.check(refused(ring.make_kept(Kind::Seal, "Bad Name"), BAD_NAME), "a bad name is BAD_NAME");
-    checks.check(refused(ring.open("nothing-here"), NO_SUCH), "no such kept key is NO_SUCH");
+    checks.check(refused(admin.make_kept(Kind::Seal, "keycheck"), EXISTS), "a name kept already is EXISTS");
+    checks.check(refused(admin.make_kept(Kind::Seal, "Bad Name"), BAD_NAME), "a bad name is BAD_NAME");
+    checks.check(refused(admin.open("nothing-here"), NO_SUCH), "no such kept key is NO_SUCH");
+    checks.check(refused(ring.open("keycheck"), REFUSED), "a kept key is not opened on keyring");
     let kept_seal = kept.seal(b"kept", b"for after a restart").expect("sealed by the kept key");
-    let reopened = ring.open("keycheck").expect("the kept key opened");
+    let reopened = admin.open("keycheck").expect("the kept key opened");
     checks.check(reopened.unseal(b"kept", &kept_seal).is_ok(), "the kept key opened again opens what it sealed");
     checks.check(admin.list().map(|names| names.iter().any(|n| n == "keycheck")).unwrap_or(false), "listed");
 
@@ -143,9 +146,9 @@ fn everything(checks: &mut Checks, ring: &Keyring, admin: &Keyring) {
     admin.lock().expect("locked");
     checks.check(matches!(reopened.seal(b"", b"x"), Err(KeyError::Unreachable(_))), "a kept key's channel is closed by lock");
     checks.check(seal.seal(b"", b"x").is_ok(), "a key not kept goes on after lock");
-    checks.check(refused(ring.open("keycheck"), LOCKED), "no kept key opened while locked");
+    checks.check(refused(admin.open("keycheck"), LOCKED), "no kept key opened while locked");
     checks.check(unlock(admin).is_ok(), "unlocked again");
-    let after = ring.open("keycheck").expect("opened after unlocking again");
+    let after = admin.open("keycheck").expect("opened after unlocking again");
     checks.check(after.unseal(b"kept", &kept_seal).is_ok(), "the same kept key after lock and unlock");
     // (Left kept, sealed - the test seals a line with it to check after a
     // restart: `keycheck kept keycheck`.)
@@ -172,7 +175,7 @@ fn main() -> i64 {
         }
         Some("kept") if arguments.len() == 2 => {
             checks.check(unlock(&admin) == Ok(false), "the ring kept on the disk is unlocked (not made again)");
-            let key = ring.open(&arguments[1]).expect("the kept key");
+            let key = admin.open(&arguments[1]).expect("the kept key");
             let sealed = key.seal(b"kept", b"still").expect("sealed");
             checks.check(key.unseal(b"kept", &sealed).is_ok(), "and seals and opens");
             println!("[keycheck] kept: {} opened from the disk's ring, {} checks, all passed", arguments[1], checks.0);

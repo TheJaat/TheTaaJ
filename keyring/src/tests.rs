@@ -120,7 +120,8 @@ fn lengths_out_of_range_are_refused() {
 }
 
 /// The construction, pinned: an independent computation of one seal
-/// (HKDF-SHA256, then ChaCha20-Poly1305 with a zero nonce) - so that a
+/// (HKDF-SHA256 keyed by the key, over the nonce; then ChaCha20-Poly1305
+/// with a zero nonce) - so that a
 /// change to it is seen, and so is a difference between the suites.
 #[test]
 fn a_seal_is_hkdf_then_chacha20_poly1305() {
@@ -128,7 +129,7 @@ fn a_seal_is_hkdf_then_chacha20_poly1305() {
     let nonce = [0x24u8; NONCE];
     let sealed = seal_with::<Ours>(&k, b"bound", b"secret words", &nonce);
     let mut once = [0u8; 32];
-    <Ours as Suite>::hkdf_sha256(&nonce, k.bytes(), b"TheTaaJ keyring seal 1", &mut once).unwrap();
+    <Ours as Suite>::hkdf_sha256(k.bytes(), &nonce, b"TheTaaJ keyring seal 1", &mut once).unwrap();
     let mut body = b"secret words".to_vec();
     let tag = <Ours as Suite>::chacha20poly1305_seal(&once, &[0; 12], b"bound", &mut body);
     assert_eq!(&sealed[..NONCE], &nonce);
@@ -355,8 +356,47 @@ fn passphrases_out_of_range_and_a_disk_that_refuses() {
 
 #[test]
 fn errors_describe_themselves_and_secrets_do_not_print() {
-    for error in [Error::Forged, Error::WrongKind, Error::Length, Error::BadName, Error::Damaged, Error::NoSuch, Error::Exists, Error::Locked, Error::Storage, Error::Random] {
+    for error in [Error::Forged, Error::WrongKind, Error::Length, Error::BadName, Error::Damaged, Error::NoSuch, Error::Exists, Error::Locked, Error::Storage, Error::Random, Error::Full] {
         assert!(!error.describe().is_empty());
     }
     assert_eq!(std::format!("{:?}", key(0xAB)), "Secret(..)");
+}
+
+/// The review's case: the ring's file gone (deleted by mistake, or by
+/// anyone who may write /var/keys) is not taken for "no ring yet" - a new
+/// one would leave every kept key damaged for good.
+#[test]
+fn a_missing_ring_is_not_made_again_over_kept_keys() {
+    let mut disk = Disk::default();
+    let mut random = Counter(11);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.make_kept::<Ours>("k", Kind::Seal, &mut disk, &mut random).unwrap();
+    disk.files.remove(RING_FILE);
+    // Unlocked: refused, and still unlocked with the old master key.
+    assert_eq!(ring.unlock::<Ours>(b"other", &mut disk, &mut random), Err(Error::Damaged));
+    assert!(ring.open_kept::<Ours>("k", &mut disk).is_ok());
+    // Locked, a kept key's file there: refused too.
+    assert_eq!(Ring::new().unlock::<Ours>(b"other", &mut disk, &mut random), Err(Error::Damaged));
+    assert!(!disk.files.contains_key(RING_FILE));
+    // Only with no kept key at all is a new ring made.
+    disk.files.clear();
+    assert_eq!(Ring::new().unlock::<Ours>(b"other", &mut disk, &mut random), Ok(Unlocked::Made));
+}
+
+#[test]
+fn kept_keys_are_at_most_kept_max() {
+    let mut disk = Disk::default();
+    let mut random = Counter(12);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    for n in 0..KEPT_MAX {
+        ring.make_kept::<Ours>(&std::format!("k{n}"), Kind::Seal, &mut disk, &mut random).unwrap();
+    }
+    assert_eq!(ring.make_kept::<Ours>("one-more", Kind::Seal, &mut disk, &mut random).map(|_| ()), Err(Error::Full));
+    // Their names, a line each, fit one answer.
+    let listed: usize = ring.names(&mut disk).unwrap().iter().map(|n| n.len() + 1).sum();
+    assert!(listed + 1 < 16 * 1024);
+    ring.forget("k0", &mut disk).unwrap();
+    assert!(ring.make_kept::<Ours>("one-more", Kind::Seal, &mut disk, &mut random).is_ok());
 }

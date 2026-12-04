@@ -24,14 +24,14 @@ Era 29's cryptography had algorithms (K176, K177) and one user, swap (K183), who
 
   The master key is kept nowhere. **Argon2id** makes it from the passphrase at each unlock: 8 MiB, 3 passes, one lane, with the parameters and a 16-byte salt in `/var/keys/ring`. The ring also holds a check sealed under the master key, so a wrong passphrase is told as wrong and not taken for a new ring. The **first unlock makes the ring**.
 - **Two channels**:
-  - "keyring" makes and opens keys;
-  - "keyring.admin" also unlocks, locks, lists and forgets.
+  - "keyring" makes keys for the moment;
+  - "keyring.admin" also makes, opens, lists and forgets kept keys, and unlocks and locks the ring.
 
   **Locking** forgets the master key and closes every channel to a kept key, or to one derived from it. Keys made for the moment go on.
 - **A wrong passphrase** pauses unlocking for 1 s, doubled for each wrong one after it (about a minute at most). keyd does not stop to wait: it refuses the unlock, says so, and serves everything else meanwhile.
 - **The sealing construction**: 24 random bytes; HKDF-SHA256 of the key with them as salt gives the key for this one message; ChaCha20-Poly1305 under it, with a nonce of zeros. The sealed form is `nonce || ciphertext || tag`.
 - **Pieces**:
-  - `keyring/`, all of it but the channels, host-tested with our library and the audited one: 12 tests, including the construction recomputed by hand and each suite reading the other's ring;
+  - `keyring/`, all of it but the channels, host-tested with our library and the audited one: 14 tests, including the construction recomputed by hand and each suite reading the other's ring;
   - `idl/keyring.idl`, the protocol, generated;
   - `keyd`, built into the kernel's programs on both CPUs;
   - `taaj::keyring`, the client;
@@ -58,13 +58,34 @@ Era 29's cryptography had algorithms (K176, K177) and one user, swap (K183), who
 - **A typed passphrase was in the system log** (keyring-test's check of the disk). The terminal shows what is typed, and logd keeps the terminal's lines. `keyring unlock` now refuses the keyboard unless told `shown`, and says why; the test unlocks from a file and checks that the passphrase is in neither `/var/keys` nor the log. For MaK-WSL's J85: when a program asks for no echo, the terminal should neither show it nor send it to the log.
 - My own two: keycheck counted "what keycheck keeps" as 18 bytes (19); and an unlock with a wrong passphrase first would have *made* the ring with it on a fresh disk - the check's order was changed so the first unlock is the right one.
 
+## The review
+
+A second reader, who had not written it, reviewed the crate, keyd and the client. The constructions held: the sealing, the binding of a kept key to its kind and name, the backoff, Lock reaching keys derived from kept ones. What it found, and what was done:
+
+- **keyd could block for ever.** If one wakeup brought a Lock and then a Make, the Make could reuse a slot Lock had just freed. The port's stale readiness for the old key was then read for the new one, and `receive` waits - on a holder who may never send. Port keys now carry the slot's generation, a stale one is passed over, and keyd makes sure a channel has something before it asks.
+- **Any program given "keyring" could open, or take first, any kept key by name**: names have no owner yet. Kept keys are now made and opened on keyring.admin only. Per user and per program comes with K108.
+- **Secrets moved when the key table grew**, and the old buffer was freed unwiped. The table now has room for every key from the start.
+- **Argon2's work area was cleared with a plain fill before being freed**, which the compiler may drop. With one lane the last block gives the master key. Ours and the audited one now wipe it with volatile writes, the last block too.
+- **A deleted ring file was taken for "no ring yet"**, and the next unlock made a new ring, leaving every kept key damaged for good. It is refused now while unlocked, or while any kept key's file is there (a test).
+- Smaller fixes:
+  - a channel keyd cannot listen to is not handed out;
+  - kept keys are at most 200 (FULL), so `list` fits one answer;
+  - a ring file may ask for 32 MiB and 12 passes at most, not 256 MiB and 64, so that an unlock ends within init's patience;
+  - the client waits 30 s for an answer, not for ever;
+  - an answer without a key's kind is an error, not "seal";
+  - the per-message key is HKDF *keyed by the secret* over the nonce, the usual way round. The format was not yet released, so it changed now.
+- Written down, not done:
+  - a cap per program on keys held, which needs to know which program is asking (K108);
+  - an answer a program never reads is charged to keyd, against its 4 MiB of messages. That one is for the kernel's accounting: the reader should pay.
+  - A forgotten key's file put back opens again, because there is no sealed index of the live keys. That comes with the passphrase change, K108.
+
 ## How I checked it
 
 - Host:
-  - `keyring`: 12 tests with `--features audited`, ours and the audited library. They cover sealing (every byte of a seal flipped, other additional data, another key, the longest data), the construction recomputed by hand, derivation, signing, names, the ring (made, locked, a wrong passphrase, kept keys, forget), damaged and moved files (each header byte, the salt, the check, sizes, parameters keyd would not run), a disk that refuses, no random bytes, and no secret's bytes in any file written.
+  - `keyring`: 14 tests with `--features audited`, ours and the audited library. They cover sealing (every byte of a seal flipped, other additional data, another key, the longest data), the construction recomputed by hand, derivation, signing, names, the ring (made, locked, a wrong passphrase, kept keys, forget), damaged and moved files (each header byte, the salt, the check, sizes, parameters keyd would not run), a disk that refuses, no random bytes, and no secret's bytes in any file written.
   - `protocols`: every keyring request round-tripped. `tools/idl`: the reserved names. `registry`: 23 tests.
 - Boot, `keyring64-test` and `aarch64-keyring-test`, two boots on one disk:
-  - first boot: keycheck's 42 checks;
+  - first boot: keycheck's 44 checks;
   - second boot: the ring found and the kept key opened; keyd restarted, locked again; a typed unlock refused, an unlock from a file taken; a signing key made, its public key shown, forgotten;
   - then from the host: the ring 94 bytes, the kept key 81, the forgotten one gone, the passphrase in neither `/var/keys` nor `/var/log/system.log`.
 
@@ -90,6 +111,6 @@ Start: `make run64`
 | `keyring unlock` | `keyring: typed here, the passphrase would be shown ...` |
 | `keyring make sign mine` then `keyring public mine` | `keyring: made mine, a sign key`, then 64 hex digits |
 | `keyring list` / `keyring lock` / `keyring forget mine` | `mine` / `keyring: locked` / `keyring: forgot mine` |
-| `keycheck` | `[keycheck] 42 checks, all passed` (on a disk whose ring was made with keycheck's passphrase, or none) |
+| `keycheck` | `[keycheck] 44 checks, all passed` (on a disk whose ring was made with keycheck's passphrase, or none) |
 
 Automated: `cargo test --features audited` in `keyring/`; `make keyring64-test aarch64-keyring-test`.

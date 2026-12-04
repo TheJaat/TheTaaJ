@@ -1,9 +1,12 @@
 //! keyd - the keyring (K182): a program is given a channel to a key, never
 //! the key itself, and asks keyd to seal, open, sign or derive with it.
 //!
-//! Two request channels: "keyring", on which keys are made and opened,
-//! and "keyring.admin", on which the ring is also unlocked and locked and
-//! its kept keys listed and forgotten. Each key a program holds is a
+//! Two request channels: "keyring", on which keys are made for the moment,
+//! and "keyring.admin", on which kept keys are also made, opened, listed
+//! and forgotten, and the ring unlocked and locked. Kept keys have names,
+//! and names no owner yet (per user and per program: with K108); so only
+//! keyring.admin reaches them - a program given "keyring" could otherwise
+//! open, or take first, another's kept key by its name (K182's review). Each key a program holds is a
 //! channel of its own, whose other end keyd reads (`idl/keyring.idl`).
 //! Keys are kept in /var/keys, sealed under a master key that Argon2id
 //! makes from the passphrase at each unlock; nothing keeps the master key
@@ -34,10 +37,18 @@ const MADE: u8 = 12;
 /// The most keys open at once: a program that leaks its channels runs
 /// into this, not keyd into the end of its memory.
 const KEYS_MAX: usize = 1024;
-/// The port's keys for the two request channels; a key's channel is its
-/// slot's index.
+/// The port's keys for the two request channels. A key's channel is its
+/// slot's index, with the slot's generation above it: a slot freed and
+/// given to a new key while the port still held the old one's readiness
+/// must not be read for it - `receive` waits, and the new key's holder
+/// may never send (K182's review).
 const REQUESTS: u64 = u64::MAX;
 const ADMIN: u64 = u64::MAX - 1;
+const INDEX_BITS: u32 = 16;
+
+fn port_key(index: usize, generation: u32) -> u64 {
+    (u64::from(generation) << INDEX_BITS) | index as u64
+}
 /// After a wrong passphrase, unlocking is refused for this many ticks,
 /// doubled for each wrong one after it (at most 2^6 times: about a
 /// minute) - without keyd stopping to wait: it serves everything else.
@@ -56,6 +67,7 @@ fn status(error: Error) -> u8 {
         Error::Locked => 9,
         Error::Storage => 10,
         Error::Random => 11,
+        Error::Full => 13,
     }
 }
 
@@ -118,13 +130,18 @@ struct Key {
     secret: Secret,
     /// Kept, or derived from one kept: closed when the ring is locked.
     kept: bool,
+    /// Which of its slot's keys this is (`port_key`).
+    generation: u32,
 }
 
 struct Keyd {
     port: Handle,
     ring: Ring,
     disk: Disk,
+    /// Room for KEYS_MAX from the start: a Vec that grew would move the
+    /// secrets and free the old buffer unwiped.
     keys: Vec<Option<Key>>,
+    generation: u32,
     /// Wrong passphrases in a row, and the tick before which unlocking is
     /// refused.
     failures: u32,
@@ -137,7 +154,7 @@ impl Keyd {
     }
 
     /// `secret` handed out on `channel`; or `channel` closed, if keyd
-    /// holds as many keys as it may.
+    /// holds as many keys as it may, or cannot listen to it.
     fn add(&mut self, channel: Handle, kind: Kind, secret: Secret, kept: bool) -> Result<(), &'static str> {
         let index = match self.keys.iter().position(Option::is_none) {
             Some(index) => index,
@@ -150,8 +167,14 @@ impl Keyd {
                 return Err("keyd holds as many keys as it may");
             }
         };
-        self.keys[index] = Some(Key { channel, kind, secret, kept });
-        self.bind(channel, index as u64);
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        if taaj::port_bind(self.port, channel, port_key(index, generation), abi::wait::READY).is_err() {
+            // Unheard, its closing would never be noticed: not handed out.
+            let _ = taaj::close(channel);
+            return Err("keyd cannot listen to another key's channel");
+        }
+        self.keys[index] = Some(Key { channel, kind, secret, kept, generation });
         Ok(())
     }
 
@@ -159,7 +182,7 @@ impl Keyd {
     /// wiped (Secret's drop).
     fn drop_key(&mut self, index: usize) {
         if let Some(key) = self.keys[index].take() {
-            let _ = taaj::port_unbind(self.port, index as u64);
+            let _ = taaj::port_unbind(self.port, port_key(index, key.generation));
             let _ = taaj::close(key.channel);
         }
     }
@@ -178,7 +201,7 @@ impl Keyd {
                 reply.push(OK);
                 reply.extend_from_slice(if self.ring.is_unlocked() { b"unlocked" } else { b"locked" });
             }
-            Some(protocol::Request::Make(protocol::Make { kind, name })) if key_channel.is_some() => {
+            Some(protocol::Request::Make(protocol::Make { kind, name })) if key_channel.is_some() && (admin || name.is_empty()) => {
                 let made = match Kind::from_u8(kind) {
                     None => Err(Error::WrongKind),
                     Some(kind) if name.is_empty() => keyring::make(&mut TaajRandom).map(|secret| (kind, secret, false)),
@@ -189,7 +212,7 @@ impl Keyd {
                     println!("[keyd] made {name}, a {} key", Kind::from_u8(kind).map_or("?", Kind::name));
                 }
             }
-            Some(protocol::Request::Open(protocol::Open { name })) if key_channel.is_some() => {
+            Some(protocol::Request::Open(protocol::Open { name })) if key_channel.is_some() && admin => {
                 let opened = self.ring.open_kept::<Audited>(name, &mut self.disk).map(|(kind, secret)| (kind, secret, true));
                 used_key = self.handed(opened, key_channel, reply);
             }
@@ -247,7 +270,7 @@ impl Keyd {
             }
             Some(_) => {
                 reply.push(REFUSED);
-                reply.extend_from_slice(if admin { b"not a request on keyring.admin" } else { b"not a request on keyring, or one for keyring.admin" });
+                reply.extend_from_slice(if admin { b"not a request on keyring.admin" } else { b"not a request on keyring: kept keys, and the ring, are keyring.admin's" });
             }
             None => reply.push(REFUSED),
         }
@@ -346,7 +369,15 @@ fn main() -> i64 {
         println!("[keyd] no port");
         return 2;
     };
-    let mut keyd = Keyd { port, ring: Ring::new(), disk: Disk(Files::new(files)), keys: Vec::new(), failures: 0, not_before: 0 };
+    let mut keyd = Keyd {
+        port,
+        ring: Ring::new(),
+        disk: Disk(Files::new(files)),
+        keys: Vec::with_capacity(KEYS_MAX),
+        generation: 0,
+        failures: 0,
+        not_before: 0,
+    };
     keyd.bind(requests, REQUESTS);
     keyd.bind(admin, ADMIN);
     let there = keyd.disk.read(keyring::RING_FILE).map(|ring| ring.is_some());
@@ -366,21 +397,27 @@ fn main() -> i64 {
     loop {
         let Ok(Some(count)) = taaj::port_wait(port, &mut ready, None) else { return 3 };
         for &which in &ready[..count] {
+            let slot = (which & ((1 << INDEX_BITS) - 1)) as usize;
             let (channel, admin) = match which {
                 REQUESTS => (requests, false),
                 ADMIN => (admin, true),
-                index => match keyd.keys.get(index as usize).and_then(Option::as_ref) {
-                    Some(key) => (key.channel, false),
-                    None => continue,
+                // A key's, if it is still the one the port spoke of.
+                _ => match keyd.keys.get(slot).and_then(Option::as_ref) {
+                    Some(key) if port_key(slot, key.generation) == which => (key.channel, false),
+                    _ => continue,
                 },
             };
+            // `receive` waits: asked only when there is something. (The
+            // port said so; this makes sure, as nothing must stop keyd.)
+            if !matches!(taaj::object_wait_until(&[channel], taaj::ticks()), Ok(Some(_))) {
+                keyd.bind(channel, which);
+                continue;
+            }
             let (length, given) = match taaj::receive(channel, &mut message, &mut handles) {
                 Ok(got) => got,
-                // (The port said it was ready: a message, or its other
-                // end closed - receive does not wait.)
                 // A key's holder let go of it (or ended).
                 Err(_) if which != REQUESTS && which != ADMIN => {
-                    keyd.drop_key(which as usize);
+                    keyd.drop_key(slot);
                     continue;
                 }
                 // Nobody holds the request channels' other ends: init
@@ -392,7 +429,7 @@ fn main() -> i64 {
             if answer.is_some() {
                 match which {
                     REQUESTS | ADMIN => keyd.request(admin, &message[..length], &handles[..given], &mut reply),
-                    index => keyd.use_key(index as usize, &message[..length], &handles[..given], &mut reply),
+                    _ => keyd.use_key(slot, &message[..length], &handles[..given], &mut reply),
                 }
             }
             // A passphrase is not left in the buffer.
@@ -408,8 +445,8 @@ fn main() -> i64 {
             // The request channels and a key still held: listen again.
             match which {
                 REQUESTS | ADMIN => keyd.bind(channel, which),
-                index => {
-                    if keyd.keys.get(index as usize).is_some_and(Option::is_some) {
+                _ => {
+                    if keyd.keys.get(slot).and_then(Option::as_ref).is_some_and(|key| port_key(slot, key.generation) == which) {
                         keyd.bind(channel, which);
                     }
                 }

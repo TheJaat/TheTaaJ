@@ -14,8 +14,9 @@
 //!   say (K109), with nothing more kept.
 //!
 //! **Sealing.** Each seal draws 24 random bytes, `nonce`; the key for this
-//! one message is HKDF-SHA256 with `nonce` as its salt, the key as its
-//! input and SEAL_INFO; and the message is ChaCha20-Poly1305 under it, with
+//! one message is HKDF-SHA256 keyed by the key (its salt, so HMAC's key)
+//! over `nonce` (its input), with SEAL_INFO; and the message is
+//! ChaCha20-Poly1305 under it, with
 //! a nonce of zeros - each message's key is used once. The sealed form is
 //! `nonce || ciphertext || tag`. A random 12-byte nonce under one key
 //! would be safe for 2^32 messages, counted across restarts, which keyd
@@ -55,6 +56,9 @@ pub const AAD_MAX: usize = 255;
 pub const CONTEXT_MAX: usize = 255;
 /// The longest passphrase taken.
 pub const PASSPHRASE_MAX: usize = 256;
+/// The most kept keys: their names, a line each, must fit one answer
+/// (List), and a disk is not to be filled with them.
+pub const KEPT_MAX: usize = 200;
 
 const NONCE: usize = 24;
 const TAG: usize = 16;
@@ -84,11 +88,12 @@ pub const RING_FILE: &str = "var/keys/ring";
 /// same way. 8 MiB, not RFC 9106's 2 GiB: keyd runs on machines of 512
 /// MiB, emulated; it is what the ring's own file says that counts.
 pub const NEW_PARAMS: Params = Params { passes: 3, memory: 8 * 1024, lanes: 1 };
-/// The most memory a ring's file may ask for (KiB): a damaged or hostile
-/// file must not make keyd ask for gigabytes.
-pub const MEMORY_MAX: u32 = 256 * 1024;
-/// The most passes a ring's file may ask for.
-pub const PASSES_MAX: u32 = 64;
+/// The most memory a ring's file may ask for (KiB), and the most passes:
+/// a damaged or hostile file must not make keyd ask for more than a
+/// small machine has, nor work longer than init's watchdog waits (keyd
+/// answers nothing while Argon2id runs) - four times a new ring's.
+pub const MEMORY_MAX: u32 = 32 * 1024;
+pub const PASSES_MAX: u32 = 12;
 
 /// What a key is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +146,8 @@ pub enum Error {
     Storage,
     /// No random bytes.
     Random,
+    /// As many kept keys as there may be.
+    Full,
 }
 
 impl Error {
@@ -156,6 +163,7 @@ impl Error {
             Error::Locked => "the keyring is locked",
             Error::Storage => "the disk refused",
             Error::Random => "no random bytes",
+            Error::Full => "as many kept keys as there may be",
         }
     }
 }
@@ -214,7 +222,9 @@ pub fn make(random: &mut dyn Random) -> Result<Secret, Error> {
 /// The key one message is sealed with (see the crate's comment).
 fn message_key<S: Suite>(key: &Secret, nonce: &[u8]) -> Secret {
     let mut out = [0u8; 32];
-    S::hkdf_sha256(nonce, &key.0, SEAL_INFO, &mut out).expect("32 bytes is in range");
+    // HKDF-Extract is HMAC with the salt as its key: the secret there,
+    // the public nonce as the message - a PRF keyed by the secret.
+    S::hkdf_sha256(&key.0, nonce, SEAL_INFO, &mut out).expect("32 bytes is in range");
     Secret(out)
 }
 
@@ -407,6 +417,13 @@ impl Ring {
                 Ok(Unlocked::Opened)
             }
             None => {
+                // No ring: made only where there never was one. While
+                // unlocked, or with kept keys there, the ring's file is
+                // missing, not new: a ring made now would have every kept
+                // key's file damaged for good.
+                if self.master.is_some() || storage.list()?.iter().any(|file| file.ends_with(".key")) {
+                    return Err(Error::Damaged);
+                }
                 let mut salt = [0u8; SALT];
                 random.fill(&mut salt)?;
                 let mut ring = RingFile { passes: NEW_PARAMS.passes, memory: NEW_PARAMS.memory, lanes: NEW_PARAMS.lanes, salt, check: Vec::new() };
@@ -440,6 +457,9 @@ impl Ring {
         let path = key_path(name);
         if storage.read(&path)?.is_some() {
             return Err(Error::Exists);
+        }
+        if self.names(storage)?.len() >= KEPT_MAX {
+            return Err(Error::Full);
         }
         let secret = make(random)?;
         let sealed = seal::<S>(master, &key_aad(kind, name), &secret.0, random)?;

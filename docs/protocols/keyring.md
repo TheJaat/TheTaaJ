@@ -2,7 +2,7 @@
 
 *Version 1. Written by `tools/idl` from `idl/keyring.idl`.*
 
-The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes and opens keys; "keyring.admin" also unlocks and locks the ring and lists and forgets its kept keys. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made).
+The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -29,7 +29,7 @@ Handles, in order: answer.
 
 ## Make (request 2)
 
-A new key of `kind`: kept as `name` (the ring unlocked), or, with no name, for as long as `key` is open. `key` is from then on the key's channel. Answered Answer.
+A new key of `kind`: kept as `name` (keyring.admin's, the ring unlocked), or, with no name, for as long as `key` is open. `key` is from then on the key's channel. Answered Answer.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -41,7 +41,7 @@ Handles, in order: answer, key.
 
 ## Open (request 3)
 
-The kept key `name`, its channel `key`. Answered Answer, with its kind as the data.
+keyring.admin's: the kept key `name`, its channel `key`. Answered Answer, with its kind as the data.
 
 | Byte | Field | Type |
 |---|---|---|
