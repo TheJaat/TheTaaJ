@@ -1,6 +1,6 @@
 # Several disk requests in flight, and a page cache shared with programs
 
-*Journal entry #NNN · J78 (its disk half) and J79, in a branch (`taajfs-10`) stacked on `taajfs-9`. Written on TheJat-WSL/ci, the night of 2026-12-03 (the user asleep, building the planned items while MaK-WSL's night test ran).*
+*Journal entry #322 · J78 (its disk half) and J79, in a branch (`taajfs-10`) stacked on `taajfs-9`. Written on TheJat-WSL/ci, the night of 2026-12-03 (the user asleep, building the planned items while MaK-WSL's night test ran).*
 
 ## Why
 
