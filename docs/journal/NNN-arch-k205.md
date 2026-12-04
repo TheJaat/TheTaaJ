@@ -45,9 +45,15 @@ Entry 306 taught the page-table code every shape: four levels of 512, five (x86_
 
 None found yet: the boots are the night's.
 
+## Part 2, stage 1: the page size as a build setting (AArch64)
+
+- `pages-16k` and `pages-64k`, kernel features: `PAGE_SIZE` is 16 or 64 KiB on AArch64; 4 KiB without them, and always on x86_64 (a compile error says so). Both at once is a compile error too.
+- `Format::AArch64.index_bits()` follows the page size, as a table is one page of 8-byte entries: 9, 11 or 13 bits.
+- Built: the 4 KiB kernel as before, and the 16 and 64 KiB kernels compile. They do not boot yet: the start-up code still sets up a 4 KiB granule (TCR), 64 KiB pages with 48-bit addresses need three levels, not four, the big pages are 32 MiB and 512 MiB, not 2 MiB, and some 150 places write 4096 where they mean a page. That is stage 2.
+
 ## What is left
 
-- K205 part 2: AArch64 with 16 KiB and 64 KiB pages.
+- K205 part 2, stage 2: AArch64 booting with 16 KiB and 64 KiB pages (above), and a boot test for each (on QEMU's `max` CPU: the cortex-a72 has no 16 KiB granule).
 - User space above 128 TiB with five levels (Linux gives it to a program that asks with a hint above 47 bits). Nothing asks for it yet.
 
 ## Testing note
