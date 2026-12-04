@@ -2137,7 +2137,7 @@ define rust-hello
 	@rm -f $(RUST_STD_DIR)/$(1)/libunwind.a && $(LLVM_AR) rcs $(RUST_STD_DIR)/$(1)/libunwind.a $(3)/obj/unwind/*.o
 	cd ports/rust/hello && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc \
 	    RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/cxx.ld) -C link-arg=-lunwind" \
-	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q -Zbuild-std=std,panic_abort -Zjson-target-spec \
+	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q -Zbuild-std=std,panic_unwind -Zjson-target-spec \
 	    --target ../$(1)-unknown-taaj.json --target-dir $(abspath $(RUST_STD_DIR))/target/$$(cut -c1-16 $(abspath $(RUST_TAAJ))/.taaj-stamp)
 	@cp $(RUST_STD_DIR)/target/$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp)/$(1)-unknown-taaj/release/rusthello $(RUST_STD_DIR)/rusthello-$(1)
 endef

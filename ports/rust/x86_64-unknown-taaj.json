@@ -25,7 +25,7 @@
   "relocation-model": "static",
   "has-thread-local": true,
   "disable-redzone": true,
-  "panic-strategy": "abort",
+  "panic-strategy": "unwind",
   "stack-probes": { "kind": "inline" },
   "pre-link-args": { "gnu-lld": ["-static", "-nostdlib", "--gc-sections"] }
 }

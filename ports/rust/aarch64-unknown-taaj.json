@@ -25,7 +25,7 @@
   "static-position-independent-executables": false,
   "relocation-model": "static",
   "has-thread-local": true,
-  "panic-strategy": "abort",
+  "panic-strategy": "unwind",
   "stack-probes": { "kind": "inline" },
   "pre-link-args": { "gnu-lld": ["-static", "-nostdlib", "--gc-sections", "-z", "max-page-size=4096"] }
 }

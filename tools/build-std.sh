@@ -40,7 +40,10 @@ DEST=$ROOT/host-tools/rust-taaj
 LIB=$DEST/lib/rustlib/src/rust/library
 PORT=$ROOT/ports/rust
 
+# The targets too: std is built for them, and a changed one (J16's panic
+# strategy) must not find a std built for the old.
 stamp=$(cat "$PORT/std-taaj.patch" "$PORT/libc-taaj.patch" "$PORT/libc-taaj.manifest" \
+            "$PORT/x86_64-unknown-taaj.json" "$PORT/aarch64-unknown-taaj.json" \
             "$ROOT/tools/rust-libc-taaj.py" "$0" $(find "$ROOT/libc/include" -name '*.h' | sort) |
         sha256sum | cut -d' ' -f1)
 if [ -f "$DEST/.taaj-stamp" ] && [ "$(cat "$DEST/.taaj-stamp")" = "$stamp" ]; then

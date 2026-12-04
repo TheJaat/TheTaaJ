@@ -6,5 +6,5 @@ description = "Rust's std on TheTaaJ (J15): a program that uses it - files, the 
 publish = false
 
 [profile.release]
-panic = "abort"
+panic = "unwind"
 opt-level = 2

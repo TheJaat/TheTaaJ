@@ -1,7 +1,8 @@
 //! rusthello: Rust's std on TheTaaJ (J15), checked from a program -
 //! what Era 9's R3 asks of it: files, directories, the environment,
 //! threads, time, a child process; and the numbers std reads through
-//! the C library (the processors, the program's own file).
+//! the C library (the processors, the program's own file); and since
+//! J16, panics that unwind and a backtrace.
 //!
 //!   rusthello            every check below; "[rusthello] N checks, all
 //!                        passed", or the first that failed (exit 1)
@@ -9,10 +10,12 @@
 //!                        arguments and an environment variable, ends 7
 //!   rusthello where      prints its current directory
 
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
+use std::panic;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -146,6 +149,57 @@ fn process(c: &mut Checks) {
     c.check(output.status.success() && said.trim() == there.to_string_lossy().trim_end_matches('/'), "a child started in another directory is there");
 }
 
+/// J16: panics unwind (panic = "unwind", the C++ port's libunwind): a
+/// panic caught, the values on the way dropped, a thread's panic its
+/// join's error, panics caught on four threads at once (libunwind's
+/// caches shared between them), and a backtrace walked.
+fn unwinding(c: &mut Checks) {
+    // The panics below are on purpose: none of them printed.
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(|_| {}));
+    let caught = panic::catch_unwind(|| -> u32 { panic!("on purpose") });
+    let message = caught.as_ref().err().and_then(|e| e.downcast_ref::<&str>().copied());
+    c.check(message == Some("on purpose"), "a panic caught by catch_unwind, with its message");
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let _ = panic::catch_unwind(|| {
+        let _outer = Guard;
+        let inner = || {
+            let _inner = Guard;
+            panic!("through two frames")
+        };
+        inner();
+    });
+    c.check(DROPPED.load(Ordering::SeqCst) == 2, "the values on the way dropped as the panic passed");
+    let joined = thread::spawn(|| -> u32 { panic!("in a thread") }).join();
+    c.check(joined.is_err(), "a thread's panic is its join's error, and the program goes on");
+    let threads: Vec<_> = (0..4)
+        .map(|n| {
+            thread::spawn(move || {
+                let mut caught = 0u32;
+                for i in 0..500u32 {
+                    if panic::catch_unwind(|| if i % 2 == 0 { panic!("{n}") } else { i }).is_err() {
+                        caught += 1;
+                    }
+                }
+                caught
+            })
+        })
+        .collect();
+    let caught: u32 = threads.into_iter().map(|t| t.join().unwrap_or(0)).sum();
+    c.check(caught == 1000, "1000 panics caught on four threads at once");
+    panic::set_hook(hook);
+    let trace = Backtrace::force_capture();
+    let text = format!("{trace}");
+    let frames = text.lines().filter(|l| l.trim_start().split(':').next().is_some_and(|n| n.parse::<u32>().is_ok())).count();
+    c.check(trace.status() == BacktraceStatus::Captured && frames >= 3, "a backtrace walked: its frames");
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(String::as_str) == Some("where") {
@@ -162,6 +216,7 @@ fn main() -> ExitCode {
     threads(&mut c);
     time(&mut c);
     process(&mut c);
+    unwinding(&mut c);
     println!("[rusthello] {} checks, all passed", c.0);
     ExitCode::SUCCESS
 }

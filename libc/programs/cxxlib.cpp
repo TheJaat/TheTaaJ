@@ -521,6 +521,24 @@ static void threads()
     thrower.join();
     check(caught, "an exception thrown and caught on another thread");
 
+    // Four threads throwing at once (J16): libunwind's cache of the
+    // tables it found is shared, under a lock.
+    std::atomic<int> thrown{0};
+    workers.clear();
+    for (int n = 0; n < 4; n++)
+        workers.emplace_back([&, n] {
+            for (int i = 0; i < 2000; i++) {
+                try {
+                    throw n * 10000 + i;
+                } catch (int value) {
+                    thrown += value == n * 10000 + i;
+                }
+            }
+        });
+    for (auto &worker : workers)
+        worker.join();
+    check(thrown == 8000, "4 threads throw and catch 2,000 exceptions each, at once");
+
     auto answer = std::async(std::launch::async, [] { return 6 * 7; });
     check(answer.get() == 42, "std::async: a thread of its own, its answer through a future");
 }
