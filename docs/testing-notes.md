@@ -7406,3 +7406,17 @@ Start: `make run64`
 | `ln docs d2` | `ln: docs as d2: is a directory` |
 
 Automated: `cargo test` in `taajfs/` and `fileserver/`; `make boot64-test`.
+
+---
+
+## 322 · Several disk requests in flight, and a page cache shared with programs
+
+[The entry](journal/322-taajfs-10.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| (nothing new to type: every `mmap` of a file by a C program uses it) | |
+
+Automated: `cargo test` in `taajfs/` and `fileserver/`; `make pages64-test`, `make fsbench64-test`.

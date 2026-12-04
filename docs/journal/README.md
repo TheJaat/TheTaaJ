@@ -329,6 +329,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 319 | [IPv6 (TheJat-WSL/ci, merged after its night test)](319-net-7.md) | written | `4095ac6f` (TheKernel `7eb422c`) |
 | 320 | [/mnt: a FAT volume on a second disk (TheJat-WSL/ci, merged after its night test)](320-files-1.md) | written | `0e359dd6` (TheKernel `1c25c77`) |
 | 321 | [Hard links: TaajFS version 9 (TheJat-WSL/ci, merged after its night test)](321-taajfs-9.md) | written | `cefd0c3b` |
+| 322 | [Several disk requests in flight, and a page cache shared with programs (TheJat-WSL/ci, merged after its night test)](322-taajfs-10.md) | written | `0498784b` (TheKernel `e09f3f4`) |
 
 ## How to run what the entries describe
 
