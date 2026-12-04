@@ -225,6 +225,39 @@ None in this branch. The sound services' priority under load is test-day-fixes-2
 
 The three runs on an idle host above, and the night test's next try.
 
+### 3. A CPU that woke too late took memory, and could take another CPU's stack
+
+#### Evidence
+
+On the night test's fifth try of this branch, `usb64-test` failed on the retry: in `build/usb-64.hot`, `[smp] CPU 1 awake: APIC id 1, ...` and then `[smp] ...too late: the boot CPU had stopped waiting. Halted.` came in the middle of the self-tests, and then:
+
+```
+*** KERNEL PANIC: panicked at src/selftest/user.rs:47:5:
+assertion `left == right` failed: processes leaked frames
+  left: 128853
+ right: 128859
+```
+
+Six frames were gone. No process had them.
+
+#### Cause
+
+The boot CPU waits 500 ms (1 s on AArch64) for a started CPU to say it is awake, and then goes on without it. The host had stopped the virtual CPU for longer than that. The CPU said "too late" correctly - but only at the end of its setup. Before that it had set itself up: on x86, `split::init_cpu` maps its own block, tables and stack into the kernel's part of the separate tables, and that took six frames for page tables. By then the boot CPU was running the self-tests, which count free frames before and after.
+
+There was a worse case behind it. Every CPU starts through the same trampoline page (x86) or the same `START` (AArch64), and the boot CPU rewrites the stack and argument there for the next CPU. A CPU that came late, after that rewrite, would have taken the next CPU's stack and `Start`, and two CPUs would have run on one stack. With 2 CPUs (as in `usb64-test`) there is no next CPU. With 20 there are.
+
+#### Fix (TheKernel: `arch/x86_64/smp.rs`, `arch/aarch64/smp.rs`)
+
+- A new state, ARRIVED. A started CPU's first act, before it touches anything shared (the console, memory, the interrupt controller, the kernel's tables), is to change STARTING to ARRIVED. If the boot CPU has already given up on it, it halts there and does nothing else.
+- The boot CPU waits for ARRIVED, then for AWAKE. Giving up on either is a compare-and-exchange, as before, so the two CPUs always agree.
+- After giving up on a CPU, the boot CPU starts no others: what they would start with may still be read by the late one. It says so: `[smp] N more CPU(s) not started: ...`.
+- The wait is 5 s, not 500 ms (or 1 s): a busy host stops a virtual CPU for more than a second. Only a dead CPU costs the wait, and only once.
+
+#### Proof
+
+- `smp64-test`, `usb64-test` and `aarch64-test` pass with the fix.
+- With a delay of 6 s put in, by hand, before the first started CPU's claim (taken out again), and booted with 20 CPUs (x86) and with 4 and 20 (AArch64): `[smp] the CPU with APIC id 1 did not answer: left out`, `[smp] 18 more CPU(s) not started: the page they start through may still be in use`, no line from the late CPU, and every self-test passed - `16 processes, nothing leaked` where the panic had been.
+
 ## Testing note
 
 - `selftest::threads` checks a yield on real CPUs only roughly: after the start barrier, three in a row of one thread fails. The rule itself - a yielding fair thread gives way whatever its deadline - is checked exactly by the host test.
