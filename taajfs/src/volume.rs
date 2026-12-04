@@ -397,6 +397,27 @@ fn chunk_range(eight: bool, chunk: usize) -> (usize, usize) {
 }
 
 /// How many chunks after the index a map of `total` blocks has.
+/// What is asking `allocate` for blocks, which says how many it must
+/// leave free (`Volume::reserve`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spending {
+    /// A change that makes nothing smaller: it leaves the commit's room
+    /// and the removals' spare.
+    Change,
+    /// A removal, or a file made shorter: it may take the spare, and
+    /// leaves the commit's room.
+    Removal,
+    /// The commit's free map: it may take the last block.
+    Commit,
+}
+
+/// The most blocks kept for removals on a full volume - and on a small
+/// one, 1 in 64 of its blocks. Enough to rewrite the directories down to
+/// a file a few deep, with room over: a removal on a full volume that
+/// still cannot find room fails as full, as it did without the spare,
+/// and changes nothing.
+const REMOVAL_SPARE: u32 = 32;
+
 fn chunk_count(eight: bool, total: u32) -> usize {
     if eight { map8_chunks(total) } else { map_chunks(total) }
 }
@@ -557,6 +578,9 @@ pub struct Volume<D: BlockDevice> {
     fresh: Vec<u32>,
     /// Changes are held for one commit (`hold`, `commit_held`).
     holding: bool,
+    /// Which change is asking for blocks, and so how many it must leave
+    /// (`allocate`, `reserve`).
+    spending: Spending,
     /// While holding: the root of the newest tree, changed and not yet
     /// committed - what the volume reads as. None: nothing changed yet.
     pending: Option<Ptr>,
@@ -678,6 +702,7 @@ impl<D: BlockDevice> Volume<D> {
             used_count: 0,
             fresh: Vec::new(),
             holding: false,
+            spending: Spending::Change,
             pending: None,
             lost: None,
             map: None,
@@ -1110,10 +1135,46 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
+    /// How many free blocks an allocation must leave, for what is
+    /// asking (see `Spending`).
+    ///
+    /// A commit writes a new free map (version 7) to fresh blocks: an
+    /// index and each chunk that changed. A change that took the last of
+    /// them left the commit none, and the commit failed - with nothing
+    /// to make room: on TheTaaJ the file service ended on it, was
+    /// started again with the program's file still open, and the
+    /// program's next write took the room again, until init gave up on
+    /// the file service (aarch64-basics-test, writing 4 MiB to a disk of
+    /// 4 MiB). So a change leaves the map's worst case, every chunk
+    /// moved; and a change that is not a removal leaves some more, so
+    /// that a full volume can still be made emptier.
+    fn reserve(&self, spending: Spending) -> u32 {
+        let total = self.sb.total_blocks;
+        let map = 1 + map_chunks(total).max(map8_chunks(total)) as u32;
+        match spending {
+            Spending::Commit => 0,
+            Spending::Removal => map,
+            Spending::Change => map + (total / 64).min(REMOVAL_SPARE),
+        }
+    }
+
+    /// Runs `operation` as a change of kind `spending`, which is what
+    /// `allocate` leaves free while it runs.
+    fn spending<T>(&mut self, spending: Spending, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = core::mem::replace(&mut self.spending, spending);
+        let result = operation(self);
+        self.spending = before;
+        result
+    }
+
     /// Hands out the lowest free block. Nothing is written: a block
     /// allocated and then not committed is free again at the next
-    /// rebuild, because the committed tree does not reach it.
+    /// rebuild, because the committed tree does not reach it. Fails, as
+    /// full, rather than take what `reserve` keeps.
     fn allocate(&mut self) -> Result<u32> {
+        if self.free_blocks() <= self.reserve(self.spending) {
+            return Err(Error::Full);
+        }
         let index = self.used.first_free(FIRST_DATA as usize).ok_or(Error::Full)?;
         self.used.set(index, true);
         self.used_count += 1;
@@ -1423,7 +1484,7 @@ impl<D: BlockDevice> Volume<D> {
         // disk before the superblock that points to it.
         let mut written_map = None;
         if version >= VERSION_FREE_MAP {
-            written_map = Some(self.write_free_map((new_root.0, root_check))?);
+            written_map = Some(self.spending(Spending::Commit, |v| v.write_free_map((new_root.0, root_check)))?);
         }
         let mut reserved = self.sb.reserved;
         let mut map_check = 0;
@@ -3043,7 +3104,10 @@ impl<D: BlockDevice> Volume<D> {
         if count > self.direct_slots() {
             self.allow_big_files()?;
         }
-        self.change(|v| {
+        // Made shorter, it gives room back: it may use what a full
+        // volume keeps for that.
+        let spending = if length < file.size { Spending::Removal } else { Spending::Change };
+        self.spending(spending, |v| v.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
             let mut blocks = v.file_blocks(&inode)?;
             blocks.truncate(count);
@@ -3066,7 +3130,7 @@ impl<D: BlockDevice> Volume<D> {
             let entry = DirEntry::new(&file.name, new_inode.0, length, TYPE_FILE).checked(new_inode.1);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)
-        })
+        }))
     }
 
     /// Removes a file, or a directory with nothing in it. Nothing is
@@ -3084,14 +3148,16 @@ impl<D: BlockDevice> Volume<D> {
         if entry.kind == TYPE_DIR && !self.entries((entry.inode, entry.check))?.is_empty() {
             return Err(Error::NotEmpty);
         }
-        self.change(|v| {
+        // It gives room back: it may use what a full volume keeps for
+        // that.
+        self.spending(Spending::Removal, |v| v.change(|v| {
             let mut root = v.rewrite_path(&dirs, name, None)?;
             // One of a file's names (J109): the file goes with its last.
             if entry.kind == TYPE_LINKED {
                 root = v.unlink_number(root, entry.inode)?;
             }
             v.commit(root)
-        })
+        }))
     }
 
     /// How many directories deep the tree under the directory starting
@@ -6644,5 +6710,90 @@ mod tests {
         let mut device = v.into_device();
         let report = crate::check::check(&mut device).unwrap();
         assert!(report.problems.iter().any(|p| p.what == "the inode table holds what is not a numbered file"), "{:?}", report.problems);
+    }
+
+    /// Writes 64 KiB at a time to the end of `path` until the volume
+    /// says it is full, then a block at a time, as basics.c does after
+    /// its first refusal; how long the file is then.
+    fn fill(v: &mut Volume<MemDevice>, path: &str) -> u64 {
+        let mut written = v.lookup(path).unwrap().size;
+        for size in [64 * 1024, BLOCK_SIZE] {
+            let chunk = pattern(size, 3);
+            loop {
+                match v.write_at(path, written, &chunk) {
+                    Ok(0) => panic!("nothing written, and no error"),
+                    Ok(n) => written += n as u64,
+                    Err(Error::Full) => break,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+        written
+    }
+
+    /// aarch64-basics-test's failure: a program writing more than the
+    /// volume holds, its writes held for one commit as the file service
+    /// holds them - the last change took the blocks the commit's free
+    /// map needed, and the commit failed. Now the change is refused as
+    /// full and the commit lands; then the volume can be emptied again.
+    #[test]
+    fn a_full_volume_still_commits_and_can_be_emptied() {
+        for (version, make) in [(VERSION_FREE_MAP, mapped as fn() -> Volume<MemDevice>), (VERSION_CHECKSUMS, checked)] {
+            for held in [false, true] {
+                let what = format!("version {version}, held {held}");
+                let mut v = make();
+                v.make_directory("a").unwrap();
+                v.make_directory("a/b").unwrap();
+                v.put("a/b/small", b"to remove when full").unwrap();
+                v.create("big").unwrap();
+                if held {
+                    v.hold();
+                }
+                let written = fill(&mut v, "big");
+                assert!(written > 0, "{what}");
+                // Every block it may have is in use, but what is kept
+                // and the few a block's write rewrites above it.
+                assert!(v.free_blocks() <= v.reserve(Spending::Change) + 16, "{what}: {} free", v.free_blocks());
+                v.commit_held().unwrap();
+                let mut v = remount(v);
+                assert_eq!(v.lookup("big").unwrap().size, written, "{what}");
+
+                // (A held group's commit frees the copies its changes
+                // replaced: filled again, one commit a write.)
+                let written = fill(&mut v, "big");
+                assert_eq!(v.lookup("big").unwrap().size, written, "{what}");
+                // Full: what makes it fuller is refused, and changes nothing...
+                let generation = v.superblock().generation;
+                assert!(matches!(v.put("more", &[1u8; 16 * BLOCK_SIZE]), Err(Error::Full)), "{what}");
+                assert_eq!(v.superblock().generation, generation, "{what}");
+                // ...while a removal, a few directories down, and a file
+                // made shorter still go through, held or not.
+                if held {
+                    v.hold();
+                }
+                v.delete("a/b/small").unwrap();
+                v.truncate("big", written / 2).unwrap();
+                v.commit_held().unwrap();
+                v.delete("big").unwrap();
+                let mut v = remount(v);
+                assert!(matches!(v.lookup("big"), Err(Error::NotFound)), "{what}");
+                assert!(v.free_blocks() > BIG_TOTAL - 64, "{what}: {} free", v.free_blocks());
+                let report = crate::check::check(&mut v.into_device()).unwrap();
+                assert!(report.problems.is_empty(), "{what}: {:?}", report.problems);
+            }
+        }
+    }
+
+    /// What is kept: the map's worst case, and for any other change a
+    /// spare for removals - 1 in 64 blocks, at most REMOVAL_SPARE.
+    #[test]
+    fn what_a_change_leaves_free() {
+        let v = fresh_big();
+        let map = 1 + map_chunks(BIG_TOTAL).max(map8_chunks(BIG_TOTAL)) as u32;
+        assert_eq!(v.reserve(Spending::Commit), 0);
+        assert_eq!(v.reserve(Spending::Removal), map);
+        assert_eq!(v.reserve(Spending::Change), map + REMOVAL_SPARE);
+        let small = fresh();
+        assert_eq!(small.reserve(Spending::Change) - small.reserve(Spending::Removal), TOTAL / 64);
     }
 }
