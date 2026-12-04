@@ -1,0 +1,20 @@
+NASM 3.01, the Netwide Assembler (https://www.nasm.us), by the NASM
+Authors (AUTHORS), under the 2-clause BSD licence (LICENSE).
+
+  from     https://www.nasm.us/pub/nasm/releasebuilds/3.01/nasm-3.01.tar.xz
+           sha256 b7324cbe86e767b65f26f467ed8b12ad80e124e3ccb89076855c98e43a9eddd4
+  commit   19fd1bb434f2fed19b0eb82b1b42c5608b601134 (the release's git.id)
+
+Copied unchanged: the C files and headers of asm/, nasmlib/, stdlib/,
+common/, output/, x86/, macros/ (macros.c), include/, disasm/ and
+config/ (but config.h), autoconf/attribute.h, version.h - including
+the files the release generates with Perl (x86/insns*.c, asm/pptok.c,
+asm/tokhash.c, asm/directbl.c, asm/warnings.c, macros/macros.c ...), so
+Perl is not needed to build it.
+
+Not copied: configure and its Makefiles (tools/build-nasm.sh builds
+it), the Perl generators and their .dat inputs, zlib/ (ports/zlib is
+used), doc/, test/, and the Windows, DOS and editor files.
+
+TheTaaJ's own: config/config.h, the configuration configure would have
+written, by hand (J23).

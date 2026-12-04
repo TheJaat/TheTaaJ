@@ -5,7 +5,7 @@ KERNEL_DIR = kernel
 .PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
-        tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
+        tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
 
@@ -743,7 +743,7 @@ endif
 # RUN_DISK_BOOT=yes (the stick sets it): /boot too (put-boot), the
 # loader and kernel `install` puts on a disk (K12). It needs iso64 built.
 RUN_DISK_BOOT ?= no
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 tfstool-rs $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 tfstool-rs $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@for program in $(DISK_PROGRAMS); do \
@@ -766,6 +766,8 @@ ifeq ($(HAVE_CC),yes)
 	    $(call put-program,$(RUN_DISK),$$program,$(CXX_X86_DIR)/bin/$$program) || exit 1; \
 	done
 	@$(call put-program,$(RUN_DISK),make,$(C_BIN)/make)
+	@$(call put-program,$(RUN_DISK),nasm,$(NASM_X86_DIR)/nasm)
+	@$(call put-program,$(RUN_DISK),ndisasm,$(NASM_X86_DIR)/ndisasm)
 	@clang $(TAAJ_CFLAGS) -c $(THREADS_C) -o $(C_BIN)/threads.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/threads.o $(LIBC_A) -o $(C_BIN)/threads
 	@$(call put-program,$(RUN_DISK),threads,$(C_BIN)/threads)
 	@clang $(TAAJ_CFLAGS) -c $(BIGMEM_C) -o $(C_BIN)/bigmem.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/bigmem.o $(LIBC_A) -o $(C_BIN)/bigmem
@@ -1805,7 +1807,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 tfstool-rs
+run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -1827,6 +1829,8 @@ ifeq ($(HAVE_CC),yes)
 	    $(call put-program,$(RUN_A64_DISK),$$program,$(CXX_A64_DIR)/bin/$$program) || exit 1; \
 	done
 	@$(call put-program,$(RUN_A64_DISK),make,$(C_A64_BIN)/make)
+	@$(call put-program,$(RUN_A64_DISK),nasm,$(NASM_A64_DIR)/nasm)
+	@$(call put-program,$(RUN_A64_DISK),ndisasm,$(NASM_A64_DIR)/ndisasm)
 	@clang $(TAAJ_A64_CFLAGS) -c $(THREADS_C) -o $(C_A64_BIN)/threads.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/threads.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/threads
 	@$(call put-program,$(RUN_A64_DISK),threads,$(C_A64_BIN)/threads)
 	@clang $(TAAJ_A64_CFLAGS) -c $(BIGMEM_C) -o $(C_A64_BIN)/bigmem.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/bigmem.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/bigmem
@@ -2457,6 +2461,32 @@ else
 	@echo "Clang or lld not found: no tcc for AArch64 (sudo apt install clang lld)"
 endif
 
+# NASM 3.01 (ports/nasm, J23): the assembler the BIOS loader is written
+# for, as a program on TheTaaJ - nasm and ndisasm, compiled by clang for
+# each CPU, linked with its libc.a and zlib (NASM's own copy is not
+# taken). nasm-host builds the same sources for the host, which
+# nasm64-test compares TheTaaJ's output with. tools/build-nasm.sh says
+# how; ports/nasm/config/config.h is its configuration, by hand.
+NASM_X86_DIR  = $(BUILD_DIR)/nasm/x86_64
+NASM_A64_DIR  = $(BUILD_DIR)/nasm/aarch64
+NASM_HOST_DIR = $(BUILD_DIR)/nasm/host
+nasm64: libc64 zlib64
+ifeq ($(HAVE_CC),yes)
+	@AR=$(LLVM_AR) tools/build-nasm.sh x86_64 $(NASM_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no nasm (sudo apt install clang lld)"
+endif
+
+nasm-aarch64: cprogs-aarch64 zlib-aarch64
+ifeq ($(HAVE_CC),yes)
+	@AR=$(LLVM_AR) tools/build-nasm.sh aarch64 $(NASM_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a $(C_A64_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no nasm for AArch64 (sudo apt install clang lld)"
+endif
+
+nasm-host:
+	@AR=$(LLVM_AR) tools/build-nasm.sh host $(NASM_HOST_DIR)
+
 # tcc on TheTaaJ compiles three programs there, which run there; then
 # the C library and every C program, by a script (libc/build.taaj);
 # then a program typed into the editor. What it wrote is compared, byte
@@ -2948,6 +2978,30 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 pages boot is not run"
 endif
 
+# NASM on TheTaaJ (J23): it assembles the BIOS loader's own sources
+# there, with its Makefiles' command lines, and each file it writes -
+# stage1.bin and its listing, mbr.bin, diskboot.bin, stage2.o,
+# longmode.o, mbr.bin taken apart by ndisasm - is the host's NASM's,
+# byte for byte (kernel64/scripts/nasm-test.sh).
+NASM64_LOG    = $(BUILD_DIR)/nasm64.log
+NASM_A64_LOG  = $(BUILD_DIR)/aarch64/nasm.log
+nasm64-test: iso64 nasm64 nasm-host tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/nasm-test.sh x86_64 $(ISO64_IMG) $(NASM64_LOG).disk $(NASM64_LOG) $(NASM_X86_DIR) $(NASM_HOST_DIR) $(BOOTLOADER_DIR)
+	@echo "nasm64-test passed"
+else
+	@echo "FAIL: nasm needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-nasm-test: kernel-aarch64 nasm-aarch64 nasm-host tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/nasm-test.sh aarch64 $(KERNEL_A64_IMAGE) $(NASM_A64_LOG).disk $(NASM_A64_LOG) $(NASM_A64_DIR) $(NASM_HOST_DIR) $(BOOTLOADER_DIR)
+	@echo "aarch64-nasm-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 nasm boot is not run"
+endif
+
 aarch64-tcc-test: kernel-aarch64 user-aarch64 tcc-aarch64 zlib-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -3214,6 +3268,8 @@ TEST64_PARTS = \
 	aarch64-llvm-test \
 	aarch64-tcc-test \
 	tcc64-test \
+	nasm64-test \
+	aarch64-nasm-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \

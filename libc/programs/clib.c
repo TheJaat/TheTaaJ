@@ -66,6 +66,11 @@ extern uintptr_t __stack_chk_guard;
 static int checks;
 static int failures;
 
+/* C's constants of stdio.h (NASM sizes its file names by FILENAME_MAX,
+ * J23): a whole path fits, and at least C's eight streams. */
+_Static_assert(FILENAME_MAX == PATH_MAX, "FILENAME_MAX is a whole path");
+_Static_assert(FOPEN_MAX >= 8, "FOPEN_MAX is at least C's eight");
+
 /* Whether a changed after b, to the nanosecond. */
 static int newer(const struct stat *a, const struct stat *b)
 {
