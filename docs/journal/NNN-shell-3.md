@@ -26,7 +26,7 @@ On MaK-WSL, under the test lock:
 | `make user64`, `user-aarch64`, `unsafe-check` | built for both CPUs, no warnings |
 | `boot64-test` | failed the first time (bug 1); passed after its fix: "less: long: lines 1-30 of 300", "lines 150-179" after `/150`, "lines 271-300 of 300 (END)" after G; `help less` and `help nosuch` as expected |
 | `aarch64-tcc-test` | passed: `less.c` built by tcc on AArch64 |
-| `make test64` | (below) |
+| `make test64` | **all passed** (136 parts) |
 
 ## Bugs
 
