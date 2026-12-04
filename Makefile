@@ -6,7 +6,7 @@ KERNEL_DIR = kernel
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test manydev64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
 
 # Default target
@@ -691,9 +691,15 @@ HTTP_DISK_BLOCKS = 4096
 # Made on first use; the programs on it are replaced with the ones just
 # built every time.
 RUN_DISK     = $(BUILD_DIR)/taaj-disk.img
-# How many 4 KiB blocks a new run disk has: 4096 is 16 MiB. The LLVM
-# disk (llvm-put) has more.
-RUN_DISK_BLOCKS = 4096
+# How many 4 KiB blocks a new run disk has: 32768 is 128 MiB. What
+# run-disk puts on it took 7230 blocks (28 MiB) on 2026-12-04 - the
+# programs, time zones, fonts, the site, TCC and its C library - so the
+# 4096 (16 MiB) it was made with no longer held it: a new disk failed
+# with "put: no free blocks" (a disk made earlier is filled again in
+# place, and never showed it). 128 MiB leaves room for files written in
+# the OS; the file is sparse, so the room costs nothing until used. The
+# LLVM disk (llvm-put) has more.
+RUN_DISK_BLOCKS = 32768
 # How the disk is attached: a virtio disk (blk drives it), `make run64
 # RUN_DISK_BUS=sata` - a SATA disk on an AHCI controller (ahci drives
 # it) - RUN_DISK_BUS=nvme, an NVMe one (nvme drives it), or
@@ -1977,6 +1983,16 @@ usb64-test: iso64 cprogs64 tfstool-rs
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/usb-test.sh $(ISO64_IMG) $(USB64_LOG).disk $(USB64_LOG)
 	@echo "usb64-test passed"
 
+# More PCI functions than a channel holds (32): VMware's 32 root ports
+# filled the kernel's hand-off to init, and its disk was dropped. A q35
+# with 40 root ports: every function reaches init, at boot and when
+# keeper starts init again (scripts/manydev-test.sh).
+MANYDEV64_LOG = $(BUILD_DIR)/manydev64.log
+manydev64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MANYDEV64_LOG).disk)
+	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/manydev-test.sh $(ISO64_IMG) $(MANYDEV64_LOG).disk $(MANYDEV64_LOG)
+	@echo "manydev64-test passed"
+
 # The card's test with Intel's cards, driven by `e1000`: the 82540EM
 # (QEMU's `e1000`, no MSI - polled) and the 82574L (`e1000e`, MSI); then
 # the network's tests over them - IP over the first, TCP the second.
@@ -3117,6 +3133,7 @@ TEST64_PARTS = \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
 	usb64-test \
+	manydev64-test \
 	stick64-test \
 	gpt64-test \
 	aarch64-net-test \
