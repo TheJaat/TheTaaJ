@@ -28,7 +28,7 @@ The order matters here: each item is needed by the ones after it.
 | # | Item | Size | Notes |
 |---|---|---|---|
 | J15 | **R3 Rust's std**: `x86_64-unknown-taaj` and `aarch64-unknown-taaj`, std over our libc, `panic = "abort"` first | L | **Done (`std-1`)**: std for `x86_64-unknown-taaj` and `aarch64-unknown-taaj` over our libc - the libc crate's module written from libc/include with every layout asserted, std patched (posix_spawn, the monotonic condition clock, getrandom), tools/build-std.sh from the pinned nightly; `rusthello`'s 23 checks (files, env, threads, time, Command) pass on both CPUs (std64-test, aarch64-std-test). std's own tests: after J16 |
-| J16 | **R3b unwinding**, if rustc needs it (libunwind for TheTaaJ, `.eh_frame_hdr`) | M | |
+| J16 | **R3b unwinding**, if rustc needs it (libunwind for TheTaaJ, `.eh_frame_hdr`) | M | **Done (entry NNN)**: panics unwind (both targets, std with panic_unwind), through the C++ port's libunwind, now built with threads; rusthello catches panics, drops values on the way, 1000 panics on 4 threads, a backtrace; cxxlib throws on 4 threads at once. Function names in backtraces: with J21 |
 | J21 | **R4 rustc runs on TheTaaJ**, cross-built with `x.py`; `taajfs.rlib` byte for byte as the host's | L | |
 | J22 | **R5 a Makefile driving rustc without cargo**, checked against cargo on the host | L | |
 | J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | The bootloader change itself is MaK-WSL's (rule 5); TheJat-VM ports nasm The bootloader half (stage2 built with clang) on MaK-WSL's branch `boot-secure` (journal entry 259), merged |
