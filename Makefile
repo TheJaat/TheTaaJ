@@ -760,6 +760,7 @@ ifeq ($(RUN_DISK_BOOT),yes)
 endif
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_DISK) $(TCC_X86_DIR) $(LIBC_A)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zlib.sh $(RUN_DISK) $(C_BIN)/libz.a
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-sources.sh $(RUN_DISK) x86_64 $(TCC_X86_DIR)
 	@for program in $(CXX_PROGRAMS); do \
 	    $(call put-program,$(RUN_DISK),$$program,$(CXX_X86_DIR)/bin/$$program) || exit 1; \
@@ -1820,6 +1821,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	$(call put-site,$(RUN_A64_DISK))
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_A64_DISK) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zlib.sh $(RUN_A64_DISK) $(C_A64_BIN)/libz.a
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-sources.sh $(RUN_A64_DISK) aarch64 $(TCC_A64_DIR)
 	@for program in $(CXX_PROGRAMS); do \
 	    $(call put-program,$(RUN_A64_DISK),$$program,$(CXX_A64_DIR)/bin/$$program) || exit 1; \
@@ -2459,9 +2461,9 @@ endif
 # the C library and every C program, by a script (libc/build.taaj);
 # then a program typed into the editor. What it wrote is compared, byte
 # for byte, with what the cross compiler writes from the same sources.
-tcc64-test: iso64 user64 tcc64 tfstool-rs
+tcc64-test: iso64 user64 tcc64 zlib64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) EDIT=$(USER_BIN)/edit $(KERNEL64_DIR)/scripts/tcc-test.sh x86_64 $(ISO64_IMG) $(TCC64_LOG).disk $(TCC64_LOG) $(TCC_X86_DIR) $(LIBC_A)
+	@TFSTOOL=$(TFSTOOL_RS) EDIT=$(USER_BIN)/edit LIBZ_A=$(C_BIN)/libz.a $(KERNEL64_DIR)/scripts/tcc-test.sh x86_64 $(ISO64_IMG) $(TCC64_LOG).disk $(TCC64_LOG) $(TCC_X86_DIR) $(LIBC_A)
 	@echo "tcc64-test passed"
 else
 	@echo "FAIL: tcc needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -2742,7 +2744,10 @@ endif
 # CPU, compiled as the C library's own C is. The library's
 # configure would set Z_HAVE_UNISTD_H; it is said here instead, and a
 # program using zlib.h is compiled with the same (ZLIB_CFLAGS), so that
-# both agree on what zconf.h declares.
+# both agree on what zconf.h declares. On a disk (J56), tools/put-zlib.sh
+# installs it as configure would - /lib/libz.a, /include/zlib.h and a
+# zconf.h that says it itself - for programs compiled on TheTaaJ with
+# -lz (tcc64-test and aarch64-tcc-test compile one there).
 ZLIB_PARTS  = adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback inffast inflate inftrees trees uncompr zutil
 ZLIB_CFLAGS = -DZ_HAVE_UNISTD_H -I ports/zlib
 zlib64: libc64
@@ -2943,10 +2948,10 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 pages boot is not run"
 endif
 
-aarch64-tcc-test: kernel-aarch64 user-aarch64 tcc-aarch64 tfstool-rs
+aarch64-tcc-test: kernel-aarch64 user-aarch64 tcc-aarch64 zlib-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) EDIT=$(A64_USER_BIN)/edit $(KERNEL64_DIR)/scripts/tcc-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TCC_A64_LOG).disk $(TCC_A64_LOG) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a
+	@TFSTOOL=$(TFSTOOL_RS) EDIT=$(A64_USER_BIN)/edit LIBZ_A=$(C_A64_BIN)/libz.a $(KERNEL64_DIR)/scripts/tcc-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TCC_A64_LOG).disk $(TCC_A64_LOG) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a
 	@echo "aarch64-tcc-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 tcc boot is not run"
