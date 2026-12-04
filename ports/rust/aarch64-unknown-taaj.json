@@ -1,0 +1,31 @@
+{
+  "arch": "aarch64",
+  "cpu": "generic",
+  "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+  "llvm-target": "aarch64-unknown-none-elf",
+  "features": "+v8a,+neon",
+  "metadata": {
+    "description": "TheTaaJ on AArch64 (J15): std over TheTaaJ's own C library",
+    "host_tools": false,
+    "std": true,
+    "tier": 3
+  },
+  "os": "taaj",
+  "target-family": ["unix"],
+  "vendor": "unknown",
+  "target-pointer-width": 64,
+  "max-atomic-width": 128,
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "executables": true,
+  "dynamic-linking": false,
+  "crt-static-default": true,
+  "crt-static-respected": true,
+  "position-independent-executables": false,
+  "static-position-independent-executables": false,
+  "relocation-model": "static",
+  "has-thread-local": true,
+  "panic-strategy": "abort",
+  "stack-probes": { "kind": "inline" },
+  "pre-link-args": { "gnu-lld": ["-static", "-nostdlib", "--gc-sections", "-z", "max-page-size=4096"] }
+}

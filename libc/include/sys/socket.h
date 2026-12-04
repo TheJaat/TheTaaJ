@@ -61,11 +61,34 @@ struct sockaddr_storage {
 
 /* send's and recv's flag: this call does not wait (EAGAIN). */
 #define MSG_DONTWAIT 0x40
+/* recv's flag: look without taking. Named, as Rust's std (J15) and
+ * POSIX programs ask for it, and refused (EOPNOTSUPP) until the sockets
+ * keep what they have read. */
+#define MSG_PEEK 0x2
 
 /* The one option there is: asked for by most servers, so that a port
  * can be listened on again at once. Here that is always so. */
 #define SOL_SOCKET 1
 #define SO_REUSEADDR 2
+/* How long close waits for unsent data: named for Rust's std (J15), and
+ * refused by setsockopt and getsockopt (ENOPROTOOPT) - close here never
+ * waits. */
+#define SO_LINGER 13
+/* getsockopt's answers (J15): the error a connection ended with (here
+ * always 0: each call already says its own) and the socket's type. */
+#define SO_ERROR 4
+#define SO_TYPE 3
+/* Named for Rust's std and POSIX programs; refused by setsockopt and
+ * getsockopt (ENOPROTOOPT): broadcasts, keepalives (the stack's own,
+ * K35, are not asked for per socket), and timeouts on a socket's
+ * reads and writes are not here yet. */
+#define SO_BROADCAST 6
+#define SO_KEEPALIVE 9
+#define SO_RCVTIMEO 20
+#define SO_SNDTIMEO 21
+
+/* listen's longest backlog. */
+#define SOMAXCONN 128
 
 /* What shutdown stops. */
 #define SHUT_RD 0
@@ -104,7 +127,11 @@ ssize_t recvfrom(int socket, void *buffer, size_t length, int flags, struct sock
  * end. Reading goes on. */
 int shutdown(int socket, int how);
 
+/* Socket options: SO_REUSEADDR (always so), TCP_NODELAY (only on: no
+ * write is ever delayed), IPV6_V6ONLY (only off). getsockopt also says
+ * SO_ERROR (0) and SO_TYPE. Any other: -1 with ENOPROTOOPT. */
 int setsockopt(int socket, int level, int option, const void *value, socklen_t length);
+int getsockopt(int socket, int level, int option, void *value, socklen_t *length);
 
 /* The port of this machine a socket uses: after bind with port 0, or
  * after connect, which picks one. */

@@ -2111,6 +2111,53 @@ else
 endif
 
 SWAP_A64_LOG = $(BUILD_DIR)/aarch64/swap.log
+# Rust's std on TheTaaJ (J15): the pinned nightly with std and the libc
+# crate patched for target_os = "taaj" (tools/build-std.sh, ports/rust),
+# and a program built with it - rusthello, ports/rust/hello - run on both
+# CPUs (scripts/std-test.sh). Each toolchain's programs are built in a
+# directory of its own stamp: -Zbuild-std does not see std change.
+RUST_TAAJ     = host-tools/rust-taaj
+RUST_STD_DIR  = $(BUILD_DIR)/rust-taaj
+STD64_LOG     = $(BUILD_DIR)/std64.log
+STD_A64_LOG   = $(BUILD_DIR)/aarch64/std.log
+.PHONY: rust-std rusthello64 rusthello-aarch64 std64-test aarch64-std-test
+rust-std:
+	@sh tools/build-std.sh
+
+# rust-hello ARCH LIBC_DIR: rusthello for ARCH, linked with LIBC_DIR's
+# libc.a (its -lm, -lrt and -lpthread empty: all of it is in libc.a).
+define rust-hello
+	@mkdir -p $(RUST_STD_DIR)/$(1)
+	@ln -sf $(abspath $(2))/libc.a $(RUST_STD_DIR)/$(1)/libc.a
+	@for l in m rt pthread; do [ -f $(RUST_STD_DIR)/$(1)/lib$$l.a ] || $(LLVM_AR) rc $(RUST_STD_DIR)/$(1)/lib$$l.a; done
+	cd ports/rust/hello && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc \
+	    RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/user.ld)" \
+	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q -Zbuild-std=std,panic_abort -Zjson-target-spec \
+	    --target ../$(1)-unknown-taaj.json --target-dir $(abspath $(RUST_STD_DIR))/target/$$(cut -c1-16 $(abspath $(RUST_TAAJ))/.taaj-stamp)
+	@cp $(RUST_STD_DIR)/target/$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp)/$(1)-unknown-taaj/release/rusthello $(RUST_STD_DIR)/rusthello-$(1)
+endef
+
+rusthello64: rust-std libc64
+	$(call rust-hello,x86_64,$(C_BIN))
+
+rusthello-aarch64: rust-std cprogs-aarch64
+	$(call rust-hello,aarch64,$(C_A64_BIN))
+
+std64-test: iso64 cprogs64 tfstool-rs rusthello64
+	$(call make-test-disk,$(STD64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/std-test.sh x86_64 $(ISO64_IMG) $(STD64_LOG).disk $(STD64_LOG) $(RUST_STD_DIR)/rusthello-x86_64
+	@echo "std64-test passed"
+
+aarch64-std-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rusthello-aarch64
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(STD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/std-test.sh aarch64 $(KERNEL_A64_IMAGE) $(STD_A64_LOG).disk $(STD_A64_LOG) $(RUST_STD_DIR)/rusthello-aarch64
+	@echo "aarch64-std-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # (Below HAVE_A64's definition: above it, `ifeq` reads it empty and the
 # part is skipped, saying so - as aarch64-stall-test first was.)
 aarch64-stall-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
@@ -3265,6 +3312,8 @@ TEST64_PARTS = \
 	aarch64-keyring-test \
 	stall64-test \
 	aarch64-stall-test \
+	std64-test \
+	aarch64-std-test \
 	route64-test \
 	lossy64-test \
 	aarch64-lossy-test \
