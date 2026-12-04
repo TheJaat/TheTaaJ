@@ -1847,8 +1847,12 @@ TAAJ_A64_CFLAGS  = --target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra 
                    $(TAAJ_STACK_FLAGS) -fno-pic \
                    -nostdlibinc -isystem $(LIBC_DIR)/include
 # The linker would otherwise line segments up for 64 KiB pages, which
-# some AArch64 systems use: 60 KiB of padding in every file.
-TAAJ_A64_LDFLAGS = $(TAAJ_LDFLAGS) -z max-page-size=4096
+# some AArch64 systems use: 60 KiB of padding in every file. Instead the
+# segments' addresses are 64 KiB apart (TAAJ_SEGMENT_SPACING: user.ld),
+# which costs no padding, and a kernel with 16 or 64 KiB pages can load
+# them (K205).
+TAAJ_A64_SEGMENTS = --defsym=TAAJ_SEGMENT_SPACING=0x10000
+TAAJ_A64_LDFLAGS = $(TAAJ_LDFLAGS) -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
 cprogs-aarch64:
 ifeq ($(HAVE_CC),yes)
 	cd $(LIBC_DIR) && cargo build --release --target $(KERNEL_A64_TARGET)
@@ -3072,7 +3076,7 @@ TAAJ_CXXFLAGS     = $(TAAJ_CXX_BASE) $(TAAJ_STACK_FLAGS) -Wall -Wextra -Werror -
 TAAJ_A64_CXXFLAGS = $(TAAJ_A64_CXX_BASE) $(TAAJ_STACK_FLAGS) -Wall -Wextra -Werror -nostdinc++ -isystem $(CXX_A64_DIR)/include/c++/v1 \
                     -isystem $(CXX_A64_DIR)/include -isystem $(LIBC_DIR)/include
 TAAJ_CXX_LDFLAGS     = -static -nostdlib --gc-sections -s --eh-frame-hdr -T user/cxx.ld
-TAAJ_A64_CXX_LDFLAGS = $(TAAJ_CXX_LDFLAGS) -z max-page-size=4096
+TAAJ_A64_CXX_LDFLAGS = $(TAAJ_CXX_LDFLAGS) -z max-page-size=4096 $(TAAJ_A64_SEGMENTS)
 
 $(CXX_X86_DIR)/libc++.a: $(CXX_SOURCES)
 	@LLVM_AR=$(LLVM_AR) tools/build-cxx.sh x86_64 $(CXX_X86_DIR) "$(TAAJ_CXX_BASE)"

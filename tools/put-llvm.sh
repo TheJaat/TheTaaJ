@@ -103,10 +103,11 @@ case $(file -b "$BIN_DIR/clang") in
 esac
 put cflags "$WORK/cflags"
 echo "-static -nostdlib --gc-sections -s -T user.ld" > "$WORK/ldflags"
-case $(file -b "$BIN_DIR/clang") in *aarch64*) echo "-z max-page-size=4096" >> "$WORK/ldflags" ;; esac
+# AArch64: 4 KiB pages in the file, segments 64 KiB apart (user.ld, K205).
+case $(file -b "$BIN_DIR/clang") in *aarch64*) echo "-z max-page-size=4096 --defsym=TAAJ_SEGMENT_SPACING=0x10000" >> "$WORK/ldflags" ;; esac
 put ldflags "$WORK/ldflags"
 echo "-static -nostdlib -Wl,--gc-sections -s -T user.ld" > "$WORK/lflags"
-case $(file -b "$BIN_DIR/clang") in *aarch64*) echo "-Wl,-z,max-page-size=4096" >> "$WORK/lflags" ;; esac
+case $(file -b "$BIN_DIR/clang") in *aarch64*) echo "-Wl,-z,max-page-size=4096 -Wl,--defsym=TAAJ_SEGMENT_SPACING=0x10000" >> "$WORK/lflags" ;; esac
 put lflags "$WORK/lflags"
 
 # The inputs, and what the host's llvm-tblgen says they read.

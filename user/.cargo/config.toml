@@ -21,9 +21,12 @@ rustflags = ["-C", "relocation-model=pie"]
 # max-page-size: some AArch64 systems have 64 KiB pages, so the linker
 # lines every segment up on 64 KiB in the file, to be loadable on all
 # of them. This system's pages are 4 KiB; the default was 60 KB of
-# zeroes in every program (the C programs' link says the same).
+# zeroes in every program (the C programs' link says the same). So the
+# pages stay 4 KiB in the file, and TAAJ_SEGMENT_SPACING has user.ld put
+# the segments' addresses 64 KiB apart, at no cost in the file: a kernel
+# with 16 or 64 KiB pages (K205) loads the same programs.
 [target.aarch64-unknown-none-softfloat]
 # -pie and --no-dynamic-linker: this target's rustc links a static
 # executable even with relocation-model=pie (x86_64-unknown-none links a
 # static PIE by itself), so the linker is asked for one.
-rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]
+rustflags = ["-C", "relocation-model=pie", "-C", "link-arg=-zmax-page-size=4096", "-C", "link-arg=--defsym=TAAJ_SEGMENT_SPACING=0x10000", "-C", "link-arg=-pie", "-C", "link-arg=--no-dynamic-linker", "-C", "link-arg=-ztext"]
