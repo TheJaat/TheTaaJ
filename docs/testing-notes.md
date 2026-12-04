@@ -7374,3 +7374,19 @@ Start: `make run64` (QEMU's network advertises `fec0::/64`)
 | `netinfo` | `ipv6     fec0::5054:ff:fe12:3456/64`, `router6  fe80::2` |
 
 Automated: `cargo test` in `net/`, `make ipv6-64-test`, `make e1000-64-ipv6-test`, `make aarch64-ipv6-test`.
+
+---
+
+## 320 · /mnt: a FAT volume on a second disk
+
+[The entry](journal/320-files-1.md)
+
+Start: `make run64` with a second disk that is FAT (e.g. `mkfs.fat -C stick.img 65536` and `-drive file=stick.img,format=raw,if=none,id=m0 -device virtio-blk-pci,drive=m0`)
+
+| Type | You should see |
+|---|---|
+| (at boot, in the log) | `[mnt] ready: install.disk's Fat32 at sectors 0 to ..., at /mnt` |
+| `ls /mnt` | the volume's files |
+| `write /mnt/note.txt hello`, then `cat /mnt/note.txt` | `hello` |
+
+Automated: `make mnt64-test`.
