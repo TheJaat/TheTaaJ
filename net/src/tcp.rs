@@ -292,6 +292,9 @@ pub struct Connection {
     fin_acknowledged: bool,
     /// The longest segment the other side takes.
     mss: usize,
+    /// The longest this side takes, and sends: MSS_OURS over IPv4, 20
+    /// less over IPv6 (K36), whose header is 20 bytes longer.
+    mss_ours: u16,
     /// Segments longer than `mss` may be sent (K58): the card cuts them
     /// into frames of `mss` (TSO). Set by the stack, per poll.
     large: bool,
@@ -397,6 +400,7 @@ impl Connection {
             closing: false,
             fin_acknowledged: false,
             mss: usize::from(MSS_DEFAULT),
+            mss_ours: MSS_OURS,
             large: false,
             congestion_window: FIRST_SEGMENTS * u32::from(MSS_DEFAULT),
             slow_start_until: u32::MAX,
@@ -470,7 +474,7 @@ impl Connection {
     fn heard_syn(&mut self, syn: &Segment<'_>) {
         self.receive_next = syn.sequence.wrapping_add(1);
         self.offered = self.receive_next;
-        self.mss = usize::from(syn.mss.unwrap_or(MSS_DEFAULT).clamp(1, MSS_OURS));
+        self.mss = usize::from(syn.mss.unwrap_or(MSS_DEFAULT).clamp(1, self.mss_ours));
         self.congestion_window = FIRST_SEGMENTS * self.mss as u32;
         self.window = u32::from(syn.window);
         self.window_sequence = syn.sequence;
@@ -489,6 +493,17 @@ impl Connection {
     }
 
     /// Probes when the connection is quiet (K35), or none.
+    /// The longest segment this side takes and sends (K36: less than
+    /// MSS_OURS over IPv6). Before the first segment is sent; for one
+    /// accepted, what the SYN said is cut to it.
+    pub fn set_mss_ours(&mut self, mss: u16) {
+        self.mss_ours = mss.clamp(MSS_DEFAULT, MSS_OURS);
+        if self.mss > usize::from(self.mss_ours) {
+            self.mss = usize::from(self.mss_ours);
+            self.congestion_window = FIRST_SEGMENTS * self.mss as u32;
+        }
+    }
+
     pub fn set_keepalive(&mut self, keepalive: Option<Keepalive>) {
         self.keepalive = keepalive;
     }
@@ -791,7 +806,7 @@ impl Connection {
                     timestamps: (asking || self.timestamps).then_some((now as u32, self.timestamp_recent)),
                     ..Options::NONE
                 };
-                return Some(Out { sequence: self.iss, acknowledgment, flags, window: window as u16, mss: Some(MSS_OURS), options, payload: 0 });
+                return Some(Out { sequence: self.iss, acknowledgment, flags, window: window as u16, mss: Some(self.mss_ours), options, payload: 0 });
             }
             State::SynSent => return None,
             State::SynReceived => {}

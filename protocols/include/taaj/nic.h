@@ -20,6 +20,7 @@
 #define NIC_OP_LISTEN_RING 11
 #define NIC_OP_RING_READY 12
 #define NIC_OP_RING_SEND 13
+#define NIC_OP_GROUPS 14
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t nic_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -165,6 +166,17 @@ static inline size_t nic_ring_send_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 13))
+        return 0;
+    return at;
+}
+
+/* The groups whose frames this card takes from now on (K36: IPv6's), as well as its own and everyone's, in place of those before: `groups` is six bytes each, abi::nic::GROUPS_MAX at most. Answered Answer: OK, or BAD_REQUEST for too many or an address that is not a group's. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t nic_groups_encode(unsigned char *out, size_t room, const void *groups, size_t groups_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 14))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, groups, groups_length))
         return 0;
     return at;
 }

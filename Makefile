@@ -448,6 +448,9 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                c p spc d o c s spc x ret c p spc r o o t e d spc w e l c o m e ret m v spc o n e ret \
                w i t h spc r e a d o n l y spc m v spc r o o t e d spc x ret \
                c d spc d o c s ret m v spc h o u s e spc dot dot slash c o t t a g e ret c d ret \
+               w r i t e spc b a r n spc h a y ret l n spc b a r n spc h u t ret a p p e n d spc h u t spc t h a t c h e d ret \
+               c a t spc b a r n ret r m spc b a r n ret a p p e n d spc h u t spc r o o f ret c a t spc h u t ret \
+               l n spc d o c s spc h u t 2 ret l n spc h u t spc t m p slash h u t ret r m spc h u t ret c a t spc h u t ret \
                w r i t e spc q u o t e d spc shift-apostrophe t w o spc spc w o r d s shift-apostrophe ret \
                w r i t e spc p l a i n spc t w o spc spc w o r d s ret \
                m k d i r spc shift-apostrophe m y spc d o c s shift-apostrophe ret \
@@ -534,12 +537,12 @@ TEST_TYPED   = Hi there
 # (Joined on one line: a continued line would start each pattern with a
 # space.)
 EXPECT_SHELL = unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
-EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  proc/;^ +dir  share/;^ +dir  tmp/;^ +dir  var/;^8 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
+EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  mnt/;^ +dir  proc/;^ +dir  share/;^ +dir  tmp/;^ +dir  var/;^9 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
 EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: 24576 sectors of 512 bytes \(12288 KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 10 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
 EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
 EXPECT_CD    = ^/\s*$$;^/docs\s*$$;^here: 7 bytes;^1 directory, 2 files, 30 bytes;^/docs/deep\s*$$;^inside\s*$$;^/docs/here: 12 bytes;\[init\] started \./given for the shell, from a file;^given: started in /tools;^cd: /welcome: not a directory;^cd: nowhere: no such file or directory;^cd: too many arguments;^ls: \.: no such file or directory;^rooted: 4 bytes;^home: 4 bytes
-EXPECT_MOVE  = ^yes\s*$$;^ +4  docs/house;^docs/welcome: 20 bytes;^docs/long2: [0-9]+ bytes;^nested\s*$$;^mv: docs to docs/docs: a directory cannot be moved into itself;^mv: docs to rooted: not a directory;^mv: none to x: no such file or directory;^cp: docs: is a directory;^cp: welcome: there is already something with that name;^usage: mv FROM... TO;^mv: rooted to x: the files are read-only here
+EXPECT_MOVE  = ^thatched\s*$$;^roof\s*$$;^ln: docs as hut2: is a directory;^ln: hut as tmp/hut: not under the same mount;^cat: hut: no such file;^yes\s*$$;^ +4  docs/house;^docs/welcome: 20 bytes;^docs/long2: [0-9]+ bytes;^nested\s*$$;^mv: docs to docs/docs: a directory cannot be moved into itself;^mv: docs to rooted: not a directory;^mv: none to x: no such file or directory;^cp: docs: is a directory;^cp: welcome: there is already something with that name;^usage: mv FROM... TO;^mv: rooted to x: the files are read-only here
 EXPECT_QUOTE = ^quoted: 11 bytes;^plain: 10 bytes;^my docs/a file: 2 bytes;^/my docs\s*$$;^ +2  a file;^given: arguments .a b. .c. ..\s*$$;^ab cd\s*$$;^syntax error: a . with no . after it;^syntax error: a . at the end
 EXPECT_REDIR = ^first\s*$$;^second\s*$$;^6 lines, [0-9]+ words, [0-9]+ bytes;^long: 300 lines, 1200 words, 4692 bytes;^300 lines, 1200 words, 4692 bytes;^a > b\s*$$;^none: no such file or directory;^docs: is a directory;^syntax error: the end after .>., where a file should be;^unknown command: nosuch
 EXPECT_GIVEN = ^given: the screen, no files;^given: arguments .a. .b.\s*$$;^given: the screen, and the files \([0-9]+ of them\), to read and to change;^given: the screen, and the files \([0-9]+ of them\), to read only;^usage: with files COMMAND, with readonly COMMAND;^write: saved: the files are read-only here;^rm: saved: the files are read-only here;\[fs\] asked to stall;^fs: the file service will answer nothing for 6 s;\[init\] fs has not answered for 4 s - stopping it;\[process\] [0-9]+ .fs. stopped: killed by request;\[init\] fs ended with code -1001 - restarting it
@@ -547,7 +550,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^syntax error: the end where a command should be;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look dev proc disk.look;^keys display init system files files.look tmp tmp.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -569,7 +572,7 @@ EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.z
 # The kernel's log behind a right (K111): the shell's programs have it,
 # and a program started without it is refused.
 EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child may write the kernel log: no; its write refused: yes
-EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look dev proc;\[registry\] shell gave write: files tmp dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc;^given: it may ask for: files tmp dev proc\s*$$
+EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc;\[registry\] shell gave write: files tmp mnt dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc;^given: it may ask for: files tmp dev proc\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
 # Ctrl+C while it waits for a line - what was typed to it is nobody's,
@@ -636,7 +639,7 @@ TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(E
 # and what must not run, or must not write.
 USER_BIN     = user/target/x86_64-unknown-none/release
 TFSTOOL_RS   = tools/tfstool-rs/target/release/tfstool
-DISK_PROGRAMS = ls cat write append rm mkdir mv cp wc yes primes forever given niccheck ping netinfo netbench netfilter timesync service poisoned askoff survive setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -1433,6 +1436,7 @@ kernel64-test:
 	cd protocols && cargo test
 	cd ring && cargo test --release
 	cd net && cargo test
+	cd tls && cargo test --features audited
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited
 	cd gfx && cargo test
@@ -2048,7 +2052,7 @@ endif
 # were the longest part of make test64 (377 s). The test disk is made
 # once; each boot has a copy of its own, as two QEMUs may not share one.
 E1000_64_LOG = $(BUILD_DIR)/e1000-64
-E1000_64_PARTS = e1000-64-82540em-test e1000-64-82574l-test e1000-64-ip-test e1000-64-tcp-test
+E1000_64_PARTS = e1000-64-82540em-test e1000-64-82574l-test e1000-64-ip-test e1000-64-tcp-test e1000-64-ipv6-test
 .PHONY: e1000-64-disk $(E1000_64_PARTS)
 e1000-64-disk: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(E1000_64_LOG).disk)
@@ -2071,6 +2075,13 @@ e1000-64-ip-test: e1000-64-disk
 e1000-64-tcp-test: e1000-64-disk
 	@cp $(E1000_64_LOG).disk $(E1000_64_LOG).tcp.disk
 	@NIC=e1000e $(KERNEL64_DIR)/scripts/tcp-test.sh x86_64 $(ISO64_IMG) $(E1000_64_LOG).tcp.disk $(E1000_64_LOG).tcp
+	@echo "$@ passed"
+
+# IPv6 through the 82540EM (K36): its filter told the groups IPv6
+# speaks to, or no router is heard and nobody's questions answered.
+e1000-64-ipv6-test: e1000-64-disk
+	@cp $(E1000_64_LOG).disk $(E1000_64_LOG).ipv6.disk
+	@NIC=e1000 $(KERNEL64_DIR)/scripts/ipv6-test.sh x86_64 $(ISO64_IMG) $(E1000_64_LOG).ipv6.disk $(E1000_64_LOG).ipv6
 	@echo "$@ passed"
 
 e1000-64-test: $(E1000_64_PARTS)
@@ -2182,6 +2193,16 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# /mnt (J67, J68, kernel64/scripts/mnt-test.sh): FAT volumes made on
+# this host with mkfs.fat and mtools, on a second disk - one FAT32
+# throughout, one FAT16 partition - read and written by the machine's
+# programs, then checked here by mtools and fsck.fat.
+MNT64_LOG = $(BUILD_DIR)/mnt64.log
+mnt64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MNT64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/mnt-test.sh $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
+	@echo "mnt64-test passed"
+
 # The network service, on both machines: ARP, IPv4, ping and UDP against
 # a router made by hand (wire-ip.py) and against QEMU's own network
 # with this host's sockets behind it (udp-host.py) - two boots each
@@ -2190,6 +2211,8 @@ IP64_LOG      = $(BUILD_DIR)/ip64.log
 IP_A64_LOG    = $(BUILD_DIR)/aarch64/ip.log
 TCP64_LOG     = $(BUILD_DIR)/tcp64.log
 TCP_A64_LOG   = $(BUILD_DIR)/aarch64/tcp.log
+IPV6_64_LOG   = $(BUILD_DIR)/ipv6-64.log
+IPV6_A64_LOG  = $(BUILD_DIR)/aarch64/ipv6.log
 HTTP64_LOG    = $(BUILD_DIR)/http64.log
 HTTP_A64_LOG  = $(BUILD_DIR)/aarch64/http.log
 ip64-test: iso64 cprogs64 tfstool-rs
@@ -2236,6 +2259,24 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(TCP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@$(KERNEL64_DIR)/scripts/tcp-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TCP_A64_LOG).disk $(TCP_A64_LOG)
 	@echo "aarch64-tcp-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# IPv6 (K36, kernel64/scripts/ipv6-test.sh): an address from QEMU's
+# router's prefix, pings, TCP and UDP to this host's ::1, from Rust
+# (net6check) and from C (cnet six).
+ipv6-64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(IPV6_64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/ipv6-test.sh x86_64 $(ISO64_IMG) $(IPV6_64_LOG).disk $(IPV6_64_LOG)
+	@echo "ipv6-64-test passed"
+
+aarch64-ipv6-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(IPV6_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/ipv6-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IPV6_A64_LOG).disk $(IPV6_A64_LOG)
+	@echo "aarch64-ipv6-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -3169,6 +3210,9 @@ TEST64_PARTS = \
 	aarch64-ip-test \
 	tcp64-test \
 	aarch64-tcp-test \
+	ipv6-64-test \
+	aarch64-ipv6-test \
+	mnt64-test \
 	netbench64-test \
 	http64-test \
 	aarch64-http-test \

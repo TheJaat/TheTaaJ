@@ -67,6 +67,30 @@ pub trait BlockDevice {
         }
         Ok(())
     }
+
+    /// `buffer` - a whole number of blocks - written as blocks `first`,
+    /// `first + 1`, ... One block at a time unless a device can do
+    /// better: a disk, in one request (J78).
+    fn write_blocks(&mut self, first: u32, buffer: &[u8]) -> Result<(), DeviceError> {
+        let mut block = empty_block();
+        for (n, part) in buffer.chunks_exact(block.len()).enumerate() {
+            block.copy_from_slice(part);
+            self.write_block(first + n as u32, &block)?;
+        }
+        Ok(())
+    }
+
+    /// Several runs of blocks written, each as `write_blocks` - in any
+    /// order, perhaps at once (J78: a disk keeps several requests in
+    /// flight). Done when every one is written, or an error; then which
+    /// were is not known. The order a file system needs is kept by
+    /// `flush`, never by the order of these.
+    fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
+        for &(first, buffer) in runs {
+            self.write_blocks(first, buffer)?;
+        }
+        Ok(())
+    }
 }
 
 /// A disk held in memory, for tests.

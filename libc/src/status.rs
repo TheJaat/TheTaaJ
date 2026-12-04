@@ -860,12 +860,36 @@ pub extern "C" fn ftruncate(fd: c_int, length: i64) -> c_int {
     }
 }
 
-/// `link(from, to)`: a second name for a file. TheTaaJ's file system has
-/// one name per file: EPERM, POSIX's "the file system does not support
-/// links".
+/// `link(from, to)`: a second name for a file (J109: TaajFS version 9),
+/// the same file under both. EXDEV across file services; EPERM where
+/// the store has no hard links (/tmp, a FAT volume) and for a
+/// directory, as Linux; EEXIST if `to` is there.
+///
+/// # Safety
+/// Both null or strings ending in a zero byte.
 #[no_mangle]
-pub extern "C" fn link(_from: *const c_char, _to: *const c_char) -> c_int {
-    fail(EPERM)
+pub unsafe extern "C" fn link(from: *const c_char, to: *const c_char) -> c_int {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { linkat(AT_FDCWD, from, AT_FDCWD, to, 0) }
+}
+
+/// `linkat(fromfd, from, tofd, to, flags)`: link, each name from its
+/// own directory descriptor (at.rs). Flags: none (a symbolic link is
+/// linked itself, as Linux does); others EINVAL.
+///
+/// # Safety
+/// Both names null or strings ending in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn linkat(fromfd: c_int, from: *const c_char, tofd: c_int, to: *const c_char, flags: c_int) -> c_int {
+    if flags != 0 {
+        return fail(EINVAL);
+    }
+    // SAFETY: the caller's promise, for each.
+    let (from, to) = match unsafe { (text(from), text(to)) } {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(code), _) | (_, Err(code)) => return fail(code),
+    };
+    crate::descriptors::link_places(fromfd, from, tofd, to)
 }
 
 /// `symlink(target, path)`: a symbolic link at `path` to `target`
