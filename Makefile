@@ -4,7 +4,7 @@ KERNEL_DIR = kernel
 
 .PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
-        uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test secureboot64-test kernel-key uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test aarch64-secureboot-test user64 libc64 cprogs64 cput libc-test \
+        uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test secureboot64-test la57-64-test kernel-key uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test aarch64-secureboot-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test aarch64-noncoherent-test aarch64-its-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
@@ -1299,6 +1299,46 @@ smp64-test: iso64
 	@! grep -q "left asleep" $(SMP64_LOG)-20.log \
 	    || { echo "FAIL: 20 CPUs: the kernel left some asleep (it uses up to 256 since K74)"; exit 1; }
 	@echo "smp64-test passed"
+
+# Five-level paging (K205): the BIOS loader switches LA57 on when the
+# CPU has it, and the kernel makes its tables the same shape. This
+# host's CPUs have no LA57, so emulated (TCG) on QEMU's "max" CPU, which
+# has: two CPUs (the second starts through the trampoline, which must
+# set LA57 too), the whole boot as smp64-test checks it, and a page at
+# an address only five levels reach. The ordinary boot, on QEMU's
+# default CPU, says four. Then the same by UEFI: its loader leaves long
+# mode for a moment to switch LA57 on (TheBootloader's uefi/la57.h).
+LA57_64_LOG = $(BUILD_DIR)/la57-64
+la57-64-test: iso64 | smp64-test
+	@echo "Booting the 64-bit kernel on a CPU with five-level paging (serial log: $(LA57_64_LOG).log)..."
+	@TAAJ_ACCEL=tcg TAAJ_CPU=max SMP=2 FIRMWARE_SECONDS=180 $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(LA57_64_LOG).log 120
+	@SMP=2 SCREEN_MAX_INK=700 $(KERNEL64_DIR)/scripts/check-boot.sh $(LA57_64_LOG).log BIOS > $(LA57_64_LOG).out \
+	    || { tail -5 $(LA57_64_LOG).out; echo "FAIL: the five-level boot (all of it in $(LA57_64_LOG).out)"; exit 1; }
+	@grep -aq '^\[longmode\] five-level paging (LA57)' $(LA57_64_LOG).log \
+	    || { echo "FAIL: the BIOS loader did not switch five-level paging on"; exit 1; }
+	@grep -aq '^\[memory\] page tables of 5 levels (X86_64La57)' $(LA57_64_LOG).log \
+	    || { echo "FAIL: the kernel did not make five-level tables"; exit 1; }
+	@grep -aq '^\[selftest\] paging: five levels - a page at 0xff00000000000000 mapped' $(LA57_64_LOG).log \
+	    || { echo "FAIL: no page at an address only five levels reach"; exit 1; }
+	@grep -aq '^\[smp\] 2 CPUs awake' $(LA57_64_LOG).log \
+	    || { echo "FAIL: the second CPU did not start with five levels"; exit 1; }
+	@grep -aq '^\[memory\] page tables of 4 levels (X86_64)' $(SMP64_LOG)-2.log \
+	    || { echo "FAIL: the ordinary boot (smp64-test's, 2 CPUs) did not say four levels"; exit 1; }
+ifeq ($(HAVE_CLANG),yes)
+	@echo "Booting it by UEFI, whose loader leaves long mode to switch five levels on (serial log: $(LA57_64_LOG)-uefi.log)..."
+	@TAAJ_ACCEL=tcg TAAJ_CPU=max SMP=2 FIRMWARE_SECONDS=300 QEMU_ARGS="-bios $(OVMF)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(LA57_64_LOG)-uefi.log 120
+	@SMP=2 SCREEN_MAX_INK=700 $(KERNEL64_DIR)/scripts/check-boot.sh $(LA57_64_LOG)-uefi.log UEFI > $(LA57_64_LOG)-uefi.out \
+	    || { tail -5 $(LA57_64_LOG)-uefi.out; echo "FAIL: the five-level UEFI boot (all of it in $(LA57_64_LOG)-uefi.out)"; exit 1; }
+	@grep -aq '^  five-level paging (LA57)' $(LA57_64_LOG)-uefi.log \
+	    || { echo "FAIL: the UEFI loader did not switch five-level paging on"; exit 1; }
+	@grep -aq '^\[memory\] page tables of 5 levels (X86_64La57)' $(LA57_64_LOG)-uefi.log \
+	    || { echo "FAIL: after the UEFI loader, the kernel did not make five-level tables"; exit 1; }
+	@grep -aq '^\[selftest\] paging: five levels - a page at 0xff00000000000000 mapped' $(LA57_64_LOG)-uefi.log \
+	    || { echo "FAIL: after the UEFI loader, no page at an address only five levels reach"; exit 1; }
+	@grep -aq '^\[smp\] 2 CPUs awake' $(LA57_64_LOG)-uefi.log \
+	    || { echo "FAIL: after the UEFI loader, the second CPU did not start with five levels"; exit 1; }
+endif
+	@echo "la57-64-test passed"
 
 # A kernel made too big on purpose: 3 MiB of ballast (kernel64/build.rs)
 # put its end near 7 MiB - well above 2 MiB, where the BIOS loader used
@@ -3232,6 +3272,7 @@ TEST64_PARTS = \
 	boot64-uefi-test \
 	uefi-menu64-test \
 	secureboot64-test \
+	la57-64-test \
 	uefi-place64-test \
 	ahci64-test \
 	nvme64-test \
