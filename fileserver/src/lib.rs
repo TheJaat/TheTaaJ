@@ -32,6 +32,7 @@ extern crate alloc;
 pub mod dev;
 pub mod disk;
 pub mod fat;
+pub mod mapcache;
 pub mod nodes;
 pub mod path;
 pub mod proc;
@@ -218,6 +219,31 @@ pub mod protocol {
     /// files, as STALL. The service loop acts on it; `serve` only checks
     /// it. The third time it is refused: Status::Poisoned.
     pub const CRASH: u8 = 23;
+    /// Gives the file the path names a second name (J109): the second
+    /// path travels where a WRITE's data does, as RENAME's. Not a
+    /// directory (IsDirectory); not to a name there already (Exists); a
+    /// store with no hard links (FAT, files in memory) refuses with
+    /// NotPermitted.
+    pub const LINK: u8 = 24;
+    /// The file the path names, from `number` (an offset, a multiple of
+    /// MAP_ALIGN) for the length the data says (u64 LE, 1 to MAP_MAX), as
+    /// a sealed memory object (J79): the reply's handle, which may be
+    /// mapped - read-only, or copy-on-write - and not changed. Bytes past
+    /// the file's end are zeros. The service keeps it while it can, and
+    /// gives the same object to everyone who asks for the same bytes of
+    /// the same file, unchanged since: their pages are shared. Payload:
+    /// how many of the object's bytes are the file's, u64 LE.
+    /// NotPermitted where the store keeps no such objects (the client
+    /// reads the file itself instead); Busy when the service holds as
+    /// much of them as it may.
+    pub const MAP: u8 = 25;
+    /// MAP's offsets are multiples of this: the smallest page size
+    /// (abi::PAGE_SIZE_MIN), of which every machine's is a multiple. The
+    /// object's size is the length rounded up to the service's pages.
+    pub const MAP_ALIGN: u64 = 4096;
+    /// The most one MAP gives: as READ_INTO_MAX, the most the service
+    /// reads before it answers anyone else.
+    pub const MAP_MAX: u64 = READ_INTO_MAX as u64;
     /// STAT's `number`: follow a symbolic link the path ends in, and say
     /// what it points to (as `stat`); 0 says what the path names itself
     /// (as `lstat`).
@@ -297,7 +323,7 @@ pub mod protocol {
     /// ends in points to (true), or on the link itself.
     pub fn follows_last(op: u8, number: u64) -> bool {
         match op {
-            REMOVE | RENAME | READLINK | SYMLINK | MKDIR => false,
+            REMOVE | RENAME | READLINK | SYMLINK | MKDIR | LINK => false,
             STAT => number == STAT_FOLLOW,
             _ => true,
         }
@@ -413,6 +439,9 @@ pub mod protocol {
         /// refused, unserved (K148), so that it cannot take the service
         /// down for everyone again.
         Poisoned = 17,
+        /// What this store cannot do at all: a hard link on a FAT volume
+        /// or among files in memory (J109). C's EPERM.
+        NotPermitted = 18,
     }
 
     impl Status {
@@ -435,6 +464,7 @@ pub mod protocol {
                 15 => Status::MountPoint,
                 16 => Status::Link,
                 17 => Status::Poisoned,
+                18 => Status::NotPermitted,
                 _ => Status::BadRequest,
             }
         }
@@ -459,6 +489,7 @@ pub mod protocol {
                 Status::MountPoint => "something is mounted there",
                 Status::Link => "a symbolic link",
                 Status::Poisoned => "the file service died serving this request twice before: it is refused",
+                Status::NotPermitted => "not possible on this file system",
             }
         }
     }
@@ -635,6 +666,19 @@ pub trait Store {
     /// it), as `set_mode`.
     fn set_times(&mut self, path: &str, _accessed: Option<u64>, _modified: Option<u64>) -> Result<(), Status> {
         self.stat(path).map(|_| ())
+    }
+    /// Whether the service may keep sealed copies of this store's files
+    /// for MAP (J79), and give one to everyone who asks for the same
+    /// bytes until the file changes. Only a store no one else changes -
+    /// every change through the service, where it is seen - says yes.
+    /// The others answer MAP with NotPermitted.
+    fn shares_maps(&self) -> bool {
+        false
+    }
+    /// Gives the file at `from` a second name, `to` (J109). A store that
+    /// has no hard links: NotPermitted.
+    fn link(&mut self, _from: &str, _to: &str) -> Result<(), Status> {
+        Err(Status::NotPermitted)
     }
     /// Makes a symbolic link at `path` to `target` (J77). A store that
     /// has none: BadRequest.
@@ -919,6 +963,7 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::CHOWN
             | protocol::UTIMES
             | protocol::SYMLINK
+            | protocol::LINK
     );
     if changes && access == Access::ReadOnly {
         return Err(Status::ReadOnly);
@@ -994,6 +1039,10 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             let to = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
             store.rename(name, to).map(|()| 0)
         }
+        protocol::LINK => {
+            let to = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
+            store.link(name, to).map(|()| 0)
+        }
         protocol::STALL if request.number <= protocol::STALL_MAX => Ok(0),
         protocol::CRASH => Ok(0),
         protocol::ACCESS => {
@@ -1031,6 +1080,7 @@ mod idl_tests {
             StreamOut = protocol::STREAM_OUT, StreamIn = protocol::STREAM_IN, WriteFrom = protocol::WRITE_FROM,
             Open = protocol::OPEN, Watch = protocol::WATCH, Chmod = protocol::CHMOD, Chown = protocol::CHOWN,
             Utimes = protocol::UTIMES, Symlink = protocol::SYMLINK, Readlink = protocol::READLINK, Crash = protocol::CRASH,
+            Link = protocol::LINK, Map = protocol::MAP,
         );
     }
 

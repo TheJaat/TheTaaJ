@@ -21,6 +21,7 @@ pub const OP_CHECKED: u8 = 10;
 pub const OP_LISTEN_RING: u8 = 11;
 pub const OP_RING_READY: u8 = 12;
 pub const OP_RING_SEND: u8 = 13;
+pub const OP_GROUPS: u8 = 14;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -428,6 +429,37 @@ impl RingSend {
     }
 }
 
+/// The groups whose frames this card takes from now on (K36: IPv6's), as well as its own and everyone's, in place of those before: `groups` is six bytes each, abi::nic::GROUPS_MAX at most. Answered Answer: OK, or BAD_REQUEST for too many or an address that is not a group's.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Groups<'a> {
+    pub groups: &'a [u8],
+}
+
+impl<'a> Groups<'a> {
+    pub const OP: u8 = 14;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.groups)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let groups = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Groups { groups })
+    }
+}
+
 /// What Stall and Crash are answered, and any request the driver does not know: 0 OK, 1 BAD_REQUEST.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer {
@@ -559,6 +591,7 @@ pub enum Request<'a> {
     ListenRing(ListenRing<'a>),
     RingReady(RingReady),
     RingSend(RingSend),
+    Groups(Groups<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -579,6 +612,7 @@ impl<'a> Request<'a> {
             ListenRing::OP => ListenRing::decode(message).map(Request::ListenRing),
             RingReady::OP => RingReady::decode(message).map(Request::RingReady),
             RingSend::OP => RingSend::decode(message).map(Request::RingSend),
+            Groups::OP => Groups::decode(message).map(Request::Groups),
             _ => None,
         }
     }
@@ -656,6 +690,10 @@ mod written_tests {
         assert_eq!(RingSend::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::RingSend(sent)));
         assert_eq!(RingSend::decode(&out[..n + 1]), None);
+        let sent = Groups { groups: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Groups::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Groups(sent)));
         let sent = Answer { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

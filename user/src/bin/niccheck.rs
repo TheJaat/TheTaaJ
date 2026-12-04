@@ -333,10 +333,11 @@ fn main() -> i64 {
     check!(back[..6] == nic::BROADCAST, "and is the one for everyone");
     let (strangers, seen) =
         card.stats().map_or((0, 0), |stats| (stats.not_ours - strangers_before, stats.received - received_before));
-    check!(
-        (strangers, seen) == (2, 3) || (strangers, seen) == (0, 1),
-        "two frames for others were kept back: by the driver (seen, and counted) or by the card (never seen)"
-    );
+    // (An Intel card asked for IPv6's groups - the network service's,
+    // K36 - lets through every group whose address shares a bit of its
+    // table with one of them: 01:00:5e:00:00:01 shares 33:33:00:00:00:01's.
+    // That one the driver keeps back.)
+    check!(seen == strangers + 1 && strangers <= 2, "two frames for others were kept back: by the driver (seen, and counted) or by the card (never seen)");
 
     // Many at once, read as they come: all of them, in order.
     const SMALL: u8 = 20;
@@ -592,12 +593,14 @@ fn main() -> i64 {
         sent: after.sent - before.sent,
         refused: after.refused - before.refused,
     };
-    check!(delta.sent == sent, "every frame handed over and not refused was sent");
+    // (The network service sends on the same card: IPv6's questions to
+    // the wire, K36, perhaps while this runs. Those are more.)
+    check!(delta.sent >= sent, "every frame handed over and not refused was sent");
     check!(delta.received == delta.delivered + delta.not_ours + delta.dropped, "every frame received was passed on, kept back or dropped");
 
     println!(
-        "[niccheck] {checks} checks, all passed: card {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, {} frames out, {} in ({} passed on, {} for others, {} dropped)",
-        ours[0], ours[1], ours[2], ours[3], ours[4], ours[5], delta.sent, delta.received, delta.delivered, delta.not_ours, delta.dropped
+        "[niccheck] {checks} checks, all passed: card {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, {} frames out (and {} of others'), {} in ({} passed on, {} for others, {} dropped)",
+        ours[0], ours[1], ours[2], ours[3], ours[4], ours[5], sent, delta.sent - sent, delta.received, delta.delivered, delta.not_ours, delta.dropped
     );
     0
 }

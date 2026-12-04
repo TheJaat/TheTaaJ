@@ -1,0 +1,4 @@
+# Keys and certificates: bytes, not text - a random seed has no zero byte,
+# and git would show it as text (merge-item read its diff, and failed).
+*.seed binary
+*.der binary

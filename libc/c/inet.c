@@ -1,5 +1,5 @@
-/* inet.c - numbers in network order, and IPv4 addresses as text
- * (arpa/inet.h).
+/* inet.c - numbers in network order, and IPv4 and IPv6 addresses as
+ * text (arpa/inet.h).
  *
  * Pure arithmetic: nothing here asks the system for anything, so the
  * file is also compiled for the host and every answer compared with
@@ -7,6 +7,7 @@
 
 #include <arpa/inet.h>
 #include <stddef.h>
+#include <string.h>
 
 /* Turning a number round does not depend on which way round this CPU
  * keeps it: the bytes are taken by arithmetic, not from memory. Going
@@ -61,8 +62,104 @@ static int parse(const char *text, unsigned char bytes[4])
     return *text == '\0';
 }
 
+/* An IPv6 address (K36, RFC 4291 2.2): eight groups of one to four hex
+ * digits with colons between, "::" once at most for one or more groups
+ * of zeros, and the last 32 bits perhaps an IPv4 address written as
+ * one ("::ffff:10.0.2.15"). */
+static int parse6(const char *text, unsigned char bytes[16])
+{
+    unsigned groups[8];
+    int count = 0, gap = -1;
+    if (text[0] == ':') {
+        if (text[1] != ':')
+            return 0;
+        text++;
+    }
+    while (*text != '\0') {
+        if (*text == ':') {
+            /* "::" - a second is two places the zeros could be. */
+            if (gap >= 0)
+                return 0;
+            gap = count;
+            text++;
+            if (*text == '\0')
+                break;
+            continue;
+        }
+        /* An IPv4 address: the last thing there is, in two groups. */
+        const char *dot = text;
+        while ((*dot >= '0' && *dot <= '9'))
+            dot++;
+        if (*dot == '.') {
+            unsigned char four[4];
+            if (count > 6 || !parse(text, four))
+                return 0;
+            groups[count++] = (unsigned)(four[0] << 8 | four[1]);
+            groups[count++] = (unsigned)(four[2] << 8 | four[3]);
+            text += strlen(text);
+            break;
+        }
+        unsigned value = 0;
+        int digits = 0;
+        for (;; text++) {
+            int digit;
+            if (*text >= '0' && *text <= '9')
+                digit = *text - '0';
+            else if (*text >= 'a' && *text <= 'f')
+                digit = *text - 'a' + 10;
+            else if (*text >= 'A' && *text <= 'F')
+                digit = *text - 'A' + 10;
+            else
+                break;
+            if (++digits > 4)
+                return 0;
+            value = value * 16 + (unsigned)digit;
+        }
+        if (digits == 0 || count == 8)
+            return 0;
+        groups[count++] = value;
+        if (*text == ':') {
+            text++;
+            /* A colon at the end, after a group, is not one. */
+            if (*text == '\0')
+                return 0;
+            if (*text == ':') {
+                if (gap >= 0)
+                    return 0;
+                gap = count;
+                text++;
+            }
+        } else if (*text != '\0') {
+            return 0;
+        }
+    }
+    if (gap < 0 ? count != 8 : count > 7)
+        return 0;
+    /* The groups after the gap go to the end. */
+    unsigned full[8] = {0};
+    int after = gap < 0 ? 0 : count - gap;
+    for (int n = 0; n < count - after; n++)
+        full[n] = groups[n];
+    for (int n = 0; n < after; n++)
+        full[8 - after + n] = groups[gap + n];
+    for (int n = 0; n < 8; n++) {
+        bytes[2 * n] = (unsigned char)(full[n] >> 8);
+        bytes[2 * n + 1] = (unsigned char)full[n];
+    }
+    return 1;
+}
+
 int inet_pton(int family, const char *text, void *address)
 {
+    if (family == AF_INET6) {
+        unsigned char bytes[16];
+        if (text == NULL || !parse6(text, bytes))
+            return 0;
+        unsigned char *out = address;
+        for (int n = 0; n < 16; n++)
+            out[n] = bytes[n];
+        return 1;
+    }
     if (family != AF_INET)
         return -1;
     unsigned char bytes[4];
@@ -90,8 +187,65 @@ in_addr_t inet_addr(const char *text)
     return inet_aton(text, &parsed) ? parsed.s_addr : INADDR_NONE;
 }
 
+/* An IPv6 address as RFC 5952 writes it, which is what glibc writes:
+ * lower case, no zeros in front, the longest run of two or more zero
+ * groups (the first of two as long) as "::"; and an IPv4 address at the
+ * end, written as one, after ::ffff: or after 96 zero bits (not :: and
+ * ::1). */
+static const char *ntop6(const unsigned char *bytes, char *out, socklen_t size)
+{
+    if (size < INET6_ADDRSTRLEN)
+        return NULL;
+    unsigned groups[8];
+    for (int n = 0; n < 8; n++)
+        groups[n] = (unsigned)(bytes[2 * n] << 8 | bytes[2 * n + 1]);
+    int best = -1, best_length = 0;
+    for (int n = 0; n < 8;) {
+        if (groups[n] != 0) {
+            n++;
+            continue;
+        }
+        int start = n;
+        while (n < 8 && groups[n] == 0)
+            n++;
+        if (n - start > best_length) {
+            best = start;
+            best_length = n - start;
+        }
+    }
+    if (best_length < 2)
+        best = -1;
+    char *at = out;
+    for (int n = 0; n < 8; n++) {
+        if (n == best) {
+            *at++ = ':';
+            if (n + best_length == 8)
+                *at++ = ':';
+            n += best_length - 1;
+            continue;
+        }
+        if (n > 0)
+            *at++ = ':';
+        /* The last two groups as an IPv4 address. */
+        if (n == 6 && best == 0 && (best_length == 6 || (best_length == 5 && groups[5] == 0xffff))) {
+            inet_ntop(AF_INET, bytes + 12, at, (socklen_t)(size - (socklen_t)(at - out)));
+            return out;
+        }
+        static const char hex[] = "0123456789abcdef";
+        int shift = 12;
+        while (shift > 0 && (groups[n] >> shift) == 0)
+            shift -= 4;
+        for (; shift >= 0; shift -= 4)
+            *at++ = hex[(groups[n] >> shift) & 15];
+    }
+    *at = '\0';
+    return out;
+}
+
 const char *inet_ntop(int family, const void *address, char *out, socklen_t size)
 {
+    if (family == AF_INET6)
+        return ntop6(address, out, size);
     if (family != AF_INET || size < INET_ADDRSTRLEN)
         return NULL;
     const unsigned char *bytes = address;
@@ -109,6 +263,9 @@ const char *inet_ntop(int family, const void *address, char *out, socklen_t size
     *at = '\0';
     return out;
 }
+
+const struct in6_addr in6addr_any = IN6ADDR_ANY_INIT;
+const struct in6_addr in6addr_loopback = IN6ADDR_LOOPBACK_INIT;
 
 char *inet_ntoa(struct in_addr address)
 {

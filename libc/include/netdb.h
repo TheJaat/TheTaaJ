@@ -1,5 +1,5 @@
 /* netdb.h - names to addresses (K31): getaddrinfo, freeaddrinfo,
- * gai_strerror. IPv4 only.
+ * gai_strerror. IPv4, and IPv6 addresses written as such (K36).
  *
  * A name is looked up by the name server DHCP named (or QEMU's,
  * 10.0.2.3); the environment's TAAJ_NAMESERVER, "ADDRESS" or
@@ -43,6 +43,8 @@ struct addrinfo {
 #define EAI_SERVICE   -8
 #define EAI_MEMORY    -10
 #define EAI_SYSTEM    -11
+/* An address of the other family than the one asked for (K36). */
+#define EAI_ADDRFAMILY -9
 
 /* The addresses of `node` (a name or an address; NULL with AI_PASSIVE
  * for INADDR_ANY, else 127.0.0.1) at `service` (a port's number, or

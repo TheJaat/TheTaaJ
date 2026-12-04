@@ -3,5 +3,6 @@
 uses audio
 uses files
 uses tmp
+uses mnt
 uses dev
 uses proc
