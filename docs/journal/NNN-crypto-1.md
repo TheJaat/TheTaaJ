@@ -91,6 +91,15 @@ Era 26 starts with the format all of that needs (J98), and with the disk made of
 - **Where a machine keeps the keys it trusts** (the key service, K182), and revoking a key.
 - **Compression** of a package's bytes.
 
+## Seen in the night test (2026-12-04)
+
+`aarch64-thread-test` failed on crypto-1's run and again on its rerun. The failing check was K98's (MaK-WSL's `sched-contexts-2`): a client on a scheduling context of 5 ms in 50 makes three calls of 10 ms of a server's work, and must take 150 ms or more (about 300) because the server's time is charged to the client. It took 49 ms, then 99 ms.
+
+- **Not crypto-1's.** crypto-1 changes no kernel and no scheduler (the same TheKernel as main, 66fc875). `aarch64-thread-test` alone, three times on main and three times on crypto-1 with main merged in: 249, 299, 300 and 299, 250, 300 ms, all passed.
+- **Load.** It failed only inside the whole `test64`, with other parts' QEMUs running beside it. Its first try also spanned the machine's sleep (04:10-14:00 UTC), which failed `boot64-test` and `boot64-uefi-test` too; those passed on the rerun. The rerun was after the sleep, and still took 99 ms.
+- **What the times say.** 49 and 99 ms are one and two periods of 50 ms, less a millisecond: once or twice, the client was not held back to its 5 ms. Charged in full, three calls of 10 ms are six budgets, about 300 ms. Under load, part of the server's time seems to go uncharged. The check sees K98's charging come short; it does not look like the check's own timing.
+- **For MaK-WSL (sched):** where `threadcheck.rs`'s `client_pays` loses part of the charge under load on AArch64. This cost crypto-1 one test64 run and a rerun: 5 min 5 s for the rerun, measured; the first run's time is lost to the sleep. Rule 17: it should not cost time twice.
+
 ## What I learned
 
 Reading a package was the dangerous half, so the format is shaped around it: everything a reader must check comes before anything it must trust. That is why the signature is checked before a single other byte is read. The bug that review found - a manifest line read as a file - came from the one place where the reader skipped that rule and parsed a record's text by looking for a word.
