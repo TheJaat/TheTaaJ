@@ -6,7 +6,7 @@ KERNEL_DIR = kernel
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
-        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test manydev64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
+        pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
 
 # Default target
@@ -1988,6 +1988,10 @@ usb64-test: iso64 cprogs64 tfstool-rs
 # with 40 root ports: every function reaches init, at boot and when
 # keeper starts init again (scripts/manydev-test.sh).
 MANYDEV64_LOG = $(BUILD_DIR)/manydev64.log
+# Declared here, not on the .PHONY list at the top: a name added there
+# beside another branch's is a conflict at every merge (2026-12-04:
+# sched-6's vector64-test, at the same place).
+.PHONY: manydev64-test
 manydev64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(MANYDEV64_LOG).disk)
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/manydev-test.sh $(ISO64_IMG) $(MANYDEV64_LOG).disk $(MANYDEV64_LOG)

@@ -76,6 +76,8 @@ keeper had the same limit, and a worse end. It sends init the kernel's messages 
 
 `boot64-test` (which starts init again, EXPECT_KEEPER) passed.
 
+`manydev64-test` is declared phony beside its rule, not on the `.PHONY` list at the Makefile's top: `sched-6` added `vector64-test` at the same place in that line, and the two branches did not merge.
+
 ## 3. `make run-disk` made a disk too small for main
 
 ### Evidence
