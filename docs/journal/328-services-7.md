@@ -1,6 +1,6 @@
 # Files while the disk's driver is stopped as hung
 
-*Journal entry #NNN · K186, in a branch (`services-7`) stacked on `crypto-2b`. Written on TheJat-WSL/ci, the night of 2026-12-04, the user asleep.*
+*Journal entry #328 · K186, in a branch (`services-7`) stacked on `crypto-2b`. Written on TheJat-WSL/ci, the night of 2026-12-04, the user asleep.*
 
 ## Why
 

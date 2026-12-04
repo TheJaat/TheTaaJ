@@ -7494,3 +7494,18 @@ Start: `make run64`
 | `keycheck` | `[keycheck] 44 checks, all passed` (on a disk whose ring was made with keycheck's passphrase, or none) |
 
 Automated: `cargo test --features audited` in `keyring/`; `make keyring64-test aarch64-keyring-test`.
+
+---
+
+## 328 · Files while the disk's driver is stopped as hung
+
+[The entry](journal/328-services-7.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files killcheck times t 50 &`, then at once `disk stall 3` | `disk: the driver will answer nothing for 3 s`, `[init] blk has not answered for 2 s - stopping it`, then `killcheck: wrote 50 of 50 files of 8192 bytes, each with its time, N tries again` |
+| `with files killcheck check-times t 50` | `killcheck: 50 files of t, all as written, each with its time` |
+
+Automated: `make stall64-test aarch64-stall-test`.
