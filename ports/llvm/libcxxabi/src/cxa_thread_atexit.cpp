@@ -106,7 +106,12 @@ namespace {
 
 #endif // HAVE___CXA_THREAD_ATEXIT_IMPL
 
-#if defined(__linux__) || defined(__Fuchsia__)
+// TheTaaJ: thread_local objects are ELF thread-local storage since step
+// E, and their destructors are registered here - with this file's own
+// list behind a pthread key, as the C library has no
+// __cxa_thread_atexit_impl (its key destructors run at a thread's end;
+// the main thread's list goes at exit, by DtorsManager).
+#if defined(__linux__) || defined(__Fuchsia__) || defined(__TAAJ__)
 extern "C" {
 
   _LIBCXXABI_FUNC_VIS int __cxa_thread_atexit(Dtor dtor, void* obj, void* dso_symbol) throw() {
@@ -142,5 +147,5 @@ extern "C" {
 #endif // HAVE___CXA_THREAD_ATEXIT_IMPL
   }
 } // extern "C"
-#endif // defined(__linux__) || defined(__Fuchsia__)
+#endif // defined(__linux__) || defined(__Fuchsia__) || defined(__TAAJ__)
 } // namespace __cxxabiv1
