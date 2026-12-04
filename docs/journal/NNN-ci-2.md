@@ -29,13 +29,19 @@
 
 ## Bugs
 
-None found in the tools themselves; their trial is below.
+Two in the runner's sleep check, found by trying it with its stand-in (below):
+
+- **`NIGHT_TEST_SLEPT` made every run seem to sleep, not the first.** The stand-in was keyed on "not a retry", so each run again also "slept", and a branch was run four times (SLEPT_AGAIN's three, and the first). It is keyed on the branch's first run now, as its description always said.
+- **A slept run was counted.** The report's line said slept runs were "not counted as failures", but `test()` had already counted each in the night's runs and failures: "4 runs: 0 passed, 4 failed" for one branch. A slept run is taken off again, and the report says how many there were: "slept 2 min 30 s during 1 run, run again and not counted above".
+- And "1 runs".
 
 ## How I checked it
 
-- `make repeat PARTS="crash64-test mnt64-test" TIMES=3` (the two parts `test-lessons-2` fixed): the rounds, the report, and the lock taken and let go between rounds.
-- The runner with a stand-in test that fails, `NIGHT_TEST_SLEPT=3600`: the run said slept and run again, and the report's line.
-- `make test64`.
+- `make repeat PARTS="thread64-test aarch64-thread-test" TIMES=3`, on a quiet machine after the night's queue was done: the shared builds once, three rounds under the test64 lock (35 s each), and `build/repeat/report.md`. Both parts passed all three. These are the parts the night's K98 check failed in, under a whole test64's load (services-7's first try, and crypto-1's and test-lessons-2's before it): the check is the load's, and MaK-WSL's `test-day-fixes` (on `shell-1`) has its fix - the server's time charged when its client changes, and a bound of 270 ms.
+- The runner with a stand-in test (`NIGHT_TEST`), its own queue and output (`NIGHT_OUT`), `NIGHT_TEST_SLEPT=150`:
+  - a stand-in that fails: before the fix, three slept runs and "4 runs: 0 passed, 4 failed"; after it, one slept run, run again, "1 run: 0 passed, 1 failed", and "slept 2 min 30 s during 1 run";
+  - one that passes: one run, passed, nothing about sleep.
+- `make test64` (the night's run).
 
 ## Not done
 
