@@ -56,7 +56,10 @@ THIRD_PARTY = os.path.join(ROOT, "ports", "llvm", "third-party")
 TBLGEN = os.environ.get("LLVM_TBLGEN", "llvm-tblgen")
 CLANG_TBLGEN = os.environ.get("CLANG_TBLGEN", "clang-tblgen")
 AR = os.environ.get("LLVM_AR", "llvm-ar")
-JOBS = os.cpu_count() or 4
+# One a CPU, unless LLVM_JOBS says fewer: each of LLVM's compiles takes
+# hundreds of MB, and beside a night test's machines 24 at once is more
+# than 15 GB (TheJat-WSL, 2026-12-04).
+JOBS = int(os.environ.get("LLVM_JOBS") or 0) or os.cpu_count() or 4
 
 # The libraries are found by reading LLVM's CMakeLists.txt files (see
 # Components below): what each is made of, which others it needs
