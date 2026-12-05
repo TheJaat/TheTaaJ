@@ -7624,3 +7624,18 @@ Start: `make run64`, after `make std64-test` (which puts `rusthello` on its test
 | `rusthello where` | `/` |
 
 Automated: `make std64-test aarch64-std-test`; `make rust-std` makes the toolchain (`tools/build-std.sh`).
+
+---
+
+## 337 · Panics that unwind, in Rust and C++ alike
+
+[The entry](journal/337-std-2.md)
+
+Start: `make run64`, after `make std64-test` (rusthello on its test disk; for the run disk: `make rusthello64`, then `tfstool put build/run64.disk bin/rusthello build/rust-taaj/rusthello-x86_64`)
+
+| Type | You should see |
+|---|---|
+| `with programs rusthello` | `[rusthello] 28 checks, all passed` |
+| `cxxlib` | `c++: 67 checks, all passed` |
+
+Automated: `make std64-test aarch64-std-test cxx64-test aarch64-cxx-test`.
