@@ -73,6 +73,13 @@ The same night test's `aarch64-test` failed once on `a53`'s timer line: `10 inte
 - **Cause (not fixed here):** `user/src/bin/httpd.rs` waits `REQUEST_WAIT = 1000` ms for a connection's first request, which is exactly TCP's first retransmission timeout (`net`'s `RTO_FIRST_MS = 1000`; the host's Linux also starts at 1 s). The test drops 10 frames in a hundred each way. When the request's segment is lost, it is sent again just as httpd gives up, and curl's fetch fails. That is about 1 fetch in 10, so about 1 test run in 4.
 - **For TheJat-WSL (`network`):** httpd's first-request wait should outlast a few retransmissions (for example 5 s or more), or the test's curl should retry a fetch that was refused this way. Your lane, so left to you.
 
+## Found by the night test (2026-12-05): a passed try not merged
+
+- **Evidence:** try 5 passed (`aarch64-e1000-test` and `net64-test` passed on the retry), and the merge then said `fatal: 'shell-3' is already used by worktree at '/home/kala/projects/TheTaaJ-sched'`.
+- **Cause:** to fix try 3 I checked out the branch by name (`git checkout -B shell-3`) in TheTaaJ-sched, which is a worktree of the same repository as the night tree. Git lets only one worktree have a branch checked out, so the runner's `git switch -C shell-3` was refused.
+- **Fix:** TheTaaJ-sched detached again (`git switch --detach`). A branch in the night queue is fixed on a detached HEAD and pushed with `git push origin HEAD:<branch>`, never checked out by name.
+- **Proof:** the night test's next try merges.
+
 ## Testing note
 
 - `less`, on every disk with C programs (C_PROGRAMS, not C_TOOLS: the tools are compared with the host's, and a pager has no host twin to compare with): `boot64-test`'s LESS_KEYS page `long`, search "150", go to the end and quit, each key once the screen before it is drawn (`see:`); the expectations are the three status lines.
