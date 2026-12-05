@@ -1,0 +1,12 @@
+[package]
+name = "keyring"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's keys (K182): what keyd keeps and does - keys a program may use but never read, kept in /var/keys sealed under a key made from a passphrase; host-tested"
+publish = false
+
+[features]
+audited = ["crypto/audited"]
+
+[dependencies]
+crypto = { path = "../crypto" }

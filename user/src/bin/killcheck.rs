@@ -3,6 +3,14 @@
 //!
 //!   killcheck write SET COUNT   writes files SET0 .. SET(COUNT-1)
 //!   killcheck check SET COUNT   reads them back
+//!   killcheck times SET COUNT   writes them, and gives each a time of
+//!                               its own (to the nanosecond), acked once
+//!                               both are done
+//!   killcheck check-times SET COUNT   reads them back, and their times
+//!
+//! The times half is K186's: a driver stopped as hung (`disk stall`) while
+//! files are written and their times set - once, under load, a file came
+//! out missing and others with the wrong times.
 //!
 //! Each file is 8 KiB, its bytes made from its name and its number, so
 //! that a file holding another's bytes, or half of the old and half of
@@ -36,6 +44,12 @@ use taaj::{eprintln, println};
 taaj::program!(main);
 
 const SIZE: usize = 8192;
+/// File N's time: nanoseconds since 1970, in 2023, each its own to the
+/// nanosecond - a time rounded, or another file's, or the clock's, is
+/// told from it.
+fn time_of(number: u32) -> u64 {
+    1_700_000_000_123_456_789 + u64::from(number) * 1_000_003_007
+}
 const TRIES: u32 = 20;
 
 /// File `name`'s bytes: its name on the first line, then a pattern of
@@ -59,13 +73,14 @@ fn main() -> i64 {
     };
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let (action, set, count) = match words.as_slice() {
-        [action @ ("write" | "check"), set, count] => match count.parse::<u32>() {
+        [action @ ("write" | "check" | "times" | "check-times"), set, count] => match count.parse::<u32>() {
             Ok(count @ 1..=1000) => (*action, *set, count),
             _ => return usage(),
         },
         _ => return usage(),
     };
-    if action == "write" {
+    if action == "write" || action == "times" {
+        let timed = action == "times";
         let (mut acked, mut retried) = (0, 0);
         for number in 0..count {
             let name = format!("{set}{number}");
@@ -73,7 +88,8 @@ fn main() -> i64 {
             let mut tries = 0;
             loop {
                 tries += 1;
-                match files.write(&name, &data) {
+                let done = files.write(&name, &data).and_then(|_| if timed { files.set_times(&name, None, Some(time_of(number))) } else { Ok(()) });
+                match done {
                     Ok(_) => {
                         println!("killcheck: acked {name}");
                         acked += 1;
@@ -92,7 +108,7 @@ fn main() -> i64 {
                 }
             }
         }
-        println!("killcheck: wrote {acked} of {count} files of {SIZE} bytes, {retried} tries again");
+        println!("killcheck: wrote {acked} of {count} files of {SIZE} bytes{}, {retried} tries again", if timed { ", each with its time" } else { "" });
         return 0;
     }
     let mut wrong = 0;
@@ -101,6 +117,17 @@ fn main() -> i64 {
         let want = contents(&name, number);
         let mut got = Vec::with_capacity(SIZE);
         match files.read(&name, |piece| got.extend_from_slice(piece)) {
+            Ok(_) if got == want && action == "check-times" => match files.metadata(&name, true) {
+                Ok(metadata) if metadata.modified == time_of(number) => {}
+                Ok(metadata) => {
+                    println!("killcheck: {name}'s time is {}, not {}", metadata.modified, time_of(number));
+                    wrong += 1;
+                }
+                Err(error) => {
+                    println!("killcheck: {name}'s time: {}", error.describe());
+                    wrong += 1;
+                }
+            },
             Ok(_) if got == want => {}
             Ok(_) => {
                 let at = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
@@ -114,7 +141,7 @@ fn main() -> i64 {
         }
     }
     if wrong == 0 {
-        println!("killcheck: {count} files of {set}, all as written");
+        println!("killcheck: {count} files of {set}, all as written{}", if action == "check-times" { ", each with its time" } else { "" });
         0
     } else {
         println!("killcheck: {wrong} of {count} files of {set} not as written");
@@ -123,6 +150,6 @@ fn main() -> i64 {
 }
 
 fn usage() -> i64 {
-    eprintln!("usage: killcheck write SET COUNT, killcheck check SET COUNT (COUNT 1 to 1000)");
+    eprintln!("usage: killcheck write|check|times|check-times SET COUNT (COUNT 1 to 1000)");
     2
 }

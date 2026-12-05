@@ -7,7 +7,7 @@
 #   /llvm-mc
 #   /clang
 #   /ld.lld                            lld (it picks the linker by name)
-#   /lib/clang/18/include/...          the headers clang brings with it
+#   /lib/clang/23/include/...          the headers clang brings with it
 #                                      (all but the few whose names are
 #                                      longer than TaajFS takes)
 #   /include/...                       the C library's headers
@@ -17,6 +17,7 @@
 #   /cflags                            the options TheTaaJ's build
 #                                      compiles them with, for this
 #                                      machine, as a response file
+#   /lib/libz.a, /include/zlib.h       zlib (tools/put-zlib.sh, J56)
 #   /lib/libc.a, /user.ld, /ldflags    the C library, the linker script
 #                                      and the build's linker options:
 #                                        ld.lld @ldflags chello.o lib/libc.a -o chello2
@@ -85,15 +86,17 @@ put_tree() { # put_tree FROM TO
         [ "$(basename "$f" | wc -c)" -gt 65 ] || put "$2/$f" "$1/$f"
     done
 }
-for d in lib lib/clang lib/clang/18 lib/clang/18/include include libc libc/programs tmp; do
+for d in lib lib/clang lib/clang/23 lib/clang/23/include include libc libc/programs tmp; do
     directory $d
 done
-put_tree "$BIN_DIR/../lib/clang/18/include" lib/clang/18/include
+put_tree "$BIN_DIR/../lib/clang/23/include" lib/clang/23/include
 put_tree "$ROOT/libc/include" include
 for f in "$ROOT"/libc/programs/*.c; do
     put "libc/programs/$(basename "$f")" "$f"
 done
 put lib/libc.a "$C_BIN/libc.a"
+# zlib, installed as on every disk with a compiler (J56): -lz.
+TFSTOOL="$TFSTOOL" "$ROOT/tools/put-zlib.sh" "$DISK" "$C_BIN/libz.a" || { echo "put-llvm: cannot put zlib on $DISK" >&2; exit 1; }
 put user.ld "$ROOT/user/user.ld"
 case $(file -b "$BIN_DIR/clang") in
     *aarch64*) echo "--target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding" \
