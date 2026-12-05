@@ -1,8 +1,16 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index b5fb505..7e79ade 100644
+index b5fb505..900dc0f 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -2274,8 +2274,6 @@ checksum = "803ec87c9cfb29b9d2633f20cba1f488db3fd53f2158b1024cbefb47ba05d413"
+@@ -1009,6 +1009,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "73736a89c4aff73035ba2ed2e565061954da00d4970fc9ac25dcc85a2a20d790"
+ dependencies = [
+  "dispatch2",
++ "libc",
+  "nix 0.30.1",
+  "windows-sys 0.61.2",
+ ]
+@@ -2274,8 +2275,6 @@ checksum = "803ec87c9cfb29b9d2633f20cba1f488db3fd53f2158b1024cbefb47ba05d413"
  [[package]]
  name = "libc"
  version = "0.2.189"
@@ -24,6 +32,22 @@ index 63d96ff..cf073f1 100644
 +[patch.crates-io]
 +# TheTaaJ (J21): the libc crate with TheTaaJ's own module (ports/rustc).
 +libc = { path = 'taaj-libc' }
+diff --git a/compiler/rustc_driver/Cargo.toml b/compiler/rustc_driver/Cargo.toml
+index 5190971..498561c 100644
+--- a/compiler/rustc_driver/Cargo.toml
++++ b/compiler/rustc_driver/Cargo.toml
+@@ -4,7 +4,10 @@ version = "0.0.0"
+ edition = "2024"
+ 
+ [lib]
+-crate-type = ["dylib"]
++# TheTaaJ (J21): an rlib too - a target without dynamic libraries (TheTaaJ:
++# rustc as one static program, as R0 measured) drops the dylib and links
++# this; elsewhere rustc goes on linking the dylib.
++crate-type = ["dylib", "rlib"]
+ 
+ [dependencies]
+ # tidy-alphabetical-start
 diff --git a/compiler/rustc_target/src/spec/base/mod.rs b/compiler/rustc_target/src/spec/base/mod.rs
 index 13f364f..e64d769 100644
 --- a/compiler/rustc_target/src/spec/base/mod.rs
@@ -559,3 +583,358 @@ index 6983030..e2a0dcd 100644
  ];
  
  /// Minimum version threshold for libstdc++ required when using prebuilt LLVM
+diff --git a/vendor/ctrlc-3.5.1/Cargo.toml b/vendor/ctrlc-3.5.1/Cargo.toml
+index dd42131..9ae5d0a 100644
+--- a/vendor/ctrlc-3.5.1/Cargo.toml
++++ b/vendor/ctrlc-3.5.1/Cargo.toml
+@@ -72,7 +72,10 @@ version = "0.3"
+ [target.'cfg(target_vendor = "apple")'.dependencies.dispatch2]
+ version = "0.3"
+ 
+-[target."cfg(unix)".dependencies.nix]
++[target.'cfg(target_os = "taaj")'.dependencies.libc]
++version = "0.2"
++
++[target.'cfg(all(unix, not(target_os = "taaj")))'.dependencies.nix]
+ version = "0.30"
+ features = ["signal"]
+ default-features = false
+diff --git a/vendor/ctrlc-3.5.1/src/platform/mod.rs b/vendor/ctrlc-3.5.1/src/platform/mod.rs
+index f3b37e9..843dfb0 100644
+--- a/vendor/ctrlc-3.5.1/src/platform/mod.rs
++++ b/vendor/ctrlc-3.5.1/src/platform/mod.rs
+@@ -7,14 +7,21 @@
+ // notice may not be copied, modified, or distributed except
+ // according to those terms.
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "taaj")))]
+ mod unix;
+ 
++// TheTaaJ (rustc, J21): over its C library, not nix.
++#[cfg(target_os = "taaj")]
++mod taaj;
++
+ #[cfg(windows)]
+ mod windows;
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "taaj")))]
+ pub use self::unix::*;
+ 
++#[cfg(target_os = "taaj")]
++pub use self::taaj::*;
++
+ #[cfg(windows)]
+ pub use self::windows::*;
+diff --git a/vendor/ctrlc-3.5.1/src/platform/taaj.rs b/vendor/ctrlc-3.5.1/src/platform/taaj.rs
+new file mode 100644
+index 0000000..59c4218
+--- /dev/null
++++ b/vendor/ctrlc-3.5.1/src/platform/taaj.rs
+@@ -0,0 +1,130 @@
++// TheTaaJ (https://github.com/TheJaat/TheTaaJ) - rustc on TheTaaJ (J21).
++//
++// The same as ../unix/mod.rs, but over the C library directly rather
++// than nix, which has no TheTaaJ (its errno tables and much else are
++// per system): a semaphore posted by the signal handler (sem_post is
++// async-signal-safe) and waited on by the crate's thread. TheTaaJ's
++// sigaction always restarts what a handler interrupts (SA_RESTART).
++
++use crate::error::Error as CtrlcError;
++use std::fmt;
++
++static mut SEMAPHORE: libc::sem_t = unsafe { std::mem::zeroed() };
++
++/// Platform specific error type: an errno.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Error(pub libc::c_int);
++
++impl Error {
++    /// A handler is already installed (as nix's `Errno::EEXIST`).
++    pub const EEXIST: Error = Error(libc::EEXIST);
++
++    fn last() -> Error {
++        Error(unsafe { *libc::__errno_location() })
++    }
++}
++
++impl fmt::Display for Error {
++    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
++        fmt::Display::fmt(&std::io::Error::from_raw_os_error(self.0), f)
++    }
++}
++
++impl std::error::Error for Error {}
++
++/// Platform specific signal type: a signal's number.
++pub type Signal = libc::c_int;
++
++extern "C" fn os_handler(_: libc::c_int) {
++    #[allow(static_mut_refs)]
++    unsafe {
++        // No error applies: EOVERFLOW would be as good as a success here.
++        let _ = libc::sem_post(&mut SEMAPHORE as *mut _);
++    }
++}
++
++/// Installs `os_handler` for `signal`; the action that was there before.
++unsafe fn install(signal: libc::c_int) -> Result<libc::sigaction, Error> {
++    let mut new: libc::sigaction = std::mem::zeroed();
++    new.sa_sigaction = os_handler as extern "C" fn(libc::c_int) as libc::sighandler_t;
++    new.sa_flags = libc::SA_RESTART;
++    libc::sigemptyset(&mut new.sa_mask);
++    let mut old: libc::sigaction = std::mem::zeroed();
++    if libc::sigaction(signal, &new, &mut old) != 0 {
++        return Err(Error::last());
++    }
++    Ok(old)
++}
++
++unsafe fn restore(signal: libc::c_int, old: &libc::sigaction) {
++    libc::sigaction(signal, old, std::ptr::null_mut());
++}
++
++/// Register os signal handler.
++///
++/// Must be called before calling [`block_ctrl_c()`](fn.block_ctrl_c.html)
++/// and should only be called once.
++///
++/// # Errors
++/// Will return an error if a system error occurred.
++///
++#[inline]
++pub unsafe fn init_os_handler(overwrite: bool) -> Result<(), Error> {
++    #[allow(static_mut_refs)]
++    if libc::sem_init(&mut SEMAPHORE as *mut _, 0, 0) != 0 {
++        return Err(Error::last());
++    }
++
++    let sigint_old = install(libc::SIGINT)?;
++    if !overwrite && sigint_old.sa_sigaction != libc::SIG_DFL {
++        restore(libc::SIGINT, &sigint_old);
++        return Err(Error::EEXIST);
++    }
++
++    #[cfg(feature = "termination")]
++    {
++        let sigterm_old = match install(libc::SIGTERM) {
++            Ok(old) => old,
++            Err(e) => {
++                restore(libc::SIGINT, &sigint_old);
++                return Err(e);
++            }
++        };
++        if !overwrite && sigterm_old.sa_sigaction != libc::SIG_DFL {
++            restore(libc::SIGINT, &sigint_old);
++            restore(libc::SIGTERM, &sigterm_old);
++            return Err(Error::EEXIST);
++        }
++        let sighup_old = match install(libc::SIGHUP) {
++            Ok(old) => old,
++            Err(e) => {
++                restore(libc::SIGINT, &sigint_old);
++                restore(libc::SIGTERM, &sigterm_old);
++                return Err(e);
++            }
++        };
++        if !overwrite && sighup_old.sa_sigaction != libc::SIG_DFL {
++            restore(libc::SIGINT, &sigint_old);
++            restore(libc::SIGTERM, &sigterm_old);
++            restore(libc::SIGHUP, &sighup_old);
++            return Err(Error::EEXIST);
++        }
++    }
++
++    Ok(())
++}
++
++/// Blocks until a Ctrl-C signal is received.
++///
++/// Must be called after calling [`init_os_handler()`](fn.init_os_handler.html).
++///
++/// # Errors
++/// None.
++///
++#[inline]
++pub unsafe fn block_ctrl_c() -> Result<(), CtrlcError> {
++    // The only error sem_wait has is EINTR, and it is waited again.
++    #[allow(static_mut_refs)]
++    while libc::sem_wait(&mut SEMAPHORE as *mut _) == -1 {}
++    Ok(())
++}
+diff --git a/vendor/getrandom-0.2.16/src/lib.rs b/vendor/getrandom-0.2.16/src/lib.rs
+index 68b5af9..a609ce8 100644
+--- a/vendor/getrandom-0.2.16/src/lib.rs
++++ b/vendor/getrandom-0.2.16/src/lib.rs
+@@ -251,6 +251,8 @@ cfg_if! {
+         target_os = "freebsd",
+         target_os = "hurd",
+         target_os = "illumos",
++        // TheTaaJ (J21): its C library's getrandom.
++        target_os = "taaj",
+         // Check for target_arch = "arm" to only include the 3DS. Does not
+         // include the Nintendo Switch (which is target_arch = "aarch64").
+         all(target_os = "horizon", target_arch = "arm"),
+diff --git a/vendor/getrandom-0.2.16/src/util_libc.rs b/vendor/getrandom-0.2.16/src/util_libc.rs
+index f488b41..de0e6d7 100644
+--- a/vendor/getrandom-0.2.16/src/util_libc.rs
++++ b/vendor/getrandom-0.2.16/src/util_libc.rs
+@@ -11,7 +11,7 @@ use libc::c_void;
+ cfg_if! {
+     if #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android", target_os = "cygwin"))] {
+         use libc::__errno as errno_location;
+-    } else if #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "hurd", target_os = "redox", target_os = "dragonfly"))] {
++    } else if #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "hurd", target_os = "taaj", target_os = "redox", target_os = "dragonfly"))] {
+         use libc::__errno_location as errno_location;
+     } else if #[cfg(any(target_os = "solaris", target_os = "illumos"))] {
+         use libc::___errno as errno_location;
+diff --git a/vendor/getrandom-0.3.3/Cargo.toml b/vendor/getrandom-0.3.3/Cargo.toml
+index f4f2f6c..e417e5f 100644
+--- a/vendor/getrandom-0.3.3/Cargo.toml
++++ b/vendor/getrandom-0.3.3/Cargo.toml
+@@ -105,7 +105,7 @@ default-features = false
+ version = "5.1"
+ default-features = false
+ 
+-[target.'cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", all(target_os = "horizon", target_arch = "arm")))'.dependencies.libc]
++[target.'cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", target_os = "taaj", all(target_os = "horizon", target_arch = "arm")))'.dependencies.libc]
+ version = "0.2.154"
+ default-features = false
+ 
+diff --git a/vendor/getrandom-0.3.3/src/backends.rs b/vendor/getrandom-0.3.3/src/backends.rs
+index 2c539df..5dfe23e 100644
+--- a/vendor/getrandom-0.3.3/src/backends.rs
++++ b/vendor/getrandom-0.3.3/src/backends.rs
+@@ -108,6 +108,8 @@ cfg_if! {
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "cygwin",
++        // TheTaaJ (J21): its C library's getrandom.
++        target_os = "taaj",
+         // Check for target_arch = "arm" to only include the 3DS. Does not
+         // include the Nintendo Switch (which is target_arch = "aarch64").
+         all(target_os = "horizon", target_arch = "arm"),
+diff --git a/vendor/getrandom-0.3.3/src/util_libc.rs b/vendor/getrandom-0.3.3/src/util_libc.rs
+index 24c53c0..a6d43bb 100644
+--- a/vendor/getrandom-0.3.3/src/util_libc.rs
++++ b/vendor/getrandom-0.3.3/src/util_libc.rs
+@@ -4,7 +4,7 @@ use core::mem::MaybeUninit;
+ cfg_if! {
+     if #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android", target_os = "cygwin"))] {
+         use libc::__errno as errno_location;
+-    } else if #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "hurd", target_os = "redox", target_os = "dragonfly"))] {
++    } else if #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "hurd", target_os = "taaj", target_os = "redox", target_os = "dragonfly"))] {
+         use libc::__errno_location as errno_location;
+     } else if #[cfg(any(target_os = "solaris", target_os = "illumos"))] {
+         use libc::___errno as errno_location;
+diff --git a/vendor/getrandom-0.4.3/Cargo.toml b/vendor/getrandom-0.4.3/Cargo.toml
+index f2ad6f9..31c237c 100644
+--- a/vendor/getrandom-0.4.3/Cargo.toml
++++ b/vendor/getrandom-0.4.3/Cargo.toml
+@@ -104,7 +104,7 @@ default-features = false
+ version = "6"
+ default-features = false
+ 
+-[target.'cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", all(target_os = "horizon", target_arch = "arm")))'.dependencies.libc]
++[target.'cfg(any(target_os = "dragonfly", target_os = "freebsd", target_os = "hurd", target_os = "illumos", target_os = "cygwin", target_os = "taaj", all(target_os = "horizon", target_arch = "arm")))'.dependencies.libc]
+ version = "0.2.154"
+ default-features = false
+ 
+diff --git a/vendor/getrandom-0.4.3/src/backends.rs b/vendor/getrandom-0.4.3/src/backends.rs
+index 86ffd75..394bc43 100644
+--- a/vendor/getrandom-0.4.3/src/backends.rs
++++ b/vendor/getrandom-0.4.3/src/backends.rs
+@@ -113,6 +113,8 @@ cfg_if! {
+         target_os = "hurd",
+         target_os = "illumos",
+         target_os = "cygwin",
++        // TheTaaJ (J21): its C library's getrandom.
++        target_os = "taaj",
+         // Check for target_arch = "arm" to only include the 3DS. Does not
+         // include the Nintendo Switch (which is target_arch = "aarch64").
+         all(target_os = "horizon", target_arch = "arm"),
+diff --git a/vendor/getrandom-0.4.3/src/utils/get_errno.rs b/vendor/getrandom-0.4.3/src/utils/get_errno.rs
+index 1895fc0..973bff4 100644
+--- a/vendor/getrandom-0.4.3/src/utils/get_errno.rs
++++ b/vendor/getrandom-0.4.3/src/utils/get_errno.rs
+@@ -1,7 +1,7 @@
+ cfg_if! {
+     if #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android", target_os = "cygwin"))] {
+         use libc::__errno as errno_location;
+-    } else if #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "hurd", target_os = "redox", target_os = "dragonfly"))] {
++    } else if #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "hurd", target_os = "taaj", target_os = "redox", target_os = "dragonfly"))] {
+         use libc::__errno_location as errno_location;
+     } else if #[cfg(target_os = "illumos")] {
+         use libc::___errno as errno_location;
+diff --git a/vendor/libloading-0.9.0/src/os/unix/consts.rs b/vendor/libloading-0.9.0/src/os/unix/consts.rs
+index 46fd1a1..0f3b409 100644
+--- a/vendor/libloading-0.9.0/src/os/unix/consts.rs
++++ b/vendor/libloading-0.9.0/src/os/unix/consts.rs
+@@ -62,6 +62,7 @@ mod posix {
+         } else if #[cfg(target_os = "aix")] {
+             pub(super) const RTLD_LAZY: c_int = 4;
+         } else if #[cfg(any(
++            target_os = "taaj", // TheTaaJ (rustc, J21): libc/include/dlfcn.h
+             target_os = "linux",
+             target_os = "android",
+             target_os = "emscripten",
+@@ -101,6 +102,7 @@ mod posix {
+         if #[cfg(target_os = "haiku")] {
+             pub(super) const RTLD_NOW: c_int = 1;
+         } else if #[cfg(any(
++            target_os = "taaj", // TheTaaJ (rustc, J21): libc/include/dlfcn.h
+             target_os = "linux",
+             all(target_os = "android", target_pointer_width = "64"),
+             target_os = "emscripten",
+@@ -163,6 +165,7 @@ mod posix {
+         ))] {
+             pub(super) const RTLD_GLOBAL: c_int = 8;
+         } else if #[cfg(any(
++            target_os = "taaj", // TheTaaJ (rustc, J21): libc/include/dlfcn.h
+             target_os = "linux",
+             all(target_os = "android", target_pointer_width = "64"),
+             target_os = "emscripten",
+@@ -207,6 +210,7 @@ mod posix {
+         ))] {
+             pub(super) const RTLD_LOCAL: c_int = 4;
+         } else if #[cfg(any(
++            target_os = "taaj", // TheTaaJ (rustc, J21): libc/include/dlfcn.h
+             target_os = "linux",
+             target_os = "android",
+             target_os = "emscripten",
+diff --git a/vendor/tempfile-3.23.0/Cargo.toml b/vendor/tempfile-3.23.0/Cargo.toml
+index 0a4ceff..53daf92 100644
+--- a/vendor/tempfile-3.23.0/Cargo.toml
++++ b/vendor/tempfile-3.23.0/Cargo.toml
+@@ -80,7 +80,7 @@ default-features = false
+ [dev-dependencies.doc-comment]
+ version = "0.3"
+ 
+-[target.'cfg(any(unix, target_os = "wasi"))'.dependencies.rustix]
++[target.'cfg(all(any(unix, target_os = "wasi"), not(target_os = "taaj")))'.dependencies.rustix]
+ version = "1.0.0"
+ features = ["fs"]
+ 
+diff --git a/vendor/tempfile-3.23.0/src/file/imp/unix.rs b/vendor/tempfile-3.23.0/src/file/imp/unix.rs
+index 0d0520b..4163ae5 100644
+--- a/vendor/tempfile-3.23.0/src/file/imp/unix.rs
++++ b/vendor/tempfile-3.23.0/src/file/imp/unix.rs
+@@ -5,11 +5,16 @@ use std::io;
+ use crate::util;
+ use std::path::Path;
+ 
+-#[cfg(not(target_os = "redox"))]
++#[cfg(not(any(target_os = "redox", target_os = "taaj")))]
+ use {
+     rustix::fs::{rename, unlink},
+     std::fs::hard_link,
+ };
++// TheTaaJ (rustc, J21): std's own POSIX rename and unlink - all the
++// rest rustix gives this file is Linux's and Apple's - so that the crate
++// does not need rustix there.
++#[cfg(target_os = "taaj")]
++use std::fs::{hard_link, remove_file as unlink, rename};
+ 
+ pub fn create_named(
+     path: &Path,

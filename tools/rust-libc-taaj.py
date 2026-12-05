@@ -262,6 +262,11 @@ def auto_constants(crate, usable):
     # the night test of 2026-12-04), where std wants the c_int that 36 of
     # the crate's 38 definitions have - std did not build there.
     unix_votes, votes = {}, {}
+    # Names the crate gives a pointer type anywhere (MAP_FAILED's
+    # `*mut c_void`): a number cannot say what they are, so they are left
+    # to the manifest (J21: memmap2 compares MAP_FAILED with a pointer,
+    # and its u64 here did not build).
+    pointers = set()
     for root, dirs, files in os.walk(os.path.join(crate, "src")):
         dirs.sort()
         # Not this module's own files (src/unix/taaj, src/new/taaj): the
@@ -271,7 +276,9 @@ def auto_constants(crate, usable):
         in_unix = (os.path.relpath(root, crate) + os.sep).startswith(os.path.join("src", "unix") + os.sep)
         for name in sorted(files):
             if name.endswith(".rs"):
-                for m in re.finditer(r"pub const (\w+): ([\w:]+) =", open(os.path.join(root, name), errors="replace").read()):
+                text = open(os.path.join(root, name), errors="replace").read()
+                pointers |= set(re.findall(r"pub const (\w+): \*(?:mut|const) ", text))
+                for m in re.finditer(r"pub const (\w+): ([\w:]+) =", text):
                     kind = m.group(2).replace("crate::", "")
                     for table in (unix_votes, votes) if in_unix else (votes,):
                         table.setdefault(m.group(1), {}).setdefault(kind, 0)
@@ -288,7 +295,7 @@ def auto_constants(crate, usable):
             known[name] = min(kinds, key=lambda kind: (-kinds[kind], kind))
     skip = ("pthread_", "sighandler_t", "sem_t", "locale_t", "DIR", "int_least", "int_fast", "uint_least", "uint_fast")
     return [(n, known[n]) for n in sorted(macros)
-            if n in known and not known[n].startswith(skip) and "INITIALIZER" not in n
+            if n in known and n not in pointers and not known[n].startswith(skip) and "INITIALIZER" not in n
             and not n.startswith(("IN6ADDR_", "INT_LEAST", "INT_FAST", "UINT_LEAST", "UINT_FAST"))]
 
 

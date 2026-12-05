@@ -26,3 +26,11 @@ experimental-targets = ""
 
 [rust]
 channel = "stable"
+
+# C and C++ for TheTaaJ, for the crates that build some (J21 step 2):
+# LLVM 23's clang with TheTaaJ's headers and libc++ 23
+# (taaj-bin/, made by tools/build-rustc.sh from ports/rustc/*.in).
+[target.x86_64-unknown-taaj]
+cc = "@DEST@/taaj-bin/x86_64-taaj-cc"
+cxx = "@DEST@/taaj-bin/x86_64-taaj-c++"
+ar = "@ROOT@/host-tools/llvm-23.1.5/bin/llvm-ar"
