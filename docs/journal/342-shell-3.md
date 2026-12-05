@@ -1,6 +1,6 @@
 # A pager, and help a command at a time (J48)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. Branch `shell-3`, after `shell-2` (J85, whose raw mode the pager stands on). Item J48 of `docs/items/thejat-vm.md` (J91's last part).*
+*Journal entry #342 · MaK-WSL/sched, 2026-12-04. Branch `shell-3`, after `shell-2` (J85, whose raw mode the pager stands on). Item J48 of `docs/items/thejat-vm.md` (J91's last part).*
 
 ## Why
 
