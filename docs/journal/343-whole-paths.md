@@ -1,6 +1,6 @@
 # httpd and fileman, started in another directory, looked for their files there (whole-paths)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. Found by the user, trying main's network in VMware Workstation.*
+*Journal entry #343 · MaK-WSL/sched, 2026-12-04. Found by the user, trying main's network in VMware Workstation.*
 
 ## Bugs
 
