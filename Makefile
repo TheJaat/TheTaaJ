@@ -3216,7 +3216,11 @@ LLVM_X86_DIR  = $(BUILD_DIR)/llvm/x86_64
 LLVM_A64_DIR  = $(BUILD_DIR)/llvm/aarch64
 LLVM_TOOLS    = llvm-tblgen llvm-mc llc clang lld
 CLANG_TBLGEN  = $(HOST_LLVM)/bin/clang-tblgen
-LLVM_TBLGEN   = $(HOST_LLVM)/bin/llvm-tblgen
+# override: the night runner (tools/night-test.py) and the old way of
+# building, `make LLVM_TBLGEN=...` from LLVM 18's env.sh, name LLVM 18's
+# on the command line - for LLVM 23's .td files, and as the host tools
+# whose output TheTaaJ's must match, it must be 23's.
+override LLVM_TBLGEN := $(HOST_LLVM)/bin/llvm-tblgen
 LLVM64_LOG    = $(BUILD_DIR)/llvm64.log
 LLVM_A64_LOG  = $(BUILD_DIR)/aarch64/llvm.log
 TAAJ_LLVM_CXXFLAGS     = $(TAAJ_CXX_BASE) -std=c++17 -fno-rtti -fno-exceptions -w -nostdinc++ \

@@ -649,7 +649,7 @@ struct line {
 };
 
 static struct line ahead;
-static int have_ahead, ahead_file_ended;
+static int have_ahead;
 static long line_number;
 
 static void finish_in_place(void)
@@ -730,10 +730,8 @@ static void fill_ahead(void)
         return;
     if (read_ahead()) {
         have_ahead = 1;
-        ahead_file_ended = 0;
         return;
     }
-    ahead_file_ended = 1;
     if (separate)
         return;
     while (open_next())

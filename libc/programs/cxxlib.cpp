@@ -411,13 +411,23 @@ static void locales()
     const char a[] = "a", b[] = "b";
     check(std::use_facet<std::collate<char>>(c).compare(a, a + 1, b, b + 1) < 0,
           "a locale's collate orders letters by their codes");
+    // Locales by name are the C library's (newlocale, J87): "C", "POSIX"
+    // and any UTF-8 one - TheTaaJ's UTF-8 locale, whatever language it
+    // names, as setlocale takes it - and nothing else.
     bool refused = false;
     try {
-        std::locale german("de_DE.UTF-8");
+        std::locale latin("de_DE.ISO-8859-1");
     } catch (const std::runtime_error &) {
         refused = true;
     }
     check(refused, "a locale there is not throws runtime_error");
+    bool taken = true;
+    try {
+        std::locale german("de_DE.UTF-8");
+    } catch (const std::runtime_error &) {
+        taken = false;
+    }
+    check(taken, "a UTF-8 locale by any name is TheTaaJ's UTF-8 one, as setlocale takes it");
     std::ostringstream out;
     out.imbue(c);
     out << 1234567.5;
