@@ -99,6 +99,12 @@ A whole line in one piece is not a key: the panel's menu asking for a program (K
    - **Fix:** each constant's type is the one most of the crate's systems give it - its Unix systems first, then any - among the types this module can name (Rust's, C's `c_*`, the module's own and the crate root's), with ties broken by the type's name. The walk is sorted. The first try of this fix voted Linux's `Ioctl` for `TCGETS` and its kin, a type this module does not have (7 errors): hence "can name".
    - **Proof:** `std64-test` and `aarch64-std-test` passed (`[rusthello] 28 checks, all passed` on each CPU), with `O_CLOEXEC: c_int` and `TCGETS: c_int`. The night test's next try of this branch.
 
+10. **Found by the night test of 2026-12-04: `aarch64-uefi-test` looked for the shell's answer only at a line's start.**
+   - **Evidence:** in shell-1's tries 2, 4, 5 and 6, `aarch64-uefi-test` failed its first pass: `uefi: the shell did not answer`. In try 6 it failed the retry too. `build/aarch64/uefi.log` had the answer, after the prompt: `taaj:/> booted by uefi`.
+   - **Cause:** this branch's keyboard shell (sh, with its line editor) writes `taaj:/> ` before it reads the next line. On 4 CPUs, `echo`'s output can come after the prompt, on the same line. `aarch64-uefi-test.sh` read `^booted by uefi` and `^Hello from C`. Whether it passed depended on which CPU wrote first.
+   - **Fix (TheKernel: `kernel64/scripts/aarch64-uefi-test.sh`):** `(^|> )booted by uefi` and `(^|> )Hello from C`: at a line's start or right after the prompt. Not anywhere in a line: the typed line, echoed, has the same words (`taaj:/> echo booted by uefi`).
+   - **Proof:** the new patterns find both answers in the failed log, and do not match `taaj:/> echo booted by uefi`. `make aarch64-uefi-test` passed (10:14). The night test's next try of this branch.
+
 ## What is still missing
 
 - The environment for programs started at the keyboard: `abi::init::Run` has none. Refused by name until then (K?-keyboard-environment).
