@@ -14,9 +14,11 @@ extern crate alloc;
 use abi::settings::{NO_SUCH, OK, REFUSED};
 use protocols::settings;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use servicefile::settings::{split, Settings};
 use taaj::files::Files;
+use taaj::sync::Mutex;
 use taaj::{println, Handle};
 
 taaj::program!(main);
@@ -24,24 +26,121 @@ taaj::program!(main);
 /// Where they are kept on the disk.
 const FILE: &str = "etc/settings";
 
+/// How many requests are kept while the settings are read (beyond
+/// pings): past that, the channels are not read until they are.
+const PENDING_MAX: usize = 64;
+
 fn main() -> i64 {
     let (Some(look), Some(change), Some(files)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[settings] started without its channels");
         return 1;
     };
-    let files = Files::new(files);
-    let mut text = Vec::new();
-    let _ = files.read(FILE, |bytes| text.extend_from_slice(bytes));
-    let mut table = Settings::parse(core::str::from_utf8(&text).unwrap_or(""));
-    println!("[settings] ready: {} settings from /{FILE}", table.list("").count());
-    let mut watchers: Vec<(String, Handle)> = Vec::new();
-    loop {
-        let Ok(index) = taaj::object_wait(&[look, change]) else { return 2 };
-        let channel = if index == 0 { look } else { change };
-        let mut message = [0u8; 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
-        let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-        let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return 0 };
-        let Some(&answer) = handles[..count].first() else { continue };
+    // The settings are read on a thread of their own, and pings are
+    // answered meanwhile: init's watchdog asks from the start, and the
+    // file service may still be mounting the disk - under load, longer
+    // than the watchdog's patience. Read here first, as at first, a slow
+    // mount stopped settingsd ("settingsd has not answered for 2 s",
+    // aarch64-tcc-test, TheTaaJ test-day-fixes). Anything else asked
+    // meanwhile is kept, and answered in order once they are read.
+    let text = match load(files) {
+        Some((loaded, done)) => {
+            let mut pending: Vec<(Handle, Vec<u8>, Vec<u64>)> = Vec::new();
+            loop {
+                let waiting: &[Handle] = if pending.len() < PENDING_MAX { &[done, look, change] } else { &[done] };
+                let Ok(index) = taaj::object_wait(waiting) else { return 2 };
+                if index == 0 {
+                    break;
+                }
+                let channel = waiting[index];
+                let mut message = [0u8; MESSAGE_MAX];
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return 0 };
+                if matches!(settings::Request::decode(&message[..n]), Some(settings::Request::Ping(_))) {
+                    if let Some(&answer) = handles[..count].first() {
+                        let _ = taaj::send(answer, &[OK], &[]);
+                    }
+                    for &handle in &handles[..count] {
+                        let _ = taaj::close(handle);
+                    }
+                } else {
+                    pending.push((channel, message[..n].to_vec(), handles[..count].to_vec()));
+                }
+            }
+            let _ = taaj::close(done);
+            let text = loaded.lock().take().unwrap_or_default();
+            let mut service = Service::new(&text, files, change);
+            for (channel, message, handles) in pending {
+                service.serve(channel, &message, &handles);
+            }
+            return service.run(look, change);
+        }
+        // No thread: read here, as before.
+        None => {
+            let mut text = Vec::new();
+            let _ = Files::new(files).read(FILE, |bytes| text.extend_from_slice(bytes));
+            text
+        }
+    };
+    Service::new(&text, files, change).run(look, change)
+}
+
+/// The settings file, read by a thread: what it held (once read), and a
+/// channel that has a message when it is. None if no thread could be
+/// started.
+fn load(files: Handle) -> Option<(Arc<Mutex<Option<Vec<u8>>>>, Handle)> {
+    let (tell, done) = taaj::channel_create().ok()?;
+    let loaded: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let kept = Arc::clone(&loaded);
+    let started = taaj::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = Files::new(files).read(FILE, |bytes| text.extend_from_slice(bytes));
+        *kept.lock() = Some(text);
+        let _ = taaj::send(tell, b"read", &[]);
+        let _ = taaj::close(tell);
+    });
+    if started.is_err() {
+        let _ = taaj::close(tell);
+        let _ = taaj::close(done);
+        return None;
+    }
+    Some((loaded, done))
+}
+
+/// The longest request.
+const MESSAGE_MAX: usize = 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX;
+
+/// The settings and who watches them.
+struct Service {
+    table: Settings,
+    watchers: Vec<(String, Handle)>,
+    files: Files,
+    change: Handle,
+}
+
+impl Service {
+    fn new(text: &[u8], files: Handle, change: Handle) -> Service {
+        let table = Settings::parse(core::str::from_utf8(text).unwrap_or(""));
+        println!("[settings] ready: {} settings from /{FILE}", table.list("").count());
+        Service { table, watchers: Vec::new(), files: Files::new(files), change }
+    }
+
+    fn run(mut self, look: Handle, change: Handle) -> i64 {
+        loop {
+            let Ok(index) = taaj::object_wait(&[look, change]) else { return 2 };
+            let channel = if index == 0 { look } else { change };
+            let mut message = [0u8; MESSAGE_MAX];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            let Ok((n, count)) = taaj::receive(channel, &mut message, &mut handles) else { return 0 };
+            self.serve(channel, &message[..n], &handles[..count]);
+        }
+    }
+
+    /// One request, on `channel`, with its handles: answered on the first.
+    fn serve(&mut self, channel: Handle, message: &[u8], handles: &[u64]) {
+        let (table, watchers, files, change) = (&mut self.table, &mut self.watchers, &self.files, self.change);
+        let count = handles.len();
+        let Some(&answer) = handles.first() else { return };
+        let n = message.len();
         let mut reply: Vec<u8> = Vec::new();
         // The protocol, written out from idl/settings.idl (K151).
         let request = settings::Request::decode(&message[..n]);
@@ -107,7 +206,7 @@ fn main() -> i64 {
             }
             _ => reply.push(REFUSED),
         }
-        for &extra in handles[..count].iter().skip(kept) {
+        for &extra in handles.iter().skip(kept) {
             let _ = taaj::close(extra);
         }
         let _ = taaj::send(answer, &reply, &[]);

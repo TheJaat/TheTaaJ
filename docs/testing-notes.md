@@ -7553,3 +7553,11 @@ Part 2 (main-fixes):
 
 - `manydev64-test` (new): a q35 with 40 root ports - more PCI functions than a channel holds; every one must reach init, at boot and when keeper starts init again.
 - A machine to try by hand: VMware Workstation, the ISO as a SATA CD under UEFI, a TaajFS disk (`make run-disk RUN_DISK=build/vmware-disk.img`, then `qemu-img convert -f raw -O vmdk`) on SATA. Its log should say `[pci] N of N functions handed to init` and `[fs] ready: TaajFS on the disk`, and `ls` list the files.
+
+---
+
+## 332 · What the night's test64 runs found (2026-12-03)
+
+[The entry](journal/332-test-day-fixes.md)
+
+- `threadcheck`'s K98 measure must be at least 270 ms (it was 150).
