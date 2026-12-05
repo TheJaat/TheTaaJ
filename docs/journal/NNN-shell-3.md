@@ -63,7 +63,7 @@ Not this branch's code: the night runner's tree lost the host's LLVM 23.
 - **Evidence:** `shell-3`'s second and third tries: `std64-test` failed with `put: no free blocks` and `FAIL: cannot put rusthello on the disk`. That is the step that copies `rusthello-x86_64` (1.1 MiB) onto the test disk before the boot. `aarch64-std-test` passed.
 - **Cause:** the same full 12 MiB disk. `std64-test` (std-2, from main) makes the usual test disk with every program on it and then adds rusthello. Main left just enough room; this branch's `less` and help pages left too little.
 - **Fix (Makefile):** `std64-test` and `aarch64-std-test` use `BOOT_TEST_DISK_BLOCKS` (16 MiB) too. The AArch64 disk still had room, but it holds the same programs and will run out next. `std-test.sh` does not check the disk's size. This is in std-2's test rules (TheJat-WSL's Era 9), so it is noted for TheJat-WSL in who-does-what.
-- **Proof:** `make std64-test aarch64-std-test`, then the night test's next try.
+- **Proof:** `make std64-test aarch64-std-test` passed (17:19): `[rusthello] 28 checks, all passed` on both. The night test's next try.
 
 The same night test's `aarch64-test` failed once on `a53`'s timer line: `10 interrupts in 86 ms (expected 100)`. The check needs 90 to 299 ms. Every other boot in that run gave 96 to 100, and the retry ran it again. That is a host stall in an emulated (TCG) boot, not this branch.
 
