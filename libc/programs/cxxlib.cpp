@@ -31,6 +31,7 @@
 #include <iomanip>
 #include <iostream>
 #include <list>
+#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -400,6 +401,39 @@ static void streams()
     check(count == 3, "getline");
 }
 
+// Locales by name (libc's newlocale since entry 104): TheTaaJ has one,
+// "C", also called "POSIX" and "" (the user's), and no other.
+static void locales()
+{
+    std::locale c("C"), posix("POSIX"), user("");
+    check(c.name() == "C" && posix.name() == "POSIX", "std::locale made by name");
+    check(std::use_facet<std::numpunct<char>>(user).decimal_point() == '.', "the user's locale writes a point");
+    const char a[] = "a", b[] = "b";
+    check(std::use_facet<std::collate<char>>(c).compare(a, a + 1, b, b + 1) < 0,
+          "a locale's collate orders letters by their codes");
+    // Locales by name are the C library's (newlocale, J87): "C", "POSIX"
+    // and any UTF-8 one - TheTaaJ's UTF-8 locale, whatever language it
+    // names, as setlocale takes it - and nothing else.
+    bool refused = false;
+    try {
+        std::locale latin("de_DE.ISO-8859-1");
+    } catch (const std::runtime_error &) {
+        refused = true;
+    }
+    check(refused, "a locale there is not throws runtime_error");
+    bool taken = true;
+    try {
+        std::locale german("de_DE.UTF-8");
+    } catch (const std::runtime_error &) {
+        taken = false;
+    }
+    check(taken, "a UTF-8 locale by any name is TheTaaJ's UTF-8 one, as setlocale takes it");
+    std::ostringstream out;
+    out.imbue(c);
+    out << 1234567.5;
+    check(out.str() == "1.23457e+06", "a stream imbued with \"C\" writes as before");
+}
+
 static void the_rest()
 {
     std::optional<int> maybe;
@@ -447,9 +481,9 @@ static void threads()
     recursive.unlock();
     recursive.unlock();
 
-    // Its first use makes it, from its starting value (-femulated-tls:
-    // __emutls_get_address, libc/src/threads.rs), and it then keeps
-    // what is put in it.
+    // ELF thread-local storage, as in C (entry 104; before it
+    // -femulated-tls): each thread's copy is beside its thread pointer,
+    // made from the program's TLS image, and keeps what is put in it.
     per_thread += 1;
     check(per_thread == 8, "a thread_local variable");
 
@@ -521,6 +555,24 @@ static void threads()
     thrower.join();
     check(caught, "an exception thrown and caught on another thread");
 
+    // Four threads throwing at once (J16): libunwind's cache of the
+    // tables it found is shared, under a lock.
+    std::atomic<int> thrown{0};
+    workers.clear();
+    for (int n = 0; n < 4; n++)
+        workers.emplace_back([&, n] {
+            for (int i = 0; i < 2000; i++) {
+                try {
+                    throw n * 10000 + i;
+                } catch (int value) {
+                    thrown += value == n * 10000 + i;
+                }
+            }
+        });
+    for (auto &worker : workers)
+        worker.join();
+    check(thrown == 8000, "4 threads throw and catch 2,000 exceptions each, at once");
+
     auto answer = std::async(std::launch::async, [] { return 6 * 7; });
     check(answer.get() == 42, "std::async: a thread of its own, its answer through a future");
 }
@@ -540,6 +592,7 @@ int main(int argc, char **argv)
     strings();
     containers();
     streams();
+    locales();
     the_rest();
     threads();
     std::cout << "c++: " << checks << " checks, " << (failures ? "some FAILED" : "all passed") << std::endl;

@@ -1,0 +1,10 @@
+[package]
+name = "rusthello"
+version = "0.1.0"
+edition = "2021"
+description = "Rust's std on TheTaaJ (J15): a program that uses it - files, the environment, threads, time, a child process"
+publish = false
+
+[profile.release]
+panic = "unwind"
+opt-level = 2

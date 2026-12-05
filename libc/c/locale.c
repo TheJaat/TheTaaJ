@@ -1,7 +1,9 @@
-/* locale.c - the one locale there is, "C" (locale.h), and the two
- * string functions that depend on a locale: in "C", comparing letters
- * is comparing their codes, so strcoll is strcmp and strxfrm a copy. */
+/* locale.c - the locales there are, "C" and C.UTF-8 (locale.h), their
+ * locale object, and the two string functions that depend on a locale:
+ * in "C", comparing letters is comparing their codes, so strcoll is
+ * strcmp and strxfrm a copy. */
 
+#include <errno.h>
 #include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
@@ -62,6 +64,55 @@ char *setlocale(int part, const char *name)
 size_t __ctype_get_mb_cur_max(void)
 {
     return __taaj_utf8 ? 4 : 1;
+}
+
+/* The names setlocale takes: "C", "POSIX", "" and a UTF-8 one. */
+static int known(const char *name)
+{
+    return strcmp(name, "C") == 0 || strcmp(name, "POSIX") == 0 || name[0] == '\0' || utf8_name(name);
+}
+
+/* The locale object (POSIX 2008), libc++'s way to its locale: one, as
+ * each *_l function ignores it - the program's LC_CTYPE (setlocale) is
+ * what they all use. Every locale_t there is points here. */
+struct __locale_struct {
+    char name[2];
+};
+static struct __locale_struct c_locale = { "C" };
+
+locale_t newlocale(int parts, const char *name, locale_t base)
+{
+    (void)base; /* nothing to free: it is c_locale too */
+    if ((parts & ~LC_ALL_MASK) != 0 || name == NULL) {
+        errno = EINVAL;
+        return 0;
+    }
+    if (!known(name)) {
+        errno = ENOENT;
+        return 0;
+    }
+    return &c_locale;
+}
+
+locale_t duplocale(locale_t locale)
+{
+    (void)locale;
+    return &c_locale;
+}
+
+void freelocale(locale_t locale)
+{
+    (void)locale;
+}
+
+/* Each thread's locale, kept in its thread record by the Rust half
+ * (threads.rs): not _Thread_local, which tcc's AArch64 linker cannot
+ * place. Takes the new one (0: only asks) and gives the one before. */
+locale_t __taaj_uselocale(locale_t locale);
+
+locale_t uselocale(locale_t locale)
+{
+    return __taaj_uselocale(locale);
 }
 
 struct lconv *localeconv(void)

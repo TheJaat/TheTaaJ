@@ -21,18 +21,19 @@ The order matters here: each item is needed by the ones after it.
 | J11 | **Wide characters**: `wchar_t` functions, `mbrtowc`, `wcrtomb` in UTF-8 | M | **Done (entry 205)**, with J87: musl's conversions, wctype and wcs*/wmem*, TheTaaJ's wcsto* and wide I/O; wide printf/scanf not yet; libc-test 66.1% and 64.9% |
 | J12 | **`dlopen`/`dlsym` stubs answering "unsupported"** honestly | S | **Done (entry 100)**: `dlopen(NULL)` works, `dlsym` says no, `dlerror` says why |
 | J13 | **zlib** ported (for rustc's metadata compression) | S | **Done (entry 100)**: zlib 1.3.2 in `ports/zlib`, `make zlib64`/`zlib-aarch64` |
-| J14 | **LLVM 23** for TheTaaJ (our port is 18; rustc 1.100 needs 23) | L | Redo E1-E4's port on the new version, byte-for-byte checks again |
+| J14 | **LLVM 23** for TheTaaJ (our port is 18; rustc 1.100 needs 23) | L | **Done for x86_64 (entry 340)**: LLVM, Clang, lld and the C++ runtimes 23.1.5, built with a host LLVM 23; clang and lld 23 on TheTaaJ write and link byte for byte as the host's; C++ on real ELF TLS. AArch64's LLVM 23 is J110 (the user, 2026-12-05) |
+| J110 | **LLVM 23 for AArch64**: clang, lld, llc, llvm-mc and llvm-tblgen built for AArch64 TheTaaJ, and `aarch64-clang-test` and `aarch64-llvm-test` back in `make test64` | M | After J14 (x86_64). Until then AArch64 TheTaaJ has no clang or lld; the two tests still run alone. About 2-3 hours of building |
 
 ### Era 9 proper
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J15 | **R3 Rust's std**: `x86_64-unknown-taaj` and `aarch64-unknown-taaj`, std over our libc, `panic = "abort"` first | L | Done when files, env, `Command`, threads and time work on both arches |
-| J16 | **R3b unwinding**, if rustc needs it (libunwind for TheTaaJ, `.eh_frame_hdr`) | M | |
+| J15 | **R3 Rust's std**: `x86_64-unknown-taaj` and `aarch64-unknown-taaj`, std over our libc, `panic = "abort"` first | L | **Done (`std-1`)**: std for `x86_64-unknown-taaj` and `aarch64-unknown-taaj` over our libc - the libc crate's module written from libc/include with every layout asserted, std patched (posix_spawn, the monotonic condition clock, getrandom), tools/build-std.sh from the pinned nightly; `rusthello`'s 23 checks (files, env, threads, time, Command) pass on both CPUs (std64-test, aarch64-std-test). std's own tests: after J16 |
+| J16 | **R3b unwinding**, if rustc needs it (libunwind for TheTaaJ, `.eh_frame_hdr`) | M | **Done (entry 337)**: panics unwind (both targets, std with panic_unwind), through the C++ port's libunwind, now built with threads; rusthello catches panics, drops values on the way, 1000 panics on 4 threads, a backtrace; cxxlib throws on 4 threads at once. Function names in backtraces: with J21 |
 | J21 | **R4 rustc runs on TheTaaJ**, cross-built with `x.py`; `taajfs.rlib` byte for byte as the host's | L | |
 | J22 | **R5 a Makefile driving rustc without cargo**, checked against cargo on the host | L | |
-| J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | The bootloader change itself is MaK-WSL's (rule 5); TheJat-VM ports nasm The bootloader half (stage2 built with clang) on MaK-WSL's branch `boot-secure` (journal entry 259), merged |
-| J24 | **R6 our own ISO 9660 / El Torito writer** (a Rust program) | M | |
+| J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | **Done (entry 334)**: NASM 3.01 in `ports/nasm` (its C as released, `config/config.h` by hand), `make nasm64`/`nasm-aarch64`/`nasm-host`; `nasm64-test` and `aarch64-nasm-test` assemble the BIOS loader's own sources on TheTaaJ, every file byte for byte as the same NASM on the host; on the run disks. The bootloader half (stage2 built with clang) was MaK-WSL's, `boot-secure` (entry 259) |
+| J24 | **R6 our own ISO 9660 / El Torito writer** (a Rust program) | M | **Done (`iso-1`)**: `tools/mkiso` - ISO 9660 with El Torito (BIOS and UEFI) and the hybrid MBR with partition 1's own descriptors and appended partitions, reproducible to the byte; every image and script uses it, xorriso only reads one in a host test |
 | J25 | **R6 the milestone**: `make` on TheTaaJ builds everything, the image boots and passes test64, and builds itself again to the same bytes | L | |
 
 ### Memory, also needed for big builds
@@ -61,14 +62,14 @@ The order matters here: each item is needed by the ones after it.
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J43 | Shell: variables, `if`, `for`, `&&`, `||`, `;`, wildcards | M | Build scripts need them. `sh` has them; Era 20's J82 brings them to the shell at the keyboard. **Done by J82 (entry NNN, shell-1)** |
-| J44 | Shell: `2>`, `2>&1`, here-documents, `exec` for the last command | S | `sh` has them; Era 20's J82. **Done by J82 (entry NNN, shell-1)** for scripts and copies of the shell; at the keyboard `2>`, `2>&1` and here-documents are refused by name until a program's standard error is the shell's to choose |
+| J43 | Shell: variables, `if`, `for`, `&&`, `||`, `;`, wildcards | M | Build scripts need them. `sh` has them; Era 20's J82 brings them to the shell at the keyboard. **Done by J82 (entry 339, shell-1)** |
+| J44 | Shell: `2>`, `2>&1`, here-documents, `exec` for the last command | S | `sh` has them; Era 20's J82. **Done by J82 (entry 339, shell-1)** for scripts and copies of the shell; at the keyboard `2>`, `2>&1` and here-documents are refused by name until a program's standard error is the shell's to choose |
 | J45 | Rebuild only what changed in `/src/build` (make with real dependencies) | S | **Done (entries 083 and 245)**: make rebuilds only what is out of date (083); the hand-written header rules made whole (`u128.h`, 245). Generated ones need tcc's `-MT` |
 | J46 | Install the built libc and programs over `/lib` and the root | S | **Done (entry 245)**: `make install` in `/src/libc/c` puts libc.a over `/lib`'s and the 12 programs into `/bin`, each copied beside its place and renamed over it; `libmake64-test` checks it |
 | J47 | `cp -r`, `rm -r`, `mv`/`cp` with many names, `find`, `grep`, `diff`, `wc`, `sort`, `head`, `tail` | M | **Done (entry 234)**: `head`, `tail`, `sort`, `grep`, `find`, `diff` in C (`libc/programs`), held to GNU's by `make tools-check`; `cp -r`, `rm -r`, `cp`/`mv` with several names; `getline` in the C library. `wc` stays the Rust one |
 | J48 | A pager (`less`-like) and per-command help | S | **Done (entry NNN, shell-3)**: `less FILE` on termios's raw mode; `help` lists the names, `help NAME` tells of one |
 | J49 | Editor: undo, selection, copy and paste, search, go to line, line wrap | M | **Done (entry 228)**, by MaK-WSL/desktop (its lane): every change through `gui::text`'s two primitives, kept to undo (Ctrl+Z, Ctrl+Y; a word typed is one change, a paste one, a selection typed over one); Shift with the moves, a drag, Ctrl+A select; Ctrl+Shift+C, X (new: `Event::Cut`), V; Ctrl+F, Ctrl+N find, round to the start; Ctrl+L go to line; Ctrl+W wrap, the view by rows |
-| J50 | `git`-like tool, or at least `patch` | L | Later |
+| J50 | `git`-like tool, or at least `patch` | L | **Done (entry 335)**, as `patch`: POSIX's, in C beside the other tools (`libc/programs/patch.c`) - unified, context and POSIX's default diffs, offsets and fuzz, rejects, -p/-R/-N/-o/-b/-l/-E; `tools-check` holds it to GNU patch (45 cases), `tools64-test` runs it on both CPUs. A `git`-like tool is not made: nothing on TheTaaJ needs one yet |
 
 ### Test suite health
 
@@ -79,5 +80,5 @@ The order matters here: each item is needed by the ones after it.
 | J53 | A test for the ticks mutation from entry 097 (late timer interrupts) | S | **Done (entry 128)**: the late-interrupts self-test (35 ms with interrupts off); entry 097's mutation now caught on x86 (on AArch64 it changes nothing) |
 | J54 | A fresh `git clone --recurse-submodules` builds and passes (in a clean container) | S | **Done (entry 133)**, by J92 |
 | J55 | Programs moved into `/bin` on the run disks (libc's exec and the shell both look there, entries 100 and 101) | S | **Done (entry 187)**: the run disks, `make cput`, `put-tcc.sh` (`/bin/tcc`) and the shared test disk put every program in `/bin`; `put-program` removes an older disk's copy in the root as it fills `/bin`; the tests that read a program as data name `bin/ls` and `/bin/cwords` |
-| J56 | zlib (and later other libraries) installed on TheTaaJ's disk with its header, for programs compiled there | S | With step E, when there is a place for libraries on the disk |
+| J56 | zlib (and later other libraries) installed on TheTaaJ's disk with its header, for programs compiled there | S | **Done (entry 333)**: `tools/put-zlib.sh` installs `/lib/libz.a`, `/include/zlib.h` and a configured `zconf.h` on the run disks and the tcc boots' disks; `tcc64-test` and `aarch64-tcc-test` compile a zlib program there with `-lz`, whose `hello.gz` the host's zlib reads |
 | J57 | exec without the go-between: signals sent to it passed on to the program it started, and a keyboard handed on | M | Entry 100's exec is spawn-and-wait |

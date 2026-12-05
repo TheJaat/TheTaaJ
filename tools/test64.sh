@@ -7,7 +7,8 @@
 #                       2. smp64-test alone (its 20-CPU boot needs every
 #                          boot slot, entry 117);
 #                       3. every other part, in parallel - the longest
-#                          first, by the last run's times (below).
+#                          first, by the last run's times (below);
+#                       4. the parts in LAST, alone, after them all.
 #                       A failing part does not stop the others - nor does
 #                       smp64-test the parts after it: one run reports
 #                       every failure. Only a failed build stops it: the
@@ -34,6 +35,12 @@
 # those times, and a part with none yet (a new one) before them all. The
 # Makefile's order is the first run's.
 set -u
+# Parts run alone, after the others. audio64-test: what it checks is the
+# sound QEMU writes on the host, and QEMU takes the samples from the
+# guest's ring by host time - on a host busy with the other parts the
+# recording came out broken up and off pitch (413 Hz for 440), while the
+# guest had played every byte right (the night test of 2026-12-04).
+LAST="audio64-test"
 mkdir -p build
 FAILED=build/test64-failed
 LOG=build/test64-parts.log
@@ -61,6 +68,17 @@ if [ "${1:-}" = again ]; then
     echo "test64-again: $(echo $last)"
 fi
 
+# 0. LLVM 23 for the host (tools/build-host-llvm.sh; a moment when it is
+# built, an hour or two in a new tree): before anything else, in a make
+# of its own - the Makefile puts it first on PATH only if it is there
+# when the Makefile is read, and every C and C++ build after it needs it
+# (libc++ 23's headers need clang 21 or later). A new night tree built
+# libc++ with clang 18 without it (llvm-23b's first night run).
+if ! $MAKE --no-print-directory host-llvm; then
+    echo test64-shared > "$FAILED"
+    echo "test64: FAILED: LLVM 23 for the host (make host-llvm) - nothing was tested"
+    exit 1
+fi
 if ! $MAKE --no-print-directory test64-shared; then
     echo test64-shared > "$FAILED"
     echo "test64: FAILED: the shared builds - nothing was tested"
@@ -71,6 +89,18 @@ fi
 if [ $smp = yes ]; then
     $MAKE --no-print-directory smp64-test || echo smp64-test >> "$FAILED"
 fi
+
+# The LAST parts asked for are kept out of the parallel ones.
+last_parts=
+rest=
+for part in $parts; do
+    case " $LAST " in
+    *" $part "*) last_parts="$last_parts $part" ;;
+    *) rest="$rest $part" ;;
+    esac
+done
+all_parts=$parts
+parts=$rest
 
 if [ -n "$(echo $parts)" ]; then
     skip=
@@ -108,13 +138,19 @@ if [ -n "$(echo $parts)" ]; then
             esac
         done
         if [ $found = no ]; then  # not understood: all of them again
-            if [ "$parts" = "$TEST64_PARTS" ]; then echo test64-parts >> "$FAILED"
+            if [ "$all_parts" = "$TEST64_PARTS" ]; then echo test64-parts >> "$FAILED"
             else for part in $parts; do echo "$part" >> "$FAILED"; done
             fi
         fi
     fi
     rm -f "$LOG.status"
 fi
+
+for part in $last_parts; do
+    skip=
+    for target in $TEST64_SHARED; do skip="$skip -o $target"; done
+    { $MAKE --no-print-directory $skip "$part" 2>&1 || echo "$part" >> "$FAILED"; } | tee -a "$LOG"
+done
 
 if [ -s "$FAILED" ]; then
     sort -u "$FAILED" -o "$FAILED"

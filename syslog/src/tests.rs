@@ -132,6 +132,24 @@ fn the_last_boots_words_are_crash_lines_every_one_crit() {
 }
 
 #[test]
+fn the_last_boots_words_end_where_the_kernel_stopped() {
+    let mut lines = Lines::new();
+    let mut out = Vec::new();
+    lines.piece(Source::Crash, 77, b"*** KERNEL PANIC: at x.rs:1\n[test] resetting, for the ne", &mut out);
+    lines.piece(Source::Program(9), 78, b"half of another", &mut out);
+    assert_eq!(out.len(), 1, "the unfinished line waits");
+    lines.close(Source::Crash, &mut out);
+    let got: Vec<(&str, &str)> = out.iter().map(|l| (l.source.as_str(), l.text.as_str())).collect();
+    assert_eq!(got, [("crash", "*** KERNEL PANIC: at x.rs:1"), ("crash", "[test] resetting, for the ne")]);
+    // Only that source's: another's open line still waits, and closing
+    // again finds nothing.
+    lines.close(Source::Crash, &mut out);
+    assert_eq!(out.len(), 2);
+    lines.close(Source::Program(9), &mut out);
+    assert_eq!(out.last().map(|l| l.text.as_str()), Some("half of another"));
+}
+
+#[test]
 fn a_crash_report_comes_with_the_programs_last_lines() {
     let mut lines = Lines::new();
     lines.started(41, "oops");
@@ -169,4 +187,18 @@ fn a_crash_report_comes_with_the_programs_last_lines() {
 fn a_report_is_named_by_when_what_and_which() {
     assert_eq!(report_name(1_795_869_296_789_000_000, "oops", 41), "2026-11-28-123456-oops-41");
     assert_eq!(report_name(0, "pid 7", 7), "early-boot-pid-7-7");
+}
+
+#[test]
+fn a_report_in_pieces_is_one_report() {
+    let mut pieces = ReportPieces::new();
+    assert!(!pieces.is_pending());
+    assert_eq!(pieces.piece(9, 100, b"broke a rule\nst"), None);
+    assert_eq!(pieces.piece(9, 100, b"ack at 0x10\n"), None);
+    assert!(pieces.is_pending());
+    // Another report - another pid, or the same pid later - ends it.
+    assert_eq!(pieces.piece(10, 100, b"other"), Some((9, 100, b"broke a rule\nstack at 0x10\n".to_vec())));
+    assert_eq!(pieces.piece(10, 101, b"later"), Some((10, 100, b"other".to_vec())));
+    assert_eq!(pieces.finish(), Some((10, 101, b"later".to_vec())));
+    assert_eq!(pieces.finish(), None);
 }

@@ -1,0 +1,525 @@
+//! TheTaaJ's keys (K182): what the key service, `keyd`, keeps and does.
+//!
+//! A program is never given a key. It is given a channel to one, and asks
+//! keyd to use it: to seal and open data, to sign, to derive another key.
+//! This crate is all of keyd but its channels - the formats, the
+//! constructions and the rules - so that the host tests can reach every
+//! line of it.
+//!
+//! **Kinds.** A key is 32 secret bytes and what they are for:
+//! - `Seal`: sealing and opening (authenticated encryption, below);
+//! - `Sign`: an Ed25519 seed - signing, and its public key;
+//! - `Derive`: only for deriving other keys from (HKDF-SHA256), the same
+//!   ones each time for the same context: a disk's key from the machine's,
+//!   say (K109), with nothing more kept.
+//!
+//! **Sealing.** Each seal draws 24 random bytes, `nonce`; the key for this
+//! one message is HKDF-SHA256 keyed by the key (its salt, so HMAC's key)
+//! over `nonce` (its input), with SEAL_INFO; and the message is
+//! ChaCha20-Poly1305 under it, with
+//! a nonce of zeros - each message's key is used once. The sealed form is
+//! `nonce || ciphertext || tag`. A random 12-byte nonce under one key
+//! would be safe for 2^32 messages, counted across restarts, which keyd
+//! could not count for a key derived again after a boot; 24 bytes need no
+//! count (the same reasoning as XChaCha20's).
+//!
+//! **Kept keys.** A key may be kept, by name, in `/var/keys`: its secret
+//! sealed under the *master key*, which nothing keeps - Argon2id makes it
+//! from a passphrase each time the ring is unlocked. The ring's own file
+//! holds Argon2id's parameters, its salt, and a check sealed under the
+//! master key, so that a wrong passphrase is told as wrong and not taken
+//! as a new one. A key's name is in what its seal covers: a key file
+//! renamed does not open.
+//!
+//! **Secrets are wiped**: every `Secret` when it is dropped, every key
+//! made for one message, and the passphrase's buffer by keyd.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use crypto::argon2::Params;
+use crypto::Suite;
+
+/// The longest name a kept key may have.
+pub const NAME_MAX: usize = 64;
+/// The most bytes sealed in one request: what fits in one message with
+/// its request's header, and its sealed form in the answer.
+pub const DATA_MAX: usize = 16 * 1024 - 128;
+/// What a seal adds: the nonce and the tag.
+pub const SEALED_EXTRA: usize = NONCE + TAG;
+/// The most additional data (bound to a seal, not in it).
+pub const AAD_MAX: usize = 255;
+/// The longest context a key is derived for.
+pub const CONTEXT_MAX: usize = 255;
+/// The longest passphrase taken.
+pub const PASSPHRASE_MAX: usize = 256;
+/// The most kept keys: their names, a line each, must fit one answer
+/// (List), and a disk is not to be filled with them.
+pub const KEPT_MAX: usize = 200;
+
+const NONCE: usize = 24;
+const TAG: usize = 16;
+const SALT: usize = 16;
+
+/// What the per-message key is made for (HKDF's info).
+const SEAL_INFO: &[u8] = b"TheTaaJ keyring seal 1";
+/// What a derived key is made with (HKDF's salt).
+const DERIVE_SALT: &[u8] = b"TheTaaJ keyring derive 1";
+/// What the ring's check seals, and what it is bound to.
+const CHECK_TEXT: &[u8] = b"TheTaaJ keyring 1";
+const CHECK_AAD: &[u8] = b"TheTaaJ keyring check";
+/// What a kept key's seal is bound to, before its kind and name.
+const KEY_AAD: &[u8] = b"TheTaaJ keyring key";
+
+const RING_MAGIC: &[u8; 8] = b"TAAJRING";
+const KEY_MAGIC: &[u8; 8] = b"TAAJKEY1";
+const RING_VERSION: u8 = 1;
+
+/// The ring's file and the directory its keys are in, under the file
+/// service's root.
+pub const DIRECTORY: &str = "var/keys";
+pub const RING_FILE: &str = "var/keys/ring";
+
+/// Argon2id's parameters for a new ring: 3 passes over 8 MiB, one lane.
+/// Kept in the ring's file, so a ring made later with more is read the
+/// same way. 8 MiB, not RFC 9106's 2 GiB: keyd runs on machines of 512
+/// MiB, emulated; it is what the ring's own file says that counts.
+pub const NEW_PARAMS: Params = Params { passes: 3, memory: 8 * 1024, lanes: 1 };
+/// The most memory a ring's file may ask for (KiB), and the most passes:
+/// a damaged or hostile file must not make keyd ask for more than a
+/// small machine has, nor work longer than init's watchdog waits (keyd
+/// answers nothing while Argon2id runs) - four times a new ring's.
+pub const MEMORY_MAX: u32 = 32 * 1024;
+pub const PASSES_MAX: u32 = 12;
+
+/// What a key is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Seal = 1,
+    Sign = 2,
+    Derive = 3,
+}
+
+impl Kind {
+    pub fn from_u8(byte: u8) -> Option<Kind> {
+        match byte {
+            1 => Some(Kind::Seal),
+            2 => Some(Kind::Sign),
+            3 => Some(Kind::Derive),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Seal => "seal",
+            Kind::Sign => "sign",
+            Kind::Derive => "derive",
+        }
+    }
+}
+
+/// Why something was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The data was changed, or not sealed with this key; or the wrong
+    /// passphrase.
+    Forged,
+    /// Not something this kind of key does.
+    WrongKind,
+    /// Too long, or too short to be what it says.
+    Length,
+    /// Not a name a key may have.
+    BadName,
+    /// A file that is not what it should be.
+    Damaged,
+    /// No such kept key.
+    NoSuch,
+    /// A kept key by that name already.
+    Exists,
+    /// The ring is locked: no kept key until it is unlocked.
+    Locked,
+    /// The disk refused (full, or not there).
+    Storage,
+    /// No random bytes.
+    Random,
+    /// As many kept keys as there may be.
+    Full,
+}
+
+impl Error {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Error::Forged => "not sealed with this key, or changed since",
+            Error::WrongKind => "not something this kind of key does",
+            Error::Length => "too long, or too short",
+            Error::BadName => "not a name a key may have (1 to 64 of a-z 0-9 . _ -, not starting with a dot)",
+            Error::Damaged => "a file in /var/keys is damaged",
+            Error::NoSuch => "no key by that name",
+            Error::Exists => "a key by that name already",
+            Error::Locked => "the keyring is locked",
+            Error::Storage => "the disk refused",
+            Error::Random => "no random bytes",
+            Error::Full => "as many kept keys as there may be",
+        }
+    }
+}
+
+/// 32 secret bytes, wiped when dropped.
+pub struct Secret([u8; 32]);
+
+impl Secret {
+    pub fn new(bytes: [u8; 32]) -> Secret {
+        Secret(bytes)
+    }
+
+    pub fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        crypto::ct::wipe(&mut self.0);
+    }
+}
+
+impl core::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// Where random bytes come from: `taaj::random` in keyd, a seeded
+/// generator in the tests.
+pub trait Random {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), Error>;
+}
+
+/// Where the ring's files are: the file service in keyd, a map in the
+/// tests. Paths are under the root (`var/keys/...`).
+pub trait Storage {
+    fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, Error>;
+    /// The whole file, replaced.
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error>;
+    /// Gone; Ok if it was not there.
+    fn remove(&mut self, path: &str) -> Result<(), Error>;
+    /// The names of the files in `DIRECTORY`.
+    fn list(&mut self) -> Result<Vec<String>, Error>;
+    fn make_directory(&mut self, path: &str) -> Result<(), Error>;
+}
+
+/// A new secret, from `random`.
+pub fn make(random: &mut dyn Random) -> Result<Secret, Error> {
+    let mut bytes = [0u8; 32];
+    random.fill(&mut bytes)?;
+    Ok(Secret(bytes))
+}
+
+/// The key one message is sealed with (see the crate's comment).
+fn message_key<S: Suite>(key: &Secret, nonce: &[u8]) -> Secret {
+    let mut out = [0u8; 32];
+    // HKDF-Extract is HMAC with the salt as its key: the secret there,
+    // the public nonce as the message - a PRF keyed by the secret.
+    S::hkdf_sha256(&key.0, nonce, SEAL_INFO, &mut out).expect("32 bytes is in range");
+    Secret(out)
+}
+
+/// `data` sealed under `key`, bound to `aad`: `nonce || ciphertext || tag`.
+pub fn seal<S: Suite>(key: &Secret, aad: &[u8], data: &[u8], random: &mut dyn Random) -> Result<Vec<u8>, Error> {
+    if data.len() > DATA_MAX || aad.len() > AAD_MAX {
+        return Err(Error::Length);
+    }
+    let mut nonce = [0u8; NONCE];
+    random.fill(&mut nonce)?;
+    Ok(seal_with::<S>(key, aad, data, &nonce))
+}
+
+fn seal_with<S: Suite>(key: &Secret, aad: &[u8], data: &[u8], nonce: &[u8; NONCE]) -> Vec<u8> {
+    let once = message_key::<S>(key, nonce);
+    let mut out = Vec::with_capacity(NONCE + data.len() + TAG);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(data);
+    let tag = S::chacha20poly1305_seal(&once.0, &[0u8; 12], aad, &mut out[NONCE..]);
+    out.extend_from_slice(&tag);
+    out
+}
+
+/// What `seal` made, opened: the data, or Forged (nothing of it given).
+pub fn open<S: Suite>(key: &Secret, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error> {
+    if sealed.len() < SEALED_EXTRA || sealed.len() > DATA_MAX + SEALED_EXTRA || aad.len() > AAD_MAX {
+        return Err(Error::Length);
+    }
+    let (nonce, rest) = sealed.split_at(NONCE);
+    let (body, tag) = rest.split_at(rest.len() - TAG);
+    let once = message_key::<S>(key, nonce);
+    let mut data = body.to_vec();
+    let tag: &[u8; TAG] = tag.try_into().expect("16 bytes");
+    if S::chacha20poly1305_open(&once.0, &[0u8; 12], aad, &mut data, tag).is_err() {
+        crypto::ct::wipe(&mut data);
+        return Err(Error::Forged);
+    }
+    Ok(data)
+}
+
+/// The key of `kind` derived from `key` for `context`: the same each time.
+/// The kind is part of what it is derived for, so the same context gives
+/// a sealing key and a signing key that have nothing in common.
+pub fn derive<S: Suite>(key: &Secret, kind: Kind, context: &[u8]) -> Result<Secret, Error> {
+    if context.len() > CONTEXT_MAX {
+        return Err(Error::Length);
+    }
+    let mut info = Vec::with_capacity(1 + context.len());
+    info.push(kind as u8);
+    info.extend_from_slice(context);
+    let mut out = [0u8; 32];
+    S::hkdf_sha256(DERIVE_SALT, &key.0, &info, &mut out).expect("32 bytes is in range");
+    Ok(Secret(out))
+}
+
+/// An Ed25519 signature of `message` by the seed `key`.
+pub fn sign<S: Suite>(key: &Secret, message: &[u8]) -> [u8; 64] {
+    S::ed25519_sign(&key.0, message)
+}
+
+/// The public half of the Ed25519 seed `key`.
+pub fn public<S: Suite>(key: &Secret) -> [u8; 32] {
+    S::ed25519_public(&key.0)
+}
+
+/// Whether `name` may name a kept key: 1 to NAME_MAX of `a-z 0-9 . _ -`,
+/// not starting with a dot (no `.`, `..`, or hidden file), and not the
+/// ring's own file.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= NAME_MAX
+        && !name.starts_with('.')
+        && name != "ring"
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_' || b == b'-')
+}
+
+fn key_path(name: &str) -> String {
+    let mut path = String::from(DIRECTORY);
+    path.push('/');
+    path.push_str(name);
+    path.push_str(".key");
+    path
+}
+
+fn key_aad(kind: Kind, name: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(KEY_AAD.len() + 1 + name.len());
+    aad.extend_from_slice(KEY_AAD);
+    aad.push(kind as u8);
+    aad.extend_from_slice(name.as_bytes());
+    aad
+}
+
+/// The ring's file, read: its parameters, salt and check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RingFile {
+    passes: u32,
+    memory: u32,
+    lanes: u32,
+    salt: [u8; SALT],
+    check: Vec<u8>,
+}
+
+const CHECK_LENGTH: usize = NONCE + CHECK_TEXT.len() + TAG;
+const RING_LENGTH: usize = 8 + 1 + 12 + SALT + CHECK_LENGTH;
+
+impl RingFile {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(RING_LENGTH);
+        out.extend_from_slice(RING_MAGIC);
+        out.push(RING_VERSION);
+        out.extend_from_slice(&self.passes.to_le_bytes());
+        out.extend_from_slice(&self.memory.to_le_bytes());
+        out.extend_from_slice(&self.lanes.to_le_bytes());
+        out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&self.check);
+        out
+    }
+
+    /// Read strictly: the exact length, the magic, the version, and
+    /// parameters keyd will run (no more memory or passes than the
+    /// limits, one lane).
+    fn decode(bytes: &[u8]) -> Result<RingFile, Error> {
+        if bytes.len() != RING_LENGTH || &bytes[..8] != RING_MAGIC || bytes[8] != RING_VERSION {
+            return Err(Error::Damaged);
+        }
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+        let (passes, memory, lanes) = (word(9), word(13), word(17));
+        if !(1..=PASSES_MAX).contains(&passes) || lanes != 1 || !(8..=MEMORY_MAX).contains(&memory) {
+            return Err(Error::Damaged);
+        }
+        let mut salt = [0u8; SALT];
+        salt.copy_from_slice(&bytes[21..21 + SALT]);
+        Ok(RingFile { passes, memory, lanes, salt, check: bytes[21 + SALT..].to_vec() })
+    }
+
+    fn params(&self) -> Params {
+        Params { passes: self.passes, memory: self.memory, lanes: self.lanes }
+    }
+}
+
+fn master_from<S: Suite>(passphrase: &[u8], ring: &RingFile) -> Result<Secret, Error> {
+    let mut out = [0u8; 32];
+    S::argon2id(ring.params(), passphrase, &ring.salt, &[], b"TheTaaJ keyring master", &mut out).map_err(|_| Error::Damaged)?;
+    Ok(Secret(out))
+}
+
+/// How an unlock went.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unlocked {
+    /// The ring was there, and this is its passphrase.
+    Opened,
+    /// There was no ring: one was made, with this passphrase.
+    Made,
+}
+
+/// The keyring: locked (no master key) or unlocked.
+#[derive(Default)]
+pub struct Ring {
+    master: Option<Secret>,
+}
+
+impl Ring {
+    pub fn new() -> Ring {
+        Ring { master: None }
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        self.master.is_some()
+    }
+
+    /// The master key made from `passphrase`, checked against the ring's
+    /// file - or, if there is no ring yet, a ring made with it. A wrong
+    /// passphrase leaves the ring as it was (locked, or unlocked with the
+    /// right one).
+    pub fn unlock<S: Suite>(&mut self, passphrase: &[u8], storage: &mut dyn Storage, random: &mut dyn Random) -> Result<Unlocked, Error> {
+        if passphrase.is_empty() || passphrase.len() > PASSPHRASE_MAX {
+            return Err(Error::Length);
+        }
+        match storage.read(RING_FILE)? {
+            Some(bytes) => {
+                let ring = RingFile::decode(&bytes)?;
+                let master = master_from::<S>(passphrase, &ring)?;
+                let mut text = open::<S>(&master, CHECK_AAD, &ring.check)?;
+                let right = text == CHECK_TEXT;
+                crypto::ct::wipe(&mut text);
+                if !right {
+                    return Err(Error::Damaged);
+                }
+                self.master = Some(master);
+                Ok(Unlocked::Opened)
+            }
+            None => {
+                // No ring: made only where there never was one. While
+                // unlocked, or with kept keys there, the ring's file is
+                // missing, not new: a ring made now would have every kept
+                // key's file damaged for good.
+                if self.master.is_some() || storage.list()?.iter().any(|file| file.ends_with(".key")) {
+                    return Err(Error::Damaged);
+                }
+                let mut salt = [0u8; SALT];
+                random.fill(&mut salt)?;
+                let mut ring = RingFile { passes: NEW_PARAMS.passes, memory: NEW_PARAMS.memory, lanes: NEW_PARAMS.lanes, salt, check: Vec::new() };
+                let master = master_from::<S>(passphrase, &ring)?;
+                ring.check = seal::<S>(&master, CHECK_AAD, CHECK_TEXT, random)?;
+                storage.make_directory("var")?;
+                storage.make_directory(DIRECTORY)?;
+                storage.write(RING_FILE, &ring.encode())?;
+                self.master = Some(master);
+                Ok(Unlocked::Made)
+            }
+        }
+    }
+
+    /// The master key forgotten (wiped).
+    pub fn lock(&mut self) {
+        self.master = None;
+    }
+
+    fn master(&self) -> Result<&Secret, Error> {
+        self.master.as_ref().ok_or(Error::Locked)
+    }
+
+    /// A new key of `kind`, kept as `name`; refused if one is kept by that
+    /// name already. Returns its secret, to be used.
+    pub fn make_kept<S: Suite>(&self, name: &str, kind: Kind, storage: &mut dyn Storage, random: &mut dyn Random) -> Result<Secret, Error> {
+        if !valid_name(name) {
+            return Err(Error::BadName);
+        }
+        let master = self.master()?;
+        let path = key_path(name);
+        if storage.read(&path)?.is_some() {
+            return Err(Error::Exists);
+        }
+        if self.names(storage)?.len() >= KEPT_MAX {
+            return Err(Error::Full);
+        }
+        let secret = make(random)?;
+        let sealed = seal::<S>(master, &key_aad(kind, name), &secret.0, random)?;
+        let mut file = Vec::with_capacity(9 + sealed.len());
+        file.extend_from_slice(KEY_MAGIC);
+        file.push(kind as u8);
+        file.extend_from_slice(&sealed);
+        storage.write(&path, &file)?;
+        Ok(secret)
+    }
+
+    /// The kept key `name`: its kind and secret.
+    pub fn open_kept<S: Suite>(&self, name: &str, storage: &mut dyn Storage) -> Result<(Kind, Secret), Error> {
+        if !valid_name(name) {
+            return Err(Error::BadName);
+        }
+        let master = self.master()?;
+        let file = storage.read(&key_path(name))?.ok_or(Error::NoSuch)?;
+        if file.len() != 9 + 32 + SEALED_EXTRA || &file[..8] != KEY_MAGIC {
+            return Err(Error::Damaged);
+        }
+        let kind = Kind::from_u8(file[8]).ok_or(Error::Damaged)?;
+        let mut bytes = match open::<S>(master, &key_aad(kind, name), &file[9..]) {
+            Ok(bytes) => bytes,
+            // Under this ring's master key, a seal that does not open is
+            // a file changed, renamed or from another ring.
+            Err(_) => return Err(Error::Damaged),
+        };
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&bytes);
+        crypto::ct::wipe(&mut bytes);
+        Ok((kind, Secret(secret)))
+    }
+
+    /// The kept key `name` removed from the disk. (Its channels already
+    /// given keep working until closed: they hold its secret.)
+    pub fn forget(&self, name: &str, storage: &mut dyn Storage) -> Result<(), Error> {
+        if !valid_name(name) {
+            return Err(Error::BadName);
+        }
+        self.master()?;
+        let path = key_path(name);
+        if storage.read(&path)?.is_none() {
+            return Err(Error::NoSuch);
+        }
+        storage.remove(&path)
+    }
+
+    /// The names of the kept keys, sorted.
+    pub fn names(&self, storage: &mut dyn Storage) -> Result<Vec<String>, Error> {
+        self.master()?;
+        let mut names: Vec<String> = storage
+            .list()?
+            .into_iter()
+            .filter_map(|file| file.strip_suffix(".key").filter(|name| valid_name(name)).map(String::from))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests;

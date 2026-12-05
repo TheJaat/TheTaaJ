@@ -58,6 +58,15 @@ Not this branch's code: the night runner's tree lost the host's LLVM 23.
 - **Fix (Makefile):** `BOOT_TEST_DISK_BLOCKS = 4096`, 16 MiB, for the three boot tests that run the long session (`boot64-test`, `boot64-uefi-test`, AArch64's `aarch64-test-disk`). `EXPECT_DISK`'s size line is worked out from it (`32768 sectors of 512 bytes (16384 KiB)`). Every other test disk stays 12 MiB (`TEST_DISK_BLOCKS`), because the ahci, nvme, usb and aarch64-pci tests check that size.
 - **Proof:** `make boot64-test aarch64-test` passed (16:36), with `1374 of 4096 blocks free` at boot. The night test's next try.
 
+## Found by the night test (2026-12-05): no room for rusthello
+
+- **Evidence:** `shell-3`'s second and third tries: `std64-test` failed with `put: no free blocks` and `FAIL: cannot put rusthello on the disk`. That is the step that copies `rusthello-x86_64` (1.1 MiB) onto the test disk before the boot. `aarch64-std-test` passed.
+- **Cause:** the same full 12 MiB disk. `std64-test` (std-2, from main) makes the usual test disk with every program on it and then adds rusthello. Main left just enough room; this branch's `less` and help pages left too little.
+- **Fix (Makefile):** `std64-test` and `aarch64-std-test` use `BOOT_TEST_DISK_BLOCKS` (16 MiB) too. The AArch64 disk still had room, but it holds the same programs and will run out next. `std-test.sh` does not check the disk's size. This is in std-2's test rules (TheJat-WSL's Era 9), so it is noted for TheJat-WSL in who-does-what.
+- **Proof:** `make std64-test aarch64-std-test`, then the night test's next try.
+
+The same night test's `aarch64-test` failed once on `a53`'s timer line: `10 interrupts in 86 ms (expected 100)`. The check needs 90 to 299 ms. Every other boot in that run gave 96 to 100, and the retry ran it again. That is a host stall in an emulated (TCG) boot, not this branch.
+
 ## Testing note
 
 - `less`, on every disk with C programs (C_PROGRAMS, not C_TOOLS: the tools are compared with the host's, and a pager has no host twin to compare with): `boot64-test`'s LESS_KEYS page `long`, search "150", go to the end and quit, each key once the screen before it is drawn (`see:`); the expectations are the three status lines.
