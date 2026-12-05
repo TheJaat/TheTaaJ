@@ -9,6 +9,9 @@
  *   inet_pton         texts chosen to be awkward; and the text of
  *                     every address inet_ntop wrote must come back as
  *                     the same address
+ *   IPv6 (K36)        the same both ways: addresses with zeros in every
+ *                     place (where "::" goes), with an IPv4 address in
+ *                     them, and texts chosen to be awkward
  *
  * Built and run by `make libc-test`. */
 
@@ -70,7 +73,7 @@ int main(void)
     char small[INET_ADDRSTRLEN - 1];
     unsigned char biggest[4] = {255, 255, 255, 255};
     check(taaj_inet_ntop(AF_INET, biggest, small, sizeof small) == NULL, "inet_ntop with too little room", "");
-    check(taaj_inet_ntop(10, biggest, small, sizeof small) == NULL, "inet_ntop of a family not known", "");
+    check(taaj_inet_ntop(99, biggest, small, sizeof small) == NULL, "inet_ntop of a family not known", "");
 
     /* Texts that are, and are not, addresses - as this machine's
      * inet_pton reads them (which is the strict reading). */
@@ -90,7 +93,49 @@ int main(void)
         else
             check(taaj_inet_addr(texts[n]) == INADDR_NONE, "inet_addr of no address", texts[n]);
     }
-    check(taaj_inet_pton(10, "10.0.2.2", small) == -1, "inet_pton of a family not known", "");
+    check(taaj_inet_pton(99, "10.0.2.2", small) == -1, "inet_pton of a family not known", "");
+
+    /* IPv6: every pattern of zero and non-zero groups (256), each with
+     * a few values - where "::" goes, and what is written - and the
+     * same with ::ffff: and with 96 zero bits in front. */
+    const unsigned values[] = {1, 0xabcd, 0x10, 0xffff};
+    for (int pattern = 0; pattern < 256; pattern++) {
+        for (int v = 0; v < 4; v++) {
+            for (int mapped = 0; mapped < 3; mapped++) {
+                unsigned char bytes[16] = {0};
+                for (int n = 0; n < 8; n++) {
+                    unsigned value = (pattern >> n) & 1 ? values[(v + n) % 4] : 0;
+                    bytes[2 * n] = (unsigned char)(value >> 8);
+                    bytes[2 * n + 1] = (unsigned char)value;
+                }
+                if (mapped) {
+                    memset(bytes, 0, 10);
+                    bytes[10] = bytes[11] = mapped == 1 ? 0xff : 0;
+                }
+                char ours[INET6_ADDRSTRLEN], theirs[INET6_ADDRSTRLEN];
+                check(taaj_inet_ntop(AF_INET6, bytes, ours, sizeof ours) == ours, "inet_ntop (IPv6) returns its buffer", "");
+                inet_ntop(AF_INET6, bytes, theirs, sizeof theirs);
+                check(strcmp(ours, theirs) == 0, "inet_ntop (IPv6)", theirs);
+                unsigned char back[16] = {0};
+                check(taaj_inet_pton(AF_INET6, theirs, back) == 1 && memcmp(back, bytes, 16) == 0, "inet_pton (IPv6) of inet_ntop", theirs);
+            }
+        }
+    }
+    char short6[INET6_ADDRSTRLEN - 1];
+    unsigned char any6[16] = {0};
+    check(taaj_inet_ntop(AF_INET6, any6, short6, sizeof short6) == NULL, "inet_ntop (IPv6) with too little room", "");
+    const char *texts6[] = {
+        "::", "::1", "1::", "1::2", "fe80::5054:ff:fe12:3456", "FE80::5054:FF:FE12:3456", "2001:db8:0:0:8:800:200c:417a", "::ffff:10.0.2.15",
+        "::10.0.2.15", "1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8", "0:0:0:0:0:0:0:0", "00001::",
+        ":", ":::", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1::2::3", "12345::", "g::", "1:2:3:4:5:6:7:8::", "::1:2:3:4:5:6:7:8",
+        "1.2.3.4::", "::1.2.3", ":1::", "1::2:", "fe80::1%eth0", " ::1", "::1 ", "1:2:3:4:5:6:7:1.2.3.4", "::01.2.3.4", "::1.2.3.256",
+        "::ffff:1.2.3.4:5", "1:::2", "", "0x1::", "::-1", "1:2:3:4:5::6:7:8",
+    };
+    for (size_t n = 0; n < sizeof texts6 / sizeof texts6[0]; n++) {
+        unsigned char ours[16] = {0}, theirs[16] = {0};
+        int a = taaj_inet_pton(AF_INET6, texts6[n], ours), b = inet_pton(AF_INET6, texts6[n], theirs);
+        check(a == b && memcmp(ours, theirs, 16) == 0, "inet_pton (IPv6)", texts6[n]);
+    }
 
     if (failures) {
         fprintf(stderr, "inet-test: %d of %d checks failed\n", failures, checks);

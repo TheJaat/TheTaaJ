@@ -48,6 +48,26 @@ def entry():
         problems.append(f"journal: {name} has no '## Bugs' section (every bug found, with evidence, cause, fix and proof)")
 
 
+def makefile_order():
+    """A Makefile `ifeq`/`ifneq` on a HAVE_ variable above the line that
+    defines it reads it empty: the part says its tools are missing and
+    passes, untested (aarch64-stall-test, the night of 2026-12-04, and
+    the AArch64 parts of arch-3 the night before)."""
+    lines = open(os.path.join(ROOT, "Makefile")).read().split("\n")
+    defined = {}
+    for n, line in enumerate(lines):
+        name = line.split(" ", 1)[0].split("\t", 1)[0]
+        if name.startswith("HAVE_") and ("=" in line.split("#", 1)[0]) and name not in defined:
+            defined[name] = n
+    for n, line in enumerate(lines):
+        stripped = line.strip()
+        if not (stripped.startswith("ifeq") or stripped.startswith("ifneq")):
+            continue
+        for name, at in defined.items():
+            if f"$({name})" in stripped and n < at:
+                problems.append(f"Makefile:{n + 1}: {name} is tested before it is defined (line {at + 1}): the part would be skipped")
+
+
 def lanes():
     done = subprocess.run(["python3", "tools/lanes-check.py"], cwd=ROOT, capture_output=True, text=True)
     if done.returncode != 0:
@@ -82,6 +102,7 @@ def unsafe():
 
 entry()
 lanes()
+makefile_order()
 locks()
 if FULL:
     unsafe()

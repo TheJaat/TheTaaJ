@@ -10,6 +10,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use fileserver::mapcache::MapCache;
 use fileserver::nodes::{NodeId, ROOT, ROOT_READ_ONLY};
 use fileserver::protocol::{self, Request, Status, MESSAGE_MAX};
 use fileserver::watch::{self, Change, What};
@@ -75,6 +76,35 @@ const GROUP_MAX: usize = 32;
 struct Answer {
     to: Handle,
     bytes: Vec<u8>,
+    /// A handle that goes with it: a MAP's object (J79).
+    handle: Option<Handle>,
+}
+
+impl Answer {
+    /// Sent - with its handle, if it has one - and let go.
+    fn send(self) {
+        // A client that gave up has closed its end: nothing to do but
+        // let go of what would have gone to it.
+        let handles: &[Handle] = match &self.handle {
+            Some(handle) => core::slice::from_ref(handle),
+            None => &[],
+        };
+        if taaj::send(self.to, &self.bytes, handles).is_err() {
+            if let Some(handle) = self.handle {
+                let _ = taaj::close(handle);
+            }
+        }
+        let _ = taaj::close(self.to);
+    }
+
+    /// Answered with `status` instead, and its handle let go.
+    fn refuse(self, status: Status) {
+        if let Some(handle) = self.handle {
+            let _ = taaj::close(handle);
+        }
+        let _ = taaj::send(self.to, &[status as u8], &[]);
+        let _ = taaj::close(self.to);
+    }
 }
 
 /// What serving one ready channel came to.
@@ -106,6 +136,181 @@ struct Watcher {
     overflowed: bool,
 }
 
+/// The sealed copies of files this service keeps for MAP (J79), and
+/// how much of them it may have.
+struct Maps {
+    cache: MapCache<Handle>,
+    /// How many of the changes noted (`Nodes::changes`) the cache has
+    /// been told of.
+    seen: usize,
+    /// The most memory this service lets its own count reach by making
+    /// a copy (`Maps::room_for`).
+    ceiling: u64,
+    /// Ready while the machine's memory runs low (K86): then nothing is
+    /// kept. None if there is no such handle: nothing is kept then
+    /// either, since there would be no knowing.
+    pressure: Option<Handle>,
+}
+
+/// How much more than it held at the start the service may hold of
+/// copies for MAP - its own, and those it gave out that someone still
+/// has: every copy is counted against the service that made it while
+/// it lives, wherever its handles went. So a program holding on to
+/// copies cannot make the service take more than this; past it, MAP is
+/// answered Busy, and the program reads the file itself, its own memory
+/// counted against it as before.
+const MAP_BUDGET: u64 = 32 << 20;
+/// What the service keeps free below its limit for everything else it
+/// does, whatever copies are out.
+const MAP_HEADROOM: u64 = 16 << 20;
+
+impl Maps {
+    fn new() -> Maps {
+        let ceiling = (taaj::memory_used() + MAP_BUDGET).min(taaj::memory_limit(0).saturating_sub(MAP_HEADROOM));
+        Maps { cache: MapCache::new(), seen: 0, ceiling, pressure: taaj::memory_pressure().ok() }
+    }
+
+    /// Whether copies may be kept now: memory is not running low.
+    fn may_keep(&self) -> bool {
+        self.pressure.is_some_and(|pressure| matches!(taaj::object_wait_until(&[pressure], taaj::ticks()), Ok(None)))
+    }
+
+    /// Memory running low: every copy kept let go - those nobody else
+    /// has go back to the machine.
+    fn give_back_if_short(&mut self) {
+        if !self.cache.is_empty() && !self.may_keep() {
+            let_go(self.cache.clear());
+        }
+    }
+
+    /// Whether a copy of `size` bytes keeps the service within its
+    /// ceiling.
+    fn room_for(&self, size: u64) -> bool {
+        taaj::memory_used().checked_add(size).is_some_and(|after| after <= self.ceiling)
+    }
+
+    /// Every copy the changes noted since the last look make stale,
+    /// forgotten.
+    fn forget_changed(&mut self, nodes: &Nodes) {
+        let changes = nodes.changes();
+        let stale = self.cache.forget(changes.get(self.seen..).unwrap_or(changes));
+        let_go(stale);
+        self.seen = changes.len();
+    }
+}
+
+/// The handles closed: copies the MAP cache no longer keeps.
+fn let_go(handles: Vec<Handle>) {
+    for handle in handles {
+        let _ = taaj::close(handle);
+    }
+}
+
+/// A MAP (J79): the copy of the bytes asked for - the one kept, if
+/// there is one, or one made now, and kept if it may be - its handle
+/// for the answer (to map, read-only or copy-on-write, and to pass on),
+/// and the reply. Otherwise the reply alone: why not.
+fn map(store: &mut impl Store, nodes: &Nodes, maps: &mut Maps, node: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
+    fn refused(reply: &mut [u8; MESSAGE_MAX], status: Status) -> (usize, Option<Handle>) {
+        reply[0] = status as u8;
+        (1, None)
+    }
+    // The answer: a handle that may read the copy and be passed on - and
+    // never write it, nor could any (sealed).
+    fn given(object: Handle, file_bytes: u64, reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<Handle>) {
+        match taaj::duplicate(object, taaj::rights::READ | taaj::rights::DUPLICATE | taaj::rights::TRANSFER) {
+            Ok(copy) => {
+                reply[0] = Status::Ok as u8;
+                reply[1..9].copy_from_slice(&file_bytes.to_le_bytes());
+                (9, Some(copy))
+            }
+            Err(_) => refused(reply, Status::Busy),
+        }
+    }
+    if !store.shares_maps() {
+        return refused(reply, Status::NotPermitted);
+    }
+    // What changed in this group before this request, forgotten first.
+    maps.forget_changed(nodes);
+    let target = match nodes.map_target(store, node, message, reply) {
+        Ok(target) => target,
+        Err(length) => return (length, None),
+    };
+    if target.cache {
+        if let Some((object, file_bytes)) = maps.cache.find(&target.key) {
+            return given(object, file_bytes, reply);
+        }
+    }
+    let Some(size) = target.key.length.checked_next_multiple_of(taaj::page_size()) else {
+        return refused(reply, Status::BadRequest);
+    };
+    // A copy now: within the service's ceiling - room made, if need be,
+    // by letting go of every copy kept (those nobody else has go).
+    if !maps.room_for(size) {
+        let_go(maps.cache.clear());
+        if !maps.room_for(size) {
+            return refused(reply, Status::Busy);
+        }
+    }
+    let (object, file_bytes) = match make_copy(store, &target.key.path, target.key.offset, target.file_bytes, size) {
+        Ok(made) => made,
+        Err(status) => return refused(reply, status),
+    };
+    let answer = given(object, file_bytes, reply);
+    if target.cache && answer.1.is_some() && maps.may_keep() {
+        let_go(maps.cache.insert(target.key, file_bytes, object));
+    } else {
+        let _ = taaj::close(object);
+    }
+    answer
+}
+
+/// A new memory object of `size` bytes holding `want` bytes of the file
+/// at `path` from `offset` - fewer if the file ends sooner - and zeros
+/// after them, sealed: its handle, and how many bytes are the file's.
+/// No one else has had the object, so no one else could have written
+/// it before the seal.
+fn make_copy(store: &mut impl Store, path: &str, offset: u64, want: u64, size: u64) -> Result<(Handle, u64), Status> {
+    let (Ok(length), Ok(want)) = (usize::try_from(size), usize::try_from(want)) else {
+        return Err(Status::TooBig);
+    };
+    if want > length {
+        return Err(Status::BadRequest);
+    }
+    let object = taaj::memory_create(size).map_err(|_| Status::Busy)?;
+    let base = match taaj::memory_map(object, true) {
+        Ok(base) => base,
+        Err(_) => {
+            let _ = taaj::close(object);
+            return Err(Status::Busy);
+        }
+    };
+    // SAFETY: the mapping is `length` bytes long, writable, and ours
+    // until it is unmapped below; nothing else in this program touches
+    // it, and no other program has the object.
+    let into = unsafe { core::slice::from_raw_parts_mut(base, length) };
+    let mut got = 0;
+    let read = loop {
+        if got == want {
+            break Ok(());
+        }
+        match store.read(path, offset + got as u64, &mut into[got..want]) {
+            Ok(0) => break Ok(()),
+            Ok(n) => got += n.min(want - got),
+            Err(status) => break Err(status),
+        }
+    };
+    // Sealed only once no mapping may write it: ours goes first.
+    let sealed = taaj::memory_unmap(base).is_ok() && taaj::memory_seal(object).is_ok();
+    match read {
+        Ok(()) if sealed => Ok((object, got as u64)),
+        failed => {
+            let _ = taaj::close(object);
+            Err(failed.err().unwrap_or(Status::Busy))
+        }
+    }
+}
+
 /// Everything the service keeps between requests.
 struct Service<'a, S: Store> {
     name: &'a str,
@@ -129,6 +334,8 @@ struct Service<'a, S: Store> {
     /// each open node's and each watch's, taken back when it is started
     /// again.
     hold: Option<taaj::hold::Hold>,
+    /// The copies kept for MAP (J79).
+    maps: Maps,
     message: [u8; MESSAGE_MAX],
     reply: [u8; MESSAGE_MAX],
 }
@@ -187,6 +394,7 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
         watchers: Vec::new(),
         crashes: None,
         hold: taaj::hold::Hold::find(),
+        maps: Maps::new(),
         message: [0u8; MESSAGE_MAX],
         reply: [0u8; MESSAGE_MAX],
     };
@@ -316,18 +524,20 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
             // init starts it again from what the disk does hold.
             println!("[{name}] cannot write the disk: {}; {} requests answered with that, and ending", status.describe(), answers.len());
             for answer in answers.drain(..) {
-                let _ = taaj::send(answer.to, &[status as u8], &[]);
-                let _ = taaj::close(answer.to);
+                answer.refuse(status);
             }
             return 3;
         }
         for answer in answers.drain(..) {
-            // A client that gave up has closed its end: nothing to do.
-            let _ = taaj::send(answer.to, &answer.bytes, &[]);
-            let _ = taaj::close(answer.to);
+            answer.send();
         }
         // And the watches told what changed: on the disk, and answered.
+        // The MAP cache told first: what it keeps of them goes; and all
+        // of it, if memory runs low.
+        service.maps.forget_changed(&service.nodes);
+        service.maps.give_back_if_short();
         let changes = service.nodes.take_changes();
+        service.maps.seen = 0;
         tell_watchers(&mut service.watchers, &changes, service.hold.as_ref());
         if let Some(code) = end {
             return code;
@@ -347,8 +557,9 @@ pub fn serve<S: Store>(name: &str, store: &mut S, requests: Handle, look: Option
 /// goes once its group is on the disk. The channel is bound again if it
 /// stays.
 fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
-    // Changes are noted only while someone watches (J69).
-    service.nodes.watching = !service.watchers.is_empty();
+    // Changes are noted only while someone watches (J69), or copies are
+    // kept that they could make stale (J79).
+    service.nodes.watching = !service.watchers.is_empty() || !service.maps.cache.is_empty();
     match key & KIND {
         STREAM => {
             if let Some(index) = service.streams.iter().position(|open| open.id == key & !KIND) {
@@ -434,7 +645,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             return Served::Fail(2);
         }
     };
-    let answer = |to: Handle, reply: &[u8]| Answer { to, bytes: reply.to_vec() };
+    let answer = |to: Handle, reply: &[u8]| Answer { to, bytes: reply.to_vec(), handle: None };
     // A request this service died serving twice is refused, unserved
     // (K148): it would only take the service down again, for everyone.
     // Otherwise it is in the record until it has been served.
@@ -552,6 +763,10 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
             let _ = taaj::close(handle);
         }
         return Served::Nothing;
+    }
+    if message[0] == protocol::MAP {
+        let (length, handle) = map(store, nodes, &mut service.maps, node, &message[..n], reply);
+        return Served::Answer(Answer { to: handles[0], bytes: reply[..length].to_vec(), handle });
     }
     let length = nodes.serve(store, node, &message[..n], reply);
     // A rename or a remove may have moved open nodes (K146): what the hold

@@ -181,3 +181,33 @@ block 2 Answer reply status:u8 payload:bytes
 nic 1 ListenRing 11 types:bytes &frames &memory
 nic 1 RingReady 12
 nic 1 RingSend 13
+nic 1 Groups 14 groups:bytes &answer
+net 1 Ping6 10 to_first:u64 to_last:u64 sequence:u16 length:u16 wait:u32 &answer
+net 1 UdpBind6 11 port:u16 &answer &socket
+net 1 TcpConnect6 12 to_first:u64 to_last:u64 port:u16 &answer &connection
+net 1 TcpListen6 13 port:u16 &answer &listener
+net 1 Info6 14 &answer
+net 1 Pong6 reply status:u8 from_first:u64 from_last:u64 hop_limit:u8
+net 1 Described6 reply status:u8 router_first:u64 router_last:u64 dns_first:u64 dns_last:u64 addresses:bytes
+net 1 Datagram6 reply address_first:u64 address_last:u64 port:u16 data:bytes
+net 1 Undelivered6 reply from_first:u64 from_last:u64 from_port:u16 status:u8 to_first:u64 to_last:u64 to_port:u16
+net 1 Connection6 reply address_first:u64 address_last:u64 port:u16 &connection
+files 1 Link 24 name:text8 number:u64 data:bytes &answer
+files 1 Map 25 name:text8 number:u64 data:bytes &answer
+net 1 Restart 15 &answer
+keyring 1 Version 0 version:u16 &answer
+keyring 1 Ping 1 &answer
+keyring 1 Make 2 kind:u8 name:text &answer &key
+keyring 1 Open 3 name:text &answer &key
+keyring 1 List 4 &answer
+keyring 1 Forget 5 name:text &answer
+keyring 1 Unlock 6 passphrase:bytes &answer
+keyring 1 Lock 7 &answer
+keyring 1 State 8 &answer
+keyring 1 Seal 16 aad:bytes8 data:bytes &answer
+keyring 1 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 1 Sign 18 data:bytes &answer
+keyring 1 Public 19 &answer
+keyring 1 Derive 20 kind:u8 context:bytes &answer &key
+keyring 1 Describe 21 &answer
+keyring 1 Answer reply status:u8 data:bytes

@@ -1,0 +1,140 @@
+//! netsurvive - K59's check: a program's sockets and listeners outlive
+//! the network service, and its connections end with a clear word.
+//!
+//! On this machine alone (127.0.0.1, K33):
+//!
+//!   1. two UDP sockets and a port listened on; a datagram from one to
+//!      the other, and a connection made and taken - before;
+//!   2. the listener says it will take one more connection; the network
+//!      service is asked to end (net.admin's RESTART), and init starts
+//!      it again;
+//!   3. both ends of the connection find it gone: "no network" - not a
+//!      read that waits for ever, nor a channel closed and nothing said;
+//!   4. a datagram between the same two sockets, and a connection to the
+//!      same port, taken by the same listener without asking again (it
+//!      had asked before), and a line both ways on it - after.
+//!
+//! Needs "net.admin" as its "net" (its manifest).
+
+#![no_std]
+#![no_main]
+
+use taaj::net::{Ip, Ipv4, Net, NetError, TcpStream};
+use taaj::{println, Error};
+
+taaj::program!(main);
+
+const LOOPBACK: Ipv4 = Ipv4([127, 0, 0, 1]);
+/// How long anything here is waited for: two seconds.
+const WAIT: u64 = 200;
+/// How long the network service may take to come back: twenty.
+const BACK_WAIT: u64 = 2000;
+
+struct Checks {
+    done: u32,
+    failed: u32,
+}
+
+impl Checks {
+    fn check(&mut self, ok: bool, what: &str) {
+        self.done += 1;
+        if !ok {
+            self.failed += 1;
+            println!("[netsurvive] failed: {what}");
+        }
+    }
+}
+
+/// A datagram `text` from `from` to `to`'s port, and whether `to` got
+/// it, from `from`'s port.
+fn datagram(from: &taaj::net::UdpSocket, to: &taaj::net::UdpSocket, text: &[u8]) -> bool {
+    if from.send_to(LOOPBACK, to.port(), text).is_err() {
+        return false;
+    }
+    let mut data = [0u8; abi::net::DATAGRAM_MAX];
+    matches!(to.receive_until(&mut data, taaj::ticks() + WAIT),
+        Ok(Some((Ip::V4(sender), port, length))) if sender == LOOPBACK && port == from.port() && data[..length] == *text)
+}
+
+/// A line from `a` to `b` and an answer back.
+fn exchange(a: &mut TcpStream, b: &mut TcpStream) -> bool {
+    let mut line = [0u8; 16];
+    let deadline = taaj::ticks() + WAIT;
+    a.write(b"ping").is_ok()
+        && matches!(b.read_until(&mut line, deadline), Ok(Some(4)))
+        && line[..4] == *b"ping"
+        && b.write(b"pong").is_ok()
+        && matches!(a.read_until(&mut line, deadline), Ok(Some(4)))
+        && line[..4] == *b"pong"
+}
+
+/// Whether reading `stream` says the network went away (K59) - and not
+/// "the end", nor nothing for ever.
+fn gone(stream: &mut TcpStream) -> bool {
+    let mut byte = [0u8; 1];
+    matches!(stream.read_until(&mut byte, taaj::ticks() + BACK_WAIT), Err(NetError::Unreachable(Error::PeerClosed)))
+}
+
+fn main() -> i64 {
+    let Some(net) = Net::find() else {
+        println!("[netsurvive] no network for this program");
+        return 1;
+    };
+    let mut checks = Checks { done: 0, failed: 0 };
+    let (Ok(a), Ok(b), Ok(mut listener)) = (net.udp_bind(0), net.udp_bind(0), net.tcp_listen(0)) else {
+        println!("[netsurvive] no sockets, or no port to listen on");
+        return 1;
+    };
+    let port = listener.port();
+    println!("[netsurvive] sockets on ports {} and {}, listening on {port}", a.port(), b.port());
+
+    // 1: before.
+    checks.check(datagram(&a, &b, b"before"), "a datagram before");
+    let mut out = net.tcp_connect(LOOPBACK, port);
+    let mut taken = listener.accept_until(taaj::ticks() + WAIT);
+    let made = matches!((&out, &taken), (Ok(_), Ok(Some(_))));
+    checks.check(made, "a connection made and taken before");
+    if let (Ok(out), Ok(Some(taken))) = (&mut out, &mut taken) {
+        checks.check(exchange(out, taken), "a line both ways on it");
+    }
+
+    // 2: one more connection asked for; then the service ends. (Its
+    // turn to take the ask comes before the restart's: it is idle.)
+    checks.check(matches!(listener.acceptable(), Ok(false)), "one more connection asked for");
+    taaj::sleep(20);
+    checks.check(net.restart().is_ok(), "the network service asked to end");
+
+    // 3: the connection is gone, at both ends, and says so.
+    if let (Ok(out), Ok(Some(taken))) = (&mut out, &mut taken) {
+        checks.check(gone(out), "the connection made: the network went away");
+        checks.check(gone(taken), "the connection taken: the network went away");
+        checks.check(matches!(out.write(b"x"), Err(NetError::Unreachable(Error::PeerClosed))), "a write says so too");
+    }
+
+    // The service is back once it answers.
+    let deadline = taaj::ticks() + BACK_WAIT;
+    while net.info().is_err() && taaj::ticks() < deadline {
+        taaj::sleep(10);
+    }
+    checks.check(net.info().is_ok(), "the network service was started again");
+    println!("[netsurvive] the network service ended, and was started again");
+
+    // 4: after.
+    checks.check(datagram(&a, &b, b"after"), "a datagram after, between the same sockets");
+    checks.check(datagram(&b, &a, b"and back"), "and the other way");
+    let mut again = net.tcp_connect(LOOPBACK, port);
+    // Asked for before the service ended: not asked again.
+    let mut taken_again = listener.accept_until(taaj::ticks() + WAIT);
+    checks.check(matches!((&again, &taken_again), (Ok(_), Ok(Some(_)))), "a connection to the same port, taken by the same listener as asked before");
+    if let (Ok(again), Ok(Some(taken_again))) = (&mut again, &mut taken_again) {
+        checks.check(exchange(again, taken_again), "a line both ways on it");
+    }
+
+    if checks.failed == 0 {
+        println!("[netsurvive] {} checks, all passed: the sockets and the listener were kept", checks.done);
+        0
+    } else {
+        println!("[netsurvive] {} of {} checks failed", checks.failed, checks.done);
+        1
+    }
+}

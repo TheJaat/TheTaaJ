@@ -61,6 +61,18 @@ use crate::{names, Access, Store, Stream};
 /// out; it exists only while it holds something.
 pub const REMOVED: &str = ".taaj-removed";
 
+/// What a MAP asks for (J79; `Nodes::map_target`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapTarget {
+    /// The file's path, stamp and size now, and the bytes asked for.
+    pub key: crate::mapcache::Key,
+    /// How many of those bytes the file has: the rest are zeros.
+    pub file_bytes: u64,
+    /// Whether a copy may be kept, and given to the next who asks
+    /// (`mapcache::cacheable`).
+    pub cache: bool,
+}
+
 /// Which node a channel stands for: an index into the table.
 pub type NodeId = usize;
 
@@ -198,15 +210,17 @@ impl Nodes {
         if request.op == protocol::TOUCH && request.name.is_empty() && self.get(id).is_some_and(|node| node.kind == Kind::File && node.may_touch) {
             access = Access::ReadWrite;
         }
-        let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME);
+        let changes = matches!(request.op, protocol::REMOVE | protocol::RENAME | protocol::LINK);
         if changes && access == Access::ReadOnly {
             return Err(Status::ReadOnly);
         }
         // Watched (J69): whether a WRITE or TRUNCATE makes the file, asked
         // before it does.
         let existed = self.watching && matches!(request.op, protocol::WRITE | protocol::TRUNCATE) && store.stat(&path).is_ok();
+        // RENAME's and LINK's second path, through this client's places
+        // as the first is.
         let renamed_to = match request.op {
-            protocol::RENAME => {
+            protocol::RENAME | protocol::LINK => {
                 let to = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
                 Some(self.resolve(id, to)?.0)
             }
@@ -220,6 +234,12 @@ impl Nodes {
                 protocol::MKDIR => Some(Change::new(What::Made, &path)),
                 protocol::REMOVE => Some(Change::new(What::Removed, &path)),
                 protocol::RENAME => renamed_to.as_deref().map(|to| Change::renamed(&path, to)),
+                // A second name (J109): made, where it is - and the
+                // file's count of names changed, where it was.
+                protocol::LINK => {
+                    self.changes.push(Change::new(What::Changed, &path));
+                    renamed_to.as_deref().map(|to| Change::new(What::Made, to))
+                }
                 _ => None,
             };
             self.changes.extend(change);
@@ -234,6 +254,7 @@ impl Nodes {
         match request.op {
             protocol::REMOVE => self.remove(store, &path).map(|()| 0),
             protocol::RENAME => self.rename(store, &path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
+            protocol::LINK => store.link(&path, renamed_to.ok_or(Status::BadRequest)?).map(|()| 0),
             // A file's removal or replacement is the service's business
             // alone: the bytes of REMOVED itself are not for listing.
             protocol::LIST if path.is_empty() => {
@@ -350,6 +371,51 @@ impl Nodes {
         if self.watching {
             self.changes.push(change);
         }
+    }
+
+    /// The changes noted since `take_changes` last took them: for the
+    /// MAP cache (J79), which must forget what they made stale before it
+    /// gives anything out - within a group, before they are taken.
+    pub fn changes(&self) -> &[Change] {
+        &self.changes
+    }
+
+    /// A MAP on node `id`'s channel (J79): which bytes of which file it
+    /// asks for, if it may have them. Reading needs no permission beyond
+    /// either channel's. Otherwise the reply, into `reply`: the status,
+    /// or the Link answer of a path through a symbolic link.
+    pub fn map_target(&self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Result<MapTarget, usize> {
+        self.mapped(store, id, message).map_err(|status| {
+            if let Some(length) = self.link_reply(store, id, status, message, reply) {
+                return length;
+            }
+            reply[0] = status as u8;
+            1
+        })
+    }
+
+    fn mapped(&self, store: &mut impl Store, id: NodeId, message: &[u8]) -> Result<MapTarget, Status> {
+        let request = Request::decode(message).filter(|request| request.op == protocol::MAP).ok_or(Status::BadRequest)?;
+        let offset = request.number;
+        let length = <[u8; 8]>::try_from(request.data).map(u64::from_le_bytes).map_err(|_| Status::BadRequest)?;
+        if offset % protocol::MAP_ALIGN != 0 || length == 0 {
+            return Err(Status::BadRequest);
+        }
+        if length > protocol::MAP_MAX {
+            return Err(Status::TooBig);
+        }
+        let (path, _) = self.resolve(id, request.name)?;
+        let size = match store.stat(&path)? {
+            (Kind::File, size) => size,
+            (Kind::Directory, _) => return Err(Status::IsDirectory),
+            // Followed by the client, as for OPEN (`link_reply`).
+            (Kind::Symlink, _) => return Err(Status::Link),
+        };
+        let stamp = store.stamp(&path)?;
+        let links = store.metadata(&path)?.links;
+        let cache = crate::mapcache::cacheable(&path, links);
+        let file_bytes = size.saturating_sub(offset).min(length);
+        Ok(MapTarget { key: crate::mapcache::Key { path, stamp, size, offset, length }, file_bytes, cache })
     }
 
     /// The changes noted since the last time: for the service to tell
@@ -611,6 +677,7 @@ impl Nodes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mapcache::Key;
     use crate::{DiskStore, RamStore};
     use alloc::vec;
     use taajfs::{format_volume, MemDevice};
@@ -777,6 +844,89 @@ mod tests {
         assert_eq!(again.restore(&mut store, &file_bytes), None);
         assert_eq!(again.restore(&mut store, b"ab"), None);
         assert_eq!(again.restore(&mut store, &[0, 0, 0, 0, 0xff]), None);
+    }
+
+    fn map(nodes: &Nodes, store: &mut impl Store, id: NodeId, name: &str, offset: u64, length: u64) -> Result<MapTarget, Status> {
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request { op: protocol::MAP, name, number: offset, data: &length.to_le_bytes() }.encode(&mut message).expect("fits");
+        let mut reply = [0u8; MESSAGE_MAX];
+        nodes.map_target(store, id, &message[..n], &mut reply).map_err(|_| Status::from_u8(reply[0]))
+    }
+
+    #[test]
+    fn a_map_says_which_bytes_of_which_file_and_whether_to_keep_them() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/a", &[b'x'; 5000]), Status::Ok);
+        let stamp = store.stamp("d/a").unwrap();
+        let target = map(&nodes, &mut store, ROOT, "d/a", 4096, 8192).unwrap();
+        assert_eq!(target.key, Key { path: "d/a".into(), stamp, size: 5000, offset: 4096, length: 8192 });
+        assert_eq!((target.file_bytes, target.cache), (904, true), "the file's bytes past the offset; the rest zeros");
+        assert_eq!(map(&nodes, &mut store, ROOT, "d/a", 8192, 4096).unwrap().file_bytes, 0, "past the end: all zeros");
+        // Through a file's own channel, from a directory's, read-only.
+        let file = open_node(&mut nodes, &mut store, ROOT, "d/a", open::READ).unwrap();
+        assert_eq!(map(&nodes, &mut store, file, "", 0, 4096).unwrap().key.path, "d/a");
+        let d = open_node(&mut nodes, &mut store, ROOT_READ_ONLY, "d", open::READ | open::DIRECTORY).unwrap();
+        assert_eq!(map(&nodes, &mut store, d, "a", 0, 4096).unwrap().file_bytes, 4096);
+        // What is refused.
+        assert_eq!(map(&nodes, &mut store, ROOT, "d/a", 100, 4096), Err(Status::BadRequest), "not at a page");
+        assert_eq!(map(&nodes, &mut store, ROOT, "d/a", 0, 0), Err(Status::BadRequest));
+        assert_eq!(map(&nodes, &mut store, ROOT, "d/a", 0, protocol::MAP_MAX + 1), Err(Status::TooBig));
+        assert_eq!(map(&nodes, &mut store, ROOT, "d", 0, 4096), Err(Status::IsDirectory));
+        assert_eq!(map(&nodes, &mut store, ROOT, "nothing", 0, 4096), Err(Status::NotFound));
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request { op: protocol::MAP, name: "d/a", number: 0, data: &[1, 2, 3] }.encode(&mut message).unwrap();
+        let mut reply = [0u8; MESSAGE_MAX];
+        assert!(nodes.map_target(&mut store, ROOT, &message[..n], &mut reply).is_err() && reply[0] == Status::BadRequest as u8, "no length");
+        // Through a symbolic link: the client follows it.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::SYMLINK, "l", 0, b"d/a").0, Status::Ok);
+        assert_eq!(map(&nodes, &mut store, ROOT, "l", 0, 4096), Err(Status::Link));
+        // A file with two names is not kept: written through the other,
+        // its copy would be stale with no change to its path told.
+        nodes.watching = true;
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "d/a", 0, b"b").0, Status::Ok);
+        assert!(nodes.changes().contains(&Change::new(What::Changed, "d/a")), "the first name's copy forgotten");
+        assert!(!map(&nodes, &mut store, ROOT, "d/a", 0, 4096).unwrap().cache);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "b", 0, &[]).0, Status::Ok);
+        assert!(map(&nodes, &mut store, ROOT, "d/a", 0, 4096).unwrap().cache, "one name again");
+        // A removed file still open: its place may be another's later.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "d/a", 0, &[]).0, Status::Ok);
+        let target = map(&nodes, &mut store, file, "", 0, 4096).unwrap();
+        assert!(target.key.path.starts_with(REMOVED) && !target.cache);
+    }
+
+    #[test]
+    fn a_second_name_on_disk_and_none_in_memory() {
+        let mut device = MemDevice::new(512);
+        format_volume(&mut device, 512).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        let mut nodes = Nodes::new(&mut store);
+        nodes.watching = true;
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "a", b"one file"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::MKDIR, "d", 0, &[]).0, Status::Ok);
+        nodes.take_changes();
+        // From a directory opened, the second path is its too.
+        let d = open_node(&mut nodes, &mut store, ROOT, "d", open::READ | open::DIRECTORY | open::WRITE).unwrap();
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, b"d/b").0, Status::Ok);
+        assert_eq!(nodes.take_changes(), [Change::new(What::Changed, "a"), Change::new(What::Made, "d/b")]);
+        assert_eq!(ask(&mut nodes, &mut store, d, protocol::LINK, "b", 0, b"c").0, Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "d/c"), Ok(b"one file".to_vec()));
+        assert_eq!(write(&mut nodes, &mut store, ROOT, "d/b", b"ONE"), Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "a"), Ok(b"ONE file".to_vec()), "one file, three names");
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "d", 0, b"e").0, Status::IsDirectory);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, b"d/b").0, Status::Exists);
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::LINK, "a", 0, &[0xFF]).0, Status::BadRequest);
+        // Removed by one name, the others still have it.
+        assert_eq!(ask(&mut nodes, &mut store, ROOT, protocol::REMOVE, "a", 0, &[]).0, Status::Ok);
+        assert_eq!(read(&mut nodes, &mut store, ROOT, "d/c"), Ok(b"ONE file".to_vec()));
+        // Files in memory have no hard links.
+        let mut memory = RamStore::new();
+        let mut nodes = Nodes::new(&mut memory);
+        assert_eq!(write(&mut nodes, &mut memory, ROOT, "a", b"x"), Status::Ok);
+        assert_eq!(ask(&mut nodes, &mut memory, ROOT, protocol::LINK, "a", 0, b"b").0, Status::NotPermitted);
     }
 
     #[test]

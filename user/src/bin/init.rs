@@ -186,9 +186,9 @@ const TICKS_PER_SECOND: u64 = 100;
 include!(concat!(env!("OUT_DIR"), "/services.rs"));
 
 /// The handles a service may be given with DELEGABLE - to copy and pass
-/// on: the shell's screen and the files (the disk's, /tmp's, /dev's and
-/// /proc's). A file that asks for it on any other is refused.
-const DELEGABLE_HANDLES: &[&str] = &["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "dev.out", "proc.out"];
+/// on: the shell's screen and the files (the disk's, /tmp's, /mnt's,
+/// /dev's and /proc's). A file that asks for it on any other is refused.
+const DELEGABLE_HANDLES: &[&str] = &["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "mnt.out", "mnt.look.out", "dev.out", "proc.out"];
 
 /// The file service's ping: "what does this channel allow?"
 const FILES_PING: [u8; 10] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -205,10 +205,30 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
         Ping::NamesList => &[registry::protocol::LIST],
     }
 }
+/// The most handles init waits on at once: the kernel's limit.
+const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
+/// Init's own in that wait: its requests, power, init.services, init.power.
+const WATCHED_OWN: usize = 4;
+/// Each service's at most: its process, its watchdog's answers, its hold.
+const WATCHED_PER_SERVICE: usize = 3;
+// Every service init can start has a file (SERVICE_FILES): checked when
+// init is built, not found at a boot.
+const _: () = assert!(WATCHED_OWN + WATCHED_PER_SERVICE * SERVICE_FILES.len() <= WATCHED_MAX);
+
 /// How often a watched service is asked whether it is there, in ticks.
 const PING_EVERY: u64 = 100;
 /// And how soon a ping that could not be sent is tried again.
 const RETRY_EVERY: u64 = 10;
+/// The patience for a service's first answer after it is started: it may
+/// be mounting a disk, or waiting for a driver, before it serves at all.
+/// With the usual 2 s, `mnt` - reading its FAT volume from an NVMe disk
+/// while a dozen other machines ran beside it (test64) - was stopped as
+/// silent before it had begun, and the shell's `ls /mnt` failed. Still
+/// a limit: a service that never answers is stopped after it - and no
+/// longer than this, so that one stuck at its start, stopped and started
+/// again (1 s before its first ping, then this), still ends five times
+/// in a service file's usual 30 s, and init gives up on it.
+const START_PATIENCE: u64 = 500;
 
 /// The watchdog's view of one service.
 struct Watch {
@@ -232,6 +252,9 @@ struct Watch {
     deadline: Option<u64>,
     /// Whether that ping could be sent, or is still to be tried.
     sent: bool,
+    /// Whether the process has not answered once yet: then the time
+    /// limit is START_PATIENCE, if longer.
+    starting: bool,
 }
 
 impl Watch {
@@ -239,7 +262,7 @@ impl Watch {
         let (answers_tx, answers_rx) = taaj::channel_create().ok()?;
         let mut bytes = [0u8; 16];
         bytes[..ping.len()].copy_from_slice(ping);
-        Some(Watch { requests, ping: bytes, ping_length: ping.len(), answers_tx, answers_rx, patience, next_ping: 0, deadline: None, sent: false })
+        Some(Watch { requests, ping: bytes, ping_length: ping.len(), answers_tx, answers_rx, patience, next_ping: 0, deadline: None, sent: false, starting: true })
     }
 
     /// Sends a ping, if one is due. The time limit starts with the first
@@ -259,8 +282,13 @@ impl Watch {
             Err(_) => false,
         };
         if self.deadline.is_none() {
-            self.deadline = Some(now + self.patience);
+            self.deadline = Some(now + self.limit());
         }
+    }
+
+    /// Ticks the ping now asked may go unanswered.
+    fn limit(&self) -> u64 {
+        if self.starting { self.patience.max(START_PATIENCE) } else { self.patience }
     }
 
     /// Takes every answer that has come. Any answer means "alive" - also
@@ -280,6 +308,7 @@ impl Watch {
         if any {
             self.deadline = None;
             self.next_ping = now + PING_EVERY;
+            self.starting = false;
         }
     }
 
@@ -289,6 +318,7 @@ impl Watch {
         self.answered(now);
         self.deadline = None;
         self.next_ping = now + PING_EVERY;
+        self.starting = true;
     }
 
     /// The next tick at which there is something to do.
@@ -914,7 +944,19 @@ fn main() -> i64 {
         // (Started once: not again by an init started again, K147.)
         match *target {
             Some(_) if recovering => {}
-            Some((name, info, [device, dma, _])) => start_target(launcher, number, name, &info, device, dma, target_in),
+            Some((name, info, [device, dma, _])) => {
+                start_target(launcher, number, name, &info, device, dma, target_in);
+                // The driver's copy is now the only reading end:
+                // `start_target` closed init's, and keeper keeps the
+                // sending end alone (as `close_end` would). A driver that
+                // ends - an AHCI controller with no disk on it, as a
+                // q35's own is, exits at once - closes the channel with
+                // it, and whoever asks for this disk (mnt, at its start;
+                // the installer) is told at once that nobody is there.
+                // Kept open by keeper, a request waited for ever, and
+                // init stopped mnt for not answering (K76's).
+                keeper.keep(kept, &[1], &[target_out]);
+            }
             None => {
                 keeper.close_end(kept, (target_in, target_out), 0);
             }
@@ -1022,6 +1064,10 @@ fn main() -> i64 {
     let Ok((audit_in, audit_out)) = keeper.pair("audit.in") else { return 2 };
     let Ok((audit_look_in, audit_look_out)) = keeper.pair("audit.look.in") else { return 2 };
     let Ok((swap_in, swap_out)) = keeper.pair("swap.in") else { return 2 };
+    // The keyring's two (K182): keys made and used, and the ring
+    // unlocked, locked and its kept keys listed and forgotten too.
+    let Ok((keyring_in, keyring_out)) = keeper.pair("keyring.in") else { return 2 };
+    let Ok((keyring_admin_in, keyring_admin_out)) = keeper.pair("keyring.admin.in") else { return 2 };
     AUDIT.store(audit_out, core::sync::atomic::Ordering::Relaxed);
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
@@ -1034,6 +1080,10 @@ fn main() -> i64 {
     // program's namespace mounts it at /tmp (taaj::file_service).
     let Ok((tmp_in, tmp_out)) = keeper.pair("tmp.in") else { return 2 };
     let Ok((tmp_look_in, tmp_look_out)) = keeper.pair("tmp.look.in") else { return 2 };
+    // /mnt's (J67): a third file service, for the FAT volume on another
+    // disk; the same two channels.
+    let Ok((mnt_in, mnt_out)) = keeper.pair("mnt.in") else { return 2 };
+    let Ok((mnt_look_in, mnt_look_out)) = keeper.pair("mnt.look.in") else { return 2 };
     // /dev's (J65): the devices - null, zero, full, random, urandom.
     // One channel: nothing there can be changed, so there is no
     // read-only one to give instead.
@@ -1113,7 +1163,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 99] = [
+    let named: [(&str, Handle); 107] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1139,6 +1189,11 @@ fn main() -> i64 {
         // Swap memory, asked of swapd (E5).
         ("swap.in", swap_in),
         ("swap.out", swap_out),
+        // The keyring (K182).
+        ("keyring.in", keyring_in),
+        ("keyring.out", keyring_out),
+        ("keyring.admin.in", keyring_admin_in),
+        ("keyring.admin.out", keyring_admin_out),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system),
         ("files.in", files_in),
@@ -1208,6 +1263,10 @@ fn main() -> i64 {
         ("tmp.out", tmp_out),
         ("tmp.look.in", tmp_look_in),
         ("tmp.look.out", tmp_look_out),
+        ("mnt.in", mnt_in),
+        ("mnt.out", mnt_out),
+        ("mnt.look.in", mnt_look_in),
+        ("mnt.look.out", mnt_look_out),
         ("dev.in", dev_in),
         ("dev.out", dev_out),
         // The kernel's log ring, for logd (K136).
@@ -1486,7 +1545,9 @@ fn main() -> i64 {
         // namespaces - so that when it learns of a client it already
         // knows all that client may find.
         if service.name == "registry" {
-            let mut message = [0u8; 256];
+            // (A message's room: 256 bytes held the shell's namespace
+            // until J67's mnt and mnt.look made it 263.)
+            let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
             for &(name, handle, rights) in &registered {
                 // Nothing to give (no tracing: the kernel had no memory
                 // for it): no such name.
@@ -1598,14 +1659,16 @@ fn main() -> i64 {
     // Room for every service there is: at 128 bytes, the two USB class
     // drivers (K78) cut the line short on a machine with USB, before the
     // last ones (power) - which tests look for.
-    let mut line = Buffer::<256>::new();
+    let mut line = Buffer::<512>::new();
     let _ = write!(line, "[init] started:");
     for service in services.iter().filter(|s| !s.given_up) {
         let _ = write!(line, " {}", service.name);
     }
     println!("{}; supervising", core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
     if recovering {
-        let mut line = Buffer::<128>::new();
+        // As long as the line above: at 128 it lost the last names of a
+        // machine with USB.
+        let mut line = Buffer::<512>::new();
         let _ = write!(line, "[init] adopted, still running:");
         for name in &adopted {
             let _ = write!(line, " {name}");
@@ -1622,8 +1685,14 @@ fn main() -> i64 {
 
     loop {
         // Watch every service still running, and the request channel.
-        let mut watched = [0u64; 48];
-        let mut which = [0usize; 48];
+        // Room for all a wait may take (the kernel's limit). Each service
+        // is up to three of them - its process, its watchdog's answers,
+        // its hold - and init has four of its own; WATCHED_MAX is checked
+        // against every service file when init is built. (It was 48: keyd, K182,
+        // made a machine with USB need 49, and init panicked at every
+        // start.)
+        let mut watched = [0u64; WATCHED_MAX];
+        let mut which = [0usize; WATCHED_MAX];
         let mut count = 0;
         for (n, service) in services.iter().enumerate() {
             if !service.given_up {
@@ -1645,7 +1714,7 @@ fn main() -> i64 {
             let Some(watch) = service.watch.as_mut().filter(|_| !service.given_up) else { continue };
             watch.ask(now);
             if watch.deadline.is_some_and(|deadline| now >= deadline) {
-                println!("[init] {name} has not answered for {} s - stopping it", watch.patience / 100);
+                println!("[init] {name} has not answered for {} s - stopping it", watch.limit() / 100);
                 audit(&alloc::format!("init: {name} did not answer its watchdog: stopped"));
                 let _ = taaj::kill(process);
                 // Until it has ended and been replaced: nothing to ask.
@@ -1763,6 +1832,7 @@ fn main() -> i64 {
             println!("[init] {} ended (code {code}) {recent} times in {seconds} s - giving up on it", service.name);
             audit(&alloc::format!("init: gave up on {}, ended {recent} times in {seconds} s", service.name));
             service.given_up = true;
+            let_go_of_hold(&keeper, service.name);
             // No disk driver will come: say so to whoever waits on one.
             // The requests' channels lose their reading end, every
             // request in them is dropped with its reply channel, and fs
@@ -1789,6 +1859,7 @@ fn main() -> i64 {
             Err(error) => {
                 println!("[init] could not restart {}: {error:?}", service.name);
                 service.given_up = true;
+                let_go_of_hold(&keeper, service.name);
             }
         }
         if let Some(watch) = service.watch.as_mut() {
@@ -2028,6 +2099,17 @@ fn serve_request(launcher: Handle, requests: Handle) {
 /// stop slips a request in after that, TaajFS's commits are whole or
 /// not at all. Then the disk driver, with nothing left to do; then the
 /// rest. `power` last: it is the one that does the switching.
+/// What a service left in its hold (K146), let go once it will not be
+/// started again (given up on): its clients find their channels closed
+/// - a file gone, the network gone - instead of waiting for a service
+/// that will not come. (One stopped when asked keeps it: it may be
+/// started again, and take it all back.)
+fn let_go_of_hold(keeper: &Keeper, service: &str) {
+    for held in keeper.list(&alloc::format!("held.{service}.")) {
+        keeper.forget(&held);
+    }
+}
+
 /// Answers one request on a service's hold (K146): what it keeps there
 /// is kept with keeper, as "held.SERVICE.NAME", so that it outlives an
 /// init started again too - and the service's own process, which is the

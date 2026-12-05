@@ -51,15 +51,15 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | Waiting | For | From lane |
 |---|---|---|
 | `sched` K98 | K97 scheduling contexts (K61 done, K65 entry 308) | `sched` |
-| `ipc` K73 services with several threads; `taajfs` J78 | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs` |
-| `taajfs` J79 a shared page cache | ~~K88 a generic pager~~, J58 sealed objects | `memory` - K88 done (`memory-8`) |
+| `ipc` K73 services with several threads; `taajfs` J78's reads during a commit | K61; then ~~K10 (disk queue, `devices`)~~ and J71 (`taajfs`) | `ipc`, `devices` - K10 done (entry 287), `taajfs`; J78's disk half done (`taajfs-10`) |
+| ~~`taajfs` J79 a shared page cache~~ | ~~K88 a generic pager~~, J58 sealed objects | done (`taajfs-10`) |
 | `libc` J90 a shared libc | J29, K87 (shared code pages) | `memory` |
 | `files` J63-J67, `services` ~~K105~~ (done in `services-3`), `crypto` J99 | J62 a namespace per process | `files` |
 | ~~`taajfs` J76/J77 (owners, links)~~ | ~~the file protocol's new operations (J61)~~ | `files` - done (`taajfs-8`: the operations added there) |
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
 | ~~`arch` K161/K162 (page size, page-table shape)~~ | ~~`memory`'s K90/K91 merged (both change `paging.rs`)~~ | `memory` - done (`arch-2`) |
-| `network` K37 TLS, `crypto` K106 signed programs, `boot` K107 | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
+| `crypto` K106 signed programs, `boot` K107 (~~`network` K37 TLS~~: done, `net-8`) | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | ~~`network` K156 NTP~~ | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`); K156 itself done (`net-4`) |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), ~~J76 owners~~ | `taajfs` - J76 done (`taajfs-8`) |
@@ -105,9 +105,6 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 | K203 | 3 | The network service with a pool of threads (K73's other half): the stack's connections served apart (the user, 2026-12-02); a branch of its own after `net-6b`, whose journal says what it needs |
 | K209 | 3 | Routes and interfaces from a program (after K57) |
 | K210 | 3 | A stream's bytes through shared rings, the service and a program (after K54) |
-| K59 | 3 | Sockets that survive a restart (with `services`' K146) |
-| K36 | 3 | IPv6 |
-| K37 | 3 | TLS 1.3 (after `crypto`'s K176/K177) |
 
 ### `services` - TheJat-WSL/services · Era 23, and the service parts of Era 18
 
@@ -196,8 +193,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 
 | Item | Wave | Note |
 |---|---|---|
-| J67 | 2 | A second disk (with `devices`' K11) |
-| J68 | 3 | FAT32: the file system and its store done (the FAT entry); the service with J67 |
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
 
@@ -207,12 +202,9 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 
 | Item | Wave | Note |
 |---|---|---|
-| J109 | 3 | Hard links: an inode table (version 9) |
-| K184 | 3 | Per-file encryption (after `crypto`'s K176/K177) |
-| J78 | 3 | Several requests at a time (after J71, `devices`' K10, `ipc`'s K73) |
-| J79 | 3 | A shared page cache (after `memory`'s K88 and J58) |
+| K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
 
-Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109) are version 9.
+Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9. J78's other half - reads served while a commit is written - needs a service with several threads (`ipc`'s K73): in the waiting table above.
 
 ### `libc` - TheJat-VM/libc · Era 20, and the libc items of Era 9's list
 
@@ -234,14 +226,12 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 ### `crypto` - TheJat-VM/crypto · Era 29, then Era 26 (packages)
 
-Its files: new crates (`crypto/`, `pkg/`) and their tools. It is the lane least in anyone's way: start it on any machine with a free slot. Repos: TheTaaJ.
+Its files: new crates (`crypto/`, `pkg/`) and their tools (`tools/pkgtool`). J98 and J100 done (`crypto-1`). It is the lane least in anyone's way: start it on any machine with a free slot. Repos: TheTaaJ.
 
 | Item | Wave | Note |
 |---|---|---|
-| J98 | 2 | A package format |
-| J100 | 2 | Packages built on the host |
-| K106 | 2 | Signed programs (after `services`' K105) |
-| J99 | 2 | The package service (after `files`' J62) |
+| K106 | 2 | Signed programs (after `services`' K105, and MaK-WSL's `shell-1`: the shell is what grants a manifest - its files are MaK-WSL's until then; the signature format is written down, docs/signatures.md) |
+| J99 | 2 | The package service (after `files`' J62, and `shell-1`: the shell must take an installed package's manifest from var/packages, not only its built-in ones) |
 | J101 | 3 | A repository (after `network`'s K31, K37) |
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K182 | 3 | The key service (after `files`' K108) |

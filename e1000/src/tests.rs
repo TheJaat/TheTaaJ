@@ -255,7 +255,13 @@ impl State {
         if rctl & reg::RCTL_EN == 0 {
             return;
         }
-        let ours = frame[..6] == MAC || (frame[..6] == [0xFF; 6] && rctl & reg::RCTL_BAM != 0);
+        // A group's frame: if its bit in the multicast table is set, as
+        // QEMU works it out (e1000x_rx_group_filter, offset 0).
+        let group = frame[0] & 1 != 0 && frame[..6] != [0xFF; 6] && {
+            let hash = ((usize::from(frame[5]) << 8 | usize::from(frame[4])) >> 4) & 0xFFF;
+            self.register(reg::MTA + 4 * (hash >> 5)) & (1 << (hash & 0x1F)) != 0
+        };
+        let ours = frame[..6] == MAC || (frame[..6] == [0xFF; 6] && rctl & reg::RCTL_BAM != 0) || group;
         if !ours {
             return;
         }
@@ -385,6 +391,28 @@ fn received(card: &mut Card<Sim>) -> Vec<Option<Vec<u8>>> {
     let mut out = Vec::new();
     card.receive(|frame, _| out.push(frame.map(<[u8]>::to_vec)));
     out
+}
+
+#[test]
+fn the_groups_asked_for_are_taken_and_no_others() {
+    let sim = sim();
+    let mut card = start(&sim).unwrap();
+    let solicited = [0x33, 0x33, 0xFF, 0x12, 0x34, 0x56];
+    let everyone6 = [0x33, 0x33, 0, 0, 0, 1];
+    let other = [0x33, 0x33, 0xFF, 0x12, 0x34, 0x57];
+    sim.0.borrow_mut().arrive(&frame(solicited, 60, 1));
+    assert!(received(&mut card).is_empty(), "no group before it is asked for");
+    card.set_groups(&[solicited, everyone6]);
+    for to in [solicited, everyone6, other] {
+        sim.0.borrow_mut().arrive(&frame(to, 60, 1));
+    }
+    let got: Vec<[u8; 6]> = received(&mut card).into_iter().map(|frame| frame.unwrap()[..6].try_into().unwrap()).collect();
+    assert_eq!(got, [solicited, everyone6]);
+    // Asked for none: none again.
+    card.set_groups(&[]);
+    sim.0.borrow_mut().arrive(&frame(solicited, 60, 1));
+    assert!(received(&mut card).is_empty());
+    assert!((0..reg::MTA_WORDS).all(|n| sim.0.borrow().register(reg::MTA + 4 * n) == 0));
 }
 
 #[test]

@@ -1,0 +1,18 @@
+# /mnt (J67): the FAT volume on a disk besides the system's - a second
+# disk, or a FAT partition on it, made elsewhere - on J68's FatStore.
+# The same program as fs's request loop, on another store.
+grant mnt.in receive
+grant mnt.look.in receive
+grant names send
+# The requests it died serving (K148): one that did twice is refused.
+grant crashes read write
+# Where it leaves its clients' channels - open files, watches - to
+# take back when it is started again (K146). Right after `crashes`.
+grant hold send receive
+# The other disks, by the names init serves them by (K76): the first
+# with a FAT volume is mounted.
+uses install.disk install.disk.2 install.disk.3
+serves mnt mnt.out send delegable
+serves mnt.look mnt.look.out send delegable
+# Watched (K145), as fs is: "what does this channel allow?"
+watch mnt.look.out files-access 200

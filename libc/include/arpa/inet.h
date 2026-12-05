@@ -30,9 +30,10 @@ int inet_aton(const char *text, struct in_addr *address);
  * writes over. */
 char *inet_ntoa(struct in_addr address);
 
-/* The same two for any family (only AF_INET here). inet_pton: 1 for an
- * address, 0 for text that is not one, -1 for a family not known.
- * inet_ntop: `out`, or NULL if it is shorter than INET_ADDRSTRLEN. */
+/* The same two for any family: AF_INET, or AF_INET6 (K36: RFC 4291's
+ * forms read, RFC 5952's written). inet_pton: 1 for an address, 0 for
+ * text that is not one, -1 for a family not known. inet_ntop: `out`,
+ * or NULL if it is shorter than INET_ADDRSTRLEN (INET6_ADDRSTRLEN). */
 #define INET_ADDRSTRLEN 16
 int inet_pton(int family, const char *text, void *address);
 const char *inet_ntop(int family, const void *address, char *out, socklen_t size);

@@ -96,7 +96,7 @@ ramdisk: build-kernel modules tfstool
 	$(RD_TOOL) $(RAMDISK_IMG) $(RAMDISK_SRC) $(MODULE_BINS)
 
 # Create the ISO image
-iso: $(STAGE1_BIN) $(STAGE2_BIN) ramdisk
+iso: $(STAGE1_BIN) $(STAGE2_BIN) ramdisk mkiso
 	@echo "Creating ISO image..."
 	mkdir -p $(ISO_DIR)/boot
 	mkdir -p $(ISO_DIR)/kernel
@@ -105,7 +105,7 @@ iso: $(STAGE1_BIN) $(STAGE2_BIN) ramdisk
 	cp $(STAGE2_BIN) $(ISO_DIR)/
 	cp $(KERNEL_ELF) $(ISO_DIR)/kernel/
 	cp $(RAMDISK_IMG) $(ISO_DIR)/
-	xorriso -as mkisofs -R -J -b stage1.bin -iso-level 3 -no-emul-boot -boot-load-size 4 -o $(ISO_IMG) $(ISO_DIR)
+	$(MKISO) -b stage1.bin -o $(ISO_IMG) $(ISO_DIR)
 
 # A FAT32 disk image, built with the host tools. Using mkfs.vfat rather
 # than writing our own formatter is deliberate: when a read comes back
@@ -129,9 +129,17 @@ disk:
 
 # The Rust rewrite of tfstool. Not part of `all` yet: it needs cargo,
 # and the C tool remains the one the build uses.
+.PHONY: mkiso
+mkiso:
+	cd tools/mkiso && cargo build --release -q
+
 tfstool-rs:
 	@echo "Building the Rust tfstool..."
 	cd tools/tfstool-rs && cargo build --release
+	@# pkgtool (J98, J100): every test disk is made of packages, signed
+	@# with this tree's own key - made once, never committed.
+	cd tools/pkgtool && cargo build --release
+	@mkdir -p $(BUILD_DIR) && { [ -f $(SIGNING_KEY).seed ] || $(PKGTOOL) key $(SIGNING_KEY) > /dev/null; }
 
 # Unit tests for the Rust tool, then a cross-check of the two tools
 # against each other, and of its GPT against gdisk's and util-linux's.
@@ -405,6 +413,9 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                c p spc d o c s spc x ret c p spc r o o t e d spc w e l c o m e ret m v spc o n e ret \
                w i t h spc r e a d o n l y spc m v spc r o o t e d spc x ret \
                c d spc d o c s ret m v spc h o u s e spc dot dot slash c o t t a g e ret c d ret \
+               w r i t e spc b a r n spc h a y ret l n spc b a r n spc h u t ret a p p e n d spc h u t spc t h a t c h e d ret \
+               c a t spc b a r n ret r m spc b a r n ret a p p e n d spc h u t spc r o o f ret c a t spc h u t ret \
+               l n spc d o c s spc h u t 2 ret l n spc h u t spc t m p slash h u t ret r m spc h u t ret c a t spc h u t ret \
                w r i t e spc q u o t e d spc shift-apostrophe t w o spc spc w o r d s shift-apostrophe ret \
                w r i t e spc p l a i n spc t w o spc spc w o r d s ret \
                m k d i r spc shift-apostrophe m y spc d o c s shift-apostrophe ret \
@@ -490,12 +501,12 @@ TEST_TYPED   = Hi there
 # (Joined on one line: a continued line would start each pattern with a
 # space.)
 EXPECT_SHELL = unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
-EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  proc/;^ +dir  share/;^ +dir  tmp/;^ +dir  var/;^8 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
+EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  mnt/;^ +dir  proc/;^ +dir  share/;^ +dir  tmp/;^ +dir  var/;^9 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
 EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: 24576 sectors of 512 bytes \(12288 KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 10 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
 EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
 EXPECT_CD    = ^/\s*$$;^/docs\s*$$;^here: 7 bytes;^1 directory, 2 files, 30 bytes;^/docs/deep\s*$$;^inside\s*$$;^/docs/here: 12 bytes;\[init\] started \./given for the shell, from a file;^given: started in /tools;^cd: /welcome: not a directory;^cd: nowhere: no such file or directory;^usage: cd \[DIR\];^ls: \.: no such file or directory;^rooted: 4 bytes;^home: 4 bytes
-EXPECT_MOVE  = ^yes\s*$$;^ +4  docs/house;^docs/welcome: 20 bytes;^docs/long2: [0-9]+ bytes;^nested\s*$$;^mv: docs to docs/docs: a directory cannot be moved into itself;^mv: docs to rooted: not a directory;^mv: none to x: no such file or directory;^cp: docs: is a directory;^cp: welcome: there is already something with that name;^usage: mv FROM... TO;^mv: rooted to x: the files are read-only here
+EXPECT_MOVE  = ^thatched\s*$$;^roof\s*$$;^ln: docs as hut2: is a directory;^ln: hut as tmp/hut: not under the same mount;^cat: hut: no such file;^yes\s*$$;^ +4  docs/house;^docs/welcome: 20 bytes;^docs/long2: [0-9]+ bytes;^nested\s*$$;^mv: docs to docs/docs: a directory cannot be moved into itself;^mv: docs to rooted: not a directory;^mv: none to x: no such file or directory;^cp: docs: is a directory;^cp: welcome: there is already something with that name;^usage: mv FROM... TO;^mv: rooted to x: the files are read-only here
 EXPECT_QUOTE = ^quoted: 11 bytes;^plain: 10 bytes;^my docs/a file: 2 bytes;^/my docs\s*$$;^ +2  a file;^given: arguments .a b. .c. ..\s*$$;^ab cd\s*$$;^the line has a . that is never closed;^the line ends in a . with nothing after it
 EXPECT_REDIR = ^first\s*$$;^second\s*$$;^6 lines, [0-9]+ words, [0-9]+ bytes;^long: 300 lines, 1200 words, 4692 bytes;^300 lines, 1200 words, 4692 bytes;^a > b\s*$$;^none: no such file or directory;^docs: is a directory;^there is a > with no file name after it;^unknown command: nosuch
 EXPECT_GIVEN = ^given: the screen, no files;^given: arguments .a. .b.\s*$$;^given: the screen, and the files \([0-9]+ of them\), to read and to change;^given: the screen, and the files \([0-9]+ of them\), to read only;^usage: with files COMMAND, with readonly COMMAND;^write: saved: the files are read-only here;^rm: saved: the files are read-only here;\[fs\] asked to stall;^fs: the file service will answer nothing for 6 s;\[init\] fs has not answered for 4 s - stopping it;\[process\] [0-9]+ .fs. stopped: killed by request;\[init\] fs ended with code -1001 - restarting it
@@ -503,7 +514,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^there is a . with no command on one side of it;^cd is one of the shell.s own commands;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^echo is one of the shell.s own commands: it cannot run in the background;^a & can only end the line;^x & y\s*$$
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look dev proc disk.look;^keys display init system files files.look tmp tmp.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -525,7 +536,7 @@ EXPECT_SETTINGS = \[settings\] ready;^setting: time.zone=utc;\[settings\] time.z
 # The kernel's log behind a right (K111): the shell's programs have it,
 # and a program started without it is refused.
 EXPECT_LOGRIGHT = ^logcheck: may write the kernel log: yes;^logcheck: the child may write the kernel log: no; its write refused: yes
-EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look dev proc;\[registry\] shell gave write: files tmp dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc;^given: it may ask for: files tmp dev proc\s*$$
+EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt.look dev proc;\[registry\] shell gave write: files tmp mnt dev proc\s*$$;\[registry\] shell gave given: files tmp dev proc\s*$$;\[registry\] shell gave given: files=files.look tmp=tmp.look dev proc;^given: it may ask for: files tmp dev proc\s*$$
 # The keyboard as a program's standard input: lines typed to wc and to
 # cat (into a file) and ended with Ctrl+D; and a program stopped with
 # Ctrl+C while it waits for a line - what was typed to it is nobody's,
@@ -592,7 +603,16 @@ TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(E
 # and what must not run, or must not write.
 USER_BIN     = user/target/x86_64-unknown-none/release
 TFSTOOL_RS   = tools/tfstool-rs/target/release/tfstool
-DISK_PROGRAMS = ls cat write append rm mkdir mv cp wc yes primes forever given niccheck ping netinfo netbench netfilter timesync service poisoned askoff survive setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
+# TheTaaJ's own ISO writer (J24), for every image (and the scripts that
+# make their own): an absolute path, as the scripts run elsewhere.
+export MKISO = $(CURDIR)/tools/mkiso/target/release/mkiso
+# Packages (J98, J100): the tool, the key this tree signs its packages
+# with (build/signing.seed and .pub, made by the first build here,
+# docs/signatures.md), and the version every package of the build has.
+PKGTOOL         = tools/pkgtool/target/release/pkgtool
+SIGNING_KEY     = $(BUILD_DIR)/signing
+PACKAGE_VERSION = 0.1.0
+DISK_PROGRAMS = ls cat write append rm mkdir mv ln cp wc yes primes forever given niccheck net6check ping netinfo netbench netfilter timesync service poisoned askoff survive netsurvive tlsget setting audit logcheck udpecho udpsend tcpecho tcpsend httpd counter edit killcheck log top trace profile debug
 # The web site httpd gives out (user/www), put in the directory www of a
 # disk: put-site DISK. Only the run disks and the HTTP test's disk have
 # it - the other test disks are counted, directory by directory.
@@ -615,6 +635,8 @@ DISK_PROGRAMS += beep play record
 DISK_PROGRAMS += install kernels
 # The pager and swap tests (K88, K89, E5).
 DISK_PROGRAMS += pagecheck swapcheck
+# The keyring (K182): the program, and its boot test's.
+DISK_PROGRAMS += keyring keycheck
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -651,9 +673,14 @@ TZ_RUN_ZONES  = UTC Etc/UTC Europe/London Europe/Dublin Europe/Lisbon Europe/Par
 define make-test-disk-from
 	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) $(or $(4),3072) > /dev/null && truncate -s $$(( $(or $(4),3072) * 4096 )) $(1)
 	@printf 'Hello from the host\n' > $(1).welcome && $(TFSTOOL_RS) put $(1) welcome $(1).welcome > /dev/null
-	@$(TFSTOOL_RS) mkdir $(1) bin > /dev/null
-	@for program in $(DISK_PROGRAMS); do $(TFSTOOL_RS) put $(1) bin/$$program $(2)/$$program > /dev/null || exit 1; done
-	@for program in $(C_PROGRAMS); do $(TFSTOOL_RS) put $(1) bin/$$program $(3)/$$program > /dev/null || exit 1; done
+	@# The programs, as packages (J100): one each, bin/NAME and its
+	@# manifest, signed with this tree's key and installed - each
+	@# recorded in var/packages.
+	@rm -rf $(1).packages
+	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(2) --manifests user/manifests $(DISK_PROGRAMS)
+	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(3) --manifests user/manifests $(C_PROGRAMS)
+	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub $(1).packages/*.pkg > /dev/null
+	@rm -rf $(1).packages
 	@head -c 300 $(2)/primes > $(1).broken && $(TFSTOOL_RS) put $(1) broken $(1).broken > /dev/null
 	@seq 300 | sed 's/.*/line & of 300/' > $(1).long && $(TFSTOOL_RS) put $(1) long $(1).long > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) docs > /dev/null && printf 'Read me, from the host\n' > $(1).readme \
@@ -688,9 +715,15 @@ HTTP_DISK_BLOCKS = 4096
 # Made on first use; the programs on it are replaced with the ones just
 # built every time.
 RUN_DISK     = $(BUILD_DIR)/taaj-disk.img
-# How many 4 KiB blocks a new run disk has: 4096 is 16 MiB. The LLVM
-# disk (llvm-put) has more.
-RUN_DISK_BLOCKS = 4096
+# How many 4 KiB blocks a new run disk has: 32768 is 128 MiB. What
+# run-disk puts on it took 7230 blocks (28 MiB) on 2026-12-04 - the
+# programs, time zones, fonts, the site, TCC and its C library - so the
+# 4096 (16 MiB) it was made with no longer held it: a new disk failed
+# with "put: no free blocks" (a disk made earlier is filled again in
+# place, and never showed it). 128 MiB leaves room for files written in
+# the OS; the file is sparse, so the room costs nothing until used. The
+# LLVM disk (llvm-put) has more.
+RUN_DISK_BLOCKS = 32768
 # How the disk is attached: a virtio disk (blk drives it), `make run64
 # RUN_DISK_BUS=sata` - a SATA disk on an AHCI controller (ahci drives
 # it) - RUN_DISK_BUS=nvme, an NVMe one (nvme drives it), or
@@ -889,22 +922,19 @@ endif
 #
 # The ISO is also a disk image (a "hybrid"): written to a USB stick, it
 # boots from it. Its first sector is a master boot record (mbr.bin, the
-# bootloader's), whose partition table xorriso fills in: partition 1 the
-# ISO 9660 file system (from 32 KiB on: -partition_offset 16), marked
-# active for the BIOS; partition 2 the same FAT image the UEFI El Torito
-# entry has, typed 0xEF - the EFI system partition UEFI firmware looks
-# for on a disk. hybrid64 OUT EXTRA: EXTRA, more xorriso options (the
-# stick's TaajFS partition).
+# bootloader's), whose partition table mkiso fills in: partition 1 the
+# ISO 9660 file system (from 32 KiB on, with descriptors of its own),
+# marked active for the BIOS; partition 2 the same FAT image the UEFI El
+# Torito entry has, typed 0xEF - the EFI system partition UEFI firmware
+# looks for on a disk. hybrid64 OUT EXTRA: EXTRA, more mkiso options (the
+# stick's TaajFS partition). mkiso is TheTaaJ's own (J24, tools/mkiso):
+# xorriso is no longer needed to make an image.
 define hybrid64
-	xorriso -as mkisofs -R -J -iso-level 3 \
-		-isohybrid-mbr $(MBR_BIN) -partition_offset 16 \
-		-b stage1.bin -no-emul-boot -boot-load-size 4 \
-		-eltorito-alt-boot -e efiboot.img -no-emul-boot \
-		-append_partition 2 0xef $(ESP64_IMG) $(2) \
-		-o $(1) $(ISO64_DIR) 2>/dev/null
+	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -e efiboot.img \
+		--append 2 0xef $(ESP64_IMG) $(2) -o $(1) $(ISO64_DIR)
 endef
 
-iso64: build-bootloader kernel64 uefi-loader
+iso64: build-bootloader kernel64 uefi-loader mkiso
 	@echo "Creating the 64-bit ISO image..."
 	rm -rf $(ISO64_DIR)
 	mkdir -p $(ISO64_DIR)/kernel
@@ -921,9 +951,7 @@ ifeq ($(HAVE_CLANG),yes)
 	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
 	$(call hybrid64,$(ISO64_IMG),)
 else
-	xorriso -as mkisofs -R -J -b stage1.bin -iso-level 3 -no-emul-boot \
-		-isohybrid-mbr $(MBR_BIN) -partition_offset 16 \
-		-boot-load-size 4 -o $(ISO64_IMG) $(ISO64_DIR) 2>/dev/null
+	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(ISO64_IMG) $(ISO64_DIR)
 endif
 
 # A USB stick to boot from and keep files on: the hybrid ISO, and after
@@ -941,7 +969,7 @@ ifneq ($(HAVE_CLANG),yes)
 	@echo "ERROR: no UEFI loader - it needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(STICK_DISK) RUN_DISK_BOOT=yes
-	$(call hybrid64,$(STICK64_IMG),-append_partition 3 0x7f $(STICK_DISK))
+	$(call hybrid64,$(STICK64_IMG),--append 3 0x7f $(STICK_DISK))
 	@echo "Made $(STICK64_IMG): write it to a USB stick (see the Makefile) or boot it with make run64-stick"
 
 # How many CPUs `make run64` gives the machine: `make run64 RUN_CPUS=1`.
@@ -1113,13 +1141,33 @@ swap64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/swap-test.sh x86_64 $(ISO64_IMG) $(SWAP64_LOG).disk $(SWAP64_LOG)
 	@echo "swap64-test passed"
 
+# The keyring (K182): keys used through keyd's channels, kept on the disk
+# sealed under a passphrase's key, found again at the next boot
+# (scripts/keyring-test.sh), on both CPUs.
+KEYRING64_LOG = $(BUILD_DIR)/keyring64.log
+KEYRING_A64_LOG = $(BUILD_DIR)/aarch64/keyring.log
+keyring64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(KEYRING64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/keyring-test.sh x86_64 $(ISO64_IMG) $(KEYRING64_LOG).disk $(KEYRING64_LOG)
+	@echo "keyring64-test passed"
+
+# Files while the disk's driver is stopped as hung (K186): written and
+# timed in the background, the driver silent until init replaces it,
+# every file and its time checked (scripts/stall-test.sh), on both CPUs.
+STALL64_LOG = $(BUILD_DIR)/stall64.log
+STALL_A64_LOG = $(BUILD_DIR)/aarch64/stall.log
+stall64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(STALL64_LOG).disk,32768)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/stall-test.sh x86_64 $(ISO64_IMG) $(STALL64_LOG).disk $(STALL64_LOG)
+	@echo "stall64-test passed"
+
 # The system log (K136): logd keeps what the kernel and the programs
 # write in /var/log/system.log, read with `log`, kept across a switch-off
 # (scripts/log-test.sh).
 LOG64_LOG = $(BUILD_DIR)/log64.log
 log64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(LOG64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/log-test.sh $(ISO64_IMG) $(LOG64_LOG).disk $(LOG64_LOG)
+	@$(KERNEL64_DIR)/scripts/log-test.sh x86_64 $(ISO64_IMG) $(LOG64_LOG).disk $(LOG64_LOG)
 	@echo "log64-test passed"
 
 # `top` (K141): the processes' CPU, memory, threads and handles,
@@ -1127,24 +1175,27 @@ log64-test: iso64 cprogs64 tfstool-rs
 TOP64_LOG = $(BUILD_DIR)/top64.log
 top64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(TOP64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/top-test.sh $(ISO64_IMG) $(TOP64_LOG).disk $(TOP64_LOG)
+	@$(KERNEL64_DIR)/scripts/top-test.sh x86_64 $(ISO64_IMG) $(TOP64_LOG).disk $(TOP64_LOG)
 	@echo "top64-test passed"
+
 
 # Tracing (K139): `trace` records the kernel's events on every CPU for a
 # span, and shows them (scripts/trace-test.sh).
 TRACE64_LOG = $(BUILD_DIR)/trace64.log
 trace64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(TRACE64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/trace-test.sh $(ISO64_IMG) $(TRACE64_LOG).disk $(TRACE64_LOG)
+	@$(KERNEL64_DIR)/scripts/trace-test.sh x86_64 $(ISO64_IMG) $(TRACE64_LOG).disk $(TRACE64_LOG)
 	@echo "trace64-test passed"
+
 
 # The profiler (K140): the timer's samples of where each CPU is, by the
 # kernel's functions and the programs' addresses (scripts/profile-test.sh).
 PROFILE64_LOG = $(BUILD_DIR)/profile64.log
 profile64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(PROFILE64_LOG).disk)
-	@$(KERNEL64_DIR)/scripts/profile-test.sh $(ISO64_IMG) $(PROFILE64_LOG).disk $(PROFILE64_LOG)
+	@$(KERNEL64_DIR)/scripts/profile-test.sh x86_64 $(ISO64_IMG) $(PROFILE64_LOG).disk $(PROFILE64_LOG)
 	@echo "profile64-test passed"
+
 
 # The debugger (K142): stop a program, its registers and memory, a
 # breakpoint caught and gone past (scripts/debug-test.sh).
@@ -1224,7 +1275,7 @@ BIG64_ISO = $(BUILD_DIR)/big64.iso
 BIG64_ELF = $(KERNEL64_DIR)/target/big-image/x86_64-unknown-none/release/kernel64
 BIG64_LOG = $(BUILD_DIR)/big64
 BIG64_SAID = \[test\] big image: the kernel ends at 0x[0-9a-f]+, above 3 MiB; 1024 KiB of it at 0x[0-9a-f]+-0x[0-9a-f]+ is byte for byte what was built
-big64-test: build-bootloader user64 uefi-loader
+big64-test: build-bootloader user64 uefi-loader mkiso
 	@echo "Building a kernel that ends above 2 MiB..."
 	cd $(KERNEL64_DIR) && cargo build --release --quiet --features big-image --target-dir target/big-image
 	@python3 $(KERNEL64_DIR)/scripts/fill-symbols.py $(KERNEL64_DIR)/target/big-image/x86_64-unknown-none/release/kernel64
@@ -1238,13 +1289,9 @@ ifeq ($(HAVE_CLANG),yes)
 	mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
-	xorriso -as mkisofs -R -J -iso-level 3 \
-		-b stage1.bin -no-emul-boot -boot-load-size 4 \
-		-eltorito-alt-boot -e efiboot.img -no-emul-boot \
-		-o $(BIG64_ISO) $(BIG64_DIR) 2>/dev/null
+	$(MKISO) -b stage1.bin -e efiboot.img -o $(BIG64_ISO) $(BIG64_DIR)
 else
-	xorriso -as mkisofs -R -J -b stage1.bin -iso-level 3 -no-emul-boot \
-		-boot-load-size 4 -o $(BIG64_ISO) $(BIG64_DIR) 2>/dev/null
+	$(MKISO) -b stage1.bin -o $(BIG64_ISO) $(BIG64_DIR)
 endif
 	@echo "Booting it via BIOS (serial log: $(BIG64_LOG)-bios.log)..."
 	@$(KERNEL64_DIR)/scripts/qemu-boot.sh $(BIG64_ISO) $(BIG64_LOG)-bios.log 40
@@ -1388,6 +1435,11 @@ kernel64-test:
 	cd protocols && cargo test
 	cd ring && cargo test --release
 	cd net && cargo test
+	cd tls && cargo test --features audited
+	cd pkg && cargo test --features audited
+	cd keyring && cargo test --features audited
+	cd tools/pkgtool && cargo test
+	cd tools/mkiso && cargo test
 	cd syslog && cargo test
 	cd crypto && cargo test --release --features c,audited
 	cd gfx && cargo test
@@ -1644,7 +1696,7 @@ stage2-test: iso64
 FAULT64_CASES = page page-20 double rodata nx stack thread-stack init smep smap
 FAULT64_PARTS = $(FAULT64_CASES:%=fault64-%-test)
 .PHONY: $(FAULT64_PARTS)
-$(FAULT64_PARTS): fault64-%-test: build-bootloader user64
+$(FAULT64_PARTS): fault64-%-test: build-bootloader user64 mkiso
 	$(KERNEL64_DIR)/scripts/fault-test.sh $(STAGE1_BIN) $(STAGE2_BIN) $(BUILD_DIR) $*
 
 fault64-test: $(FAULT64_PARTS)
@@ -1662,7 +1714,7 @@ protect64-test: iso64 cprogs64 tfstool-rs aarch64-test-disk kernel-aarch64
 # The crash record (K188): a kernel built to panic once, reset, and
 # find its last words at the next boot, in the system log
 # (scripts/crash-test.sh).
-crash64-test: build-bootloader user64 cprogs64 tfstool-rs
+crash64-test: build-bootloader user64 cprogs64 tfstool-rs mkiso
 	$(call make-test-disk,$(BUILD_DIR)/crash64.disk)
 	@$(KERNEL64_DIR)/scripts/crash-test.sh $(STAGE1_BIN) $(STAGE2_BIN) $(BUILD_DIR)/crash64.disk $(BUILD_DIR)
 	@echo "crash64-test passed"
@@ -1670,7 +1722,7 @@ crash64-test: build-bootloader user64 cprogs64 tfstool-rs
 # The gdb stub (K198): a kernel built for gdb waits for it on COM2; gdb
 # here reads its registers, stack and memory, stops it at a breakpoint
 # and lets it go (scripts/gdb-test.sh).
-gdb64-test: build-bootloader user64
+gdb64-test: build-bootloader user64 mkiso
 	@$(KERNEL64_DIR)/scripts/gdb-test.sh $(STAGE1_BIN) $(STAGE2_BIN) $(BUILD_DIR)
 	@echo "gdb64-test passed"
 
@@ -1973,6 +2025,20 @@ usb64-test: iso64 cprogs64 tfstool-rs
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/usb-test.sh $(ISO64_IMG) $(USB64_LOG).disk $(USB64_LOG)
 	@echo "usb64-test passed"
 
+# More PCI functions than a channel holds (32): VMware's 32 root ports
+# filled the kernel's hand-off to init, and its disk was dropped. A q35
+# with 40 root ports: every function reaches init, at boot and when
+# keeper starts init again (scripts/manydev-test.sh).
+MANYDEV64_LOG = $(BUILD_DIR)/manydev64.log
+# Declared here, not on the .PHONY list at the top: a name added there
+# beside another branch's is a conflict at every merge (2026-12-04:
+# sched-6's vector64-test, at the same place).
+.PHONY: manydev64-test
+manydev64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MANYDEV64_LOG).disk)
+	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/manydev-test.sh $(ISO64_IMG) $(MANYDEV64_LOG).disk $(MANYDEV64_LOG)
+	@echo "manydev64-test passed"
+
 # The card's test with Intel's cards, driven by `e1000`: the 82540EM
 # (QEMU's `e1000`, no MSI - polled) and the 82574L (`e1000e`, MSI); then
 # the network's tests over them - IP over the first, TCP the second.
@@ -1981,7 +2047,7 @@ usb64-test: iso64 cprogs64 tfstool-rs
 STICK64_LOG = $(BUILD_DIR)/stick-64
 stick64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(STICK64_LOG).disk)
-	$(call hybrid64,$(STICK64_LOG).img,-append_partition 3 0x7f $(STICK64_LOG).disk)
+	$(call hybrid64,$(STICK64_LOG).img,--append 3 0x7f $(STICK64_LOG).disk)
 	@OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/stick-test.sh $(ISO64_IMG) $(STICK64_LOG).img $(STICK64_LOG).disk $(STICK64_LOG)
 	@echo "stick64-test passed"
 
@@ -2003,7 +2069,7 @@ endif
 # were the longest part of make test64 (377 s). The test disk is made
 # once; each boot has a copy of its own, as two QEMUs may not share one.
 E1000_64_LOG = $(BUILD_DIR)/e1000-64
-E1000_64_PARTS = e1000-64-82540em-test e1000-64-82574l-test e1000-64-ip-test e1000-64-tcp-test
+E1000_64_PARTS = e1000-64-82540em-test e1000-64-82574l-test e1000-64-ip-test e1000-64-tcp-test e1000-64-ipv6-test
 .PHONY: e1000-64-disk $(E1000_64_PARTS)
 e1000-64-disk: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(E1000_64_LOG).disk)
@@ -2026,6 +2092,13 @@ e1000-64-ip-test: e1000-64-disk
 e1000-64-tcp-test: e1000-64-disk
 	@cp $(E1000_64_LOG).disk $(E1000_64_LOG).tcp.disk
 	@NIC=e1000e $(KERNEL64_DIR)/scripts/tcp-test.sh x86_64 $(ISO64_IMG) $(E1000_64_LOG).tcp.disk $(E1000_64_LOG).tcp
+	@echo "$@ passed"
+
+# IPv6 through the 82540EM (K36): its filter told the groups IPv6
+# speaks to, or no router is heard and nobody's questions answered.
+e1000-64-ipv6-test: e1000-64-disk
+	@cp $(E1000_64_LOG).disk $(E1000_64_LOG).ipv6.disk
+	@NIC=e1000 $(KERNEL64_DIR)/scripts/ipv6-test.sh x86_64 $(ISO64_IMG) $(E1000_64_LOG).ipv6.disk $(E1000_64_LOG).ipv6
 	@echo "$@ passed"
 
 e1000-64-test: $(E1000_64_PARTS)
@@ -2058,6 +2131,28 @@ else
 endif
 
 SWAP_A64_LOG = $(BUILD_DIR)/aarch64/swap.log
+# (Below HAVE_A64's definition: above it, `ifeq` reads it empty and the
+# part is skipped, saying so - as aarch64-stall-test first was.)
+aarch64-stall-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(STALL_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),32768)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/stall-test.sh aarch64 $(KERNEL_A64_IMAGE) $(STALL_A64_LOG).disk $(STALL_A64_LOG)
+	@echo "aarch64-stall-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+aarch64-keyring-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(KEYRING_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/keyring-test.sh aarch64 $(KERNEL_A64_IMAGE) $(KEYRING_A64_LOG).disk $(KEYRING_A64_LOG)
+	@echo "aarch64-keyring-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 aarch64-swap-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -2097,6 +2192,19 @@ lossy64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/lossy-test.sh x86_64 $(ISO64_IMG) $(LOSSY64_LOG).disk $(LOSSY64_LOG) $(LOSSY64_LOG).disk.big
 	@echo "lossy64-test passed"
 
+# The same on AArch64 (K168): its script takes the CPU.
+LOSSY_A64_LOG = $(BUILD_DIR)/aarch64/lossy.log
+aarch64-lossy-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LOSSY_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(HTTP_DISK_BLOCKS))
+	$(call make-http-disk,$(LOSSY_A64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/lossy-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LOSSY_A64_LOG).disk $(LOSSY_A64_LOG) $(LOSSY_A64_LOG).disk.big
+	@echo "aarch64-lossy-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 E1000_A64_LOG = $(BUILD_DIR)/aarch64/e1000.log
 aarch64-e1000-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -2120,6 +2228,28 @@ else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
 
+# /mnt (J67, J68, kernel64/scripts/mnt-test.sh): FAT volumes made on
+# this host with mkfs.fat and mtools, on a second disk - one FAT32
+# throughout, one FAT16 partition - read and written by the machine's
+# programs, then checked here by mtools and fsck.fat.
+MNT64_LOG = $(BUILD_DIR)/mnt64.log
+mnt64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MNT64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/mnt-test.sh x86_64 $(ISO64_IMG) $(MNT64_LOG).disk $(MNT64_LOG)
+	@echo "mnt64-test passed"
+
+# The same on AArch64 (K168).
+MNT_A64_LOG = $(BUILD_DIR)/aarch64/mnt.log
+aarch64-mnt-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(MNT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/mnt-test.sh aarch64 $(KERNEL_A64_IMAGE) $(MNT_A64_LOG).disk $(MNT_A64_LOG)
+	@echo "aarch64-mnt-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 # The network service, on both machines: ARP, IPv4, ping and UDP against
 # a router made by hand (wire-ip.py) and against QEMU's own network
 # with this host's sockets behind it (udp-host.py) - two boots each
@@ -2128,6 +2258,8 @@ IP64_LOG      = $(BUILD_DIR)/ip64.log
 IP_A64_LOG    = $(BUILD_DIR)/aarch64/ip.log
 TCP64_LOG     = $(BUILD_DIR)/tcp64.log
 TCP_A64_LOG   = $(BUILD_DIR)/aarch64/tcp.log
+IPV6_64_LOG   = $(BUILD_DIR)/ipv6-64.log
+IPV6_A64_LOG  = $(BUILD_DIR)/aarch64/ipv6.log
 HTTP64_LOG    = $(BUILD_DIR)/http64.log
 HTTP_A64_LOG  = $(BUILD_DIR)/aarch64/http.log
 ip64-test: iso64 cprogs64 tfstool-rs
@@ -2174,6 +2306,24 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(TCP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@$(KERNEL64_DIR)/scripts/tcp-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TCP_A64_LOG).disk $(TCP_A64_LOG)
 	@echo "aarch64-tcp-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# IPv6 (K36, kernel64/scripts/ipv6-test.sh): an address from QEMU's
+# router's prefix, pings, TCP and UDP to this host's ::1, from Rust
+# (net6check) and from C (cnet six).
+ipv6-64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(IPV6_64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/ipv6-test.sh x86_64 $(ISO64_IMG) $(IPV6_64_LOG).disk $(IPV6_64_LOG)
+	@echo "ipv6-64-test passed"
+
+aarch64-ipv6-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(IPV6_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/ipv6-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IPV6_A64_LOG).disk $(IPV6_A64_LOG)
+	@echo "aarch64-ipv6-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -2778,6 +2928,52 @@ else
 	@echo "FAIL: the pages test needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 
+# top, trace and profile on AArch64 too (K168) - here, below HAVE_A64,
+# which `ifeq` reads as the Makefile is read.
+TOP_A64_LOG = $(BUILD_DIR)/aarch64/top.log
+aarch64-top-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(TOP_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/top-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TOP_A64_LOG).disk $(TOP_A64_LOG)
+	@echo "aarch64-top-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+TRACE_A64_LOG = $(BUILD_DIR)/aarch64/trace.log
+aarch64-trace-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(TRACE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/trace-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TRACE_A64_LOG).disk $(TRACE_A64_LOG)
+	@echo "aarch64-trace-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+PROFILE_A64_LOG = $(BUILD_DIR)/aarch64/profile.log
+aarch64-profile-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(PROFILE_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/profile-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PROFILE_A64_LOG).disk $(PROFILE_A64_LOG)
+	@echo "aarch64-profile-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+LOG_A64_LOG = $(BUILD_DIR)/aarch64/log.log
+aarch64-log-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(LOG_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@$(KERNEL64_DIR)/scripts/log-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LOG_A64_LOG).disk $(LOG_A64_LOG)
+	@echo "aarch64-log-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
 aarch64-pages-test: kernel-aarch64 user-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -3038,9 +3234,13 @@ TEST64_PARTS = \
 	kill64-test \
 	power64-test \
 	log64-test \
+	aarch64-log-test \
 	top64-test \
+	aarch64-top-test \
 	trace64-test \
+	aarch64-trace-test \
 	profile64-test \
+	aarch64-profile-test \
 	debug64-test \
 	aarch64-power-test \
 	aarch64-keys-test \
@@ -3076,13 +3276,19 @@ TEST64_PARTS = \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
 	usb64-test \
+	manydev64-test \
 	stick64-test \
 	gpt64-test \
 	aarch64-net-test \
 	aarch64-pci-test \
 	swap64-test \
+	keyring64-test \
+	aarch64-keyring-test \
+	stall64-test \
+	aarch64-stall-test \
 	route64-test \
 	lossy64-test \
+	aarch64-lossy-test \
 	aarch64-route-test \
 	aarch64-swap-test \
 	aarch64-e1000-test \
@@ -3090,6 +3296,10 @@ TEST64_PARTS = \
 	aarch64-ip-test \
 	tcp64-test \
 	aarch64-tcp-test \
+	ipv6-64-test \
+	aarch64-ipv6-test \
+	mnt64-test \
+	aarch64-mnt-test \
 	netbench64-test \
 	http64-test \
 	aarch64-http-test \
@@ -3139,6 +3349,13 @@ test64:
 test64-again:
 	@MAKE="$(MAKE)" TEST_JOBS="$(TEST_JOBS)" TEST64_SHARED="$(TEST64_SHARED)" TEST64_PARTS="$(TEST64_PARTS)" sh tools/test64.sh again
 
+# Parts run again and again, to find the flaky ones (J95, tools/repeat.py):
+#   make repeat PARTS="crash64-test aarch64-thread-test" TIMES=20
+# build/repeat/report.md has each part's rate and its first failure.
+.PHONY: repeat
+repeat:
+	@MAKE="$(MAKE)" TEST_JOBS="$(TEST_JOBS)" TEST64_SHARED="$(TEST64_SHARED)" TEST64_PARTS="$(TEST64_PARTS)" PARTS="$(PARTS)" TIMES="$(TIMES)" python3 tools/repeat.py
+
 # What test64-shared builds is then not built again: the second step is
 # told it is up to date (make -o). Most of it is .PHONY, so make would
 # otherwise run it again before each part that names it - relinking
@@ -3151,7 +3368,7 @@ test64-again:
 # needs 20 boot slots at once, and the typed boots wait for it (entry
 # 108); with every part ready at once, it found the slots taken and the
 # typed boots started 3 minutes late (journal entry 117).
-TEST64_SHARED = build-bootloader user64 iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 llvm-aarch64 pdpmake64 pdpmake-aarch64
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 llvm-aarch64 pdpmake64 pdpmake-aarch64
 
 test64-shared: $(TEST64_SHARED)
 

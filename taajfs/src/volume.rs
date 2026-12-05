@@ -52,7 +52,8 @@ use crate::format::{
     HASH_BUCKETS_MAX, HASH_BUCKETS_MIN, HASH_FROM_BLOCKS, HASH_HEADER, HASH_MAGIC,
     block_check, dir_meta, get_pointer, put_dir_meta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_MAGIC8, INDEX8_POINTERS, INODE8_POINTERS, MAGIC_DIR8, MAP8_HEADER, MAP_MAGIC8, MODE_DIR, MODE_FILE,
-    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MODE_SYMLINK, SYMLINK_MAX,
+    POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
+    VERSION_LINKS,
 };
 
 /// A pointer to a block as the volume passes it around: the block's
@@ -257,7 +258,9 @@ pub const MAX_DEPTH: usize = 16;
 /// The result borrows from `path`: no copies, only views into it.
 fn components(path: &str) -> Result<Vec<&str>> {
     let names: Vec<&str> = path.split('/').filter(|name| !name.is_empty()).collect();
-    let bad = |name: &&str| name.len() > LONG_NAME_MAX || name.contains('\0') || *name == "." || *name == "..";
+    // (Nor the DEL byte: the inode table's name begins with it, J109,
+    // and no path may reach the table.)
+    let bad = |name: &&str| name.len() > LONG_NAME_MAX || name.contains('\0') || name.contains('\x7f') || *name == "." || *name == "..";
     if names.len() > MAX_DEPTH + 1 || names.iter().any(bad) {
         return Err(Error::Name);
     }
@@ -394,6 +397,27 @@ fn chunk_range(eight: bool, chunk: usize) -> (usize, usize) {
 }
 
 /// How many chunks after the index a map of `total` blocks has.
+/// What is asking `allocate` for blocks, which says how many it must
+/// leave free (`Volume::reserve`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spending {
+    /// A change that makes nothing smaller: it leaves the commit's room
+    /// and the removals' spare.
+    Change,
+    /// A removal, or a file made shorter: it may take the spare, and
+    /// leaves the commit's room.
+    Removal,
+    /// The commit's free map: it may take the last block.
+    Commit,
+}
+
+/// The most blocks kept for removals on a full volume - and on a small
+/// one, 1 in 64 of its blocks. Enough to rewrite the directories down to
+/// a file a few deep, with room over: a removal on a full volume that
+/// still cannot find room fails as full, as it did without the spare,
+/// and changes nothing.
+const REMOVAL_SPARE: u32 = 32;
+
 fn chunk_count(eight: bool, total: u32) -> usize {
     if eight { map8_chunks(total) } else { map_chunks(total) }
 }
@@ -554,6 +578,9 @@ pub struct Volume<D: BlockDevice> {
     fresh: Vec<u32>,
     /// Changes are held for one commit (`hold`, `commit_held`).
     holding: bool,
+    /// Which change is asking for blocks, and so how many it must leave
+    /// (`allocate`, `reserve`).
+    spending: Spending,
     /// While holding: the root of the newest tree, changed and not yet
     /// committed - what the volume reads as. None: nothing changed yet.
     pending: Option<Ptr>,
@@ -675,6 +702,7 @@ impl<D: BlockDevice> Volume<D> {
             used_count: 0,
             fresh: Vec::new(),
             holding: false,
+            spending: Spending::Change,
             pending: None,
             lost: None,
             map: None,
@@ -1089,6 +1117,11 @@ impl<D: BlockDevice> Volume<D> {
                         to_visit.push(((entry.inode, entry.check), depth + 1));
                         continue;
                     }
+                    // A name of a file in the inode table (J109): its
+                    // blocks are the table's entry's, marked there.
+                    if entry.kind == TYPE_LINKED {
+                        continue;
+                    }
                     self.mark_used(entry.inode)?;
                     let inode = self.read_inode((entry.inode, entry.check))?;
                     self.newest = self.newest.max(inode.time);
@@ -1102,10 +1135,46 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
+    /// How many free blocks an allocation must leave, for what is
+    /// asking (see `Spending`).
+    ///
+    /// A commit writes a new free map (version 7) to fresh blocks: an
+    /// index and each chunk that changed. A change that took the last of
+    /// them left the commit none, and the commit failed - with nothing
+    /// to make room: on TheTaaJ the file service ended on it, was
+    /// started again with the program's file still open, and the
+    /// program's next write took the room again, until init gave up on
+    /// the file service (aarch64-basics-test, writing 4 MiB to a disk of
+    /// 4 MiB). So a change leaves the map's worst case, every chunk
+    /// moved; and a change that is not a removal leaves some more, so
+    /// that a full volume can still be made emptier.
+    fn reserve(&self, spending: Spending) -> u32 {
+        let total = self.sb.total_blocks;
+        let map = 1 + map_chunks(total).max(map8_chunks(total)) as u32;
+        match spending {
+            Spending::Commit => 0,
+            Spending::Removal => map,
+            Spending::Change => map + (total / 64).min(REMOVAL_SPARE),
+        }
+    }
+
+    /// Runs `operation` as a change of kind `spending`, which is what
+    /// `allocate` leaves free while it runs.
+    fn spending<T>(&mut self, spending: Spending, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = core::mem::replace(&mut self.spending, spending);
+        let result = operation(self);
+        self.spending = before;
+        result
+    }
+
     /// Hands out the lowest free block. Nothing is written: a block
     /// allocated and then not committed is free again at the next
-    /// rebuild, because the committed tree does not reach it.
+    /// rebuild, because the committed tree does not reach it. Fails, as
+    /// full, rather than take what `reserve` keeps.
     fn allocate(&mut self) -> Result<u32> {
+        if self.free_blocks() <= self.reserve(self.spending) {
+            return Err(Error::Full);
+        }
         let index = self.used.first_free(FIRST_DATA as usize).ok_or(Error::Full)?;
         self.used.set(index, true);
         self.used_count += 1;
@@ -1256,6 +1325,11 @@ impl<D: BlockDevice> Volume<D> {
                     out.push(number);
                     to_visit.extend(dir.entries.into_iter().filter(|e| e.inode != 0).map(|e| (e, depth + 1)));
                 }
+                continue;
+            }
+            // A name of a file in the inode table (J109) reaches no block
+            // of its own: the table's entry reaches them.
+            if entry.kind == TYPE_LINKED {
                 continue;
             }
             out.push(entry.inode);
@@ -1410,7 +1484,7 @@ impl<D: BlockDevice> Volume<D> {
         // disk before the superblock that points to it.
         let mut written_map = None;
         if version >= VERSION_FREE_MAP {
-            written_map = Some(self.write_free_map((new_root.0, root_check))?);
+            written_map = Some(self.spending(Spending::Commit, |v| v.write_free_map((new_root.0, root_check)))?);
         }
         let mut reserved = self.sb.reserved;
         let mut map_check = 0;
@@ -1950,18 +2024,22 @@ impl<D: BlockDevice> Volume<D> {
     /// A version-8 inode: each data block named with its check, through
     /// as many levels of index blocks as it needs (`depth8`), written
     /// from the bottom up so each knows the checks of the level below.
-    /// It keeps the owner, group and mode of the inode it replaces, if
-    /// that was one of version 8; and it changed now.
+    /// It keeps the owner, group and mode of the inode it replaces, and
+    /// how many names it has (J109), if that was one of version 8; and
+    /// it changed now.
     fn write_inode8(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, old: Option<&Inode>) -> Result<Ptr> {
         let time = self.time_now();
         let stamp = self.next_stamp();
-        let mut meta = old.filter(|inode| inode.is_v8()).map_or(Meta::new(MODE_FILE), |inode| inode.meta);
+        let old = old.filter(|inode| inode.is_v8());
+        let mut meta = old.map_or(Meta::new(MODE_FILE), |inode| inode.meta);
         meta.changed = time;
-        self.write_inode8_as(size, kind, blocks, meta, stamp, time)
+        let links = old.map_or(1, |inode| inode.links);
+        self.write_inode8_as(size, kind, blocks, meta, stamp, time, links)
     }
 
-    /// The same, with the metadata, stamp and time given.
-    fn write_inode8_as(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64) -> Result<Ptr> {
+    /// The same, with the metadata, stamp, time and link count given.
+    #[allow(clippy::too_many_arguments)]
+    fn write_inode8_as(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64, links: u16) -> Result<Ptr> {
         let count = blocks.len();
         let mut level = Vec::with_capacity(count);
         for (number, known) in blocks {
@@ -1980,7 +2058,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             level = up;
         }
-        let inode = Inode::new8(size, kind, count as u64, depth, level, meta, stamp, time);
+        let inode = Inode { links, ..Inode::new8(size, kind, count as u64, depth, level, meta, stamp, time) };
         self.write_new(&inode.to_block())
     }
 
@@ -2040,9 +2118,147 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The entry called `leaf` in the directory `dirs` leads to, if
     /// there is one.
+    ///
+    /// A name of a file in the inode table (J109) comes back as that
+    /// file: the table's inode, size and kind, under the name asked for
+    /// (`find_name` gives the name itself).
     fn find(&mut self, dirs: &[&str], leaf: &str) -> Result<Option<DirEntry>> {
+        let root = self.root();
+        match self.find_name(dirs, leaf)? {
+            Some(entry) => self.resolve(root, entry).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The entry called `leaf` in the directory `dirs` leads to, as it
+    /// is: a name of a file in the inode table is TYPE_LINKED, its
+    /// number.
+    fn find_name(&mut self, dirs: &[&str], leaf: &str) -> Result<Option<DirEntry>> {
         let firsts = self.descend(dirs)?;
         self.find_in(firsts[dirs.len()], leaf)
+    }
+
+    // ---- hard links (J109) ---------------------------------------------
+
+    /// The inode table's entry for the file numbered `number`, in the
+    /// tree at `root`. A name for a number the table has not is damage.
+    fn table_entry(&mut self, root: Ptr, number: u32) -> Result<DirEntry> {
+        let missing = || Error::Corrupt(format!("a name for file {number}, which the inode table has not"));
+        let table = self.find_in(root, TABLE_NAME)?.filter(|t| t.kind == TYPE_DIR).ok_or_else(missing)?;
+        let entry = self.find_in((table.inode, table.check), &table_name(number))?.ok_or_else(missing)?;
+        if entry.kind != TYPE_FILE && entry.kind != TYPE_SYMLINK {
+            return Err(Error::Corrupt(format!("the inode table's file {number} is neither a file nor a symbolic link")));
+        }
+        Ok(entry)
+    }
+
+    /// `entry` as the file it names: itself, or - a name of a file in
+    /// the inode table - that file's entry under this name.
+    fn resolve(&mut self, root: Ptr, entry: DirEntry) -> Result<DirEntry> {
+        if entry.kind != TYPE_LINKED {
+            return Ok(entry);
+        }
+        let file = self.table_entry(root, entry.inode)?;
+        Ok(DirEntry { name: entry.name, ..file })
+    }
+
+    /// A number no file in the tree at `root`'s inode table has: one
+    /// past the highest (from 1: 0 marks an unused slot).
+    fn next_number(&mut self, root: Ptr) -> Result<u32> {
+        let Some(table) = self.find_in(root, TABLE_NAME)?.filter(|t| t.kind == TYPE_DIR) else { return Ok(1) };
+        let mut highest = 0u32;
+        for entry in self.entries((table.inode, table.check))? {
+            let number = entry.name_lossy();
+            let number = u32::from_str_radix(&number, 16).map_err(|_| Error::Corrupt(format!("the inode table holds {number:?}, not a number")))?;
+            highest = highest.max(number);
+        }
+        highest.checked_add(1).ok_or(Error::Full)
+    }
+
+    /// The tree at `root` with an inode table: as it is if it has one,
+    /// else with an empty one added.
+    fn with_table(&mut self, root: Ptr) -> Result<Ptr> {
+        if self.find_in(root, TABLE_NAME)?.is_some() {
+            return Ok(root);
+        }
+        let time = self.time_seen();
+        let meta = Meta { changed: time, ..Meta::new(MODE_DIR) };
+        let first = self.write_new(&DirBlock::new8(Vec::new(), 0, 0, Some((meta, time))).to_block())?;
+        self.rewrite_path_from(root, &[], TABLE_NAME, Some(DirEntry::new(TABLE_NAME, first.0, 0, TYPE_DIR).checked(first.1)))
+    }
+
+    /// A new copy of the inode at `pointer`, of version 8's layout, with
+    /// `links` names.
+    fn inode_with_links(&mut self, pointer: Ptr, links: u16) -> Result<Ptr> {
+        let mut inode = self.read_inode(pointer)?;
+        if !inode.is_v8() {
+            let upgraded = self.inode_with_meta(pointer, |_, _| {})?;
+            inode = self.read_inode(upgraded)?;
+        }
+        self.write_new(&Inode { links, ..inode }.to_block())
+    }
+
+    /// In the tree at `root`, one name fewer for the file numbered
+    /// `number`: its link count one less - or, its last name gone, its
+    /// entry out of the table, and with it (once committed) its blocks.
+    fn unlink_number(&mut self, root: Ptr, number: u32) -> Result<Ptr> {
+        let file = self.table_entry(root, number)?;
+        let name = table_name(number);
+        let inode = self.read_inode((file.inode, file.check))?;
+        if inode.links <= 1 {
+            return self.rewrite_path_from(root, &[TABLE_NAME], &name, None);
+        }
+        let fewer = self.inode_with_links((file.inode, file.check), inode.links - 1)?;
+        self.rewrite_path_from(root, &[TABLE_NAME], &name, Some(DirEntry { inode: fewer.0, check: fewer.1, ..file }))
+    }
+
+    /// Gives the file `from` names a second name, `to` (`link`, J109):
+    /// both are the same file from then on - a write through one is
+    /// read through the other, and it is gone only when every name is.
+    /// A file or a symbolic link; not a directory (IsDirectory), and not
+    /// to a name that is there (Exists). One commit; the volume is raised
+    /// to version 9 first.
+    ///
+    /// A file with one name keeps its inode where its directory says. At
+    /// its second, the inode moves into the inode table under a new
+    /// number, its link count 2, and both names become that number.
+    pub fn link(&mut self, from: &str, to: &str) -> Result<()> {
+        let (from_dirs, from_name) = split_leaf(from)?;
+        let (to_dirs, to_name) = split_leaf(to)?;
+        let entry = self.find_name(&from_dirs, from_name)?.ok_or(Error::NotFound)?;
+        if entry.kind == TYPE_DIR {
+            return Err(Error::IsDirectory);
+        }
+        if self.find_name(&to_dirs, to_name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        self.allow_name(to_name)?;
+        self.allow_checksums()?;
+        self.raise_version(VERSION_LINKS)?;
+        self.change(|v| {
+            let root = v.root();
+            let (number, root) = if entry.kind == TYPE_LINKED {
+                let file = v.table_entry(root, entry.inode)?;
+                let links = v.read_inode((file.inode, file.check))?.links;
+                let more = links.checked_add(1).ok_or(Error::TooBig)?;
+                let new = v.inode_with_links((file.inode, file.check), more)?;
+                let name = table_name(entry.inode);
+                let root = v.rewrite_path_from(root, &[TABLE_NAME], &name, Some(DirEntry { inode: new.0, check: new.1, ..file }))?;
+                (entry.inode, root)
+            } else {
+                let number = v.next_number(root)?;
+                let new = v.inode_with_links((entry.inode, entry.check), 2)?;
+                let root = v.with_table(root)?;
+                let name = table_name(number);
+                let file = DirEntry::new(&name, new.0, entry.size, entry.kind).checked(new.1);
+                let root = v.rewrite_path_from(root, &[TABLE_NAME], &name, Some(file))?;
+                let first = DirEntry::new(from_name, number, 0, TYPE_LINKED);
+                (number, v.rewrite_path_from(root, &from_dirs, from_name, Some(first))?)
+            };
+            let second = DirEntry::new(to_name, number, 0, TYPE_LINKED);
+            let root = v.rewrite_path_from(root, &to_dirs, to_name, Some(second))?;
+            v.commit(root)
+        })
     }
 
     /// Changes one entry of the directory `dirs` leads to - and, because
@@ -2062,8 +2278,25 @@ impl<D: BlockDevice> Volume<D> {
     /// The same, starting from the tree whose root directory starts at
     /// `root`. Nothing of that tree is written over either, committed
     /// or not: the result is one more new root.
+    ///
+    /// A file replaced under a name of a file in the inode table (J109)
+    /// - a write, a truncation, new metadata: an entry of the same name
+    /// that is not itself a linked one - is replaced in the table, so
+    /// every name sees it.
     fn rewrite_path_from(&mut self, root: Ptr, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
         let firsts = self.descend_from(root, dirs)?;
+        if let Some(new) = replacement.filter(|e| e.kind != TYPE_LINKED && e.is_named(leaf)) {
+            if let Some(linked) = self.find_in(firsts[dirs.len()], leaf)?.filter(|e| e.kind == TYPE_LINKED) {
+                let name = table_name(linked.inode);
+                // (Only a file or a symbolic link: nothing else is
+                // ever given a second name.)
+                if new.kind == TYPE_DIR {
+                    return Err(Error::Corrupt(format!("a directory written over a name of file {}", linked.inode)));
+                }
+                let in_table = DirEntry::new(&name, new.inode, new.size, new.kind).checked(new.check);
+                return self.rewrite_path_from(root, &[TABLE_NAME], &name, Some(in_table));
+            }
+        }
         let mut new = self.rewrite_directory(firsts[dirs.len()], leaf, replacement)?;
         for depth in (0..dirs.len()).rev() {
             let entry = DirEntry::new(dirs[depth], new.0, 0, TYPE_DIR).checked(new.1);
@@ -2281,10 +2514,22 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// What is in the directory `path` names ("" is the root).
+    ///
+    /// The root's inode table (J109) is not listed; a name of a file in
+    /// it is listed as that file.
     pub fn list_in(&mut self, path: &str) -> Result<Vec<FileInfo>> {
         let dirs = components(path)?;
         let firsts = self.descend(&dirs)?;
-        Ok(self.entries(firsts[dirs.len()])?.iter().map(|e| FileInfo::from(e).in_directory(&dirs)).collect())
+        let root = self.root();
+        let mut listed = Vec::new();
+        for entry in self.entries(firsts[dirs.len()])? {
+            if dirs.is_empty() && entry.is_named(TABLE_NAME) {
+                continue;
+            }
+            let entry = self.resolve(root, entry)?;
+            listed.push(FileInfo::from(&entry).in_directory(&dirs));
+        }
+        Ok(listed)
     }
 
     /// The file or directory `path` names. The root itself is a
@@ -2430,7 +2675,8 @@ impl<D: BlockDevice> Volume<D> {
             return self.write_new(&Inode { meta, time: modified, ..inode }.to_block());
         }
         let blocks = self.file_blocks(&inode)?;
-        self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, modified)
+        // (An inode of an older layout has one name.)
+        self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, modified, 1)
     }
 
     /// When the file last changed: the generation of the commit that
@@ -2858,7 +3104,10 @@ impl<D: BlockDevice> Volume<D> {
         if count > self.direct_slots() {
             self.allow_big_files()?;
         }
-        self.change(|v| {
+        // Made shorter, it gives room back: it may use what a full
+        // volume keeps for that.
+        let spending = if length < file.size { Spending::Removal } else { Spending::Change };
+        self.spending(spending, |v| v.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
             let mut blocks = v.file_blocks(&inode)?;
             blocks.truncate(count);
@@ -2881,7 +3130,7 @@ impl<D: BlockDevice> Volume<D> {
             let entry = DirEntry::new(&file.name, new_inode.0, length, TYPE_FILE).checked(new_inode.1);
             let root = v.rewrite_path(&dirs, &file.name, Some(entry))?;
             v.commit(root)
-        })
+        }))
     }
 
     /// Removes a file, or a directory with nothing in it. Nothing is
@@ -2895,14 +3144,20 @@ impl<D: BlockDevice> Volume<D> {
     /// mistyped name should not cost more than one thing.
     pub fn delete(&mut self, path: &str) -> Result<()> {
         let (dirs, name) = split_leaf(path)?;
-        let entry = self.find(&dirs, name)?.ok_or(Error::NotFound)?;
+        let entry = self.find_name(&dirs, name)?.ok_or(Error::NotFound)?;
         if entry.kind == TYPE_DIR && !self.entries((entry.inode, entry.check))?.is_empty() {
             return Err(Error::NotEmpty);
         }
-        self.change(|v| {
-            let root = v.rewrite_path(&dirs, name, None)?;
+        // It gives room back: it may use what a full volume keeps for
+        // that.
+        self.spending(Spending::Removal, |v| v.change(|v| {
+            let mut root = v.rewrite_path(&dirs, name, None)?;
+            // One of a file's names (J109): the file goes with its last.
+            if entry.kind == TYPE_LINKED {
+                root = v.unlink_number(root, entry.inode)?;
+            }
             v.commit(root)
-        })
+        }))
     }
 
     /// How many directories deep the tree under the directory starting
@@ -2948,7 +3203,9 @@ impl<D: BlockDevice> Volume<D> {
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         let (from_dirs, from_name) = split_leaf(from)?;
         let (to_dirs, to_name) = split_leaf(to)?;
-        let entry = self.find(&from_dirs, from_name)?.ok_or(Error::NotFound)?;
+        // The names as they are: a name of a file in the inode table
+        // (J109) moves as its number.
+        let entry = self.find_name(&from_dirs, from_name)?.ok_or(Error::NotFound)?;
         let same_directory = from_dirs == to_dirs;
         if same_directory && from_name == to_name {
             return Ok(()); // it is there already
@@ -2968,9 +3225,9 @@ impl<D: BlockDevice> Volume<D> {
         // a file by a file, an empty directory by a directory - in the
         // same commit, so that the name never stops being there. Other
         // pairs are refused, as Unix refuses them.
-        let target = self.find(&to_dirs, to_name)?;
+        let target = self.find_name(&to_dirs, to_name)?;
         if let Some(target) = &target {
-            if target.inode == entry.inode {
+            if target.inode == entry.inode && target.kind == entry.kind {
                 return Ok(()); // two names for one thing: nothing to do
             }
             match (entry.kind == TYPE_DIR, target.kind == TYPE_DIR) {
@@ -2996,8 +3253,19 @@ impl<D: BlockDevice> Volume<D> {
                     None => v.rewrite_path(&from_dirs, from_name, Some(moved))?,
                 }
             } else {
-                let without = v.rewrite_path(&from_dirs, from_name, None)?;
+                // (What it replaces is taken out first here too: put
+                // over a name of a file in the inode table, J109, it
+                // would be written into the table, as a write is.)
+                let mut without = v.rewrite_path(&from_dirs, from_name, None)?;
+                if target.is_some() {
+                    without = v.rewrite_path_from(without, &to_dirs, to_name, None)?;
+                }
                 v.rewrite_path_from(without, &to_dirs, to_name, Some(moved))?
+            };
+            // What it replaced was one of a file's names (J109): one fewer.
+            let root = match target {
+                Some(replaced) if replaced.kind == TYPE_LINKED => v.unlink_number(root, replaced.inode)?,
+                _ => root,
             };
             v.commit(root)
         })
@@ -3084,6 +3352,26 @@ impl<D: BlockDevice> Volume<D> {
         self.commit(root)
     }
 
+    /// (For a test: the link count of file `number` written as `links`,
+    /// committed, whatever the names say.)
+    #[cfg(test)]
+    fn repair_links_for_test(&mut self, root: Ptr, number: u32, links: u16) {
+        let file = self.table_entry(root, number).unwrap();
+        let new = self.inode_with_links((file.inode, file.check), links).unwrap();
+        let root = self.rewrite_path_from(root, &[TABLE_NAME], &table_name(number), Some(DirEntry { inode: new.0, check: new.1, ..file })).unwrap();
+        self.commit(root).unwrap();
+    }
+
+    /// Sets the link count of the inode table's file `number` (J109) to
+    /// `links`, the number of names the check found it has.
+    pub(crate) fn repair_links(&mut self, number: u32, links: u16) -> Result<()> {
+        let root = self.root();
+        let file = self.table_entry(root, number)?;
+        let new = self.inode_with_links((file.inode, file.check), links)?;
+        let root = self.rewrite_path_from(root, &[TABLE_NAME], &table_name(number), Some(DirEntry { inode: new.0, check: new.1, ..file }))?;
+        self.commit(root)
+    }
+
     /// Commits what the repair held - or, if nothing, the tree as it is:
     /// either way with a free map walked from the tree (the leaked blocks
     /// free again). Returns how many blocks the map marks in use.
@@ -3130,8 +3418,12 @@ impl<D: BlockDevice> Volume<D> {
                         block.1 = block_check(&self.read(block.0)?);
                     }
                     let meta = if inode.is_v8() { inode.meta } else { Meta { changed: inode.time, ..Meta::new(MODE_FILE) } };
-                    self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time)?
+                    let links = if inode.is_v8() { inode.links } else { 1 };
+                    self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time, links)?
                 }
+                // A name of a file in the inode table (J109): a number,
+                // no block; the table's entry is upgraded as a file.
+                TYPE_LINKED => continue,
                 // A symbolic link is of version 8 already; its check is
                 // known, or summed when its entry is written.
                 _ => (entry.inode, entry.check),
@@ -3980,6 +4272,41 @@ mod tests {
                 cuts += 1;
             }
             assert!(cuts > 3, "only {cuts} cut points were tried");
+        }
+    }
+
+    /// The same, through a block cache that holds writes until a flush
+    /// (J78) - a small one, so that a change also writes to make room
+    /// before its commit. Dropping the cache at the cut is its memory
+    /// lost with the power.
+    #[test]
+    fn a_cache_that_holds_writes_still_leaves_old_or_new_state() {
+        use crate::cache::Cache;
+        let mut base = MemDevice::new(TOTAL);
+        format(&mut base, TOTAL).unwrap();
+        let mut v = Volume::mount(base).unwrap();
+        v.allow_checksums().unwrap();
+        v.put("old", b"before").unwrap();
+        let base = v.into_device();
+        let new_data = pattern(20 * BLOCK_SIZE + 7, 9);
+        for only_superblocks in [true, false] {
+            let mut cuts = 0;
+            for requests_allowed in 0.. {
+                let device = CachingDisk::new(base.blocks.clone(), Some(requests_allowed));
+                let mut v = Volume::mount(Cache::new(device, 8)).unwrap();
+                let finished = v.put("old", &new_data).is_ok() && v.put("new", b"also").is_ok();
+                let mut device = v.into_device().into_device();
+                device.lose_power(|n| only_superblocks && (n == SUPER_A || n == SUPER_B));
+                let mut v = Volume::mount(device).expect("volume must always mount");
+                let old = contents(&mut v, "old");
+                if finished {
+                    assert_eq!((old, contents(&mut v, "new")), (new_data.clone(), b"also".to_vec()), "changes that returned Ok were lost");
+                    break;
+                }
+                assert!(old == b"before" || old == new_data, "after {requests_allowed} requests: neither state");
+                cuts += 1;
+            }
+            assert!(cuts > 10, "only {cuts} cut points were tried");
         }
     }
 
@@ -6099,5 +6426,374 @@ mod tests {
         // are freed: their directory names them.)
         let lost = 5 + 3 + 3 + (1 + INODE8_POINTERS + 5);
         assert_eq!(healthy.free_blocks() - v.free_blocks(), lost as u32);
+    }
+
+    // ---- hard links (version 9, J109) ----------------------------------
+
+    /// The volume checked whole: no problem at all.
+    fn clean(volume: Volume<MemDevice>) -> Volume<MemDevice> {
+        let mut device = volume.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        Volume::mount(device).unwrap()
+    }
+
+    fn links_of(volume: &mut Volume<MemDevice>, path: &str) -> u16 {
+        volume.metadata(path).unwrap().links
+    }
+
+    #[test]
+    fn a_second_name_is_the_same_file() {
+        let mut v = fresh();
+        v.make_directory("docs").unwrap();
+        v.put("docs/report", &pattern(10_000, 1)).unwrap();
+        let free = v.free_blocks();
+        v.link("docs/report", "copy").unwrap();
+        assert_eq!(v.superblock().version, VERSION_LINKS);
+        assert_eq!(v.free_blocks(), free - 2, "the table's directory block, and the inode written again - no data copied");
+        assert_eq!(contents(&mut v, "copy"), pattern(10_000, 1));
+        assert_eq!((links_of(&mut v, "copy"), links_of(&mut v, "docs/report")), (2, 2));
+        // A write through one name is read through the other - and the
+        // size each directory lists is the file's.
+        v.write_at("copy", 10_000, b"more").unwrap();
+        let mut both = pattern(10_000, 1);
+        both.extend_from_slice(b"more");
+        assert_eq!(contents(&mut v, "docs/report"), both);
+        assert_eq!(v.lookup("docs/report").unwrap().size, 10_004);
+        let mut listed: Vec<(String, u64)> = v.list().unwrap().into_iter().map(|f| (f.name, f.size)).collect();
+        listed.sort();
+        assert_eq!(listed, [("copy".to_string(), 10_004), ("docs".to_string(), 0)], "the inode table is not listed");
+        v.truncate("docs/report", 3).unwrap();
+        assert_eq!(contents(&mut v, "copy"), pattern(3, 1));
+        v.set_mode("copy", 0o600).unwrap();
+        assert_eq!(v.metadata("docs/report").unwrap().mode, 0o600);
+        // As it is on the disk, and as the check finds it.
+        let mut v = clean(remount(v));
+        assert_eq!(contents(&mut v, "docs/report"), pattern(3, 1));
+        assert_eq!(links_of(&mut v, "copy"), 2);
+    }
+
+    #[test]
+    fn a_file_goes_with_its_last_name() {
+        let mut v = fresh();
+        // (Measured at version 9: its free map takes blocks of its own.)
+        v.raise_version(VERSION_LINKS).unwrap();
+        let empty = v.free_blocks();
+        v.put("a", &pattern(50_000, 2)).unwrap();
+        v.link("a", "b").unwrap();
+        v.link("b", "c").unwrap();
+        assert_eq!(links_of(&mut v, "a"), 3);
+        v.delete("a").unwrap();
+        assert_eq!((links_of(&mut v, "b"), links_of(&mut v, "c")), (2, 2));
+        assert_eq!(contents(&mut v, "c"), pattern(50_000, 2));
+        v.delete("c").unwrap();
+        assert_eq!(links_of(&mut v, "b"), 1);
+        assert_eq!(contents(&mut v, "b"), pattern(50_000, 2));
+        let mut v = clean(remount(v));
+        v.delete("b").unwrap();
+        assert!(matches!(v.lookup("b"), Err(Error::NotFound)));
+        // Every block given back but the table's own, empty now.
+        assert_eq!(v.free_blocks(), empty - 1);
+        clean(remount(v));
+    }
+
+    #[test]
+    fn what_cannot_have_a_second_name() {
+        let mut v = fresh();
+        v.make_directory("dir").unwrap();
+        v.put("file", b"x").unwrap();
+        assert!(matches!(v.link("dir", "other"), Err(Error::IsDirectory)));
+        assert!(matches!(v.link("file", "dir"), Err(Error::Exists)));
+        assert!(matches!(v.link("nothing", "other"), Err(Error::NotFound)));
+        assert!(matches!(v.link("file", "nowhere/other"), Err(Error::NotFound)));
+        // Nobody reaches the inode table by its name.
+        assert!(matches!(v.link("file", "\x7finodes"), Err(Error::Name)));
+        assert!(matches!(v.lookup("\x7finodes"), Err(Error::Name)));
+        assert!(v.superblock().version < VERSION_LINKS, "refused: the volume as it was");
+    }
+
+    #[test]
+    fn a_linked_name_moves_and_is_replaced() {
+        let mut v = fresh();
+        v.make_directory("there").unwrap();
+        v.put("one", &pattern(100, 3)).unwrap();
+        v.link("one", "two").unwrap();
+        // Moved: still a name of the same file.
+        v.rename("two", "there/two").unwrap();
+        v.write_at("one", 0, b"ZZ").unwrap();
+        assert_eq!(&contents(&mut v, "there/two")[..2], b"ZZ");
+        // Two names of one file: a rename of one onto the other does
+        // nothing (POSIX).
+        v.rename("one", "there/two").unwrap();
+        assert_eq!(links_of(&mut v, "one"), 2);
+        // Another file put over a name: that name of the file is gone,
+        // one fewer.
+        v.put("other", b"other").unwrap();
+        v.rename("other", "there/two").unwrap();
+        assert_eq!(contents(&mut v, "there/two"), b"other");
+        assert_eq!(links_of(&mut v, "one"), 1);
+        // And in the same directory.
+        v.link("one", "three").unwrap();
+        v.put("four", b"four").unwrap();
+        v.rename("four", "three").unwrap();
+        assert_eq!(links_of(&mut v, "one"), 1);
+        assert_eq!(contents(&mut v, "three"), b"four");
+        let mut v = clean(remount(v));
+        assert_eq!(&contents(&mut v, "one")[..2], b"ZZ");
+    }
+
+    #[test]
+    fn a_symbolic_link_may_have_two_names_and_old_inodes_are_raised() {
+        let mut v = fresh();
+        v.symlink("to", b"some/where").unwrap();
+        v.link("to", "also").unwrap();
+        assert_eq!(v.read_link("also").unwrap(), b"some/where");
+        // A file written before version 8 (an inode of an older layout):
+        // its second name raises it.
+        let mut device = MemDevice::new(TOTAL);
+        format(&mut device, TOTAL).unwrap();
+        let mut old = Volume::mount(device).unwrap();
+        old.put("old", &pattern(5000, 4)).unwrap();
+        assert!(old.superblock().version < VERSION_CHECKSUMS);
+        old.link("old", "new").unwrap();
+        assert_eq!(contents(&mut old, "new"), pattern(5000, 4));
+        assert_eq!(links_of(&mut old, "old"), 2);
+        // Every block of the tree written again in the newest layout:
+        // the names stay numbers.
+        old.upgrade().unwrap();
+        assert_eq!(contents(&mut old, "new"), pattern(5000, 4));
+        clean(remount(old));
+        clean(remount(v));
+    }
+
+    #[test]
+    fn a_wrong_link_count_is_found_and_repaired() {
+        let mut v = fresh();
+        v.put("a", b"data").unwrap();
+        v.link("a", "b").unwrap();
+        // The count written wrong, as a bug or a damaged disk could.
+        let root = v.root();
+        v.repair_links_for_test(root, 1, 5);
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(matches!(report.problems[..], [crate::check::Problem { kind: crate::check::Kind::Links { number: 1, names: 2 }, .. }]), "{:?}", report.problems);
+        let (device, done, report) = crate::check::repair(device).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        assert!(done.iter().any(|d| d.contains("says 2 names now")), "{done:?}");
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(links_of(&mut v, "a"), 2);
+        clean(v);
+    }
+
+    #[test]
+    fn a_power_cut_while_linking_or_unlinking_leaves_old_or_new_state() {
+        let mut v = fresh();
+        v.make_directory("d").unwrap();
+        v.put("d/file", &pattern(20_000, 5)).unwrap();
+        let base = v.into_device();
+        let mut cuts = 0;
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            // A second name (which raises the version first), a third,
+            // then the first name taken away.
+            let mut done = 0;
+            for step in 0..3 {
+                let result = match step {
+                    0 => v.link("d/file", "two"),
+                    1 => v.link("two", "d/three"),
+                    _ => v.delete("d/file"),
+                };
+                if result.is_err() {
+                    break;
+                }
+                done += 1;
+            }
+            let mut device = v.into_device();
+            device.writes_left = None; // power is back
+            let report = crate::check::check(&mut device).unwrap();
+            let at = format!("after {writes_allowed} writes, {done} steps done");
+            assert!(report.problems.is_empty(), "{at}: {:?}", report.problems);
+            let mut v = Volume::mount(device).expect("volume must always mount");
+            let names = [("d/file", done < 3), ("two", done >= 1), ("d/three", done >= 2)];
+            for (name, there) in names {
+                assert_eq!(v.lookup(name).is_ok(), there, "{at}: {name}");
+                if there {
+                    assert_eq!(contents(&mut v, name), pattern(20_000, 5), "{at}: {name}");
+                    let expected = [1, 2, 3, 2][done];
+                    assert_eq!(links_of(&mut v, name), expected, "{at}: {name}'s links");
+                }
+            }
+            if done == 3 {
+                break;
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 6, "only {cuts} cut points were tried");
+    }
+
+    #[test]
+    fn several_files_each_have_a_number() {
+        let mut v = fresh();
+        for name in ["a", "b", "c"] {
+            v.put(name, name.as_bytes()).unwrap();
+        }
+        v.link("a", "a2").unwrap();
+        v.link("b", "b2").unwrap();
+        v.link("c", "c2").unwrap();
+        for (name, other) in [("a", "a2"), ("b", "b2"), ("c", "c2")] {
+            assert_eq!(contents(&mut v, other), name.as_bytes());
+        }
+        // The highest's number is not used again while it has a name.
+        v.delete("b").unwrap();
+        v.delete("b2").unwrap();
+        v.put("d", b"d").unwrap();
+        v.link("d", "d2").unwrap();
+        let root = v.root();
+        assert_eq!(v.find_in(root, "d2").unwrap().unwrap().inode, 4);
+        clean(remount(v));
+    }
+
+    /// A tree damaged as a bug could leave it, committed - for the check.
+    fn damaged(v: &mut Volume<MemDevice>, damage: impl FnOnce(&mut Volume<MemDevice>, Ptr) -> Ptr) {
+        let root = v.root();
+        let root = damage(v, root);
+        v.commit(root).unwrap();
+    }
+
+    #[test]
+    fn names_and_numbers_that_do_not_agree_are_found_and_repaired() {
+        // A name for a number the table has not, and a table file no
+        // name has: each removed by repair, the rest kept.
+        let mut v = fresh();
+        v.put("lost", b"x").unwrap();
+        v.link("lost", "lost2").unwrap();
+        v.put("kept", b"kept").unwrap();
+        v.link("kept", "kept2").unwrap();
+        damaged(&mut v, |v, root| v.rewrite_path_from(root, &[TABLE_NAME], &table_name(1), None).unwrap());
+        assert!(matches!(v.lookup("lost"), Err(Error::Corrupt(_))), "a name that leads nowhere is damage");
+        damaged(&mut v, |v, root| {
+            let root = v.rewrite_path_from(root, &[], "kept", None).unwrap();
+            v.rewrite_path_from(root, &[], "kept2", None).unwrap()
+        });
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        let mut found: Vec<(String, String)> = report.problems.iter().map(|p| (p.path.clone(), p.what.clone())).collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("lost".to_string(), "a name for file 1, which the inode table has not".to_string()),
+                ("lost2".to_string(), "a name for file 1, which the inode table has not".to_string()),
+                (format!("{TABLE_NAME}/2"), "file 2 of the inode table has no name".to_string()),
+            ]
+        );
+        let (device, _, report) = crate::check::repair(device).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        let mut v = Volume::mount(device).unwrap();
+        assert!(v.list().unwrap().is_empty());
+
+        // Something in the table that is no numbered file.
+        let mut v = fresh();
+        v.put("a", b"a").unwrap();
+        v.link("a", "b").unwrap();
+        // (A file of its own, its entry moved into the table under a name
+        // that is no number: no block shared with anything else.)
+        v.put("z", b"z").unwrap();
+        damaged(&mut v, |v, root| {
+            let z = v.find_in(root, "z").unwrap().unwrap();
+            let root = v.rewrite_path_from(root, &[], "z", None).unwrap();
+            v.rewrite_path_from(root, &[TABLE_NAME], "zz", Some(DirEntry { name: DirEntry::new("zz", 0, 0, 0).name, ..z })).unwrap()
+        });
+        assert!(matches!(v.link("a", "c"), Ok(())), "a name of a numbered file still links");
+        assert!(matches!(v.put("other", b"o").and_then(|()| v.link("other", "o2")), Err(Error::Corrupt(_))), "no number from a table that holds a name");
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.problems.iter().any(|p| p.what == "the inode table holds what is not a numbered file"), "{:?}", report.problems);
+    }
+
+    /// Writes 64 KiB at a time to the end of `path` until the volume
+    /// says it is full, then a block at a time, as basics.c does after
+    /// its first refusal; how long the file is then.
+    fn fill(v: &mut Volume<MemDevice>, path: &str) -> u64 {
+        let mut written = v.lookup(path).unwrap().size;
+        for size in [64 * 1024, BLOCK_SIZE] {
+            let chunk = pattern(size, 3);
+            loop {
+                match v.write_at(path, written, &chunk) {
+                    Ok(0) => panic!("nothing written, and no error"),
+                    Ok(n) => written += n as u64,
+                    Err(Error::Full) => break,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+        written
+    }
+
+    /// aarch64-basics-test's failure: a program writing more than the
+    /// volume holds, its writes held for one commit as the file service
+    /// holds them - the last change took the blocks the commit's free
+    /// map needed, and the commit failed. Now the change is refused as
+    /// full and the commit lands; then the volume can be emptied again.
+    #[test]
+    fn a_full_volume_still_commits_and_can_be_emptied() {
+        for (version, make) in [(VERSION_FREE_MAP, mapped as fn() -> Volume<MemDevice>), (VERSION_CHECKSUMS, checked)] {
+            for held in [false, true] {
+                let what = format!("version {version}, held {held}");
+                let mut v = make();
+                v.make_directory("a").unwrap();
+                v.make_directory("a/b").unwrap();
+                v.put("a/b/small", b"to remove when full").unwrap();
+                v.create("big").unwrap();
+                if held {
+                    v.hold();
+                }
+                let written = fill(&mut v, "big");
+                assert!(written > 0, "{what}");
+                // Every block it may have is in use, but what is kept
+                // and the few a block's write rewrites above it.
+                assert!(v.free_blocks() <= v.reserve(Spending::Change) + 16, "{what}: {} free", v.free_blocks());
+                v.commit_held().unwrap();
+                let mut v = remount(v);
+                assert_eq!(v.lookup("big").unwrap().size, written, "{what}");
+
+                // (A held group's commit frees the copies its changes
+                // replaced: filled again, one commit a write.)
+                let written = fill(&mut v, "big");
+                assert_eq!(v.lookup("big").unwrap().size, written, "{what}");
+                // Full: what makes it fuller is refused, and changes nothing...
+                let generation = v.superblock().generation;
+                assert!(matches!(v.put("more", &[1u8; 16 * BLOCK_SIZE]), Err(Error::Full)), "{what}");
+                assert_eq!(v.superblock().generation, generation, "{what}");
+                // ...while a removal, a few directories down, and a file
+                // made shorter still go through, held or not.
+                if held {
+                    v.hold();
+                }
+                v.delete("a/b/small").unwrap();
+                v.truncate("big", written / 2).unwrap();
+                v.commit_held().unwrap();
+                v.delete("big").unwrap();
+                let mut v = remount(v);
+                assert!(matches!(v.lookup("big"), Err(Error::NotFound)), "{what}");
+                assert!(v.free_blocks() > BIG_TOTAL - 64, "{what}: {} free", v.free_blocks());
+                let report = crate::check::check(&mut v.into_device()).unwrap();
+                assert!(report.problems.is_empty(), "{what}: {:?}", report.problems);
+            }
+        }
+    }
+
+    /// What is kept: the map's worst case, and for any other change a
+    /// spare for removals - 1 in 64 blocks, at most REMOVAL_SPARE.
+    #[test]
+    fn what_a_change_leaves_free() {
+        let v = fresh_big();
+        let map = 1 + map_chunks(BIG_TOTAL).max(map8_chunks(BIG_TOTAL)) as u32;
+        assert_eq!(v.reserve(Spending::Commit), 0);
+        assert_eq!(v.reserve(Spending::Removal), map);
+        assert_eq!(v.reserve(Spending::Change), map + REMOVAL_SPARE);
+        let small = fresh();
+        assert_eq!(small.reserve(Spending::Change) - small.reserve(Spending::Removal), TOTAL / 64);
     }
 }

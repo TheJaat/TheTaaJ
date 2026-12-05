@@ -91,6 +91,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyring"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "net"
 version = "0.1.0"
 dependencies = [
@@ -146,6 +153,13 @@ name = "taajfs"
 version = "0.1.0"
 
 [[package]]
+name = "tls"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "ttf"
 version = "0.1.0"
 dependencies = [
@@ -175,6 +189,7 @@ dependencies = [
  "heap",
  "image",
  "input",
+ "keyring",
  "net",
  "nvme",
  "protocols",
@@ -184,6 +199,7 @@ dependencies = [
  "servicefile",
  "syslog",
  "taajfs",
+ "tls",
  "usb",
  "virtio",
 ]

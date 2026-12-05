@@ -133,6 +133,12 @@ impl<D: BlockDevice> DiskStore<D> {
 }
 
 impl<D: BlockDevice> Store for DiskStore<D> {
+    /// The volume is this service's alone: every change to it is a
+    /// request, seen by the MAP cache (J79).
+    fn shares_maps(&self) -> bool {
+        true
+    }
+
     fn list(
         &mut self,
         directory: &str,
@@ -194,6 +200,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
         self.volume.set_times(check_directory(path)?, accessed, modified).map_err(status)
+    }
+
+    fn link(&mut self, from: &str, to: &str) -> Result<(), Status> {
+        self.volume.link(check(from)?, check(to)?).map_err(status)
     }
 
     fn symlink(&mut self, path: &str, target: &[u8]) -> Result<(), Status> {
