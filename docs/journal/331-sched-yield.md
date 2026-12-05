@@ -1,6 +1,6 @@
 # A yield gives the CPU away again, three faults on main, and a race in the log test (sched-yield)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. Branch `sched-yield`, from `main`; queued first in the night test, so that every branch after it is tested with it. Found by `dma-noncoherent`'s test64.*
+*Journal entry #331 · MaK-WSL/sched, 2026-12-04. Branch `sched-yield`, from `main`; queued first in the night test, so that every branch after it is tested with it. Found by `dma-noncoherent`'s test64.*
 
 ## Why
 
@@ -81,7 +81,7 @@ Found late: K99's own tests checked ticks and wake-ups, not a yield between two 
 
 The same branch carries a second set of fixes. They went in on `sched-yield` because it is the first branch in the night test, so every branch after it is tested with them. One merge adds one journal entry, so they are written here, not in an entry of their own.
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. On branch `sched-yield`, which goes first in the night test, so that every branch after it is tested with both. Found by `sched-yield`'s test64, and by the user booting main in VMware Workstation.*
+*Journal entry #331 · MaK-WSL/sched, 2026-12-04. On branch `sched-yield`, which goes first in the night test, so that every branch after it is tested with both. Found by `sched-yield`'s test64, and by the user booting main in VMware Workstation.*
 
 ### 1. `mnt` waited for ever on a second disk with no driver (K76's)
 

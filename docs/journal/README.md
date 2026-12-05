@@ -338,6 +338,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 328 | [Files while the disk's driver is stopped as hung (TheJat-WSL/ci, merged after its night test)](328-services-7.md) | written | `07935560` (TheKernel `1aa9ece`) |
 | 329 | [Flaky parts found before the night does, and a night that slept (TheJat-WSL/ci, merged after its night test)](329-ci-2.md) | written | `912a632e` |
 | 330 | [Our own ISO writer (TheJat-WSL/ci, merged after its night test)](330-iso-1.md) | written | `455306b8` (TheKernel `3246dc3`) |
+| 331 | [A yield gives the CPU away again, three faults on main, and a race in the log test (sched-yield) (MaK-WSL/sched, merged after its night test)](331-sched-yield.md) | written | `6eb2f770` (TheKernel `ed2cad1`) |
 
 ## How to run what the entries describe
 

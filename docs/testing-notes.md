@@ -7540,3 +7540,16 @@ Start: on the host, after `make mkiso`
 | `make run64` | TheTaaJ booting from `image64.iso`, made by mkiso |
 
 Automated: `cargo test` in `tools/mkiso`; `make boot64-test stick64-test install64-test`.
+
+---
+
+## 331 · A yield gives the CPU away again, three faults on main, and a race in the log test (sched-yield)
+
+[The entry](journal/331-sched-yield.md)
+
+- `selftest::threads` checks a yield on real CPUs only roughly: after the start barrier, three in a row of one thread fails. The rule itself - a yielding fair thread gives way whatever its deadline - is checked exactly by the host test.
+
+Part 2 (main-fixes):
+
+- `manydev64-test` (new): a q35 with 40 root ports - more PCI functions than a channel holds; every one must reach init, at boot and when keeper starts init again.
+- A machine to try by hand: VMware Workstation, the ISO as a SATA CD under UEFI, a TaajFS disk (`make run-disk RUN_DISK=build/vmware-disk.img`, then `qemu-img convert -f raw -O vmdk`) on SATA. Its log should say `[pci] N of N functions handed to init` and `[fs] ready: TaajFS on the disk`, and `ls` list the files.
