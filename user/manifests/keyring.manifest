@@ -1,0 +1,2 @@
+# keyring: the keyring (K182) from the shell - unlocked, locked, its kept keys.
+uses keyring.admin

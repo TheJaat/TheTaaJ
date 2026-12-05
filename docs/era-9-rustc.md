@@ -30,7 +30,7 @@ What is missing (measured on the host, 2026-11-25, rustc 1.100.0):
 | Rust's `std` | rustc is an ordinary std program | No std target for TheTaaJ |
 | Memory-mapped files | rustc maps crate metadata (`.rlib`, `.rmeta`) into memory | Memory objects exist; no `mmap` of a file |
 | A build driver | Our build uses cargo | No cargo; cargo also links curl, git and TLS |
-| The BIOS bootloader | `nasm` and `i686-elf-gcc` | Neither runs on TheTaaJ |
+| The BIOS bootloader | `nasm` and `i686-elf-gcc` | Neither runs on TheTaaJ (since then: nasm does, J23; the C half is built with clang, entry 259) |
 | The image | `xorriso` writes the ISO | No ISO writer |
 
 ### What R0 found (entry 096)

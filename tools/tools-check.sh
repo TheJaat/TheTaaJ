@@ -163,6 +163,10 @@ edit() { # edit FILE1 FILE2 [-u]
         cp "$1" patched
         patch -s patched < ours > /dev/null 2>&1 || { cat ours; fail "diff $flag $1 $2: patch could not use it"; }
         cmp -s patched "$2" || { cat ours; fail "diff $flag $1 $2: patched, the first is not the second"; }
+        # And our patch (J50) with our diff.
+        cp "$1" patched
+        "$BUILT/patch" -s patched < ours > /dev/null 2>&1 || { cat ours; fail "diff $flag $1 $2: our patch could not use it"; }
+        cmp -s patched "$2" || { cat ours; fail "diff $flag $1 $2: patched by ours, the first is not the second"; }
     fi
     cases=$((cases + 1))
 }
@@ -480,5 +484,120 @@ same awk 'BEGIN { print ENVIRON["TOOLS_CHECK_VAR"] }'
 unset TOOLS_CHECK_VAR
 same awk '{ print }' missing.file
 same awk
+
+# patch (J50): ours and GNU's, each in a directory of its own made the
+# same way (SETUP, a function), the same arguments, the patch on
+# standard input: the same output, exit status, and every file after -
+# the patched ones, the rejects, a new file and its directories, a file
+# removed. The dates in the headers are taken out first (each setup
+# makes its diff anew). Ours keeps no FILE.orig unless -b says; GNU's
+# does when a hunk fails, so those are not compared.
+patched() { # patched NAME SETUP ARGS...
+    name=$1 setup=$2
+    shift 2
+    for who in ours gnu; do
+        rm -rf "$WORK/p-$who"
+        mkdir "$WORK/p-$who"
+        (
+            cd "$WORK/p-$who" || exit 1
+            $setup
+            [ -f patch.diff ] && sed -i 's/^\(---\|+++\|\*\*\*\) \([^\t]*\)\t.*/\1 \2/' patch.diff
+            if [ $who = ours ]; then tool=$BUILT/patch; else tool=patch; fi
+            "$tool" "$@" < patch.diff > out 2> err
+            echo $? > status
+        )
+    done
+    diff -r -x err -x '*.orig' "$WORK/p-ours" "$WORK/p-gnu" > "$WORK/p-diff" 2>&1 || {
+        head -20 "$WORK/p-diff"
+        fail "patch $name ($*): ours differs from GNU's (above)"
+    }
+    cases=$((cases + 1))
+}
+seq 1 30 > p-a
+sed 's/^5$/five/; s/^20$/twenty/' p-a > p-b
+diff -u p-a p-b > p-ab.u
+diff -c p-a p-b > p-ab.c
+diff p-a p-b > p-ab.n
+P=$WORK
+p_exact() { cp "$P/p-a" t; cp "$P/p-ab.u" patch.diff; }
+p_offset() { (echo x; echo y; echo z; cat "$P/p-a") > t; cp "$P/p-ab.u" patch.diff; }
+p_back() { sed 1,2d "$P/p-a" > t; cp "$P/p-ab.u" patch.diff; }
+p_fuzz1() { sed 's/^2$/TWO/' "$P/p-a" > t; cp "$P/p-ab.u" patch.diff; }
+p_fuzz2() { sed 's/^2$/TWO/; s/^3$/THREE/' "$P/p-a" > t; cp "$P/p-ab.u" patch.diff; }
+p_fail() { sed 's/^4$/FOUR/' "$P/p-a" > t; cp "$P/p-ab.u" patch.diff; }
+p_fail_offset() { (echo pre; cat "$P/p-a") | sed 's/^19$/X/' > t; cp "$P/p-ab.u" patch.diff; }
+p_reverse() { cp "$P/p-b" t; cp "$P/p-ab.u" patch.diff; }
+p_context() { (echo x; cat "$P/p-a") > t; cp "$P/p-ab.c" patch.diff; }
+p_normal() { (echo x; echo y; cat "$P/p-a") > t; cp "$P/p-ab.n" patch.diff; }
+patched exact p_exact t
+patched offset p_offset t
+patched offset-back p_back t
+patched fuzz-1 p_fuzz1 t
+patched fuzz-2 p_fuzz2 t
+patched fuzz-0 p_fuzz1 -F0 t
+patched failed p_fail t
+patched failed-after-offset p_fail_offset t
+patched reverse p_reverse -R t
+patched already-applied p_reverse -N t
+patched context p_context t
+patched normal p_normal t
+patched quiet p_offset -s t
+patched output p_exact -o result t
+patched reject-file p_fail -r rejects t
+p_names() {
+    mkdir -p sub/deep
+    seq 1 10 > sub/deep/f
+    seq 1 10 | sed 's/^5$/V/' > g
+    { echo "diff --git a/sub/deep/f b/sub/deep/f"; echo "--- a/sub/deep/f"; echo "+++ b/sub/deep/f"; diff -u sub/deep/f g | tail -n +3; } > patch.diff
+    rm g
+}
+p_base() { seq 1 10 > f; seq 1 10 | sed 's/^5$/V/' > g; { echo "--- x/y/f"; echo "+++ x/y/f"; diff -u f g | tail -n +3; } > patch.diff; rm g; }
+p_new() { printf 'one\ntwo\n' > nf; { echo "--- /dev/null"; echo "+++ b/new/dir/nf"; diff -u /dev/null nf | tail -n +3; } > patch.diff; rm nf; }
+p_gone() { printf 'one\ntwo\n' > gone; { echo "--- a/gone"; echo "+++ /dev/null"; diff -u gone /dev/null | tail -n +3; } > patch.diff; }
+p_two() {
+    seq 1 5 > f1; seq 6 12 > f2
+    seq 1 5 | sed 's/3/x/' > g1; seq 6 12 | sed 's/^9$/y/' > g2
+    { diff -u f1 g1; diff -u f2 g2; } | sed 's/^+++ g/+++ f/' > patch.diff
+    rm g1 g2
+}
+patched strip-1 p_names -p1
+patched base-name p_base
+patched new-file p_new -p1
+patched removed-file p_gone -p1
+patched two-files p_two
+# A last line without a new line, either way, in every form.
+for form in -u -c ""; do
+    p_nonl1() { printf 'a\nb\nc' > t; printf 'a\nB\nc' > u; diff $form t u > patch.diff; rm u; }
+    p_nonl2() { printf 'a\nb\nc' > t; printf 'a\nb\nc\n' > u; diff $form t u > patch.diff; rm u; }
+    p_nonl3() { printf 'a\nb\nc\n' > t; printf 'a\nb\nd' > u; diff $form t u > patch.diff; rm u; }
+    p_add() { seq 1 10 > t; (echo first; seq 1 5; echo mid; seq 6 10; echo last) > u; diff $form t u > patch.diff; rm u; }
+    p_remove() { seq 1 10 > t; seq 2 9 | grep -v 5 > u; diff $form t u > patch.diff; rm u; }
+    p_from_empty() { : > t; seq 1 3 > u; diff $form t u > patch.diff; rm u; }
+    p_to_empty() { seq 1 3 > t; : > u; diff $form t u > patch.diff; rm u; }
+    for c in nonl1 nonl2 nonl3 add remove from_empty to_empty; do
+        patched "$c${form:- normal}" "p_$c" t
+    done
+done
+p_loose() { printf 'a  b\nc\td\ne\n' > t; printf 'a b\nc d\nE\n' > u0; printf 'a b\nc d\ne\n' > t0; diff -u t0 u0 > patch.diff; rm u0 t0; }
+patched loose p_loose -l t
+patched not-loose p_loose t
+p_garbage() { echo hello > t; printf 'not a patch\nat all\n' > patch.diff; }
+patched garbage p_garbage t
+# Where ours chooses otherwise (its own checks, not GNU's): a patch cut
+# off inside a hunk is refused (GNU fills it with blank lines and fails
+# the hunk); one already applied, without -N, is rejected as POSIX says
+# (GNU asks at the terminal whether to reverse it).
+mkdir -p "$WORK/p-own" && cd "$WORK/p-own" || exit 1
+cp "$P/p-a" t
+head -8 "$P/p-ab.u" > cut.diff
+"$BUILT/patch" t < cut.diff > out 2> err
+[ $? = 2 ] && grep -q "malformed patch at line 9" err && cmp -s t "$P/p-a" && [ ! -e t.rej ] \
+    || fail "patch: a patch cut off inside a hunk: not refused, or the file changed"
+cp "$P/p-b" t
+"$BUILT/patch" t < "$P/p-ab.u" > out 2> err
+[ $? = 1 ] && grep -q "2 out of 2 hunks FAILED" out && cmp -s t "$P/p-b" && [ -s t.rej ] \
+    || fail "patch: a patch already applied, without -N: not rejected, or the file changed"
+cd "$WORK" || exit 1
+cases=$((cases + 2))
 
 echo "tools-check: $cases cases, all the same as GNU's"

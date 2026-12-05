@@ -215,7 +215,8 @@ impl Suite for Audited {
                 ad.len() as u32,
             )
         };
-        work.fill(0);
+        // Volatile, as in ours: a plain fill before the free may be dropped.
+        crate::ct::wipe_words(&mut work);
         Ok(())
     }
 }

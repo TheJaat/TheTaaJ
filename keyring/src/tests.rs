@@ -1,0 +1,402 @@
+extern crate std;
+
+use super::*;
+use alloc::collections::BTreeMap;
+use alloc::string::ToString;
+use alloc::vec;
+use crypto::Ours;
+#[cfg(feature = "audited")]
+use crypto::Audited;
+
+/// Bytes from a counter run through SHA-256: different every call,
+/// the same every run.
+struct Counter(u64);
+
+impl Random for Counter {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), Error> {
+        for chunk in out.chunks_mut(32) {
+            self.0 += 1;
+            let block = <Ours as Suite>::sha256(&self.0.to_le_bytes());
+            chunk.copy_from_slice(&block[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+struct Empty;
+
+impl Random for Empty {
+    fn fill(&mut self, _: &mut [u8]) -> Result<(), Error> {
+        Err(Error::Random)
+    }
+}
+
+/// Files in memory; `refuse` makes every write fail.
+#[derive(Default)]
+struct Disk {
+    files: BTreeMap<String, Vec<u8>>,
+    directories: Vec<String>,
+    refuse: bool,
+}
+
+impl Storage for Disk {
+    fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.files.get(path).cloned())
+    }
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        if self.refuse {
+            return Err(Error::Storage);
+        }
+        assert!(path.starts_with("var/keys/") && self.directories.iter().any(|d| d == DIRECTORY), "{path} written before its directory");
+        self.files.insert(path.to_string(), bytes.to_vec());
+        Ok(())
+    }
+    fn remove(&mut self, path: &str) -> Result<(), Error> {
+        self.files.remove(path);
+        Ok(())
+    }
+    fn list(&mut self) -> Result<Vec<String>, Error> {
+        Ok(self.files.keys().filter_map(|path| path.strip_prefix("var/keys/")).map(String::from).collect())
+    }
+    fn make_directory(&mut self, path: &str) -> Result<(), Error> {
+        if self.refuse {
+            return Err(Error::Storage);
+        }
+        self.directories.push(path.to_string());
+        Ok(())
+    }
+}
+
+fn key(byte: u8) -> Secret {
+    Secret::new([byte; 32])
+}
+
+fn sealing<S: Suite>() {
+    let mut random = Counter(0);
+    let k = key(7);
+    let sealed = seal::<S>(&k, b"aad", b"the data", &mut random).unwrap();
+    assert_eq!(sealed.len(), 8 + SEALED_EXTRA);
+    assert_eq!(open::<S>(&k, b"aad", &sealed).unwrap(), b"the data");
+    // Each seal its own nonce: the same data twice is not the same twice.
+    let again = seal::<S>(&k, b"aad", b"the data", &mut random).unwrap();
+    assert_ne!(sealed, again);
+    assert_eq!(open::<S>(&k, b"aad", &again).unwrap(), b"the data");
+    // Any byte changed, another key, other additional data: Forged.
+    for at in 0..sealed.len() {
+        let mut changed = sealed.clone();
+        changed[at] ^= 0x01;
+        assert_eq!(open::<S>(&k, b"aad", &changed), Err(Error::Forged), "byte {at}");
+    }
+    assert_eq!(open::<S>(&key(8), b"aad", &sealed), Err(Error::Forged));
+    assert_eq!(open::<S>(&k, b"aaD", &sealed), Err(Error::Forged));
+    assert_eq!(open::<S>(&k, b"aad", &sealed[..sealed.len() - 1]), Err(Error::Forged));
+    // Nothing, and the longest.
+    let empty = seal::<S>(&k, b"", b"", &mut random).unwrap();
+    assert_eq!(open::<S>(&k, b"", &empty).unwrap(), b"");
+    let long = vec![0x5a; DATA_MAX];
+    let sealed_long = seal::<S>(&k, &[1; AAD_MAX], &long, &mut random).unwrap();
+    assert_eq!(open::<S>(&k, &[1; AAD_MAX], &sealed_long).unwrap(), long);
+}
+
+#[test]
+fn sealed_data_opens_with_its_key_and_its_additional_data_only() {
+    sealing::<Ours>();
+    #[cfg(feature = "audited")]
+    sealing::<Audited>();
+}
+
+#[test]
+fn lengths_out_of_range_are_refused() {
+    let mut random = Counter(0);
+    let k = key(1);
+    assert_eq!(seal::<Ours>(&k, b"", &vec![0; DATA_MAX + 1], &mut random), Err(Error::Length));
+    assert_eq!(seal::<Ours>(&k, &[0; AAD_MAX + 1], b"x", &mut random), Err(Error::Length));
+    assert_eq!(open::<Ours>(&k, b"", &[0; SEALED_EXTRA - 1]), Err(Error::Length));
+    assert_eq!(open::<Ours>(&k, b"", &vec![0; DATA_MAX + SEALED_EXTRA + 1]), Err(Error::Length));
+    assert_eq!(open::<Ours>(&k, &[0; AAD_MAX + 1], &[0; SEALED_EXTRA]), Err(Error::Length));
+    assert_eq!(derive::<Ours>(&k, Kind::Seal, &[0; CONTEXT_MAX + 1]).map(|_| ()), Err(Error::Length));
+    assert_eq!(seal::<Ours>(&k, b"", b"x", &mut Empty), Err(Error::Random));
+    assert_eq!(make(&mut Empty).map(|_| ()), Err(Error::Random));
+}
+
+/// The construction, pinned: an independent computation of one seal
+/// (HKDF-SHA256 keyed by the key, over the nonce; then ChaCha20-Poly1305
+/// with a zero nonce) - so that a
+/// change to it is seen, and so is a difference between the suites.
+#[test]
+fn a_seal_is_hkdf_then_chacha20_poly1305() {
+    let k = key(0x42);
+    let nonce = [0x24u8; NONCE];
+    let sealed = seal_with::<Ours>(&k, b"bound", b"secret words", &nonce);
+    let mut once = [0u8; 32];
+    <Ours as Suite>::hkdf_sha256(k.bytes(), &nonce, b"TheTaaJ keyring seal 1", &mut once).unwrap();
+    let mut body = b"secret words".to_vec();
+    let tag = <Ours as Suite>::chacha20poly1305_seal(&once, &[0; 12], b"bound", &mut body);
+    assert_eq!(&sealed[..NONCE], &nonce);
+    assert_eq!(&sealed[NONCE..NONCE + 12], &body[..]);
+    assert_eq!(&sealed[NONCE + 12..], &tag);
+    #[cfg(feature = "audited")]
+    assert_eq!(seal_with::<Audited>(&k, b"bound", b"secret words", &nonce), sealed);
+}
+
+#[test]
+fn derived_keys_are_the_same_each_time_and_differ_by_context_and_kind() {
+    let k = key(3);
+    let a = derive::<Ours>(&k, Kind::Seal, b"disk 1").unwrap();
+    assert_eq!(a.bytes(), derive::<Ours>(&k, Kind::Seal, b"disk 1").unwrap().bytes());
+    assert_ne!(a.bytes(), derive::<Ours>(&k, Kind::Seal, b"disk 2").unwrap().bytes());
+    assert_ne!(a.bytes(), derive::<Ours>(&k, Kind::Sign, b"disk 1").unwrap().bytes());
+    assert_ne!(a.bytes(), derive::<Ours>(&key(4), Kind::Seal, b"disk 1").unwrap().bytes());
+    assert_ne!(a.bytes(), k.bytes());
+    #[cfg(feature = "audited")]
+    assert_eq!(a.bytes(), derive::<Audited>(&k, Kind::Seal, b"disk 1").unwrap().bytes());
+}
+
+#[test]
+fn a_signing_key_signs_and_its_public_key_verifies() {
+    let k = key(9);
+    let signature = sign::<Ours>(&k, b"a package");
+    let its_public = public::<Ours>(&k);
+    assert!(<Ours as Suite>::ed25519_verify(&its_public, b"a package", &signature).is_ok());
+    assert!(<Ours as Suite>::ed25519_verify(&its_public, b"a packagE", &signature).is_err());
+    #[cfg(feature = "audited")]
+    {
+        assert_eq!(sign::<Audited>(&k, b"a package"), signature);
+        assert_eq!(public::<Audited>(&k), its_public);
+    }
+}
+
+#[test]
+fn names() {
+    for good in ["disk", "a", "disk.2", "my_key-1", &"x".repeat(NAME_MAX)] {
+        assert!(valid_name(good), "{good}");
+    }
+    for bad in ["", ".hidden", ".", "..", "a/b", "Disk", "ring", "a b", "é", &"x".repeat(NAME_MAX + 1), "a\0"] {
+        assert!(!valid_name(bad), "{bad:?}");
+    }
+    assert_eq!(Kind::from_u8(0), None);
+    assert_eq!(Kind::from_u8(4), None);
+    for kind in [Kind::Seal, Kind::Sign, Kind::Derive] {
+        assert_eq!(Kind::from_u8(kind as u8), Some(kind));
+        assert!(!kind.name().is_empty());
+    }
+}
+
+fn the_ring<S: Suite>() {
+    let mut disk = Disk::default();
+    let mut random = Counter(100);
+    let mut ring = Ring::new();
+    assert!(!ring.is_unlocked());
+    // Locked: no kept key, made, opened, listed or forgotten.
+    assert_eq!(ring.make_kept::<S>("disk", Kind::Derive, &mut disk, &mut random).map(|_| ()), Err(Error::Locked));
+    assert_eq!(ring.open_kept::<S>("disk", &mut disk).map(|_| ()), Err(Error::Locked));
+    assert_eq!(ring.names(&mut disk), Err(Error::Locked));
+    assert_eq!(ring.forget("disk", &mut disk), Err(Error::Locked));
+
+    // The first unlock makes the ring.
+    assert_eq!(ring.unlock::<S>(b"correct horse", &mut disk, &mut random), Ok(Unlocked::Made));
+    assert!(ring.is_unlocked());
+    assert_eq!(disk.files[RING_FILE].len(), RING_LENGTH);
+    let made = ring.make_kept::<S>("disk", Kind::Derive, &mut disk, &mut random).unwrap();
+    let signer = ring.make_kept::<S>("signer", Kind::Sign, &mut disk, &mut random).unwrap();
+    assert_eq!(ring.make_kept::<S>("disk", Kind::Seal, &mut disk, &mut random).map(|_| ()), Err(Error::Exists));
+    assert_eq!(ring.make_kept::<S>("Bad/Name", Kind::Seal, &mut disk, &mut random).map(|_| ()), Err(Error::BadName));
+    assert_eq!(ring.names(&mut disk).unwrap(), ["disk", "signer"]);
+    // Nothing secret on the disk: neither secret's bytes are in any file.
+    for file in disk.files.values() {
+        for secret in [made.bytes(), signer.bytes()] {
+            assert!(!file.windows(32).any(|w| w == secret));
+        }
+    }
+
+    // Locked and unlocked again - by a new keyd: the same keys.
+    ring.lock();
+    assert_eq!(ring.open_kept::<S>("disk", &mut disk).map(|_| ()), Err(Error::Locked));
+    let mut ring = Ring::new();
+    assert_eq!(ring.unlock::<S>(b"wrong horse", &mut disk, &mut random), Err(Error::Forged));
+    assert!(!ring.is_unlocked());
+    assert_eq!(ring.unlock::<S>(b"correct horse", &mut disk, &mut random), Ok(Unlocked::Opened));
+    let (kind, again) = ring.open_kept::<S>("disk", &mut disk).unwrap();
+    assert_eq!((kind, again.bytes()), (Kind::Derive, made.bytes()));
+    assert_eq!(ring.open_kept::<S>("signer", &mut disk).unwrap().0, Kind::Sign);
+    assert_eq!(ring.open_kept::<S>("none", &mut disk).map(|_| ()), Err(Error::NoSuch));
+    assert_eq!(ring.open_kept::<S>("../ring", &mut disk).map(|_| ()), Err(Error::BadName));
+    // A wrong passphrase while unlocked leaves it unlocked.
+    assert_eq!(ring.unlock::<S>(b"wrong horse", &mut disk, &mut random), Err(Error::Forged));
+    assert!(ring.is_unlocked());
+
+    // Forgotten: gone from the disk and the list.
+    ring.forget("signer", &mut disk).unwrap();
+    assert_eq!(ring.forget("signer", &mut disk), Err(Error::NoSuch));
+    assert_eq!(ring.forget("Bad", &mut disk), Err(Error::BadName));
+    assert_eq!(ring.names(&mut disk).unwrap(), ["disk"]);
+    assert_eq!(ring.open_kept::<S>("signer", &mut disk).map(|_| ()), Err(Error::NoSuch));
+}
+
+#[test]
+fn a_ring_is_made_unlocked_locked_and_keeps_its_keys() {
+    the_ring::<Ours>();
+    #[cfg(feature = "audited")]
+    the_ring::<Audited>();
+}
+
+/// A ring made by one suite is unlocked by the other: the formats are
+/// the same, whichever library keyd uses.
+#[cfg(feature = "audited")]
+#[test]
+fn either_suite_reads_the_others_ring() {
+    let mut disk = Disk::default();
+    let mut random = Counter(5);
+    let mut ours = Ring::new();
+    ours.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    let secret = ours.make_kept::<Ours>("k", Kind::Seal, &mut disk, &mut random).unwrap();
+    let mut audited = Ring::new();
+    assert_eq!(audited.unlock::<Audited>(b"pass", &mut disk, &mut random), Ok(Unlocked::Opened));
+    assert_eq!(audited.open_kept::<Audited>("k", &mut disk).unwrap().1.bytes(), secret.bytes());
+}
+
+#[test]
+fn damaged_and_moved_files_are_refused() {
+    let mut disk = Disk::default();
+    let mut random = Counter(9);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.make_kept::<Ours>("a", Kind::Seal, &mut disk, &mut random).unwrap();
+    ring.make_kept::<Ours>("b", Kind::Sign, &mut disk, &mut random).unwrap();
+    let key_a = disk.files["var/keys/a.key"].clone();
+
+    // A key's file under another name: its seal names it.
+    disk.files.insert("var/keys/c.key".to_string(), key_a.clone());
+    assert_eq!(ring.open_kept::<Ours>("c", &mut disk).map(|_| ()), Err(Error::Damaged));
+    // Its kind byte changed: the seal covers it too.
+    let mut kind_changed = key_a.clone();
+    kind_changed[8] = Kind::Sign as u8;
+    disk.files.insert("var/keys/a.key".to_string(), kind_changed);
+    assert_eq!(ring.open_kept::<Ours>("a", &mut disk).map(|_| ()), Err(Error::Damaged));
+    // An unknown kind, a short file, another magic.
+    for bad in [
+        { let mut f = key_a.clone(); f[8] = 9; f },
+        key_a[..key_a.len() - 1].to_vec(),
+        { let mut f = key_a.clone(); f[0] ^= 1; f },
+    ] {
+        disk.files.insert("var/keys/a.key".to_string(), bad);
+        assert_eq!(ring.open_kept::<Ours>("a", &mut disk).map(|_| ()), Err(Error::Damaged));
+    }
+    disk.files.insert("var/keys/a.key".to_string(), key_a);
+    assert!(ring.open_kept::<Ours>("a", &mut disk).is_ok());
+
+    // The ring's file: each byte of the header changed, and lengths.
+    let good = disk.files[RING_FILE].clone();
+    for at in 0..21 {
+        let mut bad = good.clone();
+        bad[at] ^= 0xff;
+        disk.files.insert(RING_FILE.to_string(), bad);
+        let result = Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random);
+        assert!(result == Err(Error::Damaged) || result == Err(Error::Forged), "byte {at}: {result:?}");
+    }
+    // The salt or the check changed: the passphrase no longer opens it.
+    for at in [21, 21 + SALT, RING_LENGTH - 1] {
+        let mut bad = good.clone();
+        bad[at] ^= 1;
+        disk.files.insert(RING_FILE.to_string(), bad);
+        assert_eq!(Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random), Err(Error::Forged), "byte {at}");
+    }
+    for bad in [good[..RING_LENGTH - 1].to_vec(), [good.clone(), vec![0]].concat(), Vec::new()] {
+        disk.files.insert(RING_FILE.to_string(), bad);
+        assert_eq!(Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random), Err(Error::Damaged));
+    }
+    // Parameters keyd would not run: too much memory or work, two lanes.
+    for (at, value) in [(9, 0u32), (9, PASSES_MAX + 1), (13, MEMORY_MAX + 1), (13, 7), (17, 2)] {
+        let mut bad = good.clone();
+        bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        disk.files.insert(RING_FILE.to_string(), bad);
+        assert_eq!(Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random), Err(Error::Damaged), "{at} = {value}");
+    }
+    disk.files.insert(RING_FILE.to_string(), good);
+    assert_eq!(Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random), Ok(Unlocked::Opened));
+}
+
+#[test]
+fn a_check_that_opens_to_other_words_is_damaged() {
+    // A ring whose check was sealed, under the right master key, over
+    // other words: not one keyd made.
+    let mut disk = Disk::default();
+    let mut random = Counter(1);
+    Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    let mut ring = RingFile::decode(&disk.files[RING_FILE]).unwrap();
+    let master = master_from::<Ours>(b"pass", &ring).unwrap();
+    ring.check = seal::<Ours>(&master, CHECK_AAD, b"TheTaaJ keyring X", &mut random).unwrap();
+    disk.files.insert(RING_FILE.to_string(), ring.encode());
+    assert_eq!(Ring::new().unlock::<Ours>(b"pass", &mut disk, &mut random), Err(Error::Damaged));
+}
+
+#[test]
+fn passphrases_out_of_range_and_a_disk_that_refuses() {
+    let mut disk = Disk::default();
+    let mut random = Counter(2);
+    let mut ring = Ring::new();
+    assert_eq!(ring.unlock::<Ours>(b"", &mut disk, &mut random), Err(Error::Length));
+    assert_eq!(ring.unlock::<Ours>(&[b'p'; PASSPHRASE_MAX + 1], &mut disk, &mut random), Err(Error::Length));
+    assert_eq!(ring.unlock::<Ours>(b"pass", &mut disk, &mut Empty), Err(Error::Random));
+    disk.refuse = true;
+    assert_eq!(ring.unlock::<Ours>(b"pass", &mut disk, &mut random), Err(Error::Storage));
+    assert!(!ring.is_unlocked(), "not unlocked with a ring that is not on the disk");
+    assert!(disk.files.is_empty());
+    disk.refuse = false;
+    assert_eq!(ring.unlock::<Ours>(&[b'p'; PASSPHRASE_MAX], &mut disk, &mut random), Ok(Unlocked::Made));
+    disk.refuse = true;
+    assert_eq!(ring.make_kept::<Ours>("k", Kind::Seal, &mut disk, &mut random).map(|_| ()), Err(Error::Storage));
+    assert_eq!(ring.make_kept::<Ours>("k", Kind::Seal, &mut disk, &mut Empty).map(|_| ()), Err(Error::Random));
+    disk.refuse = false;
+    // Files in the directory that are not keys are not listed.
+    disk.files.insert("var/keys/notes.txt".to_string(), Vec::new());
+    disk.files.insert("var/keys/.x.key".to_string(), Vec::new());
+    assert_eq!(ring.names(&mut disk).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn errors_describe_themselves_and_secrets_do_not_print() {
+    for error in [Error::Forged, Error::WrongKind, Error::Length, Error::BadName, Error::Damaged, Error::NoSuch, Error::Exists, Error::Locked, Error::Storage, Error::Random, Error::Full] {
+        assert!(!error.describe().is_empty());
+    }
+    assert_eq!(std::format!("{:?}", key(0xAB)), "Secret(..)");
+}
+
+/// The review's case: the ring's file gone (deleted by mistake, or by
+/// anyone who may write /var/keys) is not taken for "no ring yet" - a new
+/// one would leave every kept key damaged for good.
+#[test]
+fn a_missing_ring_is_not_made_again_over_kept_keys() {
+    let mut disk = Disk::default();
+    let mut random = Counter(11);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    ring.make_kept::<Ours>("k", Kind::Seal, &mut disk, &mut random).unwrap();
+    disk.files.remove(RING_FILE);
+    // Unlocked: refused, and still unlocked with the old master key.
+    assert_eq!(ring.unlock::<Ours>(b"other", &mut disk, &mut random), Err(Error::Damaged));
+    assert!(ring.open_kept::<Ours>("k", &mut disk).is_ok());
+    // Locked, a kept key's file there: refused too.
+    assert_eq!(Ring::new().unlock::<Ours>(b"other", &mut disk, &mut random), Err(Error::Damaged));
+    assert!(!disk.files.contains_key(RING_FILE));
+    // Only with no kept key at all is a new ring made.
+    disk.files.clear();
+    assert_eq!(Ring::new().unlock::<Ours>(b"other", &mut disk, &mut random), Ok(Unlocked::Made));
+}
+
+#[test]
+fn kept_keys_are_at_most_kept_max() {
+    let mut disk = Disk::default();
+    let mut random = Counter(12);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"pass", &mut disk, &mut random).unwrap();
+    for n in 0..KEPT_MAX {
+        ring.make_kept::<Ours>(&std::format!("k{n}"), Kind::Seal, &mut disk, &mut random).unwrap();
+    }
+    assert_eq!(ring.make_kept::<Ours>("one-more", Kind::Seal, &mut disk, &mut random).map(|_| ()), Err(Error::Full));
+    // Their names, a line each, fit one answer.
+    let listed: usize = ring.names(&mut disk).unwrap().iter().map(|n| n.len() + 1).sum();
+    assert!(listed + 1 < 16 * 1024);
+    ring.forget("k0", &mut disk).unwrap();
+    assert!(ring.make_kept::<Ours>("one-more", Kind::Seal, &mut disk, &mut random).is_ok());
+}

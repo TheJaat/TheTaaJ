@@ -672,6 +672,14 @@ int main(void)
         taaj_errno = 0;
         CHECK(taaj_fopen("log", "q") == NULL && taaj_errno == EINVAL, "a mode that is not one: EINVAL");
         CHECK(taaj_fopen("log", "rz") == NULL && taaj_errno == EINVAL, "nor with a letter that means nothing");
+        taaj_FILE *text = taaj_fopen("log", "rt"), *mapped = taaj_fopen("log", "rmb"), *closing = taaj_fopen("log", "re");
+        CHECK(text != NULL && mapped != NULL && closing != NULL, "\"t\", \"m\" and \"e\" taken, as glibc and musl take them");
+        if (text)
+            taaj_fclose(text);
+        if (mapped)
+            taaj_fclose(mapped);
+        if (closing)
+            taaj_fclose(closing);
         CHECK(taaj_fopen("nothing-here", "r") == NULL && taaj_errno == ENOENT, "\"r\" does not make a file: ENOENT");
         CHECK(taaj_fopen("log", "wx") == NULL && taaj_errno == EEXIST, "\"wx\" will not take a file that is there");
         CHECK(holds_text("log", "one\ntwo\nthree\n"), "and did not empty it on the way");
