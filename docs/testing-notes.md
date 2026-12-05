@@ -7591,3 +7591,21 @@ Start: `make run64` (the run disk has nasm and ndisasm)
 | `nasm -hf` | NASM's help, and its output formats (bin, elf32, elf64, ...) |
 
 Automated: `make nasm64-test aarch64-nasm-test` (`nasm on TheTaaJ (x86_64) assembled the BIOS loader: all 7 files byte for byte as on the host`).
+
+---
+
+## 335 · patch: a diff applied, on TheTaaJ
+
+[The entry](journal/335-ports-patch.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `write a.txt one` | (nothing) |
+| `write b.txt two` | (nothing) |
+| `with readonly diff -u a.txt b.txt > ab.diff` | `diff exited with code 1` (the files differ; the diff is in ab.diff) |
+| `with files patch -i ab.diff a.txt` | `patching file a.txt` |
+| `cat a.txt` | `two` |
+
+Automated: `make tools-check` (with GNU patch on the host), `make tools64-test`.

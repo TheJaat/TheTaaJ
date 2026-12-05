@@ -1,6 +1,6 @@
 # patch: a diff applied, on TheTaaJ
 
-*Journal entry #NNN · J50, in a branch (`ports-patch`) on main at entry 328. Written on TheJat-WSL/ci, the night of 2026-12-04, the user asleep: TheJat-VM's lane, taken on at the user's word ("plan and do all the TheJat-VM workitems now").*
+*Journal entry #335 · J50, in a branch (`ports-patch`) on main at entry 328. Written on TheJat-WSL/ci, the night of 2026-12-04, the user asleep: TheJat-VM's lane, taken on at the user's word ("plan and do all the TheJat-VM workitems now").*
 
 ## Why
 
