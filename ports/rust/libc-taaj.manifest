@@ -109,9 +109,9 @@ const FIOCLEX c_ulong
 const FIONCLEX c_ulong
 const FIONREAD c_ulong
 const TIOCGWINSZ c_ulong
-raw pub const SIG_DFL: crate::sighandler_t = 0;
-raw pub const SIG_IGN: crate::sighandler_t = 1;
-raw pub const SIG_ERR: crate::sighandler_t = !0;
+# signal.h's handlers: the crate's shared Unix module defines them, as
+# TheTaaJ's headers do (0, 1, all ones) - checked, not defined again.
+raw const _: () = assert!(crate::SIG_DFL == 0 && crate::SIG_IGN == 1 && crate::SIG_ERR == !0);
 
 # TheTaaJ's own: the program's file, as _start found it (libc/src/lib.rs);
 # null if there is none. std's current_exe.

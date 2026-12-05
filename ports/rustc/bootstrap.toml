@@ -17,6 +17,12 @@ locked-deps = true
 download-ci-llvm = false
 ninja = false
 link-jobs = 2
+# Only the two CPUs TheTaaJ runs on (rustup's LLVM has every target):
+# what LLVM writes for x86_64 and AArch64 does not depend on the others,
+# and the build takes half the disk and time. C: is 43 GB free (the
+# disk filled, and WSL with it, on 2026-12-05).
+targets = "X86;AArch64"
+experimental-targets = ""
 
 [rust]
 channel = "stable"

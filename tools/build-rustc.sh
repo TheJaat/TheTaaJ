@@ -22,7 +22,11 @@
 #   3. the libc crate the compiler and std use (0.2.189, the release's
 #      vendored copy) patched (ports/rust/libc-taaj.patch) and given its
 #      TheTaaJ module, written from libc/include by
-#      tools/rust-libc-taaj.py, as std-1 does it (J15);
+#      tools/rust-libc-taaj.py, as std-1 does it (J15); and, for
+#      rustc's build alone (ports/rustc/libc-rustc.patch), "taaj" among
+#      the crate's own check-cfg names - the stage 0 compiler does not
+#      know it - and upstream's unreachable_pub allowed, a lint cargo
+#      caps for the registry's copy but not for one from a path;
 #   4. ports/rustc/bootstrap.toml as its configuration.
 #
 # The tree is made again only when one of its inputs changed (a stamp in
@@ -49,7 +53,7 @@ fi
 echo "$SHA256  $TARBALL" | sha256sum -c --quiet - \
     || { echo "build-rustc: $TARBALL is not rustc $VERSION's source (its SHA-256 differs); remove it to download again" >&2; exit 1; }
 
-stamp=$(cat "$PORT/rustc-taaj.patch" "$PORT/bootstrap.toml" "$ROOT/ports/rust/libc-taaj.patch" \
+stamp=$(cat "$PORT/rustc-taaj.patch" "$PORT/bootstrap.toml" "$PORT/libc-rustc.patch" "$ROOT/ports/rust/libc-taaj.patch" \
             "$ROOT/ports/rust/libc-taaj.manifest" "$ROOT/tools/rust-libc-taaj.py" "$0" \
             $(find "$ROOT/libc/include" -name '*.h' | sort) | sha256sum | cut -d' ' -f1)
 if [ ! -f "$DEST/.taaj-stamp" ] || [ "$(cat "$DEST/.taaj-stamp")" != "$stamp" ]; then
@@ -61,6 +65,7 @@ if [ ! -f "$DEST/.taaj-stamp" ] || [ "$(cat "$DEST/.taaj-stamp")" != "$stamp" ];
     cp -a "$DEST/vendor/libc-0.2.189" "$DEST/taaj-libc"
     rm -f "$DEST/taaj-libc/.cargo-checksum.json"
     patch -p1 -s -d "$DEST/taaj-libc" < "$ROOT/ports/rust/libc-taaj.patch"
+    patch -p1 -s -d "$DEST/taaj-libc" < "$PORT/libc-rustc.patch"
     mkdir -p "$DEST/taaj-libc/src/unix/taaj"
     python3 "$ROOT/tools/rust-libc-taaj.py" "$ROOT/ports/rust/libc-taaj.manifest" "$DEST/taaj-libc/src/unix/taaj/mod.rs"
     cp "$PORT/bootstrap.toml" "$DEST/bootstrap.toml"

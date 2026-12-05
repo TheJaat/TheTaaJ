@@ -1,3 +1,16 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b5fb505..7e79ade 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2274,8 +2274,6 @@ checksum = "803ec87c9cfb29b9d2633f20cba1f488db3fd53f2158b1024cbefb47ba05d413"
+ [[package]]
+ name = "libc"
+ version = "0.2.189"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+ 
+ [[package]]
+ name = "libffi"
 diff --git a/Cargo.toml b/Cargo.toml
 index 63d96ff..cf073f1 100644
 --- a/Cargo.toml
@@ -25,10 +38,10 @@ index 13f364f..e64d769 100644
  pub(crate) mod teeos;
 diff --git a/compiler/rustc_target/src/spec/base/taaj.rs b/compiler/rustc_target/src/spec/base/taaj.rs
 new file mode 100644
-index 0000000..2c0e3fa
+index 0000000..a492cf1
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/base/taaj.rs
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,33 @@
 +//! TheTaaJ (https://github.com/TheJaat/TheTaaJ): a Unix-like system with
 +//! its own kernel and C library. Programs are static, not
 +//! position-independent (its C library is built -fno-pic), linked by
@@ -53,8 +66,10 @@ index 0000000..2c0e3fa
 +        relocation_model: RelocModel::Static,
 +        has_thread_local: true,
 +        panic_strategy: PanicStrategy::Unwind,
++        // Given for the plain GNU flavor: rustc gives the same to its lld
++        // twin, the flavor above (add_link_args_iter).
 +        pre_link_args: TargetOptions::link_args(
-+            LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++            LinkerFlavor::Gnu(Cc::No, Lld::No),
 +            &["-static", "-nostdlib", "--gc-sections"],
 +        ),
 +        ..Default::default()
@@ -83,7 +98,7 @@ index 2d7cd04..40f1be6 100644
          TvOs = "tvos",
 diff --git a/compiler/rustc_target/src/spec/targets/aarch64_unknown_taaj.rs b/compiler/rustc_target/src/spec/targets/aarch64_unknown_taaj.rs
 new file mode 100644
-index 0000000..292a126
+index 0000000..e12c167
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/aarch64_unknown_taaj.rs
 @@ -0,0 +1,24 @@
@@ -95,7 +110,7 @@ index 0000000..292a126
 +    base.stack_probes = StackProbeType::Inline;
 +    base.features = "+v8a,+neon".into();
 +    // Pages of 4 KiB, not the 64 KiB lld lines segments up for by default.
-+    base.add_pre_link_args(LinkerFlavor::Gnu(Cc::No, Lld::Yes), &["-z", "max-page-size=4096"]);
++    base.add_pre_link_args(LinkerFlavor::Gnu(Cc::No, Lld::No), &["-z", "max-page-size=4096"]);
 +
 +    Target {
 +        llvm_target: "aarch64-unknown-none-elf".into(),
@@ -142,6 +157,19 @@ index 0000000..ae57c9d
 +        options: base,
 +    }
 +}
+diff --git a/library/Cargo.lock b/library/Cargo.lock
+index 98fa2c5..da5799c 100644
+--- a/library/Cargo.lock
++++ b/library/Cargo.lock
+@@ -154,8 +154,6 @@ dependencies = [
+ [[package]]
+ name = "libc"
+ version = "0.2.189"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+ dependencies = [
+  "rustc-std-workspace-core",
+ ]
 diff --git a/library/Cargo.toml b/library/Cargo.toml
 index 788c990..0d660ca 100644
 --- a/library/Cargo.toml
@@ -499,10 +527,18 @@ index dfbfc2b..6143012 100644
          pub use unsupported::set_name;
      }
 diff --git a/library/std/src/sys/thread/unix.rs b/library/std/src/sys/thread/unix.rs
-index b7908de..f39a075 100644
+index b7908de..0d40caf 100644
 --- a/library/std/src/sys/thread/unix.rs
 +++ b/library/std/src/sys/thread/unix.rs
-@@ -166,6 +166,7 @@ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
+@@ -6,6 +6,7 @@
+     target_os = "hurd",
+     target_os = "aix",
+     target_os = "wasi",
++    target_os = "taaj",
+ )))]
+ use crate::ffi::CStr;
+ use crate::mem::{self, DropGuard, ManuallyDrop};
+@@ -166,6 +167,7 @@ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
              target_os = "cygwin",
              target_os = "redox",
              target_os = "wasi",

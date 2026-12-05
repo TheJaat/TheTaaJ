@@ -116,7 +116,12 @@ def rust_of(c, exported):
         return C_TO_RUST[c]
     if c in COMMON:
         return "crate::" + c
-    if c in exported or re.match(r"^u?int\d+_t$", c) or c in ("size_t", "ssize_t", "uintptr_t", "intptr_t"):
+    # C's fixed-width integers are Rust's own: the crate's uint32_t and the
+    # like are deprecated aliases (J21: warnings denied in rustc's build).
+    fixed = re.match(r"^(u?)int(8|16|32|64)_t$", c)
+    if fixed and c not in exported:
+        return ("u" if fixed.group(1) else "i") + fixed.group(2)
+    if c in exported or c in ("size_t", "ssize_t", "uintptr_t", "intptr_t"):
         return "crate::" + c
     raise SystemExit(f"rust-libc-taaj: no Rust for the C type {c!r}")
 
@@ -191,9 +196,19 @@ def rust_type(name):
     return name if name in PRIMITIVE or name.startswith("c_") else "crate::" + name
 
 
+# The signed types whose width does not depend on the CPU, by bits.
+SIGNED_BITS = {"i8": 8, "c_schar": 8, "i16": 16, "c_short": 16, "i32": 32, "c_int": 32,
+               "i64": 64, "c_long": 64, "c_longlong": 64}
+
+
 def literal(value, rust):
     """A value as Rust writes it for `rust`: a negative one given an
-    unsigned type (RLIM_INFINITY's -1) as the cast C's conversion is."""
+    unsigned type (RLIM_INFINITY's -1) as the cast C's conversion is; and
+    one past a signed type's top (SA_RESETHAND's 0x80000000 in an int)
+    as the bits C's conversion keeps."""
+    bits = SIGNED_BITS.get(rust)
+    if bits and value >= 1 << (bits - 1):
+        return f"{value}_u{bits} as {rust_type(rust)}"
     if value < 0 and (rust in UNSIGNED or rust.endswith("_t") and rust not in ("off_t", "time_t", "ssize_t", "pid_t", "clockid_t", "nl_item", "id_t", "sig_atomic_t", "intptr_t", "ptrdiff_t", "intmax_t", "blkcnt_t", "blksize_t", "clock_t", "wchar_t")):
         return f"{value}_i64 as {rust_type(rust)}"
     return str(value)
@@ -316,14 +331,30 @@ def main():
             if os.path.exists(path):
                 root |= set(re.findall(r"^\s*pub type (\w+)", open(path, errors="replace").read(), re.M))
         usable = root | set(types) | set(opaques) | set(typestructs)
-        consts += [c for c in auto_constants(crate, usable) if c[0] not in given]
+        # What the crate's own shared modules already define for every Unix
+        # (src/unix/mod.rs, src/new/common): checked against the headers,
+        # not defined twice - two definitions are ambiguous re-exports, and
+        # one of them never used (J21: warnings denied in rustc's build).
+        shared = set()
+        common = [os.path.join(crate, "src", "unix", "mod.rs")]
+        for walk_root, _, walk_files in os.walk(os.path.join(crate, "src", "new", "common")):
+            common += [os.path.join(walk_root, f) for f in sorted(walk_files) if f.endswith(".rs")]
+        for path in common:
+            if os.path.exists(path):
+                shared |= set(re.findall(r"^\s*pub const (\w+):", open(path, errors="replace").read(), re.M))
+        auto = [c for c in auto_constants(crate, usable) if c[0] not in given]
+        consts += [c for c in auto if c[0] not in shared]
+        checked_consts = [c for c in auto if c[0] in shared]
+    else:
+        checked_consts = []
     inits = [(r.split()[0], r.split()[1]) for w, r in items if w == "initializer"]
     exported = set(types) | set(opaques) | set(typestructs)
 
     canon = {a: canonical_types(a, types) for a in ARCHES}
     records = [f"struct {s}" for s in structs + checks] + typestructs + opaques
     lay = {a: layouts(a, records) for a in ARCHES}
-    values = {a: constants(a, [c for c, _ in consts]) for a in ARCHES} if consts else {a: {} for a in ARCHES}
+    every = consts + checked_consts
+    values = {a: constants(a, [c for c, _ in every]) for a in ARCHES} if every else {a: {} for a in ARCHES}
     sizes = {a: constants(a, [f"size_{t}" for t in checktypes], {f"size_{t}": f"sizeof({t})" for t in checktypes}) for a in ARCHES}
 
     out = ["// Written by tools/rust-libc-taaj.py from TheTaaJ's C headers (libc/include):",
@@ -366,6 +397,9 @@ def main():
     # The checks: every structure's size, alignment and fields' offsets;
     # the crate's own typedefs' sizes.
     out.append("// The layouts clang gave, checked when the crate is built.")
+    for name, rust in checked_consts:
+        out += by_arch({a: values[a][name] for a in ARCHES},
+                       lambda v, n=name, r=rust: f"const _: () = assert!(crate::{n} == {literal(v, r)});")
     for t in checktypes:
         for arch in ARCHES:
             out.append(f"#[cfg(target_arch = \"{arch}\")]")
