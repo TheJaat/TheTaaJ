@@ -1,0 +1,78 @@
+# The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+protocol keyring 1
+
+# Init's watchdog asks: answered Answer with OK.
+request Ping 1
+    handle answer
+
+# A new key of `kind`: kept as `name` (keyring.admin's, the ring unlocked), or, with no name, for as long as `key` is open. `key` is from then on the key's channel. Answered Answer.
+request Make 2
+    kind: u8
+    name: text
+    handle answer
+    handle key
+
+# keyring.admin's: the kept key `name`, its channel `key`. Answered Answer, with its kind as the data.
+request Open 3
+    name: text
+    handle answer
+    handle key
+
+# keyring.admin's: the kept keys' names, a line each. Answered Answer.
+request List 4
+    handle answer
+
+# keyring.admin's: the kept key `name` removed. Channels to it already given keep working until closed. Answered Answer.
+request Forget 5
+    name: text
+    handle answer
+
+# keyring.admin's: the ring unlocked with `passphrase` - or, if there is none yet, made with it (answered MADE). Answered Answer.
+request Unlock 6
+    passphrase: bytes
+    handle answer
+
+# keyring.admin's: the master key forgotten, and every channel to a kept key, or one derived from it, closed. Answered Answer.
+request Lock 7
+    handle answer
+
+# Whether the ring is unlocked: answered Answer with OK and `locked` or `unlocked`.
+request State 8
+    handle answer
+
+# On a seal key's channel: `data` sealed, bound to `aad`. Answered Answer with the sealed bytes (24 of nonce, the data, 16 of tag).
+request Seal 16
+    aad: bytes8
+    data: bytes
+    handle answer
+
+# On a seal key's channel: what Seal made, opened. Answered Answer with the data, or FORGED.
+request Unseal 17
+    aad: bytes8
+    sealed: bytes
+    handle answer
+
+# On a sign key's channel: an Ed25519 signature of `data`. Answered Answer with its 64 bytes.
+request Sign 18
+    data: bytes
+    handle answer
+
+# On a sign key's channel: answered Answer with its 32-byte public key.
+request Public 19
+    handle answer
+
+# On a derive key's channel: the key of `kind` derived for `context` - the same each time - its channel `key`. Answered Answer.
+request Derive 20
+    kind: u8
+    context: bytes
+    handle answer
+    handle key
+
+# On a key's channel: answered Answer with its kind, one byte, and whether it is kept or comes from one (1) or not (0).
+request Describe 21
+    handle answer
+
+# What a request is answered: its status, and what it asked for.
+reply Answer
+    status: u8
+    data: bytes

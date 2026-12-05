@@ -586,6 +586,91 @@ pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -
     }
 }
 
+/// sys/uio.h's `struct iovec`: one buffer of several.
+#[repr(C)]
+pub struct Iovec {
+    base: *mut c_void,
+    length: usize,
+}
+
+/// readv's and writev's most buffers (sys/uio.h's IOV_MAX).
+const IOV_MAX: c_int = 1024;
+
+/// The buffers of a readv or writev, checked as POSIX says: 1 to IOV_MAX
+/// of them, their lengths' sum fitting the result (EINVAL otherwise).
+///
+/// # Safety
+/// `buffers` must be valid for `count` entries.
+unsafe fn buffers<'a>(buffers: *const Iovec, count: c_int) -> Result<&'a [Iovec], c_int> {
+    if !(1..=IOV_MAX).contains(&count) || buffers.is_null() {
+        return Err(EINVAL);
+    }
+    // SAFETY: the caller's promise.
+    let list = unsafe { core::slice::from_raw_parts(buffers, count as usize) };
+    let mut total: usize = 0;
+    for buffer in list {
+        total = total.checked_add(buffer.length).filter(|&t| t <= isize::MAX as usize).ok_or(EINVAL)?;
+    }
+    Ok(list)
+}
+
+/// `readv(fd, buffers, count)`: as one read as long as all the buffers,
+/// filling each in turn: a read that comes back short - the end, or
+/// what there was - ends it. The bytes read; -1 and errno if the first
+/// read failed (a later failure is a short count, as a read's is).
+///
+/// # Safety
+/// `buffers` must be valid for `count` entries, each for its length.
+#[no_mangle]
+pub unsafe extern "C" fn readv(fd: c_int, buffers: *const Iovec, count: c_int) -> isize {
+    // SAFETY: the caller's promise.
+    let list = match unsafe { self::buffers(buffers, count) } {
+        Ok(list) => list,
+        Err(code) => return fail(code),
+    };
+    let mut total: isize = 0;
+    for buffer in list.iter().filter(|b| b.length > 0) {
+        // SAFETY: the caller's promise for this buffer.
+        let got = unsafe { read(fd, buffer.base, buffer.length) };
+        if got < 0 {
+            return if total == 0 { got } else { total };
+        }
+        total += got;
+        if (got as usize) < buffer.length {
+            break;
+        }
+    }
+    total
+}
+
+/// `writev(fd, buffers, count)`: as one write of all the buffers, each
+/// in turn; a short write ends it. The bytes written; -1 and errno if
+/// the first write failed.
+///
+/// # Safety
+/// `buffers` must be valid for `count` entries, each for its length.
+#[no_mangle]
+pub unsafe extern "C" fn writev(fd: c_int, buffers: *const Iovec, count: c_int) -> isize {
+    // SAFETY: the caller's promise.
+    let list = match unsafe { self::buffers(buffers, count) } {
+        Ok(list) => list,
+        Err(code) => return fail(code),
+    };
+    let mut total: isize = 0;
+    for buffer in list.iter().filter(|b| b.length > 0) {
+        // SAFETY: the caller's promise for this buffer.
+        let put = unsafe { write(fd, buffer.base, buffer.length) };
+        if put < 0 {
+            return if total == 0 { put } else { total };
+        }
+        total += put;
+        if (put as usize) < buffer.length {
+            break;
+        }
+    }
+    total
+}
+
 /// `pread(fd, buffer, count, offset)`: as read, from `offset` in the
 /// file, without moving where the next read or write starts. ESPIPE
 /// for a descriptor that is not a file, EINVAL for a negative offset.

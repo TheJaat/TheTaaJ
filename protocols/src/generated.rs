@@ -6,6 +6,7 @@ pub mod files;
 pub mod init;
 pub mod init_power;
 pub mod init_services;
+pub mod keyring;
 pub mod net;
 pub mod nic;
 pub mod power;

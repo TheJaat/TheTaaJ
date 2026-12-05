@@ -517,6 +517,30 @@ pub extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
     allocate(size, alignment.max(ALIGNMENT))
 }
 
+/// `posix_memalign(out, alignment, size)`: as aligned_alloc, the block
+/// put in `*out`. The alignment must be a power of two and a multiple of
+/// a pointer's size: EINVAL if not; ENOMEM if there is no room. errno is
+/// left as it was (POSIX), and `*out` too on failure. For Rust's std
+/// (J15), which allocates so for alignments above malloc's.
+///
+/// # Safety
+/// `out` must be valid for writing a pointer.
+#[no_mangle]
+pub unsafe extern "C" fn posix_memalign(out: *mut *mut c_void, alignment: usize, size: usize) -> core::ffi::c_int {
+    if out.is_null() || !alignment.is_power_of_two() || alignment % core::mem::size_of::<*mut c_void>() != 0 || alignment > ALIGNMENT_MAX {
+        return crate::errno::EINVAL;
+    }
+    let before = crate::errno::errno.load(Ordering::Relaxed);
+    let block = allocate(size, alignment.max(ALIGNMENT));
+    crate::errno::errno.store(before, Ordering::Relaxed);
+    if block.is_null() {
+        return crate::errno::ENOMEM;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { out.write(block) };
+    0
+}
+
 /// `free(pointer)`: gives back what malloc, calloc or realloc returned.
 /// `free(NULL)` does nothing.
 ///

@@ -12,6 +12,9 @@ extern "C" {
 #endif
 
 #include <stddef.h>
+/* As glibc's does: programs written on Linux use off_t, pid_t and
+ * time_t having included no more than stdlib.h (LLVM, for one). */
+#include <sys/types.h>
 
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
@@ -60,6 +63,10 @@ void free(void *block);
 /* Memory on a multiple of `alignment` bytes (a power of two), for a
  * type that needs more than malloc's 16; freed by free. */
 void *aligned_alloc(size_t alignment, size_t size);
+/* As aligned_alloc, the block put in *out: 0, or EINVAL (the alignment
+ * not a power of two and a multiple of a pointer's size) or ENOMEM;
+ * errno is left alone. */
+int posix_memalign(void **out, size_t alignment, size_t size);
 
 /* Text into a number: spaces, an optional sign, then digits in the
  * given base (2 to 36; letters are the digits past 9). Base 0 reads

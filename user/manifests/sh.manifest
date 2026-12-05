@@ -1,0 +1,11 @@
+# sh: the shell's language as a program (libc/programs/sh.c). The
+# keyboard's shell starts it for a builtin or a compound command that
+# must run beside programs - after a | (`ls | while read n; do ...; done`),
+# or in the background (J82) - and `sh -c`, `sh script` run it by name.
+# It reads and changes files, and starts the programs it runs: what
+# `with programs` gives.
+uses files
+uses tmp
+uses dev
+uses proc
+uses init

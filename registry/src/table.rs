@@ -10,8 +10,11 @@ use alloc::vec::Vec;
 
 use crate::protocol::valid_name;
 
-/// Most services registered at once.
-pub const SERVICES_MAX: usize = 32;
+/// Most services registered at once. (It was 32: the keyring's two
+/// names, K182, made 34 with init's, and the last two registered -
+/// init.services and init.power - were dropped, with one line in the
+/// log; `service` and `poweroff` then found nothing.)
+pub const SERVICES_MAX: usize = 64;
 /// Most namespaces. The program waits on every client channel and the
 /// admin channel at once, and the kernel waits on 32 things at most.
 pub const NAMESPACES_MAX: usize = 30;

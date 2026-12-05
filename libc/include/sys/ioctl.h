@@ -6,11 +6,14 @@
  *   FIONBIO   int *on: O_NONBLOCK on or off, as fcntl's F_SETFL (and
  *             like it, kept for a file; a pipe's ends always wait)
  *   FIOCLEX   FD_CLOEXEC on; FIONCLEX off (fcntl's F_SETFD)
- * and everything else - the terminal's (TCGETS, TIOCGWINSZ, ...) among
- * them: no descriptor is a terminal yet (pseudo-terminals are K44) -
- * fails with ENOTTY, as on any system for a descriptor that is not that
- * kind of device. A program asking TIOCGWINSZ then uses 80 columns, as
- * it would for a pipe. A descriptor that is not open: EBADF. */
+ *   TCGETS, TCSETS, TCSETSW, TCSETSF   struct termios *: termios.h's
+ *             tcgetattr and tcsetattr (J85)
+ *   TIOCGWINSZ  struct winsize *: the terminal's rows and columns (no
+ *             pixels: 0)
+ * on a descriptor that is the terminal (isatty); on one that is not -
+ * a file, a pipe - ENOTTY, as anywhere. Everything else fails with
+ * ENOTTY: no descriptor is any other kind of device (pseudo-terminals
+ * are K44). A descriptor that is not open: EBADF. */
 #ifndef _SYS_IOCTL_H
 #define _SYS_IOCTL_H
 

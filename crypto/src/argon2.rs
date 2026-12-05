@@ -236,8 +236,12 @@ pub fn argon2id(params: Params, password: &[u8], salt: &[u8], secret: &[u8], ad:
     long_hash(out, &[&bytes]);
     crate::ct::wipe(&mut bytes);
     crate::ct::wipe(&mut h0);
+    // Volatile: a plain fill before the memory is freed is a store the
+    // compiler may drop, and with one lane the last block alone gives the
+    // tag - a passphrase's key (K182's review).
+    crate::ct::wipe_words(&mut last);
     for block in memory_blocks.iter_mut() {
-        block.fill(0);
+        crate::ct::wipe_words(block);
     }
     Ok(())
 }

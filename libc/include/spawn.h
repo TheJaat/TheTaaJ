@@ -44,6 +44,7 @@
 #define _SPAWN_H
 
 #include <sys/types.h>
+#include <signal.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,8 +59,22 @@ typedef struct {
 
 typedef struct {
     int __flags;
-    int __reserved[7];
+    int __group;        /* POSIX_SPAWN_SETPGROUP's */
+    int __mask[2];      /* POSIX_SPAWN_SETSIGMASK's sigset_t */
+    int __defaults[2];  /* POSIX_SPAWN_SETSIGDEF's sigset_t */
+    int __reserved[2];
 } posix_spawnattr_t;
+
+/* posix_spawnattr_setflags' flags. A new program here starts with every
+ * signal at its default and none blocked, as its own process group and
+ * session, as user and group 0: SETSIGDEF, SETSID and RESETIDS ask what
+ * is so; SETSIGMASK can give only the empty mask, SETPGROUP only the
+ * child's own group (0) - posix_spawn refuses any other (ENOSYS, EPERM). */
+#define POSIX_SPAWN_RESETIDS   0x01
+#define POSIX_SPAWN_SETPGROUP  0x02
+#define POSIX_SPAWN_SETSIGDEF  0x04
+#define POSIX_SPAWN_SETSIGMASK 0x08
+#define POSIX_SPAWN_SETSID     0x80
 
 int posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
                 const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]);
@@ -79,8 +94,22 @@ int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *actions, int fr
  * no other way to the files: a sandbox made of what it is handed. */
 int posix_spawn_file_actions_addroot_np(posix_spawn_file_actions_t *actions, const char *path);
 
+/* The new program's current directory: `path`, from the one before
+ * (POSIX 2024; glibc's _np name too). A relative path to the program
+ * is from there. */
+int posix_spawn_file_actions_addchdir(posix_spawn_file_actions_t *actions, const char *path);
+int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, const char *path);
+
 int posix_spawnattr_init(posix_spawnattr_t *attributes);
 int posix_spawnattr_destroy(posix_spawnattr_t *attributes);
+int posix_spawnattr_setflags(posix_spawnattr_t *attributes, short flags);
+int posix_spawnattr_getflags(const posix_spawnattr_t *attributes, short *flags);
+int posix_spawnattr_setpgroup(posix_spawnattr_t *attributes, pid_t group);
+int posix_spawnattr_getpgroup(const posix_spawnattr_t *attributes, pid_t *group);
+int posix_spawnattr_setsigmask(posix_spawnattr_t *attributes, const sigset_t *mask);
+int posix_spawnattr_getsigmask(const posix_spawnattr_t *attributes, sigset_t *mask);
+int posix_spawnattr_setsigdefault(posix_spawnattr_t *attributes, const sigset_t *set);
+int posix_spawnattr_getsigdefault(const posix_spawnattr_t *attributes, sigset_t *set);
 
 #ifdef __cplusplus
 }

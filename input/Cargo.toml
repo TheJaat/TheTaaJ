@@ -6,4 +6,5 @@ description = "Keyboard input: PS/2 scancodes to key events and terminal bytes"
 publish = false
 
 [dependencies]
+abi = { path = "../kernel/abi" }
 script = { path = "../script" }
