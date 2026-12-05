@@ -7609,3 +7609,18 @@ Start: `make run64`
 | `cat a.txt` | `two` |
 
 Automated: `make tools-check` (with GNU patch on the host), `make tools64-test`.
+
+---
+
+## 336 · Rust's std on TheTaaJ
+
+[The entry](journal/336-std-1.md)
+
+Start: `make run64`, after `make std64-test` (which puts `rusthello` on its test disk; for the run disk: `make rusthello64`, then `tfstool put build/run64.disk bin/rusthello build/rust-taaj/rusthello-x86_64`)
+
+| Type | You should see |
+|---|---|
+| `with programs rusthello` | `[rusthello] 23 checks, all passed` |
+| `rusthello where` | `/` |
+
+Automated: `make std64-test aarch64-std-test`; `make rust-std` makes the toolchain (`tools/build-std.sh`).

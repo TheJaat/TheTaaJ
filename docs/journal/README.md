@@ -343,6 +343,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 333 | [zlib on TheTaaJ's disk, for programs compiled there (TheJat-WSL/ci, merged after its night test)](333-ports-zlib.md) | written | `7da84556` (TheKernel `a873341`) |
 | 334 | [NASM on TheTaaJ: the BIOS loader's assembler runs there (TheJat-WSL/ci, merged after its night test)](334-ports-nasm.md) | written | `3affcd03` (TheKernel `9365e17`) |
 | 335 | [patch: a diff applied, on TheTaaJ (TheJat-WSL/ci, merged after its night test)](335-ports-patch.md) | written | `c4e3db90` (TheKernel `252f125`) |
+| 336 | [Rust's std on TheTaaJ (TheJat-WSL/ci, merged after its night test)](336-std-1.md) | written | `e19e3996` (TheKernel `d2a8acd`) |
 
 ## How to run what the entries describe
 
