@@ -7639,3 +7639,11 @@ Start: `make run64`, after `make std64-test` (rusthello on its test disk; for th
 | `cxxlib` | `c++: 67 checks, all passed` |
 
 Automated: `make std64-test aarch64-std-test cxx64-test aarch64-cxx-test`.
+
+---
+
+## 338 · keyd's lines after the shell's prompt
+
+[The entry](journal/338-keyring-test-2.md)
+
+No change to what a person sees; `make aarch64-keyring-test`.
