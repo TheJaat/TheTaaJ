@@ -199,7 +199,11 @@ HOST_LLVM_VERSION = 23.1.5
 HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
 ifneq ($(wildcard $(HOST_LLVM)/bin/clang),)
 export PATH := $(HOST_LLVM)/bin:$(PATH)
+HAVE_HOST_LLVM = yes
 endif
+# Said before a C++ build without it: libc++ 23 with an older clang fails
+# in its first header ("attribute '__visibility__' is not supported").
+need-host-llvm = @[ "$(HAVE_HOST_LLVM)" = yes ] || { echo "LLVM 23 for the host is not built: make host-llvm first (an hour or two; make test64 does it)"; exit 1; }
 KERNEL64_ELF = $(KERNEL64_DIR)/target/x86_64-unknown-none/release/kernel64
 ISO64_DIR    = $(BUILD_DIR)/iso64
 ISO64_IMG    = $(BUILD_DIR)/image64.iso
@@ -3150,9 +3154,11 @@ TAAJ_CXX_LDFLAGS     = -static -nostdlib --gc-sections -s --eh-frame-hdr -T user
 TAAJ_A64_CXX_LDFLAGS = $(TAAJ_CXX_LDFLAGS) -z max-page-size=4096
 
 $(CXX_X86_DIR)/libc++.a: $(CXX_SOURCES)
+	$(need-host-llvm)
 	@LLVM_AR=$(LLVM_AR) tools/build-cxx.sh x86_64 $(CXX_X86_DIR) "$(TAAJ_CXX_BASE)"
 
 $(CXX_A64_DIR)/libc++.a: $(CXX_SOURCES)
+	$(need-host-llvm)
 	@LLVM_AR=$(LLVM_AR) tools/build-cxx.sh aarch64 $(CXX_A64_DIR) "$(TAAJ_A64_CXX_BASE)"
 
 cxx64: libc64

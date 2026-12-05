@@ -68,6 +68,17 @@ if [ "${1:-}" = again ]; then
     echo "test64-again: $(echo $last)"
 fi
 
+# 0. LLVM 23 for the host (tools/build-host-llvm.sh; a moment when it is
+# built, an hour or two in a new tree): before anything else, in a make
+# of its own - the Makefile puts it first on PATH only if it is there
+# when the Makefile is read, and every C and C++ build after it needs it
+# (libc++ 23's headers need clang 21 or later). A new night tree built
+# libc++ with clang 18 without it (llvm-23b's first night run).
+if ! $MAKE --no-print-directory host-llvm; then
+    echo test64-shared > "$FAILED"
+    echo "test64: FAILED: LLVM 23 for the host (make host-llvm) - nothing was tested"
+    exit 1
+fi
 if ! $MAKE --no-print-directory test64-shared; then
     echo test64-shared > "$FAILED"
     echo "test64: FAILED: the shared builds - nothing was tested"

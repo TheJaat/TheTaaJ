@@ -45,6 +45,7 @@ Found as the x86_64 tests ran on TheTaaJ, the morning of 2026-12-05:
 - **cxxlib's "a locale there is not"** was `de_DE.UTF-8`, which libc++ 18 refused by itself. libc++ 23 asks the C library's `newlocale`, which takes any UTF-8 name as `setlocale` does (J87: TheTaaJ's UTF-8 locale, whatever language it names). The test now asks for `de_DE.ISO-8859-1`, which is not there, and checks the UTF-8 one is taken, as the C library says.
 - **clang 23 colours its diagnostics** on TheTaaJ's terminal, as on any. `clang-test.sh` reads its log without the escapes now.
 - **clang 23 words a failed link differently**: "linker command failed with exit code 1" (18: "ld.lld command failed ..."). The test takes 23's.
+- **A new tree built libc++ 23 with clang 18** (the night runner's first run of this branch: "attribute '__visibility__' is not supported by '#pragma clang attribute'", in libc++'s first header). The Makefile puts the host LLVM 23 first on PATH only if it is there when the Makefile is read, and nothing built it first; my own tree had it, so my runs never showed it. Now `make test64` builds it as its step 0, in a make of its own, so every step after it finds it; and a C++ build without it says "make host-llvm first".
 - Before tonight, on the way (the earlier commits): `setbuf` missing, `__cxa_thread_atexit` not built for TheTaaJ, and two definitions of `setsid` after main's std-1 came in (main's kept).
 
 ## How I checked it
