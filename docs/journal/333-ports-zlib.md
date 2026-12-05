@@ -1,6 +1,6 @@
 # zlib on TheTaaJ's disk, for programs compiled there
 
-*Journal entry #NNN · J56, in a branch (`ports-zlib`) on main at entry 327. Written on TheJat-WSL/ci, the night of 2026-12-04, the user asleep: TheJat-VM's lane, taken on at the user's word ("plan and do all the TheJat-VM workitems now").*
+*Journal entry #333 · J56, in a branch (`ports-zlib`) on main at entry 327. Written on TheJat-WSL/ci, the night of 2026-12-04, the user asleep: TheJat-VM's lane, taken on at the user's word ("plan and do all the TheJat-VM workitems now").*
 
 ## Why
 
