@@ -7576,3 +7576,18 @@ Start: `make run64` (the run disk has zlib on it beside tcc)
 | `ls /lib` | `libz.a` beside `libc.a` |
 
 Automated: `make tcc64-test aarch64-tcc-test` (`zhello: zlib 1.3.2, 2000 bytes in ... and back, crc32 ...; hello.gz written and read back`).
+
+---
+
+## 334 · NASM on TheTaaJ: the BIOS loader's assembler runs there
+
+[The entry](journal/334-ports-nasm.md)
+
+Start: `make run64` (the run disk has nasm and ndisasm)
+
+| Type | You should see |
+|---|---|
+| `nasm -v` | `NASM version 3.01 compiled on ...` |
+| `nasm -hf` | NASM's help, and its output formats (bin, elf32, elf64, ...) |
+
+Automated: `make nasm64-test aarch64-nasm-test` (`nasm on TheTaaJ (x86_64) assembled the BIOS loader: all 7 files byte for byte as on the host`).
