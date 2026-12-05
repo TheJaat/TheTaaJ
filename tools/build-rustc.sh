@@ -123,10 +123,17 @@ if [ ! -f "$DEST/.taaj-stamp" ] || [ "$(cat "$DEST/.taaj-stamp")" != "$stamp" ];
 fi
 
 [ $# -eq 0 ] && exit 0
+# The host's compilers are the system's (cc, c++), as they were when this
+# was made to work: the cc crate would take others from the caller's
+# environment (HOST_CXX from ~/opt/llvm-18.1.3/env.sh gave LLVM's CMake a
+# clang for C++ and gcc for C, and clang's warning flags then broke gcc).
+unset CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS HOST_CC HOST_CXX HOST_CFLAGS HOST_CXXFLAGS \
+      CC_x86_64_unknown_linux_gnu CXX_x86_64_unknown_linux_gnu
+
 cd "$DEST"
 if [ "$1" = x.py ]; then
     shift
-    exec ./x.py "$@"
+    exec env -u CC_x86_64-unknown-linux-gnu -u CXX_x86_64-unknown-linux-gnu ./x.py "$@"
 fi
 [ "$1" = x86_64 ] || { echo "usage: build-rustc.sh [x86_64 | x.py ARGS...]" >&2; exit 2; }
 TARGET=x86_64-unknown-taaj
@@ -140,7 +147,7 @@ xpy() {
     log=$1
     shift
     mkdir -p "$(dirname "$log")"   # x.py makes build/ only once it runs
-    ./x.py "$@" > "$log" 2>&1 || { tail -30 "$log" >&2; echo "build-rustc: x.py $* failed (all of it: $log)" >&2; exit 1; }
+    env -u CC_x86_64-unknown-linux-gnu -u CXX_x86_64-unknown-linux-gnu ./x.py "$@" > "$log" 2>&1 || { tail -30 "$log" >&2; echo "build-rustc: x.py $* failed (all of it: $log)" >&2; exit 1; }
     if grep -E '^warning' "$log" | grep -v "dropping unsupported crate type .dylib. for target .$TARGET." \
         | grep -v 'generated [0-9]* warning' | grep -q .; then
         grep -n -A6 '^warning' "$log" | grep -v "dropping unsupported" >&2
