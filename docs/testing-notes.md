@@ -7436,3 +7436,128 @@ Start: `make run64` with a server on the host: `openssl s_server -www -tls1_3 -a
 | `netsurvive` | `[netsurvive] 13 checks, all passed` |
 
 Automated: `cargo test --features audited` in `tls/`; `make tcp64-test`.
+
+---
+
+## 324 · Packages: a signed format, and the test disks made of them
+
+[The entry](journal/324-crypto-1.md)
+
+Start: on the host, after a build (`make user64`)
+
+| Type | You should see |
+|---|---|
+| `tools/pkgtool/target/release/pkgtool installed build/serial64.log.disk` | each program, `0.1.0` |
+| `tools/tfstool-rs/target/release/tfstool get build/serial64.log.disk var/packages/ls` | `package ls`, its key id, `file bin/ls`, its manifest |
+| `tools/pkgtool/target/release/pkgtool key /tmp/mine` then `pkgtool show A.pkg --trust /tmp/mine.pub` | `signed by a key not trusted` |
+
+Automated: `cargo test --features audited` in `pkg/`, `cargo test` in `tools/pkgtool`; `make boot64-test`.
+
+---
+
+## 325 · Tier 1 on both CPUs: the table, and six tests more on AArch64
+
+[The entry](journal/325-arch-3.md)
+
+Automated: `make aarch64-top-test aarch64-trace-test aarch64-profile-test`.
+
+---
+
+## 326 · What the night of 2026-12-04 taught: a full disk, a sleeping machine, and six parts that failed once
+
+[The entry](journal/326-test-lessons-2.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files basics speed` | `basics: 4 MiB in 64 writes took N ms: N KiB/s` |
+| `ls /mnt` (with a FAT disk as the second disk) | its files, on the first try after boot |
+
+Automated: `cargo test` in `syslog/`; `make crash64-test mnt64-test basics64-test aarch64-basics-test`.
+
+---
+
+## 327 · The keyring: keys a program may use but never read
+
+[The entry](journal/327-crypto-2b.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `keyring state` | `keyring: locked` |
+| `keyring unlock < pass` (the file put on the run disk from the host first: `tfstool put build/run64.disk pass FILE`; `write pass ...` would put the passphrase in the log with its line) | `keyring: unlocked (a new ring, made with this passphrase)` the first time; `keyring: unlocked` after |
+| `keyring unlock` | `keyring: typed here, the passphrase would be shown ...` |
+| `keyring make sign mine` then `keyring public mine` | `keyring: made mine, a sign key`, then 64 hex digits |
+| `keyring list` / `keyring lock` / `keyring forget mine` | `mine` / `keyring: locked` / `keyring: forgot mine` |
+| `keycheck` | `[keycheck] 44 checks, all passed` (on a disk whose ring was made with keycheck's passphrase, or none) |
+
+Automated: `cargo test --features audited` in `keyring/`; `make keyring64-test aarch64-keyring-test`.
+
+---
+
+## 328 · Files while the disk's driver is stopped as hung
+
+[The entry](journal/328-services-7.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files killcheck times t 50 &`, then at once `disk stall 3` | `disk: the driver will answer nothing for 3 s`, `[init] blk has not answered for 2 s - stopping it`, then `killcheck: wrote 50 of 50 files of 8192 bytes, each with its time, N tries again` |
+| `with files killcheck check-times t 50` | `killcheck: 50 files of t, all as written, each with its time` |
+
+Automated: `make stall64-test aarch64-stall-test`.
+
+---
+
+## 329 · Flaky parts found before the night does, and a night that slept
+
+[The entry](journal/329-ci-2.md)
+
+Start: in a checkout, after `make test64`'s builds.
+
+| Type | You should see |
+|---|---|
+| `make repeat PARTS="crash64-test" TIMES=2` | `repeat: round 1/2: all 1 passed (N s)`, the same for round 2, then the table: `crash64-test`, 2 runs, 0 failed |
+| `make repeat` | `usage: make repeat PARTS="PART ..." TIMES=N ...` |
+
+Automated: none of its own. It is the tool the parts are checked with.
+
+---
+
+## 330 · Our own ISO writer
+
+[The entry](journal/330-iso-1.md)
+
+Start: on the host, after `make mkiso`
+
+| Type | You should see |
+|---|---|
+| `tools/mkiso/target/release/mkiso -b stage1.bin -o /tmp/t.iso build/iso64` | nothing, and `/tmp/t.iso` |
+| `xorriso -indev /tmp/t.iso -find /` | `'/STAGE1.BIN'`, `'/KERNEL/KERNEL.ELF'`, ... |
+| `make run64` | TheTaaJ booting from `image64.iso`, made by mkiso |
+
+Automated: `cargo test` in `tools/mkiso`; `make boot64-test stick64-test install64-test`.
+
+---
+
+## 331 · A yield gives the CPU away again, three faults on main, and a race in the log test (sched-yield)
+
+[The entry](journal/331-sched-yield.md)
+
+- `selftest::threads` checks a yield on real CPUs only roughly: after the start barrier, three in a row of one thread fails. The rule itself - a yielding fair thread gives way whatever its deadline - is checked exactly by the host test.
+
+Part 2 (main-fixes):
+
+- `manydev64-test` (new): a q35 with 40 root ports - more PCI functions than a channel holds; every one must reach init, at boot and when keeper starts init again.
+- A machine to try by hand: VMware Workstation, the ISO as a SATA CD under UEFI, a TaajFS disk (`make run-disk RUN_DISK=build/vmware-disk.img`, then `qemu-img convert -f raw -O vmdk`) on SATA. Its log should say `[pci] N of N functions handed to init` and `[fs] ready: TaajFS on the disk`, and `ls` list the files.
+
+---
+
+## 332 · What the night's test64 runs found (2026-12-03)
+
+[The entry](journal/332-test-day-fixes.md)
+
+- `threadcheck`'s K98 measure must be at least 270 ms (it was 150).

@@ -11,8 +11,8 @@ What is missing: **everything on the disk is put there from the host**: there is
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J98 | **A package format**: an archive of files, a manifest (Era 18's, with the services the program needs), a version, its dependencies, a signature | M | First |
+| J98 | **A package format**: an archive of files, a manifest (Era 18's, with the services the program needs), a version, its dependencies, a signature | M | First **Done (entry 324, `crypto-1`)**: the `pkg` crate - files, manifest, version, needs, an Ed25519 signature in the format every signed thing will share (docs/signatures.md), read strictly; `tools/pkgtool` |
 | J99 | **A package service** that installs, updates and removes packages, keeps what file belongs to which, and makes each change one TaajFS commit (all or nothing); `pkg install/remove/list` | M | After J98 and J62 |
-| J100 | **Packages built on the host** from the same recipes that build the disk today, so the disk is made of packages | M | After J98 |
+| J100 | **Packages built on the host** from the same recipes that build the disk today, so the disk is made of packages | M | After J98 **Done (entry 324, `crypto-1`)** for the test disks: every program a package of its own, signed with the tree's key, installed and recorded in var/packages. The run disks (kept from run to run) still have their programs put: J99's updates will replace them |
 | J101 | **A repository**: a signed index of packages, fetched over the network (after K37, TLS) or from a USB stick | M | After J99 |
 | J102 | **System updates**: the kernel (through Era 21's A/B), libc and the services as packages; the previous version kept until the new one has run | L | After K132 |

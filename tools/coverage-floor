@@ -17,6 +17,8 @@ e1000 99
 usb 92
 net 97
 tls 96
+pkg 99
+keyring 100
 gfx 100
 ttf 90
 gui 95
@@ -27,3 +29,4 @@ servicefile 100
 protocols 96
 ring 100
 tools/idl 76
+tools/mkiso 88

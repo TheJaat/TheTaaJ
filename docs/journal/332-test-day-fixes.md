@@ -1,6 +1,6 @@
 # What the night's test64 runs found (2026-12-03)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04 (night). The user's rule: learn from every test day - fix the cause of each failure, so that it does not come back. Three parts failed in `shell-1`'s full `make test64`, none of them `shell-1`'s, and two of them had failed in the night test's runs too; a fourth in its next run.*
+*Journal entry #332 · MaK-WSL/sched, 2026-12-04 (night). The user's rule: learn from every test day - fix the cause of each failure, so that it does not come back. Three parts failed in `shell-1`'s full `make test64`, none of them `shell-1`'s, and two of them had failed in the night test's runs too; a fourth in its next run.*
 
 ## Why
 

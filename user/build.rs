@@ -23,6 +23,12 @@ fn main() {
     for file in &files {
         println!("cargo:rerun-if-changed={services}/{file}");
         let name = file.trim_end_matches(".service");
+        // Read here as init will: a file it would refuse stops the build,
+        // not the boot.
+        let text = std::fs::read_to_string(format!("{services}/{file}")).expect("a service file");
+        if let Err(error) = servicefile::service(name, &text) {
+            panic!("user/services/{file}, line {}: {}", error.line, error.what);
+        }
         writeln!(out, "    ({name:?}, include_str!({:?})),", format!("{services}/{file}")).unwrap();
     }
     out.push_str("];\n");
@@ -45,6 +51,13 @@ fn main() {
     for file in &files {
         println!("cargo:rerun-if-changed={manifests}/{file}");
         let name = file.trim_end_matches(".manifest");
+        // Read here as the shell will. A manifest it cannot read gives
+        // its program nothing, silently: keycheck's first, with two names
+        // on one `uses` line (K182). So it stops the build instead.
+        let text = std::fs::read_to_string(format!("{manifests}/{file}")).expect("a manifest");
+        if let Err(error) = servicefile::manifest(&text) {
+            panic!("user/manifests/{file}, line {}: {}", error.line, error.what);
+        }
         writeln!(out, "    ({name:?}, include_str!({:?})),", format!("{manifests}/{file}")).unwrap();
     }
     out.push_str("];\n");

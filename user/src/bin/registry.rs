@@ -65,7 +65,7 @@ fn admin(table: &mut Table<Handle>, message: &[u8], handles: &[Handle]) {
         Admin::Namespace { label, names } => {
             let kept = table.add_namespace(label, &names, handle);
             if kept.is_ok() {
-                let mut line = Buffer::<400>::new();
+                let mut line = Buffer::<1024>::new();
                 for name in &names {
                     let _ = write!(line, " {name}");
                 }
@@ -128,7 +128,7 @@ fn serve(table: &mut Table<Handle>, index: usize, message: &[u8], reply: Handle)
                     None
                 }
             });
-            let mut line = Buffer::<400>::new();
+            let mut line = Buffer::<1024>::new();
             for (new, old) in &names {
                 let _ = if new == old { write!(line, " {new}") } else { write!(line, " {new}={old}") };
             }

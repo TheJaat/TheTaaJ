@@ -1,0 +1,125 @@
+//! keyring: the keyring (K182), from the shell - on "keyring.admin".
+//!
+//!   keyring state                  locked or unlocked
+//!   keyring unlock < FILE          the passphrase read from standard input
+//!                                  (the first unlock makes the ring)
+//!   keyring unlock shown           the same, typed at the keyboard
+//!   keyring lock                   the master key forgotten
+//!   keyring list                   the kept keys
+//!   keyring make seal|sign|derive NAME   a new key, kept
+//!   keyring public NAME            a kept signing key's public key, in hex
+//!   keyring forget NAME            a kept key removed
+//!
+//! The passphrase is never an argument: the shell writes each line it
+//! runs to the log. It is read from standard input, a line, and wiped.
+//! Typed at the keyboard, the terminal shows it as it is typed - and
+//! what the screen shows is in the system log (logd keeps the terminal's
+//! lines): keyring-test found it there. Until the terminal can be told
+//! not to show it (termios, J85), `keyring unlock` refuses the keyboard,
+//! and `keyring unlock shown` takes it, saying so.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use taaj::keyring::{KeyError, Keyring, Kind, PASSPHRASE_MAX};
+use taaj::{eprintln, print, println};
+
+taaj::program!(main);
+
+fn kind(word: &str) -> Option<Kind> {
+    match word {
+        "seal" => Some(Kind::Seal),
+        "sign" => Some(Kind::Sign),
+        "derive" => Some(Kind::Derive),
+        _ => None,
+    }
+}
+
+/// A line of standard input, without its end; None if there is none.
+fn read_passphrase(out: &mut [u8; PASSPHRASE_MAX + 2]) -> Option<usize> {
+    let mut input = taaj::input();
+    if !input.is_given() {
+        return None;
+    }
+    let mut length = 0;
+    while length < out.len() {
+        let got = input.read(&mut out[length..]);
+        if got == 0 {
+            break;
+        }
+        length += got;
+        if out[..length].contains(&b'\n') {
+            break;
+        }
+    }
+    let end = out[..length].iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(length);
+    Some(end)
+}
+
+fn usage() -> i64 {
+    eprintln!("usage: keyring state | unlock [shown] | lock | list | make seal|sign|derive NAME | public NAME | forget NAME");
+    2
+}
+
+fn main() -> i64 {
+    let arguments = taaj::arguments();
+    let words: alloc::vec::Vec<&str> = arguments.iter().map(|w| w.as_str()).collect();
+    let Some(ring) = Keyring::admin() else {
+        eprintln!("keyring: this program was not given keyring.admin");
+        return 1;
+    };
+    let done: Result<(), KeyError> = match words[..] {
+        ["state"] => ring.unlocked().map(|unlocked| println!("keyring: {}", if unlocked { "unlocked" } else { "locked" })),
+        ["unlock"] | ["unlock", "shown"] => {
+            if taaj::input_is_keyboard() && words.len() == 1 {
+                eprintln!("keyring: typed here, the passphrase would be shown, and kept in the system log with the screen's lines");
+                eprintln!("keyring: give it from a file (keyring unlock < FILE), or say `keyring unlock shown`");
+                return 1;
+            }
+            if taaj::input_is_keyboard() {
+                eprintln!("keyring: the passphrase will be shown as it is typed, and kept in the system log");
+            }
+            let mut buffer = [0u8; PASSPHRASE_MAX + 2];
+            let Some(length) = read_passphrase(&mut buffer) else {
+                eprintln!("keyring: no passphrase: unlock reads it from standard input");
+                return 1;
+            };
+            let result = if length == 0 || length > PASSPHRASE_MAX {
+                eprintln!("keyring: a passphrase is 1 to {PASSPHRASE_MAX} bytes");
+                crypto::ct::wipe(&mut buffer);
+                return 1;
+            } else {
+                ring.unlock(&buffer[..length])
+            };
+            crypto::ct::wipe(&mut buffer);
+            result.map(|made| println!("keyring: unlocked{}", if made { " (a new ring, made with this passphrase)" } else { "" }))
+        }
+        ["lock"] => ring.lock().map(|()| println!("keyring: locked")),
+        ["list"] => ring.list().map(|names| {
+            for name in names {
+                println!("{name}");
+            }
+        }),
+        ["make", which, name] => match kind(which) {
+            Some(kind) => ring.make_kept(kind, name).map(|_| println!("keyring: made {name}, a {which} key")),
+            None => return usage(),
+        },
+        ["public", name] => ring.open(name).and_then(|key| key.public()).map(|public| {
+            for byte in public {
+                print!("{byte:02x}");
+            }
+            println!();
+        }),
+        ["forget", name] => ring.forget(name).map(|()| println!("keyring: forgot {name}")),
+        _ => return usage(),
+    };
+    match done {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("keyring: {}", error.describe());
+            1
+        }
+    }
+}
