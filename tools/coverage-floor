@@ -29,3 +29,4 @@ servicefile 100
 protocols 96
 ring 100
 tools/idl 76
+tools/mkiso 88

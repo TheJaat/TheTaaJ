@@ -335,6 +335,12 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 325 | [Tier 1 on both CPUs: the table, and six tests more on AArch64 (TheJat-WSL/ci, merged after its night test)](325-arch-3.md) | written | `1d288a12` (TheKernel `37f6582`) |
 | 326 | [What the night of 2026-12-04 taught: a full disk, a sleeping machine, and six parts that failed once (TheJat-WSL/ci, merged after its night test)](326-test-lessons-2.md) | written | `a1771094` (TheKernel `b6dca27`) |
 | 327 | [The keyring: keys a program may use but never read (TheJat-WSL/ci, merged after its night test)](327-crypto-2b.md) | written | `4ae5ae36` (TheKernel `d49e7a2`) |
+| 328 | [Files while the disk's driver is stopped as hung (TheJat-WSL/ci, merged after its night test)](328-services-7.md) | written | `07935560` (TheKernel `1aa9ece`) |
+| 329 | [Flaky parts found before the night does, and a night that slept (TheJat-WSL/ci, merged after its night test)](329-ci-2.md) | written | `912a632e` |
+| 330 | [Our own ISO writer (TheJat-WSL/ci, merged after its night test)](330-iso-1.md) | written | `455306b8` (TheKernel `3246dc3`) |
+| 331 | [A yield gives the CPU away again, three faults on main, and a race in the log test (sched-yield) (MaK-WSL/sched, merged after its night test)](331-sched-yield.md) | written | `6eb2f770` (TheKernel `ed2cad1`) |
+| 332 | [What the night's test64 runs found (2026-12-03) (MaK-WSL/sched, merged after its night test)](332-test-day-fixes.md) | written | `ffdcac0e` (TheKernel `e7862f7`) |
+| 333 | [zlib on TheTaaJ's disk, for programs compiled there (TheJat-WSL/ci, merged after its night test)](333-ports-zlib.md) | written | `7da84556` (TheKernel `a873341`) |
 
 ## How to run what the entries describe
 

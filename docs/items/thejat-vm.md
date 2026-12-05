@@ -32,7 +32,7 @@ The order matters here: each item is needed by the ones after it.
 | J21 | **R4 rustc runs on TheTaaJ**, cross-built with `x.py`; `taajfs.rlib` byte for byte as the host's | L | |
 | J22 | **R5 a Makefile driving rustc without cargo**, checked against cargo on the host | L | |
 | J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | **Done (entry NNN)**: NASM 3.01 in `ports/nasm` (its C as released, `config/config.h` by hand), `make nasm64`/`nasm-aarch64`/`nasm-host`; `nasm64-test` and `aarch64-nasm-test` assemble the BIOS loader's own sources on TheTaaJ, every file byte for byte as the same NASM on the host; on the run disks. The bootloader half (stage2 built with clang) was MaK-WSL's, `boot-secure` (entry 259) |
-| J24 | **R6 our own ISO 9660 / El Torito writer** (a Rust program) | M | |
+| J24 | **R6 our own ISO 9660 / El Torito writer** (a Rust program) | M | **Done (`iso-1`)**: `tools/mkiso` - ISO 9660 with El Torito (BIOS and UEFI) and the hybrid MBR with partition 1's own descriptors and appended partitions, reproducible to the byte; every image and script uses it, xorriso only reads one in a host test |
 | J25 | **R6 the milestone**: `make` on TheTaaJ builds everything, the image boots and passes test64, and builds itself again to the same bytes | L | |
 
 ### Memory, also needed for big builds
@@ -79,5 +79,5 @@ The order matters here: each item is needed by the ones after it.
 | J53 | A test for the ticks mutation from entry 097 (late timer interrupts) | S | **Done (entry 128)**: the late-interrupts self-test (35 ms with interrupts off); entry 097's mutation now caught on x86 (on AArch64 it changes nothing) |
 | J54 | A fresh `git clone --recurse-submodules` builds and passes (in a clean container) | S | **Done (entry 133)**, by J92 |
 | J55 | Programs moved into `/bin` on the run disks (libc's exec and the shell both look there, entries 100 and 101) | S | **Done (entry 187)**: the run disks, `make cput`, `put-tcc.sh` (`/bin/tcc`) and the shared test disk put every program in `/bin`; `put-program` removes an older disk's copy in the root as it fills `/bin`; the tests that read a program as data name `bin/ls` and `/bin/cwords` |
-| J56 | zlib (and later other libraries) installed on TheTaaJ's disk with its header, for programs compiled there | S | **Done (entry NNN)**: `tools/put-zlib.sh` installs `/lib/libz.a`, `/include/zlib.h` and a configured `zconf.h` on the run disks and the tcc boots' disks; `tcc64-test` and `aarch64-tcc-test` compile a zlib program there with `-lz`, whose `hello.gz` the host's zlib reads |
+| J56 | zlib (and later other libraries) installed on TheTaaJ's disk with its header, for programs compiled there | S | **Done (entry 333)**: `tools/put-zlib.sh` installs `/lib/libz.a`, `/include/zlib.h` and a configured `zconf.h` on the run disks and the tcc boots' disks; `tcc64-test` and `aarch64-tcc-test` compile a zlib program there with `-lz`, whose `hello.gz` the host's zlib reads |
 | J57 | exec without the go-between: signals sent to it passed on to the program it started, and a keyboard handed on | M | Entry 100's exec is spawn-and-wait |

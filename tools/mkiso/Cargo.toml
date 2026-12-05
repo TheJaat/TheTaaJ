@@ -1,0 +1,8 @@
+[package]
+name = "mkiso"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's own ISO 9660 writer (J24): a directory as a bootable CD image - El Torito for the BIOS and UEFI, and the hybrid MBR that boots it from a USB stick - in place of xorriso; reproducible to the byte"
+publish = false
+
+[dependencies]
