@@ -53,11 +53,12 @@ typedef struct {
 
 typedef struct {
     int sequence; /* moved on by every signal */
+    int clock;    /* timedwait's deadlines: CLOCK_REALTIME (0) or CLOCK_MONOTONIC */
     void *mutex;  /* where a broadcast moves the waiters (K70) */
 } pthread_cond_t;
 
 typedef struct {
-    int unused;
+    int clock; /* pthread_condattr_setclock's: CLOCK_REALTIME (0) or CLOCK_MONOTONIC */
 } pthread_condattr_t;
 
 typedef struct {
@@ -146,6 +147,10 @@ int pthread_mutex_unlock(pthread_mutex_t *mutex);
 
 int pthread_condattr_init(pthread_condattr_t *attr);
 int pthread_condattr_destroy(pthread_condattr_t *attr);
+/* The clock pthread_cond_timedwait's deadlines are in: CLOCK_REALTIME
+ * (the default) or CLOCK_MONOTONIC (not moved by setting the date). */
+int pthread_condattr_setclock(pthread_condattr_t *attr, clockid_t clock);
+int pthread_condattr_getclock(const pthread_condattr_t *attr, clockid_t *clock);
 int pthread_cond_init(pthread_cond_t *cond, const pthread_condattr_t *attr);
 int pthread_cond_destroy(pthread_cond_t *cond);
 int pthread_cond_signal(pthread_cond_t *cond);

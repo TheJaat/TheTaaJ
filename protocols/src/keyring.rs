@@ -1,0 +1,628 @@
+//! The `keyring` protocol, version 1. The keyring (K182), kept by keyd: a program is given a channel to a key, never the key. "keyring" makes keys for the moment; "keyring.admin" also makes, opens, lists and forgets kept keys (names have no owner until K108), and unlocks and locks the ring. A key's own channel - the `key` handle a client gives with Make, Open or Derive, keeping its other end - takes Seal, Unseal, Sign, Public, Derive and Describe. Kinds: 1 seal, 2 sign, 3 derive. Statuses: 0 OK, 1 REFUSED (not on this channel), 2 FORGED (changed, not this key's, or a wrong passphrase), 3 WRONG_KIND, 4 LENGTH, 5 BAD_NAME, 6 DAMAGED, 7 NO_SUCH, 8 EXISTS, 9 LOCKED, 10 STORAGE, 11 RANDOM, 12 MADE (Unlock: there was no ring, one was made), 13 FULL (as many kept keys as there may be).
+//!
+//! Written by tools/idl from idl/keyring.idl: change that, not this.
+
+use crate::wire::*;
+
+pub const NAME: &str = "keyring";
+pub const VERSION: u16 = 1;
+
+pub const OP_VERSION: u8 = 0;
+pub const OP_PING: u8 = 1;
+pub const OP_MAKE: u8 = 2;
+pub const OP_OPEN: u8 = 3;
+pub const OP_LIST: u8 = 4;
+pub const OP_FORGET: u8 = 5;
+pub const OP_UNLOCK: u8 = 6;
+pub const OP_LOCK: u8 = 7;
+pub const OP_STATE: u8 = 8;
+pub const OP_SEAL: u8 = 16;
+pub const OP_UNSEAL: u8 = 17;
+pub const OP_SIGN: u8 = 18;
+pub const OP_PUBLIC: u8 = 19;
+pub const OP_DERIVE: u8 = 20;
+pub const OP_DESCRIBE: u8 = 21;
+
+/// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    pub version: u16,
+}
+
+impl Version {
+    pub const OP: u8 = 0;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u16(out, &mut at, self.version)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let version = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(Version { version })
+    }
+}
+
+/// Init's watchdog asks: answered Answer with OK.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ping;
+
+impl Ping {
+    pub const OP: u8 = 1;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Ping)
+    }
+}
+
+/// A new key of `kind`: kept as `name` (keyring.admin's, the ring unlocked), or, with no name, for as long as `key` is open. `key` is from then on the key's channel. Answered Answer.
+///
+/// Its handles, in order: answer, key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Make<'a> {
+    pub kind: u8,
+    pub name: &'a str,
+}
+
+impl<'a> Make<'a> {
+    pub const OP: u8 = 2;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.kind)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let kind = get_u8(message, &mut at)?;
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Make { kind, name })
+    }
+}
+
+/// keyring.admin's: the kept key `name`, its channel `key`. Answered Answer, with its kind as the data.
+///
+/// Its handles, in order: answer, key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Open<'a> {
+    pub name: &'a str,
+}
+
+impl<'a> Open<'a> {
+    pub const OP: u8 = 3;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Open { name })
+    }
+}
+
+/// keyring.admin's: the kept keys' names, a line each. Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct List;
+
+impl List {
+    pub const OP: u8 = 4;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(List)
+    }
+}
+
+/// keyring.admin's: the kept key `name` removed. Channels to it already given keep working until closed. Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forget<'a> {
+    pub name: &'a str,
+}
+
+impl<'a> Forget<'a> {
+    pub const OP: u8 = 5;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text(out, &mut at, self.name)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text(message, &mut at)?;
+        (at == message.len()).then_some(Forget { name })
+    }
+}
+
+/// keyring.admin's: the ring unlocked with `passphrase` - or, if there is none yet, made with it (answered MADE). Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unlock<'a> {
+    pub passphrase: &'a [u8],
+}
+
+impl<'a> Unlock<'a> {
+    pub const OP: u8 = 6;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.passphrase)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let passphrase = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Unlock { passphrase })
+    }
+}
+
+/// keyring.admin's: the master key forgotten, and every channel to a kept key, or one derived from it, closed. Answered Answer.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lock;
+
+impl Lock {
+    pub const OP: u8 = 7;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Lock)
+    }
+}
+
+/// Whether the ring is unlocked: answered Answer with OK and `locked` or `unlocked`.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct State;
+
+impl State {
+    pub const OP: u8 = 8;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(State)
+    }
+}
+
+/// On a seal key's channel: `data` sealed, bound to `aad`. Answered Answer with the sealed bytes (24 of nonce, the data, 16 of tag).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seal<'a> {
+    pub aad: &'a [u8],
+    pub data: &'a [u8],
+}
+
+impl<'a> Seal<'a> {
+    pub const OP: u8 = 16;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes8(out, &mut at, self.aad)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let aad = get_bytes8(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Seal { aad, data })
+    }
+}
+
+/// On a seal key's channel: what Seal made, opened. Answered Answer with the data, or FORGED.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unseal<'a> {
+    pub aad: &'a [u8],
+    pub sealed: &'a [u8],
+}
+
+impl<'a> Unseal<'a> {
+    pub const OP: u8 = 17;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes8(out, &mut at, self.aad)?;
+        put_bytes(out, &mut at, self.sealed)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let aad = get_bytes8(message, &mut at)?;
+        let sealed = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Unseal { aad, sealed })
+    }
+}
+
+/// On a sign key's channel: an Ed25519 signature of `data`. Answered Answer with its 64 bytes.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sign<'a> {
+    pub data: &'a [u8],
+}
+
+impl<'a> Sign<'a> {
+    pub const OP: u8 = 18;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Sign { data })
+    }
+}
+
+/// On a sign key's channel: answered Answer with its 32-byte public key.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Public;
+
+impl Public {
+    pub const OP: u8 = 19;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Public)
+    }
+}
+
+/// On a derive key's channel: the key of `kind` derived for `context` - the same each time - its channel `key`. Answered Answer.
+///
+/// Its handles, in order: answer, key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Derive<'a> {
+    pub kind: u8,
+    pub context: &'a [u8],
+}
+
+impl<'a> Derive<'a> {
+    pub const OP: u8 = 20;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.kind)?;
+        put_bytes(out, &mut at, self.context)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let kind = get_u8(message, &mut at)?;
+        let context = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Derive { kind, context })
+    }
+}
+
+/// On a key's channel: answered Answer with its kind, one byte, and whether it is kept or comes from one (1) or not (0).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Describe;
+
+impl Describe {
+    pub const OP: u8 = 21;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Describe)
+    }
+}
+
+/// What a request is answered: its status, and what it asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answer<'a> {
+    pub status: u8,
+    pub data: &'a [u8],
+}
+
+impl<'a> Answer<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Answer { status, data })
+    }
+}
+
+/// Any request of the protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request<'a> {
+    Version(Version),
+    Ping(Ping),
+    Make(Make<'a>),
+    Open(Open<'a>),
+    List(List),
+    Forget(Forget<'a>),
+    Unlock(Unlock<'a>),
+    Lock(Lock),
+    State(State),
+    Seal(Seal<'a>),
+    Unseal(Unseal<'a>),
+    Sign(Sign<'a>),
+    Public(Public),
+    Derive(Derive<'a>),
+    Describe(Describe),
+}
+
+impl<'a> Request<'a> {
+    /// Read from `message`, by its first byte: None if it is no request of this protocol.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        match *message.first()? {
+            Version::OP => Version::decode(message).map(Request::Version),
+            Ping::OP => Ping::decode(message).map(Request::Ping),
+            Make::OP => Make::decode(message).map(Request::Make),
+            Open::OP => Open::decode(message).map(Request::Open),
+            List::OP => List::decode(message).map(Request::List),
+            Forget::OP => Forget::decode(message).map(Request::Forget),
+            Unlock::OP => Unlock::decode(message).map(Request::Unlock),
+            Lock::OP => Lock::decode(message).map(Request::Lock),
+            State::OP => State::decode(message).map(Request::State),
+            Seal::OP => Seal::decode(message).map(Request::Seal),
+            Unseal::OP => Unseal::decode(message).map(Request::Unseal),
+            Sign::OP => Sign::decode(message).map(Request::Sign),
+            Public::OP => Public::decode(message).map(Request::Public),
+            Derive::OP => Derive::decode(message).map(Request::Derive),
+            Describe::OP => Describe::decode(message).map(Request::Describe),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+
+    #[test]
+    fn every_message_goes_out_and_comes_back() {
+        let mut out = [0u8; 512];
+        let sent = Version { version: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Version::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Version(sent)));
+        assert_eq!(Version::decode(&out[..n + 1]), None);
+        let sent = Ping;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Ping::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Ping(sent)));
+        assert_eq!(Ping::decode(&out[..n + 1]), None);
+        let sent = Make { kind: 7, name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Make::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Make(sent)));
+        let sent = Open { name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Open::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Open(sent)));
+        let sent = List;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(List::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::List(sent)));
+        assert_eq!(List::decode(&out[..n + 1]), None);
+        let sent = Forget { name: "x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Forget::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Forget(sent)));
+        let sent = Unlock { passphrase: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Unlock::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Unlock(sent)));
+        let sent = Lock;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Lock::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Lock(sent)));
+        assert_eq!(Lock::decode(&out[..n + 1]), None);
+        let sent = State;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(State::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::State(sent)));
+        assert_eq!(State::decode(&out[..n + 1]), None);
+        let sent = Seal { aad: b"x", data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Seal::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Seal(sent)));
+        let sent = Unseal { aad: b"x", sealed: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Unseal::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Unseal(sent)));
+        let sent = Sign { data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Sign::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Sign(sent)));
+        let sent = Public;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Public::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Public(sent)));
+        assert_eq!(Public::decode(&out[..n + 1]), None);
+        let sent = Derive { kind: 7, context: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Derive::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Derive(sent)));
+        let sent = Describe;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Describe::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Describe(sent)));
+        assert_eq!(Describe::decode(&out[..n + 1]), None);
+        let sent = Answer { status: 7, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Answer::decode(&out[..n]), Some(sent));
+    }
+}
