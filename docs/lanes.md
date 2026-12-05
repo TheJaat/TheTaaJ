@@ -39,7 +39,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - Era 9 (rustc: J14-J16, J21, J22, J24, J25), paused at step E (`llvm-23`): to be finished when the user says;
 - Era 10 and 11 (sound and voice), apart from the two sound items in `devices`' last wave;
 - Era 30 (the assistant);
-- E6-E8, J50, J97, which come later or wait for the user.
+- E6-E8 and J97, which come later or wait for the user.
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
 - K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
@@ -142,7 +142,6 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 | K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it; by BIOS too on `boot-3` (entry 316) |
 | K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab`; read by the BIOS loader too, an installed disk bootable without UEFI, on `boot-3` (entry 316) |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
-| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half): on branch `boot-secure` |
 
 ### `devices` - MaK-WSL/devices · Era 15, the real PC, ACPI, then sound
 
@@ -221,7 +220,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J91 | 3 | The everyday tools: J47 done (the tools entry), sed, awk, tar, xargs done (the text tools entry); J48 left |
 | J48 | 3 | The pager and help for each command: after J85 (the terminal's raw mode) and the desktop lane's shell work |
 | J57 | 3 | exec without the go-between |
-| J56 | 3 | zlib on TheTaaJ's disk |
 | J90 | 3 | A shared libc (after `memory`'s J29, K87) |
 
 ### `crypto` - TheJat-VM/crypto · Era 29, then Era 26 (packages)

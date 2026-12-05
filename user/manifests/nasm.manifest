@@ -1,0 +1,4 @@
+# nasm: it changes files (the assembler reads sources and their
+# includes, and writes the object, the listing and -MD's dependencies).
+uses files
+uses tmp

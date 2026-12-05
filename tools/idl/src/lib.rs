@@ -171,6 +171,23 @@ fn ident(word: &str) -> bool {
     word.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// A field's name the written-out code cannot take: its own locals and
+/// parameters (Rust's `message` and `at`, C's `out`, `room` and `at`), or
+/// a keyword of either language. A field named `message` once shadowed
+/// `decode`'s input, so that every Sign request of `keyring` read as none
+/// (K182) - Rust compiled it, and said nothing.
+fn reserved(name: &str) -> bool {
+    const OURS: &[&str] = &["message", "at", "out", "room", "self", "Self"];
+    const KEYWORDS: &[&str] = &[
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop",
+        "match", "mod", "move", "mut", "pub", "ref", "return", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "abstract",
+        "become", "box", "do", "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen", "auto", "case", "char", "default",
+        "double", "float", "goto", "int", "long", "register", "short", "signed", "sizeof", "switch", "typedef", "union", "unsigned", "void", "volatile",
+        "inline", "restrict", "bool", "alignas", "alignof", "nullptr", "static_assert", "thread_local",
+    ];
+    OURS.contains(&name) || KEYWORDS.contains(&name)
+}
+
 /// The version request every protocol has (K153).
 fn version_message() -> Message {
     Message {
@@ -221,7 +238,17 @@ pub fn parse(text: &str) -> Result<Protocol, Error> {
                         return Err(fail("nothing may follow a field that takes the rest"));
                     }
                     let name = name.trim_end_matches(':');
+                    if reserved(name) {
+                        return Err(fail("a name the written-out code uses itself (message, at, out, room) or a keyword"));
+                    }
                     let ty = Type::parse(ty).ok_or_else(|| fail("no such type"))?;
+                    // C passes a field of no fixed size as NAME and
+                    // NAME_length: no other field may be called that.
+                    let lengths = |f: &Field| f.ty.size().is_none() && format!("{}_length", f.name) == name;
+                    let its_length = ty.size().is_none() && message.fields.iter().any(|f| f.name == format!("{name}_length"));
+                    if message.fields.iter().any(lengths) || its_length {
+                        return Err(fail("a name C gives another field's length"));
+                    }
                     if message.fields.iter().any(|f| f.name == name) {
                         return Err(fail("a second field of that name"));
                     }

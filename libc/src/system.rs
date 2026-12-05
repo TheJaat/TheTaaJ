@@ -285,11 +285,18 @@ const SC_PAGESIZE: c_int = 30;
 const SC_NPROCESSORS_CONF: c_int = 83;
 const SC_NPROCESSORS_ONLN: c_int = 84;
 const SC_GETPW_R_SIZE_MAX: c_int = 70;
+const SC_HOST_NAME_MAX: c_int = 180;
+
+/// The longest name gethostname gives, without its zero (utsname's 65
+/// bytes, less it).
+const HOST_NAME_MAX: c_long = 64;
 
 /// `sysconf(name)`: a few facts about the system. The page size is the
-/// kernel's (K161). A program has one thread, so as
-/// far as it can use them there is one processor. -1 with EINVAL for a
-/// question not answered here.
+/// kernel's (K161). The processors are those the calling thread may run
+/// on - every CPU there is, unless it was told fewer (sched_setaffinity):
+/// what a program can use, as Rust's std asks (J15). (It said 1 while a
+/// program had one thread.) -1 with EINVAL for a question not answered
+/// here.
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
     match name {
@@ -298,7 +305,11 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
         SC_ARG_MAX => 4096,
         SC_CLK_TCK => abi::TICKS_PER_SECOND as c_long,
         SC_OPEN_MAX => 32,
-        SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => 1,
+        SC_NPROCESSORS_CONF | SC_NPROCESSORS_ONLN => match taaj::sched_get(abi::sched::THREAD, 0, abi::sched::AFFINITY) {
+            Ok(mask) => mask.count_ones().max(1) as c_long,
+            Err(_) => 1,
+        },
+        SC_HOST_NAME_MAX => HOST_NAME_MAX,
         // There is no user entry to need room (pwd.h): no limit, which
         // sysconf says by -1 with errno left as it was.
         SC_GETPW_R_SIZE_MAX => -1,
@@ -370,6 +381,56 @@ pub extern "C" fn fork() -> c_int {
     crate::descriptors::fail(ENOSYS)
 }
 
+/// `setsid()`: a new session, with the caller its leader. Each process
+/// is taken to be its own session already (getsid): its number, as
+/// POSIX's setsid returns the new one's.
+#[no_mangle]
+pub extern "C" fn setsid() -> c_int {
+    getpid()
+}
+
+/// `setpgid(process, group)`: a process's group. Each process is its own
+/// group here: making a process (0, or its own number) the leader of its
+/// own (0, or the same number) succeeds; anything else is EPERM.
+#[no_mangle]
+pub extern "C" fn setpgid(process: c_int, group: c_int) -> c_int {
+    let me = getpid();
+    let process = if process == 0 { me } else { process };
+    let group = if group == 0 { process } else { group };
+    if process == me && group == me {
+        0
+    } else {
+        crate::descriptors::fail(crate::errno::EPERM)
+    }
+}
+
+/// `setuid(uid)`, `setgid(gid)`: there are no users or groups yet (K108):
+/// every program is 0, and becoming 0 succeeds; any other is EPERM.
+#[no_mangle]
+pub extern "C" fn setuid(uid: u32) -> c_int {
+    if uid == 0 {
+        0
+    } else {
+        crate::descriptors::fail(crate::errno::EPERM)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn setgid(gid: u32) -> c_int {
+    if gid == 0 {
+        0
+    } else {
+        crate::descriptors::fail(crate::errno::EPERM)
+    }
+}
+
+/// `chroot(path)`: TheTaaJ gives a program the files it may see by its
+/// namespace (namespace.rs), not by a new root: -1, ENOSYS.
+#[no_mangle]
+pub extern "C" fn chroot(_path: *const c_char) -> c_int {
+    crate::descriptors::fail(ENOSYS)
+}
+
 /// `getsid(process)`: the session a process is in. TheTaaJ has no
 /// sessions (or process groups): each process is taken to be its own,
 /// so the answer is its number.
@@ -382,13 +443,16 @@ pub extern "C" fn getsid(process: c_int) -> c_int {
     }
 }
 
-/// `setsid()`: makes the caller a session of its own, with no
-/// controlling terminal. On TheTaaJ every process already is one (see
-/// getsid) and no terminal is anyone's, so there is nothing to change:
-/// its number, as a new session's would be.
+/// `setgroups(count, groups)`: the supplementary groups. TheTaaJ has no
+/// groups (users and their groups come with K108): none is what every
+/// program has, so asking for none succeeds, and any is refused (EPERM).
 #[no_mangle]
-pub extern "C" fn setsid() -> c_int {
-    getpid()
+pub extern "C" fn setgroups(count: usize, _groups: *const u32) -> c_int {
+    if count == 0 {
+        0
+    } else {
+        crate::descriptors::fail(crate::errno::EPERM)
+    }
 }
 
 /// `gethostname(name, size)`: the machine's name, which is "taaj" -

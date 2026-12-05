@@ -1327,13 +1327,57 @@ pub unsafe extern "C" fn pthread_mutex_unlock(mutex: *mut PthreadMutex) -> c_int
 #[repr(C)]
 pub struct Condition {
     sequence: AtomicU32,
+    /// The clock timedwait's deadlines are on: CLOCK_REALTIME (0, what
+    /// PTHREAD_COND_INITIALIZER's zeros say) or CLOCK_MONOTONIC (from a
+    /// condattr given pthread_condattr_setclock: Rust's std, J15). In
+    /// what was padding: pthread_cond_t is as long as before.
+    clock: AtomicU32,
     /// The mutex its waiters last gave back (K70): where a broadcast
     /// moves them. Null until one waits.
     mutex: AtomicPtr<PthreadMutex>,
 }
 
+/// pthread_condattr_t: the clock alone.
+const CLOCK_REALTIME: c_int = 0;
+const CLOCK_MONOTONIC: c_int = 1;
+
+/// # Safety
+/// `attr` must point to writable room for a `pthread_condattr_t`.
 #[no_mangle]
-pub extern "C" fn pthread_condattr_init(_attr: *mut c_int) -> c_int {
+pub unsafe extern "C" fn pthread_condattr_init(attr: *mut c_int) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { attr.write(CLOCK_REALTIME) };
+    0
+}
+
+/// `pthread_condattr_setclock(attr, clock)`: CLOCK_REALTIME or
+/// CLOCK_MONOTONIC; EINVAL for any other.
+///
+/// # Safety
+/// `attr` must point to a condattr from `pthread_condattr_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_setclock(attr: *mut c_int, clock: c_int) -> c_int {
+    if attr.is_null() || (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC) {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { attr.write(clock) };
+    0
+}
+
+/// # Safety
+/// `attr` must point to a condattr from `pthread_condattr_init`, `clock`
+/// to writable room for a clockid_t.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_getclock(attr: *const c_int, clock: *mut c_int) -> c_int {
+    if attr.is_null() || clock.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { clock.write(attr.read()) };
     0
 }
 
@@ -1345,9 +1389,16 @@ pub extern "C" fn pthread_condattr_destroy(_attr: *mut c_int) -> c_int {
 /// # Safety
 /// `cond` must point to writable room for a `pthread_cond_t` that no thread waits on.
 #[no_mangle]
-pub unsafe extern "C" fn pthread_cond_init(cond: *mut Condition, _attr: *const c_int) -> c_int {
+pub unsafe extern "C" fn pthread_cond_init(cond: *mut Condition, attr: *const c_int) -> c_int {
+    // SAFETY: the caller's promise: null, or a condattr.
+    let clock = if attr.is_null() { CLOCK_REALTIME } else { unsafe { attr.read() } };
+    if clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC {
+        return EINVAL;
+    }
     // SAFETY: the caller's promise.
-    unsafe { cond.write(Condition { sequence: AtomicU32::new(0), mutex: AtomicPtr::new(ptr::null_mut()) }) };
+    unsafe {
+        cond.write(Condition { sequence: AtomicU32::new(0), clock: AtomicU32::new(clock as u32), mutex: AtomicPtr::new(ptr::null_mut()) })
+    };
     0
 }
 
@@ -1471,8 +1522,12 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
     mutex: *mut PthreadMutex,
     deadline: *const Timespec,
 ) -> c_int {
+    // The deadline on the condition's clock, as the monotonic clock's
+    // nanoseconds - what the kernel sleeps by.
     // SAFETY: the caller's promise.
-    let Some(at) = ns_at(unsafe { &*deadline }, boot_time()) else { return EINVAL };
+    let boot = if unsafe { (*cond).clock.load(Ordering::Relaxed) } == CLOCK_MONOTONIC as u32 { 0 } else { boot_time() };
+    // SAFETY: the caller's promise.
+    let Some(at) = ns_at(unsafe { &*deadline }, boot) else { return EINVAL };
     if at <= taaj::monotonic_ns() {
         // SAFETY: the caller's promise.
         return if unsafe { (*mutex).owner() } == me() { ETIMEDOUT } else { EPERM };

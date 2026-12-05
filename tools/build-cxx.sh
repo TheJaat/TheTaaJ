@@ -104,11 +104,15 @@ compile() { # compile OUTDIR SOURCE EXTRA-FLAGS...
 # libc++abi 23, libc++ 26 (programs get CXXFLAGS' own).
 #
 # libunwind: C, C++ without exceptions of its own, and the assembly
-# that saves and restores every register.
+# that saves and restores every register. With threads (J16): its cache
+# of the tables it has found is shared by every thread that unwinds, and
+# taken under a pthread_rwlock - built _LIBUNWIND_HAS_NO_THREADS, from
+# before programs had threads, two threads throwing at once could each
+# change it under the other.
 STD=c++17
 for src in libunwind.cpp UnwindLevel1.c UnwindLevel1-gcc-ext.c UnwindRegistersRestore.S UnwindRegistersSave.S; do
     compile "$OUT/obj/unwind" "$LLVM/libunwind/src/$src" \
-        -I"$LLVM/libunwind/include" -D_LIBUNWIND_IS_BAREMETAL -D_LIBUNWIND_HAS_NO_THREADS \
+        -I"$LLVM/libunwind/include" -D_LIBUNWIND_IS_BAREMETAL \
         -fno-exceptions -fno-rtti -funwind-tables
 done
 

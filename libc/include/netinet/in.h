@@ -66,6 +66,30 @@ extern const struct in6_addr in6addr_loopback; /* "::1" */
 /* The longest text of an address, with its terminating 0. */
 #define INET6_ADDRSTRLEN 46
 
+/* Named for Rust's std and POSIX programs (J15), with Linux's numbers;
+ * refused by setsockopt and getsockopt (ENOPROTOOPT): a packet's hop
+ * limit and multicast are the network service's own here. */
+#define IP_TTL 2
+#define IP_MULTICAST_TTL 33
+#define IP_MULTICAST_LOOP 34
+#define IP_ADD_MEMBERSHIP 35
+#define IP_DROP_MEMBERSHIP 36
+#define IPV6_UNICAST_HOPS 16
+#define IPV6_MULTICAST_HOPS 18
+#define IPV6_MULTICAST_LOOP 19
+#define IPV6_ADD_MEMBERSHIP 20
+#define IPV6_DROP_MEMBERSHIP 21
+
+/* A multicast group to join (IP_ADD_MEMBERSHIP, IPV6_ADD_MEMBERSHIP). */
+struct ip_mreq {
+    struct in_addr imr_multiaddr;
+    struct in_addr imr_interface;
+};
+struct ipv6_mreq {
+    struct in6_addr ipv6mr_multiaddr;
+    unsigned int ipv6mr_interface;
+};
+
 /* setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &0, ...): an IPv6 socket
  * that reaches IPv4 machines too (::ffff:a.b.c.d) - the only kind here,
  * and the default; 1 is refused (ENOPROTOOPT). */

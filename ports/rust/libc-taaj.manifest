@@ -1,0 +1,195 @@
+# TheTaaJ's half of the libc crate (J15): what tools/rust-libc-taaj.py
+# writes as src/unix/taaj/mod.rs, from libc/include. One line an item.
+
+# Types the crate leaves to each system.
+type wchar_t
+type blkcnt_t
+type blksize_t
+type clock_t
+type clockid_t
+type dev_t
+type ino_t
+type mode_t
+type nfds_t
+type nlink_t
+type off_t
+type pthread_t
+type pthread_key_t
+type sa_family_t
+type sigset_t
+type socklen_t
+type time_t
+type rlim_t
+type id_t
+type fsblkcnt_t
+type fsfilcnt_t
+type nl_item
+
+# What threads lock with: opaque, their bytes only.
+opaque pthread_attr_t
+opaque pthread_mutex_t
+opaque pthread_mutexattr_t
+opaque pthread_cond_t
+opaque pthread_condattr_t
+opaque pthread_rwlock_t
+opaque pthread_rwlockattr_t
+opaque sem_t
+opaque posix_spawnattr_t
+opaque posix_spawn_file_actions_t
+
+# Structures of this system's own.
+struct stat
+struct dirent
+struct sockaddr
+struct sockaddr_in
+struct sockaddr_in6
+struct sockaddr_storage
+struct sockaddr_un
+struct in_addr
+struct addrinfo
+struct tm
+struct utsname
+struct passwd
+struct statvfs
+struct lconv
+typestruct stack_t
+typestruct fd_set
+typestruct Dl_info
+
+# The crate's common Unix structures: checked against ours.
+check timespec
+check timeval
+check rlimit
+check rusage
+check pollfd
+check winsize
+check in6_addr size
+check utimbuf
+check itimerval
+
+# timeval's microseconds are a long here (sys/time.h), which the crate
+# calls suseconds_t.
+raw pub type suseconds_t = c_long;
+
+# The crate's own typedefs: their sizes checked against ours.
+checktype intmax_t
+checktype uintmax_t
+checktype size_t
+checktype ptrdiff_t
+checktype intptr_t
+checktype uintptr_t
+checktype ssize_t
+checktype pid_t
+checktype in_addr_t
+checktype in_port_t
+checktype uid_t
+checktype gid_t
+
+# sigaction: C's has an anonymous union of sa_handler and sa_sigaction,
+# which the crate writes, as Linux's, as one address (sighandler_t).
+raw #[repr(C)]
+raw #[derive(Copy, Clone)]
+raw #[allow(missing_debug_implementations)]
+raw pub struct sigaction {
+raw     pub sa_sigaction: crate::sighandler_t,
+raw     pub sa_mask: crate::sigset_t,
+raw     pub sa_flags: c_int,
+raw     pub sa_restorer: Option<unsafe extern "C" fn()>,
+raw }
+raw const _: () = assert!(core::mem::size_of::<sigaction>() == 32 && core::mem::offset_of!(sigaction, sa_mask) == 8 && core::mem::offset_of!(sigaction, sa_flags) == 16 && core::mem::offset_of!(sigaction, sa_restorer) == 24);
+check sigaction
+
+# The numbers: every #define of libc/include the crate knows by name,
+# with the type the crate gives it.
+consts auto
+# ioctl's requests are its second argument's type here, unsigned long
+# (sys/ioctl.h), not every system's int.
+const FIONBIO c_ulong
+const FIOCLEX c_ulong
+const FIONCLEX c_ulong
+const FIONREAD c_ulong
+const TIOCGWINSZ c_ulong
+raw pub const SIG_DFL: crate::sighandler_t = 0;
+raw pub const SIG_IGN: crate::sighandler_t = 1;
+raw pub const SIG_ERR: crate::sighandler_t = !0;
+
+# TheTaaJ's own: the program's file, as _start found it (libc/src/lib.rs);
+# null if there is none. std's current_exe.
+raw extern "C" {
+raw     pub fn __taaj_executable() -> *const c_char;
+raw }
+
+
+# More of this system's own, and checks of the crate's (sys/uio.h, in.h).
+struct ip_mreq
+check iovec
+check ipv6_mreq
+
+# The static initializers, as C's bytes.
+initializer PTHREAD_MUTEX_INITIALIZER pthread_mutex_t
+initializer PTHREAD_COND_INITIALIZER pthread_cond_t
+initializer PTHREAD_RWLOCK_INITIALIZER pthread_rwlock_t
+
+# The functions std needs that the crate's common part leaves to each
+# system, as libc/include declares them.
+raw extern "C" {
+raw     pub fn bind(socket: c_int, address: *const crate::sockaddr, length: crate::socklen_t) -> c_int;
+raw     pub fn recvfrom(socket: c_int, buffer: *mut c_void, length: size_t, flags: c_int, address: *mut crate::sockaddr, address_length: *mut crate::socklen_t) -> ssize_t;
+raw     pub fn readv(fd: c_int, buffers: *const crate::iovec, count: c_int) -> ssize_t;
+raw     pub fn writev(fd: c_int, buffers: *const crate::iovec, count: c_int) -> ssize_t;
+raw     pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+raw     pub fn dirfd(dir: *mut crate::DIR) -> c_int;
+raw     pub fn futimens(fd: c_int, times: *const crate::timespec) -> c_int;
+raw     pub fn utimensat(dirfd: c_int, path: *const c_char, times: *const crate::timespec, flags: c_int) -> c_int;
+raw     pub fn clock_gettime(clock: crate::clockid_t, t: *mut crate::timespec) -> c_int;
+raw     pub fn pthread_create(thread: *mut crate::pthread_t, attr: *const crate::pthread_attr_t, start: extern "C" fn(*mut c_void) -> *mut c_void, argument: *mut c_void) -> c_int;
+raw     pub fn pthread_condattr_setclock(attr: *mut crate::pthread_condattr_t, clock: crate::clockid_t) -> c_int;
+raw     pub fn getpwuid_r(uid: crate::uid_t, entry: *mut crate::passwd, buffer: *mut c_char, size: size_t, result: *mut *mut crate::passwd) -> c_int;
+raw     pub fn setgroups(count: size_t, groups: *const crate::gid_t) -> c_int;
+raw     pub fn getrandom(buffer: *mut c_void, length: size_t, flags: c_uint) -> ssize_t;
+raw     pub fn posix_spawn(pid: *mut crate::pid_t, path: *const c_char, actions: *const crate::posix_spawn_file_actions_t, attributes: *const crate::posix_spawnattr_t, argv: *const *mut c_char, envp: *const *mut c_char) -> c_int;
+raw     pub fn posix_spawnp(pid: *mut crate::pid_t, file: *const c_char, actions: *const crate::posix_spawn_file_actions_t, attributes: *const crate::posix_spawnattr_t, argv: *const *mut c_char, envp: *const *mut c_char) -> c_int;
+raw     pub fn posix_spawnattr_init(attributes: *mut crate::posix_spawnattr_t) -> c_int;
+raw     pub fn posix_spawnattr_destroy(attributes: *mut crate::posix_spawnattr_t) -> c_int;
+raw     pub fn posix_spawnattr_setflags(attributes: *mut crate::posix_spawnattr_t, flags: c_short) -> c_int;
+raw     pub fn posix_spawnattr_getflags(attributes: *const crate::posix_spawnattr_t, flags: *mut c_short) -> c_int;
+raw     pub fn posix_spawnattr_setpgroup(attributes: *mut crate::posix_spawnattr_t, group: crate::pid_t) -> c_int;
+raw     pub fn posix_spawnattr_getpgroup(attributes: *const crate::posix_spawnattr_t, group: *mut crate::pid_t) -> c_int;
+raw     pub fn posix_spawnattr_setsigmask(attributes: *mut crate::posix_spawnattr_t, mask: *const crate::sigset_t) -> c_int;
+raw     pub fn posix_spawnattr_getsigmask(attributes: *const crate::posix_spawnattr_t, mask: *mut crate::sigset_t) -> c_int;
+raw     pub fn posix_spawnattr_setsigdefault(attributes: *mut crate::posix_spawnattr_t, set: *const crate::sigset_t) -> c_int;
+raw     pub fn posix_spawnattr_getsigdefault(attributes: *const crate::posix_spawnattr_t, set: *mut crate::sigset_t) -> c_int;
+raw     pub fn posix_spawn_file_actions_init(actions: *mut crate::posix_spawn_file_actions_t) -> c_int;
+raw     pub fn posix_spawn_file_actions_destroy(actions: *mut crate::posix_spawn_file_actions_t) -> c_int;
+raw     pub fn posix_spawn_file_actions_adddup2(actions: *mut crate::posix_spawn_file_actions_t, from: c_int, to: c_int) -> c_int;
+raw     pub fn posix_spawn_file_actions_addclose(actions: *mut crate::posix_spawn_file_actions_t, descriptor: c_int) -> c_int;
+raw     pub fn posix_spawn_file_actions_addopen(actions: *mut crate::posix_spawn_file_actions_t, descriptor: c_int, path: *const c_char, flags: c_int, mode: crate::mode_t) -> c_int;
+raw     pub fn posix_spawn_file_actions_addchdir_np(actions: *mut crate::posix_spawn_file_actions_t, path: *const c_char) -> c_int;
+raw }
+
+# sys/wait.h's macros, as the functions the crate makes them: each
+# exactly its C macro.
+raw pub const fn WEXITSTATUS(status: c_int) -> c_int {
+raw     (status & 0xff00) >> 8
+raw }
+raw pub const fn WTERMSIG(status: c_int) -> c_int {
+raw     status & 0x7f
+raw }
+raw pub const fn WSTOPSIG(status: c_int) -> c_int {
+raw     WEXITSTATUS(status)
+raw }
+raw pub const fn WIFEXITED(status: c_int) -> bool {
+raw     WTERMSIG(status) == 0
+raw }
+raw pub const fn WIFSIGNALED(status: c_int) -> bool {
+raw     ((((status & 0x7f) + 1) as i8) >> 1) > 0
+raw }
+raw pub const fn WIFSTOPPED(status: c_int) -> bool {
+raw     (status & 0xff) == 0x7f
+raw }
+raw pub const fn WIFCONTINUED(status: c_int) -> bool {
+raw     status == 0xffff
+raw }
+raw pub const fn WCOREDUMP(status: c_int) -> bool {
+raw     (status & 0x80) != 0
+raw }

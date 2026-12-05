@@ -60,6 +60,13 @@ extern "C" {
 /* How big a stream's buffer is. */
 #define BUFSIZ 4096
 
+/* The longest file name (a whole path) a program should make room for:
+ * PATH_MAX (limits.h). And how many streams a program can have open at
+ * once, at least: as many as descriptors (OPEN_MAX, descriptors.rs) -
+ * C asks for both, as constants. */
+#define FILENAME_MAX 4096
+#define FOPEN_MAX 32
+
 /* A stream. What is inside is the library's business. */
 typedef struct _FILE FILE;
 
