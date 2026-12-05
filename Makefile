@@ -3364,9 +3364,7 @@ TEST64_PARTS = \
 	aarch64-power-test \
 	aarch64-keys-test \
 	clang64-test \
-	aarch64-clang-test \
 	llvm64-test \
-	aarch64-llvm-test \
 	aarch64-tcc-test \
 	tcc64-test \
 	nasm64-test \
@@ -3491,7 +3489,12 @@ repeat:
 # needs 20 boot slots at once, and the typed boots wait for it (entry
 # 108); with every part ready at once, it found the slots taken and the
 # typed boots started 3 minutes late (journal entry 117).
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 llvm-aarch64 pdpmake64 pdpmake-aarch64
+# LLVM 23 for AArch64 is not built yet (J110, the user's choice on
+# 2026-12-05: x86_64 first, for rustc): llvm-aarch64 is out of the
+# shared builds, and aarch64-clang-test and aarch64-llvm-test out of
+# TEST64_PARTS. Both still run alone (make aarch64-clang-test), which
+# builds it.
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 pdpmake64 pdpmake-aarch64
 
 test64-shared: $(TEST64_SHARED)
 

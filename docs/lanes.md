@@ -36,7 +36,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 
 **Not in a lane this week:**
 - Era 8 (the AI engine), waiting for U5;
-- Era 9 (rustc: J14-J16, J21, J22, J24, J25), paused at step E (`llvm-23`): to be finished when the user says;
+- Era 9 (rustc: J14, J21, J22, J25, J110), resumed at the user's word on 2026-12-04 (J15, J16, J23, J24 done, entries 330-337); J14 for x86_64 first and AArch64's LLVM 23 after it (J110), the user's choice on 2026-12-05;
 - Era 10 and 11 (sound and voice), apart from the two sound items in `devices`' last wave;
 - Era 30 (the assistant);
 - E6-E8 and J97, which come later or wait for the user.
