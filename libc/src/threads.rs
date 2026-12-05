@@ -148,7 +148,14 @@ pub struct Thread {
     /// malloc's free blocks kept for this thread alone (memory.rs, J88):
     /// taken and given without a lock. Given back at its end.
     cache: heap::pieces::Cache,
+    /// uselocale's locale for this thread (locale.c): LC_GLOBAL_LOCALE,
+    /// the program's, until it says another. Here, not in C's
+    /// _Thread_local, which tcc's AArch64 linker cannot place.
+    locale: *mut c_void,
 }
+
+/// locale.h's LC_GLOBAL_LOCALE: ((locale_t)-1).
+const LC_GLOBAL_LOCALE: *mut c_void = usize::MAX as *mut c_void;
 
 impl Thread {
     const fn new(id: u32) -> Thread {
@@ -173,6 +180,7 @@ impl Thread {
             copies: Vec::new(),
             robust: Vec::new(),
             cache: heap::pieces::Cache::new(),
+            locale: LC_GLOBAL_LOCALE,
         }
     }
 }
@@ -1698,6 +1706,21 @@ pub extern "C" fn pthread_key_delete(key: u32) -> c_int {
             0
         }
         _ => EINVAL,
+    }
+}
+
+/// uselocale's half (locale.c): the calling thread's locale made
+/// `locale`, unless it is 0 (only asking); the one before returned.
+#[no_mangle]
+pub extern "C" fn __taaj_uselocale(locale: *mut c_void) -> *mut c_void {
+    // SAFETY: the running thread's own record.
+    unsafe {
+        let thread = current();
+        let before = (*thread).locale;
+        if !locale.is_null() {
+            (*thread).locale = locale;
+        }
+        before
     }
 }
 

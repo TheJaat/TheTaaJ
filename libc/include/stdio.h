@@ -126,6 +126,8 @@ int fflush(FILE *stream);
 #define _IOLBF 1
 #define _IONBF 2
 int setvbuf(FILE *stream, char *buffer, int mode, size_t size);
+/* setvbuf(stream, buffer, _IOFBF, BUFSIZ), or _IONBF for a null buffer. */
+void setbuf(FILE *stream, char *buffer);
 
 /* One byte, as a number from 0 to 255 - or EOF, at the end and on
  * failure (feof and ferror say which). */

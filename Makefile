@@ -7,7 +7,7 @@ KERNEL_DIR = kernel
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
-        llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
+        llvm64 llvm-aarch64 host-llvm clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -190,6 +190,30 @@ KERNEL64_DIR = kernel/kernel64
 # only in shells started after the install. Prepend it here so the build
 # works from any shell; `export` passes it on to scripts and sub-makes.
 export PATH := $(HOME)/.cargo/bin:$(PATH)
+# The host's own LLVM, the release TheTaaJ's port is (journal entry
+# 104): clang, ld.lld, llvm-ar, the tblgens, llc and llvm-mc, from
+# tools/build-host-llvm.sh. First on PATH, so everything C and C++ is
+# built by it; libc++ 23's headers need a clang of 21 or later, and the
+# byte-for-byte checks the same release on both sides.
+HOST_LLVM_VERSION = 23.1.5
+HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
+# The PATH before LLVM 23 is put first: the host's own tests (tools-check,
+# libc-test) build programs for the host with ASan and UBSan, checked
+# against glibc and GNU's tools, and are built by the system's clang -
+# the host LLVM 23 has no sanitizer runtimes (compiler-rt), and they need
+# nothing of 23's.
+# Without LLVM 23's directory, however often it is in PATH already: a
+# make started by a make (test64's steps are) has it first from the one
+# above, and a SYSTEM_PATH of $(PATH) alone still found 23's clang
+# (llvm-23b's second night run).
+SYSTEM_PATH := $(subst $(HOST_LLVM)/bin:,,$(PATH))
+ifneq ($(wildcard $(HOST_LLVM)/bin/clang),)
+export PATH := $(HOST_LLVM)/bin:$(SYSTEM_PATH)
+HAVE_HOST_LLVM = yes
+endif
+# Said before a C++ build without it: libc++ 23 with an older clang fails
+# in its first header ("attribute '__visibility__' is not supported").
+need-host-llvm = @[ "$(HAVE_HOST_LLVM)" = yes ] || { echo "LLVM 23 for the host is not built: make host-llvm first (an hour or two; make test64 does it)"; exit 1; }
 KERNEL64_ELF = $(KERNEL64_DIR)/target/x86_64-unknown-none/release/kernel64
 ISO64_DIR    = $(BUILD_DIR)/iso64
 ISO64_IMG    = $(BUILD_DIR)/image64.iso
@@ -1409,6 +1433,7 @@ fuzz:
 # to GNU's - the same output and exit status for the same command on the
 # same input (diff: as short an edit as GNU's, and `patch` takes it).
 TOOLS_HOST = $(BUILD_DIR)/tools-host
+tools-check libc-test: PATH := $(SYSTEM_PATH)
 tools-check:
 	@mkdir -p $(TOOLS_HOST)
 	@for tool in $(C_TOOLS); do \
@@ -2204,7 +2229,7 @@ define rust-hello
 	@rm -f $(RUST_STD_DIR)/$(1)/libunwind.a && $(LLVM_AR) rcs $(RUST_STD_DIR)/$(1)/libunwind.a $(3)/obj/unwind/*.o
 	cd ports/rust/hello && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc \
 	    RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/cxx.ld) -C link-arg=-lunwind" \
-	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q -Zbuild-std=std,panic_unwind -Zjson-target-spec \
+	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q --offline -Zbuild-std=std,panic_unwind -Zjson-target-spec \
 	    --target ../$(1)-unknown-taaj.json --target-dir $(abspath $(RUST_STD_DIR))/target/$$(cut -c1-16 $(abspath $(RUST_TAAJ))/.taaj-stamp)
 	@cp $(RUST_STD_DIR)/target/$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp)/$(1)-unknown-taaj/release/rusthello $(RUST_STD_DIR)/rusthello-$(1)
 endef
@@ -2705,7 +2730,7 @@ endif
 # script) checks pthreads on 4 CPUs, and that a program ends whichever
 # of its threads ends it. Its _Thread_local variable is a real one
 # since step B (journal entry 099): in the thread's own TLS block, found
-# from the thread pointer. (C++ is still compiled with -femulated-tls.)
+# from the thread pointer - C++ too, since LLVM 23 (step E).
 THREAD64_LOG   = $(BUILD_DIR)/thread64.log
 THREAD_A64_LOG = $(BUILD_DIR)/aarch64/thread.log
 THREADS_C      = $(KERNEL64_DIR)/scripts/threads.c
@@ -3164,11 +3189,12 @@ CXX_SOURCES  := $(shell find ports/llvm/libcxx ports/llvm/libcxxabi ports/llvm/l
                 ports/llvm/taaj/__config_site tools/build-cxx.sh
 # Not freestanding, as the C programs are: C++'s library is the hosted
 # one. __TAAJ__ says which system it is for (libc++'s locale choice, its
-# clock), as tcc on TheTaaJ says it of itself.
+# clock), as tcc on TheTaaJ says it of itself. thread_local is ELF
+# thread-local storage, as in C (entry 104; -femulated-tls before).
 TAAJ_CXX_BASE     = --target=x86_64-unknown-none-elf -std=c++20 -O2 -fno-stack-protector -fno-pic -mno-red-zone \
-                    -nostdlibinc -D__TAAJ__ -femulated-tls -ffunction-sections -fdata-sections
+                    -nostdlibinc -D__TAAJ__ -ffunction-sections -fdata-sections
 TAAJ_A64_CXX_BASE = --target=aarch64-unknown-none-elf -std=c++20 -O2 -fno-stack-protector -fno-pic \
-                    -nostdlibinc -D__TAAJ__ -femulated-tls -ffunction-sections -fdata-sections
+                    -nostdlibinc -D__TAAJ__ -ffunction-sections -fdata-sections
 # C++'s headers first: libc++'s <stdlib.h> wraps the C library's. A C++
 # program gets the stack protector and probes (K26); libc++ and the LLVM
 # port, built with the base alone, do not yet.
@@ -3180,9 +3206,11 @@ TAAJ_CXX_LDFLAGS     = -static -nostdlib --gc-sections -s --eh-frame-hdr -T user
 TAAJ_A64_CXX_LDFLAGS = $(TAAJ_CXX_LDFLAGS) -z max-page-size=4096
 
 $(CXX_X86_DIR)/libc++.a: $(CXX_SOURCES)
+	$(need-host-llvm)
 	@LLVM_AR=$(LLVM_AR) tools/build-cxx.sh x86_64 $(CXX_X86_DIR) "$(TAAJ_CXX_BASE)"
 
 $(CXX_A64_DIR)/libc++.a: $(CXX_SOURCES)
+	$(need-host-llvm)
 	@LLVM_AR=$(LLVM_AR) tools/build-cxx.sh aarch64 $(CXX_A64_DIR) "$(TAAJ_A64_CXX_BASE)"
 
 cxx64: libc64
@@ -3236,7 +3264,8 @@ endif
 # compiled for TheTaaJ by tools/build-llvm.py, which does what LLVM's
 # CMake build would for this configuration: the configured headers
 # (values in ports/llvm/taaj/llvm-config.txt), TableGen with the host's
-# llvm-tblgen of the same release, the libraries and the tools. Only
+# llvm-tblgen and clang-tblgen of the same release (tools/build-host-
+# llvm.sh), the libraries and the tools. Only
 # what changed is built again; the first build compiles some 230 files.
 #
 # C++17, LLVM's own standard; without exceptions or RTTI, as LLVM is
@@ -3244,11 +3273,12 @@ endif
 LLVM_X86_DIR  = $(BUILD_DIR)/llvm/x86_64
 LLVM_A64_DIR  = $(BUILD_DIR)/llvm/aarch64
 LLVM_TOOLS    = llvm-tblgen llvm-mc llc clang lld
-# Clang's tables are written by clang-tblgen, which Ubuntu does not
-# package: it is built for the host from ports/llvm/clang
-# (tools/build-clang-tblgen.sh), against the host's LLVM 18.1.3.
-CLANG_TBLGEN  = $(BUILD_DIR)/clang-tblgen/clang-tblgen
-LLVM_TBLGEN  := $(shell command -v llvm-tblgen || ls /usr/bin/llvm-tblgen-* /usr/lib/llvm-*/bin/llvm-tblgen 2>/dev/null | sort -V | tail -1)
+CLANG_TBLGEN  = $(HOST_LLVM)/bin/clang-tblgen
+# override: the night runner (tools/night-test.py) and the old way of
+# building, `make LLVM_TBLGEN=...` from LLVM 18's env.sh, name LLVM 18's
+# on the command line - for LLVM 23's .td files, and as the host tools
+# whose output TheTaaJ's must match, it must be 23's.
+override LLVM_TBLGEN := $(HOST_LLVM)/bin/llvm-tblgen
 LLVM64_LOG    = $(BUILD_DIR)/llvm64.log
 LLVM_A64_LOG  = $(BUILD_DIR)/aarch64/llvm.log
 TAAJ_LLVM_CXXFLAGS     = $(TAAJ_CXX_BASE) -std=c++17 -fno-rtti -fno-exceptions -w -nostdinc++ \
@@ -3260,12 +3290,12 @@ TAAJ_LLVM_CFLAGS       = --target=x86_64-unknown-none-elf -std=c11 -O2 -fno-stac
 TAAJ_A64_LLVM_CFLAGS   = --target=aarch64-unknown-none-elf -std=c11 -O2 -fno-stack-protector -fno-pic \
                          -nostdlibinc -isystem $(LIBC_DIR)/include -w
 
-clang-tblgen:
-	@sh tools/build-clang-tblgen.sh $(dir $(CLANG_TBLGEN))
+# The host's LLVM, if it is not built yet (an hour or two, once).
+host-llvm:
+	@sh tools/build-host-llvm.sh
 
-llvm64: cxx64 clang-tblgen
+llvm64: cxx64 host-llvm
 ifeq ($(HAVE_CC),yes)
-	@[ -n "$(LLVM_TBLGEN)" ] || { echo "llvm-tblgen not found (sudo apt install llvm-18)"; exit 1; }
 	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) \
 	    TAAJ_LLVM_LINK="ld.lld $(TAAJ_CXX_LDFLAGS) {objects} $(CXX_X86_DIR)/libc++.a $(LIBC_A) -o {output}" \
 	    python3 tools/build-llvm.py x86_64 $(LLVM_X86_DIR) "$(TAAJ_LLVM_CXXFLAGS)" "$(TAAJ_LLVM_CFLAGS)" $(LLVM_TOOLS)
@@ -3273,9 +3303,8 @@ else
 	@echo "Clang or lld not found: no LLVM (sudo apt install clang lld)"
 endif
 
-llvm-aarch64: cxx-aarch64 clang-tblgen
+llvm-aarch64: cxx-aarch64 host-llvm
 ifeq ($(HAVE_CC),yes)
-	@[ -n "$(LLVM_TBLGEN)" ] || { echo "llvm-tblgen not found (sudo apt install llvm-18)"; exit 1; }
 	@LLVM_TBLGEN=$(LLVM_TBLGEN) CLANG_TBLGEN=$(abspath $(CLANG_TBLGEN)) LLVM_AR=$(LLVM_AR) \
 	    TAAJ_LLVM_LINK="ld.lld $(TAAJ_A64_CXX_LDFLAGS) {objects} $(CXX_A64_DIR)/libc++.a $(C_A64_BIN)/libc.a -o {output}" \
 	    python3 tools/build-llvm.py aarch64 $(LLVM_A64_DIR) "$(TAAJ_A64_LLVM_CXXFLAGS)" "$(TAAJ_A64_LLVM_CFLAGS)" $(LLVM_TOOLS)
@@ -3293,13 +3322,13 @@ endif
 # Not part of run-disk: the first LLVM build takes many minutes.
 LLVM_DISK     = $(BUILD_DIR)/llvm-disk.img
 LLVM_A64_DISK = $(BUILD_DIR)/aarch64/llvm-disk.img
-llvm-put: llvm64 cprogs64
+llvm-put: llvm64 cprogs64 zlib64
 	@[ ! -f $(LLVM_DISK) ] || [ $$(stat -c %s $(LLVM_DISK)) -ge $$((65536 * 4096)) ] \
 	    || { rm -f $(LLVM_DISK) && echo "$(LLVM_DISK) was smaller than the 256 MiB the tools need: making it again"; }
 	@$(MAKE) --no-print-directory run-disk RUN_DISK=$(LLVM_DISK) RUN_DISK_BLOCKS=65536
 	@TFSTOOL=$(TFSTOOL_RS) LLVM_TBLGEN=$(LLVM_TBLGEN) sh tools/put-llvm.sh $(LLVM_DISK) $(LLVM_X86_DIR)/bin $(C_BIN)
 
-llvm-put-aarch64: llvm-aarch64 cprogs-aarch64
+llvm-put-aarch64: llvm-aarch64 cprogs-aarch64 zlib-aarch64
 	@[ ! -f $(LLVM_A64_DISK) ] || [ $$(stat -c %s $(LLVM_A64_DISK)) -ge $$((65536 * 4096)) ] \
 	    || { rm -f $(LLVM_A64_DISK) && echo "$(LLVM_A64_DISK) was smaller than the 256 MiB the tools need: making it again"; }
 	@$(MAKE) --no-print-directory run-aarch64-disk RUN_A64_DISK=$(LLVM_A64_DISK) RUN_DISK_BLOCKS=65536
@@ -3397,9 +3426,7 @@ TEST64_PARTS = \
 	aarch64-power-test \
 	aarch64-keys-test \
 	clang64-test \
-	aarch64-clang-test \
 	llvm64-test \
-	aarch64-llvm-test \
 	aarch64-tcc-test \
 	tcc64-test \
 	nasm64-test \
@@ -3524,7 +3551,12 @@ repeat:
 # needs 20 boot slots at once, and the typed boots wait for it (entry
 # 108); with every part ready at once, it found the slots taken and the
 # typed boots started 3 minutes late (journal entry 117).
-TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 llvm-aarch64 pdpmake64 pdpmake-aarch64
+# LLVM 23 for AArch64 is not built yet (J110, the user's choice on
+# 2026-12-05: x86_64 first, for rustc): llvm-aarch64 is out of the
+# shared builds, and aarch64-clang-test and aarch64-llvm-test out of
+# TEST64_PARTS. Both still run alone (make aarch64-clang-test), which
+# builds it.
+TEST64_SHARED = build-bootloader user64 mkiso iso64 cprogs64 tfstool-rs uefi-loader user-aarch64 cprogs-aarch64 kernel-aarch64 aarch64-esp tcc64 tcc-aarch64 cxx64 cxx-aarch64 llvm64 pdpmake64 pdpmake-aarch64
 
 test64-shared: $(TEST64_SHARED)
 

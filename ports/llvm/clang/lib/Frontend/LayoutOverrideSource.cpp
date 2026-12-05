@@ -8,9 +8,10 @@
 #include "clang/Frontend/LayoutOverrideSource.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
+#include "clang/AST/Type.h"
 #include "clang/Basic/CharInfo.h"
 #include "llvm/Support/raw_ostream.h"
-#if defined(_LIBCPP_HAS_NO_FILESYSTEM)
+#if (defined(_LIBCPP_VERSION) && !_LIBCPP_HAS_FILESYSTEM)
 #include "llvm/Support/MemoryBuffer.h"
 #include <sstream>
 #else
@@ -45,9 +46,9 @@ static bool parseUnsigned(StringRef &S, unsigned long long &ULL) {
 }
 
 LayoutOverrideSource::LayoutOverrideSource(StringRef Filename) {
-#if defined(_LIBCPP_HAS_NO_FILESYSTEM)
+#if (defined(_LIBCPP_VERSION) && !_LIBCPP_HAS_FILESYSTEM)
   // TheTaaJ: a C++ library without <fstream> (libc++ built with
-  // _LIBCPP_HAS_NO_FILESYSTEM). The file is read whole, and its lines
+  // _LIBCPP_HAS_FILESYSTEM 0). The file is read whole, and its lines
   // taken from a string stream instead.
   auto Buffer = llvm::MemoryBuffer::getFile(Filename);
   if (!Buffer)
@@ -200,7 +201,7 @@ LayoutOverrideSource::LayoutOverrideSource(StringRef Filename) {
 
   // Flush the last type/layout, if there is one.
   if (!CurrentType.empty())
-    Layouts[CurrentType] = CurrentLayout;
+    Layouts[CurrentType] = std::move(CurrentLayout);
 }
 
 bool
