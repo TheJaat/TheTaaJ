@@ -17,6 +17,7 @@
 #   /cflags                            the options TheTaaJ's build
 #                                      compiles them with, for this
 #                                      machine, as a response file
+#   /lib/libz.a, /include/zlib.h       zlib (tools/put-zlib.sh, J56)
 #   /lib/libc.a, /user.ld, /ldflags    the C library, the linker script
 #                                      and the build's linker options:
 #                                        ld.lld @ldflags chello.o lib/libc.a -o chello2
@@ -94,6 +95,8 @@ for f in "$ROOT"/libc/programs/*.c; do
     put "libc/programs/$(basename "$f")" "$f"
 done
 put lib/libc.a "$C_BIN/libc.a"
+# zlib, installed as on every disk with a compiler (J56): -lz.
+TFSTOOL="$TFSTOOL" "$ROOT/tools/put-zlib.sh" "$DISK" "$C_BIN/libz.a" || { echo "put-llvm: cannot put zlib on $DISK" >&2; exit 1; }
 put user.ld "$ROOT/user/user.ld"
 case $(file -b "$BIN_DIR/clang") in
     *aarch64*) echo "--target=aarch64-unknown-none-elf -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding" \
