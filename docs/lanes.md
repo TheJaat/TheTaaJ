@@ -142,7 +142,6 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 | K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it; by BIOS too on `boot-3` (entry 316) |
 | K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab`; read by the BIOS loader too, an installed disk bootable without UEFI, on `boot-3` (entry 316) |
 | K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
-| J23 | 3 | The BIOS loader built with clang (Era 9's R5; the bootloader half): on branch `boot-secure` |
 
 ### `devices` - MaK-WSL/devices · Era 15, the real PC, ACPI, then sound
 
@@ -221,7 +220,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J91 | 3 | The everyday tools: J47 done (the tools entry), sed, awk, tar, xargs done (the text tools entry); J48 left |
 | J48 | 3 | The pager and help for each command: after J85 (the terminal's raw mode) and the desktop lane's shell work |
 | J57 | 3 | exec without the go-between |
-| J56 | 3 | zlib on TheTaaJ's disk |
 | J90 | 3 | A shared libc (after `memory`'s J29, K87) |
 
 ### `crypto` - TheJat-VM/crypto · Era 29, then Era 26 (packages)

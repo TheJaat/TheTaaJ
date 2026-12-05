@@ -7509,3 +7509,85 @@ Start: `make run64`
 | `with files killcheck check-times t 50` | `killcheck: 50 files of t, all as written, each with its time` |
 
 Automated: `make stall64-test aarch64-stall-test`.
+
+---
+
+## 329 · Flaky parts found before the night does, and a night that slept
+
+[The entry](journal/329-ci-2.md)
+
+Start: in a checkout, after `make test64`'s builds.
+
+| Type | You should see |
+|---|---|
+| `make repeat PARTS="crash64-test" TIMES=2` | `repeat: round 1/2: all 1 passed (N s)`, the same for round 2, then the table: `crash64-test`, 2 runs, 0 failed |
+| `make repeat` | `usage: make repeat PARTS="PART ..." TIMES=N ...` |
+
+Automated: none of its own. It is the tool the parts are checked with.
+
+---
+
+## 330 · Our own ISO writer
+
+[The entry](journal/330-iso-1.md)
+
+Start: on the host, after `make mkiso`
+
+| Type | You should see |
+|---|---|
+| `tools/mkiso/target/release/mkiso -b stage1.bin -o /tmp/t.iso build/iso64` | nothing, and `/tmp/t.iso` |
+| `xorriso -indev /tmp/t.iso -find /` | `'/STAGE1.BIN'`, `'/KERNEL/KERNEL.ELF'`, ... |
+| `make run64` | TheTaaJ booting from `image64.iso`, made by mkiso |
+
+Automated: `cargo test` in `tools/mkiso`; `make boot64-test stick64-test install64-test`.
+
+---
+
+## 331 · A yield gives the CPU away again, three faults on main, and a race in the log test (sched-yield)
+
+[The entry](journal/331-sched-yield.md)
+
+- `selftest::threads` checks a yield on real CPUs only roughly: after the start barrier, three in a row of one thread fails. The rule itself - a yielding fair thread gives way whatever its deadline - is checked exactly by the host test.
+
+Part 2 (main-fixes):
+
+- `manydev64-test` (new): a q35 with 40 root ports - more PCI functions than a channel holds; every one must reach init, at boot and when keeper starts init again.
+- A machine to try by hand: VMware Workstation, the ISO as a SATA CD under UEFI, a TaajFS disk (`make run-disk RUN_DISK=build/vmware-disk.img`, then `qemu-img convert -f raw -O vmdk`) on SATA. Its log should say `[pci] N of N functions handed to init` and `[fs] ready: TaajFS on the disk`, and `ls` list the files.
+
+---
+
+## 332 · What the night's test64 runs found (2026-12-03)
+
+[The entry](journal/332-test-day-fixes.md)
+
+- `threadcheck`'s K98 measure must be at least 270 ms (it was 150).
+
+---
+
+## 333 · zlib on TheTaaJ's disk, for programs compiled there
+
+[The entry](journal/333-ports-zlib.md)
+
+Start: `make run64` (the run disk has zlib on it beside tcc)
+
+| Type | You should see |
+|---|---|
+| `ls /include` | `zlib.h` and `zconf.h` among the C library's headers |
+| `ls /lib` | `libz.a` beside `libc.a` |
+
+Automated: `make tcc64-test aarch64-tcc-test` (`zhello: zlib 1.3.2, 2000 bytes in ... and back, crc32 ...; hello.gz written and read back`).
+
+---
+
+## 334 · NASM on TheTaaJ: the BIOS loader's assembler runs there
+
+[The entry](journal/334-ports-nasm.md)
+
+Start: `make run64` (the run disk has nasm and ndisasm)
+
+| Type | You should see |
+|---|---|
+| `nasm -v` | `NASM version 3.01 compiled on ...` |
+| `nasm -hf` | NASM's help, and its output formats (bin, elf32, elf64, ...) |
+
+Automated: `make nasm64-test aarch64-nasm-test` (`nasm on TheTaaJ (x86_64) assembled the BIOS loader: all 7 files byte for byte as on the host`).

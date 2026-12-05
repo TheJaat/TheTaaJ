@@ -13,7 +13,10 @@ extern "C" {
 
 #include <stddef.h>
 
+#ifndef _TIME_T_DEFINED
+#define _TIME_T_DEFINED
 typedef long time_t;
+#endif
 
 struct tm {
     int tm_sec;   /* 0 to 59 */
@@ -70,8 +73,12 @@ char *ctime(const time_t *when);
 
 /* The processor time the program has used, all its threads together,
  * in units of CLOCKS_PER_SEC a second: CLOCK_PROCESS_CPUTIME_ID's time.
- * (system.rs) */
+ * (system.rs) Defined once, whichever header comes first (sys/types.h
+ * too, as libc++ 23 includes both). */
+#ifndef _CLOCK_T_DEFINED
+#define _CLOCK_T_DEFINED
 typedef long clock_t;
+#endif
 #define CLOCKS_PER_SEC 1000000L
 clock_t clock(void);
 
