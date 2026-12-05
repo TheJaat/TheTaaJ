@@ -258,6 +258,64 @@ There was a worse case behind it. Every CPU starts through the same trampoline p
 - `smp64-test`, `usb64-test` and `aarch64-test` pass with the fix.
 - With a delay of 6 s put in, by hand, before the first started CPU's claim (taken out again), and booted with 20 CPUs (x86) and with 4 and 20 (AArch64): `[smp] the CPU with APIC id 1 did not answer: left out`, `[smp] 18 more CPU(s) not started: the page they start through may still be in use`, no line from the late CPU, and every self-test passed - `16 processes, nothing leaked` where the panic had been.
 
+### 4. The timer self-test failed when the host stood still for 270 ms
+
+#### Evidence
+
+On the night test's fifth try, `aarch64-ip-test` failed twice; its boot on QEMU's own network (`build/aarch64/ip.log.user`) had `[clock] CPU 0 had no tick for 270 ms` and then `KERNEL PANIC ... 10 timer interrupts took 326 ms, expected 100`. On the sixth try `aarch64-test` failed on its first pass the same way.
+
+#### Cause
+
+`selftest::timer` measures ten timer interrupts once, and allows 50 to 300 ms. A host that stops the virtual CPU for a quarter of a second makes one measurement 326 ms. The timer is not broken.
+
+#### Fix (TheKernel: `kernel64/src/selftest.rs`)
+
+It measures up to five times, and passes on the first measurement in bounds whose tick count follows the clock. Between tries it says `[selftest] timer: 10 interrupts took N ms (expected 100), T ticks: measuring again (a busy host?)`. A timer that is really wrong is wrong every time, so it still fails, with the number of tries in its message.
+
+#### Proof
+
+`smp64-test` and `aarch64-test` pass (`10 interrupts in 98 ms`, `in 100 ms`). So do `protect64-test` and `test64-again` below.
+
+### 5. The audio test's recording was broken up when other parts ran beside it
+
+#### Evidence
+
+On the sixth try's retry, `audio64-test` failed: `the recording does not have the three tones`. `build/audio64.log.tones` had 18 pieces - `tone at 0 ms: 396 ms, 413 Hz`, `tone at 663 ms: 317 ms, 962 Hz`, ... - and not 440 Hz for 500 ms, 1000 Hz for 300 ms. In the guest, every sound was right, to the byte (`played 88200`, `52920`, `44096`, `529200`, `88200`), with no stall. The retry ran it beside `aarch64-test` and `protect64-test`.
+
+#### Cause
+
+The check is on the WAV file QEMU writes on the host, and QEMU takes the samples from the guest's ring by host time. When the host is busy, QEMU's sound comes late, and the file has gaps and a wrong pitch. Alone on an idle host it passed three times out of three (bug 2).
+
+#### Fix (`tools/test64.sh`)
+
+`test64` and `test64-again` run the parts in `LAST` (`audio64-test`) alone, after the parallel ones, as `smp64-test` runs alone before them. A failure is still written to `build/test64-failed`.
+
+#### Proof
+
+`make test64-again` with `audio64-test protect64-test` failed (00:18-00:24): protect64 in the parallel step, then audio64 alone - `test64: all passed`, and the tones `500 ms, 440 Hz`, `300 ms, 1002 Hz`, `250 ms, 734 Hz`, `3000 ms, 469 Hz`.
+
+### 6. The audio test read the driver's lines only at a line's start
+
+#### Evidence
+
+On the sixth try's first pass: `the driver played 88200 52920 44096 52920 88200 bytes`. In the log, the driver's line was `000 300[audio] played 529200 bytes` - after the echo of `beep 1000 300`, still being typed.
+
+#### Cause
+
+`audio-test.sh` read `^\[audio\] played`, so a line that began with typed text was not counted. It is the same mistake as `check-boot.sh` counting `cprimes` answers only at a line's start (fixed 2026-11-25).
+
+#### Fix (TheKernel: `kernel64/scripts/audio-test.sh`)
+
+It reads `[audio] played N bytes` anywhere in a line.
+
+#### Proof
+
+On that log it now reads `88200 52920 44096 529200 52920 88200`. That run still fails, and rightly: the beeps did not overlap, so the mixing was not tested (with the host stalled, the second beep was typed after the 3 s one had ended). Alone (bug 5), they overlap: `audio64-test passed`.
+
+### Still open: a wake-up self-test that saw no interrupt between CPUs
+
+On the sixth try's first pass, `protect64-test`'s AArch64 boot panicked at `selftest/system.rs:185`: `only 0 CPUs were interrupted in 40 wake-ups`. Zero is not "few": in that boot, no wake-up told the idle CPU. The self-test passed on the retry, and on tries 2 to 5. The code that decides whom to tell is main's (the sync wake-ups of K192, `threads.rs`'s `tell_idle_cpus`), not this branch's. It is an item of its own, to find with a loop of AArch64 boots.
+
 ## Testing note
 
 - `selftest::threads` checks a yield on real CPUs only roughly: after the start barrier, three in a row of one thread fails. The rule itself - a yielding fair thread gives way whatever its deadline - is checked exactly by the host test.

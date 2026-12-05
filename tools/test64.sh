@@ -7,7 +7,8 @@
 #                       2. smp64-test alone (its 20-CPU boot needs every
 #                          boot slot, entry 117);
 #                       3. every other part, in parallel - the longest
-#                          first, by the last run's times (below).
+#                          first, by the last run's times (below);
+#                       4. the parts in LAST, alone, after them all.
 #                       A failing part does not stop the others - nor does
 #                       smp64-test the parts after it: one run reports
 #                       every failure. Only a failed build stops it: the
@@ -34,6 +35,12 @@
 # those times, and a part with none yet (a new one) before them all. The
 # Makefile's order is the first run's.
 set -u
+# Parts run alone, after the others. audio64-test: what it checks is the
+# sound QEMU writes on the host, and QEMU takes the samples from the
+# guest's ring by host time - on a host busy with the other parts the
+# recording came out broken up and off pitch (413 Hz for 440), while the
+# guest had played every byte right (the night test of 2026-12-04).
+LAST="audio64-test"
 mkdir -p build
 FAILED=build/test64-failed
 LOG=build/test64-parts.log
@@ -72,6 +79,18 @@ if [ $smp = yes ]; then
     $MAKE --no-print-directory smp64-test || echo smp64-test >> "$FAILED"
 fi
 
+# The LAST parts asked for are kept out of the parallel ones.
+last_parts=
+rest=
+for part in $parts; do
+    case " $LAST " in
+    *" $part "*) last_parts="$last_parts $part" ;;
+    *) rest="$rest $part" ;;
+    esac
+done
+all_parts=$parts
+parts=$rest
+
 if [ -n "$(echo $parts)" ]; then
     skip=
     for target in $TEST64_SHARED smp64-test; do skip="$skip -o $target"; done
@@ -108,13 +127,19 @@ if [ -n "$(echo $parts)" ]; then
             esac
         done
         if [ $found = no ]; then  # not understood: all of them again
-            if [ "$parts" = "$TEST64_PARTS" ]; then echo test64-parts >> "$FAILED"
+            if [ "$all_parts" = "$TEST64_PARTS" ]; then echo test64-parts >> "$FAILED"
             else for part in $parts; do echo "$part" >> "$FAILED"; done
             fi
         fi
     fi
     rm -f "$LOG.status"
 fi
+
+for part in $last_parts; do
+    skip=
+    for target in $TEST64_SHARED; do skip="$skip -o $target"; done
+    { $MAKE --no-print-directory $skip "$part" 2>&1 || echo "$part" >> "$FAILED"; } | tee -a "$LOG"
+done
 
 if [ -s "$FAILED" ]; then
     sort -u "$FAILED" -o "$FAILED"
