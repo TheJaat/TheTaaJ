@@ -7673,3 +7673,12 @@ Start: `make run64`, after `make llvm-put` (clang, ld.lld and LLVM's tools on th
 | `with programs clang @cflags @lflags libc/programs/chello.c lib/libc.a -o chello3` | (nothing; then `chello3` says hello) |
 
 Automated: `make llvm64-test clang64-test cxx64-test`; AArch64's LLVM tests run alone (`make aarch64-clang-test`), J110.
+
+---
+
+## 341 · termios: a C program sets the terminal's modes and asks its size (J85)
+
+[The entry](journal/341-shell-2.md)
+
+- `ctty`, on every disk with C programs: `boot64-test`'s C_KEYS type "a", Ctrl+C and Tab to it once it says it is raw (`see:ctty: raw`), and expect "ctty: keys 61 03 09" - Ctrl+C read as a key, not a signal.
+- libc-test's `api/termios` is in the conformance baselines as passing.

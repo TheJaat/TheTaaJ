@@ -1,6 +1,6 @@
 # termios: a C program sets the terminal's modes and asks its size (J85)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. Branch `shell-2`, after `shell-1` (J82, J83). Item J85 of `docs/items/era-20.md`.*
+*Journal entry #341 · MaK-WSL/sched, 2026-12-04. Branch `shell-2`, after `shell-1` (J82, J83). Item J85 of `docs/items/era-20.md`.*
 
 ## Why
 
