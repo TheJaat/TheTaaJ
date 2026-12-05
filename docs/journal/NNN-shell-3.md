@@ -51,6 +51,13 @@ Not this branch's code: the night runner's tree lost the host's LLVM 23.
 - **Fix (this machine, no commit):** `/host-tools/` in the night tree's `info/exclude`, which `git clean` obeys too. It is the shared `.git/info/exclude` of `~/projects/TheTaaJ`'s worktrees. A scratch repository showed `git clean -fdq` keeping an excluded file. LLVM 23 was built again, once. For the runner (`ci`'s): `git clean` could keep `host-tools/` whatever the branch says.
 - **Proof:** this branch's next try, and the branches after it, find LLVM 23 built.
 
+## Found by the night test (2026-12-05): the boot tests' disk was full
+
+- **Evidence:** `shell-3`'s second try: `boot64-test` and `boot64-uefi-test` failed. `clib: FAILED: a file in the new directory`, then `truncate`, `st_mtime` and `utimensat`, every file check. `"typed" does not hold the line typed to cat`. The disk said `TaajFS on the disk, 291 of 3072 blocks free` at boot and `34 of 3072` when clib ran.
+- **Cause:** the boot tests' disk is 12 MiB (3072 blocks). With main alone (`shell-2`'s run that afternoon) it already started with 325 blocks free and ended with 53. This branch's `less` and help pages took 34 more, and the session's writes found no room.
+- **Fix (Makefile):** `BOOT_TEST_DISK_BLOCKS = 4096`, 16 MiB, for the three boot tests that run the long session (`boot64-test`, `boot64-uefi-test`, AArch64's `aarch64-test-disk`). `EXPECT_DISK`'s size line is worked out from it (`32768 sectors of 512 bytes (16384 KiB)`). Every other test disk stays 12 MiB (`TEST_DISK_BLOCKS`), because the ahci, nvme, usb and aarch64-pci tests check that size.
+- **Proof:** `make boot64-test aarch64-test` passed (16:36), with `1374 of 4096 blocks free` at boot. The night test's next try.
+
 ## Testing note
 
 - `less`, on every disk with C programs (C_PROGRAMS, not C_TOOLS: the tools are compared with the host's, and a pager has no host twin to compare with): `boot64-test`'s LESS_KEYS page `long`, search "150", go to the end and quit, each key once the screen before it is drawn (`see:`); the expectations are the three status lines.

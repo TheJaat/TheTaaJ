@@ -538,7 +538,7 @@ TEST_TYPED   = Hi there
 # space.)
 EXPECT_SHELL = unknown command: Hi;  PID  NAME;init +running +[0-9]+\.[0-9]{3} s;^memory: [0-9]+ MiB used;^hello exited with code 42;^peek was killed
 EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  mnt/;^ +dir  proc/;^ +dir  share/;^ +dir  tmp/;^ +dir  var/;^9 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
-EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: 24576 sectors of 512 bytes \(12288 KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 10 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
+EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: $(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 8) sectors of 512 bytes \($(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 4) KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 10 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
 EXPECT_RUN   = \[init\] started primes for the shell, from a file;^primes below 50: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47;^primes exited with code 0;^error: welcome is not a program;^error: broken is not a program;^error: no such program;\[init\] started ls for the shell, from a file;^cat exited with code 0;^rm: notes: no such file;^rm: saved2: no such file;^rm exited with code 1;^usage: write FILE TEXT;^write exited with code 2;$(EXPECT_GIVEN);$(EXPECT_WATCH);$(EXPECT_KILL)
 EXPECT_DIRS  = ^ +23  readme;^1 file, 23 bytes;^Read me, from the host;^docs/deep/note: 7 bytes;^docs:;^ +dir  deep/;^1 directory, 1 file, 23 bytes;^docs/deep:;^ +7  note;^rm: docs: the directory is not empty;^mkdir: docs: there is already something with that name;^cat: docs: is a directory;^write: welcome/x: not a directory;^ls: work: no such file or directory;\[init\] started tools/given for the shell, from a file;^mkdir: x: the files are read-only here
 EXPECT_CD    = ^/\s*$$;^/docs\s*$$;^here: 7 bytes;^1 directory, 2 files, 30 bytes;^/docs/deep\s*$$;^inside\s*$$;^/docs/here: 12 bytes;\[init\] started \./given for the shell, from a file;^given: started in /tools;^cd: /welcome: not a directory;^cd: nowhere: no such file or directory;^cd: too many arguments;^ls: \.: no such file or directory;^rooted: 4 bytes;^home: 4 bytes
@@ -671,7 +671,7 @@ $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev
 endef
 # make-test-disk-from DISK USER_BIN C_BIN [BLOCKS]: the programs are those
 # compiled for one CPU or the other; everything else is the same. The
-# programs go in /bin (J55). 12 MiB, 3072 blocks: at 4 MiB the boot test's
+# programs go in /bin (J55). 12 MiB, TEST_DISK_BLOCKS: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
 # journal entry), and every C program carries libc; at 8 MiB what is put
 # on it took 1931 of 2048 blocks, and after K117 (every program that
@@ -682,6 +682,16 @@ endef
 # (make-http-disk) are HTTP_DISK_BLOCKS - at 2048 they started with 37
 # blocks free, the crash reports and logs a test writes filled them, and
 # fs ended in the middle of a download (the fix-kill64 journal entry).
+TEST_DISK_BLOCKS = 3072
+# The three boot tests' disks (boot64, boot64-uefi, aarch64's: the long
+# session of TEST_KEYS, which writes the most): 16 MiB. At 12 MiB, in the
+# night test of 2026-12-05, main's boot test started with 325 blocks free
+# and was down to 53 by its end; with shell-3's less and help pages it
+# started with 291 and had 34 when clib wrote its files - every one of
+# them FAILED, and `cat` read no typed line. The other tests' disks stay
+# 12 MiB: the ahci, nvme, usb and aarch64-pci tests check that size.
+# EXPECT_DISK's size line is worked out from this.
+BOOT_TEST_DISK_BLOCKS = 4096
 # The time zones a test disk has (J103), and a run disk: the zones in use,
 # one or more for every offset there is. tools/put-zoneinfo.sh DISK, with
 # no zones, puts the whole database (435 zones, 3.5 MiB).
@@ -696,7 +706,7 @@ TZ_RUN_ZONES  = UTC Etc/UTC Europe/London Europe/Dublin Europe/Lisbon Europe/Par
                 America/Mexico_City America/Bogota America/Lima America/Santiago America/Sao_Paulo \
                 America/Argentina/Buenos_Aires Atlantic/Reykjavik Pacific/Chatham
 define make-test-disk-from
-	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) $(or $(4),3072) > /dev/null && truncate -s $$(( $(or $(4),3072) * 4096 )) $(1)
+	@rm -f $(1) && $(TFSTOOL_RS) mkfs $(1) $(or $(4),$(TEST_DISK_BLOCKS)) > /dev/null && truncate -s $$(( $(or $(4),$(TEST_DISK_BLOCKS)) * 4096 )) $(1)
 	@printf 'Hello from the host\n' > $(1).welcome && $(TFSTOOL_RS) put $(1) welcome $(1).welcome > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) bin > /dev/null
 	@for program in $(DISK_PROGRAMS); do $(TFSTOOL_RS) put $(1) bin/$$program $(2)/$$program > /dev/null || exit 1; done
@@ -1037,7 +1047,7 @@ run64-stick-uefi: stick64
 boot64-test boot64-uefi-test: CPRIMES_LIMIT = $(CPRIMES_LIMIT_X86)
 boot64-test: iso64 cprogs64 tfstool-rs | smp64-test
 	@echo "Booting the 64-bit kernel headless via BIOS (serial log: $(SERIAL64_LOG))..."
-	$(call make-test-disk,$(SERIAL64_LOG).disk)
+	$(call make-test-disk,$(SERIAL64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
 	@DISK=$(SERIAL64_LOG).disk KEYS="$(TEST_KEYS)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(SERIAL64_LOG)
 	@DISK=$(SERIAL64_LOG).disk TFSTOOL=$(TFSTOOL_RS) CWORDS_HOST=$(CWORDS_HOST) CWORDS_TAAJ=$(C_BIN)/cwords CPRIMES_HOST=$(CPRIMES_HOST) CPRIMES_LIMIT=$(CPRIMES_LIMIT) TYPED="$(TEST_TYPED)" EXPECT="$(TEST_EXPECT)" SCREEN_MAX_INK=700 \
 	    $(KERNEL64_DIR)/scripts/check-boot.sh $(SERIAL64_LOG) BIOS
@@ -1207,7 +1217,7 @@ ifneq ($(HAVE_CLANG),yes)
 	@echo "FAIL: the UEFI loader needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
 	@echo "Booting the 64-bit kernel headless via UEFI (serial log: $(UEFI64_LOG))..."
-	$(call make-test-disk,$(UEFI64_LOG).disk)
+	$(call make-test-disk,$(UEFI64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS))
 	@DISK=$(UEFI64_LOG).disk QEMU_ARGS="-bios $(OVMF)" KEYS="$(TEST_KEYS)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(UEFI64_LOG) 30
 	@DISK=$(UEFI64_LOG).disk TFSTOOL=$(TFSTOOL_RS) CWORDS_HOST=$(CWORDS_HOST) CWORDS_TAAJ=$(C_BIN)/cwords CPRIMES_HOST=$(CPRIMES_HOST) CPRIMES_LIMIT=$(CPRIMES_LIMIT) TYPED="$(TEST_TYPED)" EXPECT="$(TEST_EXPECT)" SCREEN_MAX_INK=700 \
 	    $(KERNEL64_DIR)/scripts/check-boot.sh $(UEFI64_LOG) UEFI
@@ -1810,7 +1820,7 @@ A64_USER_BIN  = user/target/$(KERNEL_A64_TARGET)/release
 A64_TEST_DISK = $(BUILD_DIR)/aarch64/keys.disk
 aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(A64_TEST_DISK),$(A64_USER_BIN),$(C_A64_BIN))
+	$(call make-test-disk-from,$(A64_TEST_DISK),$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
 
 # The disk `make run-aarch64` attaches: as the PC's run-disk - a 16 MiB
 # TaajFS volume kept from one run to the next, its programs replaced
