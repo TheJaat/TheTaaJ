@@ -217,7 +217,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J91 | 3 | The everyday tools: J47 done (the tools entry), sed, awk, tar, xargs done (the text tools entry); J48 left |
 | J48 | 3 | The pager and help for each command: after J85 (the terminal's raw mode) and the desktop lane's shell work |
 | J57 | 3 | exec without the go-between |
-| J56 | 3 | zlib on TheTaaJ's disk |
 | J90 | 3 | A shared libc (after `memory`'s J29, K87) |
 
 ### `crypto` - TheJat-VM/crypto · Era 29, then Era 26 (packages)

@@ -7561,3 +7561,18 @@ Part 2 (main-fixes):
 [The entry](journal/332-test-day-fixes.md)
 
 - `threadcheck`'s K98 measure must be at least 270 ms (it was 150).
+
+---
+
+## 333 · zlib on TheTaaJ's disk, for programs compiled there
+
+[The entry](journal/333-ports-zlib.md)
+
+Start: `make run64` (the run disk has zlib on it beside tcc)
+
+| Type | You should see |
+|---|---|
+| `ls /include` | `zlib.h` and `zconf.h` among the C library's headers |
+| `ls /lib` | `libz.a` beside `libc.a` |
+
+Automated: `make tcc64-test aarch64-tcc-test` (`zhello: zlib 1.3.2, 2000 bytes in ... and back, crc32 ...; hello.gz written and read back`).
