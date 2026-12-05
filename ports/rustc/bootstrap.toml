@@ -23,6 +23,11 @@ link-jobs = 2
 # disk filled, and WSL with it, on 2026-12-05).
 targets = "X86;AArch64"
 experimental-targets = ""
+# The fork's commit, as the release's LLVM was built from a checkout of
+# it: LLVM writes it into what it makes (tools/build-rustc.sh says why).
+# Without it, LLVM's CMake takes the commit of whatever git checkout the
+# unpacked source is in - TheTaaJ's.
+build-config = { LLVM_FORCE_VC_REVISION = "@LLVM_REVISION@", LLVM_FORCE_VC_REPOSITORY = "@LLVM_REPOSITORY@" }
 
 [rust]
 channel = "stable"

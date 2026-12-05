@@ -71,6 +71,14 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VERSION=1.100.0
 SHA256=90dab90b8084eb57c35ae2b1d0b70c8e5138ace6023b22c60a5a400f586f63b2
+# The commit of rust-lang/llvm-project that is the release's src/llvm-project
+# (rust-lang/rust 1.100.0's submodule; the release's tarball does not say
+# it). LLVM writes it, after its version, into what it makes (a bitcode
+# module's symbol table): rustup's rustc 1.100.0 says this one, and rustc
+# for TheTaaJ must say the same to give the same bytes.
+LLVM_REVISION=0a5579eb649d3634a9c30ac873300cc2944fa070
+LLVM_REPOSITORY=https://github.com/rust-lang/llvm-project.git
+LLVM_VERSION_SUFFIX=-rust-$VERSION-stable
 TARBALL=$ROOT/host-tools/rustc-$VERSION-src.tar.xz
 DEST=$ROOT/host-tools/rustc-$VERSION
 PORT=$ROOT/ports/rustc
@@ -118,7 +126,8 @@ if [ ! -f "$DEST/.taaj-stamp" ] || [ "$(cat "$DEST/.taaj-stamp")" != "$stamp" ];
         -e "s|@LLVM_OUT@|$DEST/build/taaj-llvm/x86_64|" -e "s|@PROJECT@|$DEST/src/llvm-project|" \
         -e "s|@CXX_LIB@|$DEST/taaj-lib/x86_64|" "$PORT/llvm-config-taaj.in" > "$DEST/taaj-bin/llvm-config-x86_64"
     chmod +x "$DEST/taaj-bin/llvm-config-x86_64"
-    sed -e "s|@ROOT@|$ROOT|g" -e "s|@DEST@|$DEST|g" "$PORT/bootstrap.toml" > "$DEST/bootstrap.toml"
+    sed -e "s|@ROOT@|$ROOT|g" -e "s|@DEST@|$DEST|g" -e "s|@LLVM_REVISION@|$LLVM_REVISION|g" \
+        -e "s|@LLVM_REPOSITORY@|$LLVM_REPOSITORY|g" "$PORT/bootstrap.toml" > "$DEST/bootstrap.toml"
     echo "$stamp" > "$DEST/.taaj-stamp"
 fi
 
@@ -165,7 +174,8 @@ CONFIG=build/x86_64-unknown-linux-gnu/llvm/bin/llvm-config
 LIBRARIES=$("$CONFIG" --link-static --libs ipo bitreader bitwriter linker asmparser lto coverage instrumentation x86 aarch64 \
             | tr ' ' '\n' | sed -n 's/^-lLLVM/lib:/p')
 echo "build-rustc: rustc's LLVM for $TARGET ($(echo "$LIBRARIES" | wc -l) libraries)..."
-PATH=$HOST_LLVM/bin:$PATH LLVM_PROJECT=$DEST/src/llvm-project LLVM_TBLGEN=$DEST/build/x86_64-unknown-linux-gnu/llvm/bin/llvm-tblgen \
+PATH=$HOST_LLVM/bin:$PATH LLVM_PROJECT=$DEST/src/llvm-project LLVM_VERSION_SUFFIX=$LLVM_VERSION_SUFFIX \
+    LLVM_REVISION=$LLVM_REVISION LLVM_REPOSITORY=$LLVM_REPOSITORY LLVM_TBLGEN=$DEST/build/x86_64-unknown-linux-gnu/llvm/bin/llvm-tblgen \
     LLVM_AR=$HOST_LLVM/bin/llvm-ar python3 "$ROOT/tools/build-llvm.py" x86_64 "$DEST/build/taaj-llvm/x86_64" \
     "--target=x86_64-unknown-none-elf -std=c++17 -O2 -fno-stack-protector -fno-pic -mno-red-zone -nostdlibinc -D__TAAJ__ -ffunction-sections -fdata-sections -fno-rtti -fno-exceptions -w -nostdinc++ -isystem $ROOT/build/cxx/x86_64/include/c++/v1 -isystem $ROOT/build/cxx/x86_64/include -isystem $ROOT/libc/include" \
     "--target=x86_64-unknown-none-elf -std=c11 -O2 -fno-stack-protector -fno-pic -mno-red-zone -nostdlibinc -isystem $ROOT/libc/include -w" \

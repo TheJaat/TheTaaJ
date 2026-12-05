@@ -15,7 +15,12 @@
 
 LLVM_PROJECT in the environment is the llvm-project tree to build
 (default ports/llvm): rustc's own fork of the same release is built so,
-with TheTaaJ's changes to it the same as ports/llvm's.
+with TheTaaJ's changes to it the same as ports/llvm's. LLVM_VERSION_SUFFIX
+and LLVM_REVISION (and LLVM_REPOSITORY) are then those rustc's release
+was built with, as CMake's LLVM_VERSION_SUFFIX and LLVM_FORCE_VC_REVISION
+would set them: "23.1.5-rust-1.100.0-stable" and the fork's commit are
+written into what LLVM makes (the producer of a bitcode module's symbol
+table), and rustc's output on TheTaaJ must be the host's byte for byte.
 
 Clang (ports/llvm/clang) is built the same way, beside LLVM: its
 libraries are found in its CMakeLists.txt files as LLVM's are, and
@@ -548,6 +553,10 @@ def main():
 
     # 1. The configured headers.
     values = read_values()
+    suffix = os.environ.get("LLVM_VERSION_SUFFIX", "")
+    if suffix:
+        for name in ("PACKAGE_VERSION", "PACKAGE_STRING"):
+            values[name] += suffix
     values["LLVM_HOST_TRIPLE"] = f"{arch}-unknown-taaj"
     values["LLVM_DEFAULT_TARGET_TRIPLE"] = f"{arch}-unknown-taaj"
     values["LLVM_NATIVE_ARCH"] = "X86" if arch == "x86_64" else "AArch64"
@@ -562,7 +571,11 @@ def main():
         values[f"LLVM_ENUM_{enum}"] = "".join(f"LLVM_{macro}({t})\n" for t in targets)
         configure(os.path.join(config, kind + ".def.in"), os.path.join(gen, "include/llvm/Config", kind + ".def"),
                   values)
-    write_if_changed(os.path.join(gen, "include/llvm/Support/VCSRevision.h"), "#undef LLVM_REVISION\n")
+    # As llvm/cmake/modules/GenerateVersionFromVCS.cmake writes it.
+    revision, repository = os.environ.get("LLVM_REVISION", ""), os.environ.get("LLVM_REPOSITORY", "")
+    write_if_changed(os.path.join(gen, "include/llvm/Support/VCSRevision.h"),
+                     (f'#define LLVM_REVISION R"({revision})"\n' if revision else "#undef LLVM_REVISION\n")
+                     + (f'#define LLVM_REPOSITORY R"({repository})"\n' if repository else "#undef LLVM_REPOSITORY\n"))
     # The instrumentor's runtime helper, a header pasted into a string
     # (since 23: include/llvm/CMakeLists.txt reads it, configure_file
     # puts it in).
