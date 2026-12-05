@@ -91,6 +91,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyring"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
 name = "net"
 version = "0.1.0"
 dependencies = [
@@ -182,6 +189,7 @@ dependencies = [
  "heap",
  "image",
  "input",
+ "keyring",
  "net",
  "nvme",
  "protocols",

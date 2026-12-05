@@ -7475,3 +7475,68 @@ Start: `make run64`
 | `ls /mnt` (with a FAT disk as the second disk) | its files, on the first try after boot |
 
 Automated: `cargo test` in `syslog/`; `make crash64-test mnt64-test basics64-test aarch64-basics-test`.
+
+---
+
+## 327 · The keyring: keys a program may use but never read
+
+[The entry](journal/327-crypto-2b.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `keyring state` | `keyring: locked` |
+| `keyring unlock < pass` (the file put on the run disk from the host first: `tfstool put build/run64.disk pass FILE`; `write pass ...` would put the passphrase in the log with its line) | `keyring: unlocked (a new ring, made with this passphrase)` the first time; `keyring: unlocked` after |
+| `keyring unlock` | `keyring: typed here, the passphrase would be shown ...` |
+| `keyring make sign mine` then `keyring public mine` | `keyring: made mine, a sign key`, then 64 hex digits |
+| `keyring list` / `keyring lock` / `keyring forget mine` | `mine` / `keyring: locked` / `keyring: forgot mine` |
+| `keycheck` | `[keycheck] 44 checks, all passed` (on a disk whose ring was made with keycheck's passphrase, or none) |
+
+Automated: `cargo test --features audited` in `keyring/`; `make keyring64-test aarch64-keyring-test`.
+
+---
+
+## 328 · Files while the disk's driver is stopped as hung
+
+[The entry](journal/328-services-7.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `with files killcheck times t 50 &`, then at once `disk stall 3` | `disk: the driver will answer nothing for 3 s`, `[init] blk has not answered for 2 s - stopping it`, then `killcheck: wrote 50 of 50 files of 8192 bytes, each with its time, N tries again` |
+| `with files killcheck check-times t 50` | `killcheck: 50 files of t, all as written, each with its time` |
+
+Automated: `make stall64-test aarch64-stall-test`.
+
+---
+
+## 329 · Flaky parts found before the night does, and a night that slept
+
+[The entry](journal/329-ci-2.md)
+
+Start: in a checkout, after `make test64`'s builds.
+
+| Type | You should see |
+|---|---|
+| `make repeat PARTS="crash64-test" TIMES=2` | `repeat: round 1/2: all 1 passed (N s)`, the same for round 2, then the table: `crash64-test`, 2 runs, 0 failed |
+| `make repeat` | `usage: make repeat PARTS="PART ..." TIMES=N ...` |
+
+Automated: none of its own. It is the tool the parts are checked with.
+
+---
+
+## 330 · Our own ISO writer
+
+[The entry](journal/330-iso-1.md)
+
+Start: on the host, after `make mkiso`
+
+| Type | You should see |
+|---|---|
+| `tools/mkiso/target/release/mkiso -b stage1.bin -o /tmp/t.iso build/iso64` | nothing, and `/tmp/t.iso` |
+| `xorriso -indev /tmp/t.iso -find /` | `'/STAGE1.BIN'`, `'/KERNEL/KERNEL.ELF'`, ... |
+| `make run64` | TheTaaJ booting from `image64.iso`, made by mkiso |
+
+Automated: `cargo test` in `tools/mkiso`; `make boot64-test stick64-test install64-test`.

@@ -32,7 +32,7 @@ The order matters here: each item is needed by the ones after it.
 | J21 | **R4 rustc runs on TheTaaJ**, cross-built with `x.py`; `taajfs.rlib` byte for byte as the host's | L | |
 | J22 | **R5 a Makefile driving rustc without cargo**, checked against cargo on the host | L | |
 | J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | The bootloader change itself is MaK-WSL's (rule 5); TheJat-VM ports nasm The bootloader half (stage2 built with clang) on MaK-WSL's branch `boot-secure` (journal entry 259), merged |
-| J24 | **R6 our own ISO 9660 / El Torito writer** (a Rust program) | M | |
+| J24 | **R6 our own ISO 9660 / El Torito writer** (a Rust program) | M | **Done (`iso-1`)**: `tools/mkiso` - ISO 9660 with El Torito (BIOS and UEFI) and the hybrid MBR with partition 1's own descriptors and appended partitions, reproducible to the byte; every image and script uses it, xorriso only reads one in a host test |
 | J25 | **R6 the milestone**: `make` on TheTaaJ builds everything, the image boots and passes test64, and builds itself again to the same bytes | L | |
 
 ### Memory, also needed for big builds

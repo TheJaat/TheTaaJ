@@ -1,0 +1,64 @@
+//! keyring (K182): every request and the answer, written and read back
+//! as the same request - the test that would have found the generator's
+//! `message` field shadowing `decode`'s input (Sign read as nothing).
+
+use crate::keyring::*;
+
+fn round(request: Request, out: &mut [u8]) {
+    let n = match request {
+        Request::Version(m) => m.encode(out),
+        Request::Ping(m) => m.encode(out),
+        Request::Make(m) => m.encode(out),
+        Request::Open(m) => m.encode(out),
+        Request::List(m) => m.encode(out),
+        Request::Forget(m) => m.encode(out),
+        Request::Unlock(m) => m.encode(out),
+        Request::Lock(m) => m.encode(out),
+        Request::State(m) => m.encode(out),
+        Request::Seal(m) => m.encode(out),
+        Request::Unseal(m) => m.encode(out),
+        Request::Sign(m) => m.encode(out),
+        Request::Public(m) => m.encode(out),
+        Request::Derive(m) => m.encode(out),
+        Request::Describe(m) => m.encode(out),
+    }
+    .expect("fits");
+    assert_eq!(Request::decode(&out[..n]), Some(request), "{request:?}");
+    // One byte short is not the request (for those with a field), nor is
+    // one byte more for those whose last field has a fixed size.
+    assert_ne!(Request::decode(&out[..n.saturating_sub(1)]), Some(request));
+}
+
+#[test]
+fn every_keyring_request_reads_back_as_itself() {
+    let mut out = [0u8; 512];
+    for request in [
+        Request::Version(Version { version: 1 }),
+        Request::Ping(Ping),
+        Request::Make(Make { kind: 3, name: "disk" }),
+        Request::Make(Make { kind: 1, name: "" }),
+        Request::Open(Open { name: "disk" }),
+        Request::List(List),
+        Request::Forget(Forget { name: "old" }),
+        Request::Unlock(Unlock { passphrase: b"a passphrase" }),
+        Request::Lock(Lock),
+        Request::State(State),
+        Request::Seal(Seal { aad: b"bound", data: b"secret" }),
+        Request::Seal(Seal { aad: b"", data: b"" }),
+        Request::Unseal(Unseal { aad: &[7; 255], sealed: &[1; 41] }),
+        Request::Sign(Sign { data: b"a package" }),
+        Request::Sign(Sign { data: b"" }),
+        Request::Public(Public),
+        Request::Derive(Derive { kind: 1, context: b"disk 1" }),
+        Request::Describe(Describe),
+    ] {
+        round(request, &mut out);
+    }
+    let n = Answer { status: 12, data: b"x" }.encode(&mut out).unwrap();
+    assert_eq!(Answer::decode(&out[..n]), Some(Answer { status: 12, data: b"x" }));
+    // The numbers and handles idl/keyring.idl gives.
+    assert_eq!((OP_SEAL, OP_SIGN, OP_DERIVE, Derive::HANDLES, Make::HANDLES, Sign::HANDLES), (16, 18, 20, 2, 2, 1));
+    // A name that is not UTF-8, and additional data longer than its byte says.
+    assert_eq!(Open::decode(&[3, 0xff]), None);
+    assert_eq!(Seal::decode(&[16, 5, 1, 2]), None);
+}

@@ -205,6 +205,16 @@ fn ping_bytes(ping: servicefile::Ping) -> &'static [u8] {
         Ping::NamesList => &[registry::protocol::LIST],
     }
 }
+/// The most handles init waits on at once: the kernel's limit.
+const WATCHED_MAX: usize = abi::WAIT_HANDLES_MAX as usize;
+/// Init's own in that wait: its requests, power, init.services, init.power.
+const WATCHED_OWN: usize = 4;
+/// Each service's at most: its process, its watchdog's answers, its hold.
+const WATCHED_PER_SERVICE: usize = 3;
+// Every service init can start has a file (SERVICE_FILES): checked when
+// init is built, not found at a boot.
+const _: () = assert!(WATCHED_OWN + WATCHED_PER_SERVICE * SERVICE_FILES.len() <= WATCHED_MAX);
+
 /// How often a watched service is asked whether it is there, in ticks.
 const PING_EVERY: u64 = 100;
 /// And how soon a ping that could not be sent is tried again.
@@ -1054,6 +1064,10 @@ fn main() -> i64 {
     let Ok((audit_in, audit_out)) = keeper.pair("audit.in") else { return 2 };
     let Ok((audit_look_in, audit_look_out)) = keeper.pair("audit.look.in") else { return 2 };
     let Ok((swap_in, swap_out)) = keeper.pair("swap.in") else { return 2 };
+    // The keyring's two (K182): keys made and used, and the ring
+    // unlocked, locked and its kept keys listed and forgotten too.
+    let Ok((keyring_in, keyring_out)) = keeper.pair("keyring.in") else { return 2 };
+    let Ok((keyring_admin_in, keyring_admin_out)) = keeper.pair("keyring.admin.in") else { return 2 };
     AUDIT.store(audit_out, core::sync::atomic::Ordering::Relaxed);
     // The file service's requests. init keeps both ends, as it does the
     // keyboard's: a restarted fs takes over the same queue, and clients
@@ -1149,7 +1163,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 103] = [
+    let named: [(&str, Handle); 107] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1175,6 +1189,11 @@ fn main() -> i64 {
         // Swap memory, asked of swapd (E5).
         ("swap.in", swap_in),
         ("swap.out", swap_out),
+        // The keyring (K182).
+        ("keyring.in", keyring_in),
+        ("keyring.out", keyring_out),
+        ("keyring.admin.in", keyring_admin_in),
+        ("keyring.admin.out", keyring_admin_out),
         // Looking at memory and processes; with WRITE, setting the clock.
         ("system", system),
         ("files.in", files_in),
@@ -1640,14 +1659,16 @@ fn main() -> i64 {
     // Room for every service there is: at 128 bytes, the two USB class
     // drivers (K78) cut the line short on a machine with USB, before the
     // last ones (power) - which tests look for.
-    let mut line = Buffer::<256>::new();
+    let mut line = Buffer::<512>::new();
     let _ = write!(line, "[init] started:");
     for service in services.iter().filter(|s| !s.given_up) {
         let _ = write!(line, " {}", service.name);
     }
     println!("{}; supervising", core::str::from_utf8(line.as_bytes()).unwrap_or("?"));
     if recovering {
-        let mut line = Buffer::<128>::new();
+        // As long as the line above: at 128 it lost the last names of a
+        // machine with USB.
+        let mut line = Buffer::<512>::new();
         let _ = write!(line, "[init] adopted, still running:");
         for name in &adopted {
             let _ = write!(line, " {name}");
@@ -1664,8 +1685,14 @@ fn main() -> i64 {
 
     loop {
         // Watch every service still running, and the request channel.
-        let mut watched = [0u64; 48];
-        let mut which = [0usize; 48];
+        // Room for all a wait may take (the kernel's limit). Each service
+        // is up to three of them - its process, its watchdog's answers,
+        // its hold - and init has four of its own; WATCHED_MAX is checked
+        // against every service file when init is built. (It was 48: keyd, K182,
+        // made a machine with USB need 49, and init panicked at every
+        // start.)
+        let mut watched = [0u64; WATCHED_MAX];
+        let mut which = [0usize; WATCHED_MAX];
         let mut count = 0;
         for (n, service) in services.iter().enumerate() {
             if !service.given_up {
