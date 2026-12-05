@@ -340,6 +340,9 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 330 | [Our own ISO writer (TheJat-WSL/ci, merged after its night test)](330-iso-1.md) | written | `455306b8` (TheKernel `3246dc3`) |
 | 331 | [A yield gives the CPU away again, three faults on main, and a race in the log test (sched-yield) (MaK-WSL/sched, merged after its night test)](331-sched-yield.md) | written | `6eb2f770` (TheKernel `ed2cad1`) |
 | 332 | [What the night's test64 runs found (2026-12-03) (MaK-WSL/sched, merged after its night test)](332-test-day-fixes.md) | written | `ffdcac0e` (TheKernel `e7862f7`) |
+| 333 | [zlib on TheTaaJ's disk, for programs compiled there (TheJat-WSL/ci, merged after its night test)](333-ports-zlib.md) | written | `7da84556` (TheKernel `a873341`) |
+| 334 | [NASM on TheTaaJ: the BIOS loader's assembler runs there (TheJat-WSL/ci, merged after its night test)](334-ports-nasm.md) | written | `3affcd03` (TheKernel `9365e17`) |
+| 335 | [patch: a diff applied, on TheTaaJ (TheJat-WSL/ci, merged after its night test)](335-ports-patch.md) | written | `c4e3db90` (TheKernel `252f125`) |
 
 ## How to run what the entries describe
 

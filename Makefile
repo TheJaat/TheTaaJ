@@ -5,7 +5,7 @@ KERNEL_DIR = kernel
 .PHONY: all clean run iso ramdisk modules servers librt disk tfstool tfsdisk tfstool-rs tfscheck fatcheck \
         kernel64 iso64 run64 run-disk boot64-test smp64-test big64-test kernel64-test coverage coverage-raise fault64-test test64 test64-again \
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
-        tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
+        tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test thread64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 \
         llvm64 llvm-aarch64 clang-tblgen llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64
 
@@ -346,7 +346,7 @@ TAAJ_LDFLAGS = -static -nostdlib --gc-sections -s -T user/user.ld
 ifeq ($(HAVE_CC),yes)
 C_PROGRAMS   = chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib ccrypto sh $(C_TOOLS)
 # The everyday tools (J47), in C against this C library: on every disk.
-C_TOOLS      = head tail sort grep find diff xargs sed tar awk
+C_TOOLS      = head tail sort grep find diff xargs sed tar awk patch
 ROOT_FILES   = 4
 C_KEYS       = c h e l l o ret c h e l l o spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c h e l l o spc f a i l ret c h e l l o spc e x i t ret c h e l l o spc f l o a t ret w i t h spc f i l e s spc c f i l e spc c h e c k ret c f i l e spc c a t spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc n o f i l e spc w e l c o m e ret w i t h spc r e a d o n l y spc c f i l e spc w r i t e spc c n o spc x ret w i t h spc f i l e s spc c f i l e spc w r i t e spc c n o t e spc m a d e spc b y spc c ret w i t h spc r e a d o n l y spc c f i l e spc c a t spc l o n g spc shift-dot spc c l o n g ret c f i l e spc c a t spc shift-comma spc l o n g spc shift-dot spc c l o n g 2 ret c f i l e ret c a s k ret a d a ret 4 0 ret x ret 2 ret ctrl-d c a s k spc o n e ret f i r s t ret e c h o spc a f t e r ret e c h o spc a d a spc shift-dot spc w h o ret c a s k spc o n e spc shift-comma spc w h o ret c a t spc l o n g spc shift-backslash spc c w o r d s spc minus n spc 3 ret w i t h spc r e a d o n l y spc c w o r d s spc minus n spc 2 5 spc slash b i n slash c w o r d s spc l o n g spc shift-dot spc c w 1 ret c w o r d s spc minus n spc 5 spc shift-comma spc l o n g spc shift-dot spc c w 2 ret c w o r d s spc l o n g ret c w o r d s spc minus n spc n o n e ret c w o r d s spc minus x ret w i t h spc f i l e s spc c s t d i o spc c h e c k ret c s t d i o spc l i n e s spc w e l c o m e ret c s t d i o spc l i n e s spc shift-comma spc w e l c o m e ret w i t h spc r e a d o n l y spc c s t d i o spc l i n e s spc l o n g spc shift-dot spc c n u m ret w i t h spc f i l e s spc c s t d i o spc c o p y spc l o n g spc c c o p y ret c s t d i o spc o r d e r ret c s t d i o spc e n d spc shift-dot spc c e n d ret c s t d i o spc l o s t spc shift-dot spc c l o s t ret c s t d i o spc e n d ret c s t d i o ret c p r i n t spc o n e spc shift-apostrophe t w o spc w o r d s shift-apostrophe ret c p r i n t spc l o n g spc shift-backslash spc w c ret c p r i n t spc shift-dot spc p o u t ret c m e m ret c m e m spc s o r t spc p e a r spc a p p l e spc f i g spc a p p l e ret c m e m spc h u g e ret c m e m spc t w i c e ret c h e l l o spc e r r spc shift-dot spc c e r r ret c h e l l o spc a spc b spc shift-dot spc c o u t ret c h e l l o spc x spc shift-backslash spc w c ret w i t h spc p r o g r a m s spc c l i b ret c l i b spc a s s e r t ret c l i b spc s m a s h ret c c r y p t o ret c p r i m e s spc 1 0 0 ret ~ c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c p r i m e s spc $(call spell-keys,$(CPRIMES_LIMIT)) spc shift-7 ret c f l o a t spc 1 spc shift-7 ret c f l o a t spc 2 spc shift-7 ret c f l o a t spc 3 spc shift-7 ret c f l o a t spc 4 spc shift-7 ret t i m e spc w a i t ret ~~
 EXPECT_C     = ;^Hello from C;^argc 1\s*$$;^argc 3\s*$$;^argv\[1\] one\s*$$;^argv\[2\] two words\s*$$;^chello exited with code 3;^chello exited with code 4;^7.0 / 2 \* 4 = 14\s*$$;^chello: this line is on standard error;^files: 48 checks, all passed;^cfile: welcome: this program was not given that;^cfile: nofile: no such file or directory;^cno: the files are read-only here;^cnote: 10 bytes;^usage: cfile cat;^hello, ada \(typed\);^cask: not a number: x;^total: 42;^one line: first \(typed\);^after\s*$$;^one line: ada \(from a file or another program\);^ +301  300\s*$$;^ +300  line\s*$$;^1200 words, 302 different;^cwords: long: this program was not given that;^0 words, 0 different;^cwords: -n needs a number from 1 up, not .none.;^usage: cwords \[-n COUNT\];^streams: 52 checks, all passed;^cstdio: welcome: this program was not given that;^   1  Hello from the host;^ccopy: 4692 bytes;^write was called second - printf was called first\s*$$;^no new line, and still here;^usage: cstdio lines;^printf: 42 -7 ff 0X2A \[   hi\] \[hi   \] \[00042\] x 100.\s*$$;^sizes: 18446744073709551615 -9223372036854775808\s*$$;^printf returned 6\s*$$;^snprintf: wanted 12, kept <hello, >;^argument 2 of 2: two words\s*$$;^puts: a line of its own\s*$$;^fputs and putchar\s*$$;^cprint: 9 lines went to standard output;^cprint: 7 lines went to standard output;^1 line, 1 word, 601 bytes;^strings: 28 checks, all passed;^memory: 20 checks, all passed;^apple apple fig pear\s*$$;^cmem: no memory for a terabyte;^cmem exited with code 1;^malloc: free or realloc of a block already freed;^cmem was ended by signal 6 \(SIGABRT\);^3 lines, 7 words, 30 bytes;^library: [0-9]+ checks, all passed;^library: atexit ran its handlers, newest first;\[clib:[0-9]+\] error: syslog says: no such file or directory;^libc/programs/clib.c:[0-9]+: main: assertion failed: number == 2;^clib was ended by signal 6 \(SIGABRT\);^stack protector: a function's stack frame was overwritten \(stack smashing\);^crypto: [0-9]+ checks, all passed;^cprimes: 25 primes below 100\s*$$;^\[4\] cprimes $(CPRIMES_LIMIT);cfloat 1: 30000000 rounds, 0 wrong;cfloat 2: 30000000 rounds, 0 wrong;cfloat 3: 30000000 rounds, 0 wrong;cfloat 4: 30000000 rounds, 0 wrong;^took [0-9]+\.[0-9][0-9] s; the 4 CPUs worked for [0-9]+\.[0-9][0-9] s in all
@@ -756,7 +756,7 @@ endif
 # RUN_DISK_BOOT=yes (the stick sets it): /boot too (put-boot), the
 # loader and kernel `install` puts on a disk (K12). It needs iso64 built.
 RUN_DISK_BOOT ?= no
-run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 tfstool-rs $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
+run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 tfstool-rs $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
 	@for program in $(DISK_PROGRAMS); do \
@@ -773,11 +773,14 @@ ifeq ($(RUN_DISK_BOOT),yes)
 endif
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_DISK) $(TCC_X86_DIR) $(LIBC_A)
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zlib.sh $(RUN_DISK) $(C_BIN)/libz.a
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-sources.sh $(RUN_DISK) x86_64 $(TCC_X86_DIR)
 	@for program in $(CXX_PROGRAMS); do \
 	    $(call put-program,$(RUN_DISK),$$program,$(CXX_X86_DIR)/bin/$$program) || exit 1; \
 	done
 	@$(call put-program,$(RUN_DISK),make,$(C_BIN)/make)
+	@$(call put-program,$(RUN_DISK),nasm,$(NASM_X86_DIR)/nasm)
+	@$(call put-program,$(RUN_DISK),ndisasm,$(NASM_X86_DIR)/ndisasm)
 	@clang $(TAAJ_CFLAGS) -c $(THREADS_C) -o $(C_BIN)/threads.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/threads.o $(LIBC_A) -o $(C_BIN)/threads
 	@$(call put-program,$(RUN_DISK),threads,$(C_BIN)/threads)
 	@clang $(TAAJ_CFLAGS) -c $(BIGMEM_C) -o $(C_BIN)/bigmem.o && ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/bigmem.o $(LIBC_A) -o $(C_BIN)/bigmem
@@ -1819,7 +1822,7 @@ aarch64-test-disk: user-aarch64 cprogs-aarch64 tfstool-rs
 # TaajFS volume kept from one run to the next, its programs replaced
 # with the ones just built.
 RUN_A64_DISK = $(BUILD_DIR)/aarch64/taaj-disk.img
-run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 tfstool-rs
+run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aarch64 zlib-aarch64 nasm-aarch64 tfstool-rs
 	@mkdir -p $(BUILD_DIR)/aarch64
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
@@ -1835,11 +1838,14 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	$(call put-site,$(RUN_A64_DISK))
 ifeq ($(HAVE_CC),yes)
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-tcc.sh $(RUN_A64_DISK) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a
+	@TFSTOOL=$(TFSTOOL_RS) tools/put-zlib.sh $(RUN_A64_DISK) $(C_A64_BIN)/libz.a
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-sources.sh $(RUN_A64_DISK) aarch64 $(TCC_A64_DIR)
 	@for program in $(CXX_PROGRAMS); do \
 	    $(call put-program,$(RUN_A64_DISK),$$program,$(CXX_A64_DIR)/bin/$$program) || exit 1; \
 	done
 	@$(call put-program,$(RUN_A64_DISK),make,$(C_A64_BIN)/make)
+	@$(call put-program,$(RUN_A64_DISK),nasm,$(NASM_A64_DIR)/nasm)
+	@$(call put-program,$(RUN_A64_DISK),ndisasm,$(NASM_A64_DIR)/ndisasm)
 	@clang $(TAAJ_A64_CFLAGS) -c $(THREADS_C) -o $(C_A64_BIN)/threads.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/threads.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/threads
 	@$(call put-program,$(RUN_A64_DISK),threads,$(C_A64_BIN)/threads)
 	@clang $(TAAJ_A64_CFLAGS) -c $(BIGMEM_C) -o $(C_A64_BIN)/bigmem.o && ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/bigmem.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/bigmem
@@ -2548,13 +2554,39 @@ else
 	@echo "Clang or lld not found: no tcc for AArch64 (sudo apt install clang lld)"
 endif
 
+# NASM 3.01 (ports/nasm, J23): the assembler the BIOS loader is written
+# for, as a program on TheTaaJ - nasm and ndisasm, compiled by clang for
+# each CPU, linked with its libc.a and zlib (NASM's own copy is not
+# taken). nasm-host builds the same sources for the host, which
+# nasm64-test compares TheTaaJ's output with. tools/build-nasm.sh says
+# how; ports/nasm/config/config.h is its configuration, by hand.
+NASM_X86_DIR  = $(BUILD_DIR)/nasm/x86_64
+NASM_A64_DIR  = $(BUILD_DIR)/nasm/aarch64
+NASM_HOST_DIR = $(BUILD_DIR)/nasm/host
+nasm64: libc64 zlib64
+ifeq ($(HAVE_CC),yes)
+	@AR=$(LLVM_AR) tools/build-nasm.sh x86_64 $(NASM_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no nasm (sudo apt install clang lld)"
+endif
+
+nasm-aarch64: cprogs-aarch64 zlib-aarch64
+ifeq ($(HAVE_CC),yes)
+	@AR=$(LLVM_AR) tools/build-nasm.sh aarch64 $(NASM_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a $(C_A64_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no nasm for AArch64 (sudo apt install clang lld)"
+endif
+
+nasm-host:
+	@AR=$(LLVM_AR) tools/build-nasm.sh host $(NASM_HOST_DIR)
+
 # tcc on TheTaaJ compiles three programs there, which run there; then
 # the C library and every C program, by a script (libc/build.taaj);
 # then a program typed into the editor. What it wrote is compared, byte
 # for byte, with what the cross compiler writes from the same sources.
-tcc64-test: iso64 user64 tcc64 tfstool-rs
+tcc64-test: iso64 user64 tcc64 zlib64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) EDIT=$(USER_BIN)/edit $(KERNEL64_DIR)/scripts/tcc-test.sh x86_64 $(ISO64_IMG) $(TCC64_LOG).disk $(TCC64_LOG) $(TCC_X86_DIR) $(LIBC_A)
+	@TFSTOOL=$(TFSTOOL_RS) EDIT=$(USER_BIN)/edit LIBZ_A=$(C_BIN)/libz.a $(KERNEL64_DIR)/scripts/tcc-test.sh x86_64 $(ISO64_IMG) $(TCC64_LOG).disk $(TCC64_LOG) $(TCC_X86_DIR) $(LIBC_A)
 	@echo "tcc64-test passed"
 else
 	@echo "FAIL: tcc needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -2835,7 +2867,10 @@ endif
 # CPU, compiled as the C library's own C is. The library's
 # configure would set Z_HAVE_UNISTD_H; it is said here instead, and a
 # program using zlib.h is compiled with the same (ZLIB_CFLAGS), so that
-# both agree on what zconf.h declares.
+# both agree on what zconf.h declares. On a disk (J56), tools/put-zlib.sh
+# installs it as configure would - /lib/libz.a, /include/zlib.h and a
+# zconf.h that says it itself - for programs compiled on TheTaaJ with
+# -lz (tcc64-test and aarch64-tcc-test compile one there).
 ZLIB_PARTS  = adler32 compress crc32 deflate gzclose gzlib gzread gzwrite infback inffast inflate inftrees trees uncompr zutil
 ZLIB_CFLAGS = -DZ_HAVE_UNISTD_H -I ports/zlib
 zlib64: libc64
@@ -3036,10 +3071,34 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 pages boot is not run"
 endif
 
-aarch64-tcc-test: kernel-aarch64 user-aarch64 tcc-aarch64 tfstool-rs
+# NASM on TheTaaJ (J23): it assembles the BIOS loader's own sources
+# there, with its Makefiles' command lines, and each file it writes -
+# stage1.bin and its listing, mbr.bin, diskboot.bin, stage2.o,
+# longmode.o, mbr.bin taken apart by ndisasm - is the host's NASM's,
+# byte for byte (kernel64/scripts/nasm-test.sh).
+NASM64_LOG    = $(BUILD_DIR)/nasm64.log
+NASM_A64_LOG  = $(BUILD_DIR)/aarch64/nasm.log
+nasm64-test: iso64 nasm64 nasm-host tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/nasm-test.sh x86_64 $(ISO64_IMG) $(NASM64_LOG).disk $(NASM64_LOG) $(NASM_X86_DIR) $(NASM_HOST_DIR) $(BOOTLOADER_DIR)
+	@echo "nasm64-test passed"
+else
+	@echo "FAIL: nasm needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-nasm-test: kernel-aarch64 nasm-aarch64 nasm-host tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) EDIT=$(A64_USER_BIN)/edit $(KERNEL64_DIR)/scripts/tcc-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TCC_A64_LOG).disk $(TCC_A64_LOG) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/nasm-test.sh aarch64 $(KERNEL_A64_IMAGE) $(NASM_A64_LOG).disk $(NASM_A64_LOG) $(NASM_A64_DIR) $(NASM_HOST_DIR) $(BOOTLOADER_DIR)
+	@echo "aarch64-nasm-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 nasm boot is not run"
+endif
+
+aarch64-tcc-test: kernel-aarch64 user-aarch64 tcc-aarch64 zlib-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) EDIT=$(A64_USER_BIN)/edit LIBZ_A=$(C_A64_BIN)/libz.a $(KERNEL64_DIR)/scripts/tcc-test.sh aarch64 $(KERNEL_A64_IMAGE) $(TCC_A64_LOG).disk $(TCC_A64_LOG) $(TCC_A64_DIR) $(C_A64_BIN)/libc.a
 	@echo "aarch64-tcc-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 tcc boot is not run"
@@ -3302,6 +3361,8 @@ TEST64_PARTS = \
 	aarch64-llvm-test \
 	aarch64-tcc-test \
 	tcc64-test \
+	nasm64-test \
+	aarch64-nasm-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \

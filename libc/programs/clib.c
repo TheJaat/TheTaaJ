@@ -71,6 +71,11 @@ extern uintptr_t __stack_chk_guard;
 static int checks;
 static int failures;
 
+/* C's constants of stdio.h (NASM sizes its file names by FILENAME_MAX,
+ * J23): a whole path fits, and at least C's eight streams. */
+_Static_assert(FILENAME_MAX == PATH_MAX, "FILENAME_MAX is a whole path");
+_Static_assert(FOPEN_MAX >= 8, "FOPEN_MAX is at least C's eight");
+
 /* Whether a changed after b, to the nanosecond. */
 static int newer(const struct stat *a, const struct stat *b)
 {
@@ -612,6 +617,18 @@ static void files(void)
     check(stream != NULL && fgets(line, sizeof line, stream) != NULL && strcmp(line, "Hello from the host\n") == 0,
           "fdopen and read a line");
     check(stream != NULL && fclose(stream) == 0, "fclose a stream fdopen made");
+    /* fopen's other letters (J23: NASM opens its sources "rt"). */
+    stream = fopen("welcome", "rt");
+    check(stream != NULL && fgets(line, sizeof line, stream) != NULL && strcmp(line, "Hello from the host\n") == 0,
+          "fopen \"rt\": text, the same as binary");
+    if (stream)
+        fclose(stream);
+    stream = fopen("welcome", "re");
+    check(stream != NULL && (fcntl(fileno(stream), F_GETFD) & FD_CLOEXEC), "fopen \"re\": closed on exec");
+    if (stream)
+        fclose(stream);
+    errno = 0;
+    check(fopen("welcome", "rq") == NULL && errno == EINVAL, "fopen with a letter it does not know: EINVAL");
 
     check(getenv("PATH") == NULL, "getenv: no environment");
     /* execvp runs a program in this one's place (entry 100): one that

@@ -1,0 +1,4 @@
+# ndisasm: it reads the file it takes apart, and only reads: what it
+# says goes to standard output.
+uses files from files.look
+uses tmp from tmp.look
