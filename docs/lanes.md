@@ -211,10 +211,8 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 
 | Item | Wave | Note |
 |---|---|---|
-| J85 | 2 | `termios` (after `desktop`'s K44) |
 | J84 | 2 | `&` and job control (with `desktop`'s K45) |
 | J91 | 3 | The everyday tools: J47 done (the tools entry), sed, awk, tar, xargs done (the text tools entry); J48 left |
-| J48 | 3 | The pager and help for each command: after J85 (the terminal's raw mode) and the desktop lane's shell work |
 | J57 | 3 | exec without the go-between |
 | J90 | 3 | A shared libc (after `memory`'s J29, K87) |
 

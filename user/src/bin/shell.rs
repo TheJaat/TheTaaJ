@@ -232,6 +232,47 @@ enum Grant {
     Shell,
 }
 
+/// `help`'s table (J48): the names each entry is found by, and what it
+/// says. `help` alone lists the names - the whole text had grown past
+/// the screen's height, and the top of it scrolled away; `help NAME`
+/// shows the entries with NAME.
+const HELP: &[(&str, &str)] = &[
+    ("help", "help [NAME]   the names there is help for; the help for NAME\n"),
+    ("echo", "echo TEXT   print TEXT (a word with spaces: \"two words\", 'two words', two\\ words)\n"),
+    ("clear", "clear   clear the screen\n"),
+    ("uptime", "uptime   the time since the machine started\n"),
+    ("mem", "mem   the memory: in use, free, the kernel's\n"),
+    ("ps", "ps   the processes\n"),
+    ("> >> <", "COMMAND > FILE, >> FILE, < FILE   output into FILE, added to it; input from it\n  (with no input given, a program reads what is typed; Ctrl+D ends it)\n"),
+    ("|", "A | B   what A prints is what B reads\n"),
+    ("; && ||", "A; B, A && B, A || B   one, then the other; B if A worked; B if it did not\n"),
+    ("if while for case function", "if, while, for, case, NAME() { ...; }   the shell's language (sh)\n"),
+    ("variables $ $? $( *", "NAME=value, $NAME, $?, $(COMMAND), *.c   variables; the last status;\n  a command's output; the files that match\n"),
+    ("& jobs kill wait", "COMMAND &   run in the background\njobs   list the jobs in the background\nkill N   end job N\nwait   wait for them all (Ctrl+C: stop waiting)\n"),
+    ("cd pwd", "cd [DIR], pwd   go to DIR (to the root); say where this is\n"),
+    ("time", "time COMMAND   run COMMAND, and say how long it took\n"),
+    ("stty", "stty size   the terminal's rows and columns\nstty raw N   the next N keys, as a program in raw mode gets them\n"),
+    ("terminal", "terminal   another terminal, in a window, with a shell of its own\n"),
+    ("exit", "exit   end this shell, in a terminal opened by `terminal`\n"),
+    ("source", "source FILE   run FILE's lines as commands; stop at one that fails\n"),
+    (".", ". FILE   run FILE as one script, in this shell\n"),
+    ("run", "run NAME ARGS   run a program: a file, or hello, peek (Ctrl+C stops it)\nNAME ARGS   the same, for a file in the root (./NAME, or a path with a /,\n  for one elsewhere)\n"),
+    ("ls", "ls [DIR...]   list a directory (this one)\n"),
+    ("cat wc", "cat FILE...   show files\nwc FILE...   count lines, words and bytes\n"),
+    ("less", "less FILE, COMMAND | less   a file a screen at a time: Space, b, j, k,\n  g, G, /TEXT and Enter, n, N, q (with a pipe, it prints it all: the keys\n  come only on standard input)\n"),
+    ("yes", "yes [TEXT]   print TEXT (y) for ever\n"),
+    ("write append", "write FILE TEXT, append FILE TEXT   set, or add to, FILE\n"),
+    ("mv cp", "mv FROM TO, cp FROM TO   move or rename; copy a file\n"),
+    ("mkdir rm", "mkdir DIR...   make directories\nrm NAME...   remove files, empty directories\n  (a name is a path from here, ../plan - or /from/the/root)\n"),
+    ("given", "given   say what it was given\n"),
+    ("with", "with files COMMAND   run COMMAND with the files too (readonly: to read)\nwith programs COMMAND   the files, and it may start programs (clang x.c -o x)\n"),
+    ("fs", "fs stall SECONDS   a test: the file service goes silent\n"),
+    ("disk", "disk, disk read N, disk write N TEXT   size; show sector N; set it\ndisk check   test the disk driver\ndisk stall SECONDS   a test: the disk driver goes silent\ndisk crash N   a test: the disk driver dies in the middle of its Nth write\ndisk crash at S   a test: ... in the middle of the next write to sector S\n"),
+    ("display", "display layout NAME   the keyboard's layout: us, dvorak\ndisplay accel LEVEL   the mouse's acceleration: 0 (off) to 3\ndisplay contrast on|off, display zoom N   high contrast; a magnifier\ndisplay stall SECONDS   a test: the display goes silent\ndisplay crash terminal   a test: the terminal crashes, the screen stays\ndisplay crash wm   a test: the window manager crashes, the windows stay\n(F11 hangs the keyboard driver, F12 crashes it)\n"),
+    ("services", "services [NAME]   the services the shell can ask for; ask for one\n"),
+    ("poweroff reboot", "poweroff, reboot   stop the services, then switch the machine off or reset it\n"),
+];
+
 struct Shell {
     /// Where the shell asks for services by name.
     services: Services,
@@ -520,6 +561,43 @@ macro_rules! tell {
 }
 
 impl Shell {
+    /// `help` (J48): the names, as many to a row as the terminal is wide;
+    /// `help NAME`: every entry found by NAME. An unknown name fails, as
+    /// bash's does.
+    fn help(&self, arguments: &[String]) {
+        match arguments {
+            [] => {
+                let width = self.columns().clamp(20, 200);
+                let mut text = String::from("help NAME for one of these (less FILE: a file a screen at a time):\n");
+                let mut row = String::from(" ");
+                for name in HELP.iter().flat_map(|(names, _)| names.split(' ')) {
+                    if row.len() + 1 + name.len() >= width {
+                        text.push_str(&row);
+                        text.push('\n');
+                        row = String::from(" ");
+                    }
+                    row.push(' ');
+                    row.push_str(name);
+                }
+                text.push_str(&row);
+                text.push('\n');
+                self.write(text.as_bytes());
+            }
+            [name] => {
+                let found: String =
+                    HELP.iter().filter(|(names, _)| names.split(' ').any(|n| n == name)).map(|(_, text)| *text).collect();
+                if found.is_empty() {
+                    say!(self, "help: nothing on {name} - help lists the names\n");
+                    self.failed.set(true);
+                    self.status.set(1);
+                } else {
+                    self.write(found.as_bytes());
+                }
+            }
+            _ => self.write(b"usage: help [NAME]\n"),
+        }
+    }
+
     /// Output of the command being run: `echo`'s text, `ps`'s table.
     /// It goes where the line said - a file, the next command - or
     /// else to the user.
@@ -966,61 +1044,8 @@ impl Shell {
         let rest = arguments.join(" ");
         let rest = rest.as_str();
         match command.as_str() {
-            "help" => self.write(
-                b"commands:\n\
-                  \x20 help, echo TEXT   this list; print TEXT\n\
-                  \x20   (a word with spaces: \"two words\", 'two words', two\\ words)\n\
-                  \x20 clear, uptime, mem, ps   clear the screen; time since boot; memory;\n\
-                  \x20              processes\n\
-                  \x20 COMMAND > FILE, >> FILE, < FILE   output into, added to; input from\n\
-                  \x20                  (with no input given, a program reads what is typed;\n\
-                  \x20                  Ctrl+D ends it)\n\
-                  \x20 A | B        what A prints is what B reads\n\
-                  \x20 A; B, A && B, A || B   one, then the other; B if A worked; if not\n\
-                  \x20 if, while, for, case, NAME() { ...; }   the shell's language (sh)\n\
-                  \x20 NAME=value, $NAME, $?, $(COMMAND), *.c   variables; the last status;\n\
-                  \x20              a command's output; the files that match\n\
-                  \x20 COMMAND &    run in the background: jobs lists those, kill N ends\n\
-                  \x20              job N, wait waits for them all\n\
-                  \x20 cd [DIR], pwd    go to DIR (to the root); say where this is\n\
-                  \x20 time COMMAND     run COMMAND, and say how long it took\n\
-                  \x20 stty size        the terminal's rows and columns\n\
-                  \x20 stty raw N       the next N keys as a program in raw mode gets them\n\
-                  \x20 terminal         another terminal, in a window, with a shell of its own\n\
-                  \x20 exit             end this shell, in a terminal opened by `terminal`\n\
-                  \x20 source FILE      run FILE's lines as commands; stop at one that fails\n\
-                  \x20 . FILE           run FILE as one script, in this shell\n\
-                  \x20 run NAME ARGS    run a program: a file, or hello, peek (Ctrl+C stops it)\n\
-                  \x20 NAME ARGS    the same, for a file in the root (./NAME, or a\n\
-                  \x20              path with a /, for one elsewhere). On the disk:\n\
-                  \x20   ls [DIR...]        list a directory (this one)\n\
-                  \x20   cat FILE..., wc FILE...   show files; count lines and words\n\
-                  \x20   yes [TEXT]         print TEXT (y) for ever\n\
-                  \x20   write FILE TEXT, append FILE TEXT   set, or add to, FILE\n\
-                  \x20   mv FROM TO, cp FROM TO   move or rename; copy a file\n\
-                  \x20   mkdir DIR...       make directories\n\
-                  \x20   rm NAME...         remove files, empty directories\n\
-                  \x20   (a name is a path from here, ../plan - or /from/the/root)\n\
-                  \x20   given              say what it was given\n\
-                  \x20 with files COMMAND      run COMMAND with the files too (readonly: to read)\n\
-                  \x20 with programs COMMAND   the files, and it may start programs (clang x.c -o x)\n\
-                  \x20 fs stall SECONDS   a test: the file service goes silent\n\
-                  \x20 disk stall SECONDS, display stall SECONDS   the same,\n\
-                  \x20              for the disk driver and the display\n\
-                  \x20 (F11 hangs the keyboard driver, F12 crashes it)\n\
-                  \x20 display layout NAME   the keyboard's layout: us, dvorak\n\
-                  \x20 display accel LEVEL   the mouse's acceleration: 0 (off) to 3\n\
-                  \x20 display contrast on|off, display zoom N   high contrast; a magnifier\n\
-                  \x20 display crash terminal   a test: the terminal crashes, the screen stays\n\
-                  \x20 display crash wm   a test: the window manager crashes, the windows stay\n\
-                  \x20 services [NAME]   the services the shell can ask for; ask for one\n\
-                  \x20 disk, disk read N, disk write N TEXT   size; show sector N; set it\n\
-                  \x20 disk check        test the disk driver\n\
-                  \x20 disk crash N      a test: the disk driver dies in the middle of its Nth write\n\
-                  \x20 disk crash at S   a test: ... in the middle of the next write to sector S\n\
-                  \x20 poweroff, reboot  stop the services, then switch the machine off or reset it\n",
-            ),
-"clear" => self.screen_only(b"\x0c"),
+            "help" => self.help(arguments),
+            "clear" => self.screen_only(b"\x0c"),
             "uptime" => self.uptime(),
             "terminal" => self.open_terminal(),
             "stty" => match arguments {
@@ -2325,9 +2350,12 @@ impl Shell {
             if piece == CTRL_D {
                 return false;
             }
+            // A raw key marked as a key (J85: Ctrl+C or Ctrl+D in a raw
+            // mode) goes to the program as the key it is.
+            let piece = abi::stream::as_typed(&piece);
             let length = 1 + piece.len();
             feed.message[0] = abi::stream::DATA;
-            feed.message[1..length].copy_from_slice(&piece);
+            feed.message[1..length].copy_from_slice(piece);
             feed.wanted = false;
             if taaj::send(feed.to, &feed.message[..length], &[]).is_err() {
                 return false;
@@ -2480,15 +2508,24 @@ impl Shell {
     /// else one from the keyboard driver - waiting for it, and looking
     /// after the background jobs meanwhile.
     fn next_key(&self, input: &mut [u8; PIECE_MAX]) -> Result<usize, Error> {
-        if let Some(key) = self.typed_ahead.borrow_mut().pop_front() {
+        let n = if let Some(key) = self.typed_ahead.borrow_mut().pop_front() {
             input[..key.len()].copy_from_slice(&key);
-            return Ok(key.len());
+            key.len()
+        } else {
+            self.ask_to_read();
+            match self.attend(Until::Key, input)? {
+                Attended::Key(n) => n,
+                Attended::Ended(_) => return Err(Error::InvalidArgument), // not asked for
+            }
+        };
+        // At the prompt the terminal is raw: Ctrl+D comes marked as a
+        // key (J85), and the line editor takes it as the key it is.
+        let key = abi::stream::as_typed(&input[..n]);
+        let length = key.len();
+        if length != n {
+            input.copy_within(n - length..n, 0);
         }
-        self.ask_to_read();
-        match self.attend(Until::Key, input)? {
-            Attended::Key(n) => Ok(n),
-            Attended::Ended(_) => Err(Error::InvalidArgument), // not asked for
-        }
+        Ok(length)
     }
 }
 

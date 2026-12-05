@@ -348,6 +348,8 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 338 | [keyd's lines after the shell's prompt (TheJat-WSL/ci, merged after its night test)](338-keyring-test-2.md) | written | `cdc0f470` (TheKernel `b9b4197`) |
 | 339 | [One shell language: the keyboard's shell reads sh (J82) (MaK-WSL/sched, merged after its night test)](339-shell-1.md) | written | `780cd8a9` (TheKernel `2511085`) |
 | 340 | [LLVM 23 on TheTaaJ, for rustc (TheJat-WSL/ci, merged after its night test)](340-llvm-23b.md) | written | `6b4edda4` (TheKernel `e5be72e`) |
+| 341 | [termios: a C program sets the terminal's modes and asks its size (J85) (MaK-WSL/sched, merged after its night test)](341-shell-2.md) | written | `b611b923` (TheKernel `e66f822`) |
+| 342 | [A pager, and help a command at a time (J48) (MaK-WSL/sched, merged after its night test)](342-shell-3.md) | written | `3ccd4867` |
 
 ## How to run what the entries describe
 

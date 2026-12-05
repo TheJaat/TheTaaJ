@@ -1,0 +1,6 @@
+# less (J48): it pages a file it only reads - the channel that cannot
+# change anything, as cat's.
+uses files from files.look
+uses tmp from tmp.look
+uses dev
+uses proc

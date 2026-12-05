@@ -125,6 +125,7 @@ pub mod sh;
 pub mod sh_system;
 pub mod signals;
 pub mod system;
+pub mod terminal;
 pub mod threads;
 pub mod timers;
 
