@@ -46,6 +46,10 @@ Found as the x86_64 tests ran on TheTaaJ, the morning of 2026-12-05:
 - **clang 23 colours its diagnostics** on TheTaaJ's terminal, as on any. `clang-test.sh` reads its log without the escapes now.
 - **clang 23 words a failed link differently**: "linker command failed with exit code 1" (18: "ld.lld command failed ..."). The test takes 23's.
 - **A new tree built libc++ 23 with clang 18** (the night runner's first run of this branch: "attribute '__visibility__' is not supported by '#pragma clang attribute'", in libc++'s first header). The Makefile puts the host LLVM 23 first on PATH only if it is there when the Makefile is read, and nothing built it first; my own tree had it, so my runs never showed it. Now `make test64` builds it as its step 0, in a make of its own, so every step after it finds it; and a C++ build without it says "make host-llvm first".
+- **The second night run's first try** (the host LLVM 23 now built first, in a new tree), three more, each only a new tree could show:
+  - **The host's own tests had no sanitizer runtimes.** `tools-check` and `libc-test` build programs for the host with ASan and UBSan, and LLVM 23, first on PATH, has no compiler-rt ("cannot find libclang_rt.asan.a"). Those tests need nothing of 23's - they compare with glibc and GNU's tools - so their recipes get the PATH from before LLVM 23 (`SYSTEM_PATH`): the system's clang. Building compiler-rt into the host LLVM would have added more hours to every new tree.
+  - **libmake's count**: tcc builds `fenv.c` on TheTaaJ now, and `libc-make-test.sh` still said 58 files (19 and libm's 39); now 59. `tcc-test.sh` compares `fenv.o` with the host's too.
+  - **std's build asked the network**: cargo, building std again for this branch's headers, went to update the crates.io registry and the download failed. std-1's journal says it downloads nothing; it did not - it found the registry cached, and the network up. Now `--offline`, so it is true.
 - Before tonight, on the way (the earlier commits): `setbuf` missing, `__cxa_thread_atexit` not built for TheTaaJ, and two definitions of `setsid` after main's std-1 came in (main's kept).
 
 ## How I checked it

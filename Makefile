@@ -197,6 +197,12 @@ export PATH := $(HOME)/.cargo/bin:$(PATH)
 # byte-for-byte checks the same release on both sides.
 HOST_LLVM_VERSION = 23.1.5
 HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
+# The PATH before LLVM 23 is put first: the host's own tests (tools-check,
+# libc-test) build programs for the host with ASan and UBSan, checked
+# against glibc and GNU's tools, and are built by the system's clang -
+# the host LLVM 23 has no sanitizer runtimes (compiler-rt), and they need
+# nothing of 23's.
+SYSTEM_PATH := $(PATH)
 ifneq ($(wildcard $(HOST_LLVM)/bin/clang),)
 export PATH := $(HOST_LLVM)/bin:$(PATH)
 HAVE_HOST_LLVM = yes
@@ -1383,6 +1389,7 @@ fuzz:
 # to GNU's - the same output and exit status for the same command on the
 # same input (diff: as short an edit as GNU's, and `patch` takes it).
 TOOLS_HOST = $(BUILD_DIR)/tools-host
+tools-check libc-test: PATH := $(SYSTEM_PATH)
 tools-check:
 	@mkdir -p $(TOOLS_HOST)
 	@for tool in $(C_TOOLS); do \
@@ -2177,7 +2184,7 @@ define rust-hello
 	@rm -f $(RUST_STD_DIR)/$(1)/libunwind.a && $(LLVM_AR) rcs $(RUST_STD_DIR)/$(1)/libunwind.a $(3)/obj/unwind/*.o
 	cd ports/rust/hello && RUSTC=$(abspath $(RUST_TAAJ))/bin/rustc \
 	    RUSTFLAGS="-L $(abspath $(RUST_STD_DIR))/$(1) -C link-arg=-T$(abspath user/cxx.ld) -C link-arg=-lunwind" \
-	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q -Zbuild-std=std,panic_unwind -Zjson-target-spec \
+	    $(abspath $(RUST_TAAJ))/bin/cargo build --release -q --offline -Zbuild-std=std,panic_unwind -Zjson-target-spec \
 	    --target ../$(1)-unknown-taaj.json --target-dir $(abspath $(RUST_STD_DIR))/target/$$(cut -c1-16 $(abspath $(RUST_TAAJ))/.taaj-stamp)
 	@cp $(RUST_STD_DIR)/target/$$(cut -c1-16 $(RUST_TAAJ)/.taaj-stamp)/$(1)-unknown-taaj/release/rusthello $(RUST_STD_DIR)/rusthello-$(1)
 endef
