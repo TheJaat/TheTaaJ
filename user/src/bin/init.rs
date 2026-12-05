@@ -944,7 +944,19 @@ fn main() -> i64 {
         // (Started once: not again by an init started again, K147.)
         match *target {
             Some(_) if recovering => {}
-            Some((name, info, [device, dma, _])) => start_target(launcher, number, name, &info, device, dma, target_in),
+            Some((name, info, [device, dma, _])) => {
+                start_target(launcher, number, name, &info, device, dma, target_in);
+                // The driver's copy is now the only reading end:
+                // `start_target` closed init's, and keeper keeps the
+                // sending end alone (as `close_end` would). A driver that
+                // ends - an AHCI controller with no disk on it, as a
+                // q35's own is, exits at once - closes the channel with
+                // it, and whoever asks for this disk (mnt, at its start;
+                // the installer) is told at once that nobody is there.
+                // Kept open by keeper, a request waited for ever, and
+                // init stopped mnt for not answering (K76's).
+                keeper.keep(kept, &[1], &[target_out]);
+            }
             None => {
                 keeper.close_end(kept, (target_in, target_out), 0);
             }
