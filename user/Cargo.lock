@@ -98,6 +98,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lineedit"
+version = "0.1.0"
+dependencies = [
+ "script",
+]
+
+[[package]]
 name = "net"
 version = "0.1.0"
 dependencies = [
@@ -180,6 +187,7 @@ dependencies = [
  "image",
  "input",
  "keyring",
+ "lineedit",
  "net",
  "nvme",
  "protocols",

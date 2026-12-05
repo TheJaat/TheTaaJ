@@ -1,0 +1,9 @@
+[package]
+name = "lineedit"
+version = "0.1.0"
+edition = "2021"
+description = "The shell's line editor (J83): editing, history, search and completion, as pure logic"
+publish = false
+
+[dependencies]
+script = { path = "../script" }

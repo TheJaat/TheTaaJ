@@ -229,24 +229,48 @@ def initializer_bytes(arch, inits):
     return found
 
 
-def auto_constants(crate):
-    """(name, type) of each #define of the headers the crate also has."""
+def auto_constants(crate, usable):
+    """(name, type) of each #define of the headers the crate also has.
+    `usable`: the types other than Rust's own and C's (c_*) that this
+    module can name - its own, and the crate's root's."""
     out = compile_c("x86_64", "", ["-dM", "-E"])
     macros = {}
     for line in out.splitlines():
         m = re.match(r"#define (\w+) (.+)$", line)
         if m and (not m.group(1).startswith("_") or m.group(1).startswith(("_SC_", "_PC_"))):
             macros[m.group(1)] = m.group(2)
-    known = {}
-    for root, _, files in os.walk(os.path.join(crate, "src")):
+    # Each name's type is the one most of the crate's systems give it -
+    # its Unix ones first (TheTaaJ is one), then any - ties broken by the
+    # type's name. Not the first file found: os.walk goes in the order the
+    # file system keeps a directory, which differs from machine to
+    # machine, and teeos's `O_CLOEXEC: u32` came first on one (MaK-WSL,
+    # the night test of 2026-12-04), where std wants the c_int that 36 of
+    # the crate's 38 definitions have - std did not build there.
+    unix_votes, votes = {}, {}
+    for root, dirs, files in os.walk(os.path.join(crate, "src")):
+        dirs.sort()
         # Not this module's own files (src/unix/taaj, src/new/taaj): the
         # crate's other systems say which names and types it has.
         if os.path.basename(root) == "taaj" or os.sep + "taaj" + os.sep in os.path.relpath(root, crate) + os.sep:
             continue
-        for name in files:
+        in_unix = (os.path.relpath(root, crate) + os.sep).startswith(os.path.join("src", "unix") + os.sep)
+        for name in sorted(files):
             if name.endswith(".rs"):
                 for m in re.finditer(r"pub const (\w+): ([\w:]+) =", open(os.path.join(root, name), errors="replace").read()):
-                    known.setdefault(m.group(1), m.group(2).replace("crate::", ""))
+                    kind = m.group(2).replace("crate::", "")
+                    for table in (unix_votes, votes) if in_unix else (votes,):
+                        table.setdefault(m.group(1), {}).setdefault(kind, 0)
+                        table[m.group(1)][kind] += 1
+    # Only types TheTaaJ's module can name: Linux's `Ioctl` is the most
+    # given type of TCGETS and its kin (shell-1's termios), and there is
+    # no such type here.
+    def nameable(kinds):
+        return {k: n for k, n in kinds.items() if k in PRIMITIVE or k.startswith("c_") or k in usable}
+    known = {}
+    for name, kinds in votes.items():
+        kinds = nameable(unix_votes.get(name, {})) or nameable(kinds)
+        if kinds:
+            known[name] = min(kinds, key=lambda kind: (-kinds[kind], kind))
     skip = ("pthread_", "sighandler_t", "sem_t", "locale_t", "DIR", "int_least", "int_fast", "uint_least", "uint_fast")
     return [(n, known[n]) for n in sorted(macros)
             if n in known and not known[n].startswith(skip) and "INITIALIZER" not in n
@@ -286,7 +310,13 @@ def main():
         # The crate: OUT is its src/unix/taaj/mod.rs.
         crate = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[2])))))
         given = {n for n, _ in consts}
-        consts += [c for c in auto_constants(crate) if c[0] not in given]
+        root = set()
+        for name in ("lib.rs", "primitives.rs", "types.rs", os.path.join("unix", "mod.rs")):
+            path = os.path.join(crate, "src", name)
+            if os.path.exists(path):
+                root |= set(re.findall(r"^\s*pub type (\w+)", open(path, errors="replace").read(), re.M))
+        usable = root | set(types) | set(opaques) | set(typestructs)
+        consts += [c for c in auto_constants(crate, usable) if c[0] not in given]
     inits = [(r.split()[0], r.split()[1]) for w, r in items if w == "initializer"]
     exported = set(types) | set(opaques) | set(typestructs)
 

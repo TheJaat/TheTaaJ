@@ -20,15 +20,20 @@
 //! with a handle to the new process, which lets the shell wait for it
 //! to end - and end it: Ctrl+C stops the program in the foreground.
 //!
-//! The line being typed is not the shell's to edit: the terminal does
-//! that (K?-line-discipline - `term`, or the serial port's driver, with
+//! The line typed at the prompt is the shell's to edit (J83, the
+//! `lineedit` crate): while it waits there, it asks the terminal for
+//! every key as it comes, without echo (abi::display::MODE, raw; Ctrl+C
+//! still the terminal's), and shows the line itself - the cursor moved
+//! with the arrows, the lines typed before with Up and Down, a search
+//! back through them with Ctrl+R, a name filled in with Tab. The history
+//! is kept in /.sh_history; /.shrc, if there is one, is run at the start.
+//! While a line runs, the terminal is as it always was - it edits the
+//! line (K?-line-discipline - `term`, or the serial port's driver, with
 //! `input::discipline`), shows it as it is typed, and sends it whole at
-//! Enter. So what comes from the keyboard is lines, and Ctrl+C alone
-//! (the terminal has dropped the line and shown "^C"), and Ctrl+D alone
-//! on an empty line. And it does so when the shell says it waits for
-//! the next line (abi::display::READ): a line typed while a program runs
-//! is kept by the terminal, unseen, and shows up after the program's
-//! output, at the next prompt - as when the shell edited it.
+//! Enter - for the programs and for `read`. Either way a key is taken
+//! only when the shell says it waits for one (abi::display::READ): what
+//! is typed while a program runs is kept by the terminal, unseen, and
+//! shows up after the program's output, at the next prompt.
 //!
 //! Lines typed while a program runs belong to whoever reads next. A
 //! program in the foreground that was given no other input has the
@@ -102,12 +107,20 @@ use core::fmt::Write;
 
 use abi::ProcessEntry;
 use taaj::disk::Disk;
-use input::line::Command;
 use taaj::files::{path, FileError, Files, Kind};
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Buffer, Error, Handle};
 
 taaj::program!(main);
+
+// The shell's language (J82): libc's sh.rs, the same file `sh -c` and
+// make's recipes run - lists, pipelines, if/while/for/case, functions,
+// variables, $(...), wildcards - here with this shell as its system
+// (`Keyboard`). It is host-tested alone, by `make libc-test`. Not all of
+// it is asked for here (wordexp's checks are libc's), hence the allow.
+#[path = "../../../libc/src/sh.rs"]
+#[allow(dead_code)]
+mod sh;
 
 const LINE_MAX: usize = input::discipline::LINE_MAX;
 /// The most the terminal sends at once: a whole line and its "\n".
@@ -138,14 +151,38 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 
 /// The shell's own commands - the words `run_words` knows, and must be
 /// kept the same as. They read no input, so in a pipeline one may only
-/// stand first.
+/// stand first. (echo, cd, pwd, exit and source are the language's
+/// builtins, sh.rs's, since J82.)
 const OWN_COMMANDS: &[&str] =
-    &["help", "echo", "cd", "pwd", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "source", "poweroff", "reboot", "stty", "terminal", "exit"];
-/// The largest script `source` reads.
+    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal"];
+/// The largest script `source` and `.` read - and the most a `read`
+/// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
-/// How deep scripts may run scripts: deep enough for any real use, and
-/// a script that sources itself stops instead of running for ever.
-const SOURCE_DEPTH_MAX: u32 = 4;
+/// Where the lines typed are kept between sessions (J83): read at the
+/// start, written at `exit`, `poweroff` and `reboot` - what the file
+/// has then, with the lines typed here added. In the root: $HOME is not
+/// set here, and `cd` alone goes there.
+const HISTORY_FILE: &str = ".sh_history";
+/// Run at the start, if it is there (J83): definitions, `cd`, anything.
+const START_FILE: &str = ".shrc";
+/// The most the history file is read: HISTORY_MAX lines of LINE_MAX.
+const HISTORY_FILE_MAX: u64 = (lineedit::HISTORY_MAX * (LINE_MAX + 1)) as u64;
+/// How long the history's file requests wait for an answer, in ticks:
+/// one second. Not the files' ten: a file service that does not answer
+/// at `poweroff` loses this session's lines, and the machine still goes
+/// off.
+const HISTORY_PATIENCE: u64 = 100;
+/// How long the terminal is waited for to say how wide it is, at each
+/// prompt, in ticks; past that, the width it said last.
+const SIZE_PATIENCE: u64 = 10;
+/// The most names Tab is given to choose from.
+const COMPLETIONS_MAX: usize = 1000;
+/// How deep `$(...)` and a builtin first in a pipeline - each a copy of
+/// the language run here, in this shell, on its stack - may sit inside
+/// one another. sh.rs bounds a copy's own depth (functions, scripts);
+/// this bounds the copies: `f() { echo $(f); }; f` ends with a message,
+/// not with the shell's stack.
+const COPIES_MAX: u32 = 8;
 /// "one CPU" or "4 CPUs": how many, in words a sentence can use.
 fn cpus_text(cpus: u64) -> String {
     if cpus == 1 {
@@ -231,14 +268,25 @@ struct Shell {
     /// there, a directory `cd` could not go to. Cleared as each line
     /// starts; `source` reads it after each line.
     failed: Cell<bool>,
-    /// How many scripts are running inside one another.
-    sourcing: Cell<u32>,
+    /// The status of what ran last, as `$?` has it (J82): a program's
+    /// exit code; 127 for a command that is not there, 126 for one that
+    /// cannot be run; 128 + N for a program ended by signal N. Of a
+    /// pipeline, the last command's that failed (as bash's pipefail):
+    /// `cat nofile | wc` fails - `source` stops there, as it always has.
+    status: Cell<i32>,
+    /// `time`'s clocks when it began, one for each `time` running
+    /// (`time time ls`): what `Keyboard::own_after` reads.
+    timings: RefCell<Vec<(u64, Option<u64>)>>,
+    /// How many copies of the language run here, inside one another
+    /// (COPIES_MAX).
+    copies: Cell<u32>,
+    /// Ctrl+C was pressed while the line read a typed line (`read x`):
+    /// the language is told so at its next question (`interrupted`).
+    interrupt: Cell<bool>,
     /// This shell is an extra terminal's (K?-more-terminals), started by
     /// another shell: `exit` ends it. The first terminal's shell is
     /// init's, which would only start it again.
     extra: bool,
-    /// `exit` was typed: the shell ends after this line.
-    exiting: Cell<bool>,
     /// A READ that found the screen's queue full, to send again
     /// (`ask_to_read`).
     read_unsent: Cell<bool>,
@@ -246,6 +294,53 @@ struct Shell {
     /// processes, kept - not waited for, and not jobs: each ends when its
     /// window is closed, or its shell exits.
     terminals: RefCell<Vec<Handle>>,
+    /// The line typed at the prompt, and the lines typed before (J83).
+    /// Borrowed only while keys are taken, and to save the history:
+    /// never while a line runs, which may save it (`poweroff`).
+    editor: RefCell<lineedit::Editor>,
+    /// The terminal's width, as it last said (0: not known yet).
+    columns: Cell<usize>,
+}
+
+/// A whole file as text, if it is there, a file, at most `most` bytes,
+/// and UTF-8: the history file (J83).
+fn read_whole(files: &Files, name: &str, most: u64) -> Option<String> {
+    match files.stat(name) {
+        Ok((Kind::File, size)) if size <= most => {}
+        _ => return None,
+    }
+    let mut bytes = Vec::new();
+    // No more than said, whatever the file grew to since.
+    files.read(name, |piece| bytes.extend_from_slice(&piece[..piece.len().min((most as usize).saturating_sub(bytes.len()))])).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// One command of a pipeline, as this shell runs it: its words, and
+/// the file its input comes from and the one its output goes to, if it
+/// said so (`< FILE`; `> FILE`, or `>> FILE` - the true).
+#[derive(Default)]
+struct Command {
+    words: Vec<String>,
+    output: Option<(String, bool)>,
+    input: Option<String>,
+    /// A builtin, a function or a compound command (`{ ...; }`,
+    /// `while ...`) in a pipeline: the language's copy of itself (J82).
+    /// First in the pipeline it runs here, its output kept - as one of
+    /// the shell's own commands does. After a `|` it must run beside the
+    /// programs, so it is the `sh` program, and `words` say so.
+    here: Option<sh::Copy>,
+}
+
+/// What `redirected` changed, to put back (`restore`).
+struct Saved {
+    /// The redirections as they were.
+    previous: Redirection,
+    /// The output file named, for a message if writing to it failed.
+    output: Option<String>,
+    /// Whether the input, and the output, were the ones from before -
+    /// carried in, and so carried back out.
+    input_carried: bool,
+    output_carried: bool,
 }
 
 /// Programs the shell started and has not finished with: one program,
@@ -470,54 +565,96 @@ impl Shell {
         }
     }
 
-    /// Gets the line's output file and input file ready, before the
-    /// command runs. False - with the reason said - if either cannot
-    /// be: then nothing is run, and nothing was changed.
+    /// Gets a command's output file and input file ready, before it
+    /// runs: the input from a file that is there, and the output file
+    /// made, or emptied. Why not, if either cannot be: then nothing is
+    /// to run, and nothing was changed.
     ///
     /// The output file is made, or emptied, here - before the command
     /// starts, as in a Unix shell. So `ls > list` lists `list` itself,
     /// empty; and `cat < f > f` empties `f` before `cat` has read it.
     /// The input is looked at first, so that a line whose input is not
     /// there does not cost an output file its contents.
-    fn redirect(&self, input: Option<&String>, output: Option<&(String, bool)>) -> bool {
+    fn prepare(&self, input: Option<&String>, output: Option<&(String, bool)>) -> Result<(Option<Supply>, Option<Sink>), String> {
         let here = self.directory.borrow().clone();
-        let mut redirection = Redirection::default();
+        let mut supply = None;
         if let Some(name) = input {
             let path = path::resolve(&here, name);
             let Some(files) = self.look.as_ref().or(self.files.as_ref()) else {
-                tell!(self, "{name}: no file service\n");
-                return false;
+                return Err(alloc::format!("{name}: no file service"));
             };
             match files.stat(&path) {
                 Ok((Kind::File | Kind::Symlink, _)) => {}
-                Ok((Kind::Directory, _)) => {
-                    tell!(self, "{name}: is a directory\n");
-                    return false;
-                }
-                Err(error) => {
-                    tell!(self, "{name}: {}\n", error.describe());
-                    return false;
-                }
+                Ok((Kind::Directory, _)) => return Err(alloc::format!("{name}: is a directory")),
+                Err(error) => return Err(alloc::format!("{name}: {}", error.describe())),
             }
-            redirection.input = Some(Supply::File(path));
+            supply = Some(Supply::File(path));
         }
+        let mut sink = None;
         if let Some((name, append)) = output {
             let path = path::resolve(&here, name);
             let Some(files) = &self.files else {
-                tell!(self, "{name}: no file service\n");
-                return false;
+                return Err(alloc::format!("{name}: no file service"));
             };
             // Adding nothing makes the file if it is not there, and
             // leaves it alone if it is.
             let made = if *append { files.append(&path, &[]) } else { files.write(&path, &[]) };
             if let Err(error) = made {
-                tell!(self, "{name}: {}\n", error.describe());
-                return false;
+                return Err(alloc::format!("{name}: {}", error.describe()));
             }
-            redirection.output = Some(Sink::File(path));
+            sink = Some(Sink::File(path));
         }
-        *self.redirection.borrow_mut() = redirection;
-        true
+        Ok((supply, sink))
+    }
+
+    /// Changes where output goes and input comes from, for a command
+    /// (`prepare`), until `restore`. What it does not change is carried
+    /// in from before: `{ ls; echo x < f; } > list` puts both in list.
+    /// An input carried in is still taken by the first program that
+    /// reads it; one not taken goes back out.
+    fn redirected(&self, input: Option<&String>, output: Option<&(String, bool)>) -> Result<Saved, String> {
+        let (supply, sink) = self.prepare(input, output)?;
+        let mut previous = self.redirection.take();
+        let (input_carried, output_carried) = (supply.is_none(), sink.is_none());
+        let mut next = Redirection {
+            input: supply.or_else(|| previous.input.take()),
+            background: previous.background,
+            text: previous.text.clone(),
+            ..Redirection::default()
+        };
+        if output_carried {
+            // The output as it was - and what has been kept of it, and
+            // whether writing it failed: one output, before and after.
+            next.output = previous.output.clone();
+            next.kept = core::mem::take(&mut previous.kept);
+            next.overflowed = core::mem::take(&mut previous.overflowed);
+            next.failed = previous.failed.take();
+        } else {
+            next.output = sink;
+        }
+        *self.redirection.borrow_mut() = next;
+        Ok(Saved { previous, output: output.map(|(name, _)| name.clone()), input_carried, output_carried })
+    }
+
+    /// Puts back what `redirected` changed. False - said - if writing
+    /// the output file it opened failed on the way.
+    fn restore(&self, saved: Saved) -> bool {
+        let Saved { mut previous, output, input_carried, output_carried } = saved;
+        let done = self.redirection.take();
+        if input_carried {
+            previous.input = done.input;
+        }
+        let mut written = true;
+        if output_carried {
+            previous.kept = done.kept;
+            previous.overflowed = done.overflowed;
+            previous.failed = done.failed;
+        } else if let (Some(name), Some(error)) = (output, done.failed) {
+            tell!(self, "{name}: {}\n", error.describe());
+            written = false;
+        }
+        *self.redirection.borrow_mut() = previous;
+        written
     }
 
     fn screen_only(&self, bytes: &[u8]) {
@@ -528,150 +665,124 @@ impl Shell {
 
     /// The prompt says where the shell is: "taaj:/docs> ". On the
     /// screen only - the log has the line that follows it.
-    fn prompt(&self) {
+    fn prompt(&self) -> String {
         // Before the prompt is the moment to say which background jobs
         // have ended: never in the middle of another command's output.
         self.report_jobs();
-        let mut text = Buffer::<{ LINE_MAX + 16 }>::new();
-        let _ = write!(text, "taaj:{}> ", path::display(&self.directory.borrow()));
+        let text = alloc::format!("taaj:{}> ", path::display(&self.directory.borrow()));
         self.screen_only(text.as_bytes());
+        text
     }
 
-    /// `cd DIR`: makes DIR the current directory, if it is one. `cd`
-    /// alone goes to the root. The new directory is worked out from the
-    /// text ("..", ".", a leading '/'), and then the file service is
-    /// asked one thing: is that a directory?
-    fn cd(&self, argument: &str) {
-        let wanted = path::resolve(&self.directory.borrow(), argument);
-        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else {
-            return self.write(b"cd: no file service\n");
-        };
-        match files.stat(&wanted) {
-            Ok((Kind::Directory, _)) => return *self.directory.borrow_mut() = wanted,
-            Ok((Kind::File | Kind::Symlink, _)) => say!(self, "cd: {argument}: not a directory\n"),
-            Err(error) => say!(self, "cd: {argument}: {}\n", error.describe()),
-        }
-        self.failed.set(true);
+    /// The prompt, and the line editor ready for a new line (J83): the
+    /// terminal asked for every key, unshown - the editor shows them.
+    fn begin_line(&self) {
+        let prompt = self.prompt();
+        self.set_mode(abi::display::MODE_SIGNALS);
+        let columns = self.columns();
+        self.editor.borrow_mut().begin(&prompt, columns);
     }
 
-    /// `source FILE`: the file's lines, run one by one as if typed -
-    /// except blank lines and those that begin with `#`, which are for
-    /// the reader. Each is shown first, after a `+`, so the screen says
-    /// how far it got.
-    ///
-    /// It stops at the first line that fails, and says which. A Unix
-    /// shell would go on (unless told `set -e`); but a script here is a
-    /// build, and a build that goes on after a compiler error only
-    /// buries the error under the ones that follow from it.
-    fn source(&self, name: &str) {
-        let path = path::resolve(&self.directory.borrow(), name);
-        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else {
-            self.failed.set(true);
-            return tell!(self, "source: no file service\n");
-        };
-        let size = match files.stat(&path) {
-            Ok((Kind::File | Kind::Symlink, size)) => size,
-            Ok((Kind::Directory, _)) => {
-                self.failed.set(true);
-                return tell!(self, "source: {name}: is a directory\n");
-            }
-            Err(error) => {
-                self.failed.set(true);
-                return tell!(self, "source: {name}: {}\n", error.describe());
-            }
-        };
-        if size > SCRIPT_MAX {
-            self.failed.set(true);
-            return tell!(self, "source: {name}: longer than {} KiB\n", SCRIPT_MAX / 1024);
+    /// The terminal's width: asked at each prompt - a window may have
+    /// been made narrower - but not waited for long (SIZE_PATIENCE).
+    fn columns(&self) -> usize {
+        if let Some((columns, _)) = self.size(SIZE_PATIENCE) {
+            self.columns.set(columns as usize);
         }
-        if self.sourcing.get() >= SOURCE_DEPTH_MAX {
-            self.failed.set(true);
-            return tell!(self, "source: {name}: scripts {SOURCE_DEPTH_MAX} deep - does one source itself?\n");
-        }
-        let mut script = Vec::new();
-        if let Err(error) = files.read(&path, |piece| script.extend_from_slice(piece)) {
-            self.failed.set(true);
-            return tell!(self, "source: {name}: {}\n", error.describe());
-        }
-        let Ok(script) = String::from_utf8(script) else {
-            self.failed.set(true);
-            return tell!(self, "source: {name}: not text (not UTF-8)\n");
-        };
-        self.sourcing.set(self.sourcing.get() + 1);
-        for (n, line) in script.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            println!("[shell] {name} line {}: {line:?}", n + 1);
-            tell!(self, "+ {line}\n");
-            self.run(line);
-            if self.failed.get() {
-                tell!(self, "source: {name}: stopped at line {}\n", n + 1);
-                break;
-            }
-        }
-        self.sourcing.set(self.sourcing.get() - 1);
+        self.columns.get()
     }
 
-    /// Runs a line as it was typed: divides it into words - spaces,
-    /// quotes, backslashes (input::line) - and runs those. A line that
-    /// cannot be divided, because a quote was never closed, is not run
-    /// at all: half a command is worse than none.
-    ///
-    /// The line may also say where the output goes and where the input
-    /// comes from. That holds for the whole line - `time ls > list`
-    /// puts the listing and the time in `list` - and is forgotten when
-    /// the line is done. And it may be several commands joined by `|`:
-    /// then the input is the first one's and the output the last one's.
-    fn run(&self, text: &str) {
-        self.failed.set(false);
-        let line = match input::line::parse(text) {
-            Ok(line) => line,
-            Err(error) => {
-                self.failed.set(true);
-                return tell!(self, "{}\n", error.describe());
-            }
-        };
-        let commands = &line.commands;
-        // `parse` gives at least one command, so there is a first and
-        // a last - the same one, on most lines.
-        let (Some(first), Some(last)) = (commands.first(), commands.last()) else { return };
-        if line.background {
-            // The shell's own commands are this code, running now:
-            // they are over before "do not wait" could mean anything.
-            // `run` and `with` start a program, which is what the &
-            // is then for. (First in a pipeline one runs to its end,
-            // and the & is for the programs after it.)
-            if let ([only], false) = (commands.as_slice(), matches!(name(first), "run" | "with")) {
-                if OWN_COMMANDS.contains(&name(only)) {
-                    return tell!(self, "{} is one of the shell's own commands: it cannot run in the background\n", name(only));
+    /// The history file, read into the editor: at the start.
+    fn load_history(&self) {
+        let Some(files) = self.history_files() else { return };
+        if let Some(text) = read_whole(&files, HISTORY_FILE, HISTORY_FILE_MAX) {
+            self.editor.borrow_mut().load_history(&text);
+        }
+    }
+
+    /// The lines typed here, added to the history file (`exit`,
+    /// `poweroff`, `reboot`). Quietly not, if it cannot be: a disk that
+    /// is read-only, a file service that does not answer.
+    fn save_history(&self) {
+        let Some(files) = self.history_files() else { return };
+        let Ok(mut editor) = self.editor.try_borrow_mut() else { return };
+        // What another terminal's shell saved meanwhile stays. A file
+        // too long to be the history's is not read, and is replaced.
+        let file = read_whole(&files, HISTORY_FILE, HISTORY_FILE_MAX).unwrap_or_default();
+        let text = editor.to_save(&file);
+        if text == file {
+            return;
+        }
+        match files.write(HISTORY_FILE, text.as_bytes()) {
+            Ok(_) => editor.saved(),
+            Err(error) => println!("[shell] the history was not saved: {}", error.describe()),
+        }
+    }
+
+    /// The file service for the history: the root's, with HISTORY_PATIENCE.
+    fn history_files(&self) -> Option<Files> {
+        self.files.as_ref().map(|files| Files::with_patience(files.channel(), HISTORY_PATIENCE))
+    }
+
+    /// What Tab could put in place of `word` (J83). A command's name -
+    /// the first word, with no '/' in it: the shell's own commands, the
+    /// language's builtins, and the files in the root and in /bin (where
+    /// a bare name is looked for). Anything else: the names in the
+    /// directory the word names, a directory's with '/' after it. Names
+    /// starting with '.' only when the word does.
+    fn completions(&self, word: &str, command: bool) -> Vec<String> {
+        let mut words: Vec<String> = Vec::new();
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return words };
+        let hidden = |name: &str, prefix: &str| name.starts_with('.') && !prefix.starts_with('.');
+        if command && !word.contains('/') {
+            for name in OWN_COMMANDS.iter().copied().chain(sh::builtins()) {
+                if name.starts_with(word) {
+                    words.push(String::from(name));
                 }
             }
-            let watched: usize = 1 + self.jobs.borrow().iter().map(|job| job.processes.len() + 1).sum::<usize>();
-            if watched + commands.len() + 1 > WATCHED_MAX {
-                return self.tell(b"too many jobs are running: end one first (jobs, kill N)\n");
+            for directory in ["", "bin"] {
+                let _ = files.list(directory, |name, kind, _| {
+                    if kind != Kind::Directory && name.starts_with(word) && !hidden(name, word) && words.len() < COMPLETIONS_MAX {
+                        words.push(String::from(name));
+                    }
+                });
             }
+        } else {
+            let (directory, prefix) = match word.rfind('/') {
+                Some(at) => word.split_at(at + 1),
+                None => ("", word),
+            };
+            let path = path::resolve(&self.directory.borrow(), if directory.is_empty() { "." } else { directory });
+            let _ = files.list(&path, |name, kind, _| {
+                if name.starts_with(prefix) && !hidden(name, prefix) && words.len() < COMPLETIONS_MAX {
+                    let slash = if kind == Kind::Directory { "/" } else { "" };
+                    words.push(alloc::format!("{directory}{name}{slash}"));
+                }
+            });
         }
-        if !self.redirect(first.input.as_ref(), last.output.as_ref()) {
-            return self.failed.set(true);
-        }
-        {
-            let mut redirection = self.redirection.borrow_mut();
-            redirection.background = line.background;
-            // The line without its &, and the spaces before it.
-            redirection.text = String::from(text.trim().trim_end_matches('&').trim_end());
-        }
-        match commands.as_slice() {
-            [only] => self.run_words(&only.words),
-            several => self.run_pipeline(several),
-        }
-        // `take` leaves an empty Redirection behind: the next line
-        // starts with none.
-        let done = self.redirection.take();
-        if let (Some((name, _)), Some(error)) = (&last.output, done.failed) {
-            self.failed.set(true);
-            tell!(self, "{name}: {}\n", error.describe());
+        words.sort();
+        words.dedup();
+        words
+    }
+
+    /// `cd DIR` (sh.rs's builtin, which asks this): makes DIR the
+    /// current directory, if it is one; why not, if not. (`cd` alone
+    /// goes to the root: $HOME is not set here, and sh.rs then goes to
+    /// "/".) The new directory is worked out from the text ("..", ".",
+    /// a leading '/'), and then the file service is asked one thing: is
+    /// that a directory?
+    fn chdir(&self, argument: &str) -> Result<(), String> {
+        let wanted = path::resolve(&self.directory.borrow(), argument);
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else {
+            return Err(String::from("no file service"));
+        };
+        match files.stat(&wanted) {
+            Ok((Kind::Directory, _)) => {
+                *self.directory.borrow_mut() = wanted;
+                Ok(())
+            }
+            Ok((Kind::File | Kind::Symlink, _)) => Err(String::from("not a directory")),
+            Err(error) => Err(String::from(error.describe())),
         }
     }
 
@@ -692,7 +803,9 @@ impl Shell {
     /// One of the shell's own commands can only be first. It cannot
     /// run "at the same time" - it is this code - so it runs to its
     /// end with its output kept in memory, and that is then sent to
-    /// the next command as a file would be.
+    /// the next command as a file would be. So does a builtin or a
+    /// compound command first (`echo x | wc`, `for ...; done | wc`):
+    /// the language, run here (`run_copy`).
     fn run_pipeline(&self, commands: &[Command]) {
         if commands.len() > PIPELINE_MAX {
             self.failed.set(true);
@@ -705,7 +818,7 @@ impl Shell {
         // Every program is found and read before any is started: a
         // mistyped name at the end must not let the commands before it
         // run - `rm notes | wcc` would have removed the file.
-        let own_first = OWN_COMMANDS.contains(&name(&commands[0]));
+        let own_first = commands[0].here.is_some() || OWN_COMMANDS.contains(&name(&commands[0]));
         let programs = &commands[usize::from(own_first)..];
         let mut images = Vec::new();
         for command in programs {
@@ -720,6 +833,9 @@ impl Shell {
                 Err(why) => {
                     close_all(images);
                     self.failed.set(true);
+                    // As a Unix shell says them: not there, 127; there
+                    // but not to be run, 126.
+                    self.status.set(if why == "unknown command" { 127 } else { 126 });
                     return match why {
                         "unknown command" => tell!(self, "unknown command: {name} (try help)\n"),
                         why => tell!(self, "run: {name} {why}\n"),
@@ -736,7 +852,17 @@ impl Shell {
                 let mut redirection = self.redirection.borrow_mut();
                 (redirection.output.replace(Sink::Memory), core::mem::take(&mut redirection.background))
             };
-            self.run_words(&commands[0].words);
+            match &commands[0].here {
+                Some(copy) => {
+                    // The copy runs commands of its own, which set the
+                    // status as they go: what it ended with is what
+                    // counts here.
+                    let status = self.run_copy(copy, &commands[0].words, &[]);
+                    self.failed.set(status != 0);
+                    self.status.set(status);
+                }
+                None => self.run_words(&commands[0].words),
+            }
             let mut redirection = self.redirection.borrow_mut();
             redirection.output = output;
             redirection.background = background;
@@ -850,6 +976,10 @@ impl Shell {
                   \x20                  (with no input given, a program reads what is typed;\n\
                   \x20                  Ctrl+D ends it)\n\
                   \x20 A | B        what A prints is what B reads\n\
+                  \x20 A; B, A && B, A || B   one, then the other; B if A worked; if not\n\
+                  \x20 if, while, for, case, NAME() { ...; }   the shell's language (sh)\n\
+                  \x20 NAME=value, $NAME, $?, $(COMMAND), *.c   variables; the last status;\n\
+                  \x20              a command's output; the files that match\n\
                   \x20 COMMAND &    run in the background: jobs lists those, kill N ends\n\
                   \x20              job N, wait waits for them all\n\
                   \x20 cd [DIR], pwd    go to DIR (to the root); say where this is\n\
@@ -859,6 +989,7 @@ impl Shell {
                   \x20 terminal         another terminal, in a window, with a shell of its own\n\
                   \x20 exit             end this shell, in a terminal opened by `terminal`\n\
                   \x20 source FILE      run FILE's lines as commands; stop at one that fails\n\
+                  \x20 . FILE           run FILE as one script, in this shell\n\
                   \x20 run NAME ARGS    run a program: a file, or hello, peek (Ctrl+C stops it)\n\
                   \x20 NAME ARGS    the same, for a file in the root (./NAME, or a\n\
                   \x20              path with a /, for one elsewhere). On the disk:\n\
@@ -889,22 +1020,9 @@ impl Shell {
                   \x20 disk crash at S   a test: ... in the middle of the next write to sector S\n\
                   \x20 poweroff, reboot  stop the services, then switch the machine off or reset it\n",
             ),
-            "echo" => say!(self, "{rest}\n"),
-            // Slice patterns: no argument, exactly one, or anything else.
-            "cd" => match arguments {
-                [] => self.cd("/"),
-                [directory] => self.cd(directory),
-                _ => self.write(b"usage: cd [DIR]\n"),
-            },
-            "pwd" => say!(self, "{}\n", path::display(&self.directory.borrow())),
-            "clear" => self.screen_only(b"\x0c"),
+"clear" => self.screen_only(b"\x0c"),
             "uptime" => self.uptime(),
             "terminal" => self.open_terminal(),
-            "exit" if self.extra => {
-                println!("[shell] exit: this terminal's shell ends (process {})", taaj::process_id());
-                self.exiting.set(true);
-            }
-            "exit" => self.write(b"exit: this is the first terminal's shell - it stays\n"),
             "stty" => match arguments {
                 [word] if word == "size" => self.terminal_size(),
                 [word, count] if word == "raw" => match count.parse::<usize>() {
@@ -929,35 +1047,14 @@ impl Shell {
                 },
                 _ => self.write(b"usage: kill N (a job's number: see jobs)\n"),
             },
+            // First in a pipeline (`time cat long | wc`); alone, `time`
+            // is Keyboard::own's, which times any command - `source`, a
+            // function - as the language runs it.
             "time" if !arguments.is_empty() => {
-                // Ticks are 10 ms apart: good for "is it slow", no finer.
-                let start = taaj::ticks();
-                // Two clocks: the time that passed, and the work the
-                // CPUs did in it. With one CPU the second cannot be
-                // more than the first; with four, four programs at
-                // once make it four times as much.
-                // Asked quietly: a shell without the system handle still
-                // times things, with the one clock everyone may read.
-                let look = || self.system.and_then(|system| taaj::system_info(system).ok());
-                let busy = look().map(|info| info.busy_ticks);
+                let started = self.clocks();
                 // The words that follow are a command, already divided.
                 self.run_words(arguments);
-                let hundredths = taaj::ticks() - start;
-                match (busy, look()) {
-                    (Some(busy), Some(info)) => {
-                        let worked = info.busy_ticks - busy;
-                        say!(
-                            self,
-                            "took {}.{:02} s; the {} worked for {}.{:02} s in all\n",
-                            hundredths / 100,
-                            hundredths % 100,
-                            cpus_text(info.cpus),
-                            worked / 100,
-                            worked % 100
-                        );
-                    }
-                    _ => say!(self, "took {}.{:02} s\n", hundredths / 100, hundredths % 100),
-                }
+                self.say_time(started);
             }
             "time" => self.write(b"usage: time COMMAND\n"),
             // `[name, arguments @ ..]`: a first element, and a name for
@@ -1115,13 +1212,6 @@ impl Shell {
                 },
                 _ => self.write(b"usage: services [NAME]\n"),
             },
-            "source" => match arguments {
-                [file] => self.source(file),
-                _ => {
-                    self.failed.set(true);
-                    self.write(b"usage: source FILE\n");
-                }
-            },
             "registry" => match (rest, self.services.crash()) {
                 ("crash", Ok(())) => self.write(b"registry: asked to crash\n"),
                 ("crash", Err(error)) => say!(self, "registry: {}\n", error.describe()),
@@ -1243,31 +1333,34 @@ impl Shell {
     /// `term` where there is a display, the serial port's driver where
     /// there is not.
     fn terminal_size(&self) {
-        let Some(screen) = self.screen else {
+        if self.screen.is_none() {
             self.write(b"stty: there is no terminal\n");
             return;
-        };
-        let Ok((answer_to, answers)) = taaj::channel_create() else {
-            self.write(b"stty: no channel for the answer\n");
-            return;
-        };
+        }
+        // A second: a terminal being started again answers once it runs.
+        match self.size(100) {
+            Some((columns, rows)) => say!(self, "{rows} {columns}\n"),
+            None => self.write(b"stty: the terminal did not say how big it is\n"),
+        }
+    }
+
+    /// The terminal's columns and rows, if it says within `patience`
+    /// ticks.
+    fn size(&self, patience: u64) -> Option<(u16, u16)> {
+        let screen = self.screen?;
+        let (answer_to, answers) = taaj::channel_create().ok()?;
         if taaj::send(screen, &[abi::display::SIZE], &[answer_to]).is_err() {
             let _ = taaj::close(answer_to);
             let _ = taaj::close(answers);
-            self.write(b"stty: the terminal cannot be asked\n");
-            return;
+            return None;
         }
         let mut answer = [0u8; abi::display::SIZE_ANSWER];
-        // A second: a terminal being started again answers once it runs.
-        let size = match taaj::receive_until(answers, &mut answer, &mut [], taaj::ticks() + 100) {
+        let size = match taaj::receive_until(answers, &mut answer, &mut [], taaj::ticks() + patience) {
             Ok((n, _)) => abi::display::size_of_answer(&answer[..n]),
             Err(_) => None,
         };
         let _ = taaj::close(answers);
-        match size {
-            Some((columns, rows)) => say!(self, "{rows} {columns}\n"),
-            None => self.write(b"stty: the terminal did not say how big it is\n"),
-        }
+        size
     }
 
     fn uptime(&self) {
@@ -1335,6 +1428,8 @@ impl Shell {
     /// shell first - and then switches the machine off or resets it. So
     /// this returns only if init says it cannot.
     fn power(&self, off: bool) {
+        // Before init stops this shell: the lines typed, kept (J83).
+        self.save_history();
         self.write(if off { b"Switching off...\n" } else { b"Resetting...\n" });
         let Some(power) = self.power else {
             return self.write(b"cannot reach init\n");
@@ -1708,11 +1803,13 @@ impl Shell {
         let image = match self.program_image(name) {
             Ok(None) if !explicit => {
                 self.failed.set(true);
+                self.status.set(127);
                 return tell!(self, "unknown command: {name} (try help)\n");
             }
             Ok(image) => image,
             Err(why) => {
                 self.failed.set(true);
+                self.status.set(126);
                 return tell!(self, "run: {name} {why}\n");
             }
         };
@@ -1750,8 +1847,10 @@ impl Shell {
     /// shell's to say, and not part of what the program printed: it
     /// goes to the user even when the output goes to a file.
     fn report(&self, name: &str, code: Result<i64, Error>, explicit: bool) {
-        if !matches!(code, Ok(0) | Ok(abi::NO_READER)) {
+        let status = status_of(code);
+        if status != 0 {
             self.failed.set(true);
+            self.status.set(status);
         }
         match code {
             Ok(abi::KILLED) => tell!(self, "{name} was killed by the kernel (it broke a rule)\n"),
@@ -2393,8 +2492,535 @@ impl Shell {
     }
 }
 
-/// The name of a command of a pipeline. Every one has a name: `parse`
-/// refuses a pipeline with an empty side.
+/// The shell at the keyboard as sh.rs's system (J82): what the language
+/// asks of a system - start a pipeline, change directory, read a script,
+/// expand a wildcard - done with this shell's own machinery: its jobs,
+/// its grants, its keyboard, its redirections.
+struct Keyboard<'a> {
+    shell: &'a Shell,
+}
+
+impl sh::System for Keyboard<'_> {
+    type Saved = Saved;
+
+    fn pipeline(&mut self, commands: &[sh::Command]) -> i32 {
+        self.shell.run_commands(commands, None)
+    }
+
+    fn capture(&mut self, command: &sh::Command) -> (String, i32) {
+        self.shell.capture(command)
+    }
+
+    fn glob(&mut self, pattern: &str) -> Vec<String> {
+        self.shell.glob(pattern)
+    }
+
+    fn chdir(&mut self, path: &str) -> Result<(), String> {
+        self.shell.chdir(path)
+    }
+
+    fn cwd(&mut self) -> String {
+        String::from(path::display(&self.shell.directory.borrow()).as_str())
+    }
+
+    fn kind(&mut self, path: &str) -> Option<sh::Kind> {
+        self.shell.kind(path)
+    }
+
+    /// Standard output goes where the command's output goes; standard
+    /// error - a builtin's complaint, the language's own - is for the
+    /// user, wherever the output went, as the shell's own messages are.
+    fn write(&mut self, fd: u32, text: &str) {
+        match fd {
+            2 => self.shell.tell(text.as_bytes()),
+            _ => self.shell.write(text.as_bytes()),
+        }
+    }
+
+    fn read_line(&mut self) -> Option<String> {
+        self.shell.read_line()
+    }
+
+    /// A builtin's, a function's or a compound command's redirections:
+    /// `< FILE`, `> FILE`, `>> FILE` - those the shell has. Another one
+    /// (`2> FILE`, `N>&M`, `<< END`) is refused, said, and nothing runs:
+    /// half a redirection is worse than none. `exec > FILE` (not to be
+    /// put back) too: this shell's own output stays the screen.
+    fn redirect(&mut self, redirections: &[sh::Redirection], save: bool) -> Result<Saved, String> {
+        if !save {
+            return Err(String::from("at the keyboard the shell's own input and output stay the terminal's"));
+        }
+        let (mut input, mut output) = (None, None);
+        for redirection in redirections {
+            match redirection {
+                sh::Redirection::In { fd: 0, path } => input = Some(path.clone()),
+                sh::Redirection::Out { fd: 1, path, append } => output = Some((path.clone(), *append)),
+                other => return Err(unsupported(other)),
+            }
+        }
+        self.shell.redirected(input.as_ref(), output.as_ref())
+    }
+
+    fn restore(&mut self, saved: Saved) {
+        self.shell.restore(saved);
+    }
+
+    fn pid(&self) -> i32 {
+        taaj::process_id() as i32
+    }
+
+    fn backgrounds(&self) -> bool {
+        true
+    }
+
+    fn background(&mut self, commands: &[sh::Command], text: &str) -> i32 {
+        self.shell.run_commands(commands, Some(text))
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        self.shell.read_file(path)
+    }
+
+    fn owns(&self, name: &str) -> bool {
+        OWN_COMMANDS.contains(&name)
+    }
+
+    /// One of the shell's own commands. `time COMMAND` is the language's
+    /// to run - `time source build`, `time f` - with the clocks read
+    /// before (here) and after (`own_after`).
+    fn own(&mut self, words: &[String]) -> sh::Own {
+        let shell = self.shell;
+        if let [time, command @ ..] = words {
+            if time == "time" && !command.is_empty() {
+                let mut timings = shell.timings.borrow_mut();
+                timings.push(shell.clocks());
+                return sh::Own::Around { words: command.to_vec(), token: timings.len() as u64 - 1 };
+            }
+        }
+        shell.failed.set(false);
+        shell.status.set(0);
+        shell.run_words(words);
+        sh::Own::Done(shell.outcome())
+    }
+
+    fn own_after(&mut self, _token: u64, _status: i32) {
+        // `time`s inside one another end in the opposite order to how
+        // they began: the last clocks are this one's.
+        let started = self.shell.timings.borrow_mut().pop();
+        if let Some(started) = started {
+            self.shell.say_time(started);
+        }
+    }
+
+    /// The log has each line a script runs, as it had them before J82.
+    fn sourcing(&mut self, name: &str, line: usize, text: &str) {
+        println!("[shell] {name} line {line}: {text:?}");
+    }
+
+    fn interrupted(&mut self) -> bool {
+        self.shell.interrupted()
+    }
+}
+
+/// A redirection the keyboard's shell does not have yet, said.
+fn unsupported(redirection: &sh::Redirection) -> String {
+    let what = match redirection {
+        sh::Redirection::In { fd, .. } => alloc::format!("{fd}< FILE"),
+        sh::Redirection::Out { fd, append: false, .. } => alloc::format!("{fd}> FILE"),
+        sh::Redirection::Out { fd, append: true, .. } => alloc::format!("{fd}>> FILE"),
+        sh::Redirection::Copy { fd, to } => alloc::format!("{fd}>&{to}"),
+        sh::Redirection::Close { fd } => alloc::format!("{fd}>&-"),
+        sh::Redirection::ReadWrite { fd, .. } => alloc::format!("{fd}<> FILE"),
+        sh::Redirection::Here { .. } => String::from("<< (a here-document)"),
+    };
+    alloc::format!("{what}: not at the keyboard yet - < FILE, > FILE and >> FILE are (a script's shell, sh -c '...', has the rest)")
+}
+
+/// `$?` for how a program ended (`report`'s `code`): 0 for success -
+/// and for a writer that stopped because its reader went (`yes |
+/// head`); 128 + N for one ended by signal N (137 for one the kernel
+/// killed, or `kill` stopped); its exit code otherwise, as a byte - 1 if
+/// that byte would say success when the code did not.
+fn status_of(code: Result<i64, Error>) -> i32 {
+    match code {
+        Ok(0) | Ok(abi::NO_READER) => 0,
+        Ok(abi::KILLED) | Ok(abi::STOPPED) => 128 + abi::signal::SIGKILL as i32,
+        Ok(code) if let Some(signal) = abi::signal::of_exit_code(code) => 128 + (signal as i32 & 0x7f),
+        Ok(code) => match (code & 0xff) as i32 {
+            0 => 1,
+            byte => byte,
+        },
+        Err(_) => 1,
+    }
+}
+
+impl Shell {
+    /// What ran last, as a status: the one a program or a missing
+    /// command set (`status`), or 1 for anything else that failed.
+    fn outcome(&self) -> i32 {
+        match (self.status.get(), self.failed.get()) {
+            (0, true) => 1,
+            (status, _) => status,
+        }
+    }
+
+    /// Runs a pipeline the language hands over - or, with `background`
+    /// (the list as written), starts it and does not wait. Its status.
+    fn run_commands(&self, commands: &[sh::Command], background: Option<&str>) -> i32 {
+        let Some(line) = self.commands(commands, background.is_some()) else { return 2 };
+        let (Some(first), Some(last)) = (line.first(), line.last()) else { return 0 };
+        if background.is_some() {
+            // The shell's own commands are this code, running now:
+            // they are over before "do not wait" could mean anything.
+            // `run` and `with` start a program, which is what the &
+            // is then for. (First in a pipeline one runs to its end,
+            // and the & is for the programs after it.)
+            if let ([only], false) = (line.as_slice(), matches!(name(first), "run" | "with")) {
+                if only.here.is_none() && OWN_COMMANDS.contains(&name(only)) {
+                    tell!(self, "{} is one of the shell's own commands: it cannot run in the background\n", name(only));
+                    return 1;
+                }
+            }
+            // Inside $(...), or first in a pipeline, the output is kept
+            // in memory for whoever reads it next: a job still writing
+            // after that would be writing to nobody.
+            if matches!(self.redirection.borrow().output, Some(Sink::Memory)) {
+                tell!(self, "&: not inside $(...), or before a | - what it printed would have nowhere to go\n");
+                return 2;
+            }
+            let watched: usize = 1 + self.jobs.borrow().iter().map(|job| job.processes.len() + 1).sum::<usize>();
+            if watched + line.len() + 1 > WATCHED_MAX {
+                self.tell(b"too many jobs are running: end one first (jobs, kill N)\n");
+                return 1;
+            }
+        }
+        let saved = match self.redirected(first.input.as_ref(), last.output.as_ref()) {
+            Ok(saved) => saved,
+            Err(why) => {
+                tell!(self, "{why}\n");
+                return 1;
+            }
+        };
+        if let Some(text) = background {
+            let mut redirection = self.redirection.borrow_mut();
+            redirection.background = true;
+            redirection.text = String::from(text);
+        }
+        self.failed.set(false);
+        self.status.set(0);
+        match line.as_slice() {
+            // A subshell, `( ... )`: the language, here.
+            [only] if let Some(copy) = &only.here => {
+                let status = self.run_copy(copy, &only.words, &[]);
+                self.failed.set(status != 0);
+                self.status.set(status);
+            }
+            [only] => self.run_words(&only.words),
+            several => self.run_pipeline(several),
+        }
+        let status = self.outcome();
+        match self.restore(saved) {
+            false if status == 0 => 1,
+            _ => status,
+        }
+    }
+
+    /// The language's commands as this shell runs them (`Command`).
+    /// None - said - for what it cannot run: a redirection it does not
+    /// have, an input file anywhere but first or an output file anywhere
+    /// but last, or variables for a program's environment, which the
+    /// programs started here are not given yet (`export`, `NAME=value
+    /// COMMAND`): run without them, a program would do something else
+    /// than asked, quietly.
+    fn commands(&self, commands: &[sh::Command], background: bool) -> Option<Vec<Command>> {
+        let last = commands.len().saturating_sub(1);
+        let mut line = Vec::new();
+        for (n, command) in commands.iter().enumerate() {
+            if let Some(variable) = command.environment.first() {
+                let name = variable.split('=').next().unwrap_or(variable);
+                tell!(self, "{name}: the programs started here are given no environment yet (unset {name}, or sh -c '...')\n");
+                return None;
+            }
+            let mut out = Command::default();
+            match &command.shell {
+                // First, in the foreground (or before a | in the
+                // background): run here, its output kept. Alone in the
+                // background it must run beside the shell: the program.
+                Some(copy) if n == 0 && !(background && commands.len() == 1) => {
+                    out.words = command.words.clone();
+                    out.here = Some(copy.clone());
+                }
+                // As libc's sh_system.rs starts a copy: the functions,
+                // then the script; $0; then the words as $1 on.
+                Some(copy) => {
+                    out.words = alloc::vec![String::from("sh"), String::from("-c"), alloc::format!("{}{}", copy.functions, copy.script), copy.zero.clone()];
+                    out.words.extend(command.words.iter().cloned());
+                }
+                None => out.words = command.words.clone(),
+            }
+            for redirection in &command.redirections {
+                match redirection {
+                    sh::Redirection::In { fd: 0, path } if n == 0 => out.input = Some(path.clone()),
+                    sh::Redirection::In { fd: 0, .. } => {
+                        self.tell(b"only the first command of a pipeline can take its input from a file\n");
+                        return None;
+                    }
+                    sh::Redirection::Out { fd: 1, path, append } if n == last => out.output = Some((path.clone(), *append)),
+                    sh::Redirection::Out { fd: 1, .. } => {
+                        self.tell(b"only the last command of a pipeline can send its output to a file\n");
+                        return None;
+                    }
+                    other => {
+                        tell!(self, "{}\n", unsupported(other));
+                        return None;
+                    }
+                }
+            }
+            line.push(out);
+        }
+        Some(line)
+    }
+
+    /// Runs a copy of the language here, in this shell: a builtin or a
+    /// compound command first in a pipeline, a subshell, `$(...)`. Like
+    /// a Unix shell's fork, it has the functions and the exported
+    /// variables, and what it changes of its own - variables, the
+    /// current directory - is its own: `(cd /tmp; ls)` and `$(cd x;
+    /// pwd)` leave this shell where it was. Its status.
+    fn run_copy(&self, copy: &sh::Copy, words: &[String], environment: &[String]) -> i32 {
+        if self.copies.get() >= COPIES_MAX {
+            tell!(self, "the shell's copies are {COPIES_MAX} deep, inside one another: stopped (a function that calls itself in $(...)?)\n");
+            return 2;
+        }
+        self.copies.set(self.copies.get() + 1);
+        let directory = self.directory.borrow().clone();
+        let mut language = sh::Shell::new(Keyboard { shell: self }, environment, copy.zero.clone(), words.to_vec());
+        let status = language.run(&alloc::format!("{}{}", copy.functions, copy.script));
+        *self.directory.borrow_mut() = directory;
+        self.copies.set(self.copies.get() - 1);
+        status
+    }
+
+    /// `$(COMMAND)`: what it printed, and its status. Its output is kept
+    /// in memory, as an own command's first in a pipeline is - up to
+    /// KEPT_MAX, and said if there was more.
+    fn capture(&self, command: &sh::Command) -> (String, i32) {
+        let previous = self.redirection.replace(Redirection { output: Some(Sink::Memory), ..Redirection::default() });
+        let status = match &command.shell {
+            Some(copy) => self.run_copy(copy, &command.words, &command.environment),
+            None => self.run_commands(core::slice::from_ref(command), None),
+        };
+        let done = self.redirection.replace(previous);
+        if done.overflowed {
+            tell!(self, "$(...): more than {} KiB of output; the rest was dropped\n", KEPT_MAX / 1024);
+        }
+        (String::from_utf8_lossy(&done.kept).into_owned(), status)
+    }
+
+    /// The paths that match a wildcard (sh::glob), from the directories
+    /// the file service lists.
+    fn glob(&self, pattern: &str) -> Vec<String> {
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return Vec::new() };
+        let here = self.directory.borrow().clone();
+        sh::glob(pattern, &mut |directory: &str| {
+            let path = path::resolve(&here, if directory.is_empty() { "." } else { directory });
+            let mut names = Vec::new();
+            files.list(&path, |name, kind, _| names.push((String::from(name), kind == Kind::Directory))).ok()?;
+            Some(names)
+        })
+    }
+
+    /// What `path` is, for `test -f` and the like; None if it is not
+    /// there (or cannot be asked).
+    fn kind(&self, name: &str) -> Option<sh::Kind> {
+        let path = path::resolve(&self.directory.borrow(), name);
+        let files = self.look.as_ref().or(self.files.as_ref())?;
+        match files.stat(&path).ok()? {
+            (Kind::Directory, _) => Some(sh::Kind::Directory),
+            (Kind::File, size) => Some(sh::Kind::File { size }),
+            (Kind::Symlink, _) => None,
+        }
+    }
+
+    /// A script's text, for `source` and `.`: SCRIPT_MAX at most, and
+    /// text (UTF-8). Why not, if it cannot be had.
+    fn read_file(&self, name: &str) -> Result<String, String> {
+        let path = path::resolve(&self.directory.borrow(), name);
+        let files = self.look.as_ref().or(self.files.as_ref()).ok_or_else(|| String::from("no file service"))?;
+        match files.stat(&path) {
+            Ok((Kind::File | Kind::Symlink, size)) if size <= SCRIPT_MAX => {}
+            Ok((Kind::File | Kind::Symlink, _)) => return Err(alloc::format!("longer than {} KiB", SCRIPT_MAX / 1024)),
+            Ok((Kind::Directory, _)) => return Err(String::from("is a directory")),
+            Err(error) => return Err(String::from(error.describe())),
+        }
+        let mut script = Vec::new();
+        let mut longer = false;
+        // The size was asked before: a file growing while it is read
+        // still gives no more than SCRIPT_MAX.
+        files
+            .read(&path, |piece| {
+                if script.len() + piece.len() <= SCRIPT_MAX as usize {
+                    script.extend_from_slice(piece);
+                } else {
+                    longer = true;
+                }
+            })
+            .map_err(|error| String::from(error.describe()))?;
+        if longer {
+            return Err(alloc::format!("longer than {} KiB", SCRIPT_MAX / 1024));
+        }
+        String::from_utf8(script).map_err(|_| String::from("not text (not UTF-8)"))
+    }
+
+    /// A line of standard input, for `read`: from the file or the output
+    /// the command was given (the file is read whole the first time,
+    /// SCRIPT_MAX at most, and then a line at a time), or typed. None at
+    /// the end - or for Ctrl+C or Ctrl+D at the keyboard.
+    fn read_line(&self) -> Option<String> {
+        let supply = self.redirection.borrow_mut().input.take();
+        let mut bytes = match supply {
+            Some(Supply::File(path)) => {
+                let files = self.look.as_ref().or(self.files.as_ref())?;
+                let mut bytes = Vec::new();
+                let mut longer = false;
+                let read = files.read(&path, |piece| {
+                    if bytes.len() + piece.len() <= SCRIPT_MAX as usize {
+                        bytes.extend_from_slice(piece);
+                    } else {
+                        longer = true;
+                    }
+                });
+                if let Err(error) = read {
+                    tell!(self, "read: {}: {}\n", path::display(&path), error.describe());
+                    return None;
+                }
+                if longer {
+                    tell!(self, "read: {}: longer than {} KiB - read it with a program (cat FILE | ...)\n", path::display(&path), SCRIPT_MAX / 1024);
+                    return None;
+                }
+                bytes
+            }
+            Some(Supply::Memory(bytes)) => bytes,
+            Some(Supply::Keyboard) | None => return self.typed_line(),
+        };
+        if bytes.is_empty() {
+            self.redirection.borrow_mut().input = Some(Supply::Memory(bytes));
+            return None;
+        }
+        let line = match bytes.iter().position(|&byte| byte == b'\n') {
+            Some(end) => {
+                let rest = bytes.split_off(end + 1);
+                bytes.truncate(end);
+                core::mem::replace(&mut bytes, rest)
+            }
+            None => core::mem::take(&mut bytes),
+        };
+        // What is left is the next `read`'s.
+        self.redirection.borrow_mut().input = Some(Supply::Memory(bytes));
+        Some(String::from_utf8_lossy(&line).into_owned())
+    }
+
+    /// A line typed at the keyboard, for `read` at the prompt. Ctrl+C
+    /// gives none and stops the line (`interrupt`); Ctrl+D at the start
+    /// of the line - the end of input - gives none.
+    fn typed_line(&self) -> Option<String> {
+        let mut line = Vec::new();
+        let mut input = [0u8; PIECE_MAX];
+        loop {
+            let n = self.next_key(&mut input).ok()?;
+            match &input[..n] {
+                CTRL_C => {
+                    self.interrupt.set(true);
+                    return None;
+                }
+                CTRL_D if line.is_empty() => return None,
+                CTRL_D => {}
+                [typed @ .., b'\n'] => {
+                    line.extend_from_slice(typed);
+                    line.truncate(LINE_MAX);
+                    return Some(String::from_utf8_lossy(&line).into_owned());
+                }
+                typed => {
+                    line.extend_from_slice(typed);
+                    line.truncate(LINE_MAX);
+                }
+            }
+        }
+    }
+
+    /// Whether Ctrl+C was pressed since the line began - asked by the
+    /// language at each turn of a loop and each call of a function, so
+    /// that `while :; do :; done` can be stopped: it starts no program
+    /// for Ctrl+C to stop, and the shell is not waiting for keys. What
+    /// else was typed meanwhile is kept for later, as `attend` keeps it.
+    fn interrupted(&self) -> bool {
+        if self.interrupt.replace(false) {
+            return true;
+        }
+        let mut input = [0u8; PIECE_MAX];
+        while let Ok(Some(_)) = taaj::poll(&[self.keys]) {
+            match taaj::receive(self.keys, &mut input, &mut []) {
+                Ok((n, _)) if &input[..n] == CTRL_C => {
+                    // What was typed before it was for the line being
+                    // stopped, not for the next.
+                    self.typed_ahead.borrow_mut().clear();
+                    return true;
+                }
+                Ok((n, _)) => {
+                    // The panel's menu (K119): a command line, as attend
+                    // makes it.
+                    let piece = match abi::stream::launched(&input[..n]) {
+                        Some("terminal") => b"terminal\n".to_vec(),
+                        Some(name) => alloc::format!("{name} &\n").into_bytes(),
+                        None => input[..n].to_vec(),
+                    };
+                    let mut typed = self.typed_ahead.borrow_mut();
+                    if typed.len() < TYPED_AHEAD_MAX {
+                        typed.push_back(piece);
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    /// The two clocks `time` reads: the ticks since boot, and the work
+    /// the CPUs have done (if this shell may ask).
+    fn clocks(&self) -> (u64, Option<u64>) {
+        let busy = self.system.and_then(|system| taaj::system_info(system).ok()).map(|info| info.busy_ticks);
+        (taaj::ticks(), busy)
+    }
+
+    /// Says how long since `clocks` gave `started`. Ticks are 10 ms
+    /// apart: good for "is it slow", no finer. Two clocks: the time that
+    /// passed, and the work the CPUs did in it. With one CPU the second
+    /// cannot be more than the first; with four, four programs at once
+    /// make it four times as much. A shell without the system handle
+    /// still times things, with the one clock everyone may read.
+    fn say_time(&self, started: (u64, Option<u64>)) {
+        let (start, busy) = started;
+        let hundredths = taaj::ticks() - start;
+        match (busy, self.system.and_then(|system| taaj::system_info(system).ok())) {
+            (Some(busy), Some(info)) => {
+                let worked = info.busy_ticks - busy;
+                say!(
+                    self,
+                    "took {}.{:02} s; the {} worked for {}.{:02} s in all\n",
+                    hundredths / 100,
+                    hundredths % 100,
+                    cpus_text(info.cpus),
+                    worked / 100,
+                    worked % 100
+                );
+            }
+            _ => say!(self, "took {}.{:02} s\n", hundredths / 100, hundredths % 100),
+        }
+    }
+}
+
+/// The name of a command of a pipeline: its first word - "" for a
+/// compound command run here (`Command::here`), which may have none.
 fn name(command: &Command) -> &str {
     command.words.first().map_or("", String::as_str)
 }
@@ -2467,32 +3093,54 @@ fn main() -> i64 {
         redirection: RefCell::new(Redirection::default()),
         jobs: RefCell::new(Vec::new()),
         failed: Cell::new(false),
-        sourcing: Cell::new(0),
+        status: Cell::new(0),
+        timings: RefCell::new(Vec::new()),
+        copies: Cell::new(0),
+        interrupt: Cell::new(false),
         extra,
-        exiting: Cell::new(false),
         read_unsent: Cell::new(false),
         terminals: RefCell::new(Vec::new()),
+        editor: RefCell::new(lineedit::Editor::new()),
+        columns: Cell::new(0),
         // Last: the lookups above borrow it, and this moves it.
         services,
     };
+    // The language (J82): one for the session, so that variables and
+    // functions defined on one line are there on the next. $0 is "shell".
+    // No variables to begin with - none exported, for the programs
+    // started here get no environment yet (`commands`); $HOME not set,
+    // so `cd` alone goes to the root, as it always has here.
+    let mut language = sh::Shell::new(Keyboard { shell: &shell }, &[], String::from("shell"), Vec::new());
+    language.set_interactive(true);
     // The greeting and the prompt first, then "ready" in the log: the
     // tests start typing when they see "ready", and the terminal shows
     // what is typed at once. Said the other way round, a key could reach
     // the screen before the greeting - "cWelcome to TheTaaJ" on its
     // first row, which gui-test.sh selects (sched-wake-idle's bug 3).
     shell.screen_only(b"Welcome to TheTaaJ. Type help for the commands.\n\n");
-    shell.prompt();
+    // The lines typed before, and the start file (J83): before the
+    // prompt, so that what .shrc says comes before it. A file service
+    // not up yet: neither, this time.
+    shell.load_history();
+    if shell.read_file(START_FILE).is_ok() {
+        println!("[shell] running /{START_FILE}");
+        run_line(&shell, &mut language, &alloc::format!(". /{START_FILE}"));
+        if language.take_exit().is_some() {
+            shell.tell(b"exit in /.shrc: the shell stays\n");
+        }
+    }
+    shell.begin_line();
     if extra {
         println!("[shell] ready in another terminal (process {})", taaj::process_id());
     } else {
         println!("[shell] ready - type a command (try help)");
     }
 
-    // What the terminal sends: a line, ending in "\n", is run. Ctrl+C
-    // (the terminal dropped the line and showed "^C") gives a new
-    // prompt. A piece with no "\n" - Ctrl+D in the middle of a line - is
-    // the start of the next line, as typed; Ctrl+D alone is nothing here.
-    let mut line: Vec<u8> = Vec::new();
+    // What the terminal sends at the prompt: keys, one at a time, for
+    // the editor (J83). Ctrl+C (the terminal's) drops the line. A whole
+    // line in one piece is not a key: the panel's menu asking for a
+    // program (K119), or a line the terminal edited while a program ran
+    // - shown already, and run as it is.
     let mut input = [0u8; PIECE_MAX];
     loop {
         let n = match shell.next_key(&mut input) {
@@ -2505,27 +3153,90 @@ fn main() -> i64 {
         };
         match &input[..n] {
             CTRL_C => {
-                shell.prompt();
-                line.clear();
+                shell.screen_only(b"^C\n");
+                shell.editor.borrow_mut().cancel();
+                shell.begin_line();
             }
-            CTRL_D => {}
-            [typed @ .., b'\n'] => {
-                line.extend_from_slice(typed);
-                line.truncate(LINE_MAX);
-                let text = core::str::from_utf8(&line).unwrap_or("(not UTF-8)");
-                println!("[shell] line: {text:?} (process {})", taaj::process_id());
-                shell.run(text);
-                println!("[shell] ran {text:?}");
-                if shell.exiting.get() {
+            [_, .., b'\n'] => {
+                let mut text = shell.editor.borrow_mut().take_line();
+                text.push_str(&String::from_utf8_lossy(&input[..n - 1]));
+                if !run_typed(&shell, &mut language, text) {
                     return 0;
                 }
-                shell.prompt();
-                line.clear();
             }
-            typed => {
-                line.extend_from_slice(typed);
-                line.truncate(LINE_MAX);
+            _ => {
+                let mut at = 0;
+                while at < n {
+                    let mut out = Vec::new();
+                    let (step, used) = shell.editor.borrow_mut().feed(&input[at..n], &mut out);
+                    shell.screen_only(&out);
+                    at += used;
+                    match step {
+                        lineedit::Step::Going => {}
+                        lineedit::Step::Complete => {
+                            let (word, command) = shell.editor.borrow().word();
+                            let words = shell.completions(&word, command);
+                            let mut out = Vec::new();
+                            let listed = shell.editor.borrow_mut().complete(&words, &mut out);
+                            shell.screen_only(&out);
+                            // The list is on the screen only, as what is
+                            // typed is; for the record, what it said.
+                            if listed {
+                                let shown: Vec<&str> = words.iter().take(10).map(String::as_str).collect();
+                                let more = if words.len() > 10 { " ..." } else { "" };
+                                println!("[shell] Tab listed {} names: {}{more}", words.len(), shown.join(" "));
+                            }
+                        }
+                        lineedit::Step::Line(text) => {
+                            // Keys typed after the Enter are the next
+                            // line's: first in the queue.
+                            if at < n {
+                                shell.typed_ahead.borrow_mut().push_front(input[at..n].to_vec());
+                            }
+                            if !run_typed(&shell, &mut language, text) {
+                                return 0;
+                            }
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+/// A line typed at the prompt, run; then the next prompt. False: the
+/// shell is to end (`exit` in an extra terminal).
+fn run_typed(shell: &Shell, language: &mut sh::Shell<Keyboard>, mut text: String) -> bool {
+    let mut end = text.len().min(LINE_MAX);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    // The terminal as it always was, for what the line runs - programs,
+    // `read` - which edits their lines itself.
+    shell.set_mode(abi::display::MODE_DEFAULT);
+    println!("[shell] line: {text:?} (process {})", taaj::process_id());
+    run_line(shell, language, &text);
+    println!("[shell] ran {text:?}");
+    // `exit`: an extra terminal's shell ends; the first terminal's is
+    // init's, which would only start it again.
+    if language.take_exit().is_some() {
+        if shell.extra {
+            shell.save_history();
+            println!("[shell] exit: this terminal's shell ends (process {})", taaj::process_id());
+            return false;
+        }
+        shell.tell(b"exit: this is the first terminal's shell - it stays\n");
+    }
+    shell.begin_line();
+    true
+}
+
+/// A line run by the language.
+fn run_line(shell: &Shell, language: &mut sh::Shell<Keyboard>, text: &str) {
+    // A Ctrl+C from a `read` of the line before is that line's, not
+    // this one's.
+    shell.interrupt.set(false);
+    language.run(text);
 }

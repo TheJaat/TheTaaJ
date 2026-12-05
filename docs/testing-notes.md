@@ -7647,3 +7647,14 @@ Automated: `make std64-test aarch64-std-test cxx64-test aarch64-cxx-test`.
 [The entry](journal/338-keyring-test-2.md)
 
 No change to what a person sees; `make aarch64-keyring-test`.
+
+---
+
+## 339 · One shell language: the keyboard's shell reads sh (J82)
+
+[The entry](journal/339-shell-1.md)
+
+- Lines typed into the keyboard's shell are sh now: `;` ends a command, `(` starts a subshell, `*`, `?` and `[` are wildcards, `$` expands, `#` starts a comment, quotes are removed. A test that types such text as data (C source into `write` or `append`) quotes it - `make-test.sh` and `libc-make-test.sh` do.
+- The shell's messages for mistakes are sh's: a syntax error ("sh: ..."), "cd: too many arguments", "NAME: not found" with `$?` 127. `EXPECT_CD`, `EXPECT_QUOTE`, `EXPECT_REDIR`, `EXPECT_PIPE` and `EXPECT_JOBS` in the Makefile expect them.
+- `boot64-test` (and the AArch64 and UEFI boots with the same keys) checks the language: `$(...)`, `for`, `if`, `$?`, a wildcard, and Ctrl+C stopping a `while` loop ("stopped (Ctrl+C)"). Where the disk has `/bin/sh` (C_KEYS), a compound command after a `|` and a builtin in the background.
+- A program started at the keyboard is given no environment yet: `export X=1; prog` is refused by name.
