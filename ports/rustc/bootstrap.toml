@@ -1,0 +1,22 @@
+# TheTaaJ (J21): rustc 1.100.0 for TheTaaJ - step 1, the Linux host's
+# stage 1 compiler with the taaj targets, and std for x86_64-unknown-taaj.
+change-id = "ignore"
+
+[build]
+build = "x86_64-unknown-linux-gnu"
+host = ["x86_64-unknown-linux-gnu"]
+target = ["x86_64-unknown-linux-gnu", "x86_64-unknown-taaj"]
+# As rustup's 1.100.0 says its version (R0): no "(built from a source tarball)".
+description = ""
+vendor = true
+locked-deps = true
+
+[llvm]
+# The fork rustc 1.100.0 is built with, from src/llvm-project: its
+# output must be the host's rustc's, byte for byte.
+download-ci-llvm = false
+ninja = false
+link-jobs = 2
+
+[rust]
+channel = "stable"

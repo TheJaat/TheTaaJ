@@ -1,0 +1,525 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 63d96ff..cf073f1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -85,5 +85,6 @@ codegen-units = 1
+ 
+ # If you want to use a crate with local modifications, you can set a path or git dependency here.
+ # For git dependencies, also add your source to ALLOWED_SOURCES in src/tools/tidy/src/extdeps.rs.
+-#[patch.crates-io]
+-
++[patch.crates-io]
++# TheTaaJ (J21): the libc crate with TheTaaJ's own module (ports/rustc).
++libc = { path = 'taaj-libc' }
+diff --git a/compiler/rustc_target/src/spec/base/mod.rs b/compiler/rustc_target/src/spec/base/mod.rs
+index 13f364f..e64d769 100644
+--- a/compiler/rustc_target/src/spec/base/mod.rs
++++ b/compiler/rustc_target/src/spec/base/mod.rs
+@@ -29,6 +29,7 @@ pub(crate) mod netbsd;
+ pub(crate) mod openbsd;
+ pub(crate) mod qnx_sdp;
+ pub(crate) mod redox;
++pub(crate) mod taaj;
+ pub(crate) mod solaris;
+ pub(crate) mod solid;
+ pub(crate) mod teeos;
+diff --git a/compiler/rustc_target/src/spec/base/taaj.rs b/compiler/rustc_target/src/spec/base/taaj.rs
+new file mode 100644
+index 0000000..2c0e3fa
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/base/taaj.rs
+@@ -0,0 +1,31 @@
++//! TheTaaJ (https://github.com/TheJaat/TheTaaJ): a Unix-like system with
++//! its own kernel and C library. Programs are static, not
++//! position-independent (its C library is built -fno-pic), linked by
++//! lld with the system's own linker script; std is over the C library,
++//! as for the other Unixes. The same as ports/rust/*-unknown-taaj.json,
++//! TheTaaJ's targets for the toolchain's std (J15).
++
++use crate::spec::{Cc, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, TargetOptions, cvs};
++
++pub(crate) fn opts() -> TargetOptions {
++    TargetOptions {
++        os: Os::Taaj,
++        families: cvs!["unix"],
++        linker: Some("rust-lld".into()),
++        linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++        executables: true,
++        dynamic_linking: false,
++        crt_static_default: true,
++        crt_static_respected: true,
++        position_independent_executables: false,
++        static_position_independent_executables: false,
++        relocation_model: RelocModel::Static,
++        has_thread_local: true,
++        panic_strategy: PanicStrategy::Unwind,
++        pre_link_args: TargetOptions::link_args(
++            LinkerFlavor::Gnu(Cc::No, Lld::Yes),
++            &["-static", "-nostdlib", "--gc-sections"],
++        ),
++        ..Default::default()
++    }
++}
+diff --git a/compiler/rustc_target/src/spec/mod.rs b/compiler/rustc_target/src/spec/mod.rs
+index 2d7cd04..40f1be6 100644
+--- a/compiler/rustc_target/src/spec/mod.rs
++++ b/compiler/rustc_target/src/spec/mod.rs
+@@ -1443,6 +1443,8 @@ supported_targets! {
+     ("i586-unknown-redox", i586_unknown_redox),
+     ("riscv64gc-unknown-redox", riscv64gc_unknown_redox),
+     ("x86_64-unknown-redox", x86_64_unknown_redox),
++    ("x86_64-unknown-taaj", x86_64_unknown_taaj),
++    ("aarch64-unknown-taaj", aarch64_unknown_taaj),
+ 
+     ("x86_64-unknown-managarm-mlibc", x86_64_unknown_managarm_mlibc),
+     ("aarch64-unknown-managarm-mlibc", aarch64_unknown_managarm_mlibc),
+@@ -1879,6 +1881,7 @@ crate::target_spec_enum! {
+         Rtems = "rtems",
+         Solaris = "solaris",
+         SolidAsp3 = "solid_asp3",
++        Taaj = "taaj",
+         TeeOs = "teeos",
+         Trusty = "trusty",
+         TvOs = "tvos",
+diff --git a/compiler/rustc_target/src/spec/targets/aarch64_unknown_taaj.rs b/compiler/rustc_target/src/spec/targets/aarch64_unknown_taaj.rs
+new file mode 100644
+index 0000000..292a126
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/aarch64_unknown_taaj.rs
+@@ -0,0 +1,24 @@
++use crate::spec::{Arch, Cc, LinkerFlavor, Lld, StackProbeType, Target, TargetMetadata, base};
++
++pub(crate) fn target() -> Target {
++    let mut base = base::taaj::opts();
++    base.max_atomic_width = Some(128);
++    base.stack_probes = StackProbeType::Inline;
++    base.features = "+v8a,+neon".into();
++    // Pages of 4 KiB, not the 64 KiB lld lines segments up for by default.
++    base.add_pre_link_args(LinkerFlavor::Gnu(Cc::No, Lld::Yes), &["-z", "max-page-size=4096"]);
++
++    Target {
++        llvm_target: "aarch64-unknown-none-elf".into(),
++        metadata: TargetMetadata {
++            description: Some("TheTaaJ on AArch64".into()),
++            tier: Some(3),
++            host_tools: Some(true),
++            std: Some(true),
++        },
++        pointer_width: 64,
++        data_layout: "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32".into(),
++        arch: Arch::AArch64,
++        options: base,
++    }
++}
+diff --git a/compiler/rustc_target/src/spec/targets/x86_64_unknown_taaj.rs b/compiler/rustc_target/src/spec/targets/x86_64_unknown_taaj.rs
+new file mode 100644
+index 0000000..ae57c9d
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/x86_64_unknown_taaj.rs
+@@ -0,0 +1,25 @@
++use crate::spec::{Arch, StackProbeType, Target, TargetMetadata, base};
++
++pub(crate) fn target() -> Target {
++    let mut base = base::taaj::opts();
++    base.cpu = "x86-64".into();
++    base.plt_by_default = false;
++    base.max_atomic_width = Some(64);
++    base.disable_redzone = true;
++    base.stack_probes = StackProbeType::Inline;
++
++    Target {
++        llvm_target: "x86_64-unknown-none-elf".into(),
++        metadata: TargetMetadata {
++            description: Some("TheTaaJ on x86_64".into()),
++            tier: Some(3),
++            host_tools: Some(true),
++            std: Some(true),
++        },
++        pointer_width: 64,
++        data_layout:
++            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128".into(),
++        arch: Arch::X86_64,
++        options: base,
++    }
++}
+diff --git a/library/Cargo.toml b/library/Cargo.toml
+index 788c990..0d660ca 100644
+--- a/library/Cargo.toml
++++ b/library/Cargo.toml
+@@ -88,3 +88,6 @@ rustc-std-workspace-std = { path = 'rustc-std-workspace-std' }
+ 
+ # See comments in `library/windows-sys/Cargo.toml` for why this is patched
+ windows-sys = { path = 'windows-sys' }
++
++# TheTaaJ (J21): the libc crate with TheTaaJ's own module (ports/rustc).
++libc = { path = '../taaj-libc' }
+diff --git a/library/std/build.rs b/library/std/build.rs
+index 98856b5..e4abbae 100644
+--- a/library/std/build.rs
++++ b/library/std/build.rs
+@@ -39,6 +39,7 @@ fn main() {
+         || target_os == "l4re"
+         || target_os == "redox"
+         || target_os == "haiku"
++        || target_os == "taaj"
+         || target_os == "vxworks"
+         || target_arch == "wasm32"
+         || target_arch == "wasm64"
+diff --git a/library/std/src/os/mod.rs b/library/std/src/os/mod.rs
+index 8068f92..63ce676 100644
+--- a/library/std/src/os/mod.rs
++++ b/library/std/src/os/mod.rs
+@@ -103,6 +103,8 @@ pub mod freebsd;
+ pub mod fuchsia;
+ #[cfg(target_os = "haiku")]
+ pub mod haiku;
++#[cfg(target_os = "taaj")]
++pub mod taaj;
+ #[cfg(target_os = "hermit")]
+ pub mod hermit;
+ #[cfg(target_os = "horizon")]
+diff --git a/library/std/src/os/taaj/fs.rs b/library/std/src/os/taaj/fs.rs
+new file mode 100644
+index 0000000..7a26fbb
+--- /dev/null
++++ b/library/std/src/os/taaj/fs.rs
+@@ -0,0 +1,96 @@
++#![stable(feature = "metadata_ext", since = "1.1.0")]
++
++use crate::fs::Metadata;
++use crate::sys::AsInner;
++
++/// OS-specific extensions to [`fs::Metadata`]: the fields of TheTaaJ's
++/// `struct stat` (libc/include/sys/stat.h).
++///
++/// [`fs::Metadata`]: crate::fs::Metadata
++#[stable(feature = "metadata_ext", since = "1.1.0")]
++pub trait MetadataExt {
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_dev(&self) -> u64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_ino(&self) -> u64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_mode(&self) -> u32;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_nlink(&self) -> u64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_uid(&self) -> u32;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_gid(&self) -> u32;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_rdev(&self) -> u64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_size(&self) -> u64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_atime(&self) -> i64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_atime_nsec(&self) -> i64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_mtime(&self) -> i64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_mtime_nsec(&self) -> i64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_ctime(&self) -> i64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_ctime_nsec(&self) -> i64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_blksize(&self) -> u64;
++    #[stable(feature = "metadata_ext2", since = "1.8.0")]
++    fn st_blocks(&self) -> u64;
++}
++
++#[stable(feature = "metadata_ext", since = "1.1.0")]
++impl MetadataExt for Metadata {
++    fn st_dev(&self) -> u64 {
++        self.as_inner().as_inner().st_dev as u64
++    }
++    fn st_ino(&self) -> u64 {
++        self.as_inner().as_inner().st_ino as u64
++    }
++    fn st_mode(&self) -> u32 {
++        self.as_inner().as_inner().st_mode as u32
++    }
++    fn st_nlink(&self) -> u64 {
++        self.as_inner().as_inner().st_nlink as u64
++    }
++    fn st_uid(&self) -> u32 {
++        self.as_inner().as_inner().st_uid as u32
++    }
++    fn st_gid(&self) -> u32 {
++        self.as_inner().as_inner().st_gid as u32
++    }
++    fn st_rdev(&self) -> u64 {
++        self.as_inner().as_inner().st_rdev as u64
++    }
++    fn st_size(&self) -> u64 {
++        self.as_inner().as_inner().st_size as u64
++    }
++    fn st_atime(&self) -> i64 {
++        self.as_inner().as_inner().st_atim.tv_sec as i64
++    }
++    fn st_atime_nsec(&self) -> i64 {
++        self.as_inner().as_inner().st_atim.tv_nsec as i64
++    }
++    fn st_mtime(&self) -> i64 {
++        self.as_inner().as_inner().st_mtim.tv_sec as i64
++    }
++    fn st_mtime_nsec(&self) -> i64 {
++        self.as_inner().as_inner().st_mtim.tv_nsec as i64
++    }
++    fn st_ctime(&self) -> i64 {
++        self.as_inner().as_inner().st_ctim.tv_sec as i64
++    }
++    fn st_ctime_nsec(&self) -> i64 {
++        self.as_inner().as_inner().st_ctim.tv_nsec as i64
++    }
++    fn st_blksize(&self) -> u64 {
++        self.as_inner().as_inner().st_blksize as u64
++    }
++    fn st_blocks(&self) -> u64 {
++        self.as_inner().as_inner().st_blocks as u64
++    }
++}
+diff --git a/library/std/src/os/taaj/mod.rs b/library/std/src/os/taaj/mod.rs
+new file mode 100644
+index 0000000..874bf02
+--- /dev/null
++++ b/library/std/src/os/taaj/mod.rs
+@@ -0,0 +1,6 @@
++//! TheTaaJ-specific definitions (J15): std over TheTaaJ's own C library.
++
++#![stable(feature = "raw_ext", since = "1.1.0")]
++
++pub mod fs;
++pub mod raw;
+diff --git a/library/std/src/os/taaj/raw.rs b/library/std/src/os/taaj/raw.rs
+new file mode 100644
+index 0000000..b950165
+--- /dev/null
++++ b/library/std/src/os/taaj/raw.rs
+@@ -0,0 +1,31 @@
++//! TheTaaJ-specific raw type definitions: its C library's (libc/include),
++//! as the `libc` crate's taaj module has them.
++
++#![stable(feature = "raw_ext", since = "1.1.0")]
++#![deprecated(
++    since = "1.53.0",
++    note = "these type aliases are no longer supported by \
++            the standard library, the `libc` crate on \
++            crates.io should be used instead for the correct \
++            definitions"
++)]
++#![allow(deprecated)]
++
++#[stable(feature = "pthread_t", since = "1.8.0")]
++pub type pthread_t = libc::pthread_t;
++#[stable(feature = "raw_ext", since = "1.1.0")]
++pub type blkcnt_t = libc::blkcnt_t;
++#[stable(feature = "raw_ext", since = "1.1.0")]
++pub type blksize_t = libc::blksize_t;
++#[stable(feature = "raw_ext", since = "1.1.0")]
++pub type dev_t = libc::dev_t;
++#[stable(feature = "raw_ext", since = "1.1.0")]
++pub type ino_t = libc::ino_t;
++#[stable(feature = "raw_ext", since = "1.1.0")]
++pub type mode_t = libc::mode_t;
++#[stable(feature = "raw_ext", since = "1.1.0")]
++pub type nlink_t = libc::nlink_t;
++#[stable(feature = "raw_ext", since = "1.1.0")]
++pub type off_t = libc::off_t;
++#[stable(feature = "raw_ext", since = "1.1.0")]
++pub type time_t = libc::time_t;
+diff --git a/library/std/src/os/unix/mod.rs b/library/std/src/os/unix/mod.rs
+index 436062c..a799f92 100644
+--- a/library/std/src/os/unix/mod.rs
++++ b/library/std/src/os/unix/mod.rs
+@@ -58,6 +58,8 @@ mod platform {
+     pub use crate::os::fuchsia::*;
+     #[cfg(target_os = "haiku")]
+     pub use crate::os::haiku::*;
++    #[cfg(target_os = "taaj")]
++    pub use crate::os::taaj::*;
+     #[cfg(target_os = "horizon")]
+     pub use crate::os::horizon::*;
+     #[cfg(target_os = "hurd")]
+diff --git a/library/std/src/sys/args/unix.rs b/library/std/src/sys/args/unix.rs
+index 197931d..3770c30 100644
+--- a/library/std/src/sys/args/unix.rs
++++ b/library/std/src/sys/args/unix.rs
+@@ -85,6 +85,7 @@ pub fn args() -> Args {
+     target_os = "hurd",
+     target_os = "rtems",
+     target_os = "nuttx",
++    target_os = "taaj",
+ ))]
+ mod imp {
+     use crate::ffi::c_char;
+diff --git a/library/std/src/sys/fs/unix.rs b/library/std/src/sys/fs/unix.rs
+index 46d5d33..fee648f 100644
+--- a/library/std/src/sys/fs/unix.rs
++++ b/library/std/src/sys/fs/unix.rs
+@@ -572,6 +572,7 @@ impl FileAttr {
+         target_os = "horizon",
+         target_os = "vita",
+         target_os = "hurd",
++        target_os = "taaj",
+         target_os = "rtems",
+         target_os = "nuttx",
+     )))]
+@@ -599,6 +600,7 @@ impl FileAttr {
+     #[cfg(any(
+         target_os = "horizon",
+         target_os = "hurd",
++        target_os = "taaj",
+         target_os = "nuttx",
+         all(target_os = "vxworks", not(vxworks_lt_25_09))
+     ))]
+@@ -612,6 +614,7 @@ impl FileAttr {
+         target_os = "horizon",
+         target_os = "vita",
+         target_os = "hurd",
++        target_os = "taaj",
+         target_os = "rtems",
+         target_os = "nuttx",
+     )))]
+@@ -639,6 +642,7 @@ impl FileAttr {
+     #[cfg(any(
+         target_os = "horizon",
+         target_os = "hurd",
++        target_os = "taaj",
+         target_os = "nuttx",
+         all(target_os = "vxworks", not(vxworks_lt_25_09))
+     ))]
+diff --git a/library/std/src/sys/io/error/unix.rs b/library/std/src/sys/io/error/unix.rs
+index 5f60abf..4679ed2 100644
+--- a/library/std/src/sys/io/error/unix.rs
++++ b/library/std/src/sys/io/error/unix.rs
+@@ -18,6 +18,7 @@ unsafe extern "C" {
+             target_os = "l4re",
+             target_os = "hurd",
+             target_os = "teeos",
++            target_os = "taaj",
+         ),
+         link_name = "__errno_location"
+     )]
+diff --git a/library/std/src/sys/paths/unix.rs b/library/std/src/sys/paths/unix.rs
+index e023451..3e926d0 100644
+--- a/library/std/src/sys/paths/unix.rs
++++ b/library/std/src/sys/paths/unix.rs
+@@ -355,6 +355,20 @@ pub fn current_exe() -> io::Result<PathBuf> {
+     }
+ }
+ 
++#[cfg(target_os = "taaj")]
++pub fn current_exe() -> io::Result<PathBuf> {
++    // The program's file as TheTaaJ's C library's _start found it.
++    // SAFETY: a zero-ended string that lives as long as the program, or
++    // null.
++    let path = unsafe { libc::__taaj_executable() };
++    if path.is_null() {
++        return Err(io::const_error!(io::ErrorKind::NotFound, "no executable path is known"));
++    }
++    // SAFETY: as above: not null, zero-ended.
++    let bytes = unsafe { crate::ffi::CStr::from_ptr(path) }.to_bytes();
++    Ok(PathBuf::from(OsStr::from_bytes(bytes)))
++}
++
+ #[cfg(target_os = "redox")]
+ pub fn current_exe() -> io::Result<PathBuf> {
+     crate::fs::read_to_string("/scheme/sys/exe").map(PathBuf::from)
+diff --git a/library/std/src/sys/process/unix/unix.rs b/library/std/src/sys/process/unix/unix.rs
+index aa47fcb..c15525e 100644
+--- a/library/std/src/sys/process/unix/unix.rs
++++ b/library/std/src/sys/process/unix/unix.rs
+@@ -432,6 +432,7 @@ impl Command {
+         target_os = "qnx",
+         target_vendor = "apple",
+         target_os = "cygwin",
++        target_os = "taaj",
+     )))]
+     fn posix_spawn(
+         &mut self,
+@@ -452,6 +453,7 @@ impl Command {
+         target_os = "qnx",
+         target_vendor = "apple",
+         target_os = "cygwin",
++        target_os = "taaj",
+     ))]
+     fn posix_spawn(
+         &mut self,
+@@ -612,7 +614,7 @@ impl Command {
+         /// Some platforms can set a new working directory for a spawned process in the
+         /// `posix_spawn` path. This function looks up the function pointer for adding
+         /// such an action to a `posix_spawn_file_actions_t` struct.
+-        #[cfg(not(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin")))]
++        #[cfg(not(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin", target_os = "taaj")))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             use crate::sys::weak::weak;
+ 
+@@ -648,7 +650,7 @@ impl Command {
+         /// of the symbol at compile time or know about it upfront.
+         ///
+         /// Cygwin doesn't support weak symbol, so just link it.
+-        #[cfg(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin"))]
++        #[cfg(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin", target_os = "taaj"))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             // Our minimum required musl supports this function, so we can just use it.
+             Some(libc::posix_spawn_file_actions_addchdir_np)
+diff --git a/library/std/src/sys/random/mod.rs b/library/std/src/sys/random/mod.rs
+index bc3dd50..29457a5 100644
+--- a/library/std/src/sys/random/mod.rs
++++ b/library/std/src/sys/random/mod.rs
+@@ -44,7 +44,7 @@ cfg_select! {
+         mod hermit;
+         pub use hermit::fill_bytes;
+     }
+-    any(target_os = "horizon", target_os = "cygwin") => {
++    any(target_os = "horizon", target_os = "cygwin", target_os = "taaj") => {
+         // FIXME(horizon): add arc4random_buf to shim-3ds
+         mod getrandom;
+         pub use getrandom::fill_bytes;
+diff --git a/library/std/src/sys/thread/mod.rs b/library/std/src/sys/thread/mod.rs
+index dfbfc2b..6143012 100644
+--- a/library/std/src/sys/thread/mod.rs
++++ b/library/std/src/sys/thread/mod.rs
+@@ -58,6 +58,7 @@ cfg_select! {
+             target_os = "hurd",
+             target_os = "aix",
+             target_os = "wasi",
++            target_os = "taaj",
+         )))]
+         pub use unix::set_name;
+         #[cfg(any(
+@@ -88,6 +89,7 @@ cfg_select! {
+             target_os = "hurd",
+             target_os = "aix",
+             target_os = "wasi",
++            target_os = "taaj",
+         ))]
+         pub use unsupported::set_name;
+     }
+diff --git a/library/std/src/sys/thread/unix.rs b/library/std/src/sys/thread/unix.rs
+index b7908de..f39a075 100644
+--- a/library/std/src/sys/thread/unix.rs
++++ b/library/std/src/sys/thread/unix.rs
+@@ -166,6 +166,7 @@ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
+             target_os = "cygwin",
+             target_os = "redox",
+             target_os = "wasi",
++            target_os = "taaj",
+         ) => {
+             #[allow(unused_assignments)]
+             #[allow(unused_mut)]
+diff --git a/src/bootstrap/src/core/sanity.rs b/src/bootstrap/src/core/sanity.rs
+index 6983030..e2a0dcd 100644
+--- a/src/bootstrap/src/core/sanity.rs
++++ b/src/bootstrap/src/core/sanity.rs
+@@ -36,6 +36,8 @@ pub struct Finder {
+ /// when the newly-bumped stage 0 compiler now knows about the formerly-missing targets.
+ const STAGE0_MISSING_TARGETS: &[&str] = &[
+     // just a dummy comment so the list doesn't get onelined
++    "x86_64-unknown-taaj", // TheTaaJ (J21): new in this tree
++    "aarch64-unknown-taaj",
+ ];
+ 
+ /// Minimum version threshold for libstdc++ required when using prebuilt LLVM
