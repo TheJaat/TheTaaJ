@@ -61,8 +61,8 @@ The order matters here: each item is needed by the ones after it.
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J43 | Shell: variables, `if`, `for`, `&&`, `||`, `;`, wildcards | M | Build scripts need them. `sh` has them; Era 20's J82 brings them to the shell at the keyboard. **Done by J82 (entry NNN, shell-1)** |
-| J44 | Shell: `2>`, `2>&1`, here-documents, `exec` for the last command | S | `sh` has them; Era 20's J82. **Done by J82 (entry NNN, shell-1)** for scripts and copies of the shell; at the keyboard `2>`, `2>&1` and here-documents are refused by name until a program's standard error is the shell's to choose |
+| J43 | Shell: variables, `if`, `for`, `&&`, `||`, `;`, wildcards | M | Build scripts need them. `sh` has them; Era 20's J82 brings them to the shell at the keyboard. **Done by J82 (entry 339, shell-1)** |
+| J44 | Shell: `2>`, `2>&1`, here-documents, `exec` for the last command | S | `sh` has them; Era 20's J82. **Done by J82 (entry 339, shell-1)** for scripts and copies of the shell; at the keyboard `2>`, `2>&1` and here-documents are refused by name until a program's standard error is the shell's to choose |
 | J45 | Rebuild only what changed in `/src/build` (make with real dependencies) | S | **Done (entries 083 and 245)**: make rebuilds only what is out of date (083); the hand-written header rules made whole (`u128.h`, 245). Generated ones need tcc's `-MT` |
 | J46 | Install the built libc and programs over `/lib` and the root | S | **Done (entry 245)**: `make install` in `/src/libc/c` puts libc.a over `/lib`'s and the 12 programs into `/bin`, each copied beside its place and renamed over it; `libmake64-test` checks it |
 | J47 | `cp -r`, `rm -r`, `mv`/`cp` with many names, `find`, `grep`, `diff`, `wc`, `sort`, `head`, `tail` | M | **Done (entry 234)**: `head`, `tail`, `sort`, `grep`, `find`, `diff` in C (`libc/programs`), held to GNU's by `make tools-check`; `cp -r`, `rm -r`, `cp`/`mv` with several names; `getline` in the C library. `wc` stays the Rust one |

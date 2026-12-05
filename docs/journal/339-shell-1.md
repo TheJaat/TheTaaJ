@@ -1,6 +1,6 @@
 # One shell language: the keyboard's shell reads sh (J82)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-03 (night). The plan agreed with TheJat-WSL on 2026-12-03: `shell-1`, after `devices-acpi-2` - J82 first, then J83, J85, J84, J48 and K45. TheJat-WSL leaves `shell.rs` alone meanwhile.*
+*Journal entry #339 · MaK-WSL/sched, 2026-12-03 (night). The plan agreed with TheJat-WSL on 2026-12-03: `shell-1`, after `devices-acpi-2` - J82 first, then J83, J85, J84, J48 and K45. TheJat-WSL leaves `shell.rs` alone meanwhile.*
 
 ## Why
 
