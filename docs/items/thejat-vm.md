@@ -21,7 +21,7 @@ The order matters here: each item is needed by the ones after it.
 | J11 | **Wide characters**: `wchar_t` functions, `mbrtowc`, `wcrtomb` in UTF-8 | M | **Done (entry 205)**, with J87: musl's conversions, wctype and wcs*/wmem*, TheTaaJ's wcsto* and wide I/O; wide printf/scanf not yet; libc-test 66.1% and 64.9% |
 | J12 | **`dlopen`/`dlsym` stubs answering "unsupported"** honestly | S | **Done (entry 100)**: `dlopen(NULL)` works, `dlsym` says no, `dlerror` says why |
 | J13 | **zlib** ported (for rustc's metadata compression) | S | **Done (entry 100)**: zlib 1.3.2 in `ports/zlib`, `make zlib64`/`zlib-aarch64` |
-| J14 | **LLVM 23** for TheTaaJ (our port is 18; rustc 1.100 needs 23) | L | **Done for x86_64 (entry NNN)**: LLVM, Clang, lld and the C++ runtimes 23.1.5, built with a host LLVM 23; clang and lld 23 on TheTaaJ write and link byte for byte as the host's; C++ on real ELF TLS. AArch64's LLVM 23 is J110 (the user, 2026-12-05) |
+| J14 | **LLVM 23** for TheTaaJ (our port is 18; rustc 1.100 needs 23) | L | **Done for x86_64 (entry 340)**: LLVM, Clang, lld and the C++ runtimes 23.1.5, built with a host LLVM 23; clang and lld 23 on TheTaaJ write and link byte for byte as the host's; C++ on real ELF TLS. AArch64's LLVM 23 is J110 (the user, 2026-12-05) |
 | J110 | **LLVM 23 for AArch64**: clang, lld, llc, llvm-mc and llvm-tblgen built for AArch64 TheTaaJ, and `aarch64-clang-test` and `aarch64-llvm-test` back in `make test64` | M | After J14 (x86_64). Until then AArch64 TheTaaJ has no clang or lld; the two tests still run alone. About 2-3 hours of building |
 
 ### Era 9 proper

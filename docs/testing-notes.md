@@ -7658,3 +7658,18 @@ No change to what a person sees; `make aarch64-keyring-test`.
 - The shell's messages for mistakes are sh's: a syntax error ("sh: ..."), "cd: too many arguments", "NAME: not found" with `$?` 127. `EXPECT_CD`, `EXPECT_QUOTE`, `EXPECT_REDIR`, `EXPECT_PIPE` and `EXPECT_JOBS` in the Makefile expect them.
 - `boot64-test` (and the AArch64 and UEFI boots with the same keys) checks the language: `$(...)`, `for`, `if`, `$?`, a wildcard, and Ctrl+C stopping a `while` loop ("stopped (Ctrl+C)"). Where the disk has `/bin/sh` (C_KEYS), a compound command after a `|` and a builtin in the background.
 - A program started at the keyboard is given no environment yet: `export X=1; prog` is refused by name.
+
+---
+
+## 340 · LLVM 23 on TheTaaJ, for rustc
+
+[The entry](journal/340-llvm-23b.md)
+
+Start: `make run64`, after `make llvm-put` (clang, ld.lld and LLVM's tools on the run disk)
+
+| Type | You should see |
+|---|---|
+| `clang --version` | `TheTaaJ clang version 23.1.5`, `Target: x86_64-unknown-taaj` |
+| `with programs clang @cflags @lflags libc/programs/chello.c lib/libc.a -o chello3` | (nothing; then `chello3` says hello) |
+
+Automated: `make llvm64-test clang64-test cxx64-test`; AArch64's LLVM tests run alone (`make aarch64-clang-test`), J110.
