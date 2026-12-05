@@ -1,0 +1,12 @@
+# The keyring (K182): keys a program may use but never read, kept in
+# /var/keys sealed under a key made from a passphrase. "keyring" makes
+# and opens keys; "keyring.admin" also unlocks, locks, lists and forgets.
+grant keyring.in receive
+grant keyring.admin.in receive
+grant files.out send
+serves keyring keyring.out send
+serves keyring.admin keyring.admin.out send
+# The longer patience: an unlock makes the master key with Argon2id (8
+# MiB, 3 passes), seconds on an emulated CPU, and answers nothing else
+# meanwhile.
+watch keyring.out ping 1000

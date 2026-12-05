@@ -383,7 +383,11 @@ int fflush_unlocked(FILE *stream)
 /* ---- opening and closing ---- */
 
 /* A mode as fopen takes it ("r", "w+", "ab") into open's flags and the
- * stream's. -1 if it is not a mode. */
+ * stream's. -1 if it is not a mode. After the first letter, as glibc
+ * and musl take them: "+", "b", "x" (C11's), "e" (close-on-exec, POSIX
+ * 2024), "t" (text - the same as binary here; Windows' letter, which
+ * portable programs pass: NASM) and "m" (glibc's "may be mapped", a
+ * hint). Any other letter is refused, not passed over. */
 static int parse_mode(const char *mode, unsigned *flags)
 {
     int how;
@@ -409,7 +413,12 @@ static int parse_mode(const char *mode, unsigned *flags)
         case 'x':
             how |= O_EXCL;
             break;
+        case 'e':
+            how |= O_CLOEXEC;
+            break;
         case 'b':
+        case 't':
+        case 'm':
             break;
         default:
             return -1;

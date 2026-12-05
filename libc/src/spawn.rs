@@ -47,7 +47,7 @@
 
 use crate::descriptors::with;
 use crate::descriptors::reason;
-use crate::errno::{E2BIG, EACCES, EBADF, ECHILD, EINVAL, EIO, ENOENT, ENOEXEC, ENOMEM, ENOSYS, EPERM};
+use crate::errno::{E2BIG, EACCES, EBADF, ECHILD, EINVAL, EIO, ENOENT, ENOEXEC, ENOMEM, ENOSYS, ENOTDIR, EPERM};
 
 // open's flags (fcntl.h), as descriptors.rs has them.
 const O_RDONLY: c_int = 0;
@@ -87,13 +87,61 @@ pub(crate) enum Action {
     /// (posix_spawn_file_actions_addroot_np, J63): not an action on a
     /// descriptor, but on its namespace.
     Root(String),
+    /// Its current directory `path`, from the one before
+    /// (posix_spawn_file_actions_addchdir, POSIX 2024; for Rust's std's
+    /// Command::current_dir, J15).
+    Chdir(String),
 }
 
-/// `posix_spawnattr_t` (spawn.h).
+/// `posix_spawnattr_t` (spawn.h): its flags and what they set; 32 bytes,
+/// as before they were named.
 #[repr(C)]
 pub struct Attributes {
     flags: c_int,
-    _reserved: [c_int; 7],
+    /// POSIX_SPAWN_SETPGROUP's group.
+    group: c_int,
+    /// POSIX_SPAWN_SETSIGMASK's mask and POSIX_SPAWN_SETSIGDEF's set, a
+    /// sigset_t (unsigned long) each, as two ints: the struct is aligned
+    /// as an int.
+    mask: [c_int; 2],
+    defaults: [c_int; 2],
+    _reserved: [c_int; 2],
+}
+
+// posix_spawnattr_setflags' flags (Linux's numbers, spawn.h).
+const POSIX_SPAWN_RESETIDS: c_int = 0x01;
+const POSIX_SPAWN_SETPGROUP: c_int = 0x02;
+const POSIX_SPAWN_SETSIGDEF: c_int = 0x04;
+const POSIX_SPAWN_SETSIGMASK: c_int = 0x08;
+const POSIX_SPAWN_SETSID: c_int = 0x80;
+
+fn set_of(halves: [c_int; 2]) -> u64 {
+    (halves[0] as u32 as u64) | ((halves[1] as u32 as u64) << 32)
+}
+
+fn halves_of(set: u64) -> [c_int; 2] {
+    [set as u32 as c_int, (set >> 32) as u32 as c_int]
+}
+
+/// Whether the attributes ask only what a new program here is anyway, or
+/// can be given: 0, or the error posix_spawn returns. A program starts
+/// from its file with every signal at its default and none blocked, as
+/// its own process group and session, as user and group 0. So
+/// SETSIGDEF, SETSID and RESETIDS ask what is so; SETSIGMASK only the
+/// empty mask, SETPGROUP only the child's own group (0); anything else
+/// cannot be done here.
+fn check_attributes(attributes: &Attributes) -> c_int {
+    let known = POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSID;
+    if attributes.flags & !known != 0 {
+        return ENOSYS;
+    }
+    if attributes.flags & POSIX_SPAWN_SETSIGMASK != 0 && set_of(attributes.mask) != 0 {
+        return ENOSYS;
+    }
+    if attributes.flags & POSIX_SPAWN_SETPGROUP != 0 && attributes.group != 0 {
+        return EPERM;
+    }
+    0
 }
 
 /// The children not yet waited for: their numbers, and their processes.
@@ -154,7 +202,7 @@ unsafe fn add(actions: *mut FileActions, action: Action) -> c_int {
         Action::Open { descriptor, .. } => bad(*descriptor),
         Action::Close(fd) => bad(*fd),
         Action::Dup2 { from, to } => bad(*from) || bad(*to),
-        Action::Root(_) => false,
+        Action::Root(_) | Action::Chdir(_) => false,
     } {
         return EBADF;
     }
@@ -249,6 +297,34 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addroot_np(actions: *mut FileA
     unsafe { add(actions, Action::Root(path)) }
 }
 
+/// `posix_spawn_file_actions_addchdir(actions, path)` (POSIX 2024), and
+/// glibc's `_np` name for it: the new program's current directory is
+/// `path` - from the one before it, the last such action's or this
+/// program's. A relative path to the program is from there too, as
+/// POSIX says. ENOENT or ENOTDIR from posix_spawn if it is not a
+/// directory.
+///
+/// # Safety
+/// `actions` made by posix_spawn_file_actions_init; `path` a string.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawn_file_actions_addchdir(actions: *mut FileActions, path: *const c_char) -> c_int {
+    if path.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise: a string.
+    let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+    // SAFETY: the caller's promise.
+    unsafe { add(actions, Action::Chdir(path)) }
+}
+
+/// # Safety
+/// As posix_spawn_file_actions_addchdir.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawn_file_actions_addchdir_np(actions: *mut FileActions, path: *const c_char) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { posix_spawn_file_actions_addchdir(actions, path) }
+}
+
 /// The directory a Root action names, open: to change if it may be,
 /// to read if not. ENOTDIR, ENOENT and the rest as open says them.
 fn open_root(path: &str) -> Result<taaj::files::File, c_int> {
@@ -269,7 +345,97 @@ fn open_root(path: &str) -> Result<taaj::files::File, c_int> {
 #[no_mangle]
 pub unsafe extern "C" fn posix_spawnattr_init(attributes: *mut Attributes) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { attributes.write(Attributes { flags: 0, _reserved: [0; 7] }) };
+    unsafe { attributes.write(Attributes { flags: 0, group: 0, mask: [0; 2], defaults: [0; 2], _reserved: [0; 2] }) };
+    0
+}
+
+/// `posix_spawnattr_setflags(attributes, flags)`: which of the attributes
+/// posix_spawn is to use. EINVAL for a flag it does not know; one it
+/// knows but cannot do is refused when posix_spawn is called.
+///
+/// # Safety
+/// `attributes` made by posix_spawnattr_init.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_setflags(attributes: *mut Attributes, flags: core::ffi::c_short) -> c_int {
+    let flags = c_int::from(flags) & 0xffff;
+    let known = POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSID;
+    if flags & !known != 0 {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { (*attributes).flags = flags };
+    0
+}
+
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `flags` valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_getflags(attributes: *const Attributes, flags: *mut core::ffi::c_short) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { flags.write((*attributes).flags as core::ffi::c_short) };
+    0
+}
+
+/// `posix_spawnattr_setpgroup(attributes, group)`: POSIX_SPAWN_SETPGROUP's
+/// group (0: the child's own, what it has here).
+///
+/// # Safety
+/// `attributes` made by posix_spawnattr_init.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_setpgroup(attributes: *mut Attributes, group: c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { (*attributes).group = group };
+    0
+}
+
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `group` valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_getpgroup(attributes: *const Attributes, group: *mut c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { group.write((*attributes).group) };
+    0
+}
+
+/// `posix_spawnattr_setsigmask(attributes, mask)`: POSIX_SPAWN_SETSIGMASK's
+/// mask (only the empty one can be given: a program starts with none).
+///
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `mask` a sigset_t.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_setsigmask(attributes: *mut Attributes, mask: *const u64) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { (*attributes).mask = halves_of(mask.read_unaligned()) };
+    0
+}
+
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `mask` valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_getsigmask(attributes: *const Attributes, mask: *mut u64) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { mask.write_unaligned(set_of((*attributes).mask)) };
+    0
+}
+
+/// `posix_spawnattr_setsigdefault(attributes, set)`: POSIX_SPAWN_SETSIGDEF's
+/// signals (each at its default in a new program already).
+///
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `set` a sigset_t.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_setsigdefault(attributes: *mut Attributes, set: *const u64) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { (*attributes).defaults = halves_of(set.read_unaligned()) };
+    0
+}
+
+/// # Safety
+/// `attributes` made by posix_spawnattr_init; `set` valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawnattr_getsigdefault(attributes: *const Attributes, set: *mut u64) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { set.write_unaligned(set_of((*attributes).defaults)) };
     0
 }
 
@@ -330,9 +496,12 @@ unsafe fn spawn(
     envp: *const *const c_char,
     command: bool,
 ) -> c_int {
-    // SAFETY: the caller's promises.
-    if unsafe { !attributes.is_null() && (*attributes).flags != 0 } {
-        return ENOSYS;
+    // SAFETY: the caller's promise: null, or made by posix_spawnattr_init.
+    if let Some(attributes) = unsafe { attributes.as_ref() } {
+        match check_attributes(attributes) {
+            0 => {}
+            refused => return refused,
+        }
     }
     // SAFETY: the caller's promise: null, or made by
     // posix_spawn_file_actions_init and added to.
@@ -381,8 +550,15 @@ pub(crate) fn run(path: &str, words: &[String], actions: &[Action], command: boo
         Some(path) => Some(open_root(path)?),
         None => None,
     };
+    // The Chdir actions, in order: the new program's current directory.
+    let chdir: Vec<String> = actions.iter().filter_map(|action| if let Action::Chdir(path) = action { Some(path.clone()) } else { None }).collect();
+    // Within a new tree (Root) a directory would be named from that
+    // tree, which is not looked up here yet: not both.
+    if root.is_some() && !chdir.is_empty() {
+        return Err(ENOSYS);
+    }
     let standard = standard_for(actions)?;
-    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root)?;
+    let process = start(path, &name, words.get(1..).unwrap_or(&[]), command, standard, environment, root, &chdir)?;
     Ok(adopt(process))
 }
 
@@ -529,8 +705,8 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
         };
         for action in actions {
             match action {
-                // The namespace's, done by `run`.
-                Action::Root(_) => {}
+                // The namespace's and the directory's, done by `run`.
+                Action::Root(_) | Action::Chdir(_) => {}
                 Action::Close(fd) => set(&mut table, *fd, None),
                 Action::Dup2 { from, to } => {
                     let source = table.iter().find(|(n, _, _)| n == from).map(|(_, source, _)| source.clone());
@@ -714,13 +890,32 @@ fn start(
     standard: Standard,
     environment: &[u8],
     root: Option<taaj::files::File>,
+    chdir: &[String],
 ) -> Result<Handle, c_int> {
     // The file, as a path from the root ("" is the root): a command is
     // a file in the root; anything else is a path from here.
     let search = command && !path.contains('/');
     let directories = if search { search_path() } else { Vec::new() };
     let found = with(|state| {
-        let files = state.files().ok_or(ENOENT)?;
+        let here: &taaj::files::Files = state.files().ok_or(ENOENT)?;
+        // The new program's current directory (posix_spawn_file_actions_
+        // addchdir): each from the one before, each a directory; the
+        // program's own path is from there too, as POSIX says.
+        let moved;
+        let files = if chdir.is_empty() {
+            here
+        } else {
+            let mut at = here.moved_to("");
+            for path in chdir {
+                match at.stat(path) {
+                    Ok((taaj::files::Kind::Directory, _)) => at = at.moved_to(path),
+                    Ok(_) => return Err(ENOTDIR),
+                    Err(error) => return Err(crate::descriptors::reason(error)),
+                }
+            }
+            moved = at;
+            &moved
+        };
         let file = if search {
             // The first directory that has it (a file, not empty); if
             // none does, the error the first gives.
@@ -1410,7 +1605,7 @@ pub(crate) fn start_jobs(jobs: &[Job], input: Option<c_int>, mut output: Option<
                 complain(&alloc::format!("{who}: {name}: a redirection's file cannot be opened: {}\n", describe(code)));
             })
             .and_then(|standard| {
-                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None).inspect_err(|&code| {
+                start(&job.path, name, &job.words[1..], true, standard, &job.environment, None, &[]).inspect_err(|&code| {
                     // system says nothing of EPERM: its -1 says it.
                     if code != EPERM || who != "system" {
                         complain(&alloc::format!("{who}: {name}: {}\n", describe(code)));

@@ -195,3 +195,19 @@ net 1 Connection6 reply address_first:u64 address_last:u64 port:u16 &connection
 files 1 Link 24 name:text8 number:u64 data:bytes &answer
 files 1 Map 25 name:text8 number:u64 data:bytes &answer
 net 1 Restart 15 &answer
+keyring 1 Version 0 version:u16 &answer
+keyring 1 Ping 1 &answer
+keyring 1 Make 2 kind:u8 name:text &answer &key
+keyring 1 Open 3 name:text &answer &key
+keyring 1 List 4 &answer
+keyring 1 Forget 5 name:text &answer
+keyring 1 Unlock 6 passphrase:bytes &answer
+keyring 1 Lock 7 &answer
+keyring 1 State 8 &answer
+keyring 1 Seal 16 aad:bytes8 data:bytes &answer
+keyring 1 Unseal 17 aad:bytes8 sealed:bytes &answer
+keyring 1 Sign 18 data:bytes &answer
+keyring 1 Public 19 &answer
+keyring 1 Derive 20 kind:u8 context:bytes &answer &key
+keyring 1 Describe 21 &answer
+keyring 1 Answer reply status:u8 data:bytes

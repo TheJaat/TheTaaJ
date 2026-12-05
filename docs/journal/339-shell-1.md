@@ -1,6 +1,6 @@
 # One shell language: the keyboard's shell reads sh (J82)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-03 (night). The plan agreed with TheJat-WSL on 2026-12-03: `shell-1`, after `devices-acpi-2` - J82 first, then J83, J85, J84, J48 and K45. TheJat-WSL leaves `shell.rs` alone meanwhile.*
+*Journal entry #339 · MaK-WSL/sched, 2026-12-03 (night). The plan agreed with TheJat-WSL on 2026-12-03: `shell-1`, after `devices-acpi-2` - J82 first, then J83, J85, J84, J48 and K45. TheJat-WSL leaves `shell.rs` alone meanwhile.*
 
 ## Why
 
@@ -92,6 +92,18 @@ A whole line in one piece is not a key: the panel's menu asking for a program (K
    - **Cause:** in `boot64-test` the log is the serial port and the screen is `term`'s. What the line editor shows - the keys typed, and Tab's list with them - goes to the screen only, as the line discipline's echo always did; a command's output goes to both.
    - **Fix:** the shell notes what a double Tab listed in the log, "[shell] Tab listed 2 names: tabfileq tabfilez" (ten names at most), as it notes each line it runs; the test looks for that. Not at a line's start: where the log is the screen (the serial boots) the line being typed is in front of it.
    - **Proof:** the second `boot64-test` passed, its log with "[shell] Tab listed 2 names: tabfileq tabfilez"; `power64-test` passed, `/.sh_history` on the switched-off disk with the line typed before `poweroff`.
+
+9. **Found by the night test of 2026-12-04: Rust's std did not build on MaK-WSL once main had std-2 (J15's generator picked a constant's type by file order).**
+   - **Evidence:** `shell-1`'s fifth try, with main's std-2 (entry 337) merged in: `std64-test` and `aarch64-std-test` were not built. First, `build-std: the toolchain nightly-2026-11-25 is not installed` - this machine did not have it; it was installed (`rustup toolchain install nightly-2026-11-25 --component rust-src --profile minimal`). Then std itself did not compile, with 37 errors, among them `std/src/sys/fs/unix/dir.rs:127`: `no implementation for u32 | i32`. In the generated module (`taaj-libc/src/unix/taaj/mod.rs`) was `pub const O_CLOEXEC: u32`, where std uses a `c_int`. The headers were main's to the byte, so it was not this branch's change.
+   - **Cause:** `tools/rust-libc-taaj.py`'s `auto_constants` took each constant's Rust type from the first of the crate's files that defined it, in `os.walk`'s order. That order is the order the file system keeps a directory, and it differs from machine to machine. Here `teeos/mod.rs` (`O_CLOEXEC: u32`) came first. 36 of the crate's 38 definitions say `c_int`. On TheJat-WSL another file came first, so std-2 passed there.
+   - **Fix:** each constant's type is the one most of the crate's systems give it - its Unix systems first, then any - among the types this module can name (Rust's, C's `c_*`, the module's own and the crate root's), with ties broken by the type's name. The walk is sorted. The first try of this fix voted Linux's `Ioctl` for `TCGETS` and its kin, a type this module does not have (7 errors): hence "can name".
+   - **Proof:** `std64-test` and `aarch64-std-test` passed (`[rusthello] 28 checks, all passed` on each CPU), with `O_CLOEXEC: c_int` and `TCGETS: c_int`. The night test's next try of this branch.
+
+10. **Found by the night test of 2026-12-04: `aarch64-uefi-test` looked for the shell's answer only at a line's start.**
+   - **Evidence:** in shell-1's tries 2, 4, 5 and 6, `aarch64-uefi-test` failed its first pass: `uefi: the shell did not answer`. In try 6 it failed the retry too. `build/aarch64/uefi.log` had the answer, after the prompt: `taaj:/> booted by uefi`.
+   - **Cause:** this branch's keyboard shell (sh, with its line editor) writes `taaj:/> ` before it reads the next line. On 4 CPUs, `echo`'s output can come after the prompt, on the same line. `aarch64-uefi-test.sh` read `^booted by uefi` and `^Hello from C`. Whether it passed depended on which CPU wrote first.
+   - **Fix (TheKernel: `kernel64/scripts/aarch64-uefi-test.sh`):** `(^|> )booted by uefi` and `(^|> )Hello from C`: at a line's start or right after the prompt. Not anywhere in a line: the typed line, echoed, has the same words (`taaj:/> echo booted by uefi`).
+   - **Proof:** the new patterns find both answers in the failed log, and do not match `taaj:/> echo booted by uefi`. `make aarch64-uefi-test` passed (10:14). The night test's next try of this branch.
 
 ## What is still missing
 

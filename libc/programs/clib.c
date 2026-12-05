@@ -23,6 +23,11 @@
 
 #include <assert.h>
 #include <spawn.h>
+#include <sys/uio.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdint.h>
 #include <sys/wait.h>
 #include <wordexp.h>
 /* Complex numbers are optional in C11: a compiler without them (tcc, which
@@ -65,6 +70,11 @@ extern uintptr_t __stack_chk_guard;
 
 static int checks;
 static int failures;
+
+/* C's constants of stdio.h (NASM sizes its file names by FILENAME_MAX,
+ * J23): a whole path fits, and at least C's eight streams. */
+_Static_assert(FILENAME_MAX == PATH_MAX, "FILENAME_MAX is a whole path");
+_Static_assert(FOPEN_MAX >= 8, "FOPEN_MAX is at least C's eight");
 
 /* Whether a changed after b, to the nanosecond. */
 static int newer(const struct stat *a, const struct stat *b)
@@ -607,6 +617,18 @@ static void files(void)
     check(stream != NULL && fgets(line, sizeof line, stream) != NULL && strcmp(line, "Hello from the host\n") == 0,
           "fdopen and read a line");
     check(stream != NULL && fclose(stream) == 0, "fclose a stream fdopen made");
+    /* fopen's other letters (J23: NASM opens its sources "rt"). */
+    stream = fopen("welcome", "rt");
+    check(stream != NULL && fgets(line, sizeof line, stream) != NULL && strcmp(line, "Hello from the host\n") == 0,
+          "fopen \"rt\": text, the same as binary");
+    if (stream)
+        fclose(stream);
+    stream = fopen("welcome", "re");
+    check(stream != NULL && (fcntl(fileno(stream), F_GETFD) & FD_CLOEXEC), "fopen \"re\": closed on exec");
+    if (stream)
+        fclose(stream);
+    errno = 0;
+    check(fopen("welcome", "rq") == NULL && errno == EINVAL, "fopen with a letter it does not know: EINVAL");
 
     check(getenv("PATH") == NULL, "getenv: no environment");
     /* execvp runs a program in this one's place (entry 100): one that
@@ -1098,6 +1120,116 @@ static void words(void)
 }
 
 /* Time zones (J103): TZ as POSIX writes it. */
+/* What Rust's std (J15) asks of the C library, each checked here too:
+ * readv and writev, posix_memalign, a condition's monotonic clock,
+ * setgroups, sysconf's host name length, the socket options getsockopt
+ * says and TCP_NODELAY, and posix_spawn's attributes. */
+static void for_rust_std(void)
+{
+    /* writev three buffers, readv them back into two. */
+    int fd = open("/tmp/clib-iov", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0, "a file for readv and writev");
+    if (fd >= 0) {
+        struct iovec out[3] = {{"abc", 3}, {"", 0}, {"defgh", 5}};
+        check(writev(fd, out, 3) == 8, "writev writes each buffer in turn");
+        char one[5] = {0}, two[8] = {0};
+        struct iovec in[2] = {{one, 4}, {two, 8}};
+        check(lseek(fd, 0, SEEK_SET) == 0 && readv(fd, in, 2) == 8, "readv reads them back, a short read ending it");
+        check(memcmp(one, "abcd", 4) == 0 && memcmp(two, "efgh", 4) == 0, "readv fills each buffer in turn");
+        errno = 0;
+        check(writev(fd, out, 0) == -1 && errno == EINVAL, "writev of no buffers: EINVAL");
+        close(fd);
+        unlink("/tmp/clib-iov");
+    }
+
+    /* posix_memalign: aligned, errno untouched; a bad alignment refused. */
+    void *block = NULL;
+    errno = 12345;
+    check(posix_memalign(&block, 4096, 100) == 0 && ((uintptr_t)block & 4095) == 0 && errno == 12345,
+          "posix_memalign: a page-aligned block, errno left alone");
+    free(block);
+    block = (void *)1;
+    check(posix_memalign(&block, 12, 100) == EINVAL && block == (void *)1, "posix_memalign refuses an alignment not a power of two");
+
+    /* A condition whose deadlines are on the monotonic clock. */
+    pthread_condattr_t attr;
+    clockid_t clock = -1;
+    check(pthread_condattr_init(&attr) == 0 && pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+              pthread_condattr_getclock(&attr, &clock) == 0 && clock == CLOCK_MONOTONIC,
+          "pthread_condattr_setclock CLOCK_MONOTONIC");
+    check(pthread_condattr_setclock(&attr, CLOCK_PROCESS_CPUTIME_ID) == EINVAL, "and refuses another clock");
+    pthread_cond_t cond;
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    struct timespec now, after;
+    check(pthread_cond_init(&cond, &attr) == 0, "a condition on the monotonic clock");
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    struct timespec deadline = now;
+    deadline.tv_nsec += 30000000;
+    if (deadline.tv_nsec >= 1000000000) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000;
+    }
+    pthread_mutex_lock(&mutex);
+    int waited = pthread_cond_timedwait(&cond, &mutex, &deadline);
+    pthread_mutex_unlock(&mutex);
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    long took = (after.tv_sec - now.tv_sec) * 1000000000L + (after.tv_nsec - now.tv_nsec);
+    check(waited == ETIMEDOUT && took >= 30000000L && took < 5000000000L, "its timed wait ends at a monotonic deadline");
+    pthread_cond_destroy(&cond);
+    pthread_condattr_destroy(&attr);
+
+    /* No groups, and the host name's length. */
+    gid_t group = 1;
+    check(setgroups(0, NULL) == 0, "setgroups: none, which is what there is");
+    errno = 0;
+    check(setgroups(1, &group) == -1 && errno == EPERM, "setgroups: any group refused (EPERM)");
+    check(sysconf(_SC_HOST_NAME_MAX) == 64, "sysconf _SC_HOST_NAME_MAX");
+
+    /* Socket options: what getsockopt says, and TCP_NODELAY - if this
+     * program may make sockets at all. */
+    int udp = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp >= 0) {
+        int value = -1;
+        socklen_t length = sizeof value;
+        check(getsockopt(udp, SOL_SOCKET, SO_TYPE, &value, &length) == 0 && value == SOCK_DGRAM && length == sizeof value,
+              "getsockopt SO_TYPE: a datagram socket");
+        value = -1;
+        check(getsockopt(udp, SOL_SOCKET, SO_ERROR, &value, &length) == 0 && value == 0, "getsockopt SO_ERROR: none");
+        errno = 0;
+        check(getsockopt(udp, SOL_SOCKET, SO_RCVTIMEO, &value, &length) == -1 && errno == ENOPROTOOPT,
+              "getsockopt of an option not here: ENOPROTOOPT");
+        close(udp);
+    }
+    int tcp = socket(AF_INET, SOCK_STREAM, 0);
+    if (tcp >= 0) {
+        int on = 1, off = 0, value = -1;
+        socklen_t length = sizeof value;
+        check(setsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) == 0, "setsockopt TCP_NODELAY on");
+        errno = 0;
+        check(setsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, &off, sizeof off) == -1 && errno == ENOPROTOOPT,
+              "and off refused: nothing is delayed here");
+        check(getsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, &value, &length) == 0 && value == 1, "getsockopt TCP_NODELAY: on");
+        close(tcp);
+    }
+
+    /* posix_spawn's attributes: what a new program is anyway is taken. */
+    posix_spawnattr_t spawn;
+    short flags = 0;
+    sigset_t set;
+    sigemptyset(&set);
+    check(posix_spawnattr_init(&spawn) == 0 && posix_spawnattr_setsigmask(&spawn, &set) == 0 &&
+              posix_spawnattr_setsigdefault(&spawn, &set) == 0 &&
+              posix_spawnattr_setflags(&spawn, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID) == 0 &&
+              posix_spawnattr_getflags(&spawn, &flags) == 0 &&
+              flags == (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID),
+          "posix_spawnattr: flags, a mask and a default set kept");
+    check(posix_spawnattr_setflags(&spawn, 0x4000) == EINVAL, "posix_spawnattr_setflags refuses a flag it does not know");
+    pid_t group_got = -1;
+    check(posix_spawnattr_setpgroup(&spawn, 0) == 0 && posix_spawnattr_getpgroup(&spawn, &group_got) == 0 && group_got == 0,
+          "posix_spawnattr_setpgroup");
+    posix_spawnattr_destroy(&spawn);
+}
+
 static void zones(void)
 {
     char text[64];
@@ -1276,7 +1408,7 @@ static void for_llvm(void)
     /* The page size is the kernel's, asked at run time (K161): 4 KiB at
      * least, a power of two, and the same however it is asked. */
     long page = sysconf(_SC_PAGESIZE);
-    check(page >= 4096 && (page & (page - 1)) == 0 && getpagesize() == page && sysconf(_SC_NPROCESSORS_ONLN) == 1, "sysconf");
+    check(page >= 4096 && (page & (page - 1)) == 0 && getpagesize() == page && sysconf(_SC_NPROCESSORS_ONLN) >= 1 && sysconf(_SC_NPROCESSORS_CONF) == sysconf(_SC_NPROCESSORS_ONLN), "sysconf");
     struct timespec before, after, nap = {0, 20000000};
     clock_gettime(CLOCK_MONOTONIC, &before);
     check(nanosleep(&nap, NULL) == 0, "nanosleep");
@@ -1333,6 +1465,7 @@ int main(int argc, char **argv)
     complex_numbers();
     words();
     zones();
+    for_rust_std();
     if (failures == 0)
         printf("library: %d checks, all passed\n", checks);
     else

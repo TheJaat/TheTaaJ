@@ -134,6 +134,8 @@ int getentropy(void *buffer, size_t length);
 #define _SC_NPROCESSORS_CONF 83
 #define _SC_NPROCESSORS_ONLN 84
 #define _SC_GETPW_R_SIZE_MAX 70
+#define _SC_HOST_NAME_MAX 180
+#define HOST_NAME_MAX 64
 
 /* The least room for a program's arguments POSIX lets a system give. */
 #define _POSIX_ARG_MAX 4096
@@ -208,6 +210,19 @@ uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);
 gid_t getegid(void);
+/* Becoming the user or group 0, which every program is: 0; any other:
+ * EPERM. */
+int setuid(uid_t uid);
+int setgid(gid_t gid);
+/* A new session, a process group: each process is its own already, so
+ * setsid gives its number and setpgid succeeds only for itself. */
+pid_t setsid(void);
+int setpgid(pid_t process, pid_t group);
+/* Not here: a program's files are its namespace's (taaj.h). ENOSYS. */
+int chroot(const char *path);
+/* The supplementary groups: none here (users and groups: K108). Setting
+ * none succeeds; any group is refused (EPERM). */
+int setgroups(size_t count, const gid_t *groups);
 
 /* The machine's name: "taaj". */
 int gethostname(char *name, size_t size);
