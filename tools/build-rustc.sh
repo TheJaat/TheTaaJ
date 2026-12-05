@@ -139,6 +139,7 @@ done
 xpy() {
     log=$1
     shift
+    mkdir -p "$(dirname "$log")"   # x.py makes build/ only once it runs
     ./x.py "$@" > "$log" 2>&1 || { tail -30 "$log" >&2; echo "build-rustc: x.py $* failed (all of it: $log)" >&2; exit 1; }
     if grep -E '^warning' "$log" | grep -v "dropping unsupported crate type .dylib. for target .$TARGET." \
         | grep -v 'generated [0-9]* warning' | grep -q .; then
