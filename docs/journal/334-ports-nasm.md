@@ -1,6 +1,6 @@
 # NASM on TheTaaJ: the BIOS loader's assembler runs there
 
-*Journal entry #NNN · J23 (Era 9's R5, the assembler half), in a branch (`ports-nasm`) stacked on `ports-zlib`. Written on TheJat-WSL/ci, the night of 2026-12-04, the user asleep: TheJat-VM's lane, taken on at the user's word ("plan and do all the TheJat-VM workitems now").*
+*Journal entry #334 · J23 (Era 9's R5, the assembler half), in a branch (`ports-nasm`) stacked on `ports-zlib`. Written on TheJat-WSL/ci, the night of 2026-12-04, the user asleep: TheJat-VM's lane, taken on at the user's word ("plan and do all the TheJat-VM workitems now").*
 
 ## Why
 
