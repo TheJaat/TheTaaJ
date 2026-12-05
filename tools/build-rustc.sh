@@ -138,6 +138,11 @@ fi
 # clang for C++ and gcc for C, and clang's warning flags then broke gcc).
 unset CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS HOST_CC HOST_CXX HOST_CFLAGS HOST_CXXFLAGS \
       CC_x86_64_unknown_linux_gnu CXX_x86_64_unknown_linux_gnu
+# Nor make's jobserver, when this runs under make -j (make test64):
+# x.py gives cargo its own -j, and cargo, seeing a jobserver in
+# MAKEFLAGS too, warns that it ignores one of them - a warning, which
+# stops the build. x.py decides its own jobs (nice 19, as make runs it).
+unset MAKEFLAGS MFLAGS MAKELEVEL CARGO_MAKEFLAGS
 
 cd "$DEST"
 if [ "$1" = x.py ]; then
