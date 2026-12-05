@@ -1,0 +1,3 @@
+# keycheck: the keyring (K182) checked from a program.
+uses keyring
+uses keyring.admin

@@ -97,7 +97,15 @@ try this script itself in minutes - and then nothing is pushed or
 posted: only a real make test64 makes a branch's merge fit to push.
 NIGHT_HUNT stands in for the race hunt (and with NIGHT_TEST, the shared
 builds before it are not built). NIGHT_TEST_AGAIN, with it, stands in for make test64-again (the retry
-is not tried without it).
+is not tried without it). NIGHT_TEST_SLEPT=SECONDS has the first run of
+each branch seem to have slept that long, for trying the check below.
+
+A run the machine slept through is not a result: the boots in it each
+waited hours for a line, and failed as if flaky (crypto-1, the night of
+2026-12-04: ten hours asleep, three parts failed). The wall clock jumps
+over a sleep and the monotonic one does not, so a run in which they part
+by more than SLEPT_MIN is said, and run again whole - not counted, and
+not the retry of its failures.
 """
 import datetime
 import fcntl
@@ -430,7 +438,16 @@ def prepare_files(branch, base_taaj, base_kernel):
 TOTALS = {"tests": 0, "testing": 0, "cpu": 0.0, "waiting": 0, "passed": 0, "failed": 0, "fixes": 0, "checking": 0}
 
 
-def test(log, again=False):
+# A run whose wall clock moved this many seconds more than its monotonic
+# one slept: the clocks part by milliseconds when nothing does.
+SLEPT_MIN = 60
+# How often a run that slept is run again before its result is taken.
+SLEPT_AGAIN = 3
+# The seconds the last run (test()) slept.
+LAST_SLEPT = [0.0]
+
+
+def test(log, again=False, first=False):
     """make test64 (or the stand-in), under the machine's test64 lock.
     Every line of the log is stamped with the minutes and seconds since
     the start - a part's output comes as a block when it ends
@@ -438,7 +455,8 @@ def test(log, again=False):
     has the CPU time and memory /usr/bin/time measured; all for the
     morning's look at what to make faster (entry 136). Returns (status,
     seconds, the parts that failed, CPU seconds). again: make test64-again,
-    the parts build/test64-failed has."""
+    the parts build/test64-failed has. first: the branch's first run (the
+    one NIGHT_TEST_SLEPT has seem to sleep)."""
     command = os.environ.get("NIGHT_TEST_AGAIN" if again else "NIGHT_TEST", f"make --no-print-directory -k test64{'-again' if again else ''}")
     setup = f". {LLVM} && make_flags=\"LLVM_TBLGEN=$LLVM_TBLGEN\" || make_flags=" if os.path.isfile(LLVM) else "make_flags="
     measured = "/usr/bin/time -f 'night-test: CPU %U s user, %S s system; at most %M KB; %e s' " if os.path.exists("/usr/bin/time") else ""
@@ -447,6 +465,7 @@ def test(log, again=False):
     if os.path.exists(failed_list) and not again:
         os.remove(failed_list)
     start = time.time()
+    steady = time.monotonic()
     with open(log, "w") as out:
         child = subprocess.Popen(["sh", "-c", script], cwd=TREE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, errors="replace")
@@ -455,6 +474,12 @@ def test(log, again=False):
             out.write(f"[{gone // 60:02}:{gone % 60:02}] {line}")
         status = child.wait()
     seconds = int(time.time() - start)
+    LAST_SLEPT[0] = max(0.0, (time.time() - start) - (time.monotonic() - steady))
+    if STAND_IN and first and os.environ.get("NIGHT_TEST_SLEPT"):
+        LAST_SLEPT[0] = float(os.environ["NIGHT_TEST_SLEPT"])
+    if LAST_SLEPT[0] > SLEPT_MIN:
+        with open(log, "a") as out:
+            out.write(f"night-test: the machine slept {minutes(int(LAST_SLEPT[0]))} during this run\n")
     text = open(log, errors="replace").read()
     # make test64 writes what failed (tools/test64.sh); else the FAIL lines.
     if os.path.exists(failed_list) and open(failed_list).read().split():
@@ -511,7 +536,21 @@ def test_retrying(log):
     try's logs are kept beside the night's log, NAME-first/, before the
     retry writes over them."""
     since = time.time()
-    status, seconds, failed, cpu = test(log)
+    status, seconds, failed, cpu = test(log, first=True)
+    slept_runs = 0
+    while status != 0 and LAST_SLEPT[0] > SLEPT_MIN and slept_runs < SLEPT_AGAIN:
+        slept_runs += 1
+        TOTALS["slept"] = TOTALS.get("slept", 0) + LAST_SLEPT[0]
+        # Not a result: out of the runs counted (test() counted it failed).
+        TOTALS["tests"] -= 1
+        TOTALS["failed"] -= 1
+        TOTALS["slept runs"] = TOTALS.get("slept runs", 0) + 1
+        print(f"night-test: the machine slept {minutes(int(LAST_SLEPT[0]))} during this run - run again whole, not counted", flush=True)
+        keep = log.removesuffix(".log") + f"-slept{slept_runs}"
+        print(f"night-test: the slept run's logs kept: {keep_first_logs(since, keep)} files in {keep}", flush=True)
+        since = time.time()
+        status, more, failed, more_cpu = test(log)
+        seconds, cpu = seconds + more, cpu + more_cpu
     if status == 0 or (STAND_IN and not os.environ.get("NIGHT_TEST_AGAIN")) or not failed or {"test64-shared", "test64-parts"} & set(failed):
         return status, seconds, failed, cpu, ""
     keep = log.removesuffix(".log") + "-first"
@@ -955,9 +994,10 @@ def main():
         every_branch(logs, report, lines, taaj, kernel_heads, taaj_repository, kernel_repository, record)
     wall = int(time.time() - STARTED)
     lines += ["", "## For the morning", "",
-              f"- Wall time {minutes(wall)}: testing {minutes(TOTALS['testing'])} ({TOTALS['tests']} runs: "
+              f"- Wall time {minutes(wall)}: testing {minutes(TOTALS['testing'])} ({TOTALS['tests']} run{'' if TOTALS['tests'] == 1 else 's'}: "
               f"{TOTALS['passed']} passed, {TOTALS['failed']} failed), waiting for fixes {minutes(TOTALS['waiting'])} "
               f"({TOTALS['fixes']} fixes), ready-checks {minutes(TOTALS['checking'])}, the rest fetching and merging.",
+              *([f"- The machine slept {minutes(int(TOTALS['slept']))} during {TOTALS['slept runs']} run{'s' if TOTALS['slept runs'] != 1 else ''}, run again and not counted above."] if TOTALS.get("slept") else []),
               f"- CPU {minutes(int(TOTALS['cpu']))} in all"
               + (f", {TOTALS['cpu'] / max(TOTALS['testing'], 1):.1f} CPUs busy on average while testing." if TOTALS['cpu'] else "."),
               "- Each log's lines are stamped with the time since its test started: a part's block ends when the part did - "
