@@ -175,7 +175,7 @@ LIBRARIES=$("$CONFIG" --link-static --libs ipo bitreader bitwriter linker asmpar
             | tr ' ' '\n' | sed -n 's/^-lLLVM/lib:/p')
 echo "build-rustc: rustc's LLVM for $TARGET ($(echo "$LIBRARIES" | wc -l) libraries)..."
 PATH=$HOST_LLVM/bin:$PATH LLVM_PROJECT=$DEST/src/llvm-project LLVM_VERSION_SUFFIX=$LLVM_VERSION_SUFFIX \
-    LLVM_REVISION=$LLVM_REVISION LLVM_REPOSITORY=$LLVM_REPOSITORY LLVM_TBLGEN=$DEST/build/x86_64-unknown-linux-gnu/llvm/bin/llvm-tblgen \
+    LLVM_REVISION=$LLVM_REVISION LLVM_REPOSITORY=$LLVM_REPOSITORY LLVM_ENABLE_THREADS=1 LLVM_TBLGEN=$DEST/build/x86_64-unknown-linux-gnu/llvm/bin/llvm-tblgen \
     LLVM_AR=$HOST_LLVM/bin/llvm-ar python3 "$ROOT/tools/build-llvm.py" x86_64 "$DEST/build/taaj-llvm/x86_64" \
     "--target=x86_64-unknown-none-elf -std=c++17 -O2 -fno-stack-protector -fno-pic -mno-red-zone -nostdlibinc -D__TAAJ__ -ffunction-sections -fdata-sections -fno-rtti -fno-exceptions -w -nostdinc++ -isystem $ROOT/build/cxx/x86_64/include/c++/v1 -isystem $ROOT/build/cxx/x86_64/include -isystem $ROOT/libc/include" \
     "--target=x86_64-unknown-none-elf -std=c11 -O2 -fno-stack-protector -fno-pic -mno-red-zone -nostdlibinc -isystem $ROOT/libc/include -w" \

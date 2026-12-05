@@ -3374,6 +3374,30 @@ else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 clang boot is not run"
 endif
 
+# rustc on TheTaaJ (J21): Rust's compiler, 1.100.0, built for x86_64
+# TheTaaJ by tools/build-rustc.sh - the release's source, downloaded once
+# into host-tools/, with ports/rustc's changes; its first build takes about
+# half an hour and 15 GB, and after that only what changed is built again.
+# rustc64-test runs it there (scripts/rustc-test.sh): rustc -vV, and
+# TheTaaJ's own taajfs crate compiled for x86_64-unknown-none against the
+# release's core and alloc, the rlib the host's rustc 1.100.0's byte for
+# byte. The host's is rustup's (rustup toolchain install 1.100.0 --target
+# x86_64-unknown-none --profile minimal).
+RUSTC_TAAJ    = host-tools/rustc-1.100.0/build/x86_64-unknown-taaj/stage2/bin/rustc
+RUSTC64_LOG   = $(BUILD_DIR)/rustc64.log
+.PHONY: rustc64 rustc64-test
+rustc64: cxx64 host-llvm
+ifeq ($(HAVE_CC),yes)
+	@nice -n 19 tools/build-rustc.sh x86_64
+else
+	@echo "FAIL: rustc for TheTaaJ needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+rustc64-test: iso64 cprogs64 tfstool-rs rustc64
+	$(call make-test-disk,$(RUSTC64_LOG).disk,81920)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/rustc-test.sh $(ISO64_IMG) $(RUSTC64_LOG).disk $(RUSTC64_LOG) $(RUSTC_TAAJ)
+	@echo "rustc64-test passed"
+
 # Every layer: host unit tests, a normal boot (BIOS and UEFI) with its
 # self-tests, the fault boots, and the AArch64 kernel.
 #
@@ -3422,6 +3446,7 @@ TEST64_PARTS = \
 	aarch64-power-test \
 	aarch64-keys-test \
 	clang64-test \
+	rustc64-test \
 	llvm64-test \
 	aarch64-tcc-test \
 	tcc64-test \

@@ -21,6 +21,9 @@ was built with, as CMake's LLVM_VERSION_SUFFIX and LLVM_FORCE_VC_REVISION
 would set them: "23.1.5-rust-1.100.0-stable" and the fork's commit are
 written into what LLVM makes (the producer of a bitcode module's symbol
 table), and rustc's output on TheTaaJ must be the host's byte for byte.
+LLVM_ENABLE_THREADS=1 builds it with threads (ports/llvm/taaj/llvm-config.txt
+has it without): rustc runs LLVM on threads of its own and refuses an LLVM
+that has none.
 
 Clang (ports/llvm/clang) is built the same way, beside LLVM: its
 libraries are found in its CMakeLists.txt files as LLVM's are, and
@@ -553,6 +556,8 @@ def main():
 
     # 1. The configured headers.
     values = read_values()
+    if os.environ.get("LLVM_ENABLE_THREADS"):
+        values["LLVM_ENABLE_THREADS"] = os.environ["LLVM_ENABLE_THREADS"]
     suffix = os.environ.get("LLVM_VERSION_SUFFIX", "")
     if suffix:
         for name in ("PACKAGE_VERSION", "PACKAGE_STRING"):
