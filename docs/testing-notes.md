@@ -7591,3 +7591,59 @@ Start: `make run64` (the run disk has nasm and ndisasm)
 | `nasm -hf` | NASM's help, and its output formats (bin, elf32, elf64, ...) |
 
 Automated: `make nasm64-test aarch64-nasm-test` (`nasm on TheTaaJ (x86_64) assembled the BIOS loader: all 7 files byte for byte as on the host`).
+
+---
+
+## 335 · patch: a diff applied, on TheTaaJ
+
+[The entry](journal/335-ports-patch.md)
+
+Start: `make run64`
+
+| Type | You should see |
+|---|---|
+| `write a.txt one` | (nothing) |
+| `write b.txt two` | (nothing) |
+| `with readonly diff -u a.txt b.txt > ab.diff` | `diff exited with code 1` (the files differ; the diff is in ab.diff) |
+| `with files patch -i ab.diff a.txt` | `patching file a.txt` |
+| `cat a.txt` | `two` |
+
+Automated: `make tools-check` (with GNU patch on the host), `make tools64-test`.
+
+---
+
+## 336 · Rust's std on TheTaaJ
+
+[The entry](journal/336-std-1.md)
+
+Start: `make run64`, after `make std64-test` (which puts `rusthello` on its test disk; for the run disk: `make rusthello64`, then `tfstool put build/run64.disk bin/rusthello build/rust-taaj/rusthello-x86_64`)
+
+| Type | You should see |
+|---|---|
+| `with programs rusthello` | `[rusthello] 23 checks, all passed` |
+| `rusthello where` | `/` |
+
+Automated: `make std64-test aarch64-std-test`; `make rust-std` makes the toolchain (`tools/build-std.sh`).
+
+---
+
+## 337 · Panics that unwind, in Rust and C++ alike
+
+[The entry](journal/337-std-2.md)
+
+Start: `make run64`, after `make std64-test` (rusthello on its test disk; for the run disk: `make rusthello64`, then `tfstool put build/run64.disk bin/rusthello build/rust-taaj/rusthello-x86_64`)
+
+| Type | You should see |
+|---|---|
+| `with programs rusthello` | `[rusthello] 28 checks, all passed` |
+| `cxxlib` | `c++: 67 checks, all passed` |
+
+Automated: `make std64-test aarch64-std-test cxx64-test aarch64-cxx-test`.
+
+---
+
+## 338 · keyd's lines after the shell's prompt
+
+[The entry](journal/338-keyring-test-2.md)
+
+No change to what a person sees; `make aarch64-keyring-test`.

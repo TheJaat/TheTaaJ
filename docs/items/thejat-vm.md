@@ -27,8 +27,8 @@ The order matters here: each item is needed by the ones after it.
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| J15 | **R3 Rust's std**: `x86_64-unknown-taaj` and `aarch64-unknown-taaj`, std over our libc, `panic = "abort"` first | L | Done when files, env, `Command`, threads and time work on both arches |
-| J16 | **R3b unwinding**, if rustc needs it (libunwind for TheTaaJ, `.eh_frame_hdr`) | M | |
+| J15 | **R3 Rust's std**: `x86_64-unknown-taaj` and `aarch64-unknown-taaj`, std over our libc, `panic = "abort"` first | L | **Done (`std-1`)**: std for `x86_64-unknown-taaj` and `aarch64-unknown-taaj` over our libc - the libc crate's module written from libc/include with every layout asserted, std patched (posix_spawn, the monotonic condition clock, getrandom), tools/build-std.sh from the pinned nightly; `rusthello`'s 23 checks (files, env, threads, time, Command) pass on both CPUs (std64-test, aarch64-std-test). std's own tests: after J16 |
+| J16 | **R3b unwinding**, if rustc needs it (libunwind for TheTaaJ, `.eh_frame_hdr`) | M | **Done (entry 337)**: panics unwind (both targets, std with panic_unwind), through the C++ port's libunwind, now built with threads; rusthello catches panics, drops values on the way, 1000 panics on 4 threads, a backtrace; cxxlib throws on 4 threads at once. Function names in backtraces: with J21 |
 | J21 | **R4 rustc runs on TheTaaJ**, cross-built with `x.py`; `taajfs.rlib` byte for byte as the host's | L | |
 | J22 | **R5 a Makefile driving rustc without cargo**, checked against cargo on the host | L | |
 | J23 | **R5 nasm ported**; the BIOS loader built with clang (`--target=i686-elf`) | M | **Done (entry 334)**: NASM 3.01 in `ports/nasm` (its C as released, `config/config.h` by hand), `make nasm64`/`nasm-aarch64`/`nasm-host`; `nasm64-test` and `aarch64-nasm-test` assemble the BIOS loader's own sources on TheTaaJ, every file byte for byte as the same NASM on the host; on the run disks. The bootloader half (stage2 built with clang) was MaK-WSL's, `boot-secure` (entry 259) |
@@ -68,7 +68,7 @@ The order matters here: each item is needed by the ones after it.
 | J47 | `cp -r`, `rm -r`, `mv`/`cp` with many names, `find`, `grep`, `diff`, `wc`, `sort`, `head`, `tail` | M | **Done (entry 234)**: `head`, `tail`, `sort`, `grep`, `find`, `diff` in C (`libc/programs`), held to GNU's by `make tools-check`; `cp -r`, `rm -r`, `cp`/`mv` with several names; `getline` in the C library. `wc` stays the Rust one |
 | J48 | A pager (`less`-like) and per-command help | S | `help` is at the screen's limit |
 | J49 | Editor: undo, selection, copy and paste, search, go to line, line wrap | M | **Done (entry 228)**, by MaK-WSL/desktop (its lane): every change through `gui::text`'s two primitives, kept to undo (Ctrl+Z, Ctrl+Y; a word typed is one change, a paste one, a selection typed over one); Shift with the moves, a drag, Ctrl+A select; Ctrl+Shift+C, X (new: `Event::Cut`), V; Ctrl+F, Ctrl+N find, round to the start; Ctrl+L go to line; Ctrl+W wrap, the view by rows |
-| J50 | `git`-like tool, or at least `patch` | L | Later |
+| J50 | `git`-like tool, or at least `patch` | L | **Done (entry 335)**, as `patch`: POSIX's, in C beside the other tools (`libc/programs/patch.c`) - unified, context and POSIX's default diffs, offsets and fuzz, rejects, -p/-R/-N/-o/-b/-l/-E; `tools-check` holds it to GNU patch (45 cases), `tools64-test` runs it on both CPUs. A `git`-like tool is not made: nothing on TheTaaJ needs one yet |
 
 ### Test suite health
 

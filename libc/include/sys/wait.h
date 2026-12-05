@@ -30,6 +30,11 @@ extern "C" {
 #define WIFEXITED(s) (WTERMSIG(s) == 0)
 #define WIFSIGNALED(s) (((signed char)(((s) & 0x7f) + 1) >> 1) > 0)
 #define WIFSTOPPED(s) (((s) & 0xff) == 0x7f)
+/* Linux's, for programs (and Rust's std, J15) that ask: waitpid here
+ * reports no child continued (SIGCONT) and no core dumped, so neither is
+ * ever true of its statuses. */
+#define WIFCONTINUED(s) ((s) == 0xffff)
+#define WCOREDUMP(s) ((s) & 0x80)
 
 pid_t waitpid(pid_t process, int *status, int options);
 pid_t wait(int *status);
