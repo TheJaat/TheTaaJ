@@ -1,6 +1,6 @@
 # keyd's lines after the shell's prompt
 
-*Journal entry #NNN · a test fix for K182 (entry 327), in a branch (`keyring-test-2`) on main at entry 337. Written on TheJat-WSL/ci, the morning of 2026-12-05, the user asleep.*
+*Journal entry #338 · a test fix for K182 (entry 327), in a branch (`keyring-test-2`) on main at entry 337. Written on TheJat-WSL/ci, the morning of 2026-12-05, the user asleep.*
 
 ## Why
 
