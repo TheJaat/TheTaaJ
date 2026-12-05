@@ -18,3 +18,5 @@ mod tests_display_window;
 mod tests_net_init;
 #[cfg(test)]
 mod tests_nic_power;
+#[cfg(test)]
+mod tests_keyring;

@@ -49,6 +49,7 @@ acpi = { path = "../acpi" }
 net = { path = "../net" }
 tls = { path = "../tls" }
 syslog = { path = "../syslog" }
+keyring = { path = "../keyring", features = ["audited"] }
 
 [profile.dev]
 panic = "abort"
@@ -64,3 +65,6 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+servicefile = { path = "../servicefile" }
