@@ -48,6 +48,56 @@ index 5190971..498561c 100644
  
  [dependencies]
  # tidy-alphabetical-start
+diff --git a/compiler/rustc_session/Cargo.toml b/compiler/rustc_session/Cargo.toml
+index 0bf35da..dafed05 100644
+--- a/compiler/rustc_session/Cargo.toml
++++ b/compiler/rustc_session/Cargo.toml
+@@ -23,7 +23,8 @@ termize = "0.2"
+ tracing = "0.1"
+ # tidy-alphabetical-end
+ 
+-[target.'cfg(unix)'.dependencies]
++# Not on TheTaaJ (J21): dladdr's caller, its only use, is not built there.
++[target.'cfg(all(unix, not(target_os = "taaj")))'.dependencies]
+ # tidy-alphabetical-start
+ libc = "0.2"
+ # tidy-alphabetical-end
+diff --git a/compiler/rustc_session/src/filesearch.rs b/compiler/rustc_session/src/filesearch.rs
+index 10c62d9..ed251d5 100644
+--- a/compiler/rustc_session/src/filesearch.rs
++++ b/compiler/rustc_session/src/filesearch.rs
+@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ use std::{env, fs, iter};
+ 
++#[cfg(not(target_os = "taaj"))]
+ use rustc_fs_util::try_canonicalize;
+ use rustc_target::spec::Target;
+ 
+@@ -149,7 +150,7 @@ pub fn make_target_bin_path(sysroot: &Path, target_triple: &str) -> PathBuf {
+ /// Attempts to find the path to the dynamic library containing a function.
+ ///
+ /// SAFETY: `function` must be a valid pointer to some function.
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "taaj")))]
+ pub unsafe fn dll_path(function: *mut std::ffi::c_void) -> Result<PathBuf, String> {
+     use std::ffi::{CStr, OsStr};
+     use std::os::unix::prelude::*;
+@@ -257,6 +258,14 @@ pub unsafe fn dll_path(function: *mut std::ffi::c_void) -> Result<PathBuf, Strin
+     Ok(rustc_fs_util::fix_windows_verbatim_for_gcc(&path))
+ }
+ 
++/// TheTaaJ (J21): rustc is one static program there (no shared
++/// libraries, no dladdr), so the "library" any of its functions is in is
++/// the program's own file.
++#[cfg(target_os = "taaj")]
++pub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {
++    std::env::current_exe().map_err(|e| format!("the program's own file: {e}"))
++}
++
+ #[cfg(target_os = "wasi")]
+ pub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {
+     Err("dll_path is not supported on WASI".to_string())
 diff --git a/compiler/rustc_target/src/spec/base/mod.rs b/compiler/rustc_target/src/spec/base/mod.rs
 index 13f364f..e64d769 100644
 --- a/compiler/rustc_target/src/spec/base/mod.rs
@@ -570,6 +620,61 @@ index b7908de..0d40caf 100644
          ) => {
              #[allow(unused_assignments)]
              #[allow(unused_mut)]
+diff --git a/library/unwind/src/lib.rs b/library/unwind/src/lib.rs
+index fb0acda..cddd94e 100644
+--- a/library/unwind/src/lib.rs
++++ b/library/unwind/src/lib.rs
+@@ -224,6 +224,12 @@ unsafe extern "C" {}
+ #[link(name = "unwind")]
+ unsafe extern "C" {}
+ 
++// TheTaaJ (J21): the C++ port's libunwind (ports/llvm), static as every
++// program there is - C++ programs get it with libc++, Rust ones here.
++#[cfg(target_os = "taaj")]
++#[link(name = "unwind", kind = "static", modifiers = "-bundle")]
++unsafe extern "C" {}
++
+ #[cfg(any(target_os = "nto", target_os = "qnx"))]
+ cfg_select! {
+     target_env = "nto70" => {
+diff --git a/src/bootstrap/src/core/build_steps/compile.rs b/src/bootstrap/src/core/build_steps/compile.rs
+index b1157ef..513e6c1 100644
+--- a/src/bootstrap/src/core/build_steps/compile.rs
++++ b/src/bootstrap/src/core/build_steps/compile.rs
+@@ -1479,6 +1479,8 @@ fn rustc_llvm_env(builder: &Builder<'_>, cargo: &mut Cargo, target: TargetSelect
+         && !target.is_msvc()
+         && !target.contains("apple")
+         && !target.contains("solaris")
++        // TheTaaJ (J21): libc++, linked as llvm-config says (-stdlib=libc++).
++        && !target.contains("taaj")
+     {
+         let libstdcxx_name =
+             if target.contains("windows-gnullvm") { "libc++.a" } else { "libstdc++.a" };
+@@ -1494,7 +1496,9 @@ fn rustc_llvm_env(builder: &Builder<'_>, cargo: &mut Cargo, target: TargetSelect
+     if llvm_output.link_shared() {
+         cargo.env("LLVM_LINK_SHARED", "1");
+     }
+-    if builder.config.llvm_use_libcxx {
++    // TheTaaJ (J21): its C++ library is libc++ (ports/llvm), whatever the
++    // host's LLVM was built with.
++    if builder.config.llvm_use_libcxx || target.contains("taaj") {
+         cargo.env("LLVM_USE_LIBCXX", "1");
+     }
+     if builder.config.llvm_assertions {
+diff --git a/src/bootstrap/src/core/builder/cargo.rs b/src/bootstrap/src/core/builder/cargo.rs
+index 754f4a5..0d3fafd 100644
+--- a/src/bootstrap/src/core/builder/cargo.rs
++++ b/src/bootstrap/src/core/builder/cargo.rs
+@@ -29,6 +29,9 @@ const EXTRA_CHECK_CFGS: &[(Option<Mode>, &str, Option<&[&'static str]>)] = &[
+     (Some(Mode::ToolStd), "bootstrap", None),
+     (Some(Mode::ToolRustcPrivate), "rust_analyzer", None),
+     (Some(Mode::ToolStd), "rust_analyzer", None),
++    // TheTaaJ (J21): a target os the stage 0 compiler does not know, which
++    // the compiler's own code names (rustc_session's dll_path).
++    (Some(Mode::Rustc), "target_os", Some(&["taaj"])),
+     // Any library specific cfgs like `target_os`, `target_arch` should be put in
+     // priority the `[lints.rust.unexpected_cfgs.check-cfg]` table
+     // in the appropriate `library/{std,alloc,core}/Cargo.toml`
 diff --git a/src/bootstrap/src/core/sanity.rs b/src/bootstrap/src/core/sanity.rs
 index 6983030..e2a0dcd 100644
 --- a/src/bootstrap/src/core/sanity.rs
@@ -583,6 +688,21 @@ index 6983030..e2a0dcd 100644
  ];
  
  /// Minimum version threshold for libstdc++ required when using prebuilt LLVM
+diff --git a/src/bootstrap/src/utils/helpers.rs b/src/bootstrap/src/utils/helpers.rs
+index 7fecfe1..7bf2ac1 100644
+--- a/src/bootstrap/src/utils/helpers.rs
++++ b/src/bootstrap/src/utils/helpers.rs
+@@ -238,7 +238,9 @@ pub fn use_host_linker(target: TargetSelection) -> bool {
+         || target.contains("fuchsia")
+         || target.contains("bpf")
+         || target.contains("switch")
+-        || target.contains("l4re"))
++        || target.contains("l4re")
++        // TheTaaJ (J21): lld itself (gnu-lld), not a C compiler.
++        || target.contains("taaj"))
+ }
+ 
+ pub fn target_supports_cranelift_backend(target: TargetSelection) -> bool {
 diff --git a/vendor/ctrlc-3.5.1/Cargo.toml b/vendor/ctrlc-3.5.1/Cargo.toml
 index dd42131..9ae5d0a 100644
 --- a/vendor/ctrlc-3.5.1/Cargo.toml
