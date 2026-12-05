@@ -42,6 +42,15 @@ On MaK-WSL, under the test lock:
 - Wide characters (CJK) are counted as one column: a line of them is broken late, and may wrap on the terminal.
 - No `-N` (line numbers), `-S` (chopped lines), several files, or a search backwards with `?`.
 
+## Found by the night test (2026-12-05)
+
+Not this branch's code: the night runner's tree lost the host's LLVM 23.
+
+- **Evidence:** `shell-3`'s first try stopped after 1 second. `make test64` began building LLVM 23 for the host again, and `CMake Error: The source directory ".../host-tools/llvm-project-23.1.5.src/llvm" does not appear to contain CMakeLists.txt`. The LLVM built 25 minutes before, for `shell-2`'s run, was gone, and so were most of `host-tools/`'s files.
+- **Cause:** llvm-23b (entry 340) put `/host-tools/` in main's `.gitignore`. None of the nine branches left in the queue have that line: they were cut before it. Before each branch, the runner checks it out and runs `git clean -fdq`. With the branch's `.gitignore`, `host-tools/` was untracked, not ignored, so it was deleted. Every older branch would have cost a new LLVM build.
+- **Fix (this machine, no commit):** `/host-tools/` in the night tree's `info/exclude`, which `git clean` obeys too. It is the shared `.git/info/exclude` of `~/projects/TheTaaJ`'s worktrees. A scratch repository showed `git clean -fdq` keeping an excluded file. LLVM 23 was built again, once. For the runner (`ci`'s): `git clean` could keep `host-tools/` whatever the branch says.
+- **Proof:** this branch's next try, and the branches after it, find LLVM 23 built.
+
 ## Testing note
 
 - `less`, on every disk with C programs (C_PROGRAMS, not C_TOOLS: the tools are compared with the host's, and a pager has no host twin to compare with): `boot64-test`'s LESS_KEYS page `long`, search "150", go to the end and quit, each key once the screen before it is drawn (`see:`); the expectations are the three status lines.
