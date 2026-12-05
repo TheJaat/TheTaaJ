@@ -67,6 +67,12 @@ Not this branch's code: the night runner's tree lost the host's LLVM 23.
 
 The same night test's `aarch64-test` failed once on `a53`'s timer line: `10 interrupts in 86 ms (expected 100)`. The check needs 90 to 299 ms. Every other boot in that run gave 96 to 100, and the retry ran it again. That is a host stall in an emulated (TCG) boot, not this branch.
 
+## Found by the night test (2026-12-05): lossy64-test, not this branch (for TheJat-WSL's `network`)
+
+- **Evidence:** `shell-3`'s fourth try failed `lossy64-test` twice, on the first run and the retry: `host: 2 of 3 fetches whole`. In the guest's log, `httpd: 10.0.2.2 sent no request` comes before the two `GET /big.bin` that were served. The test also failed in `shell-1`'s second try and `shell-2`'s first, in the night test of 2026-12-04, so main has the problem too.
+- **Cause (not fixed here):** `user/src/bin/httpd.rs` waits `REQUEST_WAIT = 1000` ms for a connection's first request, which is exactly TCP's first retransmission timeout (`net`'s `RTO_FIRST_MS = 1000`; the host's Linux also starts at 1 s). The test drops 10 frames in a hundred each way. When the request's segment is lost, it is sent again just as httpd gives up, and curl's fetch fails. That is about 1 fetch in 10, so about 1 test run in 4.
+- **For TheJat-WSL (`network`):** httpd's first-request wait should outlast a few retransmissions (for example 5 s or more), or the test's curl should retry a fetch that was refused this way. Your lane, so left to you.
+
 ## Testing note
 
 - `less`, on every disk with C programs (C_PROGRAMS, not C_TOOLS: the tools are compared with the host's, and a pager has no host twin to compare with): `boot64-test`'s LESS_KEYS page `long`, search "150", go to the end and quit, each key once the screen before it is drawn (`see:`); the expectations are the three status lines.
