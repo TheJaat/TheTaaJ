@@ -71,6 +71,8 @@ fn main() -> i64 {
     // The boots in the file, told apart.
     out.push(Line { time: taaj::realtime_ns(), source: "logd".into(), level: Level::Info, text: "--- the system started ---".into() });
     let mut kept_error = false;
+    // Whether the system log has been written once yet: said then, once.
+    let mut kept_once = false;
     // Crash reports waiting to be written, each to its own file; and one
     // that may still have pieces to come (syslog::ReportPieces).
     let mut reports: Vec<(String, String)> = Vec::new();
@@ -173,6 +175,14 @@ fn main() -> i64 {
             match keep(&files, &text) {
                 Ok(()) => {
                     kept_error = false;
+                    // Said once, when the file is first on the disk: the
+                    // log tests wait for it before reading the log - typed
+                    // before, on a loaded host, `log` found no file yet
+                    // (crash reports are written first, in the same pass).
+                    if !kept_once {
+                        println!("[logd] the system log is on the disk: {FILE}");
+                        kept_once = true;
+                    }
                     if crash_to_say {
                         println!("[logd] the last boot's last words are in the system log");
                         crash_to_say = false;
