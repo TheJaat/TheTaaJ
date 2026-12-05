@@ -202,9 +202,13 @@ HOST_LLVM := $(CURDIR)/host-tools/llvm-$(HOST_LLVM_VERSION)
 # against glibc and GNU's tools, and are built by the system's clang -
 # the host LLVM 23 has no sanitizer runtimes (compiler-rt), and they need
 # nothing of 23's.
-SYSTEM_PATH := $(PATH)
+# Without LLVM 23's directory, however often it is in PATH already: a
+# make started by a make (test64's steps are) has it first from the one
+# above, and a SYSTEM_PATH of $(PATH) alone still found 23's clang
+# (llvm-23b's second night run).
+SYSTEM_PATH := $(subst $(HOST_LLVM)/bin:,,$(PATH))
 ifneq ($(wildcard $(HOST_LLVM)/bin/clang),)
-export PATH := $(HOST_LLVM)/bin:$(PATH)
+export PATH := $(HOST_LLVM)/bin:$(SYSTEM_PATH)
 HAVE_HOST_LLVM = yes
 endif
 # Said before a C++ build without it: libc++ 23 with an older clang fails
