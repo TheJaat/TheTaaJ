@@ -22,15 +22,13 @@ extern "C" {
 #define LC_ALL      6 /* all of them */
 
 /* setlocale(part, name): makes `name` the locale for `part`, and says
- * which locale that is now - or, with name NULL, only says. "C",
- * "POSIX" and "" (the user's choice: there is none) are all "C"; any
- * other name is refused with NULL, and nothing changes. */
+ * which locale that is now - or, with name NULL, only says. "C" and
+ * "POSIX" are the one-byte locale; a UTF-8 name (C.UTF-8, en_US.utf8)
+ * TheTaaJ's UTF-8 one (J87); "" the environment's (LC_ALL, the part's
+ * variable, LANG; C.UTF-8 with none). Any other name is refused with
+ * NULL, and nothing changes. */
 char *setlocale(int part, const char *name);
 
-/* A locale as a value (POSIX 2008), for the functions that take one
- * (iswalpha_l and the rest): there is only the one, so each ignores it.
- * newlocale and uselocale are J87's. */
-typedef struct __locale_struct *locale_t;
 
 /* What localeconv describes: how this locale writes numbers and money.
  * A char of CHAR_MAX means "not given". */
@@ -62,6 +60,41 @@ struct lconv {
 };
 
 struct lconv *localeconv(void);
+
+/* Locale objects (POSIX 2008): a locale a program holds and hands to
+ * the *_l functions (iswalpha_l and the rest), or makes its thread's
+ * own with uselocale, instead of changing the whole program's with
+ * setlocale. There is one object: newlocale gives it for every name
+ * setlocale takes ("C", "POSIX", "", a UTF-8 one) and fails with ENOENT
+ * for any other; the *_l functions ignore it, and use the program's
+ * LC_CTYPE. freelocale has nothing to free. libc++ is built on these
+ * (ports/llvm/libcxx/include/__locale_dir/support/taaj.h). */
+typedef struct __locale_struct *locale_t;
+
+#define LC_CTYPE_MASK    (1 << LC_CTYPE)
+#define LC_NUMERIC_MASK  (1 << LC_NUMERIC)
+#define LC_TIME_MASK     (1 << LC_TIME)
+#define LC_COLLATE_MASK  (1 << LC_COLLATE)
+#define LC_MONETARY_MASK (1 << LC_MONETARY)
+#define LC_MESSAGES_MASK (1 << LC_MESSAGES)
+#define LC_ALL_MASK      (LC_CTYPE_MASK | LC_NUMERIC_MASK | LC_TIME_MASK | \
+                          LC_COLLATE_MASK | LC_MONETARY_MASK | LC_MESSAGES_MASK)
+
+/* What uselocale returns for a thread using the program's locale, and
+ * takes to make it do so again. */
+#define LC_GLOBAL_LOCALE ((locale_t)-1)
+
+/* newlocale(parts, name, base): `base` with the parts in `parts` (a
+ * mask of LC_*_MASK) from the locale `name`; base 0 for a new one.
+ * EINVAL for a mask with other bits or no name, ENOENT for a locale
+ * there is not. On success `base` is not to be used again. */
+locale_t newlocale(int parts, const char *name, locale_t base);
+locale_t duplocale(locale_t locale);
+void freelocale(locale_t locale);
+/* uselocale(locale): makes `locale` the calling thread's (or, with
+ * LC_GLOBAL_LOCALE, the program's again) and returns the one before;
+ * with 0 only returns it. */
+locale_t uselocale(locale_t locale);
 
 #ifdef __cplusplus
 }

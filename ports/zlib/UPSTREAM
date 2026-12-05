@@ -3,4 +3,5 @@ the zlib licence (LICENSE). The fifteen C files and their headers,
 unchanged, copied from the copy rustc 1.100.0 vendors in
 vendor/libz-sys-1.1.29/src/zlib - the zlib rustc itself is built with.
 Not copied: contrib/ and zlib.pc.in. Built by `make zlib64` and
-`make zlib-aarch64` (journal entry 100).
+`make zlib-aarch64` (journal entry 100), and installed on a disk - /lib/libz.a,
+/include/zlib.h and a configured zconf.h - by tools/put-zlib.sh (J56).
