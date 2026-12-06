@@ -1,0 +1,59 @@
+# TheTaaJ (J21): rustc 1.100.0 for TheTaaJ - step 1, the Linux host's
+# stage 1 compiler with the taaj targets, and std for x86_64-unknown-taaj.
+change-id = "ignore"
+
+[build]
+build = "x86_64-unknown-linux-gnu"
+host = ["x86_64-unknown-linux-gnu"]
+target = ["x86_64-unknown-linux-gnu", "x86_64-unknown-taaj"]
+# As rustup's 1.100.0 says its version (R0): no "(built from a source tarball)".
+description = ""
+vendor = true
+locked-deps = true
+
+[llvm]
+# The fork rustc 1.100.0 is built with, from src/llvm-project: its
+# output must be the host's rustc's, byte for byte.
+download-ci-llvm = false
+ninja = false
+link-jobs = 2
+# Only the two CPUs TheTaaJ runs on (rustup's LLVM has every target):
+# what LLVM writes for x86_64 and AArch64 does not depend on the others,
+# and the build takes half the disk and time. C: is 43 GB free (the
+# disk filled, and WSL with it, on 2026-12-05).
+targets = "X86;AArch64"
+experimental-targets = ""
+# The fork's commit, as the release's LLVM was built from a checkout of
+# it: LLVM writes it into what it makes (tools/build-rustc.sh says why).
+# Without it, LLVM's CMake takes the commit of whatever git checkout the
+# unpacked source is in - TheTaaJ's.
+build-config = { LLVM_FORCE_VC_REVISION = "@LLVM_REVISION@", LLVM_FORCE_VC_REPOSITORY = "@LLVM_REPOSITORY@" }
+
+[rust]
+channel = "stable"
+# LLVM's own tools (llvm-cov ...) are not put in the sysroot: the optional
+# llvm-tools component, which TheTaaJ's rustc does not need.
+llvm-tools = false
+# Debug sections not compressed: the host's LLVM 23, whose lld links TheTaaJ's
+# rustc, is built without zlib (tools/build-host-llvm.sh).
+compress-debuginfo = "off"
+
+# C and C++ for TheTaaJ, for the crates that build some (J21 step 2):
+# LLVM 23's clang with TheTaaJ's headers and libc++ 23
+# (taaj-bin/, made by tools/build-rustc.sh from ports/rustc/*.in).
+[target.x86_64-unknown-taaj]
+cc = "@DEST@/taaj-bin/x86_64-taaj-cc"
+cxx = "@DEST@/taaj-bin/x86_64-taaj-c++"
+ar = "@ROOT@/host-tools/llvm-23.1.5/bin/llvm-ar"
+# The target links with lld (gnu-lld: rust-lld's way, -flavor gnu), not
+# the C compiler above, which bootstrap would otherwise use.
+linker = "@ROOT@/host-tools/llvm-23.1.5/bin/lld"
+# No rpath: rustc is one static program here (no shared libraries to find).
+rpath = false
+# LLVM for TheTaaJ is built already (tools/build-llvm.py, laid out in
+# build/x86_64-unknown-taaj/llvm as rustc_llvm's build looks for it): an
+# llvm-config here says so, and bootstrap does not try CMake on it.
+llvm-config = "@DEST@/taaj-bin/llvm-config-x86_64"
+# TheTaaJ's link: its C library, libc++ and libunwind (taaj-lib/x86_64),
+# and its C++ linker script, which keeps the unwind tables (std-1's way).
+rustflags = ["-Clink-arg=-L@DEST@/taaj-lib/x86_64", "-Clink-arg=-T@DEST@/taaj-lib/x86_64/cxx.ld"]
