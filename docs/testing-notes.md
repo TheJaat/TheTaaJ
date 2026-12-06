@@ -7755,3 +7755,13 @@ Automated: the night test (`llvm64-test`, `clang64-test`, `rustc64-test` among t
 - `make secureboot64-test`: the four boots, logs in `build/secureboot64/boot-*.log`.
 - `make aarch64-secureboot-test`: the same four on AArch64 (AAVMF, emulated), logs in `build/secureboot-a64/boot-*.log`.
 - `tools/kernel-sign check build/keys/kernel.key.pub build/iso64/kernel/kernel.elf`: exit 0.
+
+---
+
+## 350 · Five-level paging, and AArch64's bigger pages (arch-k205, K205)
+
+[The entry](journal/350-arch-k205.md)
+
+- `make la57-64-test`: logs `build/la57-64.log` (BIOS) and `build/la57-64-uefi.log` (UEFI), emulated, about 2 minutes each.
+- `aarch64-test`: four new boots, logs `build/aarch64/pages-16k.log`, `pages-16k-el2v3.log`, `pages-64k.log` and `pages-64k-el2v3.log`. Each is the whole boot check, four CPUs, plus `[memory] page tables of 4 levels (AArch64), pages of 16 KiB` or `of 3 levels ... 64 KiB`. 16 KiB runs on QEMU's `max` CPU; 64 KiB runs on the cortex-a72 and on `max`. The two images are built by the script (`Image-pages-16k`, `Image-pages-64k`).
+- The `[memory]` line now ends with the page size, `, pages of 4 KiB` on every other boot. `la57-64-test`'s checks match its start.
