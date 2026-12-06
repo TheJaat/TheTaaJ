@@ -746,6 +746,12 @@ TEST_DISK_BLOCKS = 3072
 # 12 MiB: the ahci, nvme, usb and aarch64-pci tests check that size.
 # EXPECT_DISK's size line is worked out from this.
 BOOT_TEST_DISK_BLOCKS = 4096
+# The disks the loader and kernel are put on as /boot (`put-boot`:
+# ab64-test, install64-test): 24 MiB. At 16 MiB, every program and a 5 MB
+# kernel left 42 blocks, and arch-k205's kernel (five levels, any page
+# size) did not fit beside them: "put: no free blocks" (its night test,
+# 2026-12-06).
+BOOT_PUT_DISK_BLOCKS = 6144
 # The time zones a test disk has (J103), and a run disk: the zones in use,
 # one or more for every offset there is. tools/put-zoneinfo.sh DISK, with
 # no zones, puts the whole database (435 zones, 3.5 MiB).
@@ -1195,7 +1201,7 @@ install64-test: iso64 cprogs64 tfstool-rs
 ifneq ($(HAVE_CLANG),yes)
 	@echo "FAIL: the installed disk boots with the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
-	$(call make-test-disk,$(INSTALL64_LOG).disk,4096)
+	$(call make-test-disk,$(INSTALL64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
 	$(call put-boot,$(INSTALL64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/install-test.sh $(ISO64_IMG) $(INSTALL64_LOG).disk $(INSTALL64_LOG)
 	@echo "install64-test passed"
@@ -1211,7 +1217,7 @@ ab64-test: iso64 cprogs64 tfstool-rs
 ifneq ($(HAVE_CLANG),yes)
 	@echo "FAIL: the A/B kernels are the UEFI loader's, which needs clang and lld (sudo apt install clang lld)"; exit 1
 endif
-	$(call make-test-disk,$(AB64_LOG).disk,4096)
+	$(call make-test-disk,$(AB64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS))
 	$(call put-boot,$(AB64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) OVMF=$(OVMF) LOADER=$(UEFI_EFI) KERNEL=$(ISO64_DIR)/kernel/kernel.elf MKFS_FAT=$(MKFS_FAT) \
 	    MBR=$(MBR_BIN) DISKBOOT=$(DISKBOOT_BIN) STAGE2=$(STAGE2_BIN) \
@@ -1422,8 +1428,11 @@ la57-64-test: iso64 | smp64-test
 	@TAAJ_ACCEL=tcg TAAJ_CPU=max SMP=2 FIRMWARE_SECONDS=180 $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(LA57_64_LOG).log 120
 	@SMP=2 SCREEN_MAX_INK=700 $(KERNEL64_DIR)/scripts/check-boot.sh $(LA57_64_LOG).log BIOS > $(LA57_64_LOG).out \
 	    || { tail -5 $(LA57_64_LOG).out; echo "FAIL: the five-level boot (all of it in $(LA57_64_LOG).out)"; exit 1; }
-	@grep -aq '^\[longmode\] five-level paging (LA57)' $(LA57_64_LOG).log \
-	    || { echo "FAIL: the BIOS loader did not switch five-level paging on"; exit 1; }
+	@# No check of the BIOS loader's own "[longmode] five-level paging
+	@# (LA57)": it is written on the screen only, not the serial port
+	@# (arch-k205's first night test, 2026-12-06, failed on it with the
+	@# boot fine). The kernel's five-level tables below prove it: CR4.LA57
+	@# can only be set with paging off, so only the loader can have.
 	@grep -aq '^\[memory\] page tables of 5 levels (X86_64La57)' $(LA57_64_LOG).log \
 	    || { echo "FAIL: the kernel did not make five-level tables"; exit 1; }
 	@grep -aq '^\[selftest\] paging: five levels - a page at 0xff00000000000000 mapped' $(LA57_64_LOG).log \
