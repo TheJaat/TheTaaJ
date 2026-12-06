@@ -143,6 +143,12 @@ unset CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS HOST_CC HOST_CXX HOST_CFLAGS HOST_
 # MAKEFLAGS too, warns that it ignores one of them - a warning, which
 # stops the build. x.py decides its own jobs (nice 19, as make runs it).
 unset MAKEFLAGS MFLAGS MAKELEVEL CARGO_MAKEFLAGS
+# x.py's jobs - its cargo, and the make that builds Rust's LLVM - and
+# build-llvm.py's: RUSTC_JOBS, 4 unless said. One a CPU (24 on
+# TheJat-WSL) ran 23 compiles of LLVM at once, 13 GB of the 15 the WSL
+# machine has, beside the rest of make test64, and the machine ran out of
+# memory (2026-12-05, the night test's second try).
+JOBS=${RUSTC_JOBS:-4}
 
 cd "$DEST"
 if [ "$1" = x.py ]; then
@@ -161,7 +167,7 @@ xpy() {
     log=$1
     shift
     mkdir -p "$(dirname "$log")"   # x.py makes build/ only once it runs
-    env -u CC_x86_64-unknown-linux-gnu -u CXX_x86_64-unknown-linux-gnu ./x.py "$@" > "$log" 2>&1 || { tail -30 "$log" >&2; echo "build-rustc: x.py $* failed (all of it: $log)" >&2; exit 1; }
+    env -u CC_x86_64-unknown-linux-gnu -u CXX_x86_64-unknown-linux-gnu ./x.py -j "$JOBS" "$@" > "$log" 2>&1 || { tail -30 "$log" >&2; echo "build-rustc: x.py $* failed (all of it: $log)" >&2; exit 1; }
     if grep -E '^warning' "$log" | grep -v "dropping unsupported crate type .dylib. for target .$TARGET." \
         | grep -v 'generated [0-9]* warning' | grep -q .; then
         grep -n -A6 '^warning' "$log" | grep -v "dropping unsupported" >&2
@@ -180,7 +186,7 @@ LIBRARIES=$("$CONFIG" --link-static --libs ipo bitreader bitwriter linker asmpar
             | tr ' ' '\n' | sed -n 's/^-lLLVM/lib:/p')
 echo "build-rustc: rustc's LLVM for $TARGET ($(echo "$LIBRARIES" | wc -l) libraries)..."
 PATH=$HOST_LLVM/bin:$PATH LLVM_PROJECT=$DEST/src/llvm-project LLVM_VERSION_SUFFIX=$LLVM_VERSION_SUFFIX \
-    LLVM_REVISION=$LLVM_REVISION LLVM_REPOSITORY=$LLVM_REPOSITORY LLVM_ENABLE_THREADS=1 LLVM_TBLGEN=$DEST/build/x86_64-unknown-linux-gnu/llvm/bin/llvm-tblgen \
+    LLVM_REVISION=$LLVM_REVISION LLVM_REPOSITORY=$LLVM_REPOSITORY LLVM_ENABLE_THREADS=1 LLVM_JOBS=$JOBS LLVM_TBLGEN=$DEST/build/x86_64-unknown-linux-gnu/llvm/bin/llvm-tblgen \
     LLVM_AR=$HOST_LLVM/bin/llvm-ar python3 "$ROOT/tools/build-llvm.py" x86_64 "$DEST/build/taaj-llvm/x86_64" \
     "--target=x86_64-unknown-none-elf -std=c++17 -O2 -fno-stack-protector -fno-pic -mno-red-zone -nostdlibinc -D__TAAJ__ -ffunction-sections -fdata-sections -fno-rtti -fno-exceptions -w -nostdinc++ -isystem $ROOT/build/cxx/x86_64/include/c++/v1 -isystem $ROOT/build/cxx/x86_64/include -isystem $ROOT/libc/include" \
     "--target=x86_64-unknown-none-elf -std=c11 -O2 -fno-stack-protector -fno-pic -mno-red-zone -nostdlibinc -isystem $ROOT/libc/include -w" \
