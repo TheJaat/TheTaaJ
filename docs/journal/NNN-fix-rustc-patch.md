@@ -6,7 +6,7 @@
 
 Since entry 347, `rustc64-test` failed on MaK-WSL on main every time, and held up MaK's branches (boot-4, arch-k205, test-day-fixes-2, desktop-2). The build stopped where `tools/build-rustc.sh` applies `ports/rustc/llvm-taaj.patch` to Rust's LLVM: the patch no longer applied.
 
-## The cause
+## Bugs
 
 `tools/merge-item.py` gives a branch its journal number by replacing the placeholder, three capital letters, on the lines the branch added. LLVM uses the same three letters, as a field's name in `utils/TableGen/X86ModRMFilters.h`.
 
