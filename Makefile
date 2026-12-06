@@ -1813,8 +1813,14 @@ endif
 # and on this build's ISO and the kernel stage 2 loads from it. The
 # compiler's warnings about stage 2's own files go to the log only.
 STAGE2_TEST_LOG = $(BUILD_DIR)/stage2-test.log
+# Built by the system's clang, as tools-check and libc-test are: stage 2's
+# tests are 32-bit host programs, linked with clang's builtins for i386,
+# and the host LLVM 23 first on PATH has no compiler-rt ("no such file
+# ... i386-unknown-linux-gnu/libclang_rt.builtins.a", boot-4's night test,
+# 2026-12-06, once the bootloader changed and the tests were relinked).
+# Set for the sub-make only: a target-specific PATH would reach iso64 too.
 stage2-test: iso64
-	@$(MAKE) --no-print-directory -C $(BOOTLOADER_DIR) test ISO=$(abspath $(ISO64_IMG)) \
+	@PATH="$(SYSTEM_PATH)" $(MAKE) --no-print-directory -C $(BOOTLOADER_DIR) test ISO=$(abspath $(ISO64_IMG)) \
 	    KERNEL=$(abspath $(ISO64_DIR)/kernel/kernel.elf) > $(STAGE2_TEST_LOG) 2>&1 \
 	    || { grep -E "FAILED|error|checks," $(STAGE2_TEST_LOG); echo "FAIL: stage 2's host tests (log: $(STAGE2_TEST_LOG))"; exit 1; }
 	@grep -E "^stage2 host tests:" $(STAGE2_TEST_LOG)
