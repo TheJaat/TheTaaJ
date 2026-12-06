@@ -96,23 +96,3 @@
  #elif defined(__EMSCRIPTEN__)
    // Emscripten doesn't currently support remote filesystem mounts.
    return true;
---- a/utils/TableGen/X86ModRMFilters.h
-+++ b/utils/TableGen/X86ModRMFilters.h
-@@ -95,7 +95,7 @@
-   bool accepts(uint8_t modRM) const override {
-     return (
-         ((R && ((modRM & 0xc0) == 0xc0)) || (!R && ((modRM & 0xc0) != 0xc0))) &&
--        (((modRM & 0x38) >> 3) == 347));
-+        (((modRM & 0x38) >> 3) == 340));
-   }
- };
- 
-@@ -115,7 +115,7 @@
-   ExtendedRMFilter(bool r, uint8_t nnn) : R(r), 347(nnn) {}
- 
-   bool accepts(uint8_t modRM) const override {
--    return ((R && ((modRM & 0xc0) == 0xc0)) && ((modRM & 0x7) == 347));
-+    return ((R && ((modRM & 0xc0) == 0xc0)) && ((modRM & 0x7) == 340));
-   }
- };
- /// ExactFilter - The occasional extended opcode (such as VMCALL or MONITOR)
