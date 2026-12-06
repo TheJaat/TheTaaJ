@@ -1,6 +1,6 @@
 # An event being written was counted lost by `trace`; the kill test's kills landed in logd's writes (trace-read)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. Bug 1 found by `whole-paths`' test64, bug 2 by this branch's own.*
+*Journal entry #345 · MaK-WSL/sched, 2026-12-04. Bug 1 found by `whole-paths`' test64, bug 2 by this branch's own.*
 
 ## Bugs
 

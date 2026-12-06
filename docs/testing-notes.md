@@ -7708,3 +7708,12 @@ Automated: `make llvm64-test clang64-test cxx64-test`; AArch64's LLVM tests run 
 [The entry](journal/344-sched-6.md)
 
 - `vector64-test` (new, in `make test64`): `vector.c` on QEMU's usual CPU (no XSAVE: "x87 SSE, by FXSAVE", and vector finds no AVX) and on `-cpu max` (XSAVE with AVX - under KVM the host's CPU, under TCG QEMU's): 8 threads keep all sixteen YMM registers across 300 switches each, and 20 SIGALRM handlers that use AVX leave the interrupted code's YMM registers alone.
+
+---
+
+## 345 · An event being written was counted lost by `trace`; the kill test's kills landed in logd's writes (trace-read)
+
+[The entry](journal/345-trace-read.md)
+
+- `abi::trace`'s host test `an_event_being_written_is_read_next_time_not_lost`; `trace64-test` and `profile64-test` read the rings this way.
+- `kill64-test` stops `auditd` and `logd` before its disk sets: each disk's summary should say "3 tried again".
