@@ -7745,3 +7745,13 @@ Automated: `make rustc64-test` (the first build of rustc takes about half an hou
 [The entry](journal/348-fix-rustc-patch.md)
 
 Automated: the night test (`llvm64-test`, `clang64-test`, `rustc64-test` among the rest).
+
+---
+
+## 349 · Secure Boot's second half and measured boot (boot-4, K107)
+
+[The entry](journal/349-boot-4.md)
+
+- `make secureboot64-test`: the four boots, logs in `build/secureboot64/boot-*.log`.
+- `make aarch64-secureboot-test`: the same four on AArch64 (AAVMF, emulated), logs in `build/secureboot-a64/boot-*.log`.
+- `tools/kernel-sign check build/keys/kernel.key.pub build/iso64/kernel/kernel.elf`: exit 0.

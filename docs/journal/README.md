@@ -356,6 +356,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 346 | [PCI on AArch64: bridges, messages through GICv3's ITS, and I/O ports; DMA memory uncached for devices that do not see the caches (arch-k207) (ci/ci, merged after its night test)](346-arch-k207.md) | written | `883e5617` (TheKernel `1376357`) |
 | 347 | [rustc on TheTaaJ (TheJat-WSL/ci, merged after its night test)](347-rustc-1.md) | written | `459b1082` (TheKernel `2ea85d4`) |
 | 348 | [Upstream's code numbered at a merge, and a test that depended on rust-src (TheJat-WSL/ci, merged after its night test)](348-fix-rustc-patch.md) | written | `838ec68d` (TheKernel `5e3f5d3`) |
+| 349 | [Secure Boot's second half and measured boot (boot-4, K107) (ci/ci, merged after its night test)](349-boot-4.md) | written | `918aaa39` (TheKernel `4e6a222`) |
 
 ## How to run what the entries describe
 
