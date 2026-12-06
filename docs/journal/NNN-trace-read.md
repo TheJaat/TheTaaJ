@@ -72,6 +72,24 @@ Not changed: a program started at the moment `fs` restarts still fails to start 
 
 `kill64-test` with the change: passed. All four disks: `killed mid-write 3 times and restarted; 36 writes acked, 3 tried again; all on the disk as written`. Every kill now lands in `killcheck`'s writes (3 tried again, where it was 0 or 1). The test checks what it was written to check.
 
+### 3. `audio64-test`: the second beep started after the first had ended (found by the night test, 2026-12-06)
+
+#### Evidence
+
+The night test of 2026-12-06 failed `audio64-test` on trace-read's first try and again on its retry: `the driver played 88200 52920 44096 529200 52920 88200 bytes, not 88200 52920 44096 529200 88200`. In the log, the 3-second beep's stream started, then `[audio] played 529200 bytes`, and only after that `[mixer] stream 6: 44100 Hz, 2 channel(s)` for `beep 1000 300`, without "with others playing". The two beeps were never mixed. sched-6's run an hour earlier had passed the same test.
+
+#### Cause
+
+The test, not this branch: trace-read changes only `abi::trace` and the kill test. The test typed `beep 440 3000 &`, waited for the line to run, then typed `beep 1000 300` and Enter. Each of those 14 keys goes through QEMU's monitor, with a wait after each. That took most of the 3 seconds whenever it ran, and on a slower night (the machine had just restarted, and test64's other boots were running) it took all of them. The second beep then started after the first had finished and played alone.
+
+#### Fix (`kernel/kernel64/scripts/audio-test.sh`)
+
+Both beeps are typed as one line: `beep 440 3000 & beep 1000 300`. The shell starts the second a few milliseconds after the first, whatever the typing speed. The expected bytes, the mixing check and the recording's tones are unchanged.
+
+#### Proof
+
+`make audio64-test` with the change: passed (01:45). The log shows `ran "beep 440 3000 & beep 1000 300"`, `stream 6: 44100 Hz, 2 channel(s), with others playing`, and the bytes 88200 52920 44096 529200 88200. The night test's next try.
+
 ## Testing note
 
 - `abi::trace`'s host test `an_event_being_written_is_read_next_time_not_lost`; `trace64-test` and `profile64-test` read the rings this way.
