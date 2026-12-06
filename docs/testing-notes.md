@@ -7717,3 +7717,15 @@ Automated: `make llvm64-test clang64-test cxx64-test`; AArch64's LLVM tests run 
 
 - `abi::trace`'s host test `an_event_being_written_is_read_next_time_not_lost`; `trace64-test` and `profile64-test` read the rings this way.
 - `kill64-test` stops `auditd` and `logd` before its disk sets: each disk's summary should say "3 tried again".
+
+---
+
+## 346 · PCI on AArch64: bridges, messages through GICv3's ITS, and I/O ports; DMA memory uncached for devices that do not see the caches (arch-k207)
+
+[The entry](journal/346-arch-k207.md)
+
+- `aarch64-pci-test`: AHCI behind a root port, NVMe behind a switch; their buses (`01:00.0`, `03:00.0`) and the kernel's count of bridges are checked.
+- `pci.rs`'s host tests `bridges_are_numbered_...` and `bridges_past_the_last_bus_...`.
+- `aarch64-its-test` (new): the same machines on a GICv3, every driver's messages through the ITS as LPIs; no message refused.
+- `aarch64-pci-test` (and its two variants): a fourth machine, a legacy-only virtio disk behind a root port, driven through I/O ports mapped as memory (ports at 0x1000).
+- `pci.rs`'s host test `io_bars_behind_bridges_get_a_page_each_...`.

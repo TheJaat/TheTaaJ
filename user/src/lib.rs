@@ -591,7 +591,14 @@ pub fn interrupt_wait(line: Handle) -> Result<u64, Error> {
 /// Lets this process use the I/O ports `ports` names, with the `port`
 /// functions.
 pub fn ioports_enable(ports: Handle) -> Result<(), Error> {
-    abi::decode(syscall(call::IOPORTS_ENABLE, ports, 0, 0)).map(|_| ())
+    let at = abi::decode(syscall(call::IOPORTS_ENABLE, ports, 0, 0))?;
+    // Where ports are memory (AArch64, K207), the kernel answers where
+    // port 0 would be mapped: the same for every call of a process.
+    #[cfg(not(target_arch = "x86_64"))]
+    port::PORTS.store(at, core::sync::atomic::Ordering::Release);
+    #[cfg(target_arch = "x86_64")]
+    let _ = at;
+    Ok(())
 }
 
 /// Direct I/O port access - the same instructions the kernel uses, in
@@ -643,6 +650,68 @@ pub mod port {
     /// As for `out8`.
     pub unsafe fn out32(port: u16, value: u32) {
         asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Port access where ports are memory (AArch64, K207): the host
+/// bridge's I/O window, its pages for the ports this process was
+/// allowed mapped by `ioports_enable` - port `p` at `PORTS + p`. A port
+/// on a page not mapped faults, and the kernel ends the process, as an
+/// `in` of a port not allowed does on a PC. The same functions as the
+/// PC's, so a driver is written once.
+#[cfg(not(target_arch = "x86_64"))]
+pub mod port {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Where port 0 would be (`ioports_enable`'s answer); 0 before.
+    pub(crate) static PORTS: AtomicU64 = AtomicU64::new(0);
+
+    fn at<T>(port: u16) -> *mut T {
+        PORTS.load(Ordering::Acquire).wrapping_add(u64::from(port)) as *mut T
+    }
+
+    /// # Safety
+    /// The port must be enabled, and reading it must be harmless to the
+    /// device (some registers change state when read).
+    pub unsafe fn in8(port: u16) -> u8 {
+        // SAFETY: the caller's promise: the port's page is mapped, as
+        // the device's memory (uncached); volatile, as any register.
+        unsafe { at::<u8>(port).read_volatile() }
+    }
+
+    /// # Safety
+    /// The port must be enabled, and the value right for the device.
+    pub unsafe fn out8(port: u16, value: u8) {
+        // SAFETY: as for `in8`.
+        unsafe { at::<u8>(port).write_volatile(value) }
+    }
+
+    /// # Safety
+    /// As for `in8`; `port` a multiple of 2.
+    pub unsafe fn in16(port: u16) -> u16 {
+        // SAFETY: as for `in8`.
+        unsafe { at::<u16>(port).read_volatile() }
+    }
+
+    /// # Safety
+    /// As for `out8`; `port` a multiple of 2.
+    pub unsafe fn out16(port: u16, value: u16) {
+        // SAFETY: as for `in8`.
+        unsafe { at::<u16>(port).write_volatile(value) }
+    }
+
+    /// # Safety
+    /// As for `in8`; `port` a multiple of 4.
+    pub unsafe fn in32(port: u16) -> u32 {
+        // SAFETY: as for `in8`.
+        unsafe { at::<u32>(port).read_volatile() }
+    }
+
+    /// # Safety
+    /// As for `out8`; `port` a multiple of 4.
+    pub unsafe fn out32(port: u16, value: u32) {
+        // SAFETY: as for `in8`.
+        unsafe { at::<u32>(port).write_volatile(value) }
     }
 }
 

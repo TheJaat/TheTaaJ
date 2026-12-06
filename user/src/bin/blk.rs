@@ -53,7 +53,6 @@
 
 use abi::{block, MmioDeviceInfo, PciDeviceInfo};
 use taaj::block_service::{self, Queued, DEPTH_MAX};
-#[cfg(target_arch = "x86_64")]
 use taaj::port::{in16, in32, out16, out32, out8};
 use taaj::{println, Handle};
 use virtio::modern::{self, Given, Mapped, Registers, Structures, Wanted};
@@ -77,7 +76,7 @@ const PER_REQUEST: u16 = 3;
 #[derive(Clone, Copy)]
 enum Transport {
     /// I/O ports, from this one on: a legacy virtio device on a PCI bus.
-    #[cfg(target_arch = "x86_64")]
+    /// (On AArch64 ports are memory, mapped by `ioports_enable`, K207.)
     Ports(u16),
     /// Memory: where the registers are mapped here. Each is 32 bits, at
     /// a multiple of four (`virtio::mmio`) - a legacy place's or a
@@ -112,7 +111,6 @@ impl Transport {
     fn notify(self) {
         match self {
             // SAFETY: the device's notify register.
-            #[cfg(target_arch = "x86_64")]
             Transport::Ports(ports) => unsafe { out16(ports + legacy::QUEUE_NOTIFY, 0) },
             // SAFETY: the same register, in memory.
             Transport::Memory(registers) => unsafe { Transport::write(registers, mmio::QUEUE_NOTIFY, 0) },
@@ -135,7 +133,6 @@ impl Transport {
     /// be noticed.
     fn interrupt_seen(self) {
         match self {
-            #[cfg(target_arch = "x86_64")]
             Transport::Ports(_) => {}
             Transport::Notify(_) => {}
             // SAFETY: the two interrupt registers.
@@ -171,7 +168,6 @@ struct Disk {
 impl Disk {
     /// Sets the device up, following the legacy sequence: reset, say
     /// hello, agree on features, give it the queue, say ready.
-    #[cfg(target_arch = "x86_64")]
     fn start(info: &PciDeviceInfo, memory: *mut u8, interrupt: Option<Handle>) -> Result<Disk, &'static str> {
         let ports = info.io_base;
         let register = |offset: u16| ports + offset;
@@ -543,7 +539,6 @@ impl Disk {
 }
 
 /// The description is a PCI device's: its registers are I/O ports.
-#[cfg(target_arch = "x86_64")]
 fn start_on_pci(info: &PciDeviceInfo, ports: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Disk, i64> {
     // A PCI disk whose registers are in memory is some other kind (an
     // AHCI controller's): not this driver's.
@@ -613,13 +608,6 @@ fn start_modern_on_pci(info: &PciDeviceInfo, structures: &Structures, registers:
     Ok(disk)
 }
 
-/// No PCI bus on this CPU's machines so far.
-#[cfg(not(target_arch = "x86_64"))]
-fn start_on_pci(_: &PciDeviceInfo, _: Handle, _: Handle, _: Option<Handle>) -> Result<Disk, i64> {
-    println!("[blk] a PCI device, which this build cannot drive");
-    Err(2)
-}
-
 /// The description is of a device in memory.
 fn start_in_memory(info: &MmioDeviceInfo, registers: Handle, dma: Handle, interrupt: Option<Handle>) -> Result<Disk, i64> {
     // What must hold for the register accesses to be inside what gets
@@ -673,6 +661,8 @@ fn map(memory: Handle, what: &str) -> Result<*mut u8, i64> {
 /// Whether this CPU has no instructions for I/O ports (K167: PCI on
 /// AArch64): a transitional virtio disk - legacy ports and the modern
 /// structures both - is then driven the modern way, through memory.
+/// Its ports are memory too (K207), mapped a page at a time; a legacy
+/// disk, with no modern structures, is driven through them.
 const NO_PORTS: bool = cfg!(not(target_arch = "x86_64"));
 
 fn main() -> i64 {
@@ -698,10 +688,12 @@ fn main() -> i64 {
     // Which kind of device: the two descriptions differ in length. A
     // legacy virtio device: its ports in BAR 0, its interrupt MSI-X or
     // none (it has no MSI).
-    let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| info.device_id == modern::PCI_DEVICE_BLOCK || (NO_PORTS && info.device_id == virtio::PCI_DEVICE_BLOCK)) {
+    let read = |at: u8| taaj::device::config_read(handle, u64::from(at), 1).map_or(0, |byte| byte as u8);
+    let started = if let Some(mut info) = PciDeviceInfo::from_bytes(described).filter(|info| {
+        info.device_id == modern::PCI_DEVICE_BLOCK || (NO_PORTS && info.device_id == virtio::PCI_DEVICE_BLOCK && modern::structures(read).is_ok())
+    }) {
         // A modern one (K81): its structures, from its capability list,
         // all in one BAR - its interrupt MSI-X, or none.
-        let read = |at: u8| taaj::device::config_read(handle, u64::from(at), 1).map_or(0, |byte| byte as u8);
         match modern::structures(read).map(|found| (found, found.one_bar())) {
             Ok((structures, Some(bar))) => match taaj::device::claim_pci(handle, &mut info, u64::from(bar), &[abi::device::MSIX], "blk") {
                 Ok((registers, interrupt)) => start_modern_on_pci(&info, &structures, registers, dma, interrupt),
