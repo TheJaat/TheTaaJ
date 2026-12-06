@@ -7737,3 +7737,11 @@ Automated: `make llvm64-test clang64-test cxx64-test`; AArch64's LLVM tests run 
 [The entry](journal/347-rustc-1.md)
 
 Automated: `make rustc64-test` (the first build of rustc takes about half an hour and 15 GB; the host needs rustup's 1.100.0 with `x86_64-unknown-none`: `rustup toolchain install 1.100.0 --target x86_64-unknown-none --profile minimal`).
+
+---
+
+## 348 · Upstream's code numbered at a merge, and a test that depended on rust-src
+
+[The entry](journal/348-fix-rustc-patch.md)
+
+Automated: the night test (`llvm64-test`, `clang64-test`, `rustc64-test` among the rest).

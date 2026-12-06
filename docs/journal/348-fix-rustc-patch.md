@@ -1,6 +1,6 @@
 # Upstream's code numbered at a merge, and a test that depended on rust-src
 
-*Journal entry #NNN · a fix: `rustc64-test` broken on main since entry 347, written on TheJat-WSL after MaK-WSL's report (boot-4's night test, 2026-12-06).*
+*Journal entry #348 · a fix: `rustc64-test` broken on main since entry 347, written on TheJat-WSL after MaK-WSL's report (boot-4's night test, 2026-12-06).*
 
 ## Why
 
