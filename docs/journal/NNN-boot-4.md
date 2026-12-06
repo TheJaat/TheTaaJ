@@ -75,6 +75,7 @@ Nothing was measured either. A TPM keeps a running hash of what each stage start
 
 - The kernel does not read the TCG event log or the PCRs itself. Attestation, a program proving to another machine which kernel runs, would build on that.
 - The loader's own signing for a real machine: the user's db key, with `sbsign`. The test signs with Debian's public test key, which is fine for a test and worthless for anything else.
+- Its merge waits on `rustc64-test` (TheJat-WSL's, the user's choice, 2026-12-06): with bugs 5-7 fixed, every other part of test64 passed (night test of 2026-12-06, 105 min, retried once), and `rustc64-test` failed the same way three times - TheTaaJ's rustc writes taajfs's rlib 2340404 bytes long, rustup's 2340536. It fails on main here too, so it is not this branch's; what was measured is in `who-does-what.md` (MaK-WSL's note for TheJat-WSL, item 9).
 
 ## Testing note
 
