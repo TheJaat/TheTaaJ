@@ -55,6 +55,7 @@ struct lconv
 typestruct stack_t
 typestruct fd_set
 typestruct Dl_info
+typestruct siginfo_t
 
 # The crate's common Unix structures: checked against ours.
 check timespec
@@ -109,9 +110,12 @@ const FIOCLEX c_ulong
 const FIONCLEX c_ulong
 const FIONREAD c_ulong
 const TIOCGWINSZ c_ulong
-raw pub const SIG_DFL: crate::sighandler_t = 0;
-raw pub const SIG_IGN: crate::sighandler_t = 1;
-raw pub const SIG_ERR: crate::sighandler_t = !0;
+# signal.h's handlers: the crate's shared Unix module defines them, as
+# TheTaaJ's headers do (0, 1, all ones) - checked, not defined again.
+raw const _: () = assert!(crate::SIG_DFL == 0 && crate::SIG_IGN == 1 && crate::SIG_ERR == !0);
+# sys/mman.h's MAP_FAILED, ((void *)-1): a pointer, as the crate's other
+# systems have it.
+raw pub const MAP_FAILED: *mut c_void = !0 as *mut c_void;
 
 # TheTaaJ's own: the program's file, as _start found it (libc/src/lib.rs);
 # null if there is none. std's current_exe.
@@ -122,6 +126,8 @@ raw }
 
 # More of this system's own, and checks of the crate's (sys/uio.h, in.h).
 struct ip_mreq
+# fcntl.h's record locks (J21: rustc's own file locks, rustc_data_structures).
+struct flock
 check iovec
 check ipv6_mreq
 
@@ -165,6 +171,18 @@ raw     pub fn posix_spawn_file_actions_adddup2(actions: *mut crate::posix_spawn
 raw     pub fn posix_spawn_file_actions_addclose(actions: *mut crate::posix_spawn_file_actions_t, descriptor: c_int) -> c_int;
 raw     pub fn posix_spawn_file_actions_addopen(actions: *mut crate::posix_spawn_file_actions_t, descriptor: c_int, path: *const c_char, flags: c_int, mode: crate::mode_t) -> c_int;
 raw     pub fn posix_spawn_file_actions_addchdir_np(actions: *mut crate::posix_spawn_file_actions_t, path: *const c_char) -> c_int;
+raw }
+
+# And those rustc's own crates need (J21: memmap2, jobserver, errno,
+# getrandom, ctrlc): sys/mman.h's, signal.h's, string.h's POSIX strerror_r
+# (the int one), errno.h's.
+raw extern "C" {
+raw     pub fn mprotect(address: *mut c_void, length: size_t, protection: c_int) -> c_int;
+raw     pub fn msync(address: *mut c_void, length: size_t, flags: c_int) -> c_int;
+raw     pub fn pthread_kill(thread: crate::pthread_t, signal: c_int) -> c_int;
+raw     pub fn strerror_r(code: c_int, buffer: *mut c_char, size: size_t) -> c_int;
+raw     pub fn __errno_location() -> *mut c_int;
+raw     pub fn sem_init(semaphore: *mut crate::sem_t, shared: c_int, value: c_uint) -> c_int;
 raw }
 
 # sys/wait.h's macros, as the functions the crate makes them: each

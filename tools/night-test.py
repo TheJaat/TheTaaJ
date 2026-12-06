@@ -150,10 +150,15 @@ LLVM = os.path.join(HOME, "opt/llvm-18.1.3/env.sh")
 
 # What git says when the network, not the request, failed: GitHub's name
 # not found, a connection that timed out or was dropped. (A push refused
-# because the branch moved says none of these.)
+# because the branch moved says none of these.) "Connection closed by"
+# whoever closed it - ssh names GitHub's address and port ("Connection
+# closed by 20.207.73.82 port 22" ended the night of 2026-12-04, when
+# only "by remote host" was here) - and ssh's key exchange cut short.
+# Not "Could not read from remote repository": git says it for a locked
+# key too, which waiting does not mend.
 NETWORK_FAILED = re.compile(r"Could not resolve hostname|Temporary failure in name resolution|"
                             r"Connection timed out|Connection reset|Connection refused|"
-                            r"Network is unreachable|Connection closed by remote host|"
+                            r"Network is unreachable|Connection closed by|kex_exchange_identification|"
                             r"Could not resolve host|The remote end hung up unexpectedly")
 NETWORK_TRIES, NETWORK_WAIT = 10, 60  # ten minutes before a network failure ends the night
 

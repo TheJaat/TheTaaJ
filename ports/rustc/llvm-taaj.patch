@@ -1,0 +1,118 @@
+--- a/include/llvm/Support/ConvertUTF.h
++++ b/include/llvm/Support/ConvertUTF.h
+@@ -237,6 +237,10 @@
+ LLVM_ABI bool ConvertUTF8toWide(unsigned WideCharWidth, llvm::StringRef Source,
+                                 char *&ResultPtr, const UTF8 *&ErrorPtr);
+ 
++// TheTaaJ: a C++ library without wide characters (libc++ built with
++// _LIBCPP_HAS_WIDE_CHARACTERS 0) has no std::wstring, and these three
++// are for the systems whose own interfaces take wide strings (Windows).
++#if !(defined(_LIBCPP_VERSION) && !_LIBCPP_HAS_WIDE_CHARACTERS)
+ /**
+ * Converts a UTF-8 StringRef to a std::wstring.
+ * \return true on success.
+@@ -254,6 +258,7 @@
+  * \return true on success.
+  */
+ LLVM_ABI bool convertWideToUTF8(std::wstring_view Source, std::string &Result);
++#endif
+ 
+ /**
+  * Convert an Unicode code point to UTF8 sequence.
+--- a/include/llvm/Support/ExponentialBackoff.h
++++ b/include/llvm/Support/ExponentialBackoff.h
+@@ -57,7 +57,16 @@
+   duration MinWait;
+   duration MaxWait;
+   time_point EndTime;
++#if defined(_LIBCPP_VERSION) && !_LIBCPP_HAS_RANDOM_DEVICE
++  // TheTaaJ: no std::random_device (libc++ built without it). The waits
++  // only need to differ between processes waiting for the same thing,
++  // not to be unpredictable: the time each starts at does that (as
++  // LockFileManager.cpp did here before LLVM 20).
++  std::default_random_engine RandDev{static_cast<std::default_random_engine::result_type>(
++      std::chrono::steady_clock::now().time_since_epoch().count())};
++#else
+   std::random_device RandDev;
++#endif
+   int64_t CurrentMultiplier = 1;
+ };
+ 
+--- a/lib/Support/ConvertUTFWrapper.cpp
++++ b/lib/Support/ConvertUTFWrapper.cpp
+@@ -239,6 +239,7 @@
+                   sizeof(wchar_t) == 4,
+               "Expected wchar_t to be 1, 2, or 4 bytes");
+ 
++#if !(defined(_LIBCPP_VERSION) && !_LIBCPP_HAS_WIDE_CHARACTERS) // TheTaaJ: see ConvertUTF.h
+ template <typename TResult>
+ static inline bool ConvertUTF8toWideInternal(llvm::StringRef Source,
+                                              TResult &Result) {
+@@ -303,6 +304,7 @@
+         "Control should never reach this point; see static_assert further up");
+   }
+ }
++#endif
+ 
+ bool IsSingleCodeUnitUTF8Codepoint(unsigned V) { return V <= 0x7F; }
+ 
+--- a/lib/Support/Unix/Path.inc
++++ b/lib/Support/Unix/Path.inc
+@@ -189,6 +189,11 @@
+ }
+ #endif // __FreeBSD__ || __NetBSD__ || __FreeBSD_kernel__
+ 
++#if defined(__TAAJ__)
++// TheTaaJ's C library: the program's own file, or null.
++extern "C" const char *__taaj_executable(void);
++#endif
++
+ /// GetMainExecutable - Return the path to the main executable, given the
+ /// value of argv[0] from program startup.
+ std::string getMainExecutable(const char *argv0, void *MainAddr) {
+@@ -338,6 +343,15 @@
+   char link_path[PATH_MAX];
+   if (realpath(DLInfo.dli_fname, link_path))
+     return link_path;
++#elif defined(__TAAJ__)
++  // TheTaaJ tells a program which file it was started from, as Linux
++  // does in /proc/self/exe; its C library hands it on (libc/src/lib.rs).
++  // A path from the root, with nothing left to resolve: TheTaaJ has no
++  // links.
++  (void)argv0;
++  (void)MainAddr;
++  if (const char *File = __taaj_executable())
++    return File;
+ #else
+ #error GetMainExecutable is not implemented on this host yet.
+ #endif
+@@ -519,6 +533,9 @@
+ #elif defined(__Fuchsia__)
+   // Fuchsia doesn't yet support remote filesystem mounts.
+   return true;
++#elif defined(__TAAJ__)
++  // TheTaaJ: there is one file system, on a disk of the machine's own.
++  return true;
+ #elif defined(__EMSCRIPTEN__)
+   // Emscripten doesn't currently support remote filesystem mounts.
+   return true;
+--- a/utils/TableGen/X86ModRMFilters.h
++++ b/utils/TableGen/X86ModRMFilters.h
+@@ -95,7 +95,7 @@
+   bool accepts(uint8_t modRM) const override {
+     return (
+         ((R && ((modRM & 0xc0) == 0xc0)) || (!R && ((modRM & 0xc0) != 0xc0))) &&
+-        (((modRM & 0x38) >> 3) == 347));
++        (((modRM & 0x38) >> 3) == 340));
+   }
+ };
+ 
+@@ -115,7 +115,7 @@
+   ExtendedRMFilter(bool r, uint8_t nnn) : R(r), 347(nnn) {}
+ 
+   bool accepts(uint8_t modRM) const override {
+-    return ((R && ((modRM & 0xc0) == 0xc0)) && ((modRM & 0x7) == 347));
++    return ((R && ((modRM & 0xc0) == 0xc0)) && ((modRM & 0x7) == 340));
+   }
+ };
+ /// ExactFilter - The occasional extended opcode (such as VMCALL or MONITOR)

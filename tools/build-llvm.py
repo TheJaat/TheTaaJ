@@ -8,7 +8,22 @@
     CXXFLAGS  clang's flags for a TheTaaJ C++ program, include paths and
               all (TAAJ_LLVM_CXXFLAGS in the Makefile)
     CFLAGS    the same for C (LLVM has a few C files: BLAKE3)
-    TOOL      the programs to build: llvm-tblgen, llc, llvm-mc, clang, lld
+    TOOL      the programs to build: llvm-tblgen, llc, llvm-mc, clang, lld;
+              or lib:NAME, a library (lib:X86CodeGen, lib:ipo) and those it
+              needs, archived as OUT/lib/libLLVMNAME.a too and linked into
+              nothing: rustc's LLVM (J21, tools/build-rustc.sh)
+
+LLVM_PROJECT in the environment is the llvm-project tree to build
+(default ports/llvm): rustc's own fork of the same release is built so,
+with TheTaaJ's changes to it the same as ports/llvm's. LLVM_VERSION_SUFFIX
+and LLVM_REVISION (and LLVM_REPOSITORY) are then those rustc's release
+was built with, as CMake's LLVM_VERSION_SUFFIX and LLVM_FORCE_VC_REVISION
+would set them: "23.1.5-rust-1.100.0-stable" and the fork's commit are
+written into what LLVM makes (the producer of a bitcode module's symbol
+table), and rustc's output on TheTaaJ must be the host's byte for byte.
+LLVM_ENABLE_THREADS=1 builds it with threads (ports/llvm/taaj/llvm-config.txt
+has it without): rustc runs LLVM on threads of its own and refuses an LLVM
+that has none.
 
 Clang (ports/llvm/clang) is built the same way, beside LLVM: its
 libraries are found in its CMakeLists.txt files as LLVM's are, and
@@ -47,12 +62,13 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LLVM = os.path.join(ROOT, "ports", "llvm", "llvm")
+PROJECT = os.path.abspath(os.environ.get("LLVM_PROJECT") or os.path.join(ROOT, "ports", "llvm"))
+LLVM = os.path.join(PROJECT, "llvm")
 TAAJ = os.path.join(ROOT, "ports", "llvm", "taaj")
-CLANG = os.path.join(ROOT, "ports", "llvm", "clang")
-LLD = os.path.join(ROOT, "ports", "llvm", "lld")
-LIBC = os.path.join(ROOT, "ports", "llvm", "libc")
-THIRD_PARTY = os.path.join(ROOT, "ports", "llvm", "third-party")
+CLANG = os.path.join(PROJECT, "clang")
+LLD = os.path.join(PROJECT, "lld")
+LIBC = os.path.join(PROJECT, "libc")
+THIRD_PARTY = os.path.join(PROJECT, "third-party")
 TBLGEN = os.environ.get("LLVM_TBLGEN", "llvm-tblgen")
 CLANG_TBLGEN = os.environ.get("CLANG_TBLGEN", "clang-tblgen")
 AR = os.environ.get("LLVM_AR", "llvm-ar")
@@ -528,7 +544,8 @@ def main():
     if len(sys.argv) < 6:
         fail("usage: build-llvm.py ARCH OUT CXXFLAGS CFLAGS TOOL...")
     arch, out, cxxflags, cflags = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3].split(), sys.argv[4].split()
-    tools = sys.argv[5:]
+    tools = [name for name in sys.argv[5:] if not name.startswith("lib:")]
+    only_libraries = [name[4:] for name in sys.argv[5:] if name.startswith("lib:")]
     if arch not in ("x86_64", "aarch64"):
         fail("no such CPU: " + arch)
     for name in tools:
@@ -539,6 +556,12 @@ def main():
 
     # 1. The configured headers.
     values = read_values()
+    if os.environ.get("LLVM_ENABLE_THREADS"):
+        values["LLVM_ENABLE_THREADS"] = os.environ["LLVM_ENABLE_THREADS"]
+    suffix = os.environ.get("LLVM_VERSION_SUFFIX", "")
+    if suffix:
+        for name in ("PACKAGE_VERSION", "PACKAGE_STRING"):
+            values[name] += suffix
     values["LLVM_HOST_TRIPLE"] = f"{arch}-unknown-taaj"
     values["LLVM_DEFAULT_TARGET_TRIPLE"] = f"{arch}-unknown-taaj"
     values["LLVM_NATIVE_ARCH"] = "X86" if arch == "x86_64" else "AArch64"
@@ -553,7 +576,11 @@ def main():
         values[f"LLVM_ENUM_{enum}"] = "".join(f"LLVM_{macro}({t})\n" for t in targets)
         configure(os.path.join(config, kind + ".def.in"), os.path.join(gen, "include/llvm/Config", kind + ".def"),
                   values)
-    write_if_changed(os.path.join(gen, "include/llvm/Support/VCSRevision.h"), "#undef LLVM_REVISION\n")
+    # As llvm/cmake/modules/GenerateVersionFromVCS.cmake writes it.
+    revision, repository = os.environ.get("LLVM_REVISION", ""), os.environ.get("LLVM_REPOSITORY", "")
+    write_if_changed(os.path.join(gen, "include/llvm/Support/VCSRevision.h"),
+                     (f'#define LLVM_REVISION R"({revision})"\n' if revision else "#undef LLVM_REVISION\n")
+                     + (f'#define LLVM_REPOSITORY R"({repository})"\n' if repository else "#undef LLVM_REPOSITORY\n"))
     # The instrumentor's runtime helper, a header pasted into a string
     # (since 23: include/llvm/CMakeLists.txt reads it, configure_file
     # puts it in).
@@ -575,6 +602,10 @@ def main():
         libraries = components.closure(links + EXTRA_LIBRARIES.get(name, []))
         wanted[name] = (sources, libraries)
         needed += [library for library in libraries if library not in needed]
+    for name in only_libraries:
+        if name.lower() not in components.by_name:
+            fail("no such library: " + name)
+        needed += [library for library in components.closure([name]) if library not in needed]
     directories = [components.tablegen["intrinsics_gen"]]
     for library in needed:
         directories += [d for d in components.tablegen_directories(library) if d not in directories]
@@ -780,6 +811,20 @@ def main():
             code, text = run([AR, "rcs", archive, *objects])
             if code:
                 fail(f"cannot archive {library}:\n{text}")
+        # As `-lLLVM<name>` finds it (llvm-config's way of naming them,
+        # which rustc's build reads).
+        if only_libraries:
+            named = os.path.join(os.path.dirname(archive), "lib" + os.path.basename(archive))
+            if not os.path.islink(named):
+                os.symlink(os.path.basename(archive), named)
+    # And under the name each was asked for, where that is CMake's and not
+    # this script's (llvm-config's LLVMipo, LLVMScalarOpts, LLVMObjCARCOpts
+    # are LLVMIPO, LLVMScalar, LLVMObjCARC here).
+    for name in only_libraries:
+        archive = archives[components.by_name[name.lower()].name][0]
+        named = os.path.join(os.path.dirname(archive), "libLLVM" + name + ".a")
+        if not os.path.exists(named):
+            os.symlink(os.path.basename(archive), named)
 
     # 3b. The headers clang brings with it (stddef.h, stdarg.h, the
     # intrinsics: lib/Headers, and those made from .td files), in
@@ -798,7 +843,7 @@ def main():
     # 4. The tools. TAAJ_LLVM_LINK says how: the linker and its flags,
     # with {objects} and {output} in their places.
     link = os.environ.get("TAAJ_LLVM_LINK")
-    if not link:
+    if not link and tools:
         fail("TAAJ_LLVM_LINK is not set")
     for tool in tools:
         output = os.path.join(out, "bin", tool)

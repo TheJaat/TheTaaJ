@@ -24,6 +24,12 @@ The other two are this entry's.
    - **Fix:** init gives both the interactive priority (-5), the priority of the path from a key to the screen. Both take little CPU.
    - **Not shown yet:** the failure was not reproduced in the day. In the second failed run the host's disk was busy (I/O "full" pressure up to 10%), and a stalled QEMU would gap the sound whatever the guest's priorities. If the night still hears gaps, the next step is a longer lead.
 
+3. **The night runner ended the night on a dropped connection.**
+   - **Evidence:** the night test of 2026-12-04, at 11:46 the next morning, while it waited for a fix to `shell-2`: `RuntimeError: git ls-remote origin refs/heads/shell-2: Connection closed by 20.207.73.82 port 22`, and the runner exited. The minute before, it had said `the network failed (ssh: Could not resolve hostname github.com ...) - again in 60 s`: the network was going and coming back.
+   - **Cause:** `tools/night-test.py` tries git's calls to GitHub again only when git's message is one of `NETWORK_FAILED`'s. That list had `Connection closed by remote host`, but ssh names whoever closed the connection, here GitHub's address and port.
+   - **Fix:** `Connection closed by`, whoever it was, and `kex_exchange_identification` (ssh's key exchange cut short). Not "Could not read from remote repository": git says it for a locked key too, and waiting does not mend that.
+   - **Proof:** the pattern matches `Connection closed by 20.207.73.82 port 22`, `ssh: Could not resolve hostname github.com` and `kex_exchange_identification: read: Connection reset by peer`. It does not match `Permission denied (publickey).` or `ERROR: Permission to x denied`.
+
 ## What changed
 
 - `kernel64/src/sched.rs`: `Scheduler::idling(cpu)`.
