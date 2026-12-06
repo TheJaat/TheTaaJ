@@ -331,6 +331,27 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 321 | [Hard links: TaajFS version 9 (TheJat-WSL/ci, merged after its night test)](321-taajfs-9.md) | written | `cefd0c3b` |
 | 322 | [Several disk requests in flight, and a page cache shared with programs (TheJat-WSL/ci, merged after its night test)](322-taajfs-10.md) | written | `0498784b` (TheKernel `e09f3f4`) |
 | 323 | [Sockets that outlive the network service, and TLS 1.3 (TheJat-WSL/ci, merged after its night test)](323-net-8.md) | written | `e0461ca1` (TheKernel `66fc875`) |
+| 324 | [Packages: a signed format, and the test disks made of them (TheJat-WSL/ci, merged after its night test)](324-crypto-1.md) | written | `4c310991` |
+| 325 | [Tier 1 on both CPUs: the table, and six tests more on AArch64 (TheJat-WSL/ci, merged after its night test)](325-arch-3.md) | written | `1d288a12` (TheKernel `37f6582`) |
+| 326 | [What the night of 2026-12-04 taught: a full disk, a sleeping machine, and six parts that failed once (TheJat-WSL/ci, merged after its night test)](326-test-lessons-2.md) | written | `a1771094` (TheKernel `b6dca27`) |
+| 327 | [The keyring: keys a program may use but never read (TheJat-WSL/ci, merged after its night test)](327-crypto-2b.md) | written | `4ae5ae36` (TheKernel `d49e7a2`) |
+| 328 | [Files while the disk's driver is stopped as hung (TheJat-WSL/ci, merged after its night test)](328-services-7.md) | written | `07935560` (TheKernel `1aa9ece`) |
+| 329 | [Flaky parts found before the night does, and a night that slept (TheJat-WSL/ci, merged after its night test)](329-ci-2.md) | written | `912a632e` |
+| 330 | [Our own ISO writer (TheJat-WSL/ci, merged after its night test)](330-iso-1.md) | written | `455306b8` (TheKernel `3246dc3`) |
+| 331 | [A yield gives the CPU away again, three faults on main, and a race in the log test (sched-yield) (MaK-WSL/sched, merged after its night test)](331-sched-yield.md) | written | `6eb2f770` (TheKernel `ed2cad1`) |
+| 332 | [What the night's test64 runs found (2026-12-03) (MaK-WSL/sched, merged after its night test)](332-test-day-fixes.md) | written | `ffdcac0e` (TheKernel `e7862f7`) |
+| 333 | [zlib on TheTaaJ's disk, for programs compiled there (TheJat-WSL/ci, merged after its night test)](333-ports-zlib.md) | written | `7da84556` (TheKernel `a873341`) |
+| 334 | [NASM on TheTaaJ: the BIOS loader's assembler runs there (TheJat-WSL/ci, merged after its night test)](334-ports-nasm.md) | written | `3affcd03` (TheKernel `9365e17`) |
+| 335 | [patch: a diff applied, on TheTaaJ (TheJat-WSL/ci, merged after its night test)](335-ports-patch.md) | written | `c4e3db90` (TheKernel `252f125`) |
+| 336 | [Rust's std on TheTaaJ (TheJat-WSL/ci, merged after its night test)](336-std-1.md) | written | `e19e3996` (TheKernel `d2a8acd`) |
+| 337 | [Panics that unwind, in Rust and C++ alike (TheJat-WSL/ci, merged after its night test)](337-std-2.md) | written | `76e0ccbe` |
+| 338 | [keyd's lines after the shell's prompt (TheJat-WSL/ci, merged after its night test)](338-keyring-test-2.md) | written | `cdc0f470` (TheKernel `b9b4197`) |
+| 339 | [One shell language: the keyboard's shell reads sh (J82) (MaK-WSL/sched, merged after its night test)](339-shell-1.md) | written | `780cd8a9` (TheKernel `2511085`) |
+| 340 | [LLVM 23 on TheTaaJ, for rustc (TheJat-WSL/ci, merged after its night test)](340-llvm-23b.md) | written | `6b4edda4` (TheKernel `e5be72e`) |
+| 341 | [termios: a C program sets the terminal's modes and asks its size (J85) (MaK-WSL/sched, merged after its night test)](341-shell-2.md) | written | `b611b923` (TheKernel `e66f822`) |
+| 342 | [A pager, and help a command at a time (J48) (MaK-WSL/sched, merged after its night test)](342-shell-3.md) | written | `3ccd4867` |
+| 343 | [httpd and fileman, started in another directory, looked for their files there (whole-paths) (MaK-WSL/sched, merged after its night test)](343-whole-paths.md) | written | `8501bd9a` (TheKernel `72ae22b`) |
+| 344 | [The vector registers kept per thread: XSAVE (sched-6) (ci/ci, merged after its night test)](344-sched-6.md) | written | `642ff6a9` (TheKernel `8b7f74f`) |
 
 ## How to run what the entries describe
 

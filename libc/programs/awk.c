@@ -1635,7 +1635,6 @@ static void parse(void)
 
 static Value *fields; /* [0] is $0 */
 static int nf, field_room;
-static int fields_valid; /* the fields are $0's, split */
 static double nr, fnr;
 
 static void ensure_fields(int n)
@@ -1792,7 +1791,6 @@ static void split_record(void)
     nf = split_with(record->s, record->length, fs, paragraph_mode(), 0, take_field, NULL);
     str_unref(fs);
     str_unref(record);
-    fields_valid = 1;
     set_nf_var();
 }
 

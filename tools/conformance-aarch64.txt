@@ -70,7 +70,7 @@ api/sys_utsname api
 api/sys_wait build src/api/sys_wait.c:20:3: error: call to undeclared function 'WIFCONTINUED'; ISO C99 and later do not support implicit function declarations [-Wimplicit-function-declaration]
 api/syslog api
 api/tar build src/api/tar.c:1:10: fatal error: 'tar.h' file not found
-api/termios build src/api/termios.c:1:10: fatal error: 'termios.h' file not found
+api/termios api
 api/tgmath api
 api/time build src/api/time.c:13:3: error: use of undeclared identifier 'locale_t'
 api/unistd build src/api/unistd.c:9:3: error: use of undeclared identifier '_POSIX_VERSION'

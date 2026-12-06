@@ -49,6 +49,9 @@ const IPPROTO_TCP: c_int = 6;
 const IPPROTO_UDP: c_int = 17;
 const SOL_SOCKET: c_int = 1;
 const SO_REUSEADDR: c_int = 2;
+const SO_TYPE: c_int = 3;
+const SO_ERROR: c_int = 4;
+const TCP_NODELAY: c_int = 1;
 const SHUT_RD: c_int = 0;
 const SHUT_WR: c_int = 1;
 const SHUT_RDWR: c_int = 2;
@@ -651,6 +654,19 @@ pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
 pub extern "C" fn setsockopt(fd: c_int, level: c_int, option: c_int, value: *const c_void, length: c_uint) -> c_int {
     match socket_of(fd) {
         Ok(_) if level == SOL_SOCKET && option == SO_REUSEADDR => 0,
+        // TCP here never holds a small write back (no Nagle): "no delay"
+        // is what every connection does; asking for delay is refused.
+        Ok(socket) if level == IPPROTO_TCP && option == TCP_NODELAY && !is_datagram(&socket.lock()) => {
+            if value.is_null() || (length as usize) < core::mem::size_of::<c_int>() {
+                return fail(EINVAL);
+            }
+            // SAFETY: not null, and the caller's promise of `length`
+            // bytes, enough for an int.
+            match unsafe { value.cast::<c_int>().read_unaligned() } {
+                0 => fail(ENOPROTOOPT),
+                _ => 0,
+            }
+        }
         // An IPv6 socket for IPv4 machines too (K36): what every one is.
         Ok(socket) if level == IPPROTO_IPV6 && option == IPV6_V6ONLY && socket.lock().six => {
             if value.is_null() || (length as usize) < core::mem::size_of::<c_int>() {
@@ -666,6 +682,61 @@ pub extern "C" fn setsockopt(fd: c_int, level: c_int, option: c_int, value: *con
         Ok(_) => fail(ENOPROTOOPT),
         Err(code) => fail(code),
     }
+}
+
+/// Whether the socket is UDP's.
+fn is_datagram(socket: &Socket) -> bool {
+    matches!(socket.is, Is::Fresh { datagram: true, .. } | Is::Datagram { .. })
+}
+
+/// `getsockopt(fd, level, option, value, length)`: an option's value, an
+/// int, as setsockopt leaves it here: SO_ERROR 0 (each call says its own
+/// failure, none is kept for later), SO_TYPE, SO_REUSEADDR 1 (always so),
+/// TCP_NODELAY 1 (never delayed), IPV6_V6ONLY 0 (every IPv6 socket
+/// reaches IPv4 too). Any other: -1 with ENOPROTOOPT. For Rust's std
+/// (J15), which asks SO_ERROR after a connection with a time limit.
+///
+/// # Safety
+/// `length` must point to a socklen_t, and `value` to that many
+/// writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, option: c_int, value: *mut c_void, length: *mut c_uint) -> c_int {
+    if value.is_null() || length.is_null() {
+        return fail(EFAULT);
+    }
+    let socket = match socket_of(fd) {
+        Ok(socket) => socket,
+        Err(code) => return fail(code),
+    };
+    let answer = {
+        let socket = socket.lock();
+        let datagram = is_datagram(&socket);
+        match (level, option) {
+            (SOL_SOCKET, SO_ERROR) => 0,
+            (SOL_SOCKET, SO_TYPE) => {
+                if datagram {
+                    SOCK_DGRAM
+                } else {
+                    SOCK_STREAM
+                }
+            }
+            (SOL_SOCKET, SO_REUSEADDR) => 1,
+            (IPPROTO_TCP, TCP_NODELAY) if !datagram => 1,
+            (IPPROTO_IPV6, IPV6_V6ONLY) if socket.six => 0,
+            _ => return fail(ENOPROTOOPT),
+        }
+    };
+    // SAFETY: the caller's promise.
+    if (unsafe { length.read() } as usize) < core::mem::size_of::<c_int>() {
+        return fail(EINVAL);
+    }
+    // SAFETY: the caller's promise: `*length` writable bytes, at least an
+    // int's (just checked).
+    unsafe {
+        value.cast::<c_int>().write_unaligned(answer);
+        length.write(core::mem::size_of::<c_int>() as c_uint);
+    }
+    0
 }
 
 /// `getsockname(fd, address, length)`: the port of this machine the

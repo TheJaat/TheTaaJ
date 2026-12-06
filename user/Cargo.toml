@@ -13,6 +13,8 @@ test = false
 [dependencies]
 abi = { path = "../kernel/abi" }
 input = { path = "../input" }
+# The line editor at the keyboard shell's prompt (J83).
+lineedit = { path = "../lineedit" }
 gfx = { path = "../gfx" }
 gui = { path = "../gui" }
 # The screen lock's passphrase, hashed (K125); swap's pages sealed by the
@@ -45,6 +47,7 @@ acpi = { path = "../acpi" }
 net = { path = "../net" }
 tls = { path = "../tls" }
 syslog = { path = "../syslog" }
+keyring = { path = "../keyring", features = ["audited"] }
 
 [profile.dev]
 panic = "abort"
@@ -60,3 +63,6 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+servicefile = { path = "../servicefile" }

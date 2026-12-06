@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use net::http::{self, Method, Status};
-use taaj::files::{FileError, Files, Kind, Status as FileStatus};
+use taaj::files::{path, FileError, Files, Kind, Status as FileStatus};
 use taaj::net::{Net, TcpStream};
 use taaj::{eprintln, println};
 
@@ -103,7 +103,13 @@ fn read_head(connection: &mut Connection, quiet: u64) -> Result<usize, Option<St
 /// The file a request's path names under the site's directory, and its
 /// size. A directory is answered with the index.html inside it.
 fn find(files: &Files, site: &str, name: &str) -> Result<(String, u64), Status> {
-    let full = if name.is_empty() { String::from(site) } else { format!("{site}/{name}") };
+    // `site` starts with '/' (see main), and so does `full`: a path from
+    // the root, whatever directory httpd was started in.
+    let full = match (name.is_empty(), site) {
+        (true, _) => String::from(site),
+        (false, "/") => format!("/{name}"),
+        (false, _) => format!("{site}/{name}"),
+    };
     let refused = |error: FileError| match error {
         FileError::Refused(FileStatus::NotFound | FileStatus::BadName | FileStatus::NotDirectory) => Status::NotFound,
         _ => Status::InternalError,
@@ -254,16 +260,20 @@ fn main() -> i64 {
         return 1;
     };
     // The site's directory as a whole path from the root, so a name from
-    // a request is put after it and nothing else.
-    let site = files.resolve(arguments.get(1).map_or("/www", |text| text.as_str()));
+    // a request is put after it and nothing else. With its '/' in front
+    // (path::display): `resolve` gives "www" for /www, and "www" given
+    // back to the file calls is a name in the directory httpd was
+    // started in - after `cd bin`, /bin/www, "no such file or
+    // directory" (found in VMware, 2026-12-04).
+    let site = path::display(&files.resolve(arguments.get(1).map_or("/www", |text| text.as_str())));
     match files.stat(&site) {
         Ok((Kind::Directory, _)) => {}
         Ok((Kind::File | Kind::Symlink, _)) => {
-            eprintln!("httpd: /{site}: not a directory");
+            eprintln!("httpd: {site}: not a directory");
             return 1;
         }
         Err(error) => {
-            eprintln!("httpd: /{site}: {}", error.describe());
+            eprintln!("httpd: {site}: {}", error.describe());
             return 1;
         }
     }
@@ -278,7 +288,7 @@ fn main() -> i64 {
             return 1;
         }
     };
-    println!("httpd: serving /{site} on port {port}");
+    println!("httpd: serving {site} on port {port}");
     let files = Arc::new(files);
     let site = Arc::new(site);
     // Connections being served now: at WORKERS, the next waits.

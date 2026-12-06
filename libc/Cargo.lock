@@ -87,6 +87,21 @@ version = "0.1.0"
 name = "input"
 version = "0.1.0"
 dependencies = [
+ "abi",
+ "script",
+]
+
+[[package]]
+name = "keyring"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+]
+
+[[package]]
+name = "lineedit"
+version = "0.1.0"
+dependencies = [
  "script",
 ]
 
@@ -182,6 +197,8 @@ dependencies = [
  "heap",
  "image",
  "input",
+ "keyring",
+ "lineedit",
  "net",
  "nvme",
  "protocols",

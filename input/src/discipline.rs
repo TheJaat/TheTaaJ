@@ -20,7 +20,12 @@
 //!     (and DEL) take the last character away, Ctrl+U the whole line.
 //!     Other control keys and escape sequences (the arrows) do nothing
 //!     here, as they did in the shell.
-//!   - not canonical (raw): each key's bytes, as they come.
+//!   - not canonical (raw): each key's bytes, as they come. A key that
+//!     the reader would take for the terminal's word - Ctrl+D, the end
+//!     of the input, and Ctrl+C when it is not a signal - is sent
+//!     marked, abi::stream::LITERAL and the key (J85): a program in a
+//!     raw mode reads it as a key; the shell, which hands the pieces on,
+//!     takes the mark off (abi::stream::as_typed).
 //!   - with signals (the default): Ctrl+C is not a key. The line being
 //!     typed is dropped, "^C" and a new line shown, and "\x03" sent
 //!     alone - which the shell turns into SIGINT for the job in the
@@ -59,6 +64,10 @@ pub const CANONICAL: u8 = 1;
 pub const ECHO: u8 = 2;
 pub const SIGNALS: u8 = 4;
 pub const DEFAULT: u8 = CANONICAL | ECHO | SIGNALS;
+
+/// What marks a key sent as a key, not as what the reader would take
+/// it for (abi::stream::LITERAL): Ctrl+C and Ctrl+D in a raw mode.
+pub use abi::stream::LITERAL;
 
 const CTRL_C: u8 = 0x03;
 const CTRL_D: u8 = 0x04;
@@ -202,7 +211,17 @@ impl Discipline {
                 echo(key);
             }
             self.waited = false;
-            send(key);
+            if key == [CTRL_C] || key == [CTRL_D] {
+                // Alone, the shell would take "\x03" for SIGINT and
+                // "\x04" for the end of the input. (A Ctrl+C with
+                // signals on never gets here: `key` took it.)
+                let mut marked = [0u8; LITERAL.len() + 1];
+                marked[..LITERAL.len()].copy_from_slice(LITERAL);
+                marked[LITERAL.len()] = key[0];
+                send(&marked);
+            } else {
+                send(key);
+            }
             return;
         }
         match key {
@@ -512,9 +531,28 @@ mod tests {
     fn raw_sends_every_key_as_it_comes() {
         let mut discipline = Discipline::new();
         discipline.set_mode(0, &mut |_: &[u8]| panic!("nothing was typed"));
-        let (shown, sent) = run(&mut discipline, &[b"a", b"\x08", b"\x03", b"\x1b[A", b"\n"]);
+        let (shown, sent) = run(&mut discipline, &[b"a", b"\x08", b"\x1b[A", b"\n"]);
         assert!(shown.is_empty());
-        assert_eq!(sent, vec![b"a".to_vec(), b"\x08".to_vec(), b"\x03".to_vec(), b"\x1b[A".to_vec(), b"\n".to_vec()]);
+        assert_eq!(sent, vec![b"a".to_vec(), b"\x08".to_vec(), b"\x1b[A".to_vec(), b"\n".to_vec()]);
+    }
+
+    #[test]
+    fn raw_sends_ctrl_c_and_ctrl_d_marked_as_keys() {
+        let mut discipline = Discipline::new();
+        discipline.set_mode(0, &mut |_: &[u8]| panic!("nothing was typed"));
+        let (shown, sent) = run(&mut discipline, &[b"\x03", b"\x04"]);
+        assert!(shown.is_empty());
+        assert_eq!(sent, vec![b"\0key\0\x03".to_vec(), b"\0key\0\x04".to_vec()]);
+        assert_eq!(abi::stream::as_typed(&sent[0]), b"\x03");
+        assert_eq!(abi::stream::as_typed(&sent[1]), b"\x04");
+    }
+
+    #[test]
+    fn raw_with_signals_marks_only_ctrl_d() {
+        let mut discipline = Discipline::new();
+        discipline.set_mode(SIGNALS, &mut |_: &[u8]| {});
+        let (_, sent) = run(&mut discipline, &[b"\x04", b"\x03"]);
+        assert_eq!(sent, vec![b"\0key\0\x04".to_vec(), b"\x03".to_vec()]);
     }
 
     #[test]
