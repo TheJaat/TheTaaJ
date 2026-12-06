@@ -351,6 +351,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 341 | [termios: a C program sets the terminal's modes and asks its size (J85) (MaK-WSL/sched, merged after its night test)](341-shell-2.md) | written | `b611b923` (TheKernel `e66f822`) |
 | 342 | [A pager, and help a command at a time (J48) (MaK-WSL/sched, merged after its night test)](342-shell-3.md) | written | `3ccd4867` |
 | 343 | [httpd and fileman, started in another directory, looked for their files there (whole-paths) (MaK-WSL/sched, merged after its night test)](343-whole-paths.md) | written | `8501bd9a` (TheKernel `72ae22b`) |
+| 344 | [The vector registers kept per thread: XSAVE (sched-6) (ci/ci, merged after its night test)](344-sched-6.md) | written | `642ff6a9` (TheKernel `8b7f74f`) |
 
 ## How to run what the entries describe
 

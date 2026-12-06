@@ -7700,3 +7700,11 @@ Automated: `make llvm64-test clang64-test cxx64-test`; AArch64's LLVM tests run 
 
 - `http64-test` and `edit64-test` (and their AArch64 twins) start `httpd` and `fileman` in a directory other than the root.
 - By hand: `cd bin`, then `httpd`: it must say `httpd: serving /www on port 80`, and a browser on the host, at the machine's address, must get the site.
+
+---
+
+## 344 · The vector registers kept per thread: XSAVE (sched-6)
+
+[The entry](journal/344-sched-6.md)
+
+- `vector64-test` (new, in `make test64`): `vector.c` on QEMU's usual CPU (no XSAVE: "x87 SSE, by FXSAVE", and vector finds no AVX) and on `-cpu max` (XSAVE with AVX - under KVM the host's CPU, under TCG QEMU's): 8 threads keep all sixteen YMM registers across 300 switches each, and 20 SIGALRM handlers that use AVX leave the interrupted code's YMM registers alone.
