@@ -1,6 +1,6 @@
 # The vector registers kept per thread: XSAVE (sched-6)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. Branch `sched-6`. Era 8's first step ("XSAVE/AVX2"), the one TheJat-WSL's K181 (the CPU's crypto instructions) waits for.*
+*Journal entry #344 · MaK-WSL/sched, 2026-12-04. Branch `sched-6`. Era 8's first step ("XSAVE/AVX2"), the one TheJat-WSL's K181 (the CPU's crypto instructions) waits for.*
 
 ## Why
 

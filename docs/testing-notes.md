@@ -7691,3 +7691,29 @@ Automated: `make llvm64-test clang64-test cxx64-test`; AArch64's LLVM tests run 
 
 - `less`, on every disk with C programs (C_PROGRAMS, not C_TOOLS: the tools are compared with the host's, and a pager has no host twin to compare with): `boot64-test`'s LESS_KEYS page `long`, search "150", go to the end and quit, each key once the screen before it is drawn (`see:`); the expectations are the three status lines.
 - `help less` and `help nosuch` (EDIT_KEYS): the entry's first line, and "help: nothing on nosuch - help lists the names".
+
+---
+
+## 343 · httpd and fileman, started in another directory, looked for their files there (whole-paths)
+
+[The entry](journal/343-whole-paths.md)
+
+- `http64-test` and `edit64-test` (and their AArch64 twins) start `httpd` and `fileman` in a directory other than the root.
+- By hand: `cd bin`, then `httpd`: it must say `httpd: serving /www on port 80`, and a browser on the host, at the machine's address, must get the site.
+
+---
+
+## 344 · The vector registers kept per thread: XSAVE (sched-6)
+
+[The entry](journal/344-sched-6.md)
+
+- `vector64-test` (new, in `make test64`): `vector.c` on QEMU's usual CPU (no XSAVE: "x87 SSE, by FXSAVE", and vector finds no AVX) and on `-cpu max` (XSAVE with AVX - under KVM the host's CPU, under TCG QEMU's): 8 threads keep all sixteen YMM registers across 300 switches each, and 20 SIGALRM handlers that use AVX leave the interrupted code's YMM registers alone.
+
+---
+
+## 345 · An event being written was counted lost by `trace`; the kill test's kills landed in logd's writes (trace-read)
+
+[The entry](journal/345-trace-read.md)
+
+- `abi::trace`'s host test `an_event_being_written_is_read_next_time_not_lost`; `trace64-test` and `profile64-test` read the rings this way.
+- `kill64-test` stops `auditd` and `logd` before its disk sets: each disk's summary should say "3 tried again".

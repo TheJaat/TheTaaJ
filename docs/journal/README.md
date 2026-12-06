@@ -350,6 +350,9 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 340 | [LLVM 23 on TheTaaJ, for rustc (TheJat-WSL/ci, merged after its night test)](340-llvm-23b.md) | written | `6b4edda4` (TheKernel `e5be72e`) |
 | 341 | [termios: a C program sets the terminal's modes and asks its size (J85) (MaK-WSL/sched, merged after its night test)](341-shell-2.md) | written | `b611b923` (TheKernel `e66f822`) |
 | 342 | [A pager, and help a command at a time (J48) (MaK-WSL/sched, merged after its night test)](342-shell-3.md) | written | `3ccd4867` |
+| 343 | [httpd and fileman, started in another directory, looked for their files there (whole-paths) (MaK-WSL/sched, merged after its night test)](343-whole-paths.md) | written | `8501bd9a` (TheKernel `72ae22b`) |
+| 344 | [The vector registers kept per thread: XSAVE (sched-6) (ci/ci, merged after its night test)](344-sched-6.md) | written | `642ff6a9` (TheKernel `8b7f74f`) |
+| 345 | [An event being written was counted lost by `trace`; the kill test's kills landed in logd's writes (trace-read) (ci/ci, merged after its night test)](345-trace-read.md) | written | `883fdc45` (TheKernel `42e8ca8`) |
 
 ## How to run what the entries describe
 
