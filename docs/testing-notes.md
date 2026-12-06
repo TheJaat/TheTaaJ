@@ -7729,3 +7729,11 @@ Automated: `make llvm64-test clang64-test cxx64-test`; AArch64's LLVM tests run 
 - `aarch64-its-test` (new): the same machines on a GICv3, every driver's messages through the ITS as LPIs; no message refused.
 - `aarch64-pci-test` (and its two variants): a fourth machine, a legacy-only virtio disk behind a root port, driven through I/O ports mapped as memory (ports at 0x1000).
 - `pci.rs`'s host test `io_bars_behind_bridges_get_a_page_each_...`.
+
+---
+
+## 347 · rustc on TheTaaJ
+
+[The entry](journal/347-rustc-1.md)
+
+Automated: `make rustc64-test` (the first build of rustc takes about half an hour and 15 GB; the host needs rustup's 1.100.0 with `x86_64-unknown-none`: `rustup toolchain install 1.100.0 --target x86_64-unknown-none --profile minimal`).

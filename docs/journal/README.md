@@ -354,6 +354,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 344 | [The vector registers kept per thread: XSAVE (sched-6) (ci/ci, merged after its night test)](344-sched-6.md) | written | `642ff6a9` (TheKernel `8b7f74f`) |
 | 345 | [An event being written was counted lost by `trace`; the kill test's kills landed in logd's writes (trace-read) (ci/ci, merged after its night test)](345-trace-read.md) | written | `883fdc45` (TheKernel `42e8ca8`) |
 | 346 | [PCI on AArch64: bridges, messages through GICv3's ITS, and I/O ports; DMA memory uncached for devices that do not see the caches (arch-k207) (ci/ci, merged after its night test)](346-arch-k207.md) | written | `883e5617` (TheKernel `1376357`) |
+| 347 | [rustc on TheTaaJ (TheJat-WSL/ci, merged after its night test)](347-rustc-1.md) | written | `459b1082` (TheKernel `2ea85d4`) |
 
 ## How to run what the entries describe
 

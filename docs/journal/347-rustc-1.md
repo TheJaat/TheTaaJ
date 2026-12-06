@@ -1,6 +1,6 @@
 # rustc on TheTaaJ
 
-*Journal entry #NNN · J21 (Era 9, R4), in a branch (`rustc-1`) on top of `llvm-23b` (entry 340). Written on TheJat-WSL, 2026-12-05, the user awake and saying "next".*
+*Journal entry #347 · J21 (Era 9, R4), in a branch (`rustc-1`) on top of `llvm-23b` (entry 340). Written on TheJat-WSL, 2026-12-05, the user awake and saying "next".*
 
 ## Why
 
