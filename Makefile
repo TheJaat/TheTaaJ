@@ -216,6 +216,12 @@ endif
 need-host-llvm = @[ "$(HAVE_HOST_LLVM)" = yes ] || { echo "LLVM 23 for the host is not built: make host-llvm first (an hour or two; make test64 does it)"; exit 1; }
 KERNEL64_ELF = $(KERNEL64_DIR)/target/x86_64-unknown-none/release/kernel64
 ISO64_DIR    = $(BUILD_DIR)/iso64
+# The kernel's signature (K107) is kept beside the ISO's tree, not in it:
+# only the UEFI loader reads it, from the ESP (efiboot.img) and from
+# /boot on a disk, and mkiso refuses "kernel.elf.sig" - ISO 9660 names have
+# one dot (boot-4's night test, 2026-12-06: `make iso64` stopped there).
+KERNEL64_SIG = $(BUILD_DIR)/kernel64.elf.sig
+BIG64_SIG    = $(BUILD_DIR)/big64-kernel.elf.sig
 ISO64_IMG    = $(BUILD_DIR)/image64.iso
 SERIAL64_LOG = $(BUILD_DIR)/serial64.log
 UEFI64_LOG   = $(BUILD_DIR)/serial64-uefi.log
@@ -783,7 +789,7 @@ define put-boot
 	@for file in BOOTX64.EFI kernel.elf kernel.elf.sig mbr.bin diskboot.bin stage2.bin; do $(TFSTOOL_RS) rm $(1) boot/$$file > /dev/null 2>&1; done; true
 	@$(TFSTOOL_RS) put $(1) boot/BOOTX64.EFI $(UEFI_EFI) > /dev/null \
 	    && $(TFSTOOL_RS) put $(1) boot/kernel.elf $(ISO64_DIR)/kernel/kernel.elf > /dev/null \
-	    && $(TFSTOOL_RS) put $(1) boot/kernel.elf.sig $(ISO64_DIR)/kernel/kernel.elf.sig > /dev/null \
+	    && $(TFSTOOL_RS) put $(1) boot/kernel.elf.sig $(KERNEL64_SIG) > /dev/null \
 	    && $(TFSTOOL_RS) put $(1) boot/mbr.bin $(MBR_BIN) > /dev/null \
 	    && $(TFSTOOL_RS) put $(1) boot/diskboot.bin $(DISKBOOT_BIN) > /dev/null \
 	    && $(TFSTOOL_RS) put $(1) boot/stage2.bin $(STAGE2_BIN) > /dev/null
@@ -1050,6 +1056,7 @@ iso64: build-bootloader kernel64 uefi-loader mkiso
 	cp $(STAGE1_BIN) $(STAGE2_BIN) $(ISO64_DIR)/
 	strip --strip-debug -o $(ISO64_DIR)/kernel/kernel.elf $(KERNEL64_ELF)
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(ISO64_DIR)/kernel/kernel.elf
+	mv $(ISO64_DIR)/kernel/kernel.elf.sig $(KERNEL64_SIG)
 ifeq ($(HAVE_CLANG),yes)
 # 8 MiB, as the big disk's and AArch64's: the kernel, with the programs
 # it carries, outgrew 4 (4.1 MB with the NIC rings, K54: "Disk full";
@@ -1059,7 +1066,7 @@ ifeq ($(HAVE_CLANG),yes)
 	mmd -i $(ESP64_IMG) ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(ESP64_IMG) $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
-	mcopy -i $(ESP64_IMG) $(ISO64_DIR)/kernel/kernel.elf.sig ::/kernel/kernel.elf.sig
+	mcopy -i $(ESP64_IMG) $(KERNEL64_SIG) ::/kernel/kernel.elf.sig
 	$(call hybrid64,$(ISO64_IMG),)
 else
 	$(MKISO) --mbr $(MBR_BIN) -b stage1.bin -o $(ISO64_IMG) $(ISO64_DIR)
@@ -1463,13 +1470,14 @@ big64-test: build-bootloader user64 uefi-loader mkiso
 	cp $(STAGE1_BIN) $(STAGE2_BIN) $(BIG64_DIR)/
 	strip --strip-debug -o $(BIG64_DIR)/kernel/kernel.elf $(BIG64_ELF)
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(BIG64_DIR)/kernel/kernel.elf
+	mv $(BIG64_DIR)/kernel/kernel.elf.sig $(BIG64_SIG)
 	head -c 8192 /dev/urandom > $(BIG64_DIR)/RAMDISK.MDR
 ifeq ($(HAVE_CLANG),yes)
 	$(MKFS_FAT) -C -n TAAJESP $(BIG64_DIR)/efiboot.img 8192 >/dev/null
 	mmd -i $(BIG64_DIR)/efiboot.img ::/EFI ::/EFI/BOOT ::/kernel
 	mcopy -i $(BIG64_DIR)/efiboot.img $(UEFI_EFI) ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf ::/kernel/kernel.elf
-	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_DIR)/kernel/kernel.elf.sig ::/kernel/kernel.elf.sig
+	mcopy -i $(BIG64_DIR)/efiboot.img $(BIG64_SIG) ::/kernel/kernel.elf.sig
 	$(MKISO) -b stage1.bin -e efiboot.img -o $(BIG64_ISO) $(BIG64_DIR)
 else
 	$(MKISO) -b stage1.bin -o $(BIG64_ISO) $(BIG64_DIR)
@@ -1865,8 +1873,14 @@ endif
 # and on this build's ISO and the kernel stage 2 loads from it. The
 # compiler's warnings about stage 2's own files go to the log only.
 STAGE2_TEST_LOG = $(BUILD_DIR)/stage2-test.log
+# Built by the system's clang, as tools-check and libc-test are: stage 2's
+# tests are 32-bit host programs, linked with clang's builtins for i386,
+# and the host LLVM 23 first on PATH has no compiler-rt ("no such file
+# ... i386-unknown-linux-gnu/libclang_rt.builtins.a", boot-4's night test,
+# 2026-12-06, once the bootloader changed and the tests were relinked).
+# Set for the sub-make only: a target-specific PATH would reach iso64 too.
 stage2-test: iso64
-	@$(MAKE) --no-print-directory -C $(BOOTLOADER_DIR) test ISO=$(abspath $(ISO64_IMG)) \
+	@PATH="$(SYSTEM_PATH)" $(MAKE) --no-print-directory -C $(BOOTLOADER_DIR) test ISO=$(abspath $(ISO64_IMG)) \
 	    KERNEL=$(abspath $(ISO64_DIR)/kernel/kernel.elf) > $(STAGE2_TEST_LOG) 2>&1 \
 	    || { grep -E "FAILED|error|checks," $(STAGE2_TEST_LOG); echo "FAIL: stage 2's host tests (log: $(STAGE2_TEST_LOG))"; exit 1; }
 	@grep -E "^stage2 host tests:" $(STAGE2_TEST_LOG)
