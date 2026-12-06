@@ -1,0 +1,13 @@
+#!/bin/sh
+# x86_64-taaj-cc - C for TheTaaJ (J21), for crates' build scripts (cc-rs):
+# LLVM 23's clang with TheTaaJ's flags and C library headers (as the
+# Makefile's TAAJ_CFLAGS), whatever --target the caller passes.
+ROOT=@ROOT@
+for a in "$@"; do
+    shift
+    case $a in --target=*|-target) [ "$a" = -target ] && skip_next=1; continue ;; esac
+    if [ -n "${skip_next:-}" ]; then skip_next=; continue; fi
+    set -- "$@" "$a"
+done
+exec "$ROOT/host-tools/llvm-23.1.5/bin/clang" --target=x86_64-unknown-none-elf -ffreestanding -fno-pic -mno-red-zone \
+    -fstack-protector-strong -nostdlibinc -isystem "$ROOT/libc/include" -D__TAAJ__ "$@"

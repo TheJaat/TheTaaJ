@@ -1,0 +1,40 @@
+#!/bin/sh
+# llvm-config for TheTaaJ (J21): what rustc's build (compiler/rustc_llvm/
+# build.rs) asks llvm-config, answered for rustc's LLVM built for
+# x86_64 TheTaaJ by tools/build-llvm.py (lib:NAME, into @LLVM_OUT@).
+#
+# The version, the components and the libraries' names are those of
+# the same LLVM built for the host (@HOST_CONFIG@): one source, the same
+# names. Where they are, and how to compile against them, are TheTaaJ's:
+# the fork's headers with the configured ones build-llvm.py wrote, its
+# libraries, and no system libraries - all LLVM needs of the system is in
+# TheTaaJ's C library, which every program links. Its C++ library is
+# libc++ (with libc++abi and libunwind in it, ports/llvm): -stdlib=libc++
+# tells rustc's build so, and @CXX_LIB@ is where it is.
+HOST_CONFIG=@HOST_CONFIG@
+LLVM_OUT=@LLVM_OUT@
+PROJECT=@PROJECT@
+CXX_LIB=@CXX_LIB@
+case " $* " in
+*" --cxxflags "*)
+    echo "-I$LLVM_OUT/gen/include -I$PROJECT/llvm/include -std=c++17 -stdlib=libc++ -D__TAAJ__ -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -fno-exceptions -fno-rtti"
+    ;;
+*" --ldflags "*)
+    echo "-L$LLVM_OUT/lib -L$CXX_LIB"
+    ;;
+*" --libdir "*)
+    echo "$LLVM_OUT/lib"
+    ;;
+*" --includedir "*)
+    echo "$PROJECT/llvm/include"
+    ;;
+*" --system-libs "*)
+    echo ""
+    ;;
+*" --shared-mode "*)
+    echo "static"
+    ;;
+*)
+    exec "$HOST_CONFIG" "$@"
+    ;;
+esac
