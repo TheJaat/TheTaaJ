@@ -1,0 +1,29 @@
+diff -ru -x mod.rs a/build.rs b/build.rs
+--- a/build.rs	2026-11-09 22:11:55.000000000 +0000
++++ b/build.rs	2026-12-05 15:01:08.960251073 +0000
+@@ -47,6 +47,7 @@
+         "target_os",
+         &[
+             "switch", "aix", "ohos", "hurd", "rtems", "visionos", "nuttx", "cygwin", "qurt", "qnx",
++            "taaj",
+         ],
+     ),
+     (
+diff -ru -x mod.rs a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-11-09 22:11:55.000000000 +0000
++++ b/src/lib.rs	2026-12-05 15:35:25.308239843 +0000
+@@ -152,6 +152,14 @@
+ // Not all macros and all patterns are used on all targets.
+ #![allow(unused_macros)]
+ #![allow(unused_macro_rules)]
++// TheTaaJ (J21): built from a path, not the registry, so cargo does not
++// cap upstream's own lints; its Linux uapi re-exports trip this one.
++#![allow(unreachable_pub)]
++// And the stage 1 compiler's newer lint, on upstream's packed Linux
++// structures (`#[repr(C)]` from the macro beside `#[repr(C, packed)]`) -
++// a lint the stage 0 compiler does not know yet.
++#![allow(unknown_lints)]
++#![allow(repeated_reprs)]
+ // All traits should be `Copy` and `Debug`.
+ #![warn(missing_copy_implementations)]
+ #![warn(missing_debug_implementations)]

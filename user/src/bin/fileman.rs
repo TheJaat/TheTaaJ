@@ -22,7 +22,7 @@ use gui::text::Key;
 use gui::widgets::{column, inset, row, Dialog, Form, FormEvent, List, Menu, Size, Widget};
 use image::{Limits, Picture};
 use taaj::app::{draw_picture, icon, App, AppEvent};
-use taaj::files::{Files, Kind};
+use taaj::files::{path, Files, Kind};
 use taaj::{eprintln, Buffer};
 
 taaj::program!(main);
@@ -235,7 +235,11 @@ fn main() -> i64 {
         eprintln!("fileman: there are no files for it");
         return 1;
     };
-    let start = arguments.first().map_or_else(|| String::from(files.directory()), |dir| files.resolve(dir));
+    // A path from the root, with its '/' (path::display): the directory
+    // and `resolve` give "pics" for /pics, which the file calls would
+    // take as a name in the directory fileman was started in - after
+    // `cd pics`, /pics/pics.
+    let start = path::display(&arguments.first().map_or_else(|| String::from(files.directory()), |dir| files.resolve(dir)));
     let mut app = match App::open(b"fileman", WIDTH, HEIGHT) {
         Ok(app) => app,
         Err(error) => {
@@ -254,7 +258,7 @@ fn main() -> i64 {
         Widget::List(list),
         Widget::Label { rect: right[0], text: String::new() },
     ]);
-    let mut man = FileMan { app, files, form: Form::new(widgets), path: if start.is_empty() { String::from("/") } else { start }, entries: Vec::new(), preview: right[1], picture: None, icons: [None, None, None], dialog: None, menu: None };
+    let mut man = FileMan { app, files, form: Form::new(widgets), path: start, entries: Vec::new(), preview: right[1], picture: None, icons: [None, None, None], dialog: None, menu: None };
     man.icons = [icon("folder", FOLDER_PNG), icon("picture", PICTURE_PNG), icon("file", FILE_PNG)];
     let sizes: Vec<String> = man.icons.iter().flatten().map(|p| alloc::format!("{}x{}", p.width, p.height)).collect();
     log!("icons from PNGs: {} decoded ({})", sizes.len(), sizes.join(", "));
