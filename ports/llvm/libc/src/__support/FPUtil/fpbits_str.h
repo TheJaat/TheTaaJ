@@ -28,7 +28,7 @@ using ZeroPaddedHexFmt = IntegerToString<
 } // namespace details
 
 // Converts the bits to a string in the following format:
-//    "0x<340...N> = S: N, E: 0xNNNN, M:0xNNN...N"
+//    "0x<NNN...N> = S: N, E: 0xNNNN, M:0xNNN...N"
 // 1. N is a hexadecimal digit.
 // 2. The hexadecimal number on the LHS is the raw numerical representation
 //    of the bits.
