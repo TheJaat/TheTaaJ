@@ -353,6 +353,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 343 | [httpd and fileman, started in another directory, looked for their files there (whole-paths) (MaK-WSL/sched, merged after its night test)](343-whole-paths.md) | written | `8501bd9a` (TheKernel `72ae22b`) |
 | 344 | [The vector registers kept per thread: XSAVE (sched-6) (ci/ci, merged after its night test)](344-sched-6.md) | written | `642ff6a9` (TheKernel `8b7f74f`) |
 | 345 | [An event being written was counted lost by `trace`; the kill test's kills landed in logd's writes (trace-read) (ci/ci, merged after its night test)](345-trace-read.md) | written | `883fdc45` (TheKernel `42e8ca8`) |
+| 346 | [PCI on AArch64: bridges, messages through GICv3's ITS, and I/O ports; DMA memory uncached for devices that do not see the caches (arch-k207) (ci/ci, merged after its night test)](346-arch-k207.md) | written | `883e5617` (TheKernel `1376357`) |
 
 ## How to run what the entries describe
 
