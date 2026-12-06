@@ -83,12 +83,25 @@ def added_lines(cwd, base):
     return files
 
 
+# Code from elsewhere is never numbered: LLVM names a field with the
+# placeholder's three letters (utils/TableGen/X86ModRMFilters.h), and
+# numbering it broke ports/rustc/llvm-taaj.patch at rustc-1's merge - the
+# patch no longer applied and rustc64-test failed on main (boot-4's night
+# test, 2026-12-06); llvm-23b's merge had changed ports/llvm's copy the
+# same way. A port's own files (ports/*/UPSTREAM, its journal) are
+# written in TheTaaJ, but say nothing that is numbered at a merge.
+def upstream(name):
+    return name.startswith("ports/") or name.endswith((".patch", ".diff"))
+
+
 def renumber(cwd, base, number, also=()):
     """`NNN` becomes `number`, and each (old, new) pair of `also` is replaced,
     on the lines this branch added - nowhere else: the rules name `K?-hubs`
     and say "entry `NNN`" as examples. The files changed."""
     changed = []
     for name, lines in added_lines(cwd, base).items():
+        if upstream(name):
+            continue
         path = os.path.join(cwd, name)
         if not os.path.isfile(path):
             continue
