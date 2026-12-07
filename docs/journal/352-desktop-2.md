@@ -1,6 +1,6 @@
 # A voice, and the screen reader (desktop-2, K127)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04, the desktop lane's next item at the user's choice ("Screen reader + small voice"). K127's last part: a screen reader, with a voice of TheTaaJ's own - the first piece of Era 11's voice. Written in the day and built, its host tests run; its boot test runs in the night test, as the user asked (2026-12-04: "do the development only, we will do the testing later on at the night").*
+*Journal entry #352 · MaK-WSL/sched, 2026-12-04, the desktop lane's next item at the user's choice ("Screen reader + small voice"). K127's last part: a screen reader, with a voice of TheTaaJ's own - the first piece of Era 11's voice. Written in the day and built, its host tests run; its boot test runs in the night test, as the user asked (2026-12-04: "do the development only, we will do the testing later on at the night").*
 
 ## What was missing
 

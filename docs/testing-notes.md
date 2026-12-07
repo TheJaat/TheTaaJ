@@ -7774,3 +7774,17 @@ Automated: the night test (`llvm64-test`, `clang64-test`, `rustc64-test` among t
 
 - For the night: the whole test64. The wake-up line now ends `N rounds with a CPU idling`. `audio64-test` must hear the four tones.
 - Lesson of the day: a failed run's logs are copied before any rerun. The first failed `audio64.log` was overwritten by a passing rerun, and with it the guest's side of the failure.
+
+---
+
+## 352 · A voice, and the screen reader (desktop-2, K127)
+
+[The entry](journal/352-desktop-2.md)
+
+- `make speech64-test` writes these logs:
+  - `build/speech64.log`: `say: N ms at 22050 Hz, played`, `[display] screen reader on`, `[term] window 1: screen reader on`, `[speaker] said: N ms`;
+  - `build/speech64.log.wav`: play it on the host to hear the voice;
+  - `build/speech64.log.voice`: `speech-wav.py`'s utterances and median pitch.
+- By hand: `make run64 RUN_SOUND=pa` (new: a sound card that plays on the host's speakers, by QEMU's PulseAudio driver, which WSLg has; `alsa` or `pipewire` elsewhere), then Ctrl+Alt+S or `display reader on`, then Alt+Tab, Ctrl+Escape, or type in the terminal. Without `RUN_SOUND` there is no card, as before.
+- `say Hello, world.`
+- `cd speech && cargo run --example wav -- /tmp/x.wav "any text"` on the host.
