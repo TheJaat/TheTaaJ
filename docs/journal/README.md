@@ -361,6 +361,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 351 | [What boot-4's test64 found: a self-test that judged a busy machine, and sound behind the disk (test-day-fixes-2) (ci/ci, merged after its night test)](351-test-day-fixes-2.md) | written | `34bfb776` (TheKernel `3c99c7f`) |
 | 352 | [A voice, and the screen reader (desktop-2, K127) (ci/ci, merged after its night test)](352-desktop-2.md) | written | `2daac977` (TheKernel `b1e4f82`) |
 | 353 | [Checks before the night: room on the test disks, and a branch's own parts (night-checks) (ci/ci, merged after its night test)](353-night-checks.md) | written | `5ebb1c21` (TheKernel `02a958c`) |
+| 354 | [TheTaaJ, explained: a book of everything built so far (TheJat-WSL/ci, merged after its night test)](354-documentation.md) | written | `cd4413f9` |
 
 ## How to run what the entries describe
 

@@ -7798,3 +7798,11 @@ Automated: the night test (`llvm64-test`, `clang64-test`, `rustc64-test` among t
 - `flock /tmp/taaj-test64.lock tools/queue-check.sh`, in a branch's tree with main merged in: ready-check, then the parts it lists, then "queue-check: passed - ready for the night queue".
 - `python3 tools/touched-parts.py`: the parts, and why each.
 - A test disk with too little room stops `make` where it is made: "FAIL: disk-room: ... has N blocks free".
+
+---
+
+## 354 · TheTaaJ, explained: a book of everything built so far
+
+[The entry](journal/354-documentation.md)
+
+Documentation only: no code changed. Read `documentation/README.md` and follow a chapter's "See it work" commands. The night test runs the usual `make test64`.

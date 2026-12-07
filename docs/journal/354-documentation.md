@@ -1,6 +1,6 @@
 # TheTaaJ, explained: a book of everything built so far
 
-*Journal entry #NNN · documentation, written on TheJat-WSL, 2026-12-07, at the user's request: "generate the documentation of everything we built till now... what, how and why, tradeoff etc."*
+*Journal entry #354 · documentation, written on TheJat-WSL, 2026-12-07, at the user's request: "generate the documentation of everything we built till now... what, how and why, tradeoff etc."*
 
 ## Why
 
