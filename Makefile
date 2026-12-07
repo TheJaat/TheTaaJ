@@ -752,6 +752,14 @@ BOOT_TEST_DISK_BLOCKS = 4096
 # size) did not fit beside them: "put: no free blocks" (its night test,
 # 2026-12-06).
 BOOT_PUT_DISK_BLOCKS = 6144
+# The least a test disk may have free once its files are on it, in 4 KiB
+# blocks (tools/disk-room.sh, checked where each disk is made and after
+# put-boot): 768 KiB. Measured on 2026-12-07: a new 12 MiB disk had 262
+# blocks free and its tests used up to about 90; the 16 MiB boot disk
+# 1286, of which its long session used about 290; the 24 MiB /boot disks
+# 2053 with the loader and kernel. A disk below this fails at once, with
+# its numbers, instead of a test failing in its middle.
+TEST_DISK_MIN_FREE = 192
 # The time zones a test disk has (J103), and a run disk: the zones in use,
 # one or more for every offset there is. tools/put-zoneinfo.sh DISK, with
 # no zones, puts the whole database (435 zones, 3.5 MiB).
@@ -782,6 +790,7 @@ define make-test-disk-from
 	    && $(TFSTOOL_RS) put $(1) docs/readme $(1).readme > /dev/null
 	@$(TFSTOOL_RS) mkdir $(1) tools > /dev/null && $(TFSTOOL_RS) put $(1) tools/given $(2)/given > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) tools/put-zoneinfo.sh $(1) $(TZ_TEST_ZONES) > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) tools/disk-room.sh $(1) $(TEST_DISK_MIN_FREE)
 endef
 # put-boot DISK (K12, K134): the UEFI loader and the kernel in /boot on
 # a disk, for `install` to put on the EFI system partition of the disk
@@ -799,6 +808,7 @@ define put-boot
 	    && $(TFSTOOL_RS) put $(1) boot/mbr.bin $(MBR_BIN) > /dev/null \
 	    && $(TFSTOOL_RS) put $(1) boot/diskboot.bin $(DISKBOOT_BIN) > /dev/null \
 	    && $(TFSTOOL_RS) put $(1) boot/stage2.bin $(STAGE2_BIN) > /dev/null
+	@TFSTOOL=$(TFSTOOL_RS) tools/disk-room.sh $(1) $(TEST_DISK_MIN_FREE)
 endef
 define make-test-disk
 	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2))
