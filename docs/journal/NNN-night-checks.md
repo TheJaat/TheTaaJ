@@ -63,7 +63,20 @@ TheKernel's files count too, between the two kernel pointers.
 
 ## Bugs
 
-None found yet.
+### 1. A boot with nothing typed was photographed before its shell was up (la57-64-test)
+
+- **Evidence.** This branch's night test (2026-12-07) failed `la57-64-test`'s BIOS boot, on the first try and on the retry:
+  - `screen: only 5 sampled pixels of text below the band - no console?`;
+  - the boot itself was fine: five-level tables, two CPUs, every service started;
+  - the screenshot (kept in `~/diag/la57-20261207/`) shows the desktop and an empty terminal, with only its cursor;
+  - in the log, the shell's "ready" is 35 lines after "[kernel] idle".
+
+  The same part had failed its first try on the two nights before; the retries passed, and the output was overwritten each time.
+- **Cause.** `qemu-boot.sh` takes its screenshot when the boot is finished. For a boot with nothing to type (`smp64-test`, `la57-64-test`), "finished" was "[kernel] idle", and the screenshot was taken 0.3 s after it. But "idle" comes *before* init starts the services. A boot whose display, terminal and shell take longer than 0.3 s is photographed with no text, and `la57-64-test`'s boots are emulated (TCG, QEMU's "max" CPU). Booted by hand with the old script on an otherwise idle machine, it failed 2 of 2 times: "0 sampled pixels of text", and once a screen not painted at all.
+- **Fix** (TheKernel's `kernel64/scripts/qemu-boot.sh`). With nothing to type, and a framebuffer handed to init, the script waits for the shell's "ready". It then takes screenshots until `check-screen.py` sees text, every 0.2 s for at most 6 s. `check-boot.sh` still judges the last one, with its own limits.
+- **Proof.**
+  - `la57-64-test` passed whole with the fix: smp64-test's three boots, the BIOS and the UEFI boot, 563 sampled pixels of text each.
+  - The BIOS boot was then booted by hand twice more with the fix, on the same idle machine where the old script failed 2 of 2 times. Both passed `check-screen.py` with its limit of 700: 563 sampled pixels of text, the shell's "ready" 35 lines after the idle.
 
 ## What is left
 
