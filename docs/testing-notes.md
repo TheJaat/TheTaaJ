@@ -7765,3 +7765,12 @@ Automated: the night test (`llvm64-test`, `clang64-test`, `rustc64-test` among t
 - `make la57-64-test`: logs `build/la57-64.log` (BIOS) and `build/la57-64-uefi.log` (UEFI), emulated, about 2 minutes each.
 - `aarch64-test`: four new boots, logs `build/aarch64/pages-16k.log`, `pages-16k-el2v3.log`, `pages-64k.log` and `pages-64k-el2v3.log`. Each is the whole boot check, four CPUs, plus `[memory] page tables of 4 levels (AArch64), pages of 16 KiB` or `of 3 levels ... 64 KiB`. 16 KiB runs on QEMU's `max` CPU; 64 KiB runs on the cortex-a72 and on `max`. The two images are built by the script (`Image-pages-16k`, `Image-pages-64k`).
 - The `[memory]` line now ends with the page size, `, pages of 4 KiB` on every other boot. `la57-64-test`'s checks match its start.
+
+---
+
+## 351 · What boot-4's test64 found: a self-test that judged a busy machine, and sound behind the disk (test-day-fixes-2)
+
+[The entry](journal/351-test-day-fixes-2.md)
+
+- For the night: the whole test64. The wake-up line now ends `N rounds with a CPU idling`. `audio64-test` must hear the four tones.
+- Lesson of the day: a failed run's logs are copied before any rerun. The first failed `audio64.log` was overwritten by a passing rerun, and with it the guest's side of the failure.

@@ -1,6 +1,6 @@
 # What boot-4's test64 found: a self-test that judged a busy machine, and sound behind the disk (test-day-fixes-2)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. Two causes behind failures in `boot-4`'s test64 of 2026-12-04 (15:05-15:41), fixed on their own branch, stacked on `arch-k205`. Written and built in the day; measured in the night test, as the user asked ("do the development only, we will do the testing later on at the night").*
+*Journal entry #351 · MaK-WSL/sched, 2026-12-04. Two causes behind failures in `boot-4`'s test64 of 2026-12-04 (15:05-15:41), fixed on their own branch, stacked on `arch-k205`. Written and built in the day; measured in the night test, as the user asked ("do the development only, we will do the testing later on at the night").*
 
 ## The test64 of boot-4
 
@@ -29,6 +29,8 @@ The other two are this entry's.
    - **Cause:** `tools/night-test.py` tries git's calls to GitHub again only when git's message is one of `NETWORK_FAILED`'s. That list had `Connection closed by remote host`, but ssh names whoever closed the connection, here GitHub's address and port.
    - **Fix:** `Connection closed by`, whoever it was, and `kex_exchange_identification` (ssh's key exchange cut short). Not "Could not read from remote repository": git says it for a locked key too, and waiting does not mend that.
    - **Proof:** the pattern matches `Connection closed by 20.207.73.82 port 22`, `ssh: Could not resolve hostname github.com` and `kex_exchange_identification: read: Connection reset by peer`. It does not match `Permission denied (publickey).` or `ERROR: Permission to x denied`.
+
+- **The AArch64 boots still wanted the wake-up line's old ending** (the night test of 2026-12-07, first try: every AArch64 boot with more than one CPU, `smp4` and the four page-size boots among them, "no line matching: ... interrupts between CPUs\)"). The cause: the line now ends `N rounds with a CPU idling` (above), and `check-boot.sh` (the PC's) matched only its start, but `aarch64-test.sh` matched the whole line. The fix: `aarch64-test.sh` wants the new ending. Proof: its pattern matched the lines of that night's `smp4` and `pages-64k` boots (`grep -Ec`: 1 each); then the night test.
 
 ## What changed
 

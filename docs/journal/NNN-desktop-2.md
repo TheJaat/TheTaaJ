@@ -107,6 +107,7 @@ The synthesis also stays out of the process that draws the screen.
    - **Proof:** `servicefile`'s tests pass (11), and `term.service` reads with its new grant, before the conditional `screen.text`. The terminal finds its kept text by what it is (memory as big as a grid), at handle 4 or 5, and its names only if handle 4 is a channel.
 2. **A lone comma would have been nothing to say.** The test said ","'s phonemes were empty: a comma is a pause. But when "," is echoed as a key, it must be said. A single character alone is now said by its name. The test now checks that punctuation in a run (",,") is still nothing.
 3. **"close" in the rules is the verb.** The NRL rules make "CLOSE" "K L OW Z", the verb, which is what a close box does. The rules' test was changed to say so, rather than the word list made to say "K L OW S".
+- **`libc/Cargo.lock` did not have the `speech` crate** (the night test of 2026-12-07: ready-check stopped it before test64 - "libc/Cargo.lock is not in step with its Cargo.toml"). The cause: `speech` joined libc's workspace, and the lock file was not written again, so `cargo --locked` refused it. Fixed by `cargo metadata --offline` in `libc`: the lock gained `speech` 0.1.0 and its place among the dependencies, nothing else. Proof: `tools/ready-check.py --full`: ready.
 
 ## What is left
 
