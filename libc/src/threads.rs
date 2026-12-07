@@ -265,9 +265,18 @@ fn area_layout(t: &Template) -> (usize, usize, usize, usize) {
         let tp = block.next_multiple_of(align);
         (tp + TCB, tp, tp - block)
     };
+    // The block starts where the template's own address puts it modulo
+    // its alignment, as lld (and musl) count: 16 plus (address - 16) mod
+    // align - not 16 rounded up to the alignment. The two agree when the
+    // template is on its alignment; since K205 an AArch64 program's
+    // segments keep their place in a 4 KiB page, not their alignment, and
+    // ground.c's 64-byte-aligned template at 0x440de0 had its variables
+    // at TP+32 while this put the block at TP+64 (desktop-2's night test,
+    // 2026-12-07: "the main thread's thread-locals start as the template
+    // says" and three more failed).
     #[cfg(target_arch = "aarch64")]
     let (size, tp_offset, block_offset) = {
-        let start = TCB.next_multiple_of(t.align);
+        let start = TCB + (t.address.wrapping_sub(TCB) & (t.align - 1));
         (start + block, 0, start)
     };
     (size, align, tp_offset, block_offset)
