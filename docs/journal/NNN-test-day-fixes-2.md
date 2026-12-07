@@ -30,6 +30,8 @@ The other two are this entry's.
    - **Fix:** `Connection closed by`, whoever it was, and `kex_exchange_identification` (ssh's key exchange cut short). Not "Could not read from remote repository": git says it for a locked key too, and waiting does not mend that.
    - **Proof:** the pattern matches `Connection closed by 20.207.73.82 port 22`, `ssh: Could not resolve hostname github.com` and `kex_exchange_identification: read: Connection reset by peer`. It does not match `Permission denied (publickey).` or `ERROR: Permission to x denied`.
 
+- **The AArch64 boots still wanted the wake-up line's old ending** (the night test of 2026-12-07, first try: every AArch64 boot with more than one CPU, `smp4` and the four page-size boots among them, "no line matching: ... interrupts between CPUs\)"). The cause: the line now ends `N rounds with a CPU idling` (above), and `check-boot.sh` (the PC's) matched only its start, but `aarch64-test.sh` matched the whole line. The fix: `aarch64-test.sh` wants the new ending. Proof: its pattern matched the lines of that night's `smp4` and `pages-64k` boots (`grep -Ec`: 1 each); then the night test.
+
 ## What changed
 
 - `kernel64/src/sched.rs`: `Scheduler::idling(cpu)`.
