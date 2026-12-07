@@ -59,7 +59,7 @@ TheKernel's files count too, between the two kernel pointers.
 - **`disk-room.sh`:**
   - new x86 and AArch64 12 MiB disks and a 24 MiB /boot disk passed it (262, 432 and 2053 blocks free);
   - a 2900-block disk failed with "has 90 blocks free of 2900 (360 KiB) after its files; its tests need 192 at least (TEST_DISK_MIN_FREE)".
-- **`queue-check.sh` on this branch:** see Bugs.
+- **`queue-check.sh` on this branch** (83e41f94, under the test lock): ready-check "ready", touched-parts chose boot64-test and aarch64-test (this branch's changes are in no part's rule), both passed, smp64-test with them - "queue-check: passed - ready for the night queue".
 
 ## Bugs
 
