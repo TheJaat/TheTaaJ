@@ -87,8 +87,7 @@ The synthesis also stays out of the process that draws the screen.
   - **The log:** `say`'s line, the reader on and off, its windows told, the terminal told, `[speaker] said: N ms`, and no "no voice", no card failure.
   - **The recording**, measured on the host by `speech-wav.py` (new):
     - it is cut into 40 ms frames, and each loud frame's pitch is found by autocorrelation (70-300 Hz);
-    - it must have at least two utterances, voiced for 1.5 s at least, at a median pitch of 90 to 145 Hz;
-    - the first utterance must be `say`'s, as long as `say` said it made, within a quarter.
+    - its utterances, end to end, must be as long as `say`'s and the screen reader's together, within a quarter (QEMU's recording drops the silences between them: bug below), voiced for 1.5 s at least, at a median pitch of 90 to 145 Hz;
 
     A beep, noise or silence fails: on the host, a 441 Hz square wave measures 220 Hz, and the synthesizer's own sample 117 Hz.
 - **Done in the day:**
@@ -108,6 +107,7 @@ The synthesis also stays out of the process that draws the screen.
 2. **A lone comma would have been nothing to say.** The test said ","'s phonemes were empty: a comma is a pause. But when "," is echoed as a key, it must be said. A single character alone is now said by its name. The test now checks that punctuation in a run (",,") is still nothing.
 3. **"close" in the rules is the verb.** The NRL rules make "CLOSE" "K L OW Z", the verb, which is what a close box does. The rules' test was changed to say so, rather than the word list made to say "K L OW S".
 - **`libc/Cargo.lock` did not have the `speech` crate** (the night test of 2026-12-07: ready-check stopped it before test64 - "libc/Cargo.lock is not in step with its Cargo.toml"). The cause: `speech` joined libc's workspace, and the lock file was not written again, so `cargo --locked` refused it. Fixed by `cargo metadata --offline` in `libc`: the lock gained `speech` 0.1.0 and its place among the dependencies, nothing else. Proof: `tools/ready-check.py --full`: ready.
+- **`speech64-test` wanted two utterances, and QEMU's recording has one** (the night test of 2026-12-07, try 2: "the recording does not hold the voice"; `speech64.log.voice`: one utterance of 5360 ms, voiced 3600 ms, median pitch 116 Hz). The voice was right: `say` made 1531 ms and the screen reader 2653 and 1122, and 1531 + 2653 + 1122 = 5306. The cause: the speaker starts its stream for each utterance and stops it after (above), and QEMU's wav backend writes only what the card plays, so the silences between them never reach the file. The fix: `speech-test.sh` adds up what `say` and the speaker said they made, and wants the utterances' whole length within a quarter of it, as well as 1.5 s voiced at 90 to 145 Hz. Proof: the night's own recording passes; a recording with no voice, and one with `say`'s alone, fail.
 
 ## What is left
 
