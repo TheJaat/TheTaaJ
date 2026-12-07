@@ -7788,3 +7788,13 @@ Automated: the night test (`llvm64-test`, `clang64-test`, `rustc64-test` among t
 - By hand: `make run64 RUN_SOUND=pa` (new: a sound card that plays on the host's speakers, by QEMU's PulseAudio driver, which WSLg has; `alsa` or `pipewire` elsewhere), then Ctrl+Alt+S or `display reader on`, then Alt+Tab, Ctrl+Escape, or type in the terminal. Without `RUN_SOUND` there is no card, as before.
 - `say Hello, world.`
 - `cd speech && cargo run --example wav -- /tmp/x.wav "any text"` on the host.
+
+---
+
+## 353 · Checks before the night: room on the test disks, and a branch's own parts (night-checks)
+
+[The entry](journal/353-night-checks.md)
+
+- `flock /tmp/taaj-test64.lock tools/queue-check.sh`, in a branch's tree with main merged in: ready-check, then the parts it lists, then "queue-check: passed - ready for the night queue".
+- `python3 tools/touched-parts.py`: the parts, and why each.
+- A test disk with too little room stops `make` where it is made: "FAIL: disk-room: ... has N blocks free".

@@ -1,6 +1,6 @@
 # Checks before the night: room on the test disks, and a branch's own parts (night-checks)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-07. The user's yes (2026-12-07) to the two checks MaK-WSL proposed after the night tests of 2026-12-05 and 2026-12-06, where most failures were found only by the night test and each cost a full run.*
+*Journal entry #353 · MaK-WSL/sched, 2026-12-07. The user's yes (2026-12-07) to the two checks MaK-WSL proposed after the night tests of 2026-12-05 and 2026-12-06, where most failures were found only by the night test and each cost a full run.*
 
 ## What was missing
 

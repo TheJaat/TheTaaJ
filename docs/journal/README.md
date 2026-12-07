@@ -360,6 +360,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 350 | [Five-level paging, and AArch64's bigger pages (arch-k205, K205) (ci/ci, merged after its night test)](350-arch-k205.md) | written | `fd8b6c5f` (TheKernel `e6d9ea7`) |
 | 351 | [What boot-4's test64 found: a self-test that judged a busy machine, and sound behind the disk (test-day-fixes-2) (ci/ci, merged after its night test)](351-test-day-fixes-2.md) | written | `34bfb776` (TheKernel `3c99c7f`) |
 | 352 | [A voice, and the screen reader (desktop-2, K127) (ci/ci, merged after its night test)](352-desktop-2.md) | written | `2daac977` (TheKernel `b1e4f82`) |
+| 353 | [Checks before the night: room on the test disks, and a branch's own parts (night-checks) (ci/ci, merged after its night test)](353-night-checks.md) | written | `5ebb1c21` (TheKernel `02a958c`) |
 
 ## How to run what the entries describe
 
