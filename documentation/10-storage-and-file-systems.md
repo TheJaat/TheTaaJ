@@ -1,0 +1,2638 @@
+# 10. Storage and file systems
+
+This chapter is about how TheTaaJ keeps data on a disk and gives it to programs as files. It starts at the bottom: a disk as a row of numbered blocks, the protocol that moves them, and the cache in front of them. Then it builds TaajFS, TheTaaJ's own file system, from first principles: two superblocks, copy-on-write, and the single write that commits a change. After that it follows the file system through its nine format versions, and the file service through everything it learned to do: directories, a current directory, moves, read-only access, fast writes, group commits, open files as channels, per-program namespaces, `/tmp`, `/dev`, `/proc`, `/bin`, FAT and `/mnt`, change notification, and a page cache shared between programs. It ends with the tools that check all of it.
+
+Read [07-ipc-and-capabilities.md](07-ipc-and-capabilities.md) first: channels, handles, rights and memory objects are used on every page here. [08-services-and-supervision.md](08-services-and-supervision.md) explains how init starts, watches and restarts services, and [09-drivers-and-devices.md](09-drivers-and-devices.md) explains the disk drivers under the block protocol. The shell that types the commands is in [11-shell-terminal-and-tools.md](11-shell-terminal-and-tools.md), the C library's view of files (`open`, `stat`, descriptors) in [12-the-c-library.md](12-the-c-library.md), and the test machinery in [19-testing-and-workflow.md](19-testing-and-workflow.md).
+
+---
+
+## 10.1 Blocks and block devices
+
+### The idea
+
+A disk does not know about files. It stores a long row of fixed-size pieces, each with a number. On most disks the piece is a **sector** of 512 bytes. The disk understands two requests: "give me sector N" and "store these bytes as sector N". Anything bigger, such as a file, a name or a folder, is an agreement made by software on top.
+
+A **block device** is the software view of such a disk: numbered blocks, read and written whole. A file system usually picks a **block** larger than a sector, often 4 KiB, because bookkeeping per block costs space and time, and fewer, larger blocks cost less of both.
+
+Three facts about real disks shape everything above them:
+
+- **A request has a fixed cost.** Each trip to the device costs roughly the same, whatever the size. Moving many sectors in one request is much cheaper than many one-sector requests.
+- **A disk has its own write cache.** It may answer "done" before the data is on the medium, and it may write cached data in any order. A **flush** request asks it to put everything already answered onto the medium.
+- **Several requests can be in flight.** Modern disks keep a queue and finish requests in whatever order is fastest.
+
+### An analogy
+
+A disk is a wall of numbered lockers, all the same size. The attendant will open one locker for you, or, if you bring a trolley, a row of neighbouring lockers in one trip. The attendant also has a cart of items "already accepted" that are not yet in the lockers; only when you say "flush" does the cart get emptied into them.
+
+The analogy stops at speed and failure: a real disk can lose the whole cart in a power cut, and it may put cart items into lockers in any order before you ask.
+
+### How TheTaaJ does it
+
+TaajFS talks to storage through one Rust **trait**. A trait is a list of methods a type promises to have; code written against the trait works with any type that keeps the promise. This is how one file system serves a disk in QEMU, an image file on the host and a disk in memory for tests.
+
+`taajfs/src/device.rs:44-57`
+
+```rust
+pub trait BlockDevice {
+    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError>;
+    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError>;
+
+    /// Every block written so far, on the medium - not only in the
+    /// device's cache, where a power cut would lose it, or let a later
+    /// write land before an earlier one. A disk answers a write as soon
+    /// as it has the data; this is how a file system knows the order
+    /// it wrote in is the order that survives (Volume's commit).
+    ///
+    /// No default: each device says what it means for it - a disk
+    /// sends a FLUSH, an image file on the host may leave it to the
+    /// host, a disk in memory has nothing to do.
+    fn flush(&mut self) -> Result<(), DeviceError>;
+```
+
+Some Rust in these lines:
+
+- `&mut self` means the method borrows the device exclusively while it runs. Nobody else can use it at the same time; the compiler checks this.
+- `&mut Block` is a buffer the method may write into; `&Block` is one it may only read. A `Block` is `[u8; 4096]`, an array of 4096 bytes.
+- `Result<(), DeviceError>` is the return type of something that can fail: `Ok(())` (success, nothing to return) or `Err(error)`. The caller cannot use a `Result` without looking at which one it is.
+
+The trait also has `read_blocks`, `write_blocks` and `write_runs`, which move runs of neighbouring blocks. They have default bodies that loop over single blocks, so a simple device needs only the three methods above; a real disk overrides them to send one request per run.
+
+**The block protocol.** The disk driver is a separate program (chapter 09). The file service talks to it over a channel, in 512-byte sectors. A channel message is small, so the first protocol carried one sector per message. Entry 018 measured the cost: a 33 KB program took about 800 round trips to the device. The fix was to stop sending data in messages:
+
+`kernel/abi/src/lib.rs:2423-2435`
+
+```rust
+    /// Payload: the first sector (u64 LE) and how many (u32 LE, 1 to
+    /// SECTORS_MAX). The data does not travel in messages: the request
+    /// carries a second handle, after the reply channel - a memory
+    /// object, whose first `count` sectors' worth of bytes the driver
+    /// fills (READ_MANY; the handle needs READ and WRITE) or writes to
+    /// the disk (WRITE_MANY; READ). The driver maps it for the one
+    /// request and keeps nothing: any client, any buffer, any time.
+    pub const READ_MANY: u8 = 4;
+    pub const WRITE_MANY: u8 = 5;
+    /// Most sectors one READ_MANY or WRITE_MANY moves: 128 KiB. (It was
+    /// 16 KiB; a program of 80 MB took 20,000 requests to load - journal
+    /// entry 080.)
+    pub const SECTORS_MAX: u32 = 256;
+```
+
+The request is tiny ("sectors 800 to 807"); the bytes sit in a **memory object** that both the client and the driver can map. The handle's rights say which way data may flow: for a read the driver's copy may write the memory, for a write it may only read it. The driver first asks the kernel how big the object is (`memory_size`), so a client that lends a one-page object for a 16 KiB transfer gets "bad request" instead of crashing the driver.
+
+On the file service's side, `taaj::disk::Region` turns a disk (or a partition of it) into a `BlockDevice`. Since entry 322 it keeps several requests in flight:
+
+`user/src/disk.rs:307-340`
+
+```rust
+const IN_FLIGHT: usize = 4;
+// ...
+    /// How many windows reads and writes may use at once: the driver's depth, and
+    /// IN_FLIGHT, at most - as many as could be made.
+    fn windows_at_once(&mut self) -> usize {
+        let depth = *self.depth.get_or_insert_with(|| self.disk.info_depth().map_or(1, |(_, _, depth)| depth.max(1)));
+        let wanted = depth.min(IN_FLIGHT);
+```
+
+A **window** is one memory object shared with the driver. With four windows, four runs of blocks are sent before the first answer is awaited. The driver reports its queue depth in its `INFO` answer; the file service never sends more than that.
+
+```
+ file service (Region)                       disk driver
+ ─────────────────────                       ───────────
+ window 0 ── WRITE_MANY 2048..2303 ─────────►
+ window 1 ── WRITE_MANY 2304..2559 ─────────►     (up to its depth,
+ window 2 ── WRITE_MANY 4096..4103 ─────────►      in any order)
+ wait for window 0's answer ◄────────────────
+ reuse window 0 for the next run ...
+```
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| How bulk data reaches the driver | A memory object lent with each request (entry 018) | Data in messages: a message is for control and kept small; 8 requests per 4 KiB block made `ls` take 0.57 s |
+| Registering a buffer once | Not done: every request carries its handle, and the driver keeps nothing (entry 018) | A registered buffer is driver state, lost when init restarts the driver; and the driver cannot tell clients apart on one shared channel |
+| Size check in the driver | `memory_size` asked before mapping (entry 018) | Trusting the client: one request with a small object would crash the driver |
+| Zero-copy into client pages | Not done: one copy through the driver's DMA buffer (entry 018) | The driver would need physical addresses of any client page; doing that safely needs an IOMMU |
+| How large a transfer | 256 sectors, 128 KiB (entry 080) | 32 sectors: loading an 82 MB program took 20,000 requests |
+| How many requests at once | Up to 4 windows, never more than the driver's depth (entry 322) | One big window: one request is still one request, and the driver's queue stays idle |
+
+### See it work
+
+On TheTaaJ (`make run64`, a minute or so to boot): `disk check` runs the driver's refusal tests over the shell's read-only channel. The boot test expects `disk check: all 10 checks passed` (the Makefile's `EXPECT_DISK`; entry 018 had nine). `disk write 5 x` answers `disk: sector 5: the disk is read-only`, because the shell's channel to the driver is the read-only one.
+
+On the host, the J78 numbers come from `make fsbench64-test` (about a minute and a half on TheJat-WSL, entry 190): a big file was written at 32 MB/s before several requests were in flight, and 165 MB/s after (entry 322).
+
+### Read more
+
+- [018 A faster disk: shared memory and a block cache](../docs/journal/018-a-faster-disk.md)
+- [080 Fast tests](../docs/journal/080-fast-tests.md)
+- [322 Several disk requests in flight, and a page cache shared with programs](../docs/journal/322-taajfs-10.md)
+
+---
+
+## 10.2 The block cache
+
+### The idea
+
+A file system reads the same few blocks again and again: the root directory, the directory a file is in, the file's inode. A **block cache** keeps recently used blocks in memory, so a second read of the same block costs no trip to the disk. When the cache is full, something must go; the common rule is **LRU**, least recently used: drop the block nobody has touched for longest.
+
+A cache can also hold **writes**. A **write-through** cache sends every write to the device at once and only remembers it. A **write-back** cache keeps written blocks in memory ("dirty" blocks) and writes them later, which lets it merge neighbours and write them in order. Write-back is fast, but it changes *when* and *in what order* blocks reach the disk, and a file system's crash safety often depends on exactly that order.
+
+### An analogy
+
+A clerk keeps photocopies of the most-used pages on the desk, and only walks to the archive for pages not on the desk. When the desk is full, the copy untouched for longest goes in the bin. For changes, the clerk may stack the new pages in an out-tray and carry them to the archive in one trip, sorted by shelf.
+
+The analogy hides the danger: if the building loses power, the out-tray is lost, and the clerk must know which pages had to arrive before which.
+
+### How TheTaaJ does it
+
+`taajfs::Cache` wraps any `BlockDevice` and is itself a `BlockDevice`, so TaajFS does not know it is there. It is a **generic** type, `Cache<D: BlockDevice>`: `D` stands for whatever device is underneath, and the compiler makes one version of the code per device type.
+
+Entry 018 made it write-through on purpose: a write reached the device before `write_block` returned. Entry 322 (J78) changed that. Writes are now held until the volume flushes, and then written in block order, neighbours merged into runs:
+
+`taajfs/src/cache.rs:195-204`
+
+```rust
+    fn flush(&mut self) -> Result<(), DeviceError> {
+        self.write_back()?;
+        self.device.flush()
+    }
+
+    /// Held, to be written at the next flush (or when the cache needs
+    /// the room).
+    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+        self.remember(number, buffer, true)
+    }
+```
+
+The `?` after `self.write_back()` is Rust's early return: if the call gives `Err`, the function returns that error at once; if `Ok`, it goes on.
+
+Why holding writes is safe here, when entry 018 said it was not: TaajFS itself flushes **before** it writes a superblock and **after** it (section 10.4). Everything held between two flushes is part of one commit, and no block of that commit is reachable until the superblock lands. So those writes may go in any order, and the cache sorts them. The order that matters is still kept, by the flushes.
+
+Two more rules from the cache's own comments: a dirty block is never dropped unwritten (a full cache of dirty blocks writes them all to make room), and if a write fails, what was held is forgotten, so the volume's change fails and commits nothing.
+
+Reads of long runs (a program being loaded) go past the cache: blocks already in it come from memory, the rest are read in one request and **not kept**, so an 80 MB program does not push out the directory and inode blocks every request needs (entry 080). In the file service the cache holds 256 blocks, 1 MiB (`CACHE_BLOCKS` in `user/src/bin/fs.rs`).
+
+The cache is correct only while nothing else writes the disk. In TheTaaJ that is guaranteed by capability, not by convention: the file service holds the only read-write channel to the disk driver.
+
+One stale comment to know about: the header of `user/src/bin/fs.rs` still says "Writes are not held back". That was true until entry 322; the cache's own header describes the current behaviour.
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Writes, at first | Write-through (entry 018) | Write-back without knowing the commit order could break "old state or new state" without a line of TaajFS changing |
+| Writes, since J78 | Held until the volume's flushes, written in sorted runs (entry 322) | A write-back thread or timer: the order a commit needs would be the cache's to know; the flushes already say it |
+| Eviction | LRU by scanning every entry (entry 018) | A cleverer structure: 256 entries scan in far less time than one disk read |
+| Long reads | Not kept in the cache (entry 080) | Keeping them: a big program pushes out the metadata every request needs |
+
+### See it work
+
+On the host (seconds once compiled; it compiles the crate first):
+
+```
+cd taajfs && cargo test cache
+```
+
+The cache tests check that a second read does not reach the device, that the least recently used block is evicted, that held writes are written in runs at a flush, and a power cut at every request through a small cache (entry 322).
+
+On TheTaaJ, the fs ready line at boot names the cache: `[fs] ready: TaajFS on the disk, N of M blocks free; a cache of 256 blocks; mounted in X ms` (the pattern `\[fs\] ready: TaajFS on the disk` is in the Makefile's `EXPECT_FILES`).
+
+### Read more
+
+- [018 A faster disk: shared memory and a block cache](../docs/journal/018-a-faster-disk.md)
+- [080 Fast tests](../docs/journal/080-fast-tests.md)
+- [322 Several disk requests in flight, and a page cache shared with programs](../docs/journal/322-taajfs-10.md)
+
+---
+
+## 10.3 The file service: a program, not the kernel
+
+### The idea
+
+In a **monolithic kernel** (Linux, the BSDs) the file system runs inside the kernel. Every `open` and `read` is a system call, and the kernel's virtual file system layer (VFS) sends it to the right file system code. In a **microkernel** the kernel knows nothing about files. A file system is an ordinary program, a **server** or **service**, and programs reach it by sending it messages.
+
+What a file service needs, wherever it runs:
+
+- a **protocol**: how a request and its reply are laid out in bytes;
+- **limits**, because it holds other programs' data;
+- a rule for what happens when it **dies** in the middle of a request.
+
+### An analogy
+
+The file service is a library's front desk. Nobody walks into the stacks. You hand a slip to the desk ("chapter 3 of this book"), and the answer comes back through a hatch made for your slip alone. If the librarian collapses, your hatch closes and you know at once.
+
+It stops being accurate in one way: here the "stacks" are on a disk that only this desk may touch, and the desk can be replaced by a new librarian who finds every book where the last one left it.
+
+### How TheTaaJ does it
+
+The service is split the way the kernel is. The **logic** is a library crate, `fileserver`, tested on the host. The **program** `fs` (`user/src/bin/fs.rs`) is a loop that receives messages and hands them to the library. Clients build their requests with the same crate, so client and server cannot disagree about the protocol (entry 013).
+
+The protocol, from the crate's header:
+
+`fileserver/src/lib.rs:49-60`
+
+```rust
+/// The protocol: one request per message, one reply per request.
+///
+/// A request:   [op: u8] [path length: u8] [path] [number: u64 LE] [data]
+/// A reply:     [status: u8] [payload]
+///
+/// `number` is an offset, a length or an index, depending on `op`. Each
+/// request carries a channel end for its reply as its one handle, so a
+/// client waiting for an answer from a service that crashed hears
+/// PeerClosed - the reply end died with the service - and does not wait
+/// forever.
+pub mod protocol {
+    pub const MESSAGE_MAX: usize = abi::MESSAGE_MAX as usize;
+```
+
+**A reply channel per request.** Each request brings, as its handle, the sending end of a fresh channel. The client waits on the other end. Replies cannot cross between clients, and if `fs` dies before answering, that end dies with it and the client hears `PeerClosed` instead of waiting forever (entry 013).
+
+**One store trait, several stores.** The service is generic over a trait, `Store`. Each method is one request's worth of work, and "a refused request must change nothing":
+
+`fileserver/src/lib.rs:609-622`
+
+```rust
+/// Wherever files are kept. Each method is one request's worth of work;
+/// a refused request must change nothing.
+pub trait Store {
+    /// Calls `each` with the name, kind and size of everything in
+    /// `directory` ("" is the root) from the `from`th on, in name order,
+    /// until it returns false.
+    fn list(
+        &mut self,
+        directory: &str,
+        from: usize,
+        each: &mut dyn FnMut(&str, Kind, u64) -> bool,
+    ) -> Result<(), Status>;
+    /// What `path` names, and its size (0 for a directory).
+    fn stat(&mut self, path: &str) -> Result<(Kind, u64), Status>;
+```
+
+`&mut dyn FnMut(...)` is a **closure** passed by reference: a small function, possibly holding variables from where it was written, that `list` calls once per entry. `dyn` means the exact closure type is decided at run time.
+
+Today there are five stores: `RamStore` (files in memory), `DiskStore` (a TaajFS volume), `DevStore` (`/dev`), `ProcStore` (`/proc`) and `FatStore` (a FAT volume). The request loop is shared by every service that uses them (`user/src/bin/common/serve.rs`).
+
+**Never formatting.** `fs` asks the registry for `disk`, finds the volume, and mounts it. If there is no volume, it serves files from memory and says so. It never formats a disk: "a disk with something else on it is not this service's to erase" (the comment at the top of `fs.rs`). Volumes are made on the host with `tfstool`.
+
+`user/src/bin/fs.rs:109-125`
+
+```rust
+    let found = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
+    let (start, sectors) = match found {
+        Some((first, count)) => {
+            println!("[fs] TaajFS partition: sectors {first} to {}", first + count - 1);
+            (first, count)
+        }
+        None => (0, sectors),
+    };
+    // ...
+    match DiskStore::mount(Cache::new(Region::new(disk, window, start, sectors), CACHE_BLOCKS)) {
+        Ok(mut store) if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK <= sectors => {
+```
+
+Read from the inside out: a `Region` (the disk or a partition of it) is wrapped in a `Cache`, which is mounted as a `DiskStore`. The `if` after the pattern is a **match guard**: the volume is used only if it fits on the disk.
+
+**Who may write the disk.** The disk driver serves two channels: read-write for `fs`, read-only for the shell. If the shell could write raw sectors, it could corrupt the file system under the service that owns it (entry 015).
+
+**When the service dies.** init restarts it with the same request channels, so clients keep their handles. With a RAM store the files were gone (entry 013). With a disk, the restarted `fs` mounts the same volume and finds every committed change: "the first time a stateful service in TheTaaJ can crash and come back whole" (entry 015). Since entry 300 even **open files and watches** survive: the service leaves a copy of each client's channel with init (in its *hold*, kept by `keeper`), and a new `fs` takes them back:
+
+```
+[fs] taken back from the last one: 1 open files and directories, 1 watches; 0 gone
+```
+
+Streams (a file as a program's output) are not kept; their client is told to open the file again (entry 300).
+
+**When the disk's driver hangs.** init stops `blk` if it does not answer for 2 seconds and starts another. Entry 328 wrote 400 small timed files while the driver was stopped in the middle, and found every file and every time as written: a write that could not reach the disk is now told so and retried, and what was answered is on the medium.
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where the file system runs | A user program, `fs`; the kernel carries messages only (entries 013, 028) | In the kernel: the kernel would keep facts about a service it does not know exists |
+| Protocol definition | One crate used by client and server (entry 013) | Two copies: they could drift apart |
+| How replies come back | A fresh channel per request (entry 013) | One shared reply channel: replies could cross, and a dead service would leave clients waiting forever |
+| Unknown disk | Never formatted; files in memory instead (entry 015) | Formatting it: destroys someone's data the day the wrong disk is attached |
+| Open files across a crash | Their channels kept with init through keeper (entry 300) | In a memory object: a channel cannot be written into memory, only held |
+| Streams across a crash | Not kept; the client is told (entry 300) | Kept: bytes on their way would be lost or doubled |
+
+### See it work
+
+On TheTaaJ (`make run64`), from the boot test's typed keys and expectations in the Makefile:
+
+| Type | You should see |
+|---|---|
+| `write notes hello` | `notes: 6 bytes` |
+| `append notes world` | `notes: 12 bytes` |
+| `cat notes` | `hello` then `world` |
+| `rm notes` then `cat notes` | `cat: notes: no such file` |
+| `with files survive` | `survive: the open file was read through the same handle: kept` and `survive: the watch heard of survive/new` (entry 300) |
+
+At every boot the kernel's self-test runs `fscheck`, a client that sends long files, boundary reads, 104-file listings, refusals and garbage, against a fresh `fs`, twice. Its last line is `[selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left` (`kernel/kernel64/src/selftest/user.rs`).
+
+On the host: `cd fileserver && cargo test` (76 tests in the source today).
+
+`make stall64-test` (x86_64) and `make aarch64-stall-test` run entry 328's test: `with files killcheck times t 400 &`, then `disk stall 3` in the middle, then `with files killcheck check-times t 400`.
+
+### Read more
+
+- [013 A user heap and a file service](../docs/journal/013-a-user-heap-and-a-file-service.md)
+- [015 Files on the disk, and programs from it](../docs/journal/015-files-on-the-disk-and-programs-from-it.md)
+- [300 Open files and watches outlive the file service](../docs/journal/300-services-5.md)
+- [328 Files while the disk's driver is stopped as hung](../docs/journal/328-services-7.md)
+
+---
+
+## 10.4 TaajFS from first principles: two superblocks and copy-on-write
+
+### The idea
+
+A file system must answer one hard question: **what happens if the power fails in the middle of a change?** Writing a file touches several blocks: the data, the record that says where the data is, the directory entry that names the file. If only some of them reach the disk, the file is neither old nor new. It is corrupt.
+
+Three classic answers:
+
+1. **Check and repair at boot** (`fsck` on old Unix file systems): accept damage, find it later.
+2. **Journaling** (ext4, NTFS): first write a description of the change to a log, then make the change. After a crash, replay or discard the log.
+3. **Copy-on-write** (ZFS, Btrfs, TaajFS): never write over anything that is in use. Write the new version somewhere free, then switch to it with one small write.
+
+Some vocabulary:
+
+- A **superblock** is the block at a known place that describes the whole volume: its size, its version, and where the root of the tree is.
+- An **inode** is a block that describes one file: its size and which blocks hold its data.
+- A **directory** maps names to files.
+- **Atomic** means "all or nothing": after the operation, either everything happened or nothing did, with no visible state in between.
+- A **commit** is the moment a change becomes the official state.
+- A **generation** is a counter that goes up by one at every commit.
+
+### An analogy
+
+Imagine a ledger that may never be erased. To change an entry, you write a fresh copy of the page (and of the contents page that points to it) on blank pages at the back. Two bookmarks sit at the front, each with a number. To publish your change, you move the *older* bookmark to the new contents page and write a higher number on it. Whoever opens the ledger follows the bookmark with the higher number.
+
+If you are interrupted before the bookmark moves, the old pages are untouched and the other bookmark still points at them. The analogy breaks at the bookmark itself: moving a bookmark cannot be half done, but writing a block can be. TaajFS handles that with a checksum (below).
+
+### How TheTaaJ does it
+
+TaajFS keeps three rules (from entry 015 and the top of `taajfs/src/volume.rs`):
+
+1. A block reachable from the committed superblock is never written.
+2. A change writes **new** blocks, the new data, a new inode, new directories, into free space.
+3. The change is committed by writing **one** block: a new superblock, into whichever of the two superblock slots is *not* the live one.
+
+The layout of a volume (blocks of 4096 bytes):
+
+```
+ block 0        block 1        block 2 ...
+┌─────────────┬─────────────┬──────────────────────────────────────────┐
+│ superblock A│ superblock B│ data: directories, inodes, file blocks,   │
+│ (slot A)    │ (slot B)    │ free blocks (FIRST_DATA = 2)              │
+└─────────────┴─────────────┴──────────────────────────────────────────┘
+```
+
+The superblock is plain data with explicit fields:
+
+`taajfs/src/format.rs:413-431`
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Superblock {
+    pub magic: u32,
+    pub version: u32,
+    pub block_size: u32,
+    pub total_blocks: u32,
+    pub generation: u32,
+    pub root_dir: u32,
+    /// Unused, but covered by the checksum - so it is kept exactly as
+    /// read, or a volume with anything here would fail to verify.
+    pub reserved: [u32; 2],
+    pub checksum: u32,
+    /// Version 8: the CRC32 of the root's first block and of the free
+    /// map's index (their pointers' checks), after the old 36 bytes with
+    /// the numbers again as u64 and a CRC32 over all of it
+    /// (SUPER8_SIZE). 0 below version 8.
+    pub root_check: u32,
+    pub map_check: u32,
+}
+```
+
+`#[derive(...)]` asks the compiler to write standard code for the type: `Debug` for printing, `Clone, Copy` so it can be copied like a number, `PartialEq, Eq` so two superblocks can be compared with `==`. The on-disk bytes are 36 (version 8 adds 36 more, still inside one 512-byte sector). Every field is read and written at an explicit offset, little-endian, rather than trusting a compiler's struct layout as the original C version did; "the layout is written down rather than implied" (entry 015). The magic number is `0x5346_414A`, which reads `JAFS` as bytes on disk.
+
+**Mounting: choose the newest valid slot.** The checksum covers every other field. A superblock torn by a power cut fails it, and the other slot, the previous state, is used:
+
+`taajfs/src/volume.rs:669-695`
+
+```rust
+        for slot in [SUPER_A, SUPER_B] {
+            // A slot that cannot be read is treated like an invalid one.
+            if device.read_block(slot, &mut block).is_err() {
+                continue;
+            }
+            // Version 8's 36 more bytes are checked too.
+            if !Superblock::block_is_valid(&block) {
+                continue;
+            }
+            let sb = Superblock::parse(&block);
+            lowest = lowest.min(sb.version);
+            // Strictly greater: on a tie, slot A wins, as in C.
+            let newer = match best {
+                None => true,
+                Some((_, current)) => sb.generation > current.generation,
+            };
+            if newer {
+                best = Some((slot, sb));
+            }
+            if wanted == Some(slot) {
+                chosen = Some((slot, sb));
+            }
+        }
+        let picked = if wanted.is_some() { chosen } else { best };
+        let Some((slot, sb)) = picked else {
+            return Err((device, Error::NoSuper));
+        };
+```
+
+`Option<T>` is Rust's "maybe": `Some(value)` or `None`. `let Some(...) = picked else { ... }` unpacks it, or runs the `else` block (which must leave the function) if it is `None`.
+
+`Volume::mount` takes the device **by value**: "the volume owns it from now on, so nothing else can write to the disk behind the volume's back" (its doc comment). This is Rust **ownership**: once a value is moved into a function, the caller can no longer use it.
+
+**Committing.** Every change ends with a call to `commit` with the first block of a new root directory:
+
+`taajfs/src/volume.rs:1457-1521`
+
+```rust
+    fn commit_as(&mut self, new_root: Ptr, version: u32) -> Result<()> {
+        let target = if self.slot == SUPER_A {
+            SUPER_B
+        } else {
+            SUPER_A
+        };
+
+        // A wrapped generation would make the new superblock look OLDER
+        // than the one it replaces, and mount would pick the old one.
+        let generation = self
+            .sb
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| Error::Corrupt("generation counter exhausted".to_string()))?;
+        // ...
+        // Every block of the new tree on the medium before the
+        // superblock that points to it: a disk with a cache may write
+        // what it holds in any order, and a superblock that landed
+        // before its tree would point at blocks that never arrived.
+        self.flush()?;
+        self.write(target, &sb.to_block())?;
+        // And the superblock itself: a change is committed when it
+        // would survive the power going, not when the disk has it.
+        self.flush()?;
+
+        let old_root = self.committed_root();
+        self.sb = sb;
+        self.slot = target;
+```
+
+`checked_add(1)` returns `None` instead of silently wrapping a full `u32` round to 0. Wrapping here would make the newest superblock look oldest. `ok_or_else` turns that `None` into an error.
+
+A commit step by step, for a change to file `a`:
+
+```
+ before                                 during (not yet committed)
+ slot A (gen 7, LIVE) ─► root ─► a      slot A (gen 7, LIVE) ─► root ─► a
+ slot B (gen 6)                         slot B (gen 6)
+                                        free space: root' ─► a'   (new blocks)
+                                        flush: root', a' on the medium
+
+ commit: write slot B                   after
+ slot B (gen 8) ─► root'                slot A (gen 7)        ─► root ─► a
+ flush                                  slot B (gen 8, LIVE)  ─► root' ─► a'
+                                        root and a are unreachable: free again
+```
+
+Power cut before the slot B write lands: slot A (gen 7) is the newest valid one; the old tree is intact. Power cut during it: slot B fails its checksum; slot A wins. After it: slot B (gen 8) wins. "There is no moment in between" (entry 015).
+
+**The free space.** Until version 7 there was no free-space map on the disk at all: mount worked it out by walking the tree, so "nothing on disk can disagree with the tree, because only the tree exists" (entry 015). Entry 080 stopped rebuilding it after every commit: since a committed block is never written, a block number both the old and the new tree reach has the same contents, and so does everything below it. `changed_blocks` walks only where the two trees differ. Version 7 then put the map on disk (section 10.9).
+
+**One request, one commit.** The file service makes each request one commit (later, one group of requests; section 10.16), and sends the reply only after the commit is on the disk. When a client hears "ok", the data is durable (entry 015).
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Crash safety | Copy-on-write with one superblock write as the commit (entry 015) | A repair tool at boot, or a journal: repair accepts damage; a journal is a second structure to keep right |
+| Field layout | Explicit offsets, little-endian (entry 015) | C struct layout: implied, and wrong on a big-endian machine |
+| Free map (until version 7) | Not stored; rebuilt from the tree (entry 015) | Stored: one more thing that could disagree with the tree |
+| Freeing blocks after a commit | Compare old and new trees where they differ (entry 080) | Recording each replaced block where a change copies it: many places, and one missed means a block lost or given out twice |
+| Flushes | Before and after the superblock write | Trusting the order of writes: a disk cache may reorder them |
+
+### See it work
+
+On the host:
+
+```
+cd taajfs && cargo test
+```
+
+166 tests are in the crate's source today (entry 322 counted 162). The ones named `a_power_cut_at_any_write_leaves_old_or_new_state...` are the core of this section (next section).
+
+Look at a real volume's superblocks from the host, with QEMU closed:
+
+```
+tools/tfstool-rs/target/release/tfstool dump build/taaj-disk.img
+```
+
+The dump prints the version and the tree; the boot test also checks `disk read 0` in TheTaaJ, whose first line must match `0000  4a 41 46 53 .*JAFS` (the Makefile's `EXPECT_DISK`).
+
+### Read more
+
+- [015 Files on the disk, and programs from it](../docs/journal/015-files-on-the-disk-and-programs-from-it.md)
+- [080 Fast tests](../docs/journal/080-fast-tests.md)
+
+---
+
+## 10.5 Crash-proof by design, and tested by simulated crashes
+
+### The idea
+
+"Crash-proof" is a claim about every possible moment, and there are many moments. The way to test it is to **simulate a power cut** at every point: run an operation, let the disk accept only the first N writes, then "restore power", mount, and check the result. Do this for N = 0, 1, 2, ... until the operation completes. If every run gives either the complete old state or the complete new state, the claim holds for that operation.
+
+Real disks add a second kind of failure: their **write cache** may lose writes that were already answered, and may have written later writes before earlier ones. A good test also simulates that.
+
+### An analogy
+
+A stunt coordinator who tests a car crash not once but at every metre of the road: stop here, inspect; restart, stop one metre later, inspect. The analogy stops because a real crash test destroys the car; here the "car" is a copy of a disk in memory, made again for every metre.
+
+### How TheTaaJ does it
+
+The test disk is a vector of blocks in memory with a write counter. When it reaches zero, every later write fails and changes nothing:
+
+`taajfs/src/device.rs:120-130`
+
+```rust
+    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+        if let Some(left) = self.writes_left.as_mut() {
+            if *left == 0 {
+                return Err(DeviceError::new("simulated power loss"));
+            }
+            *left -= 1;
+        }
+        let block = self.blocks.get_mut(number as usize).ok_or(DeviceError::new("write past the end"))?;
+        *block = *buffer;
+        Ok(())
+    }
+```
+
+The test tries every cut point:
+
+`taajfs/src/volume.rs:4180-4212`
+
+```rust
+        for writes_allowed in 0.. {
+            let device = MemDevice {
+                blocks: base.blocks.clone(),
+                writes_left: Some(writes_allowed),
+            };
+            let mut v = Volume::mount(device).unwrap();
+
+            // Overwrite "old" and add "new" - two separate commits.
+            let first = v.put("old", b"after");
+            let second = first.is_ok().then(|| v.put("new", &new_data));
+            let finished = matches!(second, Some(Ok(())));
+
+            let mut device = v.into_device();
+            device.writes_left = None; // power is back
+            let mut v = Volume::mount(device).expect("volume must always mount");
+
+            let old = contents(&mut v, "old");
+            let has_new = v.lookup("new").is_ok();
+
+            if first.is_err() {
+                // Cut during the first change: nothing of it is visible.
+                assert_eq!(old, b"before", "after {writes_allowed} writes");
+                assert!(!has_new);
+            } else {
+                // The first change committed, completely.
+                assert_eq!(old, b"after", "after {writes_allowed} writes");
+                assert_eq!(has_new, finished, "after {writes_allowed} writes");
+                let file = v.lookup("old").unwrap();
+                assert_eq!(v.stamp(&file).unwrap() > 0, stamping, "after {writes_allowed} writes");
+                if has_new {
+                    assert_eq!(contents(&mut v, "new"), new_data);
+                }
+            }
+```
+
+`0..` is an endless range; the loop ends with `break` when the operation finishes. `.clone()` makes an independent copy of the disk for each run. The same function runs at version 1, at version 4 and at version 8 (`power_cuts(version)`), and the test checks at the end that more than five cut points were really tried.
+
+A second device, `CachingDisk`, models a disk with a write cache: writes sit in a list until `flush`, and `lose_power` lets the test choose which cached writes "happened to land". Its test cuts power at every request, writes and flushes alike, and each time lets the worst happen: only the superblocks reached the medium, or nothing did. The volume must still mount with the old or the new state, and a change that returned `Ok` must be there (`a_disk_that_reorders_its_cache_still_leaves_old_or_new_state`).
+
+The same method is applied to every feature that changes what a commit writes:
+
+- nested changes in directories (entry 026), the first directory on a version-1 volume, and the version rule at every cut point (entry 026);
+- moves of a file and of a directory: each thing in exactly one of its two places (entry 029);
+- the first long name (entry 094);
+- held changes in a group commit: none or all of them (entry 226);
+- the free map on disk and the change that hashes a directory (entry 230);
+- version 8 and mixed-version volumes (entry 282); link, link again and unlink (entry 321);
+- held writes in the cache, with the requests reordered (entry 322).
+
+In test builds, every commit also compares the kept free map with one rebuilt from nothing, and panics if they differ (entry 080). So every power-cut test also checks that no block was lost or counted twice.
+
+**Mutation experiments** check the tests themselves: break the code on purpose, see that a test fails, then undo. Entry 080 removed the freeing of old blocks (10 tests failed); entry 094 put back a version cap in `mount` (one test failed).
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Proof of crash safety | Every cut point of every operation, on the host (entry 015) | A few hand-picked cuts: the dangerous moment is usually one nobody thought of |
+| Disk model | Both a write-counting disk and a reordering write cache | Only in-order writes: a real disk's cache reorders |
+| Checking the free map | Rebuilt and compared at every commit in test builds (entry 080) | Trusting it: tests run every kind of change, so comparing costs nothing there |
+| Real power cuts in QEMU | Not done; a stalled disk driver instead (entry 328) | The host tests cover the order of writes exactly; a VM's power cut is hard to place |
+
+### See it work
+
+On the host:
+
+```
+cd taajfs && cargo test power_cut
+cd taajfs && cargo test held
+```
+
+The second runs entry 226's group-commit tests, including `a_power_cut_while_holding_leaves_none_or_all_of_the_changes`.
+
+On TheTaaJ: `make stall64-test`. Its summary line reads `x86_64: 400 files written and timed with the disk's driver stopped as hung in the middle (N acked before, M after, K tries again); every file and its time as written...` (entry 328 measured 234 before, 154 after, 1 retry).
+
+### Read more
+
+- [015 Files on the disk, and programs from it](../docs/journal/015-files-on-the-disk-and-programs-from-it.md)
+- [026 Directories](../docs/journal/026-directories.md)
+- [029 Moving and copying](../docs/journal/029-moving-and-copying.md)
+- [226 Group commits](../docs/journal/226-group-commits.md)
+- [328 Files while the disk's driver is stopped as hung](../docs/journal/328-services-7.md)
+
+---
+
+## 10.6 The on-disk format and its versions
+
+### The idea
+
+An **on-disk format** is a contract between every program that will ever read a disk, including programs written years apart. When the format grows a new feature, old readers are a danger: an old program that misreads a new structure may not just fail, it may confidently **write** over live data.
+
+File systems protect against this with **feature flags** or **version numbers**. ext4 calls the dangerous ones *incompatible feature flags*: if a reader does not know a flag, it must refuse to mount. The rule is: a change that an old reader would misinterpret must make the old reader refuse.
+
+A second, subtler rule appears with two superblocks: the switch to the new version must itself be atomic **from the old reader's point of view**.
+
+### An analogy
+
+A binder of forms gets a new kind of form. Clerks trained on the old forms would file it wrongly and throw away pages. So a sticker goes on the binder, "new forms inside, trained clerks only". The binder has two covers that are both read, so the sticker must go on both covers *before* the first new form goes in.
+
+The analogy stops because a clerk could be retrained in an afternoon. Old code on old disks and tools stays old.
+
+### How TheTaaJ does it
+
+Every superblock carries a `version`. Each step that added something an older reader would misread raised it. The current list, from the constants in `taajfs/src/format.rs`:
+
+| Version | Adds | Journal | An older reader would |
+|---|---|---|---|
+| 1 | Files in one directory: what the original C tool reads and writes | 015 | (the base) |
+| 2 | Directories in directories | 026 | read a directory's block as an inode and give its "blocks" out again |
+| 3 | Big files, through index blocks | (in code) | read index block numbers as the file's data |
+| 4 | Change stamps in inodes (magic `JAFT`) | 078 | take a stamped inode for a damaged one |
+| 5 | Long names, up to 64 bytes, in a second slot | 094 | take the second slot for a file whose "inode" is four letters of the name |
+| 6 | File times in nanoseconds (magic `JAFU`) | 101 | take a timed inode for a damaged one |
+| 7 | The free map on disk, and hashed directories | 230 | write over the map's blocks; misread a hash index |
+| 8 | Checked blocks (CRC32 in every pointer), 64-bit sizes, owners and modes, symbolic links | 282 | misread every new layout |
+| 9 | Hard links, through an inode table | 321 | read a link number as an inode's block |
+
+`taajfs/src/format.rs:16-25`
+
+```rust
+/// "JAFS" when read as bytes on disk.
+pub const MAGIC: u32 = 0x5346_414A;
+/// Version 1: files, in one directory. What the C implementation
+/// reads and writes, and what a new volume is.
+pub const VERSION: u32 = 1;
+/// Version 2: there may be directories in directories. A volume becomes
+/// this when its first directory is made, and stays it. The number is
+/// what keeps a version-1 implementation away: it would take a
+/// directory's blocks for a file's, and write over them.
+pub const VERSION_DIRECTORIES: u32 = 2;
+```
+
+**Raising a version, the safe way.** Entry 026 found the trap while adding directories. The first idea was "directories mean version 2; the C tool mounts only version 1". But a commit writes **one** slot. After the first version-2 commit, the other slot still says version 1, still verifies, and points at the tree *before* the directory, whose free blocks the new tree is now using. The C tool would mount that stale tree and overwrite the current one.
+
+The fix commits the current tree, unchanged, **twice** as the new version, once into each slot, before the new kind of thing is written:
+
+`taajfs/src/volume.rs:1821-1844`
+
+```rust
+    fn raise_version(&mut self, version: u32) -> Result<()> {
+        if self.lowest >= version {
+            return Ok(());
+        }
+        // Raising commits the tree as it is, twice. Changes held so far
+        // are committed first, with one commit of their own: raising the
+        // committed tree under them would give their blocks out again
+        // (the commit frees `fresh`), and they were made under the old
+        // version, which the new one still reads. Holding goes on after.
+        if self.holding && self.pending.is_some() {
+            let held = self.commit_held();
+            self.holding = true;
+            if let Err(error) = held {
+                let said = format!("the changes held before it could not be committed: {error}");
+                self.lost = Some(error);
+                return Err(Error::Corrupt(said));
+            }
+        }
+        let version = version.max(self.sb.version);
+        self.commit_as(self.committed_root(), version)?;
+        self.commit_as(self.committed_root(), version)?;
+        self.lowest = version;
+        Ok(())
+    }
+```
+
+Cut the power at each point (entry 026's table):
+
+| Cut after | Slots say | An old reader sees |
+|---|---|---|
+| nothing | 1, 1 | the volume, correctly |
+| first raise commit | 1 and 2, **same tree** | the same tree as the live one: safe |
+| second raise commit | 2, 2 | nothing it will mount |
+| the real change | 2, 2 | nothing it will mount |
+
+`lowest` is the lowest version either valid slot says, worked out at mount. Inodes are written in a new layout only when no slot says less (`stamping()`, `timing()`), and a volume cut between the two raise commits simply finishes the job next time.
+
+**Who raises.** TheTaaJ's file service raises a disk it mounts to 8 (`allow_times`, `allow_free_map`, `allow_checksums` in `DiskStore::mount`, `fileserver/src/disk.rs:97-103`). Versions 2, 3, 5 and 9 are raised only when the first directory, big file, long name or hard link is about to be written. The host's `tfstool` never raises a version on its own, so a fresh volume it makes stays version 1, byte for byte what the C tool writes; `crosscheck.sh` keeps checking that (entries 078, 101, 230).
+
+**A limit old code already refuses needs no version.** Version 6's code raised the most blocks a volume may have from 65,536 (256 MiB) to 2^20 (4 GiB) without a new number: older code checks the block count against its own maximum in `is_valid`, so it refuses a bigger volume anyway (entry 101).
+
+**Version 4: change stamps (entry 078).** `make` decides what to rebuild by asking which file changed last. TheTaaJ had no clock that survives a power cut, so a stamp is the **generation of the commit** the inode goes into:
+
+`taajfs/src/volume.rs:1796-1799`
+
+```rust
+    /// The stamp the next commit gives what it changes: its generation.
+    fn next_stamp(&self) -> u64 {
+        u64::from(self.sb.generation) + 1
+    }
+```
+
+Generations only grow, so a file written later has a higher stamp, across reboots too. A stamped inode has a 24-byte header with a 64-bit stamp, so it names 1018 blocks itself where the old one names 1020. `STAT`'s reply grew to carry it, and a new `TOUCH` request gives a file a new stamp without changing it.
+
+**Version 6: file times (entry 101).** A stamp orders changes but is not a time of day. A timed inode adds the time of the change in **nanoseconds since 1970** (32-byte header, 1016 slots). Two clocks write to the same disk: the host's `tfstool` with the host's clock, and TheTaaJ with one that starts from the real-time clock's whole seconds. So the volume never stores a time that goes backwards:
+
+`taajfs/src/volume.rs:1758-1763`
+
+```rust
+    fn time_now(&mut self) -> u64 {
+        let now = self.clock.map_or(0, |clock| clock());
+        let time = if self.newest == 0 { now } else { now.max(self.newest + 1) };
+        self.newest = time;
+        time
+    }
+```
+
+`self.clock` is an `Option<fn() -> u64>`: maybe a plain **function pointer**. The file service passes `taaj::realtime_ns`, the host tool a function reading `SystemTime`, tests a fixed one. A function pointer carries no state, so `Volume` needs no extra generic parameter for it (entry 101). `map_or(0, |clock| clock())` means "if there is a clock, call it; otherwise 0".
+
+Version 8 (section 10.10) replaced these inode layouts with its own, which carry the modified, changed and accessed times. Older inodes are still read as they were.
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Protecting old readers | A version number, raised in both slots before the first new thing is written (entry 026) | One commit as the new version: the other slot still says the old version and points at a stale tree |
+| When to raise | Only when the new thing is about to be written; the file service raises at mount for stamps, times, free map and checksums (entries 078, 094, 101) | Always: the host's C tool reads only version 1, and the crosscheck would stop working |
+| Where the stamp lives | In the inode (entry 078) | In the directory entry: a file renamed or in two places would need it twice |
+| Setting a time, at version 4-7 | Only "now" (entry 078) | Any number: a stamp from the past would break "later than" (version 8 later allowed `utimensat` with a time) |
+| Times that disagree | `max(clock, newest + 1)` (entry 101) | Trusting the clocks: a host-written file could look newer than a fresh object file |
+| Batching format changes | Several items per version, e.g. J74-J77 in one version 8 (entries 111, 282) | One version per item: every version is an upgrade path to keep and test forever |
+
+### See it work
+
+On the host, with QEMU closed:
+
+```
+tools/tfstool-rs/target/release/tfstool dump build/taaj-disk.img | grep version
+```
+
+After TheTaaJ has mounted the disk once, the dump says `format version 8` (or 9 if a hard link was made); entry 282's testing note says the dump also shows each file's mode and owner.
+
+`make tfscheck` (host) runs tfstool's tests, `crosscheck.sh` (the C and Rust tools must still write identical version-1 images) and `gpt-check.sh`; it ends with `crosscheck passed` and `gpt-check passed`.
+
+On TheTaaJ (entry 101's testing note): `write t one`, `write u two`, then `ls -l` shows `u` a little later than `t`, with date and time in UTC.
+
+`make times64-test` and `make aarch64-times-test` run `times.c` (73 checks after entry 282), including a 300 MiB file on a 320 MiB volume and times ordered to the nanosecond.
+
+### Read more
+
+- [026 Directories](../docs/journal/026-directories.md)
+- [078 make on TheTaaJ (the stamps part)](../docs/journal/078-make-on-taaj.md)
+- [101 TaajFS version 6](../docs/journal/101-taajfs-6.md)
+- [111 The TaajFS items: speed, scale and checking](../docs/journal/111-fs-items.md)
+
+---
+
+## 10.7 Directories as a tree
+
+### The idea
+
+A flat list of names stops working once there are more than a few dozen files. A **hierarchical** file system lets a directory contain other directories, forming a **tree**. A **path** like `docs/notes/today` names a walk from the **root** down.
+
+In Unix, a directory has an inode like a file, and every directory has the special entries `.` (itself) and `..` (its parent).
+
+A copy-on-write tree has a specific cost: changing a leaf means the leaf gets a new block, so its parent must point to the new block, so the parent gets a new block, and so on up to the root. This is called **path copying**. Its gift is that a change deep in the tree is still one commit.
+
+### An analogy
+
+A family tree on paper, where nothing may be erased. To add a grandchild, you redraw the grandchild's parent's box, then that parent's parent, up to the top, and pin the new top sheet over the old one. Every branch you did not touch is reused by pointing at the old drawing.
+
+The analogy weakens because paper drawings cannot point; disk blocks can, which is what makes reuse free.
+
+### How TheTaaJ does it
+
+**What a directory is.** A directory entry already had a `kind` field. Entry 026 gave it a second value:
+
+`taajfs/src/format.rs:116-120`
+
+```rust
+pub const TYPE_FILE: u32 = 1;
+/// A directory inside a directory. Its entry's `inode` is not an inode
+/// but the first block of its own chain of directory blocks, and its
+/// `size` is 0. Only on a volume of VERSION_DIRECTORIES.
+pub const TYPE_DIR: u32 = 2;
+```
+
+A subdirectory points straight at a chain of directory blocks, the same kind of chain as the root. So the root is not special: "the entries of the directory starting at block N" is one function, and the root is the N the superblock names (entry 026). Version 8 later put a directory's owner, mode and times in the header of its *first* block, so a directory still needs no inode (entry 282).
+
+**Paths.** The volume splits a path into names and refuses what must never reach it:
+
+`taajfs/src/volume.rs:259-268`
+
+```rust
+fn components(path: &str) -> Result<Vec<&str>> {
+    let names: Vec<&str> = path.split('/').filter(|name| !name.is_empty()).collect();
+    // (Nor the DEL byte: the inode table's name begins with it, J109,
+    // and no path may reach the table.)
+    let bad = |name: &&str| name.len() > LONG_NAME_MAX || name.contains('\0') || name.contains('\x7f') || *name == "." || *name == "..";
+    if names.len() > MAX_DEPTH + 1 || names.iter().any(bad) {
+        return Err(Error::Name);
+    }
+    Ok(names)
+}
+```
+
+`Vec<&str>` is a list of **borrowed views** into the original string: no name is copied. The **lifetime** rule (the views cannot outlive the string) is checked by the compiler. Three rules are in these lines: empty names (from `//` or a trailing `/`) mean nothing; `.` and `..` are refused, because "up" is resolved by whoever types the path (section 10.13); and paths are at most 16 directories deep (`MAX_DEPTH`).
+
+**Walking down** returns the first block of every directory on the way, not just the last, because a change needs all of them:
+
+`taajfs/src/volume.rs:2106-2117`
+
+```rust
+    fn descend_from(&mut self, root: Ptr, dirs: &[&str]) -> Result<Vec<Ptr>> {
+        let mut firsts = vec![root];
+        for name in dirs {
+            let here = firsts[firsts.len() - 1];
+            let entry = self.find_in(here, name)?.ok_or(Error::NotFound)?;
+            if entry.kind != TYPE_DIR {
+                return Err(Error::NotDirectory);
+            }
+            firsts.push((entry.inode, entry.check));
+        }
+        Ok(firsts)
+    }
+```
+
+`Ptr` is a type alias, `(u32, u32)`: a block number and the CRC32 its parent says it has (0 before version 8).
+
+**Path copying.** The bottom directory gets a new copy with one entry changed, then each parent gets a new copy pointing at its child's new first block, up to a new root:
+
+`taajfs/src/volume.rs:2286-2306`
+
+```rust
+    fn rewrite_path_from(&mut self, root: Ptr, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
+        let firsts = self.descend_from(root, dirs)?;
+        // ...
+        let mut new = self.rewrite_directory(firsts[dirs.len()], leaf, replacement)?;
+        for depth in (0..dirs.len()).rev() {
+            let entry = DirEntry::new(dirs[depth], new.0, 0, TYPE_DIR).checked(new.1);
+            new = self.rewrite_directory(firsts[depth], dirs[depth], Some(entry))?;
+        }
+        Ok(new)
+    }
+```
+
+(The skipped lines redirect a write to a file with several names into the inode table; section 10.11.) `(0..dirs.len()).rev()` counts down from the deepest directory to the root.
+
+```
+        before                         after (old blocks still there, unreferenced)
+
+   superblock ─► root                 superblock ─► root'
+                 ├─ top                             ├─ top        (same blocks as before)
+                 └─ docs                            └─ docs'
+                    ├─ plan                            ├─ plan    (same blocks as before)
+                    └─ notes                           └─ notes'
+                       └─ today                           └─ today'
+```
+
+(Diagram from entry 026.) Every operation that changes something ends the same way: build a new root with `rewrite_path`, then `commit` it.
+
+**Believing nothing the disk says.** At mount (before version 7, and whenever the map on disk is not believed) TaajFS walks the tree. A damaged or hostile disk could hold a directory that points back at the root, so the walk has three protections (entry 026): a list of directories still to visit instead of recursion (recursion depth would be chosen by the disk, inside a service with a small stack), the depth limit, and "a directory block reached twice is corruption".
+
+**Removing.** Only an empty directory can be removed. Removing a whole tree would be the easiest thing to write here, which is exactly why it is not offered: "one mistyped name should not cost more than one thing" (entry 026).
+
+**The memory store has no tree.** `RamStore` keeps one sorted map keyed by whole paths: `"docs"`, `"docs/notes"`, `"docs/notes/today"`. What is in `docs` is the keys that start with `docs/` and have no further slash; a `BTreeMap` keeps them together. The same test client (`fscheck`) runs against both stores, which keeps "two structures, one behaviour" honest (entry 026). This design tripped twice on sort order: `docs.txt` sorts between `docs` and `docs/notes` because `.` (0x2E) comes before `/` (0x2F) (entries 026, 029).
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| What a directory is on disk | An entry of kind 2 pointing at a chain of directory blocks; no inode (entry 026) | An inode per directory: at the time, 4096 bytes holding one number; later (version 8) every lookup would read one block more |
+| Changing deep in the tree | Path copying, one commit at the end (entry 026) | Writing in place: breaks the copy-on-write rule |
+| `.` and `..` | Refused by the volume and the service (entry 026) | Real entries as in Unix: a file system that never sees `..` cannot be tricked by it |
+| Depth | At most 16 (entry 026) | No limit: a walk of a hostile disk must end on its own terms |
+| Removing a tree | Not offered; only empty directories (entry 026) | Recursive remove: one typo could cost everything under a name |
+| Memory store | One sorted map keyed by path (entry 026) | A tree: more code; the shared test suite keeps both honest |
+
+### See it work
+
+On TheTaaJ (`make run64`), from the boot test's keys (the Makefile's `TEST_KEYS`) and `EXPECT_DIRS`:
+
+| Type | You should see |
+|---|---|
+| `ls docs` | `      23  readme` and `1 file, 23 bytes` (the boot test's disk) |
+| `mkdir docs/deep work` | nothing |
+| `write docs/deep/note nested` | `docs/deep/note: 7 bytes` |
+| `ls docs docs/deep` | `docs:`, then `     dir  deep/`, ..., `docs/deep:`, `       7  note` |
+| `rm docs` | `rm: docs: the directory is not empty` |
+| `mkdir docs` | `mkdir: docs: there is already something with that name` |
+| `cat docs` | `cat: docs: is a directory` |
+| `write welcome/x y` | `write: welcome/x: not a directory` |
+| `rm work` then `ls work` | `ls: work: no such file or directory` |
+
+On the host: `tools/tfstool-rs/target/release/tfstool ls build/taaj-disk.img docs` lists a directory; `tfstool mkdir IMAGE DIR` makes one.
+
+### Read more
+
+- [026 Directories](../docs/journal/026-directories.md)
+
+---
+
+## 10.8 Long names
+
+### The idea
+
+A **directory entry** has a fixed-size slot for its name in many file systems. A fixed slot is simple and fast, but sets a limit. The original FAT had 8.3 names; early Unix had 14 bytes; most systems today allow 255. Extending a format to longer names means choosing between making every slot bigger (which changes every directory on every disk) and letting long names take more than one slot.
+
+### An analogy
+
+A form with a name box of 28 characters. Someone with a longer name continues on the next line, and that line is marked "continued". Old clerks who do not know the mark would think the second line is another person.
+
+That is exactly the danger, which is why the binder's version sticker (section 10.6) is needed too.
+
+### How TheTaaJ does it
+
+A directory block has a 16-byte header and 102 slots of 40 bytes. A slot holds 28 bytes of name (NUL-terminated, so 27 usable), then the inode, size and type. Version 5 (entry 094) lets a name of 28 to 64 bytes continue in the **next slot of the same block**:
+
+`taajfs/src/format.rs:692-700`
+
+```rust
+/// One name in a directory. On disk, a slot of 40 bytes: 28 bytes of
+/// name, then inode, size, type. A name of 28 bytes or more (version 5)
+/// goes on in a second slot right after: 36 more bytes of the name, NUL
+/// padded, and the type TYPE_MORE.
+///
+/// ```text
+///  slot:   [ name 0..28            ][ inode ][ size ][ type 1|2 ]
+///  second: [ name 28..64                              ][ type 3  ]
+/// ```
+```
+
+The second slot is told apart by its type field, at the same offset as every slot's type: `TYPE_MORE` (3). A `TYPE_MORE` slot with no entry before it "is nothing a volume writes", so it is read as unused rather than trusted.
+
+Other details (entry 094):
+
+- `pack()` cuts a directory's entries into blocks by **slots**, so a long name never straddles two blocks. With only short names it cuts exactly as before, so the C tool still reads every old volume.
+- `allow_name(name)` raises the volume to 5 only when a long name is about to be written, and is called **before** the change, never inside it: raising commits twice, and doing that inside a change would commit half of it.
+- The file service always allowed 64-byte names (`COMPONENT_MAX`); only the disk said no. The C library got `NAME_MAX` 64 and `ENAMETOOLONG`.
+
+Version 8's directory blocks (`JAF8`) have 64-byte slots with a 40-byte name, 63 to a block; a long name there also takes a second slot (entry 282).
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where the rest of the name goes | A second slot right after the first, same block (entry 094) | Wider slots for every name: every directory changes and the C tool reads none; a name block per directory: one more block to read and commit per lookup |
+| The longest name | 64 bytes (entry 094) | 255 as Linux: up to eight slots, for names nobody here has; 64 covers every clang and libc++ header |
+| Marking the second slot | Its type field (entry 094) | A flag in the name bytes: a name may hold any byte but NUL and `/` |
+| When to raise to 5 | Only before the first long name (entry 094) | At mount: a volume with no long names would stop being readable by older code for nothing |
+| A stray second slot | Read as unused (entry 094) | Refusing the block: one damaged slot would hide every other name |
+
+### See it work
+
+On TheTaaJ (`make run-disk`, then `make run64`), from entry 094's testing note:
+
+| Type | You should see |
+|---|---|
+| `with files mkdir a-directory-whose-name-is-longer-than-27` | nothing: the name is 40 bytes |
+| `with files write this-name-is-sixty-five-bytes-long-which-is-one-more-than-allowed x` | `... not a valid name`: 65 bytes is one too many |
+
+On the host: `cd taajfs && cargo test long_name` runs tests such as `a_long_name_takes_a_second_slot` and `the_first_long_name_locks_old_readers_out_before_it_exists`.
+
+### Read more
+
+- [094 Long names](../docs/journal/094-long-names.md)
+
+---
+
+## 10.9 Version 7: the free map on the disk, and hashed directories
+
+### The idea
+
+A file system needs to know which blocks are **free**. A **free map** (or bitmap) is one bit per block: 1 in use, 0 free. If it is not stored, it must be worked out at mount by walking every file, which grows with the size of the tree.
+
+Finding a name in a directory stored as a **list** means reading from the start until the name is found: cost grows with the directory. A **hashed** directory computes a number from the name (a **hash**) and looks only in one **bucket**. A **B-tree** is the other common answer.
+
+### An analogy
+
+A car park can count free spaces by walking every floor, or keep an occupancy board at the entrance. A phone book can be read from page one, or opened at the tab for the name's first letter.
+
+The analogy breaks for the board: in a copy-on-write file system, the board itself may never be written over, so each update needs a new board, and the new board takes a space of its own.
+
+### How TheTaaJ does it
+
+Entry 190's benchmark measured what to bring down: mounting read about 2,100 blocks of a 32 MiB volume, and a name made in a directory of 2000 wrote 13 blocks.
+
+**The free map (J73).** One index block (`JAFM`) holds the in-use bits of the first 31,616 blocks, about 123 MiB, so a small volume's whole map is one block. Chunks after it cover 32,768 blocks each. The superblock's first reserved word says where the index is. Each commit writes the map as it will be once the commit lands, copy-on-write like everything else:
+
+- what only the old tree reached, and what was handed out since the last commit but is not in the new tree, becomes free;
+- what only the new tree reaches becomes used;
+- the map's own new blocks are used, the ones they replace free. A new block for one chunk can change another chunk, so this repeats until nothing more changes.
+
+`taajfs/src/volume.rs:636-644`
+
+```rust
+    pub fn mount(device: D) -> Result<Volume<D>> {
+        let mut volume = Self::open(device, None).map_err(|(_, error)| error)?;
+        // Version 7: the map on the disk, if it reads as a sound one;
+        // else - or below version 7 - the walk of the whole tree.
+        if volume.sb.free_map() == 0 || volume.read_free_map().is_err() {
+            volume.map = None;
+            volume.stale_map = volume.named_by_map();
+            volume.rebuild_free_map()?;
+        }
+```
+
+A map is believed only if it holds together (right magic and chunk count, every chunk inside the volume, nothing past the end marked, the superblocks and its own blocks marked). A map that is not believed keeps its blocks out of use until the next commit writes a new one: "file data there could one day read as a map" (entry 230). The newest time on the volume, which mount used to learn from the walk, is kept in the index too.
+
+**Hashed directories (J72).** Past four blocks (about 400 names), a directory on a version-7 volume becomes hashed: its first block is an index (`JAFH`) of buckets, each an ordinary chain. A name lives in bucket `FNV-1a(name) % buckets`. There are 16 buckets to start, doubled whenever a bucket would need a second block, up to 512 (256 at version 8). A lookup reads the index and one bucket; a change writes a new copy of that bucket and the index.
+
+```
+ directory "big" (hashed)
+ ┌──────────────── index (JAFH) ────────────────┐
+ │ bucket 0 ─► chain │ bucket 1 ─► chain │ ...  │
+ └──────────────────────────────────────────────┘
+ lookup("x"): FNV-1a("x") % buckets = 1  ─►  read bucket 1's chain only
+```
+
+At a commit, two hashed directories with the same number of buckets are compared bucket by bucket: a bucket both point to is the same blocks, so it is skipped.
+
+Results (entry 230, exact block counts from fileserver's `blocks` example):
+
+| Request | Before | After |
+|---|---|---|
+| A new file of 1 KiB, blocks written | 10.0 | 12.0 |
+| An empty file made in a directory of 2000, blocks written | 13.3 | 6.1 |
+| A file renamed in it | 22.0 | 5.0 |
+| Mounting a volume, blocks read | 2,083 to 2,098 | 3 |
+
+Timed under KVM, a lookup in a directory of 2000 went from 716 to 166 microseconds, and mounting a full volume from 16.2 to 2.1 ms. Small files got 10 to 18% slower to make, because every commit writes one more block (the map's index), and listing a big directory took twice as long, because buckets are half empty.
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| The first map bits | Inside the index block (entry 230) | A separate chunk even on a small volume: two blocks more per commit, 10 to 60% slower small files |
+| Bucket count | 16, doubling as needed, up to 512 (entry 230) | A fixed 256: a directory of 2000 was 257 mostly empty blocks, more than the cache, and listing took 992 ms |
+| Comparing trees at commit | Bucket by bucket (entry 230) | Whole directories: blocks read per new name went from 0 to 326 |
+| A damaged map | Passed over for the walk; its blocks kept out of use until the next commit (entry 230) | Using it, or freeing its blocks at once |
+| Checksums for the map | Left to version 8 (entry 230) | In version 7: they change the shape of every pointer, a format of its own |
+
+### See it work
+
+On the host (exact numbers, a few seconds once built):
+
+```
+cd fileserver && cargo run --release --example blocks
+```
+
+Entry 230's testing note: `Mounting ... 3` blocks read; a new name in a directory of 2000: about 6 blocks written.
+
+`make fsbench64-test` (about a minute and a half): the mount of a full volume in about 2 ms under KVM. `make boot64-test`, then `tfstool dump build/serial64.log.disk` shows the free map line (entry 230 quoted `free map: index at block N, 0 chunks` at version 7).
+
+### Read more
+
+- [190 The file-system benchmark](../docs/journal/190-fsbench.md)
+- [230 TaajFS version 7](../docs/journal/230-taajfs-7.md)
+
+---
+
+## 10.10 Version 8: checked blocks, big files, owners and symbolic links
+
+### The idea
+
+Copy-on-write protects against a **crash**: what was committed stays consistent. It says nothing about whether the disk gives back what was written. Disks, cables and controllers occasionally return wrong bytes, or write a block to the wrong place. A **checksum** is a short number computed from a block's bytes; if the bytes change, the number almost surely does. **CRC32** is a common 32-bit one.
+
+Where to keep the checksum matters. If a block carries its own checksum, a block written to the wrong place still agrees with itself. If the **parent's pointer** carries the child's checksum, the whole tree checks itself from the superblock down. ZFS does this.
+
+The other version-8 items:
+
+- **64-bit sizes and block numbers**: 32 bits limit a file to 4 GiB.
+- **Holes** (a **sparse file**): a pointer to "nothing" reads as zeros and costs no block.
+- **Metadata**: owner, group, permission bits (**mode**), and the modified, changed and accessed times.
+- A **symbolic link** is a small file whose content is a path; whoever opens it is sent to that path.
+
+### An analogy
+
+A parcel's weight is written on the delivery note, not on the parcel. If the parcel that arrives does not weigh what the note says, it is the wrong parcel or it was damaged, whatever the parcel's own label claims. A symbolic link is a forwarding address card.
+
+The analogy breaks for "wrong parcel": a CRC catches accidents, not someone forging a parcel on purpose.
+
+### How TheTaaJ does it
+
+**Pointers carry checks.** At version 8 a pointer is 12 bytes: the block number (u64) and the CRC32 of the block. Every read through a pointer is verified:
+
+`taajfs/src/volume.rs:748-754`
+
+```rust
+    /// A block read through a pointer: checked against the CRC32 the
+    /// pointer carries, if it carries one (J74).
+    fn read_checked(&mut self, (number, check): Ptr) -> Result<Block> {
+        let block = self.read(number)?;
+        verify(number, check, &block)?;
+        Ok(block)
+    }
+```
+
+The parameter `(number, check): Ptr` **destructures** the pair right in the function signature. Copy-on-write makes this cheap: a parent is always written after its children, so it knows their checks when it is written, and a block never changes while anything points at it, so a check once written stays true (the header of `volume.rs`).
+
+**Old blocks.** A volume is raised in place. A block written before version 8 has no known check; its new parent's pointer says 0, "unchecked", until the block itself is written again. `tfstool fsck --upgrade` rewrites every block in the new layouts. Summing every old block at the first change was tried first and failed: the first write into a 300 MiB file read all 77,000 data blocks, longer than init lets the file service go unanswered (entry 282).
+
+**The new layouts.** `JAF8` directory blocks (64-byte slots, 63 to a block, the directory's own metadata in the first block's header), `JAI8` inodes (64-bit size, owner, group, mode, three times, a link count, and a depth of index: 0 means up to 334 pointers straight to data, 1 means index blocks of 341 pointers each, 2 means two levels), `JAH8` hashed directories, `JAM8` free maps (up to about 32 GiB). A pointer to block 0 is a hole.
+
+**Symbolic links: followed by the client.** TaajFS never follows a link itself: a path through one is `NotDirectory`, reading one is `IsLink`. The file service answers `Link` with how much of the path it used and the target, and the client library goes on from there **through the program's own mounts** (section 10.18). After 8 links it gives up with `ELOOP`. The reason: an absolute target must mean what it means *to the program*, and only the program knows its namespace (entry 282).
+
+**Metadata is stored, not enforced.** `chmod`, `chown` and times are kept and shown; enforcing them waits for users (K108, entry 282). Access times are off unless asked for, because otherwise every read would be a commit.
+
+**fsck (E1).** `taajfs::check` checks the whole volume block by block and goes on past damage; repair is made of ordinary copy-on-write commits (section 10.25).
+
+### Why this way
+
+From entry 282's table:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where a block's check lives | In the pointer to it (12-byte pointers) | In the block itself: a misdirected write carries a right sum. A table of sums: one more structure to keep in step |
+| Which checksum | CRC32 (`partition.rs` already had it) | BLAKE2s: no attacker to stop here, and it costs more. Fletcher: weaker for little gain |
+| One version or several | One, 8, for J74-J77 and E1 together | Two format changes and two raising paths for one lane's work |
+| A directory's metadata | In its first block's header | An inode per directory: every lookup through a directory would read one more block |
+| Old blocks at the first change | Pointed to unchecked (0) until written again; `fsck --upgrade` to sum them all | Summing every old block then: the first write into a big old file read all of it, and timed out |
+| Who follows a symbolic link | The client, from a `Link` answer | The file service: it cannot see the program's own mounts |
+| Access times | Off unless asked for | On: every read would be a commit |
+| Hard links | A separate item, version 9 | In this version: a directory entry points straight at an inode's block, and copy-on-write gives a changed inode a new block, so a second name would keep the old file |
+
+A cost noted in entry 282: the CRC is computed a byte at a time through a table, about 600 MB/s. On the host an 8 MiB read took 14 ms at version 8 against 2 ms at version 7.
+
+### See it work
+
+On the host, after a run, with QEMU closed (entry 282's testing note):
+
+```
+tools/tfstool-rs/target/release/tfstool fsck build/taaj-disk.img
+```
+
+exits 0 when the volume is clean (1 when problems were found, 2 when it cannot be checked). `tfstool dump` shows `format version 8` and each file's mode and owner.
+
+On TheTaaJ: `ls -l /` shows names, sizes and times. `make times64-test` checks modes, owners, times and links through libc (73 checks).
+
+On the host: `cd taajfs && cargo test` includes "damage (a flipped byte anywhere) is an error, never data" and a 5 GiB file on a sparse 8 GiB volume (entry 282).
+
+### Read more
+
+- [111 The TaajFS items: speed, scale and checking](../docs/journal/111-fs-items.md)
+- [282 TaajFS version 8](../docs/journal/282-taajfs-8.md)
+
+---
+
+## 10.11 Version 9: hard links
+
+### The idea
+
+A **hard link** is a second name for the same file. Both names are equal: writing through one is seen through the other, and the file is deleted only when its last name goes. Unix does this with a **link count** in the inode and directory entries that hold an **inode number**, looked up in an inode table.
+
+In a copy-on-write file system a direct pointer is a problem: every change gives the inode a **new block**, so a second name holding the old block number would keep pointing at the old file.
+
+### An analogy
+
+Two doors into one room. Painting the room is seen from either door. The room is demolished only when both doors are bricked up.
+
+The analogy fails for copy-on-write: here "painting" builds a new room next door. So instead of doors pointing at the room, both doors point at a room *number*, and a directory board says where room number N currently is.
+
+### How TheTaaJ does it
+
+Entry 321 added an **inode table**: a hidden directory in the root, whose entries are the files that have more than one name, each named by its number in hex. Its name begins with the DEL byte (`TABLE_NAME = "\x7finodes"`), which no path may hold (see `components` in section 10.7), so no client can reach it and no listing shows it.
+
+- A file with **one** name is as before: no extra read, no change on the disk.
+- At its **second** name, its inode moves into the table under a new number with link count 2, and both names become entries of kind `TYPE_LINKED` holding that number.
+- A write through any name is redirected to the table's entry, in the one place where paths are rewritten (`rewrite_path_from`), so every name sees it.
+- Removing a name lowers the count; at the last, the table's entry goes, and its blocks are freed at the commit.
+
+`taajfs/src/volume.rs:2225-2238`
+
+```rust
+    pub fn link(&mut self, from: &str, to: &str) -> Result<()> {
+        let (from_dirs, from_name) = split_leaf(from)?;
+        let (to_dirs, to_name) = split_leaf(to)?;
+        let entry = self.find_name(&from_dirs, from_name)?.ok_or(Error::NotFound)?;
+        if entry.kind == TYPE_DIR {
+            return Err(Error::IsDirectory);
+        }
+        if self.find_name(&to_dirs, to_name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        self.allow_name(to_name)?;
+        self.allow_checksums()?;
+        self.raise_version(VERSION_LINKS)?;
+        self.change(|v| {
+```
+
+`self.change(|v| { ... })` runs the change as a closure; if it fails, `change` gives back every block the change had taken. That cleanup is written once, not at every call site.
+
+Through the system: a `LINK` request (24) in the protocol, with the second path in the data field as `RENAME` does; `NotPermitted` (`EPERM`) from stores with no hard links, `/tmp` and FAT; libc's `link` and `linkat`; the `ln` program (`ln -s` for symbolic links); `tfstool link`.
+
+### Why this way
+
+From entry 321's table:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where the table lives | A hidden directory in the root | A tree of its own from the superblock: a new superblock layout, and the free map's diff, the walks, the check and repair all taught a second tree |
+| Which files are in it | Only those with two or more names | Every file numbered: a read more for every file, and every directory of every volume written again |
+| Writes through a name | Redirected where the path is rewritten | At each operation: one place cannot be forgotten by the next operation added |
+| A directory | Refused (`EPERM`) | As Unix: two parents is a loop waiting |
+| `/tmp` and FAT | `NotPermitted` | `/tmp`'s store would need shared data and its sizes counted once |
+
+### See it work
+
+On TheTaaJ (`make run64`), typed by the boot test (`TEST_KEYS`, `EXPECT_MOVE`):
+
+| Type | You should see |
+|---|---|
+| `write barn hay`, `ln barn hut`, `append hut thatched`, `cat barn` | `hay` then `thatched` |
+| `rm barn`, `append hut roof`, `cat hut` | still the lines, ending `roof` |
+| `ln docs hut2` | `ln: docs as hut2: is a directory` |
+| `ln hut tmp/hut` | `ln: hut as tmp/hut: not under the same mount` |
+| `rm hut`, `cat hut` | `cat: hut: no such file` |
+
+On the host: `cd taajfs && cargo test` includes a power cut at every write of link, link again and unlink (entry 321).
+
+### Read more
+
+- [321 Hard links: TaajFS version 9](../docs/journal/321-taajfs-9.md)
+
+---
+
+## 10.12 Read-only files: a permission that is a place
+
+### The idea
+
+An operating system must decide who may change which files. Unix checks a user and permission bits at every `open`. A **capability** system works differently: what a program may do is decided by which handles it holds. A **capability** is an unforgeable reference that both names a thing and carries the right to use it.
+
+### An analogy
+
+A bank with two counters: one window where you can look at your statement, and one teller who can move money. Which counter you were sent to *is* your permission; nobody checks your name.
+
+It stops short because a bank can see your face. A channel request carries no identity at all, which is the point.
+
+### How TheTaaJ does it
+
+The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
+
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:948-970`, shown in full:
+
+```rust
+pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
+    let request = *request;
+    // Checked here, once, before anything is done - not in each
+    // operation, where a new one could forget.
+    let changes = matches!(
+        request.op,
+        protocol::WRITE
+            | protocol::TRUNCATE
+            | protocol::REMOVE
+            | protocol::STALL
+            | protocol::CRASH
+            | protocol::MKDIR
+            | protocol::RENAME
+            | protocol::TOUCH
+            | protocol::CHMOD
+            | protocol::CHOWN
+            | protocol::UTIMES
+            | protocol::SYMLINK
+            | protocol::LINK
+    );
+    if changes && access == Access::ReadOnly {
+        return Err(Status::ReadOnly);
+    }
+```
+
+`matches!` is a **macro** (its name ends in `!`) that answers "does this value match any of these patterns?" as a `bool`. Every operation added later (`MKDIR`, `RENAME`, `TOUCH`, `CHMOD`, `LINK` ...) joined this one list; that was its whole permission work (entries 026, 029).
+
+Refusing before the name is examined matters: a read-only client that tries to remove `secret` gets `ReadOnly` whether or not `secret` exists, so the refusal does not leak which files exist (entry 022).
+
+The shell gives programs one channel or the other: `with files COMMAND` grants the changing channel, `with readonly COMMAND` the reading one. Since entry 115 the idea goes further: a node opened from a read-only channel, or without `WRITE`, refuses every change, so a program can be handed **one file** to read and nothing else (section 10.17).
+
+The same entry added `STALL`, a test request that makes the service answer and then sleep, to test clients facing a hung service. It is allowed only on the changing channel, capped at 30 seconds, and logged every time (entry 022).
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where read-only lives | Which channel a request came on (entry 022) | A flag in the request: anyone can leave it out. A client table: channels carry no identity |
+| Where it is checked | One list, before any operation runs (entry 022) | In each operation: the next one added could forget |
+| Order of checks | Refused before the name is looked at (entry 022) | Answering `NotFound` or `ReadOnly` depending on the name: tells which files exist |
+| A test hook for hangs | `STALL`, changing channel only, 30 s at most, logged (entry 022) | No hook: a hung service could not be tested on demand |
+
+### See it work
+
+On TheTaaJ (`make run64`), from entry 022's testing note and the boot test's `EXPECT_GIVEN`:
+
+| Type | You should see |
+|---|---|
+| `with readonly given` | `given: the screen, and the files (N of them), to read only` |
+| `write t hello` then `with readonly cat t` | `t: 6 bytes`, then `hello` |
+| `with readonly write t gone` | `write: t: the files are read-only here` |
+| `with readonly mkdir x` | `mkdir: x: the files are read-only here` |
+
+On the host: `cd fileserver && cargo test` includes the refusal of every changing request on a read-only channel.
+
+### Read more
+
+- [022 Read-only files, a stalled service, and a kernel too big to boot](../docs/journal/022-read-only-files-a-stalled-service-and-a-kernel-too-big-to-boot.md)
+
+---
+
+## 10.13 The current directory: a place the file service never hears about
+
+### The idea
+
+The **current directory** (or working directory) is where relative names start. `notes` means "notes in the current directory"; `/notes` means "notes in the root". `..` means the parent. In Unix the kernel stores each process's current directory; `chdir()` is a system call and a child inherits its parent's.
+
+### An analogy
+
+You remember which aisle of the warehouse you are standing in, and tell the forklift driver "shelf 3 of aisle 12", never "shelf 3 here". The driver never needs to know where you are.
+
+It stops being exact when someone removes aisle 12 while you stand in it: you still believe you are there, and only find out when you next ask.
+
+### How TheTaaJ does it
+
+Entry 028 weighed the places the current directory could live: the kernel (which knows nothing of files), the file service (which would hold state about clients, lost on restart, and cannot tell clients apart anyway), or **the client**. It chose the client. The file service still receives only whole paths; turning `../plan` into `docs/plan` happens before the request is sent, by one 12-line function:
+
+`fileserver/src/path.rs:34-51`
+
+```rust
+pub fn resolve(directory: &str, path: &str) -> String {
+    // Where to start: nowhere for a path from the root, else the names
+    // of the directory. `chain` runs through one list of names and then
+    // the other, as if they were a single path.
+    let from = if path.starts_with('/') { "" } else { directory };
+    // Views into the two strings: no name is copied until the join.
+    let mut names: Vec<&str> = Vec::new();
+    for name in from.split('/').chain(path.split('/')) {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop(); // at the root: nothing to pop, and no error
+            }
+            name => names.push(name),
+        }
+    }
+    names.join("/")
+}
+```
+
+It is a **stack of names**: a name is pushed, `..` pops one, `.` and empty names do nothing.
+
+| I am in | I type | Result |
+|---|---|---|
+| `docs/notes` | `today` | `docs/notes/today` |
+| `docs/notes` | `../plan` | `docs/plan` |
+| `docs/notes` | `/welcome` | `welcome` |
+| `docs` | `../../..` | `` (the root) |
+
+(From entry 028.) `split` gives an **iterator**, and `chain` glues two iterators end to end; nothing is built in between. The function returns an owned `String` because the result is new text; the borrowed views (`&str`) cannot outlive the strings they look into.
+
+It works on the **text alone**. That is correct only because, at the time, TheTaaJ had no symbolic links: with links, `a/..` may not be the directory `a` sits in. Entry 028 said this is the function that must change if links arrive. When they did (version 8), they were made the client's job too: the service answers `Link`, and the client re-resolves from the link's target (section 10.10).
+
+**The shell** keeps one string and has `cd` and `pwd`. The check is one question to the service, "is that a directory?", over the read-only channel:
+
+`user/src/bin/shell.rs:852-865`
+
+```rust
+    fn chdir(&self, argument: &str) -> Result<(), String> {
+        let wanted = path::resolve(&self.directory.borrow(), argument);
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else {
+            return Err(String::from("no file service"));
+        };
+        match files.stat(&wanted) {
+            Ok((Kind::Directory, _)) => {
+                *self.directory.borrow_mut() = wanted;
+                Ok(())
+            }
+            Ok((Kind::File | Kind::Symlink, _)) => Err(String::from("not a directory")),
+            Err(error) => Err(String::from(error.describe())),
+        }
+    }
+```
+
+`self.directory` is a `RefCell<String>`. The shell's methods take `&self`, a shared borrow, through which Rust normally forbids changes. `RefCell` moves that check to run time: `borrow()` gives a reader, `borrow_mut()` the one writer, and a conflict panics. The price is keeping borrows short (entry 028). `cd` must be a shell built-in: a program is another process, and changing its own directory would not change the shell's.
+
+**Programs are told their directory** the way they are told their arguments: init puts it, as one message, in a channel handed to the program at start (`abi::startup::DIRECTORY`). `taaj::file_service()` reads it and builds the client's `Files` in that directory, so `cat`, `write` and `rm` understand `../plan` without a line of them changing.
+
+**Which `ls` is `ls`?** A bare command name is not resolved against the current directory, or a file called `ls` in whatever directory you stand in would replace the real one. The shell looks in the root and then in `/bin` (section 10.20); a name with a `/` in it is a path.
+
+**The directory can vanish.** The shell holds a name, not the directory. `cd gone`, then `rm ../gone`, then `ls` answers `ls: .: no such file or directory`; `cd ..` gets out (entry 028).
+
+### Why this way
+
+From entry 028's table:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where the current directory lives | In the client (the shell; each program) | The kernel (knows nothing of files); the file service (per-client state, lost on restart) |
+| How `..` is resolved | On the text, by a stack of names | Asking the disk at each step: needed only with symbolic links, and costs a request per name |
+| `..` at the root | Stays at the root | An error: the result would depend on depth |
+| Does the service accept `..` | No, still refused | A second, different resolver in the service |
+| How a program learns the directory | A startup message, like the arguments | The shell rewriting arguments: it cannot know which words are paths |
+| A bare command name | The program in the root (later root, then `/bin`) | The current directory first: a file there could replace `ls` |
+| The directory as authority | A name only | A directory handle that confines the program: better, bigger, later (entry 120 built it, section 10.19) |
+
+### See it work
+
+On TheTaaJ (`make run64`), from the boot test's keys and `EXPECT_CD`:
+
+| Type | You should see |
+|---|---|
+| `pwd` | `/` |
+| `cd docs` then `pwd` | `/docs` |
+| `write here inside` | `here: 7 bytes` |
+| `cd deep`, `pwd`, `cat ../here` | `/docs/deep`, then `inside` |
+| `append /docs/here more` | `/docs/here: 12 bytes` |
+| `cd /welcome` | `cd: /welcome: not a directory` |
+| `cd nowhere` | `cd: nowhere: no such file or directory` |
+| `mkdir gone`, `cd gone`, `rm ../gone`, `ls` | `ls: .: no such file or directory` |
+
+On the host: `cd fileserver && cargo test path` runs the tests of `resolve`.
+
+### Read more
+
+- [028 The current directory](../docs/journal/028-the-current-directory.md)
+
+---
+
+## 10.14 Moving versus copying
+
+### The idea
+
+**Moving** (renaming) a file changes **names**: the data stays where it is, and only directory entries change. **Copying** changes **data**: afterwards there are twice as many blocks.
+
+A safe move must be **atomic**: at every instant, including the instant the power dies, the thing is wholly in the old place or wholly in the new one. Doing it by hand as "copy, then delete" leaves a moment with two copies; "delete, then write" leaves a moment with none.
+
+POSIX's `rename()` also **replaces** an existing destination atomically. Programs depend on this to save safely: write `x.tmp`, then rename it over `x`.
+
+### An analogy
+
+Moving a book between shelves is changing its label in the catalogue; copying it is photocopying every page. One is a pen stroke, the other takes as long as the book is thick.
+
+The analogy misses what makes a two-directory move hard: both catalogue cards must change together, or none.
+
+### How TheTaaJ does it
+
+**Rename in one commit.** A move between two directories changes two paths of the tree. Entry 029 rejected a clever "find the fork and patch both branches" in favour of two plain steps on an **uncommitted** tree: remove the entry from the old directory (producing a new root, written but not committed), then add it to the new directory *starting from that root*, then commit once. This is the end of `Volume::rename`:
+
+`taajfs/src/volume.rs:3256-3264`
+
+```rust
+                // (What it replaces is taken out first here too: put
+                // over a name of a file in the inode table, J109, it
+                // would be written into the table, as a write is.)
+                let mut without = v.rewrite_path(&from_dirs, from_name, None)?;
+                if target.is_some() {
+                    without = v.rewrite_path_from(without, &to_dirs, to_name, None)?;
+                }
+                v.rewrite_path_from(without, &to_dirs, to_name, Some(moved))?
+            };
+```
+
+Why it is safe: the intermediate tree, where the file is in neither place, really is on the disk for a moment, but nothing points at it. After a power cut, mount follows the old superblock and counts those blocks as free. "Atomic is about what is reachable, not about what is written" (entry 029). No data block is touched: the moved entry keeps the same inode, size and kind.
+
+**What a move refuses**, checked before anything is written:
+
+`taajfs/src/volume.rs:3213-3223`
+
+```rust
+        if entry.kind == TYPE_DIR {
+            // Inside itself: the way to the new place leads through the
+            // old one. (Slices compare element by element.)
+            let through = from_dirs.len() + 1;
+            if to_dirs.len() >= through && to_dirs[..through - 1] == from_dirs[..] && to_dirs[through - 1] == from_name {
+                return Err(Error::IntoItself);
+            }
+            if to_dirs.len() + 1 + self.height((entry.inode, entry.check))? > MAX_DEPTH {
+                return Err(Error::Name);
+            }
+        }
+```
+
+A directory may not move into itself (it would be cut loose from the tree), and a move may not bury directories deeper than 16 levels (the next mount would refuse the volume). The second was found by listing the invariants `mkdir` protects and asking, for each, whether `rename` could break it without calling `mkdir` (entry 029). `to_dirs[..through - 1]` is a **slice**, a view of part of a list; `==` on slices compares them element by element.
+
+**Replacing.** Entry 029 first refused to replace an existing destination, so a typo could not destroy a file. Entry 101 changed this to POSIX's rule because compilers, `make` and editors depend on write-then-rename: a file over a file, or a directory over an *empty* directory, in the same commit; other pairs are refused (`IsDirectory`, `NotDirectory`, `NotEmpty`).
+
+**`mv`** is now `mv FROM... TO`: one `RENAME` request per source; if `TO` is a directory, each source goes into it (`user/src/bin/mv.rs`). "Into a directory" is decided in the program, by a `stat` first, not in the service: "a convenience belongs in the program that offers it" (entry 029).
+
+**`cp`** is an ordinary client loop: read the source, append to the destination. It is **not atomic**: a power cut in the middle leaves a short copy. A truly atomic copy would need two entries sharing blocks (a "reflink"), which would end the rule that a block belongs to exactly one file; entry 029 left that as a format decision of its own. Since entry 093, `cp` gathers a megabyte before each append, so a big copy is a few commits, not one per kilobyte.
+
+Between two mounts (two file services) a rename fails with `EXDEV`, as between two file systems on Unix (section 10.18).
+
+### Why this way
+
+From entries 029 and 101:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| How a move across directories stays atomic | Two rewrites, the second on the first's uncommitted root; one commit | Finding the fork and patching both branches: fewer blocks written, many more cases |
+| Destination exists | Replaced as POSIX does (entry 101; first refused in entry 029) | Refusing: every safe save needed a `remove` first, with a moment where `x` did not exist |
+| A directory into itself | Refused, by comparing names | (It would orphan the directory) |
+| Depth after a move | Checked: place + height within 16 | Not checking: the volume would stop mounting |
+| The second path in the protocol | In the data field | A new request layout |
+| "Into a directory" | In `mv`/`cp`, by a `stat` first | In the service: a command-line habit, not a file-system fact |
+| `cp` | A client loop of read and append | Shared blocks (a reflink): a format change that needs its own thinking |
+
+The cost entry 029 noted: the shared part of the two paths is written twice, so a move on a completely full disk can fail with "the file system is full" though it keeps no space.
+
+### See it work
+
+On TheTaaJ (`make run64`), from the boot test's keys and `EXPECT_MOVE`:
+
+| Type | You should see |
+|---|---|
+| `write home yes`, `mv home house`, `cat house` | `yes` |
+| `mv house docs`, `ls docs/house` | `       4  docs/house` |
+| `cp welcome docs` | `docs/welcome: 20 bytes` |
+| `mv docs docs` | `mv: docs to docs/docs: a directory cannot be moved into itself` |
+| `mv docs rooted` (a file) | `mv: docs to rooted: not a directory` |
+| `mv none x` | `mv: none to x: no such file or directory` |
+| `cp docs x` | `cp: docs: is a directory` |
+| `mv one` | `usage: mv FROM... TO` |
+| `with readonly mv rooted x` | `mv: rooted to x: the files are read-only here` |
+
+On the host: `tools/tfstool-rs/target/release/tfstool mv IMAGE FROM TO` renames on an image. `cd taajfs && cargo test rename` runs the volume's rename tests.
+
+### Read more
+
+- [029 Moving and copying](../docs/journal/029-moving-and-copying.md)
+- [101 TaajFS version 6 (the rename that replaces)](../docs/journal/101-taajfs-6.md)
+
+---
+
+## 10.15 Faster writes through memory objects
+
+### The idea
+
+When every operation has a fixed cost, the way to go faster is to do **fewer operations**, each carrying more. On TaajFS each change costs a new data block, a new inode, new directories up to the root and a superblock with two flushes, whether it changes one byte or a megabyte. So the size of each write request decides the speed.
+
+### An analogy
+
+Sending a book as a thousand postcards, each needing its own stamp and its own signature on delivery, versus sending it in one box by courier.
+
+The analogy holds well; it only hides that the courier's box must be checked carefully on arrival, because the sender packed it.
+
+### How TheTaaJ does it
+
+Entry 093 measured five ways of writing a megabyte; all took about 2.4 s, which said the cost was per request, not per byte. A request carried at most one message, about 1 KB then. Four changes followed:
+
+- **`WRITE_FROM`** (request 15): the bytes travel in a memory object lent with the request, up to 1 MiB per request, one commit per request.
+- **Streams gathered**: when a program's output goes into a file, `fs` takes every message already waiting on that stream (up to 64) and adds them in one write.
+- **stdio**: `fopen` gives a file a 64 KB buffer.
+- **`cp`** appends a megabyte at a time.
+
+The client side copies the data into a new memory object, then lends it, read-only, once per megabyte:
+
+`user/src/files.rs:703-724`
+
+```rust
+fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
+    let memory = crate::memory_create(data.len() as u64).map_err(FileError::Unreachable)?;
+    let filled = crate::memory_map(memory, true).map(|base| {
+        // SAFETY: the object is at least data.len() bytes, mapped
+        // writable, and ours alone until unmapped.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), base, data.len()) };
+        let _ = crate::memory_unmap(base);
+    });
+    // ...
+    for start in (0..data.len()).step_by(protocol::WRITE_FROM_MAX) {
+        let length = (data.len() - start).min(protocol::WRITE_FROM_MAX);
+        let place = [(start as u64).to_le_bytes(), (length as u64).to_le_bytes()].concat();
+        let request = Request { op: protocol::WRITE_FROM, name, number: offset, data: &place };
+        let mut reply = [0u8; MESSAGE_MAX];
+        written = crate::duplicate(memory, crate::rights::READ | crate::rights::TRANSFER)
+            .map_err(FileError::Unreachable)
+            .and_then(|lent| exchange(channel, patience, request, &[lent], &mut reply))
+```
+
+`unsafe` marks code the compiler cannot check, here copying raw bytes to an address. Rust requires the programmer to say so, and the project's habit is a `SAFETY:` comment saying why it holds. `step_by` gives the start of each megabyte with no counter to get wrong (entry 093).
+
+The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
+
+`fileserver/src/lib.rs:785-798`
+
+```rust
+    let written = (|| {
+        if access == Access::ReadOnly {
+            return Err(Status::ReadOnly);
+        }
+        let start = request.data.get(..8).and_then(protocol::number).ok_or(Status::BadRequest)?;
+        let length = request.data.get(8..16).and_then(protocol::number).ok_or(Status::BadRequest)?;
+        let start = usize::try_from(start).map_err(|_| Status::BadRequest)?;
+        let length = usize::try_from(length).map_err(|_| Status::BadRequest)?;
+        if length > protocol::WRITE_FROM_MAX {
+            return Err(Status::BadRequest);
+        }
+        let bytes = start.checked_add(length).and_then(|end| from.get(start..end)).ok_or(Status::BadRequest)?;
+        store.write(request.name, request.number, bytes)
+    })();
+```
+
+`start.checked_add(length)` matters: a hostile client could send `u64::MAX`, and plain `+` would wrap round to a small number that passes the bounds check. A host test sends exactly that (entry 093).
+
+Results (entry 093, x86_64 in QEMU, about 1 MB each):
+
+| Write | Before | After |
+|---|---|---|
+| `write()`, 64 KB at a time | 2.41 s | 0.24 s |
+| stdio, 100-byte lines | 2.39 s | 0.25 s |
+| a stream, `pipes lines 100000 > d.txt` | 2.36 s | 0.39 s |
+| `cp d.txt e.txt` | 4.44 s | 0.36 s |
+
+The reverse direction already existed: `READ_INTO` (request 11) fills a lent memory object with up to 4 MiB of a file, which is how programs are loaded.
+
+### Why this way
+
+From entry 093's table:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| How big writes travel | A memory object, like `READ_INTO` | Many messages in one "transaction": fs would hold half a change between requests, and a client dying in the middle would leave it hanging |
+| When fs commits | Still before answering: every answered write is on the disk | Write-back (answer first, commit later): an error such as "disk full" could no longer reach the `write()` that caused it |
+| The largest `WRITE_FROM` | 1 MiB | 4 MiB like `READ_INTO`: writing is slower, and fs must answer others within init's 4 seconds |
+| Gathering stream messages | What is already waiting, up to 64 | Waiting a little for more: a program that writes one line and waits for its reader would wait for nothing |
+| stdio's buffer | 64 KB for files, `BUFSIZ` for the rest | Raising `BUFSIZ`: programs size arrays by it, and screen output would come in lumps |
+
+### See it work
+
+On TheTaaJ (`make run-disk`, then `make run64`), from entry 093's testing note:
+
+| Type | You should see |
+|---|---|
+| `time with files cp src/tcc/tccgen.c copy.c` | `copy.c: 273655 bytes`, then `took 0.xx s` (0.17 s in the entry's scripted boot) |
+| `with files wc copy.c` | `9197 lines, 32363 words, 273655 bytes` |
+
+On the host: `cd fileserver && cargo test writes_from_memory` (both stores; past the object, wrapping round, more than 1 MiB and the read-only channel are each refused and change nothing).
+
+### Read more
+
+- [093 Faster writes](../docs/journal/093-faster-writes.md)
+
+---
+
+## 10.16 Group commits
+
+### The idea
+
+A **flush** is the slowest thing a disk does. If every request commits on its own, many programs writing at once cause many flushes in a row, each waiting for the last. A **group commit** puts the changes of all requests that are already waiting into one commit, with one set of flushes. Databases have done this for decades. The rule that must survive: a reply still means "it is on the disk".
+
+### An analogy
+
+A lift that waits for everyone already standing in the lobby before it leaves, instead of carrying one person per trip. Nobody waits for people who have not arrived yet.
+
+The analogy stops at failure: if the lift breaks down, everyone in it is affected, so every request in a failed group must be told it failed.
+
+### How TheTaaJ does it
+
+The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds the store, serves the request that woke it and every request already waiting, up to 32, then commits once and only then sends the answers:
+
+`user/src/bin/common/serve.rs:492-531`
+
+```rust
+        // The group: this request, and every one already waiting.
+        service.store.hold();
+        let mut stall = None;
+        let mut end = None;
+        let mut served = 0;
+        loop {
+            match serve_one(&mut service, from) {
+                Served::Answer(answer) => answers.push(answer),
+                Served::Nothing => {}
+                Served::Stall(answer, ticks) => {
+                    answers.push(answer);
+                    stall = Some(ticks);
+                }
+                Served::End => end = Some(0),
+                Served::Fail(code) => end = Some(code),
+            }
+            served += 1;
+            if stall.is_some() || end.is_some() || served >= GROUP_MAX {
+                break;
+            }
+            match taaj::port_wait(port, &mut keys, Some(taaj::ticks())) {
+                Ok(Some(_)) => from = keys[0],
+                _ => break,
+            }
+        }
+
+        // On the disk, then answered.
+        if let Err(status) = service.store.commit_held() {
+            // Every answer said what its request did, and none of it is
+            // on the disk: each is told so instead. What this service
+            // keeps in memory - the open files' paths, renamed with the
+            // tree - is no longer what the disk holds, so it ends, and
+            // init starts it again from what the disk does hold.
+            println!("[{name}] cannot write the disk: {}; {} requests answered with that, and ending", status.describe(), answers.len());
+            for answer in answers.drain(..) {
+                answer.refuse(status);
+            }
+            return 3;
+        }
+        for answer in answers.drain(..) {
+```
+
+`port_wait` with a deadline of "now" (`Some(taaj::ticks())`) asks "is anything else already waiting?" without sleeping. A program alone never waits for a group: its next request comes only after its answer, so its group is a group of one.
+
+Inside TaajFS, `hold` makes `commit` record the new root as **pending** instead of writing a superblock; the next change builds on the pending tree, and `commit_held` publishes the last one:
+
+`taajfs/src/volume.rs:1400-1406`
+
+```rust
+    fn commit(&mut self, new_root: Ptr) -> Result<()> {
+        if self.holding {
+            self.pending = Some(new_root);
+            return Ok(());
+        }
+        self.commit_as(new_root, self.sb.version)
+    }
+```
+
+Three things had to be right (entry 226): a request that fails in the middle of a group must not free the earlier held changes' blocks (the free map rebuild walks the pending tree too); a version raised in the middle of a group first commits what is held (see `raise_version` in section 10.6); and a group whose commit fails answers every request with `DiskError`, then `fs` ends so init restarts it from what the disk holds.
+
+Numbers (entry 226): eight programs each making a 1 KiB file needed 0.5 flushes per file instead of 4.0. With four writers at once, small files were 22% faster emulated and 18% on two CPUs under KVM. The test disks use QEMU's `cache=unsafe`, which answers flushes without waiting, so on a real disk the saving is larger than these times show.
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Who is in a group | Only requests already waiting, up to 32 (entry 226) | Waiting for more: a lone program would be slowed for nothing |
+| Meaning of an answer | Unchanged: sent after the group's commit (entry 226) | Answering first: an answer would no longer mean "on the disk" |
+| A failed group commit | Every request told `DiskError`; the service ends and is restarted (entry 226) | Carrying on: its memory (open files' paths) no longer matches the disk |
+| Without `hold` | Every call commits before it returns, as the C tool does (entry 226) | Always holding: `crosscheck.sh` could no longer compare the two tools |
+
+Not done (entry 226): each change in a group still writes its own copy of the directories above it; only the superblock and flushes are shared.
+
+### See it work
+
+On the host:
+
+```
+cd taajfs && cargo test held
+cd fileserver && cargo run --release --example blocks
+```
+
+The second prints the `8 programs at once` rows, with 0.5 and 0.2 flushes per file (entry 226).
+
+`make fsbench64-test` prints `fsbench: small files, 1 KiB, 200 of them from 4 threads at once: made and written N us each`, and a column for it in the summary table.
+
+### Read more
+
+- [226 Group commits](../docs/journal/226-group-commits.md)
+
+---
+
+## 10.17 Open files as handles: OPEN gives a channel
+
+### The idea
+
+An **open file** in Unix is an object in the kernel: a **file descriptor** points at it, it points at the file's inode, and it keeps the **offset**. Because it points at the file and not at the name, a program that has a file open keeps reading the same file even if it is renamed, and even if it is **unlinked**: the data stays until the last descriptor closes. Descriptors can also be handed to child processes.
+
+### An analogy
+
+Having the book in your hands versus having its call number. If the library re-shelves the book, a call number leads you to whatever is on that shelf now; the book in your hands is still the book.
+
+The analogy breaks for removal: a removed book here is not destroyed while you hold it, it waits in a back room until the last reader gives it back.
+
+### How TheTaaJ does it
+
+Before entry 115 an open file was a path, an offset and flags kept by libc; the service remembered nothing. Renaming a file made the next read find whatever had that name now. Entry 115 added **`OPEN`** (request 16): it names a path and flags (`READ`, `WRITE`, `DIRECTORY`, `CREATE`, `EXCLUSIVE`, `TRUNCATE`) and brings one end of a new channel. The service keeps that end; every later request on it is about that file or directory.
+
+The service keeps a table of **nodes**, one per channel:
+
+`fileserver/src/nodes.rs:86-101`
+
+```rust
+pub struct Node {
+    /// Where it is now, from the root of the volume ("" is the root).
+    pub path: String,
+    pub kind: Kind,
+    /// What its channel allows.
+    pub access: Access,
+    /// Whether it was opened from a channel that may change files: then
+    /// it may be marked changed now (TOUCH) even if it was opened only to
+    /// read, as POSIX lets anyone who may write a file stamp it
+    /// (futimens on a descriptor opened O_RDONLY).
+    pub may_touch: bool,
+    /// A file removed while open: it waits in REMOVED.
+    removed: bool,
+    /// A directory that was removed: there is nothing here any more.
+    gone: bool,
+}
+```
+
+Slots 0 and 1 are the root, open to change and open to read: the service's two request channels. So **every channel speaks one protocol**: a file's channel takes requests with no name; a directory's channel takes names inside that directory:
+
+`fileserver/src/nodes.rs:147-167`
+
+```rust
+    pub fn resolve(&self, id: NodeId, name: &str) -> Result<(String, Access), Status> {
+        let node = self.get(id).ok_or(Status::BadRequest)?;
+        if node.gone {
+            return Err(Status::NotFound);
+        }
+        if names(name).next().is_none() {
+            return Ok((node.path.clone(), node.access));
+        }
+        if node.kind == Kind::File {
+            return Err(Status::NotDirectory);
+        }
+        let path = if node.path.is_empty() { names(name).collect::<Vec<_>>().join("/") } else { format!("{}/{}", node.path, names(name).collect::<Vec<_>>().join("/")) };
+        // Reached through a name: REMOVED is the service's own.
+        if names(&path).next() == Some(REMOVED) {
+            return Err(Status::NotFound);
+        }
+        if path.len() > protocol::NAME_MAX {
+            return Err(Status::BadName);
+        }
+        Ok((path, node.access))
+    }
+```
+
+Because `..` was never a valid name in the protocol, a name on a directory's channel cannot climb out of that directory. That property is what sections 10.18 and 10.19 build on.
+
+**Following the file.** The stores still work by path. After a successful rename, every node whose path is the old one, or under it, gets its path rewritten. A removal of an open file only takes its name away: the file is renamed into a hidden directory, `.taaj-removed`, until its last channel closes ("NFS's silly rename, done by the service itself", entry 115). If the service stops with files there, `Nodes::new` empties it at the next start, as Unix empties its orphan list at mount.
+
+**The offset stays in the client**, in libc: every read says where it reads from. **libc's descriptors** hold a `taaj::files::File` shared through an `Arc` (Rust's reference-counted shared pointer); when the last `dup` of a descriptor goes, the `File` is dropped and its `Drop` closes the channel. A descriptor handed to a child by `posix_spawn` is the file's channel, not its name.
+
+**Waiting on many channels.** The service waits on every open file's channel. Entry 115 raised the kernel's single-wait limit from 32 to 256 and capped open files at 200. Today the service waits through one **port** (the loop above uses `port_wait`), and `OPEN_MAX` is 768 (`fileserver/src/lib.rs`).
+
+### Why this way
+
+From entry 115's decisions:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where open files are kept | A table in the file service; the kernel sees only channels | Kernel open-file objects: against the pure microkernel |
+| How a node follows its file | Paths kept up to date on rename | Opening by inode number: a second way into every store; at the time a format change |
+| A removed open file | Set aside in `.taaj-removed` | An unlinked inode outside the tree: before version 7 mount would have reused its blocks |
+| Protocol | One protocol, the root as a directory | A second protocol for open files |
+| The offset | In the client | In the service: a place per channel, shared with children in ways POSIX only half promises |
+| Stamping a file opened to read | Allowed if opened from a changing channel (`may_touch`) | Refusing: stricter than POSIX; `clib`'s `futimens` check caught it |
+
+What it costs: one more channel per open file, and the service waiting on many channels.
+
+### See it work
+
+On TheTaaJ (`make run64`): `with programs handles` prints `handles: 45 checks, all passed` (the count is the `check(` calls in `kernel/kernel64/scripts/handles.c`, minus one). `echo hello > note`, `mv note memo`, `cat memo` prints `hello`.
+
+On the host: `cd fileserver && cargo test nodes` runs `open_files_follow_their_file_in_memory`, `..._on_disk` and `a_removed_open_file_left_by_a_stop_is_removed_at_the_start` (entry 115).
+
+Automated: `make handles64-test` and `make aarch64-handles-test`; one boot per architecture runs `handles.c`, `namespace.c`, `at.c`, `tmp.c`, `dev.c` and `proc.c`.
+
+### Read more
+
+- [115 Open files as handles](../docs/journal/115-file-handles.md)
+
+---
+
+## 10.18 A namespace per process: mount and unmount
+
+### The idea
+
+A **namespace** is the map from path names to the things they name. **Mounting** attaches a file system at a path (a **mount point**), so that everything under that path comes from it. In classic Unix there is one mount table for the whole machine, kept by the kernel; Linux later added mount namespaces per group of processes. Plan 9 went further: every process has its own namespace, built from the file servers it holds connections to.
+
+### An analogy
+
+Each worker in an office has a personal map of the filing cabinets, with sticky notes like "the drawer labelled /tmp is really that cabinet in the basement". Two workers can have different notes; the cabinets do not know about either map.
+
+The analogy stops at sharing: a new worker starts with a copy of their manager's notes, and from then on the two copies are separate.
+
+### How TheTaaJ does it
+
+A pure microkernel has no file systems to mount. But since entry 115 a directory is a channel a program holds. So a mount is **a path and a directory handle, in the program's own memory** (entry 118). The table lives in `taaj::files::Files`, the client library both libc and Rust programs use, and every request goes through `route`:
+
+`user/src/files.rs:204-215`
+
+```rust
+    fn route(&self, name: &str) -> (Handle, String, bool) {
+        let whole = self.path(name);
+        let deepest = self
+            .mounts
+            .iter()
+            .filter_map(|mount| under(&mount.at, &whole).map(|rest| (mount, rest)))
+            .max_by_key(|(mount, _)| mount.at.len());
+        match deepest {
+            Some((mount, rest)) => (mount.directory.channel(), String::from(rest), rest.is_empty()),
+            None => (self.requests, whole, false),
+        }
+    }
+```
+
+1. The name is resolved against the current directory, `..` included, by text (section 10.13). That is where `..` crosses mounts: `/m/..` is `/`, whatever is mounted at `/m`.
+2. The **deepest** mount the path is under wins (`max_by_key` on the length of the mount path).
+3. What goes on the wire is the rest of the path, a name inside the mounted directory. The service's `Nodes::resolve` never lets it out of that directory.
+
+The iterator chain reads left to right: take each mount, keep those the path is under (`filter_map` both filters and transforms), and pick the one with the longest path.
+
+The rules a C program sees (entry 118): `rename` between two mounts fails with `EXDEV`; a mount point cannot be removed or renamed (`EBUSY`); a listing shows a mount in its parent directory even if nothing there has that name. The C calls are `taaj_mount(at, directory, flags)` and `taaj_unmount(at)` in `taaj.h`; `TAAJ_MOUNT_READ_ONLY` makes everything under the mount read-only.
+
+**A `Files` is never changed in place.** `mounted`, `unmounted` and `moved_to` (chdir) each return a new one, sharing the directories through `Arc`. libc keeps the current one in an `Arc<Files>` and swaps it, so a thread in the middle of a request finishes it with the namespace it started with (entry 118).
+
+**A child gets its parent's mounts.** `posix_spawn` sends each mount, with a copy of its directory's channel, on the channel that already carries descriptors 3 and up. The child's libc reads them before `main`. After that the two tables are separate.
+
+Every program's own start builds its namespace this way:
+
+`user/src/lib.rs:1337-1341`
+
+```rust
+    let files = mount(files, "/tmp", "tmp");
+    // /mnt (J67): the FAT volume on the disk, by the mnt service.
+    let files = mount(files, "/mnt", "mnt");
+    let files = mount(files, "/dev", "dev");
+    Some(mount(files, "/proc", "proc"))
+```
+
+Each `mount` happens only if the program was given that service by name (section 10.20).
+
+### Why this way
+
+From entry 118's decisions:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where the namespace lives | In the client library | A "mount service" every name goes through: one more hop per request, and one more program everything depends on |
+| The call | `taaj_mount(at, directory, flags)` | Linux's `mount(source, target, type, ...)`: there is nothing to start; the directory is already served |
+| What a mount follows | The directory, opened once at mount time (a bind mount) | The name: a renamed directory would vanish from the mount |
+| How a child gets mounts | On the descriptors channel, before `main` | A new startup handle every starter of programs must know |
+| A mount point that does not exist | Allowed, as Plan 9 | Unix's rule: a sandbox mounting at `/data` would have to make `/data` in a tree it cannot write |
+
+### See it work
+
+On TheTaaJ (`make run64`): `with programs namespace` prints `namespace: 38 checks, all passed`. In the boot test, `ln hut tmp/hut` answers `ln: hut as tmp/hut: not under the same mount`.
+
+On the host: `cd kernel/abi && cargo test` includes `a_mount_goes_with_the_descriptors` (entry 118).
+
+### Read more
+
+- [118 A namespace per process](../docs/journal/118-namespaces.md)
+
+---
+
+## 10.19 Names from a directory, and a program given one directory
+
+### The idea
+
+POSIX added `openat` and its family in 2008. `openat(dirfd, "b.o", ...)` opens a name **relative to an open directory**, wherever that directory has been moved since. It serves two purposes: tools such as `find` and `rm -r` cannot be tricked into acting on the wrong files by a rename in the middle; and **sandboxes** (FreeBSD's Capsicum, Linux's `openat2` with `RESOLVE_BENEATH`, WASI) give a program one directory descriptor and nothing else.
+
+### An analogy
+
+Being handed the key to one room of a building, and no map of the building. Everything you can reach, you reach from that room.
+
+It stops being exact because a key could be copied or lost; a handle in a capability system cannot be forged, and holding nothing else really means reaching nothing else.
+
+### How TheTaaJ does it
+
+Entry 120 added the `*at` calls to libc (`openat`, `fstatat`, `mkdirat`, `unlinkat`, `renameat`, `faccessat`, `utimensat` and others). The old calls became the new ones with `AT_FDCWD`: `stat(p)` is `fstatat(AT_FDCWD, p, 0)`, so each operation has one implementation. Where a name goes (`libc/src/at.rs`, `place`):
+
+- a name from the root, or `AT_FDCWD`: the namespace, as every other call;
+- a plain name (`"f"`, `"sub/g"`): **on the directory's own channel**, so it is a name in that directory wherever it is now;
+- a name with `..`: by name in the namespace, from where the directory was opened, because a directory's channel takes no `..`.
+
+A `Files` made on a directory's channel is a whole client library rooted there, which worked at once because every channel speaks the same protocol (section 10.17).
+
+**The sandbox.** `posix_spawn_file_actions_addroot_np(actions, path)` (in `spawn.h`, `_np` meaning non-portable) starts a program whose whole tree is one directory: its channel is mounted at `/`, and its current directory is `/`. It also gets **a registry without `files` and `files.look`** (and, later, without `tmp`, `dev`, `proc`). So it holds no way to any file outside that directory. "A namespace is libc's, in the child's own memory, and a program can change it ... What a program holds is the only boundary in a capability system" (entry 120). The test does exactly that: the boxed child unmounts its `/` and finds nothing else to ask.
+
+### Why this way
+
+From entry 120's decisions:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Implementation | One per operation; old calls are `*at` with `AT_FDCWD` | Separate copies: `stat` and `fstatat` could drift |
+| A name with `..` from a directory | By name in the namespace, from where it was opened | Following the real parent: needs the service to know a directory's parent |
+| The sandbox's limit | `files` removed from the child's registry | Only from its namespace: a program can unmount `/` or skip libc |
+| A directory descriptor's rights | The program's rights over that directory | "Read-only because opened `O_RDONLY`": every ported program would fail to create files through it |
+
+### See it work
+
+On TheTaaJ (`make run64`): `with programs at` prints `at: 30 checks, all passed` (entry 120; the count is today's `at.c`). `ls` afterwards shows no `atdir`, `moved`, `box` or `outside` left behind.
+
+### Read more
+
+- [120 Names from a directory, and a program given one directory](../docs/journal/120-openat.md)
+
+---
+
+## 10.20 /tmp in memory, /dev, /proc and /bin
+
+### The idea
+
+Unix-like systems have a few standard places:
+
+- **`/tmp`**: scratch files that matter only while programs run. Linux usually mounts `tmpfs` there, files in memory, gone at shutdown.
+- **`/dev`**: **device files** that are not files at all. `/dev/null` swallows writes, `/dev/zero` gives zeros, `/dev/urandom` random bytes, `/dev/full` fails every write with "no space".
+- **`/proc`**: the kernel's numbers as text files: uptime, memory, one directory per process.
+- **`/bin`**: programs, kept apart from users' files.
+
+On Unix the first three are file systems inside the kernel. In a microkernel each can be a small service speaking the file protocol.
+
+### An analogy
+
+`/tmp` is a whiteboard wiped every night. `/dev/null` is a shredder slot; `/dev/zero` a tap of blank paper. `/proc` is a dashboard whose dials are read fresh every time you look.
+
+The analogy breaks for `/proc/self`: a dashboard cannot know who is looking at it, and neither can the `/proc` service (below).
+
+### How TheTaaJ does it
+
+**`/tmp` (entry 126)** is the same `fs` program started a second time, under the service name `tmp`, with no registry. With no registry it cannot ask for `disk`, so it serves a `RamStore`. Today services are described in files:
+
+`user/services/tmp.service:1-14`
+
+```
+# /tmp: the fs program with no registry, and so no disk - its files in
+# memory. Restarted empty, as /tmp is after a reboot.
+program fs
+grant tmp.in receive
+grant tmp.look.in receive
+# The requests it died serving (K148): one that did twice is refused.
+grant crashes read write
+# Where it leaves its clients' channels - open files, watches - to
+# take back when it is started again (K146). Right after `crashes`.
+grant hold send receive
+serves tmp tmp.out send delegable
+serves tmp.look tmp.look.out send delegable
+# Watched (K145), as fs is: "what does this channel allow?"
+watch tmp.look.out files-access 200
+```
+
+It has two channels like `fs`, so a program given the disk's files read-only gets `/tmp` read-only too. Being a separate service makes `rename` out of `/tmp` fail with `EXDEV`, as on Linux.
+
+**`/dev` (entry 127)** is a small service, `dev`, whose store is a table of five names:
+
+`fileserver/src/dev.rs:139-149`
+
+```rust
+    fn read(&mut self, name: &str, _offset: u64, out: &mut [u8]) -> Result<usize, Status> {
+        match device(name)? {
+            Device::Null => Ok(0),
+            Device::Zero | Device::Full => {
+                out.fill(0);
+                Ok(out.len())
+            }
+            Device::Random if (self.random)(out) => Ok(out.len()),
+            Device::Random => Err(Status::DiskError),
+        }
+    }
+```
+
+A `match` arm can carry a **guard** (`if (self.random)(out)`): `Random` is answered with bytes only if the generator succeeded; otherwise the next arm gives an error. Zeros in place of random bytes "would be a key nobody knew was weak" (entry 127). `self.random` is a function the service passes in (`taaj::random`), so the crate makes no system calls and a host test can pass its own. `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and `/dev/tty` are **libc's**, because they mean "this program's own descriptor", which a service cannot know.
+
+**`/proc` (entry 188)** is a service, `proc`, holding the system handle (which can only look). Its store makes text on each request: `uptime`, `meminfo`, `cpuinfo`, `stat`, and `PID/status`. Its store says `read_only()`, so every channel to it is read-only and an open to write fails at once with `EROFS`. `/proc/self` is resolved by libc into `/proc/PID`, because the service sees a channel, not a process; `/proc/self/exe` and `/proc/self/fd/N` are answered by libc alone.
+
+**`/bin` (entry 187).** Programs moved from the root into `/bin` on the run disks and the shared test disk. Nothing in TheTaaJ changed for it: the shell's search and libc's `exec` already looked in `/` and then `/bin` (entries 100, 101):
+
+`user/src/bin/shell.rs:1778-1788`
+
+```rust
+    fn program_path(&self, name: &str) -> String {
+        if name.contains('/') {
+            return path::resolve(&self.directory.borrow(), name);
+        }
+        let in_bin = alloc::format!("bin/{name}");
+        let files = self.look.as_ref().or(self.files.as_ref());
+        match files {
+            Some(files) if files.size(name).is_err() && matches!(files.stat(&in_bin), Ok((Kind::File, _))) => in_bin,
+            _ => String::from(name),
+        }
+    }
+```
+
+A kept run disk has old copies in the root, which would be found first; the Makefile's `put-program` removes the root's copy as it puts the new one in `/bin`, so one `make run64` migrates an old disk without touching the user's files.
+
+**Who gets them.** Each is mounted in a program only if the program was given that service: the shell gives `tmp`, `dev` and `proc` with `files` (and `tmp=tmp.look` with `files=files.look`). A program in a box (`addroot_np`) gets none of them: "a box is what it was given" is easier to check than "what it was given, plus whatever seemed harmless" (entry 127).
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| `/tmp`'s program | `fs` again, with no disk (entry 126) | A new `tmpfs` program: a second copy of the protocol to keep in step |
+| `/tmp` as a separate service | Yes (entry 126) | A directory on the disk with a flag: fills the disk's cache, and a crash would not stay inside `/tmp` |
+| `/dev/null` and friends | A service (entry 127) | libc pretending: programs without libc would find nothing |
+| `/dev/stdout`, `/proc/self` | libc (entries 127, 188) | The service: it cannot know who is asking |
+| `/dev`'s channels | One, no read-only one (entry 127) | A read-only `/dev` protects nothing and breaks `> /dev/null` |
+| Search order | Root first, then `/bin` (entry 187) | `/bin` first: programs put in the root by hand would stop running by name |
+
+### See it work
+
+On TheTaaJ (`make run64`), from the entries' testing notes:
+
+| Type | You should see |
+|---|---|
+| `echo hi > /tmp/x` then `ls /tmp` | `x` (reboot: `/tmp` is empty again) |
+| `with programs tmptest` | `tmp: 11 checks, all passed` |
+| `echo hi > /dev/null` | nothing |
+| `ls /dev` | `full`, `null`, `random`, `urandom`, `zero` |
+| `with programs devtest` | `dev: 24 checks, all passed` |
+| `cat /proc/uptime` | two numbers, like `18.67 1.93` |
+| `ls /` | `bin/`, `dev/`, `proc/`, `tmp/` among the directories, and no programs |
+
+After a boot, on the host, `tfstool ls DISK tmp` must fail: nothing of `/tmp` is on the disk (entry 126).
+
+### Read more
+
+- [126 /tmp in memory](../docs/journal/126-tmp.md)
+- [127 /dev](../docs/journal/127-dev.md)
+- [187 Programs in /bin](../docs/journal/187-bin.md)
+- [188 /proc](../docs/journal/188-proc.md)
+
+---
+
+## 10.21 GPT partitions
+
+### The idea
+
+A disk is often divided into **partitions**, each holding its own file system. A **partition table** says where each one starts and ends. The old **MBR** table sits in sector 0: four 16-byte entries with a one-byte type each. The **GUID Partition Table (GPT)**, used on nearly every disk since about 2010, sits in sector 1 with a backup copy at the disk's last sector. Each entry names its type with a 16-byte **GUID** (a globally unique identifier), and both the header and the entries carry a **CRC32**. Sector 0 then holds a "protective" MBR with one entry of type 0xEE covering the whole disk, so MBR-only tools see the disk as full.
+
+### An analogy
+
+A book's table of contents, printed twice: once at the front and once at the back, each with a checksum at the bottom of the page. If the front copy is torn, you use the back one.
+
+The analogy is close; real books just lack the checksum.
+
+### How TheTaaJ does it
+
+`taajfs::partition::find_volume` (entry 236) looks for an MBR partition of type 0x7F first (the USB stick's layout, entry 145), and otherwise for a GPT partition of TaajFS's own type GUID, `63269D6B-DB35-4854-9CD8-787AF848B87B`, a random version-4 GUID made for it:
+
+`taajfs/src/partition.rs:164-182`
+
+```rust
+pub fn find_partition_of(disk_sectors: u64, mbr_types: &[u8], gpt_types: &[[u8; 16]], read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
+    let mut sector0 = [0u8; SECTOR];
+    if !read(0, &mut sector0) {
+        return None;
+    }
+    if let Some(found) = mbr_partition(&sector0, disk_sectors, mbr_types) {
+        return Some(found);
+    }
+    // A GPT disk says so in its MBR: an entry of type 0xEE.
+    let protective = sector0[510] == 0x55 && sector0[511] == 0xAA && (0..4).any(|n| sector0[446 + 16 * n + 4] == PROTECTIVE_TYPE);
+    if !protective || disk_sectors < 3 {
+        return None;
+    }
+    // The primary table, or - if it is damaged - the copy at the end.
+    match gpt_at(1, disk_sectors, read, gpt_types) {
+        Some(found) => found,
+        None => gpt_at(disk_sectors - 1, disk_sectors, read, gpt_types).flatten(),
+    }
+}
+```
+
+It reads through a closure (`read`) rather than a device, so the same code serves `fs` (through the disk driver) and `tfstool` (from an image file). `gpt_at` believes a table only when both CRCs say it is whole, and refuses headers that claim entries past the disk or a million of them. `Option<Option<...>>` distinguishes "no valid table here" (outer `None`) from "a valid table with no TaajFS partition" (inner `None`); `.flatten()` merges the two for the backup copy.
+
+`tfstool gpt DISK IMAGE` makes a GPT disk whose one partition, starting 1 MiB in, holds a volume image. Its CRC32 is checked against the standard check value (`123456789` gives `CBF43926`), and `make tfscheck` holds the tool to `sgdisk` and `sfdisk` (`gpt-check.sh`).
+
+### Why this way
+
+Entry 236 has no decisions table; the choices below are from its "What it is" and "Checked", and the rejected options in the first two rows are inferred.
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Which table first | The MBR's 0x7F entry, then GPT (entry 236) | GPT only: the boot stick's layout is MBR |
+| TaajFS's type | A GUID of its own (entry 236) | Borrowing another system's type: other tools would take the partition for theirs |
+| A damaged primary table | The backup at the last sector, as the UEFI specification says (entry 236) | Giving up: the backup exists for exactly this |
+| Trust | Both CRCs must hold; sizes and counts checked before reading (entry 236) | Reading whatever the header claims: a hostile header could ask for millions of entries |
+
+### See it work
+
+`make gpt64-test` (both CPUs): `fs` must print `[fs] TaajFS partition: sectors 2048 to 18431` and the shell's `cat welcome` must read `Hello from the host` from the partition (`gpt-test.sh`).
+
+`make tfscheck` ends with `gpt-check passed` (or a `skip` line without sgdisk).
+
+On the host: `cd taajfs && cargo test partition`.
+
+### Read more
+
+- [236 GPT](../docs/journal/236-gpt.md)
+
+---
+
+## 10.22 FAT: USB sticks, the EFI partition, and /mnt on a second disk
+
+### The idea
+
+**FAT** (File Allocation Table) is the file system of USB sticks, SD cards, cameras and every **EFI system partition**. Its idea is simple: the disk is divided into **clusters**; a table (the FAT) has one entry per cluster saying which cluster comes next in a file, so a file is a **chain** of clusters. FAT12, FAT16 and FAT32 differ in the width of those entries. Long names (VFAT) are stored in extra directory entries beside an 8.3 short name.
+
+FAT is **not** copy-on-write: it changes the table and directories in place. After a crash it relies on a checker (`fsck.fat`, `chkdsk`) to find **lost clusters**.
+
+### An analogy
+
+A treasure hunt: each clue (cluster) says where the next one is, and an index card at the start says where the hunt begins.
+
+The analogy breaks when the card is updated before the clues are laid: someone could follow it into clues that belong to another hunt. FAT's write order is designed to avoid exactly that.
+
+### How TheTaaJ does it
+
+**The `fat` crate** (entry 248) is `core` and `alloc` only, like TaajFS, so it serves the host and TheTaaJ. It reads and writes FAT12, FAT16 and FAT32 with long names, and can `format` a new volume. Its crash rule is an order of writes:
+
+`fat/src/lib.rs:16-20`
+
+```rust
+//! FAT is not copy-on-write. Each change is written in the order that
+//! leaves the least wrong if the power goes: a file's data, then the
+//! table's links, then its directory entry. What a cut can leave is
+//! what FAT's own checkers find and mend - clusters lost, never a file
+//! with another's data.
+```
+
+A test cuts the power at each of 40 points in two writes and checks just that (entry 248).
+
+**`FatStore`** puts a FAT volume behind the same `Store` trait as every other file service. What FAT lacks, it adds: **stamps** that only grow (a file unchanged since the service started has its FAT time, shifted; a changed one a stamp past every other given), and a **rename that replaces**, done in two writes because FAT cannot do it in one (a cut between leaves the old name only).
+
+**The `mnt` service** (entry 320) serves the first FAT volume it finds on a disk other than the system's: the whole disk (as sticks are made), or a FAT partition found in its MBR or GPT (`taajfs::partition::find_fat`). It is mounted at `/mnt` in every program that gets `/tmp`, read-only where `/tmp` is. Because the installer may write the same disks, `mnt` reads the volume's boot sector again before each write, and writes nothing if it is not the one it mounted.
+
+### Why this way
+
+The first two rows are from entry 248, which has no decisions table; their rejected options are inferred. The rest are entry 320's table.
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| FAT's crash safety | Data, then table, then directory entry; removal the other way (entry 248) | Any order: a cut could leave a file with free or another file's clusters |
+| How it is tested | Against mtools and fsck.fat on real images (entry 248) | Only its own tests: a reader and writer by the same author can agree on the same mistake |
+| Which disks `mnt` serves | The other disks, by the installer's names (entry 320) | The system disk's EFI partition: another program writes it, and two writers that do not know of each other damage a FAT |
+| Which volume | The first FAT found (entry 320) | One mount point per volume: nothing yet has more than one |
+| `mnt` and the installer | A boot-sector check before each write (entry 320) | A protocol between them for a case a check covers |
+| Hard links on FAT | `NotPermitted`, EPERM (entry 321) | Links on FAT: the entry gives no reason for FAT (for `/tmp` it says the store would need shared data); inferred: FAT's directory entries have no link count |
+
+`make fatcheck` found five mistakes when it was first run, including names past ASCII read as Latin-1 instead of code page 437 (entry 248).
+
+### See it work
+
+On the host: `make fatcheck` runs the crate's 16 tests, builds the `fattool` example and runs `tools/fat-check.sh`; it ends with `fat-check: 40 checks, mtools and fsck.fat agree` (needs mtools and dosfstools installed). `cd fileserver && cargo test fat::` runs the store's tests.
+
+`make mnt64-test` boots the PC twice with a second disk (a FAT32 volume on virtio, then an MBR with a FAT16 partition on NVMe) and types, among others, `ls /mnt`, `cat /mnt/hello.txt`, `write /mnt/made.txt written by taaj`, `mkdir /mnt/made`, `cp /mnt/hello.txt /mnt/made/copy.txt`, `rm /mnt/dir/note.txt`. Afterwards, on the host, `mtype` must find `written by taaj` and `hello from the host`, and `fsck.fat -n` must find both volumes clean (`mnt-test.sh`).
+
+### Read more
+
+- [248 FAT](../docs/journal/248-fat.md)
+- [320 /mnt: a FAT volume on a second disk](../docs/journal/320-files-1.md)
+
+---
+
+## 10.23 Change notification: watches
+
+### The idea
+
+An editor showing a file, a build tool waiting for a source to be saved, a file manager's window: each needs to know when something changes. Asking again and again (**polling**) wastes work and is always late. **Change notification** (Linux's inotify, macOS's FSEvents) lets a program register interest and be told.
+
+### An analogy
+
+Subscribing to a newsletter instead of visiting the shop every day. If you do not read your mail for a long time and the mailbox fills, a final note says "you missed some issues; come and look".
+
+### How TheTaaJ does it
+
+`WATCH` (request 17, entry 233) is sent on any channel, naming what to watch, with one end of a new channel. The service keeps that end and sends events on it; closing it ends the watch. At most 16 watches at once.
+
+- A **directory** hears of the names in it: `MADE`, `CHANGED`, `REMOVED`, `RENAMED` (`old\0new`), and of itself removed or renamed. One level only, as inotify.
+- A **file** hears of itself, and `MADE` when something else takes its name.
+- **Only what is on the disk.** Changes are noted only while someone watches, and events go out after the group's commit, with the answers, so a watch never hears of a change a power cut could still take back.
+- **Overflow.** A watch channel holds 32 messages. An event that finds it full is lost, and the watch is told `OVERFLOWED` as soon as there is room: the client looks again.
+
+Who hears what is pure logic over paths, tested on the host:
+
+`fileserver/src/watch.rs:68-90`
+
+```rust
+pub fn event(watched: &str, directory: bool, change: &Change) -> Option<Vec<u8>> {
+    let to = change.to.as_deref();
+    // What is watched, itself.
+    if change.path == watched {
+        return Some(match change.what {
+            What::Made => message(event::MADE, ""),
+            What::Changed => message(event::CHANGED, ""),
+            What::Removed => message(event::REMOVED, ""),
+            What::Renamed => {
+                let mut bytes = message(event::RENAMED, "");
+                bytes.push(0);
+                bytes.extend_from_slice(to.unwrap_or("").as_bytes());
+                bytes
+            }
+        });
+    }
+    // Something else took its name: it is new.
+    if to == Some(watched) {
+        return Some(message(event::MADE, ""));
+    }
+    if !directory {
+        return None;
+    }
+```
+
+`as_deref()` turns an `Option<String>` into an `Option<&str>`, a borrowed view, so it can be compared with `Some(watched)`.
+
+A watch follows a **path**, not a file: renamed, it is told the new path and then hears nothing more. Watches survive a restart of the service, kept with its open files in init's hold (entry 300).
+
+### Why this way
+
+Entry 233 has no decisions table; these are from its "What it is" and "Not done", and the rejected options in the first three rows are inferred.
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| When events go out | After the commit, with the answers (entry 233) | At the change: a watch could hear of something a power cut takes back |
+| A full watch channel | Event lost, then `OVERFLOWED` (entry 233) | Blocking the service until the client reads: one slow client would stall everyone |
+| Cost when nobody watches | Nothing noted, no extra question to the store (entry 233) | Always noting changes |
+| What a watch follows | A path (entry 233) | The node, as open files do: possible later, when something needs it |
+
+### See it work
+
+`make watch64-test` prints `change notification (x86_64): watchcheck: 17 checks passed`, and the same for aarch64. On TheTaaJ, `with files watchcheck` prints `watchcheck: 17 checks passed`. On the host, `cd fileserver && cargo test watch`.
+
+### Read more
+
+- [233 Change notification](../docs/journal/233-watch.md)
+- [300 Open files and watches outlive the file service](../docs/journal/300-services-5.md)
+
+---
+
+## 10.24 The page cache shared with programs
+
+### The idea
+
+`mmap` maps a file into a program's memory. On Unix the kernel keeps a **page cache**: one copy of each file page in memory, mapped by every program that maps that file. Ten programs mapping one data file use one copy of it, not ten.
+
+### An analogy
+
+A reading room with one reference copy of each book, which everyone reads in place, instead of each reader photocopying the whole book. A reader who wants to scribble gets a private photocopy of just the page they scribble on.
+
+The analogy breaks at updates: here, when the book changes, the reading-room copy is not edited; a new one is made, and readers who had the old one keep it.
+
+### How TheTaaJ does it
+
+There is no kernel page cache: the kernel knows no files. Entry 322 (J79) added **`MAP`** (request 25): some bytes of a file, from a page-aligned offset, at most 4 MiB. The answer is a **sealed** memory object: it holds those bytes (zeros past the end of the file), may be read, duplicated and passed on, and can never be written by any handle. The service keeps the copies it made and gives the **same object** to anyone who asks for the same bytes of the same file, unchanged since. libc's `mmap` of a file asks for `MAP` first and maps the answer read-only, or copy-on-write if writable, so a written page becomes the writer's own.
+
+A copy goes stale at the first change that touches it, told from the same list as the watches. Some files are never kept:
+
+`fileserver/src/mapcache.rs:72-77`
+
+```rust
+/// Whether the file at `path`, with `links` names, may be kept: one
+/// name, and not a removed file still open (whose place in REMOVED a
+/// later one may have once this one is closed, with no change told).
+pub fn cacheable(path: &str, links: u32) -> bool {
+    links <= 1 && !under(path, REMOVED)
+}
+```
+
+A file with two names could be written through the other name, with no change to this path. Only the disk's store shares maps at all (`Store::shares_maps`); FAT, memory, `/dev` and `/proc` answer `NotPermitted`, and the program reads the file itself as before.
+
+**Who pays.** A memory object is counted against the program that made it: here, the file service. So the service makes a copy only while its own count stays within 32 MiB of where it started and 16 MiB below its limit; the cache holds at most 16 MiB and 64 copies, least recently given first; past the budget `MAP` answers `Busy`. While machine memory runs low, the service keeps nothing.
+
+### Why this way
+
+From entry 322's table:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Who makes the shared copy | The file service | The client filling an object for the service to seal: it could write between the fill and the seal |
+| Filled when | Whole, before the answer (sealed) | Page by page through a pager: the file can change while pages are still missing, and a restarted pager leaves every mapping faulting |
+| When a copy goes stale | At every change to its path or a directory above it | By the change stamp alone: every change in one commit has one stamp |
+| Who pays | The service, within a budget | The first program to map it: it would pay while others use it |
+| How big | 4 MiB a request, 16 MiB kept | Bigger: the service reads it all before answering anyone else |
+
+### See it work
+
+`make pages64-test` and `make aarch64-pages-test` (118 checks in entry 322): a mapping of a 256 KiB file cost the program 0 KiB, another program's mapping of the same bytes cost it 12 KiB of bookkeeping, a new mapping after a change saw the change and the old one did not. On the host, `cd fileserver && cargo test mapcache`.
+
+### Read more
+
+- [322 Several disk requests in flight, and a page cache shared with programs](../docs/journal/322-taajfs-10.md)
+
+---
+
+## 10.25 Checking: fscheck, fsck and tfstool on the host
+
+### The idea
+
+Three different kinds of checking:
+
+- a **protocol test client** sends every kind of request, good and bad, and checks the answers;
+- a **file system checker** (`fsck`) reads every block of a volume, reports what is inconsistent and can repair it;
+- a **second implementation** of the format, run against the first, catches bugs that one implementation would happily agree with itself about.
+
+### An analogy
+
+A mystery shopper (the test client), an auditor going through every ledger (fsck), and a second accountant doing the same books independently (the cross-check).
+
+The analogy stops at repair: an auditor reports, while `fsck --repair` also fixes, and it does so with ordinary copy-on-write commits.
+
+### How TheTaaJ does it
+
+**`fscheck`** (`user/src/bin/fscheck.rs`, entry 013) is a client the kernel's self-test runs against a fresh file service at every boot, twice: files many messages long, reads ending exactly on a message boundary, a listing of 104 files, every refusal, and careless or hostile requests (no reply channel, extra handles, garbage). It exits with the **line number** of the first failed check, which made entry 028's failure take seconds to find. Afterwards the self-test checks that no channel and no frame was left behind.
+
+**`fsck`** (`taajfs::check`, entry 282) checks both slots, every block of the live tree (magic, bounds, CRC, loops, depth, counts, sizes), links and kinds, and the free map against what the tree reaches. It reports each problem with its path and goes on past damage. Repair removes an entry whose subtree is damaged, rewrites a partly unreadable directory with what can be read, fixes a wrong size, rewrites the free map from the tree, and if the live tree cannot be read from its root, makes the other slot's tree the volume's. Version 9 added the inode table's checks (entry 321). It runs from `tfstool` on the host; there is no `fsck` program on TheTaaJ itself (entry 282).
+
+**`tfstool`** (`tools/tfstool-rs`) is the host's tool for images: `mkfs`, `dump`, `fsck`, `ls`, `mkdir`, `put`, `get`, `rm`, `mv`, `link`, `touch`, `write`, `gpt`, `bios`. It uses the same `taajfs` crate as the file service, so "a format read and written by the same code on both sides cannot drift" (`taajfs/src/lib.rs`). Its command line is a `match` on **slice patterns**: each arm matches the exact shape of the arguments:
+
+`tools/tfstool-rs/src/main.rs:93-98`
+
+```rust
+        ["fsck", image, flags @ ..] if flags.iter().all(|f| matches!(*f, "--repair" | "--upgrade")) => {
+            fsck(image, flags.contains(&"--repair"), flags.contains(&"--upgrade"))
+        }
+
+        ["ls", image] => ls(image, ""),
+        ["ls", image, directory] => ls(image, directory),
+```
+
+`flags @ ..` binds "the rest of the slice" to `flags`. A wrong number of arguments matches no arm and gets the usage text.
+
+**The C tool** (`tools/tfs/tfstool.c`, the original implementation) is kept as a reference for version 1. `crosscheck.sh` requires both tools to produce byte-identical images for the same operations, and, since entry 026, the C tool to *refuse* a volume with a directory and leave it untouched. This is why the host's Rust tool never raises a version on its own.
+
+The boot tests close the loop: after QEMU exits, the host's `tfstool` reads the disk image and checks what TheTaaJ wrote (entries 015, 026, 029), and most disk-using boot tests dump the disk clean at version 8 afterwards (entry 282).
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| One crate for host and OS | `taajfs` is `no_std` + `alloc`, used by both (`taajfs/src/lib.rs`: "cannot drift") | Two implementations of the current format (inferred): they would drift |
+| Keeping the C tool | As a version-1 reference, byte-identical (entries 015, 026) | Dropping it (inferred): in entry 026 it showed that an old reader must be made to refuse a new format |
+| fsck's repair | Ordinary copy-on-write commits (entry 282) | Writing in place (inferred): a repair cut short by a power cut would add damage |
+| Where fsck runs | On the host, through `tfstool` (entry 282) | On TheTaaJ itself: listed as not done in entry 282 |
+
+### See it work
+
+On the host, with QEMU closed:
+
+```
+T=tools/tfstool-rs/target/release/tfstool
+$T ls   build/taaj-disk.img
+$T put  build/taaj-disk.img notes my.txt
+$T get  build/taaj-disk.img notes
+$T fsck build/taaj-disk.img
+$T dump build/taaj-disk.img
+```
+
+(The first three are from `docs/using-taaj.md`.) `put` prints `put: N bytes -> notes (ok)`; `fsck` exits 0 on a clean volume.
+
+`make tfscheck` runs tfstool's tests, `crosscheck.sh` and `gpt-check.sh` (needs the C tool built; the target builds both). `make kernel64-test` runs the host tests of the kernel crates; `make test64` runs everything, including `cargo test` in `taajfs` and `fileserver` (it boots QEMU many times, so it is long).
+
+At every boot, the terminal log of `make run64` shows `[selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left`.
+
+### Read more
+
+- [013 A user heap and a file service](../docs/journal/013-a-user-heap-and-a-file-service.md)
+- [015 Files on the disk, and programs from it](../docs/journal/015-files-on-the-disk-and-programs-from-it.md)
+- [282 TaajFS version 8](../docs/journal/282-taajfs-8.md)
+- [321 Hard links: TaajFS version 9](../docs/journal/321-taajfs-9.md)
+
+---
+
+## 10.26 The file-system benchmark
+
+### The idea
+
+Before speeding something up, **measure** it, and keep the numbers so later changes can be compared against them. A useful file-system benchmark covers the different shapes of work: many small files, one big file, a big directory, mount time, and how many blocks each request writes. Times vary with the machine's load; **counts** of blocks and flushes do not, so both are worth keeping.
+
+### An analogy
+
+A stopwatch and a pedometer. The stopwatch says how long a walk took today, which depends on the weather. The pedometer says how many steps the route takes, which does not.
+
+### How TheTaaJ does it
+
+Entry 111 reviewed TaajFS and listed ten items (J70 to J79), with "measure first" as the first. Entry 190 built it:
+
+- **`fsbench`** (`user/src/bin/fsbench.rs`), run as `with files fsbench all`: 200 small files of 1 KiB made, read and removed; an 8 MiB file written 1 MiB a request and read back both into memory (`READ_INTO`) and by messages; 2000 names made, looked up in a mixed order, listed and removed. Entry 226 added four writer threads at once. `with files fsbench fill` writes until the volume is full.
+- **Mount time** is `fs`'s own: its ready line ends `mounted in N ms`.
+- **Exact block counts** come from the host: `fileserver/examples/blocks.rs` runs the same `DiskStore` and `Cache` on a disk in memory that counts reads, writes and flushes.
+- **`fsbench64-test`** boots four machines at once (PC and AArch64, 1 and 2 CPUs), each twice on one disk (empty, then full), then runs the host count, and prints a summary table. It checks that every measurement ran, never how fast.
+
+What the first run showed (entry 190): every change is two flushes; a new 1 KiB file wrote 10 blocks; a lookup in a directory of 2000 walked the whole directory; mounting read about 2,100 blocks. Each later item was measured against it: group commits (a new 1 KiB file: 4.0 flushes with one program, 0.5 each with eight at once, entry 226), version 7 (mount 2,098 to 3 blocks read, entry 230), several requests in flight (a big file written at 32 to 165 MB/s, entry 322).
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Order of work | "Measure first, as with the IPC items" (entry 111) | Changing first (inferred): without numbers before, nothing shows a change helped |
+| Six format changes | One, TaajFS version 7, designed and upgraded once (entry 111) | Six versions and six in-place upgrades |
+| What is exact | Block counts on the host: "the count depends only on TaajFS's code" (entry 190) | Only timings: the same code moved 10% between two runs (entry 226) |
+| What the test checks | That every measurement ran, never how fast (entry 190) | Speed limits (inferred): a busy machine would fail them |
+| Not a new era | A section of work items (entry 111) | An era of its own: every item serves an era that already exists. (Entry 112, merged with it, made them half of Era 14 after all, when the user asked for every area as an era.) |
+
+### See it work
+
+| Do | Where | You should see |
+|---|---|---|
+| `cd fileserver && cargo run --release --example blocks` | host | the table of blocks written, flushes and blocks read per request |
+| `make fsbench64-test` | host (four machines, each booted twice; about a minute and a half on TheJat-WSL, entry 190) | the tables for 1 and 2 CPUs, PC and AArch64, in `build/fsbench64.log.summary` |
+| `with files fsbench all` | TheTaaJ, with `fsbench` on the disk | the three measurements and `done in ... ms` |
+| a boot with a TaajFS disk | TheTaaJ's log | `[fs] ready: TaajFS on the disk, ...; mounted in N ms` |
+
+### Read more
+
+- [111 The TaajFS items: speed, scale and checking](../docs/journal/111-fs-items.md)
+- [190 The file-system benchmark](../docs/journal/190-fsbench.md)
+- [226 Group commits](../docs/journal/226-group-commits.md)
+- [230 TaajFS version 7](../docs/journal/230-taajfs-7.md)
+
+---
+
+## Summary
+
+- A disk is numbered sectors; TaajFS uses 4 KiB blocks through the `BlockDevice` trait, so the same code runs on a real disk, an image file and a disk in memory.
+- Bulk data moves to and from the disk driver in memory objects lent with each request, up to 128 KiB per request and up to four requests in flight; the driver keeps nothing between requests.
+- The block cache answers repeated reads from memory and holds writes until the volume flushes, then writes them in sorted runs. The two flushes around every superblock write keep the order that crash safety needs.
+- The file system is a program, `fs`, not part of the kernel. Each request carries its own reply channel. `fs` never formats a disk, and init restarts it; open files and watches survive the restart.
+- TaajFS is copy-on-write: a committed block is never written; a change writes new blocks, then one superblock into the slot that is not live, with a higher generation. A torn superblock fails its checksum and the other slot wins.
+- Crash safety is tested by cutting the power at every write of every operation, on a plain disk and on one whose cache reorders writes.
+- Nine format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links.
+- Directories form a tree; a change copies the path from the leaf to the root and is still one commit.
+- The current directory lives in the client; the file service only ever sees whole paths, and refuses `.` and `..`.
+- A move is one commit and copies no data; a copy is a client loop and is not atomic.
+- Read-only access is a different channel, checked once before any operation.
+- Big writes go in memory objects (1 MiB per commit); waiting requests are committed together in groups of up to 32.
+- `OPEN` gives a channel per file or directory; the service keeps nodes whose paths follow renames, and removed open files wait in `.taaj-removed`.
+- Each program has its own namespace in its client library: `/tmp`, `/dev`, `/proc` and `/mnt` are separate services mounted there, and a sandboxed program can be given one directory and nothing else.
+- GPT and MBR partitions are found by one function shared with the host tool; FAT volumes are served at `/mnt` by a service using the `fat` crate.
+- Watches report changes only after they are on the disk; `MAP` shares sealed copies of files between programs.
+- `fscheck`, `fsck` in `tfstool`, the C reference tool, and the benchmark check correctness, consistency and speed.
+
+## Glossary
+
+- **Atomic**: all or nothing; no visible state in between.
+- **Block**: the unit a file system reads and writes; 4096 bytes in TaajFS.
+- **Block cache**: blocks kept in memory in front of a slower device.
+- **Block device**: storage seen as numbered blocks, read and written whole (`BlockDevice`).
+- **Bucket**: one chain of directory blocks in a hashed directory, chosen by a name's hash.
+- **Capability**: an unforgeable handle that names something and carries the right to use it.
+- **Change stamp**: the generation of the commit that last changed a file; only grows (version 4).
+- **Checksum / CRC32**: a short number computed from bytes, used to detect that they changed.
+- **Cluster**: FAT's allocation unit; a file is a chain of clusters.
+- **Commit**: the moment a change becomes the official state; in TaajFS, one superblock write.
+- **Copy-on-write**: never writing over data in use; writing a new copy and switching to it.
+- **Current directory**: where relative names start; kept by the client in TheTaaJ.
+- **Directory entry**: a name with a block number, size and kind, in a slot of a directory block.
+- **Dirty block**: a block written in the cache and not yet on the device.
+- **EXDEV**: the error for a rename between two different file systems (two mounts).
+- **FAT**: File Allocation Table; the file system of USB sticks and EFI partitions.
+- **Flush**: a request that makes a disk put everything it has answered onto the medium.
+- **Free map**: one bit per block, in use or free; on disk since version 7.
+- **Generation**: a counter in the superblock, raised by one at every commit.
+- **GPT**: GUID Partition Table; partition entries with GUID types and CRC32s, plus a backup copy.
+- **Group commit**: one commit for the changes of several waiting requests.
+- **Hard link**: a second name for the same file; in TaajFS through the inode table (version 9).
+- **Hash / hashed directory**: a number computed from a name; a directory whose names are found by it in one bucket.
+- **Hold (service)**: where a service leaves copies of its clients' channels with init, to take back after a restart.
+- **Hole**: a part of a sparse file that reads as zeros and uses no block.
+- **Inode**: a block describing one file: size, metadata, and where its data is.
+- **Inode table**: TaajFS's hidden root directory of files that have more than one name.
+- **LRU**: least recently used; the eviction rule of the block cache.
+- **MAP**: the request that gives a sealed, shared memory object holding part of a file.
+- **MBR**: master boot record; the old partition table in sector 0.
+- **Memory object**: a kernel object holding pages that can be mapped and lent by handle.
+- **Mount / mount point**: attaching a directory at a path in a namespace / that path.
+- **Namespace**: a program's own map from paths to directories, kept in its client library.
+- **Node**: the file service's record of one open file or directory, one per channel.
+- **Path copying**: giving every directory from a changed leaf up to the root a new copy.
+- **Pointer (version 8)**: a block number plus the CRC32 of that block, 12 bytes.
+- **Raise (a version)**: committing the unchanged tree twice as the new version, once per slot.
+- **Sector**: the disk's own unit, 512 bytes.
+- **Sealed memory object**: one that no handle can ever write.
+- **Slot**: a fixed-size place for one directory entry in a directory block.
+- **Store**: the trait behind every file service (`RamStore`, `DiskStore`, `DevStore`, `ProcStore`, `FatStore`).
+- **Superblock**: the block that describes the volume and points at its root; TaajFS keeps two.
+- **Symbolic link**: a small file holding a path; followed by the client in TheTaaJ.
+- **Watch**: a channel on which the file service reports changes to a file or directory.
+- **Window**: a memory object shared with the disk driver for one request at a time.
+- **Write-back / write-through**: a cache that holds writes for later / one that sends each write at once.
