@@ -1,6 +1,6 @@
 # What boot-4's test64 found: a self-test that judged a busy machine, and sound behind the disk (test-day-fixes-2)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-04. Two causes behind failures in `boot-4`'s test64 of 2026-12-04 (15:05-15:41), fixed on their own branch, stacked on `arch-k205`. Written and built in the day; measured in the night test, as the user asked ("do the development only, we will do the testing later on at the night").*
+*Journal entry #351 · MaK-WSL/sched, 2026-12-04. Two causes behind failures in `boot-4`'s test64 of 2026-12-04 (15:05-15:41), fixed on their own branch, stacked on `arch-k205`. Written and built in the day; measured in the night test, as the user asked ("do the development only, we will do the testing later on at the night").*
 
 ## The test64 of boot-4
 

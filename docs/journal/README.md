@@ -358,6 +358,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 348 | [Upstream's code numbered at a merge, and a test that depended on rust-src (TheJat-WSL/ci, merged after its night test)](348-fix-rustc-patch.md) | written | `838ec68d` (TheKernel `5e3f5d3`) |
 | 349 | [Secure Boot's second half and measured boot (boot-4, K107) (ci/ci, merged after its night test)](349-boot-4.md) | written | `918aaa39` (TheKernel `4e6a222`) |
 | 350 | [Five-level paging, and AArch64's bigger pages (arch-k205, K205) (ci/ci, merged after its night test)](350-arch-k205.md) | written | `fd8b6c5f` (TheKernel `e6d9ea7`) |
+| 351 | [What boot-4's test64 found: a self-test that judged a busy machine, and sound behind the disk (test-day-fixes-2) (ci/ci, merged after its night test)](351-test-day-fixes-2.md) | written | `34bfb776` (TheKernel `3c99c7f`) |
 
 ## How to run what the entries describe
 
