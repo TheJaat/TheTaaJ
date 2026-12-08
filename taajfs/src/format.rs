@@ -2193,4 +2193,78 @@ mod tests {
         link.attributes = (5, 6);
         assert_eq!(Inode::parse(&link.to_block()), link);
     }
+
+    #[test]
+    fn an_index_or_names_map_that_is_not_one_is_refused_and_says_why() {
+        use attribute_type::*;
+        let mut index = Index::new("rating", INT32);
+        index.insert(index_key(INT32, &5i32.to_le_bytes()).unwrap(), 7);
+        index.insert(index_key(INT32, &9i32.to_le_bytes()).unwrap(), 3);
+        let good = index.to_bytes();
+        assert_eq!(Index::parse(&good), Ok(index.clone()));
+        let refused = |bytes: &[u8], why: &str| {
+            let error = Index::parse(bytes).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        };
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        refused(&bad, "not an index");
+        let mut bad = good.clone();
+        bad[4..8].copy_from_slice(&RAW.to_le_bytes());
+        refused(&bad, "not indexed");
+        let mut bad = good.clone();
+        bad[10] = 0;
+        refused(&bad, "name is not one");
+        let mut bad = good.clone();
+        bad.push(0);
+        refused(&bad, "1 bytes after");
+        // A key as long as no INT32's is, and a record of file 0.
+        let header = 4 + 4 + 2 + 6 + 4;
+        let mut bad = good.clone();
+        bad[header..header + 2].copy_from_slice(&3u16.to_le_bytes());
+        assert!(Index::parse(&bad).is_err());
+        let mut bad = good.clone();
+        bad[header + 2 + 4..header + 2 + 4 + 4].copy_from_slice(&0u32.to_le_bytes());
+        refused(&bad, "cannot hold");
+        // The two records swapped.
+        let (first, second) = (header..header + 10, header + 10..header + 20);
+        let mut bad = good.clone();
+        bad[first.clone()].copy_from_slice(&good[second.clone()]);
+        bad[second].copy_from_slice(&good[first]);
+        refused(&bad, "out of order");
+        assert_eq!(Index::parse_header(&good).map(|i| (i.name, i.kind)), Ok((String::from("rating"), INT32)));
+
+        let mut names = Names::default();
+        names.insert(3, "a/b");
+        names.insert(7, "c");
+        let good = names.to_bytes();
+        assert_eq!(Names::parse(&good), Ok(names));
+        let refused = |bytes: &[u8], why: &str| {
+            let error = Names::parse(bytes).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        };
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        refused(&bad, "not a names map");
+        let mut bad = good.clone();
+        bad.extend_from_slice(b"xy");
+        refused(&bad, "2 bytes after");
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&0u32.to_le_bytes());
+        refused(&bad, "cannot be");
+        let mut bad = good.clone();
+        bad[8..12].copy_from_slice(&9u32.to_le_bytes());
+        refused(&bad, "out of order");
+    }
+
+    #[test]
+    fn a_type_is_named_and_a_name_is_a_type() {
+        use attribute_type::*;
+        for (name, kind) in NAMES {
+            assert_eq!((named(name), name_of(kind)), (Some(kind), String::from(name)));
+        }
+        assert_eq!(named("no such type"), None);
+        assert_eq!(name_of(u32::from_be_bytes(*b"AB\x01C")), "AB?C");
+        assert_eq!(index_key(BOOL, &[1]), Some(alloc::vec![1]));
+    }
 }

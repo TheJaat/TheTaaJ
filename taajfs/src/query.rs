@@ -634,4 +634,64 @@ mod tests {
         assert!(index_key(RAW, b"x").is_none());
         assert_eq!(index_key(STRING, &[b'x'; 300]).unwrap().len(), INDEX_KEY_MAX);
     }
+
+    #[test]
+    fn each_token_out_of_place_is_named() {
+        for (bad, why) in [
+            (r#"a == "\x""#, "in text"),
+            ("== 1", "a comparison where an attribute's name goes"),
+            (r#""t" == 1"#, "text where"),
+            ("&& a == 1", "&& where"),
+            ("|| a == 1", "|| where"),
+            (") a == 1", ") where"),
+            ("!", "it ends where an attribute's name goes"),
+            ("a", "it ends after a"),
+            ("a == !", "! after a"),
+            ("a == (", "( after a"),
+        ] {
+            let error = Query::parse(bad).unwrap_err();
+            assert!(error.contains(why), "{bad:?}: {error}");
+        }
+        assert!(Query::parse("a == false").is_ok());
+    }
+
+    #[test]
+    fn an_attribute_is_a_field_of_its_type() {
+        use crate::format::Attribute;
+        use attribute_type::*;
+        let field = |kind, value: &[u8]| Field::of(&Attribute { name: "a".into(), kind, value: value.to_vec() });
+        assert_eq!(field(STRING, b"hi"), Some(Field::Text("hi".into())));
+        assert_eq!(field(STRING, b"\xff"), None);
+        assert_eq!(field(INT32, &(-3i32).to_le_bytes()), Some(Field::Int(-3)));
+        assert_eq!(field(INT64, &7i64.to_le_bytes()), Some(Field::Int(7)));
+        assert_eq!(field(TIME, &9i64.to_le_bytes()), Some(Field::Int(9)));
+        assert_eq!(field(DOUBLE, &2.5f64.to_le_bytes()), Some(Field::Float(2.5)));
+        assert_eq!(field(BOOL, &[1]), Some(Field::Bool(true)));
+        assert_eq!(field(BOOL, &[1, 0]), None);
+        assert_eq!(field(INT32, &[1]), None);
+        assert_eq!(field(RAW, b"x"), None);
+    }
+
+    #[test]
+    fn doubles_and_booleans_are_planned_too() {
+        let kinds = |name: &str| match name {
+            "score" => Some(attribute_type::DOUBLE),
+            "seen" => Some(attribute_type::BOOL),
+            "rating" => Some(attribute_type::INT32),
+            _ => None,
+        };
+        let plan = |q: &str| Query::parse(q).unwrap().plan(&kinds);
+        let Some(Plan::Range { from, to, .. }) = plan("score == 2") else { panic!() };
+        assert_eq!((from.clone(), to), (Some(double_key(2.0).to_vec()), from));
+        let Some(Plan::Range { from, to, .. }) = plan("score <= 1.5") else { panic!() };
+        assert_eq!((from, to), (None, Some(double_key(1.5).to_vec())));
+        // Too big to be a double exactly: no bound on that side.
+        let Some(Plan::Range { from, to, .. }) = plan("score >= 9007199254740993") else { panic!() };
+        assert_eq!((from, to), (None, None));
+        let Some(Plan::Range { from, to, .. }) = plan("seen == true") else { panic!() };
+        assert_eq!((from, to), (Some(alloc::vec![1]), Some(alloc::vec![1])));
+        assert!(plan("seen == 1").is_none(), "a number against a boolean index");
+        assert!(plan(r#"rating == "a*""#).is_none(), "a pattern against a number index");
+        assert!(plan("other == 1 && another == 2").is_none());
+    }
 }
