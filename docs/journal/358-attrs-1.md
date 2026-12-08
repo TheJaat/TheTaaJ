@@ -1,6 +1,6 @@
 # Attributes: small typed values kept with a file, TaajFS version 10 (attrs-1)
 
-*Journal entry #NNN · attrs-1, written on TheJat-WSL, 2026-12-08, at the user's request: "go ahead with J111 attributes". After pkgfs-1 (J99), which added the item.*
+*Journal entry #358 · attrs-1, written on TheJat-WSL, 2026-12-08, at the user's request: "go ahead with J111 attributes". After pkgfs-1 (J99), which added the item.*
 
 ## Why
 

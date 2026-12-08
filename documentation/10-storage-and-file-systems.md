@@ -2582,7 +2582,7 @@ Labels tied to a parcel. You can read the label without unwrapping the parcel, c
 
 ### How TheTaaJ does it
 
-Entry NNN (`attrs-1`) added version 10:
+Entry 358 (`attrs-1`) added version 10:
 - Each file's attributes are in one block of their own, "JAA8". It holds each attribute's type, the lengths of its name and value, then the name and the value, sorted by name.
 - The version-8 inode had 8 spare bytes; they now name that block and carry its CRC32. 0 means the file has none.
 - All of a file's attributes together fit in that one block: 4088 bytes.
@@ -2626,7 +2626,7 @@ Through the system:
 
 ### Why this way
 
-From entry NNN's table:
+From entry 358's table:
 
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
@@ -2650,7 +2650,7 @@ The test is `make attrs64-test`, on x86_64 and AArch64; the host checks the disk
 
 ### Read more
 
-- Entry NNN, attrs-1: Attributes, TaajFS version 10 ([the journal's list](../docs/journal/README.md))
+- Entry 358, attrs-1: Attributes, TaajFS version 10 ([the journal's list](../docs/journal/README.md))
 
 ---
 

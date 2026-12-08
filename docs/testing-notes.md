@@ -7832,3 +7832,13 @@ No code changed: comments in three source files and one header, the rest is Mark
 
 - `make packages64-test`: "packages64-test passed". Its logs are `build/packages64.log.x86_64` and `.aarch64`.
 - On TheTaaJ: `pkg add FILE.pkg`, `pkg list`, `pkg remove NAME`; `ls /system`.
+
+---
+
+## 358 · Attributes: small typed values kept with a file, TaajFS version 10 (attrs-1)
+
+[The entry](journal/358-attrs-1.md)
+
+- `make attrs64-test`: "attrs64-test passed". Its logs are `build/attrs64.log.x86_64` and `.aarch64`, with the disks' `fsck`, `attrs` and `ls` beside them.
+- On TheTaaJ: `attr set -t int32 FILE rating 5`, `attr FILE`, `attr get FILE rating`, `attr rm FILE rating`. In C: `#include <sys/xattr.h>`.
+- On the host: `tfstool attrs IMAGE PATH`, `tfstool setattr IMAGE PATH NAME TEXT`.
