@@ -38,6 +38,9 @@ for dir in kernel/kernel64 libc; do
     lint "$dir"
     lint "$dir" --target "$A64"
 done
+# The kernel for RISC-V 64 too (K169): its arch/riscv64 is code no other
+# target compiles.
+lint kernel/kernel64 --target riscv64imac-unknown-none-elf
 # user/ for AArch64: only the programs built for it (the Makefile's
 # USER_A64_BINS) - the PC's port programs are not.
 lint user

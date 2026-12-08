@@ -140,3 +140,13 @@ In order; each step has a test, and each test is one the two ports already pass 
 10. **The rest of `test64`**: every part with an AArch64 twin, on the new CPU (K168 makes the list one).
 
 A port is done when `arch/mod.rs` exports the same list for it as for the other two, and section 3 has nothing of its own.
+
+## 6. What the first new port needed: RISC-V 64 (K169)
+
+RISC-V was the first CPU written against this contract rather than before it (`kernel/kernel64/src/arch/riscv64/`, 2026-12-08). Steps 1-5 of the checklist are done there; 6 (programs) is next. What it took, beyond section 1's list:
+
+- **Outside `arch/`**, as section 3 predicted: `main.rs` a third start (`boot_riscv64.rs`, from a device tree, like AArch64's); `programs.rs` an empty list (no `user/` build yet); `paging.rs` `Format::NATIVE` = Sv48; `tlb.rs`, `power.rs` and `ipc.rs` one more case each. `device.rs` and `console.rs` needed nothing.
+- **The device tree reader** learned the RISC-V nodes: the PLIC and which of its contexts is each hart's supervisor mode (through each CPU's `riscv,cpu-intc`), `timebase-frequency`, the ISA extensions (Sstc, Svpbmt), a 16550 serial port, one-cell interrupts, SiFive's test device, the Goldfish clock.
+- **Two shared things were AArch64's and are now anybody's**: the PCI host bridge code (`arch/aarch64/pci.rs` had nothing of AArch64 in it; RISC-V includes it by path), and the frame walk (`symbols::walk`), which learned that a RISC-V frame pointer points 16 bytes above its record.
+- **Not in the contract, found on the way**: the page-table format must know whether the CPU lets an entry say what kind of memory a page is (Svpbmt: without it those bits fault - `paging::set_riscv_memory_kinds`); `fill-symbols.py` must skip RISC-V's local `.L` labels, which its assembler keeps in the symbol table (55,000 of them).
+- **What is RISC-V's own**: one root register for both halves (like x86, unlike AArch64), so no break-before-make; no "translate this address" instruction, so `mmu::cpu_translate` walks the tables itself; `tp` holds the CPU's number in the kernel; the firmware (the SBI) for the timer on CPUs without Sstc, and for switching off.
