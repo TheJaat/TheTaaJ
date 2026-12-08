@@ -1329,7 +1329,7 @@ pub fn file_service() -> Option<files::Files> {
     // its files in memory, mounted at /tmp in this program's namespace
     // (J62). Without it, /tmp is whatever the disk has there.
     // And /dev (J65) and /proc (J66), the same way: the devices' service
-    // at /dev, the kernel's numbers at /proc.
+    // at /dev, the kernel's numbers at /proc; and /system (J99).
     let mount = |files: files::Files, at: &str, name: &str| match services.lookup(name).ok().and_then(|service| files::File::from_handle(service).ok()) {
         Some(service) => files.mounted(at, service).unwrap_or(files),
         None => files,
@@ -1338,6 +1338,8 @@ pub fn file_service() -> Option<files::Files> {
     // /mnt (J67): the FAT volume on the disk, by the mnt service.
     let files = mount(files, "/mnt", "mnt");
     let files = mount(files, "/dev", "dev");
+    // /system (J99): the packages in use, by the packages service.
+    let files = mount(files, "/system", "packages");
     Some(mount(files, "/proc", "proc"))
 }
 

@@ -588,7 +588,7 @@ EXPECT_WATCH = \[blk\] asked to stall;\[init\] blk has not answered for 2 s - st
 EXPECT_KILL  = ^forever: spin until stopped;^forever: wait until stopped;^forever: sleep until stopped;\[process\] [0-9]+ .forever. ended by signal 2 \(SIGINT\);^\^C;^forever was stopped
 EXPECT_PIPE  = ^1 line, 3 words, 14 bytes;^301 lines, 1212 words;^given: arguments .xpipe.;^p . q\s*$$;^syntax error: the end where a command should be;^unknown command: nosuch2;^only the last command of a pipeline
 EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog;^\[3\] forever yield;^forever: yield until stopped;^\[2\] running  forever sleep > flog;^\[3\] running  forever yield;^\[3\] stopped  forever yield;^\[2\] stopped  forever sleep > flog;^kill: no job 9;^\[1\] done  cat bin/ls bin/ls . cat > big4;^no jobs;^ps is one of the shell.s own commands: it cannot run in the background;\[[0-9]+\] write bgfile bgmade;^bgmade\s*$$;^x & y\s*$$;$(EXPECT_LANGUAGE);$(EXPECT_EDIT)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk\s*$$;\[registry\] shell may ask for: keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 boot.disk audio init.services init.power settings settings.change audit swap keyring keyring.admin packages\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;^dev stopped\s*$$;\[init\] started dev, when asked;^dev started\s*$$;^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -3008,6 +3008,16 @@ watch64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/watchcheck $(A64_USER_BIN)/watchcheck
 	@echo "watch64-test passed"
 
+# packagefs (J99): packages shown at /system, never unpacked - one put
+# in use on the host and one changed after it was signed, then pkg add,
+# an update, two refusals and pkg remove, each checked by pkgcheck - on
+# both CPUs (scripts/packages-test.sh).
+PACKAGES64_LOG = $(BUILD_DIR)/packages64.log
+packages64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/packages-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) \
+	    $(PACKAGES64_LOG).disk $(PACKAGES64_LOG) $(USER_BIN)/pkg $(USER_BIN)/pkgcheck $(A64_USER_BIN)/pkg $(A64_USER_BIN)/pkgcheck
+	@echo "packages64-test passed"
+
 # The everyday tools on TheTaaJ (J47): head, tail, sort, grep, find and
 # diff as their host build says (tools-check holds that to GNU's), and
 # cp -r, mv with several names, rm -r - on both CPUs, each on a copy of
@@ -3760,6 +3770,7 @@ TEST64_PARTS = \
 	attrs64-test \
 	tools64-test \
 	watch64-test \
+	packages64-test \
 	conformance64-test \
 	aarch64-conformance-test \
 	aarch64-thread-test \

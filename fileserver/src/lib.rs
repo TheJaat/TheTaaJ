@@ -34,6 +34,7 @@ pub mod disk;
 pub mod fat;
 pub mod mapcache;
 pub mod nodes;
+pub mod packages;
 pub mod path;
 pub mod proc;
 pub mod ram;
@@ -44,6 +45,7 @@ pub use disk::DiskStore;
 pub use fat::FatStore;
 pub use proc::ProcStore;
 pub use nodes::{NodeId, Nodes};
+pub use packages::PackageStore;
 pub use ram::RamStore;
 
 /// The protocol: one request per message, one reply per request.

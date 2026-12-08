@@ -1,0 +1,4 @@
+# pkgcheck: reads /system (J99) and checks nothing there can change -
+# the packages, and the disk's files only to read.
+uses files from files.look
+uses packages

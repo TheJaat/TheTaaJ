@@ -187,8 +187,10 @@ include!(concat!(env!("OUT_DIR"), "/services.rs"));
 
 /// The handles a service may be given with DELEGABLE - to copy and pass
 /// on: the shell's screen and the files (the disk's, /tmp's, /mnt's,
-/// /dev's and /proc's). A file that asks for it on any other is refused.
-const DELEGABLE_HANDLES: &[&str] = &["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "mnt.out", "mnt.look.out", "dev.out", "proc.out"];
+/// /dev's, /proc's and /system's). A file that asks for it on any other
+/// is refused.
+const DELEGABLE_HANDLES: &[&str] =
+    &["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "mnt.out", "mnt.look.out", "dev.out", "proc.out", "packages.out"];
 
 /// The file service's ping: "what does this channel allow?"
 const FILES_PING: [u8; 10] = [fileserver::protocol::ACCESS, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1099,6 +1101,8 @@ fn main() -> i64 {
     let Ok((dev_in, dev_out)) = keeper.pair("dev.in") else { return 2 };
     // /proc's (J66): what the kernel says, as files. One channel too.
     let Ok((proc_in, proc_out)) = keeper.pair("proc.in") else { return 2 };
+    // /system's (J99): the packages in use, read-only. One channel too.
+    let Ok((packages_in, packages_out)) = keeper.pair("packages.in") else { return 2 };
     // The disk's: its description for each new driver, and requests.
     let Ok((disk_info_tx, disk_info_rx)) = keeper.pair("disk.info.tx") else { return 2 };
     // Two request channels: reads and writes for fs, which owns what is
@@ -1172,7 +1176,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 107] = [
+    let named: [(&str, Handle); 109] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1285,6 +1289,8 @@ fn main() -> i64 {
         ("trace.symbols", trace_symbols),
         ("proc.in", proc_in),
         ("proc.out", proc_out),
+        ("packages.in", packages_in),
+        ("packages.out", packages_out),
         ("wm.reports.tx", wm_reports_tx),
         ("wm.reports.rx", wm_reports_rx),
         ("wm.decisions.tx", wm_decisions_tx),
