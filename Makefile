@@ -436,10 +436,14 @@ EXPECT_LANGUAGE = ^got inner\s*$$;^loop a\s*$$;^loop b\s*$$;^unknown command: no
 # the older of two lines, then changed ("histonesr"); Tab filling in a
 # file's name, then listing the two that start so (the list is on the
 # screen; the log has "[shell] Tab listed 2 names: ...");
-# Tab filling in a command's name ("cmdtab").
+# Tab filling in a command's name ("cmdtab"); words: Ctrl+Left, Alt+B,
+# Ctrl+Right and Alt+F each taking the cursor to where a letter goes in
+# ("wm b d" becomes "wm abc de" - through the keyboard's driver, which
+# sends Ctrl and Alt with them since word-move).
 EDIT_KEYS     = e c h o spc h i s t o n e ret \
                 up backspace backspace backspace t w o ret \
                 e c h o spc a r r o o k left left w ret \
+                e c h o spc w m spc b spc d ctrl-left alt-b a ctrl-right c alt-f e ret \
                 c h o spc s t a r t e d home e ret \
                 ctrl-r h i s t o end s r ret \
                 w r i t e spc t a b f i l e q spc a ret w r i t e spc t a b f i l e z spc a ret \
@@ -447,7 +451,7 @@ EDIT_KEYS     = e c h o spc h i s t o n e ret \
                 e c h tab spc c m d t a b ret \
                 r m spc t a b f i l e q spc t a b f i l e z ret \
                 h e l p spc l e s s ret h e l p spc n o s u c h ret
-EXPECT_EDIT   = ^histone\s*$$;^histtwo\s*$$;^arrowok\s*$$;^started\s*$$;^histonesr\s*$$;\[shell\] Tab listed 2 names: tabfileq tabfilez\s*$$;^tabfileq\s*$$;^cmdtab\s*$$;^less FILE, COMMAND \| less ;^help: nothing on nosuch - help lists the names
+EXPECT_EDIT   = ^histone\s*$$;^histtwo\s*$$;^arrowok\s*$$;^wm abc de\s*$$;^started\s*$$;^histonesr\s*$$;\[shell\] Tab listed 2 names: tabfileq tabfilez\s*$$;^tabfileq\s*$$;^cmdtab\s*$$;^less FILE, COMMAND \| less ;^help: nothing on nosuch - help lists the names
 TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e ret \
                p s ret m e m ret r u n spc h e l l o ret r u n spc p e e k ret \
                w r i t e spc n o t e s spc h e l l o ret \

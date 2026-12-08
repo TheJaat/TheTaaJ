@@ -143,6 +143,12 @@ impl Decoder {
         self.control
     }
 
+    /// Either Alt is down: `terminal_bytes` sends Alt + a letter as ESC
+    /// and the letter, and Alt with an arrow as its ESC [ 1 ; 3 form.
+    pub fn alt_held(&self) -> bool {
+        self.alt
+    }
+
     /// The key code of the key the last event that `feed` returned was
     /// about (`evdev`'s numbering, which names keys, not characters: 30
     /// is the A key, whatever the layout or Shift make of it) - K42.
@@ -228,16 +234,17 @@ impl Decoder {
     }
 }
 
-/// The bytes a terminal sends for a key press: at most four.
+/// The bytes a terminal sends for a key press: at most eight - an arrow
+/// with Ctrl or Alt is six (ESC [ 1 ; 5 C).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalBytes {
-    bytes: [u8; 4],
+    bytes: [u8; 8],
     length: usize,
 }
 
 impl TerminalBytes {
     fn new(bytes: &[u8]) -> TerminalBytes {
-        let mut b = [0; 4];
+        let mut b = [0; 8];
         b[..bytes.len()].copy_from_slice(bytes);
         TerminalBytes { bytes: b, length: bytes.len() }
     }
@@ -254,15 +261,38 @@ impl TerminalBytes {
 ///   - Enter as "\n", Backspace as 0x08, Tab, Escape
 ///   - arrows and editing keys as VT100/ANSI escape sequences:
 ///     ESC [ A is Up, ESC [ 3 ~ is Delete
+///   - with Ctrl or Alt, the arrows, Home and End as xterm sends them:
+///     ESC [ 1 ; m and the key's letter, m 1 + 2 for Alt + 4 for Ctrl
+///     (ESC [ 1 ; 5 D is Ctrl+Left) - the line editor's word movement
+///   - Alt + a letter or digit as ESC and the character, as xterm's
+///     "meta sends escape" (Alt+B is ESC b) - the same, Emacs's way
+///
+/// Until then the modifiers were dropped there, and Ctrl+Left was Left.
+/// Shift is not sent with an arrow: nothing here selects text by it.
 ///
 /// None for releases, and for keys that send nothing alone (modifiers).
-pub fn terminal_bytes(event: KeyEvent, control: bool) -> Option<TerminalBytes> {
+pub fn terminal_bytes(event: KeyEvent, control: bool, alt: bool) -> Option<TerminalBytes> {
     if !event.pressed {
         return None;
     }
     let sequence: &[u8] = match event.key {
         Key::Char(c) if control && c.is_ascii_alphabetic() => {
             return Some(TerminalBytes::new(&[c.to_ascii_lowercase() as u8 - b'a' + 1]));
+        }
+        Key::Char(c) if alt && c.is_ascii_alphanumeric() => {
+            return Some(TerminalBytes::new(&[0x1b, c as u8]));
+        }
+        Key::Up | Key::Down | Key::Right | Key::Left | Key::Home | Key::End if control || alt => {
+            let letter = match event.key {
+                Key::Up => b'A',
+                Key::Down => b'B',
+                Key::Right => b'C',
+                Key::Left => b'D',
+                Key::Home => b'H',
+                _ => b'F',
+            };
+            let modifier = b'1' + if alt { 2 } else { 0 } + if control { 4 } else { 0 };
+            return Some(TerminalBytes::new(&[0x1b, b'[', b'1', b';', modifier, letter]));
         }
         Key::Char(c) => {
             let mut buffer = [0; 4];
@@ -380,7 +410,7 @@ mod tests {
     #[test]
     fn key_presses_become_terminal_bytes() {
         let press = |key| KeyEvent { key, pressed: true };
-        let bytes = |key, control| terminal_bytes(press(key), control).map(|t| t.as_bytes().to_vec());
+        let bytes = |key, control| terminal_bytes(press(key), control, false).map(|t| t.as_bytes().to_vec());
         assert_eq!(bytes(Key::Char('h'), false), Some(b"h".to_vec()));
         assert_eq!(bytes(Key::Char('c'), true), Some(vec![3]), "Ctrl-C");
         assert_eq!(bytes(Key::Char('C'), true), Some(vec![3]), "Ctrl-Shift-C");
@@ -388,6 +418,39 @@ mod tests {
         assert_eq!(bytes(Key::Up, false), Some(b"\x1b[A".to_vec()));
         assert_eq!(bytes(Key::PageDown, false), Some(b"\x1b[6~".to_vec()));
         assert_eq!(bytes(Key::Shift, false), None);
-        assert_eq!(terminal_bytes(KeyEvent { key: Key::Char('h'), pressed: false }, false), None);
+        assert_eq!(terminal_bytes(KeyEvent { key: Key::Char('h'), pressed: false }, false, false), None);
+    }
+
+    #[test]
+    fn ctrl_and_alt_with_arrows_and_letters() {
+        let press = |key| KeyEvent { key, pressed: true };
+        let bytes = |key, control, alt| terminal_bytes(press(key), control, alt).map(|t| t.as_bytes().to_vec());
+        // Word movement: Ctrl+Left and Right, Alt+B and F.
+        assert_eq!(bytes(Key::Left, true, false), Some(b"\x1b[1;5D".to_vec()));
+        assert_eq!(bytes(Key::Right, true, false), Some(b"\x1b[1;5C".to_vec()));
+        assert_eq!(bytes(Key::Left, false, true), Some(b"\x1b[1;3D".to_vec()));
+        assert_eq!(bytes(Key::Home, true, true), Some(b"\x1b[1;7H".to_vec()));
+        assert_eq!(bytes(Key::Char('b'), false, true), Some(b"\x1bb".to_vec()));
+        assert_eq!(bytes(Key::Char('F'), false, true), Some(b"\x1bF".to_vec()));
+        // Ctrl wins over Alt for a letter: Ctrl+Alt+C is still 0x03.
+        assert_eq!(bytes(Key::Char('c'), true, true), Some(vec![3]));
+        // Alt with what is not a letter or digit, and Delete with Ctrl: as
+        // without them.
+        assert_eq!(bytes(Key::Char('.'), false, true), Some(b".".to_vec()));
+        assert_eq!(bytes(Key::Delete, true, false), Some(b"\x1b[3~".to_vec()));
+        assert_eq!(bytes(Key::Left, false, false), Some(b"\x1b[D".to_vec()));
+    }
+
+    #[test]
+    fn the_decoder_knows_alt() {
+        let mut d = Decoder::new();
+        // Left Alt down (0x38), then up (0xB8); right Alt is E0 38.
+        d.feed(0x38);
+        assert!(d.alt_held());
+        d.feed(0xB8);
+        assert!(!d.alt_held());
+        d.feed(0xE0);
+        d.feed(0x38);
+        assert!(d.alt_held());
     }
 }

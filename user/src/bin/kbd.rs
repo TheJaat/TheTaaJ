@@ -312,7 +312,7 @@ fn main() -> i64 {
                     core::hint::spin_loop();
                 }
             }
-            let Some(bytes) = terminal_bytes(event, decoder.control_held()) else { continue };
+            let Some(bytes) = terminal_bytes(event, decoder.control_held(), decoder.alt_held()) else { continue };
             // A reader that lags gets its keys later (held), not never.
             out.bytes(bytes.as_bytes());
             if out.gone() {
