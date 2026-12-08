@@ -68,3 +68,33 @@ fn every_field_type_goes_out_and_comes_back() {
     assert_eq!(put_bytes8(&mut out, &mut 0, &[0u8; 256]), None);
     assert_eq!(get_text8(&[3, b'a'], &mut 0), None);
 }
+
+/// Every message refuses the bytes of another: a decode of one whose
+/// first byte is not its own is None, and so is a protocol's decode of a
+/// byte that is none of its messages'.
+#[test]
+fn a_message_refuses_another_ones_bytes() {
+    macro_rules! refused {
+        ($($module:ident: [$($message:ident),*] [$($any:ident),*];)*) => {$(
+            $(assert_eq!(crate::$module::$message::decode(&[crate::$module::$message::OP.wrapping_add(1)]), None, concat!(stringify!($module), "::", stringify!($message)));)*
+            $(assert!(crate::$module::$any::decode(&[255]).is_none(), concat!(stringify!($module), "::", stringify!($any)));)*
+        )*};
+    }
+    refused! {
+        audit: [Version, Ping, Record, Read] [Request];
+        block: [Version, Info, Read, Write, ReadMany, WriteMany, Stall, Flush, Crash, CrashAt, ShutDown] [Request];
+        display: [Version, Info, Text, Stall, Pointer, Bench, Keys, Key, Layout, CrashTerminal, Size, Deaf, Mode, Read, CrashWm, Accel, Contrast, Zoom, Reader] [Request];
+        files: [Version, List, Read, Write, Truncate, Remove, Stat, Stall, Access, Mkdir, Rename, ReadInto, Touch, StreamOut, StreamIn, WriteFrom, Open, Watch, Chmod, Chown, Utimes, Symlink, Readlink, Crash, Link, Map, Attrs, AttrRead, AttrWrite, AttrRemove] [Request];
+        init: [Version] [Request];
+        init_power: [Version] [Request];
+        init_services: [Version, List, Status, Stop, Start, Restart] [Request];
+        keyring: [Version, Ping, Make, Open, List, Forget, Unlock, Lock, State, Seal, Unseal, Sign, Public, Derive, Describe] [Request];
+        net: [Version, Info, Ping, UdpBind, TcpConnect, TcpListen, FilterSet, FilterGet, TimeSync, LossSet, Ping6, UdpBind6, TcpConnect6, TcpListen6, Info6, Restart] [Request];
+        nic: [Version, Info, Part, Last, Listen, Stats, Stall, DropFrame, Crash, Hint, Checked, ListenRing, RingReady, RingSend, Groups] [Request];
+        power: [Version, Off, Reset, Button] [Request];
+        registry: [Version, Register, Namespace, Lookup, List, Crash, Narrow] [Request];
+        settings: [Version, Ping, Get, Set, List, Watch, Changed] [Request];
+        swap: [Version, Memory, Ping] [Request];
+        window: [Version, Damage, Title, Wrote, Copied, Resized, Attention, Setting, Say] [Request];
+    }
+}
