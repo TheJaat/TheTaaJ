@@ -63,9 +63,16 @@ Bottom up again: the format of index and names-map files (`format.rs`), the lang
 - **Fix.** BadQuery is EINVAL, NotIndexed ENOTSUP.
 - **Proof.** The boot test builds and passes.
 
+### 3. taajfs fell below its coverage floor
+
+- **Evidence.** Before its night test, `python3 tools/coverage.py taajfs`: 94.7% of lines, below the floor of 95. (attrs-1's night test had just failed the same way in `protocols`, so query-1 was checked before its turn.)
+- **Cause.** The language's refusals for each token out of place, attributes of the double and boolean types as fields and as plans, and an index file or names map that is damaged were never run by a test.
+- **Fix.** Tests for them: `each_token_out_of_place_is_named`, `an_attribute_is_a_field_of_its_type` and `doubles_and_booleans_are_planned_too` in `query.rs`; `an_index_or_names_map_that_is_not_one_is_refused_and_says_why` and `a_type_is_named_and_a_name_is_a_type` in `format.rs`. A name with `/` in it is an attribute name (only NUL is refused, as in BFS's `MAIL:from`), so the damaged name is a NUL.
+- **Proof.** 95.7%.
+
 ## How I checked it
 
-- **`cargo test` in `taajfs/`: 194 tests** (14 new):
+- **`cargo test` in `taajfs/`: 199 tests** (19 new):
   - the language: parsing, precedence, patterns and escapes, every refusal with its reason, nesting limited to 32, and plans for each shape of query;
   - keys order as their values, for every type;
   - an index made over files that have the attribute answers queries, from the root and from a directory, and after a remount;
