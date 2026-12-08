@@ -363,6 +363,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 353 | [Checks before the night: room on the test disks, and a branch's own parts (night-checks) (ci/ci, merged after its night test)](353-night-checks.md) | written | `5ebb1c21` (TheKernel `02a958c`) |
 | 354 | [TheTaaJ, explained: a book of everything built so far (TheJat-WSL/ci, merged after its night test)](354-documentation.md) | written | `cd4413f9` |
 | 355 | [The layers on one page, and the stale lines the book found (TheJat-WSL/files, merged after its night test)](355-docs-fixes.md) | written | `9ad2c469` (TheKernel `4f79486`) |
+| 356 | [Moving by words at the shell's prompt (word-move) (ci/ci, merged after its night test)](356-word-move.md) | written | `3dd10165` (TheKernel `8a73d0c`) |
 
 ## How to run what the entries describe
 

@@ -102,6 +102,14 @@ impl Keys {
                     self.state = State::Csi(number.saturating_mul(10).saturating_add(byte - b'0'));
                     return None;
                 }
+                if byte == b';' {
+                    // Modifiers (ESC [ 1 ; 5 D, Ctrl+Left, which the
+                    // keyboard sends since the shell moves by words with
+                    // it): the key is what counts here - Ctrl+Left is
+                    // Left. Ended at the ';', the rest was typed ("5D").
+                    self.state = State::Csi(0);
+                    return None;
+                }
                 self.state = State::Ground;
                 match (byte, number) {
                     (b'A', _) => Some(Key::Up),
@@ -1517,6 +1525,8 @@ mod tests {
         // Insert means nothing; Escape alone means nothing, and the
         // key after it is still a key.
         assert_eq!(keys(b"\x1b[2~x\x1bq"), [Key::Char('x'), Key::Char('q')]);
+        // With Ctrl or Alt (ESC [ 1 ; m): the key alone, nothing typed.
+        assert_eq!(keys(b"\x1b[1;5D\x1b[1;3C\x1b[1;7H"), [Key::Left, Key::Right, Key::Home]);
     }
 
     #[test]
