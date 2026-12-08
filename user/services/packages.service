@@ -1,0 +1,13 @@
+# /system (J99, packagefs): the files of the packages in use, shown
+# together, read-only, never unpacked. It reads the packages, their
+# list and the keys trusted from the disk's files, and changes none.
+grant packages.in receive
+grant files.look.out send
+# The requests it died serving (K148): one that did twice is refused.
+grant crashes read write
+# Where it leaves its clients' channels - open files, watches - to
+# take back when it is started again (K146). Right after `crashes`.
+grant hold send receive
+serves packages packages.out send delegable
+# Watched (K145): "what does this channel allow?"
+watch packages.out files-access 200

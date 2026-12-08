@@ -193,6 +193,9 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | Item | Wave | Note |
 |---|---|---|
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
+| J111 | 3 | Attributes (with `taajfs`: the format), after J99 |
+| J112 | 3 | Indexes and queries (after J111) |
+| J113 | 3 | Live queries (after J112) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
 
 ### `taajfs` - TheJat-VM/taajfs · TaajFS version 7 (Era 14's other half)
@@ -223,7 +226,7 @@ Its files: new crates (`crypto/`, `pkg/`) and their tools (`tools/pkgtool`). J98
 | Item | Wave | Note |
 |---|---|---|
 | K106 | 2 | Signed programs (after `services`' K105, and MaK-WSL's `shell-1`: the shell is what grants a manifest - its files are MaK-WSL's until then; the signature format is written down, docs/signatures.md) |
-| J99 | 2 | The package service (after `files`' J62, and `shell-1`: the shell must take an installed package's manifest from var/packages, not only its built-in ones) |
+| J99 | 2 | The package service, as packagefs - **first** (the user, 2026-12-08), on TheJat-WSL: `pkgfs-1`. The shell's view of `/system` (programs in `/system/bin`, their manifests) is a small `shell.rs` change for MaK-WSL |
 | J101 | 3 | A repository (after `network`'s K31, K37) |
 | J102 | 3 | System updates (after `boot`'s K132) |
 | K182 | 3 | The key service (after `files`' K108) |

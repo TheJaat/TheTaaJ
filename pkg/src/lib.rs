@@ -31,7 +31,9 @@
 
 extern crate alloc;
 
+pub mod active;
 pub mod signature;
+pub mod stream;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -40,7 +42,7 @@ use core::fmt;
 use crypto::Suite;
 
 pub const MAGIC: [u8; 8] = *b"TAAJPKG1";
-/// What a package's signature signs (docs/formats/signatures.md).
+/// What a package's signature signs (docs/signatures.md).
 pub const CONTEXT: &str = "TheTaaJ package 1";
 
 pub const HEADER_MAX: usize = 4096;
@@ -181,10 +183,17 @@ pub fn valid_name(name: &str) -> bool {
     first_ok && name.len() <= NAME_MAX && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'+' || b == b'-' || b == b'.')
 }
 
+/// Whether `path` is `directory` or inside it.
+fn at_or_under(path: &str, directory: &str) -> bool {
+    path == directory || path.strip_prefix(directory).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Whether `path` may be a path in a package (see the crate's text):
-/// nothing at or under RECORDS among them.
+/// nothing at or under RECORDS among them, nor under packagefs's
+/// directory (active::DIRECTORY): an installer that unpacks a package
+/// there could write the list of what is in use.
 pub fn valid_path(path: &str) -> bool {
-    let reserved = path == RECORDS || path.strip_prefix(RECORDS).is_some_and(|rest| rest.starts_with('/'));
+    let reserved = at_or_under(path, RECORDS) || at_or_under(path, active::DIRECTORY);
     !reserved
         && !path.is_empty()
         && path.len() <= PATH_MAX
@@ -255,8 +264,8 @@ impl Header {
 }
 
 /// Reading, a field at a time, every length checked.
-struct Reader<'a> {
-    bytes: &'a [u8],
+pub(crate) struct Reader<'a> {
+    pub(crate) bytes: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
@@ -293,14 +302,14 @@ impl<'a> Reader<'a> {
 
 /// Checks the paths together: none twice, none inside a file or a link
 /// of the package.
-fn check_paths(files: &[Entry]) -> Result<(), Error> {
-    let mut sorted: Vec<(&str, Kind)> = files.iter().map(|entry| (entry.path, entry.kind)).collect();
+fn check_paths(paths: &[(&str, Kind)]) -> Result<(), Error> {
+    let mut sorted: Vec<(&str, Kind)> = paths.to_vec();
     sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
     if sorted.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(Error::Clash);
     }
-    for entry in files {
-        let mut parent = entry.path;
+    for &(path, _) in paths {
+        let mut parent = path;
         while let Some((above, _)) = parent.rsplit_once('/') {
             if let Ok(at) = sorted.binary_search_by(|probe| probe.0.cmp(above)) {
                 if sorted[at].1 != Kind::Directory {
@@ -313,10 +322,14 @@ fn check_paths(files: &[Entry]) -> Result<(), Error> {
     Ok(())
 }
 
-/// The signed bytes of a package (its signature block taken off) read,
-/// with `signer` the key that signed it.
-fn parse<S: Suite>(bytes: &[u8], signer: [u8; 32]) -> Result<Package<'_>, Error> {
-    let mut reader = Reader { bytes };
+/// A file's line in a package's table: kind, mode, path, size and the
+/// SHA-256 of its bytes.
+pub(crate) type Row<'a> = (Kind, u16, &'a str, u64, [u8; 32]);
+
+/// What comes before the files' bytes: the header, the manifest and the
+/// table, each line checked alone. `reader` is left at the first byte
+/// of the first file.
+pub(crate) fn table<'a>(reader: &mut Reader<'a>) -> Result<(Header, &'a str, Vec<Row<'a>>), Error> {
     if reader.take(MAGIC.len()).map_err(|_| Error::NotAPackage)? != MAGIC {
         return Err(Error::NotAPackage);
     }
@@ -356,25 +369,56 @@ fn parse<S: Suite>(bytes: &[u8], signer: [u8; 32]) -> Result<Package<'_>, Error>
         total = total.checked_add(size).ok_or(Error::Truncated)?;
         table.push((kind, mode, path, size, hash));
     }
+    let paths: Vec<(&str, Kind)> = table.iter().map(|&(kind, _, path, ..)| (path, kind)).collect();
+    check_paths(&paths)?;
+    Ok((header, manifest, table))
+}
+
+/// The sum of a table's sizes: how many bytes of files follow it.
+pub(crate) fn data_length(table: &[Row]) -> Result<u64, Error> {
+    table.iter().try_fold(0u64, |total, row| total.checked_add(row.3).ok_or(Error::Truncated))
+}
+
+/// Whether `bytes` may be a link's target: text, without a zero byte.
+/// Where it points is not looked at: an installer never follows one,
+/// and a file service hands it to the client to follow (J77).
+pub fn valid_link_target(bytes: &[u8]) -> bool {
+    core::str::from_utf8(bytes).is_ok() && !bytes.contains(&0)
+}
+
+/// The signed bytes of a package (its signature block taken off) read,
+/// with `signer` the key that signed it.
+fn parse<S: Suite>(bytes: &[u8], signer: [u8; 32]) -> Result<Package<'_>, Error> {
+    let mut reader = Reader { bytes };
+    let (header, manifest, table) = table(&mut reader)?;
     // The bytes: exactly what the table says, nothing left over.
-    if total != reader.bytes.len() as u64 {
+    if data_length(&table)? != reader.bytes.len() as u64 {
         return Err(Error::Truncated);
     }
-    let mut files = Vec::with_capacity(count);
+    let mut files = Vec::with_capacity(table.len());
     for (kind, mode, path, size, hash) in table {
         let bytes = reader.take(size as usize)?;
         if kind != Kind::Directory && S::sha256(bytes) != hash {
             return Err(Error::Hash);
         }
-        // A link's target: text, without a zero byte. Where it points is
-        // not looked at here: an installer never follows one.
-        if kind == Kind::Link && (core::str::from_utf8(bytes).is_err() || bytes.contains(&0)) {
+        if kind == Kind::Link && !valid_link_target(bytes) {
             return Err(Error::Entry);
         }
         files.push(Entry { kind, mode, path, bytes });
     }
-    check_paths(&files)?;
     Ok(Package { header, manifest, files, signer })
+}
+
+/// The header at the front of a package's bytes, read without its
+/// signature checked: for saying what a package on the disk claims to
+/// be (`pkg list`, and what `pkg remove` warns of) - never for deciding
+/// to trust it, which `open` and `stream::Check` are for.
+pub fn peek_header(front: &[u8]) -> Result<Header, Error> {
+    let mut reader = Reader { bytes: front };
+    if reader.take(MAGIC.len()).map_err(|_| Error::NotAPackage)? != MAGIC {
+        return Err(Error::NotAPackage);
+    }
+    Header::parse(reader.text(HEADER_MAX, Error::Header("not text"))?)
 }
 
 /// A package's bytes opened: its signature checked against `trusted` -

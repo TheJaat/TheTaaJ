@@ -1,5 +1,5 @@
 //! Signatures, as every signed thing of TheTaaJ's has them
-//! (docs/formats/signatures.md): packages here (J98), programs and their
+//! (docs/signatures.md): packages here (J98), programs and their
 //! manifests (K106) and what the machine boots (K107) after.
 //!
 //! A signature block, appended to what it signs:
@@ -49,11 +49,15 @@ pub fn key_id<S: Suite>(public: &[u8; 32]) -> [u8; 32] {
 
 /// The message signed for `bytes` of kind `context`.
 fn message<S: Suite>(context: &str, bytes: &[u8]) -> ([u8; CONTEXT_MAX + 1 + 32], usize) {
+    message_for(context, &S::sha256(bytes))
+}
+
+/// The message signed for bytes whose SHA-256 is `digest`.
+fn message_for(context: &str, digest: &[u8; 32]) -> ([u8; CONTEXT_MAX + 1 + 32], usize) {
     assert!(context.len() <= CONTEXT_MAX && context.is_ascii(), "a context of this crate's own");
     let mut message = [0u8; CONTEXT_MAX + 1 + 32];
     message[..context.len()].copy_from_slice(context.as_bytes());
-    let digest = S::sha256(bytes);
-    message[context.len() + 1..context.len() + 33].copy_from_slice(&digest);
+    message[context.len() + 1..context.len() + 33].copy_from_slice(digest);
     (message, context.len() + 33)
 }
 
@@ -77,7 +81,15 @@ pub fn sign<S: Suite>(context: &str, bytes: &[u8], seed: &[u8; 32]) -> [u8; BLOC
 pub fn verify<'a, S: Suite>(context: &str, signed: &'a [u8], trusted: &[[u8; 32]]) -> Result<(&'a [u8], [u8; 32]), Refused> {
     let at = signed.len().checked_sub(BLOCK).ok_or(Refused::Unsigned)?;
     let (bytes, block) = signed.split_at(at);
-    if block[..4] != MAGIC {
+    let key = check_block::<S>(context, &S::sha256(bytes), block, trusted)?;
+    Ok((bytes, key))
+}
+
+/// A signature `block` checked for bytes whose SHA-256 is `digest`
+/// (worked out as they went by, J99: a package too big to hold): the
+/// trusted key that signed them. `verify`'s checks, in its order.
+pub fn check_block<S: Suite>(context: &str, digest: &[u8; 32], block: &[u8], trusted: &[[u8; 32]]) -> Result<[u8; 32], Refused> {
+    if block.len() != BLOCK || block[..4] != MAGIC {
         return Err(Refused::Unsigned);
     }
     if block[4] != VERSION || block[5] != ED25519 {
@@ -86,9 +98,9 @@ pub fn verify<'a, S: Suite>(context: &str, signed: &'a [u8], trusted: &[[u8; 32]
     let id = &block[6..38];
     let key = trusted.iter().find(|key| key_id::<S>(key) == id).ok_or(Refused::UntrustedKey)?;
     let signature: &[u8; 64] = block[38..].try_into().map_err(|_| Refused::Unsigned)?;
-    let (message, length) = message::<S>(context, bytes);
+    let (message, length) = message_for(context, digest);
     S::ed25519_verify(key, &message[..length], signature).map_err(|_| Refused::Forged)?;
-    Ok((bytes, *key))
+    Ok(*key)
 }
 
 #[cfg(test)]

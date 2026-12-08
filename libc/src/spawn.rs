@@ -276,7 +276,7 @@ pub unsafe extern "C" fn posix_spawn_file_actions_adddup2(actions: *mut FileActi
 ///
 /// It is a sandbox because of what the program is given, not because of
 /// what it is asked not to do: the directory's channel, mounted at "/"
-/// (J62), and a registry without "files", "files.look", /tmp's "tmp", /dev's "dev" or /proc's "proc" in it, so it
+/// (J62), and a registry without "files", "files.look", /tmp's "tmp", /dev's "dev", /proc's "proc" or /system's "packages" in it, so it
 /// holds no channel to anything outside that directory, whatever it
 /// does - a program written without libc included. The service lets no
 /// name on a directory's channel out of it (".." is refused there). The
@@ -992,13 +992,13 @@ fn search_path() -> Vec<String> {
 /// A registry for a program in a tree of its own: this program's names,
 /// each meaning what it means here, but the file services - "files",
 /// "files.look", /tmp's "tmp" and "tmp.look" (J64), /dev's "dev" (J65)
-/// and /proc's "proc" (J66): every file service, so every way out of
+/// /proc's "proc" (J66) and /system's "packages" (J99): every file service, so every way out of
 /// the tree - and /dev and /proc too, though nothing there leads out: a
 /// box is what it was given, and it was given one directory. None if
 /// nothing is left.
 fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<Option<Handle>, c_int> {
     let names = services.list().map_err(|_| EPERM)?;
-    let kept: Vec<(&str, &str)> = names.iter().map(String::as_str).filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc")).map(|name| (name, name)).collect();
+    let kept: Vec<(&str, &str)> = names.iter().map(String::as_str).filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages")).map(|name| (name, name)).collect();
     if kept.is_empty() {
         return Ok(None);
     }
