@@ -251,7 +251,7 @@ pub mod protocol {
 
 **One store trait, several stores.** The service is generic over a trait, `Store`. Each method is one request's worth of work, and "a refused request must change nothing":
 
-`fileserver/src/lib.rs:609-622`
+`fileserver/src/lib.rs:676-689`
 
 ```rust
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -391,7 +391,7 @@ The layout of a volume (blocks of 4096 bytes):
 
 The superblock is plain data with explicit fields:
 
-`taajfs/src/format.rs:413-431`
+`taajfs/src/format.rs:423-441`
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -582,7 +582,7 @@ The test disk is a vector of blocks in memory with a write counter. When it reac
 
 The test tries every cut point:
 
-`taajfs/src/volume.rs:4180-4212`
+`taajfs/src/volume.rs:4308-4340`
 
 ```rust
         for writes_allowed in 0.. {
@@ -851,7 +851,7 @@ The analogy weakens because paper drawings cannot point; disk blocks can, which 
 
 **What a directory is.** A directory entry already had a `kind` field. Entry 026 gave it a second value:
 
-`taajfs/src/format.rs:116-120`
+`taajfs/src/format.rs:123-127`
 
 ```rust
 pub const TYPE_FILE: u32 = 1;
@@ -884,7 +884,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Walking down** returns the first block of every directory on the way, not just the last, because a change needs all of them:
 
-`taajfs/src/volume.rs:2106-2117`
+`taajfs/src/volume.rs:2114-2125`
 
 ```rust
     fn descend_from(&mut self, root: Ptr, dirs: &[&str]) -> Result<Vec<Ptr>> {
@@ -905,7 +905,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Path copying.** The bottom directory gets a new copy with one entry changed, then each parent gets a new copy pointing at its child's new first block, up to a new root:
 
-`taajfs/src/volume.rs:2286-2306`
+`taajfs/src/volume.rs:2294-2314`
 
 ```rust
     fn rewrite_path_from(&mut self, root: Ptr, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
@@ -992,7 +992,7 @@ That is exactly the danger, which is why the binder's version sticker (section 1
 
 A directory block has a 16-byte header and 102 slots of 40 bytes. A slot holds 28 bytes of name (NUL-terminated, so 27 usable), then the inode, size and type. Version 5 (entry 094) lets a name of 28 to 64 bytes continue in the **next slot of the same block**:
 
-`taajfs/src/format.rs:692-700`
+`taajfs/src/format.rs:702-710`
 
 ```rust
 /// One name in a directory. On disk, a slot of 40 bytes: 28 bytes of
@@ -1245,7 +1245,7 @@ Entry 321 added an **inode table**: a hidden directory in the root, whose entrie
 - A write through any name is redirected to the table's entry, in the one place where paths are rewritten (`rewrite_path_from`), so every name sees it.
 - Removing a name lowers the count; at the last, the table's entry goes, and its blocks are freed at the commit.
 
-`taajfs/src/volume.rs:2225-2238`
+`taajfs/src/volume.rs:2233-2246`
 
 ```rust
     pub fn link(&mut self, from: &str, to: &str) -> Result<()> {
@@ -1316,7 +1316,7 @@ It stops short because a bank can see your face. A channel request carries no id
 
 The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
 
-The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:948-970`, shown in full:
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1035-1059`, shown in full:
 
 ```rust
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
@@ -1338,13 +1338,15 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::UTIMES
             | protocol::SYMLINK
             | protocol::LINK
+            | protocol::ATTR_WRITE
+            | protocol::ATTR_REMOVE
     );
     if changes && access == Access::ReadOnly {
         return Err(Status::ReadOnly);
     }
 ```
 
-`matches!` is a **macro** (its name ends in `!`) that answers "does this value match any of these patterns?" as a `bool`. Every operation added later (`MKDIR`, `RENAME`, `TOUCH`, `CHMOD`, `LINK` ...) joined this one list; that was its whole permission work (entries 026, 029).
+`matches!` is a **macro** (its name ends in `!`) that answers "does this value match any of these patterns?" as a `bool`. Every operation added later (`MKDIR`, `RENAME`, `TOUCH`, `CHMOD`, `LINK`, `ATTR_WRITE` ...) joined this one list; that was its whole permission work (entries 026, 029).
 
 Refusing before the name is examined matters: a read-only client that tries to remove `secret` gets `ReadOnly` whether or not `secret` exists, so the refusal does not leak which files exist (entry 022).
 
@@ -1518,7 +1520,7 @@ The analogy misses what makes a two-directory move hard: both catalogue cards mu
 
 **Rename in one commit.** A move between two directories changes two paths of the tree. Entry 029 rejected a clever "find the fork and patch both branches" in favour of two plain steps on an **uncommitted** tree: remove the entry from the old directory (producing a new root, written but not committed), then add it to the new directory *starting from that root*, then commit once. This is the end of `Volume::rename`:
 
-`taajfs/src/volume.rs:3256-3264`
+`taajfs/src/volume.rs:3384-3392`
 
 ```rust
                 // (What it replaces is taken out first here too: put
@@ -1536,7 +1538,7 @@ Why it is safe: the intermediate tree, where the file is in neither place, reall
 
 **What a move refuses**, checked before anything is written:
 
-`taajfs/src/volume.rs:3213-3223`
+`taajfs/src/volume.rs:3341-3351`
 
 ```rust
         if entry.kind == TYPE_DIR {
@@ -1626,7 +1628,7 @@ Entry 093 measured five ways of writing a megabyte; all took about 2.4 s, which 
 
 The client side copies the data into a new memory object, then lends it, read-only, once per megabyte:
 
-`user/src/files.rs:703-724`
+`user/src/files.rs:784-805`
 
 ```rust
 fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
@@ -1652,7 +1654,7 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 
 The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
 
-`fileserver/src/lib.rs:785-798`
+`fileserver/src/lib.rs:872-885`
 
 ```rust
     let written = (|| {
@@ -1944,7 +1946,7 @@ The analogy stops at sharing: a new worker starts with a copy of their manager's
 
 A pure microkernel has no file systems to mount. But since entry 115 a directory is a channel a program holds. So a mount is **a path and a directory handle, in the program's own memory** (entry 118). The table lives in `taaj::files::Files`, the client library both libc and Rust programs use, and every request goes through `route`:
 
-`user/src/files.rs:204-215`
+`user/src/files.rs:226-237`
 
 ```rust
     fn route(&self, name: &str) -> (Handle, String, bool) {
@@ -2465,7 +2467,7 @@ The analogy stops at repair: an auditor reports, while `fsck --repair` also fixe
 
 **`tfstool`** (`tools/tfstool-rs`) is the host's tool for images: `mkfs`, `dump`, `fsck`, `ls`, `mkdir`, `put`, `get`, `rm`, `mv`, `link`, `touch`, `write`, `gpt`, `bios`. It uses the same `taajfs` crate as the file service, so "a format read and written by the same code on both sides cannot drift" (`taajfs/src/lib.rs`). Its command line is a `match` on **slice patterns**: each arm matches the exact shape of the arguments:
 
-`tools/tfstool-rs/src/main.rs:93-98`
+`tools/tfstool-rs/src/main.rs:97-102`
 
 ```rust
         ["fsck", image, flags @ ..] if flags.iter().all(|f| matches!(*f, "--repair" | "--upgrade")) => {
@@ -2568,6 +2570,90 @@ What the first run showed (entry 190): every change is two flushes; a new 1 KiB 
 
 ---
 
+## 10.27 Version 10: attributes
+
+### The idea
+
+An **attribute** is a small named value kept with a file but outside its bytes: a mail's sender, a song's artist, a rating. A program reads one without opening the file or knowing its format. Haiku's BFS keeps them typed, so that it can index them and answer questions such as "every mail from alice" (J112, to come). Linux has untyped ones, "extended attributes", through `getxattr` and `setxattr`.
+
+### An analogy
+
+Labels tied to a parcel. You can read the label without unwrapping the parcel, change it without touching what is inside, and a sorting office can arrange parcels by what their labels say.
+
+### How TheTaaJ does it
+
+Entry NNN (`attrs-1`) added version 10:
+- Each file's attributes are in one block of their own, "JAA8". It holds each attribute's type, the lengths of its name and value, then the name and the value, sorted by name.
+- The version-8 inode had 8 spare bytes; they now name that block and carry its CRC32. 0 means the file has none.
+- All of a file's attributes together fit in that one block: 4088 bytes.
+- A type is four letters, as BFS's: `CSTR`, `LONG`, `LLNG`, `DBLE`, `BOOL`, `TIME`, `RAWT`.
+
+Setting one is one commit, like any change. The volume writes a new attribute block, a new copy of the inode, and the path above it. The file's stamp stays the same, so `make` does not rebuild because a tag was added.
+
+`taajfs/src/volume.rs:2729-2745`
+
+```rust
+    pub fn set_attribute(&mut self, path: &str, attribute: Attribute) -> Result<()> {
+        if !valid_attribute_name(&attribute.name) {
+            return Err(Error::Name);
+        }
+        if !valid_attribute_value(attribute.kind, attribute.value.len()) {
+            return Err(Error::BadSize);
+        }
+        self.change_attributes(path, |list| {
+            match list.binary_search_by(|a| a.name.as_str().cmp(&attribute.name)) {
+                Ok(at) if list[at] == attribute => return false,
+                Ok(at) => list[at] = attribute,
+                Err(at) => list.insert(at, attribute),
+            }
+            true
+        })
+        .map(|_| ())
+    }
+```
+
+The same value again changes nothing (`return false`), and so writes nothing.
+
+The attribute block is listed with the file's index blocks (`file_layout8`). Because of that, the free map, removing the file and the commit's diff all count it without code of their own.
+
+Through the system:
+- **The file protocol**: ATTRS, ATTR_READ, ATTR_WRITE and ATTR_REMOVE (requests 26 to 29), with the statuses NoAttribute (`ENODATA`) and NotSupported (`ENOTSUP`).
+- **`/tmp`'s memory store** keeps attributes too. /dev, /proc and FAT keep none.
+- **libc**: `getxattr`, `setxattr`, `listxattr` and `removexattr`, each also in its `l` and `f` forms (`sys/xattr.h`).
+- **The `attr` program**.
+- **`cp`** keeps a file's attributes; a move keeps them anyway, being the same file.
+- **On the host**: `tfstool attrs` and `tfstool setattr`.
+
+### Why this way
+
+From entry NNN's table:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where they live | One block per file, named by the inode's spare bytes | Inside the inode's pointer area: its room depends on the file's size |
+| How much | 4 KiB per file | Any size: the first uses are small, and one block keeps a change one block |
+| Typed | Yes, BFS's types | Bytes only: queries (J112) compare values and need to know what they are |
+| Directories | None yet | Their first block has no spare room: a version of its own when needed |
+
+### See it work
+
+On TheTaaJ (`make run64`):
+
+| Type | You should see |
+|---|---|
+| `write mail hello`, `attr set mail MAIL:from alice`, `attr mail` | `MAIL:from  string  alice` |
+| `attr set -t int32 mail rating 4`, `attr get mail rating` | `4` |
+| `cp mail copy`, `attr copy` | both attributes on the copy |
+| `attr set docs a b` | `attr: docs: a: is a directory` |
+
+The test is `make attrs64-test`, on x86_64 and AArch64; the host checks the disk afterwards with `tfstool attrs` and `tfstool fsck`.
+
+### Read more
+
+- Entry NNN, attrs-1: Attributes, TaajFS version 10 ([the journal's list](../docs/journal/README.md))
+
+---
+
 ## Summary
 
 - A disk is numbered sectors; TaajFS uses 4 KiB blocks through the `BlockDevice` trait, so the same code runs on a real disk, an image file and a disk in memory.
@@ -2576,7 +2662,7 @@ What the first run showed (entry 190): every change is two flushes; a new 1 KiB 
 - The file system is a program, `fs`, not part of the kernel. Each request carries its own reply channel. `fs` never formats a disk, and init restarts it; open files and watches survive the restart.
 - TaajFS is copy-on-write: a committed block is never written; a change writes new blocks, then one superblock into the slot that is not live, with a higher generation. A torn superblock fails its checksum and the other slot wins.
 - Crash safety is tested by cutting the power at every write of every operation, on a plain disk and on one whose cache reorders writes.
-- Nine format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links.
+- Ten format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links, attributes.
 - Directories form a tree; a change copies the path from the leaf to the root and is still one commit.
 - The current directory lives in the client; the file service only ever sees whole paths, and refuses `.` and `..`.
 - A move is one commit and copies no data; a copy is a client loop and is not atomic.
@@ -2591,6 +2677,7 @@ What the first run showed (entry 190): every change is two flushes; a new 1 KiB 
 ## Glossary
 
 - **Atomic**: all or nothing; no visible state in between.
+- **Attribute**: a small named, typed value kept with a file outside its bytes (version 10).
 - **Block**: the unit a file system reads and writes; 4096 bytes in TaajFS.
 - **Block cache**: blocks kept in memory in front of a slower device.
 - **Block device**: storage seen as numbered blocks, read and written whole (`BlockDevice`).

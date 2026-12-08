@@ -13,6 +13,8 @@
 //!   tfstool get   <image> <name>              contents to stdout
 //!   tfstool rm    <image> <name>
 //!   tfstool touch <image> <name>              an empty file, or a newer stamp for one that is there
+//!   tfstool attrs <image> <name>              its attributes: name, type, size, value (J111)
+//!   tfstool setattr <image> <name> <attribute> <text>   a string attribute (version 10)
 //!   tfstool write <image> <name> <offset> <file>
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
 //!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
@@ -43,6 +45,8 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool mv    <image> <from> <to>
        tfstool link  <image> <from> <to>   a second name for a file (version 9)
        tfstool touch <image> <name>
+       tfstool attrs <image> <name>       its attributes (J111)
+       tfstool setattr <image> <name> <attribute> <text>   a string attribute (version 10)
        tfstool write <image> <name> <offset> <file>
        tfstool gpt   <disk> <image> [esp]
        tfstool bios  <disk> <mbr> <stage1> <stage2>";
@@ -146,6 +150,29 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
                 .link(from, to)
                 .map_err(|e| format!("link: {from} as {to}: {e}"))?;
             println!("link: ok");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        // A file's attributes (J111): each one's name, type (its four
+        // letters), size and - text, or hex - its value.
+        ["attrs", image, name] => {
+            let list = open(image)?.attributes(name).map_err(|e| format!("attrs: {name}: {e}"))?;
+            for attribute in list {
+                let kind: String = attribute.kind.to_be_bytes().iter().map(|&b| b as char).collect();
+                let value = match core::str::from_utf8(&attribute.value) {
+                    Ok(text) if attribute.kind == tfstool::format::attribute_type::STRING => String::from(text),
+                    _ => attribute.value.iter().map(|b| format!("{b:02x}")).collect(),
+                };
+                println!("{}  {kind}  {}  {value}", attribute.name, attribute.value.len());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        // A string attribute (J111): the volume becomes version 10.
+        ["setattr", image, name, attribute, text] => {
+            let given = tfstool::format::Attribute::new(attribute, tfstool::format::attribute_type::STRING, text.as_bytes());
+            open(image)?.set_attribute(name, given).map_err(|e| format!("setattr: {name}: {attribute}: {e}"))?;
+            println!("setattr: ok");
             Ok(ExitCode::SUCCESS)
         }
 

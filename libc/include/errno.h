@@ -43,7 +43,7 @@ extern int *__errno_location(void);
 #define EDESTADDRREQ 89 /* the socket is not connected to anything */
 #define ENOPROTOOPT 92  /* no such option */
 #define EPROTONOSUPPORT 93 /* only TCP is spoken from C so far */
-#define EOPNOTSUPP 95   /* a socket cannot do that */
+#define EOPNOTSUPP 95   /* not supported: by a socket, or files that keep no attributes */
 #define EAFNOSUPPORT 97 /* only IPv4 addresses are known here */
 #define EADDRINUSE 98   /* another program has that port */
 #define ENETUNREACH 101 /* not on this network, and no way out of it */

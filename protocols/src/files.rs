@@ -33,6 +33,10 @@ pub const OP_READLINK: u8 = 22;
 pub const OP_CRASH: u8 = 23;
 pub const OP_LINK: u8 = 24;
 pub const OP_MAP: u8 = 25;
+pub const OP_ATTRS: u8 = 26;
+pub const OP_ATTR_READ: u8 = 27;
+pub const OP_ATTR_WRITE: u8 = 28;
+pub const OP_ATTR_REMOVE: u8 = 29;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -990,7 +994,155 @@ impl<'a> Map<'a> {
     }
 }
 
-/// What most requests are answered: a Status (0 Ok ... 18 NotPermitted), then what the request says.
+/// `name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none, and for a directory.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attrs<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Attrs<'a> {
+    pub const OP: u8 = 26;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text8(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text8(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Attrs { name, number, data })
+    }
+}
+
+/// One attribute of `name`, its name in `data`: an Answer of its type (u32) and value; NoAttribute if there is none.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttrRead<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> AttrRead<'a> {
+    pub const OP: u8 = 27;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text8(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text8(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(AttrRead { name, number, data })
+    }
+}
+
+/// `name` given an attribute of type `number`: `data` is its name (text8) and then its value. In place of one of the same name; TooBig if they no longer fit; NotSupported where the store keeps none.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttrWrite<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> AttrWrite<'a> {
+    pub const OP: u8 = 28;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text8(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text8(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(AttrWrite { name, number, data })
+    }
+}
+
+/// An attribute taken from `name`, its name in `data`; NoAttribute if there was none.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttrRemove<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> AttrRemove<'a> {
+    pub const OP: u8 = 29;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text8(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text8(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(AttrRemove { name, number, data })
+    }
+}
+
+/// What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
     pub status: u8,
@@ -1160,6 +1312,10 @@ pub enum Request<'a> {
     Crash(Crash<'a>),
     Link(Link<'a>),
     Map(Map<'a>),
+    Attrs(Attrs<'a>),
+    AttrRead(AttrRead<'a>),
+    AttrWrite(AttrWrite<'a>),
+    AttrRemove(AttrRemove<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -1192,6 +1348,10 @@ impl<'a> Request<'a> {
             Crash::OP => Crash::decode(message).map(Request::Crash),
             Link::OP => Link::decode(message).map(Request::Link),
             Map::OP => Map::decode(message).map(Request::Map),
+            Attrs::OP => Attrs::decode(message).map(Request::Attrs),
+            AttrRead::OP => AttrRead::decode(message).map(Request::AttrRead),
+            AttrWrite::OP => AttrWrite::decode(message).map(Request::AttrWrite),
+            AttrRemove::OP => AttrRemove::decode(message).map(Request::AttrRemove),
             _ => None,
         }
     }
@@ -1309,6 +1469,22 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Map::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Map(sent)));
+        let sent = Attrs { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Attrs::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Attrs(sent)));
+        let sent = AttrRead { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(AttrRead::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::AttrRead(sent)));
+        let sent = AttrWrite { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(AttrWrite::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::AttrWrite(sent)));
+        let sent = AttrRemove { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(AttrRemove::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::AttrRemove(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

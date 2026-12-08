@@ -342,9 +342,61 @@ Handles, in order: answer.
 
 Handles, in order: answer.
 
+## Attrs (request 26)
+
+`name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none, and for a directory.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 26 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## AttrRead (request 27)
+
+One attribute of `name`, its name in `data`: an Answer of its type (u32) and value; NoAttribute if there is none.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 27 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## AttrWrite (request 28)
+
+`name` given an attribute of type `number`: `data` is its name (text8) and then its value. In place of one of the same name; TooBig if they no longer fit; NotSupported where the store keeps none.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 28 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
+## AttrRemove (request 29)
+
+An attribute taken from `name`, its name in `data`; NoAttribute if there was none.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 29 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 18 NotPermitted), then what the request says.
+What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|

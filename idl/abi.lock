@@ -215,3 +215,7 @@ display 1 Reader 18 on:u8
 window 1 Say 8 text:bytes
 window 1 Reader reply kind:u8 on:u8
 window 1 Speak reply kind:u8 text:bytes
+files 1 Attrs 26 name:text8 number:u64 data:bytes &answer
+files 1 AttrRead 27 name:text8 number:u64 data:bytes &answer
+files 1 AttrWrite 28 name:text8 number:u64 data:bytes &answer
+files 1 AttrRemove 29 name:text8 number:u64 data:bytes &answer

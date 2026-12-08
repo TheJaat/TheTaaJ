@@ -713,6 +713,8 @@ DISK_PROGRAMS += install kernels
 DISK_PROGRAMS += pagecheck swapcheck
 # The keyring (K182): the program, and its boot test's.
 DISK_PROGRAMS += keyring keycheck
+# Attributes (J111): a file's named, typed values.
+DISK_PROGRAMS += attr
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -2987,6 +2989,16 @@ fsbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench
 	@echo "fsbench64-test passed"
 
+# Attributes (J111): a file given attributes on the host (tfstool
+# setattr) and at the shell (attr), on both CPUs: read back, copied by
+# cp - to /tmp's memory too - kept by mv, refused where they cannot be,
+# and on the disk afterwards, which checks clean.
+ATTRS64_LOG = $(BUILD_DIR)/attrs64.log
+attrs64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/attrs-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(ATTRS64_LOG).disk $(ATTRS64_LOG) \
+	    $(USER_BIN) $(A64_USER_BIN)
+	@echo "attrs64-test passed"
+
 # Change notification (J69): watchcheck - every event a watch on a
 # directory and on a file hears, and the overflow - on both CPUs
 # (scripts/watch-test.sh).
@@ -3745,6 +3757,7 @@ TEST64_PARTS = \
 	schedbench64-test \
 	ipcbench64-test \
 	fsbench64-test \
+	attrs64-test \
 	tools64-test \
 	watch64-test \
 	conformance64-test \

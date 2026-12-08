@@ -55,6 +55,28 @@ use crate::{Error, Handle};
 /// Link is the answer - ELOOP.
 pub const LINKS_MAX: usize = 8;
 
+/// Attribute types, and what a value of each may be (J111): TaajFS's.
+pub use taajfs::format::{attribute_type, valid_attribute_value, ATTRIBUTE_VALUE_MAX};
+
+/// One attribute of a file, as ATTRS lists it (J111).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeInfo {
+    pub name: String,
+    /// Four letters, as taajfs::format::attribute_type.
+    pub kind: u32,
+    pub size: usize,
+}
+
+fn attribute_infos(payload: &[u8]) -> Vec<AttributeInfo> {
+    protocol::attribute_entries(payload).map(|(name, kind, size)| AttributeInfo { name: String::from(name), kind, size }).collect()
+}
+
+/// An ATTR_READ answer: the type and the value.
+fn typed_value(payload: &[u8]) -> Result<(u32, Vec<u8>), FileError> {
+    let kind = payload.get(..4).ok_or(FileError::Refused(Status::BadRequest))?;
+    Ok((u32::from_le_bytes(kind.try_into().expect("4 bytes")), payload[4..].to_vec()))
+}
+
 /// Everything STAT says of a file, a directory or a symbolic link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metadata {
@@ -236,6 +258,20 @@ impl Files {
             let (channel, sent, _) = self.route(&name);
             match exchange(channel, self.patience, Request::new(op, &sent, number), more, reply) {
                 Err(FileError::Refused(Status::Link)) if more.is_empty() => name = self.linked(&name, &sent, &reply[1..])?,
+                answered => return answered,
+            }
+        }
+        Err(FileError::Refused(Status::Link))
+    }
+
+    /// As `call`, with data: a request that follows symbolic links on its
+    /// way, the last one too.
+    fn call_with(&self, op: u8, name: &str, number: u64, data: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
+        let mut name = String::from(name);
+        for _ in 0..=LINKS_MAX {
+            let (channel, sent, _) = self.route(&name);
+            match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[], reply) {
+                Err(FileError::Refused(Status::Link)) => name = self.linked(&name, &sent, &reply[1..])?,
                 answered => return answered,
             }
         }
@@ -533,6 +569,51 @@ impl Files {
         exchange(channel, self.patience, Request { op: protocol::SYMLINK, name: &sent, number: 0, data: target.as_bytes() }, &[], &mut reply).map(|_| ())
     }
 
+    /// The attributes of the file `path` names (J111), by name: each
+    /// one's name, type and size. None for a directory, or where the
+    /// store keeps none.
+    pub fn attributes(&self, path: &str) -> Result<Vec<AttributeInfo>, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(protocol::ATTRS, path, 0, &[], &mut reply)?;
+        Ok(attribute_infos(&reply[1..=n]))
+    }
+
+    /// One attribute of `path`: its type and value. NoAttribute if the
+    /// file has no such one.
+    pub fn read_attribute(&self, path: &str, name: &str) -> Result<(u32, Vec<u8>), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call_with(protocol::ATTR_READ, path, 0, name.as_bytes(), &mut reply)?;
+        typed_value(&reply[1..=n])
+    }
+
+    /// Gives `path` the attribute `name` of type `kind` (see
+    /// taajfs::format::attribute_type), in place of one of the same name.
+    /// TooBig if the file's attributes would no longer fit; NotSupported
+    /// where the store keeps none.
+    pub fn write_attribute(&self, path: &str, name: &str, kind: u32, value: &[u8]) -> Result<(), FileError> {
+        let mut data = [0u8; MESSAGE_MAX];
+        let length = protocol::attribute_data(&mut data, name, value).ok_or(FileError::Refused(Status::TooBig))?;
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::ATTR_WRITE, path, u64::from(kind), &data[..length], &mut reply).map(|_| ())
+    }
+
+    /// Takes the attribute `name` from `path`. NoAttribute if it had none.
+    pub fn remove_attribute(&self, path: &str, name: &str) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::ATTR_REMOVE, path, 0, name.as_bytes(), &mut reply).map(|_| ())
+    }
+
+    /// Gives `to` every attribute `from` has (J111): what a copy keeps.
+    /// Where `to`'s store keeps none, they are left behind, and
+    /// NotSupported says so.
+    pub fn copy_attributes(&self, from: &str, to: &str) -> Result<(), FileError> {
+        for info in self.attributes(from)? {
+            let (kind, value) = self.read_attribute(from, &info.name)?;
+            self.write_attribute(to, &info.name, kind, &value)?;
+        }
+        Ok(())
+    }
+
     /// What the symbolic link at `path` points to.
     pub fn read_link(&self, path: &str) -> Result<String, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];
@@ -828,6 +909,35 @@ impl File {
 
     fn call(&self, request: Request, reply: &mut [u8; MESSAGE_MAX]) -> Result<usize, FileError> {
         exchange(self.channel, self.patience, request, &[], reply)
+    }
+
+    /// The attributes of the file (J111), as `Files::attributes`.
+    pub fn attributes(&self) -> Result<Vec<AttributeInfo>, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(Request::new(protocol::ATTRS, "", 0), &mut reply)?;
+        Ok(attribute_infos(&reply[1..=n]))
+    }
+
+    /// One attribute of the file, as `Files::read_attribute`.
+    pub fn read_attribute(&self, name: &str) -> Result<(u32, Vec<u8>), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(Request { op: protocol::ATTR_READ, name: "", number: 0, data: name.as_bytes() }, &mut reply)?;
+        typed_value(&reply[1..=n])
+    }
+
+    /// Gives the file an attribute, as `Files::write_attribute`. Needs
+    /// the file opened to write.
+    pub fn write_attribute(&self, name: &str, kind: u32, value: &[u8]) -> Result<(), FileError> {
+        let mut data = [0u8; MESSAGE_MAX];
+        let length = protocol::attribute_data(&mut data, name, value).ok_or(FileError::Refused(Status::TooBig))?;
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call(Request { op: protocol::ATTR_WRITE, name: "", number: u64::from(kind), data: &data[..length] }, &mut reply).map(|_| ())
+    }
+
+    /// Takes an attribute from the file, as `Files::remove_attribute`.
+    pub fn remove_attribute(&self, name: &str) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call(Request { op: protocol::ATTR_REMOVE, name: "", number: 0, data: name.as_bytes() }, &mut reply).map(|_| ())
     }
 
     /// Up to `out.len()` bytes from `offset` (at most protocol::READ_MAX

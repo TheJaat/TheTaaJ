@@ -202,6 +202,21 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.set_times(check_directory(path)?, accessed, modified).map_err(status)
     }
 
+    fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<crate::Attribute>, Status> {
+        self.volume.attributes(check(path)?).map_err(status)
+    }
+
+    fn set_attribute(&mut self, path: &str, attribute: crate::Attribute) -> Result<(), Status> {
+        self.volume.set_attribute(check(path)?, attribute).map_err(status)
+    }
+
+    fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
+        match self.volume.remove_attribute(check(path)?, name).map_err(status)? {
+            true => Ok(()),
+            false => Err(Status::NoAttribute),
+        }
+    }
+
     fn link(&mut self, from: &str, to: &str) -> Result<(), Status> {
         self.volume.link(check(from)?, check(to)?).map_err(status)
     }

@@ -67,6 +67,7 @@
 /* The stack protector's guard (libc/src/stack.rs, K26). */
 extern uintptr_t __stack_chk_guard;
 #include <utime.h>
+#include <sys/xattr.h>
 
 static int checks;
 static int failures;
@@ -1452,6 +1453,55 @@ static __attribute__((noinline)) void smash(volatile size_t length)
     memset(clib_room, 'x', length);
 }
 
+/* Extended attributes (J111): given, read back, listed, refused as
+ * Linux refuses them, and taken away - by path, by descriptor, and on a
+ * symbolic link itself, which has none. */
+static void attributes(void)
+{
+    char value[64], names[64];
+    int file = open("clibattr", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    check(file >= 0 && write(file, "x", 1) == 1, "a file for attributes");
+    check(setxattr("clibattr", "user.colour", "blue", 4, 0) == 0, "setxattr");
+    check(getxattr("clibattr", "user.colour", NULL, 0) == 4, "getxattr with size 0: how many bytes");
+    check(getxattr("clibattr", "user.colour", value, sizeof value) == 4 && memcmp(value, "blue", 4) == 0, "getxattr");
+    errno = 0;
+    check(getxattr("clibattr", "user.colour", value, 2) == -1 && errno == ERANGE, "getxattr into too little: ERANGE");
+    errno = 0;
+    check(getxattr("clibattr", "user.none", value, sizeof value) == -1 && errno == ENODATA, "getxattr of none: ENODATA");
+    errno = 0;
+    check(setxattr("clibattr", "user.colour", "red", 3, XATTR_CREATE) == -1 && errno == EEXIST, "XATTR_CREATE of one there: EEXIST");
+    errno = 0;
+    check(setxattr("clibattr", "user.none", "x", 1, XATTR_REPLACE) == -1 && errno == ENODATA, "XATTR_REPLACE of none: ENODATA");
+    check(setxattr("clibattr", "user.colour", "green", 5, XATTR_REPLACE) == 0 &&
+              getxattr("clibattr", "user.colour", value, sizeof value) == 5 && memcmp(value, "green", 5) == 0,
+          "XATTR_REPLACE");
+    check(fsetxattr(file, "user.n", "12345", 5, 0) == 0 && fgetxattr(file, "user.n", value, sizeof value) == 5, "fsetxattr, fgetxattr");
+    static const char listed[] = "user.colour\0user.n";
+    check(listxattr("clibattr", NULL, 0) == (ssize_t)sizeof listed, "listxattr with size 0: how many bytes");
+    check(flistxattr(file, names, sizeof names) == (ssize_t)sizeof listed && memcmp(names, listed, sizeof listed) == 0,
+          "flistxattr: every name, each ending in a zero byte");
+    static char big[5000];
+    errno = 0;
+    check(setxattr("clibattr", "user.big", big, sizeof big, 0) == -1 && errno == E2BIG, "a value past XATTR_SIZE_MAX: E2BIG");
+    errno = 0;
+    check(setxattr("clibattr", "user.big", big, 4070, 0) == -1 && errno == ENOSPC, "more than a file's attributes hold: ENOSPC");
+    check(symlink("clibattr", "clibattrlink") == 0, "a symbolic link to it");
+    check(getxattr("clibattrlink", "user.n", value, sizeof value) == 5, "getxattr through a symbolic link");
+    errno = 0;
+    check(llistxattr("clibattrlink", names, sizeof names) == 0 && lgetxattr("clibattrlink", "user.n", value, sizeof value) == -1 &&
+              errno == ENODATA,
+          "the link itself has none");
+    errno = 0;
+    check(lsetxattr("clibattrlink", "user.n", "1", 1, 0) == -1 && errno == EPERM, "lsetxattr on a link: EPERM");
+    check(removexattr("clibattr", "user.colour") == 0 && fremovexattr(file, "user.n") == 0 && listxattr("clibattr", names, sizeof names) == 0,
+          "removexattr, fremovexattr");
+    errno = 0;
+    check(removexattr("clibattr", "user.colour") == -1 && errno == ENODATA, "removexattr of none: ENODATA");
+    close(file);
+    unlink("clibattrlink");
+    check(unlink("clibattr") == 0, "the file with attributes is gone again");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "smash") == 0) {
@@ -1471,6 +1521,7 @@ int main(int argc, char **argv)
     scheduling();
     timers();
     files();
+    attributes();
     for_cxx();
     for_llvm();
     text();

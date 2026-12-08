@@ -244,6 +244,64 @@ pub mod protocol {
     /// The most one MAP gives: as READ_INTO_MAX, the most the service
     /// reads before it answers anyone else.
     pub const MAP_MAX: u64 = READ_INTO_MAX as u64;
+    /// The attributes of the file the path names (J111): small named,
+    /// typed values kept with it. Payload: for each, by name, its name
+    /// (u8 length, then the bytes), its type (u32 LE, four letters, as
+    /// taajfs::format::attribute_type) and its value's size (u16 LE) -
+    /// all of them fit (a file's attributes take one 4 KiB block). A
+    /// store that keeps none: none. A directory has none.
+    pub const ATTRS: u8 = 26;
+    /// One attribute: the data is its name. Payload: its type (u32 LE),
+    /// then its value. NoAttribute if the file has no such one.
+    pub const ATTR_READ: u8 = 27;
+    /// Gives the file an attribute, in place of one of the same name:
+    /// `number` is its type, the data its name (u8 length, then the
+    /// bytes) and then its value (`attribute_data`). TooBig if the
+    /// file's attributes would no longer fit; BadRequest for a value its
+    /// type does not allow (an INT32 of 3 bytes); IsDirectory for a
+    /// directory; NotSupported where the store keeps none.
+    pub const ATTR_WRITE: u8 = 28;
+    /// Takes an attribute from the file: the data is its name.
+    /// NoAttribute if it had no such one.
+    pub const ATTR_REMOVE: u8 = 29;
+    /// The longest attribute name, as TaajFS's.
+    pub const ATTR_NAME_MAX: usize = 255;
+
+    /// ATTR_WRITE's data: the name, then the value; its length, or None
+    /// if the name is empty or too long, or it does not fit `out`.
+    pub fn attribute_data(out: &mut [u8], name: &str, value: &[u8]) -> Option<usize> {
+        let length = 1 + name.len() + value.len();
+        if name.is_empty() || name.len() > ATTR_NAME_MAX || length > out.len() {
+            return None;
+        }
+        out[0] = name.len() as u8;
+        out[1..1 + name.len()].copy_from_slice(name.as_bytes());
+        out[1 + name.len()..length].copy_from_slice(value);
+        Some(length)
+    }
+
+    /// ATTR_WRITE's data read: the name and the value.
+    pub fn attribute_parts(data: &[u8]) -> Option<(&str, &[u8])> {
+        let (&length, rest) = data.split_first()?;
+        let (name, value) = rest.split_at_checked(usize::from(length))?;
+        Some((core::str::from_utf8(name).ok().filter(|name| !name.is_empty())?, value))
+    }
+
+    /// The attributes of an ATTRS payload: each one's name, type and
+    /// size.
+    pub fn attribute_entries(payload: &[u8]) -> impl Iterator<Item = (&str, u32, usize)> {
+        let mut rest = payload;
+        core::iter::from_fn(move || {
+            let (&length, tail) = rest.split_first()?;
+            let (name, tail) = tail.split_at_checked(usize::from(length))?;
+            let (kind, tail) = tail.split_at_checked(4)?;
+            let (size, tail) = tail.split_at_checked(2)?;
+            rest = tail;
+            let name = core::str::from_utf8(name).ok()?;
+            Some((name, u32::from_le_bytes(kind.try_into().ok()?), usize::from(u16::from_le_bytes(size.try_into().ok()?))))
+        })
+    }
+
     /// STAT's `number`: follow a symbolic link the path ends in, and say
     /// what it points to (as `stat`); 0 says what the path names itself
     /// (as `lstat`).
@@ -442,6 +500,11 @@ pub mod protocol {
         /// What this store cannot do at all: a hard link on a FAT volume
         /// or among files in memory (J109). C's EPERM.
         NotPermitted = 18,
+        /// The file has no attribute of that name (J111). C's ENODATA.
+        NoAttribute = 19,
+        /// What this store does not keep: attributes outside TaajFS
+        /// (J111). C's ENOTSUP.
+        NotSupported = 20,
     }
 
     impl Status {
@@ -465,6 +528,8 @@ pub mod protocol {
                 16 => Status::Link,
                 17 => Status::Poisoned,
                 18 => Status::NotPermitted,
+                19 => Status::NoAttribute,
+                20 => Status::NotSupported,
                 _ => Status::BadRequest,
             }
         }
@@ -490,6 +555,8 @@ pub mod protocol {
                 Status::Link => "a symbolic link",
                 Status::Poisoned => "the file service died serving this request twice before: it is refused",
                 Status::NotPermitted => "not possible on this file system",
+                Status::NoAttribute => "no such attribute",
+                Status::NotSupported => "this file system keeps no attributes",
             }
         }
     }
@@ -725,7 +792,27 @@ pub trait Store {
     fn commit_held(&mut self) -> Result<(), Status> {
         Ok(())
     }
+    /// The attributes of what `path` names (J111), by name. A store that
+    /// keeps none: none, as a directory has.
+    fn attributes(&mut self, path: &str) -> Result<alloc::vec::Vec<Attribute>, Status> {
+        self.stat(path).map(|_| alloc::vec::Vec::new())
+    }
+    /// Gives the file at `path` the attribute, in place of one of the
+    /// same name. A store that keeps none: NotSupported.
+    fn set_attribute(&mut self, path: &str, _attribute: Attribute) -> Result<(), Status> {
+        self.stat(path)?;
+        Err(Status::NotSupported)
+    }
+    /// Takes the attribute `name` from the file at `path`: NoAttribute
+    /// if it has no such one.
+    fn remove_attribute(&mut self, path: &str, _name: &str) -> Result<(), Status> {
+        self.stat(path)?;
+        Err(Status::NoAttribute)
+    }
 }
+
+/// One attribute of a file (J111): TaajFS's, which every store uses.
+pub use taajfs::format::Attribute;
 
 /// Answers one request message: writes the reply into `reply` and
 /// returns its length. Never fails - a bad request gets a reply saying
@@ -964,6 +1051,8 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::UTIMES
             | protocol::SYMLINK
             | protocol::LINK
+            | protocol::ATTR_WRITE
+            | protocol::ATTR_REMOVE
     );
     if changes && access == Access::ReadOnly {
         return Err(Status::ReadOnly);
@@ -1043,6 +1132,49 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             let to = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
             store.link(name, to).map(|()| 0)
         }
+        // Attributes (J111) are of what a symbolic link points to: the
+        // client follows it (J77), as for a READ.
+        protocol::ATTRS | protocol::ATTR_READ | protocol::ATTR_WRITE | protocol::ATTR_REMOVE
+            if matches!(store.stat(name), Ok((Kind::Symlink, _))) =>
+        {
+            Err(Status::Link)
+        }
+        protocol::ATTRS => {
+            let mut at = 0;
+            for attribute in store.attributes(name)? {
+                let entry = 1 + attribute.name.len() + 4 + 2;
+                if at + entry > out.len() {
+                    return Err(Status::TooBig);
+                }
+                out[at] = attribute.name.len() as u8;
+                out[at + 1..at + 1 + attribute.name.len()].copy_from_slice(attribute.name.as_bytes());
+                at += 1 + attribute.name.len();
+                out[at..at + 4].copy_from_slice(&attribute.kind.to_le_bytes());
+                out[at + 4..at + 6].copy_from_slice(&(attribute.value.len() as u16).to_le_bytes());
+                at += 6;
+            }
+            Ok(at)
+        }
+        protocol::ATTR_READ => {
+            let wanted = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
+            let attribute = store.attributes(name)?.into_iter().find(|a| a.name == wanted).ok_or(Status::NoAttribute)?;
+            let length = 4 + attribute.value.len();
+            if length > out.len() {
+                return Err(Status::TooBig);
+            }
+            out[..4].copy_from_slice(&attribute.kind.to_le_bytes());
+            out[4..length].copy_from_slice(&attribute.value);
+            Ok(length)
+        }
+        protocol::ATTR_WRITE => {
+            let (attribute, value) = protocol::attribute_parts(request.data).ok_or(Status::BadRequest)?;
+            let kind = u32::try_from(request.number).map_err(|_| Status::BadRequest)?;
+            store.set_attribute(name, Attribute::new(attribute, kind, value)).map(|()| 0)
+        }
+        protocol::ATTR_REMOVE => {
+            let attribute = core::str::from_utf8(request.data).map_err(|_| Status::BadRequest)?;
+            store.remove_attribute(name, attribute).map(|()| 0)
+        }
         protocol::STALL if request.number <= protocol::STALL_MAX => Ok(0),
         protocol::CRASH => Ok(0),
         protocol::ACCESS => {
@@ -1080,7 +1212,8 @@ mod idl_tests {
             StreamOut = protocol::STREAM_OUT, StreamIn = protocol::STREAM_IN, WriteFrom = protocol::WRITE_FROM,
             Open = protocol::OPEN, Watch = protocol::WATCH, Chmod = protocol::CHMOD, Chown = protocol::CHOWN,
             Utimes = protocol::UTIMES, Symlink = protocol::SYMLINK, Readlink = protocol::READLINK, Crash = protocol::CRASH,
-            Link = protocol::LINK, Map = protocol::MAP,
+            Link = protocol::LINK, Map = protocol::MAP, Attrs = protocol::ATTRS, AttrRead = protocol::ATTR_READ,
+            AttrWrite = protocol::ATTR_WRITE, AttrRemove = protocol::ATTR_REMOVE,
         );
     }
 
@@ -1331,5 +1464,90 @@ mod tests {
     fn busy_is_a_status_of_its_own() {
         assert_eq!(Status::from_u8(Status::Busy as u8), Status::Busy);
         assert!(Status::Busy.describe().contains("streams"));
+    }
+
+    fn ask_number(store: &mut impl Store, access: Access, op: u8, name: &str, number: u64, data: &[u8]) -> (Status, Vec<u8>) {
+        let mut message = [0u8; MESSAGE_MAX];
+        let length = Request { op, name, number, data }.encode(&mut message).expect("fits");
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = serve(store, access, &message[..length], &mut reply);
+        (Status::from_u8(reply[0]), reply[1..n].to_vec())
+    }
+
+    fn give(store: &mut impl Store, access: Access, file: &str, name: &str, kind: u32, value: &[u8]) -> Status {
+        let mut data = [0u8; 4096 + 300];
+        let length = protocol::attribute_data(&mut data, name, value).expect("fits");
+        ask_number(store, access, protocol::ATTR_WRITE, file, u64::from(kind), &data[..length]).0
+    }
+
+    fn listed(store: &mut impl Store, file: &str) -> Vec<(String, u32, usize)> {
+        let (status, payload) = ask(store, Access::ReadOnly, protocol::ATTRS, file, &[]);
+        assert_eq!(status, Status::Ok, "{file}");
+        protocol::attribute_entries(&payload).map(|(n, k, s)| (String::from(n), k, s)).collect()
+    }
+
+    /// The same for both stores that keep attributes (J111): given, read,
+    /// listed, replaced, taken; refused on a read-only channel, on a
+    /// directory, too many, of the wrong size; and kept by a rename.
+    fn attributes_work(store: &mut impl Store) {
+        use taajfs::format::attribute_type::{INT32, STRING};
+        assert_eq!(ask(store, Access::ReadWrite, WRITE, "mail", b"Hello").0, Status::Ok);
+        assert_eq!(ask(store, Access::ReadWrite, protocol::MKDIR, "d", &[]).0, Status::Ok);
+        assert_eq!(listed(store, "mail"), vec![]);
+        assert_eq!(give(store, Access::ReadWrite, "mail", "MAIL:from", STRING, b"alice"), Status::Ok);
+        assert_eq!(give(store, Access::ReadWrite, "mail", "rating", INT32, &4i32.to_le_bytes()), Status::Ok);
+        assert_eq!(listed(store, "mail"), vec![(String::from("MAIL:from"), STRING, 5), (String::from("rating"), INT32, 4)]);
+        let (status, payload) = ask(store, Access::ReadOnly, protocol::ATTR_READ, "mail", b"MAIL:from");
+        assert_eq!(status, Status::Ok);
+        assert_eq!((u32::from_le_bytes(payload[..4].try_into().unwrap()), &payload[4..]), (STRING, &b"alice"[..]));
+        assert_eq!(ask(store, Access::ReadOnly, protocol::ATTR_READ, "mail", b"nothing").0, Status::NoAttribute);
+        assert_eq!(give(store, Access::ReadWrite, "mail", "MAIL:from", STRING, b"bob"), Status::Ok);
+        assert_eq!(ask(store, Access::ReadOnly, protocol::ATTR_READ, "mail", b"MAIL:from").1[4..], *b"bob");
+        // Refused.
+        assert_eq!(give(store, Access::ReadOnly, "mail", "x", STRING, b"1"), Status::ReadOnly);
+        assert_eq!(ask(store, Access::ReadOnly, protocol::ATTR_REMOVE, "mail", b"rating").0, Status::ReadOnly);
+        assert_eq!(give(store, Access::ReadWrite, "mail", "short", INT32, &[1, 2]), Status::BadRequest);
+        assert_eq!(give(store, Access::ReadWrite, "d", "x", STRING, b"1"), Status::IsDirectory);
+        assert_eq!(give(store, Access::ReadWrite, "none", "x", STRING, b"1"), Status::NotFound);
+        assert_eq!(give(store, Access::ReadWrite, "mail", "big", STRING, &[b'a'; 4070]), Status::TooBig);
+        assert_eq!(ask_number(store, Access::ReadWrite, protocol::ATTR_WRITE, "mail", 0, &[9, b'a']).0, Status::BadRequest, "a name past the data");
+        assert_eq!(listed(store, "d"), vec![]);
+        // Kept by a rename; taken away.
+        assert_eq!(ask(store, Access::ReadWrite, protocol::RENAME, "mail", b"d/kept").0, Status::Ok);
+        assert_eq!(listed(store, "d/kept").len(), 2);
+        assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "d/kept", b"rating").0, Status::Ok);
+        assert_eq!(ask(store, Access::ReadWrite, protocol::ATTR_REMOVE, "d/kept", b"rating").0, Status::NoAttribute);
+        assert_eq!(listed(store, "d/kept"), vec![(String::from("MAIL:from"), STRING, 3)]);
+    }
+
+    #[test]
+    fn attributes_work_in_memory() {
+        let mut store = RamStore::new();
+        attributes_work(&mut store);
+        // A file removed and made again has none.
+        assert_eq!(ask(&mut store, Access::ReadWrite, protocol::REMOVE, "d/kept", &[]).0, Status::Ok);
+        assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "d/kept", b"new").0, Status::Ok);
+        assert_eq!(listed(&mut store, "d/kept"), vec![]);
+    }
+
+    #[test]
+    fn attributes_work_on_disk_and_survive_a_remount() {
+        let mut device = MemDevice::new(256);
+        format_volume(&mut device, 256).unwrap();
+        let mut store = DiskStore::mount(device).unwrap();
+        attributes_work(&mut store);
+        let mut store = DiskStore::mount(store.into_device()).unwrap();
+        assert_eq!(listed(&mut store, "d/kept").len(), 1);
+    }
+
+    #[test]
+    fn a_store_without_attributes_lists_none_and_refuses_them() {
+        let mut store = crate::dev::DevStore::new(|_| false);
+        let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::ATTRS, "null", &[]);
+        assert_eq!((status, payload.len()), (Status::Ok, 0));
+        assert_eq!(give(&mut store, Access::ReadWrite, "null", "a", 0, b"1"), Status::NotSupported);
+        assert_eq!(ask(&mut store, Access::ReadOnly, protocol::ATTR_READ, "null", b"a").0, Status::NoAttribute);
+        assert_eq!(Status::from_u8(Status::NotSupported as u8), Status::NotSupported);
+        assert_eq!(Status::from_u8(Status::NoAttribute as u8), Status::NoAttribute);
     }
 }
