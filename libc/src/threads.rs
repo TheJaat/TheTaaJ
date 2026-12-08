@@ -1006,6 +1006,13 @@ const ERRORCHECK: c_int = 2;
 /// In a mutex's kind, with the type: robust (J59,
 /// pthread_mutexattr_setrobust).
 const ROBUST: c_int = 0x80;
+/// In a mutex's kind: PTHREAD_PROCESS_SHARED (K211,
+/// pthread_mutexattr_setpshared) - its waits and wakes are the shared
+/// futex calls, so a mutex in a memory object two programs map works
+/// between them. Owners are thread numbers, which are a program's own:
+/// a recursive or error-checking mutex, or a robust one, between
+/// programs is not yet told who holds it.
+const SHARED: c_int = 0x40;
 /// In a mutex's state, with the owner's id: someone may be waiting.
 const WAITING: u32 = 1 << 31;
 /// Robust mutexes' states (J59). OWNER_DEAD: its owner ended holding it,
@@ -1026,7 +1033,29 @@ fn me() -> u32 {
 
 impl PthreadMutex {
     fn kind(&self) -> c_int {
-        self.kind & 0x7F
+        self.kind & 0x3F
+    }
+
+    fn shared(&self) -> bool {
+        self.kind & SHARED != 0
+    }
+
+    /// Sleeps while its state is `expected`: by the shared futex calls
+    /// for a process-shared mutex (K211).
+    fn sleep(&self, expected: u32) {
+        let _ = if self.shared() {
+            taaj::futex_wait_shared(&self.state, expected, 0)
+        } else {
+            taaj::futex_wait(&self.state, expected, 0)
+        };
+    }
+
+    fn wake(&self, count: u32) {
+        if self.shared() {
+            taaj::futex_wake_shared(&self.state, count);
+        } else {
+            taaj::futex_wake(&self.state, count);
+        }
     }
 
     fn robust(&self) -> bool {
@@ -1081,7 +1110,7 @@ impl PthreadMutex {
     /// waiter is woken - the first to take it gets EOWNERDEAD.
     fn owner_died(&self) {
         self.state.store(OWNER_DEAD, Ordering::Release);
-        taaj::futex_wake(&self.state, u32::MAX);
+        self.wake(u32::MAX);
     }
 
     /// For a robust mutex (J59), what a lock does with a state that
@@ -1129,7 +1158,7 @@ impl PthreadMutex {
             {
                 continue;
             }
-            let _ = taaj::futex_wait(&self.state, state | WAITING, 0);
+            self.sleep(state | WAITING);
         }
     }
 
@@ -1139,11 +1168,11 @@ impl PthreadMutex {
         // waiter is told so.
         if self.state.load(Ordering::Relaxed) & INCONSISTENT != 0 {
             self.state.store(NOT_RECOVERABLE, Ordering::Release);
-            taaj::futex_wake(&self.state, u32::MAX);
+            self.wake(u32::MAX);
             return;
         }
         if self.state.swap(0, Ordering::Release) & WAITING != 0 {
-            taaj::futex_wake(&self.state, 1);
+            self.wake(1);
         }
     }
 
@@ -1184,7 +1213,33 @@ pub unsafe extern "C" fn pthread_mutexattr_settype(attr: *mut MutexAttributes, k
         return EINVAL;
     }
     // SAFETY: the caller's promise.
-    unsafe { (*attr).kind = ((*attr).kind & ROBUST) | kind };
+    unsafe { (*attr).kind = ((*attr).kind & (ROBUST | SHARED)) | kind };
+    0
+}
+
+/// pthread_mutexattr_setpshared (K211): PTHREAD_PROCESS_PRIVATE (0) or
+/// PTHREAD_PROCESS_SHARED (1).
+///
+/// # Safety
+/// `attr` must point to a `pthread_mutexattr_t` from `pthread_mutexattr_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_setpshared(attr: *mut MutexAttributes, shared: c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    let attr = unsafe { &mut *attr };
+    match shared {
+        0 => attr.kind &= !SHARED,
+        1 => attr.kind |= SHARED,
+        _ => return EINVAL,
+    }
+    0
+}
+
+/// # Safety
+/// `attr` must point to a `pthread_mutexattr_t` from `pthread_mutexattr_init`; `shared` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_getpshared(attr: *const MutexAttributes, shared: *mut c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { *shared = c_int::from((*attr).kind & SHARED != 0) };
     0
 }
 
@@ -1346,9 +1401,55 @@ pub struct Condition {
     mutex: AtomicPtr<PthreadMutex>,
 }
 
-/// pthread_condattr_t: the clock alone.
+/// pthread_condattr_t: the clock, and PTHREAD_PROCESS_SHARED as
+/// COND_SHARED (K211) - kept with the clock in a condition too.
 const CLOCK_REALTIME: c_int = 0;
 const CLOCK_MONOTONIC: c_int = 1;
+const COND_SHARED: c_int = 0x100;
+const CLOCK_BITS: c_int = 0xFF;
+
+impl Condition {
+    fn shared(&self) -> bool {
+        self.clock.load(Ordering::Relaxed) & COND_SHARED as u32 != 0
+    }
+
+    fn wake(&self, count: u32) {
+        if self.shared() {
+            taaj::futex_wake_shared(&self.sequence, count);
+        } else {
+            taaj::futex_wake(&self.sequence, count);
+        }
+    }
+}
+
+/// pthread_condattr_setpshared (K211): a condition two programs share
+/// waits and wakes by the shared futex calls, and a broadcast wakes
+/// every waiter - its mutex's address is the waiter's program's own,
+/// so they are not moved to it (K70's requeue) as within one program.
+///
+/// # Safety
+/// `attr` must point to a condattr from `pthread_condattr_init`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_setpshared(attr: *mut c_int, shared: c_int) -> c_int {
+    if attr.is_null() || !(0..=1).contains(&shared) {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { attr.write((attr.read() & CLOCK_BITS) | if shared == 1 { COND_SHARED } else { 0 }) };
+    0
+}
+
+/// # Safety
+/// `attr` must point to a condattr from `pthread_condattr_init`; `shared` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_getpshared(attr: *const c_int, shared: *mut c_int) -> c_int {
+    if attr.is_null() || shared.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: the caller's promise.
+    unsafe { shared.write(c_int::from(attr.read() & COND_SHARED != 0)) };
+    0
+}
 
 /// # Safety
 /// `attr` must point to writable room for a `pthread_condattr_t`.
@@ -1373,7 +1474,7 @@ pub unsafe extern "C" fn pthread_condattr_setclock(attr: *mut c_int, clock: c_in
         return EINVAL;
     }
     // SAFETY: the caller's promise.
-    unsafe { attr.write(clock) };
+    unsafe { attr.write((attr.read() & COND_SHARED) | clock) };
     0
 }
 
@@ -1386,7 +1487,7 @@ pub unsafe extern "C" fn pthread_condattr_getclock(attr: *const c_int, clock: *m
         return EINVAL;
     }
     // SAFETY: the caller's promise.
-    unsafe { clock.write(attr.read()) };
+    unsafe { clock.write(attr.read() & CLOCK_BITS) };
     0
 }
 
@@ -1400,13 +1501,14 @@ pub extern "C" fn pthread_condattr_destroy(_attr: *mut c_int) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_init(cond: *mut Condition, attr: *const c_int) -> c_int {
     // SAFETY: the caller's promise: null, or a condattr.
-    let clock = if attr.is_null() { CLOCK_REALTIME } else { unsafe { attr.read() } };
+    let given = if attr.is_null() { CLOCK_REALTIME } else { unsafe { attr.read() } };
+    let (clock, shared) = (given & CLOCK_BITS, given & COND_SHARED);
     if clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC {
         return EINVAL;
     }
     // SAFETY: the caller's promise.
     unsafe {
-        cond.write(Condition { sequence: AtomicU32::new(0), clock: AtomicU32::new(clock as u32), mutex: AtomicPtr::new(ptr::null_mut()) })
+        cond.write(Condition { sequence: AtomicU32::new(0), clock: AtomicU32::new((clock | shared) as u32), mutex: AtomicPtr::new(ptr::null_mut()) })
     };
     0
 }
@@ -1423,7 +1525,7 @@ pub unsafe extern "C" fn pthread_cond_signal(cond: *mut Condition) -> c_int {
     // SAFETY: the caller's promise.
     let cond = unsafe { &*cond };
     cond.sequence.fetch_add(1, Ordering::Release);
-    taaj::futex_wake(&cond.sequence, 1);
+    cond.wake(1);
     0
 }
 
@@ -1441,10 +1543,13 @@ pub unsafe extern "C" fn pthread_cond_broadcast(cond: *mut Condition) -> c_int {
     let mutex = cond.mutex.load(Ordering::Acquire);
     // SAFETY: a mutex a waiter of this condition held; POSIX has it
     // live while anyone waits with it.
+    // A shared one wakes them all (K211): the mutex's address is only
+    // the last waiter's program's.
     let moved = !mutex.is_null()
+        && !cond.shared()
         && taaj::futex_requeue(&cond.sequence, 1, u32::MAX, unsafe { &(*mutex).state }, sequence).is_ok();
     if !moved {
-        taaj::futex_wake(&cond.sequence, u32::MAX);
+        cond.wake(u32::MAX);
     }
     0
 }
@@ -1465,7 +1570,11 @@ fn wait(cond: &Condition, mutex: &mut PthreadMutex, deadline: u64) -> c_int {
     let inconsistent = mutex.release_for_wait();
     // Once, not restarted: a cancel cuts it short (J59). For a signal
     // the caller looks again and waits again, as POSIX lets it.
-    let waited = taaj::futex_wait_ns_once(&cond.sequence, sequence, deadline);
+    let waited = if cond.shared() {
+        taaj::futex_wait_shared_once(&cond.sequence, sequence, deadline)
+    } else {
+        taaj::futex_wait_ns_once(&cond.sequence, sequence, deadline)
+    };
     let taken = mutex.acquire_waited(me);
     if inconsistent && taken == 0 {
         mutex.state.fetch_or(INCONSISTENT, Ordering::Relaxed);
@@ -1534,7 +1643,7 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
     // The deadline on the condition's clock, as the monotonic clock's
     // nanoseconds - what the kernel sleeps by.
     // SAFETY: the caller's promise.
-    let boot = if unsafe { (*cond).clock.load(Ordering::Relaxed) } == CLOCK_MONOTONIC as u32 { 0 } else { boot_time() };
+    let boot = if unsafe { (*cond).clock.load(Ordering::Relaxed) } & CLOCK_BITS as u32 == CLOCK_MONOTONIC as u32 { 0 } else { boot_time() };
     // SAFETY: the caller's promise.
     let Some(at) = ns_at(unsafe { &*deadline }, boot) else { return EINVAL };
     if at <= taaj::monotonic_ns() {

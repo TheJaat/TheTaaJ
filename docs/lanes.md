@@ -126,7 +126,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | K?-cat-stall | 2 | The PC's `boot64-test`: after `cat long`, the shell never came back and the serial line said nothing more - twice in about twenty boots (entry 317, `devices-irq-dma`), before and after its bug 3's fix. `qemu-boot.sh` now leaves every CPU's registers (`$LOG.cpus`) for the next one; whether it is older than COM1's transmit interrupt is not known |
 | K72 | 2 | Idle CPUs that sleep: branch `sched-wake-idle` (on `sched-cpus`) |
 | J59 | 2 | More on `sched-5` (entry 314): cancels inside waits, cleanup handlers, robust mutexes in a program; named semaphores wait for K211 |
-| K211 | 2 | Futexes in shared memory: named semaphores, robust mutexes between programs (J59's rest) |
+| K211 | 2 | Futexes in shared memory: **the futexes and libc's pshared done (`sched-7`)**; named semaphores, robust mutexes between programs left (J59's rest) |
 | K100 | 3 | **Done for processes (entry 315)**; groups of processes not yet |
 | K157 | 3 | CPU idle states and frequency (Era 27): after K13's AML (`_CST`) |
 

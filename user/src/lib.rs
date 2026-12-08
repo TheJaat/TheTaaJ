@@ -1135,6 +1135,25 @@ pub fn futex_wait_ns_once(word: &AtomicU32, expected: u32, deadline: u64) -> Res
     abi::decode(syscall(call::FUTEX_WAIT_NS, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
 }
 
+/// `futex_wait_ns_once` for a word several programs map (K211): met by
+/// its memory object and offset where it is in one mapped shared, so
+/// `futex_wake_shared` from another program wakes it. Err(Interrupted)
+/// is returned, not waited through.
+pub fn futex_wait_shared_once(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
+    abi::decode(syscall(call::FUTEX_WAIT_SHARED, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
+}
+
+/// The same, waited through a signal.
+pub fn futex_wait_shared(word: &AtomicU32, expected: u32, deadline: u64) -> Result<(), Error> {
+    restarting(|| syscall(call::FUTEX_WAIT_SHARED, word as *const AtomicU32 as u64, u64::from(expected), deadline)).map(|_| ())
+}
+
+/// Wakes up to `count` threads waiting on `word` with
+/// `futex_wait_shared` (K211); how many it woke.
+pub fn futex_wake_shared(word: &AtomicU32, count: u32) -> u64 {
+    abi::decode(syscall(call::FUTEX_WAKE_SHARED, word as *const AtomicU32 as u64, u64::from(count), 0)).unwrap_or(0)
+}
+
 /// Wakes up to `count` threads waiting on `word`; how many it woke.
 pub fn futex_wake(word: &AtomicU32, count: u32) -> u64 {
     abi::decode(syscall(call::FUTEX_WAKE, word as *const AtomicU32 as u64, u64::from(count), 0)).unwrap_or(0)

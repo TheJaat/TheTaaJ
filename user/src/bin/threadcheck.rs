@@ -82,10 +82,58 @@ fn main() -> i64 {
     }
     assert_eq!(*counter.lock(), THREADS * ROUNDS, "every addition under the Mutex counted");
     println!("threadcheck: {THREADS} threads, {} additions and as many blocks, all passed", THREADS * ROUNDS);
+    // Before the timing checks: a K98 bound missed on a loaded host
+    // must not hide it.
+    shared_futexes();
     lent_priority();
     classes();
     client_pays();
     0
+}
+
+/// K211: a futex word in a memory object mapped twice is one word -
+/// a thread asleep on it through one mapping is woken through the
+/// other by `futex_wake_shared`, as a thread of another program that
+/// maps the object would wake it. A private wake there finds nobody.
+fn shared_futexes() {
+    use core::sync::atomic::AtomicU32;
+    let memory = taaj::memory_create(taaj::page_size()).expect("a memory object");
+    let one = taaj::memory_map(memory, true).expect("the object mapped") as usize;
+    let two = taaj::memory_map(memory, true).expect("the object mapped again") as usize;
+    assert_ne!(one, two, "two mappings at two addresses");
+    // SAFETY: the object's first word, through its second mapping,
+    // which stays mapped while this runs.
+    let b = unsafe { &*(two as *const AtomicU32) };
+    let asleep = taaj::thread::spawn(move || {
+        // SAFETY: the same word, through the first mapping.
+        let a = unsafe { &*(one as *const AtomicU32) };
+        while a.load(Ordering::SeqCst) == 0 {
+            let _ = taaj::futex_wait_shared(a, 0, 0);
+        }
+    })
+    .expect("a thread");
+    // Until it is asleep: each try wakes it if it is, and it goes back
+    // to sleep while the word is 0. A private wake never finds it.
+    let mut woken = 0;
+    for _ in 0..500 {
+        taaj::sleep(1);
+        assert_eq!(taaj::futex_wake(b, 1), 0, "a private wake through another mapping woke a shared waiter");
+        woken = taaj::futex_wake_shared(b, 1);
+        if woken == 1 {
+            break;
+        }
+    }
+    assert_eq!(woken, 1, "a shared waiter through one mapping was not woken through the other (K211)");
+    b.store(1, Ordering::SeqCst);
+    taaj::futex_wake_shared(b, 1);
+    asleep.join();
+    // A deadline: no one wakes it, and it gives up.
+    let at = taaj::monotonic_ns() + 20_000_000;
+    assert_eq!(taaj::futex_wait_shared(b, 1, at), Err(taaj::Error::TimedOut), "a shared wait's deadline");
+    let _ = taaj::memory_unmap(one as *mut u8);
+    let _ = taaj::memory_unmap(two as *mut u8);
+    let _ = taaj::close(memory);
+    println!("threadcheck: a futex word met through two mappings of one object, all passed (K211)");
 }
 
 /// What a busy thread in `compete` runs as.
