@@ -1,5 +1,5 @@
 //! Signatures, as every signed thing of TheTaaJ's has them
-//! (docs/formats/signatures.md): packages here (J98), programs and their
+//! (docs/signatures.md): packages here (J98), programs and their
 //! manifests (K106) and what the machine boots (K107) after.
 //!
 //! A signature block, appended to what it signs:
