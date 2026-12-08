@@ -193,7 +193,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | Item | Wave | Note |
 |---|---|---|
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
-| J113 | 3 | Live queries (after J112) |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
 
 ### `taajfs` - TheJat-VM/taajfs · TaajFS version 7 (Era 14's other half)

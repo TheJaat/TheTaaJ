@@ -40,6 +40,7 @@
 #define FILES_OP_INDEXES 31
 #define FILES_OP_MKINDEX 32
 #define FILES_OP_RMINDEX 33
+#define FILES_OP_LIVE 34
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -537,6 +538,21 @@ static inline size_t files_rmindex_encode(unsigned char *out, size_t room, const
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 33))
+        return 0;
+    if (!taaj_put_text8(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. Refused as Query is; Busy when the service keeps as many as it may. A Status alone. Handles: answer, events. Its length, or 0 if it does not fit. */
+static inline size_t files_live_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 34))
         return 0;
     if (!taaj_put_text8(out, room, &at, name, name_length))
         return 0;

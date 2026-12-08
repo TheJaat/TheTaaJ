@@ -333,12 +333,17 @@ impl Files {
     /// answer's payload. Through a symbolic link it goes again, with a
     /// new channel - the first went with the first request.
     fn with_channel(&self, op: u8, name: &str, number: u64) -> Result<(Handle, Vec<u8>), FileError> {
+        self.with_channel_data(op, name, number, &[])
+    }
+
+    /// The same, with data.
+    fn with_channel_data(&self, op: u8, name: &str, number: u64, data: &[u8]) -> Result<(Handle, Vec<u8>), FileError> {
         let mut name = String::from(name);
         for _ in 0..=LINKS_MAX {
             let (ours, theirs) = crate::channel_create().map_err(FileError::Unreachable)?;
             let mut reply = [0u8; MESSAGE_MAX];
             let (channel, sent, _) = self.route(&name);
-            match exchange(channel, self.patience, Request::new(op, &sent, number), &[theirs], &mut reply) {
+            match exchange(channel, self.patience, Request { op, name: &sent, number, data }, &[theirs], &mut reply) {
                 Ok(n) => return Ok((ours, reply[1..=n].to_vec())),
                 Err(FileError::Refused(Status::Link)) => {
                     let _ = crate::close(ours);
@@ -630,6 +635,14 @@ impl Files {
                 return Ok(found);
             }
         }
+    }
+
+    /// A live query (J113): `query` on the directory `dir`, kept open.
+    /// Its events say each file that matches now (Entered, then Current),
+    /// and after that each that starts or stops matching. Refused as
+    /// `query` is.
+    pub fn live_query(&self, dir: &str, query: &str) -> Result<LiveQuery, FileError> {
+        self.with_channel_data(protocol::LIVE, dir, 0, query.as_bytes()).map(|(channel, _)| LiveQuery { channel })
     }
 
     /// The attributes indexed on the volume `path` is on, and the type
@@ -1139,6 +1152,63 @@ impl Drop for File {
 /// service says on it what changed.
 pub struct Watch {
     channel: Handle,
+}
+
+/// A live query (J113): its events come on its channel; dropping it
+/// ends it.
+pub struct LiveQuery {
+    channel: Handle,
+}
+
+/// What a live query says. Paths are from its directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveEvent {
+    /// A file matches that did not - or, before Current, matches now.
+    Entered(String),
+    /// A file that matched does not, or is gone.
+    Left(String),
+    /// Every file that matched when it was asked has been told.
+    Current,
+    /// Events were lost, the channel being full: ask `query` again for
+    /// the whole answer.
+    Overflowed,
+    /// It cannot be answered any more (its directory gone, its index
+    /// dropped), and has ended.
+    Ended,
+}
+
+impl LiveQuery {
+    /// The channel: to wait on it with others.
+    pub fn channel(&self) -> Handle {
+        self.channel
+    }
+
+    /// The next event, waiting up to `ticks` for one (100 a second):
+    /// None if none came. A service gone says Ended.
+    pub fn next(&self, ticks: u64) -> Option<LiveEvent> {
+        crate::object_wait_until(&[self.channel], crate::ticks() + ticks).ok()??;
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = match crate::receive(self.channel, &mut message, &mut []) {
+            Ok((n, _)) => n,
+            Err(crate::Error::PeerClosed) => return Some(LiveEvent::Ended),
+            Err(_) => return None,
+        };
+        let (&code, rest) = message[..n].split_first()?;
+        let path = String::from_utf8_lossy(rest).into_owned();
+        Some(match code {
+            protocol::event::ENTERED => LiveEvent::Entered(path),
+            protocol::event::LEFT => LiveEvent::Left(path),
+            protocol::event::CURRENT => LiveEvent::Current,
+            protocol::event::OVERFLOWED => LiveEvent::Overflowed,
+            _ => LiveEvent::Ended,
+        })
+    }
+}
+
+impl Drop for LiveQuery {
+    fn drop(&mut self) {
+        let _ = crate::close(self.channel);
+    }
 }
 
 /// What a watch hears. A name is of what changed in a watched directory;

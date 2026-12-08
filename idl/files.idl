@@ -238,6 +238,14 @@ request Rmindex 33
     data: bytes
     handle answer
 
+# A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. Refused as Query is; Busy when the service keeps as many as it may. A Status alone.
+request Live 34
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+    handle events
+
 # What most requests are answered: a Status (0 Ok ... 22 NotIndexed), then what the request says.
 reply Answer
     status: u8

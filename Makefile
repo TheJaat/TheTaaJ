@@ -3011,6 +3011,17 @@ query64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN) $(A64_USER_BIN)
 	@echo "query64-test passed"
 
+# Live queries (J113): livecheck - a query that stays open hears files
+# enter and leave it as values change and files are renamed, moved and
+# removed, hears that it was not read fast enough, and ends when its index
+# goes; then the volume checks on the host - on both CPUs
+# (scripts/live-test.sh).
+LIVE64_LOG = $(BUILD_DIR)/live64.log
+live64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/live-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(LIVE64_LOG).disk $(LIVE64_LOG) \
+	    $(USER_BIN)/livecheck $(A64_USER_BIN)/livecheck
+	@echo "live64-test passed"
+
 # Change notification (J69): watchcheck - every event a watch on a
 # directory and on a file hears, and the overflow - on both CPUs
 # (scripts/watch-test.sh).
@@ -3781,6 +3792,7 @@ TEST64_PARTS = \
 	fsbench64-test \
 	attrs64-test \
 	query64-test \
+	live64-test \
 	tools64-test \
 	watch64-test \
 	packages64-test \

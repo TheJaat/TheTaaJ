@@ -230,7 +230,7 @@ The service is split the way the kernel is. The **logic** is a library crate, `f
 
 The protocol, from the crate's header:
 
-`fileserver/src/lib.rs:51-62`
+`fileserver/src/lib.rs:52-63`
 
 ```rust
 /// The protocol: one request per message, one reply per request.
@@ -251,7 +251,7 @@ pub mod protocol {
 
 **One store trait, several stores.** The service is generic over a trait, `Store`. Each method is one request's worth of work, and "a refused request must change nothing":
 
-`fileserver/src/lib.rs:732-745`
+`fileserver/src/lib.rs:753-766`
 
 ```rust
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -1316,7 +1316,7 @@ It stops short because a bank can see your face. A channel request carries no id
 
 The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
 
-The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1110-1136`, shown in full:
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1131-1157`, shown in full:
 
 ```rust
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
@@ -1630,7 +1630,7 @@ Entry 093 measured five ways of writing a megabyte; all took about 2.4 s, which 
 
 The client side copies the data into a new memory object, then lends it, read-only, once per megabyte:
 
-`user/src/files.rs:825-846`
+`user/src/files.rs:838-859`
 
 ```rust
 fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
@@ -1656,7 +1656,7 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 
 The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
 
-`fileserver/src/lib.rs:947-960`
+`fileserver/src/lib.rs:968-981`
 
 ```rust
     let written = (|| {
@@ -1733,7 +1733,7 @@ The analogy stops at failure: if the lift breaks down, everyone in it is affecte
 
 The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds the store, serves the request that woke it and every request already waiting, up to 32, then commits once and only then sends the answers:
 
-`user/src/bin/common/serve.rs:492-531`
+`user/src/bin/common/serve.rs:530-569`
 
 ```rust
         // The group: this request, and every one already waiting.
@@ -2729,6 +2729,68 @@ The test is `make query64-test`, on x86_64 and AArch64; the host asks the disks 
 
 - Entry NNN, query-1: Indexes and queries, TaajFS version 11 ([the journal's list](../docs/journal/README.md))
 
+## 10.29 Live queries
+
+### The idea
+
+A query (section 10.28) answers once. A **live query** stays open: it answers, then says whenever a file starts or stops matching. A mail reader's "unread from alice", or a music player's "rated 4 and up", stays true without asking again.
+
+### An analogy
+
+A saved search that emails you. You search once and get the results, then get a note whenever something new matches or an old result no longer does.
+
+### How TheTaaJ does it
+
+Entry NNN (`live-1`) added the LIVE request (34), built on watches (section 10.23):
+- **The client hands over a channel**, as for a watch, with the query. The service sends ENTERED with each path that matches, then CURRENT: the first answer is complete.
+- **After each commit** whose changes touch the directory - anything at or under it, or a move into or out of it - the service asks the query again and sends the difference: LEFT for paths gone, ENTERED for paths new.
+- **It ends with ENDED** when it cannot be asked any more: its index was removed, or its directory. A full channel loses events and says OVERFLOWED first, as a watch does, so the client asks again.
+- **It survives a restart** of the file service, kept in the hold like a watch, and asked again.
+
+`fileserver/src/live.rs:87-96`
+
+```rust
+    pub fn update(&mut self, store: &mut impl Store, changes: &[Change]) -> Result<Vec<Vec<u8>>, Status> {
+        if !changes.iter().any(|change| self.concerns(change)) {
+            return Ok(Vec::new());
+        }
+        let now = matches(store, &self.dir, &self.text)?;
+        let mut events: Vec<Vec<u8>> = self.matches.difference(&now).map(|path| message(event::LEFT, path)).collect();
+        events.extend(now.difference(&self.matches).map(|path| message(event::ENTERED, path)));
+        self.matches = now;
+        Ok(events)
+    }
+```
+
+Changes the service commits together are told as one difference: a value set and set back within one group is never seen.
+
+### Why this way
+
+From entry NNN's table:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| What is sent | The difference between the answers before and after a commit | One event per change, as BFS sends: each change would need its own test against the query |
+| When it is asked again | After a commit that touches its directory | Only after attribute changes: a move changes a path without touching an attribute |
+| An index removed under it | ENDED | Walking the tree instead: what a query refuses too |
+
+### See it work
+
+On TheTaaJ (`make run64`), with an index of `rating`:
+
+| Type | You should see |
+|---|---|
+| `query -l 'rating > 3'` | the matches, then `-- N now; changes follow` |
+| (in another shell) `attr set -t int32 song rating 5` | `+ song` in the first |
+| `mv song old-song` | `- song`, `+ old-song` |
+| `index rm rating` and another change | `query: the query has ended: its directory or its index is gone` |
+
+The test is `make live64-test`, on x86_64 and AArch64: `livecheck` checks each of these events, and the host checks the disks afterwards.
+
+### Read more
+
+- Entry NNN, live-1: Live queries ([the journal's list](../docs/journal/README.md))
+
 ---
 
 ## Summary
@@ -2741,6 +2803,7 @@ The test is `make query64-test`, on x86_64 and AArch64; the host asks the disks 
 - Crash safety is tested by cutting the power at every write of every operation, on a plain disk and on one whose cache reorders writes.
 - Eleven format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links, attributes, indexes.
 - Attributes can be indexed, and a query on a directory is answered from the indexes, never by walking the tree.
+- A live query stays open and is told, after each commit, which files started or stopped matching.
 - Directories form a tree; a change copies the path from the leaf to the root and is still one commit.
 - The current directory lives in the client; the file service only ever sees whole paths, and refuses `.` and `..`.
 - A move is one commit and copies no data; a copy is a client loop and is not atomic.
@@ -2783,6 +2846,7 @@ The test is `make query64-test`, on x86_64 and AArch64; the host asks the disks 
 - **Inode**: a block describing one file: size, metadata, and where its data is.
 - **Index (attribute)**: a list of the files with one attribute, in order of its value, that a query reads instead of the tree (version 11).
 - **Inode table**: TaajFS's hidden root directory of files that have more than one name, or an indexed attribute.
+- **Live query**: a query that stays open and is told when files start or stop matching it.
 - **LRU**: least recently used; the eviction rule of the block cache.
 - **MAP**: the request that gives a sealed, shared memory object holding part of a file.
 - **MBR**: master boot record; the old partition table in sector 0.

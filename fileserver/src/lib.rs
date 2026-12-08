@@ -32,6 +32,7 @@ extern crate alloc;
 pub mod dev;
 pub mod disk;
 pub mod fat;
+pub mod live;
 pub mod mapcache;
 pub mod nodes;
 pub mod packages;
@@ -291,6 +292,15 @@ pub mod protocol {
     /// there is none.
     pub const RMINDEX: u8 = 33;
 
+    /// A live query (J113): QUERY's directory and text, with a channel
+    /// end for events, as WATCH's. The files that match are told at once
+    /// (event::ENTERED each, then CURRENT), and after each commit that
+    /// changes what it finds, the differences (ENTERED, LEFT); ENDED if
+    /// it cannot be answered any more. Refused as QUERY is; Busy when
+    /// the service keeps WATCHES_MAX of them. Closing the channel ends
+    /// it. A channel for reading may ask one.
+    pub const LIVE: u8 = 34;
+
     /// The paths of a QUERY payload.
     pub fn query_entries(payload: &[u8]) -> impl Iterator<Item = &str> {
         let mut rest = payload;
@@ -450,6 +460,17 @@ pub mod protocol {
         /// Events were lost: the channel was full. What is watched may
         /// have changed in any way since the last event read.
         pub const OVERFLOWED: u8 = 5;
+        /// A live query's (J113): a file, its path from the directory,
+        /// that matches now and did not.
+        pub const ENTERED: u8 = 6;
+        /// A live query's: a file that matched and does not, or is gone.
+        pub const LEFT: u8 = 7;
+        /// A live query's: every file that matched when it was asked has
+        /// been told (ENTERED); what comes after is change.
+        pub const CURRENT: u8 = 8;
+        /// A live query's: it cannot be answered any more - its
+        /// directory gone, its index dropped - and has ended.
+        pub const ENDED: u8 = 9;
     }
 
     /// The longest STALL: 30 seconds of 100 Hz ticks.
@@ -1344,7 +1365,7 @@ mod idl_tests {
             Utimes = protocol::UTIMES, Symlink = protocol::SYMLINK, Readlink = protocol::READLINK, Crash = protocol::CRASH,
             Link = protocol::LINK, Map = protocol::MAP, Attrs = protocol::ATTRS, AttrRead = protocol::ATTR_READ,
             AttrWrite = protocol::ATTR_WRITE, AttrRemove = protocol::ATTR_REMOVE, Query = protocol::QUERY,
-            Indexes = protocol::INDEXES, Mkindex = protocol::MKINDEX, Rmindex = protocol::RMINDEX,
+            Indexes = protocol::INDEXES, Mkindex = protocol::MKINDEX, Rmindex = protocol::RMINDEX, Live = protocol::LIVE,
         );
     }
 

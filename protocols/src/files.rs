@@ -41,6 +41,7 @@ pub const OP_QUERY: u8 = 30;
 pub const OP_INDEXES: u8 = 31;
 pub const OP_MKINDEX: u8 = 32;
 pub const OP_RMINDEX: u8 = 33;
+pub const OP_LIVE: u8 = 34;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1294,6 +1295,43 @@ impl<'a> Rmindex<'a> {
     }
 }
 
+/// A live query (J113): the files under the directory `name` that match the query in `data`, told on `events` - ENTERED (6) and the path from the directory for each, then CURRENT (8) - and after each commit that changes the answer, ENTERED and LEFT (7); ENDED (9) when it cannot be answered any more. Refused as Query is; Busy when the service keeps as many as it may. A Status alone.
+///
+/// Its handles, in order: answer, events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Live<'a> {
+    pub name: &'a str,
+    pub number: u64,
+    pub data: &'a [u8],
+}
+
+impl<'a> Live<'a> {
+    pub const OP: u8 = 34;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_text8(out, &mut at, self.name)?;
+        put_u64(out, &mut at, self.number)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let name = get_text8(message, &mut at)?;
+        let number = get_u64(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(Live { name, number, data })
+    }
+}
+
 /// What most requests are answered: a Status (0 Ok ... 22 NotIndexed), then what the request says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Answer<'a> {
@@ -1472,6 +1510,7 @@ pub enum Request<'a> {
     Indexes(Indexes<'a>),
     Mkindex(Mkindex<'a>),
     Rmindex(Rmindex<'a>),
+    Live(Live<'a>),
 }
 
 impl<'a> Request<'a> {
@@ -1512,6 +1551,7 @@ impl<'a> Request<'a> {
             Indexes::OP => Indexes::decode(message).map(Request::Indexes),
             Mkindex::OP => Mkindex::decode(message).map(Request::Mkindex),
             Rmindex::OP => Rmindex::decode(message).map(Request::Rmindex),
+            Live::OP => Live::decode(message).map(Request::Live),
             _ => None,
         }
     }
@@ -1661,6 +1701,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Rmindex::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Rmindex(sent)));
+        let sent = Live { name: "x", number: 0x1234_5678_9abc_def0, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Live::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Live(sent)));
         let sent = Answer { status: 7, payload: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Answer::decode(&out[..n]), Some(sent));

@@ -458,6 +458,39 @@ impl Nodes {
         }
     }
 
+    /// A LIVE that came on node `id`'s channel (J113): the live query,
+    /// its first answer found, if it may be - its directory a path from
+    /// the root. Writes the reply (a Status alone) and returns its length.
+    /// Like a watch, it changes nothing: a channel for reading may ask.
+    pub fn live(&self, store: &mut impl Store, id: NodeId, message: &[u8], reply: &mut [u8; MESSAGE_MAX]) -> (usize, Option<crate::live::Live>) {
+        let answer = Request::decode(message)
+            .filter(|request| request.op == protocol::LIVE)
+            .ok_or(Status::BadRequest)
+            .and_then(|request| {
+                let (path, _) = self.resolve(id, request.name)?;
+                match store.stat(&path)?.0 {
+                    Kind::Symlink => return Err(Status::Link),
+                    Kind::File => return Err(Status::NotDirectory),
+                    Kind::Directory => {}
+                }
+                let text = core::str::from_utf8(request.data).map_err(|_| Status::BadQuery)?;
+                crate::live::Live::new(store, &path, text)
+            });
+        match answer {
+            Ok(live) => {
+                reply[0] = Status::Ok as u8;
+                (1, Some(live))
+            }
+            Err(status) => {
+                if let Some(length) = self.link_reply(store, id, status, message, reply) {
+                    return (length, None);
+                }
+                reply[0] = status as u8;
+                (1, None)
+            }
+        }
+    }
+
     /// Node `id`'s channel was closed: the node is let go - and if it was
     /// the last on a file removed while open, the file goes now.
     /// Open node `id`, in a few bytes (K146): for a service to keep with
