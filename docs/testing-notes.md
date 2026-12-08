@@ -7814,3 +7814,12 @@ Documentation only: no code changed. Read `documentation/README.md` and follow a
 [The entry](journal/355-docs-fixes.md)
 
 No code changed: comments in three source files and one header, the rest is Markdown. The night test's builds compile the touched files.
+
+---
+
+## 356 · Moving by words at the shell's prompt (word-move)
+
+[The entry](journal/356-word-move.md)
+
+- `make kernel64-test` runs the host tests of `lineedit`, `input` and `gui`.
+- `boot64-test` and the AArch64 boots type the word movement line: "wm abc de" is expected in the log.

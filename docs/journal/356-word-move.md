@@ -1,6 +1,6 @@
 # Moving by words at the shell's prompt (word-move)
 
-*Journal entry #NNN · MaK-WSL/sched, 2026-12-08. The user's request (2026-12-08): "yes, add word movement", after asking whether the terminal's Left and Right move the cursor. Since shell-1 (J83, entry 339) they move one character at a time; whole words could not be skipped.*
+*Journal entry #356 · MaK-WSL/sched, 2026-12-08. The user's request (2026-12-08): "yes, add word movement", after asking whether the terminal's Left and Right move the cursor. Since shell-1 (J83, entry 339) they move one character at a time; whole words could not be skipped.*
 
 ## What was missing
 
