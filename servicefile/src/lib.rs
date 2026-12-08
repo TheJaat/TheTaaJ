@@ -415,9 +415,10 @@ pub fn service<'a>(name: &'a str, text: &'a str) -> Result<Service<'a>, Error> {
             _ => return Err(fail("not a line a service file has")),
         }
     }
-    // Whatever holds, the grants must fit: at most 8 lines of them.
+    // Whatever holds, the grants must fit: at most GRANTS_MAX lines of
+    // them (abi::SPAWN_HANDLES_MAX, 16 since K204).
     if service.grants.len() > GRANTS_MAX {
-        return Err(Error { line: 0, what: "more than 8 grants" });
+        return Err(Error { line: 0, what: "more than 16 grants" });
     }
     if !service.uses.is_empty() && !service.grants.iter().any(|grant| grant.handle == "names") {
         return Err(Error { line: 0, what: "uses names, but is not granted its names channel" });

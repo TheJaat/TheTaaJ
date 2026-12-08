@@ -58,8 +58,11 @@ use gfx::Rect;
 
 use crate::protocol::TITLE_MAX;
 
-/// The most windows at once.
-pub const WINDOWS_MAX: usize = 8;
+/// The most windows at once. Was 8: a ninth program found "no room for
+/// another window" (the user's list of gaps, 2026-12-08). Each costs
+/// the server a slot, a mapping of its pixels and a handle waited on
+/// (6 of its own + 32, well inside WAIT_HANDLES_MAX's 256).
+pub const WINDOWS_MAX: usize = 32;
 /// The frame's border, all round, in pixels.
 pub const BORDER: u32 = 1;
 /// The title bar's height.
@@ -128,7 +131,54 @@ pub enum Part {
     Border,
 }
 
+/// What a window server keeps of a window besides its channel and its
+/// pixels, so that one started again puts it back as it was (K204): its
+/// size, where its frame is, whether it may be closed and is put away,
+/// and its title. `Window::kept` writes it, `Kept::read` reads it back:
+/// little-endian, as every protocol here (K163).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Kept<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub closable: bool,
+    pub minimised: bool,
+    pub title: &'a [u8],
+}
+
+impl<'a> Kept<'a> {
+    /// None if `data` is not what `Window::kept` writes.
+    pub fn read(data: &'a [u8]) -> Option<Kept<'a>> {
+        if data.len() < 14 || data.len() > 14 + TITLE_MAX {
+            return None;
+        }
+        Some(Kept {
+            width: u32::from(u16::from_le_bytes([data[0], data[1]])),
+            height: u32::from(u16::from_le_bytes([data[2], data[3]])),
+            x: i32::from_le_bytes([data[4], data[5], data[6], data[7]]),
+            y: i32::from_le_bytes([data[8], data[9], data[10], data[11]]),
+            closable: data[12] != 0,
+            minimised: data[13] != 0,
+            title: &data[14..],
+        })
+    }
+}
+
 impl Window {
+    /// What a window server keeps of this window (`Kept`).
+    pub fn kept(&self) -> alloc::vec::Vec<u8> {
+        let frame = self.frame();
+        let mut data = alloc::vec::Vec::with_capacity(14 + TITLE_MAX);
+        data.extend_from_slice(&(self.content.width as u16).to_le_bytes());
+        data.extend_from_slice(&(self.content.height as u16).to_le_bytes());
+        data.extend_from_slice(&frame.x.to_le_bytes());
+        data.extend_from_slice(&frame.y.to_le_bytes());
+        data.push(u8::from(self.closable));
+        data.push(u8::from(self.minimised));
+        data.extend_from_slice(self.title());
+        data
+    }
     pub fn title(&self) -> &[u8] {
         &self.title[..self.title_length]
     }
@@ -611,8 +661,12 @@ impl Desktop {
         }
         ids[..self.count].sort_unstable();
         let count = self.count as u32;
-        let width = if count == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(TASK_GAP * (count - 1)) / count) };
-        (0..self.count).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + TASK_GAP)) as i32, bar.y, width, bar.height)))
+        // The gaps narrow as the buttons grow many: 32 windows' gaps of
+        // TASK_GAP would take most of the bar (248 of a 1024 screen's
+        // ~600 pixels), leaving buttons a few pixels wide.
+        let gap = if count == 0 { TASK_GAP } else { TASK_GAP.min(bar.width / (4 * count)) };
+        let width = if count == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(gap * (count - 1)) / count) };
+        (0..self.count).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + gap)) as i32, bar.y, width, bar.height)))
     }
 
     /// A window's content is now `width` x `height` (K40): its program
@@ -918,6 +972,24 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_window_reads_back_as_it_was() {
+        let mut d = desktop();
+        let (id, _) = d.open(b"counter", 240, 120, true, Some((-30, 400))).unwrap();
+        d.minimise(id);
+        let data = d.window(id).unwrap().kept();
+        let kept = Kept::read(&data).unwrap();
+        assert_eq!(kept, Kept { width: 240, height: 120, x: -30, y: 400, closable: true, minimised: true, title: b"counter" });
+        // Put back where it was, on another desktop, under its number.
+        let mut again = desktop();
+        again.open_as(id, kept.title, kept.width, kept.height, kept.closable, Some((kept.x, kept.y))).unwrap();
+        let frame = again.window(id).unwrap().frame();
+        assert_eq!((frame.x, frame.y), (-30, 400));
+        // Too short, or a title too long: not a kept window.
+        assert_eq!(Kept::read(&data[..13]), None);
+        assert_eq!(Kept::read(&[0; 14 + TITLE_MAX + 1]), None);
+    }
+
+    #[test]
     fn many_windows_share_the_task_bar() {
         let mut d = desktop();
         for n in 0..WINDOWS_MAX {
@@ -927,6 +999,12 @@ mod tests {
         assert_eq!(tasks.len(), WINDOWS_MAX);
         let bar = d.task_bar();
         assert!(tasks.iter().all(|rect| rect.width < TASK_WIDTH && rect.x + rect.width as i32 <= bar.x + bar.width as i32));
+        // Wide enough to press, and apart: the gaps narrowed, not the
+        // buttons to nothing (32 windows on a 1024-pixel screen).
+        assert!(tasks.iter().all(|rect| rect.width >= 10), "{tasks:?}");
+        assert!(tasks.windows(2).all(|pair| pair[0].x + pair[0].width as i32 <= pair[1].x));
+        // And one more is refused.
+        assert_eq!(d.open(b"w", 50, 50, true, None).map(|(id, _)| id), Err(Refusal::Full));
     }
 
     #[test]

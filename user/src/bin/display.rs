@@ -19,6 +19,9 @@
 //!   7  reports, to the window manager (`wm`, K?-window-manager): the
 //!      pointer, and the windows opened and closed (gui::wm::Report)
 //!   8  the window manager's decisions (gui::wm::Decision)
+//!   9  its crash record (K148), a page - only for `Hold::find`
+//!  10  its hold (K146, K204): each program's window left with init,
+//!      taken back by a display started again (`restore_windows`)
 //!
 //! What is on the screen, bottom to top: the desktop (the amber band
 //! with the system's name, and the navy-to-teal gradient), then the
@@ -561,6 +564,18 @@ struct Server {
     /// what is typed): a passphrase's keys are said as "star", the
     /// heading once.
     trusted_last: (&'static str, usize),
+    /// The display's hold (K146, K204): each program's window - its
+    /// channel, its pixels, its size and place - left with init, so that a
+    /// display started again finds the windows as they were, and their
+    /// programs go on (before, every one of them lost its window and
+    /// ended). The terminal's is not kept: it opens its window again on
+    /// its own (K115), and shows its text again.
+    hold: Option<taaj::hold::Hold>,
+}
+
+/// The name a window is kept under.
+fn kept_name(id: Id) -> String {
+    format!("window.{id}")
 }
 
 /// The panel's menu (K119): the programs it starts, in its order - the
@@ -1228,6 +1243,9 @@ impl Server {
         // (it has it here already): told it opened, and where the
         // terminal's goes - none of the rest go anywhere in particular.
         self.tell_wm(WmReport::Opened { id, width: request.width, height: request.height, closable: !terminal, at });
+        if !terminal {
+            self.keep_window(id);
+        }
         let frame = self.desktop.window(id).expect("just opened").frame();
         let title = self.title(id);
         println!(
@@ -1318,6 +1336,7 @@ impl Server {
                     self.damage.add(bar);
                     // Its task bar button shows the title too (K40).
                     self.damage.add(self.desktop.task_bar());
+                    self.keep_window(id);
                 }
             }
             None => {}
@@ -1361,6 +1380,89 @@ impl Server {
         self.tell_wm(WmReport::Sized { id, width, height });
         println!("[display] window {id} resized to {width}x{height}");
         self.apply(response);
+        // Its new pixels, kept in place of the old (K204).
+        self.keep_window(id);
+    }
+
+    /// Leaves a program's window in the hold (K204), in place of what was
+    /// kept of it: its channel, its pixels, and `Window::kept`'s bytes.
+    /// Not the terminal's.
+    fn keep_window(&self, id: Id) {
+        let Some(hold) = &self.hold else { return };
+        if self.terminal == Some(id) {
+            return;
+        }
+        let (Some(window), Some(client)) = (self.desktop.window(id), self.client(id)) else { return };
+        hold.keep(&kept_name(id), &window.kept(), &[client.channel, client.memory]);
+    }
+
+    /// The windows a display before this one kept (K204), back on the
+    /// screen where they were, under the same numbers: their programs
+    /// never knew the display had gone. Each program is asked to paint
+    /// again - told high contrast is off, as a new display starts - its
+    /// pixels are shown meanwhile as they were. A kept window that no
+    /// longer fits (its memory too small, its number in use) is let go:
+    /// its program finds its window closed, as before K204.
+    fn restore_windows(&mut self) {
+        // Out of `self` while the windows are put back, and back after.
+        let Some(hold) = self.hold.take() else { return };
+        let mut restored = 0;
+        for name in hold.list("window.") {
+            let hold = &hold;
+            let Some((data, handles)) = hold.take(&name) else { continue };
+            let give_up = |hold: &taaj::hold::Hold, handles: &[Handle]| {
+                hold.forget(&name);
+                for &handle in handles {
+                    let _ = taaj::close(handle);
+                }
+            };
+            let (Some(id), Some(gui::desktop::Kept { width, height, x, y, closable, minimised, title }), &[channel, memory]) =
+                (name.strip_prefix("window.").and_then(|n| n.parse::<Id>().ok()), gui::desktop::Kept::read(&data), handles.as_slice())
+            else {
+                give_up(hold, &handles);
+                continue;
+            };
+            let Some(slot) = self.clients.iter().position(Option::is_none) else {
+                give_up(hold, &handles);
+                continue;
+            };
+            if !taaj::memory_size(memory).is_ok_and(|size| size >= u64::from(width) * u64::from(height) * 4) {
+                give_up(hold, &handles);
+                continue;
+            }
+            let Ok(pixels) = taaj::memory_map(memory, false) else {
+                give_up(hold, &handles);
+                continue;
+            };
+            let pixels = pixels.cast::<u32>().cast_const();
+            let Ok(_) = self.desktop.open_as(id, title, width, height, closable, Some((x, y))) else {
+                let _ = taaj::memory_unmap(pixels.cast_mut().cast());
+                give_up(hold, &handles);
+                continue;
+            };
+            if minimised {
+                self.desktop.minimise(id);
+            }
+            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false };
+            // Paint again: a program draws everything when its colours
+            // change (`taaj::app`'s Theme), and a new display has high
+            // contrast off.
+            client.send(Event::Contrast(false));
+            self.clients[slot] = Some(client);
+            let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
+            self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised });
+            println!(
+                "[display] window {id} \"{}\" kept across the restart: {width}x{height} at ({}, {})",
+                core::str::from_utf8(title).unwrap_or("?"),
+                frame.x,
+                frame.y
+            );
+            restored += 1;
+        }
+        self.hold = Some(hold);
+        if restored > 0 {
+            self.damage.add(self.desktop.screen());
+        }
     }
 
     /// Closes a program's window: its handles, its mapping, its place.
@@ -1370,6 +1472,9 @@ impl Server {
         let _ = taaj::close(client.memory);
         let _ = taaj::close(client.channel);
         println!("[display] window {} closed", client.id);
+        if let Some(hold) = &self.hold {
+            hold.forget(&kept_name(client.id));
+        }
         if self.terminal == Some(client.id) {
             self.terminal = None;
         }
@@ -1430,14 +1535,31 @@ impl Server {
                 println!("[display] a window manager said hello: told it {count} windows");
                 return;
             }
-            Decision::Place { id, x, y } => self.desktop.place(id, x, y),
+            // Where a window is, and whether it is put away, kept as it
+            // changes (K204) - not at each step of a drag: at its end.
+            Decision::Place { id, x, y } => {
+                let response = self.desktop.place(id, x, y);
+                self.keep_window(id);
+                response
+            }
             Decision::Raise { id } => self.desktop.bring_to_top(id),
             Decision::Focus { id } => self.desktop.focus_on(id),
             Decision::Deliver { id, x, y, buttons } => Response { deliver: Some((id, x, y, buttons)), ..Response::default() },
             Decision::Close { id } => Response { close: Some(id), ..Response::default() },
-            Decision::Moved { id, x, y } => Response { moved: Some((id, x, y)), ..Response::default() },
-            Decision::Minimise { id } => self.desktop.minimise(id),
-            Decision::Restore { id } => self.desktop.restore(id),
+            Decision::Moved { id, x, y } => {
+                self.keep_window(id);
+                Response { moved: Some((id, x, y)), ..Response::default() }
+            }
+            Decision::Minimise { id } => {
+                let response = self.desktop.minimise(id);
+                self.keep_window(id);
+                response
+            }
+            Decision::Restore { id } => {
+                let response = self.desktop.restore(id);
+                self.keep_window(id);
+                response
+            }
             // The panel's menu (K119).
             Decision::Menu { open } => {
                 println!("[display] menu {}", if open { "opened" } else { "closed" });
@@ -1829,12 +1951,15 @@ fn main() -> i64 {
         settings: Vec::new(),
         reader: false,
         trusted_last: ("", 0),
+        hold: taaj::hold::Hold::find(),
     };
     server.desktop.set_menu_entries(LAUNCHERS.len());
     server.compose(server.desktop.screen());
     // A new screen, with no windows: the manager forgets those it knew.
     let screen = server.desktop.screen();
     server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8 });
+    // The windows the display before this one kept (K204).
+    server.restore_windows();
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
     if screen_scale > 1 {
         println!("[display] a screen of many pixels: the desktop is {width}x{height}, each of its pixels {screen_scale}x{screen_scale}");
@@ -2064,6 +2189,9 @@ fn main() -> i64 {
         }
         // The test of a display that has stopped: what was asked for
         // is on the screen, and then nothing is done.
+        if batch.crash {
+            return 1;
+        }
         if batch.stall > 0 {
             println!("[display] asked to stall: drawing nothing for {} ticks", batch.stall);
             taaj::sleep(batch.stall);
@@ -2122,6 +2250,8 @@ struct Batch {
     bench: bool,
     /// Ticks to read nothing for, answering pings (`display deaf`).
     deaf: u64,
+    /// `display crash` (K204): end after this batch.
+    crash: bool,
 }
 
 impl Server {
@@ -2170,6 +2300,12 @@ impl Server {
                 println!("[display] pointer acceleration {level}");
             }
             // The test of a window manager that crashes: passed on to it.
+            // The test of a display that crashes (K204): it ends after
+            // this batch, and init starts it again.
+            [abi::display::CRASH] => {
+                println!("[display] asked to crash: ending, for init to start it again");
+                batch.crash = true;
+            }
             [abi::display::CRASH_WM] => {
                 println!("[display] asking the window manager to crash");
                 self.tell_wm(WmReport::Crash);
