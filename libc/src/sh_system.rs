@@ -37,6 +37,61 @@ use core::ffi::{c_char, c_int, CStr};
 struct TheTaaJ {
     /// This program's own file, from the root: "/sh".
     myself: String,
+    /// Whether `&` runs here (J84): in `sh`, yes; in wordexp's shell,
+    /// which runs no list of its own, no, as before.
+    backgrounds: bool,
+    /// The jobs started with `&` and not yet waited for, oldest first.
+    started: Vec<Background>,
+    /// `$!`: the last process started with `&`.
+    last: Option<c_int>,
+    /// The next job's number: 1, 2, ... as at the keyboard.
+    next: u32,
+}
+
+/// A job started with `&` (J84): its processes (a pipeline's, in
+/// order) and what each ended with, once known.
+struct Background {
+    number: u32,
+    ids: Vec<c_int>,
+    statuses: Vec<Option<i32>>,
+    text: String,
+}
+
+impl Background {
+    /// Each process that has ended noted, without waiting (WNOHANG).
+    /// Whether they all have.
+    fn ended(&mut self) -> bool {
+        for (id, status) in self.ids.iter().zip(self.statuses.iter_mut()) {
+            if status.is_none() {
+                let mut waited = 0;
+                // SAFETY: a pointer to our own int.
+                if unsafe { crate::spawn::waitpid(*id, &mut waited, 1) } == *id {
+                    *status = Some(status_of(waited));
+                }
+            }
+        }
+        self.statuses.iter().all(Option::is_some)
+    }
+
+    /// Waits for each process not yet known to have ended.
+    fn finish(&mut self) {
+        for (id, status) in self.ids.iter().zip(self.statuses.iter_mut()) {
+            if status.is_none() {
+                *status = Some(status_of(reap(*id)));
+            }
+        }
+    }
+
+    /// The job's status: its last process's, as a pipeline's is.
+    fn status(&self) -> i32 {
+        self.statuses.last().copied().flatten().unwrap_or(0)
+    }
+}
+
+impl TheTaaJ {
+    fn new(myself: String, backgrounds: bool) -> TheTaaJ {
+        TheTaaJ { myself, backgrounds, started: Vec::new(), last: None, next: 1 }
+    }
 }
 
 /// An environment's strings, as a Run request has them.
@@ -247,6 +302,102 @@ impl System for TheTaaJ {
         }
     }
 
+    fn backgrounds(&self) -> bool {
+        self.backgrounds
+    }
+
+    /// `LIST &` in a script, as at the keyboard (J84): started as
+    /// `pipeline` starts it, and not waited for. Its input is /dev/null
+    /// unless redirected - POSIX's rule for a shell without job control,
+    /// so that a job in the background does not take the script's input
+    /// from what runs after it. Nothing is said: a script's shell does
+    /// not print job numbers (`jobs` lists them).
+    fn background(&mut self, commands: &[Command], text: &str) -> i32 {
+        let Some((mut jobs, heres)) = self.jobs(commands) else { return 1 };
+        // Opened here, not by the job's actions: a system with no
+        // /dev/null still starts the job, with the script's input.
+        let null = if commands[0].redirections.iter().any(|redirection| redirection.fd() == 0) {
+            None
+        } else {
+            open("/dev/null", O_RDONLY).ok()
+        };
+        if let Some(null) = null {
+            jobs[0].actions.insert(0, Action::Dup2 { from: null, to: 0 });
+        }
+        let started = start_jobs(&jobs, None, None, "sh");
+        heres.into_iter().for_each(|fd| close_fd(Some(fd)));
+        close_fd(null);
+        match started {
+            Ok(ids) => {
+                self.last = ids.last().copied();
+                let statuses = alloc::vec![None; ids.len()];
+                self.started.push(Background { number: self.next, ids, statuses, text: String::from(text.trim()) });
+                self.next += 1;
+                0
+            }
+            Err(Failed::NotStarted(code)) if code == crate::errno::ENOEXEC => 126,
+            Err(Failed::NotStarted(_)) => 127,
+            Err(Failed::Refused(_)) => 126,
+        }
+    }
+
+    fn last_background(&self) -> Option<i32> {
+        self.last
+    }
+
+    fn wait_jobs(&mut self, which: &[String]) -> Result<i32, String> {
+        if which.is_empty() {
+            for mut job in core::mem::take(&mut self.started) {
+                job.finish();
+            }
+            return Ok(0);
+        }
+        let mut status = 0;
+        for operand in which {
+            let found = match operand.strip_prefix('%') {
+                Some(number) => {
+                    let number = number.parse::<u32>().map_err(|_| format!("wait: {operand}: not a job"))?;
+                    self.started.iter().position(|job| job.number == number).map(|at| (at, None))
+                }
+                None => {
+                    let id = operand.parse::<c_int>().map_err(|_| format!("wait: {operand}: not a process number"))?;
+                    self.started.iter().position(|job| job.ids.contains(&id)).map(|at| (at, Some(id)))
+                }
+            };
+            // POSIX: one that is not a job of this shell's - never
+            // started here, or already waited for - is 127.
+            status = match found {
+                None => 127,
+                Some((at, id)) => {
+                    let mut job = self.started.remove(at);
+                    job.finish();
+                    match id.and_then(|id| job.ids.iter().position(|&each| each == id)) {
+                        Some(k) => job.statuses[k].unwrap_or(0),
+                        None => job.status(),
+                    }
+                }
+            };
+        }
+        Ok(status)
+    }
+
+    fn list_jobs(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        self.started.retain_mut(|job| {
+            if !job.ended() {
+                lines.push(format!("[{}] Running {}", job.number, job.text));
+                return true;
+            }
+            // Said once, then forgotten, as a shell's jobs are.
+            lines.push(match job.status() {
+                0 => format!("[{}] Done {}", job.number, job.text),
+                status => format!("[{}] Done({status}) {}", job.number, job.text),
+            });
+            false
+        });
+        lines
+    }
+
     fn capture(&mut self, command: &Command) -> (String, i32) {
         let mut ends = [0; 2];
         if crate::pipes::private_pipe(&mut ends) != 0 {
@@ -405,7 +556,7 @@ pub unsafe extern "C" fn __taaj_sh(argc: c_int, argv: *const *const c_char) -> c
             unsafe { CStr::from_ptr(file) }.to_string_lossy().into_owned()
         }
     };
-    let mut system = TheTaaJ { myself };
+    let mut system = TheTaaJ::new(myself, true);
     let usage = "usage: sh [-eux] -c COMMAND [NAME [ARGUMENT...]]\n       sh [-eux] FILE [ARGUMENT...]\n";
     let (mut errexit, mut nounset, mut xtrace, mut command) = (false, false, false, false);
     while let Some(first) = arguments.first() {
@@ -516,7 +667,7 @@ pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordExp, fla
     }
     // A command substitution runs sh, found as system() finds it - not
     // this program, which is not a shell.
-    let system = TheTaaJ { myself: String::from("sh") };
+    let system = TheTaaJ::new(String::from("sh"), false);
     let mut shell = Shell::new(system, &environment, String::from("sh"), Vec::new());
     let fields = match shell.fields_of_checked(&text, flags & WRDE_UNDEF != 0, flags & WRDE_SHOWERR != 0) {
         Ok(fields) => fields,
