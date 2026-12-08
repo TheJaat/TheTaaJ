@@ -58,7 +58,7 @@ From the bottom: `fileserver::live` with its tests (a first answer, the differen
   - a live query's first answer, then the differences after values change, a rename in its directory, moves out and in, and a removal; a change elsewhere is not even asked about, and a change that moves nothing says nothing;
   - one whose directory is moved away ends (NotFound), and one whose index is removed ends (NotIndexed);
   - the bytes a hold keeps are read back.
-- `make idl-check`; `cargo test` in `taajfs/` (194, unchanged).
+- `make idl-check`; `cargo test` in `taajfs/` (199, unchanged).
 - **`make live64-test`** (new, in test64 after query64-test), on x86_64 and AArch64. `livecheck` (run as `with files livecheck`) makes `/lcheck` and `/lout`, indexes `rating`, and asks `rating > 3` on `/lcheck`. It hears, in order:
 
 | Done | Heard |
