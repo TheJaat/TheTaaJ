@@ -58,6 +58,13 @@ Bottom up, each layer tested before the next: the block's layout and its tests (
 - **Fix.** `answer_request` answers Link to all four attribute requests on a link. The nodes test of paths through links now also asks ATTRS and ATTR_READ through one.
 - **Proof.** boot64-test: `library: 289 checks, all passed`.
 
+### 2. The night test: the protocols crate fell below its coverage floor
+
+- **Evidence.** The night test's `make coverage` (2026-12-08): `protocols  96.0%  ...  96  BELOW ITS FLOOR`.
+- **Cause.** Each message `tools/idl` writes has a `decode` whose first line refuses another message's bytes, and no test gave any message another's bytes: 162 such lines were never run. The four attribute messages added four more, and that was enough to cross the floor.
+- **Fix.** One test in `protocols/src/tests.rs`, `a_message_refuses_another_ones_bytes`: every message of every protocol decodes a byte that is not its own, and each protocol's `Request` a byte that is none of its messages'. A new message goes in its list.
+- **Proof.** `python3 tools/coverage.py protocols`: 100.0% of lines (floor 96).
+
 ## How I checked it
 
 - **`cargo test` in `taajfs/`: 180 tests.** The new ones:
