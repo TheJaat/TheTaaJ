@@ -84,7 +84,7 @@ fn a_message_refuses_another_ones_bytes() {
         audit: [Version, Ping, Record, Read] [Request];
         block: [Version, Info, Read, Write, ReadMany, WriteMany, Stall, Flush, Crash, CrashAt, ShutDown] [Request];
         display: [Version, Info, Text, Stall, Pointer, Bench, Keys, Key, Layout, CrashTerminal, Size, Deaf, Mode, Read, CrashWm, Accel, Contrast, Zoom, Reader] [Request];
-        files: [Version, List, Read, Write, Truncate, Remove, Stat, Stall, Access, Mkdir, Rename, ReadInto, Touch, StreamOut, StreamIn, WriteFrom, Open, Watch, Chmod, Chown, Utimes, Symlink, Readlink, Crash, Link, Map, Attrs, AttrRead, AttrWrite, AttrRemove, Query, Indexes, Mkindex, Rmindex] [Request];
+        files: [Version, List, Read, Write, Truncate, Remove, Stat, Stall, Access, Mkdir, Rename, ReadInto, Touch, StreamOut, StreamIn, WriteFrom, Open, Watch, Chmod, Chown, Utimes, Symlink, Readlink, Crash, Link, Map, Attrs, AttrRead, AttrWrite, AttrRemove, Query, Indexes, Mkindex, Rmindex, Live] [Request];
         init: [Version] [Request];
         init_power: [Version] [Request];
         init_services: [Version, List, Status, Stop, Start, Restart] [Request];
