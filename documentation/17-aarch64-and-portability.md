@@ -1905,7 +1905,7 @@ Two discoveries from writing it (entry 192): a **leak**, inline AArch64 cache as
 
 The interrupt controller and timer traits shown in the GIC section are part of this contract (item K165): a new controller (RISC-V's PLIC, POWER's XIVE) is one file implementing `InterruptController`.
 
-Note that the contract file describes the system "as they are on 2026-11-28"; some lines are older than the code. For instance, its "page-table format" row says both CPUs use 4 KiB pages and four levels and that other shapes are K161 and K162; the code now has those shapes (later sections).
+Note that the contract file describes the system "as they are on 2026-11-28", and a line can fall behind the code. Its "page-table format" row now names the shapes K162 and K205 added: five levels on a PC with LA57, and AArch64's 16 and 64 KiB pages (later sections).
 
 ### Why this way
 
