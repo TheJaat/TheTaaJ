@@ -1,6 +1,6 @@
 # The layers on one page, and the stale lines the book found
 
-*Journal entry #NNN · docs-fixes, written on TheJat-WSL, 2026-12-08, at the user's request ("could you build the diagram of layers of our OS?", then "yes, add it to the docs branch"). Documentation and comments only.*
+*Journal entry #355 · docs-fixes, written on TheJat-WSL, 2026-12-08, at the user's request ("could you build the diagram of layers of our OS?", then "yes, add it to the docs branch"). Documentation and comments only.*
 
 ## Why
 
