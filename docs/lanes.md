@@ -113,7 +113,6 @@ Its files: `user/src/bin/init.rs`, `registry.rs`, the `registry` crate, `servers
 | Item | Wave | Note |
 |---|---|---|
 | E3 | 2 | The registry's part done (`services-2`); init restarted when it ends (`services-4`, K147); left: a hung init, and the shell |
-| K204 | 3 | The display's windows survive its restart (K146's hold; the display is the desktop lane's) |
 
 ### `sched` - MaK-WSL/sched · step A, Era 13's threads, then Era 17
 
@@ -240,9 +239,7 @@ Its files: `kernel/kernel64/src/arch/`, new `arch/` directories, the linker scri
 | K166 | 1 | The toolchain for every target |
 | K169 | 1 | RISC-V 64, started: the contract's first test, in new files |
 | K168 | 2 | Every Tier 1 test on both Tier 1 CPUs |
-| K205 | 3 | Bigger pages and five levels, booted (after K161, K162) |
 | K206 | 2 | Non-coherent DMA in every driver (after K164) |
-| K207 | 2 | PCI on AArch64: bridges, the ITS, I/O BARs (after K167) |
 | K170 | 3 | LoongArch64 |
 | K171 | 3 | PowerPC64 |
 | K172 | 3 | s390x |
