@@ -22,8 +22,9 @@
 //!
 //! Between TaajFS and the disk sits a block cache (taajfs::Cache): the
 //! blocks every request needs again - the directory, the tree above it -
-//! are read from the disk once. Writes are not held back: each goes to
-//! the disk before the request is answered, as before.
+//! are read from the disk once. Writes are held back until the volume
+//! flushes (write-back, J78) - before and after each superblock - so a
+//! commit is still on the disk before the request is answered.
 //!
 //! A commit costs the same whether it adds a byte or a megabyte - the
 //! new inode, directories and superblock are written either way - so
