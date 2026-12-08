@@ -7823,3 +7823,12 @@ No code changed: comments in three source files and one header, the rest is Mark
 
 - `make kernel64-test` runs the host tests of `lineedit`, `input` and `gui`.
 - `boot64-test` and the AArch64 boots type the word movement line: "wm abc de" is expected in the log.
+
+---
+
+## 357 · Packages kept whole and shown read-only at /system: packagefs (pkgfs-1)
+
+[The entry](journal/357-pkgfs-1.md)
+
+- `make packages64-test`: "packages64-test passed". Its logs are `build/packages64.log.x86_64` and `.aarch64`.
+- On TheTaaJ: `pkg add FILE.pkg`, `pkg list`, `pkg remove NAME`; `ls /system`.

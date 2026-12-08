@@ -364,6 +364,7 @@ Entries are numbered in the order the work happened. Entries 002–015 were writ
 | 354 | [TheTaaJ, explained: a book of everything built so far (TheJat-WSL/ci, merged after its night test)](354-documentation.md) | written | `cd4413f9` |
 | 355 | [The layers on one page, and the stale lines the book found (TheJat-WSL/files, merged after its night test)](355-docs-fixes.md) | written | `9ad2c469` (TheKernel `4f79486`) |
 | 356 | [Moving by words at the shell's prompt (word-move) (ci/ci, merged after its night test)](356-word-move.md) | written | `3dd10165` (TheKernel `8a73d0c`) |
+| 357 | [Packages kept whole and shown read-only at /system: packagefs (pkgfs-1) (TheJat-WSL/files, merged after its night test)](357-pkgfs-1.md) | written | `796b7d1c` (TheKernel `330b839`) |
 
 ## How to run what the entries describe
 
