@@ -339,6 +339,9 @@ pub(crate) fn reason(error: FileError) -> c_int {
         // Attributes (J111): none of that name; none kept here.
         FileError::Refused(No::NoAttribute) => crate::errno::ENODATA,
         FileError::Refused(No::NotSupported) => crate::errno::ENOTSUP,
+        // A query (J112) that is not one, or that no index answers.
+        FileError::Refused(No::BadQuery) => EINVAL,
+        FileError::Refused(No::NotIndexed) => crate::errno::ENOTSUP,
         // Still a link after LINKS_MAX of them were followed (J77).
         FileError::Refused(No::Link) => crate::errno::ELOOP,
         FileError::Refused(No::BadRequest | No::DiskError | No::Ok | No::Poisoned) => EIO,

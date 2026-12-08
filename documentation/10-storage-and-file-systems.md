@@ -230,7 +230,7 @@ The service is split the way the kernel is. The **logic** is a library crate, `f
 
 The protocol, from the crate's header:
 
-`fileserver/src/lib.rs:49-60`
+`fileserver/src/lib.rs:51-62`
 
 ```rust
 /// The protocol: one request per message, one reply per request.
@@ -251,7 +251,7 @@ pub mod protocol {
 
 **One store trait, several stores.** The service is generic over a trait, `Store`. Each method is one request's worth of work, and "a refused request must change nothing":
 
-`fileserver/src/lib.rs:676-689`
+`fileserver/src/lib.rs:732-745`
 
 ```rust
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -391,7 +391,7 @@ The layout of a volume (blocks of 4096 bytes):
 
 The superblock is plain data with explicit fields:
 
-`taajfs/src/format.rs:423-441`
+`taajfs/src/format.rs:431-449`
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,7 +419,7 @@ pub struct Superblock {
 
 **Mounting: choose the newest valid slot.** The checksum covers every other field. A superblock torn by a power cut fails it, and the other slot, the previous state, is used:
 
-`taajfs/src/volume.rs:669-695`
+`taajfs/src/volume.rs:709-735`
 
 ```rust
         for slot in [SUPER_A, SUPER_B] {
@@ -457,7 +457,7 @@ pub struct Superblock {
 
 **Committing.** Every change ends with a call to `commit` with the first block of a new root directory:
 
-`taajfs/src/volume.rs:1457-1521`
+`taajfs/src/volume.rs:1497-1561`
 
 ```rust
     fn commit_as(&mut self, new_root: Ptr, version: u32) -> Result<()> {
@@ -582,7 +582,7 @@ The test disk is a vector of blocks in memory with a write counter. When it reac
 
 The test tries every cut point:
 
-`taajfs/src/volume.rs:4308-4340`
+`taajfs/src/volume.rs:4807-4839`
 
 ```rust
         for writes_allowed in 0.. {
@@ -721,7 +721,7 @@ pub const VERSION_DIRECTORIES: u32 = 2;
 
 The fix commits the current tree, unchanged, **twice** as the new version, once into each slot, before the new kind of thing is written:
 
-`taajfs/src/volume.rs:1821-1844`
+`taajfs/src/volume.rs:1861-1884`
 
 ```rust
     fn raise_version(&mut self, version: u32) -> Result<()> {
@@ -767,7 +767,7 @@ Cut the power at each point (entry 026's table):
 
 **Version 4: change stamps (entry 078).** `make` decides what to rebuild by asking which file changed last. TheTaaJ had no clock that survives a power cut, so a stamp is the **generation of the commit** the inode goes into:
 
-`taajfs/src/volume.rs:1796-1799`
+`taajfs/src/volume.rs:1836-1839`
 
 ```rust
     /// The stamp the next commit gives what it changes: its generation.
@@ -780,7 +780,7 @@ Generations only grow, so a file written later has a higher stamp, across reboot
 
 **Version 6: file times (entry 101).** A stamp orders changes but is not a time of day. A timed inode adds the time of the change in **nanoseconds since 1970** (32-byte header, 1016 slots). Two clocks write to the same disk: the host's `tfstool` with the host's clock, and TheTaaJ with one that starts from the real-time clock's whole seconds. So the volume never stores a time that goes backwards:
 
-`taajfs/src/volume.rs:1758-1763`
+`taajfs/src/volume.rs:1798-1803`
 
 ```rust
     fn time_now(&mut self) -> u64 {
@@ -851,7 +851,7 @@ The analogy weakens because paper drawings cannot point; disk blocks can, which 
 
 **What a directory is.** A directory entry already had a `kind` field. Entry 026 gave it a second value:
 
-`taajfs/src/format.rs:123-127`
+`taajfs/src/format.rs:131-135`
 
 ```rust
 pub const TYPE_FILE: u32 = 1;
@@ -865,7 +865,7 @@ A subdirectory points straight at a chain of directory blocks, the same kind of 
 
 **Paths.** The volume splits a path into names and refuses what must never reach it:
 
-`taajfs/src/volume.rs:259-268`
+`taajfs/src/volume.rs:293-302`
 
 ```rust
 fn components(path: &str) -> Result<Vec<&str>> {
@@ -884,7 +884,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Walking down** returns the first block of every directory on the way, not just the last, because a change needs all of them:
 
-`taajfs/src/volume.rs:2114-2125`
+`taajfs/src/volume.rs:2154-2165`
 
 ```rust
     fn descend_from(&mut self, root: Ptr, dirs: &[&str]) -> Result<Vec<Ptr>> {
@@ -905,7 +905,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Path copying.** The bottom directory gets a new copy with one entry changed, then each parent gets a new copy pointing at its child's new first block, up to a new root:
 
-`taajfs/src/volume.rs:2294-2314`
+`taajfs/src/volume.rs:2343-2363`
 
 ```rust
     fn rewrite_path_from(&mut self, root: Ptr, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
@@ -992,7 +992,7 @@ That is exactly the danger, which is why the binder's version sticker (section 1
 
 A directory block has a 16-byte header and 102 slots of 40 bytes. A slot holds 28 bytes of name (NUL-terminated, so 27 usable), then the inode, size and type. Version 5 (entry 094) lets a name of 28 to 64 bytes continue in the **next slot of the same block**:
 
-`taajfs/src/format.rs:702-710`
+`taajfs/src/format.rs:710-718`
 
 ```rust
 /// One name in a directory. On disk, a slot of 40 bytes: 28 bytes of
@@ -1067,7 +1067,7 @@ Entry 190's benchmark measured what to bring down: mounting read about 2,100 blo
 - what only the new tree reaches becomes used;
 - the map's own new blocks are used, the ones they replace free. A new block for one chunk can change another chunk, so this repeats until nothing more changes.
 
-`taajfs/src/volume.rs:636-644`
+`taajfs/src/volume.rs:676-684`
 
 ```rust
     pub fn mount(device: D) -> Result<Volume<D>> {
@@ -1160,7 +1160,7 @@ The analogy breaks for "wrong parcel": a CRC catches accidents, not someone forg
 
 **Pointers carry checks.** At version 8 a pointer is 12 bytes: the block number (u64) and the CRC32 of the block. Every read through a pointer is verified:
 
-`taajfs/src/volume.rs:748-754`
+`taajfs/src/volume.rs:788-794`
 
 ```rust
     /// A block read through a pointer: checked against the CRC32 the
@@ -1245,7 +1245,7 @@ Entry 321 added an **inode table**: a hidden directory in the root, whose entrie
 - A write through any name is redirected to the table's entry, in the one place where paths are rewritten (`rewrite_path_from`), so every name sees it.
 - Removing a name lowers the count; at the last, the table's entry goes, and its blocks are freed at the commit.
 
-`taajfs/src/volume.rs:2233-2246`
+`taajfs/src/volume.rs:2279-2292`
 
 ```rust
     pub fn link(&mut self, from: &str, to: &str) -> Result<()> {
@@ -1316,7 +1316,7 @@ It stops short because a bank can see your face. A channel request carries no id
 
 The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
 
-The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1035-1059`, shown in full:
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1110-1136`, shown in full:
 
 ```rust
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
@@ -1340,13 +1340,15 @@ pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &R
             | protocol::LINK
             | protocol::ATTR_WRITE
             | protocol::ATTR_REMOVE
+            | protocol::MKINDEX
+            | protocol::RMINDEX
     );
     if changes && access == Access::ReadOnly {
         return Err(Status::ReadOnly);
     }
 ```
 
-`matches!` is a **macro** (its name ends in `!`) that answers "does this value match any of these patterns?" as a `bool`. Every operation added later (`MKDIR`, `RENAME`, `TOUCH`, `CHMOD`, `LINK`, `ATTR_WRITE` ...) joined this one list; that was its whole permission work (entries 026, 029).
+`matches!` is a **macro** (its name ends in `!`) that answers "does this value match any of these patterns?" as a `bool`. Every operation added later (`MKDIR`, `RENAME`, `TOUCH`, `CHMOD`, `LINK`, `ATTR_WRITE`, `MKINDEX` ...) joined this one list; that was its whole permission work (entries 026, 029).
 
 Refusing before the name is examined matters: a read-only client that tries to remove `secret` gets `ReadOnly` whether or not `secret` exists, so the refusal does not leak which files exist (entry 022).
 
@@ -1520,7 +1522,7 @@ The analogy misses what makes a two-directory move hard: both catalogue cards mu
 
 **Rename in one commit.** A move between two directories changes two paths of the tree. Entry 029 rejected a clever "find the fork and patch both branches" in favour of two plain steps on an **uncommitted** tree: remove the entry from the old directory (producing a new root, written but not committed), then add it to the new directory *starting from that root*, then commit once. This is the end of `Volume::rename`:
 
-`taajfs/src/volume.rs:3384-3392`
+`taajfs/src/volume.rs:3873-3881`
 
 ```rust
                 // (What it replaces is taken out first here too: put
@@ -1538,7 +1540,7 @@ Why it is safe: the intermediate tree, where the file is in neither place, reall
 
 **What a move refuses**, checked before anything is written:
 
-`taajfs/src/volume.rs:3341-3351`
+`taajfs/src/volume.rs:3830-3840`
 
 ```rust
         if entry.kind == TYPE_DIR {
@@ -1628,7 +1630,7 @@ Entry 093 measured five ways of writing a megabyte; all took about 2.4 s, which 
 
 The client side copies the data into a new memory object, then lends it, read-only, once per megabyte:
 
-`user/src/files.rs:784-805`
+`user/src/files.rs:825-846`
 
 ```rust
 fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
@@ -1654,7 +1656,7 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 
 The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
 
-`fileserver/src/lib.rs:872-885`
+`fileserver/src/lib.rs:947-960`
 
 ```rust
     let written = (|| {
@@ -1780,7 +1782,7 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
 
 Inside TaajFS, `hold` makes `commit` record the new root as **pending** instead of writing a superblock; the next change builds on the pending tree, and `commit_held` publishes the last one:
 
-`taajfs/src/volume.rs:1400-1406`
+`taajfs/src/volume.rs:1440-1446`
 
 ```rust
     fn commit(&mut self, new_root: Ptr) -> Result<()> {
@@ -1977,13 +1979,15 @@ The rules a C program sees (entry 118): `rename` between two mounts fails with `
 
 Every program's own start builds its namespace this way:
 
-`user/src/lib.rs:1337-1341`
+`user/src/lib.rs:1337-1343`
 
 ```rust
     let files = mount(files, "/tmp", "tmp");
     // /mnt (J67): the FAT volume on the disk, by the mnt service.
     let files = mount(files, "/mnt", "mnt");
     let files = mount(files, "/dev", "dev");
+    // /system (J99): the packages in use, by the packages service.
+    let files = mount(files, "/system", "packages");
     Some(mount(files, "/proc", "proc"))
 ```
 
@@ -2467,7 +2471,7 @@ The analogy stops at repair: an auditor reports, while `fsck --repair` also fixe
 
 **`tfstool`** (`tools/tfstool-rs`) is the host's tool for images: `mkfs`, `dump`, `fsck`, `ls`, `mkdir`, `put`, `get`, `rm`, `mv`, `link`, `touch`, `write`, `gpt`, `bios`. It uses the same `taajfs` crate as the file service, so "a format read and written by the same code on both sides cannot drift" (`taajfs/src/lib.rs`). Its command line is a `match` on **slice patterns**: each arm matches the exact shape of the arguments:
 
-`tools/tfstool-rs/src/main.rs:97-102`
+`tools/tfstool-rs/src/main.rs:103-108`
 
 ```rust
         ["fsck", image, flags @ ..] if flags.iter().all(|f| matches!(*f, "--repair" | "--upgrade")) => {
@@ -2574,7 +2578,7 @@ What the first run showed (entry 190): every change is two flushes; a new 1 KiB 
 
 ### The idea
 
-An **attribute** is a small named value kept with a file but outside its bytes: a mail's sender, a song's artist, a rating. A program reads one without opening the file or knowing its format. Haiku's BFS keeps them typed, so that it can index them and answer questions such as "every mail from alice" (J112, to come). Linux has untyped ones, "extended attributes", through `getxattr` and `setxattr`.
+An **attribute** is a small named value kept with a file but outside its bytes: a mail's sender, a song's artist, a rating. A program reads one without opening the file or knowing its format. Haiku's BFS keeps them typed, so that it can index them and answer questions such as "every mail from alice" (section 10.28). Linux has untyped ones, "extended attributes", through `getxattr` and `setxattr`.
 
 ### An analogy
 
@@ -2590,7 +2594,7 @@ Entry NNN (`attrs-1`) added version 10:
 
 Setting one is one commit, like any change. The volume writes a new attribute block, a new copy of the inode, and the path above it. The file's stamp stays the same, so `make` does not rebuild because a tag was added.
 
-`taajfs/src/volume.rs:2729-2745`
+`taajfs/src/volume.rs:2808-2824`
 
 ```rust
     pub fn set_attribute(&mut self, path: &str, attribute: Attribute) -> Result<()> {
@@ -2654,6 +2658,79 @@ The test is `make attrs64-test`, on x86_64 and AArch64; the host checks the disk
 
 ---
 
+## 10.28 Version 11: indexes and queries
+
+### The idea
+
+An **index** lists, for one attribute name, every file that has it, in order of its value. A **query** asks a directory which files under it have attributes with given values - `MAIL:from == "alice" && rating > 3` - and is answered from the indexes: only the part of an index the values fall in is read, and only the files it names. Nothing walks the tree. This is what Haiku's BFS does for its `query` command and its live search windows.
+
+### An analogy
+
+The index at the back of a book. To find every page that mentions "rivers", you look under R and read off the page numbers; you do not read the book. A new edition must update the index whenever a page changes, or the index lies.
+
+### How TheTaaJ does it
+
+Entry NNN (`query-1`) added version 11:
+- **Indexes are files** in a hidden directory of the root, "\x7findexes", one file per indexed attribute: its name, its type, and a record for each file - the value as a sort key and the file's number - in key order. A key is bytes that compare as the values do: a number with its sign bit flipped, big end first; a double's bits turned so negative ones come first; text as its bytes, the first 255 of them.
+- **A file in an index is known by a number**, not a path, so that a rename does not touch the indexes. It is the file's number in the inode table of hard links (section 10.11): a file is given one, with its single name, when it first gets an indexed attribute.
+- **The names map**, a file beside the indexes, says the paths of each numbered file. A query reads it to turn numbers into paths; a rename of a numbered file, or of a directory, updates it.
+- **Every change keeps them true in the same commit**: setting or removing an attribute, deleting a file's last name, renaming, linking. A power cut leaves the old indexes with the old tree, or the new with the new.
+- **Making an index** walks the tree once, for the files that have the attribute already; each directory it numbers files in is written once, not once per file.
+
+A query is parsed, then **planned**: which records of which indexes hold every file it can find. A term on an indexed attribute gives a range of keys; `&&` takes the files both sides find, or one side's if only it has an index; `||` needs both sides to have one. A query with no such term - only `name == "x"`, or `!(rating > 3)` - is refused, not answered by walking. Then each file the plan names is checked against the whole query.
+
+`taajfs/src/volume.rs:172-181`
+
+```rust
+    fn run(&self, plan: &Plan) -> BTreeSet<u32> {
+        match plan {
+            Plan::Range { index, from, to } => match self.list.iter().find(|(_, i)| i.name == *index) {
+                Some((_, index)) => index.range(from.as_deref(), to.as_deref()).collect(),
+                None => BTreeSet::new(),
+            },
+            Plan::Both(a, b) => self.run(a).intersection(&self.run(b)).copied().collect(),
+            Plan::Either(a, b) => self.run(a).union(&self.run(b)).copied().collect(),
+        }
+    }
+```
+
+The paths come back from the directory asked, and only those under it: a program given one directory finds nothing outside it.
+
+Through the system:
+- **The file protocol**: QUERY, INDEXES, MKINDEX and RMINDEX (requests 30 to 33), with the statuses BadQuery and NotIndexed. QUERY's answers page, as LIST's do.
+- **The programs** `query` and `index`; **on the host**, `tfstool query`, `mkindex` and `indexes`.
+- **The check** (`tfstool fsck`) compares every index and the names map with the tree, and repair makes them again from it.
+
+### Why this way
+
+From entry NNN's table:
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| What an index holds | The file's number | Its path: a rename of a directory would rewrite every index |
+| Where indexes live | Files in a hidden directory, rewritten whole | A B+tree of its own blocks, as BFS's: more code, worth it when indexes grow large |
+| A query no index answers | Refused | Answered by walking the tree: slow without saying so, and the reason indexes exist |
+| `name`, `size`, `modified` | In queries, not indexed | Indexing them means numbering every file on the volume |
+
+### See it work
+
+On TheTaaJ (`make run64`):
+
+| Type | You should see |
+|---|---|
+| `index make from`, `attr set mail from alice`, `query 'from == "alice"'` | `mail` |
+| `query 'from == "a*" && size > 3'` | the files from someone whose name starts with a, bigger than 3 bytes |
+| `mv mail old`, `query 'from == "alice"'` | `old` |
+| `query 'name == "x"'` | `query: no index answers it: ...` |
+
+The test is `make query64-test`, on x86_64 and AArch64; the host asks the disks the same queries afterwards with `tfstool query`, and `tfstool fsck` checks the indexes.
+
+### Read more
+
+- Entry NNN, query-1: Indexes and queries, TaajFS version 11 ([the journal's list](../docs/journal/README.md))
+
+---
+
 ## Summary
 
 - A disk is numbered sectors; TaajFS uses 4 KiB blocks through the `BlockDevice` trait, so the same code runs on a real disk, an image file and a disk in memory.
@@ -2662,7 +2739,8 @@ The test is `make attrs64-test`, on x86_64 and AArch64; the host checks the disk
 - The file system is a program, `fs`, not part of the kernel. Each request carries its own reply channel. `fs` never formats a disk, and init restarts it; open files and watches survive the restart.
 - TaajFS is copy-on-write: a committed block is never written; a change writes new blocks, then one superblock into the slot that is not live, with a higher generation. A torn superblock fails its checksum and the other slot wins.
 - Crash safety is tested by cutting the power at every write of every operation, on a plain disk and on one whose cache reorders writes.
-- Ten format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links, attributes.
+- Eleven format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links, attributes, indexes.
+- Attributes can be indexed, and a query on a directory is answered from the indexes, never by walking the tree.
 - Directories form a tree; a change copies the path from the leaf to the root and is still one commit.
 - The current directory lives in the client; the file service only ever sees whole paths, and refuses `.` and `..`.
 - A move is one commit and copies no data; a copy is a client loop and is not atomic.
@@ -2703,7 +2781,8 @@ The test is `make attrs64-test`, on x86_64 and AArch64; the host checks the disk
 - **Hold (service)**: where a service leaves copies of its clients' channels with init, to take back after a restart.
 - **Hole**: a part of a sparse file that reads as zeros and uses no block.
 - **Inode**: a block describing one file: size, metadata, and where its data is.
-- **Inode table**: TaajFS's hidden root directory of files that have more than one name.
+- **Index (attribute)**: a list of the files with one attribute, in order of its value, that a query reads instead of the tree (version 11).
+- **Inode table**: TaajFS's hidden root directory of files that have more than one name, or an indexed attribute.
 - **LRU**: least recently used; the eviction rule of the block cache.
 - **MAP**: the request that gives a sealed, shared memory object holding part of a file.
 - **MBR**: master boot record; the old partition table in sector 0.

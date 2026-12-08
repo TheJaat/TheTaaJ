@@ -210,7 +210,35 @@ request AttrRemove 29
     data: bytes
     handle answer
 
-# What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says.
+# The files under the directory `name` that match the query in `data` (J112: `MAIL:from == "alice" && rating > 3`): an Answer of their paths from that directory, each a text16, from the `number`th match on, as many as fit - none when there are no more. Answered from the volume's indexes: BadQuery if it is not a query, NotIndexed if no index can answer it, NotSupported where the store keeps none.
+request Query 30
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# The attributes indexed on the volume `name` is on: an Answer of, for each, a text8 name and the type the index holds (u32).
+request Indexes 31
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# The attribute named in `data` indexed, of type `number`, on the volume `name` is on. Exists if it is already; BadName for name, size and modified, which a query takes for a file's own.
+request Mkindex 32
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# The index of the attribute named in `data` dropped; NoAttribute if there is none.
+request Rmindex 33
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# What most requests are answered: a Status (0 Ok ... 22 NotIndexed), then what the request says.
 reply Answer
     status: u8
     payload: bytes

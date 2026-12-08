@@ -219,3 +219,7 @@ files 1 Attrs 26 name:text8 number:u64 data:bytes &answer
 files 1 AttrRead 27 name:text8 number:u64 data:bytes &answer
 files 1 AttrWrite 28 name:text8 number:u64 data:bytes &answer
 files 1 AttrRemove 29 name:text8 number:u64 data:bytes &answer
+files 1 Query 30 name:text8 number:u64 data:bytes &answer
+files 1 Indexes 31 name:text8 number:u64 data:bytes &answer
+files 1 Mkindex 32 name:text8 number:u64 data:bytes &answer
+files 1 Rmindex 33 name:text8 number:u64 data:bytes &answer

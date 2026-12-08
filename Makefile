@@ -715,6 +715,8 @@ DISK_PROGRAMS += pagecheck swapcheck
 DISK_PROGRAMS += keyring keycheck
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
+# Indexes and queries (J112): files found by their attributes.
+DISK_PROGRAMS += query index
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -2999,6 +3001,16 @@ attrs64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN) $(A64_USER_BIN)
 	@echo "attrs64-test passed"
 
+# Indexes and queries (J112): files found by their attributes, from the
+# volume's indexes - made on the host and at the shell, kept through a
+# copy and a move, asked again by the host - on both CPUs
+# (scripts/query-test.sh).
+QUERY64_LOG = $(BUILD_DIR)/query64.log
+query64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/query-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(QUERY64_LOG).disk $(QUERY64_LOG) \
+	    $(USER_BIN) $(A64_USER_BIN)
+	@echo "query64-test passed"
+
 # Change notification (J69): watchcheck - every event a watch on a
 # directory and on a file hears, and the overflow - on both CPUs
 # (scripts/watch-test.sh).
@@ -3768,6 +3780,7 @@ TEST64_PARTS = \
 	ipcbench64-test \
 	fsbench64-test \
 	attrs64-test \
+	query64-test \
 	tools64-test \
 	watch64-test \
 	packages64-test \

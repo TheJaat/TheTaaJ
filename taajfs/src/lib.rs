@@ -7,6 +7,7 @@
 //!   volume  - mount, read, and copy-on-write changes
 //!   check   - the whole volume checked block by block, and repaired
 //!             (E1: fsck); its walk is what `tfstool dump` prints
+//!   query   - the query language of J112: parsed, matched and planned
 //!   partition - where the volume is on a disk: from sector 0, or in an
 //!             MBR partition of type 0x7F (a USB stick to boot from)
 //!
@@ -25,6 +26,7 @@ pub mod check;
 pub mod device;
 pub mod format;
 pub mod partition;
+pub mod query;
 pub mod volume;
 
 pub use cache::Cache;

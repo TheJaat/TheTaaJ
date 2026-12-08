@@ -47,6 +47,9 @@ fn status(error: Error) -> Status {
         // READLINK of something that is not one: EINVAL.
         Error::IsLink => Status::Link,
         Error::NotLink => Status::BadRequest,
+        // Queries (J112).
+        Error::Query(_) => Status::BadQuery,
+        Error::NotIndexed => Status::NotIndexed,
         // A block that is not what was written (J74) is the disk's fault
         // too: an error, never wrong data.
         Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
@@ -212,6 +215,25 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
         match self.volume.remove_attribute(check(path)?, name).map_err(status)? {
+            true => Ok(()),
+            false => Err(Status::NoAttribute),
+        }
+    }
+
+    fn query(&mut self, path: &str, text: &str) -> Result<alloc::vec::Vec<alloc::string::String>, Status> {
+        self.volume.query(check_directory(path)?, text).map_err(status)
+    }
+
+    fn indexes(&mut self) -> Result<alloc::vec::Vec<(alloc::string::String, u32)>, Status> {
+        self.volume.indexes().map_err(status)
+    }
+
+    fn make_index(&mut self, name: &str, kind: u32) -> Result<(), Status> {
+        self.volume.make_index(name, kind).map_err(status)
+    }
+
+    fn remove_index(&mut self, name: &str) -> Result<(), Status> {
+        match self.volume.remove_index(name).map_err(status)? {
             true => Ok(()),
             false => Err(Status::NoAttribute),
         }

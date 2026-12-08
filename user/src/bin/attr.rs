@@ -29,23 +29,9 @@ use taajfs::format::attribute_type as types;
 
 taaj::program!(main);
 
-/// The names `-t` takes, and the types they are.
-const TYPES: [(&str, u32); 7] = [
-    ("string", types::STRING),
-    ("int32", types::INT32),
-    ("int64", types::INT64),
-    ("double", types::DOUBLE),
-    ("bool", types::BOOL),
-    ("time", types::TIME),
-    ("raw", types::RAW),
-];
-
 /// A type's name: ours, or its four letters if it is another's.
 fn type_name(kind: u32) -> String {
-    match TYPES.iter().find(|(_, k)| *k == kind) {
-        Some((name, _)) => String::from(*name),
-        None => kind.to_be_bytes().iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }).collect(),
-    }
+    types::name_of(kind)
 }
 
 /// A value as its type says it.
@@ -136,8 +122,8 @@ fn main() -> i64 {
         },
         ["set", rest @ ..] => {
             let (kind, rest) = match rest {
-                ["-t", name, rest @ ..] => match TYPES.iter().find(|(n, _)| n == name) {
-                    Some((_, kind)) => (*kind, rest),
+                ["-t", name, rest @ ..] => match types::named(name) {
+                    Some(kind) => (kind, rest),
                     None => {
                         eprintln!("attr: {name}: not a type (string, int32, int64, double, bool, time, raw)");
                         return 2;

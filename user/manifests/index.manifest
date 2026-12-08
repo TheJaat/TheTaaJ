@@ -1,0 +1,6 @@
+# index: it lists, makes and drops the indexes of attributes (J112).
+uses files
+uses tmp
+uses mnt
+uses dev
+uses proc

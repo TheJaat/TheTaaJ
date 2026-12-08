@@ -54,7 +54,9 @@ use crate::format::{
     HASH8_HEADER, HASH_MAGIC8, INDEX8_POINTERS, INODE8_POINTERS, MAGIC_DIR8, MAP8_HEADER, MAP_MAGIC8, MODE_DIR, MODE_FILE,
     POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
     VERSION_LINKS, attributes_block, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
+    index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEXES,
 };
+use crate::query::{Field, Plan, Query, BUILT_IN};
 
 /// A pointer to a block as the volume passes it around: the block's
 /// number, and the CRC32 its parent says it has (version 8) - or 0, not
@@ -109,6 +111,11 @@ pub enum Error {
     IsLink,
     /// Not a symbolic link, where only one will do (`read_link`).
     NotLink,
+    /// Not a query (J112): why.
+    Query(String),
+    /// A query no index can answer: none of its terms an index holds
+    /// every match of (J112).
+    NotIndexed,
 }
 
 impl fmt::Display for Error {
@@ -130,6 +137,8 @@ impl fmt::Display for Error {
             Error::Corrupt(what) => write!(f, "volume is damaged: {what}"),
             Error::IsLink => f.write_str("is a symbolic link"),
             Error::NotLink => f.write_str("not a symbolic link"),
+            Error::Query(why) => write!(f, "not a query: {why}"),
+            Error::NotIndexed => f.write_str("no index answers the query"),
             Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
         }
     }
@@ -146,6 +155,31 @@ impl From<DeviceError> for Error {
 
 /// Shorthand used everywhere below.
 pub type Result<T> = core::result::Result<T, Error>;
+
+/// The indexes of a tree, read whole (J112): the names map, and each
+/// index with the name of its file in INDEX_DIR; and which of them a
+/// change has changed, to be written again.
+#[derive(Default)]
+struct Indexes {
+    names: Names,
+    list: Vec<(String, Index)>,
+    names_changed: bool,
+    changed: Vec<bool>,
+}
+
+impl Indexes {
+    /// The numbers of the files a plan's records hold.
+    fn run(&self, plan: &Plan) -> BTreeSet<u32> {
+        match plan {
+            Plan::Range { index, from, to } => match self.list.iter().find(|(_, i)| i.name == *index) {
+                Some((_, index)) => index.range(from.as_deref(), to.as_deref()).collect(),
+                None => BTreeSet::new(),
+            },
+            Plan::Both(a, b) => self.run(a).intersection(&self.run(b)).copied().collect(),
+            Plan::Either(a, b) => self.run(a).union(&self.run(b)).copied().collect(),
+        }
+    }
+}
 
 // ---- what callers see -----------------------------------------------
 
@@ -273,6 +307,12 @@ fn split_leaf(path: &str) -> Result<(Vec<&str>, &str)> {
     let mut names = components(path)?;
     let leaf = names.pop().ok_or(Error::Name)?;
     Ok((names, leaf))
+}
+
+/// A path from its directories and last name: "a/b/c", no '/' first -
+/// as the names map of the indexes keeps paths (J112).
+fn join(dirs: &[&str], leaf: &str) -> String {
+    if dirs.is_empty() { String::from(leaf) } else { format!("{}/{leaf}", dirs.join("/")) }
 }
 
 /// A directory's entries cut into blocks, in order: as many as fit each
@@ -2220,6 +2260,12 @@ impl<D: BlockDevice> Volume<D> {
         self.rewrite_path_from(root, &[TABLE_NAME], &name, Some(DirEntry { inode: fewer.0, check: fewer.1, ..file }))
     }
 
+    /// Whether file `number`, in the tree at `root`, has one name left.
+    fn is_last_name(&mut self, root: Ptr, number: u32) -> Result<bool> {
+        let file = self.table_entry(root, number)?;
+        Ok(self.read_inode((file.inode, file.check))?.links <= 1)
+    }
+
     /// Gives the file `from` names a second name, `to` (`link`, J109):
     /// both are the same file from then on - a write through one is
     /// read through the other, and it is gone only when every name is.
@@ -2265,6 +2311,9 @@ impl<D: BlockDevice> Volume<D> {
             };
             let second = DirEntry::new(to_name, number, 0, TYPE_LINKED);
             let root = v.rewrite_path_from(root, &to_dirs, to_name, Some(second))?;
+            // The names the indexes know it by (J112).
+            let (from_path, to_path) = (join(&from_dirs, from_name), join(&to_dirs, to_name));
+            let root = v.index_linked(root, number, &[&from_path, &to_path])?;
             v.commit(root)
         })
     }
@@ -2306,6 +2355,36 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         let mut new = self.rewrite_directory(firsts[dirs.len()], leaf, replacement)?;
+        for depth in (0..dirs.len()).rev() {
+            let entry = DirEntry::new(dirs[depth], new.0, 0, TYPE_DIR).checked(new.1);
+            new = self.rewrite_directory(firsts[depth], dirs[depth], Some(entry))?;
+        }
+        Ok(new)
+    }
+
+    /// The tree at `root` with many entries of the directory `dirs`
+    /// leads to changed at once (`edits`, as `rewrite_directory`'s, each
+    /// a name and its replacement): the directory written once, whole,
+    /// and the path above it. No name in it may be one of a file in the
+    /// inode table that an edit writes over (`rewrite_path_from` turns
+    /// that into a change to the table; this does not).
+    fn rewrite_many(&mut self, root: Ptr, dirs: &[&str], edits: &[(String, Option<DirEntry>)]) -> Result<Ptr> {
+        let firsts = self.descend_from(root, dirs)?;
+        let first = firsts[dirs.len()];
+        let block = self.first_block(first)?;
+        let meta = dir_meta(&block).or(Some((Meta::new(MODE_DIR), 0)));
+        let mut entries = self.entries(first)?;
+        let mut changed = false;
+        for (name, edit) in edits {
+            changed |= change_entries(&mut entries, name.as_bytes(), *edit)?;
+        }
+        let meta = self.touched(meta, changed);
+        let eight = self.checksumming();
+        let mut new = if pack_as(&entries, eight).len() > HASH_FROM_BLOCKS && self.lowest >= VERSION_FREE_MAP {
+            self.write_hashed(entries, HASH_BUCKETS_MIN, meta)?
+        } else {
+            self.write_chain(&entries, meta)?
+        };
         for depth in (0..dirs.len()).rev() {
             let entry = DirEntry::new(dirs[depth], new.0, 0, TYPE_DIR).checked(new.1);
             new = self.rewrite_directory(firsts[depth], dirs[depth], Some(entry))?;
@@ -2531,7 +2610,7 @@ impl<D: BlockDevice> Volume<D> {
         let root = self.root();
         let mut listed = Vec::new();
         for entry in self.entries(firsts[dirs.len()])? {
-            if dirs.is_empty() && entry.is_named(TABLE_NAME) {
+            if dirs.is_empty() && (entry.is_named(TABLE_NAME) || entry.is_named(INDEX_DIR)) {
                 continue;
             }
             let entry = self.resolve(root, entry)?;
@@ -2781,7 +2860,8 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::IsDirectory);
         }
         let inode = self.read_inode((entry.inode, entry.check))?;
-        let mut list = self.attributes_of(&inode)?;
+        let old = self.attributes_of(&inode)?;
+        let mut list = old.clone();
         if !edit(&mut list) {
             return Ok(false);
         }
@@ -2791,7 +2871,8 @@ impl<D: BlockDevice> Volume<D> {
         self.allow_checksums()?;
         self.raise_version(VERSION_ATTRIBUTES)?;
         self.change(|v| {
-            let entry = v.find(&dirs, leaf)?.ok_or(Error::NotFound)?;
+            let named = v.find_name(&dirs, leaf)?.ok_or(Error::NotFound)?;
+            let entry = v.resolve(v.root(), named)?;
             let mut pointer = (entry.inode, entry.check);
             if !v.read_inode(pointer)?.is_v8() {
                 pointer = v.inode_with_meta(pointer, |_, _| {})?;
@@ -2802,9 +2883,414 @@ impl<D: BlockDevice> Volume<D> {
             let new = v.write_new(&inode.to_block())?;
             let replaced = DirEntry { inode: new.0, check: new.1, ..entry };
             let root = v.rewrite_path(&dirs, leaf, Some(replaced))?;
+            // The indexes (J112), in the same commit.
+            let number = (named.kind == TYPE_LINKED).then_some(named.inode);
+            let root = v.index_attributes(root, &dirs, leaf, number, &old, &list)?;
             v.commit(root)
         })?;
         Ok(true)
+    }
+
+    // ---- indexes and queries (J112) ---------------------------------
+
+    /// The attributes indexed on the volume, and the type of each.
+    pub fn indexes(&mut self) -> Result<Vec<(String, u32)>> {
+        let root = self.root();
+        let Some(indexes) = self.load_indexes(root)? else { return Ok(Vec::new()) };
+        let mut list: Vec<(String, u32)> = indexes.list.iter().map(|(_, index)| (index.name.clone(), index.kind)).collect();
+        list.sort();
+        Ok(list)
+    }
+
+    /// Indexes the attribute `name` of type `kind` (`mkindex`): every
+    /// file with an attribute of that name and type is in it from then
+    /// on, found by a query on its value. One commit, which walks the
+    /// whole tree once for the files that have one already; the volume
+    /// is raised to version 11 first.
+    ///
+    /// Refused: a name that is not one, or one of the names a query
+    /// takes for a file's own (`name`, `size`, `modified`): Name; a type
+    /// that is not indexed (RAW): BadSize; an index there already:
+    /// Exists.
+    pub fn make_index(&mut self, name: &str, kind: u32) -> Result<()> {
+        if !valid_attribute_name(name) || BUILT_IN.contains(&name) {
+            return Err(Error::Name);
+        }
+        if !indexable(kind) {
+            return Err(Error::BadSize);
+        }
+        if self.indexes()?.iter().any(|(have, _)| have == name) {
+            return Err(Error::Exists);
+        }
+        self.allow_checksums()?;
+        self.raise_version(VERSION_INDEXES)?;
+        self.change(|v| {
+            let root = v.root();
+            let mut indexes = v.load_indexes(root)?.unwrap_or_default();
+            let mut taken = 0;
+            for (file, _) in &indexes.list {
+                taken = taken.max(u32::from_str_radix(file, 16).unwrap_or(0));
+            }
+            indexes.list.push((index_file_name(taken + 1), Index::new(name, kind)));
+            let root = v.build_indexes(root, indexes)?;
+            v.commit(root)
+        })
+    }
+
+    /// Drops the index of the attribute `name`: whether there was one.
+    /// The files keep their attributes, and their numbers.
+    pub fn remove_index(&mut self, name: &str) -> Result<bool> {
+        let root = self.root();
+        let Some(indexes) = self.load_indexes(root)? else { return Ok(false) };
+        let Some((file, _)) = indexes.list.into_iter().find(|(_, index)| index.name == name) else { return Ok(false) };
+        self.spending(Spending::Removal, |v| v.change(|v| {
+            let root = v.root();
+            let root = v.rewrite_path_from(root, &[INDEX_DIR], &file, None)?;
+            v.commit(root)
+        }))?;
+        Ok(true)
+    }
+
+    /// The files under the directory `dir` ("" is the root) that match
+    /// the query `text` (see `query`), as paths from `dir`, in order.
+    ///
+    /// Answered from the indexes: the query's plan says which records
+    /// of which indexes hold every file it can find, and only those
+    /// files are read - each one's attributes, to check it against the
+    /// whole query. Nothing else of the tree is walked. A query with no
+    /// term an index can answer is refused (NotIndexed), as one that
+    /// does not parse is (Query).
+    pub fn query(&mut self, dir: &str, text: &str) -> Result<Vec<String>> {
+        let query = Query::parse(text).map_err(Error::Query)?;
+        let dirs = components(dir)?;
+        self.descend(&dirs)?;
+        let root = self.root();
+        let indexes = self.load_indexes(root)?.ok_or(Error::NotIndexed)?;
+        let plan = query.plan(&|name| indexes.list.iter().find(|(_, i)| i.name == name).map(|(_, i)| i.kind)).ok_or(Error::NotIndexed)?;
+        let under = dirs.join("/");
+        let mut found = Vec::new();
+        for number in indexes.run(&plan) {
+            let paths: Vec<&str> = indexes
+                .names
+                .paths(number)
+                .filter_map(|path| if under.is_empty() { Some(path) } else { path.strip_prefix(under.as_str())?.strip_prefix('/') })
+                .collect();
+            if paths.is_empty() {
+                continue;
+            }
+            let file = self.table_entry(root, number)?;
+            let inode = self.read_inode((file.inode, file.check))?;
+            let attributes = self.attributes_of(&inode)?;
+            for path in paths {
+                let leaf = path.rsplit('/').next().unwrap_or(path);
+                let mut field = |name: &str| match name {
+                    "name" => Some(Field::Text(String::from(leaf))),
+                    "size" => Some(Field::Int(inode.size.min(i64::MAX as u64) as i64)),
+                    "modified" => Some(Field::Int((inode.time / 1_000_000_000) as i64)),
+                    _ => attributes.iter().find(|a| a.name == name).and_then(Field::of),
+                };
+                if query.matches(&mut field) {
+                    found.push(String::from(path));
+                }
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    /// The indexes of the tree at `root`, read whole: None if it has
+    /// none (no INDEX_DIR).
+    fn load_indexes(&mut self, root: Ptr) -> Result<Option<Indexes>> {
+        let Some(dir) = self.find_in(root, INDEX_DIR)? else { return Ok(None) };
+        if dir.kind != TYPE_DIR {
+            return Err(Error::Corrupt("the indexes' directory is not one".into()));
+        }
+        let mut indexes = Indexes::default();
+        let mut names = None;
+        for entry in self.entries((dir.inode, dir.check))? {
+            let file = entry.name_lossy();
+            let bytes = self.read_whole(&entry)?;
+            let corrupt = |why: String| Error::Corrupt(format!("the indexes' {file}: {why}"));
+            if file == NAMES_FILE {
+                names = Some(Names::parse(&bytes).map_err(corrupt)?);
+            } else {
+                let index = Index::parse(&bytes).map_err(corrupt)?;
+                indexes.list.push((file, index));
+            }
+        }
+        indexes.names = names.ok_or_else(|| Error::Corrupt("the indexes have no names map".into()))?;
+        indexes.changed = vec![false; indexes.list.len()];
+        Ok(Some(indexes))
+    }
+
+    /// Writes what of `indexes` changed into the tree at `root`, which
+    /// has INDEX_DIR: the new root.
+    fn store_indexes(&mut self, mut root: Ptr, indexes: &Indexes) -> Result<Ptr> {
+        if indexes.names_changed {
+            let entry = self.write_whole(NAMES_FILE, &indexes.names.to_bytes())?;
+            root = self.rewrite_path_from(root, &[INDEX_DIR], NAMES_FILE, Some(entry))?;
+        }
+        for ((file, index), changed) in indexes.list.iter().zip(&indexes.changed) {
+            if *changed {
+                let entry = self.write_whole(file, &index.to_bytes())?;
+                root = self.rewrite_path_from(root, &[INDEX_DIR], file, Some(entry))?;
+            }
+        }
+        Ok(root)
+    }
+
+    /// A file's whole contents, from its entry.
+    fn read_whole(&mut self, entry: &DirEntry) -> Result<Vec<u8>> {
+        if entry.kind != TYPE_FILE {
+            return Err(Error::Corrupt(format!("{} is not a file", entry.name_lossy())));
+        }
+        let file = FileInfo::from(entry);
+        let mut data = vec![0u8; file.size as usize];
+        let got = self.read_file(&file, 0, &mut data)?;
+        data.truncate(got);
+        Ok(data)
+    }
+
+    /// A new file named `name` holding `data`, not yet in any
+    /// directory: its entry.
+    fn write_whole(&mut self, name: &str, data: &[u8]) -> Result<DirEntry> {
+        let mut blocks = Vec::with_capacity(data.len().div_ceil(BLOCK_SIZE));
+        for chunk in data.chunks(BLOCK_SIZE) {
+            let mut block = empty_block();
+            block[..chunk.len()].copy_from_slice(chunk);
+            blocks.push(self.write_new(&block)?);
+        }
+        let inode = self.write_inode(data.len() as u64, TYPE_FILE, blocks, None)?;
+        Ok(DirEntry::new(name, inode.0, data.len() as u64, TYPE_FILE).checked(inode.1))
+    }
+
+    /// The tree at `root` with every index of `indexes` - and the names
+    /// map - made again from the tree, which is walked once: each file
+    /// with an attribute one of them indexes is numbered (`number_name`)
+    /// if it is not, and put in it. The new root.
+    fn build_indexes(&mut self, root: Ptr, mut indexes: Indexes) -> Result<Ptr> {
+        let wanted = |attributes: &[Attribute], indexes: &Indexes| -> Vec<(usize, Vec<u8>)> {
+            let mut keys = Vec::new();
+            for (at, (_, index)) in indexes.list.iter().enumerate() {
+                let key = attributes.iter().find(|a| a.name == index.name && a.kind == index.kind).and_then(|a| index_key(a.kind, &a.value));
+                if let Some(key) = key {
+                    keys.push((at, key));
+                }
+            }
+            keys
+        };
+        for (_, index) in indexes.list.iter_mut() {
+            index.records.clear();
+        }
+        indexes.names = Names::default();
+        // Walked with a list, not by a function calling itself; the
+        // depth the mount allows bounds it.
+        let mut to_number: Vec<(Vec<String>, String, DirEntry, Vec<(usize, Vec<u8>)>)> = Vec::new();
+        let mut to_visit: Vec<(Vec<String>, Ptr)> = vec![(Vec::new(), root)];
+        while let Some((dirs, first)) = to_visit.pop() {
+            if dirs.len() > MAX_DEPTH {
+                return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
+            }
+            for entry in self.entries(first)? {
+                let name = entry.name_lossy();
+                if dirs.is_empty() && (name == TABLE_NAME || name == INDEX_DIR) {
+                    continue;
+                }
+                let path = if dirs.is_empty() { name.clone() } else { format!("{}/{name}", dirs.join("/")) };
+                match entry.kind {
+                    TYPE_DIR => {
+                        let mut deeper = dirs.clone();
+                        deeper.push(name);
+                        to_visit.push((deeper, (entry.inode, entry.check)));
+                    }
+                    TYPE_LINKED => {
+                        indexes.names.insert(entry.inode, &path);
+                        let file = self.table_entry(root, entry.inode)?;
+                        let inode = self.read_inode((file.inode, file.check))?;
+                        let attributes = self.attributes_of(&inode)?;
+                        for (at, key) in wanted(&attributes, &indexes) {
+                            indexes.list[at].1.insert(key, entry.inode);
+                        }
+                    }
+                    _ => {
+                        let inode = self.read_inode((entry.inode, entry.check))?;
+                        let attributes = self.attributes_of(&inode)?;
+                        let keys = wanted(&attributes, &indexes);
+                        if !keys.is_empty() {
+                            to_number.push((dirs.clone(), name, entry, keys));
+                        }
+                    }
+                }
+            }
+        }
+        // Numbered as `number_name` does - but each directory written
+        // once, with all its new names: one at a time, one change would
+        // write a whole copy of a big directory, and of the inode table,
+        // for every file in it.
+        let mut root = root;
+        if !to_number.is_empty() {
+            root = self.with_table(root)?;
+            let mut number = self.next_number(root)?;
+            let mut table = Vec::with_capacity(to_number.len());
+            let mut by_directory: BTreeMap<Vec<String>, Vec<(String, Option<DirEntry>)>> = BTreeMap::new();
+            for (dirs, name, entry, keys) in to_number {
+                let new = self.inode_with_links((entry.inode, entry.check), 1)?;
+                let in_table = table_name(number);
+                table.push((in_table.clone(), Some(DirEntry::new(&in_table, new.0, entry.size, entry.kind).checked(new.1))));
+                let path = if dirs.is_empty() { name.clone() } else { format!("{}/{name}", dirs.join("/")) };
+                indexes.names.insert(number, &path);
+                for (at, key) in keys {
+                    indexes.list[at].1.insert(key, number);
+                }
+                let linked = DirEntry::new(&name, number, 0, TYPE_LINKED);
+                by_directory.entry(dirs).or_default().push((name, Some(linked)));
+                number = number.checked_add(1).ok_or(Error::Full)?;
+            }
+            root = self.rewrite_many(root, &[TABLE_NAME], &table)?;
+            for (dirs, edits) in by_directory {
+                let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+                root = self.rewrite_many(root, &dirs, &edits)?;
+            }
+        }
+        root = self.with_index_dir(root)?;
+        indexes.names_changed = true;
+        indexes.changed = vec![true; indexes.list.len()];
+        self.store_indexes(root, &indexes)
+    }
+
+    /// The tree at `root` with INDEX_DIR: as it is if it has one, else
+    /// with an empty one added (its names map written by the caller).
+    fn with_index_dir(&mut self, root: Ptr) -> Result<Ptr> {
+        if self.find_in(root, INDEX_DIR)?.is_some() {
+            return Ok(root);
+        }
+        let time = self.time_seen();
+        let meta = Meta { changed: time, ..Meta::new(MODE_DIR) };
+        let first = self.write_new(&DirBlock::new8(Vec::new(), 0, 0, Some((meta, time))).to_block())?;
+        self.rewrite_path_from(root, &[], INDEX_DIR, Some(DirEntry::new(INDEX_DIR, first.0, 0, TYPE_DIR).checked(first.1)))
+    }
+
+    /// Gives the file `entry` - in the directory `dirs` leads to, named
+    /// `leaf`, in the tree at `root`, with one name - a number in the
+    /// inode table, as its second name would (`link`), its link count
+    /// staying 1: what an index knows it by. The number, and the new
+    /// root.
+    fn number_name(&mut self, root: Ptr, dirs: &[&str], leaf: &str, entry: DirEntry) -> Result<(u32, Ptr)> {
+        let number = self.next_number(root)?;
+        let new = self.inode_with_links((entry.inode, entry.check), 1)?;
+        let root = self.with_table(root)?;
+        let name = table_name(number);
+        let file = DirEntry::new(&name, new.0, entry.size, entry.kind).checked(new.1);
+        let root = self.rewrite_path_from(root, &[TABLE_NAME], &name, Some(file))?;
+        let linked = DirEntry::new(leaf, number, 0, TYPE_LINKED);
+        Ok((number, self.rewrite_path_from(root, dirs, leaf, Some(linked))?))
+    }
+
+    /// The indexes kept true, in the tree at `root`, as a file's
+    /// attributes go from `old` to `new`: the file at `dirs`/`leaf`,
+    /// numbered `number` if it has a number. Numbered now if an index
+    /// is to hold it. The new root.
+    #[allow(clippy::too_many_arguments)]
+    fn index_attributes(&mut self, root: Ptr, dirs: &[&str], leaf: &str, number: Option<u32>, old: &[Attribute], new: &[Attribute]) -> Result<Ptr> {
+        let Some(mut indexes) = self.load_indexes(root)? else { return Ok(root) };
+        let key = |list: &[Attribute], index: &Index| list.iter().find(|a| a.name == index.name && a.kind == index.kind).and_then(|a| index_key(a.kind, &a.value));
+        let changes: Vec<(usize, Option<Vec<u8>>, Option<Vec<u8>>)> = indexes
+            .list
+            .iter()
+            .enumerate()
+            .map(|(at, (_, index))| (at, key(old, index), key(new, index)))
+            .filter(|(_, before, after)| before != after)
+            .collect();
+        if changes.is_empty() {
+            return Ok(root);
+        }
+        let mut root = root;
+        let number = match number {
+            Some(number) => number,
+            None => {
+                // (A file without a number was in no index: only an
+                // index to put it in gets here.)
+                let firsts = self.descend_from(root, dirs)?;
+                let entry = self.find_in(firsts[dirs.len()], leaf)?.ok_or(Error::NotFound)?;
+                let (number, new) = self.number_name(root, dirs, leaf, entry)?;
+                root = new;
+                let path = if dirs.is_empty() { String::from(leaf) } else { format!("{}/{leaf}", dirs.join("/")) };
+                indexes.names_changed |= indexes.names.insert(number, &path);
+                number
+            }
+        };
+        for (at, before, after) in changes {
+            let index = &mut indexes.list[at].1;
+            if let Some(before) = before {
+                index.remove(&before, number);
+            }
+            if let Some(after) = after {
+                index.insert(after, number);
+            }
+            indexes.changed[at] = true;
+        }
+        self.store_indexes(root, &indexes)
+    }
+
+    /// The indexes kept true as the name `path` of file `number` goes:
+    /// out of the names map - and, `gone`, its last name, out of every
+    /// index. The new root.
+    fn index_unlinked(&mut self, root: Ptr, number: u32, path: &str, gone: bool) -> Result<Ptr> {
+        let Some(mut indexes) = self.load_indexes(root)? else { return Ok(root) };
+        indexes.names_changed = indexes.names.remove(number, path);
+        if gone {
+            for ((_, index), changed) in indexes.list.iter_mut().zip(indexes.changed.iter_mut()) {
+                *changed = index.remove_number(number);
+            }
+        }
+        self.store_indexes(root, &indexes)
+    }
+
+    /// The names map kept true as `from` - a numbered file's name, or a
+    /// directory - is renamed `to`. The new root.
+    fn index_moved(&mut self, root: Ptr, from: &str, to: &str) -> Result<Ptr> {
+        let Some(mut indexes) = self.load_indexes(root)? else { return Ok(root) };
+        indexes.names_changed = indexes.names.moved(from, to);
+        self.store_indexes(root, &indexes)
+    }
+
+    /// The names map kept true as file `number` gets the names `paths`.
+    fn index_linked(&mut self, root: Ptr, number: u32, paths: &[&str]) -> Result<Ptr> {
+        let Some(mut indexes) = self.load_indexes(root)? else { return Ok(root) };
+        for path in paths {
+            indexes.names_changed |= indexes.names.insert(number, path);
+        }
+        self.store_indexes(root, &indexes)
+    }
+
+    /// The indexes and the names map made again from the tree (repair,
+    /// `check::repair`): what an index cannot be trusted to have, it
+    /// gets. An index file that is not even one - its attribute's name
+    /// and type cannot be read - is dropped. One commit, or none if the
+    /// volume has no indexes.
+    pub(crate) fn rebuild_indexes(&mut self) -> Result<()> {
+        let root = self.root();
+        let Some(dir) = self.find_in(root, INDEX_DIR)?.filter(|d| d.kind == TYPE_DIR) else { return Ok(()) };
+        let mut indexes = Indexes::default();
+        let mut dropped = Vec::new();
+        for entry in self.entries((dir.inode, dir.check))? {
+            let file = entry.name_lossy();
+            if file == NAMES_FILE {
+                continue;
+            }
+            match self.read_whole(&entry).ok().and_then(|bytes| Index::parse_header(&bytes).ok()) {
+                Some(index) => indexes.list.push((file, index)),
+                None => dropped.push(file),
+            }
+        }
+        self.change(|v| {
+            let mut root = root;
+            for file in &dropped {
+                root = v.rewrite_path_from(root, &[INDEX_DIR], file, None)?;
+            }
+            let root = v.build_indexes(root, indexes)?;
+            v.commit(root)
+        })
     }
 
     /// When the file last changed: the generation of the commit that
@@ -3280,9 +3766,12 @@ impl<D: BlockDevice> Volume<D> {
         // that.
         self.spending(Spending::Removal, |v| v.change(|v| {
             let mut root = v.rewrite_path(&dirs, name, None)?;
-            // One of a file's names (J109): the file goes with its last.
+            // One of a file's names (J109): the file goes with its last,
+            // and out of the indexes (J112).
             if entry.kind == TYPE_LINKED {
+                let gone = v.is_last_name(root, entry.inode)?;
                 root = v.unlink_number(root, entry.inode)?;
+                root = v.index_unlinked(root, entry.inode, &join(&dirs, name), gone)?;
             }
             v.commit(root)
         }))
@@ -3392,7 +3881,17 @@ impl<D: BlockDevice> Volume<D> {
             };
             // What it replaced was one of a file's names (J109): one fewer.
             let root = match target {
-                Some(replaced) if replaced.kind == TYPE_LINKED => v.unlink_number(root, replaced.inode)?,
+                Some(replaced) if replaced.kind == TYPE_LINKED => {
+                    let gone = v.is_last_name(root, replaced.inode)?;
+                    let root = v.unlink_number(root, replaced.inode)?;
+                    v.index_unlinked(root, replaced.inode, &join(&to_dirs, to_name), gone)?
+                }
+                _ => root,
+            };
+            // The names the indexes know it by (J112): its own, or those
+            // of the files under it.
+            let root = match entry.kind {
+                TYPE_LINKED | TYPE_DIR => v.index_moved(root, &join(&from_dirs, from_name), &join(&to_dirs, to_name))?,
                 _ => root,
             };
             v.commit(root)
@@ -7107,5 +7606,235 @@ mod tests {
             cuts += 1;
         }
         assert!(cuts > 3, "only {cuts} cut points were tried");
+    }
+
+    // ---- indexes and queries (J112) ------------------------------------
+
+    use crate::check::{check, repair, Kind};
+    use crate::format::{VERSION_INDEXES, INDEX_DIR as INDEXES};
+
+    fn int(name: &str, value: i32) -> Attribute {
+        Attribute::new(name, attribute_type::INT32, &value.to_le_bytes())
+    }
+
+    fn found(v: &mut Volume<MemDevice>, dir: &str, query: &str) -> Vec<String> {
+        v.query(dir, query).unwrap_or_else(|e| panic!("{query}: {e}"))
+    }
+
+    /// Mail in two folders, indexed by sender and rating.
+    fn mailbox() -> Volume<MemDevice> {
+        let mut v = checked();
+        v.make_directory("mail").unwrap();
+        v.make_directory("mail/old").unwrap();
+        for (path, from, rating) in [("mail/a", "alice", 5), ("mail/b", "bob", 2), ("mail/old/c", "alice", 1), ("d", "alice", 4)] {
+            v.put(path, path.as_bytes()).unwrap();
+            v.set_attribute(path, text("from", from)).unwrap();
+            v.set_attribute(path, int("rating", rating)).unwrap();
+        }
+        v.put("mail/plain", b"no attributes").unwrap();
+        v.make_index("from", attribute_type::STRING).unwrap();
+        v.make_index("rating", attribute_type::INT32).unwrap();
+        v
+    }
+
+    #[test]
+    fn an_index_made_over_files_that_have_the_attribute_answers_queries() {
+        let mut v = mailbox();
+        assert_eq!(v.superblock().version, VERSION_INDEXES);
+        assert_eq!(v.indexes().unwrap(), [("from".to_string(), attribute_type::STRING), ("rating".to_string(), attribute_type::INT32)]);
+        assert_eq!(found(&mut v, "", r#"from == "alice""#), ["d", "mail/a", "mail/old/c"]);
+        assert_eq!(found(&mut v, "", r#"from == "alice" && rating > 3"#), ["d", "mail/a"]);
+        assert_eq!(found(&mut v, "", r#"rating < 2 || from == "b*""#), ["mail/b", "mail/old/c"]);
+        assert_eq!(found(&mut v, "", r#"rating >= 2 && !(from == "alice")"#), ["mail/b"]);
+        assert_eq!(found(&mut v, "", r#"rating > 0 && name == "?""#), ["d", "mail/a", "mail/b", "mail/old/c"]);
+        assert_eq!(found(&mut v, "", r#"rating > 0 && name == "a""#), ["mail/a"]);
+        assert_eq!(found(&mut v, "", r#"rating > 0 && size > 4"#), ["mail/a", "mail/b", "mail/old/c"]);
+        // Only what the directory reaches, by paths from it.
+        assert_eq!(found(&mut v, "mail", r#"from == "alice""#), ["a", "old/c"]);
+        assert_eq!(found(&mut v, "/mail/old/", "rating > 0"), ["c"]);
+        // The listing does not show the indexes; a path cannot reach them.
+        assert!(!names(&mut v, "").iter().any(|n| n.starts_with('\x7f')));
+        assert!(matches!(v.lookup(INDEXES), Err(Error::Name)));
+        let mut v = clean(v);
+        assert_eq!(found(&mut v, "mail", "rating == 5"), ["a"]);
+        assert_eq!(contents(&mut v, "mail/a"), b"mail/a");
+    }
+
+    #[test]
+    fn a_query_no_index_answers_or_that_is_not_one_is_refused() {
+        let mut v = checked();
+        v.put("f", b"x").unwrap();
+        assert!(matches!(v.query("", "rating > 1"), Err(Error::NotIndexed)), "no indexes at all");
+        let mut v = mailbox();
+        assert!(matches!(v.query("", "other == 1"), Err(Error::NotIndexed)));
+        assert!(matches!(v.query("", "rating > 1 || other == 1"), Err(Error::NotIndexed)));
+        assert!(matches!(v.query("", r#"name == "a""#), Err(Error::NotIndexed)));
+        assert!(matches!(v.query("", "rating >"), Err(Error::Query(_))));
+        assert!(matches!(v.query("nothing", "rating > 1"), Err(Error::NotFound)));
+        assert!(matches!(v.query("d", "rating > 1"), Err(Error::NotDirectory)));
+        assert!(matches!(v.make_index("from", attribute_type::STRING), Err(Error::Exists)));
+        assert!(matches!(v.make_index("from", attribute_type::INT64), Err(Error::Exists)));
+        assert!(matches!(v.make_index("size", attribute_type::INT64), Err(Error::Name)));
+        assert!(matches!(v.make_index("blob", attribute_type::RAW), Err(Error::BadSize)));
+        assert!(matches!(v.make_index("", attribute_type::STRING), Err(Error::Name)));
+        assert!(!v.remove_index("nothing").unwrap());
+        assert!(v.remove_index("rating").unwrap());
+        assert!(matches!(v.query("", "rating > 1"), Err(Error::NotIndexed)));
+        assert_eq!(found(&mut v, "", r#"from == "bob""#), ["mail/b"]);
+        // An attribute of another type than its index's is not in it.
+        v.put("e", b"").unwrap();
+        v.set_attribute("e", int("from", 7)).unwrap();
+        assert!(matches!(v.query("", "from == 7"), Err(Error::NotIndexed)), "a number against a text index");
+        clean(v);
+    }
+
+    #[test]
+    fn the_indexes_follow_every_change_to_attributes_and_names() {
+        let mut v = mailbox();
+        // A new file, given an indexed attribute: numbered, and found.
+        v.put("mail/new", b"new").unwrap();
+        v.set_attribute("mail/new", int("rating", 9)).unwrap();
+        assert_eq!(found(&mut v, "", "rating > 4"), ["mail/a", "mail/new"]);
+        let mut v = clean(v);
+        // A value changed; one removed; one not indexed changed.
+        v.set_attribute("mail/a", int("rating", 1)).unwrap();
+        v.remove_attribute("mail/b", "rating").unwrap();
+        v.set_attribute("mail/old/c", text("note", "x")).unwrap();
+        assert_eq!(found(&mut v, "", "rating < 3"), ["mail/a", "mail/old/c"]);
+        assert_eq!(found(&mut v, "", r#"from == "bob""#), ["mail/b"]);
+        let mut v = clean(v);
+        // Renamed, moved, and a directory moved with what is in it.
+        v.rename("mail/a", "mail/old/a2").unwrap();
+        v.rename("mail/old", "archive").unwrap();
+        assert_eq!(found(&mut v, "", r#"from == "alice""#), ["archive/a2", "archive/c", "d"]);
+        assert_eq!(found(&mut v, "archive", "rating < 3"), ["a2", "c"]);
+        let mut v = clean(v);
+        // A second name: found by both; one removed, then the other.
+        v.link("d", "mail/d2").unwrap();
+        assert_eq!(found(&mut v, "", "rating == 4"), ["d", "mail/d2"]);
+        let mut v = clean(v);
+        v.delete("d").unwrap();
+        assert_eq!(found(&mut v, "", "rating == 4"), ["mail/d2"]);
+        let mut v = clean(v);
+        v.delete("mail/d2").unwrap();
+        assert!(found(&mut v, "", "rating == 4").is_empty());
+        let mut v = clean(v);
+        // Renamed over: what was there goes from the indexes.
+        v.rename("mail/new", "archive/c").unwrap();
+        assert_eq!(found(&mut v, "", "rating > 0"), ["archive/a2", "archive/c"]);
+        assert_eq!(found(&mut v, "", "rating == 9"), ["archive/c"]);
+        let mut v = clean(v);
+        // Written, cut short, its mode changed: the attributes stay, and
+        // the indexes with them.
+        v.put("archive/c", b"rewritten").unwrap();
+        v.write_at("archive/c", 2, b"XX").unwrap();
+        v.truncate("archive/c", 3).unwrap();
+        v.set_mode("archive/c", 0o600).unwrap();
+        assert_eq!(found(&mut v, "", "rating == 9"), ["archive/c"]);
+        // Every attribute gone at once (`set_attributes`, as cp does).
+        v.set_attributes("archive/c", Vec::new()).unwrap();
+        assert!(found(&mut v, "", "rating == 9").is_empty());
+        let mut v = clean(v);
+        // An index made later finds the files indexed already.
+        v.set_attribute("mail/plain", text("note", "y")).unwrap();
+        v.make_index("note", attribute_type::STRING).unwrap();
+        // (mail/old/c, which had a note, was renamed over: gone.)
+        assert_eq!(found(&mut v, "", r#"note == "?""#), ["mail/plain"]);
+        clean(v);
+    }
+
+    #[test]
+    fn many_files_in_an_index_of_several_blocks_are_found_by_range() {
+        let mut v = checked();
+        v.make_index("n", attribute_type::INT64).unwrap();
+        v.make_directory("d").unwrap();
+        for i in 0..400i64 {
+            let path = format!("d/{i:03}-with-a-longer-name-to-fill-the-names-map");
+            v.put(&path, b"").unwrap();
+            v.set_attribute(&path, Attribute::new("n", attribute_type::INT64, &(i - 200).to_le_bytes())).unwrap();
+        }
+        assert_eq!(v.query("", "n >= -10 && n < 10").unwrap().len(), 20);
+        assert_eq!(v.query("d", "n > 198").unwrap(), ["399-with-a-longer-name-to-fill-the-names-map"]);
+        assert_eq!(v.query("", "n == -200.5 || n == 0.0").unwrap().len(), 1);
+        let mut v = clean(v);
+        assert_eq!(v.query("", "n != 0").unwrap().len(), 399);
+    }
+
+    #[test]
+    fn a_power_cut_while_an_index_is_made_or_kept_leaves_old_or_new_state() {
+        let mut base = checked();
+        for path in ["a", "b"] {
+            base.put(path, b"x").unwrap();
+            base.set_attribute(path, int("rating", 3)).unwrap();
+        }
+        base.allow_checksums().unwrap();
+        let base = base.into_device();
+        // Made: all of it, or none.
+        let mut cuts = 0;
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.make_index("rating", attribute_type::INT32).is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            assert!(check(&mut device).unwrap().is_clean(), "after {writes_allowed} writes");
+            let mut v = Volume::mount(device).expect("volume must always mount");
+            match v.query("", "rating == 3") {
+                Ok(found) => assert_eq!(found, ["a", "b"], "after {writes_allowed} writes"),
+                Err(Error::NotIndexed) => assert!(!done, "after {writes_allowed} writes"),
+                Err(e) => panic!("after {writes_allowed} writes: {e}"),
+            }
+            if done {
+                break;
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 3, "only {cuts} cut points were tried");
+        // Kept: a value changed is in the index with the file, or not.
+        let mut v = Volume::mount(MemDevice { blocks: base.blocks.clone(), writes_left: None }).unwrap();
+        v.make_index("rating", attribute_type::INT32).unwrap();
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.set_attribute("a", int("rating", 7)).is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            assert!(check(&mut device).unwrap().is_clean(), "after {writes_allowed} writes");
+            let mut v = Volume::mount(device).unwrap();
+            let seven = v.query("", "rating == 7").unwrap();
+            let rating = v.attribute("a", "rating").unwrap().unwrap().value;
+            assert_eq!(seven.is_empty(), rating == 3i32.to_le_bytes(), "after {writes_allowed} writes");
+            if done {
+                assert_eq!(seven, ["a"]);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn indexes_that_do_not_say_what_the_tree_has_are_found_and_made_again() {
+        let mut v = mailbox();
+        // Damage only a check can see: a record dropped from an index,
+        // and a name from the names map - files rewritten whole.
+        let root = v.root();
+        let mut indexes = v.load_indexes(root).unwrap().unwrap();
+        let at = indexes.list.iter().position(|(_, i)| i.name == "rating").unwrap();
+        indexes.list[at].1.records.remove(0);
+        indexes.changed[at] = true;
+        let (number, path) = indexes.names.entries[0].clone();
+        indexes.names.remove(number, &path);
+        indexes.names_changed = true;
+        let root = v.store_indexes(root, &indexes).unwrap();
+        v.commit(root).unwrap();
+        let mut device = v.into_device();
+        let report = check(&mut device).unwrap();
+        assert!(matches!(report.problems[..], [crate::check::Problem { kind: Kind::Indexes, .. }]), "{:?}", report.problems);
+        assert!(report.problems[0].what.contains("lacks"), "{}", report.problems[0].what);
+        let (device, done, report) = repair(device).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        assert_eq!(done, ["made the indexes again from the tree"]);
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(found(&mut v, "", "rating > 0"), ["d", "mail/a", "mail/b", "mail/old/c"]);
     }
 }

@@ -614,6 +614,47 @@ impl Files {
         Ok(())
     }
 
+    /// The files under the directory `dir` that match `query` (J112:
+    /// `MAIL:from == "alice" && rating > 3`, as taajfs::query says), as
+    /// paths from `dir`, in order. Answered from the indexes of the
+    /// volume `dir` is on: BadQuery if it is not a query, NotIndexed if
+    /// no index can answer it, NotSupported where the store keeps none.
+    pub fn query(&self, dir: &str, query: &str) -> Result<Vec<String>, FileError> {
+        let mut found = Vec::new();
+        let mut reply = [0u8; MESSAGE_MAX];
+        loop {
+            let n = self.call_with(protocol::QUERY, dir, found.len() as u64, query.as_bytes(), &mut reply)?;
+            let before = found.len();
+            found.extend(protocol::query_entries(&reply[1..=n]).map(String::from));
+            if found.len() == before {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// The attributes indexed on the volume `path` is on, and the type
+    /// each index holds.
+    pub fn indexes(&self, path: &str) -> Result<Vec<(String, u32)>, FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        let n = self.call(protocol::INDEXES, path, 0, &[], &mut reply)?;
+        Ok(protocol::index_entries(&reply[1..=n]).map(|(name, kind)| (String::from(name), kind)).collect())
+    }
+
+    /// Indexes the attribute `name` of type `kind` on the volume `path`
+    /// is on: every file with one of that type is found by a query from
+    /// then on, those that have one already too. Exists if it is.
+    pub fn make_index(&self, path: &str, name: &str, kind: u32) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::MKINDEX, path, u64::from(kind), name.as_bytes(), &mut reply).map(|_| ())
+    }
+
+    /// Drops the index of the attribute `name` on the volume `path` is
+    /// on. NoAttribute if there is none.
+    pub fn remove_index(&self, path: &str, name: &str) -> Result<(), FileError> {
+        let mut reply = [0u8; MESSAGE_MAX];
+        self.call_with(protocol::RMINDEX, path, 0, name.as_bytes(), &mut reply).map(|_| ())
+    }
+
     /// What the symbolic link at `path` points to.
     pub fn read_link(&self, path: &str) -> Result<String, FileError> {
         let mut reply = [0u8; MESSAGE_MAX];

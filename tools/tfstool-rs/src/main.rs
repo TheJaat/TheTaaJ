@@ -15,6 +15,9 @@
 //!   tfstool touch <image> <name>              an empty file, or a newer stamp for one that is there
 //!   tfstool attrs <image> <name>              its attributes: name, type, size, value (J111)
 //!   tfstool setattr <image> <name> <attribute> <text>   a string attribute (version 10)
+//!   tfstool indexes <image>                   the attributes indexed, and their types (J112)
+//!   tfstool mkindex <image> <attribute> <type>  an index made (version 11)
+//!   tfstool query <image> <dir> <query>       the files under <dir> that match
 //!   tfstool write <image> <name> <offset> <file>
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
 //!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
@@ -47,6 +50,9 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool touch <image> <name>
        tfstool attrs <image> <name>       its attributes (J111)
        tfstool setattr <image> <name> <attribute> <text>   a string attribute (version 10)
+       tfstool indexes <image>            the attributes indexed (J112)
+       tfstool mkindex <image> <attribute> <type>   an index made (version 11)
+       tfstool query <image> <dir> <query>   the files under <dir> that match
        tfstool write <image> <name> <offset> <file>
        tfstool gpt   <disk> <image> [esp]
        tfstool bios  <disk> <mbr> <stage1> <stage2>";
@@ -173,6 +179,27 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             let given = tfstool::format::Attribute::new(attribute, tfstool::format::attribute_type::STRING, text.as_bytes());
             open(image)?.set_attribute(name, given).map_err(|e| format!("setattr: {name}: {attribute}: {e}"))?;
             println!("setattr: ok");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        // Indexes and queries (J112): the volume becomes version 11 at
+        // its first index. A type is named as `attr set -t` names it.
+        ["indexes", image] => {
+            for (name, kind) in open(image)?.indexes().map_err(|e| format!("indexes: {e}"))? {
+                println!("{name}  {}", tfstool::format::attribute_type::name_of(kind));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ["mkindex", image, attribute, kind] => {
+            let kind = tfstool::format::attribute_type::named(kind).ok_or_else(|| format!("mkindex: {kind}: not a type (string, int32, int64, double, bool, time)"))?;
+            open(image)?.make_index(attribute, kind).map_err(|e| format!("mkindex: {attribute}: {e}"))?;
+            println!("mkindex: ok");
+            Ok(ExitCode::SUCCESS)
+        }
+        ["query", image, dir, query] => {
+            for path in open(image)?.query(dir, query).map_err(|e| format!("query: {e}"))? {
+                println!("{path}");
+            }
             Ok(ExitCode::SUCCESS)
         }
 
