@@ -179,6 +179,11 @@ The real-PC items need the user at the PC (U4): done whenever the user is there,
 | K83 | 3 | Device power states |
 | K158 | 3 | Suspend and resume (is K18) |
 | K18 | 3 | Suspend to RAM |
+| K217 | 3 | **Graphics cards** (the user, 2026-12-09: for later): Intel's built-in graphics first (documented openly), then AMD; NVIDIA last. Today a real PC gets only the firmware's framebuffer, no acceleration and no mode change. Each a driver program with its device handle, like every other |
+| K218 | 3 | **Wi-Fi** (the user, 2026-12-09: for later): Intel's cards first (iwlwifi's firmware), WPA2/WPA3 with `crypto`'s libraries; the frames handed to the `network` lane's service as from any card (told to TheJat-WSL) |
+| K219 | 3 | **Bluetooth** (the user, 2026-12-09: for later): USB Bluetooth controllers (HCI over USB, after K78), keyboards, mice and headsets |
+| K220 | 3 | **A laptop's own devices** (the user, 2026-12-09: for later): I2C-HID touchpads and touchscreens, the function keys and backlight (ACPI events, after K13), USB webcams (UVC), SD card readers (SDHCI and USB) |
+| K221 | 3 | **The IOMMU everywhere** (the user, 2026-12-09: for later): K27's rest - several Intel units, AMD-Vi, ARM's SMMU - and K80's: every DMA-capable driver through DMA_MAP. Written with K27 and K80, its own item so the gap is counted |
 
 ### `desktop` - MaK-WSL/desktop · Era 19, the terminal and job control
 
