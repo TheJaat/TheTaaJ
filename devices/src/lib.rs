@@ -119,6 +119,10 @@ pub struct Pci {
 /// for the screen's pixels.
 pub const GPU_DMA_PAGES: u64 = abi::device::DMA_PAGES_MAX;
 
+/// The GPU's screens besides (K232): as much as a display controller may
+/// have, in pieces - two 1920x1080 monitors, or one 2560x1600.
+pub const GPU_SCREEN_PAGES: u64 = abi::device::SCREENS_PAGES_MAX;
+
 /// blk's DMA memory: 9 pages of queue and headers, then 128 KiB for each
 /// of the 8 requests it has in flight at most (K10,
 /// `taaj::block_service::DEPTH_MAX`) - 1 MiB, a little over half of what

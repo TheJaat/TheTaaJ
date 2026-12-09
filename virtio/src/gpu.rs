@@ -110,6 +110,52 @@ pub fn attach_backing(out: &mut [u8], id: u32, physical: u64, length: u32) -> Op
     Some(Writer::command(out, RESOURCE_ATTACH_BACKING, None)?.u32(id)?.u32(1)?.u64(physical)?.u32(length)?.u32(0)?.length())
 }
 
+/// RESOURCE_ATTACH_BACKING with several pieces (K232): resource `id`'s
+/// first `length` bytes in `pieces` - runs of physical memory, each
+/// (where it starts, how many bytes), in order - one entry each, as
+/// many as `length` takes. None if they hold less than `length`, or the
+/// command does not fit in `out`.
+pub fn attach_backing_pieces(out: &mut [u8], id: u32, pieces: &[(u64, u64)], length: u64) -> Option<usize> {
+    let mut entries = 0u32;
+    let mut left = length;
+    for &(_, bytes) in pieces {
+        if left == 0 {
+            break;
+        }
+        left = left.saturating_sub(bytes);
+        entries += 1;
+    }
+    if left > 0 {
+        return None;
+    }
+    let mut writer = Writer::command(out, RESOURCE_ATTACH_BACKING, None)?.u32(id)?.u32(entries)?;
+    let mut left = length;
+    for &(physical, bytes) in &pieces[..entries as usize] {
+        let take = bytes.min(left);
+        writer = writer.u64(physical)?.u32(u32::try_from(take).ok()?)?.u32(0)?;
+        left -= take;
+    }
+    Some(writer.length())
+}
+
+/// The monitors (K232): every enabled scanout's size, laid out side by
+/// side from the left in one resource, as many as fit in `room` bytes
+/// (taken in order: the first is the one kept when only one fits).
+/// Each scanout's rectangle of the resource, and the resource's size.
+pub fn side_by_side(scanouts: &[Rect], room: u64) -> Option<([Option<Rect>; SCANOUTS_MAX], u32, u32)> {
+    let mut placed = [None; SCANOUTS_MAX];
+    let (mut width, mut height) = (0u32, 0u32);
+    for (n, s) in scanouts.iter().take(SCANOUTS_MAX).enumerate() {
+        let (w, h) = (width.checked_add(s.width)?, height.max(s.height));
+        if u64::from(w) * u64::from(h) * 4 > room {
+            break;
+        }
+        placed[n] = Some(Rect { x: width, y: 0, width: s.width, height: s.height });
+        (width, height) = (w, h);
+    }
+    (width > 0).then_some((placed, width, height))
+}
+
 /// SET_SCANOUT: scanout `scanout` shows `r` of resource `id`.
 pub fn set_scanout(out: &mut [u8], scanout: u32, id: u32, r: Rect) -> Option<usize> {
     Some(Writer::command(out, SET_SCANOUT, None)?.rect(r)?.u32(scanout)?.u32(id)?.length())
@@ -289,6 +335,36 @@ mod tests {
 
     fn word(bytes: &[u8], at: usize) -> u32 {
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_screen_s_backing_is_a_list_of_pieces() {
+        let mut out = [0u8; 256];
+        // 3 MiB (1024x768) in pieces of 2 MiB and 1.5 MiB: two entries,
+        // the second only as long as needed.
+        let pieces = [(0x10_0000, 2 << 20), (0x80_0000, 3 << 19)];
+        let n = attach_backing_pieces(&mut out, 1, &pieces, 1024 * 768 * 4).unwrap();
+        assert_eq!(n, HEADER + 8 + 2 * 16);
+        assert_eq!((word(&out, 0), word(&out, HEADER), word(&out, HEADER + 4)), (RESOURCE_ATTACH_BACKING, 1, 2));
+        assert_eq!(word(&out, HEADER + 8), 0x10_0000);
+        assert_eq!(word(&out, HEADER + 16), 2 << 20);
+        assert_eq!(word(&out, HEADER + 24), 0x80_0000);
+        assert_eq!(word(&out, HEADER + 32), 1024 * 768 * 4 - (2 << 20));
+        // Too little memory, or too small a page: none.
+        assert_eq!(attach_backing_pieces(&mut out, 1, &pieces[..1], 1024 * 768 * 4), None);
+        assert_eq!(attach_backing_pieces(&mut out[..40], 1, &pieces, 1024 * 768 * 4), None);
+    }
+
+    #[test]
+    fn monitors_are_laid_side_by_side_as_many_as_fit() {
+        let r = |w, h| Rect { x: 0, y: 0, width: w, height: h };
+        let (placed, width, height) = side_by_side(&[r(1024, 768), r(1280, 800)], 16 << 20).unwrap();
+        assert_eq!((width, height), (2304, 800));
+        assert_eq!(placed[1], Some(Rect { x: 1024, y: 0, width: 1280, height: 800 }));
+        // 2 MiB: neither fits - nothing; 4 MiB: the first only.
+        assert!(side_by_side(&[r(1024, 768), r(1280, 800)], 2 << 20).is_none());
+        let (placed, width, _) = side_by_side(&[r(1024, 768), r(1280, 800)], 4 << 20).unwrap();
+        assert_eq!((width, placed[1]), (1024, None));
     }
 
     #[test]

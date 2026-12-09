@@ -103,6 +103,7 @@
 
 extern crate alloc;
 
+use alloc::vec::Vec;
 use abi::{FramebufferInfo, MmioDeviceInfo, PciDeviceInfo, PowerInfo};
 use registry::protocol::Admin;
 use taaj::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
@@ -643,11 +644,28 @@ fn start_target(launcher: Handle, number: usize, name: &str, info: &PciDeviceInf
 /// screen it makes: its description, its memory, and the channel the
 /// display's flushes go to. None if it made none - then there is no
 /// screen, and the terminal is the serial port.
-fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle) -> Option<(FramebufferInfo, Handle, Handle)> {
+fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle) -> Option<(FramebufferInfo, Handle, Handle, Vec<u8>)> {
     let (info_tx, info_rx) = taaj::channel_create().ok()?;
     let (told_tx, told_rx) = taaj::channel_create().ok()?;
     let (flushes_tx, flushes_rx) = taaj::channel_create().ok()?;
     taaj::send(info_tx, &info.to_bytes(), &[]).ok()?;
+    // The screens' memory (K232): in pieces of at most 2 MiB, as much as
+    // two monitors need, the driver told where each piece is. Kept here,
+    // as DMA memory is. A kernel or device that has none: the driver's
+    // screen in its DMA memory, as before (one, 2 MiB at most).
+    let mut runs = [(0u64, 0u64); abi::device::PIECES_MAX];
+    if let Ok((screens, count)) = taaj::device::dma_pieces(device, devices::GPU_SCREEN_PAGES, &mut runs) {
+        let mut told = Vec::with_capacity(6 + 16 * count);
+        told.extend_from_slice(b"pieces");
+        for &(physical, bytes) in &runs[..count] {
+            told.extend_from_slice(&physical.to_le_bytes());
+            told.extend_from_slice(&bytes.to_le_bytes());
+        }
+        match taaj::duplicate(screens, READ | WRITE | DUPLICATE | TRANSFER) {
+            Ok(copy) if taaj::send(info_tx, &told, &[copy]).is_ok() => {}
+            _ => println!("[init] the GPU's screens' memory could not be given to its driver"),
+        }
+    }
     let grants = [
         (device, 0),
         // (DELEGABLE: the driver gives a copy of it to init, the screen,
@@ -670,10 +688,15 @@ fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle
         println!("[init] the GPU's driver made no screen");
         return None;
     }
-    let mut message = [0u8; 64];
+    let mut message = [0u8; 128];
     let mut handles = [0u64; 1];
     let screen = match taaj::receive(told_rx, &mut message, &mut handles) {
-        Ok((n, 1)) => message[..n].strip_prefix(b"framebuffer").and_then(FramebufferInfo::from_bytes).map(|fb| (fb, handles[0], flushes_tx)),
+        // After the framebuffer, where it shows several monitors (K232):
+        // their layout, for the display.
+        Ok((n, 1)) => message[..n].strip_prefix(b"framebuffer").and_then(|rest| {
+            let fb = FramebufferInfo::from_bytes(rest.get(..FramebufferInfo::SIZE)?)?;
+            Some((fb, handles[0], flushes_tx, rest[FramebufferInfo::SIZE..].to_vec()))
+        }),
         _ => None,
     };
     let _ = taaj::close(told_rx);
@@ -924,21 +947,29 @@ fn main() -> i64 {
     // A virtio GPU, where the firmware gave no screen (K123): its driver
     // makes one, and gives it here as the kernel would have.
     let mut gpu_flushes = 0;
+    // The monitors the GPU's framebuffer shows, when several (K232): told
+    // to the display after the framebuffer, as the driver said them.
+    let mut monitors: Vec<u8> = Vec::new();
     // (Started once: an init started again takes back the screen it made,
     // K147.)
     let kept_gpu = if recovering { keeper.take("gpu") } else { None };
     if let (None, Some((data, handles))) = (framebuffer, kept_gpu) {
-        if let (Some(fb), &[memory, flushes]) = (FramebufferInfo::from_bytes(&data), &handles[..]) {
+        let fb = data.get(..FramebufferInfo::SIZE).and_then(FramebufferInfo::from_bytes);
+        if let (Some(fb), &[memory, flushes]) = (fb, &handles[..]) {
             framebuffer = Some(fb);
             fb_memory = memory;
             gpu_flushes = flushes;
+            monitors = data[FramebufferInfo::SIZE..].to_vec();
         }
     } else if let (None, Some((info, [device, dma, _], _)), false) = (framebuffer, gpu_device, recovering) {
-        if let Some((fb, memory, flushes)) = start_gpu(launcher, &info, device, dma) {
+        if let Some((fb, memory, flushes, layout)) = start_gpu(launcher, &info, device, dma) {
             framebuffer = Some(fb);
             fb_memory = memory;
             gpu_flushes = flushes;
-            keeper.keep("gpu", &fb.to_bytes(), &[memory, flushes]);
+            let mut kept = fb.to_bytes().to_vec();
+            kept.extend_from_slice(&layout);
+            keeper.keep("gpu", &kept, &[memory, flushes]);
+            monitors = layout;
         }
     }
     // The other disks' drivers (K12; several since K76), each started
@@ -1526,9 +1557,14 @@ fn main() -> i64 {
             _ => None,
         };
         if let (Some(fb), Some(channel)) = (framebuffer, told) {
-            let mut info = [0u8; 1 + FramebufferInfo::SIZE];
-            info[0] = abi::display::INFO;
-            info[1..].copy_from_slice(&fb.to_bytes());
+            let mut info = Vec::with_capacity(1 + FramebufferInfo::SIZE + monitors.len());
+            info.push(abi::display::INFO);
+            info.extend_from_slice(&fb.to_bytes());
+            // The display's with the monitors after it (K232): only the
+            // display reads them - a terminal's INFO is as it was.
+            if service.name == "display" {
+                info.extend_from_slice(&monitors);
+            }
             // The queue may be full of text nobody showed - that is how
             // a display or a terminal that stopped looks from here. The
             // new one takes text in until its info comes (a display

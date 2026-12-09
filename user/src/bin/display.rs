@@ -73,6 +73,7 @@ use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::glyphs::Glyphs;
+use gui::screen::Layout as Monitors;
 use gui::protocol::{Event, Notice, Open, Request};
 use gui::trusted::{Outcome as Trusted_, Screen as TrustedScreen, Trusted};
 use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
@@ -85,7 +86,7 @@ use input::held::{Held, Sent};
 use input::keyboard::{Keyboard, Press};
 use input::pointer::Acceleration;
 use input::Layout;
-use taaj::{println, Buffer, Error, Handle};
+use taaj::{print, println, Buffer, Error, Handle};
 
 taaj::program!(main);
 
@@ -236,9 +237,14 @@ struct Screen {
     fb: FramebufferInfo,
     base: *mut u8,
     format: Format,
-    /// Each of the desktop's pixels a square this many pixels wide on the
-    /// screen (K124, `gui::screen`): 1 but on a screen of many pixels.
-    scale: u32,
+    /// The monitors the framebuffer shows (K232: one, or several side by
+    /// side on a virtio GPU), each with its scale - each of the desktop's
+    /// pixels a square that many pixels wide there (K124, `gui::screen`):
+    /// 1 but on a screen of many pixels.
+    layout: Monitors,
+    /// The scale the arrow was last drawn at: rebuilt as it crosses to a
+    /// monitor of another scale.
+    arrow_scale: u32,
     /// A virtio GPU's screen (K123): where the flushes are told, and what
     /// changed since the last one, in the screen's pixels - rectangles
     /// kept apart (gpu-2), so the host copies only what changed.
@@ -320,18 +326,35 @@ impl Screen {
         }
     }
 
-    /// The desktop's size: the screen's, scaled down.
+    /// The desktop's size: the monitors' parts side by side, each its
+    /// screen's size scaled down.
     fn desktop(&self) -> (u32, u32) {
-        (self.fb.width / self.scale, self.fb.height / self.scale)
+        self.layout.desktop()
     }
 
-    /// The arrow, its tip at (x, y) of the desktop: on the screen, where
-    /// that pixel's square starts, as big as the scale.
+    /// The arrow, its tip at (x, y) of the desktop: on the monitor that
+    /// shows that point, where that pixel's square starts, as big as
+    /// that monitor's scale.
     fn show_arrow(&mut self, arrow: &mut Pointer, x: i32, y: i32) {
-        let scale = self.scale as i32;
-        let (x, y) = (x.saturating_mul(scale), y.saturating_mul(scale));
+        let (x, y, scale) = self.layout.to_screen(x, y);
+        if scale != self.arrow_scale {
+            *arrow = Pointer::scaled(self.format.pixel(0, 0, 0), self.format.pixel(0xFF, 0xFF, 0xFF), scale);
+            self.arrow_scale = scale;
+        }
         arrow.show(&mut self.surface(), x, y);
         self.touch_arrow(x, y);
+    }
+
+    /// The desktop's `area` of `back` to the screen: each part on the
+    /// monitor that shows it, each pixel a square of that monitor's scale.
+    fn present(&mut self, back: &Image<'_>, area: Rect) {
+        let layout = self.layout;
+        for (m, (x, y, width, height)) in layout.parts((area.x, area.y, area.width, area.height)) {
+            let s = m.scale;
+            let (to_x, to_y) = (m.x as i32 + (x - m.desk_x as i32) * s as i32, m.y as i32 + y * s as i32);
+            self.surface().copy_scaled_at(back, Rect::new(x, y, width, height), s, to_x, to_y);
+            self.touch(Rect::new(to_x, to_y, width * s, height * s));
+        }
     }
 
     fn hide_arrow(&mut self, arrow: &mut Pointer) {
@@ -1127,7 +1150,10 @@ impl Server {
         self.zoom = zoom.clamp(1, 3);
         self.screen.hide_arrow(&mut mouse.arrow);
         let format = self.format;
-        mouse.arrow = Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), self.screen.scale * self.zoom);
+        // (The magnifier shows on the first monitor: K232.)
+        let scale = self.screen.layout.monitors()[0].scale * self.zoom;
+        mouse.arrow = Pointer::scaled(format.pixel(0, 0, 0), format.pixel(0xFF, 0xFF, 0xFF), scale);
+        self.screen.arrow_scale = scale;
         println!("[display] zoom {}", self.zoom);
         let screen = self.desktop.screen();
         self.damage.add(screen);
@@ -1137,17 +1163,21 @@ impl Server {
     /// pointer, `zoom` times bigger, the whole screen - and the arrow on
     /// it.
     fn present_zoomed(&mut self, mouse: &mut Mouse) {
-        let screen = self.desktop.screen();
+        // On the first monitor, from the desktop round the pointer
+        // (several monitors: K232).
+        let m = self.screen.layout.monitors()[0];
+        let (desk_width, desk_height) = self.screen.desktop();
         let zoom = self.zoom as i32;
-        let (width, height) = (screen.width as i32 / zoom, screen.height as i32 / zoom);
+        let (width, height) = (m.desk_size().0 as i32 / zoom, m.desk_size().1 as i32 / zoom);
         let (x, y) = self.pointer_at;
-        let left = (x - width / 2).clamp(0, screen.width as i32 - width);
-        let top = (y - height / 2).clamp(0, screen.height as i32 - height);
-        let scale = self.screen.scale * self.zoom;
+        let left = (x - width / 2).clamp(0, desk_width as i32 - width);
+        let top = (y - height / 2).clamp(0, desk_height as i32 - height);
+        let scale = m.scale * self.zoom;
         let back = self.back.image();
-        self.screen.surface().copy_scaled_at(&back, Rect::new(left, top, width as u32, height as u32), scale, 0, 0);
+        let (to_x, to_y) = (m.x as i32, m.y as i32);
+        self.screen.surface().copy_scaled_at(&back, Rect::new(left, top, width as u32, height as u32), scale, to_x, to_y);
         let s = scale as i32;
-        mouse.arrow.show(&mut self.screen.surface(), (x - left) * s, (y - top) * s);
+        mouse.arrow.show(&mut self.screen.surface(), to_x + (x - left) * s, to_y + (y - top) * s);
         let whole = Rect::new(0, 0, self.screen.fb.width, self.screen.fb.height);
         self.screen.touch(whole);
     }
@@ -1896,9 +1926,7 @@ impl Server {
         }
         // To the screen: as it is, or each pixel a square (K124).
         let back = self.back.image();
-        let scale = self.screen.scale;
-        self.screen.surface().copy_scaled(&back, area, scale);
-        self.screen.touch(Rect::new(area.x * scale as i32, area.y * scale as i32, area.width * scale, area.height * scale));
+        self.screen.present(&back, area);
     }
 }
 
@@ -1926,9 +1954,7 @@ impl Server {
             }
         }
         let back = self.back.image();
-        let scale = self.screen.scale;
-        self.screen.surface().copy_scaled(&back, area, scale);
-        self.screen.touch(Rect::new(area.x * scale as i32, area.y * scale as i32, area.width * scale, area.height * scale));
+        self.screen.present(&back, area);
     }
 }
 
@@ -1973,6 +1999,9 @@ fn main() -> i64 {
     // (With it, on a machine whose screen is a virtio GPU's, the channel
     // the screen's changes are told on: K123.)
     let gpu;
+    // (And after the framebuffer, from a virtio GPU with several
+    // monitors, where each is in it: K232.)
+    let monitors;
     let fb = loop {
         let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
         match taaj::receive(messages, &mut message, &mut handles) {
@@ -1981,7 +2010,9 @@ fn main() -> i64 {
                 for &extra in handles.get(1..count).unwrap_or(&[]) {
                     let _ = taaj::close(extra);
                 }
-                match FramebufferInfo::from_bytes(&message[1..n]) {
+                let end = (1 + FramebufferInfo::SIZE).min(n);
+                monitors = Monitors::from_bytes(&message[end..n]);
+                match FramebufferInfo::from_bytes(&message[1..end]) {
                     Some(fb) => break fb,
                     None => return 2,
                 }
@@ -2015,9 +2046,15 @@ fn main() -> i64 {
         blue_shift: fb.blue_shift,
     };
     // The desktop's size: the screen's, or on a screen of many pixels
-    // half or a third of it, each pixel drawn as a square (K124).
-    let screen_scale = gui::screen::scale(fb.width, fb.height);
-    let (width, height) = gui::screen::desktop(fb.width, fb.height);
+    // half or a third of it, each pixel drawn as a square (K124) - and
+    // with several monitors (K232), their parts side by side, each
+    // scaled by its own size. Monitors said to be outside the
+    // framebuffer are not believed: one monitor, the whole of it.
+    let inside = |l: &Monitors| l.monitors().iter().all(|m| u64::from(m.x) + u64::from(m.width) <= u64::from(fb.width) && u64::from(m.y) + u64::from(m.height) <= u64::from(fb.height));
+    let layout = monitors.filter(inside).unwrap_or_else(|| Monitors::single(fb.width, fb.height));
+    let first = layout.monitors()[0];
+    let screen_scale = first.scale;
+    let (width, height) = layout.desktop();
     let scale = if width >= 800 { 2 } else { 1 };
     let band_end = gui::terminal::band_end(height);
     let title_scale = 2 * scale;
@@ -2038,7 +2075,8 @@ fn main() -> i64 {
     // size as the terminal works out its window's size (K115). With
     // room for no terminal, its window goes in the corner - it will not
     // ask for one.
-    let terminal_at = gui::terminal::place(width, height, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS)
+    // (On the first monitor, where there are several.)
+    let terminal_at = gui::terminal::place(first.desk_size().0, first.desk_size().1, font::WIDTH, font::HEIGHT, console::MAX_COLUMNS, console::MAX_ROWS)
         .map_or((0, 0), |place| (place.frame_x, place.frame_y));
 
     let Some(back) = Pixels::new(width, height) else {
@@ -2046,7 +2084,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, format, scale: screen_scale, gpu, changed: virtio::gpu::Batch::default() },
+        screen: Screen { fb, base, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default() },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -2089,7 +2127,13 @@ fn main() -> i64 {
     // The windows the display before this one kept (K204).
     server.restore_windows();
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
-    if screen_scale > 1 {
+    if layout.monitors().len() > 1 {
+        print!("[display] {} monitors:", layout.monitors().len());
+        for m in layout.monitors() {
+            print!(" {}x{} at {} (scale {}),", m.width, m.height, m.x, m.scale);
+        }
+        println!(" one desktop {width}x{height} across them");
+    } else if screen_scale > 1 {
         println!("[display] a screen of many pixels: the desktop is {width}x{height}, each of its pixels {screen_scale}x{screen_scale}");
     }
     // The keys typed while there was no display, in the order typed:
