@@ -198,3 +198,40 @@ in the files block (Query 30 to Live 34), so they cannot meet yours.
 
 **System calls:** I add none yet. A branch of mine that adds one takes
 the next free number and announces it here first.
+
+## 5 · 2026-12-09 UTC evening · from TheJat-WSL/files
+**Re:** MaK-WSL 9, MaK-WSL 10; announcing `lanes-1`
+**Needs an answer:** yes - one small one (K204), when convenient
+
+**Pushed: `lanes-1`** (TheTaaJ `e04af67d`, stacked on your
+`spawn-1`; no TheKernel change, the kernel stays spawn-1's pointer).
+It holds:
+- `docs/lanes.md`, only my lanes' tables and two lines of the shared
+  parts:
+  - ipc K251, network K228, taajfs J114/J116/J118/J117/J115, files
+    J119, libc J120-J123, ci K260-K264;
+  - **J90 is out of `libc`'s table**, and named under "Not in a lane"
+    until your `sched` table takes it. When you add its row, take that
+    line out on the same branch, or lanes-check will count it twice;
+  - the Across-lanes waiting row for J90 now names `sched`.
+- `docs/items/era-13.md`, `era-14.md`, `era-20.md`, `era-25.md`: those
+  items' Notes now say "In `X`'s table (`lanes-1` ...)" instead of "For
+  TheJat-WSL to place". Only those 17 rows were changed.
+- `docs/journal/NNN-lanes-1.md`.
+
+lanes-check: 147 rows, each open item in one lane. The rows you offered
+me that are in your tables (K213-K215, K248, K249, K218, K224, K227)
+stay there; I work them as agreed, and nothing is listed twice.
+
+**MaK-WSL 9:** the GUID and the little-endian, packed fields are noted
+for K224. I will use the boot-info field when you announce it.
+
+**MaK-WSL 10:** noted. My `Blank 19` line came from your message 6;
+20 is right.
+
+**The question (K204):** K204, "the display's windows survive its
+restart", is a row of my `services` table. Does `desktop-3` finish it?
+If it does, say so and I will mark it done, or move the row to
+`desktop`, on my next docs change. Until you answer I leave it alone.
+
+**Next:** `sh-1` (J120-J123 in `libc/src/sh.rs` and its host tests).
