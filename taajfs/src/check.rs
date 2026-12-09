@@ -36,7 +36,7 @@ use crate::format::{
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
-    Attribute, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS,
+    Attribute, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -79,6 +79,12 @@ pub enum Kind {
     /// from one, a record of a value the file has not, a name the
     /// names map lacks. Repair makes them again from the tree.
     Indexes,
+    /// The copy (version 16, J116) of metadata block `0` is not what was
+    /// written; the block is. Repair writes the copy again from it.
+    Copy(u32),
+    /// Metadata block `0` is not what was written, and its copy is: the
+    /// walk read the copy. Repair writes the block again from it.
+    Mend(u32),
 }
 
 /// Where a problem with the indexes is said to be: they are no path.
@@ -155,6 +161,9 @@ pub struct Walker<'d, D: BlockDevice> {
     /// live tree is no fault, one it reaches twice itself is.
     snapshots: Vec<(String, Ptr)>,
     tree: Option<Bitmap>,
+    /// Whether metadata blocks have copies (version 16): each read
+    /// through `read_meta`, its copy read too, and reached.
+    copies: bool,
 }
 
 /// A path under `directory`.
@@ -188,6 +197,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             attributes: Vec::new(),
             snapshots: Vec::new(),
             tree: None,
+            copies: sb.version >= VERSION_COPIES,
         }
     }
 
@@ -231,6 +241,47 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.checked += 1;
         }
         Ok(block)
+    }
+
+    /// A metadata block read through its pointer (`read`) - and, on a
+    /// volume of version 16, its copy too: reached, and compared with
+    /// the check. One of the two not what was written, the other whole,
+    /// is a problem repair mends (`Kind::Copy`, `Kind::Mend`), and the
+    /// walk goes on with the whole one. Each copy is read once, though
+    /// the snapshots share blocks.
+    fn read_meta(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<Block, String> {
+        let primary = self.read((number, check));
+        let total = self.sb.total_blocks;
+        if !self.copies || check == 0 || !(FIRST_DATA..total).contains(&number) {
+            return primary;
+        }
+        let copy = copy_of(total, number);
+        let seen = self.is_reached(copy);
+        self.reached.set(copy as usize, true);
+        if let Some(tree) = &mut self.tree {
+            tree.set(copy as usize, true);
+        }
+        if seen && primary.is_ok() {
+            return primary;
+        }
+        let mut block = empty_block();
+        let copy_good = self.device.read_block(copy, &mut block).is_ok() && block_check(&block) == check;
+        match primary {
+            Ok(primary) => {
+                if !copy_good {
+                    self.problems.push(Problem { path: path.to_string(), block: Some(copy), what: format!("the copy of block {number}, block {copy}, is not what was written"), kind: Kind::Copy(number) });
+                }
+                Ok(primary)
+            }
+            Err(why) if copy_good => {
+                if !seen {
+                    self.problems.push(Problem { path: path.to_string(), block: Some(number), what: format!("{why}; its copy, block {copy}, is - read from it"), kind: Kind::Mend(number) });
+                }
+                self.checked += 1;
+                Ok(block)
+            }
+            Err(why) => Err(format!("{why}, and so is its copy, block {copy}")),
+        }
     }
 
     /// Marks block `number` reached by `path`; false if it was already -
@@ -283,7 +334,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
             // (A root that could not be read leaves what it had begun.)
             (self.named, self.table, self.numbered, self.loose, self.index_files) = Default::default();
-            let found: Vec<Problem> = self.problems.drain(before..).collect();
+            // (A copy to mend is mended in place, snapshot or not.)
+            let (mendable, found): (Vec<Problem>, Vec<Problem>) = self.problems.drain(before..).partition(|p| matches!(p.kind, Kind::Copy(_) | Kind::Mend(_)));
+            self.problems.extend(mendable);
             if let Some(first) = found.first() {
                 let more = if found.len() > 1 { format!(", and {} more", found.len() - 1) } else { String::new() };
                 self.problems.push(Problem {
@@ -305,7 +358,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.problem(depth, path, None, format!("directories nest deeper than {MAX_DEPTH}"), Kind::Damaged, visit);
             return false;
         }
-        let block = match self.read(first) {
+        let block = match self.read_meta(first, path) {
             Ok(block) => block,
             Err(why) => {
                 self.problem(depth, path, Some(first.0), format!("its first block: {why}"), Kind::Damaged, visit);
@@ -365,7 +418,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
             let block = match read.take() {
                 Some(block) => block,
-                None => match self.read(next) {
+                None => match self.read_meta(next, path) {
                     Ok(block) => block,
                     Err(why) => {
                         self.problem(depth, path, Some(next.0), format!("{why}{lost}"), kind, visit);
@@ -565,7 +618,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     }
 
     fn file(&mut self, entry: &DirEntry, path: &str, depth: usize, visit: &mut dyn FnMut(Event)) {
-        let raw = match self.read((entry.inode, entry.check)) {
+        let raw = match self.read_meta((entry.inode, entry.check), path) {
             Ok(raw) => raw,
             Err(why) => {
                 self.problem(depth, path, Some(entry.inode), format!("its inode: {why}"), Kind::Damaged, visit);
@@ -650,7 +703,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             if number < FIRST_DATA || number >= self.sb.total_blocks {
                 return Err((Some(number), format!("its attribute block, {number}, is outside the volume")));
             }
-            let block = self.read((number, check)).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
+            let block = self.read_meta((number, check), path).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
             if !self.mark(number, path) {
                 return Err((Some(number), format!("its attribute block {number} is another file's too")));
             }
@@ -693,7 +746,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                         next.resize(next.len() + here, (0, 0));
                         continue;
                     }
-                    let block = self.read(pointer).map_err(|why| (Some(pointer.0), format!("an index block: {why}")))?;
+                    let block = self.read_meta(pointer, path).map_err(|why| (Some(pointer.0), format!("an index block: {why}")))?;
                     if !self.mark(pointer.0, path) {
                         return Err((Some(pointer.0), format!("its index block {} is another file's too", pointer.0)));
                     }
@@ -796,6 +849,11 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
         let block = read(device, number, check)?;
         marked.read_bits(range(chunk), &block).map_err(|()| "it marks a block past the end".to_string())?;
         blocks.push(number);
+    }
+    // (Version 16: each with its copy.)
+    if sb.version >= VERSION_COPIES {
+        let copies: Vec<u32> = blocks.iter().map(|&number| copy_of(total, number)).collect();
+        blocks.extend(copies);
     }
     Ok(Map { marked, blocks, eight })
 }
@@ -971,6 +1029,30 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
         if report.is_clean() {
             return Ok((device, done, report));
         }
+        // A metadata block or its copy (version 16) not what was written,
+        // the other whole: written again from it, in place - the bytes
+        // its pointer's check already says, so nothing that points to it
+        // changes, and a power cut while writing leaves the other whole.
+        let mut mended = false;
+        for problem in &report.problems {
+            let (from, to) = match problem.kind {
+                Kind::Copy(number) => (number, copy_of(report.total, number)),
+                Kind::Mend(number) => (copy_of(report.total, number), number),
+                _ => continue,
+            };
+            let mut block = empty_block();
+            if let Err(error) = device.read_block(from, &mut block).and_then(|()| device.write_block(to, &block)) {
+                return Err((device, format!("mending block {to} from block {from}: {error}")));
+            }
+            done.push(format!("{}: wrote block {to} again from block {from}, its copy: {}", display(&problem.path), problem.what));
+            mended = true;
+        }
+        if mended {
+            if let Err(error) = device.flush() {
+                return Err((device, format!("mending: {error}")));
+            }
+            continue;
+        }
         // The live tree unreadable at its root: the other slot's, if it
         // reads whole, becomes the volume's.
         if report.problems.iter().any(|p| p.kind == Kind::Root) {
@@ -1032,7 +1114,7 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
                     fixes.entry((depth_of(&directory), directory)).or_default().1.push((name, size));
                     done.push(format!("{}: the directory now says the inode's size, {size}", problem.path));
                 }
-                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root | Kind::Links { .. } | Kind::Indexes => {}
+                Kind::Leaked | Kind::Unmarked | Kind::Map | Kind::Root | Kind::Links { .. } | Kind::Indexes | Kind::Copy(_) | Kind::Mend(_) => {}
             }
         }
         // A directory that goes with its parent needs no repair of its own.

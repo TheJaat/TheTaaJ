@@ -19,6 +19,7 @@
 //!   tfstool mkindex <image> <attribute> <type>  an index made (version 13; 14 for name, size, modified)
 //!   tfstool query <image> <dir> <query>       the files under <dir> that match
 //!   tfstool write <image> <name> <offset> <file>
+//!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
 //!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
 //!   tfstool snapshot <image> list                 the snapshots' names
 //!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
@@ -58,6 +59,7 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool mkindex <image> <attribute> <type>   an index made (version 13; 14 for name, size, modified)
        tfstool query <image> <dir> <query>   the files under <dir> that match
        tfstool write <image> <name> <offset> <file>
+       tfstool copies <image>              a copy of every metadata block (version 16)
        tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15)
        tfstool snapshot <image> list
        tfstool snapshot <image> ls <snapshot> [dir]
@@ -116,6 +118,14 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         ["ls", image, directory] => ls(image, directory),
 
         ["snapshot", image, rest @ ..] => snapshot(image, rest),
+
+        ["copies", image] => {
+            let mut v = open(image)?;
+            let free = v.free_blocks();
+            v.allow_copies().map_err(|e| format!("copies: {e}"))?;
+            println!("copies: version {}; every metadata block has its copy ({} blocks taken)", v.superblock().version, free - v.free_blocks());
+            Ok(ExitCode::SUCCESS)
+        }
 
         ["mkdir", image, name] => {
             open(image)?

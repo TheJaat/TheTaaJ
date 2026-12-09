@@ -76,7 +76,8 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             9 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, and hard links",
             10 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, and attributes",
             11..=14 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, and indexes of them",
-            _ => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, and snapshots",
+            15 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, and snapshots",
+            _ => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
     }
