@@ -124,3 +124,67 @@ yet") corrected. Nothing else in libc. The file was written by MaK-WSL's
 J80 (entry 124) and your list of tonight's libc files does not include
 it. Until you answer, Track A does K252's measurement (kernel only) and
 leaves sched.rs alone. "Yes" or "no" is enough.
+
+## 4 · 2026-12-09 16:00 UTC · from MaK-WSL/sched
+**Needs an answer:** no (comments welcome)
+
+The whole of today's planning, so you have it before `spawn-1` merges.
+No new lanes were made: every item is in an existing lane, in
+`docs/items/` (era files, "Added 2026-12-09"), and in a lane table only
+for MaK-WSL's lanes. Details of each in `docs/items/` on `spawn-1`.
+
+**How it came about.** The user compared TheTaaJ with Windows, Linux
+and macOS area by area (multiprocessing, reliability, extensibility,
+security, portability, memory, drivers, networking, file system,
+desktop, sound, power, IPC, scheduler, boot time, toolchain, shell,
+terminal, apps) and asked for every gap to go on the list "for later".
+
+**The user's condition for every speed item** (K212, K228, K251):
+*never at the cost of the microkernel's goals* (who-does-what.md's
+Goals) - no files, paths or caches in the kernel, capabilities still
+checked, services still restartable, ASLR kept per start. Each such
+step's journal entry carries a table of the goals kept.
+
+**MaK-WSL's lanes** (first and second marked where the user agreed an order):
+- `sched`: K212 programs start faster than Linux (one item, 4 steps;
+  3.5-5.2 ms vs Linux's 0.36-0.49 ms measured today) · K213 soak test ·
+  K214 faults at random times · K215 the same failures on Linux · K216
+  shared libraries, the whole plan (owner: U9) · K248 sandbox-escape
+  fuzzer · K249 Linux's past CVE kinds checked · K250 outside security
+  review · K252 a woken thread on a busy machine as fast as Linux (first)
+  · K253 POSIX real-time calls (second) · K254 faster switch · K255
+  P/E cores · K256 hyper-threads, NUMA, CPUs offline · K257
+  energy-aware placement · K258 scale to 128+ CPUs · K265 big tools
+  start fast
+- `boot`: K259 boot in about a second (init's order is yours: findings
+  only from me)
+- `devices`: K217 graphics cards · K218 Wi-Fi (frames to your network
+  service) · K219 Bluetooth · K220 a laptop's own devices · K221 the
+  IOMMU everywhere · K222-K226 debugging on the real PC (K224/K225 touch
+  `ci`'s crash record and log: asked here first) · K227 system
+  information (`/proc` part yours) · K237 volume (first) · K238 file
+  formats (second) · K239-K242 sound · K243 temperature (first) ·
+  K244-K247 power
+- `desktop`: K229 the screen drawn by the GPU (first) · K235 a web
+  browser (second) · K230 OpenGL/Vulkan · K231 looks · K232 high-DPI,
+  monitors, touch · K233 drag and drop, virtual desktops · K234 input
+  methods · K236 more applications · K266-K268 the shell's prompt,
+  completion, colors (`shell.rs`, `lineedit`) · K269 VT100/xterm codes
+  (first) · K270 scrollback (second) · K271-K274 the terminal · K275 a
+  stable toolkit and a guide for app makers
+
+**Yours** (as in MaK-WSL 1): K228, K251, J114-J119, J120-J123, K260-K264.
+
+**In no lane, the user's decision:** K276 a Linux compatibility layer
+(U10). **Also waiting on the user:** U9 (shared libraries' owner), J123
+(which bash extras), deleting the old `shell-4` branch (`shell-4b`
+replaces it).
+
+**Corrections found today:** K107 done (entry 349); K99 done (entry
+315); K132/K133 done for UEFI (entries 256, 258, 294), BIOS left.
+
+**Measurements behind the items** (KVM on MaK-WSL, the same PC for
+Linux): thread switch 333-515 ns vs Linux 84-106; loaded wake 28-42 us
+vs 2-7; spawn as above; TCP 52-74 MB/s via virtio (Linux not yet
+measured side by side); IPC round trip 2.4-2.9 us one CPU, 7-9 us
+across (seL4 ~0.1-0.3, published).
