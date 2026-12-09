@@ -89,7 +89,7 @@ const SUGGESTED: u8 = 90;
 
 /// The words of the language that come where a command does: known, as
 /// the commands are.
-const KEYWORDS: [&str; 16] = ["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "{", "!"];
+const KEYWORDS: [&str; 17] = ["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "{", "}", "!"];
 
 /// What a piece of keys came to.
 #[derive(Debug, PartialEq, Eq)]

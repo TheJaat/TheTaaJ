@@ -557,6 +557,11 @@ fn the_command_is_green_if_known_and_red_if_not() {
     let mut e = coloured(&mut g, "> ", &[], "");
     type_on(&mut e, &mut g, b"if /bin/x");
     assert_eq!((colour(&g, 2, 0), colour(&g, 5, 0)), (console::Colour::Index(2), console::Colour::Index(2)));
+    // A function's braces are the language's (the first boot showed "}" red).
+    let mut g2 = grid(40);
+    let mut e2 = coloured(&mut g2, "> ", &["ls"], "");
+    type_on(&mut e2, &mut g2, b"f() { ls; }");
+    assert_eq!(colour(&g2, 12, 0), console::Colour::Index(2), "{:?}", row_of(&g2, 0));
     // Enter: the line as it was, the colours reset after it.
     assert_eq!(type_on(&mut e, &mut g, b"\n"), Step::Line("if /bin/x".into()));
     g.write_all(b"after", &mut |_| {});
