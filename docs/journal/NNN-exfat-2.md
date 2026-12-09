@@ -17,7 +17,7 @@ exfat-1 gave the `fat` crate an exFAT reader, tested on the host. Nothing on The
 - **`fat::exfat::is_exfat`**: whether a boot sector says `EXFAT   `. The reader's own boot check uses it too.
 - **`taajfs::partition::find_fat`** takes MBR type 0x07 (`EXFAT_TYPE`), which exFAT shares with NTFS. GPT's basic data type was already taken. The caller looks at the boot sector, as it already did for GPT.
 - **`mnt`** reads the volume's boot sector. `EXFAT   ` mounts an `ExFatStore`; anything else is tried as FAT, as before. A whole disk counts if either FAT's layout or exFAT's name is at sector 0.
-  - It says `[mnt] ready: install.disk's exFAT at sectors 0 to 16439, 7920 of 8192 KiB free, at /mnt, read only`.
+  - It says `[mnt] ready: install.disk's exFAT at sectors 0 to 16439, 8004 of 8192 KiB free, at /mnt, read only`.
   - It warns when the volume's dirty flag is set (removed while in use).
   - With no volume it says `no FAT or exFAT volume on another disk`.
 - **The builder moves into the crate**: the tests' exFAT builder is now `fat::exfat::make`, built for tests and with the feature `make`. The tests keep only the wrapper that writes `EXFAT_SAMPLES`. It still shares no code with the reader. `fileserver`'s tests use it through a dev-dependency.
@@ -41,7 +41,7 @@ exfat-1 gave the `fat` crate an exFAT reader, tested on the host. Nothing on The
 
 ## Bugs
 
-None found by the tests or boots so far (see below).
+None in the code. One in how I ran it: the first `mnt64-test` stopped at `make -C bootloader` ("no makefile found"). The new worktree had only the kernel submodule checked out. After `git submodule update --init` it passed.
 
 ## How I checked it
 
@@ -54,7 +54,11 @@ None found by the tests or boots so far (see below).
 - `cd fat && cargo test`: 30 passed, with the builder now in `make.rs`. Also `cargo test --features make`.
 - `cd taajfs && cargo test`: 180 passed. `find_fat` finds a type-0x07 partition after a Linux one.
 - `python3 tools/coverage.py fat`: 94.4%, floor 93.
-- `make mnt64-test` and `make aarch64-mnt-test`: see the testing note.
+- `make fatcheck` (exfatprogs on the PATH): `fat-check: 40 checks ...`, `exfat-check: 67 checks, fsck.exfat and dump.exfat agree (49 volumes of the tests', 6 of mkfs.exfat's)`. The builder's move changed none of its volumes.
+- `make mnt64-test`: passed. After the FAT boots: `mnt-exfat: fsck.exfat finds exfatmake's volume clean`, then for each boot `[mnt] ready: install.disk's exFAT at sectors 0 to 16439` (`2048 to 18487` in the partition), `/mnt/big.txt: 3000 lines, 18000 words, 78000 bytes`, the same for `straight.txt`, `write: /mnt/made.txt: the files are read-only here`, the same for `mkdir` and `rm`, and `mnt-exfat: whole: read, every change refused, the disk unchanged` (and `parted`).
+- `make aarch64-mnt-test`: passed, the same on AArch64.
+- `make boot64-test`, `make aarch64-test`: passed (touched-parts' choice with `mnt64-test` and `aarch64-mnt-test`).
+- `tools/lanes-check.py`: OK. `tools/ready-check.py` finds only the stacked journals: this entry, exfat-1's, and lanes-1's and spawn-1's from the base.
 
 ## Not done
 

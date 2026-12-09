@@ -2357,7 +2357,7 @@ fn expand_upcase(bytes: &[u8]) -> Result<Vec<u16>, Error> {
 `mnt` now serves an exFAT volume too (J119's second step). Three small pieces join the reader to the service:
 - **`ExFatStore`** (`fileserver/src/exfat.rs`), beside `FatStore`. It says it is read-only, so every channel to it is, and an open to write is refused at once. A change asked for anyway is refused with `ReadOnly` (`the files are read-only here`), or with what another store would say first: `NotFound`, `Exists`, `IsDirectory`. Files show as `r--`, directories as `r-x`.
 - **`find_fat`** also takes MBR type 0x07, which exFAT shares with NTFS. GPT's basic data type was already taken.
-- **`mnt` looks at the boot sector**: `EXFAT   ` at byte 3 gives the exFAT store, anything else the FAT one. It says which: `[mnt] ready: install.disk's exFAT at sectors 0 to 16447, ... at /mnt, read only`, and warns when the volume was not put away cleanly.
+- **`mnt` looks at the boot sector**: `EXFAT   ` at byte 3 gives the exFAT store, anything else the FAT one. It says which: `[mnt] ready: install.disk's exFAT at sectors 0 to 16439, 8004 of 8192 KiB free, at /mnt, read only`, and warns when the volume was not put away cleanly.
 
 The test disk comes from the same builder as the reader's tests, moved into the crate as `fat::exfat::make` behind a feature, and run by `examples/exfatmake.rs`. Linux cannot fill an exFAT volume without root, and the builder shares no code with the reader.
 
