@@ -2624,6 +2624,7 @@ Through the system:
 - **The file protocol**: ATTRS, ATTR_READ, ATTR_WRITE and ATTR_REMOVE (requests 26 to 29), with the statuses NoAttribute (`ENODATA`) and NotSupported (`ENOTSUP`).
 - **`/tmp`'s memory store** keeps attributes too. /dev, /proc and FAT keep none.
 - **libc**: `getxattr`, `setxattr`, `listxattr` and `removexattr`, each also in its `l` and `f` forms (`sys/xattr.h`).
+- **libc, with types** (entry NNN, `query-c-1`): `fs_write_attr`, `fs_read_attr`, `fs_stat_attr`, `fs_remove_attr` and the attribute directory calls (`fs_attr.h`), after Haiku's - `setxattr` writes bytes and cannot say that they are an int32, which an index needs. The type codes are Haiku's too: `B_INT32_TYPE` is "LONG".
 - **The `attr` program**.
 - **`cp`** keeps a file's attributes; a move keeps them anyway, being the same file.
 - **On the host**: `tfstool attrs` and `tfstool setattr`.
@@ -2700,6 +2701,7 @@ Through the system:
 - **The file protocol**: QUERY, INDEXES, MKINDEX and RMINDEX (requests 30 to 33), with the statuses BadQuery and NotIndexed. QUERY's answers page, as LIST's do.
 - **The programs** `query` and `index`; **on the host**, `tfstool query`, `mkindex` and `indexes`.
 - **The check** (`tfstool fsck`) compares every index and the names map with the tree, and repair makes them again from it.
+- **libc** (entry NNN, `query-c-1`): `fs_create_index`, `fs_remove_index`, `fs_stat_index` and the index directory (`fs_index.h`); `fs_open_query`, `fs_read_query`, `fs_close_query` and `get_path_for_dirent` (`fs_query.h`). They are Haiku's calls, with one change: Haiku names a volume by its device number, and TheTaaJ asks a directory by its path. A query is a `DIR`, so `readdir` reads it too.
 
 ### Why this way
 
@@ -2746,6 +2748,7 @@ Entry NNN (`live-1`) added the LIVE request (34), built on watches (section 10.2
 - **After each commit** whose changes touch the directory - anything at or under it, or a move into or out of it - the service asks the query again and sends the difference: LEFT for paths gone, ENTERED for paths new.
 - **It ends with ENDED** when it cannot be asked any more: its index was removed, or its directory. A full channel loses events and says OVERFLOWED first, as a watch does, so the client asks again.
 - **It survives a restart** of the file service, kept in the hold like a watch, and asked again.
+- **From C** (entry NNN, `query-c-1`): `fs_open_query` with `B_LIVE_QUERY` reads the first answer as a `DIR`, then `fs_read_query_update` gives each change - `B_ENTRY_CREATED` or `B_ENTRY_REMOVED` with a path, `B_QUERY_OVERFLOWED`, `B_QUERY_ENDED`. Haiku sends these as messages to a port instead.
 
 `fileserver/src/live.rs:87-96`
 

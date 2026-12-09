@@ -1186,7 +1186,7 @@ impl LiveQuery {
     /// The next event, waiting up to `ticks` for one (100 a second):
     /// None if none came. A service gone says Ended.
     pub fn next(&self, ticks: u64) -> Option<LiveEvent> {
-        crate::object_wait_until(&[self.channel], crate::ticks() + ticks).ok()??;
+        crate::object_wait_until(&[self.channel], crate::ticks().saturating_add(ticks)).ok()??;
         let mut message = [0u8; MESSAGE_MAX];
         let n = match crate::receive(self.channel, &mut message, &mut []) {
             Ok((n, _)) => n,
@@ -1238,7 +1238,7 @@ impl Watch {
     /// The next event, waiting up to `ticks` for one (100 a second):
     /// None if none came - or the service is gone.
     pub fn next(&self, ticks: u64) -> Option<Event> {
-        crate::object_wait_until(&[self.channel], crate::ticks() + ticks).ok()??;
+        crate::object_wait_until(&[self.channel], crate::ticks().saturating_add(ticks)).ok()??;
         let mut message = [0u8; MESSAGE_MAX];
         let (n, _) = crate::receive(self.channel, &mut message, &mut []).ok()?;
         let (&code, rest) = message[..n].split_first()?;
