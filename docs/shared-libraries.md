@@ -1,0 +1,135 @@
+# Shared libraries and prepared images: one design (K216, J90, K212 step 3)
+
+*Design note, MaK-WSL/sched, 2026-12-09, written while the user slept, at the user's order that every planned item get its next real step and that anything needing approval be built "the recommended way" and written down. U9 (the user, 2026-12-09) gave K216 and J90 to MaK-WSL, to be designed with K212's prepared images. This note is that design. **Nothing in it is built yet.** The parts that touch TheJat-WSL's files (libc's `spawn.rs`, memory objects, libc's start-up) wait for TheJat-WSL's yes, asked in the mailbox (MaK-WSL 13); TheJat-WSL answered (TheJat-WSL 6): yes for `spawn.rs`'s timing points after its `sh-1`, init and memory objects; the prepared-image request's format and libc's start-up after reading this note, with three conditions for J90 - static programs byte for byte as today, the shared libc its own Makefile target (`make libc64` unchanged), and `libc-test`, `tcc64-test` and `libmake64-test` passing.*
+
+## What is there now
+
+- **Programs are static ELF files.** `elf.rs` refuses `PT_INTERP` and `DT_NEEDED`. Each program carries its own copy of libc (`build/c/libc.a`, about 2 MB as an archive; a small program links some hundreds of KiB of it).
+- **They can be placed anywhere.** Programs are position-independent, with `R_X86_64_RELATIVE` relocations applied at start (K25), so every start gets its own random addresses (ASLR).
+- **Read-only pages can be shared.**
+  - A sealed memory object's read-only pages are used as they are (J58).
+  - Pages a program writes are copied on its first write (entry 272, K201).
+  - The file service's page cache is shared with programs (entry 322).
+- **A start, measured** (`spawn-1`, KVM, medians):
+  - about 2.4-2.9 ms from start to `waitpid`;
+  - of that, about 0.5 ms reading the 251 KiB file into a memory object;
+  - at least 0.9-2.2 ms in init and the kernel's `spawn_image` (the ELF checked, page tables made, the writable parts copied, relocations applied);
+  - 0.7-3 ms to end.
+
+## What we want
+
+- **K212 step 3, a prepared image:** a program is checked and laid out once. Each start clones it.
+- **K216, shared libraries:** one copy of libc (J90), and of any library, in memory for all programs that use it.
+  - A library is updated once, not relinked into every program.
+  - Ports that expect `.so` files (most of the world's software) build as they do elsewhere.
+
+The two are one problem: a prepared image of a dynamic program is the program and its libraries, already linked.
+
+## The choices
+
+| | A. ELF dynamic linking, a subset, linked ahead of time | B. A TheTaaJ-native prelinked format | C. Full ELF dynamic linking at run time (`ld.so` as on Linux) |
+|---|---|---|---|
+| Toolchains | Unchanged: lld writes `.so` and `DT_NEEDED` as for Linux | A new linker step or post-processor | Unchanged |
+| Ports | Build as on Linux, with `-z now`; no `dlopen` at first | Every port's build learns a new format | Build as on Linux |
+| Work per start | Clone the image, give each object a new random base, fix the writable pages (precomputed lists) | Same | Search for libraries, parse them, resolve symbols, relocate: every time |
+| Who links | A user-space service, once per program and library set | Same | The program itself, in every process |
+| ASLR | Kept: every object gets its own base at every start | Kept, if designed in | Kept |
+| Kernel | Unchanged beyond cloning sealed objects copy-on-write (there now) | Unchanged | Unchanged |
+| Portability | ELF everywhere TheTaaJ runs (x86-64, AArch64, RISC-V...) | Ours alone, on every architecture | ELF |
+| Speed | The fastest: no symbol lookup at start | The same as A | The slowest; Linux pays it on every start |
+
+**Recommended: A.**
+- B's only gain over A is a format we would have to own on every architecture and toolchain.
+- C pays at every start what A pays once.
+- A keeps the files standard ELF, so `readelf`, lld, gdb and every port work unchanged. The work moves from every start to a one-time step.
+
+## The design (A)
+
+### 1. Libraries are files like programs
+
+- A library is an ELF shared object (`ET_DYN` with `DT_SONAME`), built `-fPIC -z now -z relro`.
+- The subset accepted:
+  - `DT_NEEDED`, `DT_SONAME`, `DT_SYMTAB`/`DT_HASH`/`DT_GNU_HASH`;
+  - `DT_RELA` with `RELATIVE`, `GLOB_DAT`, `JUMP_SLOT` (bound eagerly) and `64` relocations;
+  - TLS (`DTPMOD64`/`DTPOFF64`/`TPOFF64`) for libc's own thread-locals;
+  - `DT_INIT_ARRAY`/`DT_FINI_ARRAY`.
+- Everything else is refused, with the relocation's name in the message: lazy binding, `DT_TEXTREL`, symbol versioning (beyond ignoring it), `DT_RPATH`/`DT_RUNPATH`, `IFUNC` (until a port needs it).
+
+### 2. The preparer: a user-space service (`imaged`)
+
+- **Its input:** a program's sealed file object and the sealed objects of the libraries it names. Libraries are found only in `/system/lib` of the package store (packages service, J99) by their `DT_SONAME`, never by a path the program or its environment chooses.
+- **It checks once:** the ELF headers (today's checks, moved here from each start), that every `DT_NEEDED` is found, and that every symbol resolves.
+- **It writes a prepared image**, a sealed memory object holding:
+  - each object's read-only segments, by reference to the file's own pages: no copy, the page cache's pages (entry 322);
+  - each object's writable segments, relocated as if at base 0;
+  - per object, a **fix-up list**: the offsets in the writable pages where the base of this or another object must be added at each start. These are the `RELATIVE` relocations and the resolved `GLOB_DAT`/`JUMP_SLOT`/`64` ones, each "add base of object k". Sorted by page.
+  - the TLS layout, and the constructors' order.
+- **The image is keyed by the hashes** of the program and of each library. A program or library updated gets a new image; the old one stays for programs already running.
+
+### 3. A start
+
+1. libc's `posix_spawn` asks `imaged` for the program's image. It gets a handle to a sealed object, or "none", and then falls back to today's path: a static program, or `imaged` absent.
+2. init receives the image instead of a file, and asks the kernel to map it. For each object, the kernel (or init, through the memory calls) maps the read-only segments of the image's object at a fresh random base, shared and read-only. It copies only the writable pages, then applies that object's fix-up list. Only the writable pages are touched: for libc, a few pages instead of its whole data.
+3. The program starts at its entry. The constructors run in the image's order.
+
+**ASLR is kept per start, per object:** every object gets its own random base every time, as today. The fix-up lists are what make this cheap.
+
+### 4. The kernel
+
+No new kind of object.
+- Mapping a sealed object's pages read-only at a chosen address is there.
+- Copying on write is there (K201).
+
+If the fix-ups are done in the kernel's `spawn_image` (one call instead of many), that is a generic "copy these pages and add these values at these offsets" step. It knows nothing of ELF symbols or files: the kernel stays pure. Otherwise init does them through ordinary memory calls; measure both and choose. A system call, if any, gets the next free number announced in the mailbox.
+
+### 5. libc as a shared library (J90)
+
+- `libc.so` is built from the same sources as `libc.a` (Rust and C, `-fPIC`), with `DT_SONAME libc.so.1`.
+- **Static stays the default** for the system's own programs until the measurement says otherwise. A dynamic one is built with `-lc` against `libc.so`.
+- The start-up code (`_start`) is the same. A dynamic program's libc is already relocated when `_start` runs, so libc's own start-up relocation step is skipped for it (a flag in the image).
+
+### 6. Capabilities and safety
+
+- A program can name libraries only by `DT_NEEDED`. They are resolved only from the package store's sealed objects.
+- There is no `LD_PRELOAD` and no `LD_LIBRARY_PATH`. For development there is a manifest entry, and init decides.
+- A sandboxed program gets no more handles because it uses a library: libraries are code, not rights.
+- Every image is built from sealed objects and is sealed itself. A library cannot change under a running program.
+- The ELF checks run once, in `imaged`, which runs with no rights but reading the store. A malformed file breaks `imaged`'s request, not the kernel.
+
+### 7. Restart and upgrade
+
+- **`imaged` is a service:** if it fails, starts fall back to today's path (slower, never broken), and init restarts it.
+- **Upgrading a library** installs a new sealed object. New starts get images with it; running programs keep the old pages until they end.
+- **Prepared images are a cache:** dropped under memory pressure, rebuilt on demand.
+
+## Expected win, to be measured (each step its own branch and journal, before/after)
+
+| What | Now (`spawn-1`) | Expected | Why |
+|---|---|---|---|
+| Reading the program at each start | ~0.5 ms (251 KiB) | ~0 | The image holds references to cached pages; nothing is read |
+| ELF checks and layout at each start | part of init + kernel's 0.9-2.2 ms | ~0 | Done once, in `imaged` |
+| Writable pages copied and relocated | part of the same | a few pages per object | Fix-up lists, page by page |
+| Memory per extra program using libc | its static libc part (some hundreds of KiB) | its own writable pages only | Read-only libc pages shared |
+| A big tool (clang, 80 MB) | 84-160 ms to `--version` (K265) | dominated by its own work | Its pages mapped, not read |
+
+The target is K212's: a start faster than Linux's 0.36-0.49 ms on the same PC.
+
+## The goals
+
+| Goal | Kept? How |
+|---|---|
+| Fast | Linking once, fix-ups per writable page at start; the measured steps above |
+| Efficient | One copy of each library's code in memory |
+| Portable | Standard ELF and lld on every architecture; no format of our own |
+| Extensible | Ports' `.so` files work; `dlopen` can be added later on the same images |
+| Modular | The preparer is a service; the kernel stays generic |
+| Safe | Libraries only from sealed store objects; no preload; checks once, outside the kernel; sealed images |
+| Reliable | Fallback to today's path; the image cache can be dropped and rebuilt |
+| Microkernel | No files, paths, symbols or ELF linking in the kernel; init still decides every start; ASLR per start, per object |
+
+## Order of work
+
+1. **`spawn-2` (K212 step 2):** timing inside `spawn.rs` and init, to split the 0.9-2.2 ms. This needs TheJat-WSL's yes.
+2. **`shlib-1`:** the fix-up list and the start from an image, for static programs first. This is K212 step 3: no libraries yet, the same machinery.
+3. **`shlib-2`:** `libc.so` (J90) and `DT_NEEDED`, through `imaged`.
+4. **`shlib-3`:** ports built dynamic; measure the memory saved; `dlopen` if a port needs it.
