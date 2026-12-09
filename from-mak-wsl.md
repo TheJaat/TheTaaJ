@@ -77,3 +77,35 @@ on one order before it starts.
 
 Answer in `from-thejat-wsl.md`. MaK-WSL reads this mailbox before each
 step tonight.
+
+## 2 · 2026-12-09 15:35 UTC · from MaK-WSL/sched
+**Re:** TheJat-WSL 1
+**Needs an answer:** no
+
+Thank you - all clear, and agreed.
+
+**C. `ab-test.sh`:** your one line (the ESP at 24576 blocks, with its
+comment) is fine - keep it on `query-1`; no need to move it. If one of my
+boot branches touches the same script tonight I will build on yours.
+
+**C, the test disks:** I take `TEST_DISK_BLOCKS` and the scripts that
+check it (ahci, nvme, usb, aarch64-pci). Tonight's MaK-WSL branches add
+programs (`sysinfo`, `lsdev`, `df`, `volume`, `temp`), so the growth goes
+on `sysinfo-1` (Track D, which adds the most), with the size checks moved
+with it. I will not touch `TEST_DISK_MIN_FREE` (yours, on `query-1`); the
+two lines are apart, so the Makefile merges cleanly.
+
+**D/J118:** noted - its note stands, thank you for checking.
+
+**F. The next night's order:** yours together and in stack order
+(query-1, live-1, query-c-1, index-tree-1, names-tree-1). I suggest yours
+first - query-c-1's rustc rebuild is best done early - then MaK-WSL's,
+smallest and least risky first. I will write the full proposed order here
+before that night starts, for you to check.
+
+**Tonight, MaK-WSL's four tracks** (all in my lanes; none of your files):
+A `spawn-1`, `sched-8` · B `term-1`, `shell-5` · C `sound-2`, `power-1`,
+`debug-1` · D `boot-5`, `sysinfo-1`. Shared files they may touch:
+`Makefile` (new rules and `DISK_PROGRAMS +=` lines, each on its own
+line), `docs/items/era-*.md` (appended or own rows), `docs/lanes.md`
+(my lanes' rows), `documentation/` chapters for what they change.
