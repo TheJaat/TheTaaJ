@@ -537,6 +537,7 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                $(EDIT_KEYS) \
                $(C_KEYS) \
                $(KEYBOARD_KEYS) \
+               $(SH1_KEYS) \
                s e r v i c e s ret \
                s e r v i c e s spc f i l e s ret \
                s e r v i c e s spc d i s k ret \
@@ -621,6 +622,22 @@ EXPECT_GIVE  = \[registry\] shell gave ls: files=files.look tmp=tmp.look mnt=mnt
 # and the next line is the shell's, whole.
 KEYBOARD_KEYS = w c ret t w o spc w o r d s ret ctrl-d c a t spc shift-dot spc t y p e d ret k e p t spc l i n e ret ctrl-d c a t ret a b c ctrl-c e c h o spc c l e a n ret
 EXPECT_KEYBOARD = ^1 line, 2 words, 10 bytes;^\[shell\] line: .echo clean.;^cat was stopped
+# sh-1's language at the keyboard (shell-6): `command -v` finds a program
+# where the keyboard's shell would run it; `set -o pipefail` gives a
+# pipeline's last failing status, and without it the last command's;
+# `trap` keeps an EXIT trap, and a trap on INT runs after Ctrl+C at the
+# prompt. Tab after `service st` lists its subcommands, and after `$`
+# a variable's name is completed (K267). (The EXIT trap running is
+# gui-test's: a second terminal's shell ends. The first terminal's never
+# does.)
+SH1_KEYS = c o m m a n d spc minus v spc l s ret \
+           s e t spc minus o spc p i p e f a i l semicolon spc f a l s e spc shift-backslash spc t r u e semicolon spc e c h o spc p i p e f a i l equal shift-4 shift-slash ret \
+           s e t spc shift-equal o spc p i p e f a i l semicolon spc f a l s e spc shift-backslash spc t r u e semicolon spc e c h o spc p l a i n equal shift-4 shift-slash ret \
+           t r a p spc apostrophe e c h o spc b y e apostrophe spc shift-e shift-x shift-i shift-t ret t r a p ret \
+           t r a p spc apostrophe e c h o spc g o t spc i n t apostrophe spc shift-i shift-n shift-t ret ctrl-c t r u e ret t r a p spc minus spc shift-i shift-n shift-t ret \
+           s e r v i c e spc s t tab tab ctrl-u \
+           t a b v a r equal 7 ret e c h o spc shift-4 t a b v tab ret
+EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] line: .echo \$$tabvar .;^7\s*$$
 EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 bytes;^ls: nodir: no such file or directory
 # Keys typed while the display lags (K?-lost-key): it reads nothing for
 # 3 s but answers init, and a line of 36 keys is typed meanwhile - 72
@@ -631,7 +648,7 @@ EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 byte
 # terminal the keys go straight to the shell, and the same line runs.
 HELD_KEYS    = d i s p l a y spc d e a f spc 3 ret ~ e c h o spc a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d ret ~
 EXPECT_HELD  = ^abcdefghijklmnopqrstuvwxyzabcd\s*$$
-TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD)$(EXPECT_C)
+TEST_EXPECT  = $(EXPECT_HELD);$(EXPECT_SHELL);$(EXPECT_FILES);$(EXPECT_DISK);$(EXPECT_RUN);$(EXPECT_DIRS);$(EXPECT_CD);$(EXPECT_MOVE);$(EXPECT_QUOTE);$(EXPECT_REDIR);$(EXPECT_PIPE);$(EXPECT_JOBS);$(EXPECT_NAMES);$(EXPECT_SERVICE);$(EXPECT_POISON);$(EXPECT_SURVIVE);$(EXPECT_SETTINGS);$(EXPECT_LOGRIGHT);$(EXPECT_ASKOFF);$(EXPECT_KEEPER);$(EXPECT_GIVE);$(EXPECT_ERR);$(EXPECT_KEYBOARD);$(EXPECT_SH1)$(EXPECT_C)
 # The disk the boot tests attach: a 4 MiB TaajFS volume made on the host
 # by tfstool, with one file in it for the OS to read. After the boot,
 # check-boot.sh reads back - with tfstool again - the file the OS wrote.

@@ -33,7 +33,10 @@
 //!                                     other key takes it to edit; Ctrl+G
 //!                                     puts back the line before the search
 //!   Tab                               the shell is asked for the words
-//!                                     that could go here (`Step::Complete`)
+//!                                     that could go here (`Step::Complete`):
+//!                                     names, and after a program's name
+//!                                     its options and arguments, `$`
+//!                                     variables (`complete`, K267)
 //!   Enter                             the line is done
 //!
 //! What it shows uses only what every terminal here understands:
@@ -62,6 +65,8 @@
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+
+pub mod complete;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -1004,6 +1009,11 @@ impl Editor {
     /// operator before it; and whether it is a command's name - the
     /// first word, or the first after `;`, `|`, `&` or `(`. Quotes are
     /// not looked at: a word with a quote in it is completed as typed.
+    /// The line up to the cursor: what `complete::context` reads (K267).
+    pub fn before_cursor(&self) -> String {
+        self.line[..self.cursor].iter().collect()
+    }
+
     pub fn word(&self) -> (String, bool) {
         let mut start = self.cursor;
         while start > 0 && !separates(self.line[start - 1]) {
