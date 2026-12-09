@@ -2850,7 +2850,7 @@ On a test volume whose index is 38 blocks long, one attribute change writes 48 b
 | Where the nodes are | The blocks of the index's file, numbered within it | Blocks of the volume, named by a pointer: a changed node would change its parent, and so on to the root, on every change |
 | Underfull nodes | Joined or refilled below a quarter | Left as they are: a tree emptied would keep its size |
 | Version 11's lists | Read, and written as trees when they change | Converted when the volume is mounted: a mount that writes |
-| The names map | Still a list, but read only when a change or query needs it | A tree too: a path can be 4 KiB, longer than a node |
+| The names map | Still a list, but read only when a change or query needs it | A tree of whole paths: a renamed directory would still rewrite every path under it |
 
 ### See it work
 

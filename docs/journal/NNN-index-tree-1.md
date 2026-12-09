@@ -35,7 +35,7 @@ Version 11 (J112) kept each index as one sorted list in a file, and a change wro
 - **Separators are whole records (key and number)**, so they are unique even when many files share a value (a rating of 5). A range of one key may then cross leaves, which the walk handles like any range.
 - **No leaf chain.** A range walks down from the root with a stack instead of following next-leaf pointers. A chain would make every split and join change a third node, and give the check one more thing to verify. The walk reads inner nodes again, which a cache answers.
 - **Lists are not converted at mount.** A mount that writes would surprise a read-only use and a check. A list converts when it changes, and making an index rebuilds them all.
-- **The names map stays a list.** A path can be 16 names of 255 bytes, longer than a node, so it needs its own design (records split across nodes, or names stored by directory). Reading it only when needed removes it from the common case: changing an attribute's value.
+- **The names map stays a list, for now.** A tree of whole paths would still rewrite the path of every file under a directory that is renamed; storing names a directory at a time avoids that, and is a design of its own (the next branch). Reading the list only when needed removes it from the common case: changing an attribute's value.
 
 ## How it was written
 
