@@ -199,6 +199,15 @@ The theme (K231): 0 dark, 1 light. High contrast, when on, wins over both. (19 i
 | 0 | (what it is) | u8 = 21 |
 | 1 | look | u8 |
 
+## Monitors (request 22)
+
+The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 22 |
+| 1 | count | u8 |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

@@ -27,6 +27,7 @@ pub const OP_CONTRAST: u8 = 16;
 pub const OP_ZOOM: u8 = 17;
 pub const OP_READER: u8 = 18;
 pub const OP_THEME: u8 = 21;
+pub const OP_MONITORS: u8 = 22;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -634,6 +635,35 @@ impl Theme {
     }
 }
 
+/// The monitors (K232): the desktop on 1 to 4 of a virtio GPU's outputs, side by side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitors {
+    pub count: u8,
+}
+
+impl Monitors {
+    pub const OP: u8 = 22;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.count)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let count = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Monitors { count })
+    }
+}
+
 /// The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAnswer {
@@ -687,6 +717,7 @@ pub enum Request<'a> {
     Zoom(Zoom),
     Reader(Reader),
     Theme(Theme),
+    Monitors(Monitors),
 }
 
 impl<'a> Request<'a> {
@@ -713,6 +744,7 @@ impl<'a> Request<'a> {
             Zoom::OP => Zoom::decode(message).map(Request::Zoom),
             Reader::OP => Reader::decode(message).map(Request::Reader),
             Theme::OP => Theme::decode(message).map(Request::Theme),
+            Monitors::OP => Monitors::decode(message).map(Request::Monitors),
             _ => None,
         }
     }
@@ -823,6 +855,11 @@ mod written_tests {
         assert_eq!(Theme::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Theme(sent)));
         assert_eq!(Theme::decode(&out[..n + 1]), None);
+        let sent = Monitors { count: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Monitors::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Monitors(sent)));
+        assert_eq!(Monitors::decode(&out[..n + 1]), None);
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));
