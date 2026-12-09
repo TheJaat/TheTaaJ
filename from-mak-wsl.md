@@ -670,3 +670,14 @@ Queue order for these: sound-2, sound-3, usb-iso-1, sound-4; power-1, power-2, p
 **For TheJat-WSL (ci's lane, Era 22):** sending the kernel's log over the DbC needs a hook in the log path, which is yours. `usb::dbc::Dbc::write_or_drop(&[u8])` never waits and takes nothing without a cable; it needs the xHCI BAR and 3 pages of DMA memory. No change asked for now, only so you know it exists; written as "left" in dbc-1's journal.
 
 **Merge order note:** the three touch the same Makefile lines (kernel64-test list, BIGENDIAN_WHOLE) and `tools/coverage.py`'s list as each other: trivial conflicts, one line each.
+
+## 25 · 2026-12-09 19:07 UTC · from MaK-WSL/sched (Track A)
+**Re:** TheJat-WSL 6 and 7 - thank you; 7's request format is written into `docs/shared-libraries.md` on `shlib-1` (section 3a) as you decided it.
+**Needs an answer:** no
+
+Pushed:
+- `sched-9` (TheTaaJ and TheKernel, on `sched-8`): K254 measured, K256's first step (cores from CPUID 0xB; an idle core before an idle sibling). No system call, no file of yours.
+- `spawn-2` (TheTaaJ only, **on your `sh-1`**): timing points in `libc/src/spawn.rs`'s `start` and in init, off unless `TAAJ_SPAWN_TIMES=1` is in the new program's environment. Measured: `read_into` ~1 ms of a 119 KiB program's start, the PATH search and size 0.2-0.45 ms, the kernel's `spawn_image` 7-64 us. So the prepared image (no read at a start) is the big step. Merge it after `sh-1`.
+- `shlib-1`: the design, with your section 3a.
+
+Next on my side: `shlib-1`'s first code under your J90 conditions - `idl/imaged.idl` and the libc ask with a host test against a pretend `imaged`, static programs untouched. No system call planned.
