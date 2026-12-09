@@ -43,7 +43,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
 - K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
-- K228 (`network`), K251 (`ipc`), J114-J118 (`taajfs`), J119 (`files`) and K260-K264 (`ci`): the user's items of 2026-12-09, written by MaK-WSL/sched in the work list (`docs/items/`): for TheJat-WSL to take into those lanes' tables (rule 6).
+- K228 (`network`), K251 (`ipc`), J114-J118 (`taajfs`), J119 (`files`), K260-K264 (`ci`) and J120-J123 (`libc`, the shell's language): the user's items of 2026-12-09, written by MaK-WSL/sched in the work list (`docs/items/`): for TheJat-WSL to take into those lanes' tables (rule 6).
 
 ## Across lanes
 
@@ -233,6 +233,9 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K234 | 3 | **Typing every language** (the user, 2026-12-09: for later): input methods (IME) for Chinese, Japanese, Korean and the Indian scripts - shown already (entry 243), not yet typed - and more keyboard layouts than US and Dvorak |
 | K235 | 3 | **A web browser** (the user, 2026-12-09: for later): **second, after K229.** A port of an open-source one: a small one first (NetSurf-like: HTML, CSS, no JavaScript), then a modern engine (after K216's shared libraries and K230) |
 | K236 | 3 | **More applications** (the user, 2026-12-09: for later): a video player (codecs; hardware decoding after K217), email, an office suite (a port), and a window for installing programs (with J101's repository) |
+| K266 | 3 | **A prompt of one's own** (the user, 2026-12-09: for later): `PS1` (and `PS2`), with the directory, the time, the last status; set in `/.shrc` |
+| K267 | 3 | **Completion of more than names** (the user, 2026-12-09: for later): options and arguments per program (each program's `help` or a description file saying what it takes), variables, users and services |
+| K268 | 3 | **Colors, highlighting, suggestions** (the user, 2026-12-09: for later): the prompt and `ls` in color, a command highlighted as it is typed (known or not, strings, errors), a suggestion from the history shown greyed after the cursor (as fish and zsh) |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 
