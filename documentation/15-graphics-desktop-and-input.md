@@ -348,43 +348,21 @@ Rows with text beyond ASCII are drawn whole (they need shaping, see the last sec
 
 The window server keeps its own damage: up to four rectangles, merged into one when a fifth comes. Drawing a little too much is safe; drawing too little leaves stale pixels.
 
-`gui/src/desktop.rs:227-257`
+`gui/src/desktop.rs` (`Damage`)
 
 ```rust
-/// Up to four rectangles of the screen to draw again. More are merged
-/// into one that holds them all: drawing a little too much is right,
-/// drawing too little is not.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// Up to four rectangles of the screen to draw again. One inside
+/// another adds nothing. A fifth joins the two - of the five - whose
+/// union wastes the fewest pixels (gpu-2): ...
 pub struct Damage {
     rects: [Rect; 4],
     count: usize,
 }
-
-impl Damage {
-    pub fn add(&mut self, rect: Rect) {
-        if rect.is_empty() {
-            return;
-        }
-        if self.count == self.rects.len() {
-            let all = self.rects.iter().fold(Rect::default(), |all, r| all.union(r));
-            self.rects[0] = all;
-            self.count = 1;
-        }
-        self.rects[self.count] = rect;
-        self.count += 1;
-    }
-
-    pub fn rects(&self) -> &[Rect] {
-        &self.rects[..self.count]
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-}
 ```
 
-`#[derive(...)]` asks the compiler to write standard trait implementations: `Clone, Copy` (the value can be copied bit for bit), `PartialEq, Eq` (comparison with `==`), `Debug` (printing for tests), `Default` (an all-zero value). `fold` walks the rectangles and grows one union of all of them.
+`#[derive(...)]` on it asks the compiler to write standard trait implementations: `Clone, Copy` (the value can be copied bit for bit), `PartialEq, Eq` (comparison with `==`), `Debug` (printing for tests), `Default` (an all-zero value).
+
+Until gpu-2 a fifth rectangle joined all five into one that held them all: an arrow moved at one corner and a clock changed at the other then redrew the whole screen. Now `add` drops a rectangle already inside one it has, drops the ones a new rectangle covers, joins a new one with one it overlaps so much that their union costs no more than the two apart (a window dragged a pixel: its old and new frames, nearly one - kept apart, the overlap was drawn and sent twice), and, when full, joins only the **cheapest pair**: of the five, the two whose union adds the fewest pixels that neither had. Drawing a little too much is still right and drawing too little never is: a union always covers both.
 
 **Batching.** The server's main loop waits until something is ready, then takes everything already waiting, up to `BATCH` (64) messages, before drawing once. `taaj::poll` is a wait with a deadline of zero: "is any of these ready now?" (entry 019 added `object_wait_until` for this):
 
@@ -2579,31 +2557,13 @@ The ramfb screen is a window you look through; the virtio GPU is a noticeboard s
 
 ### How TheTaaJ does it
 
-The driver `gpu` (entry 235, detail in [chapter 09](09-drivers-and-devices.md)) gives init the memory and a framebuffer description exactly as the kernel does for a firmware screen, so `display` draws into it as into any framebuffer. The display only adds one thing: it unions every rectangle it changed and sends the driver one flush after each frame:
+The driver `gpu` (entry 235, detail in [chapter 09](09-drivers-and-devices.md)) gives init the memory and a framebuffer description exactly as the kernel does for a firmware screen, so `display` draws into it as into any framebuffer. The display only adds one thing: after each frame it tells the driver what it changed.
 
-`user/src/bin/display.rs:264-280`
+**What is sent (gpu-2, K229's first step).** The display keeps the rectangles it drew apart, in a `virtio::gpu::Batch` of up to eight (the same cheapest-pair rule as `Damage` above), and sends them all in one message, 16 bytes a rectangle. If the driver's channel is full, the message is not sent and the rectangles join the next frame's. The driver gathers every message waiting into one batch, writes each rectangle's two commands - TRANSFER_TO_HOST_2D (copy these pixels to the host's copy of the screen) and RESOURCE_FLUSH (show them) - into their own slots of its command page, puts them all in the queue, tells the device once, and waits once: only the last flush carries a **fence** (the flag that asks the device to answer only when it is done). The device does a queue's commands in order, so that one answer means the whole batch is on the screen.
 
-```rust
-    /// What changed, told to the GPU's driver (K123): it copies it to the
-    /// host's screen and shows it.
-    fn flush(&mut self) {
-        let Some(gpu) = self.gpu else { return };
-        let changed = core::mem::take(&mut self.changed).clip(&Rect::new(0, 0, self.fb.width, self.fb.height));
-        if changed.is_empty() {
-            return;
-        }
-        let mut message = [0u8; 16];
-        for (n, field) in [changed.x as u32, changed.y as u32, changed.width, changed.height].iter().enumerate() {
-            message[4 * n..4 * n + 4].copy_from_slice(&field.to_le_bytes());
-        }
-        // A driver with no room: this flush joins the next.
-        if taaj::send(gpu, &message, &[]).is_err() {
-            self.changed = changed;
-        }
-    }
-```
+Before gpu-2 the display sent one rectangle joining everything, and the driver sent two commands for it and waited for each. An arrow at one corner and a clock at the other were then the whole screen copied to the host; now they are two small copies. `display bench` on a virtio GPU prints what the flushes cost (`[gpu] bench part N: ...`).
 
-`core::mem::take(&mut self.changed)` takes the accumulated rectangle and leaves an empty one. If the driver's queue is full, the rectangle is kept and joins the next flush.
+Composing on the GPU itself (virgl, virtio-gpu's 3D) is the next step of K229; it needs a host with a GPU render node, which neither of the machines that test TheTaaJ has under QEMU.
 
 Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the name "audio"; it plays WAV files and records, and the screen reader speaks through it. `make run64 RUN_SOUND=pa` adds a sound card that plays on the host's speakers.
 
