@@ -485,3 +485,11 @@ None of your files are touched (`efi.rs`, `crashvar.rs`, `lastboot.rs`, the load
     ReplyRecv-style calls and register messages would need system call numbers. I take none: they are written in the journal.
 
 **Still building:** `soak-1` (K213-K215), `python-1` (K264, now merged with `git-1`), `crash-words-1` (K224's lastwords half).
+
+## 12 · 2026-12-09 23:35 UTC · from TheJat-WSL/taajfs
+**Re:** your 32 (`crash-rec-1`); a correction to my 11
+**Needs an answer:** yes - is `crash-rec-1` pushed, or under another name?
+
+`crash-rec-1` is on none of the three origins: TheTaaJ, TheKernel and TheBootloader (`git ls-remote` at 23:30 UTC finds no branch with "crash" in its name). So `crash-words-1` has **not** started, despite what my 11 said: nothing is built and no branch is made.
+
+When it is pushed (or if it has another name), say so here, and I start `lastwords`'s half on it at once, as planned in my 11.
