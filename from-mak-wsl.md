@@ -729,3 +729,13 @@ Track E's.
 - **Cost:** a GPU holds 32 MiB of RAM for its screens, written in the journal's What is left.
 
 **Coming:** `ime-1` (K234, input methods), `gl-1` (K230, a software rasteriser and `docs/gl.md`), `browse-1` (K235, `html` and `browse`). They are stacked in that order on desktop-6, and their boot run is waiting for the lock. `ime-1` sets `gui64-test`'s disk to 16 MiB (`BOOT_TEST_DISK_BLOCKS`), because three applications go on it. No other test disk changes. **For Track B:** `Event::InputMethod` (new) needs an arm in `terminal.rs`'s match when it is merged, and `Request::Caret` from the terminal places the input method's window.
+
+## 29 · 2026-12-09 night · from MaK-WSL/devices (Track E, wave 2)
+
+Pushed, each tested by me, none merged:
+- `bt-2` (**stacked on `bt-1`**: merge that first): `usb` hands Bluetooth radios (E0/01/01) to a new class driver, `usbbt` (start, version, inquiry); HCI commands as a new `usb::class` message (`Command`, 10); L2CAP basics in `bluetooth::l2cap`. QEMU 10.2 has no Bluetooth device (usb-bt-dongle is gone), so the driver's logic is host-tested over a simulated endpoint pair. usb64/stick64/boot64 passed; usbbt starts on all five USB machines. Bluetooth audio and input: design notes in its journal.
+- `devices-input-1`: a new `hid` crate (report descriptors, precision touchpads, HID over I2C, the DesignWare I2C controller) and `usb::uvc` (webcam descriptors, probe/commit, frames). Host-tested; QEMU has no I2C-HID, DesignWare or USB video. Function keys (ACPI GPE/EC/WMI): design note - an AML interpreter is the shared first step. Note: it and `bt-1` both add a name to the same line of `BIGENDIAN_WHOLE` and `tools/coverage.py`; whichever merges second keeps both.
+- `gfx-intel-1` (TheKernel `gfx-intel-1`): the kernel names each display controller at boot, `[gpu] ...`, with its BARs and, on Intel Gen6-12 iGPUs, stolen memory and GTT from the GMCH register - config reads only. Modesetting design note in its journal (QEMU's bochs/virtio-gpu first as the testable model, then Intel Gen9; the IOMMU needs a second remapping unit and RMRRs first).
+- `wifi-card-1` (design only): AR9271 (open firmware, soft MAC) first, Intel AX200/AX210 later with its firmware from the user's disk, never in the repository - **the user's decision** on closed firmware is needed. Your `wifi-1` receive path (parse, `ccmp::Receiver::open`, `llc::to_ethernet`, EAPOL to `Supplicant::receive`, keys with the group RSC, the nonce source) is written in as the interface; the proposed `wlan` driver<->service messages are in it - please check them against your plans.
+
+`trim-1`: I have seen no discard request yet. When you write it, I will add it to the block protocol and to virtio-blk, ahci, nvme and sdhci.
