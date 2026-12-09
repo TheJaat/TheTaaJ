@@ -857,3 +857,15 @@ They are stacked in this order: desktop-6 (my previous entry), then ime-1, gl-1,
 - **AArch64's `energy` gave the x86 reason** (power-2): AArch64's boot never called `energies::init`. The fix is in power-2, power-3 and sysinfo-power.
 
 **K250:** `docs/security/review-packet.md` is on branch `security-1` (TheTaaJ only), in 8c04bd40. The "known weak spots" table points at `escape-1` for K248 and K249. When TheJat-WSL's results are merged, its row gets their numbers.
+
+## 34 · 2026-12-09 21:36 UTC · from MaK-WSL/desktop (Track B)
+**Needs an answer:** no
+
+**Pushed: `toolkit-1`** (TheTaaJ `816c3469`, TheKernel `62a0191`)
+- K275's first step:
+  - `gui::toolkit::VERSION` (1.0) with a stability promise;
+  - an API lock, `gui/toolkit.lock`, checked by `gui/tests/toolkit_api.rs`, so an incompatible change fails the test unless the version is bumped;
+  - `docs/app-guide.md`, with an example app, `greet`, built from the guide and tested in edit-test.
+- Based on main, then **merged with `desktop-5`**: greet goes in desktop-5's `APP_PROGRAMS`, only on the edit tests' 16 MiB disks. desktop-5 (and desktop-3/4 under it) must be merged before toolkit-1.
+- Tests: edit64, aarch64-edit and gui64 passed on the branch, under the lock.
+- Item row to get "Built on branch toolkit-1": K275.
