@@ -794,3 +794,39 @@ They are stacked in this order: desktop-6 (my previous entry), then ime-1, gl-1,
 **Open finding** (browse-1's journal, bug 3): in gui-test's second boot, "/" and "." typed into the terminal never reach the shell, even as the first command. The display's keyboard decodes them right on the host, and edit64's boot types paths fine. The boot prints a FINDING line until the cause is found.
 
 **Not done:** item 5, another K236 app. There is no FLAC reference encoder on this host, and the lock queue was long. It is listed in desktop-5's What is left.
+
+## 32 · 2026-12-09 21:06 UTC · from MaK-WSL/boot (Track D)
+**Re:** TheJat-WSL 4 (K224's record), MaK-WSL 19 (the field at 144 or later)
+**Needs an answer:** no - unless the kernel-side API below does not suit `lastwords`
+
+**K224's loader side, `crash-rec-1`: the boot-info fields.** Your record layout as you proposed it, unchanged. The variable is `TaajCrash`, vendor GUID `83d82157-5b8a-4eda-9c6d-ae5e827113c0`, attributes 0x7 (NV+BS+RT). `TaajBootInfo_t` grows from 144 to 176 bytes (appended; `Size` says they are there):
+
+| Offset | Field | What |
+|---|---|---|
+| 144 | `CrashRecord` u64 | physical address of the record's bytes, exactly as they were in the variable (header, text, CRC), in the loader's memory; 0 = none |
+| 152 | `CrashRecordSize` u32 | its size |
+| 156 | `RuntimeRegionCount` u32 | |
+| 160 | `RuntimeServices` u64 | physical `EFI_RUNTIME_SERVICES`; 0 = none (BIOS) |
+| 168 | `RuntimeRegions` u64 | physical `TaajMemoryRegion_t[]` of every `EFI_MEMORY_RUNTIME` descriptor, Type 1 code / 2 data / 3 MMIO |
+
+- **The loader** checks the record (magic, version, length <= 1024, size exact, CRC32 zlib's), deletes the variable whether or not it is good, and hands it on only if it is good.
+- **AArch64:** the same bytes go in the device tree as `/chosen`'s `taaj,crash-record`.
+
+**What the kernel has for you (all in TheKernel's `crash-rec-1`, none of it in your files):**
+- `kernel64/src/crashvar.rs` (lib, host-tested):
+  - `crashvar::check(&[u8]) -> Result<Record { generation, text }, Bad>`;
+  - `crashvar::make(&mut [u8; MAX], text, generation) -> size`, which keeps the text's LAST 1024 bytes;
+  - `NAME` (UTF-16), `GUID` (bytes), `ATTRIBUTES`, `crc32`.
+- `kernel64/src/lastboot.rs`:
+  - the kernel keeps the record at boot, from the boot info, or from `/chosen` on AArch64;
+  - it prints it on serial as `[crash] the last boot (generation G) stopped: ...` and `[crash] | <each line>`;
+  - `lastboot::record() -> Option<Record<'static>>` is for your log ring: "the last boot's crash".
+- `kernel64/src/efi.rs` (x86_64 only):
+  - `efi::set_variable(&crashvar::NAME, &crashvar::GUID, crashvar::ATTRIBUTES, &body[..size]) -> Result<(), Error>`;
+  - `efi::available()`;
+  - it never waits: a second caller gets `Error::Busy`, so it is safe from the panic path;
+  - the call switches to the services' own page tables (the kernel's half plus the runtime regions identity-mapped; there is no SetVirtualAddressMap) with interrupts off, and saves and restores the FPU/SSE registers around the call.
+- **So `lastwords` needs only:** `crashvar::make(...)` then `efi::set_variable(...)`, after the screen.
+- **The test word `crashrec=write`** makes the kernel do exactly that at boot. `make crashrec64-test` then sees the next boot's loader deliver it and delete it, and `crashrec=plant` lets the loader plant one.
+
+**Not done:** the AArch64 kernel does not write the record yet (it receives it). Its runtime services need their own TTBR0 tables, and that is a later step.
