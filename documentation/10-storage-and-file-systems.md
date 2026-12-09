@@ -251,7 +251,7 @@ pub mod protocol {
 
 **One store trait, several stores.** The service is generic over a trait, `Store`. Each method is one request's worth of work, and "a refused request must change nothing":
 
-`fileserver/src/lib.rs:753-766`
+`fileserver/src/lib.rs:808-821`
 
 ```rust
 /// Wherever files are kept. Each method is one request's worth of work;
@@ -1317,7 +1317,7 @@ It stops short because a bank can see your face. A channel request carries no id
 
 The kernel knows nothing about files, so it cannot tell a "read" message from a "remove" message. Entry 022 weighed three options: the client says "I am read-only" (useless; a cheat leaves it out), the service keeps a table of clients (channels are anonymous on purpose), or **a different channel for each kind of access**. The third was chosen. `fs` listens on two request channels; requests on the second may only read.
 
-The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1131-1157`, shown in full:
+The rule is checked once, at the door, before the operation runs and before the name is looked at. This is `fileserver/src/lib.rs:1192-1218`, shown in full:
 
 ```rust
 pub(crate) fn answer_request(store: &mut impl Store, access: Access, request: &Request, out: &mut [u8], hidden: Option<(&str, usize)>) -> Result<usize, Status> {
@@ -1631,7 +1631,7 @@ Entry 093 measured five ways of writing a megabyte; all took about 2.4 s, which 
 
 The client side copies the data into a new memory object, then lends it, read-only, once per megabyte:
 
-`user/src/files.rs:838-859`
+`user/src/files.rs:847-868`
 
 ```rust
 fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64, data: &[u8]) -> Result<u64, FileError> {
@@ -1657,7 +1657,7 @@ fn write_through_memory(channel: Handle, patience: u64, name: &str, offset: u64,
 
 The service checks everything before touching the store, inside a closure called at once so that `?` can be used for every early refusal:
 
-`fileserver/src/lib.rs:968-981`
+`fileserver/src/lib.rs:1029-1042`
 
 ```rust
     let written = (|| {
@@ -3104,6 +3104,60 @@ On the host: `tfstool copies v.img`, then damage a byte of a directory block. `t
 ### Read more
 
 - Entry NNN, copies-1: A copy of every metadata block, and mending from it, version 16 ([the journal's list](../docs/journal/README.md))
+
+---
+
+## 10.35 How full: SPACE, statvfs and df
+
+### The idea
+
+A program about to write a big file, an installer, or a person wondering why a write failed all need to know how big the volume is and how much room is left. POSIX's `statvfs` says it for the file system a path is on, and `df` prints it for each one.
+
+### An analogy
+
+The gauge on a fuel tank. It tells you nothing about any one trip, only how much the tank holds and how much is left.
+
+### How TheTaaJ does it
+
+Entry NNN (`df-1`, K227) added the file protocol's request 35, **SPACE**. It goes to the volume a path is on, as STAT does. Its answer is the block size, the blocks, the free blocks and those a program may have, the longest name, and a read-only flag. Each store says what it knows:
+- **TaajFS:** the superblock's blocks and the free map's count. Every free block is a program's to have, since a commit that would not fit is refused (Full) and leaves the volume as it was.
+- **FAT:** its clusters and the free ones, which FSInfo says or the table is counted for.
+- **Files in memory, `/proc`, `/dev`, `/system`:** cannot say, and answer NotSupported rather than make a number up.
+
+The service adds the read-only flag when the channel the request came on can only look:
+
+`fileserver/src/lib.rs:1361-1366`
+
+```rust
+        protocol::SPACE => {
+            store.stat(name)?;
+            let mut space = store.space()?;
+            if access == Access::ReadOnly || store.read_only() {
+                space.flags |= protocol::SPACE_READ_ONLY;
+            }
+```
+
+On top of it:
+- **The client:** `Files::space` and `File::space`.
+- **libc:** `statvfs` and `fstatvfs` (`libc/src/statvfs.rs`), which said ENOSYS before. TaajFS has no fixed table of files, so `f_files` is the blocks, as btrfs says. A store that cannot say is ENOSYS.
+- **`df`:** a C program on `statvfs` alone, so the same file builds on the host and agrees with GNU's `df` there. With no paths it shows `/`, and `/mnt`, `/tmp` and `/system` when their numbers are not `/`'s. A program here cannot read a table of mounts.
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where the numbers come from | A request of the file service, per volume | A kernel call: the kernel does not know what a file system holds |
+| A store that cannot say | NotSupported, and ENOSYS from libc | A made-up size for files in memory: a number nobody could act on |
+| `df` | C on `statvfs`, built like the other C programs | A Rust program: `statvfs` would then be tested by no program |
+| `df`'s list | `/`, then the mount points whose numbers differ | A mount table: the namespace is each program's own, and the file service does not give it out |
+
+### See it work
+
+At TheTaaJ's shell: `df`, `df -h`, `df /mnt /tmp` (with a FAT volume on a second disk). `/mnt`'s size is the one the `[mnt] ready:` line says; `/tmp` says it cannot say. On the host: `cargo test` in `fileserver/` (SPACE on TaajFS, on each kind of FAT, in memory), and `make mnt64-test aarch64-mnt-test`.
+
+### Read more
+
+- Entry NNN, df-1: How full a volume is, SPACE, statvfs and df ([the journal's list](../docs/journal/README.md))
 
 ---
 

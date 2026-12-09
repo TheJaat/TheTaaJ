@@ -224,3 +224,4 @@ files 1 Indexes 31 name:text8 number:u64 data:bytes &answer
 files 1 Mkindex 32 name:text8 number:u64 data:bytes &answer
 files 1 Rmindex 33 name:text8 number:u64 data:bytes &answer
 files 1 Live 34 name:text8 number:u64 data:bytes &answer &events
+files 1 Space 35 name:text8 number:u64 data:bytes &answer

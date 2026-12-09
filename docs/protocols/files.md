@@ -459,6 +459,19 @@ A live query (J113): the files under the directory `name` that match the query i
 
 Handles, in order: answer, events.
 
+## Space (request 35)
+
+How big the volume `name` is on is, and how much room is left (K227: df, statvfs): an Answer of the block size (u32), the blocks, the free blocks and those a program may use (u64 each), the longest name (u32) and flags (u32: 1 read-only), little-endian. NotSupported where the store cannot say.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 35 |
+| 1 | name | text8 |
+| after | number | u64 |
+| after | data | bytes |
+
+Handles, in order: answer.
+
 ## Answer (a reply)
 
 What most requests are answered: a Status (0 Ok ... 22 NotIndexed), then what the request says.

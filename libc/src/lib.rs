@@ -119,6 +119,7 @@ pub mod sched;
 pub mod semaphores;
 pub mod spawn;
 pub mod status;
+pub mod statvfs;
 pub mod string;
 pub mod words;
 pub mod sh;

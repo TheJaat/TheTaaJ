@@ -375,6 +375,9 @@ TAAJ_LDFLAGS = -static -nostdlib --gc-sections -s -T user/user.ld
 # as on any terminal. Under KVM this happens every time.
 ifeq ($(HAVE_CC),yes)
 C_PROGRAMS   = chello cmem cprint cfile cstdio cwords cask cprimes cnet cfloat clib ccrypto ctty less sh $(C_TOOLS)
+# df (K227): each volume's size and room, through statvfs - not among
+# C_TOOLS, which are held to GNU's output byte for byte.
+C_PROGRAMS  += df
 # termios (J85): ctty finds the terminal as its shell left it, makes it
 # raw, and reads three keys - Ctrl+C among them, a key there and not a
 # signal - once it says it is raw (see:), and puts the mode back.
