@@ -15,9 +15,17 @@
 //! which carries the right). Anyone else is ESRCH: TheTaaJ gives a
 //! program no way to reach a process it was not handed.
 //!
-//! The scheduling policy is always SCHED_OTHER. SCHED_FIFO and SCHED_RR
-//! (fixed real-time priorities) are classes the kernel does not have yet
-//! (K99): asking for them is EPERM, as for a program without the right.
+//! The policies (K253): SCHED_OTHER is the kernel's fair and background
+//! classes (priorities 0 to 19, `nice`'s numbers). SCHED_FIFO and
+//! SCHED_RR are its real-time class (K99: priorities -20 to -1, each a
+//! FIFO, strict), POSIX's 1..99 mapped onto it by `abi::sched::realtime`
+//! - so a program written for Linux's numbers keeps them. They are
+//! within the caller's ceiling like any priority: EPERM above it, which
+//! for anything the shell or posix_spawn starts means every real-time
+//! request, as on Linux without CAP_SYS_NICE. Only a program its starter
+//! trusted with a better ceiling (init gives its watched services one)
+//! gets real time. The kernel has no time slice among real-time equals,
+//! so SCHED_RR is SCHED_FIFO here, and reads back as SCHED_FIFO.
 
 use crate::descriptors::fail;
 use crate::errno::{EACCES, EINVAL, EPERM, ESRCH};
@@ -200,70 +208,132 @@ pub unsafe extern "C" fn pthread_getaffinity_np(thread: usize, size: usize, set:
     unsafe { get_affinity(abi::sched::THREAD, id, size, set) }
 }
 
-/// The policies: SCHED_OTHER only, its one priority 0.
-fn check_policy(policy: c_int, param: *const SchedParam) -> c_int {
-    match policy {
-        // SAFETY: a null param is the caller's mistake, said as EINVAL.
-        SCHED_OTHER if !param.is_null() && unsafe { (*param).sched_priority } == 0 => 0,
-        SCHED_OTHER => EINVAL,
-        SCHED_FIFO | SCHED_RR => EPERM, // no real-time class yet (K99)
-        _ => EINVAL,
+/// Who a policy call is for: (target, id) for the kernel, as the
+/// affinity calls do - 0 the calling thread (as on Linux), a child every
+/// thread of the child. None if `pid` is nobody this program can reach.
+fn policy_target(pid: c_int) -> Option<(u64, u64)> {
+    if pid == 0 {
+        Some((abi::sched::THREAD, 0))
+    } else {
+        process(pid).map(|handle| (abi::sched::PROCESS, handle))
     }
 }
 
-/// `sched_setscheduler(pid, policy, param)`: SCHED_OTHER with priority
-/// 0, which every thread already has; FIFO and RR are EPERM.
+/// The kernel's priority for `policy` and `param`, or an error number.
+/// SCHED_FIFO and SCHED_RR are the kernel's real-time class (K99):
+/// POSIX's 1..99 mapped onto -1..-20 (`abi::sched::realtime`). SCHED_OTHER
+/// takes priority 0 only; it keeps a fair thread's nice, and brings a
+/// real-time one back to the default (`current`: the thread's priority
+/// now).
+fn wanted(policy: c_int, param: *const SchedParam, current: i64) -> Result<i64, c_int> {
+    if param.is_null() {
+        return Err(EINVAL);
+    }
+    // SAFETY: not null; the rest is the caller's promise.
+    let asked = i64::from(unsafe { (*param).sched_priority });
+    match policy {
+        SCHED_OTHER if asked == 0 => {
+            Ok(if current <= abi::sched::REALTIME_LEAST { abi::sched::DEFAULT } else { current })
+        }
+        SCHED_FIFO | SCHED_RR => abi::sched::realtime(asked).ok_or(EINVAL),
+        _ => Err(EINVAL),
+    }
+}
+
+/// The policy and POSIX priority of a kernel priority: the real-time
+/// class is SCHED_FIFO - its threads run in order, each until it blocks
+/// or gives way (a scheduling context, K97, bounds one), so a thread
+/// asked SCHED_RR reads back SCHED_FIFO.
+fn policy_of(priority: i64) -> (c_int, c_int) {
+    match abi::sched::posix(priority) {
+        Some(posix) => (SCHED_FIFO, posix as c_int),
+        None => (SCHED_OTHER, 0),
+    }
+}
+
+/// Sets `policy` for (target, id): its priority read, the new one
+/// worked out, and set - EPERM above the caller's ceiling.
+fn set_policy(target: u64, id: u64, policy: c_int, param: *const SchedParam) -> c_int {
+    let Ok(level) = taaj::sched_get(target, id, abi::sched::PRIORITY) else { return ESRCH };
+    let priority = match wanted(policy, param, abi::sched::priority(level)) {
+        Ok(priority) => priority,
+        Err(error) => return error,
+    };
+    match taaj::sched_set(target, id, abi::sched::PRIORITY, abi::sched::level(priority)) {
+        Ok(()) => 0,
+        Err(Error::AccessDenied) => EPERM,
+        Err(_) => ESRCH,
+    }
+}
+
+/// The policy and priority of (target, id); None if it is gone.
+fn get_policy(target: u64, id: u64) -> Option<(c_int, c_int)> {
+    let level = taaj::sched_get(target, id, abi::sched::PRIORITY).ok()?;
+    Some(policy_of(abi::sched::priority(level)))
+}
+
+/// `sched_setscheduler(pid, policy, param)`: SCHED_OTHER (priority 0),
+/// or SCHED_FIFO and SCHED_RR (1..99) in the kernel's real-time class -
+/// EPERM above the caller's ceiling, which for a program the shell
+/// started is the default: only a program its starter trusted gets a
+/// real-time priority, as on Linux without CAP_SYS_NICE.
 #[no_mangle]
 pub extern "C" fn sched_setscheduler(pid: c_int, policy: c_int, param: *const SchedParam) -> c_int {
-    if pid != 0 && process(pid).is_none() {
-        return fail(ESRCH);
-    }
-    match check_policy(policy, param) {
+    let Some((target, id)) = policy_target(pid) else { return fail(ESRCH) };
+    match set_policy(target, id, policy, param) {
         0 => 0,
         error => fail(error),
     }
 }
 
-/// `sched_getscheduler(pid)`: always SCHED_OTHER.
+/// `sched_getscheduler(pid)`: SCHED_FIFO for the real-time class, else
+/// SCHED_OTHER.
 #[no_mangle]
 pub extern "C" fn sched_getscheduler(pid: c_int) -> c_int {
-    if pid != 0 && process(pid).is_none() {
-        return fail(ESRCH);
+    let Some((target, id)) = policy_target(pid) else { return fail(ESRCH) };
+    match get_policy(target, id) {
+        Some((policy, _)) => policy,
+        None => fail(ESRCH),
     }
-    SCHED_OTHER
 }
 
-/// `sched_setparam(pid, param)`: priority 0 is all SCHED_OTHER has.
+/// `sched_setparam(pid, param)`: a new priority in the policy it has.
 #[no_mangle]
 pub extern "C" fn sched_setparam(pid: c_int, param: *const SchedParam) -> c_int {
-    sched_setscheduler(pid, SCHED_OTHER, param)
+    let Some((target, id)) = policy_target(pid) else { return fail(ESRCH) };
+    let Some((policy, _)) = get_policy(target, id) else { return fail(ESRCH) };
+    match set_policy(target, id, policy, param) {
+        0 => 0,
+        error => fail(error),
+    }
 }
 
-/// `sched_getparam(pid, param)`: priority 0.
+/// `sched_getparam(pid, param)`: 0 for SCHED_OTHER, 1..99 for the
+/// real-time class (the least POSIX number for the kernel's priority).
 ///
 /// # Safety
 /// `param` must be valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn sched_getparam(pid: c_int, param: *mut SchedParam) -> c_int {
-    if pid != 0 && process(pid).is_none() {
-        return fail(ESRCH);
-    }
+    let Some((target, id)) = policy_target(pid) else { return fail(ESRCH) };
     if param.is_null() {
         return fail(EINVAL);
     }
+    let Some((_, priority)) = get_policy(target, id) else { return fail(ESRCH) };
     // SAFETY: the caller's promise.
-    unsafe { (*param).sched_priority = 0 };
+    unsafe { (*param).sched_priority = priority };
     0
 }
 
 /// `sched_get_priority_max(policy)` and `_min`: 0 for SCHED_OTHER (its
 /// static priority; `nice` is the dynamic one), Linux's 1..99 for the
-/// real-time policies a program may name but not yet use.
+/// real-time policies - twenty kernel priorities underneath, so nearby
+/// numbers may share one.
 #[no_mangle]
 pub extern "C" fn sched_get_priority_max(policy: c_int) -> c_int {
     match policy {
         SCHED_OTHER => 0,
-        SCHED_FIFO | SCHED_RR => 99,
+        SCHED_FIFO | SCHED_RR => abi::sched::REALTIME_MAX as c_int,
         _ => fail(EINVAL),
     }
 }
@@ -272,37 +342,39 @@ pub extern "C" fn sched_get_priority_max(policy: c_int) -> c_int {
 pub extern "C" fn sched_get_priority_min(policy: c_int) -> c_int {
     match policy {
         SCHED_OTHER => 0,
-        SCHED_FIFO | SCHED_RR => 1,
+        SCHED_FIFO | SCHED_RR => abi::sched::REALTIME_MIN as c_int,
         _ => fail(EINVAL),
     }
+}
+
+/// A pthread's kernel thread: 0 for the caller.
+fn thread_target(thread: usize) -> Option<u64> {
+    if thread == crate::threads::pthread_self() { Some(0) } else { crate::threads::kernel_id(thread) }
 }
 
 /// `pthread_setschedparam(thread, policy, param)`: as sched_setscheduler,
 /// for one thread; an error number, not errno.
 #[no_mangle]
 pub extern "C" fn pthread_setschedparam(thread: usize, policy: c_int, param: *const SchedParam) -> c_int {
-    if thread != crate::threads::pthread_self() && crate::threads::kernel_id(thread).is_none() {
-        return ESRCH;
-    }
-    check_policy(policy, param)
+    let Some(id) = thread_target(thread) else { return ESRCH };
+    set_policy(abi::sched::THREAD, id, policy, param)
 }
 
-/// `pthread_getschedparam(thread, policy, param)`: SCHED_OTHER, 0.
+/// `pthread_getschedparam(thread, policy, param)`.
 ///
 /// # Safety
 /// `policy` and `param` must be valid for writing.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_getschedparam(thread: usize, policy: *mut c_int, param: *mut SchedParam) -> c_int {
-    if thread != crate::threads::pthread_self() && crate::threads::kernel_id(thread).is_none() {
-        return ESRCH;
-    }
+    let Some(id) = thread_target(thread) else { return ESRCH };
     if policy.is_null() || param.is_null() {
         return EINVAL;
     }
+    let Some((which, priority)) = get_policy(abi::sched::THREAD, id) else { return ESRCH };
     // SAFETY: the caller's promise.
     unsafe {
-        *policy = SCHED_OTHER;
-        (*param).sched_priority = 0;
+        *policy = which;
+        (*param).sched_priority = priority;
     }
     0
 }
