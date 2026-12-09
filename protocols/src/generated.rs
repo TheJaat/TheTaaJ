@@ -3,6 +3,7 @@ pub mod audit;
 pub mod block;
 pub mod display;
 pub mod files;
+pub mod imaged;
 pub mod init;
 pub mod init_power;
 pub mod init_services;

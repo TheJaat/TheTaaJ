@@ -219,3 +219,6 @@ files 1 Attrs 26 name:text8 number:u64 data:bytes &answer
 files 1 AttrRead 27 name:text8 number:u64 data:bytes &answer
 files 1 AttrWrite 28 name:text8 number:u64 data:bytes &answer
 files 1 AttrRemove 29 name:text8 number:u64 data:bytes &answer
+imaged 1 Version 0 version:u16 &answer
+imaged 1 Prepare 1 version:u16 flags:u16 length:u16 path:text &file
+imaged 1 Prepared reply status:u32 reason:text &image

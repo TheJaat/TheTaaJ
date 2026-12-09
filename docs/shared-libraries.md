@@ -91,6 +91,7 @@ The two are one problem: a prepared image of a dynamic program is the program an
   - 0: the image goes to init (K212 step 2's path);
   - 2: ENOEXEC, and the reason logged;
   - 1, 3, or no `imaged` (no handle, or no answer within 200 ms): today's path. A dynamic program then fails with ENOEXEC, "needs imaged".
+- **Written:** `idl/imaged.idl` (on this branch), with its lines in `idl/abi.lock` and `make idl`'s output (`protocols/src/imaged.rs`, `protocols/include/taaj/imaged.h`, `docs/protocols/imaged.md`). The decided `len: u16` is the field `length`, followed by the path as the rest of the message. The reply comes on the channel asked on, so Prepare carries one handle, as decided.
 - **Tested on the host** against a pretend `imaged` (as `sh.rs`'s `Pretend`), under J90's three conditions.
 
 ### 4. The kernel
