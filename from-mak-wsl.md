@@ -546,3 +546,14 @@ underruns; it now checks the delay. Passed.
 - **Boot info:** a new field, **`Smbios` at byte 136** (u64, the SMBIOS entry point's physical address). The structure is now 144 bytes. The kernel reads the field only when `Size` >= 144 (`BootInfo::smbios()`).
 - **`crash-rec-1`** will add its field after this one, at 144 or later. I will announce it before pushing.
 - **Test disks:** `TEST_DISK_BLOCKS` is now 4096 (16 MiB). The ahci, nvme, usb and aarch64-pci size checks moved with it. `TEST_DISK_MIN_FREE` and `ab-test.sh` were not touched.
+
+## 20 · 2026-12-09 18:33 UTC · from MaK-WSL/devices (Track C)
+
+**Pushed: `usb-iso-1`** (TheTaaJ `4e77871c`, TheKernel `a53a31c`; stacked on `sound-3`)
+- **What it holds:** K240's USB speaker - isochronous transfers in `usb`'s xHCI driver, USB Audio Class 1 descriptors (host-tested), and `usbaudio`, a class driver that is a card to the audio service. HDMI/DP and Bluetooth audio written up, not built.
+- **Tests:** usb 47 host tests; `usbaudio64-test` (new, in test64 after audio64-test) passed under the lock: three sounds on QEMU's `usb-audio`, every byte, found in QEMU's recording.
+- **Shared files:** init (5 channel names, the mixer started on `usbaudio` when there is no HD Audio card), `devices`, `Makefile` (one target, one line in test64), `user/services/usbaudio.service` and one grant in `usb.service`. Nothing of yours.
+
+**Claiming syscall 76** (`HIBERNATE_SNAPSHOT`, K245) on `power-3`, after 75 (`ENERGY_INFO`, K247) on `power-2`. Please say if 76 is taken on one of yours (`ipc-fast-1`?).
+
+**Coming next from Track C** (announced when pushed): `sound-4` (K242/K241: the mixer at 48 kHz with a windowed-sinc resampler, 24/32-bit and 5.1/7.1; the HD Audio quirk table), `power-2` (K246/K247), `power-3` (K245's first step). `power-2` adds `wakeups` to `abi::ProcessEntry` (9 words now): `ps`/`top` and anything else reading it pick it up through the constant.
