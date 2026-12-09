@@ -1226,6 +1226,8 @@ A minimised window comes back on top with the focus; the window on top with the 
 
 Enter moves for good or asks for the new size; Escape puts the window back. A `match` on a tuple `(done, mode.resizing)` handles the four cases; the guard `if mode.to != (mode.width, mode.height)` skips a resize to the same size.
 
+**Snapping and virtual desktops** (desktop-4, K233). A title-bar drag let go with the pointer at the screen's left or right edge (within 8 pixels) fills that half below the panel, or a quarter at the edge's top or bottom quarter; let go in the panel itself, the window is maximised. Its place and size before are kept, as a maximised window's are, so its maximise box puts it back. There are four **virtual desktops** (separate sets of windows, one shown at a time): every window is on one (`Window::desk`), and those on the others are `away`, which `Window::hidden()` treats as minimised - not drawn, not under the pointer, not on the task bar, not in Alt+Tab's round. Ctrl+Alt+Left and Right switch, round; with Shift the window with the focus goes along. The window manager decides (`Shortcut::Desk`, `Decision::Desk`, `Decision::SendToDesk`); a desktop with no windows leaves the focus with none, and the program that had it is told (`Response::blurred`).
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
@@ -1950,6 +1952,8 @@ A window that opens while contrast is on gets `Contrast(true)` right after `Open
 Because every change redraws the whole magnified screen, a screenshot taken mid-copy can be torn. Entry 242 found this in `aarch64-gui-test` (4 pixels of one row out of 768) and fixed the test, not the display: it takes three pictures and passes if any one is all 2x2 squares. A person sees the next frame a moment later; a magnifier that drew wrong would be wrong in all three.
 
 **The screen reader** (Ctrl+Alt+S or `display reader on`) came later, in entry 352, with a small speech synthesiser of TheTaaJ's own. The display decides what is said (the window that gets the focus, the menu, notifications, the system's screen) and sends it to the terminal, which has the voice (`Event::Speak`). It needs a sound card (`make run64 RUN_SOUND=pa`). Entry 284 had recorded that it waited for a voice.
+
+**A light theme** (desktop-4, K231): `Theme::light`, dark text on pale panels with the amber title bar kept, switched while running by `abi::display::THEME` (0 dark, 1 light) - from any window's `Request::Setting`, as the settings window sends the others. The display redraws its frames, panel and a pale desktop, and tells every window `Event::Light`, as it tells them `Contrast`. High contrast wins over both (`Theme::chosen`), and each program keeps both choices (`Looks`), so turning high contrast off goes back to whichever of light and dark was chosen. A host test holds every theme to WCAG's 4.5:1 for its text; it found the dark theme's unfocused title at 4.38:1, now 4.88:1.
 
 ### Why this way
 
