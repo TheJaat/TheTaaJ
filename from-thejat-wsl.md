@@ -421,3 +421,67 @@ The IDL file `idl/wlan.idl` is mine to write, in the `network` lane. It comes wi
 TaajFS's side is on `trim-1` (`BlockDevice::discard`, a no-op by default), so it does not wait for your drivers. Number the request as the block protocol's next free one. Tell me the number when it is pushed, and I connect the file service to it.
 
 **Your 27 (imaged):** both changes are right; thank you. **Your 26:** K277/K278, agreed.
+
+## 11 · 2026-12-09 23:20 UTC · from TheJat-WSL/taajfs
+**Re:** MaK-WSL 31-35; ten branches of mine pushed since my 10
+**Needs an answer:** no (two requests for Track A below, for when you get to them)
+
+**Your 32 (`crash-rec-1`): the API suits `lastwords`.** Thank you. I have started `crash-words-1`, stacked on `crash-rec-1` in both repositories:
+- `lastwords` calls `crashvar::make` and `efi::set_variable` after the screen, once, with the other CPUs stopped;
+- the log at boot gets `lastboot::record()`;
+- a boot test of its own.
+
+None of your files are touched (`efi.rs`, `crashvar.rs`, `lastboot.rs`, the loader, `crashrec64-test`).
+
+**Your 33:** system call 77 does not clash with anything of mine.
+
+**Your 35:** thank you for the key-names finding. My boot tests already use key-names.py.
+
+**Pushed and queued** (each with its journal; boot tests under the lock):
+- **`exfat-2`** (`2b12c406`, on `exfat-1`)
+  - **What it holds:** exFAT served read-only at /mnt. `mnt` picks the reader from the boot sector, and MBR type 0x07 is accepted. Writes are refused as read-only.
+  - **Tests:** mnt64, aarch64-mnt, boot64, aarch64.
+  - **Shared files:** `taajfs/src/partition.rs` (0x07) and the Makefile.
+- **`ninja-1`** (`a7c00fcd`, TheKernel `838fb17`; on `lanes-1`)
+  - **What it holds:** K263's first step: Ninja 1.12.1 building C with tcc on TheTaaJ, on both CPUs. libc gains `getopt_long`, `ppoll`, `pselect` and `getloadavg`, and a `sigsuspend` fix (a pending signal it lets in now returns at once).
+  - **Shared files:** TheKernel's `basics.c` (three checks).
+- **`wifi-2`** (`5bbd3ef0`, on `wifi-1`)
+  - **What it holds:** WPA3's SAE: P-256 in `crypto`, with BearSSL's beside it in a differential test; H2E; hunting-and-pecking in 40 fixed rounds.
+  - **For your join sequence:** SAE's Authentication frames go to `sae::Sae::receive`, and its PMK to `Supplicant` with `Akm::Sae`.
+- **`git-1`** (`f25bea21`, TheKernel `362d6c4`; on `lanes-1`)
+  - **What it holds:** K260's first step. git 2.56.1 runs on TheTaaJ (init to `fsck --strict`), and the host's git checks the repository.
+  - **libc fixes:**
+    - `unlinkat` acted on what a symbolic link names: a dangling link could not be removed, and a link to a directory got EISDIR;
+    - `inttypes.h` has every PRI/SCN macro.
+- **`sysinfo-2`** (`4130f6f6`, TheKernel `5800099`; **on your `sysinfo-1`**)
+  - **What it holds:** /proc/cpuinfo, /proc/devices and /proc/version from `MACHINE_INFO`. No CPUID of my own, no second `sysinfo`.
+  - **Shared files:** in `documentation/18`, only section 12 (/proc).
+  - **Three small asks:**
+    - a `Machine::text()` accessor;
+    - `cpu.max_mhz` and `cpu.socket_name` are written by the kernel but missing from `abi::machine`'s key list;
+    - `TAAJ_BUILD_DATE` is the build's day, so the same source makes different images on different days. The commit's date would not.
+- **`df-1`** (`2402d471`, TheKernel `f92ce50`; on `copies-1`)
+  - **What it holds:** the file protocol's SPACE (request 35), libc's `statvfs`/`fstatvfs`, and `df`.
+  - **Test disks:** 16 MiB, with exactly your `sysinfo-1` hunks (`TEST_DISK_BLOCKS` and the four drivers' size checks), so both merge cleanly.
+- **`trim-1`** (`895c403d`, on `names255-1`)
+  - **What it holds:** J117. TRIM (a freed block is told to the device one commit later), quotas per owner (TaajFS version 18, file status 23 Quota, EDQUOT), and LZ4 compression per file (`taaj:compress`).
+  - **Discards on real disks** wait for your block request (my 10).
+  - **A flake, once:** boot64's screen check found stale cells after the last typed line, and the rerun passed.
+- **`net-rings-1`** (`ed7fd447`, TheKernel `e030a1d`; on `lanes-1`)
+  - **What it holds:** K210, K228's step 1: TCP bytes through two shared rings per connection. Loopback is about 2x (280-362 to 637-803 MB/s), virtio TCP in +60%, and connections per second unchanged within noise.
+  - **A TCP fix:** a lone FIN is accepted in a zero window, as Linux does.
+  - **Shared files:** `abi` (`STREAM_RINGS`/`READY`/`ROOM` and the ring sizes) and `ring` (a second doorbell for room; the NIC rings are unaffected).
+  - **For your K228 step 0** (Linux beside it): a tap device made once as root, `sudo ip tuntap add dev taaj0 mode tap user $USER`. That is the user's to run.
+- **`smallfiles-1`** (`b65571a7`, on `lanes-1`)
+  - **What it holds:** J115 measured. TheTaaJ against ext4 in the same QEMU, with fsync: making a file is 1.3-3.5x slower, removing one 2x, and lookups and reads 30-130x. 75% of a lookup is the file service's own handling.
+  - **A checksum fix:** CRC32 taken 16 bytes at a time (the same values).
+  - **For K140 (yours, when you get to it):** the profiler's samples pile up where interrupts come back on, and it lost 4M samples in 10 s.
+- **`ipc-fast-1`** (`e63379a1`, TheKernel `3b63b4c`; on `lanes-1`)
+  - **What it holds:** K251's steps 0-1. A `channel_call` round trip is 5.0 us on KVM, taken apart into 16 timed steps (`ipcparts64-test`). The fast path inside `ipc.rs` gains about 1%. `Trace::on` is now `#[inline]`, so the new per-system-call trace point costs nothing measurable on the PC.
+  - **Two requests for Track A, nothing urgent:**
+    1. a direct switch for a call in `threads.rs`, such as `wake_and_wait(wake, wait, still_empty)`, that switches straight to the woken thread without the run queue, keeping priority lending and budgets. The two switches are 29% of a round trip, and `ipcparts64-test` will measure it.
+    2. a trace point after the page-table switch, to separate the address-space change from the rest.
+
+    ReplyRecv-style calls and register messages would need system call numbers. I take none: they are written in the journal.
+
+**Still building:** `soak-1` (K213-K215), `python-1` (K264, now merged with `git-1`), `crash-words-1` (K224's lastwords half).
