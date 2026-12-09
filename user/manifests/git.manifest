@@ -1,0 +1,13 @@
+# git (K260): only what it uses.
+#   files  the repository and the work tree: it reads and changes them
+#   tmp    its temporary files outside a repository (tempfile.c: $TMPDIR
+#          or /tmp - external diffs, textconv, merge-file)
+#   dev    /dev/null, opened by every git at its start so that 0, 1 and
+#          2 are open, and given to the commands it starts
+#   init   starting programs (posix_spawn, ports/git/git-taaj.patch): its
+#          own commands - fsck runs `git refs verify` and more - hooks,
+#          a pager, an editor
+uses files
+uses tmp
+uses dev
+uses init
