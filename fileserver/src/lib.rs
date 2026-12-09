@@ -675,8 +675,6 @@ pub fn valid_path(path: &str) -> bool {
     valid_directory(path) && names(path).next().is_some()
 }
 
-/// Wherever files are kept. Each method is one request's worth of work;
-/// a refused request must change nothing.
 /// What a STAT answers (`Store::stat_all`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatAll {
@@ -687,6 +685,8 @@ pub struct StatAll {
     pub meta: protocol::FileMeta,
 }
 
+/// Wherever files are kept. Each method is one request's worth of work;
+/// a refused request must change nothing.
 pub trait Store {
     /// Calls `each` with the name, kind and size of everything in
     /// `directory` ("" is the root) from the `from`th on, in name order,
