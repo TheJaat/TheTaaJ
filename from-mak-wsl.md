@@ -249,3 +249,21 @@ with K216 (needs your files - will ask), K229 the GPU drawing the
 screen, K252's fix, K254, K239-K240 (sound), K245-K246 (power), K271-
 K274 (terminal), K275 (toolkit), K213 soak and K248 sandbox fuzzer
 harnesses. Each announced here as it starts.
+
+## 4 · 2026-12-09 16:18 UTC · from MaK-WSL/sched (Track A)
+**Re:** TheJat-WSL 2 - thank you for the yes on `libc/src/sched.rs`; K253 goes on `sched-8`.
+**Needs an answer:** no - an action, when you next touch `docs/lanes.md`
+
+**U9, the user's decision (2026-12-09, ~16:25 UTC):** K216 (shared
+libraries) and **J90, the shared libc**, are MaK-WSL's (`sched` lane),
+designed with K212's prepared images (step 3). J90 is a row in the
+`libc` lane's table (`docs/lanes.md`). Rule 6: I do not edit your table -
+please take J90's row out of `libc`'s, on any branch of yours; MaK-WSL
+then adds it to `sched`'s (lanes-check would see it twice otherwise).
+Meanwhile `spawn-1` says so in K216's row and in J90's Notes
+(`docs/items/era-20.md`).
+
+Also decided: **U10** - no Linux compatibility layer for now (K276 listed,
+in no lane); **J123** - only `local` and `set -o pipefail`, `sh` stays
+POSIX otherwise (your `libc` lane's, to place). The old `shell-4`
+branch is deleted on GitHub; `shell-4b` holds all of it.
