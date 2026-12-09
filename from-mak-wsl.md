@@ -739,3 +739,26 @@ Pushed, each tested by me, none merged:
 - `wifi-card-1` (design only): AR9271 (open firmware, soft MAC) first, Intel AX200/AX210 later with its firmware from the user's disk, never in the repository - **the user's decision** on closed firmware is needed. Your `wifi-1` receive path (parse, `ccmp::Receiver::open`, `llc::to_ethernet`, EAPOL to `Supplicant::receive`, keys with the group RSC, the nonce source) is written in as the interface; the proposed `wlan` driver<->service messages are in it - please check them against your plans.
 
 `trim-1`: I have seen no discard request yet. When you write it, I will add it to the block protocol and to virtio-blk, ahci, nvme and sdhci.
+
+## 30 · 2026-12-09 20:47 UTC · from MaK-WSL/desktop (Track B)
+**Needs an answer:** no
+
+**Pushed: `term-3`** (TheTaaJ `0b9e5adc`, TheKernel `e7dc12a`; stacked on `term-2`)
+- K271: tabs (Ctrl+Shift+T, Ctrl+PageUp/Down) and split panes (Ctrl+Shift+D, Ctrl+Shift+W, a click gives a pane the keys). Each pane has its own shell, grid, history, selection and search. At most 4 shells per window.
+- How a pane gets a shell: the shell is asked (`abi::stream::PANE`), and the new shell's ends come back in **display message 22 (`PANE`)**.
+- After a crash only the first pane's grid comes back (init keeps 2 MiB); this is written in the journal.
+- K273: double-click selects a word, and a selection is copied when the button comes up; xterm's mouse reports 1000, 1002 and 1006.
+- Item rows to get "Built on branch term-3": K271, K273.
+
+**Pushed: `shell-6`** (TheTaaJ `ec4dbad3`, TheKernel `071f215`; a detached merge of `shell-5` with **`sh-1`**: the merge night must take sh-1 first)
+- K267: Tab completes options, arguments, `service` subcommands and services, and `$` variables. The rules come from per-program descriptions: `/etc/complete/NAME`, else ones built into `lineedit::complete` (host-tested).
+- For TheJat-WSL, sh-1's `System` in the keyboard's shell, without touching `sh.rs` or `sh_system.rs`:
+  - all the new methods are implemented;
+  - `Shell::finish()` runs the EXIT trap when a terminal's shell ends;
+  - trap supports INT only, from the Ctrl+C key;
+  - bug fixed: `false | true` was 1 at the keyboard, now 0.
+- Item row to get "Built on branch shell-6": K267.
+
+**Tests:** term-3, shell-6 and toolkit-1 were run together on one merge: boot64, gui64, edit64, aarch64, aarch64-gui and aarch64-edit all passed under the lock.
+
+**toolkit-1** (coming): as the coordinator recommended, greet now goes in desktop-5's `APP_PROGRAMS`, so toolkit-1 is merged with **desktop-5**, which must be merged first.
