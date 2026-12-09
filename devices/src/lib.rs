@@ -25,7 +25,7 @@
 /// the card, display to the inputs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// A disk: blk (virtio), ahci (SATA), nvme. The first is the
+    /// A disk: blk (virtio), ahci (SATA), nvme, sdhci (an SD card). The first is the
     /// system's; the others (on PCI, up to TARGETS) are where K12's
     /// installer may put TheTaaJ.
     Disk,
@@ -128,6 +128,10 @@ pub const BLK_DMA_PAGES: u64 = 9 + 8 * 32;
 /// nvme's DMA memory: room for 8 commands in flight (K10).
 pub const NVME_DMA_PAGES: u64 = (nvme::layout::needed_for(8) / nvme::layout::PAGE) as u64;
 
+/// sdhci's DMA memory (K220): a page for the ADMA2 table, then the most
+/// one request moves (128 KiB) - one command at a time.
+pub const SDHCI_DMA_PAGES: u64 = sdhci::layout::needed(256 * sdhci::BLOCK).div_ceil(4096) as u64;
+
 /// ahci's DMA memory: the command list, received FIS and 8 command
 /// tables in one page, then 128 KiB for each of 8 NCQ commands in flight
 /// (K9) - 257 pages. A disk without NCQ uses the first 128 KiB.
@@ -155,6 +159,9 @@ pub const DRIVERS: &[Driver] = &[
     // for each of 8 commands in flight (K10), and a page for a block a
     // write keeps part of (nvme/src/lib.rs, `layout::needed_for`; K8).
     Driver { name: "nvme", kind: Kind::Disk, dma_pages: NVME_DMA_PAGES, matches: Match::PciClass(nvme::CLASS, nvme::SUBCLASS, nvme::INTERFACE) },
+    // An SD card reader (K220): any interface - "DMA or not" is said
+    // again, more precisely, by its capabilities.
+    Driver { name: "sdhci", kind: Kind::Disk, dma_pages: SDHCI_DMA_PAGES, matches: Match::PciSubclass(sdhci::CLASS, sdhci::SUBCLASS) },
     // Two queues, and forty buffers of a frame each (user/src/bin/nic.rs).
     Driver {
         name: "nic",
@@ -297,6 +304,9 @@ mod tests {
         assert_eq!(name(for_pci(&pci(0x8086, 0x2668, (4, 3, 0x80)))), Some("audio"));
         assert_eq!(name(for_pci(&pci(0x8086, 0x2922, (1, 6, 1)))), Some("ahci"));
         assert_eq!(name(for_pci(&pci(0x1b36, 0x0010, (1, 8, 2)))), Some("nvme"));
+        // QEMU's sdhci-pci; a Ricoh reader without DMA (interface 0).
+        assert_eq!(name(for_pci(&pci(0x1b36, 0x0007, (8, 5, 1)))), Some("sdhci"));
+        assert_eq!(name(for_pci(&pci(0x1180, 0xe822, (8, 5, 0)))), Some("sdhci"));
         assert_eq!(name(for_pci(&pci(0x1b36, 0x000d, (0x0c, 3, 0x30)))), Some("usb"));
         assert_eq!(name(for_pci(&pci(0x1033, 0x0194, (0x0c, 3, 0x30)))), Some("usb"));
         assert_eq!(name(for_pci(&pci(0x8086, 0x100e, (2, 0, 0)))), Some("e1000"));
@@ -329,6 +339,7 @@ mod tests {
         }
         assert_eq!(dma_pages("blk"), Some(BLK_DMA_PAGES));
         assert_eq!(dma_pages("ahci"), Some(257));
+        assert_eq!(dma_pages("sdhci"), Some(33));
         // The controller's own; the sticks' buffer is apart since K78.
         assert_eq!(dma_pages("usb"), Some(69));
         assert_eq!(USB_STICK_BUFFER_PAGES, 33);

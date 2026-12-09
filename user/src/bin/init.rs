@@ -1303,13 +1303,14 @@ fn main() -> i64 {
     ];
     let handle = |name: &str| named.iter().find(|(n, _)| *n == name).map(|&(_, handle)| handle);
 
-    // Which program drives the disk: the virtio one, the SATA one or
-    // the NVMe one. All speak abi::block, on the same channels; nobody
+    // Which program drives the disk: the virtio one, the SATA one, the
+    // NVMe one or the SD card's (K220). All speak abi::block, on the same channels; nobody
     // else knows.
     let disk_driver = match disk {
         None if usb_disk => "usbstorage",
         Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (nvme::CLASS, nvme::SUBCLASS) => "nvme",
         Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (ahci::CLASS, ahci::SUBCLASS) => "ahci",
+        Some((Device::Pci(info), _, _)) if (info.class, info.subclass) == (sdhci::CLASS, sdhci::SUBCLASS) => "sdhci",
         _ => "blk",
     };
     // Which program drives the network card: the virtio one or the

@@ -10,6 +10,7 @@ abi = { path = "../kernel/abi" }
 virtio = { path = "../virtio" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
+sdhci = { path = "../sdhci" }
 e1000 = { path = "../e1000" }
 usb = { path = "../usb" }
 hda = { path = "../hda" }
