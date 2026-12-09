@@ -46,12 +46,19 @@ One terminal window held one shell. A second shell meant `terminal`, a second wi
 - **Evidence.** The build: `cannot use focus because it was mutably borrowed` at `close_pane(..., &mut focus, focus)`.
 - **Fix.** The pane's number copied first.
 
+### 3. The mouse report's check read the screen's text in the log
+
+- **Evidence.** The first aarch64-gui-test: `FAIL: a click did not come to the program as xterm's mouse report (K273)`. The log has `[display] left button at (600, 500)` and then at once `[shell] ran "stty raw 2"`: the raw read got its two keys and ended. But `raw: 1b 5b 4d ...` was not in the log.
+- **Cause.** `stty raw`'s answer goes to the terminal's screen. In the boot test (no display) the screen is the serial line; in the GUI test it is the window, which the log does not see.
+- **Fix.** The terminal logs each press and release it reports (`[term] a mouse report for the program: press of button 0 at column C, row R, xterm's form`). The test reads that, and checks that `stty raw 2` ended right after the click.
+- **Proof.** gui64-test and aarch64-gui-test, rerun.
+
 ## How I checked it
 
 - **`cargo test` in `console/`**: 33 - `mouse_reports_are_asked_for_and_encoded` (1000 then 1002 then 1006; kept through `adopt`; turned off; xterm's first form and SGR's, presses, releases, drags, the wheel, a column past 223).
 - **`cargo test` in `gui/`**: the layout (no bar for one tab, two panes share the width, nothing lost to rounding, a pane's cells) and `word_at`.
 - **`make idl-check`**: the display protocol with `Pane 22`; `cargo test` in `protocols/`.
-- **gui64-test and aarch64-gui-test**, new steps: Ctrl+Shift+T opens a tab and its shell takes "echo in tab two"; Ctrl+Page Up and Down; Ctrl+Shift+D splits; `exit` closes the pane; Ctrl+Shift+W the last; `printf "\033[?1000h"`, `stty raw 2`, a click: "raw: 1b 5b 4d 20 .. .. | 1b 5b 4d 23 .. ..".
+- **gui64-test and aarch64-gui-test**, new steps: Ctrl+Shift+T opens a tab and its shell takes "echo in tab two"; Ctrl+Page Up and Down; Ctrl+Shift+D splits; `exit` closes the pane; Ctrl+Shift+W the last; `printf "\033[?1000h"`, `stty raw 2`, a click: the terminal's log of a press and a release in xterm's form, and `stty raw 2` ended by them.
 - **boot64-test** (the shell's changes, the terminal's crash).
 
 ## Not done
@@ -70,4 +77,4 @@ Item rows (on `spawn-1`) to get "Built on branch term-3": **K271**, **K273**. Di
 
 - On TheTaaJ, in the terminal: Ctrl+Shift+T, Ctrl+Shift+D, Ctrl+Page Up/Down, click a pane, `exit`. Double-click a word: it is on the clipboard (Ctrl+Shift+V).
 - `printf "\033[?1000h"; stty raw 2`, then click: the report's bytes. `printf "\033[?1000l"` to stop.
-- gui64-test's log: "[term] window 1: pane 1 opened ... in tab 2 of 2", "raw: 1b 5b 4d 20".
+- gui64-test's log: "[term] window 1: pane 1 opened ... in tab 2 of 2", "[term] a mouse report for the program: press of button 0".

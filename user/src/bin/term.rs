@@ -1657,6 +1657,13 @@ fn report(mouse: console::Mouse, what: Report, (column, row): (usize, usize), ke
     let n = mouse.encode(what, column, row, &mut bytes);
     if n > 0 {
         Pane::send_keys(keys, shell_keys, &bytes[..n]);
+        // Presses and releases said (not drags or the wheel, which come
+        // many at a time): what the program was sent goes to its screen,
+        // not to the log, and the boot test reads the log.
+        if let Report::Press(button) | Report::Release(button) = what {
+            let how = if matches!(what, Report::Press(_)) { "press" } else { "release" };
+            println!("[term] a mouse report for the program: {how} of button {button} at column {column}, row {row}, {} form", if mouse.sgr { "SGR's" } else { "xterm's" });
+        }
     }
 }
 
