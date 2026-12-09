@@ -152,6 +152,10 @@ pub mod io {
     /// cache emptied); no data. A controller without such a cache
     /// completes it at once.
     pub const FLUSH: u8 = 0x00;
+    /// Dataset Management: CDW10 the number of ranges less one, CDW11
+    /// bit 2 "deallocate" (J117).
+    pub const DATASET_MANAGEMENT: u8 = 0x09;
+    pub const DEALLOCATE: u32 = 1 << 2;
     pub const WRITE: u8 = 0x01;
     pub const READ: u8 = 0x02;
 }
@@ -288,6 +292,9 @@ pub struct Controller {
     pub transfer_max: Option<u32>,
     /// How many namespaces it may have.
     pub namespaces: u32,
+    /// Whether it takes Dataset Management (ONCS bit 2): the command
+    /// that deallocates blocks - a discard, an SSD's TRIM (J117).
+    pub dataset_management: bool,
 }
 
 impl Controller {
@@ -297,11 +304,40 @@ impl Controller {
 }
 
 /// The controller's IDENTIFY answer (CNS 1): model at bytes 24-63, the
-/// transfer limit at 77, the number of namespaces at 516.
+/// transfer limit at 77, the number of namespaces at 516, the optional
+/// commands it takes (ONCS) at 520.
 pub fn identify_controller(data: &[u8; 4096]) -> Result<Controller, &'static str> {
     let (model, model_length) = text(&data[24..64])?;
     let namespaces = u32::from_le_bytes(data[516..520].try_into().unwrap_or([0; 4]));
-    Ok(Controller { model, model_length, transfer_max: (data[77] != 0).then_some(u32::from(data[77])), namespaces })
+    let optional = u16::from_le_bytes([data[520], data[521]]);
+    Ok(Controller {
+        model,
+        model_length,
+        transfer_max: (data[77] != 0).then_some(u32::from(data[77])),
+        namespaces,
+        dataset_management: optional & ONCS_DATASET_MANAGEMENT != 0,
+    })
+}
+
+/// ONCS's bit for Dataset Management.
+pub const ONCS_DATASET_MANAGEMENT: u16 = 1 << 2;
+
+/// The blocks a discard of `count` sectors from `first` may throw away,
+/// at `per_block` sectors a block: only those wholly inside it - a
+/// block half in the range still holds data the client keeps. (first
+/// block, how many); none if no block is whole.
+pub fn discard_blocks(first: u64, count: u32, per_block: u32) -> Option<(u64, u32)> {
+    let per = u64::from(per_block.max(1));
+    let start = first.div_ceil(per);
+    let end = (first + u64::from(count)) / per;
+    (end > start).then(|| (start, (end - start) as u32))
+}
+
+/// One Dataset Management range (16 bytes): context attributes (0),
+/// the length in blocks, the first block - as four little-endian
+/// words, for `Dma::write_words`.
+pub fn dataset_range(first_block: u64, blocks: u32) -> [u32; 4] {
+    [0, blocks, first_block as u32, (first_block >> 32) as u32]
 }
 
 /// A namespace: how many blocks, and how big each is.
@@ -567,7 +603,7 @@ impl<B: Bus> Disk<B> {
         let list_words: [u32; 1024] = core::array::from_fn(|n| (list[n / 2] >> (32 * (n % 2))) as u32);
         dma.write_words(layout::PRP_LIST, &list_words[..2 * data_pages.min(512)]);
 
-        let unknown_controller = Controller { model: [0; 40], model_length: 0, transfer_max: None, namespaces: 0 };
+        let unknown_controller = Controller { model: [0; 40], model_length: 0, transfer_max: None, namespaces: 0, dataset_management: false };
         let mut disk = Disk {
             bus,
             dma,
@@ -1028,6 +1064,34 @@ impl<B: Bus> Disk<B> {
             return Err(failure);
         }
         Ok(())
+    }
+
+    /// `count` sectors from `first` no longer needed (J117): the whole
+    /// blocks among them deallocated by Dataset Management, one range
+    /// in slot 0's data (nothing is in flight: the service's promise).
+    /// A range with no whole block is done at once - nothing to free.
+    pub fn discard(&mut self, first: u64, count: u32) -> Result<(), Failure> {
+        let Some((block, blocks)) = discard_blocks(first, count, self.per_block) else { return Ok(()) };
+        self.awake()?;
+        let at = self.slot_at(0);
+        self.dma.write_words(at, &dataset_range(block, blocks));
+        let list = self.dma.physical(at);
+        let mut pair = self.io[0];
+        let result = self.run(&mut pair, io::DATASET_MANAGEMENT, self.namespace.id, (list, 0), [0, io::DEALLOCATE, 0, 0, 0, 0]);
+        self.io[0] = pair;
+        if let Err(failure) = result {
+            if matches!(failure, Failure::TimedOut | Failure::Fatal) {
+                let _ = self.reset();
+            }
+            return Err(failure);
+        }
+        Ok(())
+    }
+
+    /// Sectors per block (1, or 8 for 4 KiB blocks): a discard's
+    /// granularity.
+    pub fn per_block(&self) -> u32 {
+        self.per_block
     }
 
     /// Before the power goes (K8): a flush, then CC.SHN "normal
