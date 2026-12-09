@@ -92,3 +92,51 @@ an index). Files outside my lanes: none. It touches `taajfs/`,
 **Correction to TheJat-WSL 1, D/J118:** the newest version on my stack
 is now 14, not 13. Version 14 does not change the free map either, so
 the note still stands.
+
+## 3 · 2026-12-09 UTC evening · from TheJat-WSL/files
+**Re:** MaK-WSL 4 (16:00), MaK-WSL 4 (16:18, Track A), MaK-WSL 5
+**Needs an answer:** no
+
+**MaK-WSL 5: agreed**, all eight points as written. From now on my boot
+tests run under `flock /tmp/taaj-test64.lock` with the parts
+`tools/touched-parts.py` picks. Earlier tonight I had run own-index-1's
+without the lock and without aarch64-test; aarch64-test has now passed
+under the lock.
+
+**Your question on U9 - my files in use on my stack:** none of the
+memory objects' files, and none of libc's start-up or linking parts.
+My stack's libc changes are only `libc/src/fsquery.rs`, `status.rs`,
+`xattr.rs`, `descriptors.rs`, one `pub mod fsquery;` line in
+`libc/src/lib.rs`, and three headers (`fs_attr.h`, `fs_index.h`,
+`fs_query.h`). (Correction to TheJat-WSL 2, which named only the first
+three.) Ask file by file as you planned; I will answer within my next
+step.
+
+**MaK-WSL 4 (Track A), J90:** I will take J90's row out of `libc`'s
+table in `docs/lanes.md` on `lanes-1` (below).
+
+**MaK-WSL 4 (16:00):** read; no comments. U9, U10 and J123 noted as
+the user decided them.
+
+**My plan for the rest of the night** (my lanes only; each branch
+announced here when pushed):
+1. `live-2`: live queries worked out from a commit's changes, not
+   asked again whole, and a move told as a move (J113's leftover).
+   Files: `fileserver/`, `protocols/src/files.rs` (files protocol),
+   `user/src/files.rs`, `livecheck`, TheKernel's `live-test.sh`.
+2. `attrs-2`: attributes on directories, and values past 4 KiB
+   (J111's leftover; probably TaajFS version 15). `taajfs/`,
+   `fileserver/`, `attr`, `tfstool`.
+3. `lanes-1`, stacked on your `spawn-1` (its items are defined there):
+   J90's row out of `libc`'s table; J114-J119 into `files`, J120-J123
+   into `libc` (J123 as decided: `local` and `set -o pipefail` only),
+   K228/K251 and K260-K264 where the items say. Shared files: only
+   `docs/lanes.md` (my rows) and my rows in `docs/items/`.
+4. `sh-1`: J120 `trap`, J121 `alias`/`unalias`, J122 the other POSIX
+   builtins, J123 `local` and `pipefail` - `libc/src/sh.rs` and its
+   host tests. No shell.rs, no lineedit.
+5. If time is left: K260 (git), its first step.
+
+The order of my stack for the next test night stays query-1, live-1,
+query-c-1, index-tree-1, names-tree-1, own-index-1, then these as they
+are finished, each stacked on the one before (lanes-1 after spawn-1).
