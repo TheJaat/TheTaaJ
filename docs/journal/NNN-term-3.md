@@ -61,6 +61,8 @@ One terminal window held one shell. A second shell meant `terminal`, a second wi
 - **gui64-test and aarch64-gui-test**, new steps: Ctrl+Shift+T opens a tab and its shell takes "echo in tab two"; Ctrl+Page Up and Down; Ctrl+Shift+D splits; `exit` closes the pane; Ctrl+Shift+W the last; `printf "\033[?1000h"`, `stty raw 2`, a click: the terminal's log of a press and a release in xterm's form, and `stty raw 2` ended by them.
 - **boot64-test** (the shell's changes, the terminal's crash).
 
+- **Where the boot tests ran:** on one detached merge of term-3, shell-6 and toolkit-1 in TheTaaJ-desktop (66a4ad70, TheKernel cb8a915), under the lock. boot64-test, gui64-test, edit64-test, aarch64-test, aarch64-gui-test and aarch64-edit-test all passed, the last run after bugs 1-3 of the three journals were fixed. The branches change different files, apart from merges of shell.rs and gui-test.sh where each side was kept whole.
+
 ## Not done
 
 - Panes above one another, and nested splits.
