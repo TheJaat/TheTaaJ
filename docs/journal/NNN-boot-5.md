@@ -61,6 +61,10 @@ Where the self-tests' six seconds go (KVM, BIOS; from the timeline's list):
 
 None found: the kernel's change built, and the checks above passed at their first run.
 
+## For the user
+
+- **Which ordinary boots get `selftest=quick`** - the installed disk's `menu.cfg`, `make run64`, the stick - is the user's decision for the morning. Until then every boot runs every self-test, the default and the safe choice: the boot tests rely on their `[selftest]` lines.
+
 ## What is left
 
 - K259 steps 3-6: services in parallel and DHCP in the background (init's, TheJat-WSL's - the findings above say they are small today), programs started faster (K212), and a real PC's time (K1-K4).
