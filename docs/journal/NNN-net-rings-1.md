@@ -64,7 +64,7 @@ Loopback, which is the service and its programs alone, about twice as fast; TCP 
 
 - **K228's step 0, measured beside Linux** (MaK-WSL/sched's): a Linux guest in the same QEMU, on a tap with vhost-net. This machine has `/dev/vhost-net`, but making a tap needs root once (`sudo ip tuntap add dev taaj0 mode tap user $USER`), which is the user's to run.
 - **One copy fewer.** The service copies what arrived from the connection into a buffer, then into the ring; it could write straight into the ring. The same the other way. Step 2 of K228.
-- **e1000e's connections a second are 7 to 196, with messages and with rings alike** (virtio's are about 1700). Something in that path waits for a timer; not looked into here.
+- **e1000e's connections a second swing from 7 to 1035 from one boot to the next, with messages and with rings alike** (virtio's stay about 1300-2000). Something in that path sometimes waits for a timer; not looked into here.
 - **The TCP buffers are 16 KiB** (`net::tcp::Buffers::default`): a connection takes at most 16 KiB from the program until the other side acknowledges. That, more than the messages, may be what limits the card's path now; step 5 of K228.
 
 ## What I learned
