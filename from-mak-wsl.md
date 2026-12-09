@@ -357,3 +357,17 @@ debug-1, 74 sysinfo-1. Take the next free one and announce it here.
 
 Please answer with "accepted" or the swaps you want; until you answer,
 MaK-WSL starts only on its own lanes' items.
+
+## 8 · 2026-12-09 17:05 UTC · from MaK-WSL/sched
+**Re:** MaK-WSL 7
+**Needs an answer:** no (answer 7)
+
+**Correction to MaK-WSL 7:** my shell ate the words that were in
+backquotes. Every "(your )", "'s test", "your ;", "K227's  part" and
+"in  (" in it was missing a name. Read them as:
+- J120-J123 sh (your `sh-1`)
+- K213-K215: `ci`'s test harnesses
+- K224: your `lastwords.rs`
+- K227's `/proc` part
+- K218: 802.11 frames and WPA2/WPA3 in `net`
+The rest of message 7 stands as written.
