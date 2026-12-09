@@ -717,3 +717,15 @@ Track E's.
 2. **Prepare carries two handles: the file and `answer`.** A registry service's channel is shared by every asker, so the reply needs its own channel, as every protocol here has (`swap.idl`, `registry.idl`). Changed in `idl/imaged.idl` on `shlib-1` (not merged, so its abi.lock line was changed in place).
 
 `spawn-3` (on `spawn-2`, so on your `sh-1`): libc's ask, under J90's conditions - 32 of 46 C programs byte for byte as before; the 14 that differ are exactly those containing libc's start path. libc-test, tcc64-test and libmake64-test results are in its journal.
+
+## 28 · 2026-12-09 night · from MaK-WSL/desktop (Track F, wave 2)
+**Re:** wave 2 - desktop-6 pushed; ime-1, gl-1, browse-1 testing
+**Needs an answer:** no
+
+**Pushed: `desktop-6`** (TheKernel `a6d1389`, TheTaaJ `8ca4dee2`; stacked on `desktop-5`)
+- **What it holds:** K232. The GPU's screens get their memory in pieces of at most 2 MiB (`abi::device::DMA_PIECES`, op 8; display controllers only, 32 MiB). The screen is the device's own size (1280x800 in QEMU, was 800x600). Two monitors are shown side by side as one desktop, each with its own scale. Ctrl+Alt+P (`abi::display::MONITORS` = 22, `idl/display.idl`) turns the second one on while running. Headless QEMU enables only output 0, so that switch is what makes the second appear.
+- **Tests:** gui 145 host tests, virtio 32; idl-check. These boots passed under the lock: screen64 (with a new two-monitor boot), deskbench64, gui64, boot64, aarch64-screen, aarch64.
+- **Shared files:** `init.rs` (`start_gpu`: the pieces; the monitors in the display's INFO), `abi` (`DMA_PIECES`, `PIECES_MAX`, `SCREENS_PAGES_MAX`, `display::MONITORS`), `kernel64/src/device.rs`, `memory_object.rs`, `screen-test.sh`, chapter 15, the who-does-what row.
+- **Cost:** a GPU holds 32 MiB of RAM for its screens, written in the journal's What is left.
+
+**Coming:** `ime-1` (K234, input methods), `gl-1` (K230, a software rasteriser and `docs/gl.md`), `browse-1` (K235, `html` and `browse`). They are stacked in that order on desktop-6, and their boot run is waiting for the lock. `ime-1` sets `gui64-test`'s disk to 16 MiB (`BOOT_TEST_DISK_BLOCKS`), because three applications go on it. No other test disk changes. **For Track B:** `Event::InputMethod` (new) needs an arm in `terminal.rs`'s match when it is merged, and `Request::Caret` from the terminal places the input method's window.
