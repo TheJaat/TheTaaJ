@@ -288,10 +288,6 @@ Its files: `libc/src/` except `descriptors.rs` (`files`') and `sockets.rs` (`net
 | J84 | 2 | `&` and job control (with `desktop`'s K45) |
 | J91 | 3 | The everyday tools: J47 done (the tools entry), sed, awk, tar, xargs done (the text tools entry); J48 left |
 | J57 | 3 | exec without the go-between |
-| J120 | 3 | `trap`: code run on a signal or at exit (`libc/src/sh.rs`). Tonight's first (2026-12-09), with J121-J123 in one branch, `sh-1` |
-| J121 | 3 | `alias` and `unalias` (with J120) |
-| J122 | 3 | The rest of POSIX's builtins: `getopts`, `command`, `type`, `umask`, `ulimit`, `readonly`, `times`, `hash` (with J120) |
-| J123 | 3 | From bash, only `local` and `set -o pipefail`: `sh` stays POSIX otherwise (the user, 2026-12-09) (with J120) |
 
 ### `crypto` - TheJat-VM/crypto · Era 29, then Era 26 (packages)
 

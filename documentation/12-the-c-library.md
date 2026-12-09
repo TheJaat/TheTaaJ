@@ -1765,7 +1765,7 @@ What the child gets is listed at the top of `spawn.rs`: its arguments and `argv[
 
 A **process ID** here is the parent's own number for a child, counting from 2; the real name of a process is a handle. `waitpid` waits on the child's handle and builds the Unix status:
 
-`libc/src/spawn.rs:1261-1277`
+`libc/src/spawn.rs:1283-1299`
 ```rust
 /// What waitpid says of a child that ended with `code`: its exit code
 /// in the second byte, or the signal that ended it in the first - the
@@ -1788,7 +1788,7 @@ fn status_of(code: i64) -> c_int {
 
 **`exec` without exec.** TheTaaJ has no call that replaces a running program; nothing a program holds (handles, memory) could be carried across one. Since entry 100, `execve` and its family start the new program as a process of its own with everything exec would leave it, wait for it, and end with exactly its exit code:
 
-`libc/src/spawn.rs:1156-1167`
+`libc/src/spawn.rs:1178-1189`
 ```rust
 /// The exec family, as TheTaaJ can do it. A process here is not
 /// replaced by another: there is no such call, and nothing a program
@@ -2804,7 +2804,7 @@ Handing a sentence to the shell's own interpreter and asking only for the list o
 
 glibc and musl start a shell process for every call. TheTaaJ's libc contains a shell (`libc/src/sh.rs`, the one `sh -c` and `system` use; chapter 11), so `wordexp` calls its expansion directly, after a check of the words:
 
-`libc/src/sh_system.rs:499-519`
+`libc/src/sh_system.rs:578-598`
 ```rust
 pub unsafe extern "C" fn wordexp(words: *const c_char, result: *mut WordExp, flags: c_int) -> c_int {
     // SAFETY: the caller's promise.

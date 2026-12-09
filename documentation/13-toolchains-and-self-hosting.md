@@ -560,7 +560,7 @@ TheTaaJ ported **pdpmake** 2.0.4, a public-domain POSIX make, in `ports/pdpmake`
 
 **`system()` without a shell, then with one.** In entry 078 there was no shell a program could start, so `system()` split the command into words as `sh` does, started the first word with `posix_spawnp`, and refused anything that needed a real shell. Later entries added a small `sh` (entries 081 and 082). Today the C library runs a simple command or pipeline itself and hands anything else to `/sh -c`, as POSIX says:
 
-`libc/src/spawn.rs:1430-1449`
+`libc/src/spawn.rs:1452-1471`
 ```rust
 /// `system(command)`: runs a command and waits for it; its status, as
 /// waitpid gives it.
@@ -584,7 +584,7 @@ TheTaaJ ported **pdpmake** 2.0.4, a public-domain POSIX make, in `ports/pdpmake`
 /// be run.
 ```
 
-`libc/src/spawn.rs:1453-1465`
+`libc/src/spawn.rs:1475-1487`
 ```rust
 #[no_mangle]
 pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
