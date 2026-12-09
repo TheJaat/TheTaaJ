@@ -122,6 +122,7 @@ fn main() -> i64 {
     ime.draw();
     log!("{} in window {}: Ctrl+Space to turn it on", method.name(), ime.window.id());
     let mut buffer = [0u8; MESSAGE];
+    let mut on = false;
     loop {
         let event = match ime.window.event(&mut buffer) {
             Ok(event) => event,
@@ -131,6 +132,9 @@ fn main() -> i64 {
             }
         };
         match event {
+            // Off, nothing is composed: a key that reaches it anyway is
+            // given back as it came (ime-1's bug 3).
+            Event::Key(bytes) if !on => ime.commit(bytes),
             Event::Key(bytes) => {
                 let outcome = match method_key(bytes) {
                     Some(key) => ime.ime.key(key),
@@ -147,7 +151,8 @@ fn main() -> i64 {
                     }
                 }
             }
-            Event::InputMethod(on) => {
+            Event::InputMethod(now) => {
+                on = now;
                 // Off with letters composed: they are given up, as
                 // Escape would.
                 if !on && !ime.ime.composition().is_empty() {

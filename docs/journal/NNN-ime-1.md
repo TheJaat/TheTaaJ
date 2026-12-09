@@ -30,6 +30,8 @@
 1. **The ime crate's `shown` did not compile.** Evidence: `lifetime may not live long enough` on `Ime::shown`. Cause: the page returned borrows the caller's candidate array, not the `Ime`. Fix: an explicit lifetime tying the result to the array. Proof: `cd input && cargo test` (91).
 2. **The three applications overflowed gui64-test's disk (as desktop-5's bug 1).** Evidence: `ime` is 496 KB and `browse` 521 KB (both carry the shaper and Unicode's tables); the 12 MiB test disk had about 260 blocks free before them, and `TEST_DISK_MIN_FREE` is 192. Cause: the boot check of the input method needs the program on that disk. Fix: `gui64-test`'s disk is 16 MiB (`BOOT_TEST_DISK_BLOCKS`, as audio64's), the other test disks unchanged (growing them is sysinfo-1's). Proof: `gui64-test` passed (Testing note).
 
+3. **Turned off, the input method still took the keys.** Evidence: in `gui64-test`'s boot, after Ctrl+Space off and gldemo's window closed, "browse /www/index.html" reached the shell as `[ime] committed "browse"`, `"wwwindexhtml"`. Cause: when a window closes the focus goes to the next window on the stack, and that was the input method's own; the display sent it the keys as to any focused window, and the program composed them, not knowing it was off. Fix: the display never lets an input method that is off take the keys - they go to the window it typed into - and the program gives back unchanged any key that reaches it while off. Proof: the boot's browse steps (gl-1's and browse-1's Testing notes).
+
 ## What is left
 
 - **Japanese** (kana from romaji, then kanji candidates), **Korean** (jamo composed into syllables, no candidates), **the Indian scripts** (InScript layouts and transliteration): tables on the same machine.

@@ -814,8 +814,12 @@ impl Server {
         // An input method on (K234): what the window with the focus would
         // have been told goes to the input method's window instead - its
         // program sends back what is typed (`Request::Commit`).
-        let focus = match self.ime.filter(|_| self.ime_on) {
-            Some(ime) if self.client(ime).is_some() => Some(ime),
+        // Off, its window never takes the keys: if the focus fell to it
+        // (a window closed, and it was the next on the stack), they go
+        // to the window it last typed into (ime-1's bug 3).
+        let focus = match (self.ime.filter(|&ime| self.client(ime).is_some()), self.ime_on) {
+            (Some(ime), true) => Some(ime),
+            (Some(ime), false) if focus == Some(ime) => self.ime_target.filter(|&t| self.client(t).is_some()),
             _ => focus,
         };
         // Copy and paste (K120): Ctrl+Shift+C, Ctrl+Shift+X (cut, J49)
