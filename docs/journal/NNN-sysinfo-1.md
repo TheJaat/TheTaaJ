@@ -41,6 +41,7 @@ Under the test lock, on MaK-WSL (KVM), in this branch (which holds `boot-5` too)
 - `smp64-test`, `boot64-test`, `boot64-uefi-test`: pass (392 s, 696 s, 662 s).
 - `sysinfo64-test`: pass on its third run (235 s; bugs 2 and 3 below). The BIOS boot: `[machine] SMBIOS 2.8: QEMU Ubuntu 26.04 PC (i440FX + PIIX, 1996); firmware SeaBIOS 1.17.0-debian-1.17.0-1ubuntu1 (04/01/2014)`, `CPU QEMU Virtual CPU version 2.5+ (family 15, model 107, stepping 1)`, `caches L1 data 32 KiB, L1 code 32 KiB, L2 4 MiB, L3 16 MiB`; the UEFI boot: `firmware Ubuntu distribution of EDK II, 2025.11-3ubuntu7.4, 10/08/2026` - the table passed by the loader. `lsdev`: 7 functions, `e1000` and `blk` driving theirs.
 - `aarch64-test` (after bug 1), `aarch64-sysinfo-test`: pass.
+- The BIOS loader's boot info is 144 bytes now (`Smbios` zero, the kernel searching itself): `stage2-test` passes (`stage2 host tests: 181 checks, 0 failed`), and `boot64-test` above booted through it.
 - The 16 MiB disks: `ahci64-test`, `nvme64-test`, `usb64-test` pass; `aarch64-pci-test` passes (1432 s).
 
 ## Bugs
