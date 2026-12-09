@@ -30,7 +30,7 @@ None found: the six tests passed on their first run. (One mistake of mine caught
 
 ## What is still missing
 
-- **The kernel's log sent there.** The log and its last words are Era 22's files, `ci`'s lane - TheJat-WSL's; told in the mailbox. The DbC needs the xHCI's BAR mapped in the kernel and three pages of DMA memory, and must start before `usb` does (or `usb` must leave the DbC alone - HCRST does not reset it, xHCI 1.2, 7.6.1).
+- **The kernel's log sent there.** The log and its last words are Era 22's files, `ci`'s lane - TheJat-WSL's; told in the mailbox. The DbC needs the xHCI's BAR mapped in the kernel and three pages of DMA memory, and `usb`'s controller reset must leave it working (whether HCRST resets the DbC is to be read in the xHCI specification's 7.6 and tried on a real controller - not checked tonight).
 - **The gdb stub** reading from it (`read` is there).
 - **A real cable:** QEMU has no DbC, so this has met only the simulation. On a real PC the other side needs a USB 3 A-to-A or C-to-C debug cable (the power lines cut).
 - Several event ring segments, a DbC that loses its configuration while chunks are in flight on the other side (they are dropped here, as on a serial line nobody listens to).
