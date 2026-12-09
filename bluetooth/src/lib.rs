@@ -429,9 +429,10 @@ impl Found {
 pub struct Controller<T: Transport> {
     transport: T,
     pub info: Info,
-    /// Events that came while a command's answer was waited for: kept for
-    /// `next_found` (devices found while scanning).
+    /// The last event read.
     event: [u8; EVENT_MAX],
+    /// Inquiry Complete has come since the last `scan`.
+    pub inquiry_complete: bool,
 }
 
 impl<T: Transport> Controller<T> {
@@ -439,7 +440,7 @@ impl<T: Transport> Controller<T> {
     /// buffers; the events wanted; LE switched on for the host, if it
     /// has LE. Waits up to a second for each.
     pub fn start(transport: T) -> Result<Controller<T>, Failure> {
-        let mut controller = Controller { transport, info: Info::default(), event: [0; EVENT_MAX] };
+        let mut controller = Controller { transport, info: Info::default(), event: [0; EVENT_MAX], inquiry_complete: false };
         controller.run(op::RESET, &[])?;
         let version = controller.run_answer(op::READ_LOCAL_VERSION, &[], 8)?;
         controller.info.hci_version = version[0];
@@ -531,6 +532,7 @@ impl<T: Transport> Controller<T> {
             self.run(op::LE_SET_SCAN_PARAMETERS, &parameters)?;
             self.run(op::LE_SET_SCAN_ENABLE, &[1, 1])?; // on, duplicates filtered
         }
+        self.inquiry_complete = inquiry_units == 0;
         if inquiry_units > 0 {
             // The General Inquiry Access Code (0x9E8B33), no limit on answers.
             self.run(op::INQUIRY, &[0x33, 0x8B, 0x9E, inquiry_units.min(48), 0])?;
@@ -555,6 +557,9 @@ impl<T: Transport> Controller<T> {
         loop {
             let n = self.transport.event(&mut self.event)?;
             let Some(event) = Event::parse(&self.event[..n]) else { continue };
+            if event.code == ev::INQUIRY_COMPLETE {
+                self.inquiry_complete = true;
+            }
             let reports = found_in(&event);
             let mut changed = None;
             for report in reports.into_iter().flatten() {
@@ -570,6 +575,21 @@ impl<T: Transport> Controller<T> {
     pub fn transport(&mut self) -> &mut T {
         &mut self.transport
     }
+}
+
+/// Looks for devices for `inquiry_units` x 1.28 s: classic inquiry and,
+/// on an LE controller, LE scanning, until Inquiry Complete or the time
+/// is up (and a second more). Fills `found`; returns how many there are.
+pub fn discover<T: Transport>(controller: &mut Controller<T>, inquiry_units: u8, found: &mut [Option<Found>]) -> Result<usize, Failure> {
+    controller.scan(inquiry_units)?;
+    let deadline = controller.transport().ticks() + u64::from(inquiry_units) * 128 + 100;
+    while !controller.inquiry_complete && controller.transport().ticks() < deadline {
+        if controller.next_found(found).is_none() {
+            controller.transport().pause();
+        }
+    }
+    controller.stop_scan()?;
+    Ok(found.iter().flatten().count())
 }
 
 /// The devices an event reports (up to 4 here: an LE advertising report
@@ -652,6 +672,9 @@ fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
     into[free] = Some(report);
     Some(free)
 }
+
+pub mod l2cap;
+pub mod usb;
 
 #[cfg(test)]
 mod tests;

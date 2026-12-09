@@ -37,6 +37,11 @@ pub const HID_SET_PROTOCOL: u8 = 0x0B;
 /// Interface classes, as far as this driver cares.
 pub const CLASS_HID: u8 = 3;
 pub const CLASS_HUB: u8 = 9;
+/// Wireless controllers (E0), radio frequency (01), Bluetooth (01): a
+/// Bluetooth radio speaking HCI over USB (K219).
+pub const CLASS_WIRELESS: u8 = 0xE0;
+pub const WIRELESS_RF: u8 = 0x01;
+pub const RF_BLUETOOTH: u8 = 0x01;
 pub const CLASS_STORAGE: u8 = 8;
 /// HID: the boot subclass, and its two protocols.
 pub const HID_BOOT: u8 = 1;

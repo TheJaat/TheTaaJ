@@ -1,0 +1,8 @@
+# USB Bluetooth radios (K219): handed over by usb, the bus driver, with
+# their event endpoint's packets; HCI commands sent through it. Starts a
+# radio and looks for devices; pairing is not yet.
+when usb
+grant usbbt.link send receive
+grant usbbt.ping.rx receive
+watch usbbt.ping.tx ping 200
+priority watched

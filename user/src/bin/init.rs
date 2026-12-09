@@ -30,7 +30,8 @@
 //! PS/2 keyboard and mouse), hid (virtio keyboards, mice and
 //! tablets, if there are any) and usb (an xHCI controller and its
 //! hubs, if there is one), with its class drivers usbhid (the USB
-//! keyboards and mice) and usbstorage (the sticks) - K78.
+//! keyboards and mice) and usbstorage (the sticks) - K78 - and usbbt
+//! (Bluetooth radios, K219).
 //!
 //! The terminal is a window on the screen when the machine has a screen
 //! and a keyboard. A PC always does; an AArch64 machine does when QEMU
@@ -1157,6 +1158,9 @@ fn main() -> i64 {
     let Ok((usb_storage_link, usbstorage_link)) = keeper.pair("usb.storage.link") else { return 2 };
     let Ok((usbhid_ping_tx, usbhid_ping_rx)) = keeper.pair("usbhid.ping.tx") else { return 2 };
     let Ok((usbstorage_ping_tx, usbstorage_ping_rx)) = keeper.pair("usbstorage.ping.tx") else { return 2 };
+    // And to usbbt, the Bluetooth radios' driver (K219).
+    let Ok((usb_bt_link, usbbt_link)) = keeper.pair("usb.bt.link") else { return 2 };
+    let Ok((usbbt_ping_tx, usbbt_ping_rx)) = keeper.pair("usbbt.ping.tx") else { return 2 };
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     if card.is_none() {
         keeper.close_end("net.in", (net_in, net_out), 0);
@@ -1176,7 +1180,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 109] = [
+    let named: [(&str, Handle); 113] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1270,6 +1274,10 @@ fn main() -> i64 {
         ("usbstorage.link", usbstorage_link),
         ("usbstorage.ping.rx", usbstorage_ping_rx),
         ("usbstorage.ping.tx", usbstorage_ping_tx),
+        ("usb.bt.link", usb_bt_link),
+        ("usbbt.link", usbbt_link),
+        ("usbbt.ping.rx", usbbt_ping_rx),
+        ("usbbt.ping.tx", usbbt_ping_tx),
         // The terminal's text, for it (K44).
         ("term.text.rx", term_text_rx),
         ("tmp.in", tmp_in),

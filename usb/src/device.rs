@@ -76,6 +76,19 @@ pub struct Attached {
     pub storage: Option<Pipes>,
     /// A mass storage device that is not driven: why.
     pub storage_problem: Option<&'static str>,
+    /// A Bluetooth radio (K219): configured, its event endpoint asked
+    /// for its first packet. Driven by `usbbt`.
+    pub radio: Option<Radio>,
+}
+
+/// A Bluetooth radio's interface and its event endpoint (interrupt IN):
+/// HCI commands go to the interface as class requests, events come from
+/// the endpoint. Its bulk endpoints (ACL data) are not configured yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Radio {
+    pub interface: u8,
+    pub dci: u8,
+    pub packet: u16,
 }
 
 impl Attached {
@@ -152,6 +165,7 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
         functions: [None; 2],
         storage: None,
         storage_problem: None,
+        radio: None,
     };
     if device.class == descriptor::CLASS_HUB || attached.class == descriptor::CLASS_HUB {
         let status = config.interfaces.iter().flatten().find(|i| i.class == descriptor::CLASS_HUB).and_then(|i| i.interrupt_in);
@@ -165,6 +179,8 @@ fn set_up<B: Bus>(controller: &mut Controller<B>, slot: u8, place: Place, speed:
                 Ok(storage) => attached.storage = Some(storage),
                 Err(why) => attached.storage_problem = Some(why),
             }
+        } else if let Some(interface) = bluetooth_interface(&config) {
+            attached.radio = Some(set_up_radio(controller, slot, config.value, &interface)?);
         }
         return Ok(attached); // nothing else here this driver uses
     }
@@ -214,6 +230,27 @@ pub fn boot_functions(config: &Configuration) -> [Option<(Kind, descriptor::Inte
         }
     }
     found
+}
+
+/// The interface of a Bluetooth radio: wireless, RF, Bluetooth, with
+/// its event endpoint. (Interface 0, by the Bluetooth specification;
+/// interface 1 is the isochronous audio, not used.)
+pub fn bluetooth_interface(config: &Configuration) -> Option<Interface> {
+    config.interfaces.iter().flatten().copied().find(|i| {
+        (i.class, i.subclass, i.protocol) == (descriptor::CLASS_WIRELESS, descriptor::WIRELESS_RF, descriptor::RF_BLUETOOTH) && i.interrupt_in.is_some()
+    })
+}
+
+/// Configures a radio and asks its event endpoint for its first packet.
+fn set_up_radio<B: Bus>(controller: &mut Controller<B>, slot: u8, configuration: u8, interface: &Interface) -> Result<Radio, &'static str> {
+    let events = interface.interrupt_in.ok_or("the radio has no event endpoint")?;
+    controller
+        .control(slot, descriptor::set_configuration(configuration), &[])
+        .map_err(|_| "the radio would not take its configuration")?;
+    let [dci, _] = controller.configure_interrupt_in(slot, &[events])?;
+    let packet = events.1 & 0x7FF;
+    controller.queue_in(slot, dci, usize::from(packet).min(REPORT_MAX))?;
+    Ok(Radio { interface: interface.number, dci, packet })
 }
 
 /// The first interface that is a USB stick: mass storage, SCSI commands,

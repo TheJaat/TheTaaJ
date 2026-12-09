@@ -39,8 +39,9 @@ use crate::xhci::Failure;
 /// The most a report carries (`device::REPORT_MAX`).
 pub const REPORT_MAX: usize = crate::device::REPORT_MAX;
 
-/// The longest message, in bytes.
-pub const MESSAGE_MAX: usize = 4 + REPORT_MAX;
+/// The longest message, in bytes: a `Command`'s seven bytes of header
+/// and its REPORT_MAX bytes.
+pub const MESSAGE_MAX: usize = 8 + REPORT_MAX;
 
 /// What a device handed to a class driver is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +52,9 @@ pub enum What {
     Mouse { dci: u8, packet: u16 },
     /// A stick: its bulk pipes, configured.
     Stick(Pipes),
+    /// A Bluetooth radio (K219): its interface (for HCI commands) and
+    /// its event endpoint, whose packets come as `Report`s.
+    Radio { interface: u8, dci: u8, packet: u16 },
 }
 
 /// A device, as the bus hands it over.
@@ -77,6 +81,11 @@ pub enum Message {
     Bulk { seq: u32, slot: u8, dci: u8, at: u32, length: u32 },
     ClearStall { seq: u32, slot: u8, dci: u8 },
     Reset { seq: u32, slot: u8 },
+    /// An HCI command for a radio (usbbt -> bus): sent as the class
+    /// request to its interface, answered with `Done`. At most
+    /// REPORT_MAX bytes: the commands a host starts a radio with are
+    /// all far shorter.
+    Command { seq: u32, slot: u8, length: u8, data: [u8; REPORT_MAX] },
     /// The answer to the request `seq`: the bytes moved, or why not.
     Done { seq: u32, result: Result<u32, Failure> },
 }
@@ -90,10 +99,12 @@ const BULK: u8 = 6;
 const CLEAR_STALL: u8 = 7;
 const RESET: u8 = 8;
 const DONE: u8 = 9;
+const COMMAND: u8 = 10;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
 const STICK: u8 = 3;
+const RADIO: u8 = 4;
 
 /// `Done`'s result: the bytes moved, a completion code, or -1 for "no
 /// answer in time".
@@ -141,6 +152,12 @@ impl Message {
                             put.u8(b);
                         }
                     }
+                    What::Radio { interface, dci, packet } => {
+                        put.u8(RADIO);
+                        put.u8(interface);
+                        put.u8(dci);
+                        put.u16(packet);
+                    }
                 }
             }
             Message::Detached { slot } => {
@@ -173,6 +190,14 @@ impl Message {
                 put.u8(RESET);
                 put.u32(seq);
                 put.u8(slot);
+            }
+            Message::Command { seq, slot, length, data } => {
+                put.u8(COMMAND);
+                put.u32(seq);
+                put.u8(slot);
+                let n = usize::from(length).min(REPORT_MAX);
+                put.u8(n as u8);
+                put.bytes(&data[..n]);
             }
             Message::Done { seq, result } => {
                 put.u8(DONE);
@@ -216,6 +241,7 @@ impl Message {
                         out_address: *b.get(16)?,
                         in_address: *b.get(17)?,
                     }),
+                    RADIO => What::Radio { interface: *b.get(13)?, dci: *b.get(14)?, packet: u16_at(b, 15)? },
                     _ => return None,
                 };
                 Message::Attached(Device { slot, port, route, speed, vendor, product, what })
@@ -234,6 +260,16 @@ impl Message {
             BULK => Message::Bulk { seq: u32_at(b, 1)?, slot: *b.get(5)?, dci: *b.get(6)?, at: u32_at(b, 7)?, length: u32_at(b, 11)? },
             CLEAR_STALL => Message::ClearStall { seq: u32_at(b, 1)?, slot: *b.get(5)?, dci: *b.get(6)? },
             RESET => Message::Reset { seq: u32_at(b, 1)?, slot: *b.get(5)? },
+            COMMAND => {
+                let (seq, slot, length) = (u32_at(b, 1)?, *b.get(5)?, *b.get(6)?);
+                let n = usize::from(length);
+                if n > REPORT_MAX {
+                    return None;
+                }
+                let mut data = [0u8; REPORT_MAX];
+                data[..n].copy_from_slice(b.get(7..7 + n)?);
+                Message::Command { seq, slot, length, data }
+            }
             DONE => {
                 let (seq, failed, value) = (u32_at(b, 1)?, *b.get(5)?, u32_at(b, 6)?);
                 let result = match (failed, value as i32) {
@@ -329,6 +365,9 @@ mod tests {
             Message::Bulk { seq: 0x0102_0304, slot: 7, dci: 4, at: 0x1000, length: 0x2_0000 },
             Message::ClearStall { seq: 9, slot: 7, dci: 3 },
             Message::Reset { seq: 10, slot: 7 },
+            Message::Attached(device(What::Radio { interface: 0, dci: 3, packet: 16 })),
+            Message::Command { seq: 14, slot: 7, length: 3, data: { let mut d = [0u8; REPORT_MAX]; d[..3].copy_from_slice(&[0x03, 0x0C, 0]); d } },
+            Message::Command { seq: 15, slot: 7, length: REPORT_MAX as u8, data: [0x5A; REPORT_MAX] },
             Message::Done { seq: 11, result: Ok(13) },
             Message::Done { seq: 12, result: Err(Failure::Code(6)) },
             Message::Done { seq: 13, result: Err(Failure::TimedOut) },

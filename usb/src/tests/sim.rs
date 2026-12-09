@@ -760,9 +760,9 @@ impl State {
                     let (_, mut bytes) = self.devices[device].reports.remove(n);
                     // A keyboard in the report protocol puts its report
                     // ID first. (A hub's status bitmap, K2, is no HID
-                    // report: it has none.)
+                    // report: it has none; nor a Bluetooth radio's event.)
                     let interface = 0;
-                    let hid = self.devices[device].hub.is_empty();
+                    let hid = self.devices[device].hub.is_empty() && has_hid_interface(&self.devices[device].config);
                     if hid && self.devices[device].protocol.get(&interface) != Some(&0) && address == 0x81 {
                         bytes.insert(0, 1);
                     }
@@ -1200,6 +1200,18 @@ impl Disk {
         self.bulk_resets += 1;
         self.phase = Phase::Command;
     }
+}
+
+/// Whether a configuration descriptor has a HID interface (class 3).
+fn has_hid_interface(config: &[u8]) -> bool {
+    let mut at = 0;
+    while at + 1 < config.len() && config[at] > 0 {
+        if config[at + 1] == 4 && config.get(at + 5) == Some(&3) {
+            return true;
+        }
+        at += usize::from(config[at]);
+    }
+    false
 }
 
 /// Descriptors for the simulated devices.

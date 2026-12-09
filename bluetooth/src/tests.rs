@@ -307,3 +307,152 @@ fn advertising_data_with_a_bad_length_ends_there() {
     assert_eq!(ad::name(&data), None, "a name whose length goes past the end");
     assert_eq!(ad::fields(&[]).count(), 0);
 }
+
+/// The driver program's view of a radio: a simulated `usb::Pipe` - every
+/// command answered by the simulated controller, every event coming as
+/// the endpoint's 16-byte packets, one per `packet` call.
+struct SimPipe {
+    radio: Sim,
+    packets: VecDeque<Vec<u8>>,
+    /// Inquiry results to give once Inquiry is sent: whole events.
+    inquiry: Vec<Vec<u8>>,
+}
+
+impl crate::usb::Pipe for SimPipe {
+    fn command(&mut self, bytes: &[u8]) -> bool {
+        let opcode = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let ok = self.radio.command(bytes);
+        if opcode == op::INQUIRY {
+            self.radio.events.extend(self.inquiry.drain(..));
+        }
+        while let Some(event) = self.radio.events.pop_front() {
+            self.packets.extend(event.chunks(16).map(<[u8]>::to_vec));
+        }
+        ok
+    }
+    fn packet(&mut self, into: &mut [u8; crate::usb::PACKET_MAX]) -> Option<usize> {
+        let packet = self.packets.pop_front()?;
+        into[..packet.len()].copy_from_slice(&packet);
+        Some(packet.len())
+    }
+    fn pause(&mut self) {
+        self.radio.time += 1;
+    }
+    fn ticks(&mut self) -> u64 {
+        self.radio.time
+    }
+}
+
+#[test]
+fn the_driver_starts_a_radio_through_its_usb_pipe_and_finds_devices() {
+    let mut sim = Sim::new();
+    sim.le = false;
+    let mut parameters = vec![1];
+    parameters.extend_from_slice(&[0xC3; 6]);
+    parameters.extend_from_slice(&[1, 0, 0x80, 0x05, 0x00, 0, 0, -60i8 as u8]);
+    let mut eir = vec![0u8; 240];
+    eir[..10].copy_from_slice(&[9, ad::NAME_COMPLETE, b'K', b'e', b'y', b'b', b'o', b'a', b'r', b'd']);
+    parameters.extend_from_slice(&eir);
+    let inquiry = vec![event(ev::EXTENDED_INQUIRY_RESULT, &parameters), event(ev::INQUIRY_COMPLETE, &[0])];
+    let pipe = SimPipe { radio: sim, packets: VecDeque::new(), inquiry };
+    let mut controller = Controller::start(crate::usb::Hci::new(pipe)).unwrap();
+    assert_eq!(controller.info.address.to_string(), "00:1A:7D:DA:71:13");
+    let mut found = [None; 4];
+    assert_eq!(discover(&mut controller, 4, &mut found), Ok(1));
+    let keyboard = found[0].unwrap();
+    assert_eq!(keyboard.name(), b"Keyboard");
+    assert!(keyboard.is_input());
+    assert!(controller.inquiry_complete);
+    // Inquiry's own long event (EIR, 257 bytes) came as 17 packets.
+    assert_eq!(controller.transport().pipe.radio.opcodes().last(), Some(&op::INQUIRY));
+}
+
+#[test]
+fn discovery_ends_at_its_time_without_inquiry_complete() {
+    let pipe = SimPipe { radio: Sim::new(), packets: VecDeque::new(), inquiry: Vec::new() };
+    let mut controller = Controller::start(crate::usb::Hci::new(pipe)).unwrap();
+    let before = controller.transport().ticks();
+    let mut found = [None; 4];
+    assert_eq!(discover(&mut controller, 2, &mut found), Ok(0));
+    let waited = controller.transport().ticks() - before;
+    assert!((256..=400).contains(&waited), "waited {waited} ticks");
+    // LE scanning was switched off at the end.
+    assert_eq!(controller.transport().pipe.radio.sent.last().unwrap(), &(op::LE_SET_SCAN_ENABLE, vec![0, 0]));
+}
+
+mod l2cap_tests {
+    use crate::l2cap::{self, code, Reassembler, Signal, Signaller};
+    use std::vec::Vec;
+
+    #[test]
+    fn a_frame_goes_in_acl_packets_and_comes_back_whole() {
+        let payload: Vec<u8> = (0..700u32).map(|n| n as u8).collect();
+        let mut frame = l2cap::header(payload.len() as u16, 0x0041).to_vec();
+        frame.extend_from_slice(&payload);
+        let mut packets = Vec::new();
+        l2cap::fragment(0x00B, &frame, 300, |p| packets.push(p.to_vec()));
+        assert_eq!(packets.len(), 3);
+        assert_eq!(&packets[0][..2], &[0x0B, 0x20], "the first: boundary 2");
+        assert_eq!(&packets[1][..2], &[0x0B, 0x10], "the rest: boundary 1");
+        let mut reassembler = Reassembler::new();
+        assert_eq!(reassembler.push(&packets[0]), None);
+        assert_eq!(reassembler.push(&packets[1]), None);
+        let (handle, whole) = reassembler.push(&packets[2]).unwrap();
+        assert_eq!(handle, 0x00B);
+        assert_eq!(l2cap::parse(whole), Some((0x0041, &payload[..])));
+        // A continuation with no start is dropped; a new start drops a
+        // frame left half-made.
+        assert_eq!(reassembler.push(&packets[1]), None);
+        assert_eq!(reassembler.push(&packets[0]), None);
+        assert_eq!(reassembler.push(&packets[0]), None);
+        assert_eq!(reassembler.dropped, 2);
+        // A frame that claims more than fits is dropped.
+        let mut huge = l2cap::header(5000, 0x41).to_vec();
+        huge.extend_from_slice(&[0; 10]);
+        let mut packet = crate::acl_header(1, 2, huge.len() as u16).to_vec();
+        packet.extend_from_slice(&huge);
+        assert_eq!(reassembler.push(&packet), None);
+        assert_eq!(reassembler.dropped, 4);
+    }
+
+    #[test]
+    fn the_signaller_answers_echo_information_and_refuses_connections() {
+        let mut payload = [0u8; 128];
+        let mut at = Signal::write(code::ECHO_REQUEST, 1, b"ping", &mut payload);
+        at += Signal::write(code::INFORMATION_REQUEST, 2, &[2, 0], &mut payload[at..]);
+        at += Signal::write(code::CONNECTION_REQUEST, 3, &l2cap::connection_request(l2cap::PSM_HID_CONTROL, 0x0047), &mut payload[at..]);
+        at += Signal::write(code::DISCONNECTION_REQUEST, 4, &[0x40, 0, 0x47, 0], &mut payload[at..]);
+        at += Signal::write(0x7F, 5, &[], &mut payload[at..]);
+        at += Signal::write(code::ECHO_RESPONSE, 6, &[], &mut payload[at..]);
+        let mut signaller = Signaller::default();
+        let mut out = [0u8; 256];
+        let n = signaller.answer(&payload[..at], &mut out);
+        let mut answers = Vec::new();
+        Signal::each(&out[..n], |s| answers.push((s.code, s.identifier, s.data.to_vec())));
+        assert_eq!(
+            answers,
+            [
+                (code::ECHO_RESPONSE, 1, b"ping".to_vec()),
+                (code::INFORMATION_RESPONSE, 2, vec![2, 0, 0, 0, 0, 0, 0, 0]),
+                (code::CONNECTION_RESPONSE, 3, vec![0, 0, 0x47, 0, 2, 0, 0, 0]),
+                (code::COMMAND_REJECT, 4, vec![2, 0, 0x40, 0, 0x47, 0]),
+                (code::COMMAND_REJECT, 5, vec![0, 0]),
+            ]
+        );
+        assert_eq!(signaller.refused, 1);
+    }
+
+    #[test]
+    fn configuration_carries_the_mtu() {
+        let request = l2cap::configure_mtu(0x0047, 1024);
+        assert_eq!(request, [0x47, 0, 0, 0, 1, 2, 0x00, 0x04]);
+        assert_eq!(l2cap::mtu_of(&request), Some(1024));
+        // Another option first (flush timeout, type 2), and a hint bit.
+        assert_eq!(l2cap::mtu_of(&[0x47, 0, 0, 0, 2, 2, 0xFF, 0xFF, 0x81, 2, 0x80, 0x02]), Some(640));
+        assert_eq!(l2cap::mtu_of(&[0x47, 0, 0, 0]), None);
+        // A signalling payload cut short ends the reading.
+        let mut count = 0;
+        Signal::each(&[code::ECHO_REQUEST, 1, 10, 0, 1, 2], |_| count += 1);
+        assert_eq!(count, 0);
+    }
+}

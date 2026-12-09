@@ -10,6 +10,8 @@
 //!
 //!   - keyboards and mice (boot protocol) to `usbhid`, with every report
 //!     their interrupt endpoints send - asked for again here;
+//!   - Bluetooth radios (HCI over USB: their commands as class
+//!     requests, their events as reports) to `usbbt` (K219);
 //!   - sticks (SCSI over the Bulk-Only Transport) to `usbstorage`,
 //!     configured, with a buffer of DMA memory of their own: the bulk
 //!     transfers and the two control requests the class needs are asked
@@ -32,8 +34,11 @@
 //!   3  the channel to usbhid (send and receive)
 //!   4  the channel to usbstorage (send and receive)
 //!   5  pings from init (abi::PING)
-//!   6  the controller's interrupt (MSI or MSI-X), if it has one - else
-//!      polled
+//!   6  the channel to usbbt, the Bluetooth radios' driver (K219), if
+//!      init gave one - else radios are not driven
+//!
+//! (The interrupt is asked of the controller's handle, K75: it is not a
+//! startup handle.)
 
 #![no_std]
 #![no_main]
@@ -106,6 +111,8 @@ struct InUse {
 enum ClassOf {
     Hid,
     Storage,
+    /// Bluetooth radios, to usbbt (K219) - when init gave the channel.
+    Bluetooth,
 }
 
 /// The buffer handed to usbstorage for its sticks' commands: DMA memory
@@ -121,6 +128,9 @@ struct Driver {
     devices: [Option<InUse>; xhci::SLOTS as usize],
     hid: Handle,
     storage: Handle,
+    /// usbbt's channel: None on a system without it (an older init's
+    /// service files), and radios are then not driven.
+    radio: Option<Handle>,
     buffer: Option<Buffer>,
     /// Ports whose device was looked at and is not driven (a hub, a
     /// pointer without the boot protocol, ...), one bit each: left
@@ -145,10 +155,11 @@ impl Driver {
         }
     }
 
-    fn channel(&self, class: ClassOf) -> Handle {
+    fn channel(&self, class: ClassOf) -> Option<Handle> {
         match class {
-            ClassOf::Hid => self.hid,
-            ClassOf::Storage => self.storage,
+            ClassOf::Hid => Some(self.hid),
+            ClassOf::Storage => Some(self.storage),
+            ClassOf::Bluetooth => self.radio,
         }
     }
 
@@ -157,7 +168,8 @@ impl Driver {
     fn tell(&self, class: ClassOf, message: Message, handles: &[Handle]) {
         let mut out = [0u8; MESSAGE_MAX];
         let n = message.encode(&mut out);
-        if taaj::send(self.channel(class), &out[..n], handles).is_err() {
+        let sent = self.channel(class).is_some_and(|channel| taaj::send(channel, &out[..n], handles).is_ok());
+        if !sent {
             for &handle in handles {
                 let _ = taaj::close(handle);
             }
@@ -191,6 +203,12 @@ impl Driver {
                     self.tell(ClassOf::Storage, Message::Attached(device(What::Stick(pipes))), &[]);
                 }
             }
+            ClassOf::Bluetooth => {
+                if let Some(radio) = attached.radio {
+                    let what = What::Radio { interface: radio.interface, dci: radio.dci, packet: radio.packet };
+                    self.tell(ClassOf::Bluetooth, Message::Attached(device(what)), &[]);
+                }
+            }
         }
     }
 
@@ -214,6 +232,11 @@ impl Driver {
         }
     }
 
+    /// The radio in `slot`, if usbbt was handed one there.
+    fn radio(&self, slot: u8) -> Option<device::Radio> {
+        self.devices.get(usize::from(slot).wrapping_sub(1))?.as_ref()?.attached.radio
+    }
+
     /// The stick in `slot`, if usbstorage was handed one there.
     fn stick(&self, slot: u8) -> Option<Pipes> {
         self.devices.get(usize::from(slot).wrapping_sub(1))?.as_ref()?.attached.storage
@@ -229,21 +252,34 @@ impl Driver {
                     (Some(pipes), Some(buffer)) if class::bulk_allowed(&pipes, dci, at, length) => {
                         self.controller.bulk_at(slot, dci, buffer.physical + u64::from(at), length as usize).map(|n| n as u32)
                     }
-                    _ => Err(refused(slot, "a transfer that is not its own")),
+                    _ => Err(refused("usbstorage", slot, "a transfer that is not its own")),
                 };
                 (seq, result)
             }
             (ClassOf::Storage, Message::ClearStall { seq, slot, dci }) => {
                 let result = match self.stick(slot) {
                     Some(pipes) if pipes.has(dci) => storage::clear_stall_on(&mut self.controller, &pipes, dci).map(|()| 0),
-                    _ => Err(refused(slot, "an endpoint that is not its own")),
+                    _ => Err(refused("usbstorage", slot, "an endpoint that is not its own")),
                 };
                 (seq, result)
             }
             (ClassOf::Storage, Message::Reset { seq, slot }) => {
                 let result = match self.stick(slot) {
                     Some(pipes) => storage::reset_on(&mut self.controller, &pipes).map(|()| 0),
-                    None => Err(refused(slot, "a device that is not its own")),
+                    None => Err(refused("usbstorage", slot, "a device that is not its own")),
+                };
+                (seq, result)
+            }
+            // An HCI command: the class request to the radio's interface
+            // (Bluetooth Core, volume 4, part B, 2.2), its bytes the data.
+            (ClassOf::Bluetooth, Message::Command { seq, slot, length, data }) => {
+                let result = match self.radio(slot) {
+                    Some(radio) => {
+                        let n = usize::from(length).min(class::REPORT_MAX);
+                        let setup = xhci::Setup { request_type: 0x20, request: 0, value: 0, index: u16::from(radio.interface), length: n as u16 };
+                        self.controller.control(slot, setup, &data[..n]).map(|_| n as u32)
+                    }
+                    None => Err(refused("usbbt", slot, "a device that is not its own")),
                 };
                 (seq, result)
             }
@@ -255,8 +291,8 @@ impl Driver {
 
 /// A request a class driver had no business asking: said, and answered
 /// as a transfer that failed.
-fn refused(slot: u8, what: &str) -> Failure {
-    println!("[usb] usbstorage asked for {what} (slot {slot}) - refused");
+fn refused(class: &str, slot: u8, what: &str) -> Failure {
+    println!("[usb] {class} asked for {what} (slot {slot}) - refused");
     Failure::Code(0)
 }
 
@@ -316,6 +352,12 @@ impl Driver {
             self.hand_over(&attached, ClassOf::Storage);
             return;
         }
+        if attached.radio.is_some() && self.radio.is_some() {
+            println!("[usb] port {port}: a Bluetooth radio ({vendor:04x}:{product:04x}, {speed}) - to usbbt");
+            self.devices[slot] = Some(InUse { attached, errors: 0 });
+            self.hand_over(&attached, ClassOf::Bluetooth);
+            return;
+        }
         if attached.functions.iter().all(Option::is_none) {
             match attached.storage_problem {
                 Some(why) => println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, mass storage - not driven: {why}"),
@@ -368,6 +410,8 @@ impl Driver {
         self.controller.disable_slot(slot);
         if attached.storage.is_some() {
             self.tell(ClassOf::Storage, Message::Detached { slot }, &[]);
+        } else if attached.radio.is_some() {
+            self.tell(ClassOf::Bluetooth, Message::Detached { slot }, &[]);
         } else if attached.functions.iter().any(Option::is_some) {
             self.tell(ClassOf::Hid, Message::Detached { slot }, &[]);
         }
@@ -401,8 +445,14 @@ impl Driver {
             self.hub_report(hub, code, remaining);
             return;
         }
-        let Some(function) = in_use.attached.function(dci) else { return };
-        let asked = usize::from(function.packet).min(device::REPORT_MAX);
+        // A keyboard's or mouse's report, to usbhid; a radio's event
+        // packet, to usbbt.
+        let (class, packet) = match (in_use.attached.function(dci), in_use.attached.radio) {
+            (Some(function), _) => (ClassOf::Hid, function.packet),
+            (None, Some(radio)) if radio.dci == dci => (ClassOf::Bluetooth, radio.packet),
+            _ => return,
+        };
+        let asked = usize::from(packet).min(device::REPORT_MAX);
         if code == xhci::code::SUCCESS || code == xhci::code::SHORT_PACKET {
             in_use.errors = 0;
             let length = asked.saturating_sub(remaining as usize);
@@ -410,7 +460,7 @@ impl Driver {
             let mut data = [0u8; class::REPORT_MAX];
             let n = got.len().min(class::REPORT_MAX);
             data[..n].copy_from_slice(&got[..n]);
-            self.tell(ClassOf::Hid, Message::Report { slot, dci, length: n as u8, data }, &[]);
+            self.tell(class, Message::Report { slot, dci, length: n as u8, data }, &[]);
         } else {
             in_use.errors += 1;
             if in_use.errors > 10 {
@@ -532,6 +582,8 @@ fn main() -> i64 {
         return 1;
     };
     let mut pings = taaj::startup_handle(5);
+    // usbbt's channel (K219), if init gave one.
+    let radio = taaj::startup_handle(6);
 
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -583,6 +635,7 @@ fn main() -> i64 {
         devices: [const { None }; xhci::SLOTS as usize],
         hid,
         storage: storage_link,
+        radio,
         buffer,
         not_driven: [0; 4],
     };
@@ -591,6 +644,9 @@ fn main() -> i64 {
     // One starting now says Hello and is welcomed in turn.
     driver.welcome(ClassOf::Hid, 0);
     driver.welcome(ClassOf::Storage, 0);
+    if radio.is_some() {
+        driver.welcome(ClassOf::Bluetooth, 0);
+    }
 
     // What is plugged in already. A controller may say so with a port
     // event for each once it runs, or may not (QEMU's drops the events
@@ -610,8 +666,13 @@ fn main() -> i64 {
 
         // The controller, the class drivers, or init's pings; a polled
         // controller every tick.
-        let mut waiting = [hid, storage_link, 0, 0];
+        let mut waiting = [hid, storage_link, 0, 0, 0];
         let mut length = 2;
+        let radio_at = length;
+        if let Some(channel) = radio {
+            waiting[length] = channel;
+            length += 1;
+        }
         let ping_at = length;
         if let Some(channel) = pings {
             waiting[length] = channel;
@@ -626,8 +687,12 @@ fn main() -> i64 {
             Some(_) => taaj::object_wait(&waiting[..length]).map(Some),
         };
         match ready {
-            Ok(Some(n)) if n < 2 => {
-                let (class, channel) = if n == 0 { (ClassOf::Hid, hid) } else { (ClassOf::Storage, storage_link) };
+            Ok(Some(n)) if n < ping_at => {
+                let (class, channel) = match n {
+                    0 => (ClassOf::Hid, hid),
+                    1 => (ClassOf::Storage, storage_link),
+                    _ => (ClassOf::Bluetooth, waiting[radio_at]),
+                };
                 match taaj::receive(channel, &mut message, &mut handles) {
                     Ok((got, given)) => {
                         for &handle in &handles[..given] {

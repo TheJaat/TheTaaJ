@@ -1,5 +1,5 @@
 # The USB bus driver: the controller and its hubs. What is plugged in is
-# handed to the class drivers, usbhid and usbstorage (K78), over a
+# handed to the class drivers, usbhid, usbstorage (K78) and usbbt (K219), over a
 # channel each - so a class driver that fails is restarted alone, and the
 # bus and the other devices go on.
 when usb
@@ -9,5 +9,6 @@ grant usb.info.rx receive
 grant usb.hid.link send receive
 grant usb.storage.link send receive
 grant usb.ping.rx receive
+grant usb.bt.link send receive
 watch usb.ping.tx ping 200
 priority interactive

@@ -42,6 +42,7 @@ fat = { path = "../fat" }
 virtio = { path = "../virtio" }
 ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
+bluetooth = { path = "../bluetooth" }
 e1000 = { path = "../e1000" }
 hda = { path = "../hda" }
 usb = { path = "../usb" }
