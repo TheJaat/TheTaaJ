@@ -51,7 +51,7 @@ J118 asks for three limits to be raised:
 ## Bugs
 
 1. **A shrink too small for the copies left the volume without them.** Evidence: `tfstool shrink v.img 50` on a volume with copies printed "no free blocks", and the volume was 50 blocks with no copies. Cause: `resize` dropped the copies and shrank, then `allow_copies` failed as full, and nothing put them back. Fix: if the copies do not fit at the new size, the old size is given back and the copies are made again. Proof: `a_volume_too_small_for_its_copies_is_not_shrunk`.
-2. **A kept chunk could lie past a shrunk volume's end.** Found while reviewing, before any test failed. A map of as many chunks as before keeps every chunk whose bits did not change, wherever its block is; a shrink past such a block would leave the map pointing outside the volume. Fix: the old map is kept only if all its blocks are inside the volume. Proof: by reading only. On these tests' volumes the map's blocks lie low, so no test reaches the case.
+2. **A kept chunk could lie past a shrunk volume's end.** Found while reviewing, before any test failed. A map of as many chunks as before keeps every chunk whose bits did not change, wherever its block is; a shrink past such a block would leave the map pointing outside the volume. Fix: the old map is kept only if all its blocks are inside the volume. Proof: `a_shrink_writes_again_a_chunk_of_the_map_left_past_the_new_end`. A test-only start for allocation (`low_mark`) puts the first chunk past the new end while its bits stay the same. Without the fix the shrink fails with "block 50102 is outside the volume"; with it the map is inside the volume, mounts from the disk, and checks clean.
 3. **Copying a 255-byte name panicked in the old layouts.** Evidence: `DirEntry::parse` and `write_to` copied "the rest of the name" into a slot of 36 bytes. With a 255-byte array, the rest is 227 bytes, and the slice lengths did not match. Fix: both now copy only bytes 28 to 64. Proof: `a_long_name_takes_a_second_slot` and the version-5 tests.
 4. **My tests' mistakes:**
    - Three old tests meant "the longest name of version 5" by `LONG_NAME_MAX`; they now say `OLD_LONG_NAME_MAX`.
@@ -60,19 +60,25 @@ J118 asks for three limits to be raised:
 
 ## How I checked it
 
-- `cargo test` in `taajfs`: 243 tests, 15 new:
+- `cargo test` in `taajfs`: 244 tests, 16 new:
   - 255-byte names: raising to 17 from version 8 and straight from version 1; directories, renames and symbolic links; a hashed directory of 80 names of 255 bytes, its names indexed, queried and renamed; a power cut at every write of the raise.
   - The layouts: five slots for 255 bytes; a 64-byte name's bytes the same as version 8's.
   - The features word: copies kept through the raise; copies dropped and made again on 17; an unknown feature refused.
-  - Resizing: growing and shrinking; refusals (`InUse`, a device too small, `BadSize`); a volume with copies and a snapshot grown and shrunk, with every copy checked at its new place; a shrink too small for the copies refused; a power cut at every write of a grow and a shrink of a volume with copies.
+  - Resizing: growing and shrinking; a shrink past a chunk of the map whose bits did not change; refusals (`InUse`, a device too small, `BadSize`); a volume with copies and a snapshot grown and shrunk, with every copy checked at its new place; a shrink too small for the copies refused; a power cut at every write of a grow and a shrink of a volume with copies.
   - The two-level map: a sparse volume grown from 8 GiB to 43 GiB, its map 345 chunks in two groups; a change moving only the first group; read back after remount; checked clean; shrunk back to one level.
   - The every-version check test, now with 16 and 17.
-- `fileserver`: 92 tests. `make coverage`: see the testing note.
+- `fileserver`: 92 tests. `make coverage`: taajfs 95.4% of lines (floor 95), fileserver 89.0% (floor 88).
 - By hand: `tfstool put` of a 255-byte name, `copies`, `grow` 4096 to 10000 blocks (image 40,960,000 bytes), `shrink` to 5000 (20,480,000), `fsck` clean after each, and the file read back byte for byte.
 
 ## Not done
 
-- **The file service and libc still allow 64-byte names** (`protocol::COMPONENT_MAX`, libc's `NAME_MAX`, `pathconf`). Raising them is a protocol change: a path's length travels in one byte, so it must become two. A listing already carries a name's length in a byte, so a long name written by tfstool lists, and libc's `d_name` (256 bytes) holds it; it cannot be opened through the service until the protocol changes.
+- **Names of 255 bytes do not reach programs on TheTaaJ yet.** The file service checks every name against `protocol::COMPONENT_MAX` (64) and every path against `protocol::NAME_MAX` (200, its length one byte of the request). libc's `NAME_MAX` and `pathconf(_PC_NAME_MAX)` say 64. So a long name made by tfstool is listed (a listing gives a name's length in a byte, and libc's `d_name` holds 255), but it cannot be opened, made or renamed through the service. The protocol change needed:
+  - a request's path length in two bytes;
+  - `COMPONENT_MAX` 255;
+  - `NAME_MAX` as long as a message allows (at least 1024, POSIX's `PATH_MAX` minimum being 256);
+  - libc's `NAME_MAX`, `PATH_MAX` and `pathconf` from them;
+  - `pkg`'s own `COMPONENT_MAX`;
+  - every client of the protocol (libc, `user::files`, the shell) rebuilt in the same branch, with a protocol version so an old client is refused cleanly.
 - **Moving used blocks to shrink**, and **resizing on TheTaaJ** (a request in the file service, and the partition grown with it).
 - **Memory for a huge volume:** the map is a bit per block in memory, twice (the bitmap, and each chunk's last written bits). A 10 TiB volume needs about 700 MiB to mount. The format allows it; keeping chunks only on the disk is a later step.
 - **J118's row** is on `spawn-1`, not under this branch: its note waits for a later branch.
@@ -83,5 +89,5 @@ J118 asks for three limits to be raised:
 
 ## Testing note
 
-- `cd taajfs && cargo test`: "243 passed".
+- `cd taajfs && cargo test`: "244 passed".
 - `tfstool grow v.img 10000`, then `tfstool fsck v.img`: "clean". `tfstool shrink v.img 5000`: "shrink: 10000 -> 5000 blocks". A shrink over used blocks: "N blocks at or past the new end are in use".

@@ -805,6 +805,10 @@ pub struct Volume<D: BlockDevice> {
     /// writing half a gigabyte.
     #[cfg(test)]
     depths: (usize, usize),
+    /// Test builds: where allocation looks for a free block first (then
+    /// from the start), so a test can put blocks high up.
+    #[cfg(test)]
+    low_mark: usize,
 }
 
 impl<D: BlockDevice> Volume<D> {
@@ -896,6 +900,8 @@ impl<D: BlockDevice> Volume<D> {
             copies: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
+            #[cfg(test)]
+            low_mark: 0,
         };
         volume.copies = volume.sb.copies();
         Ok(volume)
@@ -1527,11 +1533,26 @@ impl<D: BlockDevice> Volume<D> {
         if self.free_blocks() <= self.reserve(self.spending) {
             return Err(Error::Full);
         }
-        let index = self.used.first_free(FIRST_DATA as usize).ok_or(Error::Full)?;
+        let index = self.first_free().ok_or(Error::Full)?;
         self.used.set(index, true);
         self.used_count += 1;
         self.fresh.push(index as u32);
         Ok(index as u32)
+    }
+
+    /// Where allocation looks first: the start of the data, or (a test
+    /// build) where a test asked.
+    fn first_place(&self) -> usize {
+        #[cfg(test)]
+        if self.low_mark > FIRST_DATA as usize && self.low_mark < self.sb.total_blocks as usize {
+            return self.low_mark;
+        }
+        FIRST_DATA as usize
+    }
+
+    /// The lowest free block from `first_place`, or else from the start.
+    fn first_free(&self) -> Option<usize> {
+        self.used.first_free(self.first_place()).or_else(|| self.used.first_free(FIRST_DATA as usize))
     }
 
     /// A block for metadata: with its copy's free too, both taken
@@ -1544,7 +1565,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::Full);
         }
         let total = self.sb.total_blocks;
-        let mut from = FIRST_DATA as usize;
+        let mut from = self.first_place();
         loop {
             let index = self.used.first_free(from).ok_or(Error::Full)?;
             let copy = copy_of(total, index as u32);
@@ -9943,6 +9964,41 @@ mod tests {
         assert!(v.map.as_ref().is_some_and(|m| m.groups.is_empty() && m.chunks.len() == MAP8_CHUNKS_MAX));
         let mut device = remount_sparse(v).into_device();
         assert!(check(&mut device).unwrap().is_clean());
+    }
+
+    #[test]
+    fn a_shrink_writes_again_a_chunk_of_the_map_left_past_the_new_end() {
+        use crate::format::{INLINE8_BITS, MAP_BITS};
+        // Two chunks, as many before the shrink as after it.
+        let (total, end) = (70_000u32, 50_000u32);
+        assert_eq!((map8_chunks(total), map8_chunks(end)), (2, 2));
+        let mut device = Sparse { blocks: Default::default(), total };
+        format8(&mut device, total).unwrap();
+        let mut v = Volume::mount(device).unwrap();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        // A file in the first chunk's blocks, then gone while blocks are
+        // given out past the new end: the first chunk moves there.
+        v.low_mark = INLINE8_BITS + 1000;
+        v.put("low", &bytes(4 * BLOCK_SIZE, 2)).unwrap();
+        v.low_mark = end as usize + 100;
+        v.delete("low").unwrap();
+        // The tree back low: the second chunk moves down with it, and
+        // the first - its bits the same - stays past the end.
+        v.low_mark = 0;
+        v.put("x", b"x").unwrap();
+        let first = v.map.as_ref().unwrap().chunks[0].0;
+        assert!(first >= end, "the first chunk is at {first}, not past the end");
+        assert!(first as usize >= INLINE8_BITS + MAP_BITS, "in the second chunk's blocks");
+        v.resize(end).unwrap();
+        let map = v.map.as_ref().unwrap();
+        assert!(map.chunks.iter().all(|c| c.0 < end) && map.index < end, "the map's blocks inside the volume");
+        let mut v = remount_sparse(v);
+        assert!(v.map.is_some(), "the map read, not walked");
+        let keep = v.lookup("keep").unwrap();
+        assert_eq!(v.read_all(&keep).unwrap(), bytes(3 * BLOCK_SIZE, 1));
+        let mut device = v.into_device();
+        let report = check(&mut device).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
     }
 
     fn magic_of_sparse(v: &mut Volume<Sparse>, number: u32) -> u32 {
