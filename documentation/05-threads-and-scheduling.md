@@ -1197,7 +1197,7 @@ pub extern "C" fn nice(increment: c_int) -> c_int {
 
 **Inheritance (entry 130).** A program is started by init, so "the parent" is init, which is at -20. The child must not get init's priority. Instead, the program that **asked** for the child is recorded: MEMORY_CREATE notes the maker's priority on the memory object that holds the program file (chapter 06 explains this path). When init starts the program from that object, the kernel applies it, clamped to the child's own ceiling:
 
-`kernel/kernel64/src/ipc.rs:830-838`
+`kernel/kernel64/src/ipc.rs:879-887`
 ```rust
     // A child takes the priority of the one who asked for it - its
     // `nice` (K190, journal entry 130) - the way it takes its memory

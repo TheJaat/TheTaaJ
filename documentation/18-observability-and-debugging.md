@@ -878,7 +878,7 @@ pub fn point(kind: u16, value: u64) {
 
 **Writing a slot**, sequence last:
 
-`kernel/abi/src/trace.rs:194-209`
+`kernel/abi/src/trace.rs:232-247`
 ```rust
     /// Writes event `number` of `cpu` (the kernel's: each number once,
     /// from its own counter). Does nothing for a CPU past the last.
@@ -902,7 +902,7 @@ pub fn point(kind: u16, value: u64) {
 
 **Reading**, and a bug the night tests found (entry 345):
 
-`kernel/abi/src/trace.rs:246-267`
+`kernel/abi/src/trace.rs:284-305`
 ```rust
     pub fn read(&self, from: &mut [u64], mut each: impl FnMut(Event)) -> u64 {
         let mut lost = 0;

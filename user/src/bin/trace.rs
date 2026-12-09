@@ -8,6 +8,8 @@
 //!                    by process, and the last 20 events
 //!   trace -s 5       five seconds
 //!   trace -e 100     the last 100 events
+//!   trace -c         and the round trips by channel_call it saw, taken
+//!                    apart (K251): each step's median, caller and server
 //!
 //! Tracing is on only while it records: off, each trace point costs the
 //! kernel one load.
@@ -17,20 +19,20 @@
 
 extern crate alloc;
 
-use abi::trace::{kind, Event, Trace};
+use abi::trace::{kind, round_trip, Event, Trace};
 use abi::ProcessEntry;
 use alloc::vec::Vec;
 use taaj::{eprintln, println};
 
 taaj::program!(main);
 
-const KINDS: [u16; 7] = [kind::SYSCALL, kind::SEND, kind::RECEIVE, kind::SWITCH, kind::FAULT, kind::INTERRUPT, kind::SAMPLE];
+const KINDS: [u16; 9] = [kind::SYSCALL, kind::SEND, kind::RECEIVE, kind::SWITCH, kind::FAULT, kind::INTERRUPT, kind::SAMPLE, kind::IPC, kind::SYSCALL_END];
 
 /// The span's events, counted.
 #[derive(Default)]
 struct Counts {
     events: u64,
-    by_kind: [u64; 7],
+    by_kind: [u64; 9],
     by_cpu: Vec<u64>,
     by_pid: Vec<(u32, u64)>,
 }
@@ -55,15 +57,19 @@ impl Counts {
 }
 
 fn usage() -> i64 {
-    eprintln!("usage: trace [-s SECONDS] [-e EVENTS]");
+    eprintln!("usage: trace [-s SECONDS] [-e EVENTS] [-c]");
     2
 }
 
 fn main() -> i64 {
-    let (mut seconds, mut shown) = (1u64, 20usize);
+    let (mut seconds, mut shown, mut calls) = (1u64, 20usize, false);
     let arguments = taaj::arguments();
     let mut words = arguments.iter();
     while let Some(word) = words.next() {
+        if word == "-c" {
+            calls = true;
+            continue;
+        }
         let number = words.next().and_then(|n| n.parse::<u64>().ok());
         match (word.as_str(), number) {
             ("-s", Some(n)) if (1..=60).contains(&n) => seconds = n,
@@ -99,17 +105,27 @@ fn main() -> i64 {
     let mut last: alloc::collections::VecDeque<Event> = alloc::collections::VecDeque::new();
     let mut lost = 0;
     let mut batch: Vec<Event> = Vec::new();
+    // -c: what a round trip is made of, kept for the end.
+    let mut kept: Vec<Event> = Vec::new();
     let start = taaj::monotonic_ns();
     trace.set_on(true);
-    for tenth in 0..=seconds * 10 {
-        if tenth == seconds * 10 {
+    // -c keeps every event of a round trip: the rings read every tick,
+    // not every tenth of a second - a burst (a program started, its
+    // pages filled) must not overrun them.
+    let (reads, ticks) = if calls { (seconds * abi::TICKS_PER_SECOND, 1) } else { (seconds * 10, 10) };
+    for read in 0..=reads {
+        if read == reads {
             trace.set_on(false);
         } else {
-            taaj::sleep(10);
+            taaj::sleep(ticks);
         }
         batch.clear();
         lost += trace.read(&mut from, |event| batch.push(event));
         batch.sort_by_key(|event| event.time);
+        if calls {
+            const STEPS_OF_A_CALL: [u16; 6] = [kind::SYSCALL, kind::SYSCALL_END, kind::IPC, kind::SWITCH, kind::SEND, kind::RECEIVE];
+            kept.extend(batch.iter().filter(|e| STEPS_OF_A_CALL.contains(&e.kind)));
+        }
         for event in &batch {
             counts.add(event, trace.cpus());
             if last.len() == shown {
@@ -174,5 +190,44 @@ fn main() -> i64 {
             event.value
         );
     }
+    if calls {
+        show_round_trips(&mut kept, lost);
+    }
     0
+}
+
+/// The round trips by channel_call among `events`, taken apart: each
+/// step's median and 99th percentile. Medians of steps do not add up to
+/// the median of the whole, quite: each is its own step's.
+fn show_round_trips(events: &mut [Event], lost: u64) {
+    events.sort_by_key(|e| (e.time, e.cpu, e.number));
+    let mut steps: [Vec<u64>; round_trip::STEPS] = core::array::from_fn(|_| Vec::new());
+    let mut wholes: Vec<u64> = Vec::new();
+    let mut seen = 0;
+    for start in 0..events.len() {
+        if !round_trip::starts(&events[start]) {
+            continue;
+        }
+        seen += 1;
+        if let Some(times) = round_trip::take_apart(events, start) {
+            for (step, time) in times.iter().enumerate() {
+                steps[step].push(*time);
+            }
+            wholes.push(round_trip::whole(&times));
+        }
+    }
+    println!("trace: round trips by channel_call: {seen} seen, {} taken apart ({lost} events lost)", wholes.len());
+    if wholes.is_empty() {
+        return;
+    }
+    let spread = |times: &mut Vec<u64>| {
+        times.sort_unstable();
+        (times[times.len() / 2], times[times.len() * 99 / 100])
+    };
+    for (step, name) in round_trip::NAMES.iter().enumerate() {
+        let (median, p99) = spread(&mut steps[step]);
+        println!("trace:   {name:<58} median {median:>6} ns, 99% {p99:>7} ns");
+    }
+    let (median, p99) = spread(&mut wholes);
+    println!("trace:   the whole round trip, in the kernel and both programs  median {median:>6} ns, 99% {p99:>7} ns");
 }

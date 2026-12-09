@@ -3,6 +3,10 @@
 //! K62 one copy per message) has numbers to be measured against.
 //!
 //!   with programs ipcbench all      every measurement
+//!   with programs ipcbench calls    channel_calls to the other program,
+//!                                   a few at a time, for `trace -c` to
+//!                                   take apart (K251); and an empty
+//!                                   system call's time
 //!   ipcbench serve                  (the other end, started by `all`)
 //!
 //! Measured:
@@ -410,10 +414,126 @@ fn all() -> i64 {
     0
 }
 
+/// Calls paced for tracing: so many each tick, so that the trace's rings
+/// (a few thousand events a CPU, read ten times a second) keep every
+/// event of every one - a round trip is some 20.
+const CALLS_A_TICK: usize = 10;
+/// For this long.
+const CALLS_FOR_NS: u64 = 2_000_000_000;
+
+/// `calls`: channel_calls to the other program, paced, for `trace -c`
+/// recording meanwhile; their median, and an empty system call's.
+fn paced_calls() -> i64 {
+    let (Ok((to_it, its_requests)), Ok((its_replies, from_it))) = (taaj::channel_create(), taaj::channel_create()) else {
+        eprintln!("ipcbench: no channels");
+        return 1;
+    };
+    let given = taaj::start::Given { input: Some(its_requests), output: Some(its_replies), no_log: false };
+    let process = match taaj::start::start("ipcbench", &["serve"], given) {
+        Ok(process) => process,
+        Err(why) => {
+            eprintln!("ipcbench: could not start the other end: {why}");
+            return 1;
+        }
+    };
+    let Ok((mine, theirs)) = taaj::channel_create() else {
+        eprintln!("ipcbench: no channels");
+        return 1;
+    };
+    if send(to_it, &[CALLS], &[theirs]).is_err() {
+        eprintln!("ipcbench: the channel for calls could not be sent");
+        return 1;
+    }
+    if let Err(why) = both_ways(mine) {
+        eprintln!("ipcbench: a call and a send with a receive differ: {why}");
+        return 1;
+    }
+    println!("ipcbench: a call and a send with a receive gave the same answers, 0 to 16 bytes, and the same refusals");
+    let mut request = [0u8; 16];
+    request[0] = ROUND_TRIP;
+    let mut reply = [0u8; 16];
+    let mut times = Vec::new();
+    let start = taaj::monotonic_ns();
+    while taaj::monotonic_ns() - start < CALLS_FOR_NS {
+        for _ in 0..CALLS_A_TICK {
+            let before = taaj::monotonic_ns();
+            if taaj::call(mine, &request, &[], &mut reply, &mut [], None).is_err() {
+                eprintln!("ipcbench: a call failed");
+                return 1;
+            }
+            times.push(taaj::monotonic_ns() - before);
+        }
+        taaj::sleep(1);
+    }
+    let _ = taaj::close(mine);
+    let (median, p99) = spread(&mut times);
+    println!("ipcbench: calls, {CALLS_A_TICK} a tick: {} round trips, median {median} ns, 99% {p99} ns", times.len());
+    // The cost of entering the kernel and leaving it, nothing done there:
+    // 100 at a time, as the clock is read by a system call too.
+    let mut empty: Vec<u64> = (0..ROUND_TRIPS / 100)
+        .map(|_| {
+            let before = taaj::monotonic_ns();
+            for _ in 0..100 {
+                core::hint::black_box(taaj::process_id());
+            }
+            (taaj::monotonic_ns() - before) / 100
+        })
+        .collect();
+    let (median, p99) = spread(&mut empty);
+    println!("ipcbench: an empty system call (process_id), timed from the program: median {median} ns, 99% {p99} ns (100 at a time)");
+    let _ = send(to_it, &[QUIT], &[]);
+    let _ = taaj::wait_any(&[process]);
+    for end in [to_it, from_it] {
+        let _ = taaj::close(end);
+    }
+    0
+}
+
+/// The same requests both ways (K251): by channel_call - the kernel's
+/// fast way, its handle looked up once - and by a send and a receive,
+/// the general way. The answers must be the same, byte for byte, and so
+/// must the refusals: a handle without the right to receive, and one
+/// closed.
+fn both_ways(channel: Handle) -> Result<(), &'static str> {
+    let mut request = [0u8; 16];
+    for length in 0..=request.len() {
+        for (i, byte) in request.iter_mut().enumerate() {
+            *byte = (length * 31 + i * 7) as u8 | 1;
+        }
+        // (The echo answers what it is sent; an empty request is one.)
+        let (mut by_call, mut by_send) = ([0u8; 16], [0u8; 16]);
+        let called = taaj::call(channel, &request[..length], &[], &mut by_call, &mut [], None).map_err(|_| "a call failed")?;
+        send(channel, &request[..length], &[]).map_err(|_| "a send failed")?;
+        let (received, _) = taaj::receive(channel, &mut by_send, &mut []).map_err(|_| "a receive failed")?;
+        if called.0 != received || by_call[..called.0] != by_send[..received] || by_call[..called.0] != request[..length] {
+            return Err("an answer");
+        }
+    }
+    // Rights still checked: a call needs both, send and receive.
+    let send_only = taaj::duplicate(channel, abi::rights::SEND).map_err(|_| "no duplicate")?;
+    let mut answer = [0u8; 16];
+    let by_call = taaj::call(send_only, b"R", &[], &mut answer, &mut [], None).err();
+    let by_receive = taaj::receive(send_only, &mut answer, &mut []).err();
+    if by_call.is_none() || by_call != by_receive {
+        return Err("a handle without the right to receive");
+    }
+    let _ = taaj::close(send_only);
+    // Closed: refused alike.
+    let closed = taaj::duplicate(channel, abi::rights::SEND | abi::rights::RECEIVE).map_err(|_| "no duplicate")?;
+    let _ = taaj::close(closed);
+    let by_call = taaj::call(closed, b"R", &[], &mut answer, &mut [], None).err();
+    let by_send = taaj::send(closed, b"R", &[]).err();
+    if by_call.is_none() || by_call != by_send {
+        return Err("a closed handle");
+    }
+    Ok(())
+}
+
 fn main() -> i64 {
     let arguments = taaj::arguments();
     match arguments.first().map(alloc::string::String::as_str) {
         Some("all") => all(),
+        Some("calls") => paced_calls(),
         Some("serve") => match (taaj::stdin(), taaj::stdout()) {
             (Some(requests), Some(replies)) => {
                 serve(requests, replies);
@@ -422,7 +542,7 @@ fn main() -> i64 {
             _ => 2,
         },
         _ => {
-            eprintln!("usage: ipcbench all");
+            eprintln!("usage: ipcbench all|calls");
             2
         }
     }

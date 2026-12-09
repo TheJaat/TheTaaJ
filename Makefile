@@ -2960,6 +2960,17 @@ ipcbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/ipcbench-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(IPCBENCH64_LOG).disk $(IPCBENCH64_LOG) \
 	    $(USER_BIN)/ipcbench $(A64_USER_BIN)/ipcbench
 	@echo "ipcbench64-test passed"
+# A round trip by channel_call taken apart (K251): `trace -c` records
+# while `ipcbench calls` makes them, on 1 and 2 CPUs, on a PC and on
+# AArch64; each step's median in build/ipcparts64.log.summary
+# (scripts/ipcparts-test.sh).
+IPCPARTS64_LOG = $(BUILD_DIR)/ipcparts64.log
+ipcparts64-test: iso64 user64 cprogs64 user-aarch64 cprogs-aarch64 kernel-aarch64 tfstool-rs
+	$(call make-test-disk,$(IPCPARTS64_LOG).disk)
+	$(call make-test-disk-from,$(IPCPARTS64_LOG).a64disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/ipcparts-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(IPCPARTS64_LOG).disk $(IPCPARTS64_LOG).a64disk \
+	    $(IPCPARTS64_LOG) $(USER_BIN)/ipcbench $(A64_USER_BIN)/ipcbench
+	@echo "ipcparts64-test passed"
 
 # libc-test, the musl project's suite (ports/libc-test), on TheTaaJ (J89,
 # journal entry 197): every test built for it (tools/conformance.py), run
@@ -3770,6 +3781,7 @@ TEST64_PARTS = \
 	thread64-test \
 	schedbench64-test \
 	ipcbench64-test \
+	ipcparts64-test \
 	fsbench64-test \
 	attrs64-test \
 	tools64-test \

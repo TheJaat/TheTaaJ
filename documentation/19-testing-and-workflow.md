@@ -69,7 +69,7 @@ The kernel's line needs `--lib` (only the library: the binary is the bare-metal 
 
 A typical test, from the trace rings of chapter [18](18-observability-and-debugging.md). It recreates, on the host, the exact moment a bug happened in the kernel: an interrupt's event finished before the event it interrupted.
 
-`kernel/abi/src/trace.rs:344-366`
+`kernel/abi/src/trace.rs:558-580`
 ```rust
     #[test]
     fn an_event_being_written_is_read_next_time_not_lost() {
