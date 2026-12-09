@@ -275,3 +275,12 @@ Server to program, to the terminal only: kind 16 (SPEAK), what the screen reader
 | 0 | kind | u8 |
 | 1 | text | bytes |
 
+## Light (a reply)
+
+Server to program: kind 17 (LIGHT), the light theme 1 on, 0 off (K231) - high contrast, when on, still wins.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | kind | u8 |
+| 1 | on | u8 |
+

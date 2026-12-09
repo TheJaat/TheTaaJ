@@ -17,7 +17,7 @@ use core::fmt::Write;
 
 use gfx::Rect;
 use gui::protocol::Event;
-use gui::toolkit::{Button, Label, Press, Theme};
+use gui::toolkit::{Button, Label, Looks, Press, Theme};
 use taaj::window::{Window, MESSAGE};
 use taaj::{eprintln, Buffer};
 
@@ -39,6 +39,8 @@ macro_rules! log {
 struct Counter {
     window: Window,
     theme: Theme,
+    /// What `theme` was made from (K127, K231).
+    looks: Looks,
     count: u32,
     label: Label,
     add: Button,
@@ -114,6 +116,7 @@ fn main() -> i64 {
     let mut counter = Counter {
         window,
         theme,
+        looks: Looks::default(),
         count: 0,
         label: Label { rect: Rect::new(16, 14, WIDTH - 32, 24) },
         add: Button::new(Rect::new(16, 56, 96, 36), b"+1"),
@@ -218,9 +221,17 @@ fn main() -> i64 {
             // High contrast (K127): its window drawn again in it.
             Event::Contrast(on) => {
                 let format = counter.window.format();
-                counter.theme = if on { Theme::high_contrast(format) } else { Theme::new(format) };
+                counter.looks.contrast = on;
+                counter.theme = Theme::of(format, counter.looks);
                 counter.draw_all();
                 log!("high contrast {}", if on { "on" } else { "off" });
+            }
+            Event::Light(on) => {
+                let format = counter.window.format();
+                counter.looks.light = on;
+                counter.theme = Theme::of(format, counter.looks);
+                counter.draw_all();
+                log!("light theme {}", if on { "on" } else { "off" });
             }
             Event::Reader(on) => {
                 counter.reader = on;

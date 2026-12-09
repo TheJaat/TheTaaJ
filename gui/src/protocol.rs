@@ -160,6 +160,7 @@ const LAUNCH: u8 = 13;
 const CONTRAST: u8 = 14;
 const READER: u8 = 15;
 const SPEAK: u8 = 16;
+const LIGHT: u8 = 17;
 
 /// The most text the clipboard holds, in bytes (K120).
 pub const CLIPBOARD_MAX: u32 = 64 * 1024;
@@ -231,6 +232,13 @@ pub enum Event<'a> {
     /// (`Request::Say`). Sent as `Contrast` is: to every window when it
     /// changes, and to a new one after `Opened` while it is on.
     Reader(bool),
+    /// The light theme turned on or off (K231, desktop-4): the program
+    /// draws in `Theme::light`'s colours, or the usual dark ones - high
+    /// contrast, when on, still wins (`Theme::chosen`). Sent as
+    /// `Contrast` is: to every window when it changes, and to a new one
+    /// after `Opened` while it is on. A program that does not know it
+    /// stays dark.
+    Light(bool),
     /// To the terminal only (K127): text for the screen reader's voice,
     /// at most SAY_MAX bytes - empty to stop what is being said. The
     /// terminal has the voice (`taaj::speaker`), as it has the shell:
@@ -309,6 +317,10 @@ impl<'a> Event<'a> {
                 writer.byte(READER)?;
                 writer.byte(u8::from(on))?;
             }
+            Event::Light(on) => {
+                writer.byte(LIGHT)?;
+                writer.byte(u8::from(on))?;
+            }
             Event::Speak(text) => {
                 if text.len() > SAY_MAX {
                     return None;
@@ -353,6 +365,7 @@ impl<'a> Event<'a> {
             (LAUNCH, 1..=TITLE_MAX) => Some(Event::Launch(rest)),
             (CONTRAST, 1) if rest[0] <= 1 => Some(Event::Contrast(rest[0] == 1)),
             (READER, 1) if rest[0] <= 1 => Some(Event::Reader(rest[0] == 1)),
+            (LIGHT, 1) if rest[0] <= 1 => Some(Event::Light(rest[0] == 1)),
             (SPEAK, 0..=SAY_MAX) => Some(Event::Speak(rest)),
             (PASTE, 4) => Some(Event::Paste(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))),
             (RESIZE, 8) => Some(Event::Resize {
@@ -615,6 +628,8 @@ mod tests {
             Event::Resize { width: 480, height: 312 },
             Event::Contrast(true),
             Event::Contrast(false),
+            Event::Light(true),
+            Event::Light(false),
         ];
         let mut out = [0u8; 64];
         for event in events {

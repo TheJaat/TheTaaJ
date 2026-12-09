@@ -41,6 +41,20 @@
 //!     panel - moved there, its program asked for that size - and a
 //!     second press puts it back where it was, as big as it was.
 //!
+//! Working with windows (K233, desktop-4):
+//!
+//!   - a window dragged by its title bar and let go with the pointer at
+//!     the screen's left or right edge fills that half below the panel -
+//!     at the edge's top or bottom quarter, that quarter of the screen;
+//!     let go at the panel's foot, it is maximised. Its place and size
+//!     before are kept as a maximised window's are: its maximise box
+//!     puts it back;
+//!   - four virtual desktops (`DESKS`): every window is on one, and only
+//!     the current one's windows are drawn, under the pointer, on the
+//!     task bar and in Alt+Tab's round. The display switches with
+//!     Ctrl+Alt+Left/Right and moves the focused window along with
+//!     Ctrl+Alt+Shift+Left/Right.
+//!
 //! The panel (K119, K125): the band at the top of the screen, which no
 //! window covers - a window is kept below the task bar's foot, however
 //! it is dragged or placed - so the system's own controls are always
@@ -95,6 +109,24 @@ pub const GRIP: u32 = 12;
 pub const MIN_WIDTH: u32 = 64;
 pub const MIN_HEIGHT: u32 = 32;
 
+/// Virtual desktops (K233): how many.
+pub const DESKS: u8 = 4;
+/// How near the screen's left or right edge (or the panel's foot) the
+/// pointer must be, when a drag ends, to snap the window (K233).
+pub const SNAP_EDGE: i32 = 8;
+
+/// Where a window snaps to (K233): a half or a quarter of the room
+/// below the panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Snap {
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
 /// The left button: the one that raises, drags and closes.
 pub const LEFT: u8 = 1;
 
@@ -112,9 +144,13 @@ pub struct Window {
     /// Put away by its minimise box (K40): not drawn, not under the
     /// pointer; its task bar button brings it back.
     pub minimised: bool,
-    /// Maximised (K119): its frame's corner and its content's size
-    /// before, to go back to.
+    /// Maximised (K119) or snapped (K233): its frame's corner and its
+    /// content's size before, to go back to.
     pub maximised: Option<(i32, i32, u32, u32)>,
+    /// The virtual desktop it is on (K233), and whether that is not the
+    /// current one: then it is not drawn, as a minimised one.
+    pub desk: u8,
+    pub away: bool,
     title: [u8; TITLE_MAX],
     title_length: usize,
 }
@@ -194,6 +230,12 @@ impl Window {
         )
     }
 
+    /// Not drawn and not under the pointer: minimised (K40), or on
+    /// another virtual desktop (K233).
+    pub fn hidden(&self) -> bool {
+        self.minimised || self.away
+    }
+
     /// The title bar: as wide as the content, above it.
     pub fn title_bar(&self) -> Rect {
         Rect::new(self.content.x, self.content.y - TITLE_HEIGHT as i32, self.content.width, TITLE_HEIGHT)
@@ -246,7 +288,7 @@ impl Window {
     /// Which part of the window (x, y) is on, if any - none of a
     /// minimised one.
     pub fn part(&self, x: i32, y: i32) -> Option<Part> {
-        if self.minimised {
+        if self.hidden() {
             None
         } else if self.minimise_box().is_some_and(|minimise| minimise.contains(x, y)) {
             Some(Part::Minimise)
@@ -369,6 +411,9 @@ pub struct Response {
     pub deliver: Option<(Id, i32, i32, u8)>,
     /// The focus moved: from (None if no window had it), to.
     pub focus: Option<(Option<Id>, Id)>,
+    /// The focus left this window for none (K233: a desktop switched to
+    /// has no window): its program is told it lost the keys.
+    pub blurred: Option<Id>,
     /// A drag ended: the window, and its frame's top-left corner now.
     pub moved: Option<(Id, i32, i32)>,
     /// This window's close box was clicked.
@@ -446,6 +491,8 @@ pub struct Desktop {
     /// is open.
     menu_entries: usize,
     menu_open: bool,
+    /// The current virtual desktop (K233).
+    desk: u8,
 }
 
 impl Desktop {
@@ -464,6 +511,7 @@ impl Desktop {
             resizing: None,
             menu_entries: 0,
             menu_open: false,
+            desk: 0,
         }
     }
 
@@ -542,6 +590,8 @@ impl Desktop {
             closable,
             minimised: false,
             maximised: None,
+            desk: self.desk,
+            away: false,
             title: [0; TITLE_MAX],
             title_length: 0,
         };
@@ -588,9 +638,9 @@ impl Desktop {
         response
     }
 
-    /// The top window that is not minimised.
+    /// The top window that is shown: not minimised, on this desktop.
     fn top_shown(&self) -> Option<Id> {
-        self.stack().rev().find(|window| !window.minimised).map(|window| window.id)
+        self.stack().rev().find(|window| !window.hidden()).map(|window| window.id)
     }
 
     /// The panel's foot (K125): no window goes above it - the band's
@@ -684,7 +734,8 @@ impl Desktop {
     /// The window after the focused one, by number, round to the first
     /// (Alt+Tab, K127) - minimised ones too: it is brought back.
     pub fn next_window(&self) -> Option<Id> {
-        let mut ids: alloc::vec::Vec<Id> = self.stack().map(|window| window.id).collect();
+        // This desktop's (K233): the others' are a desktop switch away.
+        let mut ids: alloc::vec::Vec<Id> = self.stack().filter(|window| !window.away).map(|window| window.id).collect();
         ids.sort_unstable();
         let after = self.focus.and_then(|focus| ids.iter().position(|&id| id == focus)).map_or(0, |at| at + 1);
         ids.get(after % ids.len().max(1)).copied()
@@ -708,18 +759,21 @@ impl Desktop {
     /// (their numbers), as wide as TASK_WIDTH or as fit.
     pub fn tasks(&self) -> impl Iterator<Item = (Id, Rect)> + '_ {
         let bar = self.task_bar();
+        // This desktop's windows (K233).
         let mut ids = [0 as Id; WINDOWS_MAX];
-        for (slot, window) in ids.iter_mut().zip(self.stack()) {
-            *slot = window.id;
+        let mut shown = 0;
+        for window in self.stack().filter(|window| !window.away) {
+            ids[shown] = window.id;
+            shown += 1;
         }
-        ids[..self.count].sort_unstable();
-        let count = self.count as u32;
+        ids[..shown].sort_unstable();
+        let count = shown as u32;
         // The gaps narrow as the buttons grow many: 32 windows' gaps of
         // TASK_GAP would take most of the bar (248 of a 1024 screen's
         // ~600 pixels), leaving buttons a few pixels wide.
         let gap = if count == 0 { TASK_GAP } else { TASK_GAP.min(bar.width / (4 * count)) };
         let width = if count == 0 { 0 } else { TASK_WIDTH.min(bar.width.saturating_sub(gap * (count - 1)) / count) };
-        (0..self.count).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + gap)) as i32, bar.y, width, bar.height)))
+        (0..shown).map(move |n| (ids[n], Rect::new(bar.x + (n as u32 * (width + gap)) as i32, bar.y, width, bar.height)))
     }
 
     /// A window's content is now `width` x `height` (K40): its program
@@ -836,6 +890,18 @@ impl Desktop {
                 self.move_window(drag.id, x - drag.dx, y - drag.dy, &mut response);
             } else {
                 self.drag = None;
+                // Let go at an edge (K233): snapped, or maximised at the
+                // panel's foot - as its maximise box would.
+                // In the panel itself: a window's title bar can come no
+                // higher than its foot, so only a pointer that went on
+                // up asks this - not one let go at a title bar's top.
+                let at_top = y < self.panel_foot() as i32;
+                if let Some(snap) = self.snap_at(x, y) {
+                    return self.snap(drag.id, snap);
+                }
+                if at_top && self.window(drag.id).is_some_and(|window| window.maximised.is_none()) {
+                    response.maximise = Some(drag.id);
+                }
                 if let Some(window) = self.window(drag.id) {
                     let frame = window.frame();
                     response.moved = Some((drag.id, frame.x, frame.y));
@@ -931,6 +997,142 @@ impl Desktop {
                 self.grab = Some(id);
             }
             _ => {}
+        }
+        response
+    }
+
+    /// Which snap, if any, the pointer at (x, y) asks for when a drag
+    /// ends there (K233): at the left or right edge, a half - a quarter
+    /// in the edge's top or bottom quarter of the room below the panel.
+    pub fn snap_at(&self, x: i32, y: i32) -> Option<Snap> {
+        let right = self.screen.x + self.screen.width as i32;
+        // A pointer is kept on the screen; one reported off it is not a
+        // user's at an edge.
+        if x < self.screen.x || x >= right || y < self.screen.y || y >= self.screen.y + self.screen.height as i32 {
+            return None;
+        }
+        let left = x <= self.screen.x + SNAP_EDGE;
+        if !left && x < right - SNAP_EDGE {
+            return None;
+        }
+        let top = self.panel_foot() as i32;
+        let room = (self.screen.height as i32 - top).max(1);
+        let quarter = room / 4;
+        Some(match (left, y < top + quarter, y >= top + room - quarter) {
+            (true, true, _) => Snap::TopLeft,
+            (true, _, true) => Snap::BottomLeft,
+            (true, _, _) => Snap::Left,
+            (false, true, _) => Snap::TopRight,
+            (false, _, true) => Snap::BottomRight,
+            (false, _, _) => Snap::Right,
+        })
+    }
+
+    /// The frame's corner and the content's size a window snapped to
+    /// `snap` gets (K233).
+    pub fn snap_place(&self, snap: Snap) -> (i32, i32, u32, u32) {
+        let top = self.panel_foot();
+        let room_height = self.screen.height.saturating_sub(top);
+        let half_width = self.screen.width / 2;
+        let (column, height, row) = match snap {
+            Snap::Left => (0, room_height, 0),
+            Snap::Right => (1, room_height, 0),
+            Snap::TopLeft => (0, room_height / 2, 0),
+            Snap::TopRight => (1, room_height / 2, 0),
+            Snap::BottomLeft => (0, room_height / 2, 1),
+            Snap::BottomRight => (1, room_height / 2, 1),
+        };
+        let x = self.screen.x + (column * half_width) as i32;
+        let y = (top + row * (room_height / 2)) as i32;
+        // The right half takes the odd pixel of an odd width.
+        let width = if column == 1 { self.screen.width - half_width } else { half_width };
+        let content_width = width.saturating_sub(2 * BORDER).max(MIN_WIDTH);
+        let content_height = height.saturating_sub(TITLE_HEIGHT + 2 * BORDER).max(MIN_HEIGHT);
+        (x, y, content_width, content_height)
+    }
+
+    /// Snaps a window (K233): moved to the half or quarter, its program
+    /// asked for its size (`resize`, as the maximise box does). Its
+    /// place and size before are kept, once: snapping a snapped window
+    /// again keeps the first, and its maximise box goes back to them.
+    pub fn snap(&mut self, id: Id, snap: Snap) -> Response {
+        let mut response = Response::default();
+        let (x, y, width, height) = self.snap_place(snap);
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        let frame = window.frame();
+        if window.maximised.is_none() {
+            window.maximised = Some((frame.x, frame.y, window.content.width, window.content.height));
+        }
+        self.move_window(id, x, y, &mut response);
+        if let Some(window) = self.window(id) {
+            let frame = window.frame();
+            response.moved = Some((id, frame.x, frame.y));
+            if (window.content.width, window.content.height) != (width, height) {
+                response.resize = Some((id, width, height));
+            }
+        }
+        response
+    }
+
+    /// The current virtual desktop (K233).
+    pub fn desk(&self) -> u8 {
+        self.desk
+    }
+
+    /// Switches to virtual desktop `to` (K233; past the last, nothing):
+    /// the screen below the panel and the task bar drawn again, the
+    /// focus to the top window there - or to none, its program told.
+    pub fn switch_desk(&mut self, to: u8) -> Response {
+        let mut response = Response::default();
+        if to >= DESKS || to == self.desk {
+            return response;
+        }
+        self.desk = to;
+        // A drag or a grab does not cross desktops.
+        self.drag = None;
+        self.grab = None;
+        self.resizing = None;
+        self.closing = None;
+        for window in self.windows[..self.count].iter_mut().flatten() {
+            window.away = window.desk != to;
+        }
+        let top = self.panel_foot();
+        response.damage.add(Rect::new(self.screen.x, top as i32, self.screen.width, self.screen.height.saturating_sub(top)));
+        response.damage.add(self.task_bar());
+        match self.top_shown() {
+            Some(id) => self.give_focus(id, &mut response),
+            None => {
+                response.blurred = self.focus.take();
+            }
+        }
+        response
+    }
+
+    /// Moves a window to virtual desktop `to` (K233): gone from this
+    /// one's screen and task bar if `to` is another; the focus, if it
+    /// had it, to the top window left.
+    pub fn send_to_desk(&mut self, id: Id, to: u8) -> Response {
+        let mut response = Response::default();
+        let current = self.desk;
+        let Some(index) = self.index(id) else { return response };
+        let window = self.windows[index].as_mut().expect("inside the count");
+        if to >= DESKS || window.desk == to {
+            return response;
+        }
+        window.desk = to;
+        window.away = to != current;
+        let frame = window.frame();
+        response.damage.add(frame);
+        response.damage.add(self.task_bar());
+        if self.drag.is_some_and(|drag| drag.id == id) {
+            self.drag = None;
+        }
+        if self.focus == Some(id) && to != current {
+            match self.top_shown() {
+                Some(top) => self.give_focus(top, &mut response),
+                None => response.blurred = self.focus.take(),
+            }
         }
         response
     }
@@ -1460,5 +1662,92 @@ mod tests {
         }
         let drawn: u64 = damage.rects().iter().map(area).sum();
         assert!(drawn < 3000, "{drawn} pixels drawn for 2464 changed");
+    }
+
+    #[test]
+    fn a_window_let_go_at_an_edge_snaps_there() {
+        let (mut d, _terminal, counter) = terminal_and_counter();
+        let top = d.panel_foot() as i32;
+        let room = 768 - top as u32;
+        // Where the pointer asks for which.
+        assert_eq!(d.snap_at(500, 400), None);
+        assert_eq!(d.snap_at(5000, 400), None); // off the screen
+        assert_eq!(d.snap_at(0, 400), Some(Snap::Left));
+        assert_eq!(d.snap_at(1023, 400), Some(Snap::Right));
+        assert_eq!(d.snap_at(3, top + 5), Some(Snap::TopLeft));
+        assert_eq!(d.snap_at(1020, 767), Some(Snap::BottomRight));
+        assert_eq!(d.snap_place(Snap::Left), (0, top, 512 - 2, room - TITLE_HEIGHT - 2));
+        assert_eq!(d.snap_place(Snap::BottomRight), (512, top + (room / 2) as i32, 512 - 2, room / 2 - TITLE_HEIGHT - 2));
+        // Counter's title bar dragged to the left edge and let go.
+        let before = *d.window(counter).unwrap();
+        let frame = before.frame();
+        let (x, y) = (frame.x + 30, frame.y + 10);
+        d.pointer(x, y, LEFT);
+        d.pointer(0, 400, LEFT);
+        let r = d.pointer(0, 400, 0);
+        assert_eq!(r.moved, Some((counter, 0, top)));
+        assert_eq!(r.resize, Some((counter, 510, room - TITLE_HEIGHT - 2)));
+        // Its program answers with that size.
+        d.set_size(counter, 510, room - TITLE_HEIGHT - 2);
+        // Where it was when the drag began is not kept - where it was
+        // dragged to, the moment before it snapped, is: its maximise
+        // box puts it back there, at its old size.
+        let kept = d.window(counter).unwrap().maximised.unwrap();
+        assert_eq!((kept.2, kept.3), (before.content.width, before.content.height));
+        let back = d.toggle_maximise(counter);
+        assert_eq!(back.resize, Some((counter, before.content.width, before.content.height)));
+        assert!(d.window(counter).unwrap().maximised.is_none());
+    }
+
+    #[test]
+    fn a_window_let_go_in_the_panel_is_maximised() {
+        let (mut d, _terminal, counter) = terminal_and_counter();
+        let frame = d.window(counter).unwrap().frame();
+        d.pointer(frame.x + 30, frame.y + 10, LEFT);
+        d.pointer(400, 2, LEFT);
+        let r = d.pointer(400, 2, 0);
+        assert_eq!(r.maximise, Some(counter));
+        // Let go lower, on the screen: an ordinary move.
+        let (mut d, _terminal, counter) = terminal_and_counter();
+        let frame = d.window(counter).unwrap().frame();
+        d.pointer(frame.x + 30, frame.y + 10, LEFT);
+        let r = d.pointer(frame.x + 60, frame.y + 40, 0);
+        assert_eq!((r.maximise, r.resize), (None, None));
+    }
+
+    #[test]
+    fn virtual_desktops_show_only_their_own_windows() {
+        let (mut d, terminal, counter) = terminal_and_counter();
+        assert_eq!(d.desk(), 0);
+        // Counter, focused, sent to desktop 1: gone from this one's
+        // screen, task bar and Alt+Tab; the focus to the terminal.
+        let r = d.send_to_desk(counter, 1);
+        assert_eq!(r.focus, Some((Some(counter), terminal)));
+        let c = *d.window(counter).unwrap();
+        assert!(c.away && c.hidden() && !c.minimised);
+        assert_eq!(d.at(c.content.x + 5, c.content.y + 5).map(|(id, _)| id), Some(terminal));
+        assert_eq!(d.tasks().map(|(id, _)| id).collect::<alloc::vec::Vec<_>>(), [terminal]);
+        assert_eq!(d.next_window(), Some(terminal));
+        // Desktop 1: counter there, with the focus; the terminal away.
+        let r = d.switch_desk(1);
+        assert_eq!(r.focus, Some((Some(terminal), counter)));
+        assert!(d.window(terminal).unwrap().away && !d.window(counter).unwrap().away);
+        assert_eq!(d.tasks().map(|(id, _)| id).collect::<alloc::vec::Vec<_>>(), [counter]);
+        // Desktop 2, empty: the focus to none, its program told.
+        let r = d.switch_desk(2);
+        assert_eq!((r.focus, r.blurred, d.focus()), (None, Some(counter), None));
+        assert_eq!(d.tasks().count(), 0);
+        assert_eq!(d.next_window(), None);
+        // A window opened here is on desktop 2.
+        let (third, _) = d.open(b"calc", 200, 100, true, None).unwrap();
+        assert_eq!((d.window(third).unwrap().desk, d.focus()), (2, Some(third)));
+        // Past the last, or the same: nothing.
+        assert_eq!(d.switch_desk(DESKS), Response::default());
+        assert_eq!(d.switch_desk(2), Response::default());
+        assert_eq!(d.send_to_desk(third, DESKS), Response::default());
+        // Back to 0: only the terminal shown.
+        d.switch_desk(0);
+        assert_eq!(d.tasks().map(|(id, _)| id).collect::<alloc::vec::Vec<_>>(), [terminal]);
+        assert_eq!(d.focus(), Some(terminal));
     }
 }

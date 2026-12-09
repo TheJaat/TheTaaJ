@@ -45,7 +45,7 @@ use gui::protocol::{Event, TITLE_MAX};
 use gui::glyphs::Glyphs;
 use gui::text::{Damage, Editor, Keys, Outcome, Prompt, FILE_MAX};
 use gui::widgets::{text_laid_out, text_line, BarOutcome, Dialog, MenuBar};
-use gui::toolkit::Theme;
+use gui::toolkit::{Looks, Theme};
 use taaj::files::{FileError, Files, Kind, Status};
 use taaj::window::{Window, MESSAGE};
 use taaj::{eprintln, Buffer};
@@ -118,6 +118,8 @@ macro_rules! log {
 }
 
 struct Edit {
+    /// What `theme` was made from (K127, K231).
+    looks: Looks,
     window: Window,
     theme: Theme,
     /// The TrueType fonts, for characters beyond ASCII (K43), with the
@@ -511,7 +513,7 @@ fn main() -> i64 {
     let bounds = Rect::new(0, 0, WIDTH, HEIGHT);
     let bar = MenuBar::new(Rect::new(0, 0, WIDTH, BAR), bounds, MENUS);
     let glyphs = taaj::fonts::toolkit_glyphs(&files, "edit");
-    let mut edit = Edit { window, theme, glyphs, editor, files, name: name.clone(), path, focused: true, reader: false, buttons: 0, bar, dialog: None, keys: Keys::new(), shift: false, whole: true };
+    let mut edit = Edit { looks: Looks::default(), window, theme, glyphs, editor, files, name: name.clone(), path, focused: true, reader: false, buttons: 0, bar, dialog: None, keys: Keys::new(), shift: false, whole: true };
     edit.window.surface().fill(bounds, theme.panel);
     edit.redraw();
     log!("window {} open, {}x{}: {} x {} characters", edit.window.id(), WIDTH, HEIGHT, COLUMNS, ROWS);
@@ -606,12 +608,17 @@ fn main() -> i64 {
             Event::Resize { .. } => log!("resizing is not done here yet: the window keeps its size"),
             // High contrast (K127): everything drawn again in it - the
             // window's edges too, which no row covers.
-            Event::Contrast(on) => {
+            Event::Contrast(on) | Event::Light(on) => {
                 let format = edit.window.format();
-                edit.theme = if on { Theme::high_contrast(format) } else { Theme::new(format) };
+                if matches!(event, Event::Contrast(_)) {
+                    edit.looks.contrast = on;
+                } else {
+                    edit.looks.light = on;
+                }
+                edit.theme = Theme::of(format, edit.looks);
                 edit.window.surface().fill(Rect::new(0, 0, WIDTH, HEIGHT), edit.theme.panel);
                 edit.whole = true;
-                log!("high contrast {}", if on { "on" } else { "off" });
+                log!("{} {}", if matches!(event, Event::Contrast(_)) { "high contrast" } else { "light theme" }, if on { "on" } else { "off" });
             }
             Event::Reader(on) => edit.reader = on,
             Event::Opened { .. } | Event::Refused(_) | Event::Wheel { .. } | Event::Launch(_) | Event::Speak(_) => {}

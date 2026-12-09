@@ -363,6 +363,8 @@ struct Backdrop {
     format: Format,
     /// High contrast (K127): the desktop black, not a gradient.
     contrast: bool,
+    /// The light theme (K231): a pale gradient. High contrast wins.
+    light: bool,
 }
 
 impl Backdrop {
@@ -371,6 +373,9 @@ impl Backdrop {
             self.band
         } else if self.contrast {
             self.navy
+        } else if self.light {
+            let t = (y * 255 / self.height) as u8;
+            self.format.pixel(0xE8 - t / 8, 0xEC - t / 10, 0xF2 - t / 12)
         } else {
             let t = (y * 255 / self.height) as u8;
             self.format.pixel(0x10, 0x18 + t / 6, 0x30 + t / 4)
@@ -585,8 +590,10 @@ struct Server {
     glyphs: Option<Glyphs>,
     /// The minute the clock shows (K119), from the realtime clock.
     clock_minute: u64,
-    /// High contrast (K127), and the pixel format to make its colours in.
+    /// High contrast (K127), the light theme (K231), and the pixel
+    /// format to make their colours in.
     contrast: bool,
+    light: bool,
     format: Format,
     /// The magnifier (K127): 1, or the desktop round the pointer shown
     /// this many times bigger; where the pointer is, for it.
@@ -697,6 +704,13 @@ impl Server {
             let title = core::str::from_utf8(title.as_bytes()).unwrap_or("?");
             println!("[display] focus: window {to} \"{title}\"");
             self.say(&format!("{title}, window"));
+        }
+        // The focus went to no window (K233: an empty desktop shown).
+        if let Some(id) = response.blurred {
+            if let Some(client) = self.client(id) {
+                client.send(Event::Focus(false));
+            }
+            println!("[display] focus: no window");
         }
         if let Some((id, x, y)) = response.moved {
             println!("[display] window {id} moved to ({x}, {y})");
@@ -873,6 +887,12 @@ impl Server {
             KEY_F9 if held(ALT) => Some(Shortcut::Minimise),
             KEY_F10 if held(ALT) => Some(Shortcut::Maximise),
             KEY_ESCAPE if held(CONTROL) => Some(Shortcut::Menu),
+            // Virtual desktops (K233): Ctrl+Alt+arrow, with Shift the
+            // window with the focus carried along.
+            KEY_LEFT | KEY_RIGHT if held(CONTROL | ALT) => {
+                let step = if code == KEY_RIGHT { 1 } else { -1 };
+                Some(if self.modifiers & gui::protocol::SHIFT != 0 { Shortcut::CarryToDesk(step) } else { Shortcut::Desk(step) })
+            }
             2..=10 if self.desktop.menu_open() => Some(Shortcut::Choose((code - 2) as u8)),
             KEY_ESCAPE if self.desktop.menu_open() => Some(Shortcut::Dismiss),
             _ => None,
@@ -1058,10 +1078,33 @@ impl Server {
 
     /// `display contrast` (K127): the frames, the panel and the menu in
     /// black, white and yellow, or as they were.
+    fn set_light(&mut self, on: bool) {
+        // The light theme (K231, desktop-4): the frames, the panel, the
+        // menu and the desktop in pale colours - high contrast, if on,
+        // still wins - and every window's program told, as for high
+        // contrast: their content follows. From the settings window or
+        // the shell (abi::display::THEME).
+        if self.light == on {
+            return;
+        }
+        self.light = on;
+        self.theme = Theme::chosen(self.format, self.contrast, on);
+        self.backdrop.light = on;
+        println!("[display] light theme {}", if on { "on" } else { "off" });
+        let mut told = 0;
+        for client in self.clients.iter().flatten() {
+            client.send(Event::Light(on));
+            told += 1;
+        }
+        println!("[display] light theme told to {told} windows");
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
     fn set_contrast(&mut self, on: bool) {
         self.contrast = on;
         let format = self.format;
-        self.theme = if on { Theme::high_contrast(format) } else { Theme::new(format) };
+        self.theme = Theme::chosen(format, on, self.light);
         (self.backdrop.band, self.backdrop.navy) = if on { (format.pixel(0xFF, 0xFF, 0), format.pixel(0, 0, 0)) } else { (format.pixel(0xE8, 0xA8, 0x38), format.pixel(0x10, 0x18, 0x30)) };
         self.backdrop.contrast = on;
         println!("[display] high contrast {}", if on { "on" } else { "off" });
@@ -1245,6 +1288,10 @@ impl Server {
         // from the start (K127).
         if self.contrast {
             client.send(Event::Contrast(true));
+        }
+        // And the light theme (K231).
+        if self.light {
+            client.send(Event::Light(true));
         }
         if self.reader {
             client.send(Event::Reader(true));
@@ -1488,7 +1535,7 @@ impl Server {
             client.send(Event::Contrast(false));
             self.clients[slot] = Some(client);
             let frame = self.desktop.window(id).map(|window| window.frame()).unwrap_or_default();
-            self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised });
+            self.tell_wm(WmReport::Existing { id, width, height, closable, x: frame.x, y: frame.y, minimised, desk: self.desktop.desk() });
             println!(
                 "[display] window {id} \"{}\" kept across the restart: {width}x{height} at ({}, {})",
                 core::str::from_utf8(title).unwrap_or("?"),
@@ -1549,7 +1596,7 @@ impl Server {
             // window bottom first, where it is, and the focus.
             Decision::Hello => {
                 let screen = self.desktop.screen();
-                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded(), menu: LAUNCHERS.len() as u8 });
+                self.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: self.desktop.cascaded(), menu: LAUNCHERS.len() as u8, desk: self.desktop.desk() });
                 let mut windows = [None; WINDOWS_MAX];
                 for (slot, window) in windows.iter_mut().zip(self.desktop.stack()) {
                     let frame = window.frame();
@@ -1561,6 +1608,7 @@ impl Server {
                         x: frame.x,
                         y: frame.y,
                         minimised: window.minimised,
+                        desk: window.desk,
                     });
                 }
                 let count = windows.iter().flatten().count();
@@ -1623,6 +1671,17 @@ impl Server {
                 self.say(said);
                 self.key_mode = on;
                 return;
+            }
+            // Virtual desktops (K233): this copy follows the manager's.
+            Decision::Desk { desk } => {
+                let response = self.desktop.switch_desk(desk);
+                println!("[display] desktop {} of {}", desk + 1, gui::desktop::DESKS);
+                self.say(&format!("desktop {}", desk + 1));
+                response
+            }
+            Decision::SendToDesk { id, desk } => {
+                println!("[display] window {id} to desktop {}", desk + 1);
+                self.desktop.send_to_desk(id, desk)
             }
             // Its program is asked to draw at that size (K40); the window
             // takes it when the program answers (`resized`).
@@ -1752,7 +1811,7 @@ impl Server {
         // notifications (K119, K126).
         let over = (self.desktop.menu_open() && !self.desktop.menu_area().clip(&area).is_empty())
             || (!self.notices.is_empty() && !self.notice_area().clip(&area).is_empty());
-        let top = self.desktop.stack().rev().find(|window| !window.minimised && !window.frame().clip(&area).is_empty()).copied().filter(|_| !over);
+        let top = self.desktop.stack().rev().find(|window| !window.hidden() && !window.frame().clip(&area).is_empty()).copied().filter(|_| !over);
         let notice_rects: [Rect; NOTICES] = core::array::from_fn(|n| self.notice_rect(n));
         if self.trusted.active() {
             self.compose_trusted(area);
@@ -1783,7 +1842,7 @@ impl Server {
                     }
                     for window in desktop.stack() {
                         // Put away (K40): not drawn.
-                        if window.minimised || window.frame().clip(&area).is_empty() {
+                        if window.hidden() || window.frame().clip(&area).is_empty() {
                             continue;
                         }
                         draw_frame(&mut region, window, focus == Some(window.id), theme, -area.x, -area.y);
@@ -1972,6 +2031,7 @@ fn main() -> i64 {
         navy: format.pixel(0x10, 0x18, 0x30),
         format,
         contrast: false,
+        light: false,
     };
 
     // Where the terminal's window goes: worked out from the screen's
@@ -2012,6 +2072,7 @@ fn main() -> i64 {
         glyphs: None,
         clock_minute: taaj::realtime_ns() / 60_000_000_000,
         contrast: false,
+        light: false,
         format,
         zoom: 1,
         pointer_at: (width as i32 / 2, height as i32 / 2),
@@ -2024,7 +2085,7 @@ fn main() -> i64 {
     server.compose(server.desktop.screen());
     // A new screen, with no windows: the manager forgets those it knew.
     let screen = server.desktop.screen();
-    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8 });
+    server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8, desk: 0 });
     // The windows the display before this one kept (K204).
     server.restore_windows();
     println!("[display] painted the {}x{} screen from ring 3 (framebuffer at {base:p})", fb.width, fb.height);
@@ -2202,7 +2263,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -2360,6 +2421,7 @@ impl Server {
             [abi::display::LAYOUT, ref name @ ..] if !name.is_empty() => self.layout(name),
             [abi::display::BENCH] => batch.bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
+            [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {

@@ -345,4 +345,15 @@ static inline size_t window_speak_encode(unsigned char *out, size_t room, uint8_
     return at;
 }
 
+/* Server to program: kind 17 (LIGHT), the light theme 1 on, 0 off (K231) - high contrast, when on, still wins. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t window_light_encode(unsigned char *out, size_t room, uint8_t kind, uint8_t on)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, kind))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
 #endif
