@@ -48,7 +48,12 @@ An SSD that is not told which blocks are free keeps copying dead data around as 
   - `abi`: 62. `virtio`: 26.
   - `idl check`: clean.
 - `cargo check --release` of blk, ahci, nvme and discardcheck: clean.
-- Boot: BOOT_RESULT
+- Boot: `make discard64-test` (new; KVM, under the test lock) passed on its first run:
+  - `[blk] takes discards: up to 4194303 sectors each, aligned to 1` (the system disk's too);
+  - `[nvme] takes discards: Dataset Management, in blocks of 512 bytes`;
+  - `[ahci] takes discards: TRIM, up to 4194240 sectors each`;
+  - `[discardcheck] install.disk`, `.2` and `.3`, each: `2048 sectors from 4096 discarded; the wrong ones refused`, then `3 disk(s), every check held`;
+  - each image zeros in sectors 4096-6143 and unchanged elsewhere: `discard: blk, nvme and ahci each threw away 2048 sectors, and nothing else`.
 
 ## Bugs
 
