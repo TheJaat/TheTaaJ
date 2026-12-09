@@ -1157,6 +1157,29 @@ run64-stick: stick64
 run64-stick-uefi: stick64
 	qemu-system-x86_64 -accel $(RUN_ACCEL) -m $(RUN_MEMORY) -smp $(RUN_CPUS) -bios $(OVMF) -serial stdio $(RUN_STICK_ARGS) $(RUN_NET)
 
+# Where a boot's time goes (K23, K259): the PC's boot to the shell, by
+# BIOS and by UEFI, three boots each, every line stamped by the host,
+# and the milestones' medians - loader, kernel, self-tests, boot done,
+# desktop, services, shell; then UEFI again with selftest=quick, as a
+# boot for use would be. A measurement, not a test: nothing is
+# checked, so it is not in test64. BOOT_TIMELINE_ARGS adds the tool's
+# options (--accel tcg, --runs 5).
+.PHONY: boot-timeline
+BOOT_TIMELINE_DISK = $(BUILD_DIR)/boot-timeline.disk
+BOOT_TIMELINE_DIR  = $(BUILD_DIR)/boot-timeline
+boot-timeline: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(BOOT_TIMELINE_DISK),$(BOOT_TEST_DISK_BLOCKS))
+	python3 tools/boot-timeline.py $(ISO64_IMG) --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet $(BOOT_TIMELINE_ARGS)
+	python3 tools/boot-timeline.py $(ISO64_IMG) --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet --uefi $(BOOT_TIMELINE_ARGS)
+	@# And a boot for use (K259): the same kernel given selftest=quick by
+	@# a menu.cfg with no wait, on a copy of the ISO (as uefi-menu-test
+	@# makes its own) - the tests' ISO has no menu.
+	@rm -rf $(BOOT_TIMELINE_DIR) && mkdir -p $(BOOT_TIMELINE_DIR)/iso && cp -r $(ISO64_DIR)/. $(BOOT_TIMELINE_DIR)/iso/
+	@printf '# boot-timeline: a boot for use\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | selftest=quick\n' > $(BOOT_TIMELINE_DIR)/menu.cfg
+	@mcopy -o -i $(BOOT_TIMELINE_DIR)/iso/efiboot.img $(BOOT_TIMELINE_DIR)/menu.cfg ::/kernel/menu.cfg
+	@tools/mkiso/target/release/mkiso -b stage1.bin -e efiboot.img -o $(BOOT_TIMELINE_DIR)/quick.iso $(BOOT_TIMELINE_DIR)/iso > /dev/null
+	python3 tools/boot-timeline.py $(BOOT_TIMELINE_DIR)/quick.iso --disk $(BOOT_TIMELINE_DISK) --runs 3 --quiet --uefi $(BOOT_TIMELINE_ARGS)
+
 # Boots the 64-bit kernel headless and checks what it printed. A start on
 # the "boot every architecture on every commit" rule from the roadmap.
 # The x86_64 boot tests type the cprimes limit for this machine's
