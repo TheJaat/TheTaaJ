@@ -66,6 +66,8 @@ struct State {
     input: Stream,
     /// How many bytes the input stream has written: byte n is `heard(n)`.
     heard: u64,
+    /// Interrupt control, as last written.
+    intctl: u32,
 }
 
 #[derive(Default)]
@@ -265,6 +267,7 @@ impl Bus for Sim {
                 }
             }
             reg::ICOI => s.icoi = value,
+            reg::INTCTL => s.intctl = value,
             r if r == OUTPUT_SD + reg::sd::CTL => {
                 if value & reg::sd::CTL_RESET != 0 {
                     s.lpib = 0;
@@ -377,6 +380,7 @@ fn machine(nodes: Vec<Node>, pages: usize) -> Sim {
         mute_codec: false,
         input: Stream::default(),
         heard: 0,
+        intctl: 0,
     })))
 }
 
@@ -662,9 +666,10 @@ fn starved_it_plays_silence_and_then_what_comes() {
     assert!(start > 0, "silence between them");
     assert!(gap[start..start + 3000].iter().all(|&b| b == 0x22), "the second sound whole");
     assert!(gap[start + 3000..].iter().all(|&b| b == 0), "then silence, not the ring again");
-    // Once fed, the second sound waits only for the few ticks of silence
-    // kept ahead (SILENCE_TICKS: 3 at 44.1 kHz stereo are 5292 bytes),
-    // not a quarter of the ring.
+    // Once fed, the second sound waits only for the segment it is put
+    // ahead of the controller (AHEAD_OF_CONTROLLER, 1 KiB) and the tick
+    // the simulated controller plays at once - not a quarter of the
+    // ring, nor (K239) three ticks of silence kept ahead.
     let waited = 3000 + start - fed_at;
     assert!(waited <= 4 * 1764, "it was heard {waited} bytes after it was fed");
 }
@@ -680,4 +685,89 @@ fn the_ring_counts_what_is_played_round_its_end() {
     assert_eq!(ring.played, 1100);
     assert!(ring.drained());
     assert_eq!(ring.at(), 900);
+}
+
+/// K239: no more is taken than the lead - 20 ms, 3528 bytes at 44.1 kHz
+/// stereo - and once that much is in, the stream starts on its own.
+#[test]
+fn what_is_taken_is_bounded_by_the_lead_and_starts_the_stream() {
+    let sim = machine(qemu_output(), 1 + 16);
+    let mut p = player(&sim).unwrap();
+    p.start(format(44_100, 2).unwrap()).unwrap();
+    assert_eq!(p.lead(), 3528);
+    let sound = vec![0x33u8; 20_000];
+    assert_eq!(p.feed(&sound), 3528, "the lead and no more");
+    assert_eq!(p.feed(&sound), 0, "nothing more until the controller moves");
+    assert!(!p.running());
+    p.poll().unwrap();
+    assert!(p.running(), "a lead's worth starts it");
+    p.controller.bus().pause(); // a tick: 1764 bytes played
+    assert_eq!(p.feed(&sound), 1764, "room as it plays");
+    assert_eq!(p.underruns, 0);
+}
+
+/// K239: the feeding falling behind the controller (past the start's
+/// grace) is an underrun: counted, and the lead grows by 10 ms - to the
+/// old 100 ms at most. Within the start's grace it is not one.
+#[test]
+fn an_underrun_lengthens_the_lead_up_to_its_most() {
+    let sim = machine(qemu_output(), 1 + 32);
+    let mut p = player(&sim).unwrap();
+    p.start(format(44_100, 2).unwrap()).unwrap();
+    let piece = vec![0x44u8; 3528];
+    assert_eq!(p.feed(&piece), 3528);
+    p.poll().unwrap();
+    // Starved within the first 100 ms (two ticks played): the device
+    // filling its own buffer, not counted.
+    for _ in 0..2 {
+        p.controller.bus().pause();
+    }
+    assert!(p.feed(&piece) > 0);
+    assert_eq!((p.underruns, p.lead()), (0, 3528));
+    let mut leads = Vec::new();
+    for _ in 0..12 {
+        // Starved for long past the grace: the controller passes all of it.
+        for _ in 0..12 {
+            p.controller.bus().pause();
+        }
+        assert!(p.feed(&piece) > 0);
+        leads.push(p.lead());
+    }
+    assert_eq!(p.underruns, 12);
+    assert_eq!(&leads[..3], &[5292, 7056, 8820], "10 ms more each time");
+    assert_eq!(*leads.last().unwrap(), 17640, "100 ms at most");
+}
+
+/// K239: the output's BDL is in segments of a quarter page, each one
+/// interrupting when read, and the stream's interrupt is let through:
+/// its IOCE, and GIE with its bit in INTCTL (stream descriptor 1 - the
+/// input's is 0).
+#[test]
+fn the_output_interrupts_at_every_segment() {
+    let sim = machine(qemu_output(), 1 + 8);
+    let mut p = player(&sim).unwrap();
+    p.controller.interrupts();
+    p.start(format(48_000, 2).unwrap()).unwrap();
+    let s = sim.0.borrow();
+    assert_eq!(usize::from(s.lvi) + 1, 8 * PAGE / SEGMENT);
+    for n in 0..=usize::from(s.lvi) {
+        let at = (s.bdl - PHYSICAL) as usize + 16 * n;
+        let words: Vec<u32> = (0..4).map(|w| u32::from_le_bytes(s.memory[at + 4 * w..at + 4 * w + 4].try_into().unwrap())).collect();
+        assert_eq!(words[2], SEGMENT as u32);
+        assert_eq!(words[3] & 1, 1, "IOC on entry {n}");
+    }
+    assert_ne!(s.ctl & reg::sd::CTL_IOCE, 0);
+    assert_eq!(s.intctl, reg::INTCTL_GIE | 1 << 1);
+}
+
+/// Without `interrupts` nothing is let through: a driver that polls
+/// gets no interrupts it does not answer.
+#[test]
+fn a_polling_player_leaves_interrupts_off() {
+    let sim = machine(qemu_output(), 1 + 8);
+    let mut p = player(&sim).unwrap();
+    p.start(format(48_000, 2).unwrap()).unwrap();
+    let s = sim.0.borrow();
+    assert_eq!(s.ctl & reg::sd::CTL_IOCE, 0);
+    assert_eq!(s.intctl, 0);
 }

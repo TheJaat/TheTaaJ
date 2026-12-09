@@ -12,12 +12,18 @@
 //!
 //! Everything that is not a system call is the `hda` crate's, tested on
 //! the host. This program maps the registers, gives the crate a `Bus`
-//! over them, and serves the requests. It polls: the stream needs a
-//! look about once a tick (10 ms) while it runs - the ring is a third
-//! of a second long - and none when it does not.
+//! over them, and serves the requests. While the stream runs, the
+//! controller interrupts each time it has read a segment of the ring
+//! (5.8 ms at 44.1 kHz stereo: K239), and the driver looks then - at
+//! where it is, and whether a held SAMPLES now fits. Only `lead` bytes
+//! (20 ms at first) are kept ahead of it, so that a sound is heard soon
+//! after it comes; before K239 the driver looked once a tick and kept
+//! 100 ms. A controller without MSI is polled, once a tick, as before.
 
 #![no_std]
 #![no_main]
+
+extern crate alloc;
 
 use abi::{audio, PciDeviceInfo};
 use hda::{Bus, Dma, Player, PAGE, RING};
@@ -154,9 +160,10 @@ fn main() -> i64 {
         println!("[audio] no usable device description");
         return 2;
     };
-    // Polled: no interrupt asked for.
-    let registers = match taaj::device::claim_pci(device, &mut info, 0, &[], "audio") {
-        Ok((registers, _)) => registers,
+    // Its interrupt (MSI: QEMU's intel-hda has it, as PCs' do) to hear
+    // of the ring as it is read; without one, polled once a tick.
+    let (registers, interrupt) = match taaj::device::claim_pci(device, &mut info, 0, &[abi::device::MSI], "audio") {
+        Ok(got) => got,
         Err(error) => {
             println!("[audio] the controller's registers: {error:?}");
             return 2;
@@ -166,6 +173,23 @@ fn main() -> i64 {
         Ok(player) => player,
         Err(code) => return code,
     };
+    if interrupt.is_some() {
+        player.controller.interrupts();
+    }
+    // Until the controller has read more of the ring (its interrupt) or
+    // the next tick, whichever is first: the tick is there for a lost
+    // interrupt, and for a controller with none.
+    let wait_card = |player: &mut Player<Registers>| {
+        match interrupt {
+            Some(line) => {
+                if let Ok(Some(_)) = taaj::object_wait_until(&[line], taaj::ticks() + 1) {
+                    let _ = taaj::interrupt_wait(line); // pending: at once
+                }
+                let _ = player.controller.acknowledge();
+            }
+            None => taaj::sleep(1),
+        }
+    };
     let mut text = [0u8; 159];
     let n = describe(&player, &mut text);
     println!("[audio] {}", core::str::from_utf8(&text[..n]).unwrap_or("?"));
@@ -173,13 +197,33 @@ fn main() -> i64 {
     // Bytes a second of what is playing (for the drain's tail).
     let mut per_second: u64 = 0;
     let mut played_total: u64 = 0;
+    // How far ahead of the card the sound is as each SAMPLES has been
+    // fed (K239): the delay from its last sample's arrival here to the
+    // controller reading it. Bytes: the least, the most, the sum, how
+    // many.
+    let mut ahead = (u64::MAX, 0u64, 0u64, 0u64);
     loop {
         // While the stream runs it is looked at every tick; otherwise the
         // driver sleeps until it is asked something.
         // (And while it records: a look a tick keeps count of the input
         // ring, so that what is not taken in time is counted lost.)
         let deadline = if player.running() || player.recording() { taaj::ticks() + 1 } else { u64::MAX };
-        match taaj::object_wait_until(&[requests], deadline) {
+        let mut watched = [requests, 0];
+        let count = match interrupt {
+            Some(line) => {
+                watched[1] = line;
+                2
+            }
+            None => 1,
+        };
+        match taaj::object_wait_until(&watched[..count], deadline) {
+            Ok(Some(1)) => {
+                // The card read a segment: where it is now.
+                let _ = taaj::interrupt_wait(watched[1]);
+                let _ = player.controller.acknowledge();
+                let _ = player.poll();
+                continue;
+            }
             Ok(None) => {
                 let _ = player.poll();
                 let _ = player.record_poll();
@@ -221,8 +265,10 @@ fn main() -> i64 {
                 }
             }
             Some((&audio::SAMPLES, samples)) if started => {
-                // Fed as room comes: a tick at a time, the stream kept
-                // going meanwhile.
+                // Fed as room comes within the lead: at each of the
+                // card's interrupts, the stream kept going meanwhile.
+                // So the answer comes when the card has room for the
+                // next piece - what paces the audio service (K239).
                 let mut done = 0;
                 let mut failed = false;
                 while done < samples.len() {
@@ -232,19 +278,28 @@ fn main() -> i64 {
                         break;
                     }
                     if done < samples.len() {
-                        taaj::sleep(1);
+                        wait_card(&mut player);
                     }
                 }
                 played_total += done as u64;
+                // And how far ahead of the card the sound now is, in
+                // bytes: the audio service's clock (what is being heard).
+                let now = player.pending();
+                if player.running() {
+                    ahead = (ahead.0.min(now), ahead.1.max(now), ahead.2 + now, ahead.3 + 1);
+                }
+                let pending = u32::try_from(now).unwrap_or(u32::MAX);
+                reply[1..5].copy_from_slice(&pending.to_le_bytes());
+                reply_length += 4;
                 if failed { audio::DEVICE } else { audio::OK }
             }
             Some((&audio::DRAIN, [])) if started => {
-                // No more is coming: a sound shorter than the start's
-                // threshold (hda::START_TICKS) starts now.
+                // No more is coming: a sound shorter than the lead
+                // (hda::LEAD_MS) starts now.
                 player.begin();
                 let deadline = taaj::ticks() + DRAIN_WAIT;
                 while player.pending() > 0 && taaj::ticks() < deadline && player.poll().is_ok() {
-                    taaj::sleep(1);
+                    wait_card(&mut player);
                 }
                 let drained = player.pending() == 0;
                 if drained {
@@ -258,8 +313,22 @@ fn main() -> i64 {
                 }
                 let _ = player.stop();
                 started = false;
-                println!("[audio] played {played_total} bytes{}", if drained { "" } else { " (not all of them: the card stopped)" });
+                let ms = |bytes: u64| bytes * 1000 / per_second.max(1);
+                let delay = if ahead.3 > 0 {
+                    alloc::format!(
+                        "; ahead of the card {} to {} ms, {} on average; lead {} ms, {} underrun(s)",
+                        ms(ahead.0),
+                        ms(ahead.1),
+                        ms(ahead.2 / ahead.3),
+                        ms(u64::from(player.lead())),
+                        player.underruns
+                    )
+                } else {
+                    alloc::string::String::new()
+                };
+                println!("[audio] played {played_total} bytes{}{delay}", if drained { "" } else { " (not all of them: the card stopped)" });
                 played_total = 0;
+                ahead = (u64::MAX, 0, 0, 0);
                 if drained { audio::OK } else { audio::DEVICE }
             }
             Some((&audio::SAMPLES | &audio::DRAIN, _)) => audio::NOT_STARTED,

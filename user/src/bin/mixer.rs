@@ -11,13 +11,18 @@
 //! Startup handles: 0, the driver's requests (send); 1, the programs'
 //! requests (receive).
 //!
-//! **Pace.** The sum is sent to the driver `LEAD_TICKS` ahead of the
-//! clock, from the moment the first samples come: far enough ahead that
-//! the card never runs dry while this program waits to be scheduled,
-//! near enough that a new sound is heard within a tenth of a second. A
-//! stream joins the sum only once it has a lead's worth queued (or is
-//! draining: all of it there) - its first pieces come a few at a time,
-//! and mixed as they came, the gaps between them would be heard. A
+//! **Pace** (K239). The card's: the sum goes to the driver a block
+//! (`BLOCK_FRAMES`, 5 ms) at a time, one block in flight - the driver
+//! answers a SAMPLES once the card has room for it within its lead (20
+//! ms at first: `hda::LEAD_MS`), at the card's interrupt; the answer
+//! wakes this program, which mixes the next block then. So a new sound
+//! waits here for at most a block, and in the card's ring for the lead.
+//! (Before K239 the sum went 100 ms ahead of the tick clock, and a
+//! stream joined only with 100 ms queued: a sound was heard 100-200 ms
+//! after it came.) A stream joins the sum once `JOIN_FRAMES` are queued
+//! (or it is draining: all of it there) - its first pieces come a few
+//! at a time, and mixed as they came, the gaps between them would be
+//! heard. A
 //! program's SAMPLES is answered once what it sent is in its queue and
 //! the queue holds less than `QUEUE_MOST` - which keeps the program at
 //! the sound's pace, as the driver did. A program that falls behind is
@@ -46,8 +51,13 @@ use taaj::{println, Error, Handle};
 
 taaj::program!(main);
 
-/// How far ahead of the clock the sum is sent, in ticks.
-const LEAD_TICKS: u64 = 10;
+/// The sum goes to the driver in blocks of this many frames: 5 ms.
+const BLOCK_FRAMES: usize = TICK_FRAMES / 2;
+/// A stream joins the sum once this much is queued: 20 ms - a program's
+/// first pieces come back to back (each SAMPLES is answered at once
+/// while its queue is short), so this is soon, and it is enough that
+/// the next piece comes before the queue runs dry.
+const JOIN_FRAMES: usize = 2 * TICK_FRAMES;
 /// A program's sound held, in frames, before its SAMPLES waits.
 const QUEUE_MOST: usize = 40 * TICK_FRAMES;
 /// Sessions at once, the shared one among them.
@@ -69,17 +79,20 @@ struct Session {
     /// of the sum its sound ends at, once it has all been mixed.
     draining: Option<Handle>,
     ends_at: Option<u64>,
-    /// In the sum: a lead's worth was queued, or it is draining. From
+    /// In the sum: JOIN_FRAMES were queued, or it is draining. From
     /// then on a queue run dry is silence - the program fell behind.
     joined: bool,
     /// Its own volume (K237): 0 to 100, and muted.
     level: u8,
     muted: bool,
+    /// When its first samples came (ticks), until its first frames go
+    /// to the card (K239: the delay the mixer adds, measured).
+    came: Option<u64>,
 }
 
 impl Session {
     fn new(channel: Option<Handle>, number: u32) -> Session {
-        Session { channel, number, resampler: None, queue: VecDeque::new(), waiting: None, draining: None, ends_at: None, joined: false, level: mix::LEVEL_MAX, muted: false }
+        Session { channel, number, resampler: None, queue: VecDeque::new(), waiting: None, draining: None, ends_at: None, joined: false, level: mix::LEVEL_MAX, muted: false, came: None }
     }
 
     fn playing(&self) -> bool {
@@ -90,7 +103,7 @@ impl Session {
     /// or all of it (draining).
     fn mixed(&mut self) -> bool {
         if self.playing() && !self.joined {
-            self.joined = self.draining.is_some() || self.queue.len() >= LEAD_TICKS as usize * TICK_FRAMES;
+            self.joined = self.draining.is_some() || self.queue.len() >= JOIN_FRAMES;
         }
         self.playing() && self.joined
     }
@@ -101,6 +114,7 @@ impl Session {
         self.queue.clear();
         self.ends_at = None;
         self.joined = false;
+        self.came = None;
         for held in [self.waiting.take(), self.draining.take()].into_iter().flatten() {
             answer(held, &[status]);
         }
@@ -117,10 +131,17 @@ struct Card {
     driver: Handle,
     /// The driver has been STARTed at the mixer's format.
     started: bool,
-    /// When the sum's frame 0 was due (ticks), once the first samples
-    /// came; and frames sent since.
-    clock: Option<u64>,
+    /// The sum is flowing to the driver: from the first samples until
+    /// the last sound has been sent (or every stream stopped).
+    flowing: bool,
+    /// Frames of the sum sent since it began to flow.
     sent: u64,
+    /// The block sent and not yet answered: where its answer comes.
+    in_flight: Option<Handle>,
+    /// How far ahead of the card the sum was at the last answer, in
+    /// frames (the driver says, in bytes): `sent` less this is being
+    /// heard.
+    ahead: u64,
     /// The whole sound's volume (K237): 0 to 100, and muted. Not kept
     /// when the service ends: a restarted mixer is at full volume, as
     /// at boot (keeping it is the settings service's, K121, later).
@@ -162,40 +183,72 @@ impl Card {
         status
     }
 
-    /// The sum's frames now due: the clock's, and LEAD_TICKS more.
-    fn due(&self) -> u64 {
-        self.clock.map_or(0, |at| (taaj::ticks().saturating_sub(at) + LEAD_TICKS) * TICK_FRAMES as u64)
+    /// A block of the sum to the driver, not waiting for its answer
+    /// (`landed` takes it).
+    fn send(&mut self, request: &[u8]) -> Result<(), Error> {
+        let (answer, theirs) = taaj::channel_create()?;
+        if let Err(error) = taaj::send(self.driver, request, &[theirs]) {
+            let _ = (taaj::close(theirs), taaj::close(answer));
+            return Err(error);
+        }
+        self.in_flight = Some(answer);
+        Ok(())
+    }
+
+    /// The block in flight answered: its status (waiting for it, if it
+    /// has not come). OK when nothing was in flight.
+    fn landed(&mut self) -> u8 {
+        let Some(answer) = self.in_flight.take() else { return audio::OK };
+        let mut reply = [0u8; 8];
+        let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + PATIENCE);
+        let _ = taaj::close(answer);
+        match got {
+            Ok((n, _)) if n >= 1 => {
+                if n >= 5 {
+                    self.ahead = u64::from(u32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]])) / 4;
+                }
+                reply[0]
+            }
+            _ => audio::DEVICE,
+        }
     }
 
     /// The frame being heard about now.
     fn heard(&self) -> u64 {
-        self.clock.map_or(0, |at| taaj::ticks().saturating_sub(at) * TICK_FRAMES as u64)
+        self.sent.saturating_sub(self.ahead)
     }
 
-    /// Done: the driver drained (or stopped), the clock off.
+    /// Done: the driver drained (or stopped), the flow ended.
     fn finish(&mut self, drain: bool) -> u8 {
-        let status = if !self.started { audio::OK } else if drain { self.tell(&[audio::DRAIN]) } else { self.tell(&[audio::STOP]) };
+        let landed = self.landed();
+        let status = if !self.started {
+            audio::OK
+        } else if drain && landed == audio::OK {
+            self.tell(&[audio::DRAIN])
+        } else {
+            self.tell(&[audio::STOP])
+        };
         self.started = false;
-        self.clock = None;
+        self.flowing = false;
         self.sent = 0;
-        status
+        self.ahead = 0;
+        if landed != audio::OK { landed } else { status }
     }
 }
 
-/// Mixes and sends what is due; answers what is held. Returns whether
-/// the driver failed.
+/// Mixes and sends the next block, if the last has been answered;
+/// answers what is held.
 fn pump(card: &mut Card, sessions: &mut [Session]) {
-    if card.clock.is_none() {
-        // The clock starts with the first samples (not at START: the
-        // samples come after it, and a lead of silence before them would
-        // be heard as a delay).
+    if !card.flowing {
+        // The flow starts with the first samples (not at START: the
+        // samples come after it, and silence sent before them would be
+        // heard as a delay).
         if !sessions.iter_mut().any(|s| s.mixed()) {
             return;
         }
-        card.clock = Some(taaj::ticks());
+        card.flowing = true;
     }
-    let mut bytes = [0u8; 4 * TICK_FRAMES];
-    loop {
+    if card.in_flight.is_none() {
         let playing = sessions.iter().filter(|s| s.playing()).count();
         // All that still play are draining: what is left of them is
         // their last, and nothing after it need be sent.
@@ -214,10 +267,16 @@ fn pump(card: &mut Card, sessions: &mut [Session]) {
             card.finish(false);
             return;
         }
-        if card.sent >= card.due() {
-            break;
+        let frames = if all_draining { longest.min(BLOCK_FRAMES) } else { BLOCK_FRAMES };
+        // The first frames of a stream going to the card: how long they
+        // waited here (K239).
+        for s in sessions.iter_mut().filter(|s| s.joined) {
+            if let Some(came) = s.came.take() {
+                println!("[mixer] stream {}: its first sound sent to the card {} ms after it came", s.number, (taaj::ticks() - came) * 1000 / abi::TICKS_PER_SECOND);
+            }
         }
-        let frames = if all_draining { longest.min(TICK_FRAMES) } else { TICK_FRAMES };
+        let mut message = [0u8; 1 + 4 * BLOCK_FRAMES];
+        message[0] = audio::SAMPLES;
         let master = mix::gain(card.level, card.muted);
         mix::mix(
             sessions.iter_mut().filter_map(|s| {
@@ -226,12 +285,9 @@ fn pump(card: &mut Card, sessions: &mut [Session]) {
             }),
             frames,
             master,
-            &mut bytes,
+            &mut message[1..],
         );
-        let mut message = [0u8; 1 + 4 * TICK_FRAMES];
-        message[0] = audio::SAMPLES;
-        message[1..=4 * frames].copy_from_slice(&bytes[..4 * frames]);
-        if card.tell(&message[..=4 * frames]) != audio::OK {
+        if card.send(&message[..=4 * frames]).is_err() {
             println!("[mixer] the driver did not take the sound: every stream stopped");
             for s in sessions.iter_mut() {
                 s.end(audio::DEVICE);
@@ -291,6 +347,9 @@ fn serve(card: &mut Card, sessions: &mut [Session], n: usize, request: &[u8], re
             let Some(resampler) = s.resampler.as_mut().filter(|_| s.draining.is_none()) else {
                 return give(audio::NOT_STARTED);
             };
+            if s.queue.is_empty() && !s.joined && s.came.is_none() {
+                s.came = Some(taaj::ticks());
+            }
             resampler.push(samples, &mut s.queue);
             // A second SAMPLES while one is held (a program that does not
             // wait for its answers): the first is answered now.
@@ -362,7 +421,7 @@ fn main() -> i64 {
         println!("[mixer] started without the driver or its requests");
         return 1;
     };
-    let mut card = Card { driver, started: false, clock: None, sent: 0, level: mix::LEVEL_MAX, muted: false };
+    let mut card = Card { driver, started: false, flowing: false, sent: 0, in_flight: None, ahead: 0, level: mix::LEVEL_MAX, muted: false };
     // The shared session first, always there.
     let mut sessions: Vec<Session> = alloc::vec![Session::new(None, 0)];
     let mut next_number = 1;
@@ -373,11 +432,22 @@ fn main() -> i64 {
         let deadline = if busy { taaj::ticks() + 1 } else { u64::MAX };
         let mut watched: Vec<Handle> = alloc::vec![requests];
         watched.extend(sessions.iter().filter_map(|s| s.channel));
+        // Last: the driver's answer to the block in flight - room on the
+        // card for the next (K239).
+        watched.extend(card.in_flight);
         let ready = match taaj::object_wait_until(&watched, deadline) {
             Ok(ready) => ready,
             Err(_) => return 0,
         };
-        if let Some(index) = ready {
+        if ready.is_some_and(|index| card.in_flight == Some(watched[index])) {
+            if card.landed() != audio::OK {
+                println!("[mixer] the driver did not take the sound: every stream stopped");
+                for s in sessions.iter_mut() {
+                    s.end(audio::DEVICE);
+                }
+                card.finish(false);
+            }
+        } else if let Some(index) = ready {
             let channel = watched[index];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             match taaj::receive(channel, &mut message, &mut handles) {

@@ -549,12 +549,29 @@ fn start_kernels(launcher: Handle, slot: u8, names: Handle) {
     let _ = taaj::close(arguments_rx);
 }
 
+/// The audio service and the card's driver run at this real-time
+/// priority (K99: -20 to -1 is real time, strict), above the way from a
+/// key to the screen (INTERACTIVE_PRIORITY, -5): since K239 only 20 ms
+/// of sound is kept ahead of the card, and a frame drawn late is seen
+/// late, where a block of sound sent late is a gap heard. They take
+/// little CPU - a 5 ms block mixed, a SAMPLES fed, at each of the
+/// card's interrupts - so nothing else waits on them for long.
+const AUDIO_PRIORITY: i64 = -8;
+
+/// `prioritize` for the audio service and the card's driver.
+fn give_audio_priority(name: &str, process: Handle) {
+    let level = abi::sched::level(AUDIO_PRIORITY);
+    if let Err(error) = taaj::sched_set(abi::sched::PROCESS, process, abi::sched::PRIORITY, level) {
+        println!("[init] could not give {name} priority {AUDIO_PRIORITY}: {error:?}");
+    }
+}
+
 /// Starts the audio service (K47's `mixer`): it sends to the driver on
 /// `card`, and serves programs' `requests`.
 fn start_mixer(launcher: Handle, card: Handle, requests: Handle) {
     let grants = [(card, SEND), (requests, RECEIVE)];
     match start(launcher, "mixer", &grants, 0) {
-        Ok(process) => prioritize("mixer", servicefile::Priority::Interactive, process),
+        Ok(process) => give_audio_priority("mixer", process),
         Err(_) => println!("[init] the audio service would not start"),
     }
     for handle in [card, requests] {
@@ -573,15 +590,14 @@ fn start_audio(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Hand
         (info_rx, RECEIVE),
         (requests, RECEIVE),
     ];
-    // Sound is heard late or not at all when its time passes: the mixer
-    // sends the sum 100 ms ahead, and the card plays silence when that
-    // runs out. At the default priority both waited behind the watched
-    // services (fs, the disk drivers) - a program being loaded took the
-    // CPU for longer, and audio64-test heard gaps in its mixed beeps in
-    // two test64 runs of 2026-12-04. They take little CPU, so they run
-    // with the path from a key to the screen.
+    // Sound is heard late or not at all when its time passes: the card
+    // plays silence when what is ahead of it runs out. At the default
+    // priority both waited behind the watched services (fs, the disk
+    // drivers) - a program being loaded took the CPU for longer, and
+    // audio64-test heard gaps in its mixed beeps in two test64 runs of
+    // 2026-12-04. So they run before everything (AUDIO_PRIORITY).
     match start(launcher, "audio", &grants, 0) {
-        Ok(process) => prioritize("audio", servicefile::Priority::Interactive, process),
+        Ok(process) => give_audio_priority("audio", process),
         Err(_) => println!("[init] the sound card's driver would not start"),
     }
     // The driver has its copies; init's are not needed.
