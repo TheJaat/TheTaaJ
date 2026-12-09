@@ -10,18 +10,20 @@ TheTaaJ draws on the framebuffer the firmware set up (UEFI's GOP, or the loader'
 
 - `kernel64/src/display.rs` (new, in the kernel library, host-tested): `identify(vendor, device)` - the maker (Intel, AMD, NVIDIA, a virtual machine's: QEMU's VGA, virtio GPU, QXL, VMware SVGA II, VirtualBox, Cirrus) and, for Intel, the family and graphics generation by device-ID ranges (Sandy Bridge, gen 6, to Lunar Lake, Xe2), and whether it is built in; `intel_memory(generation, gmch)` - the stolen memory's size and the GTT's from the GMCH graphics control register (config offset 0x50), decoded as Linux's `arch/x86/kernel/early-quirks.c` and i915 do for generations 6-7, 8 and 9+ (where 0xF0 and up count 4 MiB steps).
 - `kernel64/src/devices.rs`: every class-03 function found at boot gets a line - its family, its memory BARs (sizes, prefetchable) from the sizing the kernel does anyway, and on Intel's built-in graphics from Sandy Bridge to Raptor Lake the stolen memory (size, and its base from BDSM: 32 bits at 0x5C, 64 at 0xC0 since generation 11) and the GTT size. In QEMU:
-  `[display] 00:01.0 1234:1111: QEMU's standard VGA (Bochs display interface), BAR 0 16 MiB prefetchable, BAR 2 4 KiB - the firmware's framebuffer is used, no driver changes modes yet`
+  `[gpu] 00:02.0 1234:1111: QEMU's standard VGA (Bochs display interface), BAR 0 16 MiB prefetchable, BAR 2 4 KiB - the firmware's framebuffer is used, no driver changes modes yet`
   Configuration-space **reads only**; no register of the card is touched. Cherry View (a register of its own) and Meteor Lake onwards (read differently by Linux's newer code) get no stolen-memory line rather than a guessed one.
 
 ## How I checked it
 
 - Host tests (`kernel64` library, 3): cards known by their ids (UHD 630 is Coffee Lake, generation 9, built in; an Arc card is not built in; Apollo Lake's ids, which share their high byte with Cannon Lake's, matched first; AMD, NVIDIA, the virtual ones, an unknown maker); the GMCH register decoded for Sandy Bridge, Broadwell, Skylake's 4 MiB steps, Tiger Lake, and 0; sizes said plainly.
 - `cargo check` of the kernel for x86-64 and AArch64: clean.
-- Boot: BOOT_RESULT
+- Boot: `make boot64-test kernel64-test` (KVM, under the test lock): both passed, the three `display::tests` among `kernel64-test`'s. The boot log's line (booted as `[display]`; the prefix then changed to `[gpu]`, bug 2 - a change of the string only, the kernel checked again with `cargo check`): `[gpu] 00:02.0 1234:1111: QEMU's standard VGA (Bochs display interface), BAR 0 16 MiB prefetchable, BAR 2 4 KiB - the firmware's framebuffer is used, no driver changes modes yet` - the sizes QEMU's VGA has (16 MiB of video memory, the 4 KiB register BAR).
 
 ## Bugs
 
 1. **Found reading Linux's decoders against the first version:** Cherry View was put with generation 8, whose GMCH decode is not Cherry View's (its stolen size has steps of its own) - the log would have said a wrong size. Removed from the table (it is an Atom-class 2015 chip); and Meteor Lake and later, which Linux's newer driver reads another way, are marked as not decoded (`Card::gmch`) rather than guessed. Proof: the test `cards_are_known_by_their_ids` checks which cards are decoded.
+
+2. **The prefix.** The line was first `[display] ...`; the boot log showed it next to the display service's own `[display] painted the 1024x768 screen...`, and three tests (`screen-test.sh`, `gui-test.sh`, `speech-test.sh`) look for the service's `[display]` answers. Not a failure - they match more words - but two writers under one name is how a test ends up matching the wrong one. Now `[gpu]`.
 
 ## Design note: real modesetting drivers (K217's next steps)
 
@@ -41,4 +43,4 @@ Everything that writes: mode setting, planes, flips, EDID. A driver for QEMU's d
 
 ## Testing note
 
-`make kernel64-test` runs the new host tests; `boot64-test`'s log has the `[display]` line (nothing checks it: it is information).
+`make kernel64-test` runs the new host tests; `boot64-test`'s log has the `[gpu]` line (nothing checks it: it is information).
