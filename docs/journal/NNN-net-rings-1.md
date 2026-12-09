@@ -30,7 +30,7 @@ Entry 312 moved the card's frames into shared rings and doubled what TCP moved t
 
 | Goal | Kept by |
 |---|---|
-| TCP stays in a restartable service | The rings belong to one connection; a service that dies closes the channel, and the program's mapping keeps the memory until it has read what was there. `kill64-test` and `crash64-test` kill and restart the service |
+| TCP stays in a restartable service | The rings belong to one connection; a service that dies closes the channel, and the program's mapping keeps the memory until it has read what was there. `tcp64-test`'s `netsurvive` ends the service and starts it again, a connection open; `kill64-test` kills the card's driver in the middle of a download, which still arrives whole |
 | Both sides of every ring check the other | The `ring` crate's checks, unchanged; either side that finds a ring wrong cuts the connection off (`STREAM_FAILED`, RESET) |
 | A program gets the network only when handed it | The rings come on the connection's own channel, which only its program holds |
 
@@ -38,18 +38,33 @@ Entry 312 moved the card's frames into shared rings and doubled what TCP moved t
 
 - **`TcpStream` stopped being `Send`.** `httpd` hands each connection to a thread; the rings' mapping is a raw pointer. `StreamRings` is `Send` now, with the reason written at it: the mapping is the value's alone.
 - **A program that broke the ring of what arrives was never cut off.** My first `send_in` treated a wrong position like a full ring: the stream would have waited for a doorbell that could never mean anything. Found reading the diff; it returns `Err` now, and the connection is reset, as for a wrong ring the other way.
+- **Loopback through rings was ten times slower one run in two - a FIN refused (TCP, `net/src/tcp.rs`).** Round 2 of the A/B gave 78 MB/s where round 1 gave 780; eight loopbacks in one boot were 760 or 75, nothing between. Timing each phase showed every byte read by 28 ms, and the end of the stream arriving 200 ms later: the writer's FIN. The reader's ring was full, so the service had stopped taking bytes out of the connection, its window was 0, and the stack refused *any* segment with a length at a window of 0 - a FIN alone has a length of 1. The sender sent it again only when its timer ran out. A FIN needs no room; Linux takes a FIN alone, next in order, at a window of 0 (`tcp_data_queue`), and now so does this stack. Messages never filled the window at exactly the end, which is why it had not shown. A host test (`a_fin_alone_is_taken_when_there_is_no_room`) fails without the change; after it, 16 loopbacks in two boots were all 595-803 MB/s.
+- **The connection rate was thought to have fallen 20%.** Round 1 gave 1625 connections a second on messages and 1306 on rings. Each connection now makes, maps and zeroes 256 KiB of rings and exchanges two more messages, so it was plausible, and the fix ready was to offer the rings only after the first 64 KiB. Measured before choosing: twelve runs each way (five in a row in each of two boots, and the usual one), messages 1354-2093, median about 1620; rings 1310-2022, median about 1770. Not slower; the first round's difference was the host. The rings stay set up at once, which keeps the protocol with no switch in the middle of a stream.
 - **A write waiting for room took a closed channel for a timeout.** `receive_one` with no deadline fails only when the channel is closed; my first version said `TimedOut`. It says why the connection ended now (`closed`), as a message write does.
 
 ## How I checked it
 
-- **Host:** `ring`, 11 tests (2 new): the room doorbell once a wait and only when waited for, `fits`, an impossible position seen by `fits`; and two threads passing 100,000 records through a ring of 1 KiB, the writer waiting for room whenever it is full and the reader sleeping whenever it is empty - either doorbell lost hangs one of them. All 11 under Miri as well. `protocols` 41, `abi` 62; `idl-check`.
-- **Boot tests:** see the table below.
-- **Measured:** see the table below.
+- **Host:** `net`, 123 tests (1 new, the FIN alone), coverage 97.1%. `ring`, 11 tests (2 new): the room doorbell once a wait and only when waited for, `fits`, an impossible position seen by `fits`; and two threads passing 100,000 records through a ring of 1 KiB, the writer waiting for room whenever it is full and the reader sleeping whenever it is empty - either doorbell lost hangs one of them. All 11 under Miri as well. `protocols` 41, `abi` 62; `idl-check`.
+- **Boot tests, all passed:** tcp64, http64 (1 MiB fetched through rings), lossy64, kill64 (the card's driver killed mid-download) and crash64, e1000-64-tcp, aarch64-tcp, route64, boot64, netbench64 (TCP out and both ends of loopback checked to be `(rings)`); after the FIN change again: tcp64, lossy64, http64, aarch64-tcp, netbench64. unsafe-check, idl-check, coverage.
+- **Measured** (`netbench64-test`, lanes-1 and net-rings-1 alternated, beside other sessions' tests - lower than a quiet machine's, the same for both; MB/s, or connections a second):
+
+| | messages (lanes-1) | rings (net-rings-1) |
+|---|---|---|
+| virtio, TCP out | 77, 74, 75, 75 | 84, 89, 87, 85, 82 |
+| virtio, TCP in | 71, 81, 83, 83 | 131, 130, 124, 122, 127 |
+| virtio, loopback | 348, 362, 280, 352 | 780, 78 (the FIN), then with the change 783, 720, 646 and eight more 637-803 |
+| virtio, connections | 1625, 1388, 692, 2048, and ten more 1354-2093 | 1306, 1481, 1983, 2010, 1320, and ten more 1310-2022 |
+| e1000e, TCP out | 54, 52, 56, 52 | 61, 61, 61, 65, 62 |
+| e1000e, TCP in | 49, 33, 49, 47 | 54, 54, 54, 56, 53 |
+| e1000e, loopback | 371, 366, 366, 368 | 763, 792, 646, 708, 752 |
+
+Loopback, which is the service and its programs alone, about twice as fast; TCP in through virtio about 60% faster; out a little. The card's path is now limited by something else - see "Not done".
 
 ## Not done
 
 - **K228's step 0, measured beside Linux** (MaK-WSL/sched's): a Linux guest in the same QEMU, on a tap with vhost-net. This machine has `/dev/vhost-net`, but making a tap needs root once (`sudo ip tuntap add dev taaj0 mode tap user $USER`), which is the user's to run.
 - **One copy fewer.** The service copies what arrived from the connection into a buffer, then into the ring; it could write straight into the ring. The same the other way. Step 2 of K228.
+- **e1000e's connections a second are 7 to 196, with messages and with rings alike** (virtio's are about 1700). Something in that path waits for a timer; not looked into here.
 - **The TCP buffers are 16 KiB** (`net::tcp::Buffers::default`): a connection takes at most 16 KiB from the program until the other side acknowledges. That, more than the messages, may be what limits the card's path now; step 5 of K228.
 
 ## What I learned

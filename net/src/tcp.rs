@@ -1176,6 +1176,11 @@ impl Connection {
         let acceptable = match (length, window) {
             (0, 0) => segment.sequence == expected,
             (0, _) => within(segment.sequence),
+            // A FIN alone, next in order, with no room left: taken, as
+            // Linux takes it - it needs no room, and refused it would
+            // wait for the sender's timer to come again (K210 found the
+            // reader's end of loopback 200 ms late).
+            (1, 0) => segment.sequence == expected && segment.payload.is_empty() && segment.has(FIN) && !segment.has(SYN),
             (_, 0) => false,
             _ => within(segment.sequence) || within(segment.sequence.wrapping_add(length - 1)),
         };
@@ -1881,6 +1886,22 @@ mod tests {
         let got = read_all(&mut b);
         assert!(got.len() == 900 || got.len() == 1000, "{}", got.len());
         assert!(got == data[..got.len()]);
+    }
+
+    #[test]
+    fn a_fin_alone_is_taken_when_there_is_no_room() {
+        let (_, mut b) = pair_from(A, B, Buffers::default(), Buffers { send: 100, receive: 600 });
+        b.segment(&made(A + 1, B + 1, ACK, 1000, &[7u8; 600]).segment(), 0);
+        assert_eq!(drain(&mut b, 0).last().map(|one| (one.out.acknowledgment, one.out.window)), Some((A + 601, 0)));
+        // Data with no room is still refused; the FIN alone is not.
+        b.segment(&made(A + 601, B + 1, ACK | FIN, 1000, b"x").segment(), 0);
+        assert_eq!((b.state(), b.finished()), (State::Established, false));
+        b.segment(&made(A + 602, B + 1, ACK | FIN, 1000, b"").segment(), 0);
+        assert_eq!((b.state(), b.finished()), (State::Established, false), "not the next number: refused");
+        b.segment(&made(A + 601, B + 1, ACK | FIN, 1000, b"").segment(), 0);
+        assert_eq!((b.state(), b.finished()), (State::CloseWait, true));
+        assert_eq!(drain(&mut b, 0).last().map(|one| one.out.acknowledgment), Some(A + 602), "the FIN acknowledged");
+        assert_eq!(read_all(&mut b), [7u8; 600]);
     }
 
     #[test]
