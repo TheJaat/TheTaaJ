@@ -19,6 +19,7 @@ dependencies = [
  "e1000",
  "hda",
  "nvme",
+ "sdhci",
  "usb",
  "virtio",
 ]
@@ -33,6 +34,10 @@ version = "0.1.0"
 
 [[package]]
 name = "nvme"
+version = "0.1.0"
+
+[[package]]
+name = "sdhci"
 version = "0.1.0"
 
 [[package]]
