@@ -83,7 +83,11 @@ request Zoom 17
 request Reader 18
     on: u8
 
-# To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). 19 to 21 are taken on branches not yet merged (CRASH, BLANK, THEME).
+# The theme (K231): 0 dark, 1 light. High contrast, when on, wins over both. (19 is desktop-3's display crash test, 20 power-1's Blank.)
+request Theme 21
+    look: u8
+
+# To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). (19 is CRASH, 20 BLANK, 21 THEME.)
 request Pane 22
     handle screen
     handle keys

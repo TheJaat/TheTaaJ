@@ -212,26 +212,220 @@ pub fn link_at(line: &[char], column: usize) -> Option<(usize, usize, Link)> {
     (column >= start && column < end && end - start >= shortest).then_some((start, end, kind))
 }
 
-/// Where the parts of a terminal's window go (K271), in its pixels: the
-/// tabs' bar - a row of cells across the top, there only when there is
-/// more than one tab - and the panes of the tab shown, side by side,
-/// each as wide as the others (the last takes what is left over). A
+/// The terminal's own colours (red, green, blue), for the text and the
+/// background a program leaves as they are: in the dark theme a pale
+/// grey-blue - the colour the boot tests count the text by - on a dark
+/// blue; in the light theme (K231, term-4) a dark blue-grey on a pale
+/// grey; in high contrast (K127) the pale text on black, whichever
+/// theme was chosen - high contrast wins, as `Theme::chosen` does for
+/// the frames. A program's own colours (SGR) are drawn as they are in
+/// either theme, as xterm's are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Palette {
+    pub text: (u8, u8, u8),
+    pub background: (u8, u8, u8),
+}
+
+pub const DARK: Palette = Palette { text: (0xE0, 0xE8, 0xF0), background: (0x10, 0x18, 0x30) };
+pub const LIGHT: Palette = Palette { text: (0x20, 0x28, 0x38), background: (0xF4, 0xF6, 0xFA) };
+pub const HIGH_CONTRAST: Palette = Palette { text: (0xE0, 0xE8, 0xF0), background: (0, 0, 0) };
+
+/// The palette for the user's looks: high contrast wins over the theme.
+pub fn palette(contrast: bool, light: bool) -> Palette {
+    match (contrast, light) {
+        (true, _) => HIGH_CONTRAST,
+        (false, true) => LIGHT,
+        (false, false) => DARK,
+    }
+}
+
+/// A tab's panes (K271; split again, either way, since term-4): a pane,
+/// or a part split in two - beside each other or one below the other -
+/// each half a pane or split again. Panes are numbered as the terminal
+/// keeps them (its `panes`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Node {
+    Pane(usize),
+    Split { below: bool, first: alloc::boxed::Box<Node>, second: alloc::boxed::Box<Node> },
+}
+
+/// Where a split puts its halves, and the line between them (a rect of
+/// the gap's middle: `GAP_LINE` wide).
+pub struct Arranged {
+    /// The tabs' bar, when there is more than one tab.
+    pub bar: Option<gfx::Rect>,
+    /// Each pane of the tab shown, and its part of the window.
+    pub panes: alloc::vec::Vec<(usize, gfx::Rect)>,
+    /// The lines between halves, as rects one pixel thick at their middle.
+    pub lines: alloc::vec::Vec<gfx::Rect>,
+}
+
+impl Node {
+    /// The panes, in order: left to right, top to bottom.
+    pub fn panes(&self) -> alloc::vec::Vec<usize> {
+        let mut out = alloc::vec::Vec::new();
+        self.each(&mut |p| out.push(p));
+        out
+    }
+
+    fn each(&self, f: &mut impl FnMut(usize)) {
+        match self {
+            Node::Pane(p) => f(*p),
+            Node::Split { first, second, .. } => {
+                first.each(f);
+                second.each(f);
+            }
+        }
+    }
+
+    pub fn contains(&self, pane: usize) -> bool {
+        self.panes().contains(&pane)
+    }
+
+    /// The first pane: the one a tab gives the keys to.
+    pub fn first(&self) -> usize {
+        match self {
+            Node::Pane(p) => *p,
+            Node::Split { first, .. } => first.first(),
+        }
+    }
+
+    /// `pane` split: it and `new` share its place, `new` to its right
+    /// or below it. False if `pane` is not here.
+    pub fn split(&mut self, pane: usize, new: usize, below: bool) -> bool {
+        match self {
+            Node::Pane(p) if *p == pane => {
+                *self = Node::Split { below, first: alloc::boxed::Box::new(Node::Pane(pane)), second: alloc::boxed::Box::new(Node::Pane(new)) };
+                true
+            }
+            Node::Pane(_) => false,
+            Node::Split { first, second, .. } => first.split(pane, new, below) || second.split(pane, new, below),
+        }
+    }
+
+    /// `pane` taken out: its half's place given to the other half. None
+    /// if it was the only pane. The numbers after it one less, as the
+    /// terminal's list closes up.
+    pub fn without(self, pane: usize) -> Option<Node> {
+        let kept = match self {
+            Node::Pane(p) if p == pane => return None,
+            Node::Pane(p) => Node::Pane(p),
+            Node::Split { below, first, second } => match ((*first).without_inner(pane), (*second).without_inner(pane)) {
+                (Some(a), Some(b)) => Node::Split { below, first: alloc::boxed::Box::new(a), second: alloc::boxed::Box::new(b) },
+                (Some(one), None) | (None, Some(one)) => one,
+                (None, None) => return None,
+            },
+        };
+        Some(kept.renumbered(pane))
+    }
+
+    fn without_inner(self, pane: usize) -> Option<Node> {
+        match self {
+            Node::Pane(p) if p == pane => None,
+            Node::Pane(p) => Some(Node::Pane(p)),
+            Node::Split { below, first, second } => match ((*first).without_inner(pane), (*second).without_inner(pane)) {
+                (Some(a), Some(b)) => Some(Node::Split { below, first: alloc::boxed::Box::new(a), second: alloc::boxed::Box::new(b) }),
+                (Some(one), None) | (None, Some(one)) => Some(one),
+                (None, None) => None,
+            },
+        }
+    }
+
+    /// Only the panes numbered below `count` (a crashed terminal's tabs
+    /// put back while their panes come, in order): None if none is.
+    pub fn only_below(self, count: usize) -> Option<Node> {
+        match self {
+            Node::Pane(p) => (p < count).then_some(Node::Pane(p)),
+            Node::Split { below, first, second } => match (first.only_below(count), second.only_below(count)) {
+                (Some(a), Some(b)) => Some(Node::Split { below, first: alloc::boxed::Box::new(a), second: alloc::boxed::Box::new(b) }),
+                (Some(one), None) | (None, Some(one)) => Some(one),
+                (None, None) => None,
+            },
+        }
+    }
+
+    /// The numbers after `removed` one less.
+    pub fn renumbered(self, removed: usize) -> Node {
+        match self {
+            Node::Pane(p) => Node::Pane(if p > removed { p - 1 } else { p }),
+            Node::Split { below, first, second } => {
+                Node::Split { below, first: alloc::boxed::Box::new(first.renumbered(removed)), second: alloc::boxed::Box::new(second.renumbered(removed)) }
+            }
+        }
+    }
+
+    /// Each pane's part of `area`: a split's halves each half of it (the
+    /// second takes what rounding leaves over).
+    fn place(&self, area: gfx::Rect, panes: &mut alloc::vec::Vec<(usize, gfx::Rect)>, lines: &mut alloc::vec::Vec<gfx::Rect>) {
+        match self {
+            Node::Pane(p) => panes.push((*p, area)),
+            Node::Split { below: false, first, second } => {
+                let half = area.width / 2;
+                first.place(gfx::Rect::new(area.x, area.y, half, area.height), panes, lines);
+                second.place(gfx::Rect::new(area.x + half as i32, area.y, area.width - half, area.height), panes, lines);
+                lines.push(gfx::Rect::new(area.x + half as i32, area.y, 1, area.height));
+            }
+            Node::Split { below: true, first, second } => {
+                let half = area.height / 2;
+                first.place(gfx::Rect::new(area.x, area.y, area.width, half), panes, lines);
+                second.place(gfx::Rect::new(area.x, area.y + half as i32, area.width, area.height - half), panes, lines);
+                lines.push(gfx::Rect::new(area.x, area.y + half as i32, area.width, 1));
+            }
+        }
+    }
+
+    /// The shape, as bytes (for a terminal's text kept through a crash):
+    /// a pane `P` and its number, a split `B` (beside) or `U` (under)
+    /// and its two halves. None if `bytes` is not one shape, whole.
+    pub fn encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        match self {
+            Node::Pane(p) => {
+                out.push(b'P');
+                out.push(*p as u8);
+            }
+            Node::Split { below, first, second } => {
+                out.push(if *below { b'U' } else { b'B' });
+                first.encode(out);
+                second.encode(out);
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Node> {
+        let (node, used) = Node::decode_at(bytes, 0)?;
+        (used == bytes.len()).then_some(node)
+    }
+
+    fn decode_at(bytes: &[u8], depth: usize) -> Option<(Node, usize)> {
+        // As deep as the most panes a window holds could make it.
+        if depth > 16 {
+            return None;
+        }
+        match *bytes.first()? {
+            b'P' => Some((Node::Pane(*bytes.get(1)? as usize), 2)),
+            kind @ (b'B' | b'U') => {
+                let (first, a) = Node::decode_at(&bytes[1..], depth + 1)?;
+                let (second, b) = Node::decode_at(&bytes[1 + a..], depth + 1)?;
+                Some((Node::Split { below: kind == b'U', first: alloc::boxed::Box::new(first), second: alloc::boxed::Box::new(second) }, 1 + a + b))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Where the parts of a terminal's window go (K271): the tabs' bar - a
+/// row of cells across the top, there only when there is more than one
+/// tab - and the panes of the tab shown, as its `Node` splits them. A
 /// pane has the window's pad round its cells, so two panes' cells are
 /// two pads apart: the line between them is drawn in that gap.
-pub fn layout(place: &Place, tabs: usize, panes: usize) -> (Option<gfx::Rect>, alloc::vec::Vec<gfx::Rect>) {
+pub fn arrange(place: &Place, tabs: usize, tab: &Node) -> Arranged {
     let (width, height) = (place.content_width, place.content_height);
     let bar = (tabs > 1).then(|| gfx::Rect::new(0, 0, width, (place.cell_height + place.pad) as u32));
     let top = bar.map_or(0, |bar| bar.height);
-    let panes = panes.max(1) as u32;
-    let each = width / panes;
-    let rects = (0..panes)
-        .map(|n| {
-            let x = n * each;
-            let w = if n + 1 == panes { width - x } else { each };
-            gfx::Rect::new(x as i32, top as i32, w, height.saturating_sub(top))
-        })
-        .collect();
-    (bar, rects)
+    let mut panes = alloc::vec::Vec::new();
+    let mut lines = alloc::vec::Vec::new();
+    tab.place(gfx::Rect::new(0, top as i32, width, height.saturating_sub(top)), &mut panes, &mut lines);
+    Arranged { bar, panes, lines }
 }
 
 /// `place`'s cells in a pane of `width` x `height` pixels (K271): its
@@ -265,16 +459,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn panes_split_again_either_way_and_close_up() {
+        let place = Place { content_width: 800, content_height: 600, cell_width: 10, cell_height: 20, pad: 4, ..place_on(1024, 768).unwrap() };
+        let mut tab = Node::Pane(0);
+        assert!(tab.split(0, 1, false));
+        assert!(tab.split(1, 2, true), "the right half split again, top and bottom");
+        assert!(!tab.split(7, 3, true), "a pane not in the tab");
+        assert_eq!(tab.panes(), [0, 1, 2]);
+        let arranged = arrange(&place, 1, &tab);
+        assert!(arranged.bar.is_none());
+        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 0, 400, 600)), (1, gfx::Rect::new(400, 0, 400, 300)), (2, gfx::Rect::new(400, 300, 400, 300))]);
+        assert_eq!(arranged.lines.len(), 2);
+        // Every pixel is one pane's, once.
+        let area: u32 = arranged.panes.iter().map(|(_, r)| r.width * r.height).sum();
+        assert_eq!(area, 800 * 600);
+        // With two tabs, the bar takes a row.
+        let arranged = arrange(&place, 2, &tab);
+        assert_eq!(arranged.bar, Some(gfx::Rect::new(0, 0, 800, 24)));
+        assert_eq!(arranged.panes[0].1, gfx::Rect::new(0, 24, 400, 576));
+        // Closing the top right: the bottom right takes its place, and is
+        // numbered one less.
+        let tab = tab.without(1).unwrap();
+        assert_eq!(tab, Node::Split { below: false, first: alloc::boxed::Box::new(Node::Pane(0)), second: alloc::boxed::Box::new(Node::Pane(1)) });
+        assert_eq!(tab.clone().without(0), Some(Node::Pane(0)), "the other half, renumbered");
+        assert_eq!(Node::Pane(3).without(3), None);
+        assert_eq!(Node::Pane(3).without(1), Some(Node::Pane(2)));
+        assert_eq!(tab.first(), 0);
+    }
+
+    #[test]
+    fn high_contrast_wins_over_the_theme() {
+        assert_eq!(palette(false, false), DARK);
+        assert_eq!(palette(false, true), LIGHT);
+        assert_eq!(palette(true, true), HIGH_CONTRAST);
+        assert_eq!(palette(true, false), HIGH_CONTRAST);
+        // Each readable: the text far from its background.
+        for p in [DARK, LIGHT, HIGH_CONTRAST] {
+            let light = |(r, g, b): (u8, u8, u8)| r as u32 + g as u32 + b as u32;
+            assert!(light(p.text).abs_diff(light(p.background)) > 500, "{p:?}");
+        }
+        // The dark text is the colour the boot tests count.
+        assert_eq!(DARK.text, (0xE0, 0xE8, 0xF0));
+    }
+
+    #[test]
+    fn a_crashed_terminals_tabs_come_back_as_their_panes_do() {
+        let mut tab = Node::Pane(0);
+        tab.split(0, 1, false);
+        tab.split(1, 2, true);
+        assert_eq!(tab.clone().only_below(3), Some(tab.clone()));
+        assert_eq!(tab.clone().only_below(2), Some(Node::Split { below: false, first: alloc::boxed::Box::new(Node::Pane(0)), second: alloc::boxed::Box::new(Node::Pane(1)) }));
+        assert_eq!(Node::Pane(3).only_below(3), None);
+    }
+
+    #[test]
+    fn a_tabs_shape_is_kept_as_bytes() {
+        let mut tab = Node::Pane(1);
+        tab.split(1, 2, true);
+        tab.split(2, 3, false);
+        let mut bytes = alloc::vec::Vec::new();
+        tab.encode(&mut bytes);
+        assert_eq!(bytes, b"UP\x01BP\x02P\x03");
+        assert_eq!(Node::decode(&bytes), Some(tab));
+        // Torn or made up: nothing, not a wrong shape.
+        assert_eq!(Node::decode(b"UP\x01"), None);
+        assert_eq!(Node::decode(b"P\x01P\x02"), None);
+        assert_eq!(Node::decode(b"X"), None);
+        assert_eq!(Node::decode(&[b'B'; 64]), None, "too deep");
+    }
+
+    #[test]
     fn one_tab_has_no_bar_and_panes_share_the_width() {
         let place = place_on(1024, 768).unwrap();
-        let (bar, panes) = layout(&place, 1, 1);
-        assert_eq!(bar, None);
-        assert_eq!(panes, [gfx::Rect::new(0, 0, 984, 632)]);
-        let (bar, panes) = layout(&place, 2, 2);
-        assert_eq!(bar, Some(gfx::Rect::new(0, 0, 984, 26)));
-        assert_eq!(panes, [gfx::Rect::new(0, 26, 492, 606), gfx::Rect::new(492, 26, 492, 606)]);
-        let (_, three) = layout(&place, 1, 3);
-        assert_eq!(three.iter().map(|r| r.width).sum::<u32>(), 984, "nothing lost to rounding");
+        let arranged = arrange(&place, 1, &Node::Pane(0));
+        assert_eq!(arranged.bar, None);
+        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 0, 984, 632))]);
+        let mut two = Node::Pane(0);
+        two.split(0, 1, false);
+        let arranged = arrange(&place, 2, &two);
+        assert_eq!(arranged.bar, Some(gfx::Rect::new(0, 0, 984, 26)));
+        assert_eq!(arranged.panes, [(0, gfx::Rect::new(0, 26, 492, 606)), (1, gfx::Rect::new(492, 26, 492, 606))]);
+        let mut three = two.clone();
+        three.split(1, 2, false);
+        assert_eq!(arrange(&place, 1, &three).panes.iter().map(|(_, r)| r.width).sum::<u32>(), 984, "nothing lost to rounding");
         // A pane's cells: as many as fit in it with its pad.
         let half = pane(&place, 492, 606, 320, 120);
         assert_eq!((half.columns, half.rows), ((492 - 12) / 12, (606 - 12) / 20));

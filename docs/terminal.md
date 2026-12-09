@@ -158,7 +158,8 @@ it did not open) is not part of it.
 | Key | |
 |---|---|
 | Ctrl+Shift+T | a new tab, with a shell of its own |
-| Ctrl+Shift+D | a new pane beside the ones of this tab, with a shell of its own |
+| Ctrl+Shift+D | the pane with the keys split: a new one beside it, with a shell of its own |
+| Ctrl+Shift+E | the pane with the keys split: a new one below it (term-4) |
 | Ctrl+Page Up, Ctrl+Page Down | the tab before, the next (round at the ends) |
 | Ctrl+Shift+W | the pane with the keys closed (not the terminal's own first one) |
 | a click | in a pane: it gets the keys; on the tabs' bar: that tab |
@@ -166,8 +167,9 @@ it did not open) is not part of it.
 `exit` in a pane's shell closes the pane; the last pane of a tab closes
 the tab. The tabs' bar, across the top, is there only with more than one
 tab: each tab's number, "split" if it has more than one pane, the one
-shown inverted, the one with the keys underlined. Panes share the
-window's width, a line between them; each is its own grid, history,
+shown inverted, the one with the keys underlined. A split shares its
+part of the window half and half, a line between the halves, and either
+half can be split again, either way (term-4); each is its own grid, history,
 view, selection and search, and `stty size` in it says its own size.
 Zoom (Ctrl+=) and high contrast are the window's, every pane's.
 
@@ -178,10 +180,20 @@ Zoom (Ctrl+=) and high contrast are the window's, every pane's.
   starts a shell as `terminal` does and sends the terminal its screen
   and keys (`abi::display::PANE`, display message 22). The terminal
   starts nothing itself: it has no right to.
-- **A crash**: init keeps the first pane's grid only. A terminal that
-  crashes comes back with its first shell's text; the other panes'
-  shells lose their screen and keys, and end.
+- **A crash** (term-4): the first pane's grid is init's kept memory
+  itself; the other panes' text - their screen and the newest of their
+  history, about 200 KiB each, without colours - is copied into the rest
+  of that memory at most every half second, with the tabs' shapes. A
+  restarted terminal asks its first shell for a new shell for each, puts
+  each one's text back, then a line saying so, and the tabs as they
+  were. The other panes' **shells** do not survive: their screens and
+  keys were the crashed terminal's. Keeping them would need init to hold
+  every pane's channels, as it holds the first's.
 - **The panel's menu** starts programs through the first pane's shell.
+- **The theme** (K231, term-4): `display theme light` (or the settings
+  window) draws the terminal's own colours dark on pale (`gui::terminal::
+  LIGHT`), `display theme dark` back. High contrast, when on, wins over
+  both. A program's own colours are drawn as they are in either theme.
 
 ## The mouse (K273)
 

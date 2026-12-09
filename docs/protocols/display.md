@@ -190,9 +190,18 @@ The screen reader (K127): 1 on, 0 off.
 | 0 | (what it is) | u8 = 18 |
 | 1 | on | u8 |
 
+## Theme (request 21)
+
+The theme (K231): 0 dark, 1 light. High contrast, when on, wins over both. (19 is desktop-3's display crash test, 20 power-1's Blank.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 21 |
+| 1 | look | u8 |
+
 ## Pane (request 22)
 
-To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). 19 to 21 are taken on branches not yet merged (CRASH, BLANK, THEME).
+To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). (19 is CRASH, 20 BLANK, 21 THEME.)
 
 | Byte | Field | Type |
 |---|---|---|

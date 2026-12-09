@@ -26,6 +26,7 @@ pub const OP_ACCEL: u8 = 15;
 pub const OP_CONTRAST: u8 = 16;
 pub const OP_ZOOM: u8 = 17;
 pub const OP_READER: u8 = 18;
+pub const OP_THEME: u8 = 21;
 pub const OP_PANE: u8 = 22;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
@@ -605,7 +606,36 @@ impl Reader {
     }
 }
 
-/// To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). 19 to 21 are taken on branches not yet merged (CRASH, BLANK, THEME).
+/// The theme (K231): 0 dark, 1 light. High contrast, when on, wins over both. (19 is desktop-3's display crash test, 20 power-1's Blank.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    pub look: u8,
+}
+
+impl Theme {
+    pub const OP: u8 = 21;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.look)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let look = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Theme { look })
+    }
+}
+
+/// To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). (19 is CRASH, 20 BLANK, 21 THEME.)
 ///
 /// Its handles, in order: screen, keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -684,6 +714,7 @@ pub enum Request<'a> {
     Contrast(Contrast),
     Zoom(Zoom),
     Reader(Reader),
+    Theme(Theme),
     Pane(Pane),
 }
 
@@ -710,6 +741,7 @@ impl<'a> Request<'a> {
             Contrast::OP => Contrast::decode(message).map(Request::Contrast),
             Zoom::OP => Zoom::decode(message).map(Request::Zoom),
             Reader::OP => Reader::decode(message).map(Request::Reader),
+            Theme::OP => Theme::decode(message).map(Request::Theme),
             Pane::OP => Pane::decode(message).map(Request::Pane),
             _ => None,
         }
@@ -816,6 +848,11 @@ mod written_tests {
         assert_eq!(Reader::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Reader(sent)));
         assert_eq!(Reader::decode(&out[..n + 1]), None);
+        let sent = Theme { look: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Theme::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Theme(sent)));
+        assert_eq!(Theme::decode(&out[..n + 1]), None);
         let sent = Pane;
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Pane::decode(&out[..n]), Some(sent));

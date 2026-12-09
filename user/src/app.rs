@@ -11,7 +11,7 @@ use image::{Limits, Picture};
 use gui::glyphs::Glyphs;
 use gui::protocol::{Event, SHIFT};
 use gui::text::{Key, Keys};
-use gui::toolkit::Theme;
+use gui::toolkit::{Looks, Theme};
 use gui::widgets::Form;
 
 use crate::window::{Window, WindowError, MESSAGE};
@@ -36,8 +36,9 @@ pub enum AppEvent {
     Copy,
     /// The window server is gone.
     Gone,
-    /// High contrast turned on or off (K127): `theme` is already the
-    /// new one - the application draws everything again.
+    /// High contrast (K127) or the light theme (K231) turned on or off:
+    /// `theme` is already the new one - the application draws
+    /// everything again.
     Theme,
 }
 
@@ -45,6 +46,8 @@ pub enum AppEvent {
 pub struct App {
     pub window: Window,
     pub theme: Theme,
+    /// What `theme` was made from (K231).
+    pub looks: Looks,
     pub format: Format,
     pub glyphs: Option<Glyphs>,
     keys: Keys,
@@ -62,7 +65,7 @@ impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new() })
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new() })
     }
 
     /// The whole window, in its own coordinates.
@@ -109,10 +112,17 @@ impl App {
                     return AppEvent::Paste(text);
                 }
                 Event::Contrast(on) => {
-                    self.theme = if on { Theme::high_contrast(self.format) } else { Theme::new(self.format) };
+                    self.looks.contrast = on;
+                    self.theme = Theme::of(self.format, self.looks);
                     // For the record, in the kernel's log (its standard
                     // output is a terminal a test does not read).
                     let _ = crate::debug_write(if on { b"[app] high contrast on\n" } else { b"[app] high contrast off\n" });
+                    return AppEvent::Theme;
+                }
+                Event::Light(on) => {
+                    self.looks.light = on;
+                    self.theme = Theme::of(self.format, self.looks);
+                    let _ = crate::debug_write(if on { b"[app] light theme on\n" } else { b"[app] light theme off\n" });
                     return AppEvent::Theme;
                 }
                 Event::Reader(on) => {

@@ -63,7 +63,8 @@ use input::discipline::{Discipline, PIECE_MAX};
 use input::held::{Held, Sent};
 use gui::spoken::Spoken;
 use taaj::speaker::Speaker;
-use gui::terminal::{Face, Link, Place};
+use gui::terminal::{Face, Link, Node, Place};
+use gui::toolkit::Looks;
 use taaj::window::Window;
 use taaj::{println, Error, Handle};
 
@@ -198,16 +199,14 @@ const EXTRA_TRIES: u32 = 3;
 /// 2 s to answer pings, then starts a new one).
 const OPEN_PATIENCE: u64 = 1000;
 
-/// The terminal's own colours (red, green, blue): its text a pale
-/// grey-blue - the colour the boot tests count the text by - on a dark
-/// blue.
-const TEXT: (u8, u8, u8) = (0xE0, 0xE8, 0xF0);
-const BACKGROUND: (u8, u8, u8) = (0x10, 0x18, 0x30);
 
 /// The colours, in the screen's format.
 struct Colours {
     text: u32,
     background: u32,
+    /// The palette's own colours (`gui::terminal::palette`, term-4): what
+    /// a program's colours are worked out against.
+    palette: gui::terminal::Palette,
     /// The window's pixels' format: a glyph's edges are mixed in it.
     format: Format,
     /// High contrast (K127, entry 240): the text and background above
@@ -218,9 +217,12 @@ struct Colours {
 }
 
 impl Colours {
-    fn new(format: Format, contrast: bool) -> Colours {
-        let background = if contrast { (0, 0, 0) } else { BACKGROUND };
-        Colours { text: format.pixel(TEXT.0, TEXT.1, TEXT.2), background: format.pixel(background.0, background.1, background.2), format, contrast }
+    /// The colours for the user's looks (K127 high contrast, K231 the
+    /// light theme): high contrast, when on, wins (`gui::terminal::palette`).
+    fn new(format: Format, looks: Looks) -> Colours {
+        let palette = gui::terminal::palette(looks.contrast, looks.light);
+        let (t, b) = (palette.text, palette.background);
+        Colours { text: format.pixel(t.0, t.1, t.2), background: format.pixel(b.0, b.1, b.2), palette, format, contrast: looks.contrast }
     }
 
     /// A cell's ink and paper (K269): its colours - or the terminal's own,
@@ -233,11 +235,11 @@ impl Colours {
             let pixel = |(r, g, b): (u8, u8, u8)| self.format.pixel(r, g, b);
             let ink = match attr.foreground() {
                 console::Colour::Default => self.text,
-                colour => pixel(colour.rgb(TEXT)),
+                colour => pixel(colour.rgb(self.palette.text)),
             };
             let paper = match attr.background() {
                 console::Colour::Default => self.background,
-                colour => pixel(colour.rgb(BACKGROUND)),
+                colour => pixel(colour.rgb(self.palette.background)),
             };
             (ink, paper)
         };
@@ -276,6 +278,8 @@ const KEY_F: u16 = 33;
 const KEY_T: u16 = 20;
 const KEY_D: u16 = 32;
 const KEY_W: u16 = 17;
+/// Ctrl+Shift+E: the pane with the keys split, the new one below (term-4).
+const KEY_E: u16 = 18;
 
 /// A search through the output and the history (K274): what is being
 /// looked for, as typed after Ctrl+Shift+F, and where it was last found
@@ -679,17 +683,17 @@ fn open(link: Option<Handle>, place: &Place) -> Option<Window> {
 /// round the cells are never drawn by a cell), the tabs' bar when there
 /// is more than one tab (K271), the line between panes, then every cell
 /// of the tab shown.
-fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pane], tabs: &[Vec<usize>], current: usize, focus: usize) {
+fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pane], tabs: &[Node], current: usize, focus: usize) {
     let (width, height) = (window.width(), window.height());
     let mut surface = window.surface();
     surface.fill(Rect::new(0, 0, width, height), colours.background);
-    let (bar, rects) = gui::terminal::layout(place, tabs.len(), tabs[current].len());
-    if bar.is_some() {
+    let arranged = gui::terminal::arrange(place, tabs.len(), &tabs[current]);
+    if arranged.bar.is_some() {
         // Each tab's number and how many shells it holds; the one shown
         // inverted, the pane with the keys' tab underlined.
         for (n, tab) in tabs.iter().enumerate() {
-            let name = alloc::format!(" {}:{} ", n + 1, if tab.len() > 1 { "split" } else { "shell" });
-            let look = if n == current { console::INVERSE } else { 0 } | if tab.contains(&focus) { console::UNDERLINE } else { 0 };
+            let name = alloc::format!(" {}:{} ", n + 1, if tab.panes().len() > 1 { "split" } else { "shell" });
+            let look = if n == current { console::INVERSE } else { 0 } | if tab.contains(focus) { console::UNDERLINE } else { 0 };
             for (k, c) in name.chars().take(TAB_CELLS).enumerate() {
                 let column = n * TAB_CELLS + k;
                 if column < place.columns {
@@ -698,12 +702,15 @@ fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pan
             }
         }
     }
-    // A line between panes, in the middle of the two pads' gap.
-    for rect in rects.iter().skip(1) {
-        let thick = place.scale.max(1) as u32;
-        surface.fill(Rect::new(rect.x - thick as i32 / 2, rect.y, thick, rect.height), colours.text);
+    // A line between panes, in the middle of the two pads' gap: down
+    // between panes side by side, across between one above another.
+    let thick = place.scale.max(1) as u32;
+    for line in &arranged.lines {
+        let across = line.height == 1;
+        let line = if across { Rect::new(line.x, line.y - thick as i32 / 2, line.width, thick) } else { Rect::new(line.x - thick as i32 / 2, line.y, thick, line.height) };
+        surface.fill(line, colours.text);
     }
-    for &p in &tabs[current] {
+    for p in tabs[current].panes() {
         panes[p].shown.forget();
         sync_pane(&mut surface, colours, &mut panes[p]);
     }
@@ -781,7 +788,7 @@ fn main() -> i64 {
         // SAFETY: the only reference to GRID, taken once; one thread.
         let grid = unsafe { (&raw mut GRID).as_mut() }.expect("a static is never null");
         grid.reset(place.columns, place.rows);
-        return run(None, shell_keys, text, place, grid, false);
+        return run(None, shell_keys, text, place, grid, false, None);
     }
     let (Some(link), Some(shell_keys), Some(text)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
         println!("[term] started without its handles");
@@ -871,7 +878,158 @@ fn main() -> i64 {
     if kept_lines > 0 {
         println!("[term] the text on the screen was kept: {kept_lines} lines shown again");
     }
-    run(Some(link), shell_keys, text, place, grid, restarted)
+    // The rest of init's memory, after the first pane's grid: the other
+    // panes' text, kept through a crash (term-4, `Kept`).
+    // SAFETY: the mapping is KEPT_SIZE bytes (it held a Grid, checked to
+    // fit, and init made it KEPT_SIZE); this slice is past the grid's
+    // bytes, so it and `grid` never overlap; this thread's alone.
+    let store = kept.map(|base| unsafe { core::slice::from_raw_parts_mut(base.cast::<u8>().add(KEPT_GRID), abi::display::KEPT_SIZE as usize - KEPT_GRID) });
+    run(Some(link), shell_keys, text, place, grid, restarted, store.map(|store| Kept { store }))
+}
+
+/// Where the other panes' text starts in init's kept memory: after the
+/// first pane's grid, on a 64-byte boundary.
+const KEPT_GRID: usize = (core::mem::size_of::<Grid>() + 63) & !63;
+/// What is kept besides the first grid: a header (the tabs' shapes,
+/// which tab was shown, how many panes) and a slot of text for each
+/// other pane. Room enough for each to keep a screen and a good part of
+/// its history (about 200 KiB each).
+const KEPT_HEADER: usize = 256;
+const KEPT_SLOTS: usize = PANES_MAX - 1;
+const _: () = assert!(abi::display::KEPT_SIZE as usize - KEPT_GRID >= KEPT_HEADER + KEPT_SLOTS * 64 * 1024);
+/// Says the header and the slots are whole: cleared while they are
+/// written, so a crash in the middle leaves nothing to trust, not half.
+const KEPT_MAGIC: &[u8; 4] = b"TPN1";
+/// How often, at most, the other panes' text is written there: their
+/// lines are copied out whole, so not after every piece of output - a
+/// crash loses at most this much of their newest text (the first
+/// pane's grid is the kept memory itself, and loses nothing).
+const KEPT_EVERY: u64 = 50;
+
+/// The other panes through a crash (term-4). The first pane's grid lives
+/// in init's kept memory (K115) and is the same grid after a restart;
+/// the others are on the heap, so their text is copied - as lines of
+/// UTF-8, without colours - into the rest of that memory, with the tabs'
+/// shapes. A restarted terminal asks its first shell for a new shell for
+/// each, puts the text back in its grid, and the tabs as they were. The
+/// shells themselves are not kept: their screens and keys were the
+/// crashed terminal's, and ended with it - keeping them would need init
+/// to hold every pane's channels, as it holds the first's.
+struct Kept {
+    store: &'static mut [u8],
+}
+
+impl Kept {
+    fn slot_size(&self) -> usize {
+        (self.store.len() - KEPT_HEADER) / KEPT_SLOTS
+    }
+
+    /// How many panes besides the first are kept; 0 if nothing to trust.
+    fn count(&self) -> usize {
+        if &self.store[..4] != KEPT_MAGIC {
+            return 0;
+        }
+        (self.store[4] as usize).min(KEPT_SLOTS)
+    }
+
+    fn current(&self) -> usize {
+        self.store[5] as usize
+    }
+
+    /// The kept tabs' shapes with the panes numbered below `present`,
+    /// those come back so far; each pane in one tab only, or - kept
+    /// shapes that do not say that - each pane a tab of its own.
+    fn tabs(&self, present: usize) -> Vec<Node> {
+        let mut tabs = Vec::new();
+        let (count, mut at) = (self.store[6] as usize, 7);
+        for _ in 0..count {
+            let Some(&length) = self.store.get(at) else { break };
+            let Some(bytes) = self.store.get(at + 1..at + 1 + length as usize) else { break };
+            if let Some(tab) = Node::decode(bytes).and_then(|tab| tab.only_below(present)) {
+                tabs.push(tab);
+            }
+            at += 1 + length as usize;
+        }
+        let mut all: Vec<usize> = tabs.iter().flat_map(Node::panes).collect();
+        all.sort_unstable();
+        if all != (0..present).collect::<Vec<_>>() {
+            return (0..present).map(Node::Pane).collect();
+        }
+        tabs
+    }
+
+    /// Pane `pane`'s kept text (1 to KEPT_SLOTS).
+    fn text(&self, pane: usize) -> &[u8] {
+        if pane == 0 || pane > self.count() {
+            return &[];
+        }
+        let start = KEPT_HEADER + (pane - 1) * self.slot_size();
+        let length = u32::from_le_bytes(self.store[start..start + 4].try_into().unwrap_or([0; 4])) as usize;
+        &self.store[start + 4..start + 4 + length.min(self.slot_size() - 4)]
+    }
+
+    /// Every pane but the first, and the tabs, written down.
+    fn save(&mut self, panes: &[Pane], tabs: &[Node], current: usize) {
+        self.store[..4].fill(0);
+        let mut header = Vec::new();
+        header.push((panes.len() - 1).min(KEPT_SLOTS) as u8);
+        header.push(current as u8);
+        header.push(tabs.len() as u8);
+        for tab in tabs {
+            let mut bytes = Vec::new();
+            tab.encode(&mut bytes);
+            header.push(bytes.len() as u8);
+            header.extend_from_slice(&bytes);
+        }
+        if 4 + header.len() > KEPT_HEADER {
+            return;
+        }
+        self.store[4..4 + header.len()].copy_from_slice(&header);
+        let size = self.slot_size();
+        for (k, pane) in panes.iter().skip(1).take(KEPT_SLOTS).enumerate() {
+            let slot = &mut self.store[KEPT_HEADER + k * size..KEPT_HEADER + (k + 1) * size];
+            let length = text_of(&pane.grid, &mut slot[4..]);
+            slot[..4].copy_from_slice(&(length as u32).to_le_bytes());
+        }
+        self.store[..4].copy_from_slice(KEPT_MAGIC);
+    }
+}
+
+/// A grid's lines - its history and its screen, the newest that fit in
+/// `out` - as UTF-8, each line's trailing spaces dropped, "\r\n"
+/// between them, and the empty rows at the bottom left out. Its length.
+fn text_of(grid: &Grid, out: &mut [u8]) -> usize {
+    let (columns, _) = grid.size();
+    let line = |n: usize| -> alloc::string::String {
+        let text: alloc::string::String = (0..columns).map(|c| grid.line_at(n, c)).collect();
+        alloc::string::String::from(text.trim_end())
+    };
+    let mut last = grid.lines();
+    while last > 0 && line(last - 1).is_empty() {
+        last -= 1;
+    }
+    // From the newest back, as many as fit.
+    let mut first = last;
+    let mut size = 0;
+    while first > 0 {
+        let more = line(first - 1).len() + 2;
+        if size + more > out.len() {
+            break;
+        }
+        size += more;
+        first -= 1;
+    }
+    let mut at = 0;
+    for n in first..last {
+        let text = line(n);
+        out[at..at + text.len()].copy_from_slice(text.as_bytes());
+        at += text.len();
+        if n + 1 < last {
+            out[at..at + 2].copy_from_slice(b"\r\n");
+            at += 2;
+        }
+    }
+    at
 }
 
 /// Memory that is the terminal's own (a pane's grid, what it shows): a
@@ -958,8 +1116,12 @@ impl Pane {
 enum Want {
     /// A tab of its own (Ctrl+Shift+T).
     Tab,
-    /// Beside the panes of this tab (Ctrl+Shift+D).
-    Split(usize),
+    /// Pane N split: the new one beside it (Ctrl+Shift+D) or below it
+    /// (Ctrl+Shift+E, term-4).
+    Split { pane: usize, below: bool },
+    /// A pane that was there before the terminal crashed (term-4): its
+    /// text kept (`Kept`), its tab's shape put back when it comes.
+    Restore,
 }
 
 /// How many cells wide each tab's name is on the tabs' bar.
@@ -989,11 +1151,15 @@ const DOUBLE_CLICK: u64 = 50;
 /// The terminal at work: its window opened, and then the shells' text
 /// drawn and the keys passed on, for as long as it runs. `link` is the
 /// first terminal's to the display; an extra one has none.
-fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &'static mut Grid, restarted: bool) -> i64 {
+fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &'static mut Grid, restarted: bool, mut kept: Option<Kept>) -> i64 {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
-    let mut colours = Colours::new(format, false);
+    // The user's looks, as the display last said (high contrast, the
+    // light theme): both kept, so that one turned off goes back to the
+    // other (`gui::toolkit::Looks`).
+    let mut looks = Looks::default();
+    let mut colours = Colours::new(format, looks);
     // SAFETY: the only reference to SHOWN, taken once; one thread.
     let shown = unsafe { (&raw mut SHOWN).as_mut() }.expect("a static is never null");
     // The first pane: the terminal's own shell. The line being typed,
@@ -1019,11 +1185,29 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     });
     // The tabs (K271), each the panes in it, left to right; the one
     // shown, and the pane with the keys.
-    let mut tabs: Vec<Vec<usize>> = Vec::from([Vec::from([0])]);
+    let mut tabs: Vec<Node> = Vec::from([Node::Pane(0)]);
     let mut current = 0;
     let mut focus = 0;
     // Panes asked of the shells, not yet come.
     let mut wanted: alloc::collections::VecDeque<Want> = alloc::collections::VecDeque::new();
+    // The other panes a crashed terminal had (term-4): a new shell asked
+    // of the first for each, their text and tabs put back as they come.
+    // Nothing is written to the kept memory until they have all come
+    // (`restoring`), or their text would be written over.
+    let mut restoring = 0;
+    let kept_panes = if restarted { kept.as_ref().filter(|kept| kept.count() > 0).map(|kept| kept.count()) } else { None };
+    if let Some(count) = kept_panes {
+        for _ in 0..count {
+            if taaj::send(shell_keys, abi::stream::PANE, &[]).is_ok() {
+                wanted.push_back(Want::Restore);
+                restoring += 1;
+            }
+        }
+        println!("[term] {count} more panes were kept through the crash: a new shell asked for each");
+    }
+    let mut kept_panes = kept_panes.and(kept.take());
+    let mut kept_dirty = false;
+    let mut kept_saved = 0u64;
     // A key the terminal took for itself, by its code (Shift+Page Up,
     // Ctrl+plus, Ctrl+Shift+F, ...): its bytes, which come right after
     // the code, are not the program's - the next event, if it is bytes.
@@ -1060,6 +1244,15 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         let deadline = if held { taaj::ticks() + 1 } else { u64::MAX };
         // Or when the screen reader's text is due.
         let deadline = deadline.min(spoken.as_ref().and_then(Spoken::due).unwrap_or(u64::MAX));
+        // The other panes' text written down (term-4), when it is due.
+        if kept_dirty && restoring == 0 {
+            if let Some(kept) = kept.as_mut().filter(|_| taaj::ticks() >= kept_saved + KEPT_EVERY) {
+                kept.save(&panes, &tabs, current);
+                kept_saved = taaj::ticks();
+                kept_dirty = false;
+            }
+        }
+        let deadline = if kept_dirty && kept.is_some() { deadline.min(kept_saved + KEPT_EVERY) } else { deadline };
         waiting.clear();
         waiting.push(window.handle());
         waiting.extend(panes.iter().map(|pane| pane.text));
@@ -1161,8 +1354,34 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             } else {
                                 let want = wanted.pop_front().unwrap_or(Want::Tab);
                                 let at = add_pane(&mut panes, &mut tabs, want, screen, its_keys, &place);
-                                (current, focus) = (tabs.iter().position(|tab| tab.contains(&at)).unwrap_or(0), at);
+                                if let Want::Restore = want {
+                                    restoring -= 1;
+                                    // Its text as it was, and - the panes
+                                    // come back in their order - the tabs'
+                                    // shapes with every pane come so far.
+                                    let mut kept_bytes = 0;
+                                    if let Some(kept) = &kept_panes {
+                                        let text = kept.text(at);
+                                        kept_bytes = text.len();
+                                        panes[at].grid.write_all(text, &mut |_| {});
+                                        panes[at].grid.write_all(b"\r\n[the terminal was restarted: a new shell]\r\n", &mut |_| {});
+                                        tabs = kept.tabs(panes.len());
+                                        current = kept.current().min(tabs.len() - 1);
+                                    }
+                                    println!("[term] window {}: pane {at} put back, its text kept ({kept_bytes} bytes)", window.id());
+                                    if restoring == 0 {
+                                        kept = kept_panes.take();
+                                    }
+                                }
+                                if let Want::Restore = want {
+                                    // The keys stay where they were: the
+                                    // first pane's, of the tab shown.
+                                    focus = tabs[current].first();
+                                } else {
+                                    (current, focus) = (tabs.iter().position(|tab| tab.contains(at)).unwrap_or(current), at);
+                                }
                                 relayout(&place, &mut panes, &tabs);
+                                kept_dirty = true;
                                 repaint = true;
                                 let pane = &panes[at];
                                 println!(
@@ -1248,7 +1467,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             // asked of the shell with the keys, which may
                             // start programs; the pane opens when its
                             // channels come back (`abi::display::PANE`).
-                            Some(Event::KeyCode { code: code @ (KEY_T | KEY_D), down: true, modifiers: held }) if only(held, ctrl_shift) => {
+                            Some(Event::KeyCode { code: code @ (KEY_T | KEY_D | KEY_E), down: true, modifiers: held }) if only(held, ctrl_shift) => {
                                 if panes.len() + wanted.len() >= PANES_MAX {
                                     println!("[term] window {}: no room for another pane ({PANES_MAX} at most)", window.id());
                                 } else {
@@ -1256,8 +1475,13 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     let shell_keys = pane.shell_keys;
                                     pane.keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
                                     if taaj::send(shell_keys, abi::stream::PANE, &[]).is_ok() {
-                                        wanted.push_back(if code == KEY_T { Want::Tab } else { Want::Split(current) });
-                                        println!("[term] window {}: asked for a {}", window.id(), if code == KEY_T { "tab" } else { "pane beside this one" });
+                                        wanted.push_back(if code == KEY_T { Want::Tab } else { Want::Split { pane: focus, below: code == KEY_E } });
+                                        let what = match code {
+                                            KEY_T => "tab",
+                                            KEY_D => "pane beside this one",
+                                            _ => "pane below this one",
+                                        };
+                                        println!("[term] window {}: asked for a {what}", window.id());
                                     }
                                 }
                                 swallow = true;
@@ -1283,7 +1507,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             Some(Event::KeyCode { code: code @ (PAGE_UP | PAGE_DOWN), down: true, modifiers: held }) if only(held, gui::protocol::CONTROL) => {
                                 if tabs.len() > 1 {
                                     current = if code == PAGE_UP { (current + tabs.len() - 1) % tabs.len() } else { (current + 1) % tabs.len() };
-                                    focus = tabs[current][0];
+                                    focus = tabs[current].first();
                                     repaint = true;
                                     println!("[term] window {}: tab {} of {}", window.id(), current + 1, tabs.len());
                                 }
@@ -1386,11 +1610,11 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 // in a pane, the pane given the keys and
                                 // the rest of the drag.
                                 if pointer.buttons == 0 && buttons != 0 {
-                                    let (bar, _) = gui::terminal::layout(&place, tabs.len(), tabs[current].len());
+                                    let bar = gui::terminal::arrange(&place, tabs.len(), &tabs[current]).bar;
                                     if let Some(bar) = bar.filter(|bar| bar.contains(x, y)) {
                                         let tab = ((x - bar.x).max(0) as usize).saturating_sub(place.pad) / (TAB_CELLS * place.cell_width);
                                         if tab < tabs.len() && tab != current {
-                                            (current, focus) = (tab, tabs[tab][0]);
+                                            (current, focus) = (tab, tabs[tab].first());
                                             repaint = true;
                                             println!("[term] window {}: tab {} of {}", window.id(), current + 1, tabs.len());
                                         }
@@ -1547,9 +1771,19 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             // so does every cell's, whatever colours it was
                             // written in (K269, `Colours::of`).
                             Some(Event::Contrast(on)) => {
-                                colours = Colours::new(format, on);
+                                looks.contrast = on;
+                                colours = Colours::new(format, looks);
                                 repaint = true;
                                 println!("[term] window {}: high contrast {}", window.id(), if on { "on" } else { "off" });
+                            }
+                            // The light theme (K231, term-4): dark text on a
+                            // pale background - high contrast, if on, still
+                            // wins. Every pane drawn again in it.
+                            Some(Event::Light(on)) => {
+                                looks.light = on;
+                                colours = Colours::new(format, looks);
+                                repaint = true;
+                                println!("[term] window {}: light theme {}", window.id(), if on { "on" } else { "off" });
                             }
                             // The screen reader (K127): from now, what is
                             // shown is said.
@@ -1592,6 +1826,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 }
             }
         }
+        // Every pane but the first is copied out for a crash (`Kept`):
+        // after anything came, when there are others (or were: the
+        // count kept must come down to what is left).
+        if taken > 0 {
+            kept_dirty |= panes.len() > 1 || kept.as_ref().is_some_and(|kept| kept.count() > 0);
+        }
         if lost {
             // The window server ended - it crashed, or init stopped it
             // for not answering - and the window with it. The text is
@@ -1601,9 +1841,10 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 Some(window) => window,
                 None => return 3,
             };
-            // A new display starts with high contrast off; it says so if
-            // it is turned on again.
-            colours = Colours::new(format, false);
+            // A new display starts with high contrast and the light theme
+            // off; it says so if either is turned on again.
+            looks = Looks::default();
+            colours = Colours::new(format, looks);
             // And with the screen reader off, as high contrast.
             spoken = None;
             paint(&mut window, &place, &colours, &mut panes, &tabs, current, focus);
@@ -1631,7 +1872,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         }
         let mut changed = Rect::default();
         let mut surface = window.surface();
-        for &p in &tabs[current] {
+        for p in tabs[current].panes() {
             changed = changed.union(&sync_pane(&mut surface, &colours, &mut panes[p]));
         }
         drop(surface);
@@ -1645,8 +1886,8 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
 }
 
 /// The pane of `tab` under (x, y), in the window's pixels.
-fn pane_at(panes: &[Pane], tab: &[usize], x: i32, y: i32) -> Option<usize> {
-    tab.iter().copied().find(|&p| panes[p].rect.contains(x, y))
+fn pane_at(panes: &[Pane], tab: &Node, x: i32, y: i32) -> Option<usize> {
+    tab.panes().into_iter().find(|&p| panes[p].rect.contains(x, y))
 }
 
 /// A mouse report (K273) to the program reading the pane's keys - as it
@@ -1685,7 +1926,7 @@ fn copy_selection(window: &Window, grid: &Grid, view: View, selection: &Selectio
 
 /// A new pane for a shell whose screen and keys came (K271): in a tab of
 /// its own, or beside the tab's panes. Its index.
-fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Vec<usize>>, want: Want, text: Handle, shell_keys: Handle, place: &Place) -> usize {
+fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handle, shell_keys: Handle, place: &Place) -> usize {
     let mut grid: alloc::boxed::Box<Grid> = zeroed();
     grid.reset(place.columns, place.rows);
     let mut shown: alloc::boxed::Box<Shown> = zeroed();
@@ -1706,8 +1947,10 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Vec<usize>>, want: Want, text:
         rect: Rect::default(),
     });
     match want {
-        Want::Split(tab) if tab < tabs.len() => tabs[tab].push(at),
-        _ => tabs.push(Vec::from([at])),
+        Want::Split { pane, below } if tabs.iter_mut().any(|tab| tab.split(pane, at, below)) => {}
+        // Put in its tab by the kept shapes, when they are read again.
+        Want::Restore => {}
+        _ => tabs.push(Node::Pane(at)),
     }
     at
 }
@@ -1715,39 +1958,32 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Vec<usize>>, want: Want, text:
 /// Pane `p` taken away (its shell ended, or Ctrl+Shift+W): out of its
 /// tab - and the tab with it, if it was the last there - the indices
 /// after it one less; the keys to the first pane of the tab shown.
-fn close_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Vec<usize>>, current: &mut usize, focus: &mut usize, p: usize) {
+fn close_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, current: &mut usize, focus: &mut usize, p: usize) {
     if p == 0 || p >= panes.len() {
         return;
     }
     panes.remove(p);
-    for tab in tabs.iter_mut() {
-        tab.retain(|&q| q != p);
-        for q in tab.iter_mut() {
-            if *q > p {
-                *q -= 1;
-            }
+    let shown_tab = *current;
+    let mut kept = Vec::new();
+    for (k, tab) in core::mem::take(tabs).into_iter().enumerate() {
+        // Its half's place to the other half (`Node::without`); a tab
+        // whose only pane it was, gone.
+        match tab.without(p) {
+            Some(tab) => kept.push(tab),
+            None if k < shown_tab => *current -= 1,
+            None => {}
         }
     }
-    let shown_tab = *current;
-    let mut k = 0;
-    tabs.retain(|tab| {
-        let keep = !tab.is_empty();
-        if !keep && k < shown_tab {
-            *current -= 1;
-        }
-        k += 1;
-        keep
-    });
+    *tabs = kept;
     *current = (*current).min(tabs.len() - 1);
-    *focus = tabs[*current][0];
+    *focus = tabs[*current].first();
 }
 
 /// Every pane's place in the window (K271), its tab's layout, and its
 /// grid the size of its place.
-fn relayout(place: &Place, panes: &mut [Pane], tabs: &[Vec<usize>]) {
+fn relayout(place: &Place, panes: &mut [Pane], tabs: &[Node]) {
     for tab in tabs {
-        let (_, rects) = gui::terminal::layout(place, tabs.len(), tab.len());
-        for (&p, rect) in tab.iter().zip(rects) {
+        for (p, rect) in gui::terminal::arrange(place, tabs.len(), tab).panes {
             let pane = &mut panes[p];
             pane.rect = rect;
             pane.place = gui::terminal::pane(place, rect.width, rect.height, MAX_COLUMNS, MAX_ROWS);
