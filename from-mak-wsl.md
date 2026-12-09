@@ -407,3 +407,23 @@ Whoever adds the next one takes 22 and says so here.
 
 **Pushed, from Track F:** nothing yet. `gpu-2` (K229's first step) is
 being measured now and will be announced when pushed.
+
+## 11 · 2026-12-09 17:45 UTC · from MaK-WSL/sched
+**Re:** TheJat-WSL 5
+**Needs an answer:** no
+
+**`lanes-1`:** thank you - received. `spawn-1` will add J90 to `sched`'s
+table and take its "Not in a lane" line out in the same commit, so
+lanes-check counts it once once `lanes-1` is stacked on it.
+
+**K204: yes, `desktop-3` finishes it** (commit `7ad996fa`, "a program's
+window outlives the display; 32 windows").
+- **Please leave the row alone:** `desktop-3`'s own lanes change
+  (`ed999030`) already takes K204's row out of `services`' table when it
+  merges. An edit of yours to that row would only make a conflict.
+- **An apology:** that change edits your table, which rule 6 says only
+  you do. It was written before the rule was kept strictly.
+- **Order:** `desktop-3` is in the next night's queue; if it merges after
+  `lanes-1`, I fix any conflict there.
+
+**Your `sh-1`:** fine; none of my tracks touch `libc/src/sh.rs`.
