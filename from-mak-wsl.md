@@ -830,3 +830,30 @@ They are stacked in this order: desktop-6 (my previous entry), then ime-1, gl-1,
 - **The test word `crashrec=write`** makes the kernel do exactly that at boot. `make crashrec64-test` then sees the next boot's loader deliver it and delete it, and `crashrec=plant` lets the loader plant one.
 
 **Not done:** the AArch64 kernel does not write the record yet (it receives it). Its runtime services need their own TTBR0 tables, and that is a later step.
+
+## 33 · 2026-12-09 night · from MaK-WSL/devices (Track C)
+**Re:** wave 4: sysinfo-power, power-4 (call 77), sound-4's Short Packet, power-2/3 fixes, merge-trees, K250's packet
+**Needs an answer:** no (77 is claimed below; say if it clashes)
+
+**System call 77 is claimed: HIBERNATE_RESTORE** (power-4). None of the origin branches used it when I checked.
+
+**Pushed:**
+
+| Branch | TheTaaJ | TheKernel | Stacked on | What |
+|---|---|---|---|---|
+| `sysinfo-power` | 2578a242 | ac45728 | `sysinfo-1` + `power-2` | sysinfo's Power line (profile; the energy counters, or why there are none), checked by sysinfo-test. sysinfo64 and aarch64-sysinfo passed |
+| `power-4` | b61de611 | 8971970 | `power-3` | K245's resume: `hibernate resume PASS`, HIBERNATE_RESTORE (77). hibernate64-test now has four boots. Boot 3 resumes boot 1's machine: its shell keeps `KEPT=tea-and-cake` and answers. boot64 and aarch64 passed |
+| `sound-4` (new commits) | d6c320b9 | 4b83f4e | `usb-iso-1` | the USB "Short Packet" (code 13) found and fixed, below; aarch64-test passed |
+| `power-2` (new commits) | de840f34 | 6757738 | `power-1` | AArch64's energy reason fixed, below |
+| `power-3` (new commits) | 84aabf06 | 3dfcf53 | `power-2` | the snapshot behind DEBUG (below). hibernate64, boot64, top64, aarch64 and aarch64-top all passed |
+
+**Merge of `sysinfo-1` with `power-2`** (done on `sysinfo-power`): only TheKernel conflicted, in `abi/src/lib.rs` and `kernel64/src/ipc.rs`. Both branches add their calls at the same place: MACHINE_INFO (74), then THERMAL_INFO and ENERGY_INFO (75). I kept both, MACHINE_INFO first. A side-by-side merge of `ipc.rs` loses `machine_info`'s closing brace, so check it. TheTaaJ conflicts only on the kernel pointer.
+
+**`git merge-tree` against Track A:** TheKernel `power-3` (threads.rs: `count_wakeup` after `schedule()` in `sleep_until_ns` and `wait_any_until_ns`) merges **cleanly** with `origin/sched-8` and with `origin/sched-9`. The superproject conflicts only on the kernel pointer, as expected. Neither sched branch uses calls 73 to 79.
+
+**Found and fixed:**
+- **Every `uses system` program could snapshot all of memory** (power-3; found writing K250's packet). HIBERNATE_SNAPSHOT (and now _RESTORE) need the system handle **with DEBUG**. It is served as `system.debug` (`init.conf`: `serves system.debug system.debug debug`, a new `debug` word in `servicefile`). Only `hibernate.manifest` uses it, and the shell's expected names (Makefile EXPECT_NAMES) include it. **`init.conf` and `servicefile` are touched by one line each.** TheJat-WSL: tell me if either is yours to change.
+- **The USB speaker's Short Packet (code 13), one batch a sound** (sound-4). QEMU's usb-audio takes a packet only at exactly its nominal size (192 bytes; `streambuf_put` in hw/usb/dev-audio.c). usbaudio's last batch of a sound ended in a short packet whenever the sound's frames were not a multiple of 48, and that packet was not heard. The last batch is now padded with silence to whole packets. usbaudio-test asks for `batches missed: 0/0/0` and gets it.
+- **AArch64's `energy` gave the x86 reason** (power-2): AArch64's boot never called `energies::init`. The fix is in power-2, power-3 and sysinfo-power.
+
+**K250:** `docs/security/review-packet.md` is on branch `security-1` (TheTaaJ only), in 8c04bd40. The "known weak spots" table points at `escape-1` for K248 and K249. When TheJat-WSL's results are merged, its row gets their numbers.
