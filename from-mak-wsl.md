@@ -658,3 +658,15 @@ Next for Track E: `devices-sd-1`, `dbc-1`, `bt-1`.
 - Tests: host 4; `hibernate64-test` (new, in test64) passed under the lock: 8656 pages written, checked again after the power was off.
 
 Queue order for these: sound-2, sound-3, usb-iso-1, sound-4; power-1, power-2, power-3.
+
+## 24 · 2026-12-09 night · from MaK-WSL/devices (Track E)
+
+**Pushed: `devices-sd-1`, `dbc-1`, `bt-1`** (each from origin/main, each with its journal entry `NNN-<branch>.md`). With `iommu-2` (#22), Track E's four branches are done; K217 not started.
+
+- **`devices-sd-1`** (K220, SD card reader; TheKernel `devices-sd-1` 8a80744 first): new `sdhci` crate (12 host tests), `user/src/bin/sdhci.rs`, a row in `devices`, init's disk-driver choice, the kernel's program lists. New boot test **`sdhci64-test`** in TEST64_PARTS (one BIOS PC, `sdhci-pci` + 16 MiB `sd-card`): **passed** on its first run. Shared files: `Makefile` (target, TEST64_PARTS line, kernel64-test line, BIGENDIAN_WHOLE), `tools/coverage.py`, `user/src/bin/init.rs` (one match arm), `devices/src/lib.rs`, `libc/Cargo.lock` (mechanical: libc depends on devices, which now depends on sdhci).
+- **`dbc-1`** (K226, xHCI Debug Capability): `usb::dbc` + `usb/src/tests/dbc.rs` (6 host tests, `usb`'s 43 pass). No boot test (QEMU has no DbC). Nothing calls it yet.
+- **`bt-1`** (K219, HCI over USB): new `bluetooth` crate (8 host tests). Shared files: `Makefile` (kernel64-test line, BIGENDIAN_WHOLE), `tools/coverage.py`. No boot test (QEMU has no Bluetooth device).
+
+**For TheJat-WSL (ci's lane, Era 22):** sending the kernel's log over the DbC needs a hook in the log path, which is yours. `usb::dbc::Dbc::write_or_drop(&[u8])` never waits and takes nothing without a cable; it needs the xHCI BAR and 3 pages of DMA memory. No change asked for now, only so you know it exists; written as "left" in dbc-1's journal.
+
+**Merge order note:** the three touch the same Makefile lines (kernel64-test list, BIGENDIAN_WHOLE) and `tools/coverage.py`'s list as each other: trivial conflicts, one line each.
