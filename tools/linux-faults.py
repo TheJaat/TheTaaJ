@@ -88,7 +88,9 @@ writer() {
             yes "linux file $name" | head -c 8192 > /mnt/$name || return 1
             sync /mnt/$name && sync /mnt || return 1
             echo "$name" >> /acked
-            echo "linux: acked $name"
+            # Through printk, which writes to the serial port before it
+            # returns: a tty's buffer is lost at the reset.
+            echo "linux: acked $name" > /dev/kmsg
         fi
         i=$((i + 1))
     done
@@ -121,7 +123,7 @@ case $FAULT in
         awk 'BEGIN { s = "xxxxxxxxxxxxxxxx"; while (1) s = s s }'
         echo "linux: the memory eater ended ($?) at $(up)" ;;
     power)
-        echo "linux: cut the power now"
+        echo "linux: cut the power now" > /dev/kmsg
         echo b > /proc/sysrq-trigger ;;
 esac
 echo "linux: alive at $(up)"
@@ -163,7 +165,7 @@ class Guest:
     def __init__(self, kernel, initrd, disk, log, append, lock):
         self.args = ["qemu-system-x86_64", "-accel", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg",
                      "-m", "512M", "-smp", "2", "-display", "none", "-no-reboot",
-                     "-kernel", kernel, "-initrd", initrd, "-append", f"console=ttyS0 panic=-1 {append}",
+                     "-kernel", kernel, "-initrd", initrd, "-append", f"console=ttyS0 panic=-1 printk.devkmsg=on {append}",
                      "-drive", f"file={disk},format=raw,if=ide,cache=unsafe", "-serial", f"file:{log}"]
         self.log, self.lock_path, self.lock = log, lock, None
 

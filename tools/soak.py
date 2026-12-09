@@ -82,7 +82,9 @@ class Soak:
         written = set(tm.acked(out))
         out = self.m.run(f"with files killcheck check {kset} 3", STALL_SECONDS)
         self.expect("killcheck check", out, '"killcheck" exited with code 0')
-        self.kept = sorted(set(self.kept) | written)
+        # Written again: the set's earlier files are this write's now (a
+        # write that failed may have emptied them).
+        self.kept = sorted({k for k in self.kept if not k.startswith(kset)} | written)
         self.counts["files"] += 1
 
     def programs(self):
@@ -149,6 +151,8 @@ class Soak:
 
     def judge(self):
         text = self.m.text()
+        if b"the file system is full" in text:
+            self.problems.append("the disk filled: writes failed from then on (`grep -a 'file system is full'` the log)")
         restarts = [l.decode(errors="replace") for l in text.splitlines() if b"- restarting it" in l or b"could not restart" in l]
         for line in restarts:
             self.problems.append(f"a restart: {line}")

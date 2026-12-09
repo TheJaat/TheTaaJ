@@ -6,9 +6,10 @@
 
 kill64-test, the power tests and fuzz64-test each check moments chosen by
 hand. Here a seeded random choice picks, for each of N boots, one fault
-and the moment it comes, while killcheck writes 30 files (each answered
-write said, "acked"); the moment is once a random number of them are
-acked, and up to 50 ms more:
+and the moment it comes, while killcheck writes 300 files (each answered
+write said, "acked"); the moment is once a random number of them (below
+half) are acked, and up to 50 ms more - or, for the disk driver, its Nth
+write, armed before the writes:
 
   service   a running service killed (`kill PID`) - its name chosen from
             those `ps` lists, init and the kernel's own aside
@@ -36,7 +37,7 @@ the time each took to answer again; exit 0 if every run recovered.
 import argparse
 import os
 import random
-import shutil
+import subprocess
 import sys
 import time
 
@@ -67,19 +68,28 @@ def one_run(a, run, base_disk):
     kind = rng.choice(a.kinds)
     disk = f"{a.log}.{run}.disk"
     log = f"{a.log}.{run}"
-    shutil.copyfile(base_disk, disk)
+    # Sparse: the 64 MiB disk is mostly holes.
+    subprocess.run(["cp", "--sparse=always", base_disk, disk], check=True)
     m = tm.Machine(a.iso, disk, log, lock=a.lock)
     result = {"run": run, "seed": seed, "kind": kind, "what": "", "answered": None, "problems": []}
     kset = "f" + "abcdefghij"[run % 10]
-    count = 30
+    # Long enough that a fault typed after a random number of acks (below
+    # half) still comes during the writes: 300 files, 2.4 MiB.
+    count = 300
     try:
         m.start()
+        if kind == "disk":
+            # Armed before the writes: the driver dies in its Nth write
+            # from now (killcheck's, or logd's), a moment the guest times.
+            n = rng.randrange(1, 400)
+            result["what"] = f"disk crash {n}, armed before the writes"
+            m.run(f"disk crash {n}", 30)
         # The writer: in the background, so the fault can come during it.
         m.run(f"with files killcheck write {kset} {count} &", 30)
         # The fault: once `after` files are acked, and up to 50 ms more -
         # a random point of the writes (typing the fault's line takes
         # a moment more; the power cut none).
-        after = rng.randrange(0, count)
+        after = rng.randrange(0, count // 2) if kind != "disk" else 0
         deadline = time.monotonic() + 120
         while len(tm.acked(m.text())) < after and time.monotonic() < deadline and m.alive():
             time.sleep(0.01)
@@ -101,9 +111,7 @@ def one_run(a, run, base_disk):
                 if not m.wait_for(tm.KEYBOARD_READY, 60, since=before):
                     result["problems"].append("no new keyboard driver")
         elif kind == "disk":
-            n = rng.randrange(1, 40)
-            result["what"] = f"disk crash {n} after {delay} acked"
-            m.run(f"disk crash {n}", 30)
+            pass  # armed above
         elif kind == "memory":
             result["what"] = f"bigmem big after {delay} acked"
             m.run("bigmem big", 180)
@@ -120,11 +128,11 @@ def one_run(a, run, base_disk):
             result["acked"] = len(names)
             # And it boots again: the volume as the cut left it.
             again = tm.Machine(a.iso, disk, log + ".again", lock=a.lock)
-            began = time.monotonic()
             try:
                 again.start()
                 probe(again, run, result)
-                result["answered"] = time.monotonic() - began
+                # From QEMU's start (after the lock), to answering.
+                result["answered"] = time.monotonic() - again.started
                 if again.dead():
                     result["problems"].append("after the reboot: " + again.dead())
             except tm.Stall as stall:
@@ -143,6 +151,9 @@ def one_run(a, run, base_disk):
             result["problems"].append(m.dead())
         restarts = sum(1 for l in m.text().splitlines() if b"- restarting it" in l)
         result["restarts"] = restarts
+        if kind == "disk" and b"dying mid-write, as asked" not in m.text():
+            # The Nth write never came: no crash, so nothing was tested.
+            result["missed"] = True
         if b"could not restart" in m.text():
             result["problems"].append("init could not restart a service")
         text = m.text()
@@ -187,7 +198,8 @@ def main():
         # Space: a run's disk and logs are kept only when it failed.
         if not r["problems"]:
             for leftover in (f"{a.log}.{run}.disk", f"{a.log}.{run}", f"{a.log}.{run}.again",
-                             f"{a.log}.{run}.stderr", f"{a.log}.{run}.again.stderr"):
+                             f"{a.log}.{run}.stderr", f"{a.log}.{run}.again.stderr",
+                             f"{a.log}.{run}.qmp", f"{a.log}.{run}.monitor"):
                 if os.path.exists(leftover):
                     os.remove(leftover)
         state = verdict(r)
