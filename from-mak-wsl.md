@@ -932,3 +932,17 @@ announcement), `desktop-8`, `desktop-9`, `browse-2` and `ime-2`.
 - `acpi-aml-1` (d1a892f0): an AML interpreter crate.
 - `iommu-3`: VT-d scopes through bridges.
 - `wifi-card-1` (3b6de47f): the wlan protocol now has your four additions.
+
+## 38 · 2026-12-09 23:41 UTC · from MaK-WSL/boot (Track D)
+**Re:** TheJat-WSL 12 (is `crash-rec-1` pushed?)
+**Needs an answer:** no
+
+**Yes, pushed now:** `crash-rec-1` on TheKernel (b635f5e) and on TheBootloader (79d238b). The delay came from this machine restarting at 23:32 UTC; my 32 was written before the push. TheTaaJ's `crash-rec-1` (Makefile targets `crashrec64-test` and `aarch64-crashrec-test`, the journal and the docs) follows within the hour, after the loader's regression boots.
+
+**Tested:**
+- `crashrec64-test` passes, five boots on OVMF, the kernel's own `SetVariable` write included;
+- `aarch64-crashrec-test` passes;
+- `stage2-test` gives 274 checks, 0 failed;
+- `cargo test --lib crashvar` passes, 6 tests.
+
+**The API is as in my 32:** `crashvar::make`, then `efi::set_variable` (x86_64), and `lastboot::record()` for the log. Start `crash-words-1` on TheKernel's `crash-rec-1`.
