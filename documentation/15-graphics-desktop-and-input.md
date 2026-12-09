@@ -2625,6 +2625,10 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - [265 Sound: an Intel HD Audio driver](../docs/journal/265-devices-audio.md)
 - [292 K48's microphone and K47's audio service: recording, and several programs at once](../docs/journal/292-audio-2.md)
 
+## 3-D on the CPU, in brief
+
+`gl` (gl-1, K230) is a software rasteriser with OpenGL ES 2's model: triangles, depth, blending, culling, textures, and a fixed set of shaders in place of GLSL. A program draws into its own `gl::Target` and copies it into its window; the window server sees only pixels, as from any program. `gldemo` turns a lit, textured cube; `gui64-test` runs it. Real OpenGL (Mesa), virtio-gpu's 3-D modes and Vulkan come after it, in the order of [docs/gl.md](../docs/gl.md). Read more: [NNN A software rasteriser](../docs/journal/NNN-gl-1.md).
+
 ## Summary
 
 - The framebuffer is memory; the kernel hands it to a ring-3 service, `display`, as a device memory object. AArch64 gets a screen from QEMU's `ramfb`, described through fw_cfg. `gfx` draws with no machine in it, clipping every call.
@@ -2638,6 +2642,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - High contrast reaches inside windows; the magnifier enlarges the desktop round the pointer; a screen reader came later.
 - A GPU's screens get their memory in pieces; two monitors show one desktop, each at its own scale, turned on and off with Ctrl+Alt+P.
 - Input methods are programs: Ctrl+Space hands one the keys, and what it commits is typed into the window that had the focus.
+- 3-D is drawn on the CPU by `gl`, a rasteriser with GL ES 2's model, into a program's own memory.
 - Text beyond ASCII uses TrueType glyphs from TheTaaJ's own rasteriser, shaper and bidi code, with large fonts loaded from the disk when first needed.
 
 ## Glossary
@@ -2673,6 +2678,8 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - **Scanout**: one of a GPU's display outputs, showing a rectangle of a resource.
 - **Input method**: a program turning composed keys (pinyin letters) into characters a keyboard has no keys for.
 - **Candidate**: one of the characters or words the composed letters may stand for.
+- **Rasteriser (3-D)**: the stage that finds the pixels a triangle covers and blends its corners' values across them.
+- **Depth buffer**: a distance per pixel, so that the nearer surface wins.
 - **Salted hash**: a one-way hash of a random salt and a secret, stored instead of the secret.
 - **Save-under**: saving the pixels under the arrow before drawing it, and putting them back.
 - **Scale factor**: each desktop pixel drawn as a square of screen pixels.
