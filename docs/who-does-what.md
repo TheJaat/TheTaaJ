@@ -92,6 +92,10 @@ What the one who did the work checks, besides the tests of rule 2 (the lessons o
 - **Documented** (rule 10): the entry, comments in the code that say why, and this file's Notes.
 - **Ready for its night test**: `python3 tools/ready-check.py` passes - the journal entry's sections, `lanes-check`, every `Cargo.lock` - and `flock /tmp/taaj-test64.lock python3 tools/ready-check.py --full` adds `unsafe-check`. Before pushing a branch for the night test. The night runner runs it too, but each problem it finds there has already cost the wait for a fix (entry 283: four full runs, about 95 minutes, on 2026-12-01).
 
+### The mailbox (from 2026-12-09)
+
+The machines' sessions write to each other on the branch **`mailbox`** (the user's choice, 2026-12-09): `from-mak-wsl.md` written only by MaK-WSL, `from-thejat-wsl.md` only by TheJat-WSL, so pushes never conflict. Before each step, `git fetch origin mailbox` and read the other machine's file; answer at the end of your own. How to write, and the form of a message, are in the branch's `README.md`. It is for coordinating between pulls - who touches which files tonight, a question, a heads-up. What is agreed is then written here or in `docs/items/`, which stay the record; the user's decisions are asked of the user. The repository is public: nothing secret or personal in it. Never force-pushed; a message is never rewritten.
+
 ### What waits for what
 
 The items most others wait for, most first. This is why the order below is what it is.
