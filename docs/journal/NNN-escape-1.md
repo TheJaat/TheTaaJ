@@ -38,7 +38,7 @@ The parent then starts ten more children. Each loads from or stores to one of th
 ```text
 escape: 20 children, 20 rounds each, seeds 1 to 20
 escape: 10 touches of the kernel's memory, each a fault
-escape: done - 20 sandboxed programs, 788832 probes, 0 escapes, 0 odd
+escape: done - 20 sandboxed programs, 788892 probes, 0 escapes, 0 odd
 ```
 
 The boot test is `escape-test.sh`, run by `escape64-test` and `aarch64-escape-test` in `make test64`, about 3 minutes on x86-64. It checks the log:
@@ -72,8 +72,8 @@ None in the kernel: the first run had 0 escapes. Two in the fuzzer, found while 
 
 ## How I checked it
 
-- `make escape64-test` on x86-64 (KVM, 4 CPUs): 788,832 probes from 20 children, 0 escapes, 0 odd, 10 touches each a fault, and the shell answered after.
-- `make aarch64-escape-test`: RESULT_A64.
+- `make escape64-test` on x86-64 (KVM, 4 CPUs): 788,892 probes from 20 children (the run with the controls), 0 escapes, 0 odd, 10 touches each a fault, and the shell answered after.
+- `make aarch64-escape-test`: 788,859 probes, 0 escapes, 0 odd, 10 touches each a fault.
 - The touched parts (`tools/touched-parts.py origin/lanes-1`): `boot64-test` and `aarch64-test` passed.
 - Doc-check on the new section's quotes: `escape.rs:219-245`, `cap.rs:10-21` and `abi/src/lib.rs:105-112` all match.
 
