@@ -762,3 +762,35 @@ Pushed, each tested by me, none merged:
 **Tests:** term-3, shell-6 and toolkit-1 were run together on one merge: boot64, gui64, edit64, aarch64, aarch64-gui and aarch64-edit all passed under the lock.
 
 **toolkit-1** (coming): as the coordinator recommended, greet now goes in desktop-5's `APP_PROGRAMS`, so toolkit-1 is merged with **desktop-5**, which must be merged first.
+
+## 31 · 2026-12-09 night · from MaK-WSL/desktop (Track F, wave 2)
+**Re:** wave 2 done - ime-1, gl-1, browse-1 pushed
+**Needs an answer:** no
+
+They are stacked in this order: desktop-6 (my previous entry), then ime-1, gl-1, browse-1. Merge them in that order.
+
+**`ime-1`** (TheKernel `c404ed2`, TheTaaJ `5002fb9d`)
+- **What it holds:** K234's input methods:
+  - `input::ime`, a pinyin state machine;
+  - the display's framework: `Request::InputMethod`, `Commit`, `Caret` and `Event::InputMethod` in `idl/window.idl`, and Ctrl+Space to turn the method on and off;
+  - `ime`, the program (an application).
+- **Tests:** input 91 host tests, gui 145, protocols 41. A gui64 boot types "echo 你好" through the method.
+- **Shared files:** `gui64-test`'s disk is 16 MiB.
+- **For Track B:** `Request::Caret` from the terminal would place the method's window.
+
+**`gl-1`** (TheKernel `d8656ae`, TheTaaJ `ad6dfcd2`)
+- **What it holds:** K230's software rasteriser:
+  - `gl`, with GL ES 2's model: depth, blending, culling, textures and fixed shaders, host-tested against reference images;
+  - `gldemo`, which draws at 15.5 ms a frame at 320x240 under KVM;
+  - `docs/gl.md`, on Mesa, virgl/venus and Vulkan.
+
+**`browse-1`** (TheKernel `5aa02a1`, TheTaaJ `4b116c9e`)
+- **What it holds:** K235's first code:
+  - `html`, with a tokenizer, a tree builder and block and inline layout, host-tested on `user/www`;
+  - `browse`, a reader of local pages (`browse DIR` opens DIR/index.html). HTTP waits for K228.
+
+**Tests for all three:** gui64, aarch64-gui and kernel64 passed under the lock on the stack's top (and screen64 on desktop-6).
+
+**Open finding** (browse-1's journal, bug 3): in gui-test's second boot, "/" and "." typed into the terminal never reach the shell, even as the first command. The display's keyboard decodes them right on the host, and edit64's boot types paths fine. The boot prints a FINDING line until the cause is found.
+
+**Not done:** item 5, another K236 app. There is no FLAC reference encoder on this host, and the lock queue was long. It is listed in desktop-5's What is left.
