@@ -3100,6 +3100,23 @@ else
 	@echo "NOTE: aarch64-fuzz-test skipped - it needs qemu-system-aarch64"
 endif
 
+# The sandbox-escape fuzzer (K248): programs handed a few handles with
+# few rights try every way past them; none may get one.
+ESCAPE64_LOG   = $(BUILD_DIR)/escape64.log
+ESCAPE_A64_LOG = $(BUILD_DIR)/aarch64/escape.log
+escape64-test: iso64 user64 tfstool-rs
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/escape-test.sh x86_64 $(ISO64_IMG) $(ESCAPE64_LOG).disk $(ESCAPE64_LOG) user/target/x86_64-unknown-none/release/escape
+	@echo "escape64-test passed"
+
+aarch64-escape-test: kernel-aarch64 user-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/escape-test.sh aarch64 $(KERNEL_A64_IMAGE) $(ESCAPE_A64_LOG).disk $(ESCAPE_A64_LOG) user/target/$(KERNEL_A64_TARGET)/release/escape
+	@echo "aarch64-escape-test passed"
+else
+	@echo "NOTE: aarch64-escape-test skipped - it needs qemu-system-aarch64"
+endif
+
 BASICS64_LOG   = $(BUILD_DIR)/basics64.log
 BASICS_A64_LOG = $(BUILD_DIR)/aarch64/basics.log
 BASICS_C       = $(KERNEL64_DIR)/scripts/basics.c
@@ -3708,6 +3725,8 @@ TEST64_PARTS = \
 	crypto-ct-test \
 	fuzz64-test \
 	aarch64-fuzz-test \
+	escape64-test \
+	aarch64-escape-test \
 	smp64-test \
 	big64-test \
 	stage2-test \
