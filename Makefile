@@ -705,7 +705,7 @@ define put-site
 endef
 # The desktop's programs (K126: notify), on a line of their own: the
 # list above is shared with the libc lane's tools (J47, J48).
-DISK_PROGRAMS += notify calc settings view fileman
+DISK_PROGRAMS += notify calc settings view fileman greet
 # The sound card's test tone (K47), and WAV files played (K48).
 DISK_PROGRAMS += beep play record
 # The voice (K127): text spoken, by the screen reader's synthesizer.

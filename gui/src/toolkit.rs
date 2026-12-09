@@ -6,7 +6,20 @@
 //! A widget keeps only what it needs to answer "what did that click
 //! mean?"; the program owns the text it shows and asks for a redraw.
 
+//!
+//! **Its version (K275):** `VERSION`. What an application may rely on -
+//! `gui::widgets`, this module but the window server's own drawing and
+//! the theme's colours, `gui::text::Key`, `taaj::app` - is locked in
+//! `gui/toolkit.lock`; `gui/tests/toolkit_api.rs` fails when it changes
+//! without the version (docs/app-guide.md, "What is stable").
+
 use gfx::{Format, Rect, Surface};
+
+/// The toolkit's version (K275): (major, minor). The minor goes up when
+/// something is added to the stable interface, the major when anything
+/// in it is taken away or changed - an application built for one major
+/// version builds against any later minor one of it.
+pub const VERSION: (u16, u16) = (1, 0);
 
 use crate::desktop::{Window, BORDER, LEFT, TITLE_HEIGHT};
 
