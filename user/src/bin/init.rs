@@ -1176,7 +1176,14 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 109] = [
+    // The system handle in two: "system" without DEBUG - looking at
+    // memory and processes, setting the clock (WRITE), the power profile
+    // - for every program whose manifest says `uses system`; and
+    // "system.debug", with DEBUG, for what reads memory itself (K245's
+    // HIBERNATE_SNAPSHOT copies all of it, keys included): only a
+    // manifest that says `uses system.debug` gets it.
+    let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
+    let named: [(&str, Handle); 110] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1208,7 +1215,9 @@ fn main() -> i64 {
         ("keyring.admin.in", keyring_admin_in),
         ("keyring.admin.out", keyring_admin_out),
         // Looking at memory and processes; with WRITE, setting the clock.
-        ("system", system),
+        ("system", system_look),
+        // And reading memory itself (DEBUG): hibernation (K245).
+        ("system.debug", system),
         ("files.in", files_in),
         ("files.out", files_out),
         ("files.look.in", files_look_in),

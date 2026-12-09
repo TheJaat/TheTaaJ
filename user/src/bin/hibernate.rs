@@ -93,14 +93,14 @@ fn main() -> i64 {
 }
 
 fn image(files: &taaj::files::Files, passphrase: &str) -> i64 {
-    let Some(system) = taaj::services().and_then(|services| services.lookup("system").ok()) else {
-        eprintln!("hibernate: this program was not given the system");
+    let Some(system) = taaj::services().and_then(|services| services.lookup("system.debug").ok()) else {
+        eprintln!("hibernate: this program was not given the system's handle with DEBUG (system.debug)");
         return 2;
     };
     let started = taaj::monotonic_ns();
     let snapshot = match taaj::hibernate_snapshot(system) {
         Ok(handle) => handle,
-        Err(abi::Error::AccessDenied) => {
+        Err(abi::Error::AccessDenied) if taaj::system_info(system).is_ok_and(|i| i.cpus > 1) => {
             eprintln!("hibernate: more than one CPU runs - the snapshot needs one, until the others can be stopped for it");
             return 1;
         }
