@@ -1,0 +1,8 @@
+[package]
+name = "aml"
+version = "0.1.0"
+edition = "2021"
+description = "ACPI Machine Language: the firmware's tables read into a namespace, and its methods run by a bounded interpreter"
+publish = false
+
+[dependencies]

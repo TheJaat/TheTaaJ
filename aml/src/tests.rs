@@ -1,0 +1,547 @@
+//! AML assembled by hand (as `iasl` would compile the ASL in each
+//! comment), and QEMU's own tables.
+
+use crate::eval::{Host, Interpreter, Object};
+use crate::resource::{self, AddressKind, Resource};
+use crate::{eisa_id, space, Error};
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+// A small assembler.
+
+/// A PkgLength and what it covers (the length counts itself).
+fn pkg(body: &[u8]) -> Vec<u8> {
+    let mut out = pkg_value_for(body.len(), true);
+    out.extend_from_slice(body);
+    out
+}
+
+/// PkgLength encoding of `n` - plus its own bytes if `counting`.
+fn pkg_value_for(n: usize, counting: bool) -> Vec<u8> {
+    for size in 1..=4usize {
+        let total = n + if counting { size } else { 0 };
+        let fits = if size == 1 { total < 0x40 } else { total < 1 << (4 + 8 * (size - 1)) };
+        if fits {
+            if size == 1 {
+                return vec![total as u8];
+            }
+            let mut out = vec![((size - 1) << 6) as u8 | (total & 0xF) as u8];
+            for k in 1..size {
+                out.push((total >> (4 + 8 * (k - 1))) as u8);
+            }
+            return out;
+        }
+    }
+    panic!("too long")
+}
+
+fn seg(s: &str) -> [u8; 4] {
+    let mut out = *b"____";
+    out[..s.len()].copy_from_slice(s.as_bytes());
+    out
+}
+
+fn nm(path: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = path;
+    if let Some(r) = rest.strip_prefix('\\') {
+        out.push(b'\\');
+        rest = r;
+    }
+    while let Some(r) = rest.strip_prefix('^') {
+        out.push(b'^');
+        rest = r;
+    }
+    let segs: Vec<&str> = rest.split('.').filter(|s| !s.is_empty()).collect();
+    match segs.len() {
+        0 => out.push(0),
+        1 => {}
+        2 => out.push(0x2E),
+        n => {
+            out.push(0x2F);
+            out.push(n as u8);
+        }
+    }
+    for s in segs {
+        out.extend_from_slice(&seg(s));
+    }
+    out
+}
+
+fn int(v: u64) -> Vec<u8> {
+    match v {
+        0 => vec![0],
+        1 => vec![1],
+        2..=0xFF => vec![0x0A, v as u8],
+        0x100..=0xFFFF => [vec![0x0B], (v as u16).to_le_bytes().to_vec()].concat(),
+        0x1_0000..=0xFFFF_FFFF => [vec![0x0C], (v as u32).to_le_bytes().to_vec()].concat(),
+        _ => [vec![0x0E], v.to_le_bytes().to_vec()].concat(),
+    }
+}
+
+fn string(s: &str) -> Vec<u8> {
+    [vec![0x0D], s.as_bytes().to_vec(), vec![0]].concat()
+}
+
+fn buffer(bytes: &[u8]) -> Vec<u8> {
+    [vec![0x11], pkg(&[int(bytes.len() as u64), bytes.to_vec()].concat())].concat()
+}
+
+/// Package (count) { items } - fewer items than its count: the rest
+/// uninitialized.
+fn package(count: u8, items: &[Vec<u8>]) -> Vec<u8> {
+    [vec![0x12], pkg(&[vec![count], items.concat()].concat())].concat()
+}
+
+fn name(n: &str, value: Vec<u8>) -> Vec<u8> {
+    [vec![0x08], nm(n), value].concat()
+}
+
+fn scope(n: &str, body: &[Vec<u8>]) -> Vec<u8> {
+    [vec![0x10], pkg(&[nm(n), body.concat()].concat())].concat()
+}
+
+fn device(n: &str, body: &[Vec<u8>]) -> Vec<u8> {
+    [vec![0x5B, 0x82], pkg(&[nm(n), body.concat()].concat())].concat()
+}
+
+fn method(n: &str, args: u8, body: &[Vec<u8>]) -> Vec<u8> {
+    [vec![0x14], pkg(&[nm(n), vec![args], body.concat()].concat())].concat()
+}
+
+fn if_(cond: Vec<u8>, body: &[Vec<u8>]) -> Vec<u8> {
+    [vec![0xA0], pkg(&[cond, body.concat()].concat())].concat()
+}
+
+fn else_(body: &[Vec<u8>]) -> Vec<u8> {
+    [vec![0xA1], pkg(&body.concat())].concat()
+}
+
+fn while_(cond: Vec<u8>, body: &[Vec<u8>]) -> Vec<u8> {
+    [vec![0xA2], pkg(&[cond, body.concat()].concat())].concat()
+}
+
+fn ret(v: Vec<u8>) -> Vec<u8> {
+    [vec![0xA4], v].concat()
+}
+
+fn store(v: Vec<u8>, target: Vec<u8>) -> Vec<u8> {
+    [vec![0x70], v, target].concat()
+}
+
+fn op(code: u8, operands: &[Vec<u8>]) -> Vec<u8> {
+    [vec![code], operands.concat()].concat()
+}
+
+fn local(n: u8) -> Vec<u8> {
+    vec![0x60 + n]
+}
+
+fn arg(n: u8) -> Vec<u8> {
+    vec![0x68 + n]
+}
+
+const NONE: u8 = 0;
+
+fn region(n: &str, space: u8, offset: u64, length: u64) -> Vec<u8> {
+    [vec![0x5B, 0x80], nm(n), vec![space], int(offset), int(length)].concat()
+}
+
+/// Field (region, flags) { name, bits; ... } - "" for a gap.
+fn field(region: &str, flags: u8, units: &[(&str, usize)]) -> Vec<u8> {
+    let mut list = [nm(region), vec![flags]].concat();
+    for (n, bits) in units {
+        if n.is_empty() {
+            list.push(0);
+        } else {
+            list.extend_from_slice(&seg(n));
+        }
+        list.extend_from_slice(&pkg_value_for(*bits, false));
+    }
+    [vec![0x5B, 0x81], pkg(&list)].concat()
+}
+
+/// EISAID ("PNP0C50") as the integer `iasl` makes of it.
+fn eisa(text: &str) -> u64 {
+    let b = text.as_bytes();
+    let c = |i: usize| u32::from(b[i] - b'@') & 0x1F;
+    let v = c(0) << 26 | c(1) << 21 | c(2) << 16 | u32::from_str_radix(&text[3..], 16).unwrap();
+    u64::from(v.swap_bytes())
+}
+
+/// A DSDT of revision 2 around `body`.
+fn dsdt(body: &[Vec<u8>]) -> Vec<u8> {
+    let body = body.concat();
+    let mut t = b"DSDT".to_vec();
+    t.extend_from_slice(&((36 + body.len()) as u32).to_le_bytes());
+    t.push(2);
+    t.push(0);
+    t.extend_from_slice(b"TAAJ  TESTTABL");
+    t.extend_from_slice(&[1, 0, 0, 0]);
+    t.extend_from_slice(b"TAAJ");
+    t.extend_from_slice(&[1, 0, 0, 0]);
+    t.extend_from_slice(&body);
+    let sum = t.iter().fold(0u8, |s, b| s.wrapping_add(*b));
+    t[9] = 0u8.wrapping_sub(sum);
+    t
+}
+
+/// A machine: memory, ports and configuration space as maps; every
+/// access recorded.
+#[derive(Default)]
+struct Machine {
+    values: BTreeMap<(u8, u64), u64>,
+    log: Vec<(char, u8, u64, u8, u64)>,
+}
+
+impl Host for Machine {
+    fn read(&mut self, space: u8, address: u64, bits: u8) -> Result<u64, Error> {
+        if space == space::EMBEDDED_CONTROL {
+            return Err(Error::Host(space));
+        }
+        let v = *self.values.get(&(space, address)).unwrap_or(&0);
+        self.log.push(('r', space, address, bits, v));
+        Ok(v)
+    }
+    fn write(&mut self, space: u8, address: u64, bits: u8, value: u64) -> Result<(), Error> {
+        self.log.push(('w', space, address, bits, value));
+        self.values.insert((space, address), value);
+        Ok(())
+    }
+}
+
+fn loaded(body: &[Vec<u8>]) -> (Interpreter, Machine) {
+    let mut aml = Interpreter::new();
+    let mut machine = Machine::default();
+    aml.load(&dsdt(body), &mut machine).unwrap();
+    (aml, machine)
+}
+
+#[test]
+fn names_scopes_devices_and_methods_are_loaded() {
+    // Scope (\_SB) { Device (PCI0) { Name (_HID, EISAID ("PNP0A08")) Name (_ADR, 0)
+    //   Method (_STA) { Return (0x0F) } } }  Name (\VER, "1.0")
+    let (mut aml, mut m) = loaded(&[
+        scope("\\_SB", &[device("PCI0", &[name("_HID", int(eisa("PNP0A08"))), name("_ADR", int(0)), method("_STA", 0, &[ret(int(0x0F))])])]),
+        name("\\VER", string("1.0")),
+    ]);
+    assert!(matches!(aml.get("\\_SB_.PCI0"), Some(Object::Device)));
+    assert_eq!(aml.evaluate("\\_SB_.PCI0._STA", &[], &mut m), Ok(Object::Integer(0x0F)));
+    assert_eq!(aml.evaluate("\\_SB_.PCI0._HID", &[], &mut m), Ok(Object::Integer(eisa("PNP0A08"))));
+    assert_eq!(eisa_id(eisa("PNP0A08")), "PNP0A08");
+    assert_eq!(eisa_id(0x030A_D041), "PNP0A03");
+    assert_eq!(aml.evaluate("\\VER_", &[], &mut m), Ok(Object::String("1.0".into())));
+    assert_eq!(aml.evaluate("\\NOPE", &[], &mut m), Err(Error::NotFound("\\NOPE".into())));
+}
+
+#[test]
+fn methods_loop_branch_call_each_other_and_take_arguments() {
+    // Method (FACT, 1) { Store (One, Local0) While (LGreater (Arg0, One)) {
+    //   Multiply (Local0, Arg0, Local0) Decrement (Arg0) } Return (Local0) }
+    // Method (SIGN, 1) { If (LLess (Arg0, 10)) { Return ("small") } Else { Return ("big") } }
+    // Method (TWO, 0) { Return (Add (FACT (3), FACT (4))) }  - names searched up the scopes
+    let (mut aml, mut m) = loaded(&[
+        method("FACT", 1, &[store(int(1), local(0)), while_(op(0x94, &[arg(0), int(1)]), &[op(0x77, &[local(0), arg(0), local(0)]), op(0x76, &[arg(0)])]), ret(local(0))]),
+        method("SIGN", 1, &[if_(op(0x95, &[arg(0), int(10)]), &[ret(string("small"))]), else_(&[ret(string("big"))])]),
+        scope("\\_SB", &[method("TWO", 0, &[ret(op(0x72, &[[nm("FACT"), int(3)].concat(), [nm("FACT"), int(4)].concat(), vec![NONE]]))])]),
+    ]);
+    assert_eq!(aml.evaluate("\\FACT", &[Object::Integer(10)], &mut m), Ok(Object::Integer(3_628_800)));
+    assert_eq!(aml.evaluate("\\SIGN", &[Object::Integer(3)], &mut m), Ok(Object::String("small".into())));
+    assert_eq!(aml.evaluate("\\SIGN", &[Object::Integer(30)], &mut m), Ok(Object::String("big".into())));
+    assert_eq!(aml.evaluate("\\_SB_.TWO_", &[], &mut m), Ok(Object::Integer(30)));
+}
+
+#[test]
+fn runaway_firmware_is_stopped_not_waited_for() {
+    // Method (SPIN) { While (One) { } }  Method (DEEP) { DEEP () }
+    // and a table whose top level loops for ever.
+    let (mut aml, mut m) = loaded(&[method("SPIN", 0, &[while_(int(1), &[])]), method("DEEP", 0, &[nm("DEEP")])]);
+    let started = std::time::Instant::now();
+    assert_eq!(aml.evaluate("\\SPIN", &[], &mut m), Err(Error::Budget));
+    assert_eq!(aml.evaluate("\\DEEP", &[], &mut m), Err(Error::Depth));
+    let mut other = Interpreter::new();
+    assert_eq!(other.load(&dsdt(&[name("FRST", int(1)), while_(int(1), &[])]), &mut m), Err(Error::Budget));
+    assert!(other.get("\\FRST").is_some(), "what came before stays loaded");
+    assert!(started.elapsed().as_secs() < 5, "bounded: {:?}", started.elapsed());
+}
+
+#[test]
+fn region_fields_are_read_and_written_through_the_host() {
+    // OperationRegion (CMOS, SystemIO, 0x70, 2)
+    // Field (CMOS, ByteAcc, NoLock, Preserve) { IDX, 8, DAT, 8 }
+    // OperationRegion (GPIO, SystemMemory, 0xFED0_0000, 0x10)
+    // Field (GPIO, DWordAcc, NoLock, Preserve) { , 4, LOW4, 4, , 20, TOP4, 4 }
+    let (mut aml, mut m) = loaded(&[
+        region("CMOS", space::SYSTEM_IO, 0x70, 2),
+        field("CMOS", 0x01, &[("IDX", 8), ("DAT", 8)]),
+        region("GPIO", space::SYSTEM_MEMORY, 0xFED0_0000, 0x10),
+        field("GPIO", 0x03, &[("", 4), ("LOW4", 4), ("", 20), ("TOP4", 4)]),
+        method("SETL", 1, &[store(arg(0), nm("LOW4"))]),
+    ]);
+    m.values.insert((space::SYSTEM_IO, 0x71), 0x42);
+    assert_eq!(aml.evaluate("\\DAT_", &[], &mut m), Ok(Object::Integer(0x42)));
+    assert_eq!(m.log.last(), Some(&('r', space::SYSTEM_IO, 0x71, 8, 0x42)));
+    m.values.insert((space::SYSTEM_MEMORY, 0xFED0_0000), 0xA000_000F);
+    assert_eq!(aml.evaluate("\\TOP4", &[], &mut m), Ok(Object::Integer(0xA)));
+    // A write of 4 bits into a 32-bit unit: the other 28 preserved.
+    aml.evaluate("\\SETL", &[Object::Integer(0x5)], &mut m).unwrap();
+    assert_eq!(m.values[&(space::SYSTEM_MEMORY, 0xFED0_0000)], 0xA000_005F);
+}
+
+#[test]
+fn pci_configuration_regions_are_their_devices_and_refused_spaces_said() {
+    // Device (PCI0) { Name (_BBN, 0) Device (LPCB) { Name (_ADR, 0x001F0000)
+    //   OperationRegion (LPC, PCI_Config, 0x40, 4) Field (LPC, AnyAcc, NoLock, Preserve) { PMBA, 16 } } }
+    // OperationRegion (ECRG, EmbeddedControl, 0, 0x10) Field (ECRG, ByteAcc, Lock, Preserve) { BATT, 8 }
+    let (mut aml, mut m) = loaded(&[
+        device("PCI0", &[name("_BBN", int(0)), device("LPCB", &[name("_ADR", int(0x001F_0000)), region("LPC", space::PCI_CONFIG, 0x40, 4), field("LPC", 0x00, &[("PMBA", 16)])])]),
+        region("ECRG", space::EMBEDDED_CONTROL, 0, 0x10),
+        field("ECRG", 0x11, &[("BATT", 8)]),
+    ]);
+    let address = 0x1F << 15 | 0x40;
+    m.values.insert((space::PCI_CONFIG, address), 0x01);
+    m.values.insert((space::PCI_CONFIG, address + 1), 0x18);
+    assert_eq!(aml.evaluate("\\PCI0.LPCB.PMBA", &[], &mut m), Ok(Object::Integer(0x1801)));
+    assert_eq!(aml.evaluate("\\BATT", &[], &mut m), Err(Error::Host(space::EMBEDDED_CONTROL)));
+}
+
+#[test]
+fn buffers_packages_references_and_conversions() {
+    // Method (BUFS) { Name (BUF0, Buffer (8) {}) CreateDWordField (BUF0, 4, DW1)
+    //   Store (0x12345678, DW1) CreateBitField (BUF0, 0, BIT0) Store (One, BIT0) Return (BUF0) }
+    // Method (PKGS) { Store (Package (3) { 1, "two" }, Local0) Store (5, Index (Local0, 2))
+    //   Return (Add (DerefOf (Index (Local0, 2)), SizeOf (Local0))) }
+    // Method (STRS) { Return (Concatenate ("id ", ToHexString (0x2A))) }
+    // Method (REFS) { Store (7, Local1) INCR (RefOf (Local1)) Return (Local1) }
+    // Method (INCR, 1) { Increment (Arg0) }
+    let (mut aml, mut m) = loaded(&[
+        method(
+            "BUFS",
+            0,
+            &[
+                name("BUF0", buffer(&[0; 8])),
+                op(0x8A, &[nm("BUF0"), int(4), nm("DW1")]),
+                store(int(0x1234_5678), nm("DW1")),
+                op(0x8D, &[nm("BUF0"), int(0), nm("BIT0")]),
+                store(int(1), nm("BIT0")),
+                ret(nm("BUF0")),
+            ],
+        ),
+        method(
+            "PKGS",
+            0,
+            &[
+                store(package(3, &[int(1), string("two")]), local(0)),
+                store(int(5), op(0x88, &[local(0), int(2), vec![NONE]])),
+                ret(op(0x72, &[op(0x83, &[op(0x88, &[local(0), int(2), vec![NONE]])]), op(0x87, &[local(0)]), vec![NONE]])),
+            ],
+        ),
+        method("STRS", 0, &[ret(op(0x73, &[string("id "), op(0x98, &[int(0x2A), vec![NONE]]), vec![NONE]]))]),
+        method("REFS", 0, &[store(int(7), local(1)), [nm("INCR"), op(0x71, &[local(1)])].concat(), ret(local(1))]),
+        method("INCR", 1, &[op(0x75, &[arg(0)])]),
+    ]);
+    assert_eq!(aml.evaluate("\\BUFS", &[], &mut m), Ok(Object::Buffer(vec![1, 0, 0, 0, 0x78, 0x56, 0x34, 0x12])));
+    assert!(aml.get("\\BUFS.BUF0").is_none(), "a method's own names are gone when it ends");
+    assert_eq!(aml.evaluate("\\PKGS", &[], &mut m), Ok(Object::Integer(8)));
+    assert_eq!(aml.evaluate("\\STRS", &[], &mut m), Ok(Object::String("id 0x2A".into())));
+    assert_eq!(aml.evaluate("\\REFS", &[], &mut m), Ok(Object::Integer(8)));
+}
+
+#[test]
+fn osi_answers_as_windows_does() {
+    // If (_OSI ("Windows 2015")) { Name (WIN, One) }  If (_OSI ("Linux")) { Name (LNX, One) }
+    let (aml, _) = loaded(&[
+        if_([nm("_OSI"), string("Windows 2015")].concat(), &[name("WIN", int(1))]),
+        if_([nm("_OSI"), string("Linux")].concat(), &[name("LNX", int(1))]),
+    ]);
+    assert!(aml.get("\\WIN_").is_some(), "a definition inside a top-level If");
+    assert!(aml.get("\\LNX_").is_none());
+}
+
+/// I2cSerialBusV2 (0x2C, ControllerInitiated, 400000, AddressingMode7Bit, "\\_SB.PCI0.I2C1")
+fn i2c(address: u16, speed: u32, controller: &str) -> Vec<u8> {
+    let mut d = vec![0x8E, 0, 0, 2, 0, 1, 0x02, 0, 0, 1, 6, 0];
+    d.extend_from_slice(&speed.to_le_bytes());
+    d.extend_from_slice(&address.to_le_bytes());
+    d.extend_from_slice(controller.as_bytes());
+    d.push(0);
+    let length = (d.len() - 3) as u16;
+    d[1..3].copy_from_slice(&length.to_le_bytes());
+    d
+}
+
+/// GpioInt (Level, ActiveLow, ExclusiveAndWake, PullUp, 0, "\\_SB.GPO0") { pin }
+fn gpio_int(pin: u16, controller: &str) -> Vec<u8> {
+    let mut d = vec![0x8C, 0, 0, 1, 0];
+    d.extend_from_slice(&[0, 0, 0x0A, 0, 1, 0, 0, 0, 0]); // general flags, int flags, pin config, drive, debounce
+    let pins_at = 23u16;
+    let name_at = pins_at + 2;
+    d.extend_from_slice(&pins_at.to_le_bytes());
+    d.push(0);
+    d.extend_from_slice(&name_at.to_le_bytes());
+    let vendor_at = name_at + controller.len() as u16 + 1;
+    d.extend_from_slice(&vendor_at.to_le_bytes());
+    d.extend_from_slice(&[0, 0]);
+    d.extend_from_slice(&pin.to_le_bytes());
+    d.extend_from_slice(controller.as_bytes());
+    d.push(0);
+    let length = (d.len() - 3) as u16;
+    d[1..3].copy_from_slice(&length.to_le_bytes());
+    d
+}
+
+#[test]
+fn devices_are_reported_with_their_resources_and_absent_ones_skipped() {
+    // A laptop's touchpad as its firmware says it: Device (TPD0) { Name (_HID, "ELAN0001")
+    //   Name (_CID, EISAID ("PNP0C50")) Name (_UID, One) Method (_STA) { Return (0x0F) }
+    //   Method (_CRS, 0, Serialized) { Name (SBFB, ResourceTemplate () { I2cSerialBusV2 (0x15, ...) })
+    //     Name (SBFI, ResourceTemplate () { GpioInt (...) { 0x55 } }) Return (ConcatenateResTemplate (SBFB, SBFI)) } }
+    // and a device switched off, with one inside it.
+    let crs_b = [i2c(0x15, 400_000, "\\_SB.PCI0.I2C1"), vec![0x79, 0]].concat();
+    let crs_i = [gpio_int(0x55, "\\_SB.GPO0"), vec![0x79, 0]].concat();
+    let (mut aml, mut m) = loaded(&[scope(
+        "\\_SB",
+        &[
+            device(
+                "TPD0",
+                &[
+                    name("_HID", string("ELAN0001")),
+                    name("_CID", int(eisa("PNP0C50"))),
+                    name("_UID", int(1)),
+                    method("_STA", 0, &[ret(int(0x0F))]),
+                    method("_CRS", 8, &[name("SBFB", buffer(&crs_b)), name("SBFI", buffer(&crs_i)), ret(op(0x84, &[nm("SBFB"), nm("SBFI"), vec![NONE]]))]),
+                ],
+            ),
+            device("OFF0", &[method("_STA", 0, &[ret(int(0))]), device("CHLD", &[name("_HID", string("NOTSEEN0"))])]),
+        ],
+    )]);
+    let devices = aml.devices(&mut m);
+    let paths: Vec<&str> = devices.iter().map(|d| d.path.as_str()).collect();
+    assert_eq!(paths, ["\\_SB_.OFF0", "\\_SB_.TPD0"]);
+    let tpd = &devices[1];
+    assert_eq!((tpd.hid.as_deref(), tpd.cids.as_slice(), tpd.uid.as_deref(), tpd.status), (Some("ELAN0001"), &["PNP0C50".to_string()][..], Some("1"), 0xF));
+    assert_eq!(
+        tpd.resources,
+        vec![
+            Resource::I2c { address: 0x15, ten_bit: false, speed: 400_000, controller: "\\_SB.PCI0.I2C1".into() },
+            Resource::Gpio { interrupt: true, pins: vec![0x55], controller: "\\_SB.GPO0".into() },
+        ]
+    );
+    assert!(tpd.problems.is_empty(), "{:?}", tpd.problems);
+}
+
+#[test]
+fn resource_templates_as_a_pci_root_and_the_isa_devices_give_them() {
+    let mut t = Vec::new();
+    // WordBusNumber 0-0xFF, 256 buses.
+    t.extend_from_slice(&[0x88, 0x0D, 0, 2, 0x0C, 0, 0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 1]);
+    // DWordMemory 0x8000_0000 - 0xDFFF_FFFF.
+    t.extend_from_slice(&[0x87, 0x17, 0, 0, 0x0C, 0x03]);
+    for v in [0u32, 0x8000_0000, 0xDFFF_FFFF, 0, 0x6000_0000] {
+        t.extend_from_slice(&v.to_le_bytes());
+    }
+    // IO (Decode16, 0x60, 0x60, 1, 1), IRQNoFlags () {1}, FixedIO (0x80, 1),
+    // Memory32Fixed (ReadWrite, 0xFED00000, 0x400), Interrupt (...) { 0x21 }
+    t.extend_from_slice(&[0x47, 1, 0x60, 0, 0x60, 0, 1, 1, 0x22, 0x02, 0x00, 0x4B, 0x80, 0, 1]);
+    t.extend_from_slice(&[0x86, 9, 0, 1, 0, 0, 0xD0, 0xFE, 0, 4, 0, 0]);
+    t.extend_from_slice(&[0x89, 6, 0, 0x01, 1, 0x21, 0, 0, 0]);
+    t.extend_from_slice(&[0x79, 0]);
+    let r = resource::parse(&t).unwrap();
+    assert_eq!(r[0], Resource::Address { kind: AddressKind::BusNumbers, min: 0, max: 0xFF, translation: 0, length: 0x100 });
+    assert_eq!(r[1], Resource::Address { kind: AddressKind::Memory, min: 0x8000_0000, max: 0xDFFF_FFFF, translation: 0, length: 0x6000_0000 });
+    assert_eq!(r[2], Resource::Io { min: 0x60, max: 0x60, align: 1, length: 1 });
+    assert_eq!(r[3], Resource::Irq { lines: vec![1], level: false, active_low: false, shared: false });
+    assert_eq!(r[4], Resource::FixedIo { base: 0x80, length: 1 });
+    assert_eq!(r[5], Resource::Memory { base: 0xFED0_0000, length: 0x400, writable: true });
+    assert_eq!(r[6], Resource::Irq { lines: vec![0x21], level: true, active_low: false, shared: false });
+    assert_eq!(r.len(), 7);
+    assert_eq!(resource::parse(&[0x47, 1, 0x60]), Err(Error::Truncated));
+}
+
+#[test]
+fn bad_tables_are_refused_and_a_broken_one_keeps_what_came_before() {
+    let mut m = Machine::default();
+    let mut aml = Interpreter::new();
+    let mut t = dsdt(&[name("GOOD", int(1))]);
+    t[9] = t[9].wrapping_add(1);
+    assert_eq!(aml.load(&t, &mut m), Err(Error::BadTable));
+    assert_eq!(aml.load(b"FACP", &mut m), Err(Error::BadTable));
+    // A name, then a scope whose length runs past the table's end.
+    let t = dsdt(&[name("GOOD", int(1)), vec![0x10, 0x3F, b'X', b'_', b'_', b'_']]);
+    assert_eq!(aml.load(&t, &mut m), Err(Error::Truncated));
+    assert!(aml.get("\\GOOD").is_some());
+    // An opcode that does not exist.
+    let mut other = Interpreter::new();
+    assert_eq!(other.load(&dsdt(&[vec![0x02]]), &mut m), Err(Error::BadOpcode(0x02)));
+}
+
+// QEMU's own tables, dumped from a boot (testdata/README).
+
+fn qemu_table(file: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/testdata/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+#[test]
+fn qemus_q35_dsdt_is_loaded_and_its_devices_said() {
+    let mut aml = Interpreter::new();
+    let mut m = Machine::default();
+    aml.load(&qemu_table("q35-dsdt.aml"), &mut m).unwrap();
+    let devices = aml.devices(&mut m);
+    let find = |hid: &str| devices.iter().find(|d| d.hid.as_deref() == Some(hid)).unwrap_or_else(|| panic!("no {hid} in {devices:#?}"));
+    let pci = find("PNP0A08");
+    assert_eq!(pci.path, "\\_SB_.PCI0");
+    assert!(pci.resources.iter().any(|r| matches!(r, Resource::Address { kind: AddressKind::BusNumbers, .. })));
+    assert!(pci.resources.iter().any(|r| matches!(r, Resource::Address { kind: AddressKind::Memory, .. })));
+    // The keyboard controller's ports, QEMU's firmware configuration
+    // device's (0x510), the HPET's memory, the RTC. (No serial port: the
+    // table was dumped from a machine with -nodefaults, which has none.)
+    assert!(find("PNP0303").resources.contains(&Resource::Io { min: 0x60, max: 0x60, align: 1, length: 1 }));
+    assert!(find("QEMU0002").resources.iter().any(|r| matches!(r, Resource::Io { min: 0x510, .. })));
+    // The HPET's _STA reads its own registers (an operation region in
+    // system memory): all zeros here, so it says "not there" and its
+    // resources are not asked for; given a vendor and a period, as the
+    // real one has, it is there, with its memory.
+    assert_eq!(find("PNP0103").status, 0);
+    m.values.insert((space::SYSTEM_MEMORY, 0xFED0_0000), 0x8086_A201);
+    m.values.insert((space::SYSTEM_MEMORY, 0xFED0_0004), 10_000_000);
+    let again = aml.devices(&mut m);
+    let hpet = again.iter().find(|d| d.hid.as_deref() == Some("PNP0103")).unwrap();
+    assert_eq!(hpet.status, 0xF);
+    assert!(hpet.resources.iter().any(|r| matches!(r, Resource::Memory { base: 0xFED0_0000, .. })), "{:?}", hpet.resources);
+    assert!(find("PNP0B00").resources.iter().any(|r| matches!(r, Resource::Io { min: 0x70, .. })));
+    // Every device evaluated without a problem, the PCI links' _STA and
+    // _CRS methods (which read their routing registers) included.
+    for d in &devices {
+        assert!(d.problems.is_empty(), "{}: {:?}", d.path, d.problems);
+    }
+    assert!(devices.len() >= 20, "{}", devices.len());
+}
+
+#[test]
+fn qemus_virt_dsdt_is_loaded_and_its_devices_said() {
+    let mut aml = Interpreter::new();
+    let mut m = Machine::default();
+    aml.load(&qemu_table("virt-dsdt.aml"), &mut m).unwrap();
+    let devices = aml.devices(&mut m);
+    for d in &devices {
+        assert!(d.problems.is_empty(), "{}: {:?}", d.path, d.problems);
+    }
+    let uart = devices.iter().find(|d| d.hid.as_deref() == Some("ARMH0011")).expect("the PL011");
+    assert!(uart.resources.iter().any(|r| matches!(r, Resource::Memory { base: 0x0900_0000, .. })));
+    assert!(devices.iter().any(|d| d.hid.as_deref() == Some("PNP0A08")));
+    assert!(devices.iter().filter(|d| d.hid.as_deref() == Some("LNRO0005")).count() >= 32, "the virtio-mmio slots");
+}
+
+#[test]
+fn names_are_printed_and_paths_walked() {
+    use crate::name;
+    assert_eq!(name::parent("\\_SB_.PCI0"), Some("\\_SB_".into()));
+    assert_eq!(name::parent("\\_SB_"), Some("\\".into()));
+    assert_eq!(name::parent("\\"), None);
+    assert_eq!(name::last("\\_SB_.PCI0"), "PCI0");
+    assert!(name::is_child("\\_SB_", "\\_SB_.PCI0"));
+    let n = crate::name::NameString { root: false, up: 1, segs: vec![*b"LNKA", *b"_STA"] };
+    assert_eq!(format!("{n}"), "^LNKA._STA");
+    assert_eq!(name::exact("\\_SB_.PCI0", &n), Some("\\_SB_.LNKA._STA".into()));
+}
