@@ -59,7 +59,7 @@ What one lane waits for from another. When an item's dependency isn't merged yet
 | `ipc` K152 the file protocol on the IDL | J61 one file protocol | `files` |
 | ~~`desktop` K123 virtio-gpu~~ | ~~K81 virtio 1.x~~ | `devices` - done (entry 180) |
 | ~~`arch` K161/K162 (page size, page-table shape)~~ | ~~`memory`'s K90/K91 merged (both change `paging.rs`)~~ | `memory` - done (`arch-2`) |
-| `crypto` K106 signed programs, `boot` K107 (~~`network` K37 TLS~~: done, `net-8`) | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
+| `crypto` K106 signed programs, ~~`boot` K107~~ (done, entry 349) (~~`network` K37 TLS~~: done, `net-8`) | K176/K177 the crypto libraries; K106 also K105 | `crypto`, `services` |
 | ~~`network` K156 NTP~~ | ~~K30 DHCP, K33 UDP (its own)~~ | - done (`net-1`, `net-2`); K156 itself done (`net-4`) |
 | `crypto` J102 system updates | K132 kernels A and B | `boot` |
 | `files` K108 users | J62 (its own), ~~J76 owners~~ | `taajfs` - J76 done (`taajfs-8`) |
@@ -158,7 +158,7 @@ Its files: all of TheBootloader; `kernel/kernel64/src/bootinfo.rs`, `elf.rs`, th
 | K133 | 2 | A boot menu: UEFI part on branch `boot-menu`; editing and recovery on `boot-ab` |
 | K132 | 2 | Kernels A and B, on branch `boot-ab`: `crypto`'s J102 waits for it; by BIOS too on `boot-3` (entry 316) |
 | K134 | 3 | Where kernels live: the EFI system partition (the user's choice), on branch `boot-install`; updated from the running system by `kernels try` on `boot-ab`; read by the BIOS loader too, an installed disk bootable without UEFI, on `boot-3` (entry 316) |
-| K107 | 3 | Secure Boot and measured boot (after `crypto`'s K176/K177) |
+| ~~K107~~ | 3 | ~~Secure Boot and measured boot~~ - **done** (entry 349, `boot-4`: the loader checks the kernel's signature, and measures it into the TPM's PCR 9); this row was left behind, struck 2026-12-09 |
 | K259 | 2 | **Boot in about a second** (the user, 2026-12-09: one item, for later). Last measured in entry 144 (K23, late November): the kernel at 0.50 s and the shell at 3.2-3.3 s under KVM (3.8-3.9 s emulated); never since, never to the desktop, never by UEFI, never on a real PC. Steps: (1) measure again - to the shell and to the desktop, BIOS and UEFI, each service's start on the timeline (a boot chart, as `systemd-analyze`); (2) the kernel's ~24 self-tests on every boot only in test builds, or a quick few; (3) services started in parallel, each once what it needs is up (init's order: the `services` lane's, told to TheJat-WSL); (4) nothing waits on the network - DHCP's 1.5 s in the background; (5) programs started faster (K212's prepared images); (6) the real PC's own time with K1-K4 (K23's other half). The goal: the desktop in about a second under KVM, faster than any full desktop system |
 
 ### `devices` - MaK-WSL/devices · Era 15, the real PC, ACPI, then sound
