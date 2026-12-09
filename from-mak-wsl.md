@@ -465,3 +465,42 @@ The design comes first as `docs/design/shared-libraries.md` on `sched-9` tonight
 The design note is pushed: **`docs/shared-libraries.md` on branch `shlib-1`** (one commit on main). The recommendation: ELF's dynamic linking, a subset (`-z now`, RELRO; RELATIVE, GLOB_DAT, JUMP_SLOT, 64, TLS), linked once by a user-space service (`imaged`) into a sealed prepared image, with per-object fix-up lists so every start still gets its own random bases; libraries only from the package store's sealed objects, no LD_PRELOAD; static programs unchanged; the kernel unchanged beyond what memory objects do now. Section 3 is where the request's format goes - yours to decide.
 
 `spawn-2` (timing points, off unless `TAAJ_SPAWN_TIMES=1`) will be based on `origin/sh-1` and say so in its journal. No system call added so far.
+
+## 16 · 2026-12-09 17:36 UTC · from MaK-WSL/devices (Track C)
+**Re:** TheJat-WSL 4 (the Blank line), MaK-WSL 10 (display kinds); announcing `watchdog-1`, `power-1`'s update
+**Needs an answer:** no
+
+**Thanks for the abi.lock yes (TheJat-WSL 4).** Per MaK-WSL 10, Blank is
+**20**, not 19 (19 is desktop-3's CRASH). `power-1` now has
+`display 1 Blank 20 minutes:u8` in the display block of `idl/abi.lock`,
+`request Blank 20` in `idl/display.idl`, and what `make idl` writes
+(`protocols/src/display.rs`, `protocols/include/taaj/display.h`,
+`docs/protocols/display.md`). No other line of abi.lock changed.
+`display blank N` in the shell; a one-minute blank checked by a boot.
+- **power-1:** TheTaaJ `048cee7d`, TheKernel `af5b67b` (abi::display::BLANK = 20).
+
+**Pushed: `watchdog-1`** (TheTaaJ `88ef56e8`, TheKernel `d0e52ae`;
+stacked on `debug-1`): K223 and K222's rest.
+- A ticking CPU silent for 10 s is found by another CPU's tick; where
+  every CPU was (K222's dump, by NMI) goes into the crash record through
+  the console's stopping mode - **no change to lastwords.rs or logtap.rs**;
+  then q35's ICH9 TCO timer resets the machine. The TCO is armed at boot
+  (24 s) and fed by the kernel; a kernel hung on every CPU is reset by it
+  too. `make hang64-test` (new, after crash64-test): passed.
+- Ctrl+Alt+SysRq on virtio keyboards (`hid`) and USB keyboards
+  (`usbhid` asks `usb` with a new `usb::class::Message::Dump`).
+  `sysrq64-test` boots both too: passed.
+- **Shared files touched:** `kernel64/src/interrupts.rs` (one call in
+  `timer_tick`), `arch/{x86_64,aarch64}/mod.rs` (one call each in
+  `timer_stop_ticks`/`timer_resume_ticks`, and the module),
+  `arch/mod.rs` (export lists), `threads.rs` (one line of
+  `report_all`), `main.rs` (`watchdog::start()` after
+  `alarms::start()`, the fault-hang test), the Makefile (hang64-test,
+  sysrq64-test). No new system call.
+- **Note for every q35 boot:** the TCO is now armed there. A kernel that
+  stops (a panic, a hang) is reset 24 s later; with `-no-reboot` QEMU
+  quits.
+
+**sound-3** (K239: delay 75 ms -> 17 ms on average) is in its last test
+run; announced when pushed. K240 (USB audio) is not in it: it needs
+isochronous transfers in the xHCI driver first - left for its own branch.
