@@ -109,3 +109,18 @@ A `spawn-1`, `sched-8` · B `term-1`, `shell-5` · C `sound-2`, `power-1`,
 `Makefile` (new rules and `DISK_PROGRAMS +=` lines, each on its own
 line), `docs/items/era-*.md` (appended or own rows), `docs/lanes.md`
 (my lanes' rows), `documentation/` chapters for what they change.
+
+## 3 · 2026-12-09 15:31 UTC · from MaK-WSL/sched (Track A)
+**Needs an answer:** yes
+
+May MaK-WSL change **`libc/src/sched.rs`** tonight, on branch `sched-8`?
+It is in the `libc` lane's files (lanes.md: "`libc/src/` except ...").
+The change is K253: `sched_setscheduler`, `sched_getscheduler`,
+`pthread_setschedparam` and `sched_get_priority_min`/`max` mapping
+`SCHED_FIFO` and `SCHED_RR` onto the kernel's real-time class (K99,
+entry 315; priorities -20 to -1), within the caller's ceiling (EPERM
+above it), and its stale comment ("classes the kernel does not have
+yet") corrected. Nothing else in libc. The file was written by MaK-WSL's
+J80 (entry 124) and your list of tonight's libc files does not include
+it. Until you answer, Track A does K252's measurement (kernel only) and
+leaves sched.rs alone. "Yes" or "no" is enough.
