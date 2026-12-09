@@ -70,6 +70,18 @@ The figures are the driver's own line: `[gpu] ... framebuffer in N pieces (K KiB
    - **Fix:** the room is the sum of the widths times the tallest height.
    - **Proof:** found reading the code, before any boot. screen-test's two-monitor boot now checks 20160 KiB and the Ctrl+Alt+P layout.
 
+3. **gui-test's clock check pressed Space for the stopwatch while the timer was shown.**
+   - **Evidence:** `FAIL: Space did not start the clock's stopwatch`. The log has `[clock] timer started with 0:00.0 left`, then `timer paused with 0:00.0 left`.
+   - **Cause:** `clock timer 2` shows the timer, and Space works whichever is shown; the test meant the stopwatch. That also showed that a done timer, started again, started at 0:00.0 left.
+   - **Fix:** the test presses T (to the stopwatch) first. `Timer::toggle` on a done timer starts it again from its whole length, with a host test for it.
+   - **Proof:** gui64-test passes (Testing).
+
+4. **Seen in the test run, not this branch's: the aarch64 disk selftest's interrupt bound.**
+   - **Evidence:** in `aarch64-test`'s `disk` boot, `the disk interrupted 14 and 2 times: the driver is not waiting for it` (`selftest/user.rs`), while another track's boots ran.
+   - **Cause:** the known bound under load (K?-disk-interrupts, entry 250): under load, many requests finish before the driver unmasks the line. This branch changes nothing in the kernel, blk or the selftest.
+   - **Fix:** none here.
+   - **Proof:** `aarch64-test` passed when run again (Testing).
+
 ## Limits
 
 - **The kernel's budget for screens is for the device's life:** `screen_pages`, at most 32 MiB, is never given back. A GPU driver restarted after a crash asks again; at 1280x800 that is eight restarts. After that the driver falls back to a screen in its DMA memory (800x600). Until now init asked once, and a restarted driver got nothing new. Giving the budget back when the memory object dies is for later.

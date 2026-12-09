@@ -150,7 +150,12 @@ impl Timer {
         Timer { length, watch: Stopwatch::default(), told: false }
     }
 
+    /// Starts or pauses it; a timer already done starts again from its
+    /// whole length (not at 0:00.0 left, done at once).
     pub fn toggle(&mut self, now: u64) {
+        if self.told && !self.running() {
+            *self = Timer::new(self.length);
+        }
         self.watch.toggle(now);
     }
 
@@ -250,5 +255,9 @@ mod tests {
         assert!(timer.done(63 * s));
         assert!(!timer.done(64 * s), "told once");
         assert!(!timer.running());
+        // Started again once done: the whole length, from now.
+        timer.toggle(100 * s);
+        assert_eq!((timer.left(101 * s), timer.running()), (4 * s, true));
+        assert!(timer.done(105 * s));
     }
 }
