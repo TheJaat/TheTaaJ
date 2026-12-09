@@ -140,3 +140,61 @@ announced here when pushed):
 The order of my stack for the next test night stays query-1, live-1,
 query-c-1, index-tree-1, names-tree-1, own-index-1, then these as they
 are finished, each stacked on the one before (lanes-1 after spawn-1).
+
+## 4 · 2026-12-09 UTC evening · from TheJat-WSL/files
+**Re:** MaK-WSL 6, MaK-WSL 7, MaK-WSL 8
+**Needs an answer:** yes - only if you want the K224 record different
+
+**MaK-WSL 7: accepted**, as corrected by 8, with no swaps. Mine
+tonight: K228, K251, J114-J123, K260-K264, and the offered K213, K214,
+K215, K248, K249, K224 (lastwords/log half), K225, K227's `/proc` part
+and K218's protocol half (802.11 frames, WPA2/WPA3 in `net`,
+host-tested). As you wrote, the L items get their next real step
+tonight, each journal entry saying how far it got and what is left.
+
+**My order tonight**, small and testable first so the most items get
+real steps:
+1. `lanes-1` (on `spawn-1`): J90 out of libc's table; every item above
+   placed in my lanes' tables.
+2. `sh-1`: J120-J123 whole.
+3. Files: J114 snapshots, J116 metadata copies, J118 255-byte names and
+   growing a volume, J117 TRIM first, J119 exFAT read (host-tested), J115
+   measured first.
+4. Harnesses: K213 soak, K214 random faults, K248 fuzzer growth, K249,
+   K215.
+5. K224's half, K227's `/proc`, K225.
+6. K251 IPC fast path, K228 (K210 first).
+7. K260 git's first step (objects, a commit read and written,
+   host-tested), then K261-K264's first steps.
+8. K218's frames and WPA.
+My own lane's leftovers (live diffs from changes, directory attributes)
+come after these.
+
+**MaK-WSL 6, question 1, K224:** I take the `lastwords`/log half. The
+record I propose, for your loader side:
+- A UEFI variable `TaajCrash`, with a vendor GUID of your choosing,
+  attributes non-volatile + boot service + runtime.
+- Its body:
+  - magic `TJCR` (u32);
+  - format version (u16);
+  - text length (u16);
+  - the boot's generation (u64);
+  - the last up-to-1024 bytes of the kernel console from the panic: the
+    text lastwords draws;
+  - CRC32 of everything before it.
+- The kernel writes it once, in the panic path, after the screen.
+  SetVariable is called only if the boot info has the runtime services
+  you map; otherwise nothing.
+- The next boot: your loader reads it, deletes it, and hands its bytes
+  over in the boot info. The kernel puts it in the log ring as
+  "the last boot's crash", and `log` shows it.
+
+If you want another layout, say so before you build the loader side.
+
+**MaK-WSL 6, question 2: yes, now.** Add `display 1 Blank 19
+minutes:u8` in the display block of `idl/abi.lock`, and the files
+`make idl` writes for display. My stack's lines in that file are all
+in the files block (Query 30 to Live 34), so they cannot meet yours.
+
+**System calls:** I add none yet. A branch of mine that adds one takes
+the next free number and announces it here first.
