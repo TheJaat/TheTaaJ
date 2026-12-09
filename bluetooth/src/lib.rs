@@ -1,0 +1,657 @@
+//! Bluetooth's host controller interface over USB (K219: the first step).
+//!
+//! A Bluetooth radio - a USB dongle, or the one inside a laptop, which is
+//! a USB device too - is a *controller*: it does the radio, the timing
+//! and the link layer by itself, and speaks HCI, the Host Controller
+//! Interface of the Bluetooth Core Specification (volume 4, part E), to
+//! the computer, the *host*. Four kinds of packet:
+//!
+//!   - **commands** (host to controller): a 16-bit opcode - a group
+//!     (OGF, 6 bits) and a command in it (OCF, 10 bits) - a length, the
+//!     parameters;
+//!   - **events** (controller to host): a code, a length, the parameters
+//!     - "that command completed, with this answer", "a device was
+//!     found", "a connection is up";
+//!   - **ACL data**, both ways: a connection's handle, flags, length,
+//!     the data - L2CAP's frames for keyboards, mice and headsets;
+//!   - SCO and ISO audio, not used yet.
+//!
+//! Over USB (volume 4, part B) each kind has its pipe: commands are
+//! control transfers to the device (class request 0, to the interface),
+//! events come from the interrupt IN endpoint, ACL data goes and comes on
+//! the bulk endpoints. A device says it is one with class E0 (wireless),
+//! subclass 01 (RF), protocol 01 (Bluetooth), on the device or on its
+//! first interface. An event may be longer than the interrupt endpoint's
+//! packets (16 or 64 bytes); `Assembler` puts it together again.
+//!
+//! This crate is HCI itself - packets made and read, an event put
+//! together from its pieces, advertising data read, and a `Controller`
+//! that starts one (Reset, its version, its address, its buffers, the
+//! events wanted) and finds devices (LE scanning and classic inquiry) -
+//! written against `Transport`, "send this command, give me the next
+//! event", so that all of it is tested on the host against a simulated
+//! controller (`tests`). QEMU has no Bluetooth device any more, and
+//! nothing here has met a real radio yet.
+//!
+//! Not yet (written as "left" in its journal entry): `usb` handing a
+//! Bluetooth device to a class driver of its own (as sticks go to
+//! `usbstorage`), pairing (Secure Simple Pairing, LE Secure Connections
+//! - the keys kept), L2CAP and its channels, HID over L2CAP and over GATT
+//! (keyboards and mice), A2DP for headsets.
+
+#![cfg_attr(not(test), no_std)]
+
+/// A Bluetooth controller on USB: class E0, subclass 01, protocol 01.
+pub const USB_CLASS: u8 = 0xE0;
+pub const USB_SUBCLASS: u8 = 0x01;
+pub const USB_PROTOCOL: u8 = 0x01;
+
+/// Whether a USB device's (or its first interface's) class, subclass
+/// and protocol say it is a Bluetooth controller.
+pub fn is_usb_controller(class: u8, subclass: u8, protocol: u8) -> bool {
+    (class, subclass, protocol) == (USB_CLASS, USB_SUBCLASS, USB_PROTOCOL)
+}
+
+/// The control request a command goes in, over USB: class, to the
+/// interface, host to device; request 0; the command is the data.
+pub const USB_COMMAND_REQUEST_TYPE: u8 = 0x20;
+pub const USB_COMMAND_REQUEST: u8 = 0;
+
+/// Opcodes: the group (OGF) in bits 15:10, the command (OCF) in 9:0.
+pub mod op {
+    pub const fn opcode(group: u16, command: u16) -> u16 {
+        group << 10 | command
+    }
+    // Link control (1).
+    pub const INQUIRY: u16 = opcode(0x01, 0x0001);
+    pub const INQUIRY_CANCEL: u16 = opcode(0x01, 0x0002);
+    pub const REMOTE_NAME_REQUEST: u16 = opcode(0x01, 0x0019);
+    // Controller and baseband (3).
+    pub const SET_EVENT_MASK: u16 = opcode(0x03, 0x0001);
+    pub const RESET: u16 = opcode(0x03, 0x0003);
+    pub const WRITE_LOCAL_NAME: u16 = opcode(0x03, 0x0013);
+    pub const WRITE_SCAN_ENABLE: u16 = opcode(0x03, 0x001A);
+    pub const WRITE_CLASS_OF_DEVICE: u16 = opcode(0x03, 0x0024);
+    pub const WRITE_LE_HOST_SUPPORTED: u16 = opcode(0x03, 0x006D);
+    // Informational (4).
+    pub const READ_LOCAL_VERSION: u16 = opcode(0x04, 0x0001);
+    pub const READ_LOCAL_FEATURES: u16 = opcode(0x04, 0x0003);
+    pub const READ_BUFFER_SIZE: u16 = opcode(0x04, 0x0005);
+    pub const READ_BD_ADDR: u16 = opcode(0x04, 0x0009);
+    // LE (8).
+    pub const LE_SET_EVENT_MASK: u16 = opcode(0x08, 0x0001);
+    pub const LE_READ_BUFFER_SIZE: u16 = opcode(0x08, 0x0002);
+    pub const LE_SET_SCAN_PARAMETERS: u16 = opcode(0x08, 0x000B);
+    pub const LE_SET_SCAN_ENABLE: u16 = opcode(0x08, 0x000C);
+}
+
+/// Event codes.
+pub mod ev {
+    pub const INQUIRY_COMPLETE: u8 = 0x01;
+    pub const INQUIRY_RESULT: u8 = 0x02;
+    pub const CONNECTION_COMPLETE: u8 = 0x03;
+    pub const DISCONNECTION_COMPLETE: u8 = 0x05;
+    pub const REMOTE_NAME_COMPLETE: u8 = 0x07;
+    pub const COMMAND_COMPLETE: u8 = 0x0E;
+    pub const COMMAND_STATUS: u8 = 0x0F;
+    pub const HARDWARE_ERROR: u8 = 0x10;
+    pub const NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
+    pub const INQUIRY_RESULT_WITH_RSSI: u8 = 0x22;
+    pub const EXTENDED_INQUIRY_RESULT: u8 = 0x2F;
+    pub const LE_META: u8 = 0x3E;
+    /// LE meta subevents.
+    pub const LE_CONNECTION_COMPLETE: u8 = 0x01;
+    pub const LE_ADVERTISING_REPORT: u8 = 0x02;
+}
+
+/// The most a command's or an event's parameters are: their length is
+/// a byte.
+pub const PARAMETERS_MAX: usize = 255;
+/// A whole event: code, length, parameters.
+pub const EVENT_MAX: usize = 2 + PARAMETERS_MAX;
+/// A whole command: opcode, length, parameters.
+pub const COMMAND_MAX: usize = 3 + PARAMETERS_MAX;
+
+/// A device's address: six bytes, sent least significant first, written
+/// most significant first ("00:1A:7D:DA:71:13").
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Address(pub [u8; 6]);
+
+impl Address {
+    fn from(bytes: &[u8]) -> Address {
+        let mut address = [0u8; 6];
+        address.copy_from_slice(&bytes[..6]);
+        Address(address)
+    }
+}
+
+impl core::fmt::Display for Address {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let b = self.0;
+        write!(f, "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", b[5], b[4], b[3], b[2], b[1], b[0])
+    }
+}
+
+impl core::fmt::Debug for Address {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        core::fmt::Display::fmt(self, f)
+    }
+}
+
+/// A command, made: the bytes to send, and how many of them there are.
+pub struct Command {
+    bytes: [u8; COMMAND_MAX],
+    length: usize,
+}
+
+impl Command {
+    pub fn new(opcode: u16, parameters: &[u8]) -> Command {
+        assert!(parameters.len() <= PARAMETERS_MAX);
+        let mut bytes = [0u8; COMMAND_MAX];
+        bytes[0..2].copy_from_slice(&opcode.to_le_bytes());
+        bytes[2] = parameters.len() as u8;
+        bytes[3..3 + parameters.len()].copy_from_slice(parameters);
+        Command { bytes, length: 3 + parameters.len() }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+
+    pub fn opcode(&self) -> u16 {
+        u16::from_le_bytes([self.bytes[0], self.bytes[1]])
+    }
+}
+
+/// An event, read: its code and parameters (borrowed from the bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Event<'a> {
+    pub code: u8,
+    pub parameters: &'a [u8],
+}
+
+impl<'a> Event<'a> {
+    /// A whole event's bytes: None if they are not one (too short, or a
+    /// length that disagrees).
+    pub fn parse(bytes: &'a [u8]) -> Option<Event<'a>> {
+        let (&code, rest) = bytes.split_first()?;
+        let (&length, parameters) = rest.split_first()?;
+        (parameters.len() == length as usize).then_some(Event { code, parameters })
+    }
+
+    /// Command Complete: the opcode, the status, the rest of the answer.
+    pub fn command_complete(&self) -> Option<(u16, u8, &'a [u8])> {
+        if self.code != ev::COMMAND_COMPLETE || self.parameters.len() < 3 {
+            return None;
+        }
+        let opcode = u16::from_le_bytes([self.parameters[1], self.parameters[2]]);
+        // A command with no answer completes with no status (opcode 0, a
+        // "the controller can take N commands" only).
+        let status = self.parameters.get(3).copied().unwrap_or(0);
+        Some((opcode, status, self.parameters.get(4..).unwrap_or(&[])))
+    }
+
+    /// Command Status: the status, the opcode - for a command whose
+    /// result comes later as its own event (Inquiry).
+    pub fn command_status(&self) -> Option<(u16, u8)> {
+        if self.code != ev::COMMAND_STATUS || self.parameters.len() < 4 {
+            return None;
+        }
+        Some((u16::from_le_bytes([self.parameters[2], self.parameters[3]]), self.parameters[0]))
+    }
+}
+
+/// An event put together from the interrupt endpoint's packets: the
+/// first says the length, the rest follow until it is there.
+pub struct Assembler {
+    bytes: [u8; EVENT_MAX],
+    have: usize,
+}
+
+impl Default for Assembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Assembler {
+    pub const fn new() -> Assembler {
+        Assembler { bytes: [0; EVENT_MAX], have: 0 }
+    }
+
+    /// Takes one packet. Returns the length of the whole event once it is
+    /// there (read it with `event`); the next packet starts a new one.
+    /// A packet that would go past the event's length is the controller's
+    /// mistake: what is past it is dropped.
+    pub fn push(&mut self, packet: &[u8]) -> Option<usize> {
+        if self.have == EVENT_MAX || self.complete() {
+            self.have = 0;
+        }
+        let room = match self.have {
+            0 | 1 => EVENT_MAX - self.have,
+            _ => 2 + self.bytes[1] as usize - self.have,
+        };
+        let take = packet.len().min(room);
+        self.bytes[self.have..self.have + take].copy_from_slice(&packet[..take]);
+        self.have += take;
+        // The header came within this packet: now the length is known,
+        // and what was taken past it is not this event's.
+        if self.have >= 2 {
+            self.have = self.have.min(2 + self.bytes[1] as usize);
+        }
+        self.complete().then_some(self.have)
+    }
+
+    fn complete(&self) -> bool {
+        self.have >= 2 && self.have == 2 + self.bytes[1] as usize
+    }
+
+    /// The event put together, once `push` said it is there.
+    pub fn event(&self) -> Option<Event<'_>> {
+        self.complete().then(|| Event::parse(&self.bytes[..self.have])).flatten()
+    }
+}
+
+/// An ACL data packet's header: the connection's handle (12 bits), the
+/// packet boundary and broadcast flags (2 + 2), the length.
+pub fn acl_header(handle: u16, boundary: u8, length: u16) -> [u8; 4] {
+    let first = (handle & 0x0FFF) | u16::from(boundary & 0b11) << 12;
+    let [a, b] = first.to_le_bytes();
+    let [c, d] = length.to_le_bytes();
+    [a, b, c, d]
+}
+
+/// An ACL packet read: handle, boundary flag, data.
+pub fn acl_parse(bytes: &[u8]) -> Option<(u16, u8, &[u8])> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let first = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let length = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+    let data = bytes.get(4..4 + length)?;
+    Some((first & 0x0FFF, (first >> 12) as u8 & 0b11, data))
+}
+
+/// Advertising data (and a classic device's extended inquiry response):
+/// length-type-value structures.
+pub mod ad {
+    pub const FLAGS: u8 = 0x01;
+    pub const NAME_SHORT: u8 = 0x08;
+    pub const NAME_COMPLETE: u8 = 0x09;
+    pub const APPEARANCE: u8 = 0x19;
+
+    /// Appearances (Assigned Numbers, 2.6): the HID ones.
+    pub const KEYBOARD: u16 = 0x03C1;
+    pub const MOUSE: u16 = 0x03C2;
+    pub const GAMEPAD: u16 = 0x03C4;
+
+    /// Each structure: its type and value. Stops at a length of 0 (the
+    /// padding) or one that goes past the end.
+    pub fn fields(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+        let mut rest = data;
+        core::iter::from_fn(move || {
+            let (&length, after) = rest.split_first()?;
+            if length == 0 || length as usize > after.len() {
+                rest = &[];
+                return None;
+            }
+            let (field, next) = after.split_at(length as usize);
+            rest = next;
+            Some((field[0], &field[1..]))
+        })
+    }
+
+    /// The device's name: the complete one, else the short one.
+    pub fn name(data: &[u8]) -> Option<&[u8]> {
+        let mut short = None;
+        for (kind, value) in fields(data) {
+            match kind {
+                NAME_COMPLETE => return Some(value),
+                NAME_SHORT => short = Some(value),
+                _ => {}
+            }
+        }
+        short
+    }
+
+    /// What the device says it is.
+    pub fn appearance(data: &[u8]) -> Option<u16> {
+        fields(data).find(|&(kind, value)| kind == APPEARANCE && value.len() == 2).map(|(_, value)| u16::from_le_bytes([value[0], value[1]]))
+    }
+}
+
+/// The computer's side of the transport: commands sent (USB: control
+/// transfers), events received (USB: the interrupt endpoint's packets,
+/// put together by `Assembler` before they come here), and a way to wait.
+pub trait Transport {
+    /// Sends one command: false if the controller refused the transfer.
+    fn command(&mut self, bytes: &[u8]) -> bool;
+    /// The next whole event, into `into`: its length, or None if there is
+    /// none yet.
+    fn event(&mut self, into: &mut [u8; EVENT_MAX]) -> Option<usize>;
+    /// Waits a little: until the controller interrupts, or a tick.
+    fn pause(&mut self);
+    /// The time, in ticks (100 a second).
+    fn ticks(&mut self) -> u64;
+}
+
+/// How long a command may take: 1 s (Reset's limit, which is the
+/// longest of the start's).
+pub const COMMAND_WAIT: u64 = 100;
+
+/// Why a controller did not start, or a command failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The transport refused to send it.
+    NotSent(u16),
+    /// No answer in time.
+    TimedOut(u16),
+    /// The controller answered with an error (Core, volume 1, part F).
+    Status(u16, u8),
+    /// An answer too short for what it should hold.
+    Short(u16),
+    /// The controller said its hardware failed.
+    Hardware(u8),
+}
+
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match *self {
+            Failure::NotSent(opcode) => write!(f, "command {opcode:#06x} could not be sent"),
+            Failure::TimedOut(opcode) => write!(f, "command {opcode:#06x}: no answer"),
+            Failure::Status(opcode, status) => write!(f, "command {opcode:#06x} failed: status {status:#04x}"),
+            Failure::Short(opcode) => write!(f, "command {opcode:#06x}: an answer too short"),
+            Failure::Hardware(code) => write!(f, "the controller's hardware failed (code {code:#04x})"),
+        }
+    }
+}
+
+/// What a controller said about itself when it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Info {
+    pub address: Address,
+    /// The HCI version (Assigned Numbers: 6 is 4.0, 9 is 5.0, 12 is 5.3),
+    /// its revision, the maker (company identifier).
+    pub hci_version: u8,
+    pub hci_revision: u16,
+    pub manufacturer: u16,
+    /// ACL packets: the most data in one, and how many it holds at once.
+    pub acl_length: u16,
+    pub acl_packets: u16,
+    /// LE (bit 6 of the features' byte 4): whether it can scan for
+    /// Bluetooth Low Energy devices - keyboards and mice, mostly.
+    pub le: bool,
+}
+
+/// A device found by scanning or inquiry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub address: Address,
+    /// LE (advertising) or classic (inquiry).
+    pub le: bool,
+    pub rssi: Option<i8>,
+    /// Its name, if it said it (up to 32 bytes).
+    pub name: [u8; 32],
+    pub name_length: u8,
+    pub appearance: Option<u16>,
+    /// A classic device's class (24 bits: major class in 12:8 - 5 is
+    /// peripheral, keyboards and mice).
+    pub class: Option<u32>,
+}
+
+impl Found {
+    fn new(address: Address, le: bool) -> Found {
+        Found { address, le, rssi: None, name: [0; 32], name_length: 0, appearance: None, class: None }
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_length as usize]
+    }
+
+    fn set_name(&mut self, name: &[u8]) {
+        let length = name.len().min(32);
+        self.name[..length].copy_from_slice(&name[..length]);
+        self.name_length = length as u8;
+    }
+
+    /// Whether it is a keyboard or a mouse: by its appearance (LE), or
+    /// its class's major (5, peripheral) and minor bits (classic).
+    pub fn is_input(&self) -> bool {
+        match (self.appearance, self.class) {
+            (Some(appearance), _) => appearance >> 6 == ad::KEYBOARD >> 6,
+            (_, Some(class)) => (class >> 8) & 0x1F == 5,
+            _ => false,
+        }
+    }
+}
+
+/// A controller, started.
+pub struct Controller<T: Transport> {
+    transport: T,
+    pub info: Info,
+    /// Events that came while a command's answer was waited for: kept for
+    /// `next_found` (devices found while scanning).
+    event: [u8; EVENT_MAX],
+}
+
+impl<T: Transport> Controller<T> {
+    /// Starts the controller: Reset; its version, features, address and
+    /// buffers; the events wanted; LE switched on for the host, if it
+    /// has LE. Waits up to a second for each.
+    pub fn start(transport: T) -> Result<Controller<T>, Failure> {
+        let mut controller = Controller { transport, info: Info::default(), event: [0; EVENT_MAX] };
+        controller.run(op::RESET, &[])?;
+        let version = controller.run_answer(op::READ_LOCAL_VERSION, &[], 8)?;
+        controller.info.hci_version = version[0];
+        controller.info.hci_revision = u16::from_le_bytes([version[1], version[2]]);
+        controller.info.manufacturer = u16::from_le_bytes([version[4], version[5]]);
+        let features = controller.run_answer(op::READ_LOCAL_FEATURES, &[], 8)?;
+        controller.info.le = features[4] & 1 << 6 != 0;
+        let address = controller.run_answer(op::READ_BD_ADDR, &[], 6)?;
+        controller.info.address = Address::from(&address);
+        let buffers = controller.run_answer(op::READ_BUFFER_SIZE, &[], 7)?;
+        controller.info.acl_length = u16::from_le_bytes([buffers[0], buffers[1]]);
+        controller.info.acl_packets = u16::from_le_bytes([buffers[3], buffers[4]]);
+        // Every event this host reads (Core, 7.3.1): inquiry, connections,
+        // names, the completed packets, LE meta events.
+        let mask: u64 = 1 << (ev::INQUIRY_COMPLETE - 1)
+            | 1 << (ev::INQUIRY_RESULT - 1)
+            | 1 << (ev::CONNECTION_COMPLETE - 1)
+            | 1 << (ev::DISCONNECTION_COMPLETE - 1)
+            | 1 << (ev::REMOTE_NAME_COMPLETE - 1)
+            | 1 << (ev::HARDWARE_ERROR - 1)
+            | 1 << (ev::INQUIRY_RESULT_WITH_RSSI - 1)
+            | 1 << (ev::EXTENDED_INQUIRY_RESULT - 1)
+            | 1 << 61; // LE meta (bit 61)
+        controller.run(op::SET_EVENT_MASK, &mask.to_le_bytes())?;
+        if controller.info.le {
+            controller.run(op::WRITE_LE_HOST_SUPPORTED, &[1, 0])?;
+            // Connections and advertising reports.
+            controller.run(op::LE_SET_EVENT_MASK, &0x1Fu64.to_le_bytes())?;
+        }
+        Ok(controller)
+    }
+
+    /// Sends a command and waits for its Command Complete: its status
+    /// must be 0. Other events are left in the stream for later - except
+    /// a hardware error, which is a failure.
+    fn run(&mut self, opcode: u16, parameters: &[u8]) -> Result<(), Failure> {
+        self.run_answer(opcode, parameters, 0).map(|_| ())
+    }
+
+    /// As `run`, giving the answer after the status (at least `length`
+    /// bytes of it).
+    fn run_answer(&mut self, opcode: u16, parameters: &[u8], length: usize) -> Result<[u8; PARAMETERS_MAX], Failure> {
+        let command = Command::new(opcode, parameters);
+        if !self.transport.command(command.bytes()) {
+            return Err(Failure::NotSent(opcode));
+        }
+        let start = self.transport.ticks();
+        loop {
+            while let Some(n) = self.transport.event(&mut self.event) {
+                let Some(event) = Event::parse(&self.event[..n]) else { continue };
+                if event.code == ev::HARDWARE_ERROR {
+                    return Err(Failure::Hardware(event.parameters.first().copied().unwrap_or(0)));
+                }
+                match (event.command_complete(), event.command_status()) {
+                    (Some((done, status, answer)), _) if done == opcode => {
+                        if status != 0 {
+                            return Err(Failure::Status(opcode, status));
+                        }
+                        if answer.len() < length {
+                            return Err(Failure::Short(opcode));
+                        }
+                        let mut out = [0u8; PARAMETERS_MAX];
+                        out[..answer.len()].copy_from_slice(answer);
+                        return Ok(out);
+                    }
+                    (_, Some((done, status))) if done == opcode && status != 0 => return Err(Failure::Status(opcode, status)),
+                    // A status of 0 for a command answered later (Inquiry):
+                    // it has been taken.
+                    (_, Some((done, 0))) if done == opcode => return Ok([0; PARAMETERS_MAX]),
+                    _ => {} // another's, or a device found: not waited for
+                }
+            }
+            if self.transport.ticks() - start > COMMAND_WAIT {
+                return Err(Failure::TimedOut(opcode));
+            }
+            self.transport.pause();
+        }
+    }
+
+    /// Starts looking for devices: LE scanning (active: the devices'
+    /// names come in their scan responses), if the controller has LE, and
+    /// classic inquiry for `seconds` (in units of 1.28 s, up to 48).
+    /// What is found comes from `next_found`.
+    pub fn scan(&mut self, inquiry_units: u8) -> Result<(), Failure> {
+        if self.info.le {
+            // Active scanning, 60 ms every 100 ms (in 0.625 ms units),
+            // public address, every advertiser.
+            let parameters = [1, 160, 0, 96, 0, 0, 0];
+            self.run(op::LE_SET_SCAN_PARAMETERS, &parameters)?;
+            self.run(op::LE_SET_SCAN_ENABLE, &[1, 1])?; // on, duplicates filtered
+        }
+        if inquiry_units > 0 {
+            // The General Inquiry Access Code (0x9E8B33), no limit on answers.
+            self.run(op::INQUIRY, &[0x33, 0x8B, 0x9E, inquiry_units.min(48), 0])?;
+        }
+        Ok(())
+    }
+
+    /// Stops LE scanning.
+    pub fn stop_scan(&mut self) -> Result<(), Failure> {
+        if self.info.le {
+            self.run(op::LE_SET_SCAN_ENABLE, &[0, 0])?;
+        }
+        Ok(())
+    }
+
+    /// The next device found, from the events waiting: None when there
+    /// are none (it does not wait). `into` holds the found devices up to
+    /// now: a report about one already in it fills in what it lacked
+    /// (an LE device's name comes in its scan response, after its
+    /// advertisement). Returns the index of the device changed or added.
+    pub fn next_found(&mut self, into: &mut [Option<Found>]) -> Option<usize> {
+        loop {
+            let n = self.transport.event(&mut self.event)?;
+            let Some(event) = Event::parse(&self.event[..n]) else { continue };
+            let reports = found_in(&event);
+            let mut changed = None;
+            for report in reports.into_iter().flatten() {
+                changed = merge(into, report).or(changed);
+            }
+            if changed.is_some() {
+                return changed;
+            }
+        }
+    }
+
+    /// The transport, for the caller's own use.
+    pub fn transport(&mut self) -> &mut T {
+        &mut self.transport
+    }
+}
+
+/// The devices an event reports (up to 4 here: an LE advertising report
+/// may carry several, an inquiry result too).
+pub fn found_in(event: &Event) -> [Option<Found>; 4] {
+    let mut out = [None; 4];
+    let p = event.parameters;
+    match event.code {
+        ev::LE_META if p.first() == Some(&ev::LE_ADVERTISING_REPORT) && p.len() >= 2 => {
+            // Subevent, count, then each report: type, address type,
+            // address, data length, data, RSSI.
+            let mut at = 2;
+            for slot in out.iter_mut().take(p[1] as usize) {
+                let Some(header) = p.get(at..at + 9) else { break };
+                let length = header[8] as usize;
+                let Some(data) = p.get(at + 9..at + 9 + length) else { break };
+                let Some(&rssi) = p.get(at + 9 + length) else { break };
+                let mut found = Found::new(Address::from(&header[2..8]), true);
+                found.rssi = Some(rssi as i8);
+                if let Some(name) = ad::name(data) {
+                    found.set_name(name);
+                }
+                found.appearance = ad::appearance(data);
+                *slot = Some(found);
+                at += 10 + length;
+            }
+        }
+        ev::INQUIRY_RESULT | ev::INQUIRY_RESULT_WITH_RSSI | ev::EXTENDED_INQUIRY_RESULT if !p.is_empty() => {
+            // Count, then each: address, page scan mode(s), class, clock
+            // offset (and RSSI, and the extended response). Inquiry Result
+            // has the fields one array after another (Core, 7.7.2); the
+            // others only ever carry one.
+            let count = p[0] as usize;
+            let with_rssi = event.code != ev::INQUIRY_RESULT;
+            if with_rssi && count == 1 && p.len() >= 15 {
+                let mut found = Found::new(Address::from(&p[1..7]), false);
+                found.class = Some(u32::from_le_bytes([p[9], p[10], p[11], 0]));
+                found.rssi = Some(p[14] as i8);
+                if event.code == ev::EXTENDED_INQUIRY_RESULT {
+                    if let Some(name) = ad::name(&p[15..]) {
+                        found.set_name(name);
+                    }
+                }
+                out[0] = Some(found);
+            } else if !with_rssi && p.len() >= 1 + 14 * count {
+                for (n, slot) in out.iter_mut().take(count).enumerate() {
+                    let address = Address::from(&p[1 + 6 * n..]);
+                    let class = 1 + 9 * count + 3 * n;
+                    let mut found = Found::new(address, false);
+                    found.class = Some(u32::from_le_bytes([p[class], p[class + 1], p[class + 2], 0]));
+                    *slot = Some(found);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Adds a report to the devices found, or fills in one already there:
+/// the index changed, if anything was.
+fn merge(into: &mut [Option<Found>], report: Found) -> Option<usize> {
+    if let Some(n) = into.iter().position(|kept| kept.is_some_and(|kept| kept.address == report.address)) {
+        let kept = into[n].as_mut().unwrap();
+        let mut changed = false;
+        if kept.name_length == 0 && report.name_length > 0 {
+            kept.set_name(report.name());
+            changed = true;
+        }
+        if kept.appearance.is_none() && report.appearance.is_some() {
+            kept.appearance = report.appearance;
+            changed = true;
+        }
+        if report.rssi.is_some() {
+            kept.rssi = report.rssi;
+        }
+        return changed.then_some(n);
+    }
+    let free = into.iter().position(Option::is_none)?;
+    into[free] = Some(report);
+    Some(free)
+}
+
+#[cfg(test)]
+mod tests;

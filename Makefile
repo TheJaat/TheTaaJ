@@ -1604,7 +1604,7 @@ tools-check:
 # miri`) it says so and passes.
 BIGENDIAN_TARGET = s390x-unknown-linux-gnu
 BIGENDIAN_MIRI   = MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target $(BIGENDIAN_TARGET) -q
-BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme usb registry syslog acpi heap input console gfx gui script
+BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme usb bluetooth registry syslog acpi heap input console gfx gui script
 BIGENDIAN_PARTS  = $(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE)) taajfs fileserver crypto)
 HAVE_MIRI       := $(shell cargo +nightly miri --version >/dev/null 2>&1 && echo yes)
 .PHONY: bigendian-test $(BIGENDIAN_PARTS)
@@ -1646,6 +1646,7 @@ kernel64-test:
 	cd e1000 && cargo test
 	cd hda && cargo test
 	cd usb && cargo test
+	cd bluetooth && cargo test
 	cd devices && cargo test
 	cd servicefile && cargo test
 	cd protocols && cargo test

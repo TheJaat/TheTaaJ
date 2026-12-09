@@ -1,0 +1,309 @@
+//! HCI against a simulated controller: commands answered as the Core
+//! specification says (Command Complete with the opcode and a status,
+//! Command Status for Inquiry), events cut into the interrupt endpoint's
+//! 16-byte packets and put together again, devices found by LE scanning
+//! and classic inquiry.
+
+use super::*;
+use std::collections::VecDeque;
+use std::vec::Vec;
+
+struct Sim {
+    /// Every command sent: opcode, parameters.
+    sent: Vec<(u16, Vec<u8>)>,
+    /// Whole events waiting, in order.
+    events: VecDeque<Vec<u8>>,
+    le: bool,
+    /// A command that fails, with this status.
+    failing: Option<(u16, u8)>,
+    /// A command never answered.
+    silent: Option<u16>,
+    time: u64,
+}
+
+fn complete(opcode: u16, status: u8, answer: &[u8]) -> Vec<u8> {
+    let mut parameters = vec![1]; // the controller takes one more command
+    parameters.extend_from_slice(&opcode.to_le_bytes());
+    parameters.push(status);
+    parameters.extend_from_slice(answer);
+    event(ev::COMMAND_COMPLETE, &parameters)
+}
+
+fn event(code: u8, parameters: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![code, parameters.len() as u8];
+    bytes.extend_from_slice(parameters);
+    bytes
+}
+
+const ADDRESS: [u8; 6] = [0x13, 0x71, 0xDA, 0x7D, 0x1A, 0x00];
+
+impl Sim {
+    fn new() -> Sim {
+        Sim { sent: Vec::new(), events: VecDeque::new(), le: true, failing: None, silent: None, time: 0 }
+    }
+
+    fn opcodes(&self) -> Vec<u16> {
+        self.sent.iter().map(|(opcode, _)| *opcode).collect()
+    }
+}
+
+impl Transport for Sim {
+    fn command(&mut self, bytes: &[u8]) -> bool {
+        let opcode = u16::from_le_bytes([bytes[0], bytes[1]]);
+        assert_eq!(bytes[2] as usize, bytes.len() - 3, "the length byte");
+        self.sent.push((opcode, bytes[3..].to_vec()));
+        if self.silent == Some(opcode) {
+            return true;
+        }
+        if let Some((failing, status)) = self.failing.filter(|(failing, _)| *failing == opcode) {
+            self.events.push_back(complete(failing, status, &[]));
+            return true;
+        }
+        let answer: Vec<u8> = match opcode {
+            // Version 5.3 (12), revision 0x1234, LMP 12, Intel (2), subversion.
+            op::READ_LOCAL_VERSION => vec![12, 0x34, 0x12, 12, 2, 0, 0x78, 0x56],
+            op::READ_LOCAL_FEATURES => vec![0xFF, 0xFF, 0x8F, 0xFE, if self.le { 0xDB } else { 0x9B }, 0xFF, 0x5B, 0x87],
+            op::READ_BD_ADDR => ADDRESS.to_vec(),
+            // ACL 1021 bytes, SCO 96, 8 ACL packets, 0 SCO.
+            op::READ_BUFFER_SIZE => vec![0xFD, 0x03, 96, 8, 0, 0, 0],
+            op::INQUIRY => {
+                // Answered with Command Status: the results come later.
+                self.events.push_back(event(ev::COMMAND_STATUS, &[0, 1, 0x01, 0x04]));
+                return true;
+            }
+            _ => vec![],
+        };
+        // Something else first, now and then: a device found while the
+        // command was going.
+        if opcode == op::LE_SET_SCAN_ENABLE && bytes[3] == 1 {
+            self.events.push_back(complete(opcode, 0, &answer));
+            return true;
+        }
+        self.events.push_back(event(ev::NUMBER_OF_COMPLETED_PACKETS, &[0]));
+        self.events.push_back(complete(opcode, 0, &answer));
+        true
+    }
+
+    fn event(&mut self, into: &mut [u8; EVENT_MAX]) -> Option<usize> {
+        // Through the interrupt endpoint: 16-byte packets, put together.
+        let whole = self.events.pop_front()?;
+        let mut assembler = Assembler::new();
+        let mut length = None;
+        for packet in whole.chunks(16) {
+            assert!(length.is_none(), "the event was whole before its last packet");
+            length = assembler.push(packet);
+        }
+        let length = length.expect("the event was not put together");
+        let event = assembler.event().unwrap();
+        into[0] = event.code;
+        into[1] = event.parameters.len() as u8;
+        into[2..length].copy_from_slice(event.parameters);
+        Some(length)
+    }
+
+    fn pause(&mut self) {
+        self.time += 1;
+    }
+
+    fn ticks(&mut self) -> u64 {
+        self.time
+    }
+}
+
+#[test]
+fn a_controller_starts_and_says_what_it_is() {
+    let mut controller = Controller::start(Sim::new()).unwrap();
+    let info = controller.info;
+    assert_eq!(info.address.to_string(), "00:1A:7D:DA:71:13");
+    assert_eq!((info.hci_version, info.hci_revision, info.manufacturer), (12, 0x1234, 2));
+    assert_eq!((info.acl_length, info.acl_packets), (1021, 8));
+    assert!(info.le);
+    assert_eq!(
+        controller.transport().opcodes(),
+        [op::RESET, op::READ_LOCAL_VERSION, op::READ_LOCAL_FEATURES, op::READ_BD_ADDR, op::READ_BUFFER_SIZE, op::SET_EVENT_MASK, op::WRITE_LE_HOST_SUPPORTED, op::LE_SET_EVENT_MASK]
+    );
+    // The event mask: LE meta (bit 61), inquiry results, connections.
+    let mask = u64::from_le_bytes(controller.transport().sent[5].1.clone().try_into().unwrap());
+    assert_ne!(mask & 1 << 61, 0);
+    assert_ne!(mask & 1 << (ev::INQUIRY_RESULT - 1), 0);
+    assert_ne!(mask & 1 << (ev::EXTENDED_INQUIRY_RESULT - 1), 0);
+}
+
+#[test]
+fn a_controller_without_le_is_not_asked_for_it() {
+    let mut sim = Sim::new();
+    sim.le = false;
+    let mut controller = Controller::start(sim).unwrap();
+    assert!(!controller.info.le);
+    assert!(!controller.transport().opcodes().contains(&op::LE_SET_EVENT_MASK));
+    controller.scan(0).unwrap();
+    assert!(!controller.transport().opcodes().contains(&op::LE_SET_SCAN_ENABLE));
+}
+
+#[test]
+fn failures_are_said_and_a_silent_controller_times_out() {
+    let mut sim = Sim::new();
+    sim.failing = Some((op::READ_BD_ADDR, 0x0C));
+    assert_eq!(Controller::start(sim).err(), Some(Failure::Status(op::READ_BD_ADDR, 0x0C)));
+    let mut sim = Sim::new();
+    sim.silent = Some(op::RESET);
+    let failure = Controller::start(sim).err().unwrap();
+    assert_eq!(failure, Failure::TimedOut(op::RESET));
+    assert_eq!(failure.to_string(), "command 0x0c03: no answer");
+    let mut sim = Sim::new();
+    sim.events.push_back(event(ev::HARDWARE_ERROR, &[7]));
+    assert_eq!(Controller::start(sim).err(), Some(Failure::Hardware(7)));
+}
+
+/// An LE advertising report: one device, its advertising data.
+fn advertising(address: [u8; 6], data: &[u8], rssi: i8) -> Vec<u8> {
+    let mut parameters = vec![ev::LE_ADVERTISING_REPORT, 1, 0, 0];
+    parameters.extend_from_slice(&address);
+    parameters.push(data.len() as u8);
+    parameters.extend_from_slice(data);
+    parameters.push(rssi as u8);
+    event(ev::LE_META, &parameters)
+}
+
+#[test]
+fn le_scanning_finds_a_keyboard_and_its_name_from_the_scan_response() {
+    let mut controller = Controller::start(Sim::new()).unwrap();
+    controller.scan(0).unwrap();
+    let keyboard = [1, 2, 3, 4, 5, 6];
+    let mouse = [9, 9, 9, 9, 9, 9];
+    {
+        let sim = controller.transport();
+        // Flags, appearance "keyboard"; then the scan response: the name.
+        sim.events.push_back(advertising(keyboard, &[2, ad::FLAGS, 6, 3, ad::APPEARANCE, 0xC1, 0x03], -40));
+        sim.events.push_back(advertising(mouse, &[3, ad::APPEARANCE, 0xC2, 0x03, 6, ad::NAME_SHORT, b'M', b'o', b'u', b's', b'e'], -70));
+        sim.events.push_back(advertising(keyboard, &[14, ad::NAME_COMPLETE, b'T', b'a', b'a', b'J', b' ', b'K', b'e', b'y', b'b', b'o', b'a', b'r', b'd'], -41));
+        // Padding after the data: a length of 0 ends it.
+        sim.events.push_back(advertising([7; 6], &[2, ad::FLAGS, 6, 0, 0, 0], -90));
+    }
+    let mut found = [None; 8];
+    let mut order = Vec::new();
+    while let Some(n) = controller.next_found(&mut found) {
+        order.push(n);
+    }
+    assert_eq!(order, [0, 1, 0, 2]);
+    let keyboard = found[0].unwrap();
+    assert_eq!(keyboard.address.to_string(), "06:05:04:03:02:01");
+    assert_eq!(keyboard.name(), b"TaaJ Keyboard");
+    assert_eq!(keyboard.appearance, Some(ad::KEYBOARD));
+    assert_eq!(keyboard.rssi, Some(-41));
+    assert!(keyboard.is_input() && keyboard.le);
+    let mouse = found[1].unwrap();
+    assert_eq!(mouse.name(), b"Mouse");
+    assert!(mouse.is_input());
+    let other = found[2].unwrap();
+    assert!(!other.is_input() && other.name().is_empty());
+    let scan = controller.transport().sent.iter().find(|(opcode, _)| *opcode == op::LE_SET_SCAN_ENABLE).unwrap().1.clone();
+    assert_eq!(scan, [1, 1]);
+    controller.stop_scan().unwrap();
+    assert_eq!(controller.transport().sent.last().unwrap(), &(op::LE_SET_SCAN_ENABLE, vec![0, 0]));
+}
+
+#[test]
+fn classic_inquiry_finds_devices_by_their_class() {
+    let mut sim = Sim::new();
+    sim.le = false;
+    let mut controller = Controller::start(sim).unwrap();
+    controller.scan(8).unwrap();
+    let (_, inquiry) = controller.transport().sent.last().unwrap().clone();
+    assert_eq!(inquiry, [0x33, 0x8B, 0x9E, 8, 0], "the general inquiry access code, 8 x 1.28 s");
+    {
+        let sim = controller.transport();
+        // Inquiry Result, two devices: addresses, page scan modes (3 bytes
+        // each), classes, clock offsets - one array after another.
+        let mut parameters = vec![2];
+        parameters.extend_from_slice(&[0xA1; 6]);
+        parameters.extend_from_slice(&[0xB2; 6]);
+        parameters.extend_from_slice(&[1, 0, 0, 1, 0, 0]);
+        parameters.extend_from_slice(&[0x40, 0x05, 0x00]); // peripheral, keyboard
+        parameters.extend_from_slice(&[0x0C, 0x02, 0x5A]); // a phone
+        parameters.extend_from_slice(&[0, 0, 0, 0]);
+        sim.events.push_back(event(ev::INQUIRY_RESULT, &parameters));
+        // Extended Inquiry Result: one device, its RSSI and its name.
+        let mut parameters = vec![1];
+        parameters.extend_from_slice(&[0xC3; 6]);
+        parameters.extend_from_slice(&[1, 0]);
+        parameters.extend_from_slice(&[0x80, 0x05, 0x00]); // peripheral, mouse
+        parameters.extend_from_slice(&[0, 0]);
+        parameters.push(-55i8 as u8);
+        let name = b"Old Mouse";
+        parameters.push(name.len() as u8 + 1);
+        parameters.push(ad::NAME_COMPLETE);
+        parameters.extend_from_slice(name);
+        parameters.resize(255, 0);
+        sim.events.push_back(event(ev::EXTENDED_INQUIRY_RESULT, &parameters));
+        sim.events.push_back(event(ev::INQUIRY_COMPLETE, &[0]));
+    }
+    let mut found = [None; 4];
+    while controller.next_found(&mut found).is_some() {}
+    let found: Vec<Found> = found.into_iter().flatten().collect();
+    assert_eq!(found.len(), 3);
+    assert!(found[0].is_input() && !found[0].le);
+    assert_eq!(found[0].class, Some(0x0540));
+    assert!(!found[1].is_input(), "a phone");
+    assert_eq!(found[2].name(), b"Old Mouse");
+    assert_eq!(found[2].rssi, Some(-55));
+    assert!(found[2].is_input());
+}
+
+#[test]
+fn an_event_is_put_together_from_its_packets() {
+    let whole = complete(op::READ_BD_ADDR, 0, &[0x55; 40]);
+    assert_eq!(whole.len(), 2 + 4 + 40);
+    let mut assembler = Assembler::new();
+    // Packets of 1 byte: even the header comes in two.
+    let mut done = None;
+    for (n, byte) in whole.iter().enumerate() {
+        done = assembler.push(core::slice::from_ref(byte));
+        assert_eq!(done.is_some(), n + 1 == whole.len());
+    }
+    assert_eq!(done, Some(whole.len()));
+    let event = assembler.event().unwrap();
+    assert_eq!(event.command_complete(), Some((op::READ_BD_ADDR, 0, &[0x55u8; 40][..])));
+    // The next packet starts a new event.
+    assert_eq!(assembler.push(&event_bytes()), Some(4));
+    assert_eq!(assembler.event().unwrap().code, ev::INQUIRY_COMPLETE);
+    // A packet past the event's end: the rest is dropped.
+    let mut long = event_bytes().to_vec();
+    long.extend_from_slice(&[0xEE; 5]);
+    assert_eq!(assembler.push(&long), Some(4));
+    assert_eq!(assembler.event().unwrap().parameters, [0, 0]);
+}
+
+fn event_bytes() -> [u8; 4] {
+    [ev::INQUIRY_COMPLETE, 2, 0, 0]
+}
+
+#[test]
+fn packets_are_made_and_read_as_the_core_specification_lays_them_out() {
+    let command = Command::new(op::LE_SET_SCAN_ENABLE, &[1, 0]);
+    assert_eq!(command.bytes(), [0x0C, 0x20, 2, 1, 0]);
+    assert_eq!(command.opcode(), 0x200C);
+    assert_eq!(op::RESET, 0x0C03);
+    assert_eq!(op::INQUIRY, 0x0401);
+    assert_eq!(Event::parse(&[0x0E, 3, 1, 2]), None, "a length that disagrees");
+    assert_eq!(Event::parse(&[0x0E]), None);
+    let status = Event::parse(&[0x0F, 4, 0x0C, 1, 0x01, 0x04]).unwrap();
+    assert_eq!(status.command_status(), Some((op::INQUIRY, 0x0C)));
+    // ACL: handle 0x02A, first packet (boundary 2), 5 bytes.
+    let header = acl_header(0x02A, 2, 5);
+    assert_eq!(header, [0x2A, 0x20, 5, 0]);
+    let mut packet = header.to_vec();
+    packet.extend_from_slice(b"hello");
+    assert_eq!(acl_parse(&packet), Some((0x02A, 2, &b"hello"[..])));
+    assert_eq!(acl_parse(&packet[..6]), None, "shorter than its length");
+    assert!(is_usb_controller(0xE0, 1, 1));
+    assert!(!is_usb_controller(0xE0, 1, 2));
+}
+
+#[test]
+fn advertising_data_with_a_bad_length_ends_there() {
+    let data = [3, ad::APPEARANCE, 0xC1, 0x03, 9, ad::NAME_COMPLETE, b'x'];
+    assert_eq!(ad::appearance(&data), Some(ad::KEYBOARD));
+    assert_eq!(ad::name(&data), None, "a name whose length goes past the end");
+    assert_eq!(ad::fields(&[]).count(), 0);
+}
