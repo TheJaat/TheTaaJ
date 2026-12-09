@@ -141,7 +141,7 @@ fn press(decoder: &mut Decoder, out: &mut keys::Out, events: bool, code: u16, pr
         if events {
             out.code(code, event.pressed);
         }
-        if let Some(text) = terminal_bytes(event, decoder.control_held()) {
+        if let Some(text) = terminal_bytes(event, decoder.control_held(), decoder.alt_held()) {
             // A reader that lags gets its keys later (held), not never.
             out.bytes(text.as_bytes());
         }

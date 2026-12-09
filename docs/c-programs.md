@@ -41,8 +41,8 @@ The program stays on that disk. It is *not* added to the programs the tests use 
 make libc64        # once, and after the library changes: makes build/c/libc.a
 
 CFLAGS="--target=x86_64-unknown-none-elf -std=c11 -O2 -Wall -Wextra \
-        -ffreestanding -fno-stack-protector -fno-pic -mno-red-zone \
-        -mgeneral-regs-only -nostdlibinc -isystem libc/include"
+        -ffreestanding -fstack-protector-strong -Xclang -fstack-clash-protection \
+        -fno-pic -mno-red-zone -nostdlibinc -isystem libc/include"
 
 clang $CFLAGS -c ~/shout/main.c  -o /tmp/main.o
 clang $CFLAGS -c ~/shout/shout.c -o /tmp/shout.o
@@ -68,10 +68,10 @@ Three things are needed from TheTaaJ, and only three:
 | `--target=x86_64-unknown-none-elf` | Code for an x86-64 machine with no operating system the compiler knows about. Without it Clang builds a Linux program. |
 | `-ffreestanding` | Do not assume the host's C library: no "I know what `printf` does, I will call `puts` instead". |
 | `-nostdlibinc -isystem libc/include` | Do not look in `/usr/include`; look in TheTaaJ's headers. Clang's own (`stddef.h`, `stdint.h`, `stdarg.h`, `stdbool.h`, `limits.h`) are still found. |
-| `-mgeneral-regs-only` | Use no floating-point or vector registers: the kernel does not save them when it switches programs. `float` and `double` still work, in software. |
 | `-mno-red-zone` | Do not use the memory just below the stack pointer without moving it. |
 | `-fno-pic` | The program is linked for one fixed address; it does not need to work at any other. |
-| `-fno-stack-protector` | The library has no stack-check function for it to call. |
+| `-fstack-protector-strong` | A function with an array or an address-taken local checks a guard value before it returns; the library's `__stack_chk_fail` stops the program if it was overwritten. |
+| `-Xclang -fstack-clash-protection` | A frame bigger than a page is entered a page at a time, so the guard page under a stack is hit, not stepped over. Clang takes it only for the systems it knows, so it goes straight to the compiler proper. |
 | `ld.lld -static -nostdlib` | One file with everything in it, and no host libraries. |
 | `--gc-sections -s` | Leave out what is not used, and the symbol names. |
 | `-T user/user.ld` | Lay the program out as TheTaaJ loads it. |
@@ -102,7 +102,7 @@ A program that only reads standard input and writes standard output needs neithe
 
 | Header | What is in it |
 |---|---|
-| `stdio.h` | `printf` `fprintf` `snprintf` `sprintf` and their `v` forms; `puts` `fputs` `putchar` `putc` `fputc`; `fopen` `fdopen` `fclose` `fflush` `setvbuf`; `popen` `pclose` (a command, with a pipe to it); `fgetc` `getc` `getchar` `ungetc` `fgets`; `fread` `fwrite`; `fseek` `ftell` `rewind`; `feof` `ferror` `clearerr` `fileno`; `perror`; `remove` `rename`; `stdin` `stdout` `stderr` |
+| `stdio.h` | `printf` `fprintf` `snprintf` `sprintf` and their `v` forms; `puts` `fputs` `putchar` `putc` `fputc`; `fopen` `fdopen` `fclose` `fflush` `setvbuf`; `popen` `pclose` (a command, with a pipe to it); `fgetc` `getc` `getchar` `ungetc` `fgets`; `scanf` `fscanf` `sscanf` and their `v` forms; `fread` `fwrite`; `fseek` `ftell` `rewind`; `feof` `ferror` `clearerr` `fileno`; `perror`; `remove` `rename`; `stdin` `stdout` `stderr` |
 | `stdlib.h` | `malloc` `calloc` `realloc` `free`; `exit` `_Exit` `atexit`; `getenv` `setenv` `unsetenv` `putenv` (passed to a program it starts, through init; one the shell starts has none); `system` (commands, pipes and redirections without a shell: below); `rand` `srand`; `strtol` `strtoul` `atoi` `atol`; `abs` `labs`; `qsort` `bsearch` |
 | `string.h` | `strlen` `strnlen` `strcmp` `strncmp` `strcpy` `strncpy` `strcat` `strncat` `strchr` `strrchr` `strstr` `strspn` `strcspn` `strdup` `strndup` `stpcpy` `strerror` `strerror_r` `strsignal`; `memcpy` `memmove` `memset` `memcmp` `memchr` |
 | `ctype.h` | `isalpha` `isdigit` `isalnum` `isupper` `islower` `isxdigit` `isspace` `isblank` `isprint` `isgraph` `ispunct` `iscntrl`; `toupper` `tolower` |
@@ -115,7 +115,10 @@ A program that only reads standard input and writes standard output needs neithe
 | `dirent.h` | `opendir` `readdir` `rewinddir` `closedir` |
 | `sys/mman.h` | `mmap` `munmap`: a file is read into memory, not mapped; changes are not written back |
 | `signal.h` | `signal` `sigaction` `raise` `kill` `sigprocmask`: only signals a process sends itself |
-| `pthread.h` | mutexes, condition variables, `pthread_once`, keys: a process has one thread, so `pthread_create` fails with `EAGAIN` |
+| `math.h` | all of C's functions, for `double`, `float` and `long double`: musl's (`libc/c/libm`), within an ulp or two of the exact answer |
+| `pthread.h` | `pthread_create` `pthread_join` `pthread_detach` `pthread_exit` `pthread_self`; mutexes (normal, recursive, error-checking), condition variables, rwlocks, `pthread_once`, keys. Threads are real and run on every CPU; `errno` is each thread's own |
+| `termios.h` | `tcgetattr` `tcsetattr`: the line edited by the terminal or every key as it comes (`ICANON`), `ECHO`, `ISIG`; the size through `ioctl`'s `TIOCGWINSZ` |
+| `wchar.h`, `wctype.h` | wide characters as Unicode code points, UTF-8 outside: conversions, the wide string functions, `wcwidth`, wide streams and `swprintf`; Unicode's classes and case mapping |
 | `time.h` | `time` `clock` `clock_gettime` `nanosleep` |
 | `sys/types.h` | `ssize_t` `off_t` `pid_t` `uid_t` `mode_t` and the other POSIX types |
 
@@ -149,15 +152,11 @@ This is how `clang x.c -o x` works on TheTaaJ: clang starts `/ld.lld`.
 
 Code that needs any of these will not compile or link:
 
-- **`scanf` from a stream** (`scanf`, `fscanf`). `sscanf` reads from a string: read a line with `fgets`, then `sscanf` it.
-- **Single keys.** The keyboard arrives a line at a time; a program cannot see a key as it is pressed, the arrow keys, or turn the showing of typed text off (no `termios`). An editor or a game cannot be written yet.
-- **A few functions of `math.h`**: `erf` `erfc` `tgamma` `lgamma`, and every `long double` one, are declared but not there yet. The rest are: `sqrt` `fmod` `floor` `hypot` and their kind, and `sin` `cos` `tan` `exp` `log` `pow` `cbrt` `fma`, the hyperbolic functions and the inverses of all of them - musl's, in `libc/c/libm` (journal entry 074), within an ulp or two of the exact answer.
 - **An exact `strtold`**: a long double is read through a double, so text with more digits than a double keeps is not rounded to the nearest long double.
 - **Processes, the Unix way**: `fork` and `exec` are declared but fail (`ENOSYS`); `pipe` gives a channel as two descriptors, which `posix_spawn`'s file actions can hand a program as its input or output; a file can be handed the same way, as a stream the file service keeps. `system` and `popen` start a plain pipeline themselves - words split as `sh` does (quotes and backslashes too), pipes (`|`) and redirections (`<`, `>`, `>>`, `2>`, `2>&1`, `>&2`), each program by `posix_spawnp` - and hand anything more to `/sh -c`: lists (`;`, `&&`, `||`), variables, `$(...)`, wildcards, and builtins such as `cd` and `exit`. `sh` is a C program on the disk (`libc/programs/sh.c`, its language in `libc/src/sh.rs`); it has no `if`, `for`, `while`, `case`, subshells, here-documents or `&` yet, and refuses them by name (journal entry 081). Without `/sh`, such a command is refused (-1, `ENOSYS`, a line on standard error). A program starts another with `posix_spawn` (above). Signals reach a process only from itself (`raise`, or `kill` of its own number).
-- **Threads**: `pthread_create` fails with `EAGAIN`. The locks are there, and count, so code written for threads runs with one.
 - **Links, owners, permissions and times of day for files**: `link` and `symlink` fail with `EPERM`; every owner is 0. `flock` and `fcntl`'s locks fail with `ENOLCK`. A file's `st_mtime` (and `st_atime`, `st_ctime`) is its change stamp, not a time of day: a number the file system gives each change, so the file changed later has the higher one - what `make` needs - but it says nothing about when. It is at least 1. A stamp can be made newer (`utimensat` with no times or `UTIME_NOW`) but not set: a time given as a time fails with `EPERM`.
 - **Sleeping by seconds**: `nanosleep` and `usleep` are there, `sleep` is not. (`time`, `clock` and `clock_gettime` count from the moment the system started.)
-- Wide characters (`wchar.h` has only `mbstate_t`), locales other than "C".
+- Locales other than "C": text is always UTF-8.
 
 And things that are there but are not what a Unix program expects:
 
@@ -173,7 +172,6 @@ And things that are there but are not what a Unix program expects:
 |---|---|
 | `fatal error: 'something.h' file not found` | The library has no such header. See the two lists above. |
 | `ld.lld: error: undefined symbol: something` | The header may exist, but the library has no such function — or `libc.a` is not last on the linker's line. |
-| Arithmetic with `float` or `double` that is wrong now and then | Most likely a flag is missing: `-mgeneral-regs-only`. Without it the program uses registers the kernel does not save when it switches programs. (I have not made this happen; it is what the missing flag would cause.) |
 | `unknown command: mine (try help)` in the OS | It is not on the disk: `tfstool ls build/taaj-disk.img`. |
 | `tfstool put` fails or the file does not appear | QEMU was running. Close it, put the file again. |
 | `this program was not given the files` | Start it `with readonly mine …` or `with files mine …`. |
@@ -203,4 +201,4 @@ make cxx64 CXX_PROGRAMS=mine        # libc/programs/mine.cpp -> build/cxx/x86_64
 tools/tfstool-rs/target/release/tfstool put build/taaj-disk.img mine build/cxx/x86_64/bin/mine
 ```
 
-The first `make cxx64` builds `libc++.a`, which takes a few minutes; after that only the program is compiled. Exceptions, `dynamic_cast` and `typeid`, global constructors and destructors, the containers and algorithms, `iostream`, `<format>` and `<regex>` work; `libc/programs/cxxlib.cpp` checks them all. `std::mutex` and `thread_local` work too, with one thread; `std::thread` throws `resource_unavailable_try_again`. What is left out: `<filesystem>`, `std::random_device`, wide characters, and every locale but "C". The linker script is `user/cxx.ld`, not `user.ld`: it keeps the tables an exception needs to find its way up the stack, and `--eh-frame-hdr` makes the linker add a sorted index to them, so that a throw finds its way faster.
+The first `make cxx64` builds `libc++.a`, which takes a few minutes; after that only the program is compiled. Exceptions, `dynamic_cast` and `typeid`, global constructors and destructors, the containers and algorithms, `iostream`, `<format>` and `<regex>` work; `libc/programs/cxxlib.cpp` checks them all. `std::thread`, `std::mutex` and `thread_local` work too, on real threads. What is left out: `<filesystem>`, `std::random_device`, wide characters (`std::wstring`: libc++ is built without them), and every locale but "C". The linker script is `user/cxx.ld`, not `user.ld`: it keeps the tables an exception needs to find its way up the stack, and `--eh-frame-hdr` makes the linker add a sorted index to them, so that a throw finds its way faster.

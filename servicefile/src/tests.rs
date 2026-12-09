@@ -148,10 +148,12 @@ fn the_files_init_is_built_with_are_right() {
         }
         for &grant in &read.grants {
             // Only the shell's screen and the files - the disk's, /tmp's,
-            // /mnt's, /dev's and /proc's - can be copied and passed on.
+            // /mnt's, /dev's, /proc's and /system's - can be copied and
+            // passed on.
             if grant.rights & DELEGABLE != 0 {
                 assert!(
-                    ["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "mnt.out", "mnt.look.out", "dev.out", "proc.out"].contains(&grant.handle),
+                    ["screen", "files.out", "files.look.out", "tmp.out", "tmp.look.out", "mnt.out", "mnt.look.out", "dev.out", "proc.out", "packages.out"]
+                        .contains(&grant.handle),
                     "{name}: {} must not be delegable",
                     grant.handle
                 );

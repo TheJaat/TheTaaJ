@@ -1,0 +1,6 @@
+# attr: it reads and changes the attributes of files (J111).
+uses files
+uses tmp
+uses mnt
+uses dev
+uses proc

@@ -182,7 +182,35 @@ request Map 25
     data: bytes
     handle answer
 
-# What most requests are answered: a Status (0 Ok ... 18 NotPermitted), then what the request says.
+# `name`'s attributes (J111), by name: an Answer whose payload is, for each, a text8 name, its type (u32, four letters) and its value's size (u16). None where the store keeps none, and for a directory.
+request Attrs 26
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# One attribute of `name`, its name in `data`: an Answer of its type (u32) and value; NoAttribute if there is none.
+request AttrRead 27
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# `name` given an attribute of type `number`: `data` is its name (text8) and then its value. In place of one of the same name; TooBig if they no longer fit; NotSupported where the store keeps none.
+request AttrWrite 28
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# An attribute taken from `name`, its name in `data`; NoAttribute if there was none.
+request AttrRemove 29
+    name: text8
+    number: u64
+    data: bytes
+    handle answer
+
+# What most requests are answered: a Status (0 Ok ... 20 NotSupported), then what the request says.
 reply Answer
     status: u8
     payload: bytes

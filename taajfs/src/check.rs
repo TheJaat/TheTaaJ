@@ -34,7 +34,7 @@ use crate::format::{
     valid_buckets, Block, DirBlock, DirEntry, Inode, Meta, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
-    TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS,
+    TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -434,6 +434,22 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     /// and - `verify_data` - its data read through its check. How many
     /// holes; or the block that is wrong, and why.
     fn layout(&mut self, inode: &Inode, path: &str) -> core::result::Result<u64, (Option<u32>, String)> {
+        // Its attribute block (version 10): read through its check, of
+        // its kind, and its own.
+        let (number, check) = inode.attributes;
+        if number != 0 {
+            if self.sb.version < VERSION_ATTRIBUTES {
+                return Err((Some(number), format!("it names attribute block {number}, which a volume of version {} cannot have", self.sb.version)));
+            }
+            if number < FIRST_DATA || number >= self.sb.total_blocks {
+                return Err((Some(number), format!("its attribute block, {number}, is outside the volume")));
+            }
+            let block = self.read((number, check)).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
+            if !self.mark(number, path) {
+                return Err((Some(number), format!("its attribute block {number} is another file's too")));
+            }
+            parse_attributes(&block).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
+        }
         if inode.kind == TYPE_SYMLINK {
             return Ok(0);
         }
@@ -858,7 +874,7 @@ fn display(path: &str) -> &str {
 mod tests {
     use super::*;
     use crate::device::MemDevice;
-    use crate::format::{INLINE8_BITS, TIMED_BLOCKS};
+    use crate::format::{attribute_type, Attribute, INLINE8_BITS, TIMED_BLOCKS};
     use crate::volume::{format, format8};
 
     fn pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -900,6 +916,10 @@ mod tests {
             v.symlink("link", b"d/e/deep").unwrap();
             v.set_mode("d", 0o700).unwrap();
         }
+        if version >= 10 {
+            v.set_attribute("small", Attribute::new("MAIL:from", attribute_type::STRING, b"alice")).unwrap();
+            v.set_attribute("link", Attribute::new("rating", attribute_type::INT32, &5i32.to_le_bytes())).unwrap();
+        }
         v
     }
 
@@ -933,8 +953,21 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_attribute_block_is_found_on_its_file() {
+        let v = populated(10);
+        let mut device = v.into_device();
+        let mut v = Volume::mount(MemDevice { blocks: device.blocks.clone(), writes_left: None }).unwrap();
+        let entry = v.lookup("small").unwrap();
+        let number = inode_at(&device, entry.inode).attributes.0;
+        assert_ne!(number, 0);
+        flip(&mut device, number);
+        let report = checked(&mut device);
+        assert_eq!(found(&report), vec![(String::from("small"), Kind::Damaged)], "{:?}", report.problems);
+    }
+
+    #[test]
     fn volumes_of_every_version_check_clean() {
-        for version in [1, 4, 7, 8] {
+        for version in [1, 4, 7, 8, 10] {
             let v = populated(version);
             let used = v.superblock().total_blocks - v.free_blocks();
             let mut device = v.into_device();

@@ -53,7 +53,7 @@ use crate::format::{
     block_check, dir_meta, get_pointer, put_dir_meta, put_pointer, map8_chunks, map8_range, Meta, DIR8_ENTRIES, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_MAGIC8, INDEX8_POINTERS, INODE8_POINTERS, MAGIC_DIR8, MAP8_HEADER, MAP_MAGIC8, MODE_DIR, MODE_FILE,
     POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
-    VERSION_LINKS,
+    VERSION_LINKS, attributes_block, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
 };
 
 /// A pointer to a block as the volume passes it around: the block's
@@ -1878,9 +1878,16 @@ impl<D: BlockDevice> Volume<D> {
     /// The same for a version-8 inode: its pointers lead through `depth`
     /// levels of index blocks, each read through its pointer's check. A
     /// symbolic link has no blocks: its target is in the inode.
+    ///
+    /// The attribute block (version 10), if it has one, is the first of
+    /// the index blocks: a block of the file's own, not of its data.
     fn file_layout8(&mut self, inode: &Inode) -> Result<(Vec<u32>, Vec<Ptr>)> {
+        let mut index = Vec::new();
+        if inode.attributes.0 != 0 {
+            index.push(inode.attributes.0);
+        }
         if inode.kind == TYPE_SYMLINK {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((index, Vec::new()));
         }
         let count = inode.block_count;
         let depth = u32::from(inode.depth);
@@ -1889,7 +1896,6 @@ impl<D: BlockDevice> Volume<D> {
             return Err(Error::Corrupt(format!("a file says it has {count} blocks under {depth} levels of index")));
         }
         let mut level: Vec<Ptr> = inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect();
-        let mut index = Vec::new();
         // Down a level at a time: the pointers of the level below are as
         // many as the blocks under each of them divide the file into.
         for below in (0..depth).rev() {
@@ -2025,8 +2031,8 @@ impl<D: BlockDevice> Volume<D> {
     /// as many levels of index blocks as it needs (`depth8`), written
     /// from the bottom up so each knows the checks of the level below.
     /// It keeps the owner, group and mode of the inode it replaces, and
-    /// how many names it has (J109), if that was one of version 8; and
-    /// it changed now.
+    /// how many names it has (J109) and its attributes (J111), if that
+    /// was one of version 8; and it changed now.
     fn write_inode8(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, old: Option<&Inode>) -> Result<Ptr> {
         let time = self.time_now();
         let stamp = self.next_stamp();
@@ -2034,12 +2040,14 @@ impl<D: BlockDevice> Volume<D> {
         let mut meta = old.map_or(Meta::new(MODE_FILE), |inode| inode.meta);
         meta.changed = time;
         let links = old.map_or(1, |inode| inode.links);
-        self.write_inode8_as(size, kind, blocks, meta, stamp, time, links)
+        let attributes = old.map_or((0, 0), |inode| inode.attributes);
+        self.write_inode8_as(size, kind, blocks, meta, stamp, time, links, attributes)
     }
 
-    /// The same, with the metadata, stamp, time and link count given.
+    /// The same, with the metadata, stamp, time, link count and
+    /// attribute block given.
     #[allow(clippy::too_many_arguments)]
-    fn write_inode8_as(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64, links: u16) -> Result<Ptr> {
+    fn write_inode8_as(&mut self, size: u64, kind: u32, blocks: Vec<Ptr>, meta: Meta, stamp: u64, time: u64, links: u16, attributes: Ptr) -> Result<Ptr> {
         let count = blocks.len();
         let mut level = Vec::with_capacity(count);
         for (number, known) in blocks {
@@ -2058,7 +2066,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             level = up;
         }
-        let inode = Inode { links, ..Inode::new8(size, kind, count as u64, depth, level, meta, stamp, time) };
+        let inode = Inode { links, attributes, ..Inode::new8(size, kind, count as u64, depth, level, meta, stamp, time) };
         self.write_new(&inode.to_block())
     }
 
@@ -2676,7 +2684,127 @@ impl<D: BlockDevice> Volume<D> {
         }
         let blocks = self.file_blocks(&inode)?;
         // (An inode of an older layout has one name.)
-        self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, modified, 1)
+        self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, modified, 1, inode.attributes)
+    }
+
+    // ---- attributes (J111) ---------------------------------------------
+
+    /// The attributes of the file or symbolic link at `path`, by name.
+    /// A directory has none (J111 gives them to files only).
+    pub fn attributes(&mut self, path: &str) -> Result<Vec<Attribute>> {
+        let (dirs, leaf) = split_leaf(path)?;
+        let entry = self.find(&dirs, leaf)?.ok_or(Error::NotFound)?;
+        if entry.kind == TYPE_DIR {
+            return Ok(Vec::new());
+        }
+        let inode = self.read_inode((entry.inode, entry.check))?;
+        self.attributes_of(&inode)
+    }
+
+    /// One attribute of `path`: None if it has no such one.
+    pub fn attribute(&mut self, path: &str, name: &str) -> Result<Option<Attribute>> {
+        Ok(self.attributes(path)?.into_iter().find(|a| a.name == name))
+    }
+
+    /// An inode's attributes, read through their block's check.
+    fn attributes_of(&mut self, inode: &Inode) -> Result<Vec<Attribute>> {
+        if inode.attributes.0 == 0 {
+            return Ok(Vec::new());
+        }
+        if !inode.is_v8() || self.sb.version < VERSION_ATTRIBUTES {
+            return Err(Error::Corrupt(format!("an inode names attribute block {} on a volume of version {}", inode.attributes.0, self.sb.version)));
+        }
+        let block = self.read_checked(inode.attributes)?;
+        parse_attributes(&block).map_err(|why| Error::Corrupt(format!("attribute block {}: {why}", inode.attributes.0)))
+    }
+
+    /// Gives `path` the attribute `attribute`, in place of one of the
+    /// same name: one commit - its attribute block, its inode and the
+    /// directories above it. The file is changed now (`ctime`); its
+    /// stamp and modified time stay, so `make` sees no change to it.
+    ///
+    /// Refused: a directory (IsDirectory), a name that is not one
+    /// (Name), a value its type does not allow (BadSize), and
+    /// attributes that would no longer fit their block (TooBig).
+    pub fn set_attribute(&mut self, path: &str, attribute: Attribute) -> Result<()> {
+        if !valid_attribute_name(&attribute.name) {
+            return Err(Error::Name);
+        }
+        if !valid_attribute_value(attribute.kind, attribute.value.len()) {
+            return Err(Error::BadSize);
+        }
+        self.change_attributes(path, |list| {
+            match list.binary_search_by(|a| a.name.as_str().cmp(&attribute.name)) {
+                Ok(at) if list[at] == attribute => return false,
+                Ok(at) => list[at] = attribute,
+                Err(at) => list.insert(at, attribute),
+            }
+            true
+        })
+        .map(|_| ())
+    }
+
+    /// Takes the attribute `name` from `path`: whether it had it. One
+    /// commit, as `set_attribute`; none if it had not.
+    pub fn remove_attribute(&mut self, path: &str, name: &str) -> Result<bool> {
+        self.change_attributes(path, |list| {
+            let before = list.len();
+            list.retain(|a| a.name != name);
+            list.len() != before
+        })
+    }
+
+    /// Gives `path` exactly the attributes `list` - what a copy does.
+    pub fn set_attributes(&mut self, path: &str, mut list: Vec<Attribute>) -> Result<()> {
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list.dedup_by(|a, b| a.name == b.name);
+        if list.iter().any(|a| !valid_attribute_name(&a.name)) {
+            return Err(Error::Name);
+        }
+        if list.iter().any(|a| !valid_attribute_value(a.kind, a.value.len())) {
+            return Err(Error::BadSize);
+        }
+        self.change_attributes(path, |now| {
+            let changed = *now != list;
+            *now = list;
+            changed
+        })
+        .map(|_| ())
+    }
+
+    /// The attributes of `path` changed by `edit`, which says whether it
+    /// changed them; if it did, one commit. Whether it did.
+    fn change_attributes(&mut self, path: &str, edit: impl FnOnce(&mut Vec<Attribute>) -> bool) -> Result<bool> {
+        let (dirs, leaf) = split_leaf(path)?;
+        let entry = self.find(&dirs, leaf)?.ok_or(Error::NotFound)?;
+        if entry.kind == TYPE_DIR {
+            return Err(Error::IsDirectory);
+        }
+        let inode = self.read_inode((entry.inode, entry.check))?;
+        let mut list = self.attributes_of(&inode)?;
+        if !edit(&mut list) {
+            return Ok(false);
+        }
+        let block = attributes_block(&list).ok_or(Error::TooBig)?;
+        // Raised before the first attribute is written, as every version
+        // is: older code must not mount a volume with blocks it cannot see.
+        self.allow_checksums()?;
+        self.raise_version(VERSION_ATTRIBUTES)?;
+        self.change(|v| {
+            let entry = v.find(&dirs, leaf)?.ok_or(Error::NotFound)?;
+            let mut pointer = (entry.inode, entry.check);
+            if !v.read_inode(pointer)?.is_v8() {
+                pointer = v.inode_with_meta(pointer, |_, _| {})?;
+            }
+            let mut inode = v.read_inode(pointer)?;
+            inode.attributes = if list.is_empty() { (0, 0) } else { v.write_new(&block)? };
+            inode.meta.changed = v.time_now();
+            let new = v.write_new(&inode.to_block())?;
+            let replaced = DirEntry { inode: new.0, check: new.1, ..entry };
+            let root = v.rewrite_path(&dirs, leaf, Some(replaced))?;
+            v.commit(root)
+        })?;
+        Ok(true)
     }
 
     /// When the file last changed: the generation of the commit that
@@ -3419,7 +3547,7 @@ impl<D: BlockDevice> Volume<D> {
                     }
                     let meta = if inode.is_v8() { inode.meta } else { Meta { changed: inode.time, ..Meta::new(MODE_FILE) } };
                     let links = if inode.is_v8() { inode.links } else { 1 };
-                    self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time, links)?
+                    self.write_inode8_as(inode.size, inode.kind, blocks, meta, inode.stamp, inode.time, links, inode.attributes)?
                 }
                 // A name of a file in the inode table (J109): a number,
                 // no block; the table's entry is upgraded as a file.
@@ -6795,5 +6923,189 @@ mod tests {
         assert_eq!(v.reserve(Spending::Change), map + REMOVAL_SPARE);
         let small = fresh();
         assert_eq!(small.reserve(Spending::Change) - small.reserve(Spending::Removal), TOTAL / 64);
+    }
+
+    // ---- attributes (J111) ---------------------------------------------
+
+    use crate::format::attribute_type;
+
+    fn text(name: &str, value: &str) -> Attribute {
+        Attribute::new(name, attribute_type::STRING, value.as_bytes())
+    }
+
+    fn names_of(v: &mut Volume<MemDevice>, path: &str) -> Vec<String> {
+        v.attributes(path).unwrap().into_iter().map(|a| a.name).collect()
+    }
+
+    #[test]
+    fn attributes_survive_a_remount_and_raise_the_volume_to_version_10() {
+        let mut v = checked();
+        v.put("mail", b"Hello").unwrap();
+        assert_eq!(v.attributes("mail").unwrap(), vec![]);
+        assert_eq!(v.superblock().version, VERSION_CHECKSUMS, "no attribute yet, no new version");
+        v.set_attribute("mail", text("MAIL:from", "alice")).unwrap();
+        v.set_attribute("mail", Attribute::new("rating", attribute_type::INT32, &4i32.to_le_bytes())).unwrap();
+        v.set_attribute("mail", text("MAIL:subject", "lunch")).unwrap();
+        assert_eq!(v.superblock().version, VERSION_ATTRIBUTES);
+        let mut v = remount(v);
+        assert_eq!(names_of(&mut v, "mail"), ["MAIL:from", "MAIL:subject", "rating"]);
+        assert_eq!(v.attribute("mail", "MAIL:from").unwrap(), Some(text("MAIL:from", "alice")));
+        assert_eq!(v.attribute("mail", "nothing").unwrap(), None);
+        // In place of one of the same name.
+        v.set_attribute("mail", text("MAIL:from", "bob")).unwrap();
+        assert_eq!(v.attribute("mail", "MAIL:from").unwrap().unwrap().value, b"bob");
+        assert!(v.remove_attribute("mail", "MAIL:subject").unwrap());
+        assert!(!v.remove_attribute("mail", "MAIL:subject").unwrap());
+        let mut v = remount(v);
+        assert_eq!(names_of(&mut v, "mail"), ["MAIL:from", "rating"]);
+        assert_eq!(contents(&mut v, "mail"), b"Hello");
+    }
+
+    #[test]
+    fn setting_an_attribute_keeps_the_stamp_and_the_contents() {
+        let mut v = checked();
+        v.put("f", &pattern(3 * BLOCK_SIZE, 1)).unwrap();
+        let before = inode_of(&mut v, "f");
+        v.set_attribute("f", text("a", "1")).unwrap();
+        let after = inode_of(&mut v, "f");
+        assert_eq!(after.stamp, before.stamp, "make sees no change");
+        assert_eq!(after.time, before.time);
+        assert_eq!(after.blocks, before.blocks, "the data is shared");
+        assert_ne!(after.attributes.0, 0);
+        // The same value again changes nothing: no commit.
+        let generation = v.superblock().generation;
+        v.set_attribute("f", text("a", "1")).unwrap();
+        assert_eq!(v.superblock().generation, generation);
+    }
+
+    #[test]
+    fn writes_truncations_metadata_renames_and_links_keep_attributes() {
+        let mut v = checked();
+        v.put("f", b"one").unwrap();
+        v.set_attribute("f", text("keep", "me")).unwrap();
+        v.write_at("f", 100_000, b"far").unwrap();
+        v.truncate("f", 2).unwrap();
+        v.put("f", b"new contents").unwrap();
+        v.set_mode("f", 0o600).unwrap();
+        v.set_times("f", Some(1), Some(2)).unwrap();
+        v.make_directory("d").unwrap();
+        v.rename("f", "d/g").unwrap();
+        v.link("d/g", "h").unwrap();
+        assert_eq!(names_of(&mut v, "h"), ["keep"]);
+        // A change through one name is seen through the other.
+        v.set_attribute("h", text("more", "x")).unwrap();
+        let mut v = remount(v);
+        assert_eq!(names_of(&mut v, "d/g"), ["keep", "more"]);
+        assert_eq!(contents(&mut v, "d/g"), b"new contents");
+        v.symlink("s", b"h").unwrap();
+        v.set_attribute("s", text("on", "a link")).unwrap();
+        assert_eq!(names_of(&mut remount(v), "s"), ["on"]);
+    }
+
+    #[test]
+    fn removing_a_file_with_attributes_returns_every_block() {
+        let mut v = checked();
+        v.put("keep", b"x").unwrap();
+        let free = v.free_blocks();
+        v.put("f", &pattern(5 * BLOCK_SIZE, 3)).unwrap();
+        v.set_attribute("f", text("a", "1")).unwrap();
+        v.set_attribute("f", text("b", "2")).unwrap();
+        v.delete("f").unwrap();
+        assert_eq!(v.free_blocks(), free);
+        v.put("g", b"y").unwrap();
+        let free = v.free_blocks();
+        v.set_attribute("g", text("a", "1")).unwrap();
+        assert!(v.remove_attribute("g", "a").unwrap());
+        assert_eq!(v.free_blocks(), free, "the last one gone, its block too");
+        assert_eq!(inode_of(&mut v, "g").attributes, (0, 0));
+        assert_eq!(remount(v).free_blocks(), free);
+    }
+
+    #[test]
+    fn what_attributes_cannot_be_is_refused_and_changes_nothing() {
+        let mut v = checked();
+        v.put("f", b"x").unwrap();
+        v.make_directory("d").unwrap();
+        v.set_attribute("f", Attribute::new("big", attribute_type::RAW, &[1; 3000])).unwrap();
+        let generation = v.superblock().generation;
+        let free = v.free_blocks();
+        let too_big = v.set_attribute("f", Attribute::new("more", attribute_type::RAW, &[2; 2000]));
+        assert!(matches!(too_big, Err(Error::TooBig)), "{too_big:?}");
+        assert!(matches!(v.set_attribute("f", text("", "x")), Err(Error::Name)));
+        assert!(matches!(v.set_attribute("f", text("a\0b", "x")), Err(Error::Name)));
+        let wrong = Attribute::new("n", attribute_type::INT32, &[1, 2]);
+        assert!(matches!(v.set_attribute("f", wrong), Err(Error::BadSize)));
+        assert!(matches!(v.set_attribute("d", text("a", "b")), Err(Error::IsDirectory)));
+        assert!(matches!(v.set_attribute("nothing", text("a", "b")), Err(Error::NotFound)));
+        assert_eq!(v.superblock().generation, generation);
+        assert_eq!(v.free_blocks(), free);
+        assert_eq!(names_of(&mut v, "f"), ["big"]);
+        assert_eq!(v.attributes("d").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn set_attributes_gives_exactly_the_list() {
+        let mut v = checked();
+        v.put("f", b"x").unwrap();
+        v.set_attribute("f", text("old", "1")).unwrap();
+        v.set_attributes("f", vec![text("z", "1"), text("a", "2")]).unwrap();
+        assert_eq!(names_of(&mut v, "f"), ["a", "z"]);
+        v.set_attributes("f", Vec::new()).unwrap();
+        assert_eq!(inode_of(&mut v, "f").attributes, (0, 0));
+    }
+
+    #[test]
+    fn an_older_volume_gets_attributes_and_its_file_is_upgraded() {
+        let mut v = fresh();
+        v.put("f", b"old layout").unwrap();
+        assert!(!inode_of(&mut v, "f").is_v8());
+        v.set_attribute("f", text("a", "1")).unwrap();
+        let mut v = remount(v);
+        assert!(inode_of(&mut v, "f").is_v8());
+        assert_eq!(v.superblock().version, VERSION_ATTRIBUTES);
+        assert_eq!(names_of(&mut v, "f"), ["a"]);
+        assert_eq!(contents(&mut v, "f"), b"old layout");
+    }
+
+    #[test]
+    fn a_damaged_attribute_block_is_an_error_not_wrong_attributes() {
+        let mut v = checked();
+        v.put("f", b"x").unwrap();
+        v.set_attribute("f", text("a", "1")).unwrap();
+        let block = inode_of(&mut v, "f").attributes.0;
+        flip(&mut v, block);
+        assert!(matches!(v.attributes("f"), Err(Error::Checksum(_))), "{:?}", v.attributes("f"));
+        assert_eq!(contents(&mut v, "f"), b"x", "the file itself is still read");
+    }
+
+    #[test]
+    fn a_power_cut_while_setting_attributes_leaves_old_or_new_state() {
+        let mut v = checked();
+        v.put("f", b"contents").unwrap();
+        v.set_attribute("f", text("first", "1")).unwrap();
+        let base = v.into_device();
+        let mut cuts = 0;
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.set_attribute("f", text("second", "2")).is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let mut v = Volume::mount(device).expect("volume must always mount");
+            let names = names_of(&mut v, "f");
+            let at = format!("after {writes_allowed} writes");
+            if done {
+                assert_eq!(names, ["first", "second"], "{at}");
+            } else {
+                assert!(names == ["first"] || names == ["first", "second"], "{at}: {names:?}");
+            }
+            assert_eq!(contents(&mut v, "f"), b"contents", "{at}");
+            v.check_against_walk("after a cut").unwrap();
+            if done {
+                break;
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 3, "only {cuts} cut points were tried");
     }
 }

@@ -172,6 +172,50 @@ fn the_cursor_moves_and_text_goes_in_where_it_is() {
 }
 
 #[test]
+fn ctrl_and_alt_with_the_arrows_move_by_words() {
+    let mut t = Typing::new(80);
+    t.keys(b"cp /bin/old.txt  new");
+    // Ctrl+Left: to the start of "new", then over the blanks to "txt".
+    t.keys(b"\x1b[1;5D");
+    assert_eq!(t.shows().1, 17);
+    t.keys(b"\x1b[1;5D");
+    assert_eq!(t.shows().1, 12);
+    // Alt+B (ESC b), and Alt+Left (ESC [ 1 ; 3 D): "old", then "bin".
+    t.keys(b"\x1bb");
+    assert_eq!(t.shows().1, 8);
+    t.keys(b"\x1b[1;3D");
+    assert_eq!(t.shows().1, 4);
+    // Text goes in where the cursor is.
+    t.keys(b"s");
+    assert_eq!(t.line(), "cp /sbin/old.txt  new");
+    // Ctrl+Right: to the end of "sbin"; Alt+F (ESC f): of "old".
+    t.keys(b"\x1b[1;5C");
+    assert_eq!(t.shows(), ("taaj:/> cp /sbin/old.txt  new".to_string(), 8));
+    t.keys(b"\x1bf");
+    assert_eq!(t.shows().1, 12);
+    // Past the last word, and back before the first: the line's ends.
+    t.keys(b"\x1b[1;5C\x1b[1;5C\x1b[1;5C");
+    assert_eq!(t.shows().1, 21);
+    t.keys(b"\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D");
+    assert_eq!(t.shows().1, 0);
+    // Shift with an arrow is the arrow; plain Left is still one character.
+    t.keys(b"\x1b[1;2C\x1b[C\x1b[D");
+    assert_eq!(t.shows().1, 1);
+    // Ctrl+Delete (ESC [ 3 ; 5 ~) is Delete; ESC and another letter
+    // is that letter, as before.
+    t.keys(b"\x1b[3;5~\x1bx");
+    assert_eq!(t.line(), "cx /sbin/old.txt  new");
+    // A word sequence cut into pieces, as the serial port sends it:
+    // from after "cx" over the blank and "sbin".
+    t.keys(b"\x1b[1");
+    t.keys(b";5");
+    t.keys(b"C");
+    assert_eq!(t.shows().1, 8);
+    t.keys(b"\n");
+    assert_eq!(t.lines, ["cx /sbin/old.txt  new"]);
+}
+
+#[test]
 fn ctrl_u_k_and_w_cut() {
     let mut t = Typing::new(80);
     t.keys(b"cat one two  ");

@@ -426,7 +426,7 @@ Rust notes: `?` after an expression that returns a `Result` means "if this is an
 
 **The BAR, cut short of the MSI-X table.** One subtle rule protects the whole of memory. An MSI-X table entry (section 4) is "write this value to this address". A driver that could edit the table could make its device write *anywhere*. NVMe and xHCI controllers often put the table inside the same BAR as their registers. So the kernel hands out the BAR only up to the first MSI-X structure in it, in whole pages:
 
-`kernel/kernel64/src/devices.rs:173-199`
+`kernel/kernel64/src/devices.rs:174-200`
 ```rust
         Bar::Memory { base, mut size, .. } => {
             if base == 0 || size > BAR_MAX {
@@ -645,7 +645,7 @@ pub struct InterruptLine {
 
 **Setting up MSI-X** for entry `index`: the kernel gets a fresh line and a (address, data) pair from the interrupt controller for CPU `index`, writes the table entry with volatile stores, and turns MSI-X on.
 
-`kernel/kernel64/src/devices.rs:248-284`
+`kernel/kernel64/src/devices.rs:249-285`
 ```rust
 /// Points the device's MSI-X message `index` at a new device line,
 /// raised on CPU `index` (K79), and turns MSI-X on. None if it has no

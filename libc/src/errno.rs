@@ -78,6 +78,8 @@ pub const EDESTADDRREQ: c_int = 89;
 pub const ENOPROTOOPT: c_int = 92;
 pub const EPROTONOSUPPORT: c_int = 93;
 pub const EOPNOTSUPP: c_int = 95;
+/// The same number (errno.h): attributes on files that keep none (J111).
+pub const ENOTSUP: c_int = EOPNOTSUPP;
 pub const EAFNOSUPPORT: c_int = 97;
 pub const EADDRINUSE: c_int = 98;
 pub const ENETUNREACH: c_int = 101;
@@ -166,7 +168,7 @@ pub const MESSAGES: &[(c_int, &str)] = &[
     (EDESTADDRREQ, "the socket is not connected to anything\0"),
     (ENOPROTOOPT, "no such option\0"),
     (EPROTONOSUPPORT, "only TCP is spoken from C so far\0"),
-    (EOPNOTSUPP, "a socket cannot do that\0"),
+    (EOPNOTSUPP, "not supported: by a socket, or by files that keep no attributes\0"),
     (EAFNOSUPPORT, "only IPv4 addresses are known here\0"),
     (EADDRINUSE, "another program has that port\0"),
     (ENETUNREACH, "that address is not on this network, and there is no way out of it\0"),
