@@ -15,6 +15,7 @@
 //! | `chacha20`, `poly1305`, `chacha20poly1305` | RFC 8439's AEAD |
 //! | `aes`, `gcm` | AES-128, -192, -256, and GCM over it |
 //! | `x25519` | key agreement (RFC 7748) |
+//! | `p256` | NIST P-256 points and scalars, and the hash-to-curve map, for WPA3's SAE |
 //! | `ed25519` | signatures (RFC 8032) |
 //! | `argon2` | Argon2id, for passwords (RFC 9106) |
 //! | `suite` | one interface over both libraries: `Ours` and `Audited` |
@@ -60,6 +61,7 @@ pub mod gcm;
 pub mod hkdf;
 pub mod hmac;
 pub mod keywrap;
+pub mod p256;
 pub mod pbkdf2;
 pub mod poly1305;
 mod scalar25519;

@@ -42,6 +42,10 @@ pub trait Suite {
     /// RFC 7748's function: the result may be zero.
     fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32];
     fn x25519_public(secret: &[u8; 32]) -> [u8; 32];
+    /// P-256: `scalar` (big-endian, below the group's order) times the
+    /// point x || y. BadKey if the point is not on the curve, the scalar
+    /// not below the order, or the result the identity.
+    fn p256_mul(point: &[u8; 64], scalar: &[u8; 32]) -> Result<[u8; 64], Error>;
     /// BadKey for an all-zero result.
     fn x25519_shared(secret: &[u8; 32], their_public: &[u8; 32]) -> Result<[u8; 32], Error> {
         let shared = Self::x25519(secret, their_public);
@@ -105,6 +109,11 @@ impl Suite for Ours {
     }
     fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
         crate::x25519::public(secret)
+    }
+    fn p256_mul(point: &[u8; 64], scalar: &[u8; 32]) -> Result<[u8; 64], Error> {
+        let point = crate::p256::EcPoint::from_bytes(point).ok_or(Error::BadKey)?;
+        let scalar = crate::p256::Scalar::from_bytes(scalar).ok_or(Error::BadKey)?;
+        point.multiply(&scalar).to_bytes().ok_or(Error::BadKey)
     }
     fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
         crate::ed25519::public(seed)

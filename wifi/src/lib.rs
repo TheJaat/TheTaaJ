@@ -11,6 +11,7 @@
 //! | `llc` | data frames to Ethernet frames and back, so the network service sees a Wi-Fi card as any other |
 //! | `eapol` | EAPOL-Key frames |
 //! | `keys` | WPA2's PSK, PRF and KDF, the pairwise keys, the MIC |
+//! | `sae` | WPA3-Personal's SAE (commit and confirm): the PMK from a password |
 //! | `handshake` | the 4-way and group key handshakes, as the station (supplicant) |
 //! | `ccmp` | CCMP: data frames encrypted and checked, with replay counters |
 //!
@@ -31,6 +32,9 @@ pub mod frame;
 pub mod handshake;
 pub mod keys;
 pub mod llc;
+pub mod sae;
+#[cfg(test)]
+mod test_ap;
 
 /// A MAC address.
 pub type Mac = [u8; 6];
@@ -58,6 +62,11 @@ pub enum Error {
     /// one the access point's beacon had: someone in between offered a
     /// weaker cipher. The standard's answer is to leave the network.
     Downgrade,
+    /// The access point answered with this status code: no.
+    Refused(u16),
+    /// SAE gave up: too many retransmissions or failed confirms
+    /// (dot11RSNASAESync), or its send-confirm counter ran out.
+    Failed,
 }
 
 /// Bytes from `data` at `at`, or `Truncated`.

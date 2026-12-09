@@ -15,7 +15,11 @@ uses them and leaving out each file in turn:
   hash/ghash_ctmul64.c aead/gcm.c
   codec/dec32be.c codec/enc32be.c codec/dec64be.c codec/enc64be.c
   codec/dec32le.c codec/enc32le.c
-Not copied: the rest of src/ (TLS, X.509, RSA, EC, the other AES and
+Also copied (wifi-2, for SAE's P-256, checked the same way against the
+same tarball, whose SHA-256 above was checked again): ec/ec_p256_m31.c,
+the constant-time P-256 with 31-bit limbs, and codec/ccopy.c, the one
+file it needs besides those above.
+Not copied: the rest of src/ (TLS, X.509, RSA, the other EC code, the other AES and
 GHASH implementations), the tests, tools, samples, T0.
 
 TheTaaJ's crypto crate (K177) builds it with its `audited` feature
