@@ -49,6 +49,10 @@ Three programs, each with one job (the microkernel way, as the wired cards are):
 - **Why not in one program**: a second card's driver must not write the station again (the reason `wifi-1` gives for a crate of its own), and a driver - the code closest to a closed blob and to DMA - should hold no keys it does not need.
 - **The IOMMU**: the driver's DMA memory (rings, frame buffers) in its own domain, as for every driver (K27); a USB card gets none of its own (the xHCI controller's).
 
+## For the user
+
+**A decision for the morning list: closed firmware.** Most laptops' Wi-Fi cards (Intel's, Realtek's, MediaTek's) do nothing without a closed firmware file from their maker. The recommendation: **yes, support them - loaded from the user's own disk, never in the repository** (the repository is public and the licences are the makers'), the driver saying plainly when a card needs a file it does not have; and **the open AR9271 first**, so that Wi-Fi works with nothing closed and nothing in TheTaaJ depends on a blob. Nothing that needs a blob is built until the user decides (the coordinator's instruction, 2026-12-09).
+
 ## What is next
 
 - The `wlan` protocol written as IDL, agreed with TheJat-WSL (the `Rx`/`Tx` messages above are the proposal).
