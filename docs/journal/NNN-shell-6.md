@@ -84,6 +84,8 @@
     - `echo $tabv` Tab becomes `echo $tabvar `.
   - gui-test: the second terminal's shell gets `trap 'notify bye from the trap' EXIT`, and its `exit` logs the notification.
 
+- **Where the boot tests ran:** on one detached merge of term-3, shell-6 and toolkit-1 in TheTaaJ-desktop (66a4ad70, TheKernel cb8a915), under the lock. boot64-test, gui64-test, edit64-test, aarch64-test, aarch64-gui-test and aarch64-edit-test all passed, the last run after bugs 1-3 of the three journals were fixed. The branches change different files, apart from merges of shell.rs and gui-test.sh where each side was kept whole.
+
 ## Not done
 
 - Options' descriptions (the text after an option in a description) are kept in the file but not shown. A list with descriptions is a later step.
