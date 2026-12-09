@@ -13,7 +13,7 @@ This guide makes a small application step by step: `greet`, a window with a fiel
 |---|---|---|
 | `taaj::app::App` | Your window: opened on the window server, its events turned into keys, pointer reports, Escape, the close box; the theme, the fonts and the screen reader | `user/src/app.rs` |
 | `gui::widgets` | What a window is made of: `Form` (the widgets and the keyboard's focus), `TextField`, `List`, `Menu`, `MenuBar`, `Dialog`, `Tree`, labels; the layout helpers `column`, `row`, `inset` | `gui/src/widgets.rs` |
-| `gui::toolkit` | `Button`, `Label`, `Theme` (the colours), text sizes | `gui/src/toolkit.rs` |
+| `gui::toolkit` | `Button`, `Label` (and `draw_large`, 1.1), `Theme` (the colours), text sizes | `gui/src/toolkit.rs` |
 | `gui::text::Key` | A key: a character, Enter, the arrows, Ctrl with a letter | `gui/src/text.rs` |
 | The window protocol | What `App` speaks with the window server; you need not speak it yourself | `idl/window.idl`, `docs/protocols/` |
 
@@ -32,6 +32,8 @@ The whole program is `user/src/bin/greet.rs`; its comments are numbered as the s
    - `AppEvent::Theme`: high contrast was turned on or off and `app.theme` is the new one: draw everything again.
    - Anything else that the form says changed (`Redraw`, `Changed`): draw again.
 7. **Keep the work apart from the window**: `greeting(name)` is a plain function. Anything worth testing belongs in such functions, or in a crate of its own that `cargo test` runs on the host (as `gui::calc` is for `calc`).
+
+**More than a form (1.1).** A program that shows time passing waits with `app.next_until(tick)`, which gives the next event or None at the tick: draw again then. One that has more than a form can show - a month's days, a large clock - draws it with `app.draw_with(&form, |surface, theme, glyphs, format| ...)`: a `Grid` (`grid.draw(...)`, its `key` and `pointer` given what the form does not take), or `Label { rect }.draw_large(surface, text, scale, theme)`. `app.attention()` marks the window's task bar button; `app.notify(text)` shows a notification. `clock` and `calendar` use them all.
 
 Write to the kernel's log with a `[name]` prefix (`taaj::debug_write`), as greet's `log!` does: it is what the boot tests read, and what you read when something goes wrong.
 
@@ -74,6 +76,7 @@ Writing the lock refuses a version that does not fit the change.
 | Version | What changed |
 |---|---|
 | 1.0 | The first stable interface (K275, `toolkit-1`). |
+| 1.1 | Added (desktop-9, for K236's `clock` and `calendar`): `widgets::Grid` and `GridOutcome` (cells of text, one selected, one marked; drawn beside a form, not in it); `toolkit::Label::draw_large`; `App::attention`, `App::notify`, `App::draw_with` (a form, then what the program draws over it) and `App::next_until` (an event or a deadline). Also `toolkit::Looks` and `App::looks`, made by desktop-4/desktop-5 before the lock knew them. |
 
 ## Later
 

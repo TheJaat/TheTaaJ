@@ -1,8 +1,9 @@
 //! clock (K236): the time of day (UTC: the time zone is libc's, J103), a
 //! stopwatch and a countdown timer, on the toolkit. `clock` shows the
 //! time and the stopwatch; `clock timer SECONDS` starts a timer, and
-//! when it is done the window asks for the user's attention (K126) and
-//! the screen reader says so (K127). Space starts and stops whichever is
+//! when it is done the window asks for the user's attention (K126), a
+//! notification says so, and so does the screen reader (K127). The time
+//! is drawn large (`Label::draw_large`, toolkit 1.1). Space starts and stops whichever is
 //! shown, R resets, T switches between the stopwatch and the timer;
 //! its buttons do the same. The arithmetic is `gui::clock` (host-tested).
 
@@ -17,7 +18,7 @@ use core::fmt::Write;
 
 use gui::clock::{civil, duration, Stopwatch, Timer, WEEKDAYS};
 use gui::text::Key;
-use gui::toolkit::Button;
+use gui::toolkit::{Button, Label};
 use gui::widgets::{column, inset, row, Form, FormEvent, Size, Widget};
 use taaj::app::{App, AppEvent};
 use taaj::{eprintln, Buffer};
@@ -25,7 +26,9 @@ use taaj::{eprintln, Buffer};
 taaj::program!(main);
 
 const WIDTH: u32 = 300;
-const HEIGHT: u32 = 200;
+const HEIGHT: u32 = 230;
+/// The time's size: three times the usual text.
+const LARGE: u32 = 3;
 /// How often the window is drawn again while something runs: ten times
 /// a second (the tenths shown); once a second otherwise.
 const FAST: u64 = 10;
@@ -64,14 +67,18 @@ impl Clock {
     fn show(&mut self) {
         let now = taaj::monotonic_ns();
         let (date, h, m, s) = civil(taaj::realtime_ns());
-        self.set(0, alloc::format!("{h:02}:{m:02}:{s:02} UTC"));
+        // The time is drawn large over its label's place; the label
+        // keeps the text for the screen reader.
+        let time = alloc::format!("{h:02}:{m:02}:{s:02}");
+        self.set(0, alloc::format!("{time} UTC"));
         self.set(1, alloc::format!("{} {} {} {}", WEEKDAYS[date.weekday()], date.day, gui::clock::MONTHS[date.month as usize - 1], date.year));
         let line = match self.shown {
             Shown::Stopwatch => alloc::format!("stopwatch {}{}", duration(self.watch.elapsed(now)), if self.watch.running() { "" } else { " (stopped)" }),
             Shown::Timer => alloc::format!("timer {} left{}", duration(self.timer.left(now)), if self.timer.running() { "" } else { " (paused)" }),
         };
         self.set(2, line);
-        self.app.draw(&self.form);
+        let place = self.form.widgets[0].rect();
+        self.app.draw_with(&self.form, |surface, theme, _, _| Label { rect: place }.draw_large(surface, time.as_bytes(), LARGE, theme));
     }
 
     fn toggle(&mut self) {
@@ -131,7 +138,7 @@ fn main() -> i64 {
             return 1;
         }
     };
-    let parts = column(inset(app.bounds(), 12), &[Size::Fixed(24), Size::Fixed(24), Size::Fixed(24), Size::Fill(1)], 8);
+    let parts = column(inset(app.bounds(), 12), &[Size::Fixed(48), Size::Fixed(24), Size::Fixed(24), Size::Fill(1)], 8);
     let buttons = row(parts[3], &[Size::Fill(1); 3], 8);
     let widgets = Vec::from([
         Widget::Label { rect: parts[0], text: String::new() },
@@ -155,7 +162,8 @@ fn main() -> i64 {
         let now = taaj::monotonic_ns();
         if clock.timer.done(now) {
             log!("the timer of {} s is done", clock.timer.length / 1_000_000_000);
-            clock.app.window.attention();
+            clock.app.attention();
+            clock.app.notify("clock: the timer is done");
             clock.app.say("the timer is done");
         }
         let Some(event) = event else {

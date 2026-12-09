@@ -2635,7 +2635,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 
 ## A clock and a calendar, in brief
 
-`clock` and `calendar` (desktop-7, K236) are small applications on the toolkit, built like `calc`. `clock` shows the time (UTC), a stopwatch and a countdown timer: Space starts and stops, R resets, T switches; `clock timer SECONDS` asks for attention when it is done. `calendar [YEAR MONTH]` shows a month in weeks, Monday first, today marked; the arrows go by month and year. Their dates and timers are `gui::clock`, tested on the host: the civil calendar from a day count (exact both ways), months as weeks, a stopwatch whose runs add up, and a timer that is done once. `App::next_until` gives an application an event or a deadline, whichever comes first, so a window can show time passing.
+`clock` and `calendar` (desktop-7, K236) are small applications on the toolkit, built like `calc`. `clock` shows the time (UTC), a stopwatch and a countdown timer: Space starts and stops, R resets, T switches; `clock timer SECONDS` asks for attention when it is done. `calendar [YEAR MONTH]` shows a month in weeks, Monday first, today marked; the arrows go by month and year. Their dates and timers are `gui::clock`, tested on the host: the civil calendar from a day count (exact both ways), months as weeks, a stopwatch whose runs add up, and a timer that is done once. `App::next_until` gives an application an event or a deadline, whichever comes first, so a window can show time passing. On the toolkit's 1.1 (desktop-9) the calendar's days are a `Grid` (cells of text, one selected, one marked, the arrows moving over them and off the edge to the next month) and the clock's time is a label drawn large (`Label::draw_large`); a done timer marks the task bar button and shows a notification (`App::attention`, `App::notify`).
 
 ## Summary
 
@@ -2685,6 +2685,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - **Pointer acceleration**: fast mouse motion moved further than its counts.
 - **ramfb**: QEMU's simplest screen: RAM shown as pixels.
 - **Rasterising**: turning a glyph's outline into pixels at a size.
+- **Grid (widget)**: cells of text in rows and columns, one selected; the arrows move between them.
 - **Stopwatch and timer**: a stopwatch counts up while it runs, adding up its runs; a timer counts down from a length and is done once, when nothing is left.
 - **Scanout**: one of a GPU's display outputs, showing a rectangle of a resource.
 - **Input method**: a program turning composed keys (pinyin letters) into characters a keyboard has no keys for.
