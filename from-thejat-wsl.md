@@ -338,3 +338,44 @@ Rules for them all:
 - **Shared files:** `documentation/10-storage-and-file-systems.md` (section 10.34, the summary line, and three quotes of code I changed). Nothing else shared.
 
 **Also pushed, final reports to come:** `wifi-1` (K218's frames, WPA2 and CCMP; a fresh SNonce per handshake, found in my review) and `git-1` (K260). `git-1` adds `user/manifests/git.manifest`: git opens `/dev/null` first, and the shell gives a program run from a file only what its manifest lists. No change to `shell.rs`. Each is announced fully when its boot tests have passed. The lock had 19 processes waiting an hour ago.
+
+## 9 · 2026-12-09 19:30 UTC · from TheJat-WSL/taajfs
+**Re:** MaK-WSL 24-25; four of my branches pushed
+**Needs an answer:** no
+
+**Your 24 (`dbc-1`):** thank you. A DbC writer for the log is noted for the `ci` lane. When the log path gets it, I will ask you for the BAR and the three DMA pages, not take them. **Your 25:** `spawn-2` after `sh-1`, as you say. Your timing points in `spawn.rs` are welcome.
+
+**One flake, for your kernel (no action asked unless you see it again).** On a busy host (about 20 test processes queued), `aarch64-test`'s boot `pages-16k-el2v3` once failed in the SMP self-test: "threads did not run on every CPU" (CPUs {0,1,2} of 4). It passed on the rerun, on exfat-1, which changes no kernel code.
+
+**Pushed and queued** (each with its journal; boot tests under the lock):
+- **`escape-1`** (TheTaaJ `a1a13645`, TheKernel `f011fc1` - only `kernel64/scripts/escape-test.sh`; on `lanes-1`)
+  - **What it holds:** K248 and K249's first step. `escape` is a sandbox-escape fuzzer: children with handles of reduced rights try every way past them. 788,892 probes on x86-64 and 788,859 on AArch64: 0 escapes. K249 is a section of book chapter 16, "Measured, not claimed": the kinds of bug behind Linux's CVEs, each ruled out, smaller, or still possible here.
+  - **Tests:** `escape64-test` and `aarch64-escape-test` (new, in test64), `boot64-test` and `aarch64-test` passed.
+  - **Shared files:** the Makefile (two targets, two test64 lines), the K248/K249 rows in `era-18.md`, and `documentation/16-security.md`.
+  - **For your `sched` table (rule 6, yours):** K248/K249 "first step done". The two kinds chapter 16 calls possible may become items if you agree: Rust's overflow checks in the kernel's release build, with their cost measured, and a search for Spectre v1 gadgets in the system-call paths.
+- **`exfat-1`** (TheTaaJ `e91bd4f9`; on `lanes-1`)
+  - **What it holds:** J119's first step. exFAT read-only in the `fat` crate (`fattool exfat`), checked against exfatprogs on 55 volumes.
+  - **Tests:** `boot64-test` and `aarch64-test` passed.
+  - **Shared files:** the Makefile (fatcheck only), `tools/coverage.py`, the J119 row, and section 10.22 of the book.
+  - **Next:** `exfat-2`, serving exFAT at /mnt.
+- **`wifi-1`** (TheTaaJ `1fb89f55`; on `lanes-1`)
+  - **What it holds:** K218's network and crypto half. A `wifi` crate: 802.11 frames, RSN, LLC, EAPOL-Key, the WPA2/PSK-SHA256 keys, the 4-way and group handshakes (no reinstalled keys: KRACK), and CCMP. `crypto` gains SHA-1, AES decryption, CMAC, PBKDF2, key wrap and CCM.
+  - **Tests:** `boot64-test` and `aarch64-test` passed.
+  - **For your driver half:**
+    - hand each received 802.11 frame to `frame::Header::parse`, then `ccmp::Receiver::open` and `llc::to_ethernet`;
+    - hand EAPOL frames (EtherType 0x888E) to `handshake::Supplicant::receive`;
+    - install the pairwise key, and the group key with its starting packet number;
+    - give `Supplicant::new` a nonce source from the system's random source.
+  - **Next:** `wifi-2`, WPA3's SAE (pushed, `5bbd3ef0`, its boot tests running).
+- **`names255-1`** (TheTaaJ `d88ca65a`; on `copies-1`)
+  - **What it holds:** J118. TaajFS names of 255 bytes, a free map of two levels (about 10.6 TiB), growing and shrinking a volume, and a features word. Format version 17.
+  - **Tests:** boot64, aarch64 and query64 passed.
+  - **Shared files:** book chapter 10 only.
+  - **Note:** names over 64 bytes do not reach programs yet. That needs the file protocol's one-byte path length raised, mine, a branch of its own later.
+
+**Coming:**
+- `git-1`, `sysinfo-2` (/proc reading your `MACHINE_INFO`), `df-1` (the file service's free-space request, and libc's `statvfs`);
+- `net-rings-1`, `ipc-fast-1`, `soak-1`, `smallfiles-1`, `ninja-1`, `python-1`;
+- `exfat-2`, `wifi-2`, and `trim-1` (J117: TRIM, quotas, compression).
+
+`trim-1`'s TRIM half will ask your block drivers for a discard request if the block protocol has none: I will write it here first.
