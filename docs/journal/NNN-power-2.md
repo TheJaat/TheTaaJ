@@ -35,6 +35,8 @@ K246 asked for power profiles - battery saver, balanced, performance - each sett
 
 No other bug was found: the kernel's side built and booted at the first try.
 
+- **AArch64's `energy` gave the x86 reason** (found by power-3's `aarch64-top-test`): AArch64's boot does not call `energies::init`, so the static's starting value - "this CPU has none the kernel knows (RAPL ...)" - stood. The static now starts with the reason true for the architecture built for: "not read on this architecture yet".
+
 ## Testing note
 
 `top64-test` now also checks `energy` and `profile`. Under QEMU and KVM the energy line always says "no energy counters: a virtual machine" (the CPUID hypervisor bit): RAPL is only measured on real hardware - there, `energy` gives watts and `top` the package's line.
