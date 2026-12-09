@@ -1186,6 +1186,20 @@ impl Shell {
                     (Some(_), None) => self.write(b"no display\n"),
                     (None, _) => self.write(b"usage: display zoom N (1, none, to 3)\n"),
                 },
+                // The screen off when idle (K244): after N minutes without
+                // a key or the pointer, 0 never.
+                _ if rest.starts_with("blank") => match (rest["blank".len()..].trim().parse::<u8>().ok().filter(|m| *m <= gui::idle::MOST_MINUTES), self.screen) {
+                    (Some(minutes), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::BLANK, minutes], &[]);
+                        if minutes == 0 {
+                            self.write(b"display: the screen never goes off by itself\n");
+                        } else {
+                            say!(self, "display: the screen goes off after {minutes} minute{} idle\n", if minutes == 1 { "" } else { "s" });
+                        }
+                    }
+                    (Some(_), None) => self.write(b"no display\n"),
+                    (None, _) => say!(self, "usage: display blank MINUTES (0, never, to {})\n", gui::idle::MOST_MINUTES),
+                },
                 // The keyboard layout (K116): the display makes every
                 // keyboard's characters, in the layout chosen here.
                 _ if rest.trim() == "layout" || rest.starts_with("layout ") => {

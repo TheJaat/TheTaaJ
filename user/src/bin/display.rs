@@ -1059,7 +1059,7 @@ impl Server {
         if minutes == 0 {
             println!("[display] the screen never goes off by itself");
         } else {
-            println!("[display] the screen goes off after {minutes} minutes without a key or the pointer");
+            println!("[display] the screen goes off after {minutes} minute{} without a key or the pointer", if minutes == 1 { "" } else { "s" });
         }
     }
 
@@ -2244,6 +2244,8 @@ impl Server {
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
+            // The screen off when idle (K244): `display blank N`.
+            [abi::display::BLANK, minutes] => self.set_blank(minutes),
             [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {
                 mouse.acceleration.set_level(level);
                 println!("[display] pointer acceleration {level}");

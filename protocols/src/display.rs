@@ -26,6 +26,7 @@ pub const OP_ACCEL: u8 = 15;
 pub const OP_CONTRAST: u8 = 16;
 pub const OP_ZOOM: u8 = 17;
 pub const OP_READER: u8 = 18;
+pub const OP_BLANK: u8 = 19;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -604,6 +605,35 @@ impl Reader {
     }
 }
 
+/// The screen off after this many minutes without a key or the pointer (K244): 0 never, at most 240.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blank {
+    pub minutes: u8,
+}
+
+impl Blank {
+    pub const OP: u8 = 19;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.minutes)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let minutes = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Blank { minutes })
+    }
+}
+
 /// The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAnswer {
@@ -656,6 +686,7 @@ pub enum Request<'a> {
     Contrast(Contrast),
     Zoom(Zoom),
     Reader(Reader),
+    Blank(Blank),
 }
 
 impl<'a> Request<'a> {
@@ -681,6 +712,7 @@ impl<'a> Request<'a> {
             Contrast::OP => Contrast::decode(message).map(Request::Contrast),
             Zoom::OP => Zoom::decode(message).map(Request::Zoom),
             Reader::OP => Reader::decode(message).map(Request::Reader),
+            Blank::OP => Blank::decode(message).map(Request::Blank),
             _ => None,
         }
     }
@@ -786,6 +818,11 @@ mod written_tests {
         assert_eq!(Reader::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Reader(sent)));
         assert_eq!(Reader::decode(&out[..n + 1]), None);
+        let sent = Blank { minutes: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Blank::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Blank(sent)));
+        assert_eq!(Blank::decode(&out[..n + 1]), None);
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));
