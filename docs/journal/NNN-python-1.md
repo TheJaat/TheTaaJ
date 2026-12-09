@@ -80,7 +80,12 @@ Many builds and tools need Python: LLVM's and Meson's build scripts, test runner
 - `make python64` and `make python-aarch64`: both build with nothing missing at the link.
 - The test script run by the host's Python 3.14.4: every case, subprocesses among them.
 - `make libc-test`: passed.
-- Boot tests under `/tmp/taaj-test64.lock`: RESULTS.
+- Boot tests, one at a time under `/tmp/taaj-test64.lock`:
+  - `python64-test` passed: "a script whose 26 lines are the host's Python's, the files it wrote, and a traceback with exit code 1";
+  - `aarch64-python-test` passed;
+  - `boot64-test` passed, with clib's "library: 329 checks, all passed", the new ones among them;
+  - `aarch64-test` passed (touched-parts' two).
+- It took six boots to get there; bugs 7, 9 and 12 are what they found.
 
 ## Not done
 
@@ -92,6 +97,6 @@ Many builds and tools need Python: LLVM's and Meson's build scripts, test runner
 
 ## Testing note
 
-- `make python64-test`: "python on TheTaaJ (x86_64) ran: -c, a script whose N lines are the host's Python's, the files it wrote, and a traceback with exit code 1".
+- `make python64-test`: "python on TheTaaJ (x86_64) ran: -c, a script whose 26 lines are the host's Python's, the files it wrote, and a traceback with exit code 1".
 - `make aarch64-python-test`: the same on AArch64.
 - On TheTaaJ: `python3 -c "import sys; print(sys.platform)"` says `thetaaj`.
