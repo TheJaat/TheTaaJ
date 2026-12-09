@@ -649,23 +649,10 @@ fn start_gpu(launcher: Handle, info: &PciDeviceInfo, device: Handle, dma: Handle
     let (told_tx, told_rx) = taaj::channel_create().ok()?;
     let (flushes_tx, flushes_rx) = taaj::channel_create().ok()?;
     taaj::send(info_tx, &info.to_bytes(), &[]).ok()?;
-    // The screens' memory (K232): in pieces of at most 2 MiB, as much as
-    // two monitors need, the driver told where each piece is. Kept here,
-    // as DMA memory is. A kernel or device that has none: the driver's
-    // screen in its DMA memory, as before (one, 2 MiB at most).
-    let mut runs = [(0u64, 0u64); abi::device::PIECES_MAX];
-    if let Ok((screens, count)) = taaj::device::dma_pieces(device, devices::GPU_SCREEN_PAGES, &mut runs) {
-        let mut told = Vec::with_capacity(6 + 16 * count);
-        told.extend_from_slice(b"pieces");
-        for &(physical, bytes) in &runs[..count] {
-            told.extend_from_slice(&physical.to_le_bytes());
-            told.extend_from_slice(&bytes.to_le_bytes());
-        }
-        match taaj::duplicate(screens, READ | WRITE | DUPLICATE | TRANSFER) {
-            Ok(copy) if taaj::send(info_tx, &told, &[copy]).is_ok() => {}
-            _ => println!("[init] the GPU's screens' memory could not be given to its driver"),
-        }
-    }
+    // The screens' memory (K232) is asked for by the driver itself, with
+    // the device's handle, once it knows how many outputs the device has
+    // and their sizes - so that one monitor costs one screen's memory,
+    // not two (desktop-7).
     let grants = [
         (device, 0),
         // (DELEGABLE: the driver gives a copy of it to init, the screen,

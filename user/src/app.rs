@@ -73,6 +73,15 @@ impl App {
         Rect::new(0, 0, self.window.width(), self.window.height())
     }
 
+    /// The next thing that happens before tick `at`, or None at `at`:
+    /// for an application that shows the time (K236's clock).
+    pub fn next_until(&mut self, at: u64) -> Option<AppEvent> {
+        if self.pending.is_empty() && !self.window.event_by(at) {
+            return None;
+        }
+        Some(self.next())
+    }
+
     /// The next thing that happened. A key's bytes may make several keys;
     /// they come one by one.
     pub fn next(&mut self) -> AppEvent {

@@ -122,6 +122,9 @@ pub const GPU_DMA_PAGES: u64 = abi::device::DMA_PAGES_MAX;
 /// The GPU's screens besides (K232): as much as a display controller may
 /// have, in pieces - two 2560x1600 monitors.
 pub const GPU_SCREEN_PAGES: u64 = abi::device::SCREENS_PAGES_MAX;
+/// The size an output with no monitor's own size gets when it is turned
+/// on (the display's Ctrl+Alt+P): the most common, 1024x768.
+pub const GPU_ADDED_SIZE: (u32, u32) = (1024, 768);
 
 /// blk's DMA memory: 9 pages of queue and headers, then 128 KiB for each
 /// of the 8 requests it has in flight at most (K10,

@@ -734,6 +734,10 @@ APP_PROGRAMS += ime
 APP_PROGRAMS += gldemo
 # A reader of local web pages (K235's first step): HTML laid out in a window.
 APP_PROGRAMS += browse
+# The time, a stopwatch and a timer (K236), on the toolkit.
+APP_PROGRAMS += clock
+# A month at a time (K236), on the toolkit.
+APP_PROGRAMS += calendar
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -2762,7 +2766,7 @@ gui64-test: iso64 cprogs64 tfstool-rs
 	@# (APP_PROGRAMS, about 0.5 MB each but gldemo) and the site's pages
 	@# go on this disk; the 12 MiB one had about 260 blocks free before
 	@# them (desktop-5's journal entry, bug 1).
-	$(call make-test-disk,$(GUI64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),ime gldemo browse)
+	$(call make-test-disk,$(GUI64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),ime gldemo browse clock calendar)
 	$(call put-site,$(GUI64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"

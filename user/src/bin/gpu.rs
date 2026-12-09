@@ -23,9 +23,10 @@
 //!      printed (`display bench`), `y` the part of the bench it closes
 //!      (0: what came before the bench).
 //!
-//! Several monitors (K232): with the description may come "pieces" - a
-//! memory object of up to 16 MiB, physically in runs of at most 2 MiB
-//! (the kernel's DMA_PIECES, asked by init), and where each run is.
+//! Several monitors (K232): the driver asks the kernel for "pieces" - a
+//! memory object of up to 32 MiB, physically in runs of at most 2 MiB
+//! (the kernel's DMA_PIECES, with the device's handle), and where each
+//! run is - as much as the device's outputs need (desktop-7).
 //! Then every scanout the device has enabled is laid side by side, from
 //! the left, in one resource as wide as all of them and as tall as the
 //! tallest, its backing the runs (one entry each); each scanout shows
@@ -50,6 +51,7 @@ use abi::{FramebufferInfo, PciDeviceInfo};
 use taaj::{print, println, Handle};
 use virtio::gpu::{self, Batch, Rect};
 use virtio::modern::{self, Given, Mapped, Structures, Wanted};
+use virtio::modern::Registers;
 use virtio::{Buffer, Layout, Queue};
 
 taaj::program!(main);
@@ -95,6 +97,9 @@ struct Gpu {
     resource: u32,
     /// The scanouts showing it.
     scanouts: u32,
+    /// How many outputs the device has (its configuration's
+    /// `num_scanouts`): what the screens' memory is sized for.
+    outputs: u32,
 }
 
 impl Gpu {
@@ -262,6 +267,8 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
         })
     };
     let common = region(structures.common).ok_or("its structures are not inside its BAR")?;
+    // virtio-gpu's configuration: events_read, events_clear, num_scanouts.
+    let outputs = structures.device.and_then(region).map_or(1, |mut config| config.read32(8)).clamp(1, gpu::SCANOUTS_MAX as u32);
     let queue_at = info.dma_size - QUEUE_AREA - COMMAND_AREA;
     // SAFETY: the DMA memory's last pages, mapped here.
     unsafe { memory.add(queue_at as usize).write_bytes(0, QUEUE_AREA as usize) };
@@ -280,7 +287,7 @@ fn start(info: &PciDeviceInfo, structures: &Structures, registers: Handle, dma: 
     let commands_at = queue_at + QUEUE_AREA;
     // SAFETY: the command page, inside the DMA memory.
     let commands = unsafe { memory.add(commands_at as usize) };
-    Ok((Gpu { queue, notify, interrupt, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1 }, memory))
+    Ok((Gpu { queue, notify, interrupt, commands, commands_physical: info.dma_physical + commands_at, fence: 0, resource: RESOURCE, scanouts: 1, outputs }, memory))
 }
 
 fn main() -> i64 {
@@ -311,22 +318,6 @@ fn main() -> i64 {
             return 2;
         }
     };
-    // The screens' memory in pieces (K232), if init had it for us.
-    let mut runs = [(0u64, 0u64); abi::device::PIECES_MAX];
-    let mut screens = None;
-    if matches!(taaj::poll(&[described]), Ok(Some(_))) {
-        let mut handles = [0u64; 1];
-        if let Ok((n, 1)) = taaj::receive(described, &mut message, &mut handles) {
-            if let Some(list) = message[..n].strip_prefix(b"pieces") {
-                let mut count = 0;
-                for (run, one) in runs.iter_mut().zip(list.chunks_exact(16)) {
-                    *run = (u64::from_le_bytes(one[..8].try_into().unwrap_or_default()), u64::from_le_bytes(one[8..].try_into().unwrap_or_default()));
-                    count += 1;
-                }
-                screens = Some((handles[0], count));
-            }
-        }
-    }
     let (mut gpu, memory) = match start(&info, &structures, registers, dma, interrupt) {
         Ok(started) => started,
         Err(why) => {
@@ -342,6 +333,26 @@ fn main() -> i64 {
         gpu::displays(answer)
     });
     let own = enabled.and_then(|all| all[0]);
+    // The screens' memory in pieces (K232), asked of the kernel here with
+    // the device's handle, as much as this device's outputs can show at
+    // once: an enabled one its own size, any other the size it gets when
+    // turned on (devices::GPU_ADDED_SIZE). A device with one output pays
+    // for one screen, not for two (desktop-7: it was 32 MiB whatever).
+    let mut runs = [(0u64, 0u64); abi::device::PIECES_MAX];
+    let mut screens = None;
+    if let Some(all) = enabled {
+        let (aw, ah) = devices::GPU_ADDED_SIZE;
+        // Side by side: as wide as all of them, as tall as the tallest.
+        let sizes = (0..gpu.outputs as usize).map(|n| all[n].map_or((aw, ah), |r| (r.width, r.height)));
+        let wide: u64 = sizes.clone().map(|(w, _)| u64::from(w)).sum();
+        let tall = sizes.map(|(_, h)| u64::from(h)).max().unwrap_or(0);
+        let need = wide * tall * 4;
+        let pages = need.div_ceil(taaj::page_size()).min(devices::GPU_SCREEN_PAGES);
+        match taaj::device::dma_pieces(device, pages, &mut runs) {
+            Ok((pieces, count)) => screens = Some((pieces, count)),
+            Err(error) => println!("[gpu] no screens' memory in pieces ({error:?}): one screen, in the DMA memory"),
+        }
+    }
     // Every enabled scanout, side by side, in the pieces (K232).
     if let (Some((pieces, count)), Some(all)) = (screens, enabled) {
         let mut scanouts = [Rect::default(); gpu::SCANOUTS_MAX];

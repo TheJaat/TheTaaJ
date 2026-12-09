@@ -2602,7 +2602,7 @@ Before gpu-2 the display sent one rectangle joining everything, and the driver s
 
 Composing on the GPU itself (virgl, virtio-gpu's 3D) is the next step of K229; it needs a host with a GPU render node, which neither of the machines that test TheTaaJ has under QEMU.
 
-**Its memory in pieces, and two monitors (desktop-6, K232).** A device may have at most 2 MiB of DMA memory at a time, too little for a 1024x768 screen. A display controller (PCI class 3) alone may ask the kernel for its screens' memory in pieces (`abi::device::DMA_PIECES`): up to 32 MiB as runs of at most 2 MiB, one memory object that the display maps as one framebuffer, and a list of runs the driver gives the device as the resource's backing (RESOURCE_ATTACH_BACKING's entries). With that room the screen is the device's own size (1280x800 in QEMU). Every enabled output gets its rectangle of one resource as wide as the outputs side by side; the driver tells init the monitors, init tells the display (`gui::screen::Layout`), and the display draws **one desktop** across them, each monitor's part copied at **its own scale** (2 on a high-DPI panel). Windows and the pointer move between monitors as anywhere on the desktop. Ctrl+Alt+P turns a second monitor on or off while running, as `xrandr --auto` does: the display lays the desktop out again and sends the driver a LAYOUT message, the driver makes the resource again in the same pieces.
+**Its memory in pieces, and two monitors (desktop-6, K232).** A device may have at most 2 MiB of DMA memory at a time, too little for a 1024x768 screen. A display controller (PCI class 3) alone may ask the kernel for its screens' memory in pieces (`abi::device::DMA_PIECES`): up to 32 MiB as runs of at most 2 MiB, one memory object that the display maps as one framebuffer, and a list of runs the driver gives the device as the resource's backing (RESOURCE_ATTACH_BACKING's entries). With that room the screen is the device's own size (1280x800 in QEMU). Every enabled output gets its rectangle of one resource as wide as the outputs side by side; the driver tells init the monitors, init tells the display (`gui::screen::Layout`), and the display draws **one desktop** across them, each monitor's part copied at **its own scale** (2 on a high-DPI panel). Windows and the pointer move between monitors as anywhere on the desktop. Ctrl+Alt+P turns a second monitor on or off while running, as `xrandr --auto` does: the display lays the desktop out again and sends the driver a LAYOUT message, the driver makes the resource again in the same pieces. The driver asks for the pieces itself, as many as its device's outputs need side by side - a disabled one counted at the 1024x768 it gets when turned on - so a one-monitor GPU at 1280x800 has 4000 KiB, not 32 MiB (desktop-7).
 
 Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the name "audio"; it plays WAV files and records, and the screen reader speaks through it. `make run64 RUN_SOUND=pa` adds a sound card that plays on the host's speakers.
 
@@ -2633,6 +2633,10 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 
 `html` (browse-1, K235) reads HTML as the standard's tokenizer and tree builder do for the common cases, and lays it out in blocks and lines at a width with a browser's default style; `browse FILE.html` shows a local page in a window, follows links inside its site (keys or clicks) and goes back. No CSS, scripts or pictures yet, and no HTTP until the network service has it (K228); the browser itself is NetSurf's engine, ported ([docs/browser.md](../docs/browser.md)). Read more: [NNN HTML read and laid out](../docs/journal/NNN-browse-1.md).
 
+## A clock and a calendar, in brief
+
+`clock` and `calendar` (desktop-7, K236) are small applications on the toolkit, built like `calc`. `clock` shows the time (UTC), a stopwatch and a countdown timer: Space starts and stops, R resets, T switches; `clock timer SECONDS` asks for attention when it is done. `calendar [YEAR MONTH]` shows a month in weeks, Monday first, today marked; the arrows go by month and year. Their dates and timers are `gui::clock`, tested on the host: the civil calendar from a day count (exact both ways), months as weeks, a stopwatch whose runs add up, and a timer that is done once. `App::next_until` gives an application an event or a deadline, whichever comes first, so a window can show time passing.
+
 ## Summary
 
 - The framebuffer is memory; the kernel hands it to a ring-3 service, `display`, as a device memory object. AArch64 gets a screen from QEMU's `ramfb`, described through fw_cfg. `gfx` draws with no machine in it, clipping every call.
@@ -2644,7 +2648,8 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - Keys travel as Linux key codes; the display turns them into characters with a layout chosen while running, repeats held keys the same way for every keyboard, and sends an up only to the window that heard the down.
 - Keys are held, not dropped, when a reader lags, and kept across a display replacement.
 - High contrast reaches inside windows; the magnifier enlarges the desktop round the pointer; a screen reader came later.
-- A GPU's screens get their memory in pieces; two monitors show one desktop, each at its own scale, turned on and off with Ctrl+Alt+P.
+- A GPU's screens get their memory in pieces, as much as its outputs need; two monitors show one desktop, each at its own scale, turned on and off with Ctrl+Alt+P.
+- `clock` and `calendar` are everyday applications on the toolkit; their dates and timers are host-tested.
 - Input methods are programs: Ctrl+Space hands one the keys, and what it commits is typed into the window that had the focus.
 - 3-D is drawn on the CPU by `gl`, a rasteriser with GL ES 2's model, into a program's own memory.
 - `browse` reads and lays out local HTML pages; the full browser is NetSurf, ported.
@@ -2680,6 +2685,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - **Pointer acceleration**: fast mouse motion moved further than its counts.
 - **ramfb**: QEMU's simplest screen: RAM shown as pixels.
 - **Rasterising**: turning a glyph's outline into pixels at a size.
+- **Stopwatch and timer**: a stopwatch counts up while it runs, adding up its runs; a timer counts down from a length and is done once, when nothing is left.
 - **Scanout**: one of a GPU's display outputs, showing a rectangle of a resource.
 - **Input method**: a program turning composed keys (pinyin letters) into characters a keyboard has no keys for.
 - **Candidate**: one of the characters or words the composed letters may stand for.
