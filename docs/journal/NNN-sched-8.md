@@ -66,6 +66,10 @@ No bug in TheTaaJ came up: K253's code and checks passed the first time on TheTa
 | A program cannot raise itself | Kept: the kernel's ceiling check decides every priority; libc only translates numbers. Every real-time request from an ordinary program is refused |
 | Lanes | Kept: `libc/src/sched.rs` changed with TheJat-WSL's yes (mailbox); nothing else of theirs |
 
+## How it was checked
+
+Under the lock, on this branch (KVM): `make schedbench64-test` passed (the realtime line at 1, 2 and 4 CPUs, the split at 2 and 4); `make boot64-test` passed (`clib`'s library checks, among them SCHED_FIFO's EPERM and SCHED_OTHER read back); `make kernel64-test` passed (the host tests, libc's with the sanitizers, `abi`'s 64).
+
 ## Not done
 
 - **K252's fix.** The cause is the cross-CPU interrupt and the far CPU waking, under nested KVM (the PC runs Windows' Hyper-V, WSL2's VM, then QEMU/KVM). A fix inside `sched.rs` would be placement - preferring the waker's CPU for a woken thread when the waker is about to block (as `wake_by_sync` already does for IPC calls) - but a condition variable's signaller does not say it will block, and guessing wrong costs a whole slice. Not clear enough to change tonight. Next: the same measurement under TCG and on the real PC (K1), to tell the nested KVM's share from TheTaaJ's, as K252's row asks; then decide.
