@@ -12,6 +12,9 @@
 //!   fattool IMAGE mv FROM TO
 //!   fattool IMAGE free                        free clusters
 //!   fattool IMAGE kind                        12, 16 or 32
+//!   fattool IMAGE exfat tree|label|free       an exFAT volume (J119), read
+//!   fattool IMAGE exfat cat PATH              only: its paths, label, free
+//!                                             clusters, a file's bytes
 //!
 //! IMAGE@SECTOR is a volume from that sector of the image (a partition).
 
@@ -19,7 +22,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::exit;
 
-use fat::{DeviceError, Kind, Sectors, Volume, SECTOR};
+use fat::{DeviceError, ExFat, Kind, Sectors, Volume, SECTOR};
 
 struct Image {
     file: File,
@@ -97,6 +100,10 @@ fn main() {
         println!("{made:?}");
         return;
     }
+    if arg(2) == "exfat" {
+        exfat(ExFat::mount(image).unwrap_or_else(|e| fail(e)), &args[3..]);
+        return;
+    }
     let mut volume = Volume::mount(image).unwrap_or_else(|e| fail(e));
     volume.set_clock(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0));
     let local = |name: &str| std::fs::read(name).unwrap_or_else(|e| fail(format!("{name}: {e}")));
@@ -140,5 +147,34 @@ fn main() {
     };
     if let Err(error) = result {
         fail(error);
+    }
+}
+
+/// An exFAT volume's commands: the same output as FAT's.
+fn exfat(mut volume: ExFat<Image>, args: &[String]) {
+    fn tree(volume: &mut ExFat<Image>, path: &str) {
+        let mut entries = volume.list(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for entry in entries {
+            let full = if path.is_empty() { entry.name.clone() } else { format!("{path}/{}", entry.name) };
+            if entry.directory {
+                println!("d {full}");
+                tree(volume, &full);
+            } else {
+                println!("f {full} {}", entry.size);
+            }
+        }
+    }
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["tree"] => tree(&mut volume, ""),
+        ["label"] => println!("{}", volume.label()),
+        ["free"] => println!("{}", volume.free_clusters().unwrap_or_else(|e| fail(e))),
+        ["cat", path] => {
+            let entry = volume.find(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+            let mut bytes = vec![0u8; entry.size as usize];
+            let n = volume.read_entry(&entry, 0, &mut bytes).unwrap_or_else(|e| fail(format!("{path}: {e}")));
+            std::io::stdout().write_all(&bytes[..n]).unwrap();
+        }
+        _ => fail("exfat: tree, label, free or cat PATH"),
     }
 }

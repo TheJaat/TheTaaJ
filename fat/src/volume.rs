@@ -112,7 +112,7 @@ impl Entry {
 }
 
 /// A FAT date and time as seconds since 1970.
-fn fat_to_unix(date: u16, time: u16) -> u64 {
+pub(crate) fn fat_to_unix(date: u16, time: u16) -> u64 {
     let year = 1980 + i64::from(date >> 9);
     let month = i64::from((date >> 5) & 0x0F).clamp(1, 12);
     let day = i64::from(date & 0x1F).max(1);
