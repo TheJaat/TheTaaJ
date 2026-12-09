@@ -40,6 +40,7 @@
 use core::sync::atomic::{fence, Ordering};
 
 pub mod mix;
+pub mod quirks;
 
 #[cfg(test)]
 mod tests;
@@ -126,7 +127,12 @@ pub mod verb {
     pub const SET_AMP: u32 = 0x3;
 
     /// Parameters.
+    /// The root node's: the codec's vendor (31:16) and device (15:0).
+    pub const VENDOR_ID: u32 = 0x00;
     pub const NODE_COUNT: u32 = 0x04;
+    /// A converter's (or its group's) sample sizes and rates: bits
+    /// 16-20 are 8, 16, 20, 24 and 32 bits (K242).
+    pub const SUPPORTED_PCM: u32 = 0x0A;
     pub const GROUP_TYPE: u32 = 0x05;
     pub const WIDGET_CAPS: u32 = 0x09;
     pub const PIN_CAPS: u32 = 0x0C;
@@ -186,6 +192,19 @@ pub const COMMAND_WAIT: u64 = 10;
 /// The format word for `rate` Hz, 16 bits, `channels` (1 or 2): the
 /// rates a 48 kHz or 44.1 kHz base gives whole. None for any other.
 pub fn format(rate: u32, channels: u8) -> Option<u16> {
+    format_bits(rate, channels, 16)
+}
+
+/// As `format`, with samples of `bits`: 16, or 24 or 32 - each in a
+/// 32-bit container, the sample at its top (K242). The mixer's 32-bit
+/// stream (24 bits used) is the same bytes for a DAC of 24 or of 32.
+pub fn format_bits(rate: u32, channels: u8, bits: u8) -> Option<u16> {
+    let size: u16 = match bits {
+        16 => 1,
+        24 => 3,
+        32 => 4,
+        _ => return None,
+    };
     // Base (bit 14: 44.1 kHz), multiple (13:11), divisor (10:8).
     let rate_bits: u16 = match rate {
         48_000 => 0,
@@ -200,8 +219,9 @@ pub fn format(rate: u32, channels: u8) -> Option<u16> {
     if !(1..=2).contains(&channels) {
         return None;
     }
-    // Bits per sample (6:4): 001 is 16. Channels - 1 (3:0).
-    Some(rate_bits | 1 << 4 | u16::from(channels - 1))
+    // Bits per sample (6:4): 001 is 16, 011 24, 100 32. Channels - 1
+    // (3:0).
+    Some(rate_bits | size << 4 | u16::from(channels - 1))
 }
 
 /// Why something failed.
@@ -260,13 +280,16 @@ pub struct Controller<B: Bus> {
     /// The output stream interrupts as each BDL entry is read (K239):
     /// set by `interrupts`.
     interrupting: bool,
+    /// The codecs known and their fixes (K241): `quirks::QUIRKS`; a
+    /// test gives its own.
+    pub quirks: &'static [quirks::Quirk],
 }
 
 impl<B: Bus> Controller<B> {
     /// Resets the controller and its link: CRST 0, then 1, then a wait
     /// for the codecs to say they are there (STATESTS).
     pub fn start(bus: B) -> Result<Controller<B>, Failure> {
-        let mut c = Controller { bus, codecs: 0, version: (0, 0), inputs: 0, outputs: 0, interrupting: false };
+        let mut c = Controller { bus, codecs: 0, version: (0, 0), inputs: 0, outputs: 0, interrupting: false, quirks: quirks::QUIRKS };
         let gctl = c.bus.read32(reg::GCTL);
         c.bus.write32(reg::GCTL, gctl & !reg::GCTL_RUN);
         if !c.wait(RESET_WAIT, |bus| bus.read32(reg::GCTL) & reg::GCTL_RUN == 0) {
@@ -327,6 +350,46 @@ impl<B: Bus> Controller<B> {
         self.command(verb::command(codec, node, verb::GET_PARAMETER, which as u8))
     }
 
+    /// A codec's vendor and device id (K241).
+    pub fn vendor(&mut self, codec: u8) -> Result<u32, Failure> {
+        self.parameter(codec, 0, verb::VENDOR_ID)
+    }
+
+    /// The codec's entry in the quirk table, if it has one.
+    pub fn quirk(&mut self, codec: u8) -> Option<&'static quirks::Quirk> {
+        let id = self.vendor(codec).ok()?;
+        quirks::find(self.quirks, id)
+    }
+
+    /// A pin's default configuration: the quirk table's, if it has one
+    /// for this codec and pin (K241), else the codec's own.
+    fn config_default(&mut self, codec: u8, pin: u8) -> Result<u32, Failure> {
+        if let Some(config) = self.quirk(codec).and_then(|q| q.pin(pin)) {
+            return Ok(config);
+        }
+        self.command(verb::command(codec, pin, verb::GET_CONFIG_DEFAULT, 0))
+    }
+
+    /// The largest sample a path's DAC takes, in bits: 32, 24 or 16
+    /// (K242) - its own SUPPORTED_PCM, or its group's when it has none;
+    /// 16 for a codec the quirk table says to keep at 16.
+    pub fn dac_bits(&mut self, path: &Path) -> u8 {
+        if self.quirk(path.codec).is_some_and(|q| q.only_16_bits) {
+            return 16;
+        }
+        let mut pcm = self.parameter(path.codec, path.dac, verb::SUPPORTED_PCM).unwrap_or(0);
+        if pcm == 0 {
+            pcm = self.parameter(path.codec, path.group, verb::SUPPORTED_PCM).unwrap_or(0);
+        }
+        if pcm & 1 << 20 != 0 {
+            32
+        } else if pcm & 1 << 19 != 0 {
+            24
+        } else {
+            16
+        }
+    }
+
     /// A node's children: (first, how many).
     fn children(&mut self, codec: u8, node: u8) -> Result<(u8, u8), Failure> {
         let count = self.parameter(codec, node, verb::NODE_COUNT)?;
@@ -385,7 +448,7 @@ impl<B: Bus> Controller<B> {
                 continue;
             }
             // Port connectivity (31:30): 01 is "nothing is connected".
-            let config = self.command(verb::command(codec, pin, verb::GET_CONFIG_DEFAULT, 0))?;
+            let config = self.config_default(codec, pin)?;
             if config >> 30 == 1 {
                 continue;
             }
@@ -463,7 +526,7 @@ impl<B: Bus> Controller<B> {
                 // Input-capable (pin caps bit 5), and something is
                 // connected (port connectivity 01 is "nothing").
                 let input = self.parameter(codec, next, verb::PIN_CAPS)? & (1 << 5) != 0;
-                let config = self.command(verb::command(codec, next, verb::GET_CONFIG_DEFAULT, 0))?;
+                let config = self.config_default(codec, next)?;
                 if input && config >> 30 != 1 {
                     path.pin = next;
                     return Ok(true);
@@ -821,23 +884,28 @@ pub const START_GRACE_MS: u32 = 100;
 /// read (a segment). The gap of silence an underrun costs.
 pub const AHEAD_OF_CONTROLLER: u32 = SEGMENT as u32;
 
-/// `ms` milliseconds of a stream of `per_second` bytes, in whole frames
-/// (4 bytes: 16-bit stereo, the largest frame there is here).
+/// `ms` milliseconds of a stream of `per_second` bytes, in whole 4-byte
+/// steps (a 16-bit stereo frame; a 32-bit one is two - the ring is
+/// bytes, and what is fed whole frames, so a lead that ends inside one
+/// only means the rest of it is fed with the next).
 pub fn bytes_for(ms: u32, per_second: u32) -> u32 {
     (u64::from(per_second) * u64::from(ms) / 1000 / 4 * 4).max(4) as u32
 }
 
-/// A format word's bytes a second (16-bit samples), and None for a word
-/// `format` would not make.
+/// A format word's bytes a second, and None for a word `format_bits`
+/// would not make.
 pub fn bytes_per_second(format: u16) -> Option<u32> {
     let base = if format & 1 << 14 != 0 { 44_100 } else { 48_000 };
     let multiple = u32::from((format >> 11) & 7) + 1;
     let divisor = u32::from((format >> 8) & 7) + 1;
-    if (format >> 4) & 7 != 1 {
-        return None;
-    }
+    // 16 bits in two bytes; 24 and 32 in four (K242).
+    let container = match (format >> 4) & 7 {
+        1 => 2,
+        3 | 4 => 4,
+        _ => return None,
+    };
     let channels = u32::from(format & 0xF) + 1;
-    Some(base * multiple / divisor * channels * 2)
+    Some(base * multiple / divisor * channels * container)
 }
 
 /// The stream tag the driver uses: any of 1 to 15, the same on both

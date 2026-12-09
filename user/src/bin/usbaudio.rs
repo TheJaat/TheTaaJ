@@ -40,7 +40,7 @@ extern crate alloc;
 
 use abi::audio;
 use alloc::collections::VecDeque;
-use hda::mix::{Frame, Resampler};
+use hda::mix::{self, Format, Frame, Resampler};
 use taaj::{println, Error, Handle};
 use usb::audio::{packets_for, BATCH_PACKETS_MAX, BATCH_SPAN, BUFFER};
 use usb::class::{Message, Place, Sound, What, MESSAGE_MAX};
@@ -306,15 +306,22 @@ impl Driver {
                     answer(to, &reply);
                 }
             }
-            Some((&audio::START, &[a, b, c, d, channels])) => {
-                let rate = u32::from_le_bytes([a, b, c, d]);
+            Some((&audio::START, start)) if start.len() == 5 || start.len() == 6 => {
+                // Any format the mixer's resampler reads (K242: 16, 24
+                // or 32 bits, 1 to 8 channels): made the speaker's rate
+                // here, its samples' size in `put_frame`.
+                let Some(format) = Format::from_start(start) else { return give(audio::UNSUPPORTED) };
+                let (rate, channels) = (format.rate, format.channels);
                 let Some(speaker) = self.speaker.filter(|_| self.buffer.is_some()) else { return give(audio::DEVICE) };
-                let Some(resampler) = Resampler::between(rate, channels, speaker.sound.rate) else { return give(audio::UNSUPPORTED) };
+                let Some(resampler) = Resampler::of(format, speaker.sound.rate) else { return give(audio::UNSUPPORTED) };
                 self.end(audio::OK);
-                println!("[usbaudio] playing: {rate} Hz, {channels} channel(s), made {} Hz, {} channel(s), {}-bit", speaker.sound.rate, speaker.sound.channels, speaker.sound.bits);
+                println!(
+                    "[usbaudio] playing: {rate} Hz, {channels} channel(s), {}-bit, made {} Hz, {} channel(s), {}-bit",
+                    format.bits, speaker.sound.rate, speaker.sound.channels, speaker.sound.bits
+                );
                 self.stream = Some(Stream {
                     rate,
-                    frame_bytes: 2 * usize::from(channels),
+                    frame_bytes: format.frame_bytes(),
                     resampler,
                     queue: VecDeque::new(),
                     held: None,
@@ -440,13 +447,14 @@ fn map_buffer(memory: Handle) -> Option<*mut u8> {
 fn put_frame(frame: Frame, sound: &Sound, out: &mut [u8]) {
     let bytes = usize::from(sound.sample_bytes);
     for channel in 0..usize::from(sound.channels) {
+        // The resampler's frames are 24-bit (K242).
         let sample = match (sound.channels, channel) {
-            (1, _) => ((i32::from(frame.0) + i32::from(frame.1)) / 2) as i16,
+            (1, _) => (frame.0 + frame.1) / 2,
             (_, 0) => frame.0,
             (_, 1) => frame.1,
             _ => 0,
         };
-        let wide = (i32::from(sample) << 16).to_le_bytes();
+        let wide = (sample.clamp(-mix::FULL, mix::FULL - 1) << 8).to_le_bytes();
         // The top `bytes` bytes of the 32-bit sample.
         out[channel * bytes..(channel + 1) * bytes].copy_from_slice(&wide[4 - bytes..]);
     }

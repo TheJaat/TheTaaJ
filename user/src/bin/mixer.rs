@@ -4,9 +4,12 @@
 //! whatever was playing. This program stands between it and the
 //! programs - they reach it by the name "audio", as they reached the
 //! driver - and gives each program a stream of its own (a *session*:
-//! `abi::audio::OPEN`), at its own rate and channels. Each is made the
-//! mixer's 44.1 kHz stereo as it comes, they are added together, and
-//! the sum goes to the driver a tick at a time (`hda::mix`).
+//! `abi::audio::OPEN`), at its own rate, channels (1 to 8: 5.1 and 7.1
+//! folded to two) and sample size (16, 24 or 32 bits: K242). Each is
+//! made the mixer's 48 kHz stereo, 24-bit, as it comes (a windowed-sinc
+//! resampler: `hda::mix`), they are added together, and the sum goes to
+//! the driver a block at a time - as 24 bits in 32 if the card takes
+//! them, else 16.
 //!
 //! Startup handles: 0, the driver's requests (send); 1, the programs'
 //! requests (receive).
@@ -46,7 +49,7 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use abi::audio;
-use hda::mix::{self, Frame, Resampler, RATE, TICK_FRAMES};
+use hda::mix::{self, Format, Frame, Resampler, CARD_BITS, RATE, TICK_FRAMES};
 use taaj::{println, Error, Handle};
 
 taaj::program!(main);
@@ -131,6 +134,8 @@ struct Card {
     driver: Handle,
     /// The driver has been STARTed at the mixer's format.
     started: bool,
+    /// Its sample size: the first of `CARD_BITS` it took (K242).
+    bits: u8,
     /// The sum is flowing to the driver: from the first samples until
     /// the last sound has been sent (or every stream stopped).
     flowing: bool,
@@ -172,13 +177,28 @@ impl Card {
         }
     }
 
+    /// STARTs the driver at the mixer's rate, stereo: 24 bits in 32 if
+    /// the card takes them, else 16 (a driver that does not know the
+    /// sixth byte - or a card of 16 bits - says UNSUPPORTED or
+    /// BAD_REQUEST, and 16 is asked for in the old five bytes).
     fn start(&mut self) -> u8 {
         if self.started {
             return audio::OK;
         }
-        let mut request = [audio::START, 0, 0, 0, 0, 2];
-        request[1..5].copy_from_slice(&RATE.to_le_bytes());
-        let status = self.tell(&request);
+        let mut status = audio::UNSUPPORTED;
+        for bits in CARD_BITS {
+            let mut request = [audio::START, 0, 0, 0, 0, 2, bits];
+            request[1..5].copy_from_slice(&RATE.to_le_bytes());
+            let length = if bits == 16 { 6 } else { 7 };
+            status = self.tell(&request[..length]);
+            if status == audio::OK {
+                self.bits = bits;
+                break;
+            }
+            if status != audio::UNSUPPORTED && status != audio::BAD_REQUEST {
+                break;
+            }
+        }
         self.started = status == audio::OK;
         status
     }
@@ -205,7 +225,7 @@ impl Card {
         match got {
             Ok((n, _)) if n >= 1 => {
                 if n >= 5 {
-                    self.ahead = u64::from(u32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]])) / 4;
+                    self.ahead = u64::from(u32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]])) / mix::card_frame_bytes(self.bits) as u64;
                 }
                 reply[0]
             }
@@ -275,7 +295,8 @@ fn pump(card: &mut Card, sessions: &mut [Session]) {
                 println!("[mixer] stream {}: its first sound sent to the card {} ms after it came", s.number, (taaj::ticks() - came) * 1000 / abi::TICKS_PER_SECOND);
             }
         }
-        let mut message = [0u8; 1 + 4 * BLOCK_FRAMES];
+        let size = mix::card_frame_bytes(card.bits);
+        let mut message = [0u8; 1 + 8 * BLOCK_FRAMES];
         message[0] = audio::SAMPLES;
         let master = mix::gain(card.level, card.muted);
         mix::mix(
@@ -285,9 +306,10 @@ fn pump(card: &mut Card, sessions: &mut [Session]) {
             }),
             frames,
             master,
+            card.bits,
             &mut message[1..],
         );
-        if card.send(&message[..=4 * frames]).is_err() {
+        if card.send(&message[..=size * frames]).is_err() {
             println!("[mixer] the driver did not take the sound: every stream stopped");
             for s in sessions.iter_mut() {
                 s.end(audio::DEVICE);
@@ -324,13 +346,13 @@ fn serve(card: &mut Card, sessions: &mut [Session], n: usize, request: &[u8], re
         }
     };
     match request.split_first() {
-        Some((&audio::START, &[a, b, c, d, channels])) => {
-            let rate = u32::from_le_bytes([a, b, c, d]);
-            // The rates the card takes, as before: a program that plays
-            // here plays on the card alone too.
-            let Some(resampler) = hda::format(rate, channels).and_then(|_| Resampler::new(rate, channels)) else {
-                return give(audio::UNSUPPORTED);
-            };
+        Some((&audio::START, payload)) if payload.len() == 5 || payload.len() == 6 => {
+            // Any rate from 1 Hz to 192 kHz, 1 to 8 channels, 16, 24 or
+            // 32 bits (K242: before, only the rates the HD Audio card
+            // takes, one or two channels, 16 bits).
+            let Some(format) = Format::from_start(payload) else { return give(audio::UNSUPPORTED) };
+            let Some(resampler) = Resampler::of(format, RATE) else { return give(audio::UNSUPPORTED) };
+            let (rate, channels) = (format.rate, format.channels);
             let status = card.start();
             if status != audio::OK {
                 return give(status);
@@ -339,7 +361,8 @@ fn serve(card: &mut Card, sessions: &mut [Session], n: usize, request: &[u8], re
             s.end(audio::OK);
             s.resampler = Some(resampler);
             let others = sessions.iter().filter(|s| s.playing()).count() - 1;
-            println!("[mixer] stream {}: {rate} Hz, {channels} channel(s){}", sessions[n].number, if others > 0 { ", with others playing" } else { "" });
+            let bits = if format.bits == 16 { alloc::string::String::new() } else { alloc::format!(", {}-bit", format.bits) };
+            println!("[mixer] stream {}: {rate} Hz, {channels} channel(s){bits}{}", sessions[n].number, if others > 0 { ", with others playing" } else { "" });
             give(audio::OK)
         }
         Some((&audio::SAMPLES, samples)) => {
@@ -421,12 +444,12 @@ fn main() -> i64 {
         println!("[mixer] started without the driver or its requests");
         return 1;
     };
-    let mut card = Card { driver, started: false, flowing: false, sent: 0, in_flight: None, ahead: 0, level: mix::LEVEL_MAX, muted: false };
+    let mut card = Card { driver, started: false, bits: 16, flowing: false, sent: 0, in_flight: None, ahead: 0, level: mix::LEVEL_MAX, muted: false };
     // The shared session first, always there.
     let mut sessions: Vec<Session> = alloc::vec![Session::new(None, 0)];
     let mut next_number = 1;
     let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
-    println!("[mixer] {} Hz stereo, up to {} streams at once", RATE, SESSIONS_MAX - 1);
+    println!("[mixer] {} Hz stereo, 24-bit, up to {} streams at once", RATE, SESSIONS_MAX - 1);
     loop {
         let busy = sessions.iter().any(|s| s.playing());
         let deadline = if busy { taaj::ticks() + 1 } else { u64::MAX };

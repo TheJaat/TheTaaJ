@@ -122,16 +122,24 @@ fn start(info: &PciDeviceInfo, registers: Handle, dma: Handle) -> Result<Player<
     Ok(player)
 }
 
-fn describe(player: &Player<Registers>, text: &mut [u8]) -> usize {
+/// What the card is: its codec's vendor:device id, the quirk table's
+/// name for it (K241; empty when it has none), the DAC's largest
+/// sample (K242) - in `describe`, so in the boot log and `audio info`.
+fn describe(player: &Player<Registers>, codec: (u32, &str, u8), text: &mut [u8]) -> usize {
     let (major, minor) = player.controller.version;
     let path = &player.path;
     let mut writer = taaj::Buffer::<159>::new();
     let _ = core::fmt::write(
         &mut writer,
         format_args!(
-            "Intel HD Audio {major}.{minor}: codec {}, DAC {} to pin {}, a ring of {} KiB",
+            "Intel HD Audio {major}.{minor}: codec {} ({:04x}:{:04x}{}{}), DAC {} ({}-bit) to pin {}, a ring of {} KiB",
             path.codec,
+            codec.0 >> 16,
+            codec.0 & 0xFFFF,
+            if codec.1.is_empty() { "" } else { ", " },
+            codec.1,
             path.dac,
+            codec.2,
             path.pin,
             player.ring().size / 1024
         ),
@@ -191,7 +199,13 @@ fn main() -> i64 {
         }
     };
     let mut text = [0u8; 159];
-    let n = describe(&player, &mut text);
+    let codec = {
+        let path = player.path.clone();
+        let id = player.controller.vendor(path.codec).unwrap_or(0);
+        let name = player.controller.quirk(path.codec).map_or("", |q| q.name);
+        (id, name, player.controller.dac_bits(&path))
+    };
+    let n = describe(&player, codec, &mut text);
     println!("[audio] {}", core::str::from_utf8(&text[..n]).unwrap_or("?"));
     let mut started = false;
     // Bytes a second of what is playing (for the drain's tail).
@@ -246,18 +260,28 @@ fn main() -> i64 {
         let mut reply_length = 1;
         reply[0] = match request.split_first() {
             Some((&audio::INFO, [])) => {
-                reply_length += describe(&player, &mut reply[1..160]);
+                reply_length += describe(&player, codec, &mut reply[1..160]);
                 audio::OK
             }
-            Some((&audio::START, &[a, b, c, d, channels])) => {
-                let rate = u32::from_le_bytes([a, b, c, d]);
-                match hda::format(rate, channels) {
+            Some((&audio::START, start)) if start.len() == 5 || start.len() == 6 => {
+                let rate = u32::from_le_bytes([start[0], start[1], start[2], start[3]]);
+                let channels = start[4];
+                // K242: a sixth byte asks for samples of 24 or 32 bits
+                // (either way four bytes, the sample at the top): only
+                // if this DAC takes them (its SUPPORTED_PCM, and the
+                // quirk table) - else UNSUPPORTED, and the mixer asks
+                // for 16.
+                let bits = start.get(5).copied().unwrap_or(16);
+                let path = player.path.clone();
+                let most = player.controller.dac_bits(&path);
+                let word = if bits > most { None } else { hda::format_bits(rate, channels, bits) };
+                match word {
                     None => audio::UNSUPPORTED,
                     Some(format) => match player.start(format) {
                         Ok(()) => {
                             started = true;
-                            per_second = u64::from(rate) * u64::from(channels) * 2;
-                            println!("[audio] playing: {rate} Hz, {channels} channel(s)");
+                            per_second = u64::from(hda::bytes_per_second(format).unwrap_or(0));
+                            println!("[audio] playing: {rate} Hz, {channels} channel(s), {bits}-bit");
                             audio::OK
                         }
                         Err(_) => audio::DEVICE,

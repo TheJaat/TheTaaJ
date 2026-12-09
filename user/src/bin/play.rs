@@ -1,9 +1,11 @@
 //! `play FILE`: a WAV or FLAC file on the sound card (TheTaaJ K48's
-//! first half; FLAC K238). WAV: PCM, 16 bits; FLAC: 4 to 32 bits,
-//! made 16 (`flac::to_i16`). One or two channels - of a FLAC file with
-//! more, the first two (front left and right, in FLAC's order) - at
-//! any rate the card takes (`hda::format`: 8, 16, 22.05, 24, 44.1, 48
-//! or 96 kHz).
+//! first half; FLAC K238). WAV: PCM of 16, 24 or 32 bits; FLAC: 4 to
+//! 32 bits. One to eight channels, at any rate to 192 kHz: the mixer
+//! makes it 48 kHz stereo (K242: its resampler, 5.1 and 7.1 folded to
+//! two). A FLAC file of more than 16 bits, or more than two channels,
+//! is sent as 24-bit samples of all its channels; if what plays it
+//! does not take that (a driver from before K242), as 16 bits of the
+//! first two (front left and right, in FLAC's order), as before.
 //!
 //! The file is read in the pieces the file service sends. WAV: the
 //! header gathered until its "data" chunk is found (the chunks before
@@ -23,11 +25,13 @@ use taaj::{eprintln, println};
 
 taaj::program!(main);
 
-/// What the header said: rate, channels, and the data's length.
+/// What the header said: rate, channels, sample size, and the data's
+/// length.
 #[derive(Clone, Copy)]
 struct Format {
     rate: u32,
     channels: u8,
+    bits: u8,
     length: u64,
 }
 
@@ -43,14 +47,14 @@ fn header(bytes: &[u8]) -> Result<Option<(Format, usize)>, &'static str> {
     }
     let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
     let long = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-    let mut format: Option<(u32, u8)> = None;
+    let mut format: Option<(u32, u8, u8)> = None;
     let mut at = 12;
     while at + 8 <= bytes.len() {
         let (id, size) = (&bytes[at..at + 4], long(at + 4) as usize);
         let body = at + 8;
         if id == b"data" {
-            let (rate, channels) = format.ok_or("no \"fmt \" chunk before the samples")?;
-            return Ok(Some((Format { rate, channels, length: size as u64 }, body)));
+            let (rate, channels, bits) = format.ok_or("no \"fmt \" chunk before the samples")?;
+            return Ok(Some((Format { rate, channels, bits, length: size as u64 }, body)));
         }
         if body + size > bytes.len() {
             return Ok(None); // the chunk is not all here yet
@@ -59,20 +63,37 @@ fn header(bytes: &[u8]) -> Result<Option<(Format, usize)>, &'static str> {
             if size < 16 {
                 return Err("a \"fmt \" chunk too short");
             }
-            // 1 is PCM; 0xFFFE (extensible) may be PCM too - not taken.
-            if word(body) != 1 || word(body + 14) != 16 {
-                return Err("only 16-bit PCM can be played");
+            // 1 is PCM; 0xFFFE (extensible: what 24-bit and many-
+            // channel files are written as) is PCM when its sub-format
+            // GUID begins with 1 (KSDATAFORMAT_SUBTYPE_PCM).
+            let pcm = match word(body) {
+                1 => true,
+                0xFFFE => size >= 40 && word(body + 24) == 1,
+                _ => false,
+            };
+            let bits = word(body + 14);
+            if !pcm || !matches!(bits, 16 | 24 | 32) {
+                return Err("only PCM of 16, 24 or 32 bits can be played");
             }
             let channels = word(body + 2);
-            if !(1..=2).contains(&channels) {
-                return Err("only one or two channels can be played");
+            if !(1..=8).contains(&channels) {
+                return Err("only one to eight channels can be played");
             }
-            format = Some((long(body + 4), channels as u8));
+            format = Some((long(body + 4), channels as u8, bits as u8));
         }
         // Chunks are padded to an even length.
         at = body + size + (size & 1);
     }
     Ok(None)
+}
+
+/// A FLAC sample of `bits` made 24 bits (the top 24 of a wider one).
+fn to_i24(sample: i32, bits: u8) -> i32 {
+    if bits >= 24 {
+        sample >> (bits - 24)
+    } else {
+        sample << (24 - bits)
+    }
 }
 
 /// The most of a FLAC file held while a frame is not yet whole: a
@@ -86,9 +107,11 @@ struct Flac {
     /// The file's bytes not yet decoded.
     pending: Vec<u8>,
     /// A frame's samples, as decoded; and as sent (16 bits, the first
-    /// two channels), until a message's worth is ready.
+    /// two channels; or 24, all of them: `wide`), until a message's
+    /// worth is ready.
     decoded: Vec<i32>,
     out: Vec<u8>,
+    wide: bool,
     /// Samples a channel played.
     frames: u64,
 }
@@ -98,7 +121,7 @@ impl Flac {
     /// message at a time (all of it if `last`).
     fn pump(&mut self, card: &Audio, last: bool) -> Result<(), State> {
         let channels = usize::from(self.info.channels);
-        let kept = channels.min(2);
+        let kept = if self.wide { channels } else { channels.min(2) };
         let mut used = 0;
         loop {
             self.decoded.clear();
@@ -108,7 +131,11 @@ impl Flac {
                     self.frames += block as u64;
                     for frame in self.decoded.chunks(channels) {
                         for &sample in &frame[..kept] {
-                            self.out.extend_from_slice(&flac::to_i16(sample, self.info.bits).to_le_bytes());
+                            if self.wide {
+                                self.out.extend_from_slice(&to_i24(sample, self.info.bits).to_le_bytes()[..3]);
+                            } else {
+                                self.out.extend_from_slice(&flac::to_i16(sample, self.info.bits).to_le_bytes());
+                            }
                         }
                     }
                     let whole = self.out.len() - self.out.len() % SAMPLES_MAX;
@@ -191,12 +218,20 @@ fn main() -> i64 {
                     return;
                 }
                 Ok(Some((info, start))) => {
-                    if let Err(why) = card.start(info.rate, info.channels.min(2)) {
-                        state = State::CardFailed(why);
-                        return;
+                    // More than CD's 16 bits or two channels: all of it,
+                    // if what plays it takes 24 bits (K242).
+                    let mut wide = info.bits > 16 || info.channels > 2;
+                    if wide && card.start_bits(info.rate, info.channels, 24).is_err() {
+                        wide = false;
+                    }
+                    if !wide {
+                        if let Err(why) = card.start(info.rate, info.channels.min(2)) {
+                            state = State::CardFailed(why);
+                            return;
+                        }
                     }
                     let pending = bytes.split_off(start);
-                    state = State::Flac(alloc::boxed::Box::new(Flac { info, pending, decoded: Vec::new(), out: Vec::new(), frames: 0 }));
+                    state = State::Flac(alloc::boxed::Box::new(Flac { info, pending, decoded: Vec::new(), out: Vec::new(), wide, frames: 0 }));
                     piece = &[];
                 }
             }
@@ -222,13 +257,13 @@ fn main() -> i64 {
                     return;
                 }
                 Ok(Some((found, start))) => {
-                    if let Err(why) = card.start(found.rate, found.channels) {
+                    if let Err(why) = card.start_bits(found.rate, found.channels, found.bits) {
                         state = State::CardFailed(why);
                         return;
                     }
                     format = Some(found);
                     let rest = bytes.split_off(start);
-                    state = State::Samples { left: found.length, frame: 2 * usize::from(found.channels), pending: Vec::new() };
+                    state = State::Samples { left: found.length, frame: usize::from(found.bits / 8) * usize::from(found.channels), pending: Vec::new() };
                     // The samples that came with the header, sent below.
                     if let State::Samples { pending, .. } = &mut state {
                         *pending = rest;
@@ -319,8 +354,9 @@ fn main() -> i64 {
         return 0;
     }
     let f = format.expect("samples were played, so a format was found");
-    let frames = f.length / (2 * u64::from(f.channels));
+    let frames = f.length / (u64::from(f.bits / 8) * u64::from(f.channels));
+    let bits = if f.bits == 16 { alloc::string::String::new() } else { alloc::format!(", {}-bit", f.bits) };
     // Rounded: 5512 frames at 22050 Hz are 249.97 ms, which is 250.
-    println!("play: {name}: {} ms at {} Hz, {} channel(s), played", (frames * 1000 + u64::from(f.rate) / 2) / u64::from(f.rate), f.rate, f.channels);
+    println!("play: {name}: {} ms at {} Hz, {} channel(s){bits}, played", (frames * 1000 + u64::from(f.rate) / 2) / u64::from(f.rate), f.rate, f.channels);
     0
 }

@@ -124,9 +124,18 @@ impl Audio {
 
     /// Ready to play `rate` Hz, `channels` channels (1 or 2), 16 bits.
     pub fn start(&self, rate: u32, channels: u8) -> Result<(), AudioError> {
-        let mut request = [audio::START, 0, 0, 0, 0, channels];
+        self.start_bits(rate, channels, 16)
+    }
+
+    /// Ready to play `rate` Hz, `channels` channels (the mixer takes 1
+    /// to 8 - 5.1 and 7.1 folded to two), samples of `bits`: 16, 24
+    /// (three bytes) or 32 (four), little-endian (K242). 16 is asked
+    /// for in START's old five bytes, so an older driver takes it too.
+    pub fn start_bits(&self, rate: u32, channels: u8, bits: u8) -> Result<(), AudioError> {
+        let mut request = [audio::START, 0, 0, 0, 0, channels, bits];
         request[1..5].copy_from_slice(&rate.to_le_bytes());
-        self.ask(&request, &mut [0; 160]).map(|_| ())
+        let length = if bits == 16 { 6 } else { 7 };
+        self.ask(&request[..length], &mut [0; 160]).map(|_| ())
     }
 
     /// Samples, in as many requests as they need; returns when they

@@ -28,6 +28,10 @@ struct Node {
     children: (u8, u8),
     group_type: u32,
     out_amp_caps: u32,
+    /// The root node's VENDOR_ID; a converter's SUPPORTED_PCM (K241,
+    /// K242).
+    vendor: u32,
+    pcm: u32,
     // Set by commands.
     power: Option<u8>,
     stream: Option<u8>,
@@ -107,6 +111,8 @@ impl State {
                     verb::PIN_CAPS => n.pin_caps,
                     verb::CONNECTION_COUNT => u32::from(n.connection_count),
                     verb::OUT_AMP_CAPS => n.out_amp_caps,
+                    verb::VENDOR_ID => n.vendor,
+                    verb::SUPPORTED_PCM => n.pcm,
                     other => panic!("parameter {other:#x}"),
                 };
             }
@@ -547,6 +553,14 @@ fn formats_are_the_words_the_standard_gives() {
     assert_eq!(format(8_000, 1), Some(0x0510));
     assert_eq!(format(11_025, 2), None);
     assert_eq!(format(48_000, 3), None);
+    // K242: 24 and 32 bits, in 32-bit containers.
+    assert_eq!(format_bits(48_000, 2, 24), Some(0x0031));
+    assert_eq!(format_bits(48_000, 2, 32), Some(0x0041));
+    assert_eq!(format_bits(48_000, 2, 20), None);
+    assert_eq!(bytes_per_second(0x0011), Some(192_000));
+    assert_eq!(bytes_per_second(0x0031), Some(384_000));
+    assert_eq!(bytes_per_second(0x0041), Some(384_000));
+    assert_eq!(bytes_per_second(0x0021), None, "20 bits: not made here");
 }
 
 #[test]
@@ -589,6 +603,52 @@ fn the_way_out_is_found_through_a_selector_and_a_mixer() {
     assert_eq!(s.nodes[9].chosen, Some(1));
     assert_eq!(s.nodes[9].in_amp, Some(1 << 14 | 3 << 12 | 1 << 8), "the mixer's input from the DAC unmuted");
     assert_eq!(s.nodes[7].out_amp, Some(1 << 15 | 3 << 12 | 0x1F));
+}
+
+/// K241: the quirk table's pin configurations come before the codec's
+/// own. Pin 6 says "nothing connected" and is passed over; a quirk for
+/// this codec that says it is a speaker makes it the way out.
+#[test]
+fn a_quirk_puts_a_pin_back_that_the_codec_said_was_not_there() {
+    static FIXED: &[quirks::Quirk] = &[quirks::Quirk { id: 0x10EC_0001, name: "a test codec", pins: &[(6, 0x9017_0110)], only_16_bits: false, note: "pin 6 is the speaker" }];
+    let mut nodes = mixer_codec();
+    nodes[0].vendor = 0x10EC_0001;
+    let sim = machine(nodes.clone(), 8);
+    let mut c = Controller::start(sim.clone()).unwrap();
+    assert_eq!(c.find_output().unwrap().pin, 7, "without the quirk");
+    c.quirks = FIXED;
+    assert_eq!(c.quirk(0).map(|q| q.name), Some("a test codec"));
+    let path = c.find_output().unwrap();
+    assert_eq!((path.dac, path.pin), (4, 6), "the pin the quirk says is a speaker");
+    // Another codec: the quirk is not its.
+    nodes[0].vendor = 0x10EC_0002;
+    let mut c = Controller::start(machine(nodes, 8)).unwrap();
+    c.quirks = FIXED;
+    assert_eq!((c.quirk(0), c.find_output().unwrap().pin), (None, 7));
+}
+
+/// K242: the DAC's sample sizes, from its SUPPORTED_PCM - or its
+/// group's when it says none - and a quirk that keeps it at 16.
+#[test]
+fn the_dacs_sample_sizes_are_read() {
+    let mut nodes = qemu_output();
+    let mut bits = |dac_pcm: u32, group_pcm: u32, only_16: bool| {
+        static SIXTEEN: &[quirks::Quirk] = &[quirks::Quirk { id: 0x1234_5678, name: "16 only", pins: &[], only_16_bits: true, note: "plays 24 bits as noise" }];
+        nodes[0].vendor = 0x1234_5678;
+        nodes[2].pcm = dac_pcm;
+        nodes[1].pcm = group_pcm;
+        let mut c = Controller::start(machine(nodes.clone(), 8)).unwrap();
+        if only_16 {
+            c.quirks = SIXTEEN;
+        }
+        let path = c.find_output().unwrap();
+        c.dac_bits(&path)
+    };
+    assert_eq!(bits(1 << 17, 0, false), 16, "16 bits only (QEMU's)");
+    assert_eq!(bits(1 << 17 | 1 << 19, 0, false), 24);
+    assert_eq!(bits(1 << 17 | 1 << 19 | 1 << 20, 0, false), 32);
+    assert_eq!(bits(0, 1 << 17 | 1 << 20, false), 32, "the group's, when the DAC says none");
+    assert_eq!(bits(1 << 20, 0, true), 16, "kept at 16 by its quirk");
 }
 
 #[test]

@@ -1,14 +1,34 @@
 //! Mixing (K47's audio service): several programs' sound made one
 //! stream for the card - what `user/src/bin/mixer.rs` does with it.
 //!
-//! The mixer's stream is always `RATE` Hz, stereo, 16 bits. Each
-//! program's sound comes at its own rate and channels, and is made that
-//! here, as it arrives (`Resampler`): one channel is copied to both;
-//! another rate is resampled by straight lines between neighbouring
-//! frames (linear interpolation) - not a studio's resampler, but no
-//! aliasing to speak of on the rates `hda::format` takes, and cheap.
+//! The mixer's stream is `RATE` Hz (48 kHz since K242: the rate every
+//! card and USB speaker takes, and films', games' and DVDs' own),
+//! stereo, its samples 24-bit (in an `i32`: full volume is `FULL`).
+//! Each program's sound comes at its own rate, channels (1 to 8) and
+//! sample size (16, 24 or 32 bits), and is made the mixer's as it
+//! arrives (`Resampler`):
+//!
+//!   - **its samples** read at their size, kept to 24 bits (a 16-bit
+//!     sample is the top 16 of them; a 32-bit one loses its lowest 8,
+//!     below any DAC's noise);
+//!   - **its channels** made two (`down_mix`): one is copied to both;
+//!     5.1 and 7.1 (and 3, 4, 5 and 6.1 channels, in the WAVE and FLAC
+//!     orders) are folded as ITU-R BS.775 does - the centre and the
+//!     surrounds at -3 dB into their side, the LFE dropped - and scaled
+//!     so that every channel at full volume is full volume, not clipped;
+//!   - **its rate** made the mixer's by a windowed-sinc filter (`TAPS`
+//!     input frames for each output frame, `PHASES` positions between
+//!     two input frames, a Kaiser window; integers only when it runs):
+//!     flat to within 0.05 dB to 20
+//!     kHz, and what would fold back (aliases, images) at least 70 dB
+//!     down - host-tested for its frequency response. Before K242 the
+//!     rate was changed by straight lines between neighbours, which
+//!     dulls the top octave and lets images through at -20 to -40 dB.
+//!     A stream at the output's own rate is passed through untouched.
+//!
 //! The streams are then added sample by sample, and what passes full
-//! volume is clipped (`mix`).
+//! volume is clipped (`mix`), into the card's format: 16-bit, or 32-bit
+//! (`CARD_BITS`) for a card that takes more than 16 - 24 bits reach it.
 //!
 //! Volume (K237): each stream has a gain, and the sum one more - the
 //! overall volume - applied before the clipping. A level of 0 to 100
@@ -21,65 +41,374 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 
-/// The mixer's rate: 44.1 kHz, which every rate `hda::format` takes
-/// divides or nearly does, and the card's own (QEMU's default).
-pub const RATE: u32 = 44_100;
+/// The mixer's rate (K242: was 44.1 kHz).
+pub const RATE: u32 = 48_000;
 /// A tick's frames at `RATE`.
 pub const TICK_FRAMES: usize = (RATE / 100) as usize;
-/// A frame of the mixer's stream: left, right.
-pub type Frame = (i16, i16);
+/// A frame of the mixer's stream: left, right - 24-bit samples.
+pub type Frame = (i32, i32);
+/// Full volume: a 24-bit sample's top.
+pub const FULL: i32 = 1 << 23;
+/// The most channels a program's sound may have (7.1).
+pub const CHANNELS_MAX: u8 = 8;
+/// The card formats the mix is written in, the better first: 32-bit
+/// (24 bits used) or 16-bit - both little-endian, left then right.
+pub const CARD_BITS: [u8; 2] = [32, 16];
 
-/// One program's sound, made the mixer's rate and stereo as it comes.
+/// A program's sound, as it says in START.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format {
+    pub rate: u32,
+    pub channels: u8,
+    /// 16, 24 (three bytes) or 32 (four).
+    pub bits: u8,
+}
+
+impl Format {
+    /// None for a rate outside 1 Hz to 192 kHz, no channels or more
+    /// than eight, or a sample size other than 16, 24 or 32.
+    pub fn new(rate: u32, channels: u8, bits: u8) -> Option<Format> {
+        let ok = (1..=192_000).contains(&rate) && (1..=CHANNELS_MAX).contains(&channels) && matches!(bits, 16 | 24 | 32);
+        ok.then_some(Format { rate, channels, bits })
+    }
+
+    pub const fn sample_bytes(&self) -> usize {
+        self.bits as usize / 8
+    }
+
+    pub const fn frame_bytes(&self) -> usize {
+        self.sample_bytes() * self.channels as usize
+    }
+
+    /// From START's payload: the rate (4 bytes), the channels, and - if
+    /// there - the bits (K242; 16 without).
+    pub fn from_start(payload: &[u8]) -> Option<Format> {
+        match *payload {
+            [a, b, c, d, channels] => Format::new(u32::from_le_bytes([a, b, c, d]), channels, 16),
+            [a, b, c, d, channels, bits] => Format::new(u32::from_le_bytes([a, b, c, d]), channels, bits),
+            _ => None,
+        }
+    }
+}
+
+/// A sample of 2, 3 or 4 bytes, little-endian, as 24 bits.
+pub fn read_sample(b: &[u8]) -> i32 {
+    match b.len() {
+        2 => i32::from(i16::from_le_bytes([b[0], b[1]])) << 8,
+        3 => i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8,
+        _ => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> 8,
+    }
+}
+
+/// -3 dB (1/sqrt 2) and 1, in 14-bit fixed point.
+const MINUS_3DB: i64 = 11_585;
+const ONE_Q14: i64 = 1 << 14;
+
+/// Each channel's weight in the left side and in the right, Q14, for 3
+/// to 8 channels in the WAVE/FLAC orders:
+///
+/// ```text
+///   3: FL FR FC        4: FL FR BL BR      5: FL FR FC BL BR
+///   6: FL FR FC LFE BL BR (5.1)            7: FL FR FC LFE BC SL SR
+///   8: FL FR FC LFE BL BR SL SR (7.1)
+/// ```
+fn weights(channels: u8) -> ([i64; 8], [i64; 8]) {
+    let (c, s, o) = (MINUS_3DB, MINUS_3DB, ONE_Q14);
+    // 6.1's back centre is behind the listener: half into each side.
+    let bc = ONE_Q14 / 2;
+    match channels {
+        3 => ([o, 0, c, 0, 0, 0, 0, 0], [0, o, c, 0, 0, 0, 0, 0]),
+        4 => ([o, 0, s, 0, 0, 0, 0, 0], [0, o, 0, s, 0, 0, 0, 0]),
+        5 => ([o, 0, c, s, 0, 0, 0, 0], [0, o, c, 0, s, 0, 0, 0]),
+        6 => ([o, 0, c, 0, s, 0, 0, 0], [0, o, c, 0, 0, s, 0, 0]),
+        7 => ([o, 0, c, 0, bc, s, 0, 0], [0, o, c, 0, bc, 0, s, 0]),
+        _ => ([o, 0, c, 0, s, 0, s, 0], [0, o, c, 0, 0, s, 0, s]),
+    }
+}
+
+/// One frame of 1 to 8 samples (24-bit) folded to stereo.
+pub fn down_mix(samples: &[i32]) -> Frame {
+    match samples.len() {
+        0 => (0, 0),
+        1 => (samples[0], samples[0]),
+        2 => (samples[0], samples[1]),
+        n => {
+            let (l, r) = weights(n.min(8) as u8);
+            // Scaled by the sum of a side's weights: every channel at
+            // full volume is full volume.
+            let norm: i64 = l.iter().sum();
+            let side = |w: &[i64; 8]| (samples.iter().zip(w).map(|(&x, &w)| i64::from(x) * w).sum::<i64>() / norm) as i32;
+            (side(&l), side(&r))
+        }
+    }
+}
+
+/// Input frames the filter weighs for each output frame.
+pub const TAPS: usize = 64;
+const HALF: usize = TAPS / 2;
+/// Positions of the filter between two input frames; between two of
+/// them the weights are interpolated on a straight line.
+pub const PHASES: usize = 128;
+/// The filter's weights: PHASES + 1 rows of TAPS, in 30-bit fixed point.
+const WEIGHTS: usize = (PHASES + 1) * TAPS;
+const Q30: f64 = (1u64 << 30) as f64;
+/// The Kaiser window's beta: its side lobes about 80 dB down.
+const BETA: f64 = 8.0;
+const PI: f64 = core::f64::consts::PI;
+
+// The filter is worked out in floating point - but TheTaaJ's programs
+// are built without the FPU (soft float: the kernel does not save its
+// registers yet), where a sine is thousands of instructions. So the
+// filter every stream of 48 kHz or less needs (cutoff 0.5: going up, or
+// staying) is worked out when the program is compiled (`UP`, const
+// evaluation), and only a rate above the output's - 88.2, 96, 192 kHz -
+// has its own worked out at its START, once (some tens of ms). Running
+// it is integers only: 30-bit weights, 64-bit sums.
+
+const fn fabs(x: f64) -> f64 {
+    if x < 0.0 {
+        -x
+    } else {
+        x
+    }
+}
+
+const fn floor(x: f64) -> f64 {
+    let t = x as i64 as f64;
+    if t > x {
+        t - 1.0
+    } else {
+        t
+    }
+}
+
+/// sin(x) for any x (`core` has none): reduced to [-pi/2, pi/2], then
+/// its Taylor series to x^19 - under 1e-15 off there.
+pub const fn sin(x: f64) -> f64 {
+    let two_pi = 2.0 * PI;
+    let mut x = x - two_pi * floor(x / two_pi + 0.5);
+    if x > PI / 2.0 {
+        x = PI - x;
+    } else if x < -PI / 2.0 {
+        x = -PI - x;
+    }
+    let x2 = x * x;
+    let (mut term, mut sum) = (x, x);
+    let mut n = 1;
+    while n < 10 {
+        term *= -x2 / ((2 * n) as f64 * (2 * n + 1) as f64);
+        sum += term;
+        n += 1;
+    }
+    sum
+}
+
+/// The square root: a first guess from the exponent's bits, then
+/// Newton's method (`core` has none).
+pub const fn sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut r = f64::from_bits((x.to_bits() >> 1) + (1023u64 << 51));
+    let mut n = 0;
+    while n < 6 {
+        r = 0.5 * (r + x / r);
+        n += 1;
+    }
+    r
+}
+
+/// The modified Bessel function I0 (the Kaiser window's), by its series.
+const fn i0(x: f64) -> f64 {
+    let (mut sum, mut term) = (1.0, 1.0);
+    let mut k = 1;
+    while k < 60 {
+        term *= x / 2.0 / k as f64;
+        sum += term * term;
+        if term * term < sum * 1e-17 {
+            break;
+        }
+        k += 1;
+    }
+    sum
+}
+
+/// The filter for a cutoff of `cutoff` cycles per input frame, into
+/// `out` (WEIGHTS long): row p for an output frame p/PHASES of the way
+/// past the input frame before the middle tap. Each row sums to 1 (in
+/// Q30): a constant passes unchanged, at every position.
+const fn fill(cutoff: f64, out: &mut [i32]) {
+    let i0_beta = i0(BETA);
+    let mut p = 0;
+    while p <= PHASES {
+        let f = p as f64 / PHASES as f64;
+        let mut row = [0.0f64; TAPS];
+        let mut sum = 0.0;
+        let mut j = 0;
+        while j < TAPS {
+            // From the output frame to tap j's input frame, in frames.
+            let u = f - (j as f64 - (HALF as f64 - 1.0));
+            let x = 2.0 * cutoff * u;
+            let sinc = if fabs(x) < 1e-12 { 1.0 } else { sin(PI * x) / (PI * x) };
+            let r = u / HALF as f64;
+            let window = if fabs(r) >= 1.0 { 0.0 } else { i0(BETA * sqrt(1.0 - r * r)) / i0_beta };
+            row[j] = 2.0 * cutoff * sinc * window;
+            sum += row[j];
+            j += 1;
+        }
+        let mut j = 0;
+        while j < TAPS {
+            let w = row[j] / sum * Q30;
+            out[p * TAPS + j] = if w >= 0.0 { (w + 0.5) as i32 } else { (w - 0.5) as i32 };
+            j += 1;
+        }
+        p += 1;
+    }
+}
+
+/// The filter going up (or staying): cutoff at the input's Nyquist
+/// frequency. Worked out when compiled.
+#[allow(long_running_const_eval)]
+static UP: [i32; WEIGHTS] = {
+    let mut table = [0i32; WEIGHTS];
+    fill(0.5, &mut table);
+    table
+};
+
+/// The rate changed: the windowed-sinc filter run over the frames as
+/// they come (see the module comment).
+#[derive(Debug, Clone)]
+struct Sinc {
+    from: u64,
+    to: u64,
+    /// The next output frame is `at` frames and `rem / to` of one past
+    /// `history[HALF - 1]` - kept exactly, so that N frames in are
+    /// exactly ceil(N * to / from) out, however they come.
+    at: usize,
+    rem: u64,
+    /// Input frames the filter still needs; HALF - 1 of silence before
+    /// the first.
+    history: VecDeque<Frame>,
+    /// Going down: this rate's own filter (`UP` otherwise).
+    table: Option<Vec<i32>>,
+}
+
+impl Sinc {
+    fn new(from: u32, to: u32) -> Sinc {
+        // Below the lower of the two Nyquist frequencies: nothing the
+        // output cannot carry is let through, nothing folds back.
+        let table = (to < from).then(|| {
+            let mut table = alloc::vec![0i32; WEIGHTS];
+            fill(0.5 * f64::from(to) / f64::from(from), &mut table);
+            table
+        });
+        let mut sinc = Sinc { from: u64::from(from), to: u64::from(to), at: 0, rem: 0, history: VecDeque::new(), table };
+        sinc.reset();
+        sinc
+    }
+
+    fn reset(&mut self) {
+        self.history.clear();
+        self.history.extend(core::iter::repeat_n((0, 0), HALF - 1));
+        self.at = 0;
+        self.rem = 0;
+    }
+
+    fn one(&self) -> Frame {
+        let table: &[i32] = self.table.as_deref().unwrap_or(&UP);
+        // Where between two rows, in 16-bit fixed point.
+        let position = self.rem * (PHASES as u64) * 65_536 / self.to;
+        let p = ((position >> 16) as usize).min(PHASES - 1);
+        let w = (position - ((p as u64) << 16)).min(65_536) as i64;
+        let (a, b) = (&table[p * TAPS..(p + 1) * TAPS], &table[(p + 1) * TAPS..(p + 2) * TAPS]);
+        let (mut l, mut r) = (0i64, 0i64);
+        for j in 0..TAPS {
+            let (a, b) = (i64::from(a[j]), i64::from(b[j]));
+            let weight = a + (((b - a) * w) >> 16);
+            let (x, y) = self.history[self.at + j];
+            l += weight * i64::from(x);
+            r += weight * i64::from(y);
+        }
+        let back = |v: i64| ((v + (1 << 29)) >> 30).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        (back(l), back(r))
+    }
+
+    fn advance(&mut self) {
+        self.rem += self.from;
+        self.at += (self.rem / self.to) as usize;
+        self.rem %= self.to;
+    }
+
+    fn push(&mut self, frame: Frame, out: &mut VecDeque<Frame>) {
+        self.history.push_back(frame);
+        while self.at + TAPS <= self.history.len() {
+            out.push_back(self.one());
+            self.advance();
+            if self.at > 0 {
+                let drop = self.at.min(self.history.len());
+                self.history.drain(..drop);
+                self.at -= drop;
+            }
+        }
+    }
+
+    /// The output frames that fall before the input's end, the filter
+    /// run on silence past it.
+    fn finish(&mut self, out: &mut VecDeque<Frame>) {
+        let end = self.history.len() - (HALF - 1);
+        self.history.extend(core::iter::repeat_n((0, 0), TAPS));
+        while self.at < end {
+            out.push_back(self.one());
+            self.advance();
+        }
+        self.reset();
+    }
+}
+
+/// One program's sound, made the mixer's rate, stereo and 24-bit as it
+/// comes.
 #[derive(Debug, Clone)]
 pub struct Resampler {
-    channels: u8,
-    /// Input frames per output frame, 32.32 fixed point.
-    step: u64,
-    /// Where the next output frame falls after `previous`, 32.32: 0 is
-    /// on it, 1 << 32 is on the frame after it.
-    at: u64,
-    previous: Option<Frame>,
+    format: Format,
+    /// None at the output's own rate: passed through.
+    sinc: Option<Sinc>,
     /// A frame's bytes split between two pushes.
-    partial: [u8; 4],
+    partial: [u8; 32],
     partial_length: usize,
 }
 
-const ONE: u64 = 1 << 32;
-
 impl Resampler {
-    /// None for no channels, more than two, or a rate outside 1 Hz to
-    /// 192 kHz.
+    /// 16-bit samples at `rate`, `channels` (1 to 8), to the mixer's
+    /// rate. None for a format `Format::new` refuses.
     pub fn new(rate: u32, channels: u8) -> Option<Resampler> {
-        Resampler::between(rate, channels, RATE)
+        Resampler::of(Format::new(rate, channels, 16)?, RATE)
     }
 
-    /// As `new`, but to the rate `to` (1 Hz to 192 kHz) instead of the
-    /// mixer's: a USB speaker's driver makes the mixer's 44.1 kHz its
-    /// speaker's 48 kHz with it (K240; K242's better resampler and the
-    /// mixer at the device's own rate replace this).
+    /// As `new`, to the rate `to` (a USB speaker's driver makes the
+    /// mixer's stream its speaker's rate with it: K240).
     pub fn between(rate: u32, channels: u8, to: u32) -> Option<Resampler> {
-        if !(1..=2).contains(&channels) || !(1..=192_000).contains(&rate) || !(1..=192_000).contains(&to) {
+        Resampler::of(Format::new(rate, channels, 16)?, to)
+    }
+
+    /// Sound in `format`, to the rate `to` (1 Hz to 192 kHz).
+    pub fn of(format: Format, to: u32) -> Option<Resampler> {
+        if !(1..=192_000).contains(&to) {
             return None;
         }
-        Some(Resampler {
-            channels,
-            step: (u64::from(rate) << 32) / u64::from(to),
-            at: 0,
-            previous: None,
-            partial: [0; 4],
-            partial_length: 0,
-        })
+        let sinc = (format.rate != to).then(|| Sinc::new(format.rate, to));
+        Some(Resampler { format, sinc, partial: [0; 32], partial_length: 0 })
     }
 
-    fn frame_bytes(&self) -> usize {
-        2 * usize::from(self.channels)
+    pub fn format(&self) -> Format {
+        self.format
     }
 
-    /// `bytes` (16-bit little-endian, interleaved; split anywhere,
-    /// even inside a frame) made frames of the mixer's, into `out`.
+    /// `bytes` (interleaved, little-endian; split anywhere, even inside
+    /// a frame) made frames of the mixer's, into `out`.
     pub fn push(&mut self, mut bytes: &[u8], out: &mut VecDeque<Frame>) {
-        let size = self.frame_bytes();
+        let size = self.format.frame_bytes();
         // A frame begun in the last push.
         if self.partial_length > 0 {
             let n = (size - self.partial_length).min(bytes.len());
@@ -103,50 +432,33 @@ impl Resampler {
     }
 
     fn frame(&mut self, bytes: &[u8], out: &mut VecDeque<Frame>) {
-        let left = i16::from_le_bytes([bytes[0], bytes[1]]);
-        let right = if self.channels == 2 { i16::from_le_bytes([bytes[2], bytes[3]]) } else { left };
-        let next = (left, right);
-        let Some(previous) = self.previous else {
-            self.previous = Some(next);
-            return;
-        };
-        // Every output frame between `previous` and `next`.
-        while self.at < ONE {
-            out.push_back(between(previous, next, self.at));
-            self.at += self.step;
+        let mut samples = [0i32; CHANNELS_MAX as usize];
+        let width = self.format.sample_bytes();
+        let channels = usize::from(self.format.channels);
+        for (n, sample) in samples.iter_mut().take(channels).enumerate() {
+            *sample = read_sample(&bytes[n * width..(n + 1) * width]);
         }
-        self.at -= ONE;
-        self.previous = Some(next);
+        let frame = down_mix(&samples[..channels]);
+        match self.sinc.as_mut() {
+            Some(sinc) => sinc.push(frame, out),
+            None => out.push_back(frame),
+        }
     }
 
-    /// No more is coming: the output frames that fall on or after the
-    /// last frame, it held (so that a sound's length is kept: N frames
-    /// at half the rate are 2N, not 2N - 2).
+    /// No more is coming: the output frames up to the sound's end (so
+    /// that its length is kept: N frames at half the rate are 2N).
     pub fn finish(&mut self, out: &mut VecDeque<Frame>) {
-        if let Some(last) = self.previous.take() {
-            while self.at < ONE {
-                out.push_back(last);
-                self.at += self.step;
-            }
+        if let Some(sinc) = self.sinc.as_mut() {
+            sinc.finish(out);
         }
-        self.at = 0;
         self.partial_length = 0;
     }
-}
-
-/// The frame `at` (32.32, 0 to 1) of the way from `a` to `b`.
-fn between(a: Frame, b: Frame, at: u64) -> Frame {
-    let line = |x: i16, y: i16| -> i16 {
-        let (x, y) = (i64::from(x), i64::from(y));
-        (x + (((y - x) * at as i64) >> 32)) as i16
-    };
-    (line(a.0, b.0), line(a.1, b.1))
 }
 
 /// Full volume as a gain: a sample is multiplied by the gain and
 /// divided by this.
 pub const UNITY: u32 = 1 << 16;
-/// The highest volume level.
+/// The top of a volume level.
 pub const LEVEL_MAX: u8 = 100;
 
 /// A volume level (0 to LEVEL_MAX; more is LEVEL_MAX) as a gain: its
@@ -160,43 +472,67 @@ pub fn gain(level: u8, muted: bool) -> u32 {
     level * level * UNITY / (u32::from(LEVEL_MAX) * u32::from(LEVEL_MAX))
 }
 
-/// `value` times `gain` (UNITY is unchanged). In 64 bits: a sum of
-/// sixteen full streams times UNITY passes 32.
-fn scaled(value: i32, gain: u32) -> i32 {
+/// `value` times `gain` (UNITY is unchanged), in 64 bits.
+fn scaled(value: i64, gain: u32) -> i64 {
     if gain == UNITY {
         return value;
     }
-    ((i64::from(value) * i64::from(gain)) >> 16) as i32
+    (value * i64::from(gain)) >> 16
 }
+
+/// A sum of frames: in 64 bits, so that sixteen full streams do not
+/// overflow before the volume.
+pub type Sum = (i64, i64);
 
 /// Adds `frame` into `sum`, at `gain`.
-pub fn add(sum: &mut (i32, i32), frame: Frame, gain: u32) {
-    sum.0 += scaled(i32::from(frame.0), gain);
-    sum.1 += scaled(i32::from(frame.1), gain);
+pub fn add(sum: &mut Sum, frame: Frame, gain: u32) {
+    sum.0 += scaled(i64::from(frame.0), gain);
+    sum.1 += scaled(i64::from(frame.1), gain);
 }
 
-/// A sum of frames as the card's bytes: clipped to full volume, little
-/// endian, left then right.
-pub fn clip(sum: (i32, i32)) -> [u8; 4] {
-    let one = |x: i32| (x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes();
+/// The bytes a frame takes in a card format (`CARD_BITS`).
+pub const fn card_frame_bytes(bits: u8) -> usize {
+    if bits > 16 {
+        8
+    } else {
+        4
+    }
+}
+
+/// A sum of frames as the card's bytes, clipped to full volume: 16-bit
+/// (the top 16 of the 24, rounded) or 32-bit (the 24 at its top),
+/// little-endian, left then right. Returns the bytes written.
+pub fn clip(sum: Sum, bits: u8, out: &mut [u8]) -> usize {
+    let one = |x: i64| x.clamp(-i64::from(FULL), i64::from(FULL) - 1) as i32;
     let (l, r) = (one(sum.0), one(sum.1));
-    [l[0], l[1], r[0], r[1]]
+    if bits > 16 {
+        out[..4].copy_from_slice(&(l << 8).to_le_bytes());
+        out[4..8].copy_from_slice(&(r << 8).to_le_bytes());
+        8
+    } else {
+        let narrow = |x: i32| ((x + 128) >> 8).min(i32::from(i16::MAX)) as i16;
+        out[..2].copy_from_slice(&narrow(l).to_le_bytes());
+        out[2..4].copy_from_slice(&narrow(r).to_le_bytes());
+        4
+    }
 }
 
 /// `frames` frames of several streams, each at its gain, added, made
-/// `master`'s volume and clipped into `out` (4 bytes a frame): each
-/// stream's next frame, or silence where one has run dry. Takes them
-/// off the streams - a muted stream's too, so that it keeps its time.
-pub fn mix<'a>(streams: impl Iterator<Item = (&'a mut VecDeque<Frame>, u32)>, frames: usize, master: u32, out: &mut [u8]) {
-    assert!(out.len() >= 4 * frames);
-    let mut sums = alloc::vec![(0i32, 0i32); frames];
+/// `master`'s volume and clipped into `out` in the card format `bits`
+/// (`card_frame_bytes` a frame): each stream's next frame, or silence
+/// where one has run dry. Takes them off the streams - a muted
+/// stream's too, so that it keeps its time.
+pub fn mix<'a>(streams: impl Iterator<Item = (&'a mut VecDeque<Frame>, u32)>, frames: usize, master: u32, bits: u8, out: &mut [u8]) {
+    let size = card_frame_bytes(bits);
+    assert!(out.len() >= size * frames);
+    let mut sums = alloc::vec![(0i64, 0i64); frames];
     for (stream, gain) in streams {
         for (sum, frame) in sums.iter_mut().zip(stream.drain(..frames.min(stream.len()))) {
             add(sum, frame, gain);
         }
     }
     for (n, sum) in sums.into_iter().enumerate() {
-        out[4 * n..4 * n + 4].copy_from_slice(&clip((scaled(sum.0, master), scaled(sum.1, master))));
+        clip((scaled(sum.0, master), scaled(sum.1, master)), bits, &mut out[size * n..size * (n + 1)]);
     }
 }
 
@@ -218,82 +554,215 @@ mod tests {
         out.into_iter().collect()
     }
 
+    /// A 16-bit sample as the mixer's 24.
+    fn w(x: i32) -> i32 {
+        x << 8
+    }
+
     #[test]
-    fn the_mixer_s_own_rate_passes_unchanged_however_it_is_split() {
+    fn the_mixers_own_rate_passes_unchanged_however_it_is_split() {
         let samples: Vec<i16> = (0..2000).map(|n| (n * 37 % 30000 - 15000) as i16).collect();
         for piece in [1, 3, 4, 1000, 4000] {
             let mut r = Resampler::new(RATE, 2).unwrap();
             let out = all(&mut r, &bytes(&samples), piece);
-            let flat: Vec<i16> = out.iter().flat_map(|&(l, r)| [l, r]).collect();
-            assert_eq!(flat, samples, "split every {piece} bytes");
+            let flat: Vec<i32> = out.iter().flat_map(|&(l, r)| [l, r]).collect();
+            let want: Vec<i32> = samples.iter().map(|&s| w(i32::from(s))).collect();
+            assert_eq!(flat, want, "split every {piece} bytes");
         }
-    }
-
-    #[test]
-    fn the_mixers_rate_made_a_speakers_48_khz() {
-        // A second of the mixer's 44.1 kHz is a second at 48 kHz: 48000
-        // frames, give or take the one held at the end (K240).
-        let samples: Vec<i16> = (0..2 * RATE as usize).map(|n| (n % 200) as i16).collect();
-        let mut r = Resampler::between(RATE, 2, 48_000).unwrap();
-        let out = all(&mut r, &bytes(&samples), 880);
-        assert!((47_999..=48_001).contains(&out.len()), "{} frames", out.len());
-        assert!(Resampler::between(RATE, 2, 0).is_none());
-        assert!(Resampler::between(RATE, 2, 200_000).is_none());
     }
 
     #[test]
     fn one_channel_goes_to_both() {
         let mut r = Resampler::new(RATE, 1).unwrap();
-        assert_eq!(all(&mut r, &bytes(&[5, -7, 9]), 5), [(5, 5), (-7, -7), (9, 9)]);
+        assert_eq!(all(&mut r, &bytes(&[5, -7, 9]), 5), [(w(5), w(5)), (w(-7), w(-7)), (w(9), w(9))]);
     }
 
     #[test]
-    fn half_the_rate_is_twice_the_frames_on_straight_lines() {
-        let mut r = Resampler::new(RATE / 2, 1).unwrap();
-        let out = all(&mut r, &bytes(&[0, 100, 300]), 2);
-        assert_eq!(out, [(0, 0), (50, 50), (100, 100), (200, 200), (300, 300), (300, 300)]);
-        // 22050 Hz for 250 ms (5512 frames) is 11024 frames here: its
-        // length kept.
-        let mut r = Resampler::new(22_050, 1).unwrap();
-        assert_eq!(all(&mut r, &vec![0u8; 2 * 5512], 1000).len(), 11024);
+    fn samples_of_every_size_are_read_to_24_bits() {
+        assert_eq!(read_sample(&0x1234i16.to_le_bytes()), 0x12_3400);
+        assert_eq!(read_sample(&(-2i16).to_le_bytes()), -0x200);
+        assert_eq!(read_sample(&[0x56, 0x34, 0x12]), 0x12_3456);
+        assert_eq!(read_sample(&[0xFF, 0xFF, 0xFF]), -1);
+        assert_eq!(read_sample(&[0x00, 0x00, 0x80]), -FULL);
+        assert_eq!(read_sample(&0x1234_5678i32.to_le_bytes()), 0x12_3456);
+        assert_eq!(read_sample(&i32::MIN.to_le_bytes()), -FULL);
+        // 24 and 32 bits through a resampler at the mixer's rate: kept.
+        let mut r = Resampler::of(Format::new(RATE, 2, 24).unwrap(), RATE).unwrap();
+        assert_eq!(all(&mut r, &[1, 2, 3, 4, 5, 0x86], 2), [(0x03_0201, -0x79_FAFC)]);
+        let mut r = Resampler::of(Format::new(RATE, 1, 32).unwrap(), RATE).unwrap();
+        assert_eq!(all(&mut r, &0x7FFF_FFFFi32.to_le_bytes(), 3), [(FULL - 1, FULL - 1)]);
     }
 
     #[test]
-    fn other_rates_keep_their_length() {
-        // A second at each rate hda::format takes is a second here, to
-        // a frame.
-        for rate in [8_000, 16_000, 22_050, 24_000, 44_100, 48_000, 96_000] {
-            let mut r = Resampler::new(rate, 2).unwrap();
-            let out = all(&mut r, &vec![0u8; 4 * rate as usize], 4096);
-            assert!(out.len().abs_diff(RATE as usize) <= 1, "{rate} Hz: {} frames", out.len());
+    fn start_says_its_format() {
+        assert_eq!(Format::from_start(&[0x80, 0xBB, 0, 0, 2]), Format::new(48_000, 2, 16));
+        assert_eq!(Format::from_start(&[0x80, 0xBB, 0, 0, 6, 24]), Format::new(48_000, 6, 24));
+        assert_eq!(Format::from_start(&[0x80, 0xBB, 0, 0, 2, 20]), None, "20 bits: not a size samples come in here");
+        assert_eq!(Format::from_start(&[0x80, 0xBB, 0, 0, 9]), None);
+        assert_eq!(Format::from_start(&[0, 0, 0, 0, 2]), None);
+        assert_eq!(Format::from_start(&[0x80, 0xBB, 0]), None);
+        assert_eq!(Format::new(44_100, 8, 32).unwrap().frame_bytes(), 32);
+    }
+
+    #[test]
+    fn surround_is_folded_into_two_channels() {
+        let full = FULL - 1;
+        // 5.1: FL FR FC LFE BL BR. The left alone is in the left only,
+        // quieter by the fold's scale (1 + 2 x 0.707).
+        let left = down_mix(&[full, 0, 0, 0, 0, 0]);
+        assert_eq!(left.1, 0);
+        assert!((left.0 - (f64::from(full) / 2.414) as i32).abs() < 300, "{left:?}");
+        // The centre is in both, equally; the LFE in neither.
+        let centre = down_mix(&[0, 0, full, 0, 0, 0]);
+        assert_eq!(centre.0, centre.1);
+        assert!(centre.0 > 0);
+        assert_eq!(down_mix(&[0, 0, 0, full, 0, 0]), (0, 0));
+        // Every channel at full volume: full volume, not more.
+        for channels in 3..=8 {
+            let (l, r) = down_mix(&std::vec![full; channels]);
+            assert!(l <= full && r <= full && l > full - full / 50 && r > full - full / 50, "{channels}: {l} {r}");
         }
-        assert!(Resampler::new(0, 1).is_none() && Resampler::new(48_000, 3).is_none());
+        // 7.1's side surrounds: each into its own side only.
+        let side = down_mix(&[0, 0, 0, 0, 0, 0, 0, full]);
+        assert_eq!(side.0, 0);
+        assert!(side.1 > 0);
+        // Through a resampler: 6 channels of 16 bits a frame.
+        let mut r = Resampler::new(RATE, 6).unwrap();
+        let out = all(&mut r, &bytes(&[1000, 1000, 1000, 1000, 1000, 1000]), 5);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].0.abs_diff(w(1000)) < 8 && out[0].0 == out[0].1, "{:?}", out[0]);
+    }
+
+    /// A sine of `hz` at `rate`, 24-bit stereo bytes.
+    fn tone(rate: u32, hz: f64, frames: usize, amplitude: f64) -> Vec<u8> {
+        (0..frames)
+            .flat_map(|n| {
+                let v = (amplitude * sin(2.0 * PI * hz * n as f64 / f64::from(rate))) as i32;
+                let b = v.to_le_bytes();
+                [b[0], b[1], b[2], b[0], b[1], b[2]]
+            })
+            .collect()
+    }
+
+    /// The amplitude of `hz` in the left channel (a one-bin DFT), the
+    /// filter's start and end left out.
+    fn amplitude(frames: &[Frame], rate: u32, hz: f64) -> f64 {
+        let frames = &frames[2000..frames.len() - 2000];
+        let (mut re, mut im) = (0.0, 0.0);
+        for (n, f) in frames.iter().enumerate() {
+            let a = 2.0 * PI * hz * n as f64 / f64::from(rate);
+            re += f64::from(f.0) * sin(a + PI / 2.0);
+            im += f64::from(f.0) * sin(a);
+        }
+        2.0 * sqrt(re * re + im * im) / frames.len() as f64
+    }
+
+    fn db(x: f64) -> f64 {
+        20.0 * x.max(1e-12).log10()
+    }
+
+    fn through(from: u32, to: u32, input: &[u8]) -> Vec<Frame> {
+        let mut r = Resampler::of(Format::new(from, 2, 24).unwrap(), to).unwrap();
+        all(&mut r, input, 6 * 441 + 5)
+    }
+
+    /// K242: the frequency response. Tones from 100 Hz to 20 kHz (or
+    /// 0.45 of the lower rate) through the conversions the mixer and a
+    /// USB speaker make: within 0.05 dB; and what would fold back - a
+    /// tone above the output's band, an image above the input's - at
+    /// least 70 dB down.
+    #[test]
+    fn the_frequency_response_is_flat_and_what_folds_back_is_gone() {
+        let amp = f64::from(FULL) * 0.9;
+        for (from, to) in [(44_100u32, 48_000u32), (48_000, 44_100), (22_050, 48_000), (96_000, 48_000), (8_000, 48_000), (48_000, 16_000)] {
+            for hz in [100.0, 1000.0, 5000.0, 10_000.0, 15_000.0, 18_000.0, 20_000.0] {
+                if hz > 0.45 * f64::from(from.min(to)) {
+                    continue;
+                }
+                let out = through(from, to, &tone(from, hz, from as usize, amp));
+                let gain = db(amplitude(&out, to, hz) / amp);
+                assert!(gain.abs() < 0.05, "{from} -> {to}: {hz} Hz at {gain:.3} dB");
+            }
+        }
+        // 48 kHz to 44.1: 25 kHz would fold to 19.1 kHz.
+        let out = through(48_000, 44_100, &tone(48_000, 25_000.0, 48_000, amp));
+        let alias = db(amplitude(&out, 44_100, 19_100.0) / amp);
+        assert!(alias < -70.0, "the alias at {alias:.1} dB");
+        // 44.1 kHz to 48: 20 kHz's image at 24.1 kHz.
+        let out = through(44_100, 48_000, &tone(44_100, 20_000.0, 44_100, amp));
+        let image = db(amplitude(&out, 48_000, 24_100.0) / amp);
+        assert!(image < -70.0, "the image at {image:.1} dB");
+        // 8 kHz to 48: 3 kHz's image at 5 kHz.
+        let out = through(8_000, 48_000, &tone(8_000, 3_000.0, 8_000, amp));
+        let image = db(amplitude(&out, 48_000, 5_000.0) / amp);
+        assert!(image < -70.0, "the 8 kHz image at {image:.1} dB");
+    }
+
+    #[test]
+    fn every_rate_keeps_its_length_to_the_frame() {
+        // N frames at `rate` are exactly ceil(N x 48000 / rate) here,
+        // however they are split.
+        for rate in [8_000u32, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 192_000] {
+            for frames in [1usize, 2, 100, 5512, rate as usize] {
+                let mut r = Resampler::new(rate, 2).unwrap();
+                let out = all(&mut r, &std::vec![0u8; 4 * frames], 4096 + 2);
+                let want = (frames as u64 * u64::from(RATE)).div_ceil(u64::from(rate));
+                assert_eq!(out.len() as u64, want, "{frames} frames at {rate} Hz");
+            }
+        }
+        // 22050 Hz for 250 ms (5512 frames) is 11999 frames here.
+        let mut r = Resampler::new(22_050, 1).unwrap();
+        assert_eq!(all(&mut r, &std::vec![0u8; 2 * 5512], 1000).len(), 11_999);
+        assert!(Resampler::new(0, 1).is_none() && Resampler::new(48_000, 9).is_none());
+        assert!(Resampler::between(RATE, 2, 0).is_none() && Resampler::between(RATE, 2, 200_000).is_none());
     }
 
     #[test]
     fn a_tone_keeps_its_pitch() {
-        // 1 kHz, square, at 48 kHz: 24 samples a half period. Here,
-        // sign changes per second should still be 2000.
-        let samples: Vec<i16> = (0..48_000).map(|n| if (n / 24) % 2 == 0 { 8000 } else { -8000 }).collect();
-        let mut r = Resampler::new(48_000, 1).unwrap();
+        // 1 kHz, square, at 44.1 kHz made 48: its sign changes 2000 times
+        // a second still.
+        let samples: Vec<i16> = (0..44_100).map(|n| if (n * 2000 / 44_100) % 2 == 0 { 8000 } else { -8000 }).collect();
+        let mut r = Resampler::new(44_100, 1).unwrap();
         let out = all(&mut r, &bytes(&samples), 3000);
         let changes = out.windows(2).filter(|w| (w[0].0 < 0) != (w[1].0 < 0)).count();
         assert!((1995..=2001).contains(&changes), "{changes} changes");
     }
 
     #[test]
-    fn streams_are_added_clipped_and_padded_with_silence() {
-        let mut a: VecDeque<Frame> = [(1000, -1000), (30000, -30000), (5, 5)].into_iter().collect();
-        let mut b: VecDeque<Frame> = [(1, 2), (10000, -10000)].into_iter().collect();
-        let mut out = [0u8; 16];
-        mix([(&mut a, UNITY), (&mut b, UNITY)].into_iter(), 4, UNITY, &mut out);
-        let got: Vec<i16> = out.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-        assert_eq!(got, [1001, -998, 32767, -32768, 5, 5, 0, 0]);
-        assert!(a.is_empty() && b.is_empty(), "taken off the streams");
+    fn sin_and_sqrt_are_right() {
+        for i in -2000..2000 {
+            let x = f64::from(i) * 0.0137;
+            assert!((sin(x) - x.sin()).abs() < 1e-12, "{x}");
+        }
+        assert!((sqrt(2.0) - 2f64.sqrt()).abs() < 1e-15);
     }
 
     fn samples_of(out: &[u8]) -> Vec<i16> {
         out.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+    }
+
+    #[test]
+    fn streams_are_added_clipped_and_padded_with_silence() {
+        let mut a: VecDeque<Frame> = [(w(1000), w(-1000)), (w(30000), w(-30000)), (w(5), w(5))].into_iter().collect();
+        let mut b: VecDeque<Frame> = [(w(1), w(2)), (w(10000), w(-10000))].into_iter().collect();
+        let mut out = [0u8; 16];
+        mix([(&mut a, UNITY), (&mut b, UNITY)].into_iter(), 4, UNITY, 16, &mut out);
+        assert_eq!(samples_of(&out), [1001, -998, 32767, -32768, 5, 5, 0, 0]);
+        assert!(a.is_empty() && b.is_empty(), "taken off the streams");
+    }
+
+    #[test]
+    fn the_card_is_given_24_bits_in_32() {
+        let mut a: VecDeque<Frame> = [(0x12_3456, -0x12_3456), (FULL, -FULL - 5)].into_iter().collect();
+        let mut out = [0u8; 16];
+        mix([(&mut a, UNITY)].into_iter(), 2, UNITY, 32, &mut out);
+        let got: Vec<i32> = out.chunks(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(got, [0x1234_5600, -0x1234_5600, i32::MAX - 0xFF, i32::MIN]);
+        assert_eq!((card_frame_bytes(32), card_frame_bytes(16)), (8, 4));
+        // 16 bits: rounded, not cut - 0x12_3480 is 0x1235.
+        let mut a: VecDeque<Frame> = [(0x12_3480, 0x12_347F)].into_iter().collect();
+        mix([(&mut a, UNITY)].into_iter(), 1, UNITY, 16, &mut out);
+        assert_eq!(samples_of(&out[..4]), [0x1235, 0x1234]);
     }
 
     #[test]
@@ -310,21 +779,21 @@ mod tests {
 
     #[test]
     fn each_stream_has_its_own_volume_and_the_sum_one_more() {
-        let mut a: VecDeque<Frame> = [(8000, -8000), (8000, 8000)].into_iter().collect();
-        let mut b: VecDeque<Frame> = [(1000, 1000), (1000, 1000)].into_iter().collect();
+        let mut a: VecDeque<Frame> = [(w(8000), w(-8000)), (w(8000), w(8000))].into_iter().collect();
+        let mut b: VecDeque<Frame> = [(w(1000), w(1000)), (w(1000), w(1000))].into_iter().collect();
         let mut out = [0u8; 8];
         // a at half (a quarter of its power), b muted, the sum whole.
-        mix([(&mut a, gain(50, false)), (&mut b, gain(50, true))].into_iter(), 2, UNITY, &mut out);
+        mix([(&mut a, gain(50, false)), (&mut b, gain(50, true))].into_iter(), 2, UNITY, 16, &mut out);
         assert_eq!(samples_of(&out), [2000, -2000, 2000, 2000]);
         assert!(b.is_empty(), "a muted stream's frames are taken too: it keeps its place in time");
         // The overall volume, after the streams are added.
-        let mut a: VecDeque<Frame> = [(8000, -8000)].into_iter().collect();
-        let mut b: VecDeque<Frame> = [(8000, -8000)].into_iter().collect();
+        let mut a: VecDeque<Frame> = [(w(8000), w(-8000))].into_iter().collect();
+        let mut b: VecDeque<Frame> = [(w(8000), w(-8000))].into_iter().collect();
         let mut out = [0u8; 4];
-        mix([(&mut a, UNITY), (&mut b, UNITY)].into_iter(), 1, gain(50, false), &mut out);
+        mix([(&mut a, UNITY), (&mut b, UNITY)].into_iter(), 1, gain(50, false), 16, &mut out);
         assert_eq!(samples_of(&out), [4000, -4000]);
-        let mut a: VecDeque<Frame> = [(8000, -8000)].into_iter().collect();
-        mix([(&mut a, UNITY)].into_iter(), 1, gain(70, true), &mut out);
+        let mut a: VecDeque<Frame> = [(w(8000), w(-8000))].into_iter().collect();
+        mix([(&mut a, UNITY)].into_iter(), 1, gain(70, true), 16, &mut out);
         assert_eq!(samples_of(&out), [0, 0], "all muted");
     }
 
@@ -333,13 +802,14 @@ mod tests {
         // Sixteen full streams add up to 16 times full volume; at a
         // sixteenth of the gain they are full volume once - not clipped
         // first and then made quiet, which would be a sixteenth.
-        let mut streams: Vec<VecDeque<Frame>> = (0..16).map(|_| [(i16::MAX, i16::MIN)].into_iter().collect()).collect();
+        let top = (FULL - 1, -FULL);
+        let mut streams: Vec<VecDeque<Frame>> = (0..16).map(|_| [top].into_iter().collect()).collect();
         let mut out = [0u8; 4];
-        mix(streams.iter_mut().map(|s| (s, UNITY)), 1, gain(25, false), &mut out);
+        mix(streams.iter_mut().map(|s| (s, UNITY)), 1, gain(25, false), 16, &mut out);
         assert_eq!(samples_of(&out), [i16::MAX, i16::MIN]);
         // And at full volume, clipped, without overflowing on the way.
-        let mut streams: Vec<VecDeque<Frame>> = (0..16).map(|_| [(i16::MAX, i16::MIN)].into_iter().collect()).collect();
-        mix(streams.iter_mut().map(|s| (s, UNITY)), 1, UNITY, &mut out);
+        let mut streams: Vec<VecDeque<Frame>> = (0..16).map(|_| [top].into_iter().collect()).collect();
+        mix(streams.iter_mut().map(|s| (s, UNITY)), 1, UNITY, 16, &mut out);
         assert_eq!(samples_of(&out), [i16::MAX, i16::MIN]);
     }
 }
