@@ -1,0 +1,82 @@
+# Making a windowed application for TheTaaJ
+
+This guide makes a small application step by step: `greet`, a window with a field for a name, a button and a greeting (`user/src/bin/greet.rs`). It is built only on the toolkit's **stable interface**, version 1 (`gui::toolkit::VERSION`). The boot test `edit64-test` starts it, types a name and checks the greeting, so the guide and the program cannot drift apart unnoticed.
+
+## What you need
+
+- A TheTaaJ tree that builds: `make run64` boots it and the panel's menu (top left) starts programs.
+- Rust, as the rest of TheTaaJ uses it (`no_std`, with `alloc`). Applications live in `user/src/bin/` and are built with every other program by `make user64` (`make user-aarch64` for AArch64).
+
+## The pieces
+
+| Piece | What it is | Where |
+|---|---|---|
+| `taaj::app::App` | Your window: opened on the window server, its events turned into keys, pointer reports, Escape, the close box; the theme, the fonts and the screen reader | `user/src/app.rs` |
+| `gui::widgets` | What a window is made of: `Form` (the widgets and the keyboard's focus), `TextField`, `List`, `Menu`, `MenuBar`, `Dialog`, `Tree`, labels; the layout helpers `column`, `row`, `inset` | `gui/src/widgets.rs` |
+| `gui::toolkit` | `Button`, `Label`, `Theme` (the colours), text sizes | `gui/src/toolkit.rs` |
+| `gui::text::Key` | A key: a character, Enter, the arrows, Ctrl with a letter | `gui/src/text.rs` |
+| The window protocol | What `App` speaks with the window server; you need not speak it yourself | `idl/window.idl`, `docs/protocols/` |
+
+## Step by step
+
+The whole program is `user/src/bin/greet.rs`; its comments are numbered as the steps here.
+
+1. **The program.** `#![no_std]`, `#![no_main]`, `extern crate alloc;` and `taaj::program!(main);`. `main` returns the exit code, an `i64`.
+2. **The window's size**, in pixels of what you draw (the window server adds the frame and the title).
+3. **The widgets' places in the form**: constants, so that an event's index says which widget it was.
+4. **The window**: `App::open(b"greet", WIDTH, HEIGHT)`. It fails only when there is no window server (a serial terminal); say so on standard error and end.
+5. **The layout**: `column(inset(app.bounds(), 16), &[Size::Fixed(28), Size::Fixed(32), Size::Fill(1)], 12)` cuts the window into three rows with a margin of 16 and gaps of 12; `Size::Fill` takes what is left. Put a `TextField`, a `Button` and a `Label` in them, make a `Form` of them, give the field the focus (`set_focus`), and `app.draw(&form)`.
+6. **The events.** `app.next()` waits for the next one. Give keys and the pointer to the form (`form.key`, `form.pointer`): it moves the focus with Tab, types into the field, presses the button, and says what happened as a `FormEvent`. Then do the application's work:
+   - `FormEvent::Submitted(NAME)` (Enter in the field) or `FormEvent::Clicked(GREET)`: read `form.field(NAME)`'s text, change the label's text, `app.say` it for the screen reader, `app.draw(&form)`.
+   - `AppEvent::Escape` or `AppEvent::Close`: end. `AppEvent::Gone`: the window server is gone; end.
+   - `AppEvent::Theme`: high contrast was turned on or off and `app.theme` is the new one: draw everything again.
+   - Anything else that the form says changed (`Redraw`, `Changed`): draw again.
+7. **Keep the work apart from the window**: `greeting(name)` is a plain function. Anything worth testing belongs in such functions, or in a crate of its own that `cargo test` runs on the host (as `gui::calc` is for `calc`).
+
+Write to the kernel's log with a `[name]` prefix (`taaj::debug_write`), as greet's `log!` does: it is what the boot tests read, and what you read when something goes wrong.
+
+## Putting it on the disk
+
+1. **Its manifest**: `user/manifests/greet.manifest` says what the program may ask for, one `uses SERVICE` a line. A windowed application needs `uses windows`; one that reads or writes files `uses files` (and `tmp`, `mnt`, ... for those trees). A program without one gets an empty manifest (`pkgtool programs`): write one.
+2. **The disk's list**: add a line `APP_PROGRAMS += NAME` in the `Makefile` (an application goes on the run disks, and on the test disks of the tests that use it - `make-test-disk`'s third argument - not on every test disk: each app carries the toolkit and the text shaper, ~0.5 MB). The disk builder then signs it into the system's package (`pkgtool programs ... --manifests user/manifests`), with the key in `SIGNING_KEY` (docs/signatures.md).
+3. **Run it**: `make run64`, then `greet &` in the terminal. The panel's menu lists only the programs the display names (`LAUNCHERS` in `user/src/bin/display.rs`) - a list you can ask to have yours added to.
+4. **A package of its own**, for a program that is not part of the system: `tools/pkgtool` packs and signs it, and `pkg add FILE` on TheTaaJ puts it in use (entry 357).
+
+## Testing it
+
+- **On the host**: the work's functions, in a crate (`cargo test`).
+- **Booted**: a step in a boot test script (TheKernel's `kernel64/scripts/*-test.sh`) that types to it and reads its log lines - `edit64-test` does this for greet:
+  `greet &`, `Ada`, Ctrl+J, then it looks for `[greet] Hello, Ada!` and `[greet] closed`.
+
+## What is stable
+
+`gui::toolkit::VERSION` is (major, minor). **Stable** - an application may rely on it within one major version:
+
+- `gui::widgets`: every public item;
+- `gui::toolkit`: `Button`, `Label`, `Press`, `text_width`, `text_height`, `GLYPH_WIDTH`, `TEXT_SCALE`, `VERSION`, and the type `Theme`;
+- `gui::text::Key`;
+- `taaj::app`: `App`, its public fields and methods, `AppEvent`, `draw_picture`, `icon`.
+
+**Not stable yet**: `Theme`'s fields and constructors (the themes being made tonight, `desktop-4` and `desktop-5`, change them); the window server's own drawing in `gui::toolkit` (`draw_frame`, `draw_grip`, `draw_task`, `draw_menu_entry`, `draw_notice_box`); everything else in `gui` (the window server's bookkeeping). The window protocol itself is versioned as every protocol is (`idl/window.idl`, `idl/abi.lock`).
+
+**How it is kept.** `gui/toolkit.lock` lists every stable item's signature under the version. `gui/tests/toolkit_api.rs` reads the sources and fails when they differ from the lock:
+
+| Change | Version | Then |
+|---|---|---|
+| Something added | minor + 1 | `TOOLKIT_LOCK=write cargo test --test toolkit_api` in `gui/` writes the lock |
+| Something taken away, renamed, or its signature changed (an enum's variant added counts: a `match` on it no longer covers it) | major + 1, minor 0 | the same, and a line in the history below |
+| Nothing | the same | - |
+
+Writing the lock refuses a version that does not fit the change.
+
+## History
+
+| Version | What changed |
+|---|---|
+| 1.0 | The first stable interface (K275, `toolkit-1`). |
+
+## Later
+
+- GTK or Qt on the display (K275's last part, after K216 and K230).
+- An application's own entry in the panel's menu from its manifest, rather than the display's list.
+- A C interface to the toolkit, for applications not written in Rust.
