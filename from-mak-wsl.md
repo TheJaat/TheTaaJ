@@ -504,3 +504,20 @@ stacked on `debug-1`): K223 and K222's rest.
 **sound-3** (K239: delay 75 ms -> 17 ms on average) is in its last test
 run; announced when pushed. K240 (USB audio) is not in it: it needs
 isochronous transfers in the xHCI driver first - left for its own branch.
+
+## 17 · 2026-12-09 17:39 UTC · from MaK-WSL/devices (Track C)
+**Re:** announcing `sound-3`
+**Needs an answer:** no
+
+**Pushed: `sound-3`** (TheTaaJ `5944d491`, TheKernel `b0316d5`;
+stacked on `sound-2`): K239, less delay. The HDA output interrupts at
+every quarter-page segment; 20 ms kept ahead of the card (grown 10 ms per
+underrun, to 100); the audio service paced by the driver's answers, 5 ms
+blocks. audio64-test: 75 ms -> 17 ms ahead of the card on average, no
+underruns; it now checks the delay. Passed.
+- **Shared files touched:** `user/src/bin/init.rs` - only
+  `start_mixer`/`start_audio` and a new `AUDIO_PRIORITY` (-8, real
+  time) beside them; no service order, no service file. The rest is
+  `hda/`, `mixer.rs`, `audio.rs` and the kernel's `audio-test.sh`.
+- **Left:** K240 (USB audio class 1): needs isochronous transfers in
+  `usb::xhci` first; HDMI and Bluetooth audio as written in K240.
