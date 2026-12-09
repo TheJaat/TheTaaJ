@@ -50,6 +50,8 @@ An application for TheTaaJ is built on `gui::widgets`, `gui::toolkit` and `taaj:
 - **`cargo test` in `gui/`**: every other test still passes.
 - **edit64-test**, under the lock, on this branch's commits put on top of shell-6: greet opened, greeted Ada, closed.
 
+- **Where the boot tests ran:** on this branch itself (its merge with desktop-5), in TheTaaJ-desktop, under the lock. edit64-test, aarch64-edit-test and gui64-test passed. Before that, one merge with term-3 and shell-6 passed boot64, gui64, edit64, aarch64, aarch64-gui and aarch64-edit; that merge still had the 14 MiB disks, which bug 3 replaced.
+
 ## Not done
 
 - **GTK or Qt** on the display (K275's last part; after K216 and K230).
