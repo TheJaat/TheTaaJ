@@ -23,12 +23,23 @@ The display (`display.rs`, the desktop lane's) reads the screen once, at start. 
 
 - Host tests: `bochs` (3: the firmware's mode read and another set, off first and on last; sizes refused with nothing written; a device that is not DISPI, an old one that does not say its memory, one that ignores the writes; `parse_size`); `devices` (5, the VGA and bochs-display now driven, two GPUs taken); `servicefile` (11).
 - `cargo check --release` of `init`, `bochs`, `mode` for x86-64 and AArch64: clean.
-- Boot: `make mode64-test` (new; KVM, under the test lock): BOOT_RESULT
+- Boot: `make mode64-test` (new; KVM, under the test lock), run four times to find bugs 3-5 below. On the last run every log check passed:
+  - `[bochs] QEMU's VGA, 16 MiB: the firmware's 1024x768 kept until another is asked`;
+  - the modes listed, the current first: `1024x768 640x480 800x600 1280x720 1280x800 1280x1024 1600x900 1920x1080 2560x1440`;
+  - `[bochs] the screen is now 800x600`, init's line, `[init] display stopped for the new screen - starting it again`, `[display] painted the 800x600 screen`;
+  - the same for 1280x800, larger than the firmware's screen;
+  - `801x600: refused`;
+  - the shell answering after it all.
+  The saved screens are 800x600 and 1280x800, with 85 colours each. That run then failed only at the screens' check (bug 5). The fixed check passes on that run's two pictures. A fifth run, with the see: texts made exact and the check fixed, passed: `mode: 1024x768 at boot, then 800x600, then 1280x800; 801x600 refused` and `mode64-test passed`. Then `make boot64-test screen64-test` passed, with the driver now started on every standard-VGA boot.
 
 ## Bugs
 
 1. **Found reading init before writing the service:** `Kind::Gpu` was driven once a machine (`most` 1), so on a PC with the standard VGA *and* a virtio GPU the one found first took the only place and the other had no driver - with the VGA's driver new, it would have been the virtio GPU that went undriven, a regression for `-device virtio-gpu` machines that keep QEMU's default VGA. Now 2; proof: `the_first_of_a_kind_is_driven_and_inputs_up_to_four` takes two and refuses a third.
 2. **Found the same way:** stopping the display for a new screen goes through init's restart path, which counts ends - three mode changes in 30 s would have been "display ended 3 times in 30 s - giving up on it", a black screen. Now marked `renewing` and not counted (above).
+
+3. **`mode 800x600` listed the modes instead (boot, first run).** `taaj::arguments()` is what follows the program's name, and `mode.rs` took the second. Proof: the log showed `[bochs] asked for the modes` four times and no change. Fixed: the first.
+4. **The display faulted at every start on the 1280x800 screen (boot, second run).** 800x600 worked. At 1280x800, `[process] page fault ... user write at 0x...300000: page not present`, five times, then `display ended 5 times in 30 s - giving up on it`. The cause: a service's grants are looked up once, when init makes it, so the display's `fb.memory` stayed the firmware's handle, which covers 1024x768x4 = 3 MiB. 800x600 fits in that; 1280x800 (4 MiB) does not. Fixed: on a new screen, init replaces the old handle in every service's grants. Proof: the third run painted 1280x800 with no fault.
+5. **The test was wrong twice (third and fourth runs).** Its `see:` waits named words, not the exact text qemu-boot looks for, so each step waited its ten seconds and the screens were saved before they were painted; and It wanted more than one colour in the top 16 rows; at 1280x800 the desktop's bar is one colour there. Both pictures have 85 colours. The check now asks for more than 8 colours over the whole screen.
 
 ## What is still missing
 

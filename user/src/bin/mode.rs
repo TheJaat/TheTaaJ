@@ -14,7 +14,8 @@ taaj::program!(main);
 
 fn main() -> i64 {
     let arguments = taaj::arguments();
-    let asked = arguments.get(1).map(alloc::string::String::as_str).unwrap_or("");
+    // (The arguments are what follows the name: the size is the first.)
+    let asked = arguments.first().map(alloc::string::String::as_str).unwrap_or("");
     let Some(driver) = taaj::services().and_then(|services| services.lookup("screen.mode").ok()) else {
         eprintln!("mode: no screen here whose mode can be set (no \"screen.mode\")");
         return 1;

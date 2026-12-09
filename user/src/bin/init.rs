@@ -1856,9 +1856,19 @@ fn main() -> i64 {
                 (Some(fb), 1) => {
                     let old = fb_memory_now.replace(handles[0]);
                     screen_now.set(Some(fb));
-                    // (The firmware's handle is not closed: an init
-                    // started again is given it by the kernel's copy.)
-                    let _ = old;
+                    // A service's grants were looked up once, when it
+                    // was made: the display's "fb.memory" is the old
+                    // screen's handle until it is replaced here. (Found
+                    // by mode64-test: 800x600 fitted in the firmware's
+                    // 3 MiB and worked; 1280x800 wrote past it, and the
+                    // display faulted at every start.) The old handle is
+                    // not closed: an init started again is given the
+                    // firmware's by the kernel's copy.
+                    for service in services.iter_mut() {
+                        for grant in service.grants.iter_mut().filter(|(handle, _)| *handle == old) {
+                            grant.0 = handles[0];
+                        }
+                    }
                     println!("[init] the screen is now {}x{}: the display and the terminal start again on it", fb.width, fb.height);
                     for service in services.iter_mut().filter(|s| matches!(s.name, "display" | "term") && !s.given_up && !s.absent) {
                         service.renewing = taaj::kill(service.process).is_ok();
