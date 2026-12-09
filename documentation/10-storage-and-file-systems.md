@@ -391,7 +391,7 @@ The layout of a volume (blocks of 4096 bytes):
 
 The superblock is plain data with explicit fields:
 
-`taajfs/src/format.rs:431-449`
+`taajfs/src/format.rs:436-454`
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,7 +419,7 @@ pub struct Superblock {
 
 **Mounting: choose the newest valid slot.** The checksum covers every other field. A superblock torn by a power cut fails it, and the other slot, the previous state, is used:
 
-`taajfs/src/volume.rs:709-735`
+`taajfs/src/volume.rs:750-776`
 
 ```rust
         for slot in [SUPER_A, SUPER_B] {
@@ -457,7 +457,7 @@ pub struct Superblock {
 
 **Committing.** Every change ends with a call to `commit` with the first block of a new root directory:
 
-`taajfs/src/volume.rs:1497-1561`
+`taajfs/src/volume.rs:1538-1602`
 
 ```rust
     fn commit_as(&mut self, new_root: Ptr, version: u32) -> Result<()> {
@@ -582,7 +582,7 @@ The test disk is a vector of blocks in memory with a write counter. When it reac
 
 The test tries every cut point:
 
-`taajfs/src/volume.rs:4807-4839`
+`taajfs/src/volume.rs:4990-5022`
 
 ```rust
         for writes_allowed in 0.. {
@@ -721,7 +721,7 @@ pub const VERSION_DIRECTORIES: u32 = 2;
 
 The fix commits the current tree, unchanged, **twice** as the new version, once into each slot, before the new kind of thing is written:
 
-`taajfs/src/volume.rs:1861-1884`
+`taajfs/src/volume.rs:1902-1925`
 
 ```rust
     fn raise_version(&mut self, version: u32) -> Result<()> {
@@ -767,7 +767,7 @@ Cut the power at each point (entry 026's table):
 
 **Version 4: change stamps (entry 078).** `make` decides what to rebuild by asking which file changed last. TheTaaJ had no clock that survives a power cut, so a stamp is the **generation of the commit** the inode goes into:
 
-`taajfs/src/volume.rs:1836-1839`
+`taajfs/src/volume.rs:1877-1880`
 
 ```rust
     /// The stamp the next commit gives what it changes: its generation.
@@ -780,7 +780,7 @@ Generations only grow, so a file written later has a higher stamp, across reboot
 
 **Version 6: file times (entry 101).** A stamp orders changes but is not a time of day. A timed inode adds the time of the change in **nanoseconds since 1970** (32-byte header, 1016 slots). Two clocks write to the same disk: the host's `tfstool` with the host's clock, and TheTaaJ with one that starts from the real-time clock's whole seconds. So the volume never stores a time that goes backwards:
 
-`taajfs/src/volume.rs:1798-1803`
+`taajfs/src/volume.rs:1839-1844`
 
 ```rust
     fn time_now(&mut self) -> u64 {
@@ -851,7 +851,7 @@ The analogy weakens because paper drawings cannot point; disk blocks can, which 
 
 **What a directory is.** A directory entry already had a `kind` field. Entry 026 gave it a second value:
 
-`taajfs/src/format.rs:131-135`
+`taajfs/src/format.rs:136-140`
 
 ```rust
 pub const TYPE_FILE: u32 = 1;
@@ -865,7 +865,7 @@ A subdirectory points straight at a chain of directory blocks, the same kind of 
 
 **Paths.** The volume splits a path into names and refuses what must never reach it:
 
-`taajfs/src/volume.rs:293-302`
+`taajfs/src/volume.rs:334-343`
 
 ```rust
 fn components(path: &str) -> Result<Vec<&str>> {
@@ -884,7 +884,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Walking down** returns the first block of every directory on the way, not just the last, because a change needs all of them:
 
-`taajfs/src/volume.rs:2154-2165`
+`taajfs/src/volume.rs:2195-2206`
 
 ```rust
     fn descend_from(&mut self, root: Ptr, dirs: &[&str]) -> Result<Vec<Ptr>> {
@@ -905,7 +905,7 @@ fn components(path: &str) -> Result<Vec<&str>> {
 
 **Path copying.** The bottom directory gets a new copy with one entry changed, then each parent gets a new copy pointing at its child's new first block, up to a new root:
 
-`taajfs/src/volume.rs:2343-2363`
+`taajfs/src/volume.rs:2384-2404`
 
 ```rust
     fn rewrite_path_from(&mut self, root: Ptr, dirs: &[&str], leaf: &str, replacement: Option<DirEntry>) -> Result<Ptr> {
@@ -992,7 +992,7 @@ That is exactly the danger, which is why the binder's version sticker (section 1
 
 A directory block has a 16-byte header and 102 slots of 40 bytes. A slot holds 28 bytes of name (NUL-terminated, so 27 usable), then the inode, size and type. Version 5 (entry 094) lets a name of 28 to 64 bytes continue in the **next slot of the same block**:
 
-`taajfs/src/format.rs:710-718`
+`taajfs/src/format.rs:715-723`
 
 ```rust
 /// One name in a directory. On disk, a slot of 40 bytes: 28 bytes of
@@ -1067,7 +1067,7 @@ Entry 190's benchmark measured what to bring down: mounting read about 2,100 blo
 - what only the new tree reaches becomes used;
 - the map's own new blocks are used, the ones they replace free. A new block for one chunk can change another chunk, so this repeats until nothing more changes.
 
-`taajfs/src/volume.rs:676-684`
+`taajfs/src/volume.rs:717-725`
 
 ```rust
     pub fn mount(device: D) -> Result<Volume<D>> {
@@ -1160,7 +1160,7 @@ The analogy breaks for "wrong parcel": a CRC catches accidents, not someone forg
 
 **Pointers carry checks.** At version 8 a pointer is 12 bytes: the block number (u64) and the CRC32 of the block. Every read through a pointer is verified:
 
-`taajfs/src/volume.rs:788-794`
+`taajfs/src/volume.rs:829-835`
 
 ```rust
     /// A block read through a pointer: checked against the CRC32 the
@@ -1245,7 +1245,7 @@ Entry 321 added an **inode table**: a hidden directory in the root, whose entrie
 - A write through any name is redirected to the table's entry, in the one place where paths are rewritten (`rewrite_path_from`), so every name sees it.
 - Removing a name lowers the count; at the last, the table's entry goes, and its blocks are freed at the commit.
 
-`taajfs/src/volume.rs:2279-2292`
+`taajfs/src/volume.rs:2320-2333`
 
 ```rust
     pub fn link(&mut self, from: &str, to: &str) -> Result<()> {
@@ -1522,7 +1522,7 @@ The analogy misses what makes a two-directory move hard: both catalogue cards mu
 
 **Rename in one commit.** A move between two directories changes two paths of the tree. Entry 029 rejected a clever "find the fork and patch both branches" in favour of two plain steps on an **uncommitted** tree: remove the entry from the old directory (producing a new root, written but not committed), then add it to the new directory *starting from that root*, then commit once. This is the end of `Volume::rename`:
 
-`taajfs/src/volume.rs:3873-3881`
+`taajfs/src/volume.rs:4055-4063`
 
 ```rust
                 // (What it replaces is taken out first here too: put
@@ -1540,7 +1540,7 @@ Why it is safe: the intermediate tree, where the file is in neither place, reall
 
 **What a move refuses**, checked before anything is written:
 
-`taajfs/src/volume.rs:3830-3840`
+`taajfs/src/volume.rs:4012-4022`
 
 ```rust
         if entry.kind == TYPE_DIR {
@@ -1782,7 +1782,7 @@ The file service's loop (shared by `fs`, `tmp`, `dev`, `proc` and `mnt`) holds t
 
 Inside TaajFS, `hold` makes `commit` record the new root as **pending** instead of writing a superblock; the next change builds on the pending tree, and `commit_held` publishes the last one:
 
-`taajfs/src/volume.rs:1440-1446`
+`taajfs/src/volume.rs:1481-1487`
 
 ```rust
     fn commit(&mut self, new_root: Ptr) -> Result<()> {
@@ -2594,7 +2594,7 @@ Entry NNN (`attrs-1`) added version 10:
 
 Setting one is one commit, like any change. The volume writes a new attribute block, a new copy of the inode, and the path above it. The file's stamp stays the same, so `make` does not rebuild because a tag was added.
 
-`taajfs/src/volume.rs:2808-2824`
+`taajfs/src/volume.rs:2849-2865`
 
 ```rust
     pub fn set_attribute(&mut self, path: &str, attribute: Attribute) -> Result<()> {
@@ -2680,18 +2680,24 @@ Entry NNN (`query-1`) added version 11:
 
 A query is parsed, then **planned**: which records of which indexes hold every file it can find. A term on an indexed attribute gives a range of keys; `&&` takes the files both sides find, or one side's if only it has an index; `||` needs both sides to have one. A query with no such term - only `name == "x"`, or `!(rating > 3)` - is refused, not answered by walking. Then each file the plan names is checked against the whole query.
 
-`taajfs/src/volume.rs:172-181`
+`taajfs/src/volume.rs:3134-3149`
 
 ```rust
-    fn run(&self, plan: &Plan) -> BTreeSet<u32> {
-        match plan {
-            Plan::Range { index, from, to } => match self.list.iter().find(|(_, i)| i.name == *index) {
-                Some((_, index)) => index.range(from.as_deref(), to.as_deref()).collect(),
+    fn run_plan(&mut self, indexes: &mut Indexes, plan: &Plan) -> Result<BTreeSet<u32>> {
+        Ok(match plan {
+            Plan::Range { index, from, to } => match indexes.list.iter_mut().find(|i| i.name == *index) {
+                Some(index) => self.index_range(index, from.as_deref(), to.as_deref())?.into_iter().collect(),
                 None => BTreeSet::new(),
             },
-            Plan::Both(a, b) => self.run(a).intersection(&self.run(b)).copied().collect(),
-            Plan::Either(a, b) => self.run(a).union(&self.run(b)).copied().collect(),
-        }
+            Plan::Both(a, b) => {
+                let a = self.run_plan(indexes, a)?;
+                a.intersection(&self.run_plan(indexes, b)?).copied().collect()
+            }
+            Plan::Either(a, b) => {
+                let a = self.run_plan(indexes, a)?;
+                a.union(&self.run_plan(indexes, b)?).copied().collect()
+            }
+        })
     }
 ```
 
@@ -2710,7 +2716,7 @@ From entry NNN's table:
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
 | What an index holds | The file's number | Its path: a rename of a directory would rewrite every index |
-| Where indexes live | Files in a hidden directory, rewritten whole | A B+tree of its own blocks, as BFS's: more code, worth it when indexes grow large |
+| Where indexes live | Files in a hidden directory, rewritten whole | A B+tree of its own blocks, as BFS's: more code, worth it when indexes grow large (and done since, as version 12: section 10.30) |
 | A query no index answers | Refused | Answered by walking the tree: slow without saying so, and the reason indexes exist |
 | `name`, `size`, `modified` | In queries, not indexed | Indexing them means numbering every file on the volume |
 
@@ -2794,6 +2800,66 @@ The test is `make live64-test`, on x86_64 and AArch64: `livecheck` checks each o
 
 - Entry NNN, live-1: Live queries ([the journal's list](../docs/journal/README.md))
 
+## 10.30 Version 12: indexes as trees
+
+### The idea
+
+Version 11 kept each index as one sorted list in a file, and every change to it wrote the whole file again: on a volume with a million rated songs, rating one more song rewrote the whole rating index. Version 12 keeps an index as a **B+tree**, as BFS does: records in small sorted blocks (leaves), and above them blocks of separators that say which block below holds which keys. A change goes down the tree to one leaf, changes it, and writes that leaf and little else.
+
+### An analogy
+
+A library's card catalogue in drawers. Adding a card means opening one drawer, not reprinting the catalogue. When a drawer overflows it is split in two, and the label on the cabinet is changed to say where the split is.
+
+### How TheTaaJ does it
+
+Entry NNN (`index-tree-1`) added version 12:
+- **The tree is the index file's own blocks.** Node 0 is a header (the attribute, its type, the root, the height, the record count, the free list); every other block is a leaf, an inner node or free. A node names others by their block number in the file, so a node that changes is written to a new place on the disk (copy-on-write, as every block) without its parent changing: only the file's pointers to its blocks are written again.
+- **Leaves split when they pass 4 KiB, and are joined or refilled from a neighbour when they fall under a quarter full.** A freed node goes on a free list in the file and is used again before the file grows.
+- **The code is in `taajfs/src/btree.rs`**, which reads nothing itself: the volume gives it nodes, and it hands back the nodes to write. It is tested against Rust's own ordered set with 20,000 random changes.
+- **Version 11's lists still read.** A list on a volume raised to version 12 is written as a tree the next time it changes, and making an index makes every index again, as trees. `tfstool mkindex` and `index make` raise a volume to 12.
+- **The check** reads a tree whole and checks it as a tree: each node reached once, every leaf at the same depth, each record within its parent's bounds, the count right, the free list free, and no node lost.
+
+`taajfs/src/volume.rs:3178-3194`
+
+```rust
+    fn write_tree(&mut self, name: &str, tree: &mut Tree, inode: Option<&Inode>) -> Result<DirEntry> {
+        let count = tree.node_count() as usize;
+        let mut blocks = match inode {
+            Some(inode) => self.file_blocks(inode)?,
+            None => Vec::new(),
+        };
+        blocks.resize(count, (0, 0));
+        for (number, block) in tree.written() {
+            blocks[number as usize] = self.write_new(&block)?;
+        }
+        if let Some(at) = blocks.iter().position(|b| b.0 == 0) {
+            return Err(Error::Corrupt(format!("index tree {name} has a node {at} never written")));
+        }
+        let size = (count * BLOCK_SIZE) as u64;
+        let new = self.write_inode(size, TYPE_FILE, blocks, inode)?;
+        Ok(DirEntry::new(name, new.0, size, TYPE_FILE).checked(new.1))
+    }
+```
+
+On a test volume whose index is 38 blocks long, one attribute change writes 48 blocks with a list and 13 with a tree; the list's number grows with the index, the tree's does not.
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where the nodes are | The blocks of the index's file, numbered within it | Blocks of the volume, named by a pointer: a changed node would change its parent, and so on to the root, on every change |
+| Underfull nodes | Joined or refilled below a quarter | Left as they are: a tree emptied would keep its size |
+| Version 11's lists | Read, and written as trees when they change | Converted when the volume is mounted: a mount that writes |
+| The names map | Still a list, but read only when a change or query needs it | A tree too: a path can be 4 KiB, longer than a node |
+
+### See it work
+
+`make query64-test` and `make live64-test` make their indexes on a version-12 disk, and `tfstool fsck` checks the trees afterwards. On the host, `cargo test` in `taajfs/` runs the tree's own tests.
+
+### Read more
+
+- Entry NNN, index-tree-1: Indexes as B+trees, TaajFS version 12 ([the journal's list](../docs/journal/README.md))
+
 ---
 
 ## Summary
@@ -2804,8 +2870,8 @@ The test is `make live64-test`, on x86_64 and AArch64: `livecheck` checks each o
 - The file system is a program, `fs`, not part of the kernel. Each request carries its own reply channel. `fs` never formats a disk, and init restarts it; open files and watches survive the restart.
 - TaajFS is copy-on-write: a committed block is never written; a change writes new blocks, then one superblock into the slot that is not live, with a higher generation. A torn superblock fails its checksum and the other slot wins.
 - Crash safety is tested by cutting the power at every write of every operation, on a plain disk and on one whose cache reorders writes.
-- Eleven format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links, attributes, indexes.
-- Attributes can be indexed, and a query on a directory is answered from the indexes, never by walking the tree.
+- Twelve format versions, each raised in both superblock slots before the first new thing is written, so old readers refuse rather than corrupt: directories, big files, stamps, long names, times, free map and hashed directories, checksums and metadata and symbolic links, hard links, attributes, indexes, index trees.
+- Attributes can be indexed, and a query on a directory is answered from the indexes, never by walking the tree. An index is a B+tree, so a change writes a few of its blocks.
 - A live query stays open and is told, after each commit, which files started or stopped matching.
 - Directories form a tree; a change copies the path from the leaf to the root and is still one commit.
 - The current directory lives in the client; the file service only ever sees whole paths, and refuses `.` and `..`.
@@ -2822,6 +2888,7 @@ The test is `make live64-test`, on x86_64 and AArch64: `livecheck` checks each o
 
 - **Atomic**: all or nothing; no visible state in between.
 - **Attribute**: a small named, typed value kept with a file outside its bytes (version 10).
+- **B+tree**: a tree of blocks with records in its leaves and separators above them, which a change writes only a few blocks of; TaajFS's indexes since version 12.
 - **Block**: the unit a file system reads and writes; 4096 bytes in TaajFS.
 - **Block cache**: blocks kept in memory in front of a slower device.
 - **Block device**: storage seen as numbered blocks, read and written whole (`BlockDevice`).

@@ -35,7 +35,7 @@ use crate::format::{
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
-    index_key, Attribute, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEXES,
+    index_key, Attribute, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEXES,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -421,7 +421,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                     Err(why) => wrong.push(format!("the names map: {why}")),
                 }
             } else {
-                match Index::parse(bytes) {
+                // A list (version 11) or a tree (version 12), its
+                // records read and checked either way.
+                match crate::btree::read_index(bytes) {
                     Ok(index) => indexes.push(index),
                     Err(why) => wrong.push(format!("index {file}: {why}")),
                 }
@@ -1074,8 +1076,8 @@ mod tests {
         }
         if version >= 11 {
             v.link("d/e/deep", "d/again").unwrap();
-            v.make_index("MAIL:from", attribute_type::STRING).unwrap();
-            v.make_index("rating", attribute_type::INT32).unwrap();
+            v.make_index_as("MAIL:from", attribute_type::STRING, version.min(crate::format::VERSION_INDEX_TREES)).unwrap();
+            v.make_index_as("rating", attribute_type::INT32, version.min(crate::format::VERSION_INDEX_TREES)).unwrap();
             v.set_attribute("d/again", Attribute::new("rating", attribute_type::INT32, &2i32.to_le_bytes())).unwrap();
         }
         v
@@ -1152,7 +1154,7 @@ mod tests {
 
     #[test]
     fn volumes_of_every_version_check_clean() {
-        for version in [1, 4, 7, 8, 10, 11] {
+        for version in [1, 4, 7, 8, 10, 11, 12] {
             let v = populated(version);
             let used = v.superblock().total_blocks - v.free_blocks();
             let mut device = v.into_device();

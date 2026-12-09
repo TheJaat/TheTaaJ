@@ -8,6 +8,7 @@
 //!   check   - the whole volume checked block by block, and repaired
 //!             (E1: fsck); its walk is what `tfstool dump` prints
 //!   query   - the query language of J112: parsed, matched and planned
+//!   btree   - an index as a B+tree of its file's blocks (version 12)
 //!   partition - where the volume is on a disk: from sector 0, or in an
 //!             MBR partition of type 0x7F (a USB stick to boot from)
 //!
@@ -21,6 +22,7 @@
 
 extern crate alloc;
 
+pub mod btree;
 pub mod cache;
 pub mod check;
 pub mod device;
