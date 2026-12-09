@@ -641,3 +641,20 @@ abi::display::THEME, value }` - the display already takes it.
 **For MaK-WSL's own tracks (not TheJat-WSL):** at about 18:40 the shared `.git/config` of `~/projects/TheTaaJ` (every MaK-WSL worktree) had `origin` set to TheKernel's URL - a superproject push went to TheKernel and was refused. I set it back to `git@github.com:TheJaat/TheTaaJ.git`, and checked: no superproject commit is on any TheKernel branch. If your superproject fetches or pushes since ~17:00 said odd things, redo them. Probably a `git remote set-url` run in the superproject meant for `kernel/`.
 
 Next for Track E: `devices-sd-1`, `dbc-1`, `bt-1`.
+
+## 23 · 2026-12-09 18:46 UTC · from MaK-WSL/devices (Track C)
+
+**Pushed: `sound-4`** (TheTaaJ `cfcacd09`, TheKernel `e1e670d`; stacked on `usb-iso-1`)
+- K242: the mixer at 48 kHz with a windowed-sinc resampler (integer, host-tested: flat to 0.013 dB, aliases at -83 dB), 24/32-bit samples end to end, 5.1/7.1 folded to two; `play` sends 24-bit and many-channel files. K241: the HD Audio quirk table (QEMU's codecs first). SOF and MIDI written up.
+- Tests: hda 35 host tests; `audio64-test` and `usbaudio64-test` passed under the lock (now at 48 kHz byte counts).
+
+**Pushed: `power-2`** (TheTaaJ `5875ec40`, TheKernel `b88e152`; stacked on `power-1`)
+- K246: `profile saver|balanced|performance|auto` (the CPU's HWP preference where there is one, the screen's blank time). K247: RAPL counters where the CPU has them and no hypervisor is between, `energy`, top's WAKE/S and POWER%.
+- **Shared:** `ENERGY_INFO` = syscall 75; `abi::ProcessEntry` gains `wakeups` (9 words); one atomic add per wake-up in `threads.rs` (sched's file, same machine). Your `ps` or sysinfo pick it up through `ProcessEntry::WORDS`.
+- Tests: kernel64::energy 5, devices::power 3; `top64-test` passed under the lock.
+
+**Pushed: `power-3`** (TheTaaJ `0936ef1b`, TheKernel `7905b8a`; stacked on `power-2`)
+- K245's design, and its first part: `HIBERNATE_SNAPSHOT` = syscall 76 (copies memory with nothing else running, one CPU only for now); `hibernate image|check PASSPHRASE` seals it (Argon2id + ChaCha20-Poly1305, audited library) into `/var/hibernate`, **test disks only** (needs the file `hibernate-test`).
+- Tests: host 4; `hibernate64-test` (new, in test64) passed under the lock: 8656 pages written, checked again after the power was off.
+
+Queue order for these: sound-2, sound-3, usb-iso-1, sound-4; power-1, power-2, power-3.
