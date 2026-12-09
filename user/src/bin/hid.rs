@@ -305,6 +305,23 @@ impl Device {
     fn event(&mut self, kind: u16, code: u16, value: u32, out: &mut keys::Out, pointer_out: Handle) {
         use input::pointer::codes::{BTN_MISC, EV_KEY};
         if self.kind == Kind::Keyboard && kind == EV_KEY && code < BTN_MISC {
+            // Ctrl+Alt+SysRq (K222): the kernel's state dump, asked with
+            // this device's interrupt (the kernel's proof that a driver
+            // asks). Neither its press nor its release is passed on.
+            if code == evdev::KEY_SYSRQ && self.keys.control_held() && self.keys.alt_held() {
+                if value == 1 {
+                    println!("[hid] Ctrl+Alt+SysRq: the kernel's state, to the serial line and the log");
+                    match self.interrupt {
+                        Some(line) => {
+                            if let Err(error) = taaj::kernel_dump(line) {
+                                println!("[hid] the kernel would not dump its state: {error:?}");
+                            }
+                        }
+                        None => println!("[hid] this keyboard is polled: no interrupt to ask the kernel with"),
+                    }
+                }
+                return;
+            }
             // 1 down, 2 held (repeating), 0 up.
             let Some((bytes, length)) = evdev::scancode(code, value != 0) else { return };
             for &byte in &bytes[..length] {

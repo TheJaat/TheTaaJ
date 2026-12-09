@@ -95,7 +95,23 @@ impl Driver {
                     Some((keyboard, decoder, repeat)) => {
                         let n = data.len().min(8);
                         let out = &mut self.keys;
-                        keyboard.feed(&data[..n], |code, pressed| press(decoder, out, true, code, pressed));
+                        let link = self.link;
+                        keyboard.feed(&data[..n], |code, pressed| {
+                            // Ctrl+Alt+SysRq (K222): the kernel's state dump.
+                            // Only a holder of an interrupt may ask for it,
+                            // and the bus driver holds the controller's: it
+                            // is asked (class::Message::Dump).
+                            if code == input::evdev::KEY_SYSRQ && decoder.control_held() && decoder.alt_held() {
+                                if pressed {
+                                    println!("[usbhid] Ctrl+Alt+SysRq: the kernel's state, asked of usb");
+                                    let mut message = [0u8; MESSAGE_MAX];
+                                    let length = Message::Dump.encode(&mut message);
+                                    let _ = taaj::send(link, &message[..length], &[]);
+                                }
+                                return;
+                            }
+                            press(decoder, out, true, code, pressed)
+                        });
                         repeat.held(keyboard.held(), taaj::ticks());
                     }
                     None => {
@@ -107,7 +123,7 @@ impl Driver {
                 }
             }
             // Requests, and answers to them, are usbstorage's.
-            Message::Hello { .. } | Message::Bulk { .. } | Message::ClearStall { .. } | Message::Reset { .. } | Message::Done { .. } => {}
+            Message::Hello { .. } | Message::Bulk { .. } | Message::ClearStall { .. } | Message::Reset { .. } | Message::Done { .. } | Message::Dump => {}
         }
     }
 

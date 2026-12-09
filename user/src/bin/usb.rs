@@ -129,6 +129,9 @@ struct Driver {
     /// each such device was enumerated again on every event (seen
     /// in VMware: three times each).
     not_driven: [u64; 4],
+    /// The controller's interrupt, if it has one: what the kernel asks
+    /// of a driver that wants its state dump (K222, for usbhid).
+    interrupt: Option<Handle>,
 }
 
 impl Driver {
@@ -224,6 +227,19 @@ impl Driver {
     fn from_class(&mut self, class: ClassOf, message: Message) {
         let (seq, result) = match (class, message) {
             (_, Message::Hello { nonce }) => return self.welcome(class, nonce),
+            // A keyboard's Ctrl+Alt+SysRq (K222): asked with the
+            // controller's interrupt, which usbhid does not hold.
+            (ClassOf::Hid, Message::Dump) => {
+                match self.interrupt {
+                    Some(line) => {
+                        if let Err(error) = taaj::kernel_dump(line) {
+                            println!("[usb] the kernel would not dump its state: {error:?}");
+                        }
+                    }
+                    None => println!("[usb] Ctrl+Alt+SysRq: this controller is polled - no interrupt to ask the kernel with"),
+                }
+                return;
+            }
             (ClassOf::Storage, Message::Bulk { seq, slot, dci, at, length }) => {
                 let result = match (self.stick(slot), &self.buffer) {
                     (Some(pipes), Some(buffer)) if class::bulk_allowed(&pipes, dci, at, length) => {
@@ -585,6 +601,7 @@ fn main() -> i64 {
         storage: storage_link,
         buffer,
         not_driven: [0; 4],
+        interrupt,
     };
     // A class driver still running from before this program started
     // again: everything it was handed is gone (nonce 0: not an answer).

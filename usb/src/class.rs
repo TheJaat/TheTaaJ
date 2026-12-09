@@ -79,6 +79,10 @@ pub enum Message {
     Reset { seq: u32, slot: u8 },
     /// The answer to the request `seq`: the bytes moved, or why not.
     Done { seq: u32, result: Result<u32, Failure> },
+    /// From a keyboard's class driver: Ctrl+Alt+SysRq was pressed - the
+    /// bus driver asks the kernel for its state dump (K222) with the
+    /// controller's interrupt, which the class driver does not hold.
+    Dump,
 }
 
 const HELLO: u8 = 1;
@@ -90,6 +94,7 @@ const BULK: u8 = 6;
 const CLEAR_STALL: u8 = 7;
 const RESET: u8 = 8;
 const DONE: u8 = 9;
+const DUMP: u8 = 10;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
@@ -193,6 +198,7 @@ impl Message {
                 };
                 put.u32(value);
             }
+            Message::Dump => put.u8(DUMP),
         }
         put.at
     }
@@ -243,6 +249,7 @@ impl Message {
                 };
                 Message::Done { seq, result }
             }
+            DUMP => Message::Dump,
             _ => return None,
         };
         Some(message)
@@ -332,6 +339,7 @@ mod tests {
             Message::Done { seq: 11, result: Ok(13) },
             Message::Done { seq: 12, result: Err(Failure::Code(6)) },
             Message::Done { seq: 13, result: Err(Failure::TimedOut) },
+            Message::Dump,
         ] {
             round(m);
         }
