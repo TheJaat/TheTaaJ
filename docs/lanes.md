@@ -202,6 +202,14 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K45 | 2 | Job control (after K44; with `libc`'s J84) |
 | K125 | 3 | A trusted path: a window limit per program, after a channel per program (`services`), and the lock's passphrase the user's after K108 (its first part, entry 229) |
 | K127 | 3 | Accessibility: the screen reader (Era 11's voice) (its first part, entry 229; keys to move and resize, entry 239; programs' content in high contrast, entry 240) |
+| K229 | 3 | **The screen drawn by the GPU** (the user, 2026-12-09: for later): the display composes windows on the GPU - virtio-gpu's 3D (virgl) in QEMU first, then the real cards of K217; the CPU draws only what changed. **First of this list:** the looks, video and high-DPI below need it. Today a full composition is ~0.5 ms on the CPU (entry 147) |
+| K230 | 3 | **OpenGL and Vulkan for programs** (the user, 2026-12-09: for later): Mesa ported (its software renderer first, then virgl and the real cards), each program drawing into its own GPU memory, the display composing it |
+| K231 | 3 | **The looks** (the user, 2026-12-09: for later): themes and a dark mode, transparency, shadows, animations (opening, minimising), smoother text (hinting, subpixel), a wallpaper; after K229 |
+| K232 | 3 | **High-DPI, several monitors, touch** (the user, 2026-12-09: for later): a scale per screen (sharp on 4K), the desktop across two or more monitors, touch screens and gestures (with K220's touchpads) |
+| K233 | 3 | **Working with windows** (the user, 2026-12-09: for later): drag and drop between programs (through the display, on the user's own drag, as the clipboard), virtual desktops, snapping to halves and corners, a search launcher (programs, files, settings) |
+| K234 | 3 | **Typing every language** (the user, 2026-12-09: for later): input methods (IME) for Chinese, Japanese, Korean and the Indian scripts - shown already (entry 243), not yet typed - and more keyboard layouts than US and Dvorak |
+| K235 | 3 | **A web browser** (the user, 2026-12-09: for later): **second, after K229.** A port of an open-source one: a small one first (NetSurf-like: HTML, CSS, no JavaScript), then a modern engine (after K216's shared libraries and K230) |
+| K236 | 3 | **More applications** (the user, 2026-12-09: for later): a video player (codecs; hardware decoding after K217), email, an office suite (a port), and a window for installing programs (with J101's repository) |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 
