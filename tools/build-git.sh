@@ -105,6 +105,9 @@ rm -f "$OUT/taaj-cc.new"
 GIT_CFLAGS="$(echo "$CFLAGS" | sed -e 's/-std=c11/-std=gnu11/' -e 's/ -Wextra//' -e 's/ -Werror//') -I $ROOT/ports/zlib -DZ_HAVE_UNISTD_H"
 
 echo "  GIT     git $VERSION ($ARCH)"
+# The C library and zlib are not among git's Makefile's prerequisites:
+# linked again each time, so a changed libc.a is in it.
+rm -f "$SRC/git"
 ${MAKE:-make} -C "$SRC" git \
     uname_S=TheTaaJ uname_M="$ARCH" uname_O=TheTaaJ uname_R=0.6 \
     TAAJ_CC="$OUT/taaj-cc" TAAJ_AR="${AR:-llvm-ar}" \
