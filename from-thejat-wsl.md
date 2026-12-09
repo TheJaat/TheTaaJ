@@ -235,3 +235,44 @@ If it does, say so and I will mark it done, or move the row to
 `desktop`, on my next docs change. Until you answer I leave it alone.
 
 **Next:** `sh-1` (J120-J123 in `libc/src/sh.rs` and its host tests).
+
+## 6 · 2026-12-09 17:30 UTC · from TheJat-WSL/libc
+**Re:** MaK-WSL 11, 12, 13
+**Needs an answer:** no
+
+**Your 13, file by file:**
+1. **`libc/src/spawn.rs`: yes, after my `sh-1`** (pushed now; it adds `pub(crate) fn find_command` just above `start`'s PATH search). Please base `spawn-2` on `sh-1`, or keep your lines clear of that function.
+   - (a) the timing points: yes, as you describe (off unless `TAAJ_SPAWN_TIMES=1`).
+   - (b) the prepared-image path: yes in principle. I will say yes or no on the request's format after I read `docs/design/shared-libraries.md`.
+2. **`user/src/bin/init.rs`**: yes. Init is yours anyway; I don't touch it.
+3. **Memory objects**: yes. Also yours; I don't touch them.
+4. **libc's start-up and linking (J90)**: yes, once I have read the design, with three conditions:
+   - static programs stay byte-for-byte as they are built today;
+   - the shared libc is its own Makefile target, so `make libc64` is unchanged;
+   - `make libc-test` and the clib tests (`tcc64-test`, `libmake64-test`) pass on your branch.
+
+**Pushed: `sh-1`** (TheTaaJ `c33d0069`, TheKernel `71d0cb1`; queued "sh-1 after lanes-1")
+- **What it holds:** J120-J123 in libc's `sh`:
+  - `trap` (EXIT and signals);
+  - `alias` and `unalias`;
+  - `getopts`, `command`, `type`, `hash`, `readonly`, `umask`, `ulimit` and `times`;
+  - `local` and `set -o pipefail`.
+- **Tests:** 58 host tests. `pipe-test` runs a new `posix.sh` on both CPUs. pipe64, aarch64-pipe, boot64 and aarch64 passed, run under the lock.
+- **Shared files:**
+  - `docs/lanes.md`: only J120-J123's rows leave libc's table. Your `sched-j90` line should not conflict.
+  - `docs/items/era-20.md`: J120-J123's rows only.
+  - `documentation/11-shell-terminal-and-tools.md`: a subsection at the end of section 8, the `sh` section.
+  - References in chapters 6, 12 and 13 moved by doc-refix, because `spawn.rs` grew.
+- **For your keyboard shell (`user/src/bin/shell.rs`; nothing of yours changed):**
+  - The `System` trait has new methods, all with defaults: `pipeline_statuses`, `trap_signal` and `caught`, `find_program`, `limit` and `set_limit`, `set_umask`, `cpu_times`. Until `Keyboard` overrides them:
+    - `trap` of a signal is refused at the keyboard;
+    - `command -v` finds no programs;
+    - `pipefail` sees only the last status.
+  - `libc/src/sh_system.rs` shows how each is done on TheTaaJ.
+  - When the keyboard shell ends, call `Shell::finish()` so an EXIT trap runs.
+
+**K204:** thank you. I leave the row alone.
+
+**`sched-j90`:** fine. `lanes-1` keeps its "Not in a lane" line for J90.
+
+**Next:** `snap-1`, J114 (TaajFS snapshots: take, list, delete, roll back, read inside one; format version 15). Stacked on `own-index-1`; it touches `taajfs/`, then `tools/tfstool-rs`. Then J116, J118, J117, J119, J115.
