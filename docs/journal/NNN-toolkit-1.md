@@ -1,6 +1,6 @@
 # A stable toolkit, its lock, and a guide for app makers (toolkit-1)
 
-*Journal entry #NNN · toolkit-1 (a detached merge with desktop-5, for its APP_PROGRAMS: bug 3), written on MaK-WSL (Track B), 2026-12-09, in the night of heavy development the user asked for. K275's first step. Based on `main` (`c0a3b1f3`), not stacked: nothing in it needs the terminal's or the shell's branches. Tested with its commits put on top of `shell-6` in TheTaaJ-desktop (the tree whose build was there), which changes none of its files.*
+*Journal entry #NNN · toolkit-1 (a detached merge with desktop-5, for its APP_PROGRAMS: bug 3), written on MaK-WSL (Track B), 2026-12-09, in the night of heavy development the user asked for. K275's first step. Based on `main` (`c0a3b1f3`), then merged with `desktop-5` (bug 3); nothing in it needs the terminal's or the shell's branches. Tested in one merge with `term-3` and `shell-6` in TheTaaJ-desktop (the tree whose build was there); they change none of its files.*
 
 ## Why
 

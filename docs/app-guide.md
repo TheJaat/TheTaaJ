@@ -38,7 +38,7 @@ Write to the kernel's log with a `[name]` prefix (`taaj::debug_write`), as greet
 ## Putting it on the disk
 
 1. **Its manifest**: `user/manifests/greet.manifest` says what the program may ask for, one `uses SERVICE` a line. A windowed application needs `uses windows`; one that reads or writes files `uses files` (and `tmp`, `mnt`, ... for those trees). A program without one gets an empty manifest (`pkgtool programs`): write one.
-2. **The disk's list**: add its name to the desktop programs' `DISK_PROGRAMS` line in the `Makefile`. The disk builder then signs it into the system's package (`pkgtool programs ... --manifests user/manifests`), with the key in `SIGNING_KEY` (docs/signatures.md).
+2. **The disk's list**: add a line `APP_PROGRAMS += NAME` in the `Makefile` (an application goes on the run disks, and on the test disks of the tests that use it - `make-test-disk`'s third argument - not on every test disk: each app carries the toolkit and the text shaper, ~0.5 MB). The disk builder then signs it into the system's package (`pkgtool programs ... --manifests user/manifests`), with the key in `SIGNING_KEY` (docs/signatures.md).
 3. **Run it**: `make run64`, then `greet &` in the terminal. The panel's menu lists only the programs the display names (`LAUNCHERS` in `user/src/bin/display.rs`) - a list you can ask to have yours added to.
 4. **A package of its own**, for a program that is not part of the system: `tools/pkgtool` packs and signs it, and `pkg add FILE` on TheTaaJ puts it in use (entry 357).
 
