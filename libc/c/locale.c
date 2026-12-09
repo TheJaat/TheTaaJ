@@ -156,12 +156,16 @@ char *nl_langinfo(nl_item item)
         "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
     };
     static char ampm[] = "%I:%M:%S %p", am[] = "AM", pm[] = "PM";
+    static char currency[] = "-", yes[] = "^[yY]", no[] = "^[nN]";
     if (item >= ABDAY_1 && item <= MON_12)
         return names[item - ABDAY_1];
     switch (item) {
     case T_FMT_AMPM: return ampm;
     case AM_STR: return am;
     case PM_STR: return pm;
+    case CRNCYSTR: return currency;
+    case YESEXPR: return yes;
+    case NOEXPR: return no;
     case CODESET: return codeset;
     case RADIXCHAR: return point;
     case D_T_FMT: return date_time;

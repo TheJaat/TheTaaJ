@@ -1,0 +1,39 @@
+CPython 3.14.4, the Python language's interpreter and standard library
+(https://www.python.org), by Guido van Rossum and Python's contributors,
+under the Python Software Foundation License version 2 (LICENSE in the
+release; its bundled parts - expat, libmpdec, HACL*, zlib's headers
+aside - under their own, as the release's Doc/license.rst lists).
+
+  from     https://www.python.org/ftp/python/3.14.4/Python-3.14.4.tar.xz
+           sha256 d923c51303e38e249136fc1bdf3568d56ecb03214efdef48516176d3d7faaef8
+           (as python.org's release page for 3.14.4 says)
+
+Not copied into this repository: the release is 125 MB unpacked, most of
+it tests and documentation. tools/build-python.sh downloads it once into
+host-tools/, checks it, unpacks it into the build directory and applies
+what is here:
+
+  python-taaj.patch  TheTaaJ's change to the release (`diff -u` of five
+                     files against the unpacked release):
+                     - configure, configure.ac: the host *-unknown-none
+                       is TheTaaJ (sys.platform "thetaaj"), and its
+                       HACL* hash code is linked in as static libraries,
+                       as WASI's is (every module is built in);
+                     - Lib/subprocess.py: no fork() - posix_spawn() for
+                       every start it can do (posix_spawnp() for a name
+                       with no directory), and the shell is /sh;
+                     - Modules/selectmodule.c: sys/select.h included
+                       (on glibc, sys/types.h brings it);
+                     - Modules/socketmodule.c: sock_decode_hostname
+                       also where getnameinfo() is but gethostbyname()
+                       is not.
+  config.site        configure's answers that cross-building cannot find
+                     by running a program: no /dev/ptmx, no dlopen
+
+To change the patch: unpack the release into a/, copy the build tree's
+five files over a copy of it in b/ (or edit them there), and
+`diff -u a/FILE b/FILE` each into python-taaj.patch, as `patch -p1` from
+the tree's top reads it.
+
+The program is one file, python3, with every module built in; the
+standard library goes on the disk beside it as lib/python3.14.

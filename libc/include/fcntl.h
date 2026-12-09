@@ -37,6 +37,7 @@ extern "C" {
 #define AT_REMOVEDIR 0x200        /* unlinkat: remove a directory */
 #define AT_EACCESS 0x200          /* faccessat: changes nothing */
 #define AT_EMPTY_PATH 0x1000      /* fstatat: "" is the descriptor itself */
+#define AT_SYMLINK_FOLLOW 0x400   /* linkat: link what a symbolic link leads to */
 
 /* Opens the file at path. Returns a descriptor - the lowest number
  * not in use - or -1, with the reason in errno.

@@ -1,0 +1,12 @@
+# CPython's configure, cross-building for TheTaaJ (K264): what it cannot
+# find out by running a program it built (tools/build-python.sh gives
+# this as CONFIG_SITE).
+#
+# No pseudo-terminals (/dev/ptmx), and no getaddrinfo to find broken.
+ac_cv_file__dev_ptmx=no
+ac_cv_file__dev_ptc=no
+ac_cv_buggy_getaddrinfo=no
+# No shared libraries yet (K216): dlfcn.h is there, but dlopen only says
+# so - every module is built into the program.
+ac_cv_func_dlopen=no
+ac_cv_lib_dl_dlopen=no

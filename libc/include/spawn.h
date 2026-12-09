@@ -88,6 +88,9 @@ int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *actions);
 int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *actions, int descriptor, const char *path,
                                      int flags, mode_t mode);
 int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *actions, int descriptor);
+/* glibc's: the new program gets none of the descriptors from `descriptor`
+ * up, but what later actions give it (K264: Python's close_fds). */
+int posix_spawn_file_actions_addclosefrom_np(posix_spawn_file_actions_t *actions, int descriptor);
 int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *actions, int from, int to);
 /* TheTaaJ's own (journal entry 120): the new program's whole tree is
  * the directory path names - "/" is that directory - and it is given

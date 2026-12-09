@@ -81,6 +81,9 @@ pub(crate) enum Action {
     /// `descriptor` open on `path`, with open's flags.
     Open { descriptor: c_int, path: String, flags: c_int },
     Close(c_int),
+    /// Every descriptor from this one up closed
+    /// (posix_spawn_file_actions_addclosefrom_np, as glibc's).
+    CloseFrom(c_int),
     /// `to` a copy of `from`.
     Dup2 { from: c_int, to: c_int },
     /// The new program's whole tree is the directory `path` names
@@ -200,7 +203,7 @@ unsafe fn add(actions: *mut FileActions, action: Action) -> c_int {
     let bad = |fd: c_int| !(0..OPEN_MAX).contains(&fd);
     if match &action {
         Action::Open { descriptor, .. } => bad(*descriptor),
-        Action::Close(fd) => bad(*fd),
+        Action::Close(fd) | Action::CloseFrom(fd) => bad(*fd),
         Action::Dup2 { from, to } => bad(*from) || bad(*to),
         Action::Root(_) | Action::Chdir(_) => false,
     } {
@@ -254,6 +257,18 @@ pub unsafe extern "C" fn posix_spawn_file_actions_addopen(
 pub unsafe extern "C" fn posix_spawn_file_actions_addclose(actions: *mut FileActions, descriptor: c_int) -> c_int {
     // SAFETY: the caller's promise.
     unsafe { add(actions, Action::Close(descriptor)) }
+}
+
+/// `posix_spawn_file_actions_addclosefrom_np(actions, fd)` (glibc's,
+/// and so Python's subprocess's close_fds, K264): the new program gets
+/// none of the descriptors from `fd` up, but what later actions give it.
+///
+/// # Safety
+/// `actions` made by posix_spawn_file_actions_init.
+#[no_mangle]
+pub unsafe extern "C" fn posix_spawn_file_actions_addclosefrom_np(actions: *mut FileActions, descriptor: c_int) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { add(actions, Action::CloseFrom(descriptor)) }
 }
 
 /// `posix_spawn_file_actions_adddup2(actions, from, to)`: the new
@@ -708,6 +723,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                 // The namespace's and the directory's, done by `run`.
                 Action::Root(_) | Action::Chdir(_) => {}
                 Action::Close(fd) => set(&mut table, *fd, None),
+                Action::CloseFrom(fd) => table.retain(|(n, _, _)| n < fd),
                 Action::Dup2 { from, to } => {
                     let source = table.iter().find(|(n, _, _)| n == from).map(|(_, source, _)| source.clone());
                     // This program's own input, which the table leaves
