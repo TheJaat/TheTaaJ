@@ -74,6 +74,25 @@ The two are one problem: a prepared image of a dynamic program is the program an
 
 **ASLR is kept per start, per object:** every object gets its own random base every time, as today. The fix-up lists are what make this cheap.
 
+### 3a. The request, as decided (TheJat-WSL 7, 2026-12-09)
+
+- **Static programs never ask.** libc's `posix_spawn` reads the ELF header and asks `imaged` only for a program with `PT_DYNAMIC`. A static start stays exactly today's path.
+- **The protocol has its own IDL**, `idl/imaged.idl`, with its lines in `idl/abi.lock` and `make idl`'s output, as `display.idl` has.
+- **PREPARE:**
+  - one handle: the program's sealed file object, read-only;
+  - body: `version: u16` (1), `flags: u16` (0, reserved), then the resolved path (`len: u16`, its bytes, at most PATH_MAX). The path is for messages only: the cache is keyed by the object's contents, not the path.
+- **Reply:** `status: u32`:
+  - 0: an image (one handle: the sealed image object);
+  - 1: not dynamic;
+  - 2: refused;
+  - 3: not now (busy, or an unknown version).
+  - For 2 and 3, a UTF-8 reason of at most 256 bytes.
+- **posix_spawn:**
+  - 0: the image goes to init (K212 step 2's path);
+  - 2: ENOEXEC, and the reason logged;
+  - 1, 3, or no `imaged` (no handle, or no answer within 200 ms): today's path. A dynamic program then fails with ENOEXEC, "needs imaged".
+- **Tested on the host** against a pretend `imaged` (as `sh.rs`'s `Pretend`), under J90's three conditions.
+
 ### 4. The kernel
 
 No new kind of object.
