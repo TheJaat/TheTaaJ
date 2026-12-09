@@ -25,6 +25,7 @@
 #define DISPLAY_OP_CONTRAST 16
 #define DISPLAY_OP_ZOOM 17
 #define DISPLAY_OP_READER 18
+#define DISPLAY_OP_PANE 22
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t display_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -249,6 +250,15 @@ static inline size_t display_reader_encode(unsigned char *out, size_t room, uint
     if (!taaj_put_u8(out, room, &at, 18))
         return 0;
     if (!taaj_put_u8(out, room, &at, on))
+        return 0;
+    return at;
+}
+
+/* To the terminal, from one of its shells (K271): a new tab's or pane's shell - the channel its screen comes on and the one its keys go to. Asked for by the terminal on the shell's keys (abi::stream::PANE). 19 to 21 are taken on branches not yet merged (CRASH, BLANK, THEME). Handles: screen, keys. Its length, or 0 if it does not fit. */
+static inline size_t display_pane_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 22))
         return 0;
     return at;
 }

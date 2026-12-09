@@ -55,7 +55,7 @@ extern crate alloc;
 
 use abi::FramebufferInfo;
 use alloc::vec::Vec;
-use console::{font, Attr, Cell, Grid, MAX_COLUMNS, MAX_ROWS};
+use console::{font, Attr, Cell, Grid, Report, MAX_COLUMNS, MAX_ROWS};
 use gfx::{Format, Rect, Surface};
 use gui::glyphs::Glyphs;
 use gui::protocol::Event;
@@ -271,6 +271,11 @@ const KEY_KP_MINUS: u16 = 74;
 const KEY_KP_PLUS: u16 = 78;
 /// Ctrl+Shift+F: find (K274).
 const KEY_F: u16 = 33;
+/// Ctrl+Shift+T a new tab, Ctrl+Shift+D a pane beside, Ctrl+Shift+W the
+/// pane closed (K271).
+const KEY_T: u16 = 20;
+const KEY_D: u16 = 32;
+const KEY_W: u16 = 17;
 
 /// A search through the output and the history (K274): what is being
 /// looked for, as typed after Ctrl+Shift+F, and where it was last found
@@ -670,14 +675,39 @@ fn open(link: Option<Handle>, place: &Place) -> Option<Window> {
     }
 }
 
-/// A new window's pixels: the background everywhere (the pad round the
-/// cells is never drawn by a cell), then every cell.
-fn paint(window: &mut Window, place: &Place, colours: &Colours, grid: &Grid, view: View, shown: &mut Shown, selection: &Selection) {
-    shown.forget();
+/// The whole window drawn again: the background everywhere (the pads
+/// round the cells are never drawn by a cell), the tabs' bar when there
+/// is more than one tab (K271), the line between panes, then every cell
+/// of the tab shown.
+fn paint(window: &mut Window, place: &Place, colours: &Colours, panes: &mut [Pane], tabs: &[Vec<usize>], current: usize, focus: usize) {
     let (width, height) = (window.width(), window.height());
     let mut surface = window.surface();
     surface.fill(Rect::new(0, 0, width, height), colours.background);
-    sync(&mut surface, place, colours, grid, view, shown, selection);
+    let (bar, rects) = gui::terminal::layout(place, tabs.len(), tabs[current].len());
+    if bar.is_some() {
+        // Each tab's number and how many shells it holds; the one shown
+        // inverted, the pane with the keys' tab underlined.
+        for (n, tab) in tabs.iter().enumerate() {
+            let name = alloc::format!(" {}:{} ", n + 1, if tab.len() > 1 { "split" } else { "shell" });
+            let look = if n == current { console::INVERSE } else { 0 } | if tab.contains(&focus) { console::UNDERLINE } else { 0 };
+            for (k, c) in name.chars().take(TAB_CELLS).enumerate() {
+                let column = n * TAB_CELLS + k;
+                if column < place.columns {
+                    cell(&mut surface, place, colours, column, 0, c, Attr(look), false, false);
+                }
+            }
+        }
+    }
+    // A line between panes, in the middle of the two pads' gap.
+    for rect in rects.iter().skip(1) {
+        let thick = place.scale.max(1) as u32;
+        surface.fill(Rect::new(rect.x - thick as i32 / 2, rect.y, thick, rect.height), colours.text);
+    }
+    for &p in &tabs[current] {
+        panes[p].shown.forget();
+        sync_pane(&mut surface, colours, &mut panes[p]);
+    }
+    drop(surface);
     window.damage(Rect::new(0, 0, width, height));
 }
 
@@ -816,7 +846,7 @@ fn main() -> i64 {
     // SAFETY: `base` maps at least a Grid's bytes (checked above), read
     // as plain bytes before `grid` refers to it.
     let restarted = kept.is_some_and(|base| unsafe { core::slice::from_raw_parts(base.cast::<u8>().cast_const(), core::mem::size_of::<Grid>()) }.iter().any(|&b| b != 0));
-    let grid: &mut Grid = match kept {
+    let grid: &'static mut Grid = match kept {
         // SAFETY: a mapping at least as big as a Grid, page-aligned,
         // this process's alone while it runs; and every field of Grid is
         // a plain integer, so whatever bytes are there are *a* Grid -
@@ -825,8 +855,15 @@ fn main() -> i64 {
         // SAFETY: the only reference to GRID, taken once; one thread.
         None => unsafe { (&raw mut GRID).as_mut() }.expect("a static is never null"),
     };
-    let found = kept.is_some() && grid.adopt(place.columns, place.rows);
-    if !found {
+    // Taken over at the size it was kept at, which `adopt` checks is a
+    // sound one - the terminal may have been zoomed (K272) or split into
+    // panes (K271), its first grid then smaller than the window - and
+    // then made the window's, as a resize keeps text.
+    let (kept_columns, kept_rows) = grid.size();
+    let found = kept.is_some() && grid.adopt(kept_columns, kept_rows);
+    if found {
+        grid.resize(place.columns, place.rows);
+    } else {
         grid.reset(place.columns, place.rows);
     }
     let kept_lines = if found { grid.rows_used() } else { 0 };
@@ -837,21 +874,156 @@ fn main() -> i64 {
     run(Some(link), shell_keys, text, place, grid, restarted)
 }
 
-/// The terminal at work: its window opened, and then the shell's text
+/// Memory that is the terminal's own (a pane's grid, what it shows): a
+/// static, or init's kept memory, for the first pane; the heap for the
+/// panes opened later (K271).
+enum Owned<T: 'static> {
+    Static(&'static mut T),
+    Heap(alloc::boxed::Box<T>),
+}
+
+impl<T> core::ops::Deref for Owned<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Owned::Static(t) => t,
+            Owned::Heap(t) => t,
+        }
+    }
+}
+
+impl<T> core::ops::DerefMut for Owned<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        match self {
+            Owned::Static(t) => t,
+            Owned::Heap(t) => t,
+        }
+    }
+}
+
+/// A `T` of all zeros, on the heap: a grid or a `Shown` is too big for
+/// the stack, and all zeros is a value of each (every field a plain
+/// number, `Grid::zeroed`).
+fn zeroed<T>() -> alloc::boxed::Box<T> {
+    // SAFETY: called only for Grid and Shown, whose fields are all plain
+    // integers and booleans: all zeros is one of their values.
+    unsafe { alloc::boxed::Box::<T>::new_zeroed().assume_init() }
+}
+
+/// The most shells one terminal window holds, in all its tabs and panes
+/// together (K271): each pane's grid, with its history, is 1.4 MiB and
+/// what it shows 0.3 MiB more - four is 7 MiB of the terminal's memory,
+/// and more than four side by side are too narrow to read.
+const PANES_MAX: usize = 4;
+
+/// One shell's screen in the window (K271): its grid and what of it is
+/// drawn, its channels, the line being typed, its view, its selection
+/// and its search. The first is the terminal's own shell's (init's, or
+/// the shell that started an extra terminal), whose grid is the one
+/// init keeps through a crash; the others are opened by Ctrl+Shift+T and
+/// Ctrl+Shift+D, each with a shell of its own, and are lost with the
+/// terminal if it crashes.
+struct Pane {
+    grid: Owned<Grid>,
+    shown: Owned<Shown>,
+    /// Its shell's screen (receive) and keys (send).
+    text: Handle,
+    shell_keys: Handle,
+    /// What its shell had no room for (K?-lost-key).
+    keys: Held<32, PIECE_MAX>,
+    discipline: Discipline,
+    view: View,
+    selection: Selection,
+    search: Option<Search>,
+    /// Its cells, and where it is in the window (its pixels).
+    place: Place,
+    rect: Rect,
+}
+
+impl Pane {
+    fn send_keys(keys: &mut Held<32, PIECE_MAX>, shell_keys: Handle, piece: &[u8]) {
+        keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])));
+    }
+
+    /// The selection, and the view, back to nothing and the bottom: the
+    /// text moved under them.
+    fn forget_view(&mut self) {
+        self.selection = Selection::default();
+        self.view = View::default();
+    }
+}
+
+/// What a new pane, when its shell's channels come, is for (K271).
+#[derive(Clone, Copy)]
+enum Want {
+    /// A tab of its own (Ctrl+Shift+T).
+    Tab,
+    /// Beside the panes of this tab (Ctrl+Shift+D).
+    Split(usize),
+}
+
+/// How many cells wide each tab's name is on the tabs' bar.
+const TAB_CELLS: usize = 8;
+
+/// The pointer's state across its reports (K273): which pane a press
+/// went to - the rest of the drag is that pane's - the buttons held at
+/// the last report, the cell it was over, and the last click's time and
+/// cell, for a double click.
+#[derive(Default)]
+struct Pointer {
+    pane: Option<usize>,
+    buttons: u8,
+    cell: (usize, usize),
+    last_click: Option<(u64, (usize, usize))>,
+    /// A double click selected a word: the rest of this press selects
+    /// nothing more.
+    word: bool,
+    /// The press is the program's (mouse reports, K273), not a selection.
+    reported: bool,
+}
+
+/// Two clicks this close in time (ticks, 10 ms each) on one cell are a
+/// double click: half a second, as most desktops' default.
+const DOUBLE_CLICK: u64 = 50;
+
+/// The terminal at work: its window opened, and then the shells' text
 /// drawn and the keys passed on, for as long as it runs. `link` is the
 /// first terminal's to the display; an extra one has none.
-fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &mut Grid, restarted: bool) -> i64 {
+fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place, grid: &'static mut Grid, restarted: bool) -> i64 {
     let mut message = [0u8; abi::MESSAGE_MAX as usize];
     let Some(mut window) = open(link, &place) else { return 3 };
     let format: Format = window.format();
     let mut colours = Colours::new(format, false);
     // SAFETY: the only reference to SHOWN, taken once; one thread.
     let shown = unsafe { (&raw mut SHOWN).as_mut() }.expect("a static is never null");
-    // What the pointer has selected (K120): nothing at first.
-    let mut selection = Selection::default();
-    // The view (K270): at the bottom, and back there at any key typed or
-    // any text shown (as the Linux console does).
-    let mut view = View::default();
+    // The first pane: the terminal's own shell. The line being typed,
+    // and the mode (K?-line-discipline): a new terminal starts in the
+    // default mode, whatever the one it replaces was in - a program that
+    // wanted raw keys asks again. A first terminal waits for its shell to
+    // ask before showing keys: the shell's greeting comes first
+    // (term-first-keys' bug 1).
+    let discipline = if restarted { Discipline::new() } else { Discipline::not_asked() };
+    let mut panes: Vec<Pane> = Vec::new();
+    panes.push(Pane {
+        grid: Owned::Static(grid),
+        shown: Owned::Static(shown),
+        text,
+        shell_keys,
+        keys: Held::new(),
+        discipline,
+        view: View::default(),
+        selection: Selection::default(),
+        search: None,
+        place,
+        rect: Rect::new(0, 0, place.content_width, place.content_height),
+    });
+    // The tabs (K271), each the panes in it, left to right; the one
+    // shown, and the pane with the keys.
+    let mut tabs: Vec<Vec<usize>> = Vec::from([Vec::from([0])]);
+    let mut current = 0;
+    let mut focus = 0;
+    // Panes asked of the shells, not yet come.
+    let mut wanted: alloc::collections::VecDeque<Want> = alloc::collections::VecDeque::new();
     // A key the terminal took for itself, by its code (Shift+Page Up,
     // Ctrl+plus, Ctrl+Shift+F, ...): its bytes, which come right after
     // the code, are not the program's - the next event, if it is bytes.
@@ -861,38 +1033,37 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // A Ctrl+click on a link: the pointer is the link's until the button
     // comes up - no selection is made by it.
     let mut on_link = false;
-    // Ctrl+Shift+F's search (K274), while its bar is open.
-    let mut search: Option<Search> = None;
-    paint(&mut window, &place, &colours, grid, view, shown, &selection);
+    let mut pointer = Pointer::default();
+    paint(&mut window, &place, &colours, &mut panes, &tabs, current, focus);
     let what = if link.is_some() { "console" } else { "another terminal" };
     // The cells' size and scale too: the languages test draws rows on the
     // host as they are drawn here (K117), and looks for them on the screen.
     println!("[term] {what} {}x{}, in window {}, cells {}x{}, scale {}", place.columns, place.rows, window.id(), place.cell_width, place.cell_height, place.scale);
 
-    // What the shell is sent - lines, or keys in a raw mode - that found
-    // its queue full (K?-lost-key): fewer than the display's 64 keys, as
-    // a line is many keys.
-    let mut keys = Held::<32, PIECE_MAX>::new();
-    // The line being typed, and the mode (K?-line-discipline). A new
-    // terminal starts in the default mode, whatever the one it replaces
-    // was in: a program that wanted raw keys asks again.
-    // A first terminal waits for its shell to ask before showing keys:
-    // the shell's greeting comes first (term-first-keys' bug 1).
-    let mut discipline = if restarted { Discipline::new() } else { Discipline::not_asked() };
     // What is shown, gathered for the screen reader while it is on
-    // (K127, `Event::Reader`): said when the output pauses.
+    // (K127, `Event::Reader`): said when the output pauses. The pane with
+    // the keys' text only.
     let mut spoken: Option<Spoken> = None;
     // The voice (K127): started the first time the display has something
     // to say. None before, and for good if it could not be started.
     let mut speaker: Option<Speaker> = None;
+    let mut waiting: Vec<Handle> = Vec::new();
     loop {
-        // Keys the shell had no room for, again first (K?-lost-key); while
-        // any are held, the next tick is looked at too.
-        keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
-        let deadline = if keys.is_empty() { u64::MAX } else { taaj::ticks() + 1 };
+        // Keys the shells had no room for, again first (K?-lost-key);
+        // while any are held, the next tick is looked at too.
+        let mut held = false;
+        for pane in panes.iter_mut() {
+            let shell_keys = pane.shell_keys;
+            pane.keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+            held |= !pane.keys.is_empty();
+        }
+        let deadline = if held { taaj::ticks() + 1 } else { u64::MAX };
         // Or when the screen reader's text is due.
         let deadline = deadline.min(spoken.as_ref().and_then(Spoken::due).unwrap_or(u64::MAX));
-        if taaj::object_wait_until(&[text, window.handle()], deadline).is_err() {
+        waiting.clear();
+        waiting.push(window.handle());
+        waiting.extend(panes.iter().map(|pane| pane.text));
+        if taaj::object_wait_until(&waiting, deadline).is_err() {
             return 5;
         }
         // Everything already waiting, up to BATCH, before any drawing.
@@ -901,17 +1072,31 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         // Printable characters taken in this batch: told to the display
         // before the damage that draws them (`Request::Wrote`).
         let mut wrote = 0u32;
+        // The whole window to be drawn again (a pane came or went).
+        let mut repaint = false;
         while taken < BATCH {
-            let Ok(Some(ready)) = taaj::poll(&[text, window.handle()]) else { break };
+            waiting.clear();
+            waiting.push(window.handle());
+            waiting.extend(panes.iter().map(|pane| pane.text));
+            let Ok(Some(ready)) = taaj::poll(&waiting) else { break };
             taken += 1;
-            if ready == 0 {
+            if ready > 0 {
+                let p = ready - 1;
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
-                let (n, given) = match taaj::receive(text, &mut message, &mut handles) {
+                let (n, given) = match taaj::receive(panes[p].text, &mut message, &mut handles) {
                     Ok(received) => received,
-                    // An extra terminal's shell has ended, and every
-                    // program it gave the screen to: nothing will be
-                    // shown here any more. (The first terminal's text
+                    // A pane's shell has ended (`exit`), and every
+                    // program it gave the screen to (K271): the pane
+                    // goes. The first pane's of an extra terminal: the
+                    // terminal ends. (The first terminal's own text
                     // channel is init's, and is never closed.)
+                    Err(Error::PeerClosed) if p > 0 => {
+                        println!("[term] window {}: pane {p}'s shell has ended - its pane closes", window.id());
+                        close_pane(&mut panes, &mut tabs, &mut current, &mut focus, p);
+                        relayout(&place, &mut panes, &tabs);
+                        repaint = true;
+                        continue;
+                    }
                     Err(Error::PeerClosed) if link.is_none() => {
                         println!("[term] window {}: its shell has ended - closing", window.id());
                         return 0;
@@ -919,45 +1104,76 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                     Err(_) => return 5,
                 };
                 let (handles, message) = (&handles[..given], &message[..n]);
+                let mut taken_handles = false;
+                let Pane { grid, keys, discipline, shell_keys, view, selection, place: pane_place, .. } = &mut panes[p];
+                let shell_keys = *shell_keys;
+                // The screen reader hears the pane with the keys.
+                let mut no_voice = None;
+                let voice = if p == focus { &mut spoken } else { &mut no_voice };
                 match message {
                     [abi::display::TEXT, bytes @ ..] => {
                         // New text moves what is on the screen: a
                         // selection would no longer be what was chosen.
                         if selection.any && !selection.dragging {
-                            selection = Selection::default();
+                            *selection = Selection::default();
                         }
                         if view.back > 0 {
-                            view = View::default();
-                            selection = Selection::default();
+                            *view = View::default();
+                            *selection = Selection::default();
                         }
                         grid.write_all(bytes, &mut |_| {});
                         wrote = wrote.saturating_add(bytes.iter().filter(|&&b| (0x20..0x7F).contains(&b)).count() as u32);
-                        if let Some(spoken) = spoken.as_mut() {
+                        if let Some(spoken) = voice.as_mut() {
                             spoken.shown(bytes, taaj::ticks());
                         }
                     }
                     // How the keys are to be treated (K?-line-discipline).
                     // Half a line typed is sent if the new mode is raw.
                     [abi::display::MODE, mode] => {
-                        discipline.set_mode(*mode, &mut |piece: &[u8]| keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[]))));
+                        discipline.set_mode(*mode, &mut |piece: &[u8]| Pane::send_keys(keys, shell_keys, piece));
                     }
                     // The shell waits for the next piece: the keys kept
                     // meanwhile are taken, and shown, now.
                     [abi::display::READ] => {
-                        discipline.read(&mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown), &mut |piece: &[u8]| {
-                            keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])))
-                        });
+                        discipline.read(&mut |shown: &[u8]| show(grid, &mut wrote, voice, shown), &mut |piece: &[u8]| Pane::send_keys(keys, shell_keys, piece));
                     }
-                    // How big this terminal is (K44): to the channel that
-                    // came with the question.
+                    // How big this pane is (K44, K271): to the channel
+                    // that came with the question.
                     [abi::display::SIZE] => {
                         if let [answer_to] = *handles {
-                            let answer = abi::display::size_answer(place.columns as u16, place.rows as u16);
+                            let answer = abi::display::size_answer(pane_place.columns as u16, pane_place.rows as u16);
                             let _ = taaj::send(answer_to, &answer, &[]);
                             // Said for the record: a test reads it there
                             // (K40: the size after a resize), where the
                             // shell's own answer is only on this screen.
-                            println!("[term] window {}: told its size, {}x{}", window.id(), place.columns, place.rows);
+                            println!("[term] window {}: told its size, {}x{}", window.id(), pane_place.columns, pane_place.rows);
+                        }
+                    }
+                    // A new pane's shell (K271): its screen and its keys,
+                    // from the shell asked for it (`abi::stream::PANE`).
+                    [abi::display::PANE] => {
+                        if let [screen, its_keys] = *handles {
+                            taken_handles = true;
+                            if panes.len() >= PANES_MAX {
+                                println!("[term] window {}: no room for another pane ({PANES_MAX} at most)", window.id());
+                                let _ = taaj::close(screen);
+                                let _ = taaj::close(its_keys);
+                            } else {
+                                let want = wanted.pop_front().unwrap_or(Want::Tab);
+                                let at = add_pane(&mut panes, &mut tabs, want, screen, its_keys, &place);
+                                (current, focus) = (tabs.iter().position(|tab| tab.contains(&at)).unwrap_or(0), at);
+                                relayout(&place, &mut panes, &tabs);
+                                repaint = true;
+                                let pane = &panes[at];
+                                println!(
+                                    "[term] window {}: pane {at} opened, {}x{}, in tab {} of {}",
+                                    window.id(),
+                                    pane.place.columns,
+                                    pane.place.rows,
+                                    current + 1,
+                                    tabs.len()
+                                );
+                            }
                         }
                     }
                     // The test of a terminal that crashes (K115): a
@@ -980,8 +1196,10 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         }
                     }
                 }
-                for &handle in handles {
-                    let _ = taaj::close(handle);
+                if !taken_handles {
+                    for &handle in handles {
+                        let _ = taaj::close(handle);
+                    }
                 }
             } else {
                 let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
@@ -998,9 +1216,12 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         if let Some(Event::Focus(_)) = event {
                             modifiers = 0;
                         }
+                        let ctrl_shift = gui::protocol::CONTROL | gui::protocol::SHIFT;
+                        let only = |held: u8, bits: u8| held & (gui::protocol::CONTROL | gui::protocol::SHIFT | gui::protocol::ALT) == bits;
                         match event {
                             _ if swallowed => {}
-                            // Zoom (K272): Ctrl+plus, Ctrl+minus, Ctrl+0.
+                            // Zoom (K272): Ctrl+plus, Ctrl+minus, Ctrl+0 -
+                            // the whole window, every pane.
                             Some(Event::KeyCode { code: code @ (KEY_EQUAL | KEY_MINUS | KEY_0 | KEY_KP_PLUS | KEY_KP_MINUS), down: true, modifiers: held })
                                 if held & (gui::protocol::CONTROL | gui::protocol::ALT) == gui::protocol::CONTROL =>
                             {
@@ -1012,24 +1233,70 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 let face = gui::terminal::zoom(place.face, place.scale, step);
                                 if face != place.face {
                                     place = gui::terminal::zoomed(&place, face, (font::WIDTH, font::HEIGHT), MAX_COLUMNS, MAX_ROWS);
-                                    grid.resize(place.columns, place.rows);
-                                    selection = Selection::default();
-                                    view = View::default();
-                                    paint(&mut window, &place, &colours, grid, view, shown, &selection);
+                                    relayout(&place, &mut panes, &tabs);
+                                    panes.iter_mut().for_each(Pane::forget_view);
+                                    repaint = true;
+                                    let now = &panes[focus].place;
                                     match face {
-                                        Face::Bitmap => println!("[term] window {}: zoom: the bitmap font, cells {}x{}, now {}x{}", window.id(), place.cell_width, place.cell_height, place.columns, place.rows),
-                                        Face::Vector(size) => println!("[term] window {}: zoom: DejaVu Sans Mono {size} pixels per em, cells {}x{}, now {}x{}", window.id(), place.cell_width, place.cell_height, place.columns, place.rows),
+                                        Face::Bitmap => println!("[term] window {}: zoom: the bitmap font, cells {}x{}, now {}x{}", window.id(), place.cell_width, place.cell_height, now.columns, now.rows),
+                                        Face::Vector(size) => println!("[term] window {}: zoom: DejaVu Sans Mono {size} pixels per em, cells {}x{}, now {}x{}", window.id(), place.cell_width, place.cell_height, now.columns, now.rows),
                                     }
+                                }
+                                swallow = true;
+                            }
+                            // A new tab, or the tab split (K271): its shell
+                            // asked of the shell with the keys, which may
+                            // start programs; the pane opens when its
+                            // channels come back (`abi::display::PANE`).
+                            Some(Event::KeyCode { code: code @ (KEY_T | KEY_D), down: true, modifiers: held }) if only(held, ctrl_shift) => {
+                                if panes.len() + wanted.len() >= PANES_MAX {
+                                    println!("[term] window {}: no room for another pane ({PANES_MAX} at most)", window.id());
+                                } else {
+                                    let pane = &mut panes[focus];
+                                    let shell_keys = pane.shell_keys;
+                                    pane.keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+                                    if taaj::send(shell_keys, abi::stream::PANE, &[]).is_ok() {
+                                        wanted.push_back(if code == KEY_T { Want::Tab } else { Want::Split(current) });
+                                        println!("[term] window {}: asked for a {}", window.id(), if code == KEY_T { "tab" } else { "pane beside this one" });
+                                    }
+                                }
+                                swallow = true;
+                            }
+                            // Ctrl+Shift+W: the pane with the keys closed -
+                            // its shell's keys and screen let go of, so it
+                            // ends. Not the first: its shell is the
+                            // terminal's own.
+                            Some(Event::KeyCode { code: KEY_W, down: true, modifiers: held }) if only(held, ctrl_shift) => {
+                                if focus > 0 {
+                                    let _ = taaj::close(panes[focus].shell_keys);
+                                    let _ = taaj::close(panes[focus].text);
+                                    println!("[term] window {}: pane {focus} closed", window.id());
+                                    let closing = focus;
+                                    close_pane(&mut panes, &mut tabs, &mut current, &mut focus, closing);
+                                    relayout(&place, &mut panes, &tabs);
+                                    repaint = true;
+                                }
+                                swallow = true;
+                            }
+                            // Ctrl+Page Up and Down: the tab before, or the
+                            // next (K271), round at the ends.
+                            Some(Event::KeyCode { code: code @ (PAGE_UP | PAGE_DOWN), down: true, modifiers: held }) if only(held, gui::protocol::CONTROL) => {
+                                if tabs.len() > 1 {
+                                    current = if code == PAGE_UP { (current + tabs.len() - 1) % tabs.len() } else { (current + 1) % tabs.len() };
+                                    focus = tabs[current][0];
+                                    repaint = true;
+                                    println!("[term] window {}: tab {} of {}", window.id(), current + 1, tabs.len());
                                 }
                                 swallow = true;
                             }
                             // Find (K274): the search's bar opened, or the
                             // next match further back if it is open.
-                            Some(Event::KeyCode { code: KEY_F, down: true, modifiers: held }) if held & (gui::protocol::CONTROL | gui::protocol::SHIFT) == gui::protocol::CONTROL | gui::protocol::SHIFT => {
+                            Some(Event::KeyCode { code: KEY_F, down: true, modifiers: held }) if held & ctrl_shift == ctrl_shift => {
+                                let Pane { grid, view, selection, search, .. } = &mut panes[focus];
                                 match search.as_mut() {
-                                    Some(open) => find(open, grid, &mut view, &mut selection, true),
+                                    Some(open) => find(open, grid, view, selection, true),
                                     None => {
-                                        search = Some(Search::default());
+                                        *search = Some(Search::default());
                                         println!("[term] window {}: find", window.id());
                                     }
                                 }
@@ -1039,26 +1306,27 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             // query typed, Enter or Up the next match back,
                             // Down the next forward, Escape closes it (what
                             // was found stays selected, to be copied).
-                            Some(Event::Key(bytes)) if search.is_some() => {
+                            Some(Event::Key(bytes)) if panes[focus].search.is_some() => {
+                                let Pane { grid, view, selection, search, shown, place: pane_place, .. } = &mut panes[focus];
                                 let open = search.as_mut().expect("is some");
                                 match bytes {
                                     b"\x1b" => {
-                                        search = None;
-                                        shown.forget_row(place.rows - 1);
+                                        *search = None;
+                                        shown.forget_row(pane_place.rows - 1);
                                     }
-                                    b"\r" | b"\x1b[A" => find(open, grid, &mut view, &mut selection, true),
-                                    b"\x1b[B" => find(open, grid, &mut view, &mut selection, false),
+                                    b"\r" | b"\x1b[A" => find(open, grid, view, selection, true),
+                                    b"\x1b[B" => find(open, grid, view, selection, false),
                                     [0x7F] | [0x08] => {
                                         open.query.pop();
                                         open.found = None;
-                                        find(open, grid, &mut view, &mut selection, true);
+                                        find(open, grid, view, selection, true);
                                     }
                                     _ => {
                                         let text = core::str::from_utf8(bytes).unwrap_or("");
                                         if !text.is_empty() && !text.chars().any(char::is_control) {
                                             open.query.extend(text.chars().take(QUERY_MAX.saturating_sub(open.query.len())));
                                             open.found = None;
-                                            find(open, grid, &mut view, &mut selection, true);
+                                            find(open, grid, view, selection, true);
                                         }
                                     }
                                 }
@@ -1068,80 +1336,166 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             // once, in a raw mode) - held if the shell
                             // lags, not lost (K?-lost-key).
                             Some(Event::Key(bytes)) => {
+                                let Pane { grid, keys, discipline, shell_keys, view, selection, .. } = &mut panes[focus];
+                                let shell_keys = *shell_keys;
                                 if selection.any && !selection.dragging {
-                                    selection = Selection::default();
+                                    *selection = Selection::default();
                                 }
                                 if view.back > 0 {
-                                    view = View::default();
-                                    selection = Selection::default();
+                                    *view = View::default();
+                                    *selection = Selection::default();
                                 }
-                                discipline.key(bytes, &mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown), &mut |piece: &[u8]| {
-                                    keys.send(piece, |message| sent(taaj::send(shell_keys, message, &[])))
-                                });
+                                discipline.key(bytes, &mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown), &mut |piece: &[u8]| Pane::send_keys(keys, shell_keys, piece));
                             }
                             // Shift+Page Up and Down (K270): the view a page up
                             // or down the history - a page less a line, so
                             // that one line stays in sight.
                             Some(Event::KeyCode { code: code @ (PAGE_UP | PAGE_DOWN), down: true, modifiers }) if modifiers & gui::protocol::SHIFT != 0 => {
-                                let page = place.rows.saturating_sub(1).max(1);
+                                let Pane { grid, view, selection, place: pane_place, .. } = &mut panes[focus];
+                                let page = pane_place.rows.saturating_sub(1).max(1);
                                 let back = if code == PAGE_UP { view.back + page } else { view.back.saturating_sub(page) };
-                                scroll(&mut view, &mut selection, grid, back);
+                                scroll(view, selection, grid, back);
                                 swallow = true;
                             }
                             // The wheel (K270): WHEEL_LINES a click, up the
-                            // history when turned away from the user.
-                            Some(Event::Wheel { clicks, .. }) => {
-                                let lines = usize::from(clicks.unsigned_abs()) * WHEEL_LINES;
-                                let back = if clicks > 0 { view.back + lines } else { view.back.saturating_sub(lines) };
-                                scroll(&mut view, &mut selection, grid, back);
-                            }
-                            // Ctrl+click on a link (K274): an address or a
-                            // path - opened, not selected.
-                            Some(Event::Pointer { x, y, buttons }) if buttons & 1 != 0 && !selection.dragging && (on_link || modifiers & gui::protocol::CONTROL != 0) => {
-                                if !on_link {
-                                    let (column, row) = cell_at(&place, grid, x, y);
-                                    let line: Vec<char> = (0..place.columns).map(|c| grid.shown_at(view.back, c, row)).collect();
-                                    if let Some((start, end, kind)) = gui::terminal::link_at(&line, column) {
-                                        let text: alloc::string::String = line[start..end].iter().collect();
-                                        keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
-                                        follow(&window, shell_keys, &text, kind);
-                                        on_link = true;
-                                    } else {
-                                        selection.pointer((column, row), buttons);
+                            // history when turned away from the user - or,
+                            // to a program that asked for the mouse (K273),
+                            // a report of it.
+                            Some(Event::Wheel { x, y, clicks }) => {
+                                if let Some(p) = pane_at(&panes, &tabs[current], x, y) {
+                                    let Pane { grid, view, selection, place: pane_place, rect, keys, shell_keys, .. } = &mut panes[p];
+                                    let at = cell_at(pane_place, grid, x - rect.x, y - rect.y);
+                                    match grid.mouse().filter(|_| modifiers & gui::protocol::SHIFT == 0) {
+                                        Some(mouse) => {
+                                            for _ in 0..clicks.unsigned_abs() {
+                                                report(mouse, Report::Wheel { up: clicks > 0 }, at, keys, *shell_keys);
+                                            }
+                                        }
+                                        None => {
+                                            let lines = usize::from(clicks.unsigned_abs()) * WHEEL_LINES;
+                                            let back = if clicks > 0 { view.back + lines } else { view.back.saturating_sub(lines) };
+                                            scroll(view, selection, grid, back);
+                                        }
                                     }
                                 }
                             }
-                            Some(Event::Pointer { buttons, .. }) if on_link => on_link = buttons & 1 != 0,
-                            // Selecting with the pointer (K120).
-                            Some(Event::Pointer { x, y, buttons }) => selection.pointer(cell_at(&place, grid, x, y), buttons),
+                            // The pointer (K120, K271, K273, K274).
+                            Some(Event::Pointer { x, y, buttons }) => {
+                                let pressed = buttons & !pointer.buttons;
+                                // A press: on the tabs' bar, a tab chosen;
+                                // in a pane, the pane given the keys and
+                                // the rest of the drag.
+                                if pointer.buttons == 0 && buttons != 0 {
+                                    let (bar, _) = gui::terminal::layout(&place, tabs.len(), tabs[current].len());
+                                    if let Some(bar) = bar.filter(|bar| bar.contains(x, y)) {
+                                        let tab = ((x - bar.x).max(0) as usize).saturating_sub(place.pad) / (TAB_CELLS * place.cell_width);
+                                        if tab < tabs.len() && tab != current {
+                                            (current, focus) = (tab, tabs[tab][0]);
+                                            repaint = true;
+                                            println!("[term] window {}: tab {} of {}", window.id(), current + 1, tabs.len());
+                                        }
+                                        pointer.pane = None;
+                                    } else {
+                                        pointer.pane = pane_at(&panes, &tabs[current], x, y);
+                                        if let Some(p) = pointer.pane.filter(|&p| p != focus) {
+                                            focus = p;
+                                            println!("[term] window {}: pane {p} has the keys", window.id());
+                                        }
+                                    }
+                                }
+                                if let Some(p) = pointer.pane {
+                                    let Pane { grid, view, selection, place: pane_place, rect, keys, shell_keys, .. } = &mut panes[p];
+                                    let shell_keys = *shell_keys;
+                                    let at = cell_at(pane_place, grid, x - rect.x, y - rect.y);
+                                    let mouse = grid.mouse().filter(|_| modifiers & gui::protocol::SHIFT == 0);
+                                    if pointer.buttons == 0 && buttons != 0 {
+                                        pointer.reported = mouse.is_some();
+                                        pointer.word = false;
+                                    }
+                                    if let (true, Some(mouse)) = (pointer.reported, mouse) {
+                                        // To the program that asked (K273):
+                                        // each button that went down or
+                                        // came up, or the drag.
+                                        for b in 0..3u8 {
+                                            let bit = [1u8, 4, 2][usize::from(b)];
+                                            if pressed & bit != 0 {
+                                                report(mouse, Report::Press(b), at, keys, shell_keys);
+                                            } else if pointer.buttons & bit != 0 && buttons & bit == 0 {
+                                                report(mouse, Report::Release(b), at, keys, shell_keys);
+                                            }
+                                        }
+                                        if pressed == 0 && buttons != 0 && buttons == pointer.buttons && at != pointer.cell {
+                                            let b = if buttons & 1 != 0 { 0 } else if buttons & 4 != 0 { 1 } else { 2 };
+                                            report(mouse, Report::Drag(b), at, keys, shell_keys);
+                                        }
+                                    } else if pressed & 1 != 0 && (on_link || modifiers & gui::protocol::CONTROL != 0) {
+                                        // Ctrl+click on a link (K274): an
+                                        // address or a path - opened, not
+                                        // selected.
+                                        let line: Vec<char> = (0..pane_place.columns).map(|c| grid.shown_at(view.back, c, at.1)).collect();
+                                        if let Some((start, end, kind)) = gui::terminal::link_at(&line, at.0) {
+                                            let text: alloc::string::String = line[start..end].iter().collect();
+                                            keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+                                            follow(&window, shell_keys, &text, kind);
+                                            on_link = true;
+                                        } else {
+                                            selection.pointer(at, buttons);
+                                        }
+                                    } else if on_link {
+                                        on_link = buttons & 1 != 0;
+                                    } else if pressed & 1 != 0 && pointer.last_click.is_some_and(|(tick, cell)| cell == at && taaj::ticks() - tick < DOUBLE_CLICK) {
+                                        // A double click (K273): the word
+                                        // under it, selected and copied.
+                                        let line: Vec<char> = (0..pane_place.columns).map(|c| grid.shown_at(view.back, c, at.1)).collect();
+                                        if let Some((start, end)) = gui::terminal::word_at(&line, at.0) {
+                                            *selection = Selection { anchor: (start, at.1), end: (end - 1, at.1), dragging: false, any: true };
+                                            copy_selection(&window, grid, *view, selection, "double click");
+                                        }
+                                        pointer.word = true;
+                                        pointer.last_click = None;
+                                    } else if !pointer.word {
+                                        // Selecting with the pointer
+                                        // (K120): copied when the button
+                                        // comes up (K273).
+                                        let was = selection.dragging;
+                                        selection.pointer(at, buttons);
+                                        if was && !selection.dragging && selection.any {
+                                            copy_selection(&window, grid, *view, selection, "selection");
+                                        }
+                                    }
+                                    if pressed & 1 != 0 && !pointer.word {
+                                        pointer.last_click = Some((taaj::ticks(), at));
+                                    }
+                                    pointer.cell = at;
+                                }
+                                if buttons == 0 {
+                                    pointer.pane = None;
+                                    pointer.word = false;
+                                    pointer.reported = false;
+                                }
+                                pointer.buttons = buttons;
+                            }
                             // Ctrl+Shift+C: the selection, to the clipboard.
                             // Ctrl+Shift+X (J49) the same: what a terminal
                             // has shown can't be taken back out of it.
                             Some(Event::Copy | Event::Cut) => {
-                                // Up to four bytes a character (K43): on the
-                                // heap, as it would not fit on the stack;
-                                // no more than the clipboard takes.
-                                let mut copied = alloc::vec![0u8; (MAX_COLUMNS * MAX_ROWS * 4 + MAX_ROWS).min(gui::protocol::CLIPBOARD_MAX as usize)];
-                                let n = selection.text(grid, view, &mut copied);
-                                if n == 0 {
+                                let Pane { grid, view, selection, .. } = &panes[focus];
+                                if !copy_selection(&window, grid, *view, selection, "Ctrl+Shift+C") {
                                     println!("[term] copy: nothing is selected");
-                                } else if window.copy(&copied[..n]).is_ok() {
-                                    println!("[term] copied {n} bytes");
                                 }
                             }
                             // Ctrl+Shift+V: the clipboard's text, typed to
-                            // the shell.
+                            // the shell with the keys.
                             Some(Event::Paste(length)) => {
                                 if let [memory, rest @ ..] = handles {
+                                    let Pane { grid, keys, discipline, shell_keys, .. } = &mut panes[focus];
+                                    let shell_keys = *shell_keys;
                                     // The keys typed before it go first.
                                     keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
-                                    paste(*memory, length, shell_keys, &mut discipline, &mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown));
+                                    paste(*memory, length, shell_keys, discipline, &mut |shown: &[u8]| show(grid, &mut wrote, &mut spoken, shown));
                                     handles = rest;
                                 }
                             }
-                            // An extra terminal's close box (the first has
-                            // none): it ends, and its shell with it - the
-                            // shell's keys are gone.
                             // Its corner dragged (K40): as many whole cells
                             // as fit in the size asked - the window made
                             // exactly that - the text kept, and all of it
@@ -1153,23 +1507,29 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 match window.resize(width, height) {
                                     Ok(()) => {
                                         (place.columns, place.rows, place.content_width, place.content_height) = (columns, rows, width, height);
-                                        grid.resize(columns, rows);
-                                        selection = Selection::default();
-                                        view = View::default();
-                                        paint(&mut window, &place, &colours, grid, view, shown, &selection);
-                                        println!("[term] window {}: now {columns}x{rows}", window.id());
+                                        relayout(&place, &mut panes, &tabs);
+                                        panes.iter_mut().for_each(Pane::forget_view);
+                                        repaint = true;
+                                        let now = &panes[focus].place;
+                                        println!("[term] window {}: now {}x{}", window.id(), now.columns, now.rows);
                                     }
                                     Err(error) => println!("[term] window {}: cannot resize: {}", window.id(), error.describe()),
                                 }
                             }
+                            // An extra terminal's close box (the first has
+                            // none): it ends, and its shells with it - their
+                            // keys are gone.
                             Some(Event::Close) => {
                                 println!("[term] window {} closed: this terminal ends", window.id());
                                 return 0;
                             }
                             // The panel's menu (K119): a program to start,
-                            // which the shell may do - passed on, after the
-                            // keys typed before it.
+                            // which the shell may do - passed on to the
+                            // first pane's shell (the terminal's own),
+                            // after the keys typed before it.
                             Some(Event::Launch(name)) => {
+                                let Pane { keys, shell_keys, .. } = &mut panes[0];
+                                let shell_keys = *shell_keys;
                                 keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
                                 let mut message = [0u8; 64];
                                 let length = abi::stream::LAUNCH.len() + name.len();
@@ -1188,7 +1548,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                             // written in (K269, `Colours::of`).
                             Some(Event::Contrast(on)) => {
                                 colours = Colours::new(format, on);
-                                paint(&mut window, &place, &colours, grid, view, shown, &selection);
+                                repaint = true;
                                 println!("[term] window {}: high contrast {}", window.id(), if on { "on" } else { "off" });
                             }
                             // The screen reader (K127): from now, what is
@@ -1246,33 +1606,167 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
             colours = Colours::new(format, false);
             // And with the screen reader off, as high contrast.
             spoken = None;
-            paint(&mut window, &place, &colours, grid, view, shown, &selection);
-            println!("[term] the display was replaced: {} lines shown again in window {}", grid.rows_used(), window.id());
+            paint(&mut window, &place, &colours, &mut panes, &tabs, current, focus);
+            println!("[term] the display was replaced: {} lines shown again in window {}", panes[0].grid.rows_used(), window.id());
             continue;
         }
-        // Keys typed while the shell read nothing, past what is kept for
-        // it (`input::discipline::KEPT_MAX`): said, not lost silently.
-        let dropped = discipline.take_dropped();
-        if dropped > 0 {
-            println!("[term] {dropped} keys dropped: typed while nothing read them, more than are kept");
+        // Keys typed while a shell read nothing, past what is kept for it
+        // (`input::discipline::KEPT_MAX`): said, not lost silently.
+        for pane in panes.iter_mut() {
+            let dropped = pane.discipline.take_dropped();
+            if dropped > 0 {
+                println!("[term] {dropped} keys dropped: typed while nothing read them, more than are kept");
+            }
         }
         // What was shown, said once the output has paused (K127).
         if let Some(text) = spoken.as_mut().and_then(|spoken| spoken.take(taaj::ticks())) {
             window.say(text.as_bytes());
         }
-        let mut changed = sync(&mut window.surface(), &place, &colours, grid, view, shown, &selection);
-        // The search's bar (K274), over the bottom row - drawn again each
-        // time, as the row under it is.
-        if let Some(open) = &search {
-            changed = changed.union(&bar(&mut window.surface(), &place, &colours, open));
-            shown.forget_row(place.rows - 1);
+        if repaint {
+            paint(&mut window, &place, &colours, &mut panes, &tabs, current, focus);
+            if wrote > 0 {
+                window.wrote(wrote);
+            }
+            continue;
         }
+        let mut changed = Rect::default();
+        let mut surface = window.surface();
+        for &p in &tabs[current] {
+            changed = changed.union(&sync_pane(&mut surface, &colours, &mut panes[p]));
+        }
+        drop(surface);
         if !changed.is_empty() {
             if wrote > 0 {
                 window.wrote(wrote);
             }
             window.damage(changed);
         }
+    }
+}
+
+/// The pane of `tab` under (x, y), in the window's pixels.
+fn pane_at(panes: &[Pane], tab: &[usize], x: i32, y: i32) -> Option<usize> {
+    tab.iter().copied().find(|&p| panes[p].rect.contains(x, y))
+}
+
+/// A mouse report (K273) to the program reading the pane's keys - as it
+/// comes, not through the line discipline: a program that asks for the
+/// mouse reads raw keys.
+fn report(mouse: console::Mouse, what: Report, (column, row): (usize, usize), keys: &mut Held<32, PIECE_MAX>, shell_keys: Handle) {
+    let mut bytes = [0u8; 32];
+    let n = mouse.encode(what, column, row, &mut bytes);
+    if n > 0 {
+        Pane::send_keys(keys, shell_keys, &bytes[..n]);
+    }
+}
+
+/// The selection's text to the clipboard (K120; on its own when a drag or
+/// a double click ends, K273). False if nothing is selected.
+fn copy_selection(window: &Window, grid: &Grid, view: View, selection: &Selection, how: &str) -> bool {
+    // Up to four bytes a character (K43): on the heap, as it would not
+    // fit on the stack; no more than the clipboard takes.
+    let mut copied = alloc::vec![0u8; (MAX_COLUMNS * MAX_ROWS * 4 + MAX_ROWS).min(gui::protocol::CLIPBOARD_MAX as usize)];
+    let n = selection.text(grid, view, &mut copied);
+    if n == 0 {
+        return false;
+    }
+    if window.copy(&copied[..n]).is_ok() {
+        println!("[term] copied {n} bytes ({how})");
+    }
+    true
+}
+
+/// A new pane for a shell whose screen and keys came (K271): in a tab of
+/// its own, or beside the tab's panes. Its index.
+fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Vec<usize>>, want: Want, text: Handle, shell_keys: Handle, place: &Place) -> usize {
+    let mut grid: alloc::boxed::Box<Grid> = zeroed();
+    grid.reset(place.columns, place.rows);
+    let mut shown: alloc::boxed::Box<Shown> = zeroed();
+    shown.forget();
+    let at = panes.len();
+    panes.push(Pane {
+        grid: Owned::Heap(grid),
+        shown: Owned::Heap(shown),
+        text,
+        shell_keys,
+        keys: Held::new(),
+        // A new shell asks for keys when it is ready, as the first.
+        discipline: Discipline::not_asked(),
+        view: View::default(),
+        selection: Selection::default(),
+        search: None,
+        place: *place,
+        rect: Rect::default(),
+    });
+    match want {
+        Want::Split(tab) if tab < tabs.len() => tabs[tab].push(at),
+        _ => tabs.push(Vec::from([at])),
+    }
+    at
+}
+
+/// Pane `p` taken away (its shell ended, or Ctrl+Shift+W): out of its
+/// tab - and the tab with it, if it was the last there - the indices
+/// after it one less; the keys to the first pane of the tab shown.
+fn close_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Vec<usize>>, current: &mut usize, focus: &mut usize, p: usize) {
+    if p == 0 || p >= panes.len() {
+        return;
+    }
+    panes.remove(p);
+    for tab in tabs.iter_mut() {
+        tab.retain(|&q| q != p);
+        for q in tab.iter_mut() {
+            if *q > p {
+                *q -= 1;
+            }
+        }
+    }
+    let shown_tab = *current;
+    let mut k = 0;
+    tabs.retain(|tab| {
+        let keep = !tab.is_empty();
+        if !keep && k < shown_tab {
+            *current -= 1;
+        }
+        k += 1;
+        keep
+    });
+    *current = (*current).min(tabs.len() - 1);
+    *focus = tabs[*current][0];
+}
+
+/// Every pane's place in the window (K271), its tab's layout, and its
+/// grid the size of its place.
+fn relayout(place: &Place, panes: &mut [Pane], tabs: &[Vec<usize>]) {
+    for tab in tabs {
+        let (_, rects) = gui::terminal::layout(place, tabs.len(), tab.len());
+        for (&p, rect) in tab.iter().zip(rects) {
+            let pane = &mut panes[p];
+            pane.rect = rect;
+            pane.place = gui::terminal::pane(place, rect.width, rect.height, MAX_COLUMNS, MAX_ROWS);
+            if pane.grid.size() != (pane.place.columns, pane.place.rows) {
+                pane.grid.resize(pane.place.columns, pane.place.rows);
+                pane.forget_view();
+            }
+        }
+    }
+}
+
+/// A pane brought in line with its grid, in its part of the window, and
+/// its search's bar over its bottom row (K274). Returns what was drawn,
+/// in the window's pixels.
+fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect {
+    let rect = pane.rect;
+    let (mut part, _) = surface.region(rect);
+    let mut changed = sync(&mut part, &pane.place, colours, &pane.grid, pane.view, &mut pane.shown, &pane.selection);
+    if let Some(open) = &pane.search {
+        changed = changed.union(&bar(&mut part, &pane.place, colours, open));
+        pane.shown.forget_row(pane.place.rows - 1);
+    }
+    if changed.is_empty() {
+        changed
+    } else {
+        Rect::new(changed.x + rect.x, changed.y + rect.y, changed.width, changed.height)
     }
 }
 

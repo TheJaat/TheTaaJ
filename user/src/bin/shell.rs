@@ -1318,6 +1318,36 @@ impl Shell {
         self.write(b"terminal: opened, with a shell of its own\n");
     }
 
+    /// A shell for a new tab or pane of this shell's terminal (K271,
+    /// Ctrl+Shift+T, Ctrl+Shift+D): started as `terminal` starts one, with
+    /// a screen and keys of its own, and their other ends sent to the
+    /// terminal on this shell's screen (`abi::display::PANE`), which
+    /// draws and types for it. The terminal closing them ends it.
+    fn open_pane(&self) {
+        let Some(screen) = self.screen else { return };
+        let (Ok((keys_out, keys_in)), Ok((screen_out, screen_in))) = (taaj::channel_create(), taaj::channel_create()) else {
+            println!("[shell] no channels for a new pane");
+            return;
+        };
+        let Some(shell) = self.start("shell", &[], None, Grant::Shell, Output::Channel(screen_out), Stdin { channel: Some(keys_in), keyboard: false }) else {
+            close_all([keys_out, screen_in]);
+            return;
+        };
+        match taaj::send(screen, &[abi::display::PANE], &[screen_in, keys_out]) {
+            Ok(()) => {
+                self.terminals.borrow_mut().push(shell);
+                println!("[shell] a new pane's shell started");
+            }
+            Err(error) => {
+                // The terminal never got its ends: the shell's keys and
+                // screen are closed here, and it ends.
+                close_all([keys_out, screen_in]);
+                self.terminals.borrow_mut().push(shell);
+                println!("[shell] the terminal took no new pane: {error:?}");
+            }
+        }
+    }
+
     fn system_info(&self) -> Option<abi::SystemInfo> {
         match self.system.map(taaj::system_info) {
             Some(Ok(info)) => Some(info),
@@ -2296,7 +2326,8 @@ impl Shell {
                     // program's command line, as if typed - run at the
                     // prompt, or after the program running now.
                     // A path Ctrl+clicked in the terminal (K274) the same.
-                    Ok((n, _)) if abi::stream::launched(&input[..n]).is_some() || abi::stream::opened(&input[..n]).is_some() => {
+                    // And a new tab's or pane's shell (K271), started at once.
+                    Ok((n, _)) if is_marked(&input[..n]) => {
                         let Some(line) = self.marked_line(&input[..n]) else { continue };
                         if until == Until::Key && line.len() <= input.len() {
                             input[..line.len()].copy_from_slice(line.as_bytes());
@@ -3048,7 +3079,7 @@ impl Shell {
                     // A path Ctrl+clicked (K274) the same.
                     let piece = match self.marked_line(&input[..n]) {
                         Some(line) => line.into_bytes(),
-                        None if abi::stream::opened(&input[..n]).is_some() => continue,
+                        None if is_marked(&input[..n]) => continue,
                         None => input[..n].to_vec(),
                     };
                     let mut typed = self.typed_ahead.borrow_mut();
@@ -3067,6 +3098,12 @@ impl Shell {
     /// the terminal's OPEN (K274), a path Ctrl+clicked. None for keys
     /// that are neither, and for a path there is nothing at (said here).
     fn marked_line(&self, piece: &[u8]) -> Option<String> {
+        // A new pane's shell (K271): no line - started here, now, even
+        // while a program has the keys.
+        if piece == abi::stream::PANE {
+            self.open_pane();
+            return None;
+        }
         if let Some(name) = abi::stream::launched(piece) {
             let line = if name == "terminal" { alloc::format!("{name}\n") } else { alloc::format!("{name} &\n") };
             println!("[shell] the panel asked for {name}: \"{}\"", line.trim_end());
@@ -3408,4 +3445,10 @@ fn opener(path: &str, directory: bool) -> &'static str {
     } else {
         "edit"
     }
+}
+
+/// Whether a piece of keys is a terminal's mark, not typing: the panel's
+/// LAUNCH (K119), a path to OPEN (K274), a PANE asked for (K271).
+fn is_marked(piece: &[u8]) -> bool {
+    abi::stream::launched(piece).is_some() || abi::stream::opened(piece).is_some() || piece == abi::stream::PANE
 }

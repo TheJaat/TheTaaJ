@@ -212,9 +212,86 @@ pub fn link_at(line: &[char], column: usize) -> Option<(usize, usize, Link)> {
     (column >= start && column < end && end - start >= shortest).then_some((start, end, kind))
 }
 
+/// Where the parts of a terminal's window go (K271), in its pixels: the
+/// tabs' bar - a row of cells across the top, there only when there is
+/// more than one tab - and the panes of the tab shown, side by side,
+/// each as wide as the others (the last takes what is left over). A
+/// pane has the window's pad round its cells, so two panes' cells are
+/// two pads apart: the line between them is drawn in that gap.
+pub fn layout(place: &Place, tabs: usize, panes: usize) -> (Option<gfx::Rect>, alloc::vec::Vec<gfx::Rect>) {
+    let (width, height) = (place.content_width, place.content_height);
+    let bar = (tabs > 1).then(|| gfx::Rect::new(0, 0, width, (place.cell_height + place.pad) as u32));
+    let top = bar.map_or(0, |bar| bar.height);
+    let panes = panes.max(1) as u32;
+    let each = width / panes;
+    let rects = (0..panes)
+        .map(|n| {
+            let x = n * each;
+            let w = if n + 1 == panes { width - x } else { each };
+            gfx::Rect::new(x as i32, top as i32, w, height.saturating_sub(top))
+        })
+        .collect();
+    (bar, rects)
+}
+
+/// `place`'s cells in a pane of `width` x `height` pixels (K271): its
+/// pad round them, as many as fit, at least one.
+pub fn pane(place: &Place, width: u32, height: u32, max_columns: usize, max_rows: usize) -> Place {
+    refit(&Place { content_width: width, content_height: height, ..*place }, place.cell_width, place.cell_height, max_columns, max_rows)
+}
+
+/// The word at `column` of `line` (K273: a double click): its first cell
+/// and the one past its end. A word is letters and digits and what a
+/// path, a name or an address holds (`-_.~/:@%+#=`), so that a double
+/// click takes a path whole; None on anything else.
+pub fn word_at(line: &[char], column: usize) -> Option<(usize, usize)> {
+    let in_word = |c: char| c.is_alphanumeric() || "-_.~/:@%+#=".contains(c);
+    if column >= line.len() || !in_word(line[column]) {
+        return None;
+    }
+    let mut start = column;
+    while start > 0 && in_word(line[start - 1]) {
+        start -= 1;
+    }
+    let mut end = column + 1;
+    while end < line.len() && in_word(line[end]) {
+        end += 1;
+    }
+    Some((start, end))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_tab_has_no_bar_and_panes_share_the_width() {
+        let place = place_on(1024, 768).unwrap();
+        let (bar, panes) = layout(&place, 1, 1);
+        assert_eq!(bar, None);
+        assert_eq!(panes, [gfx::Rect::new(0, 0, 984, 632)]);
+        let (bar, panes) = layout(&place, 2, 2);
+        assert_eq!(bar, Some(gfx::Rect::new(0, 0, 984, 26)));
+        assert_eq!(panes, [gfx::Rect::new(0, 26, 492, 606), gfx::Rect::new(492, 26, 492, 606)]);
+        let (_, three) = layout(&place, 1, 3);
+        assert_eq!(three.iter().map(|r| r.width).sum::<u32>(), 984, "nothing lost to rounding");
+        // A pane's cells: as many as fit in it with its pad.
+        let half = pane(&place, 492, 606, 320, 120);
+        assert_eq!((half.columns, half.rows), ((492 - 12) / 12, (606 - 12) / 20));
+        assert_eq!(pane(&place, 1, 1, 320, 120).columns, 1);
+    }
+
+    #[test]
+    fn a_double_click_takes_a_word_or_a_path() {
+        let line: Vec<char> = "ls -l /bin/ls; echo a_b".chars().collect();
+        assert_eq!(word_at(&line, 0), Some((0, 2)));
+        assert_eq!(word_at(&line, 4), Some((3, 5)));
+        assert_eq!(word_at(&line, 8), Some((6, 13)), "a path whole");
+        assert_eq!(word_at(&line, 13), None, "the semicolon");
+        assert_eq!(word_at(&line, 2), None, "a blank");
+        assert_eq!(word_at(&line, 22), Some((20, 23)));
+        assert_eq!(word_at(&line, 99), None);
+    }
 
     #[test]
     fn zoom_steps_through_the_sizes_and_stops_at_the_ends() {

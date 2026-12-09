@@ -306,7 +306,12 @@ const ALTERNATE: u32 = 1;
 const HIDDEN: u32 = 2;
 /// No wrapping at the right edge (7): the last column written over.
 const NO_WRAP: u32 = 4;
-const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP;
+/// Mouse reports (K273): a button's press and release (1000), and the
+/// pointer's moves while one is held too (1002); in SGR's form (1006).
+const MOUSE_PRESS: u32 = 8;
+const MOUSE_DRAG: u32 = 16;
+const MOUSE_SGR: u32 = 32;
+const MODES: u32 = ALTERNATE | HIDDEN | NO_WRAP | MOUSE_PRESS | MOUSE_DRAG | MOUSE_SGR;
 
 /// The lines that scrolled off the top (K270): a ring of words, each line
 /// its length and its cells (character, look), the oldest dropped when
@@ -376,6 +381,84 @@ impl History {
             return (BLANK, 0);
         }
         (self.words[(start + 1 + 2 * column) % HISTORY_WORDS], self.words[(start + 2 + 2 * column) % HISTORY_WORDS])
+    }
+}
+
+/// The mouse reports a program asked for (K273, `Grid::mouse`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mouse {
+    /// Moves with a button held reported too (1002), not only presses and
+    /// releases (1000).
+    pub drag: bool,
+    /// In SGR's form (1006): `ESC [ < b ; x ; y M` (or `m` for a
+    /// release), any column; else xterm's first form, `ESC [ M` and three
+    /// bytes, columns and rows to 223.
+    pub sgr: bool,
+}
+
+/// What a mouse report is of (K273).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Report {
+    /// A button went down: 0 the left, 1 the middle, 2 the right.
+    Press(u8),
+    /// It came up.
+    Release(u8),
+    /// The pointer moved while it is held.
+    Drag(u8),
+    /// The wheel: up (away from the user) or down.
+    Wheel { up: bool },
+}
+
+impl Mouse {
+    /// The bytes of `report` at cell (`column`, `row`) (from 0), for the
+    /// program: into `out`, their length - 0 if this form cannot say it
+    /// (xterm's first form past column or row 223; a drag when only
+    /// presses were asked for).
+    pub fn encode(self, report: Report, column: usize, row: usize, out: &mut [u8; 32]) -> usize {
+        let (button, release) = match report {
+            Report::Press(b) => (u32::from(b.min(2)), false),
+            Report::Release(b) => (u32::from(b.min(2)), true),
+            Report::Drag(_) if !self.drag => return 0,
+            Report::Drag(b) => (32 + u32::from(b.min(2)), false),
+            Report::Wheel { up } => (if up { 64 } else { 65 }, false),
+        };
+        let (x, y) = (column + 1, row + 1);
+        let mut n = 0;
+        let mut put = |bytes: &[u8]| {
+            out[n..n + bytes.len()].copy_from_slice(bytes);
+            n += bytes.len();
+        };
+        if self.sgr {
+            // The button that came up is named, with a final 'm'.
+            let mut number = [0u8; 10];
+            put(b"\x1b[<");
+            for (k, value) in [button as usize, x, y].into_iter().enumerate() {
+                if k > 0 {
+                    put(b";");
+                }
+                let mut digits = 0;
+                let mut v = value.min(99_999);
+                loop {
+                    number[digits] = b'0' + (v % 10) as u8;
+                    digits += 1;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                number[..digits].reverse();
+                put(&number[..digits]);
+            }
+            put(if release { b"m" } else { b"M" });
+        } else {
+            if x > 223 || y > 223 {
+                return 0;
+            }
+            // A release is button 3: which one is not said.
+            let button = if release { 3 } else { button };
+            put(&[0x1B, b'[', b'M', (32 + button) as u8, (32 + x) as u8, (32 + y) as u8]);
+        }
+        n
     }
 }
 
@@ -617,6 +700,13 @@ impl Grid {
     /// Whether the cursor is to be drawn: a program may hide it (25).
     pub fn cursor_shown(&self) -> bool {
         self.modes & HIDDEN == 0
+    }
+
+    /// The mouse reports a program asked for (K273): None, or whether
+    /// moves with a button held are reported too, and whether in SGR's
+    /// form (1006) rather than the old bytes.
+    pub fn mouse(&self) -> Option<Mouse> {
+        (self.modes & (MOUSE_PRESS | MOUSE_DRAG) != 0).then_some(Mouse { drag: self.modes & MOUSE_DRAG != 0, sgr: self.modes & MOUSE_SGR != 0 })
     }
 
     /// Whether the alternate screen is shown (1049): a full-screen
@@ -1139,7 +1229,18 @@ impl Grid {
                     self.restore_cursor();
                 }
             }
-            // Mouse reports, bracketed paste and the rest: not here.
+            // Mouse reports (K273): one tracking mode at a time, as in
+            // xterm - setting one replaces the other, resetting either
+            // ends the reports; the form (1006) apart.
+            1000 | 1002 => {
+                flag(&mut self.modes, MOUSE_PRESS | MOUSE_DRAG, false);
+                if set {
+                    flag(&mut self.modes, if mode == 1000 { MOUSE_PRESS } else { MOUSE_PRESS | MOUSE_DRAG }, true);
+                }
+            }
+            1006 => flag(&mut self.modes, MOUSE_SGR, set),
+            // Bracketed paste, any-motion tracking (1003) and the rest:
+            // not here.
             _ => {}
         }
     }
@@ -1656,6 +1757,38 @@ mod tests {
         let mut damage = Vec::new();
         g.write_all(s.as_bytes(), &mut |d| damage.push(d));
         damage
+    }
+
+    #[test]
+    fn mouse_reports_are_asked_for_and_encoded() {
+        let mut g = grid(20, 5);
+        assert_eq!(g.mouse(), None);
+        write(&mut g, "\x1b[?1000h");
+        assert_eq!(g.mouse(), Some(Mouse { drag: false, sgr: false }));
+        write(&mut g, "\x1b[?1002h\x1b[?1006h");
+        assert_eq!(g.mouse(), Some(Mouse { drag: true, sgr: true }));
+        // Kept through a grid taken over, as the other modes are.
+        assert!(g.adopt(20, 5));
+        assert_eq!(g.mouse(), Some(Mouse { drag: true, sgr: true }));
+        write(&mut g, "\x1b[?1002l\x1b[?1006l");
+        assert_eq!(g.mouse(), None);
+        let encode = |mouse: Mouse, report, column, row| {
+            let mut out = [0u8; 32];
+            let n = mouse.encode(report, column, row, &mut out);
+            out[..n].to_vec()
+        };
+        let old = Mouse { drag: false, sgr: false };
+        // xterm's first form: 32 + button, 32 + column + 1, 32 + row + 1.
+        assert_eq!(encode(old, Report::Press(0), 0, 0), b"\x1b[M !!");
+        assert_eq!(encode(old, Report::Release(2), 9, 4), b"\x1b[M#*%");
+        assert_eq!(encode(old, Report::Drag(0), 1, 1), b"", "no drags asked for");
+        assert_eq!(encode(old, Report::Wheel { up: true }, 0, 0), b"\x1b[M`!!");
+        assert_eq!(encode(old, Report::Press(0), 223, 0), b"", "past what a byte can say");
+        let sgr = Mouse { drag: true, sgr: true };
+        assert_eq!(encode(sgr, Report::Press(0), 0, 0), b"\x1b[<0;1;1M");
+        assert_eq!(encode(sgr, Report::Release(2), 299, 4), b"\x1b[<2;300;5m");
+        assert_eq!(encode(sgr, Report::Drag(0), 11, 2), b"\x1b[<32;12;3M");
+        assert_eq!(encode(sgr, Report::Wheel { up: false }, 4, 0), b"\x1b[<65;5;1M");
     }
 
     #[test]

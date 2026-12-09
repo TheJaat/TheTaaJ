@@ -57,6 +57,8 @@ the sequence is ignored. `:` is read as `;`.
 | `CSI ? 25 h`, `l` | DECTCEM | Show, hide the cursor |
 | `CSI ? 7 h`, `l` | DECAWM | Wrap at the right edge (the default), or write over the last column |
 | `CSI ? 1049 h`, `l` (and 47, 1047) | | The alternate screen: the main one kept aside with its cursor, a blank one shown; back as it was |
+| `CSI ? 1000 h`, `l`; `CSI ? 1002 h`, `l` | | Mouse reports (K273): presses and releases; with moves while a button is held. One at a time: setting one replaces the other, resetting either ends them |
+| `CSI ? 1006 h`, `l` | | The reports in SGR's form, `CSI < b ; x ; y M` (`m` for a release), any column |
 | `CSI ? 1048 h`, `l` | | Save, restore the cursor |
 | Any other | | Swallowed to its final byte, nothing done - reports (`CSI 6 n`, `CSI c`) too: the terminal has no way to answer yet |
 
@@ -151,6 +153,50 @@ New output moves the view back to the bottom, as any output does.
 The punctuation after a link in a sentence (`.,;:!?`, a closing bracket
 it did not open) is not part of it.
 
+## Tabs and panes (K271)
+
+| Key | |
+|---|---|
+| Ctrl+Shift+T | a new tab, with a shell of its own |
+| Ctrl+Shift+D | a new pane beside the ones of this tab, with a shell of its own |
+| Ctrl+Page Up, Ctrl+Page Down | the tab before, the next (round at the ends) |
+| Ctrl+Shift+W | the pane with the keys closed (not the terminal's own first one) |
+| a click | in a pane: it gets the keys; on the tabs' bar: that tab |
+
+`exit` in a pane's shell closes the pane; the last pane of a tab closes
+the tab. The tabs' bar, across the top, is there only with more than one
+tab: each tab's number, "split" if it has more than one pane, the one
+shown inverted, the one with the keys underlined. Panes share the
+window's width, a line between them; each is its own grid, history,
+view, selection and search, and `stty size` in it says its own size.
+Zoom (Ctrl+=) and high contrast are the window's, every pane's.
+
+- **At most four shells** in one window (`PANES_MAX`): a pane's grid
+  with its history is 1.4 MiB, what it shows 0.3 MiB more.
+- **How a pane's shell is started**: the terminal sends `\0pane\0`
+  (`abi::stream::PANE`) on the keys of the shell with the keys, which
+  starts a shell as `terminal` does and sends the terminal its screen
+  and keys (`abi::display::PANE`, display message 22). The terminal
+  starts nothing itself: it has no right to.
+- **A crash**: init keeps the first pane's grid only. A terminal that
+  crashes comes back with its first shell's text; the other panes'
+  shells lose their screen and keys, and end.
+- **The panel's menu** starts programs through the first pane's shell.
+
+## The mouse (K273)
+
+- **Selecting**: drag with the left button; a **double click** selects
+  a word (letters, digits and what a path or an address holds,
+  `-_.~/:@%+#=`). Either is copied to the clipboard when the button
+  comes up, as Ctrl+Shift+C does.
+- **Reports for programs**: a program that sets mode 1000 (presses and
+  releases) or 1002 (also moves with a button held), in xterm's first
+  form or SGR's (1006), gets the clicks, the drags and the wheel as
+  xterm sends them, instead of the terminal selecting or scrolling.
+  **Shift** with the pointer selects and scrolls all the same, as in
+  xterm. Any-motion tracking (1003) is not offered: the window is told
+  of the pointer only while a button is held.
+
 ## A terminfo description
 
 There is no terminfo database on TheTaaJ yet (no curses has been ported).
@@ -177,7 +223,7 @@ taaj|TheTaaJ's terminal,
 	op=\E[39;49m, vpa=\E[%i%p1%dd, rmam=\E[?7l, smam=\E[?7h,
 	kcuu1=\E[A, kcud1=\E[B, kcuf1=\E[C, kcub1=\E[D, khome=\E[H,
 	kend=\E[F, kich1=\E[2~, kdch1=\E[3~, kpp=\E[5~, knp=\E[6~,
-	kbs=^H,
+	kbs=^H, kmous=\E[M,
 ```
 
 There is no insert mode (`smir`): a curses library inserts with `ich`.
