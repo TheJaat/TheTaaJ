@@ -128,6 +128,17 @@ unsigned long long strtoull(const char *text, char **end, int base)
     return strtoul(text, end, base);
 }
 
+/* inttypes.h's: intmax_t is long too. */
+intmax_t strtoimax(const char *text, char **end, int base)
+{
+    return strtol(text, end, base);
+}
+
+uintmax_t strtoumax(const char *text, char **end, int base)
+{
+    return strtoul(text, end, base);
+}
+
 /* The two that cannot say they failed. Use strtol. */
 long atol(const char *text)
 {

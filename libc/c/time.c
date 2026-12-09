@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* The civil date of day `days` after 1 January 1970 - the proleptic
  * Gregorian calendar, by Howard Hinnant's method: count in "eras" of
@@ -852,3 +853,14 @@ char *ctime(const time_t *when)
     return asctime(localtime(when));
 }
 
+
+/* ---- sleep (unistd.h) ---- */
+
+unsigned sleep(unsigned seconds)
+{
+    struct timespec wanted = { .tv_sec = (time_t)seconds, .tv_nsec = 0 }, left = { 0, 0 };
+    if (nanosleep(&wanted, &left) == 0)
+        return 0;
+    /* Cut short: what is left, a part of a second counted as one. */
+    return (unsigned)left.tv_sec + (left.tv_nsec > 0 ? 1u : 0u);
+}
