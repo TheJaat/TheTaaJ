@@ -65,7 +65,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use abi::rights::{DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
+use abi::rights::{DEBUG, DUPLICATE, READ, RECEIVE, SEND, TRANSFER, WRITE};
 
 pub mod audit;
 pub mod crashes;
@@ -299,6 +299,9 @@ fn rights(words: &[&str]) -> Result<u32, &'static str> {
             "read" => READ,
             "write" => WRITE,
             "delegable" => DELEGABLE,
+            // Reading what a handle reaches from inside: the system's
+            // with it copies all of memory (K245's hibernation).
+            "debug" => DEBUG,
             _ => return Err("no such right"),
         };
     }
