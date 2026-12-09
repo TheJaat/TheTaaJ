@@ -101,4 +101,6 @@ Existing everyday apps (checked first): `calc`, `edit` (notes too), `view` (imag
 ## Testing
 
 - Host: `cd gui && cargo test` (`gui::clock`: five tests, among them days to dates and back over 800 000 days either side of 1970, February 2026's grid, and a timer done only once).
-- Boots, under the lock, from `tools/touched-parts.py`: `gui64-test` (the typed path, calendar, clock), `screen64-test` (the memory, one and two outputs). See Testing notes.
+- Boots, under the lock (KVM), the six `tools/touched-parts.py` names:
+  - First run: `screen64-test` (4000 KiB for one output, 20160 KiB for two), `aarch64-gui-test`, `aarch64-screen-test` and `boot64-test` passed. `gui64-test` failed (bug 3), and `aarch64-test` failed (bug 4, not this branch's).
+  - After the fix: `gui64-test` passes, with `[shell] line: "browse /www/index.html"`, the calendar's February and March 2026, the clock's timer done and its stopwatch started and stopped. `aarch64-test` passes.
