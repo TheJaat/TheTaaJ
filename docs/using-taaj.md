@@ -43,6 +43,15 @@ To stop it from inside: `poweroff` (or `reboot`). The services are stopped first
 
 While typing a line: **Backspace** takes the last character away, **Ctrl+U** the whole line. A line typed while a program runs is kept, and shows up after the program ends, at the next prompt. `stty raw 5` shows the bytes the next five keys send, as a program asking for every key gets them.
 
+**The prompt** is PS1's (K266): set it in `/.shrc`, the file the shell runs when it starts, with bash's escapes - `\w` the directory, `\W` its last name, `\u` the user, `\h` the machine, `\t` the time, `\?` the last command's status, `\$`, and `\e[...m` for colours. A command not finished on its line (an `if` without its `fi`, an open quote, a `|` at the end) goes on at PS2's prompt, `> `. Colours as you type (K268), if `/.shrc` asks: `HIGHLIGHT=1` shows the command green if it exists and red if not, `SUGGEST=1` shows in grey the newest line from the history that starts with what you typed - **Right** takes it. `ls --color` shows directories in blue (`lc` below: a function cannot be named `ls` - it would call itself, and a program run by its path, `/bin/ls`, is not given the file service). All of it:
+
+```
+PS1='\e[1;32m\u@\h\e[0m:\e[1;34m\w\e[0m (\?)\$ '
+HIGHLIGHT=1
+SUGGEST=1
+lc() { ls --color "$@"; }
+```
+
 Things about the machine: `uptime`, `mem` (memory), `ps` (processes), `services` (what the shell may ask for).
 
 ## Files
