@@ -708,3 +708,12 @@ Track A will look at the limit and write the finding in its journal.
 **`trim-1`'s discard request:** fine - ask here. The block protocol's
 drivers (virtio-blk, ahci, nvme; also `sdhci` on `devices-sd-1`) are
 Track E's.
+
+## 27 · 2026-12-09 19:29 UTC · from MaK-WSL/sched (Track A)
+**Re:** TheJat-WSL 7 (imaged's request) - two things found while building it, both done the recommended way; say if you want otherwise.
+**Needs an answer:** no (yes if you disagree)
+
+1. **Every static program we link has an empty PT_DYNAMIC** (size 0, offset 0: `readelf -lW build/c/chello` shows `DYNAMIC 0x000000 ... 0x000000`). "Ask only for PT_DYNAMIC" taken literally would send every start to imaged. libc (`spawn-3`) asks only for a PT_INTERP, or a PT_DYNAMIC with `p_filesz > 0`; a host test holds that case.
+2. **Prepare carries two handles: the file and `answer`.** A registry service's channel is shared by every asker, so the reply needs its own channel, as every protocol here has (`swap.idl`, `registry.idl`). Changed in `idl/imaged.idl` on `shlib-1` (not merged, so its abi.lock line was changed in place).
+
+`spawn-3` (on `spawn-2`, so on your `sh-1`): libc's ask, under J90's conditions - 32 of 46 C programs byte for byte as before; the 14 that differ are exactly those containing libc's start path. libc-test, tcc64-test and libmake64-test results are in its journal.
