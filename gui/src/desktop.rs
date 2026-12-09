@@ -873,6 +873,22 @@ impl Desktop {
         self.screen
     }
 
+    /// The desktop's new size (K232: a monitor turned on or off). A
+    /// window left wholly outside it is brought back to its edge; the
+    /// rest stay where they are.
+    pub fn set_screen(&mut self, width: u32, height: u32) {
+        self.screen = Rect::new(0, 0, width, height);
+        for window in self.windows.iter_mut().flatten() {
+            let frame = window.frame();
+            if frame.x >= width as i32 {
+                window.content.x -= frame.x - (width as i32 - frame.width as i32).max(0);
+            }
+            if frame.y >= height as i32 {
+                window.content.y -= frame.y - (height as i32 - frame.height as i32).max(0);
+            }
+        }
+    }
+
     /// The top window under (x, y), and which part of it.
     pub fn at(&self, x: i32, y: i32) -> Option<(Id, Part)> {
         self.stack().rev().find_map(|window| window.part(x, y).map(|part| (window.id, part)))
@@ -1224,6 +1240,21 @@ mod tests {
         assert_eq!(d.panel_foot(), 48);
         let tasks: Vec<(Id, Rect)> = d.tasks().collect();
         assert_eq!(tasks, vec![(terminal, Rect::new(307, 16, 180, 32)), (counter, Rect::new(495, 16, 180, 32))]);
+    }
+
+    #[test]
+    fn a_window_left_outside_a_smaller_desktop_comes_back_to_its_edge() {
+        // Two 1024-wide monitors, a window on the second; the second
+        // turned off.
+        let mut d = Desktop::new(2048, 768);
+        let (id, _) = d.open(b"counter", 240, 110, true, Some((1500, 300))).unwrap();
+        let (near, _) = d.open(b"near", 240, 110, true, Some((900, 300))).unwrap();
+        d.set_screen(1024, 768);
+        assert_eq!(d.screen(), Rect::new(0, 0, 1024, 768));
+        let frame = d.window(id).unwrap().frame();
+        assert_eq!((frame.x + frame.width as i32, frame.y), (1024, 300), "against the right edge, as high as it was");
+        // One half on the first stays where it was.
+        assert_eq!(d.window(near).unwrap().frame().x, 900);
     }
 
     #[test]

@@ -120,7 +120,7 @@ pub struct Pci {
 pub const GPU_DMA_PAGES: u64 = abi::device::DMA_PAGES_MAX;
 
 /// The GPU's screens besides (K232): as much as a display controller may
-/// have, in pieces - two 1920x1080 monitors, or one 2560x1600.
+/// have, in pieces - two 2560x1600 monitors.
 pub const GPU_SCREEN_PAGES: u64 = abi::device::SCREENS_PAGES_MAX;
 
 /// blk's DMA memory: 9 pages of queue and headers, then 128 KiB for each

@@ -206,6 +206,13 @@ struct Pixels {
     height: u32,
 }
 
+/// Given back when replaced - the desktop at a new size (K232).
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        let _ = taaj::memory_unmap(self.base.cast());
+    }
+}
+
 impl Pixels {
     fn new(width: u32, height: u32) -> Option<Pixels> {
         let bytes = (u64::from(width) * u64::from(height) * 4).next_multiple_of(taaj::page_size());
@@ -236,6 +243,9 @@ impl Pixels {
 struct Screen {
     fb: FramebufferInfo,
     base: *mut u8,
+    /// How big the framebuffer's memory is: the most monitors may take
+    /// (K232).
+    bytes: u64,
     format: Format,
     /// The monitors the framebuffer shows (K232: one, or several side by
     /// side on a virtio GPU), each with its scale - each of the desktop's
@@ -660,6 +670,7 @@ const NOTICE_HEIGHT: u32 = 36;
 const KEY_ESCAPE: u16 = 1;
 const KEY_TAB: u16 = 15;
 const KEY_L: u16 = 38;
+const KEY_P: u16 = 25;
 const KEY_S: u16 = 31;
 const KEY_F4: u16 = 62;
 const KEY_F7: u16 = 65;
@@ -875,6 +886,15 @@ impl Server {
             if let (true, Some(&[byte])) = (down, bytes) {
                 let outcome = self.trusted.key(byte);
                 self.trusted_said(outcome);
+            }
+            return true;
+        }
+        // Ctrl+Alt+P: the desktop on one monitor or two (K232) - done
+        // with the settings after the batch, where the pointer is known.
+        if pressed && held(CONTROL | ALT) && code == KEY_P {
+            let count = if self.screen.layout.monitors().len() > 1 { 1 } else { 2 };
+            if self.settings.len() < 8 {
+                self.settings.push((abi::display::MONITORS, count));
             }
             return true;
         }
@@ -1146,6 +1166,91 @@ impl Server {
     /// `display zoom N` (K127): the desktop round the pointer, N times
     /// bigger - 1 is no magnifier. The arrow as big, up to the most an
     /// arrow is drawn.
+    /// The desktop on `count` of the GPU's outputs, side by side (K232):
+    /// those it has now at their sizes, the others at 1024x768 - an
+    /// output the host shows nothing on yet, which it shows once given
+    /// a picture, as a monitor turned on under Linux with `xrandr
+    /// --auto`. The GPU's driver lays its screen out again in the same
+    /// memory; here the framebuffer, the desktop and the pixels behind
+    /// it take the new size, the window manager is told it again, and
+    /// everything is drawn.
+    fn set_monitors(&mut self, count: usize, mouse: &mut Mouse) {
+        /// An output's size with no monitor's own to go by.
+        const ADDED: (u32, u32) = (1024, 768);
+        let Some(gpu) = self.screen.gpu else {
+            println!("[display] monitors: this screen is the firmware's, not a GPU's - one monitor");
+            return;
+        };
+        let now = self.screen.layout;
+        let mut screens = [(0u32, 0u32, 0u32, 0u32); gui::screen::MONITORS_MAX];
+        let (mut width, mut height) = (0u32, 0u32);
+        for (n, screen) in screens.iter_mut().enumerate().take(count) {
+            let (w, h) = now.monitors().get(n).map_or(ADDED, |m| (m.width, m.height));
+            *screen = (width, 0, w, h);
+            width += w;
+            height = height.max(h);
+        }
+        let bytes = u64::from(width) * u64::from(height) * 4;
+        let layout = match Monitors::new(&screens[..count]) {
+            Some(layout) if bytes <= self.screen.bytes => layout,
+            _ => {
+                println!("[display] monitors: {count} side by side ({width}x{height}) do not fit in the screen's {} KiB", self.screen.bytes / 1024);
+                return;
+            }
+        };
+        let (desk_width, desk_height) = layout.desktop();
+        let Some(back) = Pixels::new(desk_width, desk_height) else {
+            println!("[display] monitors: no memory for a {desk_width}x{desk_height} desktop");
+            return;
+        };
+        // The driver first: what it is told is what it shows. A rectangle
+        // whose x is LAYOUT, its y how many, then theirs.
+        let mut message = [0u8; 16 * (1 + gui::screen::MONITORS_MAX)];
+        for (n, field) in [u32::MAX - 1, count as u32, 0, 0].iter().enumerate() {
+            message[4 * n..4 * n + 4].copy_from_slice(&field.to_le_bytes());
+        }
+        for (k, &(x, y, w, h)) in screens[..count].iter().enumerate() {
+            for (n, field) in [x, y, w, h].iter().enumerate() {
+                message[16 * (k + 1) + 4 * n..16 * (k + 1) + 4 * n + 4].copy_from_slice(&field.to_le_bytes());
+            }
+        }
+        self.screen.flush();
+        let deadline = taaj::ticks() + 100;
+        while taaj::send(gpu, &message[..16 * (count + 1)], &[]).is_err() {
+            if taaj::ticks() >= deadline {
+                println!("[display] monitors: the GPU's driver took no new layout for a second");
+                return;
+            }
+            taaj::sleep(1);
+        }
+        self.screen.hide_arrow(&mut mouse.arrow);
+        self.screen.changed = virtio::gpu::Batch::default();
+        self.screen.fb.width = width;
+        self.screen.fb.height = height;
+        self.screen.fb.pitch = width * 4;
+        self.screen.layout = layout;
+        self.back = back;
+        self.desktop.set_screen(desk_width, desk_height);
+        self.backdrop.height = desk_height;
+        self.backdrop.band_end = gui::terminal::band_end(desk_height);
+        mouse.x = mouse.x.clamp(0, desk_width as i32 - 1);
+        mouse.y = mouse.y.clamp(0, desk_height as i32 - 1);
+        self.pointer_at = (mouse.x, mouse.y);
+        // The manager told the screen as if it were new to it.
+        self.decided(Decision::Hello);
+        print!("[display] {count} monitor(s):");
+        for m in layout.monitors() {
+            print!(" {}x{} at {} (scale {}),", m.width, m.height, m.x, m.scale);
+        }
+        println!(" one desktop {desk_width}x{desk_height}");
+        // Black first, so no old picture shows where nothing is drawn
+        // (below a shorter monitor), then everything.
+        self.screen.surface().fill(Rect::new(0, 0, width, height), 0);
+        self.screen.touch(Rect::new(0, 0, width, height));
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+    }
+
     fn set_zoom(&mut self, zoom: u32, mouse: &mut Mouse) {
         self.zoom = zoom.clamp(1, 3);
         self.screen.hide_arrow(&mut mouse.arrow);
@@ -2030,6 +2135,7 @@ fn main() -> i64 {
         println!("[display] {} bits per pixel: not supported yet", fb.bpp);
         return 3;
     }
+    let bytes = taaj::memory_size(memory).unwrap_or(u64::from(fb.pitch) * u64::from(fb.height));
     let base = match taaj::memory_map(memory, true) {
         Ok(base) => base,
         Err(error) => {
@@ -2084,7 +2190,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default() },
+        screen: Screen { fb, base, bytes, format, layout, arrow_scale: screen_scale, gpu, changed: virtio::gpu::Batch::default() },
         back,
         backdrop,
         theme: Theme::new(format),
@@ -2307,7 +2413,7 @@ fn main() -> i64 {
                     }
                     None => continue,
                 },
-                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME => {
+                abi::display::ACCEL | abi::display::CONTRAST | abi::display::ZOOM | abi::display::READER | abi::display::THEME | abi::display::MONITORS => {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
@@ -2466,6 +2572,7 @@ impl Server {
             [abi::display::BENCH] => batch.bench = true,
             [abi::display::CONTRAST, on] if on <= 1 => self.set_contrast(on == 1),
             [abi::display::THEME, look] if look <= 1 => self.set_light(look == 1),
+            [abi::display::MONITORS, count] if (1..=gui::screen::MONITORS_MAX as u8).contains(&count) => self.set_monitors(usize::from(count), mouse),
             [abi::display::READER, on] if on <= 1 => self.set_reader(on == 1),
             [abi::display::ZOOM, zoom] if (1..=3).contains(&zoom) => self.set_zoom(u32::from(zoom), mouse),
             [abi::display::ACCEL, level] if level <= abi::display::ACCEL_MAX => {

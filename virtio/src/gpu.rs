@@ -20,6 +20,7 @@ pub const HEADER: usize = 24;
 
 pub const GET_DISPLAY_INFO: u32 = 0x0100;
 pub const RESOURCE_CREATE_2D: u32 = 0x0101;
+pub const RESOURCE_UNREF: u32 = 0x0102;
 pub const SET_SCANOUT: u32 = 0x0103;
 pub const RESOURCE_FLUSH: u32 = 0x0104;
 pub const TRANSFER_TO_HOST_2D: u32 = 0x0105;
@@ -154,6 +155,12 @@ pub fn side_by_side(scanouts: &[Rect], room: u64) -> Option<([Option<Rect>; SCAN
         (width, height) = (w, h);
     }
     (width > 0).then_some((placed, width, height))
+}
+
+/// RESOURCE_UNREF: resource `id` gone, its backing let go (K232: the
+/// screens laid out again).
+pub fn unref(out: &mut [u8], id: u32) -> Option<usize> {
+    Some(Writer::command(out, RESOURCE_UNREF, None)?.u32(id)?.u32(0)?.length())
 }
 
 /// SET_SCANOUT: scanout `scanout` shows `r` of resource `id`.
