@@ -311,6 +311,15 @@ impl Damage {
             }
         }
         self.count = kept;
+        // Overlapping so much that the union costs no more than the two
+        // apart (a dragged window's old and new frames): joined, not
+        // composed twice.
+        if let Some(i) = self.rects().iter().position(|had| area(&had.union(&rect)) <= area(had) + area(&rect)) {
+            let joined = self.rects[i].union(&rect);
+            self.rects.copy_within(i + 1..self.count, i);
+            self.count -= 1;
+            return self.add(joined);
+        }
         if self.count == self.rects.len() {
             let mut all = [Rect::default(); 5];
             all[..4].copy_from_slice(&self.rects);

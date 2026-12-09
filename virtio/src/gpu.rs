@@ -191,6 +191,17 @@ impl Batch {
             }
         }
         self.count = kept;
+        // One it overlaps so much that their union costs no more than
+        // the two apart (a dragged window's old and new frames): joined
+        // - kept apart, the overlap would be copied twice (gpu-2's
+        // first measurement: a drag copied 1.96 million pixels where
+        // the union was 0.40 million).
+        if let Some(i) = self.rects().iter().position(|had| had.union(&r).area() <= had.area() + r.area()) {
+            let joined = self.rects[i].union(&r);
+            self.rects.copy_within(i + 1..self.count, i);
+            self.count -= 1;
+            return self.add(joined);
+        }
         if self.count == BATCH_MAX {
             // Full: the cheapest pair - counting the new one - joined.
             let mut all = [Rect::default(); BATCH_MAX + 1];
@@ -367,6 +378,18 @@ mod tests {
         batch.add(r(20, 20, 10, 10)); // inside the second
         batch.add(r(500, 0, 0, 30)); // empty
         assert_eq!(batch.rects(), &[r(0, 0, 100, 100)]);
+    }
+
+    #[test]
+    fn a_batch_joins_rectangles_that_mostly_overlap() {
+        // A window dragged a pixel: its old and new frames, one copy.
+        let mut batch = Batch::default();
+        batch.add(r(100, 100, 300, 200));
+        batch.add(r(101, 100, 300, 200));
+        assert_eq!(batch.rects(), &[r(100, 100, 301, 200)]);
+        // Touching corners only: the union wastes more than it saves.
+        batch.add(r(401, 300, 10, 10));
+        assert_eq!(batch.rects().len(), 2);
     }
 
     #[test]
