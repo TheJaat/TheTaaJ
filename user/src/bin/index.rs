@@ -10,8 +10,10 @@
 //! `attr set` takes them; raw has no order, and is not indexed. An
 //! index holds the files whose attribute of that name is of its type:
 //! making one finds those there already, and from then on each change
-//! to one is in it. `name`, `size` and `modified` are no attributes'
-//! names here: a query takes them for the file's own.
+//! to one is in it. `name`, `size` and `modified` are each file's own
+//! (its names, bytes, and the time it changed, in seconds): indexed as
+//! string, int64 and time, the type given for them or not, they hold
+//! every regular file, numbered for it.
 
 #![no_std]
 #![no_main]
@@ -56,16 +58,17 @@ fn main() -> i64 {
             }
         },
         ["make", rest @ ..] => {
-            let (kind, names) = match rest {
+            let (given, names) = match rest {
                 ["-t", name, rest @ ..] => match types::named(name) {
-                    Some(kind) => (kind, rest),
+                    Some(kind) => (Some(kind), rest),
                     None => {
                         eprintln!("index: {name}: not a type (string, int32, int64, double, bool, time)");
                         return 2;
                     }
                 },
-                rest => (types::STRING, rest),
+                rest => (None, rest),
             };
+            let kind = given.unwrap_or(types::STRING);
             if names.is_empty() {
                 return usage();
             }
@@ -75,6 +78,9 @@ fn main() -> i64 {
             }
             let mut failed = false;
             for name in names {
+                // A file's own field has one type: the one it is given
+                // when none is.
+                let kind = given.or(taajfs::query::built_in_kind(name)).unwrap_or(kind);
                 if let Err(error) = files.make_index(path, name, kind) {
                     eprintln!("index: {name}: {}", error.describe());
                     failed = true;

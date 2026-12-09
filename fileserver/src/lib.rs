@@ -1723,7 +1723,9 @@ mod tests {
             assert_eq!(mkindex(&mut store, Access::ReadOnly, "rating", INT32), Status::ReadOnly);
             assert_eq!(mkindex(&mut store, Access::ReadWrite, "rating", INT32), Status::Ok);
             assert_eq!(mkindex(&mut store, Access::ReadWrite, "rating", INT32), Status::Exists);
-            assert_eq!(mkindex(&mut store, Access::ReadWrite, "size", INT32), Status::BadName);
+            // A file's own size: an int64, and no other type.
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "size", INT32), Status::BadRequest);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "", INT32), Status::BadName);
             assert_eq!(mkindex(&mut store, Access::ReadWrite, "blob", RAW), Status::BadRequest);
             assert_eq!(mkindex(&mut store, Access::ReadWrite, "from", STRING), Status::Ok);
             let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::INDEXES, "mail", &[]);

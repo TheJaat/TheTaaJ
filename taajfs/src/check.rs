@@ -29,13 +29,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::device::BlockDevice;
+use crate::query::Indexed;
 use crate::format::{
     block_check, dir_meta, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
     valid_buckets, Block, DirBlock, DirEntry, Inode, Meta, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
-    index_key, Attribute, INDEX_DIR, NAMES_FILE, VERSION_INDEXES,
+    Attribute, INDEX_DIR, NAMES_FILE, VERSION_INDEXES,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -140,8 +141,10 @@ pub struct Walker<'d, D: BlockDevice> {
     /// and of each file outside it that has any (by path); the files of
     /// INDEX_DIR, read whole, while one is walked (`keeping`); whether
     /// the tree has INDEX_DIR. `attributes` is the last file's.
-    numbered: BTreeMap<u32, Vec<Attribute>>,
-    loose: Vec<(String, Vec<Attribute>)>,
+    /// (With a regular file's size and time: what an index of a file's
+    /// own fields holds it by. Its names are `named`.)
+    numbered: BTreeMap<u32, (Vec<Attribute>, Option<(u64, u64)>)>,
+    loose: Vec<(String, Vec<Attribute>, Option<(u64, u64)>)>,
     index_files: Vec<(String, Vec<u8>)>,
     keeping: Option<Vec<u8>>,
     has_indexes: bool,
@@ -447,10 +450,12 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
         }
         for index in &indexes {
-            let key = |list: &[Attribute]| list.iter().find(|a| a.name == index.name && a.kind == index.kind).and_then(|a| index_key(a.kind, &a.value));
             let mut want: BTreeSet<(Vec<u8>, u32)> = BTreeSet::new();
-            for (&number, attributes) in &numbered {
-                if let Some(key) = key(attributes) {
+            for (&number, (attributes, own)) in &numbered {
+                let paths = self.named.get(&number).map(Vec::as_slice).unwrap_or(&[]);
+                let leaves: Vec<&str> = paths.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
+                let file = Indexed { attributes, own: own.map(|(size, time)| (size, time, &leaves[..])) };
+                for key in file.keys(&index.name, index.kind) {
                     want.insert((key, number));
                 }
             }
@@ -462,8 +467,10 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             for (_, number) in want {
                 wrong.push(format!("the index of {} lacks file {number}", index.name));
             }
-            for (path, attributes) in &loose {
-                if key(attributes).is_some() {
+            for (path, attributes, own) in &loose {
+                let leaf = [path.rsplit('/').next().unwrap_or(path)];
+                let file = Indexed { attributes, own: own.map(|(size, time)| (size, time, &leaf[..])) };
+                if !file.keys(&index.name, index.kind).is_empty() {
                     wrong.push(format!("{path} has {}, and no number for the index of it to hold", index.name));
                 }
             }
@@ -534,11 +541,14 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         let layout = self.layout(&inode, path);
         if layout.is_ok() && self.sb.version >= VERSION_INDEXES {
             let attributes = core::mem::take(&mut self.attributes);
+            let own = (inode.kind == TYPE_FILE).then_some((inode.size, inode.time));
             match self.in_table {
                 Some(number) => {
-                    self.numbered.insert(number, attributes);
+                    self.numbered.insert(number, (attributes, own));
                 }
-                None if !attributes.is_empty() && self.keeping.is_none() => self.loose.push((path.to_string(), attributes)),
+                // (A regular file is kept by path too: an index of a
+                // file's own fields must hold every one.)
+                None if (!attributes.is_empty() || own.is_some()) && self.keeping.is_none() => self.loose.push((path.to_string(), attributes, own)),
                 None => {}
             }
         }
@@ -1080,6 +1090,11 @@ mod tests {
             v.make_index_as("rating", attribute_type::INT32, version.min(crate::format::VERSION_NAME_TREES)).unwrap();
             v.set_attribute("d/again", Attribute::new("rating", attribute_type::INT32, &2i32.to_le_bytes())).unwrap();
         }
+        if version >= 14 {
+            v.make_index("size", attribute_type::INT64).unwrap();
+            v.make_index("name", attribute_type::STRING).unwrap();
+            v.put("d/later", b"made with them").unwrap();
+        }
         v
     }
 
@@ -1154,7 +1169,7 @@ mod tests {
 
     #[test]
     fn volumes_of_every_version_check_clean() {
-        for version in [1, 4, 7, 8, 10, 11, 12, 13] {
+        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14] {
             let v = populated(version);
             let used = v.superblock().total_blocks - v.free_blocks();
             let mut device = v.into_device();

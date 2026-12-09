@@ -115,8 +115,15 @@ pub const VERSION_INDEX_TREES: u32 = 12;
 /// Older code would take it for a damaged list. A list still reads, and
 /// is written as a tree the next time it changes.
 pub const VERSION_NAME_TREES: u32 = 13;
+/// Version 14 (own indexes): an index may hold a file's own name, size
+/// or time (`query::built_in_kind`), and then every regular file is
+/// numbered, and every write, truncation and rename keeps it true.
+/// Older code would keep only attributes' indexes, and leave these
+/// wrong. Raised only when the first such index is made: a volume with
+/// attributes' indexes alone stays 13.
+pub const VERSION_OWN_INDEXES: u32 = 14;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_NAME_TREES;
+pub const VERSION_NEWEST: u32 = VERSION_OWN_INDEXES;
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.

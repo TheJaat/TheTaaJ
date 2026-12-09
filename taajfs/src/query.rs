@@ -36,6 +36,52 @@ use crate::format::{attribute_type, double_key, index_key, Attribute, INDEX_KEY_
 /// The names that are a file's own, not attributes.
 pub const BUILT_IN: [&str; 3] = ["name", "size", "modified"];
 
+/// The type an index of a file's own field holds: `name` text, `size`
+/// an int64, `modified` a time (seconds, as a query compares it). None
+/// for an attribute's name.
+pub fn built_in_kind(name: &str) -> Option<u32> {
+    match name {
+        "name" => Some(attribute_type::STRING),
+        "size" => Some(attribute_type::INT64),
+        "modified" => Some(attribute_type::TIME),
+        _ => None,
+    }
+}
+
+/// A file as an index sees it: its attributes, and - a regular file's
+/// only - its size, the time it changed (nanoseconds, as the inode has
+/// it) and the last part of each of its names.
+pub struct Indexed<'a> {
+    pub attributes: &'a [Attribute],
+    pub own: Option<(u64, u64, &'a [&'a str])>,
+}
+
+impl Indexed<'_> {
+    /// The keys an index of `name` and `kind` holds this file by: the
+    /// attribute's (one, or none), or its own field's - one for each of
+    /// its names, for `name`.
+    pub fn keys(&self, name: &str, kind: u32) -> Vec<Vec<u8>> {
+        let Some(built_in) = built_in_kind(name) else {
+            return self.attributes.iter().find(|a| a.name == name && a.kind == kind).and_then(|a| index_key(a.kind, &a.value)).into_iter().collect();
+        };
+        let Some((size, time, leaves)) = self.own else { return Vec::new() };
+        if kind != built_in {
+            return Vec::new();
+        }
+        let int = |n: i64| index_key(attribute_type::INT64, &n.to_le_bytes());
+        match name {
+            "size" => int(size.min(i64::MAX as u64) as i64).into_iter().collect(),
+            "modified" => int((time / 1_000_000_000) as i64).into_iter().collect(),
+            _ => {
+                let mut keys: Vec<Vec<u8>> = leaves.iter().filter_map(|leaf| index_key(attribute_type::STRING, leaf.as_bytes())).collect();
+                keys.sort();
+                keys.dedup();
+                keys
+            }
+        }
+    }
+}
+
 /// How deeply brackets and `!` may nest: a query comes from anyone the
 /// file service serves, and the parser must not run out of stack.
 pub const MAX_NESTING: usize = 32;
@@ -352,9 +398,7 @@ impl Query {
     pub fn plan(&self, kind_of: &dyn Fn(&str) -> Option<u32>) -> Option<Plan> {
         match self {
             Query::Term { name, op, value } => {
-                if BUILT_IN.contains(&name.as_str()) {
-                    return None;
-                }
+                // (A file's own field too, if an index of it is kept.)
                 let kind = kind_of(name)?;
                 let (from, to) = bounds(kind, *op, value)?;
                 Some(Plan::Range { index: name.clone(), from, to })
