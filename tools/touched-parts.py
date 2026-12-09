@@ -12,6 +12,9 @@ between the two kernel pointers):
   - a line of its rule in the Makefile changed;
   - a file its rule names changed - by name (speech-test.sh), or through
     a variable set to that file (GROUND_C = .../ground.c);
+  - its script types a program the branch changed, at TheTaaJ's prompt
+    (`keys 'NAME ...'`, `with programs NAME`): a program's source is
+    user/src/bin/NAME.rs (or NAME/), and sh's is libc/src/sh*.rs;
   - and always boot64-test and aarch64-test: a kernel, a library or a
     program change shows there first, on both machines.
 Not every part a change can break: the whole test64 is still the night's.
@@ -80,6 +83,34 @@ def variables(text):
     return found
 
 
+def programs(files):
+    """The programs whose source the branch changed: user/src/bin/NAME.rs
+    or user/src/bin/NAME/..., and sh, whose language is libc's (sh.rs,
+    sh_system.rs). shell-4b changed sh's & and was queued with only the
+    always-parts run; pipe-test.sh, which typed `sh -c 'a &'` and wanted it
+    refused, failed in the night test of 2026-12-08."""
+    found = set()
+    for f in files:
+        m = re.match(r"user/src/bin/([A-Za-z0-9_-]+)(?:\.rs$|/)", f)
+        if m:
+            found.add(m.group(1))
+        if re.match(r"libc/src/sh(_[a-z]+)?\.rs$", f):
+            found.add("sh")
+    return found
+
+
+def typed_by(rule, program):
+    """Whether a script the rule names (kernel/kernel64/scripts/X.sh or
+    tools/X.sh) types PROGRAM as a command at TheTaaJ's prompt."""
+    typed = re.compile(r"(?:\bkeys\s+[\"']|\bwith programs\s+)" + re.escape(program) + r"(?![\w.-])")
+    for script in set(re.findall(r"[A-Za-z0-9_-]+\.sh(?![\w.-])", rule)):
+        for where in ("kernel/kernel64/scripts", "tools"):
+            path = os.path.join(ROOT, where, script)
+            if os.path.isfile(path) and typed.search(open(path, errors="replace").read()):
+                return script
+    return None
+
+
 def changed_lines(base):
     """The Makefile's lines (in HEAD's) that the branch added or changed."""
     out = git("diff", "-U0", f"{base}...HEAD", "--", "Makefile")
@@ -103,6 +134,7 @@ def main():
     files = changed_files(base)
     basenames = {os.path.basename(f) for f in files}
     lines = changed_lines(base)
+    changed_programs = programs(files)
     chosen = {}
     for part in set(parts) - set(parts_list(base_text)):
         chosen.setdefault(part, "new in TEST64_PARTS")
@@ -122,6 +154,12 @@ def main():
                 if name in basenames and f"$({var})" in rule:
                     chosen.setdefault(part, f"its rule uses $({var}) = {name}")
                     break
+            else:
+                for program in sorted(changed_programs):
+                    script = typed_by(rule, program)
+                    if script:
+                        chosen.setdefault(part, f"{script} types {program}, which changed")
+                        break
     for part in ALWAYS:
         chosen.setdefault(part, "always")
     for part in [p for p in parts if p in chosen] + [p for p in chosen if p not in parts]:

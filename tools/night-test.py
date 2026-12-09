@@ -159,7 +159,12 @@ LLVM = os.path.join(HOME, "opt/llvm-18.1.3/env.sh")
 NETWORK_FAILED = re.compile(r"Could not resolve hostname|Temporary failure in name resolution|"
                             r"Connection timed out|Connection reset|Connection refused|"
                             r"Network is unreachable|Connection closed by|kex_exchange_identification|"
-                            r"Could not resolve host|The remote end hung up unexpectedly")
+                            r"Could not resolve host|The remote end hung up unexpectedly|"
+                            # ssh's own words when GitHub drops it (2026-12-09, 00:29: the
+                            # fix-wait's ls-remote ended the night with this, two branches
+                            # untested): "Connection to github.com closed by remote host."
+                            r"Connection to \S+ closed|closed by remote host|Broken pipe|"
+                            r"ssh: connect to host|Operation timed out")
 NETWORK_TRIES, NETWORK_WAIT = 10, 60  # ten minutes before a network failure ends the night
 
 
@@ -779,7 +784,11 @@ def night_queue(logs, report, lines):
             if not wait_for_fix(branch, now):
                 TOTALS["waiting"] += int(time.time() - waited)
                 stop = f"no fix pushed for {WAIT} min" if WAIT else "failed, no --wait"
-                lines.append(f"| {branch} | | {stop}: the branches after it are not run | | | |")
+                # Only the branches stacked on it (`after=`) are passed over;
+                # the others, on main, are still tested. The report said "the
+                # branches after it are not run" - and the night of 2026-12-08
+                # went on to shell-4b, as it should, after desktop-3's wait.
+                lines.append(f"| {branch} | | {stop}: the branches stacked on it are not run; the others are | | | |")
                 break
             git("fetch", "-q", "origin")
             git("fetch", "-q", "origin", cwd=KERNEL)
