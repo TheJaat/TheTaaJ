@@ -188,6 +188,19 @@ impl Driver {
                 return;
             }
             let frames = stream.queue.len().min(batch_frames);
+            // The sound's last batch: made whole packets with silence
+            // (less than a packet's time, under a millisecond). QEMU's
+            // `usb-audio` takes a packet only if it is exactly its
+            // nominal size (192 bytes: `streambuf_put` in
+            // hw/usb/dev-audio.c returns 0 for any other) and the
+            // controller answers the batch with Short Packet (13) - one
+            // per sound, whenever its frames were not a whole number of
+            // packets, and that last packet was not heard. A real
+            // speaker takes a shorter packet; a whole one costs nothing.
+            let silence = if draining && frames == stream.queue.len() && frames % per_packet != 0 { per_packet - frames % per_packet } else { 0 };
+            let silence = if frames + silence <= batch_frames { silence } else { 0 };
+            stream.queue.extend(core::iter::repeat_n((0, 0), silence));
+            let frames = frames + silence;
             let packets = packets_for(frames, per_packet).min(packets_max);
             let at = self.page * BATCH_SPAN;
             let bytes = speaker.sound.frame_bytes();
