@@ -77,6 +77,7 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
+| K251 | 3 | **IPC as fast as seL4** (the user, 2026-12-09: one item, for later; written by MaK-WSL/sched at the user's request). Measured: a small request and reply 2.4-2.9 us on one CPU (entry 186), 7-9 us across CPUs (entry 314); seL4 is about 0.1-0.3 us and 1 us, QNX 1-2 us (their published figures). Steps: (0) measure each part of one round trip (the tracer, the profiler), and Linux's pipes and Unix sockets on the same machine; (1) a fast path for the common case - a small message, a waiting receiver, no handles: copied once, straight from the sender to the receiver (registers for the smallest), and the CPU switched straight to the receiver's thread, not through the scheduler (`channel_call`'s direct switch); (2) the general path with one copy, not two (no kernel `Vec` in between); (3) rings for every stream - K210's for sockets, the same for files; (4) cheaper wake-ups across CPUs (MaK-WSL/sched's, with K212 and K228). **Never at the cost of the microkernel's goals**: every handle's rights still checked, every message still charged to its maker, priorities still lent (entry 308), cycles still refused (K66), the fast path proved to give the same answers as the general one (a test sending both ways) |
 
 ### `memory` - TheJat-WSL/memory · Era 16, and the memory parts of Eras 9 and 18
 
