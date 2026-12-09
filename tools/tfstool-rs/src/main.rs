@@ -21,6 +21,7 @@
 //!   tfstool write <image> <name> <offset> <file>
 //!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
 //!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118)
+//!   tfstool trim <image>                      every free block's space given back to the host (J117)
 //!   tfstool shrink <image> <blocks>           the same, smaller: only over free blocks
 //!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
 //!   tfstool snapshot <image> list                 the snapshots' names
@@ -63,6 +64,7 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool write <image> <name> <offset> <file>
        tfstool copies <image>              a copy of every metadata block (version 16)
        tfstool grow <image> <blocks>       the volume made bigger (17 past 32 GiB)
+       tfstool trim <image>                every free block's space given back (a hole in the image)
        tfstool shrink <image> <blocks>     the volume made smaller, over free blocks
        tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15)
        tfstool snapshot <image> list
@@ -126,6 +128,14 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         ["grow" | "shrink", image, blocks] => {
             let blocks = blocks.parse::<u32>().map_err(|_| format!("{}: '{blocks}' is not a block count", args[0]))?;
             resize(image, blocks, args[0] == "grow")
+        }
+
+        ["trim", image] => {
+            let mut v = open(image)?;
+            let free = v.free_blocks();
+            let told = v.trim().map_err(|e| format!("trim: {e}"))?;
+            println!("trim: {told} of {free} free blocks given back to the host");
+            Ok(ExitCode::SUCCESS)
         }
 
         ["copies", image] => {

@@ -88,4 +88,40 @@ impl BlockDevice for FileDevice {
     fn flush(&mut self) -> Result<(), DeviceError> {
         Ok(())
     }
+
+    /// The blocks' space given back to the host's file system: a hole
+    /// punched in the image (Linux's `fallocate`, PUNCH_HOLE with
+    /// KEEP_SIZE: the file as long as before, the hole reading as
+    /// zeros). Elsewhere, or where the host's file system cannot, an
+    /// error - which the volume takes as "not done", nothing more.
+    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+        let offset = self.byte_offset(first);
+        let length = u64::from(count) * BLOCK_SIZE as u64;
+        punch_hole(&self.file, offset, length).map_err(device_error("punching a hole in the image"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn punch_hole(file: &File, offset: u64, length: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // glibc's, declared here rather than through the libc crate: the
+    // tool depends on nothing but our own crates.
+    extern "C" {
+        fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
+    }
+    const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+    const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+    let (Ok(offset), Ok(length)) = (i64::try_from(offset), i64::try_from(length)) else {
+        return Err(io::Error::from(ErrorKind::InvalidInput));
+    };
+    // SAFETY: `fallocate` takes plain integers and touches no memory of
+    // ours; the descriptor is `file`'s, open for writing, and stays open
+    // for the call (`file` is borrowed).
+    let result = unsafe { fallocate(file.as_raw_fd(), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, length) };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn punch_hole(_: &File, _: u64, _: u64) -> io::Result<()> {
+    Err(io::Error::from(ErrorKind::Unsupported))
 }

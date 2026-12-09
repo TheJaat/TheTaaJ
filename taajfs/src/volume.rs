@@ -668,6 +668,18 @@ impl Bitmap {
     }
 }
 
+/// The blocks in use in `before` and free in `after`, in order.
+fn freed_between(before: &Bitmap, after: &Bitmap) -> Vec<u32> {
+    let mut freed = Vec::new();
+    for (i, (&old, &new)) in before.bytes.iter().zip(after.bytes.iter()).enumerate() {
+        let gone = old & !new;
+        for bit in (0..8).filter(|bit| gone & (1 << bit) != 0) {
+            freed.push((i * 8 + bit) as u32);
+        }
+    }
+    freed
+}
+
 /// Whether an error says the disk holds something damaged - not a
 /// failure to reach it.
 fn damage(error: &Error) -> bool {
@@ -794,6 +806,11 @@ pub struct Volume<D: BlockDevice> {
     /// again only when that directory changes - a snapshot taken or
     /// deleted - since a snapshot itself never does.
     pinned: Option<(Ptr, Bitmap)>,
+    /// Whether the blocks commits free are told to the device (J117,
+    /// `set_discard`), and those the last commit freed: told at the next
+    /// commit, if still free then.
+    discarding: bool,
+    freed: Vec<u32>,
     /// Whether every metadata block of the tree has a copy (version 16,
     /// J116): written with each, read when it is bad, and reached - so
     /// used - with it. Set by the mount, and by `allow_copies` for the
@@ -897,6 +914,8 @@ impl<D: BlockDevice> Volume<D> {
             repairing: false,
             own_indexes: None,
             pinned: None,
+            discarding: false,
+            freed: Vec::new(),
             copies: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
@@ -1872,7 +1891,85 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The same, saying which version of the format the volume now is.
+    ///
+    /// Discarding (J117): the blocks this commit frees are remembered,
+    /// and the ones the commit before freed are told to the device - once
+    /// this commit is on the medium, and only those still free. Not this
+    /// commit's own: until the next one, the other superblock slot still
+    /// names the tree before, which `check::repair` falls back to.
     fn commit_as(&mut self, new_root: Ptr, version: u32) -> Result<()> {
+        let before = self.discarding.then(|| self.used.clone());
+        self.commit_now(new_root, version)?;
+        if let Some(before) = before {
+            let freed = freed_between(&before, &self.used);
+            let told = core::mem::replace(&mut self.freed, freed);
+            self.discard_free(told.into_iter());
+        }
+        Ok(())
+    }
+
+    /// Tells the device the blocks of `blocks` (in order) that are free,
+    /// in runs. A discard that fails is no error: it was a hint, and the
+    /// commit before it is on the medium already.
+    fn discard_free(&mut self, blocks: impl Iterator<Item = u32>) -> u32 {
+        let mut told = 0;
+        let mut run: Option<(u32, u32)> = None;
+        for number in blocks.map(Some).chain(core::iter::once(None)) {
+            let free = number.filter(|&n| n >= FIRST_DATA && self.used.get(n as usize) == Some(false));
+            match (run, free) {
+                (Some((first, count)), Some(n)) if first + count == n => run = Some((first, count + 1)),
+                (current, next) => {
+                    if let Some((first, count)) = current {
+                        if self.device.discard(first, count).is_ok() {
+                            told += count;
+                        }
+                    }
+                    run = next.map(|n| (n, 1));
+                }
+            }
+        }
+        told
+    }
+
+    /// Whether the blocks each commit frees are told to the device
+    /// (J117: an SSD's TRIM). Off at first: a device that cannot would
+    /// only be asked for nothing.
+    pub fn set_discard(&mut self, on: bool) {
+        self.discarding = on;
+        self.freed.clear();
+    }
+
+    /// Every free block told to the device (J117, `fstrim`'s pass), but
+    /// those the tree of the other superblock slot reaches - the tree
+    /// before the last commit, which `check::repair` falls back to (see
+    /// `commit_as`). How many were told.
+    pub fn trim(&mut self) -> Result<u32> {
+        self.commit_held_first()?;
+        let held: alloc::collections::BTreeSet<u32> = self.freed.iter().copied().collect();
+        let older = self.older_tree();
+        let total = self.sb.total_blocks;
+        let keep = |n: &u32| !held.contains(n) && older.as_ref().is_none_or(|reached| reached.get(*n as usize) != Some(true));
+        Ok(self.discard_free((FIRST_DATA..total).filter(keep)))
+    }
+
+    /// The blocks the other slot's tree reaches, if that slot holds an
+    /// older tree that can be walked whole. (One that cannot is no
+    /// fallback any more: nothing of it is kept.)
+    fn older_tree(&mut self) -> Option<Bitmap> {
+        let other = if self.slot == SUPER_A { SUPER_B } else { SUPER_A };
+        let mut block = empty_block();
+        self.device.read_block(other, &mut block).ok()?;
+        if !Superblock::block_is_valid(&block) {
+            return None;
+        }
+        let sb = Superblock::parse(&block);
+        if sb.generation >= self.sb.generation {
+            return None;
+        }
+        self.walked((sb.root_dir, sb.root_check)).ok().map(|(reached, _)| reached)
+    }
+
+    fn commit_now(&mut self, new_root: Ptr, version: u32) -> Result<()> {
         let target = if self.slot == SUPER_A {
             SUPER_B
         } else {
@@ -10005,4 +10102,113 @@ mod tests {
         get_u32(&v.read(number).unwrap(), 0)
     }
 
+
+    // ---- discards (J117) ---------------------------------------------------
+
+    use crate::device::DISCARDED;
+
+    fn discarded(device: &MemDevice, number: u32) -> bool {
+        device.blocks[number as usize].iter().all(|&b| b == DISCARDED)
+    }
+
+    /// The data blocks of the file at `path`.
+    fn data_of(v: &mut Volume<MemDevice>, path: &str) -> Vec<u32> {
+        let file = v.lookup(path).unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        v.file_blocks(&inode).unwrap().into_iter().map(|p| p.0).collect()
+    }
+
+    #[test]
+    fn blocks_a_commit_frees_are_discarded_at_the_next_commit_if_still_free() {
+        let mut v = checked();
+        v.set_discard(true);
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.put("a", &bytes(40 * BLOCK_SIZE, 2)).unwrap();
+        let blocks = data_of(&mut v, "a");
+        v.delete("a").unwrap();
+        // Not yet: the other slot still names the tree that has "a".
+        assert!(blocks.iter().all(|&n| !discarded(&v.device, n)), "discarded with the commit that freed them");
+        let other = if v.slot == SUPER_A { SUPER_B } else { SUPER_A };
+        let device = MemDevice { blocks: v.device.blocks.clone(), writes_left: None };
+        let Ok(mut older) = Volume::open(device, Some(other)) else { panic!("the other slot") };
+        assert_eq!(read(&mut older, "a"), bytes(40 * BLOCK_SIZE, 2), "the tree before, whole");
+        // The next commit: a's blocks told, but for those it uses again.
+        v.put("b", &bytes(5 * BLOCK_SIZE, 3)).unwrap();
+        let used: Vec<u32> = blocks.iter().copied().filter(|&n| v.used.get(n as usize) == Some(true)).collect();
+        assert!(used.len() < blocks.len());
+        for &n in &blocks {
+            assert_eq!(discarded(&v.device, n), !used.contains(&n), "block {n}");
+        }
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1));
+        assert_eq!(read(&mut v, "b"), bytes(5 * BLOCK_SIZE, 3));
+    }
+
+    #[test]
+    fn a_snapshot_keeps_its_blocks_from_discards_and_from_trim() {
+        let mut v = checked();
+        v.set_discard(true);
+        v.put("a", &bytes(20 * BLOCK_SIZE, 4)).unwrap();
+        v.snapshot("s").unwrap();
+        v.delete("a").unwrap();
+        v.put("b", b"b").unwrap();
+        v.put("c", b"c").unwrap();
+        assert!(v.trim().unwrap() > 0);
+        let mut v = clean(v);
+        assert_eq!(snapshot_bytes(&mut v, "s", "a"), bytes(20 * BLOCK_SIZE, 4));
+        v.delete_snapshot("s").unwrap();
+        v.put("d", b"d").unwrap();
+        v.trim().unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn trim_tells_every_free_block_but_the_older_slots_tree() {
+        let mut v = checked();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.put("gone", &bytes(30 * BLOCK_SIZE, 2)).unwrap();
+        let gone = data_of(&mut v, "gone");
+        v.delete("gone").unwrap();
+        // The other slot's tree still has "gone": kept.
+        let free = v.free_blocks();
+        let told = v.trim().unwrap();
+        assert!(told < free && told > free - 40, "{told} of {free}");
+        assert!(gone.iter().all(|&n| !discarded(&v.device, n)));
+        // One commit more: now they go.
+        v.put("y", b"y").unwrap();
+        v.trim().unwrap();
+        assert!(gone.iter().all(|&n| discarded(&v.device, n) || v.used.get(n as usize) == Some(true)));
+        let older = v.older_tree().unwrap();
+        let total = v.superblock().total_blocks;
+        for n in FIRST_DATA..total {
+            let free = v.used.get(n as usize) == Some(false);
+            assert_eq!(discarded(&v.device, n), free && older.get(n as usize) != Some(true), "block {n}");
+        }
+        let mut v = clean(v);
+        assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1));
+        assert_eq!(read(&mut v, "y"), b"y");
+    }
+
+    #[test]
+    fn a_power_cut_while_discarding_leaves_old_or_new() {
+        let mut v = checked();
+        v.put("keep", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.put("a", &bytes(12 * BLOCK_SIZE, 2)).unwrap();
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            v.set_discard(true);
+            let done = v.delete("a").is_ok() && v.put("b", &bytes(2 * BLOCK_SIZE, 3)).is_ok() && v.put("c", b"c").is_ok() && v.trim().is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1), "after {writes_allowed} writes");
+            if done {
+                break;
+            }
+        }
+    }
 }
