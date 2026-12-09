@@ -51,3 +51,10 @@ All of it stays out of the kernel: the compositor, window manager, toolkit, font
 | K272 | **Fonts and zoom** (the user, 2026-12-09: for later): a monospace TrueType font for ASCII too (the 5x8 bitmap today), a size chosen and Ctrl+plus/minus, bold and italic faces for K269 | M | In `desktop`'s lane (`docs/lanes.md`): `term`, the `console` crate, `gui::terminal` |
 | K273 | **The mouse in the terminal** (the user, 2026-12-09: for later): selecting by dragging (and double-click a word), and xterm's mouse reporting for programs that ask | M | In `desktop`'s lane (`docs/lanes.md`): `term`, the `console` crate, `gui::terminal`; after K269 |
 | K274 | **Search and links** (the user, 2026-12-09: for later): finding text in the output and scrollback; addresses and paths shown as links that open | S | In `desktop`'s lane (`docs/lanes.md`): `term`, the `console` crate, `gui::terminal`; after K270 |
+
+### Added 2026-12-09: the app ecosystem (for later)
+
+| # | Item | Size | Notes |
+|---|---|---|---|
+| K275 | **For app makers: a stable toolkit and a guide** (the user, 2026-12-09: for later): the toolkit's interface (`gui::toolkit`, entries 231, 239) given a version and kept stable as the protocols are (the IDL's versions and ABI check, entries 303-304); a guide - a first app step by step, its manifest, packing and signing it (`pkgtool`), testing it on the host; example apps; later, GTK or Qt ported onto the display (after K216, K230) so existing apps can come | L | In `desktop`'s lane (`docs/lanes.md`) |
+

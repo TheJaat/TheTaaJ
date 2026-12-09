@@ -43,7 +43,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
 - K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
-- K228 (`network`), K251 (`ipc`), J114-J118 (`taajfs`), J119 (`files`), K260-K264 (`ci`) and J120-J123 (`libc`, the shell's language): the user's items of 2026-12-09, written by MaK-WSL/sched in the work list (`docs/items/`): for TheJat-WSL to take into those lanes' tables (rule 6).
+- K228 (`network`), K251 (`ipc`), J114-J118 (`taajfs`), J119 (`files`), K260-K264 (`ci`) and J120-J123 (`libc`, the shell's language); K276, a Linux compatibility layer, in no lane until the user decides (U10): the user's items of 2026-12-09, written by MaK-WSL/sched in the work list (`docs/items/`): for TheJat-WSL to take into those lanes' tables (rule 6).
 
 ## Across lanes
 
@@ -242,6 +242,7 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K272 | 3 | **Fonts and zoom** (the user, 2026-12-09: for later): a monospace TrueType font for ASCII too (the 5x8 bitmap today), a size chosen and Ctrl+plus/minus, bold and italic faces for K269 |
 | K273 | 3 | **The mouse in the terminal** (the user, 2026-12-09: for later): selecting by dragging (and double-click a word), and xterm's mouse reporting for programs that ask |
 | K274 | 3 | **Search and links** (the user, 2026-12-09: for later): finding text in the output and scrollback; addresses and paths shown as links that open |
+| K275 | 3 | **For app makers: a stable toolkit and a guide** (the user, 2026-12-09: for later): the toolkit's interface (`gui::toolkit`, entries 231, 239) given a version and kept stable as the protocols are (the IDL's versions and ABI check, entries 303-304); a guide - a first app step by step, its manifest, packing and signing it (`pkgtool`), testing it on the host; example apps; later, GTK or Qt ported onto the display (after K216, K230) so existing apps can come |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 

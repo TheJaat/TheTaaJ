@@ -51,3 +51,10 @@ All of it is user space: the shells and libc are programs and a library.
 | K266 | **A prompt of one's own** (the user, 2026-12-09: for later): `PS1` (and `PS2`), with the directory, the time, the last status; set in `/.shrc` | S | In `desktop`'s lane (`docs/lanes.md`): the interactive shell (`user/src/bin/shell.rs`, `lineedit`) |
 | K267 | **Completion of more than names** (the user, 2026-12-09: for later): options and arguments per program (each program's `help` or a description file saying what it takes), variables, users and services | M | In `desktop`'s lane (`docs/lanes.md`): the interactive shell (`user/src/bin/shell.rs`, `lineedit`) |
 | K268 | **Colors, highlighting, suggestions** (the user, 2026-12-09: for later): the prompt and `ls` in color, a command highlighted as it is typed (known or not, strings, errors), a suggestion from the history shown greyed after the cursor (as fish and zsh) | M | In `desktop`'s lane (`docs/lanes.md`): the interactive shell (`user/src/bin/shell.rs`, `lineedit`) |
+
+### Added 2026-12-09: Linux programs unchanged (for later)
+
+| # | Item | Size | Notes |
+|---|---|---|---|
+| K276 | **A Linux compatibility layer** (the user, 2026-12-09: for later): Linux programs run unchanged - their system calls turned into TheTaaJ's by a layer in user space (as WSL1, FreeBSD's Linuxulator): files, processes (`fork` imitated), signals, sockets, `epoll`, `/proc`; each such program still given only what its manifest says. **A big project and a decision of the user's (U10)**: whether, and how far | L | In no lane until the user decides (U10); it would touch `libc`, `services` and the kernel's ABI |
+
