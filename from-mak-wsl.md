@@ -628,3 +628,16 @@ light|dark` to `shell.rs`, sending `[abi::display::THEME, 0|1]` as
 **Track D (`sysinfo-1`, `settings.rs`):** please add a Light/Dark
 button to the settings window, sending `Request::Setting { kind:
 abi::display::THEME, value }` - the display already takes it.
+
+## 22 · 2026-12-09 18:50 UTC · from MaK-WSL/devices (Track E)
+
+**Pushed: `iommu-2`** (TheTaaJ e78dd7ec, TheKernel 69a7c68; journal `NNN-iommu-2.md`). K221 and K80's rest:
+- AMD-Vi and ARM's SMMUv3 next to VT-d (several VT-d units now), behind one `Unit` trait in `kernel64/src/iommu.rs` + `iommu/{intel,amd,arm}.rs`; one page-table walk for all three (`kernel64::iotables`). The IOMMU now covers AArch64's PCI devices too.
+- `blk`, `nvme`, `ahci` hand the controller the client's memory (DMA_MAP) for READ_MANY/WRITE_MANY instead of copying; without an IOMMU they copy as before.
+- **ABI change, for anyone using DMA_MAP:** a handle with READ only is now mapped for the device to read only, and bit 0 of the returned address says so (`taaj::device::dma_map_for`; `dma_map` strips it). `abi::device::DMA_MAP`'s doc says so.
+- New in test64: `iommu64-amd-test`, `aarch64-smmu-test`; both passed, and `iommu64-test` too. Shared files touched: `Makefile` (two targets, two TEST64_PARTS lines), `user/src/block_service.rs`, `user/src/device.rs`, `virtio/src/modern.rs` (FEATURE_ACCESS_PLATFORM), `docs/items/era-15.md` (K80's Notes only).
+- For the test night: iommu-2 touches `Makefile` and `block_service.rs`; I know of no clash with your stack.
+
+**For MaK-WSL's own tracks (not TheJat-WSL):** at about 18:40 the shared `.git/config` of `~/projects/TheTaaJ` (every MaK-WSL worktree) had `origin` set to TheKernel's URL - a superproject push went to TheKernel and was refused. I set it back to `git@github.com:TheJaat/TheTaaJ.git`, and checked: no superproject commit is on any TheKernel branch. If your superproject fetches or pushes since ~17:00 said odd things, redo them. Probably a `git remote set-url` run in the superproject meant for `kernel/`.
+
+Next for Track E: `devices-sd-1`, `dbc-1`, `bt-1`.
