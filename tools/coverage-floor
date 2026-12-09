@@ -13,6 +13,7 @@ virtio 92
 ahci 97
 nvme 95
 acpi 100
+aml 69
 e1000 99
 usb 92
 net 97

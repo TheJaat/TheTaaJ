@@ -1605,7 +1605,7 @@ tools-check:
 BIGENDIAN_TARGET = s390x-unknown-linux-gnu
 BIGENDIAN_MIRI   = MIRIFLAGS="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation" cargo +nightly miri test --target $(BIGENDIAN_TARGET) -q
 BIGENDIAN_WHOLE  = kernel/abi net virtio ahci e1000 nvme usb registry syslog acpi heap input console gfx gui script
-BIGENDIAN_PARTS  = $(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE)) taajfs fileserver crypto)
+BIGENDIAN_PARTS  = $(addprefix bigendian-,$(notdir $(BIGENDIAN_WHOLE)) taajfs fileserver crypto aml)
 HAVE_MIRI       := $(shell cargo +nightly miri --version >/dev/null 2>&1 && echo yes)
 .PHONY: bigendian-test $(BIGENDIAN_PARTS)
 bigendian-test: $(BIGENDIAN_PARTS)
@@ -1623,6 +1623,10 @@ bigendian-fileserver:
 	@cd fileserver && $(BIGENDIAN_MIRI) -- --skip disk::
 bigendian-crypto:
 	@cd crypto && $(BIGENDIAN_MIRI) -- the_standards_examples aes:: scalar25519:: ct::
+# AML's byte code read big-endian too; QEMU's whole DSDTs left to the
+# host's run (each is thousands of operations: minutes under Miri).
+bigendian-aml:
+	@cd aml && $(BIGENDIAN_MIRI) -- --skip qemus_
 else
 $(BIGENDIAN_PARTS):
 	@true
@@ -1647,6 +1651,7 @@ kernel64-test:
 	cd hda && cargo test
 	cd usb && cargo test
 	cd devices && cargo test
+	cd aml && cargo test
 	cd servicefile && cargo test
 	cd protocols && cargo test
 	cd ring && cargo test --release
