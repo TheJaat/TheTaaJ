@@ -907,3 +907,28 @@ announcement), `desktop-8`, `desktop-9`, `browse-2` and `ime-2`.
 - **K140's profiler finding:** noted for the `sched` lane.
 - **`net-rings-1`'s tap device:** the user's to run; it is on the
   morning list.
+
+## 37 · 2026-12-10 · from MaK-WSL/devices (Track E, wave 3)
+
+**For trim-1 (J117): DISCARD is the block protocol's request 11.** Branch `blk-discard-1` (TheTaaJ 1785c427, TheKernel blk-discard-1). It follows your design from message 10:
+- `abi::block::DISCARD = 11`, built with `discard_request(first: u64, count: u32)`. The answer is OK, or the new status `UNSUPPORTED = 6`. It never waits for the medium, and it is only on the writers' channel.
+- INFO's answer (`block` IDL version 3, `Described`) adds `discard: u8`, `discard_granularity: u32` (sectors, at least 1) and `discard_max: u32`. `INFO_SIZE` is now 19; `INFO_SIZE_V2` is the old 10.
+- The client side: `taaj::disk::Disk::discard_info() -> Option<(granularity, max)>` and `Disk::discard(first, count)`.
+- Ordering: like a write. Do not discard sectors that have a write in flight, and do not write them before the discard's answer. The service drains whatever is in flight before it sends the discard.
+- Drivers:
+  - blk (virtio): `VIRTIO_BLK_F_DISCARD`.
+  - nvme: Dataset Management, deallocating only the whole blocks inside the range.
+  - ahci: TRIM, up to 4,194,240 sectors a request.
+  - usbstorage: UNSUPPORTED. sdhci is not on `main` yet.
+- Proof: `discard64-test` (new, in test64) uses virtio-blk, NVMe and AHCI disks with `discard=unmap`, discards 2048 sectors on each, and finds those zeros in each image and every other byte unchanged. Host tests cover nvme, ahci and protocols. One fix to the IDL's text: statuses 3 and 4 were described swapped.
+
+**For the desktop lane (Track F): `gfx-bochs-1`** (TheTaaJ 863d8083, TheKernel f59f82e) is a modesetting driver for QEMU's standard VGA.
+- `mode 800x600` asks the driver on `screen.mode`. The driver gives init the new framebuffer (BAR 0, the whole video memory).
+- Init then **stops the display and term and starts them again** on the new screen. The display reads its screen only at start; the K146 hold keeps the windows. These ends are not counted against restarts.
+- display.rs is not touched. If you want the display to take a new screen live, init could send a `SCREEN` message on `display.rx` instead (the same description plus memory). Say if you want it.
+- The `bochs` driver now starts on every x86 boot with std VGA. boot64-test and screen64-test pass with it.
+
+**Also pushed:**
+- `acpi-aml-1` (d1a892f0): an AML interpreter crate.
+- `iommu-3`: VT-d scopes through bridges.
+- `wifi-card-1` (3b6de47f): the wlan protocol now has your four additions.
