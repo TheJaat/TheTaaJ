@@ -8,8 +8,10 @@
 //! | Module | What |
 //! |---|---|
 //! | `sha2` | SHA-256, SHA-512 |
+//! | `sha1` | SHA-1: WPA2's, and for nothing new (broken for signatures) |
 //! | `blake2` | BLAKE2b, BLAKE2s, keyed or not, any output length |
-//! | `hmac`, `hkdf` | HMAC and HKDF over any `Hash` |
+//! | `hmac`, `hkdf`, `pbkdf2` | HMAC, HKDF and PBKDF2 over any `Hash` |
+//! | `cmac`, `ccm`, `keywrap` | AES-CMAC, AES-CCM, AES key wrap (802.11's, K218) |
 //! | `chacha20`, `poly1305`, `chacha20poly1305` | RFC 8439's AEAD |
 //! | `aes`, `gcm` | AES-128, -192, -256, and GCM over it |
 //! | `x25519` | key agreement (RFC 7748) |
@@ -48,15 +50,20 @@ pub mod blake2;
 #[allow(unsafe_code)]
 pub mod c;
 pub mod chacha20;
+pub mod ccm;
 pub mod chacha20poly1305;
+pub mod cmac;
 pub mod ct;
 pub mod ed25519;
 mod field25519;
 pub mod gcm;
 pub mod hkdf;
 pub mod hmac;
+pub mod keywrap;
+pub mod pbkdf2;
 pub mod poly1305;
 mod scalar25519;
+pub mod sha1;
 pub mod sha2;
 pub mod suite;
 pub mod x25519;

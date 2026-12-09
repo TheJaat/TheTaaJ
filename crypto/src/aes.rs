@@ -1,5 +1,6 @@
-//! AES (FIPS 197): the block cipher, with 128-, 192- and 256-bit keys -
-//! encryption only, which is all GCM (and CTR) needs.
+//! AES (FIPS 197): the block cipher, with 128-, 192- and 256-bit keys.
+//! GCM, CTR, CCM and CMAC need only encryption; decryption is for the
+//! key unwrap of RFC 3394 (`keywrap`), which WPA2 hands its group key in.
 //!
 //! **No tables.** Most AES code looks the S-box up in a 256-byte table,
 //! and which entry it reads depends on the key: the cache remembers,
@@ -35,6 +36,19 @@ fn s_box(x: u8) -> u8 {
         inverse = multiply(inverse, square);
     }
     inverse ^ inverse.rotate_left(1) ^ inverse.rotate_left(2) ^ inverse.rotate_left(3) ^ inverse.rotate_left(4) ^ 0x63
+}
+
+/// The inverse S-box: the affine map undone, then the inverse in
+/// GF(2^8) - computed, as `s_box` is, never looked up.
+fn inverse_s_box(y: u8) -> u8 {
+    let x = y.rotate_left(1) ^ y.rotate_left(3) ^ y.rotate_left(6) ^ 0x05;
+    let mut square = multiply(x, x);
+    let mut inverse = square;
+    for _ in 0..6 {
+        square = multiply(square, square);
+        inverse = multiply(inverse, square);
+    }
+    inverse
 }
 
 /// x * 2 in GF(2^8).
@@ -122,6 +136,48 @@ impl Aes {
     }
 }
 
+impl Aes {
+    /// Decrypts one block in place: the rounds of `encrypt` undone, in
+    /// the opposite order.
+    pub fn decrypt(&self, block: &mut [u8; 16]) {
+        let add = |block: &mut [u8; 16], key: &[u8; 16]| {
+            for (b, k) in block.iter_mut().zip(key) {
+                *b ^= k;
+            }
+        };
+        add(block, &self.keys[self.rounds]);
+        for round in (0..self.rounds).rev() {
+            // InvShiftRows and InvSubBytes: the byte of row r, column c
+            // goes back to column c + r.
+            let old = *block;
+            for c in 0..4 {
+                for r in 0..4 {
+                    block[4 * ((c + r) % 4) + r] = inverse_s_box(old[4 * c + r]);
+                }
+            }
+            add(block, &self.keys[round]);
+            if round > 0 {
+                // InvMixColumns: {0e,0b,0d,09} is {02,03,01,01} times
+                // {05,00,04,00}; the second first, then MixColumns.
+                for column in block.chunks_exact_mut(4) {
+                    let u = double(double(column[0] ^ column[2]));
+                    let v = double(double(column[1] ^ column[3]));
+                    column[0] ^= u;
+                    column[1] ^= v;
+                    column[2] ^= u;
+                    column[3] ^= v;
+                    let [a0, a1, a2, a3] = [column[0], column[1], column[2], column[3]];
+                    let all = a0 ^ a1 ^ a2 ^ a3;
+                    column[0] = a0 ^ all ^ double(a0 ^ a1);
+                    column[1] = a1 ^ all ^ double(a1 ^ a2);
+                    column[2] = a2 ^ all ^ double(a2 ^ a3);
+                    column[3] = a3 ^ all ^ double(a3 ^ a0);
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Aes {
     fn drop(&mut self) {
         for key in self.keys.iter_mut() {
@@ -145,5 +201,36 @@ mod tests {
             seen[s_box(x) as usize] = true;
         }
         assert!(seen.iter().all(|&s| s));
+        // The inverse undoes it, for every byte.
+        assert!((0..=255u8).all(|x| inverse_s_box(s_box(x)) == x));
+    }
+
+    fn block(hex: &str) -> [u8; 16] {
+        core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    #[test]
+    fn fips_197s_examples_decrypt_as_they_encrypt() {
+        // Appendix C: one plaintext under 128-, 192- and 256-bit keys.
+        let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let plain = block("00112233445566778899aabbccddeeff");
+        for (length, cipher) in [(16, "69c4e0d86a7b0430d8cdb78070b4c55a"), (24, "dda97ca4864cdfe06eaf70a0ec0d7191"), (32, "8ea2b7ca516745bfeafc49904b496089")] {
+            let aes = Aes::new(&key[..length]).unwrap();
+            let mut text = plain;
+            aes.encrypt(&mut text);
+            assert_eq!(text, block(cipher), "AES-{}", length * 8);
+            aes.decrypt(&mut text);
+            assert_eq!(text, plain, "AES-{}", length * 8);
+        }
+        // And any block comes back.
+        let aes = Aes::new(&[0x5a; 16]).unwrap();
+        let mut state = [7u8; 16];
+        for round in 0..64u8 {
+            state[(round % 16) as usize] ^= round.wrapping_mul(37);
+            let mut text = state;
+            aes.decrypt(&mut text);
+            aes.encrypt(&mut text);
+            assert_eq!(text, state);
+        }
     }
 }

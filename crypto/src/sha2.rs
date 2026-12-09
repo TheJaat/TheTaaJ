@@ -54,18 +54,18 @@ pub(crate) const H512: [u64; 8] = [
 
 /// Bytes waiting for a whole block.
 #[derive(Clone)]
-struct Pending<const B: usize> {
-    block: [u8; B],
-    filled: usize,
+pub(crate) struct Pending<const B: usize> {
+    pub(crate) block: [u8; B],
+    pub(crate) filled: usize,
 }
 
 impl<const B: usize> Pending<B> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Pending { block: [0; B], filled: 0 }
     }
 
     /// Takes `data`, calling `compress` on each block it completes.
-    fn feed(&mut self, mut data: &[u8], mut compress: impl FnMut(&[u8; B])) {
+    pub(crate) fn feed(&mut self, mut data: &[u8], mut compress: impl FnMut(&[u8; B])) {
         if self.filled > 0 {
             let take = (B - self.filled).min(data.len());
             self.block[self.filled..self.filled + take].copy_from_slice(&data[..take]);
