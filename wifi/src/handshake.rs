@@ -18,6 +18,7 @@
 use crate::eapol::{self, info, Kde, Key};
 use crate::keys::{Akm, Ptk};
 use crate::{Error, Mac};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use crypto::aes::Aes;
 
@@ -83,6 +84,10 @@ pub struct Supplicant {
     /// and the one the access point's beacon had (compared in message 3).
     ours: Vec<u8>,
     theirs: Vec<u8>,
+    /// Where SNonces come from: the system's random source, given by the
+    /// caller. Every handshake takes a new one (12.7.6.2).
+    nonces: Box<dyn FnMut() -> [u8; 32] + Send>,
+    /// The SNonce of the handshake in progress (the temporary keys').
     snonce: [u8; 32],
     state: State,
     /// The last replay counter of a message whose MIC was good. (Not of
@@ -103,15 +108,17 @@ impl Drop for Supplicant {
     fn drop(&mut self) {
         crypto::ct::wipe(&mut self.pmk);
         crypto::ct::wipe(&mut self.gtk);
+        crypto::ct::wipe(&mut self.snonce);
     }
 }
 
 impl Supplicant {
     /// A station `station` joining `ap` with `pmk` (the PSK, or SAE's),
     /// having sent `ours` in its association request after reading
-    /// `theirs` in the beacon. `snonce` is 32 random bytes, the
-    /// system's.
-    pub fn new(akm: Akm, pmk: [u8; 32], station: Mac, ap: Mac, ours: &[u8], theirs: &[u8], snonce: [u8; 32]) -> Supplicant {
+    /// `theirs` in the beacon. `nonces` gives 32 random bytes each time
+    /// it is called (the system's random source): one SNonce for each
+    /// handshake, rekeys included.
+    pub fn new(akm: Akm, pmk: [u8; 32], station: Mac, ap: Mac, ours: &[u8], theirs: &[u8], nonces: impl FnMut() -> [u8; 32] + Send + 'static) -> Supplicant {
         Supplicant {
             akm,
             pmk,
@@ -119,7 +126,8 @@ impl Supplicant {
             ap,
             ours: ours.to_vec(),
             theirs: theirs.to_vec(),
-            snonce,
+            nonces: Box::new(nonces),
+            snonce: [0; 32],
             state: State::Start,
             replay: None,
             temporary: None,
@@ -158,8 +166,16 @@ impl Supplicant {
         if key.has(info::INSTALL) {
             return Err(Error::Malformed);
         }
-        // A new message 1 starts over (a lost message 2, or a rekey):
-        // new keys are derived, and none installed until message 3.
+        // A new message 1 starts over (a rekey, or a first one): a new
+        // SNonce, new keys, none installed until message 3. The same
+        // message 1 again (message 2 was lost) keeps its SNonce, so the
+        // access point's retry still matches. Reusing an SNonce across
+        // handshakes would let an old ANonce give the old keys again.
+        let again = self.temporary.as_ref().is_some_and(|(_, anonce)| *anonce == key.nonce);
+        if !again {
+            crypto::ct::wipe(&mut self.snonce);
+            self.snonce = (self.nonces)();
+        }
         let ptk = self.akm.ptk(&self.pmk, &self.ap, &self.station, &key.nonce, &self.snonce);
         let reply = Key {
             version: key.version,
@@ -375,7 +391,11 @@ mod tests {
         let pmk = psk(b"correct horse", b"TheTaaJ").unwrap();
         let beacon = Rsn::wpa2_psk().to_element();
         let ap = Authenticator::new(akm, pmk, beacon.clone());
-        let station = Supplicant::new(akm, pmk, STATION, AP, &beacon, &beacon, [0x99; 32]);
+        let mut count = 0u8;
+        let station = Supplicant::new(akm, pmk, STATION, AP, &beacon, &beacon, move || {
+            count += 1;
+            [count; 32]
+        });
         (ap, station, beacon)
     }
 
@@ -466,6 +486,45 @@ mod tests {
         assert!(ap.take4(&message4));
         assert_ne!(keys.tk, old_tk);
         assert_eq!(keys.tk, ap.ptk.as_ref().unwrap().tk);
+    }
+
+    #[test]
+    fn every_handshake_takes_a_new_snonce() {
+        let (mut ap, mut station, beacon) = pair(Akm::Psk);
+        // Message 1 sent again with the same ANonce (message 2 lost):
+        // the same message 2.
+        let first = ap.message1();
+        let message2 = sent(station.receive(&first).unwrap());
+        let mut again = Key::parse(&first).unwrap();
+        again.replay += 1;
+        ap.replay += 1;
+        let resent = sent(station.receive(&again.to_bytes()).unwrap());
+        let (one, two) = (Key::parse(&message2).unwrap(), Key::parse(&resent).unwrap());
+        assert_eq!((one.nonce, one.data), (two.nonce, two.data));
+        assert!(ap.take2(&resent, &beacon));
+        let old_message3 = ap.message3();
+        let (_, old_keys) = installed(station.receive(&old_message3).unwrap());
+        let old_ptk = ap.ptk.clone().unwrap();
+        // A rekey: a new ANonce gives a new SNonce and a new PTK.
+        ap.anonce = [0x55; 32];
+        let rekey2 = sent(station.receive(&ap.message1()).unwrap());
+        assert_ne!(Key::parse(&rekey2).unwrap().nonce, one.nonce);
+        assert!(ap.take2(&rekey2, &beacon));
+        let (_, new_keys) = installed(station.receive(&ap.message3()).unwrap());
+        assert_ne!(new_keys.tk, old_keys.tk);
+        // The old message 1 replayed (its old ANonce, a counter forged
+        // high): a fresh SNonce again, so the old keys are not derived,
+        // and the old access point's message 3 - even with a new counter,
+        // as the old keys would sign it - fails its MIC.
+        let mut replayed = Key::parse(&first).unwrap();
+        replayed.replay = 1000;
+        let reply = sent(station.receive(&replayed.to_bytes()).unwrap());
+        let snonce = Key::parse(&reply).unwrap().nonce;
+        assert!(snonce != one.nonce && snonce != Key::parse(&rekey2).unwrap().nonce);
+        ap.anonce = [0x42; 32];
+        ap.ptk = Some(old_ptk);
+        ap.replay = 1001;
+        assert_eq!(station.receive(&ap.message3()).err(), Some(Error::Mic));
     }
 
     #[test]

@@ -39,7 +39,7 @@ A Wi-Fi card's driver gives the system 802.11 frames, not Ethernet frames. Befor
       - PSK-SHA256 and SAE: the KDF, and AES-CMAC for the MIC.
     - The MIC is checked in constant time.
   - **`handshake`**: the station's side (supplicant) of the 4-way handshake and the group key handshake, as a state machine. A frame goes in; out comes a reply to send, or a reply and keys to install, or an error, meaning the frame is dropped and nothing changed.
-    - The SNonce is the caller's (the system's random source). The crate has no randomness of its own.
+    - SNonces come from a nonce source the caller gives (the system's random source): a new one for each handshake, rekeys included, and the same one when a message 1 is sent again. The crate has no randomness of its own.
     - Message 3's RSN element is compared with the beacon's (a downgrade is `Error::Downgrade`).
     - Message 3 gives the TK and the group key with its key ID and RSC. The group handshake gives a new group key.
   - **`ccmp`**: CCMP-128.
@@ -64,7 +64,7 @@ A Wi-Fi card's driver gives the system 802.11 frames, not Ethernet frames. Befor
 |---|---|---|
 | Where | A crate of its own, `wifi`, next to `net`; the primitives in `crypto` | Inside `net`: `net` is Ethernet, IP and above, and would grow a second link layer. Inside the driver: then a second card's driver would have to write it again |
 | What the network service sees | Ethernet frames, made by `llc` | An 802.11 link type in `net`: every layer above it would have to know two link types, for no gain to a station |
-| Randomness | The SNonce is given by the caller | A random source in the crate: it would be a second one, and could not be tested |
+| Randomness | A nonce source given by the caller, called once per handshake | A random source in the crate: it would be a second one, and could not be tested. One SNonce given once: every rekey would reuse it (bug 4) |
 | SHA-1 | In `crypto`, its docs saying what it is for | Its own copy in `wifi`: `crypto` is where hashes are reviewed, and where its constant-time and wiping checks apply |
 | AES decryption | Computed inverse S-box, no tables | Tables: `crypto`'s AES has none, so the cache leaks nothing about the key; the decryption keeps that |
 | Reinstalling keys (KRACK) | A message 3 for keys already installed is answered, not installed again; the same for a group key | Installing again: it resets CCMP's packet number, and the same keystream is used twice (Vanhoef and Piessens, 2017) |
@@ -97,9 +97,19 @@ Bottom up: the primitives in `crypto` first, each against its RFC's vectors, the
 - **Cause.** Without it, a group key's receiver starts at packet number 0. Broadcast frames sent before the station joined could then be replayed to it.
 - **Fix.** `GroupKey { key, id, rsc }`, from both message 3 and the group handshake. `ccmp::Receiver::with_start` begins at that RSC. The handshake test checks the RSC arrives.
 
+### 4. Every handshake used the same SNonce (found in review)
+
+- **Evidence.** The coordinator's review of the pushed branch: `Supplicant::new` took one SNonce, and every message 1, rekeys included, used it.
+- **Cause.** 802.11 requires a fresh SNonce for each handshake. With the same SNonce, only the replay counter stopped an old message 1 (its old ANonce) from deriving the old PTK again. Installing an old TK again means CCMP's keystream is used twice.
+- **Fix.** `Supplicant::new` takes a nonce source (`FnMut() -> [u8; 32]`) instead of one nonce. A message 1 whose ANonce is not the pending one's draws a new SNonce. The same message 1 sent again (message 2 lost) keeps its SNonce, so the access point's retry still matches. The SNonce is wiped on drop.
+- **Proof.** The test `every_handshake_takes_a_new_snonce`:
+  - message 1 again gives the same message 2;
+  - a rekey gives a new SNonce and a new TK;
+  - the old message 1 replayed with a forged high counter gets a fresh SNonce, so the old access point's message 3 fails its MIC.
+
 ## How I checked it
 
-- **`cargo test` in `wifi/`: 19 tests.**
+- **`cargo test` in `wifi/`: 20 tests.**
   - **The standard's examples:**
     - Annex J's three passphrase-to-PSK examples, including `ThisIsAPassword`/`ThisIsASSID`, and its two PRF examples.
     - Annex J's CCMP example: the associated data, the nonce, the CCMP header, the encrypted body and the MIC, byte for byte, sealed and opened.
@@ -109,6 +119,7 @@ Bottom up: the primitives in `crypto` first, each against its RFC's vectors, the
     - message 2's and message 4's MICs check on the access point's side;
     - the TK and the GTK, with its ID and RSC, match;
     - a frame sealed with the access point's TK opens with the station's and becomes the Ethernet frame it was.
+  - **A new SNonce for each handshake**, the same one for a message 1 sent again, and an old message 1 replayed after a rekey deriving no old keys (bug 4).
   - **KRACK**:
     - message 3 again is a replay;
     - message 3 again with a higher counter is answered, not installed;
@@ -139,7 +150,7 @@ Bottom up: the primitives in `crypto` first, each against its RFC's vectors, the
   - all six RFC 3394 wraps, every byte tampered, the wrong KEK;
   - RFC 3610's packets 1-3; a 0xff10-byte AAD and a 7-byte nonce checked against Python's AESCCM; every bad length.
 - **`make crypto-ct-test`**: passes. `Aes::decrypt`'s six conditional branches on each CPU were read in the assembly: the round count against the schedule's length, the round loop at two places, the fixed count of the inverse S-box's power, and the 4×4 row and column loops. None is on the key or the data.
-- **`python3 tools/coverage.py wifi`**: 97.8% of lines, 99.0% of functions (floor 97).
+- **`python3 tools/coverage.py wifi`**: 98.0% of lines, 99.0% of functions (floor 97).
 - **`cargo build`** of `wifi` without its tests: the `no_std` library builds.
 - `tools/lanes-check.py`: every open item in one lane.
 - boot64-test and aarch64-test (touched-parts: always), since `crypto` is in the booted system: see the testing note.
