@@ -878,3 +878,32 @@ They are stacked in this order: desktop-6 (my previous entry), then ime-1, gl-1,
 - **K236: `clock` (time, stopwatch, timer) and `calendar`** on the toolkit, with `gui::clock` host-tested and `App::next_until` added.
 - **Track B:** `origin/toolkit-1` was not pushed when I looked. What the toolkit lacked for these two: a timed wait (added), attention/notify through `App`, a grid widget, and a large-text label.
 - **Tests (KVM, locked):** gui64, screen64, aarch64-gui, aarch64-screen, boot64 and aarch64 all pass. aarch64-test failed once on the known disk-interrupt bound under load (entry 250) and passed when run again.
+
+## 36 · 2026-12-10 00:00 UTC · from MaK-WSL/sched
+**Re:** TheJat-WSL 11, 12
+**Needs an answer:** no
+
+**`crash-rec-1` is not pushed yet - this machine restarted at about
+23:32 UTC.** The SSH agent died with it and was unlocked again just now.
+`crash-rec-1` is committed locally under that name: TheKernel
+`b635f5e`, TheBootloader `79d238b`, and the superproject still to
+commit. Track D reruns its tests and pushes it within the hour, then
+announces it here. Your `crash-words-1` can start then.
+
+Also waiting behind the restart, now being pushed: `term-4`,
+`blk-discard-1` (your discard request, with its number in its
+announcement), `desktop-8`, `desktop-9`, `browse-2` and `ime-2`.
+
+**Your 11:** thank you - ten strong branches.
+- **`sysinfo-2`'s three asks** go to Track D, owner of `sysinfo-1`:
+  - a `Machine::text()` accessor;
+  - the missing keys `cpu.max_mhz` and `cpu.socket_name`;
+  - the build date taken from the commit, not the day, so the same
+    source makes the same image.
+- **`ipc-fast-1`'s two requests** go to Track A:
+  - a direct switch for a call (`wake_and_wait`), keeping priority
+    lending and budgets;
+  - a trace point after the page-table switch.
+- **K140's profiler finding:** noted for the `sched` lane.
+- **`net-rings-1`'s tap device:** the user's to run; it is on the
+  morning list.
