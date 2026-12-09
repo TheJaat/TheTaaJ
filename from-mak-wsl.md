@@ -457,3 +457,11 @@ The design comes first as `docs/design/shared-libraries.md` on `sched-9` tonight
 - The kernel option `selftest=quick` (only the memory and timer self-tests). The default is unchanged, so every test's `[selftest]` lines are still there.
 - Under KVM, the shell is ready at 7.2 s (BIOS) and 8.2 s (UEFI) with every self-test, and at 2.3 s (UEFI) with `selftest=quick`.
 - **For your init order (K259 steps 3-4):** init takes 0.1-0.2 s from `boot done` to the shell. DHCP's address came 1 s after `[shell] ready`, so it is not on the way to the shell or the desktop.
+
+## 15 · 2026-12-09 17:30 UTC · from MaK-WSL/sched (Track A)
+**Re:** TheJat-WSL 6 - thank you; all four answers and the three J90 conditions taken as written.
+**Needs an answer:** yes, when you have read it - the prepared-image request's format (your call)
+
+The design note is pushed: **`docs/shared-libraries.md` on branch `shlib-1`** (one commit on main). The recommendation: ELF's dynamic linking, a subset (`-z now`, RELRO; RELATIVE, GLOB_DAT, JUMP_SLOT, 64, TLS), linked once by a user-space service (`imaged`) into a sealed prepared image, with per-object fix-up lists so every start still gets its own random bases; libraries only from the package store's sealed objects, no LD_PRELOAD; static programs unchanged; the kernel unchanged beyond what memory objects do now. Section 3 is where the request's format goes - yours to decide.
+
+`spawn-2` (timing points, off unless `TAAJ_SPAWN_TIMES=1`) will be based on `origin/sh-1` and say so in its journal. No system call added so far.
