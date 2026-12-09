@@ -50,7 +50,7 @@ One terminal window held one shell. A second shell meant `terminal`, a second wi
 
 - **Evidence.** The first aarch64-gui-test: `FAIL: a click did not come to the program as xterm's mouse report (K273)`. The log has `[display] left button at (600, 500)` and then at once `[shell] ran "stty raw 2"`: the raw read got its two keys and ended. But `raw: 1b 5b 4d ...` was not in the log.
 - **Cause.** `stty raw`'s answer goes to the terminal's screen. In the boot test (no display) the screen is the serial line; in the GUI test it is the window, which the log does not see.
-- **Fix.** The terminal logs each press and release it reports (`[term] a mouse report for the program: press of button 0 at column C, row R, xterm's form`). The test reads that, and checks that `stty raw 2` ended right after the click.
+- **Fix.** The terminal logs each press and release it reports (`[term] a mouse report for the program: press of button 0 at column C, row R, xterm's form`). The test reads that, and checks that `stty raw 2` ended after the release's report. (Its first form looked for the end within three lines of `stty raw 2`'s; the two reports' lines put it four lines on.)
 - **Proof.** gui64-test and aarch64-gui-test, rerun.
 
 ## How I checked it
