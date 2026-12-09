@@ -2629,6 +2629,10 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 
 `gl` (gl-1, K230) is a software rasteriser with OpenGL ES 2's model: triangles, depth, blending, culling, textures, and a fixed set of shaders in place of GLSL. A program draws into its own `gl::Target` and copies it into its window; the window server sees only pixels, as from any program. `gldemo` turns a lit, textured cube; `gui64-test` runs it. Real OpenGL (Mesa), virtio-gpu's 3-D modes and Vulkan come after it, in the order of [docs/gl.md](../docs/gl.md). Read more: [NNN A software rasteriser](../docs/journal/NNN-gl-1.md).
 
+## Web pages, in brief
+
+`html` (browse-1, K235) reads HTML as the standard's tokenizer and tree builder do for the common cases, and lays it out in blocks and lines at a width with a browser's default style; `browse FILE.html` shows a local page in a window, follows links inside its site (keys or clicks) and goes back. No CSS, scripts or pictures yet, and no HTTP until the network service has it (K228); the browser itself is NetSurf's engine, ported ([docs/browser.md](../docs/browser.md)). Read more: [NNN HTML read and laid out](../docs/journal/NNN-browse-1.md).
+
 ## Summary
 
 - The framebuffer is memory; the kernel hands it to a ring-3 service, `display`, as a device memory object. AArch64 gets a screen from QEMU's `ramfb`, described through fw_cfg. `gfx` draws with no machine in it, clipping every call.
@@ -2643,6 +2647,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - A GPU's screens get their memory in pieces; two monitors show one desktop, each at its own scale, turned on and off with Ctrl+Alt+P.
 - Input methods are programs: Ctrl+Space hands one the keys, and what it commits is typed into the window that had the focus.
 - 3-D is drawn on the CPU by `gl`, a rasteriser with GL ES 2's model, into a program's own memory.
+- `browse` reads and lays out local HTML pages; the full browser is NetSurf, ported.
 - Text beyond ASCII uses TrueType glyphs from TheTaaJ's own rasteriser, shaper and bidi code, with large fonts loaded from the disk when first needed.
 
 ## Glossary

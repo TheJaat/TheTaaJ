@@ -105,6 +105,10 @@ TheTaaJ's capabilities make its sandbox the ordinary case, not an add-on:
 - Memory: the process's pages after a text page, an image-heavy page.
 - Scrolling: frames per second on the CPU (K229's composition today).
 
+## Before the port: TheTaaJ's own reader (browse-1)
+
+`html` and `browse` (2026-12-09) read HTML and lay it out with no CSS: the system's own pages (the site, help) need no 300k-line engine, and the port's layout can be compared with a known one. They do not replace step 1: a page with style sheets is NetSurf's.
+
 ## Order of work (each its own branch, documented as ever)
 
 1. `libnsfb` on a TheTaaJ window (pixels, keys, pointer); NetSurf's
