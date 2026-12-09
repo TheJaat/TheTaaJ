@@ -1,5 +1,5 @@
 //! browse (K235's first step): a local web page in a window. `browse
-//! FILE.html` reads the page through the file service, builds its tree
+//! FILE.html` (or `browse DIR`, its index.html) reads the page through the file service, builds its tree
 //! and lays it out at the window's width (the `html` crate), and draws
 //! it; the pages it links to are followed inside the site - the page's
 //! directory is the site's root, so `/about/` from `/www/index.html` is
@@ -249,7 +249,11 @@ fn main() -> i64 {
         return 1;
     };
     let path = files.resolve(first);
-    let path = if path.starts_with('/') { path } else { alloc::format!("/{path}") };
+    let mut path = if path.starts_with('/') { path } else { alloc::format!("/{path}") };
+    // A directory: its index.html, as a web server gives it.
+    if matches!(files.stat(&path), Ok((taaj::files::Kind::Directory, _))) {
+        path = alloc::format!("{}/index.html", path.trim_end_matches('/'));
+    }
     let root = String::from(path.rsplit_once('/').map_or("", |(dir, _)| dir));
     let window = match Window::open(b"browse", WIDTH, HEIGHT) {
         Ok(window) => window,
