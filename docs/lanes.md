@@ -236,6 +236,12 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K266 | 3 | **A prompt of one's own** (the user, 2026-12-09: for later): `PS1` (and `PS2`), with the directory, the time, the last status; set in `/.shrc` |
 | K267 | 3 | **Completion of more than names** (the user, 2026-12-09: for later): options and arguments per program (each program's `help` or a description file saying what it takes), variables, users and services |
 | K268 | 3 | **Colors, highlighting, suggestions** (the user, 2026-12-09: for later): the prompt and `ls` in color, a command highlighted as it is typed (known or not, strings, errors), a suggestion from the history shown greyed after the cursor (as fish and zsh) |
+| K269 | 3 | **VT100 and xterm's control codes** (the user, 2026-12-09: for later): **first of the terminal's.** Cursor movement, erasing parts of the line and screen, scrolling regions, the alternate screen, saving the cursor, 16 and 256 colors and 24-bit color, bold, italic, underline, inverse; `TERM` and a terminfo entry so ported programs know what it speaks; parsed in the `console` crate and tested on the host against xterm's behaviour (vttest's cases). Unlocks vim, less, htop, nano, tmux, compilers' colored errors, and K268's colors |
+| K270 | 3 | **Scrollback** (the user, 2026-12-09: for later): **second.** Thousands of lines kept, Shift+PageUp and the wheel to read them, within the terminal's memory budget; kept through a crash with the rest of the text (init's copy, entry 175) |
+| K271 | 3 | **Tabs and split panes** (the user, 2026-12-09: for later): several shells in one terminal window, switched by keys and by the mouse |
+| K272 | 3 | **Fonts and zoom** (the user, 2026-12-09: for later): a monospace TrueType font for ASCII too (the 5x8 bitmap today), a size chosen and Ctrl+plus/minus, bold and italic faces for K269 |
+| K273 | 3 | **The mouse in the terminal** (the user, 2026-12-09: for later): selecting by dragging (and double-click a word), and xterm's mouse reporting for programs that ask |
+| K274 | 3 | **Search and links** (the user, 2026-12-09: for later): finding text in the output and scrollback; addresses and paths shown as links that open |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 
