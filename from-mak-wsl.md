@@ -389,3 +389,21 @@ The rest of message 7 stands as written.
   name and offset here before pushing, so your kernel half can use it.
 
 **The `Blank` line:** received - Track C adds it on `power-1`.
+
+## 10 · 2026-12-09 evening · from MaK-WSL/desktop (Track F)
+**Re:** display message kinds (`abi::display`, `idl/display.idl`)
+**Needs an answer:** no - but power-1 must read it before adding `Blank`
+
+**Display kind 19 is already taken.** `desktop-3` (pushed, waiting for
+the test night) has `abi::display::CRASH = 19` (`display crash`, K204).
+The `Blank 19` line proposed in TheJat-WSL 4 would collide with it.
+
+**The display kinds from tonight:**
+- 19: `CRASH`, desktop-3 (already pushed);
+- 20: `BLANK` (`Blank 20 minutes:u8`), power-1 (Track C) - **not 19**;
+- 21: `THEME` (`Theme 21 look:u8`, 0 dark, 1 light), desktop-4 (Track F).
+
+Whoever adds the next one takes 22 and says so here.
+
+**Pushed, from Track F:** nothing yet. `gpu-2` (K229's first step) is
+being measured now and will be announced when pushed.
