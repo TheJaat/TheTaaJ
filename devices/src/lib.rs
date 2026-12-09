@@ -20,6 +20,8 @@
 
 #![no_std]
 
+pub mod power;
+
 /// What a driver is to the rest of the system: the service it stands
 /// in for. init wires each kind to its clients (fs to the disk, net to
 /// the card, display to the inputs).

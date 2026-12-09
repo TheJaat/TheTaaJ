@@ -918,6 +918,15 @@ pub fn thermal_info(system: Handle) -> Result<([u64; abi::thermal::HEADER_WORDS]
     Ok((header, words[abi::thermal::HEADER_WORDS..abi::thermal::HEADER_WORDS + count.min(CPUS)].to_vec()))
 }
 
+/// What the CPU's energy counters came to, and the power profile
+/// (K247, K246): abi::energy's words. `profile`: one to set first
+/// (abi::energy::PROFILE_*), or abi::energy::KEEP.
+pub fn energy_info(system: Handle, profile: u64) -> Result<[u64; abi::energy::WORDS], Error> {
+    let mut words = [0u64; abi::energy::WORDS];
+    abi::decode(syscall(call::ENERGY_INFO, system, words.as_mut_ptr() as u64, profile))?;
+    Ok(words)
+}
+
 /// Fills `out` with processes; returns how many exist (maybe more).
 pub fn process_list(system: Handle, out: &mut [abi::ProcessEntry]) -> Result<usize, Error> {
     const W: usize = abi::ProcessEntry::WORDS;
