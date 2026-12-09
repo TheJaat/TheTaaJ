@@ -341,6 +341,10 @@ struct Shell {
     editor: RefCell<lineedit::Editor>,
     /// The terminal's width, as it last said (0: not known yet).
     columns: Cell<usize>,
+    /// The lines typed so far of a command not finished on them (K266):
+    /// an `if` with no `fi`, a quote not closed, a `|` or `\` at the end.
+    /// The next line goes after them, at PS2's prompt.
+    continued: RefCell<String>,
 }
 
 /// A whole file as text, if it is there, a file, at most `most` bytes,
@@ -741,24 +745,51 @@ impl Shell {
         }
     }
 
-    /// The prompt says where the shell is: "taaj:/docs> ". On the
-    /// screen only - the log has the line that follows it.
-    fn prompt(&self) -> String {
+    /// The prompt (K266): PS1's - or PS2's, for the next line of a
+    /// command not finished - with its escapes (`lineedit::expand_prompt`).
+    /// Unset, PS1 is "taaj:\w> " - "taaj:/docs> ", the prompt there has
+    /// always been - and PS2 "> ". On the screen only - the log has the
+    /// line that follows it.
+    fn prompt(&self, language: &mut sh::Shell<Keyboard>, more: bool) -> String {
         // Before the prompt is the moment to say which background jobs
         // have ended: never in the middle of another command's output.
         self.report_jobs();
-        let text = alloc::format!("taaj:{}> ", path::display(&self.directory.borrow()));
+        let variable = |language: &mut sh::Shell<Keyboard>, word: &str| language.fields_of(word).ok().and_then(|fields| fields.into_iter().next()).unwrap_or_default();
+        let template = variable(language, if more { "\"${PS2-> }\"" } else { "\"${PS1-taaj:\\w> }\"" });
+        // Read before anything else runs: the status of the line before.
+        let status = language.status();
+        let directory = alloc::format!("{}", path::display(&self.directory.borrow()));
+        // No one logs in here: $USER if a .shrc set it. The machine's
+        // name is TheTaaJ's own.
+        let user = variable(language, "\"${USER-user}\"");
+        let host = variable(language, "\"${HOSTNAME-taaj}\"");
+        let facts = lineedit::PromptFacts { directory: &directory, user: &user, host: &host, time: taaj::realtime_ns() / 1_000_000_000, status };
+        let text = lineedit::expand_prompt(&template, &facts);
         self.screen_only(text.as_bytes());
         text
     }
 
     /// The prompt, and the line editor ready for a new line (J83): the
     /// terminal asked for every key, unshown - the editor shows them.
-    fn begin_line(&self) {
-        let prompt = self.prompt();
+    /// `more`: the next line of a command not finished (PS2).
+    fn begin_line(&self, language: &mut sh::Shell<Keyboard>, more: bool) {
+        let prompt = self.prompt(language, more);
         self.set_mode(abi::display::MODE_SIGNALS);
         let columns = self.columns();
-        self.editor.borrow_mut().begin(&prompt, columns);
+        // The colours (K268), if a .shrc asked for them: HIGHLIGHT for
+        // the command typed, SUGGEST for the history's suggestion - each
+        // on when set and not "0". Off unless asked: they are escape
+        // sequences, which a serial console shows as text, and the
+        // boot tests read the screen.
+        let on = |language: &mut sh::Shell<Keyboard>, word: &str| language.fields_of(word).ok().and_then(|fields| fields.into_iter().next()).is_some_and(|value| !value.is_empty() && value != "0");
+        let (highlight, suggest) = (on(language, "\"${HIGHLIGHT-}\""), on(language, "\"${SUGGEST-}\""));
+        // The commands known, for the colour of the one typed: the
+        // shell's, the language's and the programs on the disk -
+        // Tab's list (`completions`).
+        let commands = if highlight { self.completions("", true) } else { Vec::new() };
+        let mut editor = self.editor.borrow_mut();
+        editor.set_colours(highlight, suggest, commands);
+        editor.begin(&prompt, columns);
     }
 
     /// The terminal's width: asked at each prompt - a window may have
@@ -3148,6 +3179,7 @@ fn main() -> i64 {
         terminals: RefCell::new(Vec::new()),
         editor: RefCell::new(lineedit::Editor::new()),
         columns: Cell::new(0),
+        continued: RefCell::new(String::new()),
         // Last: the lookups above borrow it, and this moves it.
         services,
     };
@@ -3182,7 +3214,7 @@ fn main() -> i64 {
             shell.tell(b"exit in /.shrc: the shell stays\n");
         }
     }
-    shell.begin_line();
+    shell.begin_line(&mut language, false);
     if extra {
         println!("[shell] ready in another terminal (process {})", taaj::process_id());
     } else {
@@ -3208,7 +3240,9 @@ fn main() -> i64 {
             CTRL_C => {
                 shell.screen_only(b"^C\n");
                 shell.editor.borrow_mut().cancel();
-                shell.begin_line();
+                // A command half typed over several lines goes too.
+                shell.continued.borrow_mut().clear();
+                shell.begin_line(&mut language, false);
             }
             [_, .., b'\n'] => {
                 let mut text = shell.editor.borrow_mut().take_line();
@@ -3266,6 +3300,20 @@ fn run_typed(shell: &Shell, language: &mut sh::Shell<Keyboard>, mut text: String
         end -= 1;
     }
     text.truncate(end);
+    // A command not finished on its line (K266): kept, and PS2 for the
+    // next. Up to CONTINUED_MAX: past that it is run, and its error said.
+    let mut whole = core::mem::take(&mut *shell.continued.borrow_mut());
+    if !whole.is_empty() {
+        whole.push('\n');
+    }
+    whole.push_str(&text);
+    if unfinished(&whole) && whole.len() < CONTINUED_MAX {
+        println!("[shell] line: {text:?} - not finished, PS2 for the next (process {})", taaj::process_id());
+        *shell.continued.borrow_mut() = whole;
+        shell.begin_line(language, true);
+        return true;
+    }
+    let text = whole;
     // The terminal as it always was, for what the line runs - programs,
     // `read` - which edits their lines itself.
     shell.set_mode(abi::display::MODE_DEFAULT);
@@ -3282,8 +3330,34 @@ fn run_typed(shell: &Shell, language: &mut sh::Shell<Keyboard>, mut text: String
         }
         shell.tell(b"exit: this is the first terminal's shell - it stays\n");
     }
-    shell.begin_line();
+    shell.begin_line(language, false);
     true
+}
+
+/// The most a command typed over several lines can be (K266): the
+/// language's longest script is far more; this is what a person types.
+const CONTINUED_MAX: usize = 16 * 1024;
+
+/// Whether `script` is a command not finished - one more line could make
+/// it whole (K266, PS2): the language says it ended too soon (an `if`
+/// with no `fi`, a `|` or `&&` with nothing after it), a quote or a
+/// substitution is not closed, a here-document has no end line, or the
+/// line ends in a `\`. Any other mistake is said at once.
+fn unfinished(script: &str) -> bool {
+    if script.ends_with('\\') && !script.ends_with("\\\\") {
+        return true;
+    }
+    match sh::parse(script) {
+        Err(sh::Refused::Syntax(what)) => {
+            // "echo >" ends too soon as well, but a file name is not
+            // what a next line is for: said at once, as bash does.
+            (what.starts_with("the end ") && !what.contains("where a file"))
+                || what == "a \\ at the end"
+                || what.starts_with("a here-document")
+                || (what.contains(" with no ") && what.ends_with(" after it"))
+        }
+        _ => false,
+    }
 }
 
 /// A line run by the language.

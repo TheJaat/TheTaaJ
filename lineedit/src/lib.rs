@@ -37,13 +37,24 @@
 //!   Enter                             the line is done
 //!
 //! What it shows uses only what every terminal here understands:
-//! characters, a space, and Backspace (0x08) - one cell back. Neither
-//! `term`'s screen nor the console has cursor movement by escape
-//! sequences, and Backspace does not go back up past the start of a row.
+//! characters, a space, and Backspace (0x08) - one cell back. The serial
+//! console has no cursor movement by escape sequences (`term` has since
+//! K269), and Backspace does not go back up past the start of a row.
 //! So a line that does not fit on one row (the prompt and the line) is
 //! edited at its end only, and anything that would have to move back
 //! over a row's start is shown again on a new row instead: right, if
 //! not as tidy. How wide the row is, the shell asks the terminal.
+//!
+//! Colours (K268), when the shell turns them on (`set_colours`): the
+//! command typed green if the shell knows it, red if not; and a line
+//! from the history that starts with what is typed, shown after the
+//! cursor in grey - Right (or Ctrl+F) at the end of the line takes it.
+//! They are SGR sequences around the characters, so only on a terminal
+//! that reads them: the shell turns them on for `term`'s.
+//!
+//! The prompt (K266): `expand_prompt` turns PS1's escapes - \w, \u, \h,
+//! \t, \$, \? and the rest - into its text; its width on the screen
+//! leaves out the escape sequences in it (its colours).
 //!
 //! Pure logic - bytes in, bytes to show out - so it is tested on the
 //! host.
@@ -66,6 +77,19 @@ pub const HISTORY_MAX: usize = 500;
 pub const LIST_MAX: usize = 100;
 
 const BACKSPACE: u8 = 0x08;
+
+/// How a character of the line is shown (K268): its SGR colour, or none.
+const PLAIN: u8 = 0;
+/// A command the shell knows: green.
+const KNOWN: u8 = 32;
+/// A command it does not: red.
+const UNKNOWN: u8 = 31;
+/// The history's suggestion after the cursor: grey (bright black).
+const SUGGESTED: u8 = 90;
+
+/// The words of the language that come where a command does: known, as
+/// the commands are.
+const KEYWORDS: [&str; 16] = ["if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "{", "!"];
 
 /// What a piece of keys came to.
 #[derive(Debug, PartialEq, Eq)]
@@ -260,6 +284,8 @@ pub struct Editor {
     /// What is on the screen after the prompt, and where the cursor is
     /// in it - so that a change is shown by rewriting only what differs.
     shown: Vec<char>,
+    /// The style each character of `shown` was shown in (K268).
+    shown_styles: Vec<u8>,
     shown_cursor: usize,
     prompt: String,
     prompt_cells: usize,
@@ -277,6 +303,11 @@ pub struct Editor {
     /// added to the file - which another terminal's shell may have
     /// added to meanwhile.
     typed: Vec<String>,
+    /// The colours (K268): the command highlighted, the history's
+    /// suggestion shown; the commands the shell knows, sorted.
+    highlight: bool,
+    suggest: bool,
+    commands: Vec<String>,
 }
 
 impl Default for Editor {
@@ -306,6 +337,123 @@ fn push_chars(out: &mut Vec<u8>, text: &[char]) {
     }
 }
 
+/// `text` in its `styles` (one each; K268): an SGR sequence where the
+/// colour changes, and the colours reset after it - so what follows
+/// (blanks, the next row) is plain.
+fn push_styled(out: &mut Vec<u8>, text: &[char], styles: &[u8]) {
+    let mut current = PLAIN;
+    let mut buffer = [0u8; 4];
+    for (k, &c) in text.iter().enumerate() {
+        let style = styles.get(k).copied().unwrap_or(PLAIN);
+        if style != current {
+            set_style(out, style);
+            current = style;
+        }
+        out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+    }
+    if current != PLAIN {
+        set_style(out, PLAIN);
+    }
+}
+
+fn set_style(out: &mut Vec<u8>, style: u8) {
+    match style {
+        PLAIN => out.extend_from_slice(b"\x1b[0m"),
+        style => out.extend_from_slice(alloc::format!("\x1b[{style}m").as_bytes()),
+    }
+}
+
+/// The cells `text` takes on the screen: its characters', the escape
+/// sequences in it none (a prompt's colours) - "ESC [ ... final" and
+/// "ESC ] ... BEL or ESC \\", as `console::Grid` reads them.
+pub fn visible_cells(text: &str) -> usize {
+    let mut cells_so_far = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            c if c.is_control() => {}
+            c => cells_so_far += cells(c),
+        }
+    }
+    cells_so_far
+}
+
+/// What a prompt's escapes stand for (K266): the facts the shell knows.
+pub struct PromptFacts<'a> {
+    /// The current directory, as the shell shows it.
+    pub directory: &'a str,
+    pub user: &'a str,
+    pub host: &'a str,
+    /// The wall clock, seconds since 1970 (UTC).
+    pub time: u64,
+    /// The last command's status.
+    pub status: i32,
+}
+
+/// A prompt template (PS1, PS2) made its text (K266), as bash's escapes:
+///
+///   \w  the current directory      \W  its last name ("/" at the root)
+///   \u  the user's name            \h  the machine's
+///   \t  the time, HH:MM:SS (UTC)   \$  "$" (no one is root here)
+///   \?  the last command's status   \e  ESC, for colours: \e[32m
+///   \n  a new line                  \\  a backslash
+///   \[ \]  dropped: bash marks the colours with them, and the width
+///         is worked out here without (`visible_cells`)
+///
+/// Anything else after a backslash is kept as it is, backslash and all.
+pub fn expand_prompt(template: &str, facts: &PromptFacts) -> String {
+    let mut out = String::new();
+    let mut chars = template.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('w') => out.push_str(facts.directory),
+            Some('W') => out.push_str(match facts.directory.trim_end_matches('/').rsplit('/').next() {
+                Some(name) if !name.is_empty() => name,
+                _ => "/",
+            }),
+            Some('u') => out.push_str(facts.user),
+            Some('h') => out.push_str(facts.host),
+            Some('t') => {
+                let second = facts.time % 86_400;
+                out.push_str(&alloc::format!("{:02}:{:02}:{:02}", second / 3600, second / 60 % 60, second % 60));
+            }
+            Some('$') => out.push('$'),
+            Some('?') => out.push_str(&alloc::format!("{}", facts.status)),
+            Some('e') => out.push('\x1b'),
+            Some('n') => out.push('\n'),
+            Some('\\') => out.push('\\'),
+            Some('[' | ']') => {}
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// Is `c` part of a word, for Ctrl+Left and Right, Alt+B and F: letters
 /// and digits, as bash's (readline's) - so a path or a name with dots
 /// is several words, and the cursor stops inside it. (Ctrl+W, which
@@ -326,6 +474,7 @@ impl Editor {
             line: Vec::new(),
             cursor: 0,
             shown: Vec::new(),
+            shown_styles: Vec::new(),
             shown_cursor: 0,
             prompt: String::new(),
             prompt_cells: 0,
@@ -337,7 +486,21 @@ impl Editor {
             decoder: Decoder::default(),
             tabs: 0,
             typed: Vec::new(),
+            highlight: false,
+            suggest: false,
+            commands: Vec::new(),
         }
+    }
+
+    /// The colours (K268): `highlight` the command typed - green if it
+    /// is one of `commands` (or a word of the language), red if not;
+    /// `suggest` the newest history line that starts with what is typed.
+    /// Both off by default: they are escape sequences, for a terminal
+    /// that reads them.
+    pub fn set_colours(&mut self, highlight: bool, suggest: bool, mut commands: Vec<String>) {
+        commands.sort();
+        commands.dedup();
+        (self.highlight, self.suggest, self.commands) = (highlight, suggest, commands);
     }
 
     /// A new line: the prompt has just been shown (`prompt`), on a row
@@ -346,9 +509,11 @@ impl Editor {
         self.line.clear();
         self.cursor = 0;
         self.shown.clear();
+        self.shown_styles.clear();
         self.shown_cursor = 0;
         self.prompt = String::from(prompt);
-        self.prompt_cells = prompt.chars().map(cells).sum();
+        // Its colours take no room (K266): only what shows counts.
+        self.prompt_cells = visible_cells(prompt);
         self.columns = if columns == 0 { 80 } else { columns };
         self.browsing = None;
         self.draft.clear();
@@ -468,8 +633,10 @@ impl Editor {
             Key::Enter => {
                 let text: String = self.line.iter().collect();
                 // The cursor to the end, then the new row.
+                // Shown as typed, highlighted, without a suggestion.
                 let all = self.line.clone();
-                self.show(&all, all.len(), out);
+                let styles = self.styles_of(&all);
+                self.show(&all, &styles, all.len(), out);
                 out.push(b'\n');
                 if !text.trim().is_empty() && self.history.last() != Some(&text) {
                     if self.typed.len() == HISTORY_MAX {
@@ -481,6 +648,7 @@ impl Editor {
                 self.line.clear();
                 self.cursor = 0;
                 self.shown.clear();
+                self.shown_styles.clear();
                 self.shown_cursor = 0;
                 self.browsing = None;
                 return Step::Line(text);
@@ -512,7 +680,14 @@ impl Editor {
                 }
             }
             Key::Left | Key::Control(b'b') => self.cursor = self.cursor.saturating_sub(1),
-            Key::Right | Key::Control(b'f') => self.cursor = (self.cursor + 1).min(self.line.len()),
+            // At the end of the line, the suggestion taken (K268).
+            Key::Right | Key::Control(b'f') => match self.suggestion() {
+                Some(rest) if bytes_of(&self.line) + bytes_of(&rest) <= LINE_MAX => {
+                    self.line.extend(rest);
+                    self.cursor = self.line.len();
+                }
+                _ => self.cursor = (self.cursor + 1).min(self.line.len()),
+            },
             Key::WordLeft => {
                 // Back over what is not a word, then over the word: to
                 // its start (readline's backward-word).
@@ -566,9 +741,88 @@ impl Editor {
         if !self.fits(&self.line) {
             self.cursor = self.line.len();
         }
-        let line = self.line.clone();
-        self.show(&line, self.cursor, out);
+        self.show_line(out);
         Step::Going
+    }
+
+    /// The line shown as it is now: highlighted, and the suggestion after
+    /// it (K268) - as much of it as fits on the row.
+    fn show_line(&mut self, out: &mut Vec<u8>) {
+        let mut text = self.line.clone();
+        let mut styles = self.styles_of(&text);
+        if let Some(rest) = self.suggestion() {
+            for c in rest {
+                text.push(c);
+                if !self.fits(&text) {
+                    text.pop();
+                    break;
+                }
+                styles.push(SUGGESTED);
+            }
+        }
+        let cursor = self.cursor;
+        self.show(&text, &styles, cursor, out);
+    }
+
+    /// What the history suggests after the line (K268): the rest of the
+    /// newest line that starts with it, when the cursor is at its end and
+    /// nothing is being searched.
+    fn suggestion(&self) -> Option<Vec<char>> {
+        if !self.suggest || self.search.is_some() || self.line.is_empty() || self.cursor != self.line.len() {
+            return None;
+        }
+        let typed: String = self.line.iter().collect();
+        let found = self.history.iter().rev().find(|line| line.len() > typed.len() && line.starts_with(typed.as_str()))?;
+        Some(found[typed.len()..].chars().collect())
+    }
+
+    /// Whether `word` names a command: one the shell gave, or a word of
+    /// the language; a path is taken to be one (it is not looked up).
+    fn known(&self, word: &str) -> bool {
+        word.contains('/') || KEYWORDS.contains(&word) || self.commands.binary_search_by(|c| c.as_str().cmp(word)).is_ok()
+    }
+
+    /// The style of each character of `line` (K268): with highlighting
+    /// on, each command's name - the first word, and the first after
+    /// `;`, `|`, `&` or `(`, past any NAME=value - in green or red.
+    /// Quotes are not looked into: a quoted name is coloured as typed.
+    fn styles_of(&self, line: &[char]) -> Vec<u8> {
+        let mut styles = alloc::vec![PLAIN; line.len()];
+        if !self.highlight {
+            return styles;
+        }
+        let mut command = true;
+        let mut i = 0;
+        while i < line.len() {
+            match line[i] {
+                ' ' | '\t' => i += 1,
+                ';' | '|' | '&' | '(' => {
+                    command = true;
+                    i += 1;
+                }
+                ')' | '<' | '>' => {
+                    command = false;
+                    i += 1;
+                }
+                _ => {
+                    let start = i;
+                    while i < line.len() && !separates(line[i]) {
+                        i += 1;
+                    }
+                    if command {
+                        let word: String = line[start..i].iter().collect();
+                        // An assignment before the command: not it.
+                        if word.find('=').is_some_and(|at| at > 0) {
+                            continue;
+                        }
+                        styles[start..i].fill(if self.known(&word) { KNOWN } else { UNKNOWN });
+                        // After these words a command comes again.
+                        command = matches!(word.as_str(), "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{");
+                    }
+                }
+            }
+        }
+        styles
     }
 
     fn older(&mut self) {
@@ -633,8 +887,7 @@ impl Editor {
                 if !self.fits(&self.line) {
                     self.cursor = self.line.len();
                 }
-                let line = self.line.clone();
-                self.show(&line, self.cursor, out);
+                self.show_line(out);
                 return Some(Step::Going);
             }
             _ => {
@@ -678,7 +931,8 @@ impl Editor {
             None => text.extend(" - none".chars()),
         }
         let end = text.len();
-        self.show(&text, end, out);
+        let plain = alloc::vec![PLAIN; end];
+        self.show(&text, &plain, end, out);
     }
 
     /// Whether the prompt and `text`, and the cursor after it, fit on one
@@ -690,11 +944,15 @@ impl Editor {
     /// Shows `text` after the prompt, the cursor at `cursor` in it,
     /// where `shown` is shown now: back to where they differ, the rest
     /// written, what is left of the old blanked.
-    fn show(&mut self, text: &[char], cursor: usize, out: &mut Vec<u8>) {
-        if text == self.shown.as_slice() && cursor == self.shown_cursor {
+    /// Each character in its style (K268): one that was shown in another
+    /// is shown again.
+    fn show(&mut self, text: &[char], styles: &[u8], cursor: usize, out: &mut Vec<u8>) {
+        if text == self.shown.as_slice() && styles == self.shown_styles.as_slice() && cursor == self.shown_cursor {
             return;
         }
-        let mut same = self.shown.iter().zip(text).take_while(|(a, b)| a == b).count();
+        let mut same = (0..text.len().min(self.shown.len()))
+            .take_while(|&k| text[k] == self.shown[k] && styles.get(k) == self.shown_styles.get(k))
+            .count();
         // Not between a letter and its marks: they are drawn together.
         while same > 0 && (text.get(same).is_some_and(|&c| cells(c) == 0) || self.shown.get(same).is_some_and(|&c| cells(c) == 0)) {
             same -= 1;
@@ -709,8 +967,9 @@ impl Editor {
             // cursor back to its place if that row holds it all.
             out.push(b'\n');
             out.extend_from_slice(self.prompt.as_bytes());
-            push_chars(out, text);
+            push_styled(out, text, styles);
             self.shown = text.to_vec();
+            self.shown_styles = styles.to_vec();
             self.shown_cursor = text.len();
             if self.fits(text) {
                 for _ in 0..cells_of(&text[cursor..]) {
@@ -725,9 +984,9 @@ impl Editor {
                 out.push(BACKSPACE);
             }
         } else {
-            push_chars(out, &self.shown[self.shown_cursor..same]);
+            push_styled(out, &self.shown[self.shown_cursor..same], &self.shown_styles[self.shown_cursor.min(self.shown_styles.len())..same.min(self.shown_styles.len())]);
         }
-        push_chars(out, &text[same..]);
+        push_styled(out, &text[same..], &styles[same.min(styles.len())..]);
         // What the old line had past the new one's end: blanked.
         let left_over = old_cells.saturating_sub(new_cells);
         for _ in 0..left_over {
@@ -737,6 +996,7 @@ impl Editor {
             out.push(BACKSPACE);
         }
         self.shown = text.to_vec();
+        self.shown_styles = styles.to_vec();
         self.shown_cursor = cursor;
     }
 
@@ -783,8 +1043,7 @@ impl Editor {
             if !self.fits(&self.line) {
                 self.cursor = self.line.len();
             }
-            let line = self.line.clone();
-            self.show(&line, self.cursor, out);
+            self.show_line(out);
             return false;
         }
         if self.tabs < 2 || words.len() < 2 {
@@ -792,7 +1051,8 @@ impl Editor {
         }
         // The list: after the line, then the prompt and the line again.
         let all = self.line.clone();
-        self.show(&all, all.len(), out);
+        let styles = self.styles_of(&all);
+        self.show(&all, &styles, all.len(), out);
         out.push(b'\n');
         let mut row = 0;
         for (n, word) in words.iter().enumerate() {
@@ -816,9 +1076,9 @@ impl Editor {
         }
         out.extend_from_slice(self.prompt.as_bytes());
         self.shown.clear();
+        self.shown_styles.clear();
         self.shown_cursor = 0;
-        let line = self.line.clone();
-        self.show(&line, self.cursor, out);
+        self.show_line(out);
         self.tabs = 0;
         true
     }

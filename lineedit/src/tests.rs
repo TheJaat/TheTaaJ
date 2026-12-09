@@ -468,3 +468,143 @@ fn saving_adds_the_lines_typed_here_to_what_the_file_has_now() {
     assert_eq!(kept.lines().last(), Some("pwd"));
     assert_eq!(kept.lines().next(), Some("1"), "the oldest went");
 }
+
+// The prompt and the colours (K266, K268).
+
+/// The terminal's own grid (`term`'s): it reads the colours.
+fn grid(columns: usize) -> Box<console::Grid> {
+    // SAFETY: every field of a Grid is a plain integer: zeros are a
+    // value, made a grid by `reset`.
+    let mut g = unsafe { Box::<console::Grid>::new_zeroed().assume_init() };
+    g.reset(columns, 4);
+    g
+}
+
+fn row_of(g: &console::Grid, row: usize) -> String {
+    let (columns, _) = g.size();
+    (0..columns).map(|c| g.at(c, row)).collect::<String>().trim_end().to_string()
+}
+
+fn colour(g: &console::Grid, column: usize, row: usize) -> console::Colour {
+    g.attr(column, row).foreground()
+}
+
+/// An editor with colours on, at a prompt shown on `g`.
+fn coloured(g: &mut console::Grid, prompt: &str, commands: &[&str], history: &str) -> Editor {
+    let mut e = Editor::new();
+    e.set_colours(true, true, commands.iter().map(|c| c.to_string()).collect());
+    e.load_history(history);
+    g.write_all(prompt.as_bytes(), &mut |_| {});
+    e.begin(prompt, g.size().0);
+    e
+}
+
+fn type_on(e: &mut Editor, g: &mut console::Grid, keys: &[u8]) -> Step {
+    let mut out = Vec::new();
+    let mut step = Step::Going;
+    let mut at = 0;
+    while at < keys.len() {
+        let (s, used) = e.feed(&keys[at..], &mut out);
+        at += used;
+        step = s;
+    }
+    g.write_all(&out, &mut |_| {});
+    step
+}
+
+#[test]
+fn a_prompt_s_colours_take_no_room() {
+    assert_eq!(visible_cells("\x1b[1;32mtaaj\x1b[0m:/> "), 8);
+    assert_eq!(visible_cells("\x1b]0;title\x07a\x1b]0;t\x1b\\b"), 2);
+    assert_eq!(visible_cells("中> "), 4);
+    // So the line fits where it would without them.
+    let mut g = grid(20);
+    let prompt = "\x1b[32mtaaj\x1b[0m> ";
+    let mut e = coloured(&mut g, prompt, &[], "");
+    type_on(&mut e, &mut g, b"abc\x1b[D\x1b[DX");
+    assert_eq!(row_of(&g, 0), "taaj> aXbc");
+    assert_eq!(g.cursor(), (8, 0), "edited in place: the row was not given up");
+}
+
+#[test]
+fn a_prompt_s_escapes() {
+    let facts = PromptFacts { directory: "/docs/notes", user: "user", host: "taaj", time: 86_400 * 3 + 13 * 3600 + 5 * 60 + 9, status: 2 };
+    assert_eq!(expand_prompt("\\u@\\h:\\w\\$ ", &facts), "user@taaj:/docs/notes$ ");
+    assert_eq!(expand_prompt("[\\t] \\W (\\?)> ", &facts), "[13:05:09] notes (2)> ");
+    assert_eq!(expand_prompt("\\[\\e[32m\\]ok\\[\\e[0m\\]\\n\\\\ \\q", &facts), "\x1b[32mok\x1b[0m\n\\ \\q");
+    assert_eq!(expand_prompt("end\\", &facts), "end\\");
+    let root = PromptFacts { directory: "/", ..facts };
+    assert_eq!(expand_prompt("\\W", &root), "/");
+}
+
+#[test]
+fn the_command_is_green_if_known_and_red_if_not() {
+    let mut g = grid(40);
+    let mut e = coloured(&mut g, "> ", &["ls", "echo"], "");
+    type_on(&mut e, &mut g, b"l");
+    assert_eq!(colour(&g, 2, 0), console::Colour::Index(1), "'l' is no command");
+    type_on(&mut e, &mut g, b"s docs | grep x; X=1 echo hi");
+    assert_eq!(row_of(&g, 0), "> ls docs | grep x; X=1 echo hi");
+    let at = |text: &str| row_of(&g, 0).find(text).expect("on the row");
+    // Shown again in green when it became one.
+    assert_eq!(colour(&g, at("ls"), 0), console::Colour::Index(2));
+    assert_eq!(colour(&g, at("docs"), 0), console::Colour::Default, "an argument is plain");
+    assert_eq!(colour(&g, at("grep"), 0), console::Colour::Index(1), "after |, a command again");
+    assert_eq!(colour(&g, at("X=1"), 0), console::Colour::Default, "an assignment is not the command");
+    assert_eq!(colour(&g, at("echo"), 0), console::Colour::Index(2));
+    // Keywords and paths count as known.
+    let mut g = grid(40);
+    let mut e = coloured(&mut g, "> ", &[], "");
+    type_on(&mut e, &mut g, b"if /bin/x");
+    assert_eq!((colour(&g, 2, 0), colour(&g, 5, 0)), (console::Colour::Index(2), console::Colour::Index(2)));
+    // Enter: the line as it was, the colours reset after it.
+    assert_eq!(type_on(&mut e, &mut g, b"\n"), Step::Line("if /bin/x".into()));
+    g.write_all(b"after", &mut |_| {});
+    assert_eq!(g.attr(0, 1), console::Attr(0));
+}
+
+#[test]
+fn the_history_suggests_the_rest_and_right_takes_it() {
+    let mut g = grid(40);
+    let mut e = coloured(&mut g, "> ", &["ls"], "ls docs\necho hi\nls -l\n");
+    type_on(&mut e, &mut g, b"l");
+    // The newest line that starts so, grey, after the cursor.
+    assert_eq!(row_of(&g, 0), "> ls -l");
+    assert_eq!(g.cursor(), (3, 0));
+    assert_eq!(colour(&g, 3, 0), console::Colour::Index(8));
+    type_on(&mut e, &mut g, b"s d");
+    assert_eq!(row_of(&g, 0), "> ls docs");
+    // A key that does not match: gone.
+    type_on(&mut e, &mut g, b"x");
+    assert_eq!(row_of(&g, 0), "> ls dx");
+    type_on(&mut e, &mut g, b"\x08");
+    // Right takes it; Enter runs it.
+    type_on(&mut e, &mut g, b"\x1b[C");
+    assert_eq!((row_of(&g, 0), g.cursor()), ("> ls docs".into(), (9, 0)));
+    assert_eq!(colour(&g, 6, 0), console::Colour::Default, "typed now, not suggested");
+    assert_eq!(type_on(&mut e, &mut g, b"\n"), Step::Line("ls docs".into()));
+    // Enter with a suggestion showing: it goes, the line runs as typed.
+    let mut g = grid(40);
+    let mut e = coloured(&mut g, "> ", &[], "echo hello\n");
+    type_on(&mut e, &mut g, b"ech");
+    assert_eq!(row_of(&g, 0), "> echo hello");
+    assert_eq!(type_on(&mut e, &mut g, b"\n"), Step::Line("ech".into()));
+    assert_eq!(row_of(&g, 0), "> ech");
+    // Not in the middle of the line; cut to the row's width.
+    let mut g = grid(12);
+    let mut e = coloured(&mut g, "> ", &[], "echo a long line\n");
+    type_on(&mut e, &mut g, b"ec");
+    assert_eq!(row_of(&g, 0), "> echo a lo");
+    type_on(&mut e, &mut g, b"\x1b[D");
+    assert_eq!(row_of(&g, 0), "> ec");
+}
+
+#[test]
+fn colours_are_off_unless_asked_for() {
+    let mut e = Editor::new();
+    e.load_history("ls docs\n");
+    e.begin("> ", 40);
+    let mut out = Vec::new();
+    e.feed(b"l\x1b[Cx\n", &mut out);
+    assert!(!out.contains(&0x1b), "no escape sequences: {out:?}");
+}

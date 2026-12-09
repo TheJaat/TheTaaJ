@@ -7,3 +7,8 @@ publish = false
 
 [dependencies]
 script = { path = "../script" }
+
+[dev-dependencies]
+# The colours' tests (K268) read what is shown through the terminal's own
+# grid, which understands the escape sequences.
+console = { path = "../console" }
