@@ -17,14 +17,24 @@
 //!      commands in its last pages
 //!   3  its description (abi::PciDeviceInfo), one message
 //!   4  to init: "framebuffer", the description, and the memory
-//!   5  the display's flushes: x, y, width, height, as u32s
+//!   5  the display's flushes: rectangles - x, y, width, height, as u32s
+//!      - up to `gpu::BATCH_MAX` in a message. A rectangle whose x is
+//!      `REPORT` is a request: what the flushes since the last cost,
+//!      printed (`display bench`), `y` the part of the bench it closes.
+//!
+//! The flushes (gpu-2, K229's first step): every rectangle waiting is
+//! kept apart (`gpu::Batch`), not joined into one - the host copies only
+//! what changed - and the batch's commands, a TRANSFER_TO_HOST_2D and a
+//! RESOURCE_FLUSH for each rectangle, are all put in the queue at once,
+//! the device told once, and only the last flush fenced: one wait a
+//! batch, where there were two a rectangle.
 
 #![no_std]
 #![no_main]
 
 use abi::{FramebufferInfo, PciDeviceInfo};
 use taaj::{println, Handle};
-use virtio::gpu::{self, Rect};
+use virtio::gpu::{self, Batch, Rect};
 use virtio::modern::{self, Given, Mapped, Structures, Wanted};
 use virtio::{Buffer, Layout, Queue};
 
@@ -41,8 +51,15 @@ const RESOURCE: u32 = 1;
 /// not fit.
 const SIZES: [(u32, u32); 6] = [(1920, 1080), (1280, 800), (1280, 720), (1024, 768), (800, 600), (640, 480)];
 
-/// A flush request's size: four u32s.
+/// A rectangle's size in a flush message: four u32s.
 pub const FLUSH_SIZE: usize = 16;
+/// A rectangle with this x asks for the report.
+const REPORT: u32 = u32::MAX;
+/// Each command's slot in the command page, and each answer's from
+/// `ANSWER_AT`: room for `2 * gpu::BATCH_MAX` of each.
+const SLOT: usize = 64;
+const ANSWER_SLOT: usize = 32;
+const _: () = assert!(2 * gpu::BATCH_MAX * SLOT <= ANSWER_AT && ANSWER_AT + 2 * gpu::BATCH_MAX * ANSWER_SLOT <= COMMAND_AREA as usize);
 
 struct Gpu {
     queue: Queue,
@@ -58,16 +75,43 @@ impl Gpu {
     /// One command (`length` bytes, already in the command page), and its
     /// answer's type.
     fn command(&mut self, length: usize, answer_size: usize) -> Option<u32> {
+        self.submit(0, length, answer_size)?;
+        self.notify();
+        if !self.wait(1) {
+            return None;
+        }
+        // SAFETY: the answer, written by the device, in the command page.
+        let answer = unsafe { core::slice::from_raw_parts(self.commands.add(ANSWER_AT), answer_size) };
+        gpu::answer(answer)
+    }
+
+    /// The command in slot `slot` (`length` bytes) put in the queue, its
+    /// answer to go into the answer slot of the same number.
+    fn submit(&mut self, slot: usize, length: usize, answer_size: usize) -> Option<u16> {
         let at = |offset: usize| self.commands_physical + offset as u64;
-        let command = Buffer { physical: at(0), length: length as u32, device_writes: false };
-        let answer = Buffer { physical: at(ANSWER_AT), length: answer_size as u32, device_writes: true };
-        self.queue.submit(&[command, answer])?;
+        let command = Buffer { physical: at(slot * SLOT), length: length as u32, device_writes: false };
+        let answer = Buffer { physical: at(ANSWER_AT + slot * ANSWER_SLOT), length: answer_size as u32, device_writes: true };
+        self.queue.submit(&[command, answer])
+    }
+
+    fn notify(&mut self) {
         // SAFETY: the notify register, inside the BAR.
         unsafe { self.notify.write_volatile(0) };
+    }
+
+    /// `count` commands answered; false if the device stopped answering.
+    fn wait(&mut self, count: usize) -> bool {
         let started = taaj::ticks();
-        while self.queue.take_used().is_none() {
+        let mut answered = 0;
+        loop {
+            while self.queue.take_used().is_some() {
+                answered += 1;
+            }
+            if answered >= count {
+                return true;
+            }
             if taaj::ticks() - started > 300 {
-                return None; // three seconds: the device is not answering
+                return false; // three seconds: the device is not answering
             }
             match self.interrupt {
                 Some(line) => {
@@ -76,28 +120,93 @@ impl Gpu {
                 None => taaj::yield_now(),
             }
         }
-        // SAFETY: the answer, written by the device, in the command page.
-        let answer = unsafe { core::slice::from_raw_parts(self.commands.add(ANSWER_AT), answer_size) };
-        gpu::answer(answer)
     }
 
     /// The command page, to write a command into.
     fn page(&mut self) -> &mut [u8] {
-        // SAFETY: the command page, mapped, the device not using it
-        // between commands.
-        unsafe { core::slice::from_raw_parts_mut(self.commands, ANSWER_AT) }
+        self.slot(0)
     }
 
-    /// `r` copied to the host and shown, fenced: waited for.
-    fn flush(&mut self, r: Rect, stride: u32) -> bool {
-        let Some(n) = gpu::transfer(self.page(), RESOURCE, r, stride) else { return false };
-        if self.command(n, gpu::HEADER) != Some(gpu::OK_NODATA) {
+    /// Slot `n` of the command page.
+    fn slot(&mut self, n: usize) -> &mut [u8] {
+        debug_assert!(n < 2 * gpu::BATCH_MAX);
+        // SAFETY: inside the command page (the assertion on SLOT), the
+        // device not using it between batches.
+        unsafe { core::slice::from_raw_parts_mut(self.commands.add(n * SLOT), SLOT) }
+    }
+
+    /// The batch copied to the host and shown: every rectangle's
+    /// TRANSFER_TO_HOST_2D and RESOURCE_FLUSH in their own slots, all
+    /// queued, the device told once. The device does a queue's commands
+    /// in order, so only the last flush is fenced: its answer means the
+    /// whole batch is on the screen - the one wait a vertical blank
+    /// would be.
+    fn flush(&mut self, batch: &Batch, stride: u32) -> bool {
+        let rects = batch.rects();
+        if rects.is_empty() {
+            return true;
+        }
+        // Two descriptors a command. The queue is sized from its room
+        // (`QUEUE_AREA`), far more than a batch needs - checked anyway.
+        if usize::from(self.queue.free()) < 2 * 2 * rects.len() {
             return false;
         }
         self.fence += 1;
         let fence = self.fence;
-        let Some(n) = gpu::flush(self.page(), RESOURCE, r, fence) else { return false };
-        self.command(n, gpu::HEADER) == Some(gpu::OK_NODATA)
+        for (n, r) in rects.iter().enumerate() {
+            let last = n + 1 == rects.len();
+            let Some(t) = gpu::transfer(self.slot(2 * n), RESOURCE, *r, stride) else { return false };
+            let Some(f) = gpu::flush(self.slot(2 * n + 1), RESOURCE, *r, last.then_some(fence)) else { return false };
+            if self.submit(2 * n, t, gpu::HEADER).is_none() || self.submit(2 * n + 1, f, gpu::HEADER).is_none() {
+                return false;
+            }
+        }
+        self.notify();
+        if !self.wait(2 * rects.len()) {
+            return false;
+        }
+        (0..2 * rects.len()).all(|n| {
+            // SAFETY: answer slot n, written by the device.
+            let answer = unsafe { core::slice::from_raw_parts(self.commands.add(ANSWER_AT + n * ANSWER_SLOT), gpu::HEADER) };
+            gpu::answer(answer) == Some(gpu::OK_NODATA)
+        })
+    }
+}
+
+/// What the flushes cost since the last report (`display bench`).
+#[derive(Default)]
+struct Costs {
+    batches: u64,
+    rects: u64,
+    /// Pixels copied to the host, and what joining each batch into one
+    /// rectangle - as before gpu-2 - would have copied.
+    pixels: u64,
+    joined: u64,
+    nanoseconds: u64,
+    longest: u64,
+}
+
+impl Costs {
+    fn add(&mut self, batch: &Batch, took: u64) {
+        self.batches += 1;
+        self.rects += batch.rects().len() as u64;
+        self.pixels += batch.area();
+        self.joined += batch.rects().iter().fold(Rect::default(), |all, r| if all.is_empty() { *r } else { all.union(r) }).area();
+        self.nanoseconds += took;
+        self.longest = self.longest.max(took);
+    }
+
+    fn print(&self, part: u32) {
+        let batches = self.batches.max(1);
+        println!(
+            "[gpu] bench part {part}: {} batches, {} rectangles, {} pixels copied to the host ({} joined into one a batch), {} us a batch, {} us the longest",
+            self.batches,
+            self.rects,
+            self.pixels,
+            self.joined,
+            self.nanoseconds / batches / 1000,
+            self.longest / 1000
+        );
     }
 }
 
@@ -204,7 +313,9 @@ fn main() -> i64 {
             return 5;
         }
     }
-    if !gpu.flush(full, stride) {
+    let mut whole = Batch::default();
+    whole.add(full);
+    if !gpu.flush(&whole, stride) {
         println!("[gpu] the first flush failed");
         return 5;
     }
@@ -234,43 +345,53 @@ fn main() -> i64 {
         println!("[gpu] init would not take the screen");
         return 6;
     }
-    // The display's flushes: every one waiting joined into one rectangle,
-    // then shown and waited for.
+    // The display's flushes: every rectangle waiting gathered into a
+    // batch, then shown and waited for.
     let mut flushed: u64 = 0;
+    let mut costs = Costs::default();
     loop {
-        let mut message = [0u8; FLUSH_SIZE];
-        let mut joined: Option<(u32, u32, u32, u32)> = None;
+        let mut message = [0u8; FLUSH_SIZE * gpu::BATCH_MAX];
+        let mut batch = Batch::default();
+        let mut report = None;
         loop {
-            // The first waited for; the rest only if already there.
-            if joined.is_some() && !matches!(taaj::poll(&[flushes]), Ok(Some(_))) {
+            // The first waited for; the rest only if already there - and
+            // none after a report, which closes what came before it.
+            if report.is_some() || (!batch.is_empty() && !matches!(taaj::poll(&[flushes]), Ok(Some(_)))) {
                 break;
             }
             match taaj::receive(flushes, &mut message, &mut []) {
-                Ok((FLUSH_SIZE, _)) => {
-                    let field = |n: usize| u32::from_le_bytes([message[4 * n], message[4 * n + 1], message[4 * n + 2], message[4 * n + 3]]);
-                    let (x, y) = (field(0).min(width), field(1).min(height));
-                    let (right, bottom) = (x.saturating_add(field(2)).min(width), y.saturating_add(field(3)).min(height));
-                    joined = Some(match joined {
-                        None => (x, y, right, bottom),
-                        Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(right), y1.max(bottom)),
-                    });
+                Ok((n, _)) => {
+                    for one in message[..n - n % FLUSH_SIZE].chunks_exact(FLUSH_SIZE) {
+                        let field = |n: usize| u32::from_le_bytes([one[4 * n], one[4 * n + 1], one[4 * n + 2], one[4 * n + 3]]);
+                        if field(0) == REPORT {
+                            report = Some(field(1));
+                            continue;
+                        }
+                        let (x, y) = (field(0).min(width), field(1).min(height));
+                        let (right, bottom) = (x.saturating_add(field(2)).min(width), y.saturating_add(field(3)).min(height));
+                        batch.add(Rect { x, y, width: right - x, height: bottom - y });
+                    }
                 }
-                Ok(_) => {}
                 Err(_) => {
                     println!("[gpu] the display is gone");
                     return 0;
                 }
             }
         }
-        if let Some((x0, y0, x1, y1)) = joined.filter(|&(x0, y0, x1, y1)| x1 > x0 && y1 > y0) {
-            if !gpu.flush(Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }, stride) {
+        if !batch.is_empty() {
+            let start = taaj::monotonic_ns();
+            if !gpu.flush(&batch, stride) {
                 println!("[gpu] a flush failed");
             }
+            costs.add(&batch, taaj::monotonic_ns() - start);
             flushed += 1;
             if flushed == 1 {
                 println!("[gpu] the display's first flush shown");
             }
         }
+        if let Some(part) = report {
+            costs.print(part);
+            costs = Costs::default();
+        }
     }
 }
-

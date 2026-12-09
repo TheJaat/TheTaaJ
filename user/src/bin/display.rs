@@ -240,9 +240,10 @@ struct Screen {
     /// screen (K124, `gui::screen`): 1 but on a screen of many pixels.
     scale: u32,
     /// A virtio GPU's screen (K123): where the flushes are told, and what
-    /// changed since the last one, in the screen's pixels.
+    /// changed since the last one, in the screen's pixels - rectangles
+    /// kept apart (gpu-2), so the host copies only what changed.
     gpu: Option<Handle>,
-    changed: Rect,
+    changed: virtio::gpu::Batch,
 }
 
 impl Screen {
@@ -260,26 +261,44 @@ impl Screen {
     /// `rect` of the screen (its pixels) was drawn: for the GPU to show.
     fn touch(&mut self, rect: Rect) {
         if self.gpu.is_some() {
-            self.changed = if self.changed.is_empty() { rect } else { self.changed.union(&rect) };
+            let on = rect.clip(&Rect::new(0, 0, self.fb.width, self.fb.height));
+            if !on.is_empty() {
+                // Clipped to the screen: x and y are not negative.
+                self.changed.add(virtio::gpu::Rect { x: on.x as u32, y: on.y as u32, width: on.width, height: on.height });
+            }
         }
     }
 
     /// What changed, told to the GPU's driver (K123): it copies it to the
-    /// host's screen and shows it.
+    /// host's screen and shows it. One message, every rectangle in it.
     fn flush(&mut self) {
         let Some(gpu) = self.gpu else { return };
-        let changed = core::mem::take(&mut self.changed).clip(&Rect::new(0, 0, self.fb.width, self.fb.height));
-        if changed.is_empty() {
+        if self.changed.is_empty() {
             return;
         }
+        let mut message = [0u8; 16 * virtio::gpu::BATCH_MAX];
+        let mut length = 0;
+        for r in self.changed.rects() {
+            for field in [r.x, r.y, r.width, r.height] {
+                message[length..length + 4].copy_from_slice(&field.to_le_bytes());
+                length += 4;
+            }
+        }
+        // A driver with no room: these join the next flush.
+        if taaj::send(gpu, &message[..length], &[]).is_ok() {
+            self.changed = virtio::gpu::Batch::default();
+        }
+    }
+
+    /// `display bench`: the GPU's driver asked what the flushes since
+    /// the last report cost - it prints it, `part` naming the part.
+    fn report(&mut self, part: u32) {
+        let Some(gpu) = self.gpu else { return };
+        self.flush();
         let mut message = [0u8; 16];
-        for (n, field) in [changed.x as u32, changed.y as u32, changed.width, changed.height].iter().enumerate() {
-            message[4 * n..4 * n + 4].copy_from_slice(&field.to_le_bytes());
-        }
-        // A driver with no room: this flush joins the next.
-        if taaj::send(gpu, &message, &[]).is_err() {
-            self.changed = changed;
-        }
+        message[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        message[4..8].copy_from_slice(&part.to_le_bytes());
+        let _ = taaj::send(gpu, &message, &[]);
     }
 
     /// The desktop's size: the screen's, scaled down.
@@ -1636,6 +1655,9 @@ impl Server {
             took[TIMES / 2] / 1000,
             took[0] / 1000
         );
+        // On a virtio GPU, what those cost the driver: each composition
+        // is the whole screen copied to the host.
+        self.screen.report(1);
 
         const STEPS: i32 = 100;
         let Some(frame) = self.terminal.and_then(|id| self.desktop.window(id)).map(|window| window.frame()) else {
@@ -1652,6 +1674,7 @@ impl Server {
             let response = server.desktop.pointer(x, y, buttons);
             server.apply(response);
             server.flush();
+            server.screen.flush();
         };
         step(self, x, LEFT);
         for dx in (1..=STEPS).chain((0..STEPS).rev()) {
@@ -1665,6 +1688,26 @@ impl Server {
             elapsed / 1_000_000,
             frames * 1_000_000_000 / elapsed
         );
+        self.screen.report(2);
+
+        // Two small changes at opposite corners each frame - an arrow at
+        // one, a clock at the other (gpu-2): on a virtio GPU, two small
+        // copies to the host, where one rectangle joining them was the
+        // whole screen.
+        const CORNER: u32 = 16;
+        let start = taaj::monotonic_ns();
+        for _ in 0..STEPS {
+            self.compose(Rect::new(0, 0, CORNER, CORNER));
+            self.compose(Rect::new(screen.width as i32 - CORNER as i32, screen.height as i32 - CORNER as i32, CORNER, CORNER));
+            self.screen.flush();
+        }
+        let elapsed = (taaj::monotonic_ns() - start).max(1);
+        println!(
+            "[display] two corners changed each frame: {STEPS} frames in {} us, {} frames/s",
+            elapsed / 1000,
+            STEPS as u64 * 1_000_000_000 / elapsed
+        );
+        self.screen.report(3);
 
         if drawn {
             self.screen.show_arrow(&mut mouse.arrow, mouse.x, mouse.y);
@@ -1919,7 +1962,7 @@ fn main() -> i64 {
         return 4;
     };
     let mut server = Server {
-        screen: Screen { fb, base, format, scale: screen_scale, gpu, changed: Rect::default() },
+        screen: Screen { fb, base, format, scale: screen_scale, gpu, changed: virtio::gpu::Batch::default() },
         back,
         backdrop,
         theme: Theme::new(format),

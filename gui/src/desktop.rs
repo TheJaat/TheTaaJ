@@ -274,24 +274,68 @@ impl Window {
     }
 }
 
-/// Up to four rectangles of the screen to draw again. More are merged
-/// into one that holds them all: drawing a little too much is right,
-/// drawing too little is not.
+/// Up to four rectangles of the screen to draw again. One inside
+/// another adds nothing. A fifth joins the two - of the five - whose
+/// union wastes the fewest pixels (gpu-2): drawing a little too much is
+/// right, drawing too little is not, but joining all five into one
+/// could redraw the whole screen for an arrow at one corner and a clock
+/// at the other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Damage {
     rects: [Rect; 4],
     count: usize,
 }
 
+/// A rectangle's pixels, as u64 (no overflow for any u32 sizes).
+fn area(r: &Rect) -> u64 {
+    u64::from(r.width) * u64::from(r.height)
+}
+
+/// Whether `inner` lies wholly inside `outer`.
+fn covers(outer: &Rect, inner: &Rect) -> bool {
+    let end = |r: &Rect| (i64::from(r.x) + i64::from(r.width), i64::from(r.y) + i64::from(r.height));
+    let ((or, ob), (ir, ib)) = (end(outer), end(inner));
+    inner.x >= outer.x && inner.y >= outer.y && ir <= or && ib <= ob
+}
+
 impl Damage {
     pub fn add(&mut self, rect: Rect) {
-        if rect.is_empty() {
+        if rect.is_empty() || self.rects().iter().any(|had| covers(had, &rect)) {
             return;
         }
+        let mut kept = 0;
+        for i in 0..self.count {
+            if !covers(&rect, &self.rects[i]) {
+                self.rects[kept] = self.rects[i];
+                kept += 1;
+            }
+        }
+        self.count = kept;
         if self.count == self.rects.len() {
-            let all = self.rects.iter().fold(Rect::default(), |all, r| all.union(r));
-            self.rects[0] = all;
-            self.count = 1;
+            let mut all = [Rect::default(); 5];
+            all[..4].copy_from_slice(&self.rects);
+            all[4] = rect;
+            let waste = |a: &Rect, b: &Rect| area(&a.union(b)).saturating_sub(area(a) + area(b));
+            let mut best = (0, 1, u64::MAX);
+            for i in 0..all.len() {
+                for j in i + 1..all.len() {
+                    let w = waste(&all[i], &all[j]);
+                    if w < best.2 {
+                        best = (i, j, w);
+                    }
+                }
+            }
+            let (i, j, _) = best;
+            let joined = all[i].union(&all[j]);
+            self.count = 0;
+            for (n, r) in all.iter().enumerate() {
+                if n != i && n != j {
+                    self.rects[self.count] = *r;
+                    self.count += 1;
+                }
+            }
+            // The joined pair may now cover some of the others.
+            return self.add(joined);
         }
         self.rects[self.count] = rect;
         self.count += 1;
@@ -1382,7 +1426,7 @@ mod tests {
     }
 
     #[test]
-    fn damage_beyond_four_rectangles_becomes_one_that_holds_them() {
+    fn damage_beyond_four_rectangles_joins_the_cheapest_pair() {
         let mut damage = Damage::default();
         damage.add(Rect::default()); // empty: nothing
         assert!(damage.is_empty());
@@ -1390,7 +1434,22 @@ mod tests {
             damage.add(Rect::new(n * 10, 0, 5, 5));
         }
         assert_eq!(damage.rects().len(), 4);
+        // A fifth far away: the first two squares (5 pixels apart) are
+        // joined - not all five into one 101x101 rectangle.
         damage.add(Rect::new(100, 100, 1, 1));
-        assert_eq!(damage.rects(), &[Rect::new(0, 0, 35, 5), Rect::new(100, 100, 1, 1)]);
+        assert_eq!(damage.rects(), &[Rect::new(20, 0, 5, 5), Rect::new(30, 0, 5, 5), Rect::new(100, 100, 1, 1), Rect::new(0, 0, 15, 5)]);
+        // Inside one already there: nothing. Covering some: they go.
+        damage.add(Rect::new(1, 1, 2, 2));
+        assert_eq!(damage.rects().len(), 4);
+        damage.add(Rect::new(0, 0, 40, 5));
+        assert_eq!(damage.rects(), &[Rect::new(100, 100, 1, 1), Rect::new(0, 0, 40, 5)]);
+        // The arrow at one corner of a 1024x768 screen, the clock at the
+        // other, three windows' changes: never the whole screen.
+        let mut damage = Damage::default();
+        for r in [Rect::new(0, 0, 16, 16), Rect::new(964, 748, 60, 20), Rect::new(300, 300, 40, 10), Rect::new(310, 312, 40, 10), Rect::new(600, 100, 8, 16)] {
+            damage.add(r);
+        }
+        let drawn: u64 = damage.rects().iter().map(area).sum();
+        assert!(drawn < 3000, "{drawn} pixels drawn for 2464 changed");
     }
 }
