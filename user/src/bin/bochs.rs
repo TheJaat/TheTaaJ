@@ -1,0 +1,170 @@
+//! bochs - the driver of QEMU's standard VGA and bochs-display (PCI
+//! 1234:1111): it sets the screen's mode (K217's first modesetting
+//! driver; the `bochs` crate has the registers).
+//!
+//! The firmware leaves the device in a mode of its own, and the kernel
+//! gives init that framebuffer; the display draws on it. This driver
+//! leaves that mode alone until asked for another: `mode 800x600`
+//! (user/src/bin/mode.rs) asks on "screen.mode". It then sets the mode,
+//! and gives init the new framebuffer - BAR 0, the whole video memory,
+//! described for the new size - as the virtio GPU's driver gives its
+//! screen; init starts the display and the terminal again on it (their
+//! windows are kept: K146).
+//!
+//! Requests on "screen.mode", each with a channel for the answer:
+//!   "WxH"  set that mode: answered "WxH", or "error: ..." (nothing
+//!          changed)
+//!   ""     the modes it offers: "WxH WxH ...", the current first
+//!
+//! Startup handles, from init:
+//!   1  the device's handle (its BARs: 0 the video memory, 2 the
+//!      registers)
+//!   2  the requests
+//!   3  to init: "framebuffer", the description, and the memory
+
+#![no_std]
+#![no_main]
+
+use core::fmt::Write;
+
+use abi::FramebufferInfo;
+use bochs::{Dispi, Mode, Refused, Registers, DISPI_OFFSET};
+use taaj::{println, Handle};
+
+taaj::program!(main);
+
+/// The DISPI registers, in the mapped BAR 2.
+struct Mapped(*mut u8);
+
+impl Registers for Mapped {
+    fn read(&mut self, index: usize) -> u16 {
+        // SAFETY: inside BAR 2 (`start` checked it reaches past the
+        // DISPI block), 2-aligned.
+        unsafe { self.0.add(DISPI_OFFSET + 2 * index).cast::<u16>().read_volatile() }
+    }
+    fn write(&mut self, index: usize, value: u16) {
+        // SAFETY: as `read`.
+        unsafe { self.0.add(DISPI_OFFSET + 2 * index).cast::<u16>().write_volatile(value) }
+    }
+}
+
+fn start(device: Handle) -> Result<(Dispi<Mapped>, Handle), &'static str> {
+    let (registers, bar2) = taaj::device::bar(device, 2).map_err(|_| "it has no register BAR (2)")?;
+    if bar2.io || bar2.size < (DISPI_OFFSET + 0x20) as u64 {
+        return Err("its BAR 2 is not the DISPI registers' page");
+    }
+    let (memory, bar0) = taaj::device::bar(device, 0).map_err(|_| "it has no video memory BAR (0)")?;
+    if bar0.io {
+        return Err("its BAR 0 is not memory");
+    }
+    let base = taaj::memory_map(registers, true).map_err(|_| "its registers cannot be mapped")?;
+    let dispi = Dispi::new(Mapped(base), bar0.size).map_err(|_| "its registers do not answer as DISPI's")?;
+    Ok((dispi, memory))
+}
+
+fn describe(mode: Mode) -> FramebufferInfo {
+    FramebufferInfo { width: mode.width, height: mode.height, pitch: mode.pitch, bpp: 32, red_size: 8, red_shift: 16, green_size: 8, green_shift: 8, blue_size: 8, blue_shift: 0 }
+}
+
+fn why(refused: Refused) -> &'static str {
+    match refused {
+        Refused::NotBochs(_) => "not a DISPI device",
+        Refused::BadSize => "not a size it takes: each side from 8, the width a multiple of 8",
+        Refused::TooBig { .. } => "more than its video memory holds",
+        Refused::NotTaken(_) => "the device did not take it",
+    }
+}
+
+fn main() -> i64 {
+    let (Some(device), Some(requests), Some(to_init)) = (taaj::startup_handle(0), taaj::startup_handle(1), taaj::startup_handle(2)) else {
+        println!("[bochs] started without its handles");
+        return 1;
+    };
+    let (mut dispi, memory) = match start(device) {
+        Ok(started) => started,
+        Err(why) => {
+            println!("[bochs] {why}");
+            return 2;
+        }
+    };
+    let mut current = dispi.current();
+    match current {
+        Some(mode) => println!("[bochs] QEMU's VGA, {} MiB: the firmware's {}x{} kept until another is asked", dispi.memory >> 20, mode.width, mode.height),
+        None => println!("[bochs] QEMU's VGA, {} MiB: no mode set by the firmware", dispi.memory >> 20),
+    }
+    let mut message = [0u8; 64];
+    let mut handles = [0u64; 1];
+    loop {
+        let Ok((n, count)) = taaj::receive(requests, &mut message, &mut handles) else { return 0 };
+        let answer = (count == 1).then_some(handles[0]);
+        let mut reply = heapless_text();
+        let asked = core::str::from_utf8(&message[..n]).unwrap_or("?");
+        if asked.trim().is_empty() {
+            let mut first = true;
+            for mode in current.into_iter().chain(dispi.modes().filter(|m| Some(*m) != current)) {
+                let _ = write!(reply, "{}{}x{}", if first { "" } else { " " }, mode.width, mode.height);
+                first = false;
+            }
+            println!("[bochs] asked for the modes: {}", core::str::from_utf8(reply.as_bytes()).unwrap_or("?"));
+        } else {
+            match bochs::parse_size(asked).ok_or(Refused::BadSize).and_then(|(w, h)| dispi.set(w, h)) {
+                Ok(mode) => {
+                    current = Some(mode);
+                    // The new screen, to init: the whole video memory,
+                    // which every mode fits in.
+                    let mut told = [0u8; 11 + FramebufferInfo::SIZE];
+                    told[..11].copy_from_slice(b"framebuffer");
+                    told[11..].copy_from_slice(&describe(mode).to_bytes());
+                    let rights = abi::rights::READ | abi::rights::WRITE | abi::rights::DUPLICATE | abi::rights::TRANSFER;
+                    let given = taaj::duplicate(memory, rights).ok().is_some_and(|copy| {
+                        let sent = taaj::send(to_init, &told, &[copy]).is_ok();
+                        if !sent {
+                            let _ = taaj::close(copy);
+                        }
+                        sent
+                    });
+                    println!("[bochs] the screen is now {}x{}", mode.width, mode.height);
+                    if given {
+                        let _ = write!(reply, "{}x{}", mode.width, mode.height);
+                    } else {
+                        let _ = write!(reply, "error: set, but init would not take the new screen");
+                    }
+                }
+                Err(refused) => {
+                    let _ = write!(reply, "error: {asked}: {}", why(refused));
+                    println!("[bochs] asked for {asked}: refused - {}", why(refused));
+                }
+            }
+        }
+        if let Some(answer) = answer {
+            let _ = taaj::send(answer, reply.as_bytes(), &[]);
+            let _ = taaj::close(answer);
+        }
+    }
+}
+
+/// A short text, without the heap.
+struct Text {
+    bytes: [u8; 192],
+    length: usize,
+}
+
+fn heapless_text() -> Text {
+    Text { bytes: [0; 192], length: 0 }
+}
+
+impl Text {
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+impl Write for Text {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let room = self.bytes.len() - self.length;
+        let take = s.len().min(room);
+        self.bytes[self.length..self.length + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.length += take;
+        Ok(())
+    }
+}

@@ -1,0 +1,10 @@
+# QEMU's standard VGA (K217): the screen's mode set when asked - `mode
+# 800x600` asks on "screen.mode"; the new screen goes to init, which
+# starts the display and the terminal again on it. Only where that VGA
+# is the screen the firmware set up.
+when bochs
+grant bochs.device none
+grant bochs.requests.in receive
+grant bochs.told.tx send
+serves screen.mode bochs.requests.out send
+priority interactive

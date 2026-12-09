@@ -33,7 +33,8 @@ pub enum Kind {
     Card,
     /// An xHCI controller, and the keyboards, mice and sticks on it.
     Usb,
-    /// A virtio GPU, for a machine whose firmware gave no screen.
+    /// A virtio GPU, for a machine whose firmware gave no screen; and
+    /// QEMU's standard VGA, whose mode can be changed (K217).
     Gpu,
     /// A virtio keyboard, mouse or tablet (AArch64's).
     Input,
@@ -57,6 +58,10 @@ impl Kind {
             Kind::Disk => 1 + TARGETS,
             // Two networks, through a card each (K57).
             Kind::Card => 2,
+            // A virtio GPU and a standard VGA side by side (K217): each
+            // has its own driver and is kept apart by init, so the one
+            // found first must not leave the other undriven.
+            Kind::Gpu => 2,
             _ => 1,
         }
     }
@@ -178,6 +183,10 @@ pub const DRIVERS: &[Driver] = &[
     // The screen's pixels, then the control queue and a command page
     // (user/src/bin/gpu.rs): all a device may have, 2 MiB - 800x600.
     Driver { name: "gpu", kind: Kind::Gpu, dma_pages: GPU_DMA_PAGES, matches: Match::PciIds(virtio::PCI_VENDOR, &[virtio::modern::PCI_DEVICE_GPU]) },
+    // QEMU's standard VGA and bochs-display (K217): no DMA - its screen
+    // is its own video memory, BAR 0 (user/src/bin/bochs.rs). (A page all
+    // the same: every driver here is given some.)
+    Driver { name: "bochs", kind: Kind::Gpu, dma_pages: 1, matches: Match::PciIds(EDU_VENDOR, &[BOCHS_DEVICE]) },
     // One small queue of events (two pages), and the events (one).
     Driver { name: "hid", kind: Kind::Input, dma_pages: 3, matches: Match::Mmio(virtio::mmio::DEVICE_INPUT) },
     // The sound card (K47): the buffer descriptor list (a page), then a
@@ -194,6 +203,8 @@ pub const DRIVERS: &[Driver] = &[
 /// QEMU's "edu" device (hw/misc/edu.c).
 pub const EDU_VENDOR: u16 = 0x1234;
 pub const EDU_DEVICE: u16 = 0x11e8;
+/// QEMU's standard VGA and bochs-display (the same vendor as edu's).
+pub const BOCHS_DEVICE: u16 = 0x1111;
 
 impl Match {
     fn pci(&self, pci: &Pci) -> bool {
@@ -305,15 +316,17 @@ mod tests {
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 2)), Some("blk"));
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_NETWORK, 2)), Some("nic"));
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_INPUT, 1)), Some("hid"));
+        // QEMU's standard VGA, and bochs-display (K217).
+        assert_eq!(name(for_pci(&pci(0x1234, 0x1111, (3, 0, 0)))), Some("bochs"));
+        assert_eq!(name(for_pci(&pci(0x1234, 0x1111, (3, 0x80, 0)))), Some("bochs"), "bochs-display");
     }
 
     #[test]
     fn what_has_no_driver_gets_none() {
-        // The host bridge, a VGA card, a virtio console, an unknown
+        // The host bridge, a virtio console, an unknown
         // interface version, an xHCI's class with another interface
         // (an EHCI controller), an Intel card the driver does not know.
         assert_eq!(name(for_pci(&pci(0x8086, 0x1237, (6, 0, 0)))), None);
-        assert_eq!(name(for_pci(&pci(0x1234, 0x1111, (3, 0, 0)))), None);
         assert_eq!(name(for_pci(&pci(0x1af4, 0x1003, (7, 0x80, 0)))), None);
         assert_eq!(name(for_mmio(virtio::mmio::DEVICE_BLOCK, 3)), None);
         assert_eq!(name(for_mmio(3, 2)), None);
@@ -355,9 +368,11 @@ mod tests {
         assert_eq!(taken.take(Kind::Card), Some(1), "a second card: a second network (K57)");
         assert_eq!(taken.take(Kind::Card), None);
         // One of each of the rest.
-        for kind in [Kind::Usb, Kind::Gpu, Kind::Audio] {
+        for kind in [Kind::Usb, Kind::Audio] {
             assert_eq!((taken.take(kind), taken.take(kind)), (Some(0), None), "{kind:?}");
         }
+        // Two screens: a virtio GPU and a standard VGA (K217).
+        assert_eq!((taken.take(Kind::Gpu), taken.take(Kind::Gpu), taken.take(Kind::Gpu)), (Some(0), Some(1), None));
         for n in 0..4 {
             assert_eq!(taken.take(Kind::Input), Some(n));
         }

@@ -78,6 +78,9 @@ mod tests;
 pub const FACTS: &[&str] = &[
     // A screen the firmware or a GPU made.
     "framebuffer",
+    // That screen is QEMU's standard VGA, whose mode a driver can set
+    // (K217).
+    "bochs",
     // The serial port is the terminal: no display, no window.
     "serial-terminal",
     // A terminal of some kind to show text on.
