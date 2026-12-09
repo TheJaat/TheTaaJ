@@ -1,0 +1,525 @@
+//! Input methods (K234): text a keyboard has no keys for, composed from
+//! keys it has. While one is on, the letters typed are not sent to the
+//! window as they come: they are the *composition*, shown at the caret
+//! with the *candidates* - what they may stand for - under it, and only
+//! the candidate chosen is sent, as if it had been typed.
+//!
+//! This is the state machine, the same for every method: what each key
+//! does to the composition, which candidates show, what is committed.
+//! The `ime` program runs it in a window of its own, which the display
+//! hands the keys to while the method is on (Ctrl+Space), and types what
+//! it commits into the window they were meant for.
+//! The first method is pinyin - Chinese written with the Latin letters
+//! of its sounds ("nihao" for 你好) - from a small table of common
+//! syllables and phrases: the fonts on the disk have every character of
+//! GB 2312, so whatever it offers can be shown. A bigger dictionary, and
+//! other methods (Japanese kana to kanji, Korean jamo to syllables, the
+//! Indian scripts' transliterations), are tables and rules on the same
+//! machine.
+//!
+//! The keys, as pinyin input methods have them everywhere:
+//!   a-z      add a letter to the composition
+//!   space    commit the first candidate (the letters, if there is none)
+//!   1-9      commit that candidate of the page shown
+//!   - =      the page before, the page after
+//!   Enter    commit the letters as they are
+//!   Backspace  take the last letter back; Escape  forget them all
+//! A candidate standing for only the first syllables commits those, and
+//! the rest stay to be composed ("nihao": 你 takes "ni", "hao" stays).
+//! With nothing composed every key goes to the window as it always does.
+
+use crate::Key;
+
+/// The most letters composed at once.
+pub const LETTERS_MAX: usize = 24;
+/// The candidates shown at once, numbered 1 to 9.
+pub const PAGE: usize = 9;
+/// The most candidates one composition has.
+pub const CANDIDATES_MAX: usize = 32;
+/// The most bytes one commit is.
+pub const COMMIT_MAX: usize = 64;
+
+/// The input methods there are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Pinyin,
+}
+
+impl Method {
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Pinyin => "pinyin",
+        }
+    }
+
+    pub fn from_name(name: &[u8]) -> Option<Method> {
+        (name == b"pinyin").then_some(Method::Pinyin)
+    }
+}
+
+/// What a key did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Not the method's: the window gets the key as usual.
+    Pass,
+    /// Taken; the composition or the page changed - shown again.
+    Shown,
+    /// Taken: `Ime::committed` is to be sent to the window. Whether
+    /// letters are still being composed after it.
+    Commit { composing: bool },
+    /// Taken: the composition was given up (Escape, or its last letter
+    /// taken back) - nothing to show any more.
+    Closed,
+}
+
+/// One candidate: its text, and how many of the letters it stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub text: &'static str,
+    pub letters: usize,
+}
+
+/// An input method, on.
+pub struct Ime {
+    method: Method,
+    letters: [u8; LETTERS_MAX],
+    count: usize,
+    page: usize,
+    committed: [u8; COMMIT_MAX],
+    committed_len: usize,
+}
+
+impl Ime {
+    pub fn new(method: Method) -> Ime {
+        Ime { method, letters: [0; LETTERS_MAX], count: 0, page: 0, committed: [0; COMMIT_MAX], committed_len: 0 }
+    }
+
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    /// The letters being composed (ASCII).
+    pub fn composition(&self) -> &str {
+        core::str::from_utf8(&self.letters[..self.count]).unwrap_or("")
+    }
+
+    pub fn composing(&self) -> bool {
+        self.count > 0
+    }
+
+    /// What the last `Commit` sends, as UTF-8.
+    pub fn committed(&self) -> &[u8] {
+        &self.committed[..self.committed_len]
+    }
+
+    /// The page of candidates shown (0 first).
+    pub fn page(&self) -> usize {
+        self.page
+    }
+
+    /// Every candidate of the composition: the phrases that are all its
+    /// letters first, then the characters of the longest syllable it
+    /// starts with. How many were written to `out`.
+    pub fn candidates(&self, out: &mut [Candidate; CANDIDATES_MAX]) -> usize {
+        let letters = self.composition();
+        let mut n = 0;
+        let mut push = |c: Candidate| {
+            if n < CANDIDATES_MAX && !out[..n].contains(&c) {
+                out[n] = c;
+                n += 1;
+            }
+        };
+        for &(spelled, phrase) in PHRASES {
+            if spelled == letters {
+                push(Candidate { text: phrase, letters: letters.len() });
+            }
+        }
+        if let Some(&(syllable, chars)) = SYLLABLES.iter().filter(|(s, _)| letters.starts_with(s)).max_by_key(|(s, _)| s.len()) {
+            for (at, c) in chars.char_indices() {
+                push(Candidate { text: &chars[at..at + c.len_utf8()], letters: syllable.len() });
+            }
+        }
+        n
+    }
+
+    /// The candidates of the page shown.
+    pub fn shown<'a>(&self, out: &'a mut [Candidate; CANDIDATES_MAX]) -> &'a [Candidate] {
+        let n = self.candidates(out);
+        let start = (self.page * PAGE).min(n);
+        &out[start..(start + PAGE).min(n)]
+    }
+
+    /// One key, while the method is on.
+    pub fn key(&mut self, key: Key) -> Outcome {
+        match key {
+            Key::Char(c) if c.is_ascii_lowercase() => {
+                if self.count == LETTERS_MAX {
+                    return Outcome::Shown;
+                }
+                self.letters[self.count] = c as u8;
+                self.count += 1;
+                self.page = 0;
+                Outcome::Shown
+            }
+            _ if self.count == 0 => Outcome::Pass,
+            Key::Char(' ') => self.choose(0),
+            Key::Char(d @ '1'..='9') => self.choose(self.page * PAGE + (d as usize - '1' as usize)),
+            Key::Char('=') => {
+                let mut all = [EMPTY; CANDIDATES_MAX];
+                if (self.page + 1) * PAGE < self.candidates(&mut all) {
+                    self.page += 1;
+                }
+                Outcome::Shown
+            }
+            Key::Char('-') => {
+                self.page = self.page.saturating_sub(1);
+                Outcome::Shown
+            }
+            Key::Enter => {
+                let (letters, count) = (self.letters, self.count);
+                self.commit(&letters[..count], count)
+            }
+            Key::Backspace => {
+                self.count -= 1;
+                self.page = 0;
+                if self.count == 0 {
+                    Outcome::Closed
+                } else {
+                    Outcome::Shown
+                }
+            }
+            Key::Escape => {
+                self.count = 0;
+                self.page = 0;
+                Outcome::Closed
+            }
+            // Anything else is held back while composing: a key that
+            // went to the window now would land before the text.
+            _ => Outcome::Shown,
+        }
+    }
+
+    /// Candidate `n` (of all) committed: none there, nothing happens -
+    /// but space with no candidates commits the letters.
+    fn choose(&mut self, n: usize) -> Outcome {
+        let mut all = [EMPTY; CANDIDATES_MAX];
+        let count = self.candidates(&mut all);
+        match all[..count].get(n) {
+            Some(c) => self.commit(c.text.as_bytes(), c.letters),
+            None if n == 0 => {
+                let (letters, count) = (self.letters, self.count);
+                self.commit(&letters[..count], count)
+            }
+            None => Outcome::Shown,
+        }
+    }
+
+    /// `text` committed, standing for the first `letters` letters: those
+    /// taken, the rest left to compose.
+    fn commit(&mut self, text: &[u8], letters: usize) -> Outcome {
+        let length = text.len().min(COMMIT_MAX);
+        self.committed[..length].copy_from_slice(&text[..length]);
+        self.committed_len = length;
+        self.letters.copy_within(letters..self.count, 0);
+        self.count -= letters;
+        self.page = 0;
+        Outcome::Commit { composing: self.count > 0 }
+    }
+}
+
+const EMPTY: Candidate = Candidate { text: "", letters: 0 };
+
+/// Common syllables and their commonest characters, commonest first.
+const SYLLABLES: &[(&str, &str)] = &[
+    ("a", "啊阿"),
+    ("ai", "爱哎矮"),
+    ("an", "安按暗岸"),
+    ("ba", "八吧把爸巴"),
+    ("bai", "白百摆败"),
+    ("ban", "半班办板"),
+    ("bao", "包报保宝抱"),
+    ("bei", "北被备杯背"),
+    ("ben", "本笨奔"),
+    ("bi", "比笔必币闭"),
+    ("bian", "边变便遍"),
+    ("biao", "表标"),
+    ("bie", "别"),
+    ("bu", "不部步布补"),
+    ("cai", "才菜采彩"),
+    ("chang", "长常场唱厂"),
+    ("che", "车"),
+    ("chi", "吃持迟尺"),
+    ("chu", "出处初除"),
+    ("da", "大打达答"),
+    ("dai", "带代待袋"),
+    ("dan", "但单蛋担"),
+    ("dao", "到道倒刀"),
+    ("de", "的得德"),
+    ("deng", "等灯"),
+    ("di", "地第低弟底"),
+    ("dian", "点电店"),
+    ("dong", "东动懂冬"),
+    ("dou", "都斗豆"),
+    ("duo", "多夺朵"),
+    ("er", "二而儿耳"),
+    ("fa", "发法"),
+    ("fan", "饭反范"),
+    ("fang", "方放房"),
+    ("fei", "飞非费"),
+    ("fen", "分份"),
+    ("feng", "风丰封"),
+    ("fu", "父服福夫"),
+    ("gao", "高告搞"),
+    ("ge", "个哥歌各"),
+    ("gei", "给"),
+    ("gen", "跟根"),
+    ("gong", "工公共功"),
+    ("guo", "国过果"),
+    ("hai", "还海孩"),
+    ("han", "汉喊寒"),
+    ("hao", "好号"),
+    ("he", "和喝河合"),
+    ("hen", "很"),
+    ("hou", "后候厚"),
+    ("hua", "话花化画"),
+    ("huan", "欢换还"),
+    ("hui", "会回"),
+    ("jia", "家加"),
+    ("jian", "见件间"),
+    ("jiao", "叫教较"),
+    ("jie", "姐接节"),
+    ("jin", "进今金近"),
+    ("jing", "经京精"),
+    ("jiu", "就九酒"),
+    ("kai", "开"),
+    ("kan", "看"),
+    ("ke", "可课客"),
+    ("lai", "来"),
+    ("lao", "老"),
+    ("le", "了乐"),
+    ("li", "里理力"),
+    ("liang", "两亮"),
+    ("mai", "买卖"),
+    ("man", "慢满"),
+    ("mao", "毛猫"),
+    ("me", "么"),
+    ("mei", "没美每妹"),
+    ("men", "们门"),
+    ("mian", "面"),
+    ("ming", "名明"),
+    ("na", "那拿哪"),
+    ("nan", "南男难"),
+    ("ne", "呢"),
+    ("neng", "能"),
+    ("ni", "你尼泥"),
+    ("nian", "年念"),
+    ("nin", "您"),
+    ("peng", "朋"),
+    ("qi", "七起气期"),
+    ("qian", "前钱千"),
+    ("qing", "请情清青"),
+    ("qu", "去取区"),
+    ("ren", "人认"),
+    ("ri", "日"),
+    ("san", "三"),
+    ("shang", "上商"),
+    ("shao", "少"),
+    ("shei", "谁"),
+    ("shen", "什身深"),
+    ("sheng", "生声"),
+    ("shi", "是时十事"),
+    ("shou", "手首"),
+    ("shu", "书数"),
+    ("shui", "水谁睡"),
+    ("shuo", "说"),
+    ("si", "四思死"),
+    ("ta", "他她它"),
+    ("tai", "太台"),
+    ("tian", "天"),
+    ("ting", "听"),
+    ("tong", "同"),
+    ("wai", "外"),
+    ("wan", "完晚万"),
+    ("wang", "王往"),
+    ("wei", "为位"),
+    ("wen", "问文"),
+    ("wo", "我"),
+    ("wu", "五无午"),
+    ("xi", "西系喜"),
+    ("xia", "下夏"),
+    ("xian", "先现"),
+    ("xiang", "想向"),
+    ("xiao", "小笑"),
+    ("xie", "谢些写"),
+    ("xin", "新心"),
+    ("xing", "行星"),
+    ("xue", "学雪"),
+    ("yao", "要"),
+    ("ye", "也夜"),
+    ("yi", "一以已"),
+    ("you", "有又"),
+    ("yu", "鱼雨语"),
+    ("yue", "月"),
+    ("zai", "在再"),
+    ("zao", "早"),
+    ("zen", "怎"),
+    ("zhe", "这着"),
+    ("zhen", "真"),
+    ("zheng", "正"),
+    ("zhi", "只知"),
+    ("zhong", "中种"),
+    ("zi", "字自"),
+    ("zou", "走"),
+    ("zui", "最"),
+    ("zuo", "做作坐"),
+];
+
+/// Common words of several syllables: all their letters, the word.
+const PHRASES: &[(&str, &str)] = &[
+    ("nihao", "你好"),
+    ("women", "我们"),
+    ("nimen", "你们"),
+    ("tamen", "他们"),
+    ("zhongguo", "中国"),
+    ("zhongwen", "中文"),
+    ("xiexie", "谢谢"),
+    ("pengyou", "朋友"),
+    ("shenme", "什么"),
+    ("zaijian", "再见"),
+    ("mingtian", "明天"),
+    ("jintian", "今天"),
+    ("xuesheng", "学生"),
+    ("laoshi", "老师"),
+    ("dianhua", "电话"),
+    ("dongxi", "东西"),
+    ("xiansheng", "先生"),
+    ("shijian", "时间"),
+    ("keyi", "可以"),
+    ("meiyou", "没有"),
+    ("zhidao", "知道"),
+    ("xianzai", "现在"),
+    ("gongzuo", "工作"),
+    ("daxue", "大学"),
+    ("xihuan", "喜欢"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn typed(ime: &mut Ime, text: &str) -> Outcome {
+        let mut last = Outcome::Pass;
+        for c in text.chars() {
+            last = ime.key(Key::Char(c));
+        }
+        last
+    }
+
+    fn shown(ime: &Ime) -> Vec<&'static str> {
+        let mut out = [EMPTY; CANDIDATES_MAX];
+        ime.shown(&mut out).iter().map(|c| c.text).collect()
+    }
+
+    #[test]
+    fn a_phrase_comes_first_then_the_first_syllable_s_characters() {
+        let mut ime = Ime::new(Method::Pinyin);
+        assert_eq!(typed(&mut ime, "nihao"), Outcome::Shown);
+        assert_eq!(ime.composition(), "nihao");
+        assert_eq!(shown(&ime), ["你好", "你", "尼", "泥"]);
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "你好".as_bytes());
+        assert!(!ime.composing());
+    }
+
+    #[test]
+    fn a_character_takes_its_syllable_and_the_rest_stay() {
+        let mut ime = Ime::new(Method::Pinyin);
+        typed(&mut ime, "nihao");
+        assert_eq!(ime.key(Key::Char('2')), Outcome::Commit { composing: true });
+        assert_eq!(ime.committed(), "你".as_bytes());
+        assert_eq!(ime.composition(), "hao");
+        assert_eq!(shown(&ime), ["好", "号"]);
+        assert_eq!(ime.key(Key::Char('1')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "好".as_bytes());
+    }
+
+    #[test]
+    fn the_longest_syllable_is_taken_not_the_first() {
+        let mut ime = Ime::new(Method::Pinyin);
+        typed(&mut ime, "xianzai");
+        // "xian" (先, 现), not "xi" then "an".
+        assert_eq!(shown(&ime), ["现在", "先", "现"]);
+        typed(&mut ime, "x");
+        assert_eq!(shown(&ime), ["先", "现"], "no phrase is all of xianzaix");
+    }
+
+    #[test]
+    fn keys_with_nothing_composed_pass_to_the_window() {
+        let mut ime = Ime::new(Method::Pinyin);
+        for key in [Key::Char(' '), Key::Char('1'), Key::Char('A'), Key::Enter, Key::Backspace, Key::Escape, Key::Up] {
+            assert_eq!(ime.key(key), Outcome::Pass, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn enter_commits_the_letters_escape_and_backspace_give_them_up() {
+        let mut ime = Ime::new(Method::Pinyin);
+        typed(&mut ime, "abc");
+        assert_eq!(ime.key(Key::Enter), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), b"abc");
+        typed(&mut ime, "wo");
+        assert_eq!(ime.key(Key::Escape), Outcome::Closed);
+        assert!(!ime.composing());
+        typed(&mut ime, "wo");
+        assert_eq!(ime.key(Key::Backspace), Outcome::Shown);
+        assert_eq!(ime.composition(), "w");
+        assert_eq!(ime.key(Key::Backspace), Outcome::Closed);
+        // Letters that are no syllable: space commits them as they are.
+        typed(&mut ime, "qx");
+        assert_eq!(ime.key(Key::Char(' ')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), b"qx");
+    }
+
+    #[test]
+    fn pages_turn_and_numbers_count_from_the_page_shown() {
+        let mut ime = Ime::new(Method::Pinyin);
+        // Fewer than a page: = stays on the first.
+        typed(&mut ime, "shi");
+        assert_eq!(ime.key(Key::Char('=')), Outcome::Shown);
+        assert_eq!(ime.page(), 0);
+        assert_eq!(ime.key(Key::Char('9')), Outcome::Shown, "no ninth: nothing committed");
+        assert_eq!(ime.key(Key::Char('-')), Outcome::Shown);
+        assert_eq!(ime.key(Key::Char('4')), Outcome::Commit { composing: false });
+        assert_eq!(ime.committed(), "事".as_bytes());
+        // Other keys are held back while composing.
+        typed(&mut ime, "wo");
+        assert_eq!(ime.key(Key::Up), Outcome::Shown);
+        assert_eq!(ime.composition(), "wo");
+    }
+
+    #[test]
+    fn the_letters_are_bounded() {
+        let mut ime = Ime::new(Method::Pinyin);
+        for _ in 0..LETTERS_MAX + 5 {
+            ime.key(Key::Char('a'));
+        }
+        assert_eq!(ime.composition().len(), LETTERS_MAX);
+    }
+
+    #[test]
+    fn every_table_entry_is_well_formed() {
+        for &(syllable, chars) in SYLLABLES {
+            assert!(!syllable.is_empty() && syllable.bytes().all(|b| b.is_ascii_lowercase()), "{syllable}");
+            assert!(!chars.is_empty() && chars.chars().all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)), "{syllable}: {chars}");
+            assert!(chars.chars().count() <= PAGE, "{syllable}: one page");
+        }
+        for &(spelled, phrase) in PHRASES {
+            assert!(spelled.bytes().all(|b| b.is_ascii_lowercase()) && spelled.len() <= LETTERS_MAX, "{spelled}");
+            assert!(phrase.chars().count() >= 2 && phrase.len() <= COMMIT_MAX, "{phrase}");
+        }
+        let mut names: Vec<_> = SYLLABLES.iter().map(|s| s.0).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), SYLLABLES.len(), "each syllable once");
+    }
+}

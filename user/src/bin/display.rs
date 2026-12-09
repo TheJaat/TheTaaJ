@@ -445,6 +445,9 @@ struct Client {
     resize_asked: bool,
     /// It asked for attention (K126) and has not had the focus since.
     attention: bool,
+    /// Where its caret is, in its pixels, if it said (K234): an input
+    /// method's window goes under it.
+    caret: Option<(u16, u16, u16)>,
 }
 
 /// Key events held for one window, at most; past it the program has
@@ -638,6 +641,12 @@ struct Server {
     /// The screen reader (K127): on or off. What it says goes to the
     /// terminal, which has the voice (`Event::Speak`).
     reader: bool,
+    /// The input method's window (K234, `Request::InputMethod`), if a
+    /// program gave one; whether it is on (Ctrl+Space); and the window
+    /// its text goes to - the one with the focus when it was turned on.
+    ime: Option<Id>,
+    ime_on: bool,
+    ime_target: Option<Id>,
     /// What the system's screen said last (its heading, the length of
     /// what is typed): a passphrase's keys are said as "star", the
     /// heading once.
@@ -672,6 +681,7 @@ const KEY_TAB: u16 = 15;
 const KEY_L: u16 = 38;
 const KEY_P: u16 = 25;
 const KEY_S: u16 = 31;
+const KEY_SPACE: u16 = 57;
 const KEY_F4: u16 = 62;
 const KEY_F7: u16 = 65;
 const KEY_F8: u16 = 66;
@@ -801,6 +811,13 @@ impl Server {
             return;
         }
         let focus = self.desktop.focus().filter(|&id| self.client(id).is_some());
+        // An input method on (K234): what the window with the focus would
+        // have been told goes to the input method's window instead - its
+        // program sends back what is typed (`Request::Commit`).
+        let focus = match self.ime.filter(|_| self.ime_on) {
+            Some(ime) if self.client(ime).is_some() => Some(ime),
+            _ => focus,
+        };
         // Copy and paste (K120): Ctrl+Shift+C, Ctrl+Shift+X (cut, J49)
         // and Ctrl+Shift+V are the server's, never the window's - not
         // their codes, not their bytes (Ctrl+C's 0x03 would stop the
@@ -887,6 +904,11 @@ impl Server {
                 let outcome = self.trusted.key(byte);
                 self.trusted_said(outcome);
             }
+            return true;
+        }
+        // Ctrl+Space: the input method on or off (K234).
+        if pressed && held(CONTROL) && code == KEY_SPACE {
+            self.toggle_input_method();
             return true;
         }
         // Ctrl+Alt+P: the desktop on one monitor or two (K232) - done
@@ -1251,6 +1273,64 @@ impl Server {
         self.damage.add(screen);
     }
 
+    /// Ctrl+Space (K234): the input method on or off. On, the keys meant
+    /// for the window with the focus go to it, and what it commits to
+    /// that window; its window is put under that window's caret.
+    fn toggle_input_method(&mut self) {
+        let Some(ime) = self.ime.filter(|&ime| self.client(ime).is_some()) else {
+            println!("[display] no input method: start one (ime pinyin &)");
+            return;
+        };
+        self.ime_on = !self.ime_on;
+        if self.ime_on {
+            // The window typed into: the one with the focus, unless that
+            // is the input method's own - then the one it had before.
+            if let Some(focus) = self.desktop.focus().filter(|&f| f != ime) {
+                self.ime_target = Some(focus);
+            }
+            // Shown, but the focus left where it was: the window typed
+            // into keeps its focused title bar and caret.
+            let shown = self.desktop.restore(ime);
+            self.apply(shown);
+            if let Some(target) = self.ime_target {
+                let back = self.desktop.focus_on(target);
+                self.apply(back);
+            }
+            self.place_input_method();
+        } else {
+            let put_away = self.desktop.minimise(ime);
+            self.apply(put_away);
+            if let Some(target) = self.ime_target.filter(|&t| self.client(t).is_some()) {
+                let back = self.desktop.focus_on(target);
+                self.apply(back);
+            }
+        }
+        if let Some(client) = self.client(ime) {
+            client.send(Event::InputMethod(self.ime_on));
+        }
+        println!("[display] input method {}, typing into window {}", if self.ime_on { "on" } else { "off" }, self.ime_target.unwrap_or(0));
+    }
+
+    /// The input method's window under the caret of the window it types
+    /// into - or under that window's top-left corner if it said no caret
+    /// - and kept on the desktop.
+    fn place_input_method(&mut self) {
+        let (Some(ime), Some(target)) = (self.ime, self.ime_target) else { return };
+        let (Some(window), Some(frame)) = (self.desktop.window(target), self.desktop.window(ime).map(|w| w.frame())) else { return };
+        let content = window.content;
+        let (x, y) = match self.client(target).and_then(|c| c.caret) {
+            Some((x, y, height)) => (content.x + i32::from(x), content.y + i32::from(y) + i32::from(height) + 4),
+            None => (content.x, content.y + 8),
+        };
+        let screen = self.desktop.screen();
+        let x = x.clamp(0, (screen.width as i32 - frame.width as i32).max(0));
+        let y = y.clamp(0, (screen.height as i32 - frame.height as i32).max(0));
+        let moved = self.desktop.place(ime, x, y);
+        self.apply(moved);
+        let raised = self.desktop.bring_to_top(ime);
+        self.apply(raised);
+    }
+
     fn set_zoom(&mut self, zoom: u32, mouse: &mut Mouse) {
         self.zoom = zoom.clamp(1, 3);
         self.screen.hide_arrow(&mut mouse.arrow);
@@ -1417,7 +1497,7 @@ impl Server {
                 return refuse(refusal.describe());
             }
         };
-        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false };
+        let client = Client { id, channel, memory, pixels, width: request.width, height: request.height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
         client.send(Event::Opened { id, format: self.screen.format });
         // High contrast already on: the new window's program draws in it
         // from the start (K127).
@@ -1524,6 +1604,51 @@ impl Server {
                 }
             }
             Some(Request::Copied(_) | Request::Resized { .. }) => {} // above
+            // An input method's window (K234): one at a time.
+            Some(Request::InputMethod) => match self.ime.filter(|&ime| ime != id && self.client(ime).is_some()) {
+                Some(other) => println!("[display] window {id} wants to be the input method: window {other} is"),
+                None => {
+                    // Put away until it is turned on: it is not a window
+                    // to work in, and the focus goes back to one that is.
+                    self.ime = Some(id);
+                    self.ime_on = false;
+                    let put_away = self.desktop.minimise(id);
+                    self.apply(put_away);
+                    println!("[display] window {id} is the input method: Ctrl+Space turns it on");
+                }
+            },
+            // What the input method typed, to the window its keys were
+            // meant for, as keys - a key event holds KEY_EVENT_MAX bytes,
+            // so longer text goes in pieces, whole characters each.
+            Some(Request::Commit(text)) if self.ime == Some(id) => {
+                let target = self.ime_target.and_then(|target| self.client(target));
+                match (target, core::str::from_utf8(text)) {
+                    (Some(target), Ok(text)) => {
+                        let mut rest = text;
+                        while !rest.is_empty() {
+                            let mut end = rest.len().min(KEY_EVENT_MAX - 2);
+                            while !rest.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            target.send_key(Event::Key(&rest.as_bytes()[..end]));
+                            rest = &rest[end..];
+                        }
+                        println!("[display] the input method typed \"{}\" into window {}", text.escape_debug(), target.id);
+                    }
+                    _ => println!("[display] the input method's text had no window to go to"),
+                }
+            }
+            Some(Request::Commit(_)) => {}
+            // Where a window's caret is (K234): its input method's window
+            // follows it.
+            Some(Request::Caret { x, y, height }) => {
+                if let Some(client) = self.clients[slot].as_mut() {
+                    client.caret = Some((x, y, height));
+                }
+                if self.ime_on && self.ime_target == Some(id) {
+                    self.place_input_method();
+                }
+            }
             // A window asking for attention (K126): its task bar button
             // marked, until it has the focus - not if it has it now.
             Some(Request::Attention) => {
@@ -1663,7 +1788,7 @@ impl Server {
             if minimised {
                 self.desktop.minimise(id);
             }
-            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false };
+            let client = Client { id, channel, memory, pixels, width, height, held: RefCell::new(Held::new()), resize_asked: false, attention: false, caret: None };
             // Paint again: a program draws everything when its colours
             // change (`taaj::app`'s Theme), and a new display has high
             // contrast off.
@@ -2222,6 +2347,9 @@ fn main() -> i64 {
         pointer_at: (width as i32 / 2, height as i32 / 2),
         settings: Vec::new(),
         reader: false,
+        ime: None,
+        ime_on: false,
+        ime_target: None,
         trusted_last: ("", 0),
         hold: taaj::hold::Hold::find(),
     };

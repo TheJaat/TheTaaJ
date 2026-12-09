@@ -727,6 +727,9 @@ DISK_PROGRAMS += attr
 # journal entry, bug 1). One line each.
 # The media player (K236's first application): a WAV file in a window.
 APP_PROGRAMS += player
+# The input method (K234): pinyin composed in a window of its own, and
+# typed into the window with the focus.
+APP_PROGRAMS += ime
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -2749,7 +2752,11 @@ deskbench64-test: iso64 cprogs64 tfstool-rs
 	@echo "deskbench64-test passed"
 
 gui64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(GUI64_LOG).disk)
+	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: the input method, gldemo and browse
+	@# (APP_PROGRAMS, about 0.5 MB each but gldemo) and the site's pages
+	@# go on this disk; the 12 MiB one had about 260 blocks free before
+	@# them (desktop-5's journal entry, bug 1).
+	$(call make-test-disk,$(GUI64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),ime)
 	@$(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
 

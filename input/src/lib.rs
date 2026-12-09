@@ -24,6 +24,7 @@
 pub mod discipline;
 pub mod evdev;
 pub mod held;
+pub mod ime;
 pub mod keyboard;
 pub mod pointer;
 pub mod serial;

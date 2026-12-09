@@ -129,7 +129,7 @@ impl App {
                     self.reader = on;
                     self.read_last = None;
                 }
-                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) => {}
+                Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::InputMethod(_) => {}
             }
         }
     }
