@@ -3158,6 +3158,13 @@ fn main() -> i64 {
     // so `cd` alone goes to the root, as it always has here.
     let mut language = sh::Shell::new(Keyboard { shell: &shell }, &[], String::from("shell"), Vec::new());
     language.set_interactive(true);
+    // TERM (K269): what the terminal understands - the part of xterm's
+    // 256-colour control sequences that `console::Grid` reads (the list:
+    // docs/terminal.md). The shell's own variable, not exported: the
+    // programs started here get no environment yet (`commands`), and an
+    // exported one would make it refuse to start them all. Scripts, and
+    // the copies `sh -c` makes, read it as $TERM.
+    language.run("TERM=xterm-256color");
     // The greeting and the prompt first, then "ready" in the log: the
     // tests start typing when they see "ready", and the terminal shows
     // what is typed at once. Said the other way round, a key could reach

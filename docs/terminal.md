@@ -1,0 +1,124 @@
+# The terminal's control sequences
+
+What TheTaaJ's terminal (`term`, drawing a `console::Grid`) does with the
+bytes a program writes to it - since K269 (branch term-1), a subset of
+xterm's. The shell sets `TERM=xterm-256color` (its own variable, not
+exported: programs started from the shell get no environment yet), and
+everything below is what a program told that may send.
+
+## Characters and control codes
+
+| Bytes | What happens |
+|---|---|
+| UTF-8 | A character in a cell (two for a wide one, none for a mark: with the character before it) |
+| `\n` | To the start of the next line (the shell's line ends: no `\r` needed); at the scrolling region's bottom, the region scrolls |
+| `\r` | To column 1 |
+| `\b` | Left one column (nothing erased: `"\b \b"` erases) |
+| `\t` | To the next multiple of 8 |
+| `\v` | Down a line |
+| `\f` (form feed) | Clears the screen, cursor home |
+| BEL and the rest | Nothing |
+
+## ESC sequences
+
+| Sequence | Name | What happens |
+|---|---|---|
+| `ESC 7`, `ESC 8` | DECSC, DECRC | Save, restore the cursor and the colours |
+| `ESC D` | IND | Down a line, scrolling the region at its bottom |
+| `ESC E` | NEL | To the start of the next line, scrolling at the bottom |
+| `ESC M` | RI | Up a line, scrolling the region down at its top |
+| `ESC c` | RIS | Full reset: the main screen, cleared; colours, modes and region as new. The history stays |
+| `ESC ( B` and `ESC )`, `*`, `+`, `-`, `.`, `/`, `#`, `%`, space with a byte | Character sets, line sizes | Swallowed: one character set, UTF-8 |
+| `ESC ]` ... BEL or `ESC \` | OSC (a window's title, colours) | Swallowed whole |
+| `ESC P`, `ESC X`, `ESC ^`, `ESC _` ... `ESC \` | DCS, SOS, PM, APC | Swallowed whole |
+| `ESC =`, `ESC >`, any other | | Nothing |
+
+## CSI sequences (`ESC [` ... final byte)
+
+A missing number, or 0, is 1 for the counts. Up to 16 numbers; more and
+the sequence is ignored. `:` is read as `;`.
+
+| Sequence | Name | What happens |
+|---|---|---|
+| `CSI n A`, `B`, `C`, `D` | CUU, CUD, CUF, CUB | Up, down, right, left n; not out of the scrolling region from inside it |
+| `CSI n e`, `a` | VPR, HPR | Down, right n |
+| `CSI n E`, `F` | CNL, CPL | Down, up n, to column 1 |
+| `CSI n G`, `` ` `` | CHA, HPA | To column n |
+| `CSI n d` | VPA | To row n |
+| `CSI r ; c H`, `f` | CUP, HVP | To row r, column c (from 1) |
+| `CSI n J` | ED | 0 to the end of the screen, 1 from its start, 2 all of it, 3 all and the history |
+| `CSI n K` | EL | 0 to the end of the line, 1 from its start, 2 all of it |
+| `CSI n L`, `M` | IL, DL | Lines in, out at the cursor's (inside the region) |
+| `CSI n @`, `P`, `X` | ICH, DCH, ECH | Blanks in, characters out, characters blanked at the cursor |
+| `CSI n S`, `T` | SU, SD | The region up, down n |
+| `CSI t ; b r` | DECSTBM | The scrolling region rows t to b (none: the whole screen); the cursor home |
+| `CSI s`, `CSI u` | SCOSC, SCORC | Save, restore the cursor |
+| `CSI ... m` | SGR | Colours and style, below |
+| `CSI ? 25 h`, `l` | DECTCEM | Show, hide the cursor |
+| `CSI ? 7 h`, `l` | DECAWM | Wrap at the right edge (the default), or write over the last column |
+| `CSI ? 1049 h`, `l` (and 47, 1047) | | The alternate screen: the main one kept aside with its cursor, a blank one shown; back as it was |
+| `CSI ? 1048 h`, `l` | | Save, restore the cursor |
+| Any other | | Swallowed to its final byte, nothing done - reports (`CSI 6 n`, `CSI c`) too: the terminal has no way to answer yet |
+
+Erasing (ED, EL, ECH, IL, DL, ICH, DCH, the scrolls) fills with the
+current background colour, as xterm's `bce`.
+
+## SGR: colours and style
+
+| Numbers | What |
+|---|---|
+| 0 (or none) | Everything back to the terminal's own |
+| 1, 3, 4 (21), 7 | Bold, italic, underlined, inverse |
+| 22, 23, 24, 27 | Each off again |
+| 30-37, 90-97; 40-47, 100-107 | The 16 colours, text and background |
+| 39, 49 | The terminal's own text, background colour |
+| 38;5;n, 48;5;n | One of xterm's 256 |
+| 38;2;r;g;b, 48;2;r;g;b | 24-bit colour, kept to 4 bits a channel (4096 colours) |
+| 2, 5, 8, 9 and the rest | Not drawn |
+
+Bold, italic and underline are drawn from the 5x8 bitmap font (bold
+doubled a pixel, italic slanted, underline its bottom row); characters
+beyond ASCII get their colours and underline but not bold or italic yet
+(K272: bold and italic faces). In high contrast every cell is pale text
+on black, whatever colours it asked for; inverse is kept.
+
+## The history
+
+The last 1000 lines that scrolled off the top of the main screen
+(`console::HISTORY_LINES`), fewer if they are long - they share 768 KiB.
+Shift+Page Up and Shift+Page Down move a page (the window's rows less
+one), the wheel three lines a click; any key typed, or any text shown,
+goes back to the bottom. The history is kept through a crash of the
+terminal, with the rest of its text, in the memory init keeps for it.
+The alternate screen has none.
+
+## A terminfo description
+
+There is no terminfo database on TheTaaJ yet (no curses has been ported).
+For a port that wants one, this is the subset above, in terminfo's own
+source form:
+
+```
+taaj|TheTaaJ's terminal,
+	am, bce, msgr, xenl,
+	colors#256, cols#80, it#8, lines#24, pairs#65536,
+	bel=^G, bold=\E[1m, clear=\E[H\E[2J, cr=\r,
+	csr=\E[%i%p1%d;%p2%dr, cub=\E[%p1%dD, cub1=^H,
+	cud=\E[%p1%dB, cud1=\n, cuf=\E[%p1%dC, cuf1=\E[C,
+	cup=\E[%i%p1%d;%p2%dH, cuu=\E[%p1%dA, cuu1=\E[A,
+	civis=\E[?25l, cnorm=\E[?25h, dch=\E[%p1%dP, dch1=\E[P,
+	dl=\E[%p1%dM, dl1=\E[M, ech=\E[%p1%dX, ed=\E[J, el=\E[K,
+	el1=\E[1K, home=\E[H, hpa=\E[%i%p1%dG, ht=^I, ich=\E[%p1%d@,
+	il=\E[%p1%dL, il1=\E[L, ind=\n, indn=\E[%p1%dS, rev=\E[7m,
+	ri=\EM, rin=\E[%p1%dT, rc=\E8, sc=\E7, rmcup=\E[?1049l,
+	smcup=\E[?1049h, rmso=\E[27m, smso=\E[7m, rmul=\E[24m,
+	smul=\E[4m, sitm=\E[3m, ritm=\E[23m, sgr0=\E[m,
+	setaf=\E[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m,
+	setab=\E[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48;5;%p1%d%;m,
+	op=\E[39;49m, vpa=\E[%i%p1%dd, rmam=\E[?7l, smam=\E[?7h,
+	kcuu1=\E[A, kcud1=\E[B, kcuf1=\E[C, kcub1=\E[D, khome=\E[H,
+	kend=\E[F, kich1=\E[2~, kdch1=\E[3~, kpp=\E[5~, knp=\E[6~,
+	kbs=^H,
+```
+
+There is no insert mode (`smir`): a curses library inserts with `ich`.
