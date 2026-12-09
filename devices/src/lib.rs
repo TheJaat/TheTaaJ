@@ -20,6 +20,7 @@
 
 #![no_std]
 
+pub mod hibernate;
 pub mod power;
 
 /// What a driver is to the rest of the system: the service it stands

@@ -710,6 +710,8 @@ DISK_PROGRAMS += notify calc settings view fileman
 DISK_PROGRAMS += beep play record
 # The CPU's temperature (K243), on a line of its own.
 DISK_PROGRAMS += temp energy
+# Hibernation's first step (K245): an image of memory, on test disks.
+DISK_PROGRAMS += hibernate
 # The voice (K127): text spoken, by the screen reader's synthesizer.
 DISK_PROGRAMS += say
 # The installer (K12), on a line of its own too, and the kernels' A and
@@ -1331,6 +1333,16 @@ log64-test: iso64 cprogs64 tfstool-rs
 
 # `top` (K141): the processes' CPU, memory, threads and handles,
 # refreshed (scripts/top-test.sh).
+# Hibernation's first step (K245): an image of memory written, sealed,
+# and checked on the next boot (scripts/hibernate-test.sh), on a test
+# disk big enough for it (256 MiB of blocks).
+HIBERNATE64_LOG = $(BUILD_DIR)/hibernate64.log
+.PHONY: hibernate64-test
+hibernate64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(HIBERNATE64_LOG).disk,65536)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/hibernate-test.sh $(ISO64_IMG) $(HIBERNATE64_LOG).disk $(HIBERNATE64_LOG)
+	@echo "hibernate64-test passed"
+
 TOP64_LOG = $(BUILD_DIR)/top64.log
 top64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(TOP64_LOG).disk)
@@ -3683,6 +3695,7 @@ TEST64_PARTS = \
 	log64-test \
 	aarch64-log-test \
 	top64-test \
+	hibernate64-test \
 	aarch64-top-test \
 	trace64-test \
 	aarch64-trace-test \
