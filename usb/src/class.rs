@@ -26,6 +26,13 @@
 //!     or went (its slot; a slot is used again only after `Detached`).
 //!   - `Report` (bus -> usbhid): what a keyboard's or a mouse's interrupt
 //!     endpoint said - the bus asks for the next one itself.
+//!   - `Iso` (usbaudio -> bus, K240): a batch of a speaker's packets -
+//!     so many frames from the sound buffer, cut into so many packets
+//!     (`audio::split`) - queued on its isochronous endpoint, answered
+//!     with `Done` once the last has been sent. The bus checks it as it
+//!     checks a stick's: the speaker's endpoint, its frame size, no
+//!     packet past its largest, inside the buffer and inside one page.
+//!     To `usbaudio` the `Welcome` carries the sound buffer.
 //!   - `Bulk`, `ClearStall`, `Reset` (usbstorage -> bus): a stick's
 //!     `storage::Transport`, each answered with `Done`. The bus checks
 //!     each against what it handed out: a slot that is one of the
@@ -51,6 +58,33 @@ pub enum What {
     Mouse { dci: u8, packet: u16 },
     /// A stick: its bulk pipes, configured.
     Stick(Pipes),
+    /// A speaker (K240), set up: its isochronous endpoint (DCI) and
+    /// largest packet, the time between packets, its frames (channels,
+    /// bytes per sample, bits used) and the rate it was set to.
+    Speaker(Sound),
+}
+
+/// What a speaker's class driver needs to play to it (K240).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sound {
+    pub dci: u8,
+    pub packet: u16,
+    pub interval_us: u32,
+    pub channels: u8,
+    pub sample_bytes: u8,
+    pub bits: u8,
+    pub rate: u32,
+}
+
+impl Sound {
+    pub const fn frame_bytes(&self) -> usize {
+        self.channels as usize * self.sample_bytes as usize
+    }
+
+    /// Frames in an interval, at most (rounded up).
+    pub fn frames_per_packet(&self) -> usize {
+        (u64::from(self.rate) * u64::from(self.interval_us)).div_ceil(1_000_000) as usize
+    }
 }
 
 /// A device, as the bus hands it over.
@@ -77,6 +111,9 @@ pub enum Message {
     Bulk { seq: u32, slot: u8, dci: u8, at: u32, length: u32 },
     ClearStall { seq: u32, slot: u8, dci: u8 },
     Reset { seq: u32, slot: u8 },
+    /// `frames` frames of `frame` bytes at `at` in the sound buffer, in
+    /// `packets` packets (K240).
+    Iso { seq: u32, slot: u8, dci: u8, at: u32, frames: u32, frame: u8, packets: u8 },
     /// The answer to the request `seq`: the bytes moved, or why not.
     Done { seq: u32, result: Result<u32, Failure> },
 }
@@ -90,10 +127,12 @@ const BULK: u8 = 6;
 const CLEAR_STALL: u8 = 7;
 const RESET: u8 = 8;
 const DONE: u8 = 9;
+const ISO: u8 = 10;
 
 const KEYBOARD: u8 = 1;
 const MOUSE: u8 = 2;
 const STICK: u8 = 3;
+const SPEAKER: u8 = 4;
 
 /// `Done`'s result: the bytes moved, a completion code, or -1 for "no
 /// answer in time".
@@ -141,6 +180,16 @@ impl Message {
                             put.u8(b);
                         }
                     }
+                    What::Speaker(s) => {
+                        put.u8(SPEAKER);
+                        put.u8(s.dci);
+                        put.u16(s.packet);
+                        put.u32(s.interval_us);
+                        put.u8(s.channels);
+                        put.u8(s.sample_bytes);
+                        put.u8(s.bits);
+                        put.u32(s.rate);
+                    }
                 }
             }
             Message::Detached { slot } => {
@@ -162,6 +211,16 @@ impl Message {
                 put.u8(dci);
                 put.u32(at);
                 put.u32(length);
+            }
+            Message::Iso { seq, slot, dci, at, frames, frame, packets } => {
+                put.u8(ISO);
+                put.u32(seq);
+                put.u8(slot);
+                put.u8(dci);
+                put.u32(at);
+                put.u32(frames);
+                put.u8(frame);
+                put.u8(packets);
             }
             Message::ClearStall { seq, slot, dci } => {
                 put.u8(CLEAR_STALL);
@@ -216,6 +275,15 @@ impl Message {
                         out_address: *b.get(16)?,
                         in_address: *b.get(17)?,
                     }),
+                    SPEAKER => What::Speaker(Sound {
+                        dci: *b.get(13)?,
+                        packet: u16_at(b, 14)?,
+                        interval_us: u32_at(b, 16)?,
+                        channels: *b.get(20)?,
+                        sample_bytes: *b.get(21)?,
+                        bits: *b.get(22)?,
+                        rate: u32_at(b, 23)?,
+                    }),
                     _ => return None,
                 };
                 Message::Attached(Device { slot, port, route, speed, vendor, product, what })
@@ -232,6 +300,15 @@ impl Message {
                 Message::Report { slot, dci, length, data }
             }
             BULK => Message::Bulk { seq: u32_at(b, 1)?, slot: *b.get(5)?, dci: *b.get(6)?, at: u32_at(b, 7)?, length: u32_at(b, 11)? },
+            ISO => Message::Iso {
+                seq: u32_at(b, 1)?,
+                slot: *b.get(5)?,
+                dci: *b.get(6)?,
+                at: u32_at(b, 7)?,
+                frames: u32_at(b, 11)?,
+                frame: *b.get(15)?,
+                packets: *b.get(16)?,
+            },
             CLEAR_STALL => Message::ClearStall { seq: u32_at(b, 1)?, slot: *b.get(5)?, dci: *b.get(6)? },
             RESET => Message::Reset { seq: u32_at(b, 1)?, slot: *b.get(5)? },
             DONE => {
@@ -294,6 +371,25 @@ pub fn bulk_allowed(pipes: &Pipes, dci: u8, at: u32, length: u32) -> bool {
     pipes.has(dci) && (at as usize).checked_add(length as usize).is_some_and(|end| end <= crate::storage::BUFFER)
 }
 
+/// Whether a speaker's batch asks only for what its class driver was
+/// given (K240): the speaker's endpoint, its frame size, 1 to
+/// `BATCH_PACKETS_MAX` packets none past its largest, inside the sound
+/// buffer and inside one page of it (so no TRB crosses 64 KiB). The bus
+/// checks every `Iso` with this before it queues a packet; the packets'
+/// lengths are `audio::split`'s.
+pub fn iso_allowed(sound: &Sound, dci: u8, at: u32, frames: u32, frame: u8, packets: u8) -> bool {
+    let (packets, frames) = (usize::from(packets), frames as usize);
+    let bytes = frames.checked_mul(usize::from(frame));
+    let at = at as usize;
+    let largest = frames.div_ceil(packets.max(1)) * usize::from(frame);
+    dci == sound.dci
+        && usize::from(frame) == sound.frame_bytes()
+        && (1..=crate::audio::BATCH_PACKETS_MAX).contains(&packets)
+        && frames > 0
+        && largest <= usize::from(sound.packet)
+        && bytes.and_then(|b| at.checked_add(b)).is_some_and(|end| end <= crate::audio::BUFFER && (end - 1) / crate::audio::BATCH_SPAN == at / crate::audio::BATCH_SPAN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +419,8 @@ mod tests {
             Message::Attached(device(What::Keyboard { dci: 3, packet: 8 })),
             Message::Attached(device(What::Mouse { dci: 5, packet: 4 })),
             Message::Attached(device(What::Stick(pipes))),
+            Message::Attached(device(What::Speaker(sound()))),
+            Message::Iso { seq: 77, slot: 7, dci: 2, at: 0x3000, frames: 240, frame: 4, packets: 5 },
             Message::Detached { slot: 7 },
             Message::Report { slot: 7, dci: 3, length: 8, data },
             Message::Report { slot: 1, dci: 3, length: 0, data: [0; REPORT_MAX] },
@@ -355,6 +453,29 @@ mod tests {
         b[5] = 1;
         b[6..10].copy_from_slice(&300u32.to_le_bytes());
         assert_eq!(Message::decode(&b), None);
+    }
+
+    fn sound() -> Sound {
+        Sound { dci: 2, packet: 192, interval_us: 1000, channels: 2, sample_bytes: 2, bits: 16, rate: 48_000 }
+    }
+
+    #[test]
+    fn a_speaker_reaches_only_its_own_endpoint_and_buffer() {
+        let s = sound();
+        assert_eq!((s.frame_bytes(), s.frames_per_packet()), (4, 48));
+        assert!(iso_allowed(&s, 2, 0, 240, 4, 5));
+        assert!(iso_allowed(&s, 2, 15 * 4096, 240, 4, 5), "the last page");
+        assert!(iso_allowed(&s, 2, 4096 - 960, 240, 4, 5), "to a page's end");
+        assert!(!iso_allowed(&s, 4, 0, 240, 4, 5), "an endpoint not its own");
+        assert!(!iso_allowed(&s, 2, 0, 240, 2, 5), "another frame size");
+        assert!(!iso_allowed(&s, 2, 0, 241, 4, 5), "a packet of 49 frames: 196 bytes");
+        assert!(!iso_allowed(&s, 2, 0, 0, 4, 1), "nothing");
+        assert!(!iso_allowed(&s, 2, 0, 8, 4, 0), "no packets");
+        assert!(!iso_allowed(&s, 2, 0, 9 * 48, 4, 9), "more packets than a batch");
+        assert!(!iso_allowed(&s, 2, 4096 - 959, 240, 4, 5), "across a page");
+        assert!(!iso_allowed(&s, 2, 16 * 4096 - 4, 2, 4, 1), "past the buffer");
+        assert!(!iso_allowed(&s, 2, u32::MAX, 1, 4, 1), "wrapping round");
+        assert!(!iso_allowed(&s, 2, 0, u32::MAX, 4, 1), "a length that overflows");
     }
 
     #[test]

@@ -9,5 +9,7 @@ grant usb.info.rx receive
 grant usb.hid.link send receive
 grant usb.storage.link send receive
 grant usb.ping.rx receive
+# The speakers' class driver (K240): startup handle 6.
+grant usb.audio.link send receive
 watch usb.ping.tx ping 200
 priority interactive

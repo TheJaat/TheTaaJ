@@ -1248,6 +1248,16 @@ endif
 # and the recording is measured on the host (scripts/audio-test.sh,
 # wav-tones.py, mixed-tones.py). A second codec with a microphone
 # (QEMU's silence) for `record` (K48).
+# A USB speaker (K240): QEMU's usb-audio on an xHCI controller, no HD
+# Audio card - usbaudio is the audio service's card; QEMU's recording of
+# it is measured as audio64-test's.
+USBAUDIO64_LOG = $(BUILD_DIR)/usbaudio64.log
+.PHONY: usbaudio64-test
+usbaudio64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(USBAUDIO64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/usbaudio-test.sh $(ISO64_IMG) $(USBAUDIO64_LOG).disk $(USBAUDIO64_LOG)
+	@echo "usbaudio64-test passed"
+
 AUDIO64_LOG = $(BUILD_DIR)/audio64.log
 .PHONY: audio64-test
 audio64-test: iso64 cprogs64 tfstool-rs
@@ -3678,6 +3688,7 @@ TEST64_PARTS = \
 	install64-test \
 	ab64-test \
 	audio64-test \
+	usbaudio64-test \
 	speech64-test \
 	kill64-test \
 	power64-test \

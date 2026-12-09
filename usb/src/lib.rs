@@ -33,6 +33,8 @@
 //!     mouse (the HID "boot protocol", which every one of them speaks),
 //!     or a USB stick;
 //!   - `storage`: a stick's SCSI commands over the Bulk-Only Transport.
+//!   - `audio`: a USB Audio Class 1 speaker's descriptors and requests,
+//!     and how its stream is cut into isochronous packets (K240).
 //!
 //! All of it is written against `xhci::Bus` and tested on the host
 //! against a simulated controller with simulated devices (`tests/`).
@@ -40,6 +42,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod audio;
 pub mod class;
 pub mod descriptor;
 pub mod device;

@@ -759,6 +759,8 @@ fn main() -> i64 {
     let mut usb_controller: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
     // The USB sticks' buffer, and its physical address (K78).
     let mut usb_buffer: Option<(Handle, u64)> = None;
+    // The speakers' sound buffer (K240), likewise.
+    let mut usb_sound: Option<(Handle, u64)> = None;
     // A virtio GPU (K123): its driver makes the screen where the
     // firmware made none.
     let mut gpu_device: Option<(PciDeviceInfo, [Handle; 3], usize)> = None;
@@ -842,6 +844,9 @@ fn main() -> i64 {
                                 // usb is given the same.
                                 let key = alloc::format!("{dma_key}.sticks");
                                 usb_buffer = device_dma_pages(&keeper, &key, handles[0], devices::USB_STICK_BUFFER_PAGES)
+                                    .map(|(memory, physical, _)| (memory, physical));
+                                let key = alloc::format!("{dma_key}.sound");
+                                usb_sound = device_dma_pages(&keeper, &key, handles[0], devices::USB_SOUND_BUFFER_PAGES)
                                     .map(|(memory, physical, _)| (memory, physical));
                                 usb_controller = Some((info, kept, 2));
                             }
@@ -999,6 +1004,12 @@ fn main() -> i64 {
     // Between them, the audio service (K47's `mixer`): programs' "audio"
     // is the mixer's requests, and the driver's are the mixer's alone.
     let Ok((audio_in, audio_out)) = keeper.pair("audio.in") else { return 2 };
+    // A USB speaker's driver (K240), usbaudio, is the mixer's card when
+    // there is no HD Audio card: the mixer sends to `usbaudio.card`,
+    // which usbaudio (a service, `when usb`) is granted. With an HD
+    // Audio card too, that card is the mixer's and a speaker is not
+    // used - choosing between cards is K240's next step.
+    let Ok((usbaudio_card, usbaudio_card_out)) = keeper.pair("usbaudio.card") else { return 2 };
     // (Both started once: not again by an init started again, K147.)
     if let (Some((info, [device, dma, _])), false) = (test_device, recovering) {
         start_test_driver(launcher, &info, device, dma);
@@ -1014,6 +1025,11 @@ fn main() -> i64 {
                 keeper.close_end("audio.in", (audio_in, audio_out), 0);
             }
         },
+        None if usb_controller.is_some() => {
+            if !recovering {
+                start_mixer(launcher, usbaudio_card_out, audio_in);
+            }
+        }
         None => {
             keeper.close_end("audio.in", (audio_in, audio_out), 0);
         }
@@ -1173,6 +1189,8 @@ fn main() -> i64 {
     let Ok((usb_storage_link, usbstorage_link)) = keeper.pair("usb.storage.link") else { return 2 };
     let Ok((usbhid_ping_tx, usbhid_ping_rx)) = keeper.pair("usbhid.ping.tx") else { return 2 };
     let Ok((usbstorage_ping_tx, usbstorage_ping_rx)) = keeper.pair("usbstorage.ping.tx") else { return 2 };
+    let Ok((usb_audio_link, usbaudio_link)) = keeper.pair("usb.audio.link") else { return 2 };
+    let Ok((usbaudio_ping_tx, usbaudio_ping_rx)) = keeper.pair("usbaudio.ping.tx") else { return 2 };
     let [usb_device, usb_dma, _] = usb_controller.map_or([0; 3], |(_, handles, _)| handles);
     if card.is_none() {
         keeper.close_end("net.in", (net_in, net_out), 0);
@@ -1192,7 +1210,7 @@ fn main() -> i64 {
 
     // Every handle a service may be given, by the name the service files
     // use (K143). The rights a service's copy carries are in its file.
-    let named: [(&str, Handle); 109] = [
+    let named: [(&str, Handle); 114] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -1286,6 +1304,13 @@ fn main() -> i64 {
         ("usbstorage.link", usbstorage_link),
         ("usbstorage.ping.rx", usbstorage_ping_rx),
         ("usbstorage.ping.tx", usbstorage_ping_tx),
+        // USB speakers (K240): usb's channel to usbaudio, and the
+        // mixer's card when usbaudio is it.
+        ("usb.audio.link", usb_audio_link),
+        ("usbaudio.link", usbaudio_link),
+        ("usbaudio.ping.rx", usbaudio_ping_rx),
+        ("usbaudio.ping.tx", usbaudio_ping_tx),
+        ("usbaudio.card", usbaudio_card),
         // The terminal's text, for it (K44).
         ("term.text.rx", term_text_rx),
         ("tmp.in", tmp_in),
@@ -1632,20 +1657,21 @@ fn main() -> i64 {
         // channels as any disk driver is.)
         // With it, the sticks' buffer, for usb to hand to usbstorage:
         // a copy of the memory, its physical address after the
-        // description.
+        // description - and the speakers' sound buffer's after that,
+        // for usbaudio (K240), when there are both.
         if let (Some((info, _, _)), "usb") = (usb_controller, service.name) {
-            let mut message = [0u8; PciDeviceInfo::SIZE + 8];
+            let mut message = [0u8; PciDeviceInfo::SIZE + 16];
             message[..PciDeviceInfo::SIZE].copy_from_slice(&info.to_bytes());
-            let mut copies = [0u64; 1];
-            let count = match usb_buffer {
-                Some((memory, physical)) => {
-                    message[PciDeviceInfo::SIZE..].copy_from_slice(&physical.to_le_bytes());
-                    copies[0] = taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER)?;
-                    1
-                }
-                None => 0,
-            };
-            if let Err(error) = taaj::send(usb_info_tx, &message, &copies[..count]) {
+            let mut copies = [0u64; 2];
+            let mut count = 0;
+            for (memory, physical) in [usb_buffer, usb_sound.filter(|_| usb_buffer.is_some())].into_iter().flatten() {
+                let at = PciDeviceInfo::SIZE + 8 * count;
+                message[at..at + 8].copy_from_slice(&physical.to_le_bytes());
+                copies[count] = taaj::duplicate(memory, READ | WRITE | DUPLICATE | TRANSFER)?;
+                count += 1;
+            }
+            let message = &message[..PciDeviceInfo::SIZE + 8 * count];
+            if let Err(error) = taaj::send(usb_info_tx, message, &copies[..count]) {
                 for &copy in &copies[..count] {
                     let _ = taaj::close(copy);
                 }
@@ -1662,6 +1688,11 @@ fn main() -> i64 {
             }
         }
         prioritize(service.name, service.file.priority, process);
+        // A USB speaker's driver is a sound card's (K240): at the audio
+        // priority, as `audio` is.
+        if service.name == "usbaudio" {
+            give_audio_priority("usbaudio", process);
+        }
         // Kept (K147): an init started again adopts it while it runs.
         keeper.keep(&alloc::format!("process.{}", service.name), &[], &[process]);
         Ok::<Handle, Error>(process)

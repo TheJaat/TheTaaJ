@@ -51,12 +51,20 @@ impl Resampler {
     /// None for no channels, more than two, or a rate outside 1 Hz to
     /// 192 kHz.
     pub fn new(rate: u32, channels: u8) -> Option<Resampler> {
-        if !(1..=2).contains(&channels) || !(1..=192_000).contains(&rate) {
+        Resampler::between(rate, channels, RATE)
+    }
+
+    /// As `new`, but to the rate `to` (1 Hz to 192 kHz) instead of the
+    /// mixer's: a USB speaker's driver makes the mixer's 44.1 kHz its
+    /// speaker's 48 kHz with it (K240; K242's better resampler and the
+    /// mixer at the device's own rate replace this).
+    pub fn between(rate: u32, channels: u8, to: u32) -> Option<Resampler> {
+        if !(1..=2).contains(&channels) || !(1..=192_000).contains(&rate) || !(1..=192_000).contains(&to) {
             return None;
         }
         Some(Resampler {
             channels,
-            step: (u64::from(rate) << 32) / u64::from(RATE),
+            step: (u64::from(rate) << 32) / u64::from(to),
             at: 0,
             previous: None,
             partial: [0; 4],
@@ -219,6 +227,18 @@ mod tests {
             let flat: Vec<i16> = out.iter().flat_map(|&(l, r)| [l, r]).collect();
             assert_eq!(flat, samples, "split every {piece} bytes");
         }
+    }
+
+    #[test]
+    fn the_mixers_rate_made_a_speakers_48_khz() {
+        // A second of the mixer's 44.1 kHz is a second at 48 kHz: 48000
+        // frames, give or take the one held at the end (K240).
+        let samples: Vec<i16> = (0..2 * RATE as usize).map(|n| (n % 200) as i16).collect();
+        let mut r = Resampler::between(RATE, 2, 48_000).unwrap();
+        let out = all(&mut r, &bytes(&samples), 880);
+        assert!((47_999..=48_001).contains(&out.len()), "{} frames", out.len());
+        assert!(Resampler::between(RATE, 2, 0).is_none());
+        assert!(Resampler::between(RATE, 2, 200_000).is_none());
     }
 
     #[test]

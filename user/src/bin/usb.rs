@@ -10,6 +10,10 @@
 //!
 //!   - keyboards and mice (boot protocol) to `usbhid`, with every report
 //!     their interrupt endpoints send - asked for again here;
+//!   - speakers (USB Audio Class 1, K240) to `usbaudio`, set up, with
+//!     a sound buffer of DMA memory of their own: it asks for batches
+//!     of isochronous packets from it, checked and queued here, each
+//!     answered once its last packet has gone;
 //!   - sticks (SCSI over the Bulk-Only Transport) to `usbstorage`,
 //!     configured, with a buffer of DMA memory of their own: the bulk
 //!     transfers and the two control requests the class needs are asked
@@ -28,19 +32,23 @@
 //!   0  the controller's registers: the memory of its BAR 0, uncached
 //!   1  its DMA memory: physically contiguous, its address known
 //!   2  the device channel: the PciDeviceInfo comes first, then the
-//!      sticks' buffer's physical address, with the buffer
+//!      sticks' buffer's physical address, then the sound buffer's
+//!      (K240), with the buffers
 //!   3  the channel to usbhid (send and receive)
 //!   4  the channel to usbstorage (send and receive)
 //!   5  pings from init (abi::PING)
-//!   6  the controller's interrupt (MSI or MSI-X), if it has one - else
-//!      polled
+//!   6  the channel to usbaudio (send and receive; K240)
+//!
+//! The controller's interrupt (MSI or MSI-X) is claimed here (K75); a
+//! controller without one is polled.
 
 #![no_std]
 #![no_main]
 
 use abi::PciDeviceInfo;
 use taaj::{println, Error, Handle};
-use usb::class::{self, Message, Place, What, MESSAGE_MAX};
+use usb::audio;
+use usb::class::{self, Message, Place, Sound, What, MESSAGE_MAX};
 use usb::descriptor;
 use usb::device::{self, Attached, Kind};
 use usb::storage::{self, Pipes};
@@ -94,9 +102,25 @@ impl Bus for Registers {
     }
 }
 
+/// A batch of a speaker's packets queued (K240): its request, its last
+/// TRB (which its event names), its bytes.
+#[derive(Clone, Copy)]
+struct Batch {
+    seq: u32,
+    last: u64,
+    packets: u8,
+    bytes: u32,
+}
+
+/// The most batches queued on a speaker at once.
+const BATCHES: usize = 16;
+
 /// A device in use.
 struct InUse {
     attached: Attached,
+    /// A speaker's batches queued (K240): oldest first, with no gaps -
+    /// a new one goes in the first free place.
+    batches: [Option<Batch>; BATCHES],
     /// Failed transfers in a row: a device that only fails is let go.
     errors: u32,
 }
@@ -106,6 +130,7 @@ struct InUse {
 enum ClassOf {
     Hid,
     Storage,
+    Audio,
 }
 
 /// The buffer handed to usbstorage for its sticks' commands: DMA memory
@@ -121,7 +146,10 @@ struct Driver {
     devices: [Option<InUse>; xhci::SLOTS as usize],
     hid: Handle,
     storage: Handle,
+    audio: Option<Handle>,
     buffer: Option<Buffer>,
+    /// The speakers' sound buffer (K240), `audio::BUFFER` bytes.
+    sound: Option<Buffer>,
     /// Ports whose device was looked at and is not driven (a hub, a
     /// pointer without the boot protocol, ...), one bit each: left
     /// alone until it is unplugged. Enumerating a device resets its
@@ -149,6 +177,7 @@ impl Driver {
         match class {
             ClassOf::Hid => self.hid,
             ClassOf::Storage => self.storage,
+            ClassOf::Audio => self.audio.unwrap_or(0),
         }
     }
 
@@ -191,6 +220,22 @@ impl Driver {
                     self.tell(ClassOf::Storage, Message::Attached(device(What::Stick(pipes))), &[]);
                 }
             }
+            ClassOf::Audio => {
+                if let Some(playing) = attached.speaker {
+                    let s = playing.speaker;
+                    let high = matches!(attached.speed, xhci::Speed::High | xhci::Speed::Super);
+                    let sound = Sound {
+                        dci: playing.dci,
+                        packet: s.packet,
+                        interval_us: s.interval_us(high),
+                        channels: s.channels,
+                        sample_bytes: s.sample_bytes,
+                        bits: s.bits,
+                        rate: playing.rate,
+                    };
+                    self.tell(ClassOf::Audio, Message::Attached(device(What::Speaker(sound))), &[]);
+                }
+            }
         }
     }
 
@@ -198,15 +243,20 @@ impl Driver {
     /// buffer, to usbstorage - and every device of its class.
     fn welcome(&self, class: ClassOf, nonce: u32) {
         let mut given = [0u64; 1];
-        let count = match (class, &self.buffer) {
-            (ClassOf::Storage, Some(buffer)) => match taaj::duplicate(buffer.memory, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) {
+        let given_buffer = match class {
+            ClassOf::Storage => &self.buffer,
+            ClassOf::Audio => &self.sound,
+            ClassOf::Hid => &None,
+        };
+        let count = match given_buffer {
+            Some(buffer) => match taaj::duplicate(buffer.memory, abi::rights::READ | abi::rights::WRITE | abi::rights::TRANSFER) {
                 Ok(copy) => {
                     given[0] = copy;
                     1
                 }
                 Err(_) => 0,
             },
-            _ => 0,
+            None => 0,
         };
         self.tell(class, Message::Welcome { nonce }, &given[..count]);
         for in_use in self.devices.iter().flatten() {
@@ -233,6 +283,10 @@ impl Driver {
                 };
                 (seq, result)
             }
+            (ClassOf::Audio, Message::Iso { seq, slot, dci, at, frames, frame, packets }) => match self.queue_batch(seq, slot, dci, at, frames, frame, packets) {
+                Ok(()) => return, // answered when its last packet has gone
+                Err(why) => (seq, Err(refused_to("usbaudio", slot, why))),
+            },
             (ClassOf::Storage, Message::ClearStall { seq, slot, dci }) => {
                 let result = match self.stick(slot) {
                     Some(pipes) if pipes.has(dci) => storage::clear_stall_on(&mut self.controller, &pipes, dci).map(|()| 0),
@@ -256,7 +310,11 @@ impl Driver {
 /// A request a class driver had no business asking: said, and answered
 /// as a transfer that failed.
 fn refused(slot: u8, what: &str) -> Failure {
-    println!("[usb] usbstorage asked for {what} (slot {slot}) - refused");
+    refused_to("usbstorage", slot, what)
+}
+
+fn refused_to(driver: &str, slot: u8, what: &str) -> Failure {
+    println!("[usb] {driver} asked for {what} (slot {slot}) - refused");
     Failure::Code(0)
 }
 
@@ -300,7 +358,7 @@ impl Driver {
         let slot = usize::from(attached.slot) - 1;
         if attached.hub_ports > 0 {
             println!("[usb] port {port}: a hub ({vendor:04x}:{product:04x}, {speed}), {} ports", attached.hub_ports);
-            self.devices[slot] = Some(InUse { attached, errors: 0 });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0 });
             for below in 1..=attached.hub_ports {
                 match device::attach_below(&mut self.controller, &attached, below) {
                     Ok(child) => self.adopt(child),
@@ -312,14 +370,29 @@ impl Driver {
         }
         if attached.storage.is_some() {
             println!("[usb] port {port}: a stick ({vendor:04x}:{product:04x}, {speed}) - to usbstorage");
-            self.devices[slot] = Some(InUse { attached, errors: 0 });
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0 });
             self.hand_over(&attached, ClassOf::Storage);
             return;
         }
+        if let Some(playing) = attached.speaker {
+            let s = playing.speaker;
+            println!(
+                "[usb] port {port}: a speaker ({vendor:04x}:{product:04x}, {speed}): {} channel(s), {}-bit, {} Hz, packets of {} bytes every {} us - to usbaudio",
+                s.channels,
+                s.bits,
+                playing.rate,
+                s.packet,
+                s.interval_us(matches!(attached.speed, xhci::Speed::High | xhci::Speed::Super))
+            );
+            self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0 });
+            self.hand_over(&attached, ClassOf::Audio);
+            return;
+        }
         if attached.functions.iter().all(Option::is_none) {
-            match attached.storage_problem {
-                Some(why) => println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, mass storage - not driven: {why}"),
-                None => println!(
+            match (attached.storage_problem, attached.speaker_problem) {
+                (Some(why), _) => println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, mass storage - not driven: {why}"),
+                (None, Some(why)) => println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, a speaker - not driven: {why}"),
+                (None, None) => println!(
                     "[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, {} (class {:#04x}) - not driven",
                     class_name(attached.class),
                     attached.class
@@ -338,7 +411,7 @@ impl Driver {
             };
             println!("[usb] port {port}: {what} ({vendor:04x}:{product:04x}, {speed}) ready");
         }
-        self.devices[slot] = Some(InUse { attached, errors: 0 });
+        self.devices[slot] = Some(InUse { attached, batches: [None; BATCHES], errors: 0 });
         self.hand_over(&attached, ClassOf::Hid);
     }
 
@@ -368,8 +441,64 @@ impl Driver {
         self.controller.disable_slot(slot);
         if attached.storage.is_some() {
             self.tell(ClassOf::Storage, Message::Detached { slot }, &[]);
+        } else if attached.speaker.is_some() {
+            self.tell(ClassOf::Audio, Message::Detached { slot }, &[]);
         } else if attached.functions.iter().any(Option::is_some) {
             self.tell(ClassOf::Hid, Message::Detached { slot }, &[]);
+        }
+    }
+
+    /// A speaker's batch (K240): checked against what usbaudio was
+    /// given, cut into packets (`audio::split`), queued. Its `Done` goes
+    /// when the controller says its last packet has gone (`sent`).
+    #[allow(clippy::too_many_arguments)]
+    fn queue_batch(&mut self, seq: u32, slot: u8, dci: u8, at: u32, frames: u32, frame: u8, packets: u8) -> Result<(), &'static str> {
+        let Some(sound) = self.sound.as_ref().map(|b| b.physical) else { return Err("a batch, with no sound buffer") };
+        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else {
+            return Err("a device that is not its own");
+        };
+        let Some(playing) = in_use.attached.speaker else { return Err("a device that is not its own") };
+        let high = matches!(in_use.attached.speed, xhci::Speed::High | xhci::Speed::Super);
+        let s = playing.speaker;
+        let given = Sound { dci: playing.dci, packet: s.packet, interval_us: s.interval_us(high), channels: s.channels, sample_bytes: s.sample_bytes, bits: s.bits, rate: playing.rate };
+        if !class::iso_allowed(&given, dci, at, frames, frame, packets) {
+            return Err("a batch that is not its own");
+        }
+        let queued: usize = in_use.batches.iter().flatten().map(|b| usize::from(b.packets)).sum();
+        let Some(free) = in_use.batches.iter().position(Option::is_none) else { return Err("more batches than are queued at once") };
+        if queued + usize::from(packets) > audio::QUEUED_MAX {
+            return Err("more packets than are queued at once");
+        }
+        let mut lengths = [0usize; audio::BATCH_PACKETS_MAX];
+        let n = audio::split(frames as usize, usize::from(packets), &mut lengths);
+        for length in &mut lengths[..n] {
+            *length *= usize::from(frame);
+        }
+        let last = self.controller.queue_isoch(slot, dci, sound + u64::from(at), &lengths[..n]).map_err(|_| "a batch the controller would not take")?;
+        let in_use = self.devices[usize::from(slot) - 1].as_mut().expect("looked at above");
+        in_use.batches[free] = Some(Batch { seq, last, packets, bytes: frames * u32::from(frame) });
+        Ok(())
+    }
+
+    /// A speaker's packet went (K240): if it was a batch's last, that
+    /// batch is answered - and any queued before it, whose events did not
+    /// come (a controller may say only the last of several). An event for
+    /// another packet is an error on it (a missed interval): not played,
+    /// nothing to answer - the batch's own event follows.
+    fn sent(&mut self, slot: u8, trb: u64, code: u8) {
+        let Some(in_use) = self.devices.get_mut(usize::from(slot).wrapping_sub(1)).and_then(Option::as_mut) else { return };
+        let Some(index) = in_use.batches.iter().position(|b| b.is_some_and(|b| b.last == trb)) else { return };
+        // Kept oldest first, with no gaps: the ones answered come off the
+        // front.
+        let mut answers = [None; BATCHES];
+        answers[..=index].copy_from_slice(&in_use.batches[..=index]);
+        in_use.batches.rotate_left(index + 1);
+        for kept in &mut in_use.batches[BATCHES - index - 1..] {
+            *kept = None;
+        }
+        for batch in answers.iter().flatten() {
+            let result = if code == xhci::code::SUCCESS || batch.last != trb { Ok(batch.bytes) } else { Err(Failure::Code(code)) };
+            self.tell(ClassOf::Audio, Message::Done { seq: batch.seq, result }, &[]);
         }
     }
 
@@ -387,9 +516,14 @@ impl Driver {
                     _ => {}
                 }
             }
+            Event::Transfer { slot, endpoint, trb, code, .. } if self.is_speaker(slot, endpoint) => self.sent(slot, trb, code),
             Event::Transfer { slot, endpoint, code, remaining, .. } => self.report(slot, endpoint, code, remaining),
             Event::Command { .. } | Event::Other => {}
         }
+    }
+
+    fn is_speaker(&self, slot: u8, dci: u8) -> bool {
+        self.devices.get(usize::from(slot).wrapping_sub(1)).and_then(Option::as_ref).and_then(|d| d.attached.speaker).is_some_and(|p| p.dci == dci)
     }
 
     /// A report from a device's interrupt endpoint: passed on to usbhid,
@@ -537,21 +671,33 @@ fn main() -> i64 {
     let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
     // Its description, then the sticks' buffer's physical address, with
     // the buffer (K78; init's, kept across restarts of this program).
-    let (description, buffer) = match taaj::receive(described, &mut message, &mut handles) {
+    // Then the sound buffer's (K240), with the second handle.
+    let (description, buffer, sound) = match taaj::receive(described, &mut message, &mut handles) {
         Ok((n, given)) => {
-            let buffer = match (message.get(PciDeviceInfo::SIZE..n), given) {
-                (Some(&[a, b, c, d, e, f, g, h]), 1) => Some(Buffer { memory: handles[0], physical: u64::from_le_bytes([a, b, c, d, e, f, g, h]) }),
+            let word = |at: usize| message.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+            let tail = n.saturating_sub(PciDeviceInfo::SIZE);
+            let (buffer, sound) = match (tail, given) {
+                (8, 1) => (word(PciDeviceInfo::SIZE).map(|physical| Buffer { memory: handles[0], physical }), None),
+                (16, 2) => (
+                    word(PciDeviceInfo::SIZE).map(|physical| Buffer { memory: handles[0], physical }),
+                    word(PciDeviceInfo::SIZE + 8).map(|physical| Buffer { memory: handles[1], physical }),
+                ),
                 _ => {
                     for &handle in &handles[..given] {
                         let _ = taaj::close(handle);
                     }
-                    None
+                    (None, None)
                 }
             };
-            (&message[..n.min(PciDeviceInfo::SIZE)], buffer)
+            (&message[..n.min(PciDeviceInfo::SIZE)], buffer, sound)
         }
-        Err(_) => (&[][..], None),
+        Err(_) => (&[][..], None, None),
     };
+    let sound = sound.filter(|b| taaj::memory_size(b.memory).is_ok_and(|size| size as usize >= audio::BUFFER));
+    let audio_link = taaj::startup_handle(6);
+    if sound.is_none() || audio_link.is_none() {
+        println!("[usb] no sound buffer or no usbaudio: speakers not driven");
+    }
     let buffer = buffer.filter(|b| taaj::memory_size(b.memory).is_ok_and(|size| size as usize >= storage::BUFFER));
     if buffer.is_none() {
         println!("[usb] no buffer for sticks: sticks not driven");
@@ -583,7 +729,9 @@ fn main() -> i64 {
         devices: [const { None }; xhci::SLOTS as usize],
         hid,
         storage: storage_link,
+        audio: audio_link.filter(|_| sound.is_some()),
         buffer,
+        sound,
         not_driven: [0; 4],
     };
     // A class driver still running from before this program started
@@ -591,6 +739,9 @@ fn main() -> i64 {
     // One starting now says Hello and is welcomed in turn.
     driver.welcome(ClassOf::Hid, 0);
     driver.welcome(ClassOf::Storage, 0);
+    if driver.audio.is_some() {
+        driver.welcome(ClassOf::Audio, 0);
+    }
 
     // What is plugged in already. A controller may say so with a port
     // event for each once it runs, or may not (QEMU's drops the events
@@ -610,8 +761,9 @@ fn main() -> i64 {
 
         // The controller, the class drivers, or init's pings; a polled
         // controller every tick.
-        let mut waiting = [hid, storage_link, 0, 0];
-        let mut length = 2;
+        let mut waiting = [hid, storage_link, driver.audio.unwrap_or(0), 0, 0];
+        let mut length = if driver.audio.is_some() { 3 } else { 2 };
+        let classes = length;
         let ping_at = length;
         if let Some(channel) = pings {
             waiting[length] = channel;
@@ -626,8 +778,12 @@ fn main() -> i64 {
             Some(_) => taaj::object_wait(&waiting[..length]).map(Some),
         };
         match ready {
-            Ok(Some(n)) if n < 2 => {
-                let (class, channel) = if n == 0 { (ClassOf::Hid, hid) } else { (ClassOf::Storage, storage_link) };
+            Ok(Some(n)) if n < classes => {
+                let (class, channel) = match n {
+                    0 => (ClassOf::Hid, hid),
+                    1 => (ClassOf::Storage, storage_link),
+                    _ => (ClassOf::Audio, waiting[2]),
+                };
                 match taaj::receive(channel, &mut message, &mut handles) {
                     Ok((got, given)) => {
                         for &handle in &handles[..given] {

@@ -229,6 +229,11 @@ pub fn for_mmio(kind: u32, version: u32) -> Option<&'static Driver> {
 /// nothing of the controller's rings and contexts.
 pub const USB_STICK_BUFFER_PAGES: u64 = usb::storage::BUFFER.div_ceil(4096) as u64;
 
+/// The USB speakers' sound buffer (K240): DMA memory of the controller's
+/// too, given by init to usb, which hands it to usbaudio - a page for
+/// each batch of isochronous packets (`usb::audio::BUFFER`).
+pub const USB_SOUND_BUFFER_PAGES: u64 = usb::audio::BUFFER.div_ceil(4096) as u64;
+
 /// How many pages of DMA memory `driver`'s device gets: the same for
 /// every row of that driver.
 pub fn dma_pages(driver: &str) -> Option<u64> {
@@ -332,6 +337,7 @@ mod tests {
         // The controller's own; the sticks' buffer is apart since K78.
         assert_eq!(dma_pages("usb"), Some(69));
         assert_eq!(USB_STICK_BUFFER_PAGES, 33);
+        assert_eq!(USB_SOUND_BUFFER_PAGES, 16);
         assert_eq!(dma_pages("audio"), Some(34));
         assert_eq!(dma_pages("shell"), None);
     }
