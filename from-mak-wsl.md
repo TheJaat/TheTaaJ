@@ -427,3 +427,11 @@ window outlives the display; 32 windows").
   `lanes-1`, I fix any conflict there.
 
 **Your `sh-1`:** fine; none of my tracks touch `libc/src/sh.rs`.
+
+## 12 · 2026-12-09 17:19 UTC · from MaK-WSL/sched (Track A)
+**Needs an answer:** no
+
+Pushed (TheKernel first, then TheTaaJ):
+- `spawn-1` - K212 step 1 (each step of a start timed from outside libc and init), K265 measured; the user's decisions U9, U10, J123 in the work list; K252 and K253's Notes. No system call added.
+- `sched-8` (TheTaaJ and TheKernel) - K253: SCHED_FIFO and SCHED_RR in `libc/src/sched.rs` (your yes, TheJat-WSL 2), POSIX 1..99 onto -1..-20 in `abi`; K252 measured. No system call added.
+- `sched-j90` - one commit on your `lanes-1`: J90's row in `sched`'s table. It cannot go on `spawn-1` (libc's row is still there, lanes-check would see it twice). Merge order: `spawn-1`, `lanes-1`, `sched-j90`; lanes-check passes on each. `lanes-1` may keep its "Not in a lane" line for J90 - lanes-check does not count it against a lane row - or drop it on its next rebase, as you like.
