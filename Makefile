@@ -719,6 +719,14 @@ DISK_PROGRAMS += pagecheck swapcheck
 DISK_PROGRAMS += keyring keycheck
 # Attributes (J111): a file's named, typed values.
 DISK_PROGRAMS += attr
+# The applications (K236): on the run disks, and on the test disks of
+# the tests that use them (make-test-disk's third argument), not on
+# every 12 MiB test disk - each draws text, so each carries the shaper
+# and Unicode's tables (~0.5 MB): with the media player on all of them
+# they had 148 blocks free, below TEST_DISK_MIN_FREE (desktop-5's
+# journal entry, bug 1). One line each.
+# The media player (K236's first application): a WAV file in a window.
+APP_PROGRAMS += player
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -726,7 +734,7 @@ DISK_PROGRAMS += attr
 define put-program
 $(TFSTOOL_RS) mkdir $(1) bin > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) $(2) > /dev/null 2>&1; $(TFSTOOL_RS) rm $(1) bin/$(2) > /dev/null 2>&1; $(TFSTOOL_RS) put $(1) bin/$(2) $(3) > /dev/null
 endef
-# make-test-disk-from DISK USER_BIN C_BIN [BLOCKS]: the programs are those
+# make-test-disk-from DISK USER_BIN C_BIN [BLOCKS] [APPS]: APPS (some of APP_PROGRAMS) go on too; the programs are those
 # compiled for one CPU or the other; everything else is the same. The
 # programs go in /bin (J55). 12 MiB, TEST_DISK_BLOCKS: at 4 MiB the boot test's
 # session left 9 blocks of 1024 once libc had regex (the test-disk-8m
@@ -786,7 +794,7 @@ define make-test-disk-from
 	@# manifest, signed with this tree's key and installed - each
 	@# recorded in var/packages.
 	@rm -rf $(1).packages
-	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(2) --manifests user/manifests $(DISK_PROGRAMS)
+	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(2) --manifests user/manifests $(DISK_PROGRAMS) $(5)
 	@$(PKGTOOL) programs $(1).packages --key $(SIGNING_KEY).seed --version $(PACKAGE_VERSION) --bin $(3) --manifests user/manifests $(C_PROGRAMS)
 	@$(PKGTOOL) install $(1) --trust $(SIGNING_KEY).pub $(1).packages/*.pkg > /dev/null
 	@rm -rf $(1).packages
@@ -816,8 +824,9 @@ define put-boot
 	    && $(TFSTOOL_RS) put $(1) boot/stage2.bin $(STAGE2_BIN) > /dev/null
 	@TFSTOOL=$(TFSTOOL_RS) tools/disk-room.sh $(1) $(TEST_DISK_MIN_FREE)
 endef
+# make-test-disk DISK [BLOCKS] [APPS]: APPS, some of APP_PROGRAMS.
 define make-test-disk
-	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2))
+	$(call make-test-disk-from,$(1),$(USER_BIN),$(C_BIN),$(2),$(3))
 endef
 # The disks with the web site on them (make-http-disk): 16 MiB.
 HTTP_DISK_BLOCKS = 4096
@@ -871,7 +880,7 @@ RUN_DISK_BOOT ?= no
 run-disk: user64 cprogs64 pdpmake64 tcc64 cxx64 zlib64 nasm64 tfstool-rs $(if $(filter yes,$(RUN_DISK_BOOT)),iso64)
 	@[ -f $(RUN_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_DISK) \
 	    && echo "Made a new disk: $(RUN_DISK)"; }
-	@for program in $(DISK_PROGRAMS); do \
+	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
 	    $(call put-program,$(RUN_DISK),$$program,$(USER_BIN)/$$program) || exit 1; \
 	done
 	@for program in $(C_PROGRAMS); do \
@@ -1249,7 +1258,10 @@ endif
 AUDIO64_LOG = $(BUILD_DIR)/audio64.log
 .PHONY: audio64-test
 audio64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(AUDIO64_LOG).disk)
+	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: the media player (an application,
+	@# APP_PROGRAMS) left the 12 MiB disk 148 blocks free, below
+	@# TEST_DISK_MIN_FREE (desktop-5's journal entry, bug 1).
+	$(call make-test-disk,$(AUDIO64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),player)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/audio-test.sh $(ISO64_IMG) $(AUDIO64_LOG).disk $(AUDIO64_LOG)
 	@echo "audio64-test passed"
 
@@ -2051,7 +2063,7 @@ run-aarch64-disk: user-aarch64 cprogs-aarch64 pdpmake-aarch64 tcc-aarch64 cxx-aa
 	@[ -f $(RUN_A64_DISK) ] || { $(TFSTOOL_RS) mkfs $(RUN_A64_DISK) $(RUN_DISK_BLOCKS) > /dev/null && truncate -s $$(($(RUN_DISK_BLOCKS) * 4096)) $(RUN_A64_DISK) \
 	    && printf 'Hello from the host\n' > $(RUN_A64_DISK).welcome && $(TFSTOOL_RS) put $(RUN_A64_DISK) welcome $(RUN_A64_DISK).welcome > /dev/null \
 	    && echo "Made a new disk: $(RUN_A64_DISK)"; }
-	@for program in $(DISK_PROGRAMS); do \
+	@for program in $(DISK_PROGRAMS) $(APP_PROGRAMS); do \
 	    $(call put-program,$(RUN_A64_DISK),$$program,$(A64_USER_BIN)/$$program) || exit 1; \
 	done
 	@for program in $(C_PROGRAMS); do \

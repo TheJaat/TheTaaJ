@@ -137,7 +137,9 @@ impl Window {
         let (ours, theirs) = crate::channel_create()?;
         window.channel = ours;
         // The server gets a copy it can only read.
-        let seen = match crate::duplicate(memory, READ | TRANSFER) {
+        // DUPLICATE: so that the server can leave a copy in its hold
+        // (K204) - still only to read.
+        let seen = match crate::duplicate(memory, READ | DUPLICATE | TRANSFER) {
             Ok(seen) => seen,
             Err(error) => {
                 let _ = crate::close(theirs);
@@ -224,7 +226,9 @@ impl Window {
                 return Err(error.into());
             }
         };
-        let seen = match crate::duplicate(memory, READ | TRANSFER) {
+        // DUPLICATE: so that the server can leave a copy in its hold
+        // (K204) - still only to read.
+        let seen = match crate::duplicate(memory, READ | DUPLICATE | TRANSFER) {
             Ok(seen) => seen,
             Err(error) => {
                 let _ = crate::memory_unmap(pixels.cast());
