@@ -1676,62 +1676,68 @@ mod tests {
         (status, protocol::query_entries(&payload).map(String::from).collect())
     }
 
-    #[test]
-    fn queries_on_disk_are_answered_from_indexes_and_page() {
-        use taajfs::format::attribute_type::{INT32, RAW, STRING};
-        let mut device = MemDevice::new(4096);
-        format_volume(&mut device, 4096).unwrap();
-        let mut store = DiskStore::mount(device).unwrap();
-        assert_eq!(ask(&mut store, Access::ReadWrite, protocol::MKDIR, "mail", &[]).0, Status::Ok);
-        let long = "x".repeat(50);
-        for i in 0..400 {
-            let path = format!("mail/{long}{i:03}");
-            assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, &path, b"m").0, Status::Ok);
-            assert_eq!(give(&mut store, Access::ReadWrite, &path, "rating", INT32, &(i as i32).to_le_bytes()), Status::Ok, "{path}");
-        }
-        assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "top", b"t").0, Status::Ok);
-        assert_eq!(give(&mut store, Access::ReadWrite, "top", "rating", INT32, &999i32.to_le_bytes()), Status::Ok);
-        assert_eq!(queried(&mut store, "", 0, "rating > 1").0, Status::NotIndexed);
-        // Made; refused as it should be.
-        let mkindex = |store: &mut DiskStore<MemDevice>, access, name: &str, kind: u32| ask_number(store, access, protocol::MKINDEX, "", u64::from(kind), name.as_bytes()).0;
-        assert_eq!(mkindex(&mut store, Access::ReadOnly, "rating", INT32), Status::ReadOnly);
-        assert_eq!(mkindex(&mut store, Access::ReadWrite, "rating", INT32), Status::Ok);
-        assert_eq!(mkindex(&mut store, Access::ReadWrite, "rating", INT32), Status::Exists);
-        assert_eq!(mkindex(&mut store, Access::ReadWrite, "size", INT32), Status::BadName);
-        assert_eq!(mkindex(&mut store, Access::ReadWrite, "blob", RAW), Status::BadRequest);
-        assert_eq!(mkindex(&mut store, Access::ReadWrite, "from", STRING), Status::Ok);
-        let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::INDEXES, "mail", &[]);
-        assert_eq!(status, Status::Ok);
-        assert_eq!(protocol::index_entries(&payload).collect::<Vec<_>>(), [("from", STRING), ("rating", INT32)]);
-        // Answered, from the directory asked; paged past what fits (a
-        // reply holds 16 KiB).
-        assert_eq!(queried(&mut store, "", 0, "rating > 500"), (Status::Ok, vec![String::from("top")]));
-        assert_eq!(queried(&mut store, "mail", 0, "rating == 7"), (Status::Ok, vec![format!("{long}007")]));
-        assert_eq!(queried(&mut store, "mail", 0, "rating > 500").1, Vec::<String>::new());
-        let (status, first) = queried(&mut store, "mail", 0, "rating >= 0");
-        assert_eq!(status, Status::Ok);
-        assert!(first.len() > 5 && first.len() < 400, "{} fit", first.len());
-        let mut all = first.clone();
-        loop {
-            let (_, more) = queried(&mut store, "mail", all.len() as u64, "rating >= 0");
-            if more.is_empty() {
-                break;
+    /// On a disk of its own: 400 files, too slow under Miri, whose
+    /// big-endian run skips `disk::` (as the store's own tests).
+    mod disk {
+        use super::*;
+
+        #[test]
+        fn queries_on_disk_are_answered_from_indexes_and_page() {
+            use taajfs::format::attribute_type::{INT32, RAW, STRING};
+            let mut device = MemDevice::new(4096);
+            format_volume(&mut device, 4096).unwrap();
+            let mut store = DiskStore::mount(device).unwrap();
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::MKDIR, "mail", &[]).0, Status::Ok);
+            let long = "x".repeat(50);
+            for i in 0..400 {
+                let path = format!("mail/{long}{i:03}");
+                assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, &path, b"m").0, Status::Ok);
+                assert_eq!(give(&mut store, Access::ReadWrite, &path, "rating", INT32, &(i as i32).to_le_bytes()), Status::Ok, "{path}");
             }
-            all.extend(more);
-        }
-        assert_eq!(all.len(), 400);
-        assert!(all.windows(2).all(|w| w[0] < w[1]), "in order, once each");
-        assert_eq!(queried(&mut store, "", 0, "rating >").0, Status::BadQuery);
-        assert_eq!(queried(&mut store, "", 0, "other == 1").0, Status::NotIndexed);
-        assert_eq!(queried(&mut store, "top", 0, "rating > 1").0, Status::NotDirectory);
-        assert_eq!(queried(&mut store, "none", 0, "rating > 1").0, Status::NotFound);
-        // Dropped.
-        assert_eq!(ask(&mut store, Access::ReadOnly, protocol::RMINDEX, "", b"rating").0, Status::ReadOnly);
-        assert_eq!(ask(&mut store, Access::ReadWrite, protocol::RMINDEX, "", b"rating").0, Status::Ok);
-        assert_eq!(ask(&mut store, Access::ReadWrite, protocol::RMINDEX, "", b"rating").0, Status::NoAttribute);
-        assert_eq!(queried(&mut store, "", 0, "rating > 1").0, Status::NotIndexed);
-        for status in [Status::BadQuery, Status::NotIndexed] {
-            assert_eq!(Status::from_u8(status as u8), status);
+            assert_eq!(ask(&mut store, Access::ReadWrite, WRITE, "top", b"t").0, Status::Ok);
+            assert_eq!(give(&mut store, Access::ReadWrite, "top", "rating", INT32, &999i32.to_le_bytes()), Status::Ok);
+            assert_eq!(queried(&mut store, "", 0, "rating > 1").0, Status::NotIndexed);
+            // Made; refused as it should be.
+            let mkindex = |store: &mut DiskStore<MemDevice>, access, name: &str, kind: u32| ask_number(store, access, protocol::MKINDEX, "", u64::from(kind), name.as_bytes()).0;
+            assert_eq!(mkindex(&mut store, Access::ReadOnly, "rating", INT32), Status::ReadOnly);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "rating", INT32), Status::Ok);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "rating", INT32), Status::Exists);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "size", INT32), Status::BadName);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "blob", RAW), Status::BadRequest);
+            assert_eq!(mkindex(&mut store, Access::ReadWrite, "from", STRING), Status::Ok);
+            let (status, payload) = ask(&mut store, Access::ReadOnly, protocol::INDEXES, "mail", &[]);
+            assert_eq!(status, Status::Ok);
+            assert_eq!(protocol::index_entries(&payload).collect::<Vec<_>>(), [("from", STRING), ("rating", INT32)]);
+            // Answered, from the directory asked; paged past what fits (a
+            // reply holds 16 KiB).
+            assert_eq!(queried(&mut store, "", 0, "rating > 500"), (Status::Ok, vec![String::from("top")]));
+            assert_eq!(queried(&mut store, "mail", 0, "rating == 7"), (Status::Ok, vec![format!("{long}007")]));
+            assert_eq!(queried(&mut store, "mail", 0, "rating > 500").1, Vec::<String>::new());
+            let (status, first) = queried(&mut store, "mail", 0, "rating >= 0");
+            assert_eq!(status, Status::Ok);
+            assert!(first.len() > 5 && first.len() < 400, "{} fit", first.len());
+            let mut all = first.clone();
+            loop {
+                let (_, more) = queried(&mut store, "mail", all.len() as u64, "rating >= 0");
+                if more.is_empty() {
+                    break;
+                }
+                all.extend(more);
+            }
+            assert_eq!(all.len(), 400);
+            assert!(all.windows(2).all(|w| w[0] < w[1]), "in order, once each");
+            assert_eq!(queried(&mut store, "", 0, "rating >").0, Status::BadQuery);
+            assert_eq!(queried(&mut store, "", 0, "other == 1").0, Status::NotIndexed);
+            assert_eq!(queried(&mut store, "top", 0, "rating > 1").0, Status::NotDirectory);
+            assert_eq!(queried(&mut store, "none", 0, "rating > 1").0, Status::NotFound);
+            // Dropped.
+            assert_eq!(ask(&mut store, Access::ReadOnly, protocol::RMINDEX, "", b"rating").0, Status::ReadOnly);
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::RMINDEX, "", b"rating").0, Status::Ok);
+            assert_eq!(ask(&mut store, Access::ReadWrite, protocol::RMINDEX, "", b"rating").0, Status::NoAttribute);
+            assert_eq!(queried(&mut store, "", 0, "rating > 1").0, Status::NotIndexed);
+            for status in [Status::BadQuery, Status::NotIndexed] {
+                assert_eq!(Status::from_u8(status as u8), status);
+            }
         }
     }
 

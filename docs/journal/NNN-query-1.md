@@ -70,6 +70,13 @@ Bottom up again: the format of index and names-map files (`format.rs`), the lang
 - **Fix.** Tests for them: `each_token_out_of_place_is_named`, `an_attribute_is_a_field_of_its_type` and `doubles_and_booleans_are_planned_too` in `query.rs`; `an_index_or_names_map_that_is_not_one_is_refused_and_says_why` and `a_type_is_named_and_a_name_is_a_type` in `format.rs`. A name with `/` in it is an attribute name (only NUL is refused, as in BFS's `MAIL:from`), so the damaged name is a NUL.
 - **Proof.** 95.7%.
 
+### 4. The night test: the big-endian Miri run of the file service ran for an hour
+
+- **Evidence.** The night test (2026-12-09): `bigendian-fileserver` - the file service's tests under Miri as s390x - still running after 58 minutes, where it took about 25.
+- **Cause.** The test that indexes and pages 400 files on a real TaajFS (2 s natively) was in the crate's own tests, which that run takes; it skips `disk::`, where tests on a disk of their own are.
+- **Fix.** The test is in `tests::disk` now, which the run skips as it skips the store's own.
+- **Proof.** `cargo test --lib -- --list` names it `tests::disk::queries_on_disk_are_answered_from_indexes_and_page`; it still runs in `cargo test`.
+
 ## How I checked it
 
 - **`cargo test` in `taajfs/`: 199 tests** (19 new):
