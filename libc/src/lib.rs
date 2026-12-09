@@ -325,3 +325,9 @@ pub extern "C" fn _exit(code: c_int) -> ! {
 pub extern "C" fn _Exit(code: c_int) -> ! {
     taaj::exit(i64::from(code))
 }
+
+// K216: whether a start asks imaged for a prepared image, and what its
+// answer means; spawn.rs asks. Last in the file, so that no line above
+// moves: a panic's line number is in every program's read-only data,
+// and a static program not using posix_spawn stays byte for byte as it was.
+pub mod imaged;

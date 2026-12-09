@@ -2089,14 +2089,19 @@ fn serve_request(launcher: Handle, requests: Handle) {
             // (abi::init::REPLY).
             let asker = if run.replies_apart() { "a program" } else { "the shell" };
             println!("[init] started {} for {asker}{}", run.name, if image.is_some() { ", from a file" } else { "" });
+            let logged = taaj::monotonic_ns();
             reply(b"ok", &[process]);
             if timed {
                 let replied = taaj::monotonic_ns();
+                // The log line and the reply apart (spawn-3): a reply
+                // that wakes the asker may let it run first, on this
+                // CPU, before init comes back to read the clock.
                 println!(
-                    "[init] spawn times: request read and handles made {} us, the kernel's spawn_image {} us, the reply {} us",
+                    "[init] spawn times: request read and handles made {} us, the kernel's spawn_image {} us, the log line {} us, the reply {} us",
                     before_kernel.saturating_sub(started_at) / 1000,
                     after_kernel.saturating_sub(before_kernel) / 1000,
-                    replied.saturating_sub(after_kernel) / 1000
+                    logged.saturating_sub(after_kernel) / 1000,
+                    replied.saturating_sub(logged) / 1000
                 );
             }
         }
