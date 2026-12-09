@@ -1258,7 +1258,10 @@ endif
 AUDIO64_LOG = $(BUILD_DIR)/audio64.log
 .PHONY: audio64-test
 audio64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(AUDIO64_LOG).disk,,player)
+	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: the media player (an application,
+	@# APP_PROGRAMS) left the 12 MiB disk 148 blocks free, below
+	@# TEST_DISK_MIN_FREE (desktop-5's journal entry, bug 1).
+	$(call make-test-disk,$(AUDIO64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),player)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/audio-test.sh $(ISO64_IMG) $(AUDIO64_LOG).disk $(AUDIO64_LOG)
 	@echo "audio64-test passed"
 
