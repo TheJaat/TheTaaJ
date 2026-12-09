@@ -52,6 +52,8 @@ A program about to write a big file could not check first. A person whose write 
 
 4. **The test disks were too small for one more program.** Evidence: the first `mnt64-test` stopped before booting with `disk-room: build/mnt64.log.disk has 151 blocks free of 3072 ... its tests need 160 at least`. Cause: 12 MiB disks were near `TEST_DISK_MIN_FREE` already, and `df` goes on every one. MaK-WSL's sysinfo-1 had met the same thing and grown them to 16 MiB, as agreed in the mailbox. Fix: sysinfo-1's change, taken byte for byte: its three `TEST_DISK_BLOCKS` hunks in the Makefile, and in TheKernel the size checks of `ahci-test.sh`, `nvme-test.sh`, `usb-test.sh` and `aarch64-pci-test.sh`. The same lines changed the same way on both branches merge without a conflict, whichever comes first. Proof: the boot tests below.
 
+5. **`df` said `(read-only)` after every volume.** Evidence: the second `mnt64-test` failed `df did not say /mnt's size`, and the log had `64511 3 64507 1% /mnt (read-only)`. Cause: `df` holds look-only channels (its manifest), so SPACE rightly says read-only *to it*; printed in a table, it read as the volume's state. Fix: `df` does not show ST_RDONLY. `statvfs` still says it, since it is true for the caller. Proof: the next run passes.
+
 ## How I checked it
 
 - `cd fileserver && cargo test --release`: 95 tests, 3 new:

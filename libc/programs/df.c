@@ -13,6 +13,9 @@
  * left out of the list, and named with "cannot say" when asked for.
  * Exits 1 if a PATH could not be asked about at all.
  *
+ * ST_RDONLY is not shown: df is given only channels that look, so to it
+ * every volume is read-only, which says nothing about the volume.
+ *
  * statvfs (sys/statvfs.h) is all it uses: the same file compiles on
  * the host. */
 
@@ -52,7 +55,7 @@ static void row(const char *path, const struct statvfs *fs)
     size(a, sizeof a, total);
     size(b, sizeof b, used);
     size(c, sizeof c, avail);
-    printf("%10s %10s %10s %4llu%% %s%s\n", a, b, c, part, path, fs->f_flag & ST_RDONLY ? " (read-only)" : "");
+    printf("%10s %10s %10s %4llu%% %s\n", a, b, c, part, path);
 }
 
 static int same(const struct statvfs *a, const struct statvfs *b)
