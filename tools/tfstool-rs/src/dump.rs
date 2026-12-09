@@ -75,7 +75,8 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             8 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, and symbolic links",
             9 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, and hard links",
             10 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, and attributes",
-            _ => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, and indexes of them",
+            11..=14 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, and indexes of them",
+            _ => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, and snapshots",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
     }
@@ -183,6 +184,9 @@ fn print<W: Write>(out: &mut W, event: Event) -> io::Result<()> {
         }
         Event::Directory { depth, entry } if depth == 0 && entry.is_named(taajfs::format::TABLE_NAME) => {
             writeln!(out, "    (the inode table: the files with more than one name)/")
+        }
+        Event::Directory { depth, entry } if depth == 0 && entry.is_named(taajfs::format::SNAPSHOTS_DIR) => {
+            writeln!(out, "    (the snapshots: trees kept read only, each walked after the live one)/")
         }
         Event::Directory { depth, entry } => writeln!(out, "{}    {}/", "  ".repeat(depth), entry.name_lossy()),
         Event::Linked { depth, entry } => writeln!(out, "{}    {:<20} file {} of the inode table", "  ".repeat(depth), entry.name_lossy(), entry.inode),

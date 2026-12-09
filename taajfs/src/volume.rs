@@ -55,6 +55,7 @@ use crate::format::{
     POINTER, VERSION_CHECKSUMS, MAX_FILE_SIZE8, MAX_BLOCKS8, MODE_SYMLINK, SYMLINK_MAX, table_name, TABLE_NAME, TYPE_LINKED,
     VERSION_LINKS, attributes_block, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
+    hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS,
 };
 use crate::btree::{self, Record, Tree};
 use crate::names::NameTree;
@@ -360,6 +361,21 @@ fn components(path: &str) -> Result<Vec<&str>> {
         return Err(Error::Name);
     }
     Ok(names)
+}
+
+/// A file of the snapshot `snapshot`, its path made one no change can
+/// name: `read_at`, given it, reads it and keeps no access time - not
+/// the live file's of the same path.
+fn in_snapshot(snapshot: &str, file: FileInfo) -> FileInfo {
+    FileInfo { path: format!("{SNAPSHOTS_DIR}/{snapshot}/{}", file.path), ..file }
+}
+
+/// A snapshot's name: as one name of a path.
+fn snapshot_name(name: &str) -> Result<()> {
+    match components(name)?.as_slice() {
+        [one] if *one == name => Ok(()),
+        _ => Err(Error::Name),
+    }
 }
 
 /// A path that must name something in a directory: the directories on
@@ -726,6 +742,12 @@ pub struct Volume<D: BlockDevice> {
     /// is numbered, and every write keeps those indexes true
     /// (`own_indexed`).
     own_indexes: Option<(Ptr, bool)>,
+    /// The blocks the snapshots (J114) reach, and the pointer of the
+    /// snapshots' directory they were walked from: a block the live tree
+    /// stops reaching is free only if none of them reaches it. Walked
+    /// again only when that directory changes - a snapshot taken or
+    /// deleted - since a snapshot itself never does.
+    pinned: Option<(Ptr, Bitmap)>,
     /// The most data blocks a version-8 inode names itself, and through
     /// one level of index blocks; more take two (`depth8`). The format's
     /// numbers, but tests lower them, to reach two levels without
@@ -819,6 +841,7 @@ impl<D: BlockDevice> Volume<D> {
             access_times: false,
             repairing: false,
             own_indexes: None,
+            pinned: None,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
         };
@@ -1090,22 +1113,31 @@ impl<D: BlockDevice> Volume<D> {
         self.mark_used(SUPER_B)?;
         // The map on the disk is in use too: the committed superblock
         // points to it.
-        let map_blocks: Vec<u32> = self
-            .map
-            .iter()
-            .flat_map(|m| core::iter::once(m.index).chain(m.chunks.iter().map(|c| c.0)))
-            .chain(self.stale_map.iter().copied())
-            .collect();
-        for number in map_blocks {
+        for number in self.map_blocks() {
             self.mark_used(number)?;
         }
         self.mark_tree(self.committed_root())?;
         if let Some(pending) = self.pending {
+            // What only the held tree reaches is what it marks that the
+            // committed one did not. (Not `changed_blocks`: a snapshot
+            // taken while holding shares committed blocks it would count
+            // as new.)
+            let before = self.used.clone();
             self.mark_tree(pending)?;
-            let (_, uncommitted) = self.changed_blocks(self.committed_root(), pending)?;
-            self.fresh = uncommitted;
+            self.fresh = (0..self.sb.total_blocks).filter(|&n| self.used.get(n as usize) == Some(true) && before.get(n as usize) != Some(true)).collect();
         }
         Ok(())
+    }
+
+    /// The blocks of the free map on the disk - its index and chunks -
+    /// and of a map that was not believed: in use until a commit writes
+    /// the next map.
+    fn map_blocks(&self) -> Vec<u32> {
+        self.map
+            .iter()
+            .flat_map(|m| core::iter::once(m.index).chain(m.chunks.iter().map(|c| c.0)))
+            .chain(self.stale_map.iter().copied())
+            .collect()
     }
 
     /// Reads the free map the committed superblock points to (version 7)
@@ -1193,7 +1225,76 @@ impl<D: BlockDevice> Volume<D> {
     /// did not change with the committed one - so a block already
     /// marked is no fault; a directory block reached twice within one
     /// tree is.
+    ///
+    /// The snapshots (J114) are trees of their own, each walked as one:
+    /// a block they share with the live tree, or with each other, is
+    /// reached once in each.
     fn mark_tree(&mut self, root: Ptr) -> Result<()> {
+        self.mark_one_tree(root)?;
+        if let Some(snapshots) = self.snapshots_dir(root)? {
+            self.mark_snapshots(snapshots)?;
+        }
+        Ok(())
+    }
+
+    /// Every block of each tree in the snapshots' directory `dir`.
+    fn mark_snapshots(&mut self, dir: Ptr) -> Result<()> {
+        for snapshot in self.entries(dir)? {
+            if snapshot.kind != TYPE_DIR {
+                return Err(Error::Corrupt(format!("the snapshots' directory holds {:?}, which is no tree", snapshot.name_lossy())));
+            }
+            self.mark_one_tree((snapshot.inode, snapshot.check))?;
+        }
+        Ok(())
+    }
+
+    /// The first block of the snapshots' directory of the tree at
+    /// `root`, if it has one.
+    fn snapshots_dir(&mut self, root: Ptr) -> Result<Option<Ptr>> {
+        Ok(self.find_in(root, SNAPSHOTS_DIR)?.filter(|e| e.kind == TYPE_DIR).map(|e| (e.inode, e.check)))
+    }
+
+    /// The blocks the snapshots in the directory `dir` reach, kept until
+    /// that directory changes (`pinned`).
+    fn pin(&mut self, dir: Ptr) -> Result<&Bitmap> {
+        if self.pinned.as_ref().is_none_or(|(seen, _)| *seen != dir) {
+            self.pinned = None;
+            let saved = core::mem::replace(&mut self.used, Bitmap::new(self.sb.total_blocks as usize));
+            let saved_count = core::mem::replace(&mut self.used_count, 0);
+            let result = self.mark_snapshots(dir);
+            let marked = core::mem::replace(&mut self.used, saved);
+            self.used_count = saved_count;
+            result?;
+            self.pinned = Some((dir, marked));
+        }
+        Ok(&self.pinned.as_ref().expect("pinned just now").1)
+    }
+
+    /// The blocks only the tree at `old_root` reaches, and those only the
+    /// one at `new_root` does (`changed_blocks`), less those a snapshot
+    /// still reaches. None when the free map must be walked instead:
+    /// repairing, or the snapshots changed - a snapshot taken shares
+    /// blocks the comparison would count as new, and one deleted, blocks
+    /// it would count as gone.
+    fn tree_changes(&mut self, old_root: Ptr, new_root: Ptr) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        if self.repairing {
+            return Ok(None);
+        }
+        let snapshots = self.snapshots_dir(new_root)?;
+        if self.snapshots_dir(old_root)? != snapshots {
+            return Ok(None);
+        }
+        let (mut gone, came) = self.changed_blocks(old_root, new_root)?;
+        if let Some(dir) = snapshots {
+            let pinned = self.pin(dir)?;
+            gone.retain(|&number| pinned.get(number as usize) != Some(true));
+        }
+        Ok(Some((gone, came)))
+    }
+
+    /// The tree at `root` alone - the snapshots' directory's own blocks,
+    /// but not the trees in it.
+    fn mark_one_tree(&mut self, root: Ptr) -> Result<()> {
         let mut seen = BTreeSet::new();
 
         // `directory_chain` returns an owned Vec, so the loop below owns
@@ -1221,6 +1322,14 @@ impl<D: BlockDevice> Volume<D> {
                 self.mark_used(number)?;
                 for entry in dir.entries.iter().filter(|e| e.inode != 0) {
                     if entry.kind == TYPE_DIR {
+                        // The snapshots' directory: its blocks, not the
+                        // trees in it (`mark_snapshots`).
+                        if depth == 0 && entry.is_named(SNAPSHOTS_DIR) {
+                            for (number, _) in self.directory_chain((entry.inode, entry.check))? {
+                                self.mark_used(number)?;
+                            }
+                            continue;
+                        }
                         to_visit.push(((entry.inode, entry.check), depth + 1));
                         continue;
                     }
@@ -1310,7 +1419,7 @@ impl<D: BlockDevice> Volume<D> {
     /// did. The tests check the result against a rebuild at every
     /// commit.
     fn update_free_map(&mut self, old_root: Ptr, new_root: Ptr) -> Result<()> {
-        let (gone, came) = self.changed_blocks(old_root, new_root)?;
+        let Some((gone, came)) = self.tree_changes(old_root, new_root)? else { return self.rebuild_free_map() };
         let fresh = core::mem::take(&mut self.fresh);
         for number in gone.into_iter().chain(fresh) {
             self.mark_free(number);
@@ -1682,14 +1791,22 @@ impl<D: BlockDevice> Volume<D> {
     /// blocks, and are all free once it is committed.
     fn write_free_map(&mut self, new_root: Ptr) -> Result<WrittenMap> {
         // Repairing: the new tree, walked - the old one may not be read.
-        let (gone, came, mut used, mut count) = if self.repairing {
-            let (used, count) = self.walked(new_root)?;
-            (Vec::new(), Vec::new(), used, count)
-        } else {
-            let (gone, came) = self.changed_blocks(self.committed_root(), new_root)?;
-            (gone, came, self.used.clone(), self.used_count)
+        // The snapshots changed: walked too (`tree_changes`), with the map
+        // on the disk, which stays in use until this one is committed.
+        let (gone, came, mut used, mut count, fresh) = match self.tree_changes(self.committed_root(), new_root)? {
+            Some((gone, came)) => (gone, came, self.used.clone(), self.used_count, self.fresh.clone()),
+            None => {
+                let (mut used, mut count) = self.walked(new_root)?;
+                if !self.repairing {
+                    for number in self.map_blocks() {
+                        if used.set(number as usize, true) {
+                            count += 1;
+                        }
+                    }
+                }
+                (Vec::new(), Vec::new(), used, count, Vec::new())
+            }
         };
-        let fresh = if self.repairing { Vec::new() } else { self.fresh.clone() };
         let mut set = |used: &mut Bitmap, number: u32, value: bool| {
             if used.set(number as usize, value) {
                 if value {
@@ -2412,8 +2529,8 @@ impl<D: BlockDevice> Volume<D> {
         // The volume's own files - the inode table, the indexes - are
         // no user's: no index holds them.
         let own = match dirs.first() {
-            Some(&first) => first == TABLE_NAME || first == INDEX_DIR,
-            None => leaf == TABLE_NAME || leaf == INDEX_DIR,
+            Some(&first) => hidden_in_root(first),
+            None => hidden_in_root(leaf),
         };
         let mut was = None;
         if let Some(new) = replacement.filter(|e| e.kind != TYPE_LINKED && e.is_named(leaf)) {
@@ -2751,12 +2868,17 @@ impl<D: BlockDevice> Volume<D> {
     /// The root's inode table (J109) is not listed; a name of a file in
     /// it is listed as that file.
     pub fn list_in(&mut self, path: &str) -> Result<Vec<FileInfo>> {
-        let dirs = components(path)?;
-        let firsts = self.descend(&dirs)?;
         let root = self.root();
+        self.list_in_tree(root, path)
+    }
+
+    /// The same, in the tree at `root`.
+    fn list_in_tree(&mut self, root: Ptr, path: &str) -> Result<Vec<FileInfo>> {
+        let dirs = components(path)?;
+        let firsts = self.descend_from(root, &dirs)?;
         let mut listed = Vec::new();
         for entry in self.entries(firsts[dirs.len()])? {
-            if dirs.is_empty() && (entry.is_named(TABLE_NAME) || entry.is_named(INDEX_DIR)) {
+            if dirs.is_empty() && (entry.is_named(TABLE_NAME) || entry.is_named(INDEX_DIR) || entry.is_named(SNAPSHOTS_DIR)) {
                 continue;
             }
             let entry = self.resolve(root, entry)?;
@@ -2768,12 +2890,21 @@ impl<D: BlockDevice> Volume<D> {
     /// The file or directory `path` names. The root itself is a
     /// directory with no name.
     pub fn lookup(&mut self, path: &str) -> Result<FileInfo> {
+        let root = self.root();
+        self.lookup_in_tree(root, path)
+    }
+
+    /// The same, in the tree at `root`.
+    fn lookup_in_tree(&mut self, root: Ptr, path: &str) -> Result<FileInfo> {
         let mut dirs = components(path)?;
         let Some(leaf) = dirs.pop() else {
-            let (inode, check) = self.root();
+            let (inode, check) = root;
             return Ok(FileInfo { name: String::new(), inode, check, size: 0, kind: TYPE_DIR, path: String::new() });
         };
-        self.find(&dirs, leaf)?.as_ref().map(|e| FileInfo::from(e).in_directory(&dirs)).ok_or(Error::NotFound)
+        let firsts = self.descend_from(root, &dirs)?;
+        let Some(entry) = self.find_in(firsts[dirs.len()], leaf)? else { return Err(Error::NotFound) };
+        let entry = self.resolve(root, entry)?;
+        Ok(FileInfo::from(&entry).in_directory(&dirs))
     }
 
     /// What `path` is (J76): its kind, size, owner, group, mode, times,
@@ -3456,7 +3587,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             for entry in self.entries(first)? {
                 let name = entry.name_lossy();
-                if dirs.is_empty() && (name == TABLE_NAME || name == INDEX_DIR) {
+                if dirs.is_empty() && hidden_in_root(&name) {
                     continue;
                 }
                 let path = if dirs.is_empty() { name.clone() } else { format!("{}/{name}", dirs.join("/")) };
@@ -4217,6 +4348,122 @@ impl<D: BlockDevice> Volume<D> {
             }
             v.commit(root)
         }))
+    }
+
+    // ---- snapshots (J114) ----------------------------------------------
+
+    /// Keeps the tree as it is now as the snapshot `name`: read only,
+    /// and nearly free - one directory entry, and (once there are
+    /// snapshots) a copy of the root's directory without the snapshots'
+    /// one. Every block stays shared with the live tree until a change
+    /// replaces it there; the snapshot keeps it until it is deleted. Not
+    /// a copy, so not a backup: a block that goes bad is bad in both.
+    pub fn snapshot(&mut self, name: &str) -> Result<()> {
+        snapshot_name(name)?;
+        let root = self.root();
+        if let Some(dir) = self.snapshots_dir(root)? {
+            if self.find_in(dir, name)?.is_some() {
+                return Err(Error::Exists);
+            }
+        }
+        self.allow_checksums()?;
+        self.raise_version(VERSION_SNAPSHOTS)?;
+        self.change(|v| {
+            let root = v.root();
+            let (kept, root) = match v.find_in(root, SNAPSHOTS_DIR)? {
+                // The root as it is, less the snapshots: a snapshot holds
+                // none of its own.
+                Some(_) => (v.rewrite_path_from(root, &[], SNAPSHOTS_DIR, None)?, root),
+                None => {
+                    let time = v.time_seen();
+                    let meta = Meta { changed: time, ..Meta::new(MODE_DIR) };
+                    let first = v.write_new(&DirBlock::new8(Vec::new(), 0, 0, Some((meta, time))).to_block())?;
+                    let entry = DirEntry::new(SNAPSHOTS_DIR, first.0, 0, TYPE_DIR).checked(first.1);
+                    (root, v.rewrite_path_from(root, &[], SNAPSHOTS_DIR, Some(entry))?)
+                }
+            };
+            let entry = DirEntry::new(name, kept.0, 0, TYPE_DIR).checked(kept.1);
+            let root = v.rewrite_path_from(root, &[SNAPSHOTS_DIR], name, Some(entry))?;
+            v.commit(root)
+        })
+    }
+
+    /// The names of the snapshots, in no particular order.
+    pub fn snapshots(&mut self) -> Result<Vec<String>> {
+        let root = self.root();
+        let Some(dir) = self.snapshots_dir(root)? else { return Ok(Vec::new()) };
+        Ok(self.entries(dir)?.iter().map(DirEntry::name_lossy).collect())
+    }
+
+    /// Deletes the snapshot `name`: what only it reached is free once it
+    /// is committed. The live tree, and every other snapshot, are as
+    /// they were.
+    pub fn delete_snapshot(&mut self, name: &str) -> Result<()> {
+        snapshot_name(name)?;
+        let root = self.root();
+        let dir = self.snapshots_dir(root)?.ok_or(Error::NotFound)?;
+        self.find_in(dir, name)?.ok_or(Error::NotFound)?;
+        let last = self.entries(dir)?.len() == 1;
+        self.spending(Spending::Removal, |v| {
+            v.change(|v| {
+                // The last one: the directory goes too, and the root is as
+                // a volume's that never had one.
+                let root = match last {
+                    true => v.rewrite_path_from(root, &[], SNAPSHOTS_DIR, None)?,
+                    false => v.rewrite_path_from(root, &[SNAPSHOTS_DIR], name, None)?,
+                };
+                v.commit(root)
+            })
+        })
+    }
+
+    /// Makes the live tree the snapshot `name` again: every change since
+    /// it was taken is gone - what only those changes reached is free -
+    /// and the snapshots, that one among them, stay. For an update that
+    /// failed (J102): a snapshot before, a roll back after.
+    pub fn roll_back(&mut self, name: &str) -> Result<()> {
+        let kept = self.snapshot_root(name)?;
+        let root = self.root();
+        let snapshots = self.find_in(root, SNAPSHOTS_DIR)?.ok_or(Error::NotFound)?;
+        self.spending(Spending::Removal, |v| {
+            v.change(|v| {
+                let root = v.rewrite_path_from(kept, &[], SNAPSHOTS_DIR, Some(snapshots))?;
+                v.commit(root)
+            })
+        })
+    }
+
+    /// The root directory of the snapshot `name`.
+    fn snapshot_root(&mut self, name: &str) -> Result<Ptr> {
+        snapshot_name(name)?;
+        let root = self.root();
+        let dir = self.snapshots_dir(root)?.ok_or(Error::NotFound)?;
+        let entry = self.find_in(dir, name)?.ok_or(Error::NotFound)?;
+        if entry.kind != TYPE_DIR {
+            return Err(Error::Corrupt(format!("the snapshot {name:?} is no tree")));
+        }
+        Ok((entry.inode, entry.check))
+    }
+
+    /// What the directory `path` held when the snapshot `snapshot` was
+    /// taken (as `list_in`).
+    pub fn snapshot_list(&mut self, snapshot: &str, path: &str) -> Result<Vec<FileInfo>> {
+        let root = self.snapshot_root(snapshot)?;
+        Ok(self.list_in_tree(root, path)?.into_iter().map(|file| in_snapshot(snapshot, file)).collect())
+    }
+
+    /// What `path` named when the snapshot `snapshot` was taken (as
+    /// `lookup`). Read it with `snapshot_read_at`.
+    pub fn snapshot_lookup(&mut self, snapshot: &str, path: &str) -> Result<FileInfo> {
+        let root = self.snapshot_root(snapshot)?;
+        Ok(in_snapshot(snapshot, self.lookup_in_tree(root, path)?))
+    }
+
+    /// Reads a file of a snapshot (`snapshot_lookup`), as `read_at` -
+    /// but no access time is kept: a snapshot is not changed, and the
+    /// path is not the live tree's.
+    pub fn snapshot_read_at(&mut self, file: &FileInfo, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        self.read_file(file, offset, buffer)
     }
 
     /// How many directories deep the tree under the directory starting
@@ -8572,5 +8819,261 @@ mod tests {
         assert_eq!(done, ["made the indexes again from the tree"]);
         let mut v = Volume::mount(device).unwrap();
         assert_eq!(found(&mut v, "", "rating > 0"), ["d", "mail/a", "mail/b", "mail/old/c"]);
+    }
+
+    // ---- snapshots (J114) ----------------------------------------------
+
+    fn snapshot_bytes(v: &mut Volume<MemDevice>, snapshot: &str, path: &str) -> Vec<u8> {
+        let file = v.snapshot_lookup(snapshot, path).unwrap();
+        let mut out = vec![0; file.size as usize];
+        assert_eq!(v.snapshot_read_at(&file, 0, &mut out).unwrap(), out.len());
+        out
+    }
+
+    fn sorted_names(list: Vec<FileInfo>) -> Vec<String> {
+        let mut names: Vec<String> = list.into_iter().map(|f| f.name).collect();
+        names.sort();
+        names
+    }
+
+    fn bytes(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)).collect()
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_tree_as_it_was_while_the_live_one_changes() {
+        let mut v = checked();
+        v.make_directory("d").unwrap();
+        v.put("d/small", b"before").unwrap();
+        v.put("big", &bytes(5 * BLOCK_SIZE + 7, 1)).unwrap();
+        v.link("d/small", "second").unwrap();
+        v.set_attribute("big", int("rating", 4)).unwrap();
+        v.make_index("rating", attribute_type::INT32).unwrap();
+        v.make_index("size", attribute_type::INT64).unwrap();
+        assert_eq!(v.superblock().version, VERSION_OWN_INDEXES);
+        v.snapshot("one").unwrap();
+        assert_eq!(v.superblock().version, VERSION_SNAPSHOTS);
+        // Every kind of change to the live tree.
+        v.put("d/small", b"after").unwrap();
+        v.write_at("big", BLOCK_SIZE as u64, &bytes(BLOCK_SIZE, 9)).unwrap();
+        v.set_attribute("big", int("rating", 1)).unwrap();
+        v.delete("second").unwrap();
+        v.rename("d", "e").unwrap();
+        v.put("new", b"n").unwrap();
+        v.truncate("big", 100).unwrap();
+        assert_eq!(read(&mut v, "e/small"), b"after");
+        assert!(matches!(v.lookup("d"), Err(Error::NotFound)));
+        assert_eq!(v.query("", "rating == 1").unwrap(), ["big"]);
+        // The snapshot: as it was, its second name too (its own inode
+        // table), and nothing hidden listed.
+        assert_eq!(snapshot_bytes(&mut v, "one", "d/small"), b"before");
+        assert_eq!(snapshot_bytes(&mut v, "one", "second"), b"before");
+        assert_eq!(snapshot_bytes(&mut v, "one", "big"), bytes(5 * BLOCK_SIZE + 7, 1));
+        assert_eq!(sorted_names(v.snapshot_list("one", "").unwrap()), ["big", "d", "second"]);
+        assert!(matches!(v.snapshot_lookup("one", "new"), Err(Error::NotFound)));
+        assert!(matches!(v.snapshot_lookup("two", "big"), Err(Error::NotFound)));
+        assert_eq!(sorted_names(v.list_in("").unwrap()), ["big", "e", "new"]);
+        assert_eq!(v.snapshots().unwrap(), ["one"]);
+        // Names: one each, of one path name, not hidden.
+        assert!(matches!(v.snapshot("one"), Err(Error::Exists)));
+        for bad in ["", "a/b", "..", "\x7fx", "/one"] {
+            assert!(matches!(v.snapshot(bad), Err(Error::Name)), "{bad:?}");
+        }
+        // A second one, of the tree now: the first is not in it.
+        v.snapshot("two").unwrap();
+        assert_eq!(sorted_names(v.snapshot_list("two", "").unwrap()), ["big", "e", "new"]);
+        let mut both = v.snapshots().unwrap();
+        both.sort();
+        assert_eq!(both, ["one", "two"]);
+        // The check walks each, and finds the free map right; after a
+        // mount everything reads the same.
+        // Read through `read_at` with access times kept: the live file of
+        // the same path is not touched.
+        v.keep_access_times(true);
+        let accessed = v.metadata("big").unwrap().accessed;
+        fn later() -> u64 {
+            9_000_000_000_000
+        }
+        v.set_clock(later);
+        let file = v.snapshot_lookup("one", "big").unwrap();
+        let mut buffer = [0u8; 16];
+        assert_eq!(v.read_at(&file, 0, &mut buffer).unwrap(), 16);
+        assert_eq!(v.metadata("big").unwrap().accessed, accessed);
+        // (As a read of the live file would change it.)
+        let live = v.lookup("big").unwrap();
+        v.read_at(&live, 0, &mut buffer).unwrap();
+        assert_ne!(v.metadata("big").unwrap().accessed, accessed);
+        v.keep_access_times(false);
+        let mut v = clean(v);
+        assert_eq!(snapshot_bytes(&mut v, "one", "d/small"), b"before");
+        assert_eq!(snapshot_bytes(&mut v, "two", "e/small"), b"after");
+        assert_eq!(v.query("", "size == 5").unwrap(), ["e/small"]);
+    }
+
+    #[test]
+    fn a_block_is_free_only_when_no_snapshot_reaches_it() {
+        let mut v = checked();
+        let blocks = 40;
+        v.put("a", &bytes(blocks * BLOCK_SIZE, 3)).unwrap();
+        v.snapshot("s").unwrap();
+        let held = v.free_blocks();
+        v.delete("a").unwrap();
+        // The snapshot keeps a's blocks: a few directory blocks change,
+        // nothing like 40 come back.
+        assert!(v.free_blocks() < held + 4, "{} {held}", v.free_blocks());
+        let before = v.free_blocks();
+        v.delete_snapshot("s").unwrap();
+        assert!(v.free_blocks() >= before + blocks as u32, "{} {before}", v.free_blocks());
+        assert!(v.snapshots().unwrap().is_empty());
+        let root = v.root();
+        assert!(v.snapshots_dir(root).unwrap().is_none(), "the last one takes the directory with it");
+        // Three generations of one file, the middle snapshot deleted:
+        // the others read as they were.
+        v.put("x", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.snapshot("s1").unwrap();
+        v.put("x", &bytes(3 * BLOCK_SIZE, 2)).unwrap();
+        v.snapshot("s2").unwrap();
+        v.put("x", &bytes(3 * BLOCK_SIZE, 3)).unwrap();
+        v.snapshot("s3").unwrap();
+        v.put("x", &bytes(3 * BLOCK_SIZE, 4)).unwrap();
+        v.delete_snapshot("s2").unwrap();
+        assert!(matches!(v.delete_snapshot("s2"), Err(Error::NotFound)));
+        assert_eq!(snapshot_bytes(&mut v, "s1", "x"), bytes(3 * BLOCK_SIZE, 1));
+        assert_eq!(snapshot_bytes(&mut v, "s3", "x"), bytes(3 * BLOCK_SIZE, 3));
+        assert_eq!(read(&mut v, "x"), bytes(3 * BLOCK_SIZE, 4));
+        let mut v = clean(v);
+        v.delete_snapshot("s1").unwrap();
+        v.delete_snapshot("s3").unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn rolling_back_makes_the_live_tree_the_snapshot_again() {
+        let mut v = checked();
+        v.put("a", b"one").unwrap();
+        v.make_index("size", attribute_type::INT64).unwrap();
+        v.snapshot("before").unwrap();
+        v.put("a", b"three").unwrap();
+        v.put("b", &bytes(2 * BLOCK_SIZE, 5)).unwrap();
+        v.make_directory("dir").unwrap();
+        v.snapshot("after").unwrap();
+        v.delete("a").unwrap();
+        v.roll_back("before").unwrap();
+        assert_eq!(read(&mut v, "a"), b"one");
+        assert!(matches!(v.lookup("b"), Err(Error::NotFound)));
+        assert_eq!(sorted_names(v.list_in("").unwrap()), ["a"]);
+        // The indexes are the snapshot's too; the snapshots all stay.
+        assert_eq!(v.query("", "size == 3").unwrap(), ["a"]);
+        assert!(v.query("", "size == 5").unwrap().is_empty());
+        let mut all = v.snapshots().unwrap();
+        all.sort();
+        assert_eq!(all, ["after", "before"]);
+        // Forward again, to the other one; and on from there.
+        v.roll_back("after").unwrap();
+        assert_eq!(read(&mut v, "a"), b"three");
+        assert_eq!(read(&mut v, "b"), bytes(2 * BLOCK_SIZE, 5));
+        v.put("c", b"later").unwrap();
+        assert!(matches!(v.roll_back("never"), Err(Error::NotFound)));
+        let mut v = clean(v);
+        assert_eq!(v.query("", "size == 5").unwrap(), ["a", "c"]);
+    }
+
+    #[test]
+    fn snapshots_taken_and_deleted_while_changes_are_held() {
+        let mut v = checked();
+        v.put("a", b"zero").unwrap();
+        v.snapshot("first").unwrap();
+        v.hold();
+        v.put("a", b"held 1").unwrap();
+        v.snapshot("held").unwrap();
+        v.put("a", b"held 2").unwrap();
+        v.snapshot("gone").unwrap();
+        v.put("b", &bytes(2 * BLOCK_SIZE, 1)).unwrap();
+        v.delete_snapshot("gone").unwrap();
+        v.commit_held().unwrap();
+        assert_eq!(snapshot_bytes(&mut v, "held", "a"), b"held 1");
+        assert_eq!(snapshot_bytes(&mut v, "first", "a"), b"zero");
+        assert_eq!(read(&mut v, "a"), b"held 2");
+        // A failed change while holding gives back what it took, with
+        // the snapshots' blocks still used.
+        v.hold();
+        v.put("c", b"c").unwrap();
+        assert!(v.snapshot("held").is_err());
+        assert!(v.roll_back("nope").is_err());
+        v.commit_held().unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn a_snapshot_of_a_volume_raised_from_version_7_is_upgraded_with_it() {
+        let mut v = fresh_big();
+        v.allow_free_map().unwrap();
+        v.put("a", &bytes(3 * BLOCK_SIZE, 1)).unwrap();
+        v.make_directory("d").unwrap();
+        v.put("d/b", b"b").unwrap();
+        v.snapshot("old").unwrap();
+        v.put("a", b"new").unwrap();
+        v.upgrade().unwrap();
+        let mut device = v.into_device();
+        let report = check(&mut device).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(snapshot_bytes(&mut v, "old", "a"), bytes(3 * BLOCK_SIZE, 1));
+        assert_eq!(snapshot_bytes(&mut v, "old", "d/b"), b"b");
+        assert_eq!(read(&mut v, "a"), b"new");
+    }
+
+    #[test]
+    fn a_power_cut_while_snapshots_change_leaves_old_or_new() {
+        let mut v = checked();
+        v.put("a", &bytes(BLOCK_SIZE + 1, 1)).unwrap();
+        v.snapshot("s").unwrap();
+        v.put("a", b"changed").unwrap();
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.snapshot("t").is_ok() && v.roll_back("s").is_ok() && v.put("b", b"b").is_ok() && v.delete_snapshot("t").is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(snapshot_bytes(&mut v, "s", "a"), bytes(BLOCK_SIZE + 1, 1), "after {writes_allowed} writes");
+            let a = read(&mut v, "a");
+            assert!(a == b"changed" || a == bytes(BLOCK_SIZE + 1, 1), "after {writes_allowed} writes");
+            if done {
+                assert_eq!(v.snapshots().unwrap(), ["s"]);
+                assert_eq!(read(&mut v, "b"), b"b");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_snapshot_is_found_and_repair_deletes_it() {
+        let mut v = checked();
+        v.put("keep", b"kept").unwrap();
+        v.put("a", &bytes(2 * BLOCK_SIZE, 1)).unwrap();
+        v.snapshot("s").unwrap();
+        v.snapshot("good").unwrap();
+        v.put("a", b"new").unwrap();
+        // The old a's inode: reached by the snapshots alone now.
+        let old = v.snapshot_lookup("s", "a").unwrap().inode;
+        v.delete_snapshot("good").unwrap();
+        flip(&mut v, old);
+        let mut device = v.into_device();
+        let report = check(&mut device).unwrap();
+        let found: Vec<(String, Kind)> = report.problems.iter().map(|p| (p.path.clone(), p.kind)).collect();
+        assert_eq!(found, [(format!("{SNAPSHOTS_DIR}/s"), Kind::Damaged)], "{:?}", report.problems);
+        assert!(report.problems[0].what.contains("the snapshot \"s\" is damaged: a:"), "{}", report.problems[0].what);
+        let Ok((device, done, after)) = repair(device) else { panic!("not repaired") };
+        assert!(after.is_clean(), "{:?}", after.problems);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(done[0].starts_with("deleted it: the snapshot \"s\" is damaged"), "{done:?}");
+        let mut v = Volume::mount(device).unwrap();
+        assert!(v.snapshots().unwrap().is_empty());
+        assert_eq!(read(&mut v, "a"), b"new");
+        assert_eq!(read(&mut v, "keep"), b"kept");
     }
 }

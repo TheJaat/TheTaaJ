@@ -19,6 +19,10 @@
 //!   tfstool mkindex <image> <attribute> <type>  an index made (version 13; 14 for name, size, modified)
 //!   tfstool query <image> <dir> <query>       the files under <dir> that match
 //!   tfstool write <image> <name> <offset> <file>
+//!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
+//!   tfstool snapshot <image> list                 the snapshots' names
+//!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
+//!   tfstool snapshot <image> get <snapshot> <name>  a file as the snapshot keeps it, to stdout
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
 //!   tfstool bios  <disk> <mbr> <stage1> <stage2>  that GPT disk made to boot by BIOS too: the loader's boot code in the gap before its first partition (K134)
 //!
@@ -54,6 +58,10 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool mkindex <image> <attribute> <type>   an index made (version 13; 14 for name, size, modified)
        tfstool query <image> <dir> <query>   the files under <dir> that match
        tfstool write <image> <name> <offset> <file>
+       tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15)
+       tfstool snapshot <image> list
+       tfstool snapshot <image> ls <snapshot> [dir]
+       tfstool snapshot <image> get <snapshot> <name>
        tfstool gpt   <disk> <image> [esp]
        tfstool bios  <disk> <mbr> <stage1> <stage2>";
 
@@ -106,6 +114,8 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
 
         ["ls", image] => ls(image, ""),
         ["ls", image, directory] => ls(image, directory),
+
+        ["snapshot", image, rest @ ..] => snapshot(image, rest),
 
         ["mkdir", image, name] => {
             open(image)?
@@ -250,6 +260,55 @@ fn fsck(image: &str, repair: bool, upgrade: bool) -> Result<ExitCode, String> {
 
 /// What is in one directory. Without directories in it, the output is
 /// what it always was - and what the C tool prints.
+/// The snapshots of a volume (J114): taken, deleted, rolled back to,
+/// listed, and read inside.
+fn snapshot(image: &str, args: &[&str]) -> Result<ExitCode, String> {
+    let mut v = open(image)?;
+    match args {
+        ["take", name] => {
+            v.snapshot(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: {name} taken");
+        }
+        ["delete", name] => {
+            v.delete_snapshot(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: {name} deleted, {} blocks free", v.free_blocks());
+        }
+        ["rollback", name] => {
+            v.roll_back(name).map_err(|e| format!("snapshot: {name}: {e}"))?;
+            println!("snapshot: the volume is {name} again");
+        }
+        ["list"] => {
+            let mut names = v.snapshots().map_err(|e| format!("snapshot: {e}"))?;
+            names.sort();
+            for name in &names {
+                println!("  {name}");
+            }
+            println!("  {} snapshots", names.len());
+        }
+        ["ls", name, directory @ ..] if directory.len() <= 1 => {
+            let directory = directory.first().copied().unwrap_or("");
+            let mut entries = v.snapshot_list(name, directory).map_err(|e| format!("snapshot: {name}: {directory}: {e}"))?;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for entry in &entries {
+                match entry.kind {
+                    TYPE_DIR => println!("  {:<24} {:>8}", format!("{}/", entry.name), "dir"),
+                    TYPE_SYMLINK => println!("  {:<24} {:>8}", entry.name, "link"),
+                    _ => println!("  {:<24} {:>8}", entry.name, entry.size),
+                }
+            }
+        }
+        ["get", name, path] => {
+            let file = v.snapshot_lookup(name, path).map_err(|e| format!("snapshot: {name}: {path}: {e}"))?;
+            let mut data = vec![0; file.size as usize];
+            let read = v.snapshot_read_at(&file, 0, &mut data).map_err(|e| format!("snapshot: {name}: {path}: {e}"))?;
+            data.truncate(read);
+            io::stdout().lock().write_all(&data).map_err(|e| format!("snapshot: {e}"))?;
+        }
+        _ => return Err(USAGE.to_string()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn ls(image: &str, directory: &str) -> Result<ExitCode, String> {
     let mut v = open(image)?;
     let entries = v.list_in(directory).map_err(|e| format!("ls: {directory}: {e}"))?;

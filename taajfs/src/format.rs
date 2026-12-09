@@ -122,8 +122,16 @@ pub const VERSION_NAME_TREES: u32 = 13;
 /// wrong. Raised only when the first such index is made: a volume with
 /// attributes' indexes alone stays 13.
 pub const VERSION_OWN_INDEXES: u32 = 14;
+/// Version 15 (snapshots, J114): a tree may be kept, read only, as a
+/// snapshot - a directory of a hidden directory of the root
+/// (SNAPSHOTS_DIR) that is a root directory itself, sharing every block
+/// it did not change with the live tree. A block is free only when
+/// neither the live tree nor a snapshot reaches it. Older code would
+/// free a block a snapshot still reaches the first time the live tree
+/// stopped reaching it.
+pub const VERSION_SNAPSHOTS: u32 = 15;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_OWN_INDEXES;
+pub const VERSION_NEWEST: u32 = VERSION_SNAPSHOTS;
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.
@@ -1512,6 +1520,19 @@ pub fn parse_attributes(block: &Block) -> Result<Vec<Attribute>, String> {
 pub const INDEX_DIR: &str = "\x7findexes";
 /// The names map's name in INDEX_DIR.
 pub const NAMES_FILE: &str = "names";
+/// The hidden directory in the root that holds the snapshots (version
+/// 15), each under its own name: the root directory of the tree it
+/// keeps, as the live root was when it was taken, less this directory
+/// itself - so a snapshot holds no snapshots, and deleting one frees
+/// what only it reached.
+pub const SNAPSHOTS_DIR: &str = "\x7fsnapshots";
+
+/// Whether `name`, in the root, is one of the volume's own hidden
+/// directories - the inode table, the indexes, the snapshots - not a
+/// user's.
+pub fn hidden_in_root(name: &str) -> bool {
+    name == TABLE_NAME || name == INDEX_DIR || name == SNAPSHOTS_DIR
+}
 /// The start of an index file, "JIX1".
 pub const MAGIC_INDEX: u32 = u32::from_be_bytes(*b"JIX1");
 /// The start of the names map, "JNM1".

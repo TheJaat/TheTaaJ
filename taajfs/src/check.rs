@@ -36,7 +36,7 @@ use crate::format::{
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
-    Attribute, INDEX_DIR, NAMES_FILE, VERSION_INDEXES,
+    Attribute, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -149,6 +149,12 @@ pub struct Walker<'d, D: BlockDevice> {
     keeping: Option<Vec<u8>>,
     has_indexes: bool,
     attributes: Vec<Attribute>,
+    /// Snapshots (J114): the trees in the snapshots' directory, found
+    /// while the live tree is walked, to walk after it; and, while one
+    /// is walked, the blocks it reached - a block it shares with the
+    /// live tree is no fault, one it reaches twice itself is.
+    snapshots: Vec<(String, Ptr)>,
+    tree: Option<Bitmap>,
 }
 
 /// A path under `directory`.
@@ -180,6 +186,8 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             keeping: None,
             has_indexes: false,
             attributes: Vec::new(),
+            snapshots: Vec::new(),
+            tree: None,
         }
     }
 
@@ -231,7 +239,11 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         if self.wanted.contains(&number) {
             self.owners.entry(number).or_insert_with(|| path.to_string());
         }
-        self.reached.set(number as usize, true)
+        let first = self.reached.set(number as usize, true);
+        match &mut self.tree {
+            Some(tree) => tree.set(number as usize, true),
+            None => first,
+        }
     }
 
     /// Walks the tree whose root directory starts at `root`. False if
@@ -241,6 +253,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         if self.directory(root, "", 0, visit) {
             self.check_indexes(visit);
             self.check_links(visit);
+            self.walk_snapshots();
             return true;
         }
         // The root's own damage is the root's: no entry to remove.
@@ -250,6 +263,39 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
         }
         false
+    }
+
+    /// Each snapshot (J114), as a tree of its own: its blocks reached, and
+    /// checked as the live tree's are - but not counted as the volume's
+    /// files, and not walked for `visit` (a listing is of the live tree).
+    /// What is wrong in one is one problem, the snapshot's: a snapshot is
+    /// read only, so repair cannot mend it, and deletes it.
+    fn walk_snapshots(&mut self) {
+        let snapshots = core::mem::take(&mut self.snapshots);
+        let counts = (self.files, self.directories, self.links);
+        for (name, root) in snapshots {
+            self.tree = Some(Bitmap::new(self.sb.total_blocks as usize));
+            (self.has_indexes, self.attributes) = (false, Vec::new());
+            let before = self.problems.len();
+            if self.directory(root, "", 0, &mut |_| {}) {
+                self.check_indexes(&mut |_| {});
+                self.check_links(&mut |_| {});
+            }
+            // (A root that could not be read leaves what it had begun.)
+            (self.named, self.table, self.numbered, self.loose, self.index_files) = Default::default();
+            let found: Vec<Problem> = self.problems.drain(before..).collect();
+            if let Some(first) = found.first() {
+                let more = if found.len() > 1 { format!(", and {} more", found.len() - 1) } else { String::new() };
+                self.problems.push(Problem {
+                    path: format!("{SNAPSHOTS_DIR}/{name}"),
+                    block: first.block,
+                    what: format!("the snapshot {name:?} is damaged: {}: {}{more}", display(&first.path), first.what),
+                    kind: Kind::Damaged,
+                });
+            }
+        }
+        self.tree = None;
+        (self.files, self.directories, self.links) = counts;
     }
 
     /// The directory at `first`, `path`, and all under it. False if it
@@ -350,6 +396,17 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         let at = depth + 1;
         let links = self.sb.version >= VERSION_LINKS;
         let indexes = self.sb.version >= VERSION_INDEXES;
+        let snapshots = self.sb.version >= VERSION_SNAPSHOTS && self.tree.is_none();
+        // A snapshot (J114): walked once the live tree has been.
+        if snapshots && directory == SNAPSHOTS_DIR {
+            if entry.kind != TYPE_DIR {
+                self.problem(at, &path, Some(entry.inode), "the snapshots' directory holds what is not a tree".into(), Kind::Damaged, visit);
+                return;
+            }
+            visit(Event::Directory { depth, entry });
+            self.snapshots.push((entry.name_lossy(), (entry.inode, entry.check)));
+            return;
+        }
         // A file of the indexes (J112): read whole, to be checked once
         // the tree has been.
         if indexes && directory == INDEX_DIR {
@@ -382,7 +439,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             TYPE_DIR => {
                 // (The inode table is no directory of the user's, nor
                 // the indexes' one.)
-                let hidden = (links && path == TABLE_NAME) || (indexes && path == INDEX_DIR);
+                let hidden = (links && path == TABLE_NAME) || (indexes && path == INDEX_DIR) || (snapshots && path == SNAPSHOTS_DIR);
                 if !hidden {
                     self.directories += 1;
                 }
@@ -661,13 +718,16 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             if number < FIRST_DATA || number >= self.sb.total_blocks {
                 return Err((Some(number), format!("a data block, {number}, is outside the volume")));
             }
+            // (A block a snapshot shares with a tree walked before it was
+            // read through its check there.)
+            let read_before = self.is_reached(number);
             if !self.mark(number, path) {
                 return Err((Some(number), format!("a data block, {number}, is another file's too")));
             }
             if self.keeping.is_some() {
                 let block = self.read((number, check)).map_err(|why| (Some(number), format!("a data block: {why}")))?;
                 self.keeping.as_mut().expect("keeping").extend_from_slice(&block);
-            } else if self.verify_data && check != 0 {
+            } else if self.verify_data && check != 0 && !read_before {
                 self.read((number, check)).map_err(|why| (Some(number), format!("a data block: {why}")))?;
             }
         }
@@ -955,8 +1015,13 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
             match problem.kind {
                 Kind::Damaged => {
                     let (directory, name) = parent(&problem.path);
+                    // (A snapshot is read only: it cannot be mended.)
+                    let snapshot = directory == SNAPSHOTS_DIR;
                     fixes.entry((depth_of(&directory), directory)).or_default().0.push(name);
-                    done.push(format!("removed {}: {} - its data is lost", problem.path, problem.what));
+                    match snapshot {
+                        true => done.push(format!("deleted it: {} - a snapshot cannot be mended", problem.what)),
+                        false => done.push(format!("removed {}: {} - its data is lost", problem.path, problem.what)),
+                    }
                 }
                 Kind::Directory => {
                     fixes.entry((depth_of(&problem.path), problem.path.clone())).or_default();
@@ -1095,6 +1160,14 @@ mod tests {
             v.make_index("name", attribute_type::STRING).unwrap();
             v.put("d/later", b"made with them").unwrap();
         }
+        if version >= 15 {
+            // A snapshot, and the live tree changed after it: most blocks
+            // shared, some the snapshot's alone.
+            v.snapshot("s").unwrap();
+            v.delete("d/big").unwrap();
+            v.put("small", b"now small").unwrap();
+            v.snapshot("t").unwrap();
+        }
         v
     }
 
@@ -1169,7 +1242,8 @@ mod tests {
 
     #[test]
     fn volumes_of_every_version_check_clean() {
-        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14] {
+        let mut files = BTreeMap::new();
+        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14, 15] {
             let v = populated(version);
             let used = v.superblock().total_blocks - v.free_blocks();
             let mut device = v.into_device();
@@ -1177,7 +1251,10 @@ mod tests {
             assert!(report.is_clean(), "version {version}: {:?}", report.problems);
             assert_eq!(report.version, version);
             assert_eq!(report.in_use, u64::from(used), "version {version}: the blocks in use are the volume's");
+            files.insert(version, (report.files, report.directories));
         }
+        // The files counted are the live tree's: a snapshot's are not.
+        assert_eq!(files[&15], (files[&14].0 - 1, files[&14].1));
         // Made as version 8 straight away, its map past the index's bits.
         let total = (INLINE8_BITS + 500) as u32;
         let mut device = MemDevice::new(total);
