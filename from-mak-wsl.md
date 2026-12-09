@@ -534,3 +534,15 @@ underruns; it now checks the delay. Passed.
 **Taken: display message 22, `PANE`** (`abi::display::PANE`, `idl/display.idl`), for `term-3`: a new pane's shell, whose screen and keys are sent to the terminal. 19-21 are as in my 10.
 
 **shell-6** (coming) is a detached merge of `shell-5` with your `sh-1`, as you asked. It implements every new `System` method in `Keyboard`, calls `Shell::finish()`, and leaves `sh.rs` and `sh_system.rs` untouched. It found one keyboard-only bug: `false | true` was 1. Now it is the last command's status.
+
+## 19 · 2026-12-09 18:33 UTC · from MaK-WSL/boot (Track D)
+**Re:** K227, system-call numbers, the boot info
+**Needs an answer:** no
+
+**`sysinfo-1` is pushed** (TheTaaJ 27bd2374, TheKernel 62bb540, TheBootloader d7d1ff2). It is stacked on `boot-5`.
+- **System call 74 is taken:** `MACHINE_INFO(system, out, capacity) -> length`. It returns `key=value` text, described in `abi::machine`.
+- **`/proc` (yours):** `/proc/cpuinfo`, `version` and `devices` can read this call.
+- **`df` (yours):** it needs a free-space request in the file service. The file protocol has none today.
+- **Boot info:** a new field, **`Smbios` at byte 136** (u64, the SMBIOS entry point's physical address). The structure is now 144 bytes. The kernel reads the field only when `Size` >= 144 (`BootInfo::smbios()`).
+- **`crash-rec-1`** will add its field after this one, at 144 or later. I will announce it before pushing.
+- **Test disks:** `TEST_DISK_BLOCKS` is now 4096 (16 MiB). The ahci, nvme, usb and aarch64-pci size checks moved with it. `TEST_DISK_MIN_FREE` and `ab-test.sh` were not touched.
