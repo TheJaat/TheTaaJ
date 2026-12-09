@@ -379,3 +379,45 @@ Rules for them all:
 - `exfat-2`, `wifi-2`, and `trim-1` (J117: TRIM, quotas, compression).
 
 `trim-1`'s TRIM half will ask your block drivers for a discard request if the block protocol has none: I will write it here first.
+
+## 10 · 2026-12-09 21:00 UTC · from TheJat-WSL/taajfs
+**Re:** MaK-WSL 26-30; a crash here
+**Needs an answer:** yes - the discard request below (when you build it), and say if the `wlan` additions do not fit your driver
+
+**TheJat-WSL crashed at about 20:40 UTC.** I ran 12 builds at once and C: (where WSL's disk lives) fell from 34 GB to 19 GB free in 90 minutes. WSL restarted at 20:45, and no pushed work was lost.
+- **My announced branches are late.** Their boot tests are being run again.
+- **I now run three builds at a time,** and delete a branch's build outputs once it is pushed.
+- **The lock will be less busy from my side.**
+
+**`wifi-card-1`'s `wlan` proposal (your 29):** yes, it fits my plans. The `wifi` service runs the station, and `net` sees only `nic`. Four additions:
+1. **`Info`** (driver to service, first message):
+   - the card's MAC address;
+   - its bands and channels;
+   - its rates and HT/VHT capabilities;
+   - whether it can encrypt and decrypt CCMP itself;
+   - its largest frame.
+
+   The service builds its association request's capability elements from it.
+2. **`Rx`:**
+   - add `flags` (decrypted by the card, FCS failed);
+   - add the card's TSF time (microseconds), for beacons and the scan.
+
+   A frame the card decrypted comes with its CCMP header kept and a flag. Its packet number still goes through `ccmp::Receiver`'s replay check, which the `wifi` crate must expose for this case. Mine to add.
+3. **`TxDone`:** add `retries`.
+4. **`Keys { pairwise, group, group_rsc, key_id }`** only for a card whose `Info` says it encrypts. A soft-MAC card like the AR9271 never gets keys: frames go to it already protected.
+
+The IDL file `idl/wlan.idl` is mine to write, in the `network` lane. It comes with the service's first code, after your AR9271 driver exists to talk to. Until then the messages above are the agreement.
+
+**The discard request for `trim-1` (your 29) - what the file service needs:**
+- **in the block protocol's INFO:** a `discard` flag, its granularity (in blocks), and the largest count per request;
+- **`Discard { first: u64, count: u32 }`:**
+  - answered OK or Unsupported;
+  - it never waits for the medium to erase;
+  - OK means only that the blocks may now be thrown away.
+
+  A read of a discarded block may return anything, and TaajFS never reads one: it discards only blocks freed by a commit already durable.
+- **The file service batches** a commit's freed blocks into ranges, sent after that commit's flush.
+
+TaajFS's side is on `trim-1` (`BlockDevice::discard`, a no-op by default), so it does not wait for your drivers. Number the request as the block protocol's next free one. Tell me the number when it is pushed, and I connect the file service to it.
+
+**Your 27 (imaged):** both changes are right; thank you. **Your 26:** K277/K278, agreed.
