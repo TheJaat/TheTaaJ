@@ -176,6 +176,33 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.touch(check(name)?).map_err(status)
     }
 
+    /// STAT's answer from one walk of the path (smallfiles-2, J115): the
+    /// four calls each walked it, and a lookup was three quarters of the
+    /// request's work. The same answer: a directory's stamp and time are
+    /// 0, as `stamp` and `time` say.
+    fn stat_all(&mut self, path: &str, follow: bool) -> Result<crate::StatAll, Status> {
+        let meta = self.volume.metadata(check_directory(path)?).map_err(status)?;
+        let kind = kind_of(meta.kind);
+        if kind == Kind::Symlink && follow {
+            return Err(Status::Link);
+        }
+        let directory = kind == Kind::Directory;
+        Ok(crate::StatAll {
+            kind,
+            size: meta.size,
+            stamp: if directory { 0 } else { meta.stamp },
+            time: if directory { 0 } else { meta.modified },
+            meta: protocol::FileMeta {
+                owner: meta.owner,
+                group: meta.group,
+                mode: u32::from(meta.mode),
+                changed: meta.changed,
+                accessed: meta.accessed,
+                links: u32::from(meta.links),
+            },
+        })
+    }
+
     /// TaajFS keeps them (version 8, J76); an older layout reads as
     /// the volume's defaults.
     fn metadata(&mut self, path: &str) -> Result<protocol::FileMeta, Status> {
@@ -302,6 +329,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         self.volume.commit_held().map_err(status)
     }
 
+    fn holds_changes(&self) -> bool {
+        self.volume.has_held_changes()
+    }
+
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
         // TaajFS does it in one commit, replacing what was there if
         // POSIX allows it: see Volume::rename.
@@ -335,6 +366,95 @@ mod tests {
         let n = store.read(name, 0, &mut data).unwrap();
         data.truncate(n);
         data
+    }
+
+    /// smallfiles-2: the service looks for more requests to share a
+    /// commit only while something is held - so only a change makes it
+    /// look, and every change still does.
+    #[test]
+    fn only_changes_are_held_for_a_commit() {
+        let mut s = fresh();
+        s.write("f", 0, b"x").unwrap();
+        s.hold();
+        assert!(!s.holds_changes(), "nothing yet");
+        let _ = s.stat("f");
+        let mut buffer = [0u8; 4];
+        let _ = s.read("f", 0, &mut buffer);
+        let _ = s.stat_all("f", true);
+        let _ = s.stat("missing");
+        assert!(!s.holds_changes(), "reads change nothing");
+        assert_eq!(s.remove("missing"), Err(Status::NotFound));
+        assert!(!s.holds_changes(), "a refused change changes nothing");
+        s.write("g", 0, b"y").unwrap();
+        assert!(s.holds_changes(), "a write is held");
+        s.commit_held().unwrap();
+        assert!(!s.holds_changes(), "committed");
+        for change in [0, 1, 2, 3] {
+            s.hold();
+            match change {
+                0 => s.make_directory("d").unwrap(),
+                1 => s.rename("g", "h").unwrap(),
+                2 => s.truncate("h", 0).unwrap(),
+                _ => s.remove("h").unwrap(),
+            }
+            assert!(s.holds_changes(), "change {change} is held");
+            s.commit_held().unwrap();
+        }
+    }
+
+    /// STAT's four calls, one after another, as STAT made them before
+    /// `stat_all` (`Store::stat_all`'s default).
+    fn four_calls(store: &mut DiskStore<MemDevice>, path: &str, follow: bool) -> Result<crate::StatAll, Status> {
+        let (kind, size) = store.stat(path)?;
+        if kind == Kind::Symlink && follow {
+            return Err(Status::Link);
+        }
+        let (stamp, time, meta) = (store.stamp(path)?, store.time(path)?, store.metadata(path)?);
+        Ok(crate::StatAll { kind, size, stamp, time, meta })
+    }
+
+    /// smallfiles-2: DiskStore's STAT from one walk of the path answers
+    /// as the four walks did - for every kind of thing, errors too, after
+    /// changes and after a remount.
+    #[test]
+    fn a_stat_in_one_walk_answers_as_four_did() {
+        let mut s = fresh();
+        // A clock: times that are not 0, so that a directory's (0 in
+        // STAT, its contents' time in its metadata) is told apart.
+        fn later() -> u64 {
+            static NOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1_700_000_000_000_000_000);
+            NOW.fetch_add(1_000, core::sync::atomic::Ordering::Relaxed)
+        }
+        s.set_clock(later);
+        s.make_directory("d").unwrap();
+        s.make_directory("d/e").unwrap();
+        s.write("d/f", 0, b"hello").unwrap();
+        s.write("empty", APPEND, &[]).unwrap();
+        s.write("big", 0, &vec![7; 2 * BLOCK_SIZE + 3]).unwrap();
+        s.symlink("link", b"d/f").unwrap();
+        s.symlink("dangling", b"nowhere").unwrap();
+        s.link("d/f", "d/hard").unwrap();
+        let paths = ["", "d", "d/e", "d/f", "d/hard", "empty", "big", "link", "dangling", "missing", "d/missing", "d/f/below", "link/below", "bad//name"];
+        let compare = |s: &mut DiskStore<MemDevice>, when: &str| {
+            for path in paths {
+                for follow in [false, true] {
+                    assert_eq!(s.stat_all(path, follow), four_calls(s, path, follow), "{path:?}, follow {follow}, {when}");
+                }
+            }
+        };
+        compare(&mut s, "made");
+        s.write("d/f", APPEND, b" world").unwrap();
+        s.truncate("big", 1).unwrap();
+        s.touch("empty").unwrap();
+        s.set_mode("d/e", 0o700).unwrap();
+        s.set_owner("big", 5, 6).unwrap();
+        compare(&mut s, "changed");
+        let mut s = remount(s);
+        compare(&mut s, "remounted");
+        let file = s.stat_all("d/f", true).unwrap();
+        assert!(file.time > 0 && file.stamp > 0, "a timed, stamped file: {file:?}");
+        assert_eq!((s.stat_all("d", true).unwrap().time, s.metadata("d").unwrap().changed > 0), (0, true), "a directory: time 0 in STAT, though it has times");
+        assert_eq!(s.stat_all("d/f", true).map(|all| (all.kind, all.size, all.meta.links)), Ok((Kind::File, 11, 2)));
     }
 
     #[test]
