@@ -41,9 +41,9 @@ impl Version {
     }
 }
 
-/// Prepare the program in `file`, its sealed file object (read-only). `version` is 1 and `flags` 0 (reserved, refused otherwise). `path` is the program's resolved path, `length` bytes and at most PATH_MAX, said only in messages: what is prepared is keyed by the object's contents, never by the path. Answered Prepared, on the channel asked on.
+/// Prepare the program in `file`, its sealed file object (read-only). `version` is 1 and `flags` 0 (reserved, refused otherwise). `path` is the program's resolved path, `length` bytes and at most PATH_MAX, said only in messages: what is prepared is keyed by the object's contents, never by the path. Answered Prepared on `answer`: the channel imaged is asked on is every asker's, as every service's here is, so the answer needs one of its own (written so on shlib-1, MaK-WSL's mailbox; TheJat-WSL 7 said one handle).
 ///
-/// Its handles, in order: file.
+/// Its handles, in order: file, answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prepare<'a> {
     pub version: u16,
@@ -54,7 +54,7 @@ pub struct Prepare<'a> {
 
 impl<'a> Prepare<'a> {
     pub const OP: u8 = 1;
-    pub const HANDLES: usize = 1;
+    pub const HANDLES: usize = 2;
 
     /// Written into `out`: its length, or None if it does not fit.
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {

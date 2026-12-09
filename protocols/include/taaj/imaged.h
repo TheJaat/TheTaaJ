@@ -20,7 +20,7 @@ static inline size_t imaged_version_encode(unsigned char *out, size_t room, uint
     return at;
 }
 
-/* Prepare the program in `file`, its sealed file object (read-only). `version` is 1 and `flags` 0 (reserved, refused otherwise). `path` is the program's resolved path, `length` bytes and at most PATH_MAX, said only in messages: what is prepared is keyed by the object's contents, never by the path. Answered Prepared, on the channel asked on. Handles: file. Its length, or 0 if it does not fit. */
+/* Prepare the program in `file`, its sealed file object (read-only). `version` is 1 and `flags` 0 (reserved, refused otherwise). `path` is the program's resolved path, `length` bytes and at most PATH_MAX, said only in messages: what is prepared is keyed by the object's contents, never by the path. Answered Prepared on `answer`: the channel imaged is asked on is every asker's, as every service's here is, so the answer needs one of its own (written so on shlib-1, MaK-WSL's mailbox; TheJat-WSL 7 said one handle). Handles: file, answer. Its length, or 0 if it does not fit. */
 static inline size_t imaged_prepare_encode(unsigned char *out, size_t room, uint16_t version, uint16_t flags, uint16_t length, const void *path, size_t path_length)
 {
     size_t at = 0;
