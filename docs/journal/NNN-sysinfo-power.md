@@ -11,7 +11,7 @@
 ## How I checked it
 
 - Builds: the ISO.
-- `sysinfo64-test`'s x86 boot (BIOS) under the test lock (KVM): passed - `Power          profile balanced; no energy counters (a virtual machine)`. AArch64's reason ("not read on this architecture yet") was wrong before power-2's fix, merged here; `aarch64-sysinfo-test` is the next night's.
+- `sysinfo64-test`'s x86 boot (BIOS) under the test lock (KVM): passed - `Power          profile balanced; no energy counters (a virtual machine)`. AArch64's reason ("not read on this architecture yet") was wrong before power-2's fix, merged here; `aarch64-sysinfo-test` after it, under the lock: passed.
 
 ## Bugs
 
