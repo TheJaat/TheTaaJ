@@ -739,10 +739,7 @@ endef
 # (make-http-disk) are HTTP_DISK_BLOCKS - at 2048 they started with 37
 # blocks free, the crash reports and logs a test writes filled them, and
 # fs ended in the middle of a download (the fix-kill64 journal entry).
-# 14 MiB since toolkit-1: its example app, greet (450 KB, a whole
-# toolkit), took gui64-test's and edit64-test's disks below the 192
-# blocks free they need, with term-3 and shell-6 beside it (141 left).
-TEST_DISK_BLOCKS = 3584
+TEST_DISK_BLOCKS = 3072
 # The three boot tests' disks (boot64, boot64-uefi, aarch64's: the long
 # session of TEST_KEYS, which writes the most): 16 MiB. At 12 MiB, in the
 # night test of 2026-12-05, main's boot test started with 325 blocks free

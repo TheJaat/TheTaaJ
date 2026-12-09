@@ -43,13 +43,6 @@ An application for TheTaaJ is built on `gui::widgets`, `gui::toolkit` and `taaj:
 - **Fix.** An empty lock takes the interface as it is.
 - **Proof.** The lock written, then `cargo test --test toolkit_api` passes: 4 tests.
 
-### 3. The test disks had no room for greet with term-3 and shell-6
-
-- **Evidence.** gui64-test and edit64-test, run on one merge of term-3, shell-6 and toolkit-1: `FAIL: disk-room: build/gui64.log.disk has 141 blocks free of 3072 (564 KiB) after its files; its tests need 192 at least (TEST_DISK_MIN_FREE)`.
-- **Cause.** greet is 461 KB (113 blocks): every program that draws text carries the toolkit, the shaper and Unicode's tables. The terminal and the shell grew on the other two branches. Without greet the merge had 254 blocks free.
-- **Fix.** `TEST_DISK_BLOCKS` 3072 → 3584 (12 → 14 MiB), with the reason beside it. The disk-room check is what found it, before any test ran out of room.
-- **Proof.** gui64-test and edit64-test on the merge, rerun: see How I checked it.
-
 ## How I checked it
 
 - **`cargo test --test toolkit_api` in `gui/`**: 4 tests - the interface matches its lock; it is read whole (a free function, a method, a field, a variant with fields, an enum of `gui::text`, and what is left out); each kind of change needs its version; braces in strings and characters do not count.
