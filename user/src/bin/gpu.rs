@@ -17,7 +17,8 @@
 //!      commands in its last pages
 //!   3  its description (abi::PciDeviceInfo), one message
 //!   4  to init: "framebuffer", the description, and the memory
-//!   5  the display's flushes: x, y, width, height, as u32s
+//!   5  the display's flushes: x, y, width, height, as u32s; or one
+//!      byte, the screen off (0) or on (1) (K244: idle)
 
 #![no_std]
 #![no_main]
@@ -254,6 +255,21 @@ fn main() -> i64 {
                         None => (x, y, right, bottom),
                         Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(right), y1.max(bottom)),
                     });
+                }
+                // The screen off or on (K244): scanout 0 shows no resource
+                // (resource 0) - the host's window, or a monitor, sees no
+                // picture - and shows ours again, all of it.
+                Ok((1, _)) => {
+                    let on = message[0] == 1;
+                    let n = gpu::set_scanout(gpu.page(), 0, if on { RESOURCE } else { 0 }, if on { full } else { Rect { x: 0, y: 0, width: 0, height: 0 } });
+                    if n.and_then(|n| gpu.command(n, gpu::HEADER)) != Some(gpu::OK_NODATA) {
+                        println!("[gpu] the device refused to turn the screen {}", if on { "on" } else { "off" });
+                    } else {
+                        println!("[gpu] the screen {}", if on { "on" } else { "off" });
+                    }
+                    if on {
+                        joined = Some((0, 0, width, height));
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => {

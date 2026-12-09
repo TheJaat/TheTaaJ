@@ -70,6 +70,7 @@ use console::font;
 use gfx::{Format, Image, Pointer, Rect, Surface};
 use gui::desktop::{Damage, Desktop, Id, Part, Response, BORDER, LEFT, TITLE_HEIGHT, WINDOWS_MAX};
 use gui::glyphs::Glyphs;
+use gui::idle::{Blanker, Input as IdleInput};
 use gui::protocol::{Event, Notice, Open, Request};
 use gui::trusted::{Outcome as Trusted_, Screen as TrustedScreen, Trusted};
 use gui::wm::{Decision, Report as WmReport, Shortcut, MESSAGE_MAX as WM_MESSAGE_MAX};
@@ -276,6 +277,15 @@ impl Screen {
         // A driver with no room: this flush joins the next.
         if taaj::send(gpu, &message, &[]).is_err() {
             self.changed = changed;
+        }
+    }
+
+    /// A virtio GPU's screen off or on (K244): one byte to its driver,
+    /// 0 off, 1 on - which it tells apart from a flush's 16. A
+    /// firmware's framebuffer has no such switch: there, black is all.
+    fn power(&mut self, on: bool) {
+        if let Some(gpu) = self.gpu {
+            let _ = taaj::send(gpu, &[u8::from(on)], &[]);
         }
     }
 
@@ -542,6 +552,8 @@ struct Server {
     notices: Vec<(String, u64)>,
     /// The TrueType fonts, for text beyond ASCII in the notifications.
     glyphs: Option<Glyphs>,
+    /// The screen off when idle (K244): when, and whether it is now.
+    blanker: Blanker,
     /// The minute the clock shows (K119), from the realtime clock.
     clock_minute: u64,
     /// High contrast (K127), and the pixel format to make its colours in.
@@ -694,6 +706,16 @@ impl Server {
             self.modifiers |= bit;
         } else {
             self.modifiers &= !bit;
+        }
+        // The screen off (K244): the first key wakes it and goes no
+        // further - not to a window, not to the system's keys (a key
+        // pressed to see the screen must not also type, or lock). Its
+        // repeats and its release neither. The modifiers are kept up to
+        // date all the same: a Shift that woke it is still held.
+        match self.blanker.key(code, down, taaj::ticks()) {
+            IdleInput::Pass => {}
+            IdleInput::Wake => return self.wake(),
+            IdleInput::Swallow => return,
         }
         // The system's keys (K125, K127), before any window is told.
         if self.system_key(code, down, repeat, bytes.as_ref().map(|bytes| bytes.as_bytes())) {
@@ -979,6 +1001,9 @@ impl Server {
     /// What time has done (K119, K126): a new minute for the clock, and
     /// notifications whose time is up.
     fn tick(&mut self, now: u64) {
+        if self.blanker.check(now) {
+            self.blank();
+        }
         let minute = taaj::realtime_ns() / 60_000_000_000;
         if minute != self.clock_minute {
             self.clock_minute = minute;
@@ -1000,7 +1025,42 @@ impl Server {
         let into_minute = taaj::realtime_ns() % 60_000_000_000;
         let to_minute = (60_000_000_000 - into_minute) / 10_000_000 + 1;
         let notice = self.notices.iter().map(|(_, until)| *until).min().unwrap_or(u64::MAX);
-        notice.min(now + to_minute)
+        let blank = self.blanker.due().unwrap_or(u64::MAX);
+        notice.min(now + to_minute).min(blank)
+    }
+
+    /// The screen off (K244): black, drawn over everything - all a
+    /// firmware's framebuffer can do - and a virtio GPU's scanout turned
+    /// off (its driver: `gpu`), which a real screen sees as no signal
+    /// and sleeps on. Nothing is drawn while it is off (the main loop);
+    /// windows go on drawing into their own pixels.
+    fn blank(&mut self) {
+        let (width, height) = (self.screen.fb.width, self.screen.fb.height);
+        self.screen.surface().fill(Rect::new(0, 0, width, height), 0);
+        self.screen.touch(Rect::new(0, 0, width, height));
+        self.screen.flush();
+        self.screen.power(false);
+        println!("[display] the screen is off: nothing typed or moved for {} s", self.blanker.after().unwrap_or(0) / abi::TICKS_PER_SECOND);
+    }
+
+    /// The screen on again: all of it drawn, by the main loop.
+    fn wake(&mut self) {
+        self.screen.power(true);
+        let screen = self.desktop.screen();
+        self.damage.add(screen);
+        println!("[display] the screen is on again");
+    }
+
+    /// How long without input before the screen goes off, in minutes:
+    /// 0 never, at most gui::idle::MOST_MINUTES (K244). Counted from now.
+    fn set_blank(&mut self, minutes: u8) {
+        let minutes = minutes.min(gui::idle::MOST_MINUTES);
+        self.blanker.set(gui::idle::ticks(minutes, abi::TICKS_PER_SECOND), taaj::ticks());
+        if minutes == 0 {
+            println!("[display] the screen never goes off by itself");
+        } else {
+            println!("[display] the screen goes off after {minutes} minutes without a key or the pointer");
+        }
     }
 
     /// `display contrast` (K127): the frames, the panel and the menu in
@@ -1822,6 +1882,7 @@ fn main() -> i64 {
         notices: Vec::new(),
         glyphs: None,
         clock_minute: taaj::realtime_ns() / 60_000_000_000,
+        blanker: Blanker::new(gui::idle::ticks(gui::idle::DEFAULT_MINUTES, abi::TICKS_PER_SECOND), taaj::ticks()),
         contrast: false,
         format,
         zoom: 1,
@@ -1832,6 +1893,7 @@ fn main() -> i64 {
     };
     server.desktop.set_menu_entries(LAUNCHERS.len());
     server.compose(server.desktop.screen());
+    println!("[display] the screen goes off after {} minutes without a key or the pointer", gui::idle::DEFAULT_MINUTES);
     // A new screen, with no windows: the manager forgets those it knew.
     let screen = server.desktop.screen();
     server.tell_wm(WmReport::Reset { width: screen.width, height: screen.height, cascaded: 0, menu: LAUNCHERS.len() as u8 });
@@ -2014,6 +2076,12 @@ fn main() -> i64 {
                     message[..2].copy_from_slice(&[kind, value]);
                     2
                 }
+                // The screen off when idle (K244): minutes, 0 never.
+                abi::display::BLANK => {
+                    println!("[display] a window asked for a setting: {kind} {value}");
+                    server.set_blank(value);
+                    continue;
+                }
                 _ => continue,
             };
             println!("[display] a window asked for a setting: {kind} {value}");
@@ -2023,7 +2091,10 @@ fn main() -> i64 {
         // is drawn, back on after.
         let damage = core::mem::take(&mut server.damage);
         let drawn = mouse.arrow.shown().is_some();
-        if !damage.is_empty() || batch.moved {
+        // The screen off (K244): nothing drawn; waking draws it all.
+        if server.blanker.blank() {
+            batch.moved = false;
+        } else if !damage.is_empty() || batch.moved {
             server.screen.hide_arrow(&mut mouse.arrow);
             for rect in damage.rects() {
                 server.compose(*rect);
@@ -2132,6 +2203,14 @@ impl Server {
     fn take(&mut self, message: &[u8], mouse: &mut Mouse, batch: &mut Batch) {
         let (width, height) = self.screen.desktop();
         if let Some(report) = Report::from_message(message) {
+            // The screen off (K244): the pointer wakes it, and what it
+            // did goes no further (the arrow's place and the buttons are
+            // kept, so that the next report is told as from there).
+            if self.blanker.pointer(taaj::ticks()) == IdleInput::Wake {
+                mouse.take(report, width, height);
+                self.pointer_at = (mouse.x, mouse.y);
+                return self.wake();
+            }
             mouse.take(report, width, height);
             batch.moved = true;
             self.pointer_at = (mouse.x, mouse.y);

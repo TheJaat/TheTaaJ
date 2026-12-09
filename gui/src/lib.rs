@@ -31,6 +31,7 @@ extern crate alloc;
 pub mod calc;
 pub mod desktop;
 pub mod glyphs;
+pub mod idle;
 pub mod protocol;
 pub mod screen;
 pub mod spoken;

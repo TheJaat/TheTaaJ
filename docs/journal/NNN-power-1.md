@@ -1,0 +1,54 @@
+# The screen off when idle; the CPU's temperature (power-1: K244, K243)
+
+*Journal entry #NNN · MaK-WSL/devices, 2026-12-09. The user's day of development ("no night test, develop everything today"): Track C's second branch. K243 and K244 are among the power items added that day (docs/items/era-15.md on `spawn-1`); K243 first of them, "the others save battery, this one keeps a machine safe".*
+
+## Why
+
+- **K244: the screen never went off.** A desktop left alone showed the same picture for hours: power drawn for nothing, and an OLED or plasma screen keeps the picture burnt in.
+- **K243: the CPU's temperature was unknown.** Nothing read it, nothing warned when a fan had stopped or a laptop's vents were blocked; the first sign was the CPU slowing itself, or switching itself off.
+
+## What changed
+
+**The screen off when idle (K244):**
+- **`gui::idle::Blanker`** (new, host-tested): the time since the last key or pointer input, when to blank, and what an input does - passed on (`Pass`), wakes the screen and goes no further (`Wake`), or is part of the key that woke it (`Swallow`: its repeats and its release). A key pressed to see the screen must not also type into a window, or click, or lock.
+- **The display** (`user/src/bin/display.rs`):
+  - after `DEFAULT_MINUTES` (10) without a key or the pointer, the screen is filled black and, on a virtio GPU, its scanout turned off; nothing is drawn while it is off (windows keep drawing their own pixels);
+  - the first key or pointer report wakes it: the whole desktop drawn again, the input not passed on. The modifiers are kept up to date all the same (a Shift that woke it is still held). The pointer's place and buttons are taken, so the next report is told from there;
+  - output - text, windows drawing - does not wake it: only the user's input counts;
+  - it says so in the log: `[display] the screen goes off after 10 minutes without a key or the pointer` at start, `[display] the screen is off: ...`, `[display] the screen is on again`.
+  - **Why 10 minutes:** what most systems use on mains power (Windows and GNOME's 5 to 15); long enough not to blank while someone reads.
+- **The GPU's driver** (`user/src/bin/gpu.rs`): a one-byte message on the display's flush channel - 0 off, 1 on - which it tells from a flush's 16. Off is SET_SCANOUT with resource 0 (virtio's "no picture": a host window or a monitor sees no signal, and a monitor sleeps on it); on is the screen's resource again, and the whole screen flushed. A firmware's framebuffer has no such switch (DPMS needs a GPU driver, K217): there, black is all.
+- **The setting:** `abi::display::BLANK` (19), minutes, 0 never, at most 240. For now a window's `Setting` (the window protocol's `kind` is a value, so its layout is unchanged), which a page of the settings window can send. **`display blank N` is not done:** it needs a request in the display protocol, and so a line in `idl/abi.lock` (the ABI check refuses a protocol's request that is not in it) - a file TheJat-WSL is changing this week. 19 is kept for it; asked in the mailbox.
+
+**The CPU's temperature (K243):**
+- **`kernel64::thermal`** (new, in the kernel's library, host-tested): CPUID leaf 6's sensors; TjMax from MSR_TEMPERATURE_TARGET (bits 23:16; 100 °C where it is not a plausible value); a status MSR's reading as °C (TjMax less its readout, only if bit 31 says it is valid), with the CPU's own critical and throttling bits; and `Watch`, when a reading is worth a log line: within 10 °C of TjMax ("hot", once, said again only after cooling 5 °C below that - a CPU at the edge must not fill the log), the CPU's critical bit (once while it lasts), and cooled.
+- **`arch::thermal`:** x86's reads the MSRs, and only those CPUID promises - an MSR that is not there faults. Intel only (AMD's leaf 6 bit 0 means the same, but its temperatures are in SMN registers); MSR_TEMPERATURE_TARGET only on family 6 from Nehalem (model 0x1A), where Intel has always had it. AArch64's has none (below).
+- **`thermals`** (the kernel): at boot, which sensors there are (`[thermal] ...` in the log); then at each CPU's timer tick, once a second, that CPU reads its own core's sensor (a core's MSR can only be read on it), CPU 0 the package's too. The readings are kept for THERMAL_INFO; the warnings go through `kprintln`, to the serial line and the log ring's kernel side.
+- **THERMAL_INFO (72)** on the system handle: a header (sensor kind, TjMax, the package's reading, where the warning starts) and a reading per CPU (`abi::thermal`). A new call and not SYSTEM_INFO grown: SYSTEM_INFO copies a fixed 11 words, and a program built before would be given more than its buffer. 72, not 70: `sched-7`, not yet merged, has 70 and 71.
+- **`temp`** (with a manifest, `uses system`): `temp: package 54 °C; CPU 0 52 °C, CPU 1 54 °C, TjMax 100 °C (warned from 90 °C)`, or `temp: no temperature sensor this system can read (...)`.
+
+## How I checked it
+
+- **Host tests:**
+  - `gui` (5 new, `idle`): blanking after the time and not before, input moving it on; the waking key, its repeat and release swallowed while another key passes; a release or the pointer waking it; never; a new time counted from now; minutes as ticks, 4 hours at most.
+  - `kernel64` (5 new, `thermal`): leaf 6's bits (none for QEMU's and KVM's, ARAT alone not a sensor); TjMax's bits or 100; readings, invalid ones, never below 0; hot said once with hysteresis; critical said once while it lasts.
+- **Builds:** the x86_64 kernel and ISO, the AArch64 kernel, the user programs.
+- **Boots, under the test lock:** see the testing note - `screen64-test` (the firmware's framebuffer and a virtio GPU), and a boot that types `temp`.
+
+## Bugs
+
+None found in the system. The kernel's first build warned of three `unsafe` blocks round `__cpuid`, which this compiler's `core::arch` no longer asks for; they were taken out.
+
+## What is still missing
+
+- **`display blank N`** (K244): one request in the display protocol, waiting for `idl/abi.lock` (TheJat-WSL's this week). Until then the time is 10 minutes, or what a window's Setting says, and not kept across a restart of the display (keeping it is the settings service's, with K244's settings page - not this branch: `settings.rs` is Track D's tonight).
+- **A boot test of the blanking itself:** with no way to set a short time from the shell, a test would wait 10 minutes. With `display blank`, `screen-test.sh` can blank after a minute and check the GPU's `[gpu] the screen off`/`on` and that the waking key did not reach the terminal.
+- **With the lock** (K125, "if asked"): the screen locked when it goes off - an option for later.
+- **Switching off at the critical point** (K243): a clean switch-off is init's (services stopped in order, disks flushed, K149), and the kernel cannot ask init for it; editing init is not this branch's. The kernel warns; the CPU slows itself at TjMax and switches itself off at THERMTRIP. A small service that reads THERMAL_INFO and asks `init.power` to switch off would do it without changing init's code, but it needs a place in init's service order.
+- **AArch64:** the device tree's `thermal-zones` (each zone a sensor's phandle and its trip points), and a driver for each kind of sensor. QEMU's `virt` has none, so nothing can be read or tested there; `temp` says there is no sensor.
+- **AMD's temperatures** (the SMN registers through PCI), **ACPI's thermal zones** (`_TMP`, `_CRT`, `_PSV`, with the AML interpreter, K13), fans and slowing the CPU (K157).
+- **Real hardware:** QEMU's and KVM's CPUs have no thermal sensor, so the reading path has run only in the host tests; on MaK-WSL's or a real PC's Intel CPU it is to be seen.
+
+## Testing note
+
+No test asserts the blanking yet (see above). `temp` prints `temp: no temperature sensor ...` in QEMU and under KVM, and the kernel logs `[thermal] no temperature sensor this kernel can read (CPUID leaf 6, Intel only)` at boot on x86_64. The display logs `[display] the screen goes off after 10 minutes without a key or the pointer` at start. Host tests: `gui`'s `idle`, `kernel64`'s `thermal`.

@@ -907,6 +907,17 @@ pub fn system_info(system: Handle) -> Result<abi::SystemInfo, Error> {
     Ok(abi::SystemInfo::from_words(words))
 }
 
+/// The CPU's temperature (K243): the header (abi::thermal), and each
+/// CPU's reading in °C (0: none) - up to 64 of them.
+pub fn thermal_info(system: Handle) -> Result<([u64; abi::thermal::HEADER_WORDS], alloc::vec::Vec<u64>), Error> {
+    const CPUS: usize = 64;
+    let mut words = [0u64; abi::thermal::HEADER_WORDS + CPUS];
+    let count = abi::decode(syscall(call::THERMAL_INFO, system, words.as_mut_ptr() as u64, CPUS as u64))? as usize;
+    let mut header = [0u64; abi::thermal::HEADER_WORDS];
+    header.copy_from_slice(&words[..abi::thermal::HEADER_WORDS]);
+    Ok((header, words[abi::thermal::HEADER_WORDS..abi::thermal::HEADER_WORDS + count.min(CPUS)].to_vec()))
+}
+
 /// Fills `out` with processes; returns how many exist (maybe more).
 pub fn process_list(system: Handle, out: &mut [abi::ProcessEntry]) -> Result<usize, Error> {
     const W: usize = abi::ProcessEntry::WORDS;
