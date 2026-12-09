@@ -2573,6 +2573,8 @@ Before gpu-2 the display sent one rectangle joining everything, and the driver s
 
 Composing on the GPU itself (virgl, virtio-gpu's 3D) is the next step of K229; it needs a host with a GPU render node, which neither of the machines that test TheTaaJ has under QEMU.
 
+**Its memory in pieces, and two monitors (desktop-6, K232).** A device may have at most 2 MiB of DMA memory at a time, too little for a 1024x768 screen. A display controller (PCI class 3) alone may ask the kernel for its screens' memory in pieces (`abi::device::DMA_PIECES`): up to 32 MiB as runs of at most 2 MiB, one memory object that the display maps as one framebuffer, and a list of runs the driver gives the device as the resource's backing (RESOURCE_ATTACH_BACKING's entries). With that room the screen is the device's own size (1280x800 in QEMU). Every enabled output gets its rectangle of one resource as wide as the outputs side by side; the driver tells init the monitors, init tells the display (`gui::screen::Layout`), and the display draws **one desktop** across them, each monitor's part copied at **its own scale** (2 on a high-DPI panel). Windows and the pointer move between monitors as anywhere on the desktop. Ctrl+Alt+P turns a second monitor on or off while running, as `xrandr --auto` does: the display lays the desktop out again and sends the driver a LAYOUT message, the driver makes the resource again in the same pieces.
+
 Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the name "audio"; it plays WAV files and records, and the screen reader speaks through it. `make run64 RUN_SOUND=pa` adds a sound card that plays on the host's speakers.
 
 ### Why this way
@@ -2581,10 +2583,12 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 |---|---|---|
 | GPU flushes | One rectangle per frame, one in flight, fenced (entry 235) | A flush per change: many commands for one frame; unpaced flushes: faster than the host shows |
 | The display's handles | The GPU channel arrives attached to the INFO message | A new startup handle: the display already has the most a program is started with |
+| Two monitors | One resource, side by side, a scanout's rectangle each (desktop-6) | A resource per monitor: a flush would need to know which, and windows crossing would be two copies |
+| The screens' memory | Pieces of at most 2 MiB, for display controllers only (desktop-6) | Raising every device's 2 MiB cap: a disk or network card has no use for 32 MiB |
 
 ### See it work
 
-`make screen64-test` has a GPU boot; it requires `[gpu] virtio GPU at ...: a 800x600 screen`, `[display] painted the 800x600 screen from ring 3` and `[gpu] the display's first flush shown`. `make audio64-test` exists for sound (see [chapter 09](09-drivers-and-devices.md)).
+`make screen64-test` has a GPU boot; it requires `[gpu] virtio GPU at ...: 1 screen(s) side by side, 1280x800, one 1280x800 framebuffer in N pieces`, `[display] painted the 1280x800 screen from ring 3` and `[gpu] the display's first flush shown`. A second boot gives the GPU two outputs, presses Ctrl+Alt+P, clicks on the second monitor and reads both outputs back (`screendump FILE gpu0 1`). `make audio64-test` exists for sound (see [chapter 09](09-drivers-and-devices.md)).
 
 ### Read more
 
@@ -2603,6 +2607,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - Keys travel as Linux key codes; the display turns them into characters with a layout chosen while running, repeats held keys the same way for every keyboard, and sends an up only to the window that heard the down.
 - Keys are held, not dropped, when a reader lags, and kept across a display replacement.
 - High contrast reaches inside windows; the magnifier enlarges the desktop round the pointer; a screen reader came later.
+- A GPU's screens get their memory in pieces; two monitors show one desktop, each at its own scale, turned on and off with Ctrl+Alt+P.
 - Text beyond ASCII uses TrueType glyphs from TheTaaJ's own rasteriser, shaper and bidi code, with large fonts loaded from the disk when first needed.
 
 ## Glossary
@@ -2635,6 +2640,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - **Pointer acceleration**: fast mouse motion moved further than its counts.
 - **ramfb**: QEMU's simplest screen: RAM shown as pixels.
 - **Rasterising**: turning a glyph's outline into pixels at a size.
+- **Scanout**: one of a GPU's display outputs, showing a rectangle of a resource.
 - **Salted hash**: a one-way hash of a random salt and a secret, stored instead of the secret.
 - **Save-under**: saving the pixels under the arrow before drawing it, and putting them back.
 - **Scale factor**: each desktop pixel drawn as a square of screen pixels.
