@@ -39,6 +39,11 @@ pub const PCI_DEVICE_INPUT: u16 = 0x1052;
 
 /// The feature every modern driver must accept, and only a modern one.
 pub const FEATURE_VERSION_1: u64 = 1 << 32;
+/// ACCESS_PLATFORM: the device's DMA goes through the platform's IOMMU
+/// like any other device's (K221). Without it a virtio device may use
+/// physical addresses whatever the IOMMU - QEMU's does - so a driver
+/// must not give it addresses of an IOMMU mapping (DMA_MAP).
+pub const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
 
 /// The status bit a modern driver sets once it has chosen features; the
 /// device clears it if it does not take them.

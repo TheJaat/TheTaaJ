@@ -12,9 +12,11 @@
 //! for many (READ_MANY, WRITE_MANY) comes with a memory object: the
 //! driver maps it, copies between it and its DMA buffer, and unmaps it
 //! again before replying. One device request and one copy for 128 KiB,
-//! where sector-sized messages would take 256 of each. The device
-//! cannot use the client's memory directly: it needs physical
-//! addresses, and only DMA memory comes with those.
+//! where sector-sized messages would take 256 of each. Without an IOMMU
+//! the device cannot use the client's memory directly: it needs
+//! physical addresses, and only DMA memory comes with those. With one,
+//! a queued driver gives the device the client's memory itself (K80,
+//! `serve_queued`).
 //!
 //! A client's memory object is the client's: it may be smaller than the
 //! request claims, or not a memory object at all. Its size is asked of
@@ -340,8 +342,16 @@ pub fn serve(device: &mut impl Device, name: &str, writers: Handle, readers: Han
 // protocol for a driver that can have several in flight - `blk`, `nvme`:
 // a request is checked and started, and answered when its disk command
 // finishes, whichever finishes first. Each request in flight has its own
-// slot: a data buffer in the DMA memory (the device needs physical
-// addresses, so it cannot use the client's memory - K80).
+// slot: a data buffer in the DMA memory.
+//
+// With an IOMMU (K80, K221), a READ_MANY's or WRITE_MANY's memory object
+// is not copied through the slot at all: it is mapped for the device
+// (DMA_MAP), which reads or writes the client's pages itself, and the
+// mapping is closed - the device reaching them no more - before the
+// answer is sent. Read-only for a write's data, if the client lent it so.
+// Without an IOMMU DMA_MAP says NotFound once, and every request is
+// copied as before; a driver that cannot (a device that does not see
+// the CPUs' caches, a transfer it splits) says so and is copied for.
 //
 // What it changes for clients is in `abi::block::INFO`: answers come in
 // any order, overlapping requests in flight together are not ordered,
@@ -369,6 +379,19 @@ pub trait Queued {
     fn start(&mut self, slot: usize, write: bool, sector: u64, count: u32) -> u8;
     /// A transfer that has finished: its slot, and its block status.
     fn finished(&mut self) -> Option<(usize, u8)>;
+    /// K80: the device's handle, for a client's memory to be mapped for
+    /// it (DMA_MAP) instead of copied through a slot. None (the
+    /// default): always copied.
+    fn direct(&self) -> Option<Handle> {
+        None
+    }
+    /// As `start`, but the data at `at` in the device's addresses - a
+    /// client's memory mapped for it, one unbroken run, page-aligned,
+    /// below 4 GiB - instead of `slot`'s buffer. None if this transfer
+    /// cannot be done so: it is then copied through the slot.
+    fn start_at(&mut self, _slot: usize, _write: bool, _sector: u64, _count: u32, _at: u64) -> Option<u8> {
+        None
+    }
     /// What to wait on for `finished` to have news: its interrupt. None:
     /// the driver is polled.
     fn interrupt(&self) -> Option<Handle>;
@@ -443,6 +466,9 @@ enum Answer {
     /// READ_MANY: copied into the client's memory, mapped here at this
     /// address until then.
     Into(*mut u8, usize),
+    /// READ_MANY or WRITE_MANY straight from or into the client's memory
+    /// (K80): the device's mapping of it, closed before the answer.
+    Mapped(Handle),
     /// A write: only the status.
     Status,
 }
@@ -494,9 +520,63 @@ fn finish(device: &mut impl Queued, slot: usize, flight: InFlight, status: u8) {
             }
             let _ = crate::memory_unmap(theirs);
         }
+        // The device reaches the client's pages no more once this
+        // returns (the kernel flushes the IOMMU): only then the answer.
+        Answer::Mapped(mapping) => {
+            let _ = crate::close(mapping);
+        }
         _ => {}
     }
     send_answer(flight.reply, flight.lent, &bytes[..length]);
+}
+
+/// Whether clients' memory is mapped for the device (K80): not tried
+/// yet, mapped, or not possible here (no IOMMU).
+static DIRECT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(DIRECT_UNTRIED);
+const DIRECT_UNTRIED: u8 = 0;
+const DIRECT_WORKS: u8 = 1;
+const DIRECT_NONE: u8 = 2;
+
+/// A READ_MANY or WRITE_MANY started straight on the client's memory
+/// object `lent` (K80): its answer, or None to copy it through the slot
+/// instead - no IOMMU, a handle the kernel will not map, or a transfer
+/// the driver cannot do so. `lent` was checked to hold the transfer.
+fn begin_direct(device: &mut impl Queued, slot: usize, write: bool, sector: u64, count: u32, lent: Handle) -> Option<Result<Answer, u8>> {
+    let handle = device.direct()?;
+    if DIRECT.load(Ordering::Relaxed) == DIRECT_NONE {
+        return None;
+    }
+    // Below 4 GiB: every device's window is (the kernel's iommu.rs).
+    let (mapping, at) = match crate::device::dma_map_for(handle, lent, 32) {
+        // A read into memory lent read-only: refused, as the copy's
+        // writable mapping would be.
+        Ok((mapping, _, false)) if !write => {
+            let _ = crate::close(mapping);
+            return Some(Err(block::BAD_REQUEST));
+        }
+        Ok((mapping, at, _)) => (mapping, at),
+        Err(Error::NotFound) => {
+            DIRECT.store(DIRECT_NONE, Ordering::Relaxed);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    match device.start_at(slot, write, sector, count, at) {
+        None => {
+            let _ = crate::close(mapping);
+            None
+        }
+        Some(block::OK) => {
+            if DIRECT.swap(DIRECT_WORKS, Ordering::Relaxed) == DIRECT_UNTRIED {
+                println!("[block] clients' memory mapped for the device through the IOMMU (K80): no copies");
+            }
+            Some(Ok(Answer::Mapped(mapping)))
+        }
+        Some(status) => {
+            let _ = crate::close(mapping);
+            Some(Err(status))
+        }
+    }
 }
 
 /// Starts a READ, WRITE, READ_MANY or WRITE_MANY in `slot`: what to
@@ -530,6 +610,9 @@ fn begin(
         let lent = lent.ok_or(block::BAD_REQUEST)?;
         if !crate::memory_size(lent).is_ok_and(|size| size >= length as u64) {
             return Err(block::BAD_REQUEST);
+        }
+        if let Some(started) = begin_direct(device, slot, write, sector, count, lent) {
+            return started;
         }
         let theirs = crate::memory_map(lent, !write).map_err(|_| block::BAD_REQUEST)?;
         if write {

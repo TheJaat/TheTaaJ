@@ -52,11 +52,19 @@ pub fn interrupt_entry(handle: Handle, index: u16) -> Result<Handle, Error> {
 /// Memory object `memory` of this program's (held with WRITE) mapped for
 /// the device (K80), below 2^`bits` in the device's addresses (0: 64
 /// bits): the mapping's handle - closing it takes the memory back - and
-/// the address the device knows it by. NotFound without an IOMMU.
+/// the address the device knows it by. NotFound without an IOMMU. A
+/// handle without WRITE (but READ) is mapped for the device to read
+/// only: see `dma_map_for`.
 pub fn dma_map(handle: Handle, memory: Handle, bits: u64) -> Result<(Handle, u64), Error> {
+    dma_map_for(handle, memory, bits).map(|(mapping, at, _)| (mapping, at))
+}
+
+/// As `dma_map`, and whether the device may write the memory (K221):
+/// false if the handle held only READ.
+pub fn dma_map_for(handle: Handle, memory: Handle, bits: u64) -> Result<(Handle, u64, bool), Error> {
     let mut inout = bits;
     let mapping = device(handle, op::DMA_MAP, memory, &raw mut inout as u64)?;
-    Ok((mapping, inout))
+    Ok((mapping, inout & !1, inout & 1 == 0))
 }
 
 /// `pages` pages of contiguous memory for the device to DMA to, and
