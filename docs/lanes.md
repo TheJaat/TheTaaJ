@@ -275,7 +275,7 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 | J116 | 3 | Repair, not only detection: two copies of the metadata, a bad block read from the other and written again |
 | J118 | 3 | Bigger limits and resizing: names up to 255 bytes, the free map past 32 GiB, a volume grown in place |
 | J117 | 3 | Compression, quotas, TRIM: TRIM first (freed blocks told to the disk), then quotas, then compression |
-| J115 | 3 | Small files as fast as Linux: measured against ext4 on the same QEMU disk first, then fewer blocks and flushes per change |
+| J115 | 3 | Small files as fast as Linux: measured against ext4 on the same QEMU disk first, then fewer blocks and flushes per change. Step 0 on `smallfiles-1`: measured; the block checksum made faster |
 
 Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9. J78's other half - reads served while a commit is written - needs a service with several threads (`ipc`'s K73): in the waiting table above.
 

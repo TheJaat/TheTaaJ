@@ -2993,6 +2993,24 @@ fsbench64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
 	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench
 	@echo "fsbench64-test passed"
 
+# Small files beside Linux (J115, journal entry NNN): fsbench's `small
+# SIZE COUNT` on TheTaaJ (a PC under KVM where there is one, and AArch64
+# emulated), the same steps on ext4 in a Linux guest on the same QEMU
+# machine and disk, and TaajFS's own code on the host. The Linux guest
+# runs where SMALLFILES_LINUX names a bzImage (on WSL, the host's own
+# kernel) and SMALLFILES_MODULES its modules; without one, only TheTaaJ
+# and the host. A benchmark, not in test64: it checks that every run
+# finished, never how fast. The table in build/smallfiles64/summary
+# (tools/smallfiles/).
+SMALLFILES_LINUX   ?= $(wildcard /mnt/c/Program\ Files/WSL/tools/kernel)
+SMALLFILES_MODULES ?= /usr/lib/modules/$(shell uname -r)
+.PHONY: smallfiles64-test
+smallfiles64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs
+	@rm -rf $(BUILD_DIR)/smallfiles64
+	@TFSTOOL=$(TFSTOOL_RS) TAAJ_ACCEL=$(TAAJ_ACCEL) tools/smallfiles/smallfiles-test.sh $(ISO64_IMG) $(KERNEL_A64_IMAGE) $(BUILD_DIR)/smallfiles64 \
+	    $(USER_BIN)/fsbench $(A64_USER_BIN)/fsbench "$(SMALLFILES_LINUX)" $(SMALLFILES_MODULES)
+	@echo "smallfiles64-test passed"
+
 # Attributes (J111): a file given attributes on the host (tfstool
 # setattr) and at the shell (attr), on both CPUs: read back, copied by
 # cp - to /tmp's memory too - kept by mv, refused where they cannot be,
