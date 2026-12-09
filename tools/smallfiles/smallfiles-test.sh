@@ -33,6 +33,8 @@ ROOT=$(cd "$HERE/../.." && pwd)
 SCRIPTS=$ROOT/kernel/kernel64/scripts
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 mkdir -p "$WORK"
+# The disks are 256 MiB each: gone when the script ends, however it ends.
+trap 'rm -f "$WORK/disk.x86_64" "$WORK/disk.aarch64" "$WORK/linux/ext4.img"' EXIT
 
 fail() {
     echo "FAIL: $1"

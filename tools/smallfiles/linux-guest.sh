@@ -18,6 +18,7 @@ WORK=$3
 LOG=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$WORK"
+trap 'rm -f "$WORK/ext4.img"' EXIT
 gcc -O2 -Wall -static -o "$WORK/init" "$HERE/smallfiles.c"
 python3 -I "$HERE/cpio.py" "$WORK/initramfs.cpio" init="$WORK/init" \
     virtio_blk.ko="$(find "$MODULES" -name virtio_blk.ko 2>/dev/null | head -1)"

@@ -28,6 +28,7 @@ rm -f "$WORK/disk"
     || { echo "cannot make the disk"; exit 1; }
 STEPS="$(keys "with files fsbench small $SIZE $COUNT &") ret ~ $(keys "profile -s $SECONDS_ -n 40") ret ~~ ~~ $(keys 'wait') ret ~~ ~~ ~~ ~~ $(keys 'echo == end ==') ret ~"
 DISK="$WORK/disk" SMP=1 KEYS="$STEPS" "$SCRIPTS/qemu-boot.sh" "$ISO" "$WORK/profile.log" 1200 > /dev/null 2>&1
+rm -f "$WORK/disk"
 tr -d '\r\f' < "$WORK/profile.log" > "$WORK/profile.log.text"
 grep -aE '^profile: |^ +[0-9]+\.[0-9]% ' "$WORK/profile.log.text"
 grep -aq '^== end ==$' "$WORK/profile.log.text" || { echo "the run did not finish"; exit 1; }
