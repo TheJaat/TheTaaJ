@@ -85,7 +85,7 @@ request Reader 18
 
 # The screen off after this many minutes without a key or the pointer
 # (K244): 0 never, at most 240.
-request Blank 19
+request Blank 20
     minutes: u8
 
 # The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

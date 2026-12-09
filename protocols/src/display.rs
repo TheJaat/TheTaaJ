@@ -26,7 +26,7 @@ pub const OP_ACCEL: u8 = 15;
 pub const OP_CONTRAST: u8 = 16;
 pub const OP_ZOOM: u8 = 17;
 pub const OP_READER: u8 = 18;
-pub const OP_BLANK: u8 = 19;
+pub const OP_BLANK: u8 = 20;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -612,7 +612,7 @@ pub struct Blank {
 }
 
 impl Blank {
-    pub const OP: u8 = 19;
+    pub const OP: u8 = 20;
     pub const HANDLES: usize = 0;
 
     /// Written into `out`: its length, or None if it does not fit.
