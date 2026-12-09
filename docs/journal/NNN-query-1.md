@@ -84,6 +84,13 @@ Bottom up again: the format of index and names-map files (`format.rs`), the lang
 - **Fix.** The minimum is 160 blocks (640 KiB): the same measurement found a test using at most about 90. Growing the disks would change the sizes the AHCI, NVMe, USB and AArch64 PCI tests check (24576 sectors), which are another lane's; the Makefile's comment says that the next program needs it.
 - **Proof.** The night test's next try.
 
+### 6. The night test: the A/B test's EFI partition had no room for a third kernel
+
+- **Evidence.** The same tries: `kernels: copying boot/kernel.elf to the EFI system partition: no room left`, then `FAIL: good: kernels try did not put the new kernel in A`.
+- **Cause.** The kernel carries the programs it starts first, the file service among them, and the file service carries taajfs: the kernel went from 5320 KiB to 5436. `kernels try` copies a new kernel beside A and B, and three of them and the loader no longer fit in the test's 16 MiB partition.
+- **Fix.** `ab-test.sh` (TheKernel) makes a 24 MiB partition. That script is the boot lane's; the change is its size alone.
+- **Proof.** `make ab64-test` and `make edit64-test` pass on this tree before the push.
+
 ## How I checked it
 
 - **`cargo test` in `taajfs/`: 199 tests** (19 new):
