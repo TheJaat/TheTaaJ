@@ -59,6 +59,13 @@
 - **Fix.** The word after `<` or `>` is a file, whatever the program (`Context::File`). Redirections and their files are not counted among the arguments, including the `2>err` form.
 - **Proof.** The test `the_context_is_read_from_the_line`.
 
+### 3. The boot test's pattern for the completed line lost its `\`
+
+- **Evidence.** The first boot64-test: `FAIL: no output matching "\[shell\] line: .echo $tabvar ."`. The log had the line, `[shell] line: "echo $tabvar " (process 63)`, so the completion had worked.
+- **Cause.** The Makefile's `\$$tabvar` reaches the checker as `$tabvar`: the backslash is lost on the way through make and the shell, and a bare `$` in a regular expression is the end of the line.
+- **Fix.** `[$$]tabvar`: a `$` in brackets needs no backslash.
+- **Proof.** The second boot64-test.
+
 ## How I checked it
 
 - **`cargo test` in `lineedit/`**: 27 tests, 4 of them new:

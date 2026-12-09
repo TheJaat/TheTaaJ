@@ -637,7 +637,7 @@ SH1_KEYS = c o m m a n d spc minus v spc l s ret \
            t r a p spc apostrophe e c h o spc g o t spc i n t apostrophe spc shift-i shift-n shift-t ret ctrl-c t r u e ret t r a p spc minus spc shift-i shift-n shift-t ret \
            s e r v i c e spc s t tab tab ctrl-u \
            t a b v a r equal 7 ret e c h o spc shift-4 t a b v tab ret
-EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] line: .echo \$$tabvar .;^7\s*$$
+EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] line: .echo [$$]tabvar .;^7\s*$$
 EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 bytes;^ls: nodir: no such file or directory
 # Keys typed while the display lags (K?-lost-key): it reads nothing for
 # 3 s but answers init, and a line of 36 keys is typed meanwhile - 72
