@@ -82,6 +82,7 @@ The kernel's six resume words are sealed in the image's header: where it goes on
     ```
     That is the first boot's shell (process 63), with its variable, answering keys typed after the resume.
   - Boot 4: `hibernate: no image in /var/hibernate`, so the image was used once. Then the disk without its mark is left alone.
+- **`boot64-test` and `aarch64-test`** (the other parts `tools/touched-parts.py` picks; `top64` and `aarch64-top` passed on `power-3` and this branch does not touch them), under the lock: both passed.
 
 ## Bugs
 
