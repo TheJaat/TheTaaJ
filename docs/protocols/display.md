@@ -190,6 +190,15 @@ The screen reader (K127): 1 on, 0 off.
 | 0 | (what it is) | u8 = 18 |
 | 1 | on | u8 |
 
+## Blank (request 20)
+
+The screen off after this many minutes without a key or the pointer (K244): 0 never, at most 240.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 20 |
+| 1 | minutes | u8 |
+
 ## SizeAnswer (a reply)
 
 The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.

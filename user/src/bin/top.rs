@@ -7,8 +7,12 @@
 //!   top -d 5      every five seconds
 //!
 //! CPU% is of one CPU, over the last interval: a program that keeps two
-//! CPUs busy shows 200%. The busiest first; ended processes (still
-//! referenced) are left out.
+//! CPUs busy shows 200%. WAKE/S is how often its threads were woken;
+//! POWER% its share of the power over the interval - its CPU time and
+//! its wake-ups, each weighed as 50 µs of CPU (devices::power::shares,
+//! K247) - and, where the CPU counts its energy (RAPL), that share of
+//! the package's watts is in the header. The busiest first; ended
+//! processes (still referenced) are left out.
 
 #![no_std]
 #![no_main]
@@ -62,15 +66,23 @@ fn main() -> i64 {
         let Some((now_entries, total)) = sample(system) else { return 1 };
         let now = taaj::monotonic_ns();
         let elapsed = now.saturating_sub(then).max(1);
-        // CPU in tenths of a percent of one CPU, over the interval.
-        let mut rows: Vec<(u64, ProcessEntry)> = now_entries
+        // CPU in tenths of a percent of one CPU, over the interval; and
+        // each one's CPU time and wake-ups in it, for its share.
+        let used: Vec<(u64, u64)> = now_entries
             .iter()
             .map(|entry| {
-                let earlier = before.iter().find(|b| b.pid == entry.pid).map_or(0, |b| b.cpu_ns);
-                (entry.cpu_ns.saturating_sub(earlier).saturating_mul(1000) / elapsed, *entry)
+                let earlier = before.iter().find(|b| b.pid == entry.pid);
+                (entry.cpu_ns.saturating_sub(earlier.map_or(0, |b| b.cpu_ns)), entry.wakeups.saturating_sub(earlier.map_or(0, |b| b.wakeups)))
             })
             .collect();
-        rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.memory.cmp(&a.1.memory)));
+        let mut shares = alloc::vec![0u64; used.len()];
+        devices::power::shares(&used, &mut shares);
+        let mut rows: Vec<(u64, ProcessEntry, u64, u64)> = now_entries
+            .iter()
+            .zip(used.iter().zip(&shares))
+            .map(|(entry, (&(ns, wakes), &share))| (ns.saturating_mul(1000) / elapsed, *entry, wakes * 1_000_000_000 / elapsed, share))
+            .collect();
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.3.cmp(&a.3)).then(b.1.memory.cmp(&a.1.memory)));
         // A clear screen first (as `clear`), then the frame.
         print!("\x0c");
         match taaj::system_info(system) {
@@ -85,15 +97,24 @@ fn main() -> i64 {
             ),
             Err(_) => println!("top: {total} processes"),
         }
-        println!("  PID  NAME            CPU%      CPU TIME    MEMORY  THREADS  HANDLES");
-        for (tenths, entry) in &rows {
+        // The package's power, where the CPU counts it (K247).
+        let package_mw = taaj::energy_info(system, abi::energy::KEEP).ok().filter(|w| w[0] != abi::energy::SOURCE_NONE).map(|w| w[4]);
+        match package_mw {
+            Some(mw) => println!("power: the CPU package {}.{:02} W; POWER% is each program's share of it", mw / 1000, mw % 1000 / 10),
+            None => println!("power: no energy counters here - POWER% is each program's share of the CPU time and wake-ups"),
+        }
+        println!("  PID  NAME            CPU%  WAKE/S  POWER%      CPU TIME    MEMORY  THREADS  HANDLES");
+        for (tenths, entry, wakes, share) in &rows {
             let millis = entry.cpu_ns / 1_000_000;
             println!(
-                "{:>5}  {:<12} {:>4}.{}%  {:>6}.{:03} s  {:>6} KiB  {:>7}  {:>7}",
+                "{:>5}  {:<12} {:>4}.{}%  {:>6}  {:>4}.{}%  {:>6}.{:03} s  {:>6} KiB  {:>7}  {:>7}",
                 entry.pid,
                 entry.name(),
                 tenths / 10,
                 tenths % 10,
+                wakes,
+                share / 10,
+                share % 10,
                 millis / 1000,
                 millis % 1000,
                 entry.memory / 1024,

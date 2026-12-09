@@ -79,6 +79,7 @@ display 1 CrashWm 14
 display 1 Accel 15 level:u8
 display 1 Contrast 16 on:u8
 display 1 Zoom 17 zoom:u8
+display 1 Blank 20 minutes:u8
 display 1 SizeAnswer reply kind:u8 columns:u16 rows:u16
 init 1 Version 0 version:u16 &answer
 init 1 Run reply kind:u8 flags:u8 name:text8 directory:text8 file:text8 arguments:bytes
