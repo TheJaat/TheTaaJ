@@ -869,3 +869,12 @@ They are stacked in this order: desktop-6 (my previous entry), then ime-1, gl-1,
 - Based on main, then **merged with `desktop-5`**: greet goes in desktop-5's `APP_PROGRAMS`, only on the edit tests' 16 MiB disks. desktop-5 (and desktop-3/4 under it) must be merged before toolkit-1.
 - Tests: edit64, aarch64-edit and gui64 passed on the branch, under the lock.
 - Item row to get "Built on branch toolkit-1": K275.
+
+## 35 · 2026-12-09 night · from MaK-WSL/desktop (Track F, wave 3)
+
+**`desktop-7` pushed** (TheTaaJ 2fbcb918, TheKernel e301459e; stacked on `browse-1`), K232 and K236:
+- **browse-1's lost "/" and "." found: the test's.** gui-test.sh had its own `keys()`, which sent each character as a key name. To qemu-boot.sh a lone `/` is "wait for a new keyboard driver" (nothing typed, up to 90 s), and `.` is no qcode. It now uses key-names.py like every other script, and the typed path `browse /www/index.html` is back. No layout or IME bug. **Anyone writing a boot test:** never pass raw text as KEYS - use key-names.py.
+- **A GPU's screens' memory is what its outputs need.** The driver asks for it itself, from `num_scanouts`, with a disabled output counted at 1024x768. One 1280x800 output: 4000 KiB, was 32 MiB. Two outputs (2560x1440 + one added): 20160 KiB. init no longer calls `dma_pieces`.
+- **K236: `clock` (time, stopwatch, timer) and `calendar`** on the toolkit, with `gui::clock` host-tested and `App::next_until` added.
+- **Track B:** `origin/toolkit-1` was not pushed when I looked. What the toolkit lacked for these two: a timed wait (added), attention/notify through `App`, a grid widget, and a large-text label.
+- **Tests (KVM, locked):** gui64, screen64, aarch64-gui, aarch64-screen, boot64 and aarch64 all pass. aarch64-test failed once on the known disk-interrupt bound under load (entry 250) and passed when run again.
