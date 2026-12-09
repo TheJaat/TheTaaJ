@@ -23,7 +23,24 @@ J82 (entry 339) made the keyboard's shell and libc's `sh` read one language (`li
 
 ## Bugs
 
-None found. The host tests and the boot check passed the first time.
+**pipe-test.sh still expected `&` to be refused** (the night test of
+2026-12-08).
+- Evidence: `pipe64-test` and `aarch64-pipe-test` failed on the first try and
+  on the retry, both with "FAIL: sh did not refuse &". Their "missing" part
+  typed `sh -c 'a &'` and checked for "sh: running a command in the
+  background, &, is not in this shell yet" and exit code 2.
+- Cause: the check was written when `sh` had no jobs. This branch made `&`
+  work, so the refusal it looked for no longer comes. The queue-check before
+  queueing ran only boot64-test and aarch64-test: `tools/touched-parts.py`
+  did not know that the pipe tests run `sh` (fixed with it: the night-checks
+  fix of the same day).
+- Fix: that part is now "background" and checks that `&` works: it types
+  `sh -c 'echo bg & wait $!; echo waited $?'` and expects `bg`, `waited 0`
+  and exit code 0.
+- Proof: boot64-test, which passed in the same night test, types the same
+  kind of line on the real system (`echo a > j1 & j=$!; ... wait $j; echo
+  waited $?`) and sees `waited 0`. The two pipe tests themselves run again in
+  the next night test (the user's rule: test at night).
 
 ## What is left
 
