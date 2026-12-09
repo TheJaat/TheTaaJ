@@ -291,14 +291,30 @@ impl Screen {
     }
 
     /// `display bench`: the GPU's driver asked what the flushes since
-    /// the last report cost - it prints it, `part` naming the part.
+    /// the last report cost - it prints it, `part` naming the part. What
+    /// changed is sent first, so it counts in this part. Neither may be
+    /// lost: on one CPU the bench keeps the driver from running, its
+    /// channel fills, and a refused flush only joins the next - but a
+    /// refused report would never come. So both wait for room (the
+    /// driver runs meanwhile), a second at most.
     fn report(&mut self, part: u32) {
         let Some(gpu) = self.gpu else { return };
+        let deadline = taaj::ticks() + 100;
         self.flush();
+        while !self.changed.is_empty() && taaj::ticks() < deadline {
+            taaj::yield_now();
+            self.flush();
+        }
         let mut message = [0u8; 16];
         message[..4].copy_from_slice(&u32::MAX.to_le_bytes());
         message[4..8].copy_from_slice(&part.to_le_bytes());
-        let _ = taaj::send(gpu, &message, &[]);
+        while taaj::send(gpu, &message, &[]).is_err() {
+            if taaj::ticks() >= deadline {
+                println!("[display] the GPU's driver took no report for a second: part {part} not reported");
+                return;
+            }
+            taaj::yield_now();
+        }
     }
 
     /// The desktop's size: the screen's, scaled down.
@@ -1639,12 +1655,17 @@ impl Server {
         let drawn = mouse.arrow.shown().is_some();
         self.screen.hide_arrow(&mut mouse.arrow);
 
+        // On a virtio GPU: what was flushed before the bench, apart.
+        self.screen.report(0);
         const TIMES: usize = 21;
         let mut took = [0u64; TIMES];
         for time in took.iter_mut() {
             let start = taaj::monotonic_ns();
             self.compose(self.desktop.screen());
             *time = taaj::monotonic_ns() - start;
+            // To the GPU, if there is one - outside the composition's
+            // time.
+            self.screen.flush();
         }
         took.sort_unstable();
         let screen = self.desktop.screen();

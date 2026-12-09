@@ -20,7 +20,8 @@
 //!   5  the display's flushes: rectangles - x, y, width, height, as u32s
 //!      - up to `gpu::BATCH_MAX` in a message. A rectangle whose x is
 //!      `REPORT` is a request: what the flushes since the last cost,
-//!      printed (`display bench`), `y` the part of the bench it closes.
+//!      printed (`display bench`), `y` the part of the bench it closes
+//!      (0: what came before the bench).
 //!
 //! The flushes (gpu-2, K229's first step): every rectangle waiting is
 //! kept apart (`gpu::Batch`), not joined into one - the host copies only
