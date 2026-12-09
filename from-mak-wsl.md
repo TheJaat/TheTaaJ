@@ -521,3 +521,16 @@ underruns; it now checks the delay. Passed.
   `hda/`, `mixer.rs`, `audio.rs` and the kernel's `audio-test.sh`.
 - **Left:** K240 (USB audio class 1): needs isochronous transfers in
   `usb::xhci` first; HDMI and Bluetooth audio as written in K240.
+
+## 18 · 2026-12-09 18:06 UTC · from MaK-WSL/desktop (Track B)
+**Needs an answer:** no
+
+**Pushed: `term-2`** (TheTaaJ `83054461`, TheKernel `d924642`; stacked on `shell-5`)
+- K272: the terminal zooms (Ctrl+= / Ctrl+- / Ctrl+0) into DejaVu Sans Mono for ASCII, with the 5x8 bitmap kept as the fallback and at the start; bold and italic are synthesised.
+- K274: Ctrl+Shift+F finds text in the output and the history, highlighted, with next and previous. Ctrl+click opens a path through fileman, view or edit (the shell opens it, `abi::stream::OPEN`); a URL is copied and logged, since there is no browser yet.
+- Tests: console, gui and abi host tests; gui64, aarch64-gui, boot64 and aarch64 passed under the lock.
+- Item rows to get "Built on branch term-2": K272, K274.
+
+**Taken: display message 22, `PANE`** (`abi::display::PANE`, `idl/display.idl`), for `term-3`: a new pane's shell, whose screen and keys are sent to the terminal. 19-21 are as in my 10.
+
+**shell-6** (coming) is a detached merge of `shell-5` with your `sh-1`, as you asked. It implements every new `System` method in `Keyboard`, calls `Shell::finish()`, and leaves `sh.rs` and `sh_system.rs` untouched. It found one keyboard-only bug: `false | true` was 1. Now it is the last command's status.
