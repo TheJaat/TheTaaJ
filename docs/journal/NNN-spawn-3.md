@@ -48,7 +48,20 @@
 
 ## Init's slow log line (0.2-6 ms around each start)
 
-See the numbers below. The question was whether init's `[init] started ...` line or its reply was slow.
+**Found: the log line, and it was on the asker's path.**
+
+The first boot split init's timing, five starts of `chello` (KVM, 2 CPUs):
+
+| | init: the log line | init: the reply | libc: init's answer |
+|---|---|---|---|
+| Before (line, then reply) | 105-115 us, and 2950-3089 us twice | 22-7557 us | 194-313 us, and 3202 and 3576 us when the line took 3 ms |
+| After (reply, then line) | 16-1006 us | 2-15 us | 124-466 us, none over 0.5 ms |
+
+- **Cause.** A line to the kernel's log is `DEBUG_WRITE`, which goes to `console::write_later`. That call queues the line and turns on the serial port's transmit interrupt (`kick`). The interrupt then fills the UART's FIFO byte by byte, often at once and on the same CPU. Under nested KVM each port access is a VM exit, so one line costs ~0.1 ms, and ~3 ms when the queue already holds others' lines.
+- **It is not logd** (TheJat-WSL's): nothing goes through it on this path. The kernel's console is this machine's (`devices`).
+- **The cause is not removed:** the console's cost under emulation stays.
+- **Fixed for starts:** init now replies first and logs after, so the asker no longer waits for the line. Its "reply" was long before because a reply that wakes the asker can let it run first on init's CPU: init's clock then counts the asker's time, which libc's own times show it is not.
+- **Next (devices lane):** time `kick` and the transmit interrupt, and write the FIFO's bytes with one string instruction (`rep outsb`) where the port allows.
 
 ## Bugs
 
@@ -84,6 +97,6 @@ Under the lock, on this branch:
 - `make libc-test` passed, with `imaged-test`'s 5 tests;
 - `make tcc64-test` passed;
 - `make libmake64-test` passed;
-- `make boot64-test` passed. Its two "panicked at serve.rs:784" lines are K148's file-service crash test, as expected.
+- `make boot64-test` passed, both before and after init's line was moved. Its two "panicked at serve.rs:784" lines are K148's file-service crash test, as expected.
 
 The byte-for-byte comparison is in J90's table above: every C program built with this branch's changes stashed, then again with them, compared with `cmp`.
