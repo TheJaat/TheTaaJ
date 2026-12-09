@@ -32,6 +32,8 @@
 
 3. **Turned off, the input method still took the keys.** Evidence: in `gui64-test`'s boot, after Ctrl+Space off and gldemo's window closed, "browse /www/index.html" reached the shell as `[ime] committed "browse"`, `"wwwindexhtml"`. Cause: when a window closes the focus goes to the next window on the stack, and that was the input method's own; the display sent it the keys as to any focused window, and the program composed them, not knowing it was off. Fix: the display never lets an input method that is off take the keys - they go to the window it typed into - and the program gives back unchanged any key that reaches it while off. Proof: the boot's browse steps (gl-1's and browse-1's Testing notes).
 
+4. **`kernel64-test` did not compile the protocols' cross-check.** Evidence: `error[E0004]: non-exhaustive patterns: window::Request::InputMethod(_), Commit(_) and Caret(_) not covered` in `protocols/src/tests_display_window.rs`. Cause: that test matches every request `make idl` generates, and checks each against `gui::protocol`'s bytes; the three new ones had no case. Fix: three cases, each encoded both ways and compared. Proof: `cd protocols && cargo test` (41), `kernel64-test` (Testing note).
+
 ## What is left
 
 - **Japanese** (kana from romaji, then kanji candidates), **Korean** (jamo composed into syllables, no candidates), **the Indian scripts** (InScript layouts and transliteration): tables on the same machine.
@@ -42,5 +44,6 @@
 ## Testing note
 
 - Host: `cd input && cargo test` (91, `ime::` 8: nihao, paging, digits, Backspace, Escape, Enter, a partial candidate), `cd gui && cargo test` (145: the protocol's new requests and event round trip; an empty Commit and a short Caret refused).
+- `cd protocols && cargo test` (41: the three new requests' bytes the same from the IDL and from `gui::protocol`).
 - `make idl-check`: `window 1 InputMethod 9`, `Commit 10 text:bytes`, `Caret 11 x:u16 y:u16 height:u16`, `InputMethodOn reply kind:u8 on:u8` appended to `idl/abi.lock`.
 - Boot, under the lock, KVM, MaK-WSL, 2026-12-09: `gui64-test`'s new boot - `ime pinyin &`, "echo " typed, Ctrl+Space, "nihao", space, Ctrl+Space, Enter: `[ime] committed "你好"`, `[display] the input method typed "你好" into window 1`, `[shell] line: "echo 你好"`. `screen64-test`, `aarch64-gui-test`, `kernel64-test` passed on the whole stack.
