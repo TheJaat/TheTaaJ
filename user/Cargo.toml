@@ -29,6 +29,8 @@ console = { path = "../console" }
 speech = { path = "../speech" }
 # The software rasteriser (K230), for gldemo.
 gl = { path = "../gl" }
+# HTML read and laid out (K235), for browse.
+html = { path = "../html" }
 script = { path = "../script" }
 heap = { path = "../heap" }
 fileserver = { path = "../fileserver" }

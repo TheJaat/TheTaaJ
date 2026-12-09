@@ -1,0 +1,4 @@
+# browse (K235): a reader of local web pages - a window, and the files it
+# shows, which it only reads (docs/browser.md: a page gets nothing else).
+uses windows
+uses files from files.look
