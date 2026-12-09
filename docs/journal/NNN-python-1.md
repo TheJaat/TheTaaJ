@@ -21,6 +21,8 @@ Many builds and tools need Python: LLVM's and Meson's build scripts, test runner
   - Left out: the tests (37 MB), IDLE, Tk, turtle, and `ensurepip`.
   - Each file has its bytecode beside it, compiled on the host by the same version as unchecked-hash `.pyc` files: the disk's file times are not the host's, so a time check would always fail and Python would try to write them again.
   - 1108 files, 24 MB.
+- **The library's places**: `/lib/python3.14`, with an empty `lib-dynload` beside it (where shared modules would go), so `getpath` finds both prefixes with no warning.
+- **Its own path**: `sys.executable` is `/bin/python3`, from `/proc/self/exe` (the patch's `getpath.c`): with no PATH and no execute bits, argv[0] cannot find it.
 - **`subprocess` without fork.** TheTaaJ starts a program with `posix_spawn` (entry 077), and its kernel never learns what `fork` is (entry 001): `fork` says ENOSYS. The patch makes `subprocess` take its `posix_spawn` path on TheTaaJ, which Linux takes only with glibc 2.24 and later:
   - `posix_spawnp` for a program named with no directory;
   - `/sh` for `shell=True`;
@@ -35,7 +37,13 @@ Many builds and tools need Python: LLVM's and Meson's build scripts, test runner
   - `posix_spawn_file_actions_addclosefrom_np`;
   - `nl_langinfo`'s `CRNCYSTR`, `YESEXPR` and `NOEXPR`;
   - `RLIM_NLIMITS` and `INADDR_BROADCAST`.
-- **What it is given**: `user/manifests/python3.manifest` (K105), the files, /tmp, /dev, /proc and init, as `sh` has: Python reads its library and changes what its scripts ask, and `subprocess` starts programs.
+- **What it is given**: `user/manifests/python3.manifest` (K105), only what it uses, as git's (K260):
+  - files: its library, its scripts, and what they read and change;
+  - tmp: `tempfile`;
+  - dev: `/dev/null`, for `subprocess.DEVNULL`;
+  - init: starting programs, for `subprocess`.
+
+  Not /proc: the one name there it reads, `/proc/self/exe`, the C library answers itself.
 - **`python64-test`** (and `aarch64-python-test`), `kernel64/scripts/python-test.sh` in TheKernel. It boots TheTaaJ with a disk holding Python and its library, runs `python3 -c`, then a script, then a failing script.
   - The script covers numbers, text, a dictionary, a class, an exception, a file written and read back, a directory made, listed and renamed in, JSON, a regular expression, SHA-256, MD5 and BLAKE2, zlib, struct, dates, four threads under a lock, and five subprocesses.
   - Every line the script prints must be the line the host's Python 3.14.4 prints for the same script, and the file it wrote must be the host's, byte for byte.
@@ -50,7 +58,7 @@ Many builds and tools need Python: LLVM's and Meson's build scripts, test runner
 | Modules | All built in (`MODULE_BUILDTYPE=static`, as WASI's build) | Shared modules: no `dlopen` until K216 |
 | Bytecode | Compiled on the host, unchecked-hash `.pyc` beside each file | Timestamp `.pyc`: always stale on the disk, rewritten at every import. None: every start compiles what it imports |
 | `subprocess` | Its `posix_spawn` path, made TheTaaJ's way; glibc's `addclosefrom_np` added to the C library for `close_fds` | Emulating fork: TheTaaJ does not copy processes (entry 001) |
-| The source fixes | Two upstream slips patched where they are (`select` relying on glibc's headers, `sock_decode_hostname` missing without `gethostbyname`) | `gethostbyname` added to the C library to hide the second: an old interface nobody here needs |
+| The source fixes | Three upstream slips patched where they are (`select` relying on glibc's headers, `sock_decode_hostname` missing without `gethostbyname`, signal sets tied to a define made after the header that tests it); and one `__TAAJ__` branch, `getpath.c`'s own path, beside macOS's | `gethostbyname` added to the C library to hide the second: an old interface nobody here needs |
 
 ## Bugs
 
@@ -60,7 +68,12 @@ Many builds and tools need Python: LLVM's and Meson's build scripts, test runner
 4. **The patch first made against the wrong tree.** `build-python.sh` unpacks a fresh tree, which is not a git repository, so `git diff` there described TheTaaJ's own repository. Fix: the patch is `diff -u` against a clean unpack, and UPSTREAM says how to make it.
 5. **A stale program after a C library change.** CPython's Makefile does not know `python` depends on TheTaaJ's `libc.a`. Fix: the script links it again on every build (seconds).
 6. **`linkat`'s follow off by one.** Self-review found it: ELOOP after reading 40 links, where Linux follows 40 and fails on the 41st. Fix: the 41st read decides.
-7. **Python could not find its own library on TheTaaJ.** Evidence: the first boot's "Could not find platform independent libraries <prefix>", then "No module named 'encodings'". A second boot with a small C program showed `stat("/lib/python3.14/os.py")` failing with EACCES: the program had been given no file service at all. Cause: a program run by name gets only what its manifest says (K105), and `python3` had none. Fix: `user/manifests/python3.manifest`, which gives it files, tmp, dev, proc and init (for `subprocess`): `sh`'s set.
+7. **Python could not find its own library on TheTaaJ.** Evidence: the first boot's "Could not find platform independent libraries <prefix>", then "No module named 'encodings'". A second boot with a small C program showed `stat("/lib/python3.14/os.py")` failing with EACCES: the program had been given no file service at all. Cause: a program run by name gets only what its manifest says (K105), and `python3` had none. Fix: `user/manifests/python3.manifest`, which gives it files, tmp, dev and init, each for a reason it gives.
+8. **`sys.executable` empty on TheTaaJ.** Found reading git-1's journal before this boot ran: TheTaaJ sets no PATH, and its tools put programs on disk without execute bits. So `getpath.py`'s search for its own program by argv[0] finds nothing, and `subprocess.run([sys.executable, ...])` would fail. Fix: the patch's `getpath.c` asks the C library for `/proc/self/exe` on TheTaaJ (`-D__TAAJ__`, as the other ports say TheTaaJ), as macOS's code asks `_NSGetExecutablePath`.
+9. **`subprocess` refused: "sigset is not supported on this platform".** Evidence: the boot after the manifest, every line the host's up to the first subprocess, then that NotImplementedError from `os.posix_spawn`. Cause: `subprocess` asks `posix_spawn` to reset SIGPIPE and SIGXFSZ (`setsigdef`). `posixmodule.h` allows signal sets only with `PYPTHREAD_SIGMASK`, which `signalmodule.c` defines after it includes that header, or with one of the `sigwait` calls; TheTaaJ has `pthread_sigmask` but no `sigwait`. Fix: the patch's `posixmodule.h` also allows them with `HAVE_PTHREAD_SIGMASK`, which is what the define stands for.
+10. **"Could not find platform dependent libraries" at every start.** Cause: `getpath` finds `exec_prefix` by the `lib-dynload` directory, and a build with no shared modules installs none. Fix: the script makes it, empty.
+11. **The test's traceback check would miss a coloured traceback.** On a terminal Python 3.14 colours its tracebacks, and TheTaaJ's console is one. Fix: the test reads the log with the colour codes taken out, so it checks what a person sees.
+12. **`shell=True`: "no such file or directory: '/sh'".** Evidence: the boot after bug 9's fix, where `subprocess` ran Python by path, by name and with piped input, and then failed on the shell. Cause: the test's own disk, not Python: a system disk has `/sh` (libc's `system` runs it too), and the test's disk had only Python. Fix: the test puts `sh` there, as `make-test.sh` does (`SH=`).
 
 ## How I checked it
 

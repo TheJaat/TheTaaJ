@@ -1,8 +1,13 @@
-# python3: CPython (ports/python, K264). It reads its standard library
-# and the scripts it runs, changes the files they ask it to, and starts
-# the programs subprocess runs (posix_spawn): what `with programs` gives.
+# python3 (K264, ports/python): only what it uses.
+#   files  its standard library (/lib/python3.14) and the scripts it runs,
+#          and the files those scripts read and change
+#   tmp    the tempfile module's files ($TMPDIR or /tmp)
+#   dev    /dev/null: subprocess.DEVNULL, and os.devnull for scripts
+#   init   starting programs: subprocess, by posix_spawn (the patch's
+#          Lib/subprocess.py), and os.posix_spawn itself
+# Not proc: the one /proc name it reads, /proc/self/exe (to find its
+# library), the C library answers itself.
 uses files
 uses tmp
 uses dev
-uses proc
 uses init

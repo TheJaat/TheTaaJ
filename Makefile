@@ -2913,9 +2913,9 @@ else
 	@echo "Clang or lld not found: no Python for AArch64 (sudo apt install clang lld)"
 endif
 
-python64-test: iso64 python64 tfstool-rs
+python64-test: iso64 python64 cprogs64 tfstool-rs
 ifeq ($(HAVE_CC),yes)
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/python-test.sh x86_64 $(ISO64_IMG) $(PYTHON64_LOG).disk $(PYTHON64_LOG) $(PYTHON_X86_DIR)/root
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/python-test.sh x86_64 $(ISO64_IMG) $(PYTHON64_LOG).disk $(PYTHON64_LOG) $(PYTHON_X86_DIR)/root
 	@echo "python64-test passed"
 else
 	@echo "FAIL: Python needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -2924,7 +2924,7 @@ endif
 aarch64-python-test: kernel-aarch64 python-aarch64 tfstool-rs
 ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/python-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PYTHON_A64_LOG).disk $(PYTHON_A64_LOG) $(PYTHON_A64_DIR)/root
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/python-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PYTHON_A64_LOG).disk $(PYTHON_A64_LOG) $(PYTHON_A64_DIR)/root
 	@echo "aarch64-python-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 Python boot is not run"

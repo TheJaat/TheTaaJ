@@ -13,7 +13,7 @@ it tests and documentation. tools/build-python.sh downloads it once into
 host-tools/, checks it, unpacks it into the build directory and applies
 what is here:
 
-  python-taaj.patch  TheTaaJ's change to the release (`diff -u` of five
+  python-taaj.patch  TheTaaJ's change to the release (`diff -u` of seven
                      files against the unpacked release):
                      - configure, configure.ac: the host *-unknown-none
                        is TheTaaJ (sys.platform "thetaaj"), and its
@@ -22,6 +22,13 @@ what is here:
                      - Lib/subprocess.py: no fork() - posix_spawn() for
                        every start it can do (posix_spawnp() for a name
                        with no directory), and the shell is /sh;
+                     - Modules/getpath.c: on TheTaaJ (__TAAJ__) the
+                       program's own path from /proc/self/exe, since
+                       there is no PATH or execute bit to find it by;
+                     - Modules/posixmodule.h: signal sets (sigset_t)
+                       for os.posix_spawn's setsigdef - and so
+                       subprocess - where pthread_sigmask is but none
+                       of the sigwait calls;
                      - Modules/selectmodule.c: sys/select.h included
                        (on glibc, sys/types.h brings it);
                      - Modules/socketmodule.c: sock_decode_hostname
@@ -31,7 +38,7 @@ what is here:
                      by running a program: no /dev/ptmx, no dlopen
 
 To change the patch: unpack the release into a/, copy the build tree's
-five files over a copy of it in b/ (or edit them there), and
+seven files over a copy of it in b/ (or edit them there), and
 `diff -u a/FILE b/FILE` each into python-taaj.patch, as `patch -p1` from
 the tree's top reads it.
 

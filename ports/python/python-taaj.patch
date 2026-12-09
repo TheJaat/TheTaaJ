@@ -117,6 +117,40 @@
                      and preexec_fn is None
                      and (not close_fds or _HAVE_POSIX_SPAWN_CLOSEFROM)
                      and not pass_fds
+--- a/Modules/getpath.c
++++ b/Modules/getpath.c
+@@ -797,6 +797,16 @@
+         PyMem_RawFree(path);
+         break;
+     }
++#elif defined(__TAAJ__)
++    // TheTaaJ sets no PATH and keeps no execute bits, so argv[0] alone
++    // cannot lead to the program; the C library knows its file, as
++    // Linux's /proc/self/exe.
++    char path[MAXPATHLEN + 1];
++    ssize_t length = readlink("/proc/self/exe", path, MAXPATHLEN);
++    if (length > 0 && path[0] == SEP) {
++        path[length] = '\0';
++        return decode_to_dict(dict, key, path);
++    }
+ #endif
+     return PyDict_SetItemString(dict, key, Py_None) == 0;
+ }
+--- a/Modules/posixmodule.h
++++ b/Modules/posixmodule.h
+@@ -23,8 +23,11 @@
+ PyAPI_FUNC(int) _Py_Gid_Converter(PyObject *, gid_t *);
+ #endif   // !MS_WINDOWS
+ 
++// (PYPTHREAD_SIGMASK is signalmodule.c's, defined after it includes
++// this: HAVE_PTHREAD_SIGMASK is what it says, for every file.)
+ #if (defined(PYPTHREAD_SIGMASK) || defined(HAVE_SIGWAIT) \
+-     || defined(HAVE_SIGWAITINFO) || defined(HAVE_SIGTIMEDWAIT))
++     || defined(HAVE_SIGWAITINFO) || defined(HAVE_SIGTIMEDWAIT) \
++     || (defined(HAVE_PTHREAD_SIGMASK) && !defined(HAVE_BROKEN_PTHREAD_SIGMASK)))
+ #  define HAVE_SIGSET_T
+ #endif
+ 
 --- a/Modules/selectmodule.c
 +++ b/Modules/selectmodule.c
 @@ -22,6 +22,10 @@

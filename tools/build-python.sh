@@ -82,13 +82,14 @@ echo "$SHA256  $TARBALL" | sha256sum -c --quiet - \
 # C library - the clang driver would ask the host's gcc to link, which
 # cannot link for AArch64 and adds what it likes. configure links
 # conftest.c in one step, so C files given to a link are compiled first.
-# GNU's C11 and CPython's own warnings: TheTaaJ's -Wextra -Werror are
+# __TAAJ__ says TheTaaJ to CPython's C (the patch's getpath.c), as to
+# the other ports. GNU's C11 and CPython's own warnings: TheTaaJ's -Wextra -Werror are
 # for TheTaaJ's own code. (-O2 too: CPython says -O3.)
 CC_FLAGS=$(echo "$CFLAGS" | sed -e 's/-std=c11 //' -e 's/-O2 //' -e 's/-Wall //' -e 's/-Wextra //' -e 's/-Werror //')
 cat > "$OUT/taaj-cc.new" <<EOF
 #!/bin/sh
 # Made by tools/build-python.sh: clang for TheTaaJ ($ARCH), but ld.lld to link.
-FLAGS="$CC_FLAGS -I $ROOT/ports/zlib -DZ_HAVE_UNISTD_H"
+FLAGS="$CC_FLAGS -D__TAAJ__ -I $ROOT/ports/zlib -DZ_HAVE_UNISTD_H"
 for argument; do
     case \$argument in -c | -E | -S | -M | -MM) exec clang \$FLAGS "\$@" ;; esac
 done
@@ -150,6 +151,9 @@ cp "$SRC/python" "$OUT/root/bin/python3"
 (cd "$SRC/Lib" && find . -name __pycache__ -prune -o -type f -name '*.py' -print \
     | grep -Ev '^\./(test|idlelib|tkinter|turtledemo|ensurepip|_pyrepl/windows|venv/scripts/nt)(/|$)|^\./(turtle|__phello__)' \
     | while read -r file; do mkdir -p "$LIB/$(dirname "$file")" && cp "$file" "$LIB/$file"; done)
+# Where shared extension modules would be: none, but getpath looks for
+# the directory to find exec_prefix, and warns at every start without it.
+mkdir -p "$LIB/lib-dynload"
 # sysconfig's facts about this build (make pybuilddir.txt wrote them).
 cp "$SRC/$(cat "$SRC/pybuilddir.txt")"/_sysconfigdata_*.py "$LIB/"
 "$HOST_PYTHON" -I -m compileall -q -j 0 --invalidation-mode unchecked-hash -d "/lib/python$SHORT" "$LIB" > "$OUT/compileall.log" 2>&1 \
