@@ -50,6 +50,7 @@ fn status(error: Error) -> Status {
         // Queries (J112).
         Error::Query(_) => Status::BadQuery,
         Error::NotIndexed => Status::NotIndexed,
+        Error::InUse(_) => Status::Full,
         // A block that is not what was written (J74) is the disk's fault
         // too: an error, never wrong data.
         Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,

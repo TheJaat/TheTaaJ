@@ -77,9 +77,14 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             10 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, and attributes",
             11..=14 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, and indexes of them",
             15 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, and snapshots",
-            _ => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block",
+            16 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block",
+            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block if its features say so",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
+        if live.version >= taajfs::format::VERSION_LIMITS {
+            let copies = if live.copies() { "copies of the metadata" } else { "none (no copies of the metadata)" };
+            writeln!(out, "features: {copies}")?;
+        }
     }
 
     writeln!(out, "\ntree:")?;

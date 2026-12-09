@@ -20,6 +20,8 @@
 //!   tfstool query <image> <dir> <query>       the files under <dir> that match
 //!   tfstool write <image> <name> <offset> <file>
 //!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
+//!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118)
+//!   tfstool shrink <image> <blocks>           the same, smaller: only over free blocks
 //!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
 //!   tfstool snapshot <image> list                 the snapshots' names
 //!   tfstool snapshot <image> ls <snapshot> [dir]  a directory as the snapshot keeps it
@@ -60,6 +62,8 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool query <image> <dir> <query>   the files under <dir> that match
        tfstool write <image> <name> <offset> <file>
        tfstool copies <image>              a copy of every metadata block (version 16)
+       tfstool grow <image> <blocks>       the volume made bigger (17 past 32 GiB)
+       tfstool shrink <image> <blocks>     the volume made smaller, over free blocks
        tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15)
        tfstool snapshot <image> list
        tfstool snapshot <image> ls <snapshot> [dir]
@@ -118,6 +122,11 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
         ["ls", image, directory] => ls(image, directory),
 
         ["snapshot", image, rest @ ..] => snapshot(image, rest),
+
+        ["grow" | "shrink", image, blocks] => {
+            let blocks = blocks.parse::<u32>().map_err(|_| format!("{}: '{blocks}' is not a block count", args[0]))?;
+            resize(image, blocks, args[0] == "grow")
+        }
 
         ["copies", image] => {
             let mut v = open(image)?;
@@ -455,6 +464,48 @@ fn mkfs(image: &str, blocks: u32) -> Result<ExitCode, String> {
         .map_err(|e| format!("mkfs: {e}"))?;
 
     println!("mkfs: ok, {blocks} blocks of {BLOCK_SIZE} bytes -> {image}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `grow` and `shrink` (J118): the volume in a whole image (not one in
+/// a partition, whose table would need changing too) made `blocks`
+/// long, after a check: a volume with copies has them dropped and made
+/// again, and a block whose copy alone was good then would be lost.
+fn resize(image: &str, blocks: u32, grow: bool) -> Result<ExitCode, String> {
+    let command = if grow { "grow" } else { "shrink" };
+    let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("cannot open {image}: {e}"))?;
+    let (mut device, partition) = FileDevice::find(file).map_err(|e| format!("cannot read {image}: {e}"))?;
+    if partition.is_some() {
+        return Err(format!("{command}: {image} holds the volume in a partition; only a whole image is resized"));
+    }
+    let report = taajfs::check::check(&mut device).map_err(|e| format!("{command}: {e}"))?;
+    if !report.is_clean() {
+        return Err(format!("{command}: the volume has problems: `tfstool fsck {image} --repair` first"));
+    }
+    let mut v = Volume::mount(device).map_err(|e| format!("mount: {e}"))?;
+    let old = v.superblock().total_blocks;
+    if grow != (blocks > old) {
+        return Err(format!("{command}: the volume is {old} blocks; {blocks} is not {}", if grow { "more" } else { "fewer" }));
+    }
+    let length = |blocks: u32| u64::from(blocks) * BLOCK_SIZE as u64;
+    let set_length = |blocks: u32| {
+        File::options().write(true).open(image).and_then(|f| f.set_len(length(blocks))).map_err(|e| format!("{command}: {e}"))
+    };
+    // The image first, when growing (sparse: no disk space until used);
+    // after, when shrinking - and back, if the volume could not change.
+    if grow {
+        set_length(blocks)?;
+    }
+    if let Err(error) = v.resize(blocks) {
+        if grow && v.superblock().total_blocks == old {
+            set_length(old)?;
+        }
+        return Err(format!("{command}: {error}"));
+    }
+    if !grow {
+        set_length(blocks)?;
+    }
+    println!("{command}: {old} -> {blocks} blocks; version {}; {} free", v.superblock().version, v.free_blocks());
     Ok(ExitCode::SUCCESS)
 }
 

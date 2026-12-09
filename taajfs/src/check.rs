@@ -36,7 +36,7 @@ use crate::format::{
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
-    Attribute, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES,
+    Attribute, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -197,7 +197,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             attributes: Vec::new(),
             snapshots: Vec::new(),
             tree: None,
-            copies: sb.version >= VERSION_COPIES,
+            copies: sb.copies(),
         }
     }
 
@@ -827,11 +827,18 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
     };
     let index_number = sb.free_map();
     let index = read(device, index_number, sb.map_check)?;
-    let eight = get_u32(&index, 0) == MAP_MAGIC8 && sb.version >= VERSION_CHECKSUMS;
-    if !eight && get_u32(&index, 0) != MAP_MAGIC {
+    let magic = get_u32(&index, 0);
+    let eight = (magic == MAP_MAGIC8 || magic == MAP_MAGIC9) && sb.version >= VERSION_CHECKSUMS;
+    if !eight && magic != MAP_MAGIC {
         return Err(format!("block {index_number} is not a free map's index"));
     }
     let chunks = if eight { map8_chunks(total) } else { map_chunks(total) };
+    // Two levels (version 17) for a map of more chunks than an index
+    // names, one otherwise.
+    let two = eight && map9_groups(chunks) > 0;
+    if eight && two != (magic == MAP_MAGIC9) {
+        return Err(format!("block {index_number} is a free map's index of the wrong layout for a volume this size"));
+    }
     if get_u32(&index, 4) as usize != chunks {
         return Err(format!("its index says {} chunks; a volume this size has {chunks}", get_u32(&index, 4)));
     }
@@ -840,8 +847,16 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
     let header = if eight { MAP8_HEADER } else { MAP_HEADER };
     marked.read_bits(range(0), &index[header..]).map_err(|()| "it marks a block past the end".to_string())?;
     let mut blocks = vec![index_number];
+    let mut groups = Vec::new();
+    for group in 0..if two { map9_groups(chunks) } else { 0 } {
+        let (number, check) = get_pointer(&index, 16 + POINTER * group).unwrap_or((u32::MAX, 0));
+        groups.push(read(device, number, check)?);
+        blocks.push(number);
+    }
     for chunk in 1..=chunks {
-        let (number, check) = if eight {
+        let (number, check) = if two {
+            get_pointer(&groups[(chunk - 1) / MAP9_GROUP], POINTER * ((chunk - 1) % MAP9_GROUP)).unwrap_or((u32::MAX, 0))
+        } else if eight {
             get_pointer(&index, 16 + POINTER * (chunk - 1)).unwrap_or((u32::MAX, 0))
         } else {
             (get_u32(&index, 16 + 4 * (chunk - 1)), 0)
@@ -851,7 +866,7 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
         blocks.push(number);
     }
     // (Version 16: each with its copy.)
-    if sb.version >= VERSION_COPIES {
+    if sb.copies() {
         let copies: Vec<u32> = blocks.iter().map(|&number| copy_of(total, number)).collect();
         blocks.extend(copies);
     }
@@ -1199,8 +1214,11 @@ mod tests {
     /// A volume of 4096 blocks at `version`, with every kind of thing on
     /// it that version holds.
     fn populated(version: u32) -> Volume<MemDevice> {
-        let mut device = MemDevice::new(4096);
-        format(&mut device, 4096).unwrap();
+        // (Room for copies from 16: a copy is half the volume away from
+        // its block, past the big file's data.)
+        let total = if version >= 16 { 8192 } else { 4096 };
+        let mut device = MemDevice::new(total);
+        format(&mut device, total).unwrap();
         let mut v = Volume::mount(device).unwrap();
         v.set_clock(clock);
         match version {
@@ -1249,6 +1267,13 @@ mod tests {
             v.delete("d/big").unwrap();
             v.put("small", b"now small").unwrap();
             v.snapshot("t").unwrap();
+        }
+        if version >= 16 {
+            v.allow_copies().unwrap();
+        }
+        if version >= 17 {
+            // A name of 255 bytes, in a directory of its own.
+            v.put(&format!("d/{}", "n".repeat(255)), b"a long name").unwrap();
         }
         v
     }
@@ -1325,7 +1350,7 @@ mod tests {
     #[test]
     fn volumes_of_every_version_check_clean() {
         let mut files = BTreeMap::new();
-        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14, 15] {
+        for version in [1, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17] {
             let v = populated(version);
             let used = v.superblock().total_blocks - v.free_blocks();
             let mut device = v.into_device();
@@ -1337,6 +1362,7 @@ mod tests {
         }
         // The files counted are the live tree's: a snapshot's are not.
         assert_eq!(files[&15], (files[&14].0 - 1, files[&14].1));
+        assert_eq!(files[&17], (files[&16].0 + 1, files[&16].1));
         // Made as version 8 straight away, its map past the index's bits.
         let total = (INLINE8_BITS + 500) as u32;
         let mut device = MemDevice::new(total);
