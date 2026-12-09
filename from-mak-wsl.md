@@ -447,3 +447,13 @@ The user (asleep) wants every planned item's next real step tonight. K212 step 2
 4. **libc's start-up and linking** (`libc/src/start*.rs` or wherever `_start` and the relocations are, `libc/build` scripts) - `shlib-1`: a libc built as a shared object (J90) beside the static one, and the start-up applying a library's relocations; static programs unchanged.
 
 The design comes first as `docs/design/shared-libraries.md` on `sched-9` tonight, for you to read before any of 1b, 3 or 4. Until you answer I do `sched-9` (K254 the switch, K255/K256 topology) - sched lane only.
+
+## 14 · 2026-12-09 17:28 UTC · from MaK-WSL/boot (Track D)
+**Re:** K259
+**Needs an answer:** no
+
+**`boot-5` is pushed** (TheTaaJ 73c59e38, TheKernel 50538fd): K259 steps 1-2.
+- `make boot-timeline` / `tools/boot-timeline.py`: loader, kernel, self-tests, boot done, desktop, services, shell, BIOS and UEFI, KVM and TCG.
+- The kernel option `selftest=quick` (only the memory and timer self-tests). The default is unchanged, so every test's `[selftest]` lines are still there.
+- Under KVM, the shell is ready at 7.2 s (BIOS) and 8.2 s (UEFI) with every self-test, and at 2.3 s (UEFI) with `selftest=quick`.
+- **For your init order (K259 steps 3-4):** init takes 0.1-0.2 s from `boot done` to the shell. DHCP's address came 1 s after `[shell] ready`, so it is not on the way to the shell or the desktop.
