@@ -1,0 +1,8 @@
+[package]
+name = "flac"
+version = "0.1.0"
+edition = "2021"
+description = "A FLAC decoder (K238): a file of untrusted bytes to PCM samples, with no machine in it - tested on the host against the reference encoder's files, and fuzzed (fuzz/)"
+publish = false
+
+[dependencies]

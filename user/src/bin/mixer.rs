@@ -72,11 +72,14 @@ struct Session {
     /// In the sum: a lead's worth was queued, or it is draining. From
     /// then on a queue run dry is silence - the program fell behind.
     joined: bool,
+    /// Its own volume (K237): 0 to 100, and muted.
+    level: u8,
+    muted: bool,
 }
 
 impl Session {
     fn new(channel: Option<Handle>, number: u32) -> Session {
-        Session { channel, number, resampler: None, queue: VecDeque::new(), waiting: None, draining: None, ends_at: None, joined: false }
+        Session { channel, number, resampler: None, queue: VecDeque::new(), waiting: None, draining: None, ends_at: None, joined: false, level: mix::LEVEL_MAX, muted: false }
     }
 
     fn playing(&self) -> bool {
@@ -118,6 +121,11 @@ struct Card {
     /// came; and frames sent since.
     clock: Option<u64>,
     sent: u64,
+    /// The whole sound's volume (K237): 0 to 100, and muted. Not kept
+    /// when the service ends: a restarted mixer is at full volume, as
+    /// at boot (keeping it is the settings service's, K121, later).
+    level: u8,
+    muted: bool,
 }
 
 impl Card {
@@ -210,7 +218,16 @@ fn pump(card: &mut Card, sessions: &mut [Session]) {
             break;
         }
         let frames = if all_draining { longest.min(TICK_FRAMES) } else { TICK_FRAMES };
-        mix::mix(sessions.iter_mut().filter_map(|s| s.mixed().then_some(&mut s.queue)), frames, &mut bytes);
+        let master = mix::gain(card.level, card.muted);
+        mix::mix(
+            sessions.iter_mut().filter_map(|s| {
+                let gain = mix::gain(s.level, s.muted);
+                s.mixed().then_some((&mut s.queue, gain))
+            }),
+            frames,
+            master,
+            &mut bytes,
+        );
         let mut message = [0u8; 1 + 4 * TICK_FRAMES];
         message[0] = audio::SAMPLES;
         message[1..=4 * frames].copy_from_slice(&bytes[..4 * frames]);
@@ -305,6 +322,26 @@ fn serve(card: &mut Card, sessions: &mut [Session], n: usize, request: &[u8], re
             sessions[n].end(audio::OK);
             give(audio::OK);
         }
+        Some((&audio::VOLUME, &[which, level, muted])) if which <= audio::VOLUME_STREAM && muted <= 1 => {
+            let level = level.min(mix::LEVEL_MAX);
+            if which == audio::VOLUME_ALL {
+                card.level = level;
+                card.muted = muted == 1;
+                println!("[mixer] volume: {level}%{}", if muted == 1 { ", muted" } else { "" });
+            } else {
+                let s = &mut sessions[n];
+                s.level = level;
+                s.muted = muted == 1;
+                println!("[mixer] stream {} volume: {level}%{}", s.number, if muted == 1 { ", muted" } else { "" });
+            }
+            give(audio::OK)
+        }
+        Some((&audio::VOLUME_GET, [])) => {
+            let s = &sessions[n];
+            if let Some(to) = reply {
+                answer(to, &[audio::OK, card.level, u8::from(card.muted), s.level, u8::from(s.muted)]);
+            }
+        }
         // The card's own: INFO, recording.
         Some((&(audio::INFO | audio::RECORD | audio::TAKE | audio::RECORD_STOP), _)) => {
             let mut answer_bytes = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
@@ -325,7 +362,7 @@ fn main() -> i64 {
         println!("[mixer] started without the driver or its requests");
         return 1;
     };
-    let mut card = Card { driver, started: false, clock: None, sent: 0 };
+    let mut card = Card { driver, started: false, clock: None, sent: 0, level: mix::LEVEL_MAX, muted: false };
     // The shared session first, always there.
     let mut sessions: Vec<Session> = alloc::vec![Session::new(None, 0)];
     let mut next_number = 1;

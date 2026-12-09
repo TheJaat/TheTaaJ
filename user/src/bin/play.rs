@@ -1,11 +1,16 @@
-//! `play FILE`: a WAV file on the sound card (TheTaaJ K48's first
-//! half). PCM, 16 bits, one or two channels, at any rate the card takes
-//! (`hda::format`: 8, 16, 22.05, 24, 44.1, 48 or 96 kHz).
+//! `play FILE`: a WAV or FLAC file on the sound card (TheTaaJ K48's
+//! first half; FLAC K238). WAV: PCM, 16 bits; FLAC: 4 to 32 bits,
+//! made 16 (`flac::to_i16`). One or two channels - of a FLAC file with
+//! more, the first two (front left and right, in FLAC's order) - at
+//! any rate the card takes (`hda::format`: 8, 16, 22.05, 24, 44.1, 48
+//! or 96 kHz).
 //!
-//! The file is read in the pieces the file service sends: the header
-//! gathered until its "data" chunk is found (the chunks before it -
-//! "fmt ", and any "LIST" or others - read on the way), then the
-//! samples sent on as they come, in whole frames.
+//! The file is read in the pieces the file service sends. WAV: the
+//! header gathered until its "data" chunk is found (the chunks before
+//! it - "fmt ", and any "LIST" or others - read on the way), then the
+//! samples sent on as they come, in whole frames. FLAC (known by its
+//! first bytes, not its name): the metadata gathered, then each frame
+//! decoded once all of it has come - no more than a frame is held.
 
 #![no_std]
 #![no_main]
@@ -70,10 +75,75 @@ fn header(bytes: &[u8]) -> Result<Option<(Format, usize)>, &'static str> {
     Ok(None)
 }
 
+/// The most of a FLAC file held while a frame is not yet whole: a
+/// frame of 8 channels of 65535 32-bit samples, stored verbatim, is
+/// just over 2 MiB - more is not a frame.
+const FLAC_PENDING_MOST: usize = 2 * 1024 * 1024 + 65536;
+
+/// A FLAC file being played.
+struct Flac {
+    info: flac::StreamInfo,
+    /// The file's bytes not yet decoded.
+    pending: Vec<u8>,
+    /// A frame's samples, as decoded; and as sent (16 bits, the first
+    /// two channels), until a message's worth is ready.
+    decoded: Vec<i32>,
+    out: Vec<u8>,
+    /// Samples a channel played.
+    frames: u64,
+}
+
+impl Flac {
+    /// Decodes every whole frame in `pending`, and sends what it gave a
+    /// message at a time (all of it if `last`).
+    fn pump(&mut self, card: &Audio, last: bool) -> Result<(), State> {
+        let channels = usize::from(self.info.channels);
+        let kept = channels.min(2);
+        let mut used = 0;
+        loop {
+            self.decoded.clear();
+            match flac::frame(&self.pending[used..], &self.info, &mut self.decoded) {
+                Ok(Some((n, block))) => {
+                    used += n;
+                    self.frames += block as u64;
+                    for frame in self.decoded.chunks(channels) {
+                        for &sample in &frame[..kept] {
+                            self.out.extend_from_slice(&flac::to_i16(sample, self.info.bits).to_le_bytes());
+                        }
+                    }
+                    let whole = self.out.len() - self.out.len() % SAMPLES_MAX;
+                    if whole > 0 {
+                        card.samples(&self.out[..whole]).map_err(State::CardFailed)?;
+                        self.out.drain(..whole);
+                    }
+                }
+                Ok(None) => break,
+                Err(why) => return Err(State::Failed(why.describe())),
+            }
+        }
+        self.pending.drain(..used);
+        if self.pending.len() > FLAC_PENDING_MOST {
+            return Err(State::Failed("a FLAC frame larger than any can be"));
+        }
+        if last {
+            card.samples(&self.out).map_err(State::CardFailed)?;
+            self.out.clear();
+            // What is left is not a whole frame: a file cut short - or
+            // a tag after the frames (ID3v1, 128 bytes, "TAG").
+            if !self.pending.is_empty() && !(self.pending.len() == 128 && self.pending.starts_with(b"TAG")) {
+                return Err(State::Failed("it ends in the middle of a frame"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Where the reading is.
 enum State {
     Header(Vec<u8>),
     Samples { left: u64, frame: usize, pending: Vec<u8> },
+    FlacHeader(Vec<u8>),
+    Flac(alloc::boxed::Box<Flac>),
     Done,
     Failed(&'static str),
     CardFailed(AudioError),
@@ -100,6 +170,44 @@ fn main() -> i64 {
     let mut format = None;
     let read = files.read(name, |piece| {
         let mut piece = piece;
+        // A FLAC file, by its first bytes ("ID3": a tag some programs
+        // put before "fLaC"); a WAV file starts "RIFF".
+        if let State::Header(bytes) = &mut state {
+            if bytes.is_empty() && (piece.starts_with(b"fLaC") || piece.starts_with(b"ID3")) {
+                state = State::FlacHeader(Vec::new());
+            }
+        }
+        if let State::FlacHeader(bytes) = &mut state {
+            if bytes.len() + piece.len() > 1 << 20 {
+                // Its tags and pictures: a megabyte at most, here.
+                state = State::Failed("its metadata is too long");
+                return;
+            }
+            bytes.extend_from_slice(piece);
+            match flac::header(bytes) {
+                Ok(None) => return,
+                Err(why) => {
+                    state = State::Failed(why.describe());
+                    return;
+                }
+                Ok(Some((info, start))) => {
+                    if let Err(why) = card.start(info.rate, info.channels.min(2)) {
+                        state = State::CardFailed(why);
+                        return;
+                    }
+                    let pending = bytes.split_off(start);
+                    state = State::Flac(alloc::boxed::Box::new(Flac { info, pending, decoded: Vec::new(), out: Vec::new(), frames: 0 }));
+                    piece = &[];
+                }
+            }
+        }
+        if let State::Flac(f) = &mut state {
+            f.pending.extend_from_slice(piece);
+            if let Err(failed) = f.pump(&card, false) {
+                state = failed;
+            }
+            return;
+        }
         if let State::Header(bytes) = &mut state {
             // A header longer than 64 KiB is not one this reads.
             if bytes.len() + piece.len() > 65536 {
@@ -160,6 +268,17 @@ fn main() -> i64 {
         eprintln!("play: {name}: {}", why.describe());
         return 1;
     }
+    // A FLAC file: its last frame, and what it gave.
+    let mut flac_played = None;
+    if let State::Flac(f) = &mut state {
+        match f.pump(&card, true) {
+            Ok(()) => {
+                flac_played = Some((f.frames, f.info.rate, f.info.channels, f.info.bits));
+                state = State::Done;
+            }
+            Err(failed) => state = failed,
+        }
+    }
     // What is left: the last piece, short of a whole message.
     if let State::Samples { left, frame, pending } = &state {
         let usable = (pending.len() as u64).min(*left) as usize;
@@ -176,6 +295,10 @@ fn main() -> i64 {
             eprintln!("play: {name}: no samples in it (no \"data\" chunk)");
             return 1;
         }
+        State::FlacHeader(_) => {
+            eprintln!("play: {name}: it ends in its FLAC metadata");
+            return 1;
+        }
         State::Failed(why) => {
             eprintln!("play: {name}: {why}");
             return 1;
@@ -184,11 +307,16 @@ fn main() -> i64 {
             eprintln!("play: {}", why.describe());
             return 1;
         }
-        State::Samples { .. } => unreachable!(),
+        State::Samples { .. } | State::Flac(_) => unreachable!(),
     }
     if let Err(why) = card.drain() {
         eprintln!("play: {}", why.describe());
         return 1;
+    }
+    if let Some((frames, rate, channels, bits)) = flac_played {
+        let rate = u64::from(rate);
+        println!("play: {name}: {} ms at {rate} Hz, {channels} channel(s), {bits}-bit FLAC, played", (frames * 1000 + rate / 2) / rate);
+        return 0;
     }
     let f = format.expect("samples were played, so a format was found");
     let frames = f.length / (2 * u64::from(f.channels));

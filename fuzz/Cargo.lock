@@ -35,11 +35,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "flac"
+version = "0.1.0"
+
+[[package]]
 name = "fuzz"
 version = "0.1.0"
 dependencies = [
  "acpi",
  "fileserver",
+ "flac",
  "image",
  "kernel64",
  "net",

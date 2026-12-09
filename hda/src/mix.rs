@@ -9,6 +9,14 @@
 //! aliasing to speak of on the rates `hda::format` takes, and cheap.
 //! The streams are then added sample by sample, and what passes full
 //! volume is clipped (`mix`).
+//!
+//! Volume (K237): each stream has a gain, and the sum one more - the
+//! overall volume - applied before the clipping. A level of 0 to 100
+//! is made a gain by its square (`gain`): loudness is heard roughly
+//! as the logarithm of power, and a straight line from 0 to 100 would
+//! put nearly all of the audible change in its bottom fifth. The
+//! square is what simple mixers use (ALSA's own is a cube); it keeps
+//! 50 clearly quieter than 100 and 10 still audible.
 
 extern crate alloc;
 
@@ -127,10 +135,36 @@ fn between(a: Frame, b: Frame, at: u64) -> Frame {
     (line(a.0, b.0), line(a.1, b.1))
 }
 
-/// Adds `frame` into `sum`.
-pub fn add(sum: &mut (i32, i32), frame: Frame) {
-    sum.0 += i32::from(frame.0);
-    sum.1 += i32::from(frame.1);
+/// Full volume as a gain: a sample is multiplied by the gain and
+/// divided by this.
+pub const UNITY: u32 = 1 << 16;
+/// The highest volume level.
+pub const LEVEL_MAX: u8 = 100;
+
+/// A volume level (0 to LEVEL_MAX; more is LEVEL_MAX) as a gain: its
+/// square, so that UNITY at LEVEL_MAX, a quarter of it at half. Muted
+/// is 0.
+pub fn gain(level: u8, muted: bool) -> u32 {
+    if muted {
+        return 0;
+    }
+    let level = u32::from(level.min(LEVEL_MAX));
+    level * level * UNITY / (u32::from(LEVEL_MAX) * u32::from(LEVEL_MAX))
+}
+
+/// `value` times `gain` (UNITY is unchanged). In 64 bits: a sum of
+/// sixteen full streams times UNITY passes 32.
+fn scaled(value: i32, gain: u32) -> i32 {
+    if gain == UNITY {
+        return value;
+    }
+    ((i64::from(value) * i64::from(gain)) >> 16) as i32
+}
+
+/// Adds `frame` into `sum`, at `gain`.
+pub fn add(sum: &mut (i32, i32), frame: Frame, gain: u32) {
+    sum.0 += scaled(i32::from(frame.0), gain);
+    sum.1 += scaled(i32::from(frame.1), gain);
 }
 
 /// A sum of frames as the card's bytes: clipped to full volume, little
@@ -141,19 +175,20 @@ pub fn clip(sum: (i32, i32)) -> [u8; 4] {
     [l[0], l[1], r[0], r[1]]
 }
 
-/// `frames` frames of several streams added and clipped into `out`
-/// (4 bytes a frame): each stream's next frame, or silence where one
-/// has run dry. Takes them off the streams.
-pub fn mix<'a>(streams: impl Iterator<Item = &'a mut VecDeque<Frame>>, frames: usize, out: &mut [u8]) {
+/// `frames` frames of several streams, each at its gain, added, made
+/// `master`'s volume and clipped into `out` (4 bytes a frame): each
+/// stream's next frame, or silence where one has run dry. Takes them
+/// off the streams - a muted stream's too, so that it keeps its time.
+pub fn mix<'a>(streams: impl Iterator<Item = (&'a mut VecDeque<Frame>, u32)>, frames: usize, master: u32, out: &mut [u8]) {
     assert!(out.len() >= 4 * frames);
     let mut sums = alloc::vec![(0i32, 0i32); frames];
-    for stream in streams {
+    for (stream, gain) in streams {
         for (sum, frame) in sums.iter_mut().zip(stream.drain(..frames.min(stream.len()))) {
-            add(sum, frame);
+            add(sum, frame, gain);
         }
     }
     for (n, sum) in sums.into_iter().enumerate() {
-        out[4 * n..4 * n + 4].copy_from_slice(&clip(sum));
+        out[4 * n..4 * n + 4].copy_from_slice(&clip((scaled(sum.0, master), scaled(sum.1, master))));
     }
 }
 
@@ -231,9 +266,60 @@ mod tests {
         let mut a: VecDeque<Frame> = [(1000, -1000), (30000, -30000), (5, 5)].into_iter().collect();
         let mut b: VecDeque<Frame> = [(1, 2), (10000, -10000)].into_iter().collect();
         let mut out = [0u8; 16];
-        mix([&mut a, &mut b].into_iter(), 4, &mut out);
+        mix([(&mut a, UNITY), (&mut b, UNITY)].into_iter(), 4, UNITY, &mut out);
         let got: Vec<i16> = out.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!(got, [1001, -998, 32767, -32768, 5, 5, 0, 0]);
         assert!(a.is_empty() && b.is_empty(), "taken off the streams");
+    }
+
+    fn samples_of(out: &[u8]) -> Vec<i16> {
+        out.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+    }
+
+    #[test]
+    fn a_level_is_a_gain_by_its_square() {
+        assert_eq!(gain(100, false), UNITY);
+        assert_eq!(gain(50, false), UNITY / 4);
+        assert_eq!(gain(10, false), UNITY / 100);
+        assert_eq!(gain(0, false), 0);
+        assert_eq!(gain(100, true), 0, "muted");
+        assert_eq!(gain(250, false), UNITY, "past the top is the top");
+        // Every step up is louder, or as loud: never quieter.
+        assert!((0..100u8).all(|l| gain(l, false) <= gain(l + 1, false)));
+    }
+
+    #[test]
+    fn each_stream_has_its_own_volume_and_the_sum_one_more() {
+        let mut a: VecDeque<Frame> = [(8000, -8000), (8000, 8000)].into_iter().collect();
+        let mut b: VecDeque<Frame> = [(1000, 1000), (1000, 1000)].into_iter().collect();
+        let mut out = [0u8; 8];
+        // a at half (a quarter of its power), b muted, the sum whole.
+        mix([(&mut a, gain(50, false)), (&mut b, gain(50, true))].into_iter(), 2, UNITY, &mut out);
+        assert_eq!(samples_of(&out), [2000, -2000, 2000, 2000]);
+        assert!(b.is_empty(), "a muted stream's frames are taken too: it keeps its place in time");
+        // The overall volume, after the streams are added.
+        let mut a: VecDeque<Frame> = [(8000, -8000)].into_iter().collect();
+        let mut b: VecDeque<Frame> = [(8000, -8000)].into_iter().collect();
+        let mut out = [0u8; 4];
+        mix([(&mut a, UNITY), (&mut b, UNITY)].into_iter(), 1, gain(50, false), &mut out);
+        assert_eq!(samples_of(&out), [4000, -4000]);
+        let mut a: VecDeque<Frame> = [(8000, -8000)].into_iter().collect();
+        mix([(&mut a, UNITY)].into_iter(), 1, gain(70, true), &mut out);
+        assert_eq!(samples_of(&out), [0, 0], "all muted");
+    }
+
+    #[test]
+    fn the_overall_volume_is_applied_before_clipping() {
+        // Sixteen full streams add up to 16 times full volume; at a
+        // sixteenth of the gain they are full volume once - not clipped
+        // first and then made quiet, which would be a sixteenth.
+        let mut streams: Vec<VecDeque<Frame>> = (0..16).map(|_| [(i16::MAX, i16::MIN)].into_iter().collect()).collect();
+        let mut out = [0u8; 4];
+        mix(streams.iter_mut().map(|s| (s, UNITY)), 1, gain(25, false), &mut out);
+        assert_eq!(samples_of(&out), [i16::MAX, i16::MIN]);
+        // And at full volume, clipped, without overflowing on the way.
+        let mut streams: Vec<VecDeque<Frame>> = (0..16).map(|_| [(i16::MAX, i16::MIN)].into_iter().collect()).collect();
+        mix(streams.iter_mut().map(|s| (s, UNITY)), 1, UNITY, &mut out);
+        assert_eq!(samples_of(&out), [i16::MAX, i16::MIN]);
     }
 }

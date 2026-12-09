@@ -69,6 +69,11 @@ seed() { # seed TARGET DIR
         ext=$1; [ "$ext" = jpeg ] && ext=jpg
         cp "$ROOT"/image/testdata/*."$ext" "$2"/ 2>/dev/null
         ;;
+    flac)
+        # The FLAC decoder's test files (K238): every subframe type,
+        # 8, 16 and 24 bits, mono and stereo.
+        cp "$ROOT"/flac/testdata/*.flac "$2"/ 2>/dev/null
+        ;;
     devicetree)
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt.dtb" -cpu cortex-a57 -nographic > /dev/null 2>&1
         qemu-system-aarch64 -machine virt,dumpdtb="$2/virt-smp4.dtb" -cpu cortex-a57 -smp 4 -m 1G -nographic > /dev/null 2>&1

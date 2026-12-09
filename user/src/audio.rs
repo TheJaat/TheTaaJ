@@ -193,6 +193,24 @@ impl Audio {
         self.ask(&[audio::STOP], &mut [0; 160]).map(|_| ())
     }
 
+    /// The volume (K237): the whole sound's (`all`), or this stream's
+    /// own, 0 to 100, and muted. The audio service's: the driver alone
+    /// refuses it.
+    pub fn set_volume(&self, all: bool, level: u8, muted: bool) -> Result<(), AudioError> {
+        let which = if all { audio::VOLUME_ALL } else { audio::VOLUME_STREAM };
+        self.ask(&[audio::VOLUME, which, level, u8::from(muted)], &mut [0; 160]).map(|_| ())
+    }
+
+    /// The volume: `((level, muted) of the whole sound, (level, muted)
+    /// of this stream)`.
+    pub fn volume(&self) -> Result<((u8, bool), (u8, bool)), AudioError> {
+        let mut reply = [0u8; 160];
+        if self.ask(&[audio::VOLUME_GET], &mut reply)? < 4 {
+            return Err(AudioError::Unreachable(Error::InvalidArgument));
+        }
+        Ok(((reply[1], reply[2] != 0), (reply[3], reply[4] != 0)))
+    }
+
     /// The card, described by its driver.
     pub fn info(&self, text: &mut [u8; 160]) -> Result<usize, AudioError> {
         let n = self.ask(&[audio::INFO], text)?;
