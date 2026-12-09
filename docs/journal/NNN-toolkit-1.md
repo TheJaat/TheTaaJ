@@ -1,6 +1,6 @@
 # A stable toolkit, its lock, and a guide for app makers (toolkit-1)
 
-*Journal entry #NNN · toolkit-1, written on MaK-WSL (Track B), 2026-12-09, in the night of heavy development the user asked for. K275's first step. Based on `main` (`c0a3b1f3`), not stacked: nothing in it needs the terminal's or the shell's branches. Tested with its commits put on top of `shell-6` in TheTaaJ-desktop (the tree whose build was there), which changes none of its files.*
+*Journal entry #NNN · toolkit-1 (a detached merge with desktop-5, for its APP_PROGRAMS: bug 3), written on MaK-WSL (Track B), 2026-12-09, in the night of heavy development the user asked for. K275's first step. Based on `main` (`c0a3b1f3`), not stacked: nothing in it needs the terminal's or the shell's branches. Tested with its commits put on top of `shell-6` in TheTaaJ-desktop (the tree whose build was there), which changes none of its files.*
 
 ## Why
 
@@ -42,6 +42,39 @@ An application for TheTaaJ is built on `gui::widgets`, `gui::toolkit` and `taaj:
 - **Cause.** The first lock is empty, so everything is "added". 1.0 is right for the first version.
 - **Fix.** An empty lock takes the interface as it is.
 - **Proof.** The lock written, then `cargo test --test toolkit_api` passes: 4 tests.
+
+## How I checked it
+
+- **`cargo test --test toolkit_api` in `gui/`**: 4 tests - the interface matches its lock; it is read whole (a free function, a method, a field, a variant with fields, an enum of `gui::text`, and what is left out); each kind of change needs its version; braces in strings and characters do not count.
+- **The check fails when it should**: a parameter added to `Form::set_focus` by hand made it fail ("taken away or changed - the major version must go up (now 1.0): widgets: Form::pub fn set_focus(&mut self, index: usize)"), and it passed again when taken out.
+- **`cargo test` in `gui/`**: every other test still passes.
+- **edit64-test**, under the lock, on this branch's commits put on top of shell-6: greet opened, greeted Ada, closed.
+
+## Not done
+
+- **GTK or Qt** on the display (K275's last part; after K216 and K230).
+- **A C interface** to the toolkit.
+- **An application's own menu entry** from its manifest.
+- **`Theme` stable**: when the themes are done.
+
+## For the coordinator
+
+Item rows (on `spawn-1`) to get "Built on branch toolkit-1": **K275** (its first step: version, stability, the check, the guide, the example).
+
+## Testing note
+
+- `cargo test --test toolkit_api` in `gui/`: the toolkit's stable interface held to `gui/toolkit.lock`. After a deliberate change: raise `gui::toolkit::VERSION`, then `TOOLKIT_LOCK=write cargo test --test toolkit_api`.
+- On TheTaaJ: `greet &`, type a name, Enter.
+- `docs/app-guide.md` is the guide.### 3. The test disks had no room for greet with term-3 and shell-6
+
+- **Evidence.** gui64-test and edit64-test, run on one merge of term-3, shell-6 and toolkit-1: `FAIL: disk-room: build/gui64.log.disk has 141 blocks free of 3072 (564 KiB) after its files; its tests need 192 at least (TEST_DISK_MIN_FREE)`.
+- **Cause.** greet is 461 KB (113 blocks): every program that draws text carries the toolkit, the shaper and Unicode's tables. It was in `DISK_PROGRAMS`, so it went on every test disk, and the terminal and the shell grew on the other two branches. Without greet the merge had 254 blocks free.
+- **Fix.** I first made every test disk 14 MiB. I took that back for the fix that already exists, on desktop-5 (Track F): an application goes in `APP_PROGRAMS`, onto the run disks and only onto the disks of the tests that use it. This branch is therefore a **detached merge with `origin/desktop-5`**, and TheKernel's toolkit-1 is merged with desktop-5's kernel (a42d973).
+  - `APP_PROGRAMS += greet`;
+  - edit64-test's and aarch64-edit-test's disks get greet, at 16 MiB (`BOOT_TEST_DISK_BLOCKS`), as desktop-5 did for audio64-test's player.
+
+  **The merge night must take desktop-5 (and so desktop-3 and desktop-4 under it) before toolkit-1.** (The other existing fix, sysinfo-1's 16 MiB test disks, would have put greet on every disk.)
+- **Proof.** edit64-test and aarch64-edit-test on the merge: see How I checked it.
 
 ## How I checked it
 

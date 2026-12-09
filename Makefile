@@ -705,7 +705,7 @@ define put-site
 endef
 # The desktop's programs (K126: notify), on a line of their own: the
 # list above is shared with the libc lane's tools (J47, J48).
-DISK_PROGRAMS += notify calc settings view fileman greet
+DISK_PROGRAMS += notify calc settings view fileman
 # The sound card's test tone (K47), and WAV files played (K48).
 DISK_PROGRAMS += beep play record
 # The voice (K127): text spoken, by the screen reader's synthesizer.
@@ -727,6 +727,8 @@ DISK_PROGRAMS += attr
 # journal entry, bug 1). One line each.
 # The media player (K236's first application): a WAV file in a window.
 APP_PROGRAMS += player
+# The app guide's example (K275, toolkit-1): edit-test starts it.
+APP_PROGRAMS += greet
 # put-program DISK NAME FILE (J55): a program into /bin on a disk that is
 # kept from one run to the next - /bin made if it is not there yet, and
 # the copy an older disk had in the root taken away, or it would be found
@@ -2770,14 +2772,22 @@ EDIT64_LOG   = $(BUILD_DIR)/edit64.log
 EDIT_A64_LOG = $(BUILD_DIR)/aarch64/edit.log
 
 edit64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(EDIT64_LOG).disk)
+	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: with greet (an application,
+	@# APP_PROGRAMS) the 12 MiB disk had 141 blocks free beside term-3's
+	@# and shell-6's programs, below TEST_DISK_MIN_FREE (toolkit-1's
+	@# journal entry, bug 3).
+	$(call make-test-disk,$(EDIT64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),greet)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/edit-test.sh x86_64 $(ISO64_IMG) $(EDIT64_LOG).disk $(EDIT64_LOG)
 	@echo "edit64-test passed"
 
 aarch64-edit-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(EDIT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@# 16 MiB, BOOT_TEST_DISK_BLOCKS: with greet (an application,
+	@# APP_PROGRAMS) the 12 MiB disk had 141 blocks free beside term-3's
+	@# and shell-6's programs, below TEST_DISK_MIN_FREE (toolkit-1's
+	@# journal entry, bug 3).
+	$(call make-test-disk-from,$(EDIT_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS),greet)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/edit-test.sh aarch64 $(KERNEL_A64_IMAGE) $(EDIT_A64_LOG).disk $(EDIT_A64_LOG)
 	@echo "aarch64-edit-test passed"
 else
