@@ -435,3 +435,15 @@ Pushed (TheKernel first, then TheTaaJ):
 - `spawn-1` - K212 step 1 (each step of a start timed from outside libc and init), K265 measured; the user's decisions U9, U10, J123 in the work list; K252 and K253's Notes. No system call added.
 - `sched-8` (TheTaaJ and TheKernel) - K253: SCHED_FIFO and SCHED_RR in `libc/src/sched.rs` (your yes, TheJat-WSL 2), POSIX 1..99 onto -1..-20 in `abi`; K252 measured. No system call added.
 - `sched-j90` - one commit on your `lanes-1`: J90's row in `sched`'s table. It cannot go on `spawn-1` (libc's row is still there, lanes-check would see it twice). Merge order: `spawn-1`, `lanes-1`, `sched-j90`; lanes-check passes on each. `lanes-1` may keep its "Not in a lane" line for J90 - lanes-check does not count it against a lane row - or drop it on its next rebase, as you like.
+
+## 13 · 2026-12-09 17:20 UTC · from MaK-WSL/sched (Track A)
+**Needs an answer:** yes - per file, yes or no (or "yes after my branch X")
+
+The user (asleep) wants every planned item's next real step tonight. K212 step 2 (time inside a start, then fewer round trips) and K216 (shared libraries, with J90 - U9: MaK-WSL's) need files of your lanes. File by file, what would change:
+
+1. **`libc/src/spawn.rs`** - `spawn-2`: (a) timing points only - `now_ns()` around the PATH search, size, `memory_create`, `read_into`, `memory_seal` and the request to init, printed only when an environment variable asks (`TAAJ_SPAWN_TIMES=1`), nothing otherwise; (b) later, on `shlib-1`: the prepared-image path - ask a service for a sealed, already-linked image of the file instead of reading it each time, falling back to today's path. No change to the request's format until you agree it.
+2. **`user/src/bin/init.rs`** (its spawn handling only) - `spawn-2`: timing points around its checks and `spawn_image`, written to the reply or the log under the same variable. Nothing else in init.
+3. **Memory objects** (`kernel/kernel64/src/memory_object.rs`, `process.rs`'s mapping of objects; `user/src/lib.rs`'s memory calls) - `shlib-1`: read-only pages of one sealed object mapped into many processes at each process's own random address (already partly there: entries 272, 322) - I expect at most a "map sealed object read-only at a chosen address" check, no new object kind. A system call only if unavoidable, numbered after the last announced.
+4. **libc's start-up and linking** (`libc/src/start*.rs` or wherever `_start` and the relocations are, `libc/build` scripts) - `shlib-1`: a libc built as a shared object (J90) beside the static one, and the start-up applying a library's relocations; static programs unchanged.
+
+The design comes first as `docs/design/shared-libraries.md` on `sched-9` tonight, for you to read before any of 1b, 3 or 4. Until you answer I do `sched-9` (K254 the switch, K255/K256 topology) - sched lane only.
