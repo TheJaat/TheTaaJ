@@ -16,7 +16,7 @@
 //!   tfstool attrs <image> <name>              its attributes: name, type, size, value (J111)
 //!   tfstool setattr <image> <name> <attribute> <text>   a string attribute (version 10)
 //!   tfstool indexes <image>                   the attributes indexed, and their types (J112)
-//!   tfstool mkindex <image> <attribute> <type>  an index made (version 12: a tree)
+//!   tfstool mkindex <image> <attribute> <type>  an index made (version 13: trees)
 //!   tfstool query <image> <dir> <query>       the files under <dir> that match
 //!   tfstool write <image> <name> <offset> <file>
 //!   tfstool gpt   <disk> <image> [esp]        a GPT disk whose TaajFS partition holds the volume (after an EFI system partition holding esp, a FAT image)
@@ -51,7 +51,7 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool attrs <image> <name>       its attributes (J111)
        tfstool setattr <image> <name> <attribute> <text>   a string attribute (version 10)
        tfstool indexes <image>            the attributes indexed (J112)
-       tfstool mkindex <image> <attribute> <type>   an index made (version 12: a tree)
+       tfstool mkindex <image> <attribute> <type>   an index made (version 13: trees)
        tfstool query <image> <dir> <query>   the files under <dir> that match
        tfstool write <image> <name> <offset> <file>
        tfstool gpt   <disk> <image> [esp]
@@ -182,7 +182,7 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
-        // Indexes and queries (J112): the volume becomes version 12 at
+        // Indexes and queries (J112): the volume becomes version 13 at
         // its first index. A type is named as `attr set -t` names it.
         ["indexes", image] => {
             for (name, kind) in open(image)?.indexes().map_err(|e| format!("indexes: {e}"))? {

@@ -9,6 +9,7 @@
 //!             (E1: fsck); its walk is what `tfstool dump` prints
 //!   query   - the query language of J112: parsed, matched and planned
 //!   btree   - an index as a B+tree of its file's blocks (version 12)
+//!   names   - the names map as such a tree, by directory (version 13)
 //!   partition - where the volume is on a disk: from sector 0, or in an
 //!             MBR partition of type 0x7F (a USB stick to boot from)
 //!
@@ -27,6 +28,7 @@ pub mod cache;
 pub mod check;
 pub mod device;
 pub mod format;
+pub mod names;
 pub mod partition;
 pub mod query;
 pub mod volume;

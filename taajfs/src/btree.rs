@@ -40,6 +40,22 @@ use crate::format::{attribute_type, empty_block, indexable, valid_attribute_name
 /// The start of an index file that is a tree, "JIXT".
 pub const MAGIC_TREE: u32 = u32::from_be_bytes(*b"JIXT");
 
+/// The type a tree of the names map says it holds (version 13,
+/// `names`): "NAMS", which no attribute is.
+pub const NAMES_KIND: u32 = u32::from_be_bytes(*b"NAMS");
+/// The longest key of the names map: a tag, two numbers and a name.
+pub const NAMES_KEY_MAX: usize = 1 + 4 + 4 + crate::format::LONG_NAME_MAX;
+
+/// Whether a key of `length` bytes is one a tree of `kind` holds: a
+/// number's as long as its value, text's at most INDEX_KEY_MAX, the
+/// names map's from 1 to NAMES_KEY_MAX.
+fn key_fits(kind: u32, length: usize) -> bool {
+    if kind == NAMES_KIND {
+        return (1..=NAMES_KEY_MAX).contains(&length);
+    }
+    attribute_type::length(kind).map_or(length <= INDEX_KEY_MAX, |wanted| length == wanted)
+}
+
 /// A record: an attribute's key and the number of its file.
 pub type Record = (Vec<u8>, u32);
 
@@ -159,7 +175,7 @@ impl Node {
             let key = block.get(*at..*at + length).ok_or_else(|| format!("node {number} runs past its block"))?.to_vec();
             *at += length;
             let file = u32_at(at)?;
-            let fits = attribute_type::length(kind).map_or(length <= INDEX_KEY_MAX, |wanted| length == wanted);
+            let fits = key_fits(kind, length);
             if !fits || file == 0 {
                 return Err(format!("node {number} has a record of {length} bytes, file {file}, which an index of its type cannot hold"));
             }
@@ -263,7 +279,7 @@ impl Tree {
             return Err("not an index tree".into());
         }
         let kind = u32_at(4);
-        if !indexable(kind) {
+        if !indexable(kind) && kind != NAMES_KIND {
             return Err(format!("an index of type {kind:#x}, which is not indexed"));
         }
         let root = u32_at(8);

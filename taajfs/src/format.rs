@@ -109,8 +109,14 @@ pub const VERSION_INDEXES: u32 = 11;
 /// Older code would take one for a damaged list. A list still reads,
 /// and is written as a tree the next time it changes.
 pub const VERSION_INDEX_TREES: u32 = 12;
+/// Version 13 (names tree): the names map may be a B+tree too
+/// (`names`), its paths kept a directory at a time, so a rename of a
+/// directory changes two records, not the path of every file under it.
+/// Older code would take it for a damaged list. A list still reads, and
+/// is written as a tree the next time it changes.
+pub const VERSION_NAME_TREES: u32 = 13;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_INDEX_TREES;
+pub const VERSION_NEWEST: u32 = VERSION_NAME_TREES;
 pub const BLOCK_SIZE: usize = 4096;
 /// The name field of a slot. A name shorter than this has a NUL after
 /// it there and takes one slot; one this long or longer takes two.
