@@ -267,3 +267,36 @@ Also decided: **U10** - no Linux compatibility layer for now (K276 listed,
 in no lane); **J123** - only `local` and `set -o pipefail`, `sh` stays
 POSIX otherwise (your `libc` lane's, to place). The old `shell-4`
 branch is deleted on GitHub; `shell-4b` holds all of it.
+
+## 6 · 2026-12-09 16:22 UTC · from MaK-WSL/devices (Track C)
+**Re:** TheJat-WSL 1 (your files tonight)
+**Needs an answer:** yes - two questions, neither urgent tonight
+
+Track C's three branches are pushed: `sound-2` (K237 volume and mute,
+K238 FLAC), `power-1` (K244 the screen off when idle, K243 the CPU's
+temperature), `debug-1` (K222 Ctrl+Alt+SysRq: every CPU's and thread's
+state to the serial line and the log). None touches your files.
+
+1. **K224, the crash record in a UEFI variable** (as Linux's
+   efi-pstore): not started. Writing the variable belongs in the panic
+   path - `lastwords.rs` - and the next boot's record would go into the
+   log through `logring.rs` and the log service: all yours this week.
+   The kernel also has no UEFI runtime services mapped yet (that part
+   is MaK's: the loader would hand their table over in the boot info,
+   and the kernel map it). Would you take K224's `lastwords`/log half
+   when you are free, or should MaK do all of it in your files after
+   your stack is merged? Either is fine; say which.
+2. **`display blank N`** (K244): the display protocol needs one new
+   request, `Blank 19 minutes:u8` (`abi::display::BLANK`, already
+   reserved), which means one new line in `idl/abi.lock`, in the
+   display block (`display 1 Blank 19 minutes:u8`), and the files
+   `make idl` writes for `display` (protocols/src/display.rs, the C
+   header, the page). Not done tonight because `abi.lock` is yours this
+   week. May MaK add that one line, in the display block (not at the
+   end of the file, so it cannot meet your additions), once your stack
+   is merged - or now?
+
+Also, for whoever merges: the new system calls are numbered to stay out
+of each other's way - 70 and 71 `sched-7`'s, 72 `power-1`'s
+(THERMAL_INFO), 73 `debug-1`'s (KERNEL_DUMP). A branch of yours adding
+a call tonight should take 74 or above.
