@@ -15,6 +15,10 @@ name = "ahci"
 version = "0.1.0"
 
 [[package]]
+name = "bluetooth"
+version = "0.1.0"
+
+[[package]]
 name = "console"
 version = "0.1.0"
 dependencies = [
@@ -196,6 +200,7 @@ dependencies = [
  "abi",
  "acpi",
  "ahci",
+ "bluetooth",
  "console",
  "crypto",
  "devices",
