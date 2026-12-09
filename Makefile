@@ -1362,6 +1362,17 @@ debug64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/debug-test.sh $(ISO64_IMG) $(DEBUG64_LOG).disk $(DEBUG64_LOG)
 	@echo "debug64-test passed"
 
+# The kernel's state dump (K222): Ctrl+Alt+SysRq on the PS/2 keyboard,
+# every CPU's state and backtrace (the others stopped for it by an NMI)
+# and every thread's state on the serial line; the system goes on
+# (scripts/sysrq-test.sh).
+SYSRQ64_LOG = $(BUILD_DIR)/sysrq64.log
+.PHONY: sysrq64-test
+sysrq64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SYSRQ64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/sysrq-test.sh $(ISO64_IMG) $(SYSRQ64_LOG).disk $(SYSRQ64_LOG)
+	@echo "sysrq64-test passed"
+
 # The same ISO, the same kernel, booted by UEFI firmware instead.
 boot64-uefi-test: iso64 cprogs64 tfstool-rs | smp64-test
 ifneq ($(HAVE_CLANG),yes)
@@ -3687,6 +3698,7 @@ TEST64_PARTS = \
 	profile64-test \
 	aarch64-profile-test \
 	debug64-test \
+	sysrq64-test \
 	aarch64-power-test \
 	aarch64-keys-test \
 	clang64-test \

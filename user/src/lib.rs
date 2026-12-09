@@ -907,6 +907,13 @@ pub fn system_info(system: Handle) -> Result<abi::SystemInfo, Error> {
     Ok(abi::SystemInfo::from_words(words))
 }
 
+/// Every CPU's and thread's state, printed by the kernel to the serial
+/// line and the log (K222) - for a device's driver, which proves it is
+/// one with its interrupt line's handle.
+pub fn kernel_dump(interrupt: Handle) -> Result<(), Error> {
+    abi::decode(syscall(call::KERNEL_DUMP, interrupt, 0, 0)).map(|_| ())
+}
+
 /// Fills `out` with processes; returns how many exist (maybe more).
 pub fn process_list(system: Handle, out: &mut [abi::ProcessEntry]) -> Result<usize, Error> {
     const W: usize = abi::ProcessEntry::WORDS;
