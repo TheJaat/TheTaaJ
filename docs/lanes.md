@@ -43,6 +43,7 @@ A machine may run fewer sessions than it has lanes: then it starts them in the o
 - J51 (test programs out of the kernel image): not needed if K130 comes - the user's decision (U7).
 - K186 (files after the disk driver is restarted), found by `ci` in entry 117: for the `services` lane to take into its table.
 - K196 and K197 (a device tree's interrupt numbers, a short USB configuration), found by `ci`'s fuzzing (K189, entry 162): taken by the `devices` lane, fixed on `devices-manager` (entry 260).
+- K228 (`network`), K251 (`ipc`), J114-J118 (`taajfs`), J119 (`files`) and K260-K264 (`ci`): the user's items of 2026-12-09, written by MaK-WSL/sched in the work list (`docs/items/`): for TheJat-WSL to take into those lanes' tables (rule 6).
 
 ## Across lanes
 
@@ -77,7 +78,6 @@ Its files: `kernel/kernel64/src/channel.rs`, `ipc.rs`, `cap.rs`, the channel and
 
 | Item | Wave | Note |
 |---|---|---|
-| K251 | 3 | **IPC as fast as seL4** (the user, 2026-12-09: one item, for later; written by MaK-WSL/sched at the user's request). Measured: a small request and reply 2.4-2.9 us on one CPU (entry 186), 7-9 us across CPUs (entry 314); seL4 is about 0.1-0.3 us and 1 us, QNX 1-2 us (their published figures). Steps: (0) measure each part of one round trip (the tracer, the profiler), and Linux's pipes and Unix sockets on the same machine; (1) a fast path for the common case - a small message, a waiting receiver, no handles: copied once, straight from the sender to the receiver (registers for the smallest), and the CPU switched straight to the receiver's thread, not through the scheduler (`channel_call`'s direct switch); (2) the general path with one copy, not two (no kernel `Vec` in between); (3) rings for every stream - K210's for sockets, the same for files; (4) cheaper wake-ups across CPUs (MaK-WSL/sched's, with K212 and K228). **Never at the cost of the microkernel's goals**: every handle's rights still checked, every message still charged to its maker, priorities still lent (entry 308), cycles still refused (K66), the fast path proved to give the same answers as the general one (a test sending both ways) |
 
 ### `memory` - TheJat-WSL/memory · Era 16, and the memory parts of Eras 9 and 18
 
@@ -106,7 +106,6 @@ Its files: the `net` crate, `user/src/bin/net.rs`, `user/src/net.rs`, `nic.rs`, 
 | K203 | 3 | The network service with a pool of threads (K73's other half): the stack's connections served apart (the user, 2026-12-02); a branch of its own after `net-6b`, whose journal says what it needs |
 | K209 | 3 | Routes and interfaces from a program (after K57) |
 | K210 | 3 | A stream's bytes through shared rings, the service and a program (after K54) |
-| K228 | 3 | **The network faster than Linux** (the user, 2026-12-09: one item, for later; written by MaK-WSL/sched at the user's request). Measured (entries 279, 312): TCP through the virtio card 52-74 MB/s, e1000e 24-43, loopback ~470. Steps: (0) measure properly - a Linux guest in the same QEMU, tap with vhost-net instead of slirp, each step's time from the tracer and profiler (MaK-WSL/sched's, with K212); (1) K210, rings to programs; (2) fewer copies - one, or none with the card reading shared pages (DMA through the IOMMU, K80, K221); (3) bigger batches - 64 KiB segments to the card (16 KiB today), incoming packets joined (as GRO), polling while busy and interrupts when idle (as NAPI); (4) every CPU - K203's pool of threads, a queue per CPU on the card (multi-queue virtio, K79's MSI-X), each connection kept on one CPU; (5) TCP tuning - windows, buffers, CUBIC or BBR, fewer acknowledgments; (6) cheaper wake-ups and IPC across CPUs (MaK-WSL/sched's, shared with K212). **Never at the cost of the microkernel's goals** (as K212): TCP stays in a restartable service, both sides of every ring check the other, the card reads only what the IOMMU allows, a program gets the network only when handed it |
 
 ### `services` - TheJat-WSL/services · Era 23, and the service parts of Era 18
 
@@ -130,6 +129,7 @@ Its files: `kernel/kernel64/src/sched.rs`, `smp.rs`, `futex.rs`, `alarms.rs`, `c
 | J59 | 2 | More on `sched-5` (entry 314): cancels inside waits, cleanup handlers, robust mutexes in a program; named semaphores wait for K211 |
 | K211 | 2 | Futexes in shared memory: named semaphores, robust mutexes between programs (J59's rest) |
 | K212 | 2 | **Start a program faster than Linux** (the user, 2026-12-09: one item, owned here). Measured that day on MaK-WSL by `schedbench`'s spawn (start and wait for a program that exits at once): TheTaaJ 3.5-5.2 ms, Linux 6.6 0.36-0.49 ms, the same program on the same PC. Steps, each its own branch and night test: (1) time each step of one spawn; (2) fewer round trips (one request to the file service for the program's pages, init's handle kept, the child's setup in the start request); (3) a prepared image per program file, cloned for each start; (4) memory on first touch, pages zeroed while CPUs idle, an ended process freed after `waitpid`. **The user's condition: never at the cost of the microkernel's goals** (who-does-what.md, Goals). So: no file, path or page cache in the kernel - the prepared image is held by a service as a sealed memory object, and the kernel only clones a memory object's pages copy-on-write; init still decides every start, and the ELF file is still checked (once, when sealed); every start still gets its own random addresses (ASLR); a sandboxed program gets no more than it was handed; no global lock on the spawn path; idle zeroing never delays the input and display path. Each step's journal entry has a table of the goals: kept, and how. Steps 2-4 change files of TheJat-WSL's `ipc`, `services` and `memory` lanes (libc's spawn, init, memory objects): told to TheJat-WSL before each branch |
+| K265 | 3 | **Big tools start fast** (the user, 2026-12-09: for later): `ld.lld --version` 7.6 s and clang 13 s on AArch64, loading at ~6 MB/s (entry 76's notes) - with K212's prepared images and faster file reads |
 | K213 | 3 | **A soak test** (the user, 2026-12-09: for later). TheTaaJ under a steady load for 24-72 hours - programs started and ended, files written and read, the network, the desktop - counting stalls, restarts, leaks (memory, handles, frames) and the clock's drift. Run by the night runner on nights with a short queue. Why: the longest runs so far are test boots of minutes; reliability over days is unmeasured |
 | K214 | 3 | **Faults injected at random times** (the user, 2026-12-09: for later). Any service or driver killed at a random moment, power cut at any point of a write, memory starved: many runs, counting the ones the system did not recover from. Why: `kill64-test`, the power-loss tests and `fuzz64-test` check chosen moments; random ones find the cases nobody thought of. Kills of TheJat-WSL's services (`services`, `network`) told to TheJat-WSL first |
 | K215 | 3 | **The same failures on Linux** (the user, 2026-12-09: for later). The failures both can survive, done to both on this PC: a user-space service killed, a virtual disk pulled in the middle of a write, power cut during a write, memory starved. What each lost and how long it took to recover, side by side - the first fair reliability comparison with another OS (Windows and macOS would follow the same way where they can be run) |
@@ -243,7 +243,6 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
 | J112 | 3 | Indexes and queries (after J111) |
 | J113 | 3 | Live queries (after J112) |
-| J119 | 3 | **Other systems' disks** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): exFAT (most USB sticks and SD cards today), then ext4 and NTFS read-only - each a service of its own, as FAT is |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
 
 ### `taajfs` - TheJat-VM/taajfs · TaajFS version 7 (Era 14's other half)
@@ -253,11 +252,6 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 | Item | Wave | Note |
 |---|---|---|
 | K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
-| J114 | 3 | **Snapshots and clones** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): a superblock's root kept as a named, read-only snapshot - nearly free with copy-on-write, as on ZFS, Btrfs, APFS; blocks freed only when no snapshot points to them; a writable clone; roll back to one (a failed update, with J102) |
-| J115 | 3 | **Small files as fast as Linux** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): measured against a Linux guest's ext4 on the same QEMU disk first; then fewer blocks and flushes per change (entry 190: a 1 KiB file made wrote 10 blocks and flushed 4 times) - more requests in one commit, small files inside their inode, a log for small changes in front of the commit |
-| J116 | 3 | **Repair, not only detection** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): every block is checked (entry 282) but a bad one is lost; keep two copies of the metadata (and of chosen files), and a scrub that reads everything and mends from the good copy, as ZFS and Btrfs |
-| J117 | 3 | **Compression, quotas, TRIM** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): blocks compressed per file (LZ4 or zstd); a limit per owner; freed blocks told to an SSD (TRIM, NVMe's deallocate) |
-| J118 | 3 | **Bigger limits, and resizing** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): names up to 255 bytes (64 today, entry 094); the free map past what entry 230 covers (about 32 GiB then - check what version 8 left); growing and shrinking a volume |
 
 Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9. J78's other half - reads served while a commit is written - needs a service with several threads (`ipc`'s K73): in the waiting table above.
 
