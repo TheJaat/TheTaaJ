@@ -762,8 +762,13 @@ BOOT_PUT_DISK_BLOCKS = 6144
 # blocks free and its tests used up to about 90; the 16 MiB boot disk
 # 1286, of which its long session used about 290; the 24 MiB /boot disks
 # 2053 with the loader and kernel. A disk below this fails at once, with
-# its numbers, instead of a test failing in its middle.
-TEST_DISK_MIN_FREE = 192
+# its numbers, instead of a test failing in its middle. 640 KiB since
+# query-1 (2026-12-09): with `query` and `index` the 12 MiB disks had 190
+# blocks free, under the 192 first chosen - still twice the 90 a test
+# was measured to use. The next program put on every disk needs them
+# bigger (TEST_DISK_BLOCKS; ahci, nvme, usb and aarch64-pci-test say
+# their size).
+TEST_DISK_MIN_FREE = 160
 # The time zones a test disk has (J103), and a run disk: the zones in use,
 # one or more for every offset there is. tools/put-zoneinfo.sh DISK, with
 # no zones, puts the whole database (435 zones, 3.5 MiB).

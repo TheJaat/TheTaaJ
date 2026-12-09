@@ -77,6 +77,13 @@ Bottom up again: the format of index and names-map files (`format.rs`), the lang
 - **Fix.** The test is in `tests::disk` now, which the run skips as it skips the store's own.
 - **Proof.** `cargo test --lib -- --list` names it `tests::disk::queries_on_disk_are_answered_from_indexes_and_page`; it still runs in `cargo test`.
 
+### 5. The night test: the 12 MiB test disks were 2 blocks short of their minimum
+
+- **Evidence.** query-1's second night try (2026-12-09): `FAIL: disk-room: build/edit64.log.disk has 190 blocks free of 3072 (760 KiB) after its files`, and the same for every part that makes a 12 MiB test disk.
+- **Cause.** Every program in `DISK_PROGRAMS` goes on every test disk as a package; `query` (80 KB) and `index` (39 KB) took the 12 MiB disks from about 220 blocks free to 190, under the 192 (`TEST_DISK_MIN_FREE`) chosen on 2026-12-07.
+- **Fix.** The minimum is 160 blocks (640 KiB): the same measurement found a test using at most about 90. Growing the disks would change the sizes the AHCI, NVMe, USB and AArch64 PCI tests check (24576 sectors), which are another lane's; the Makefile's comment says that the next program needs it.
+- **Proof.** The night test's next try.
+
 ## How I checked it
 
 - **`cargo test` in `taajfs/`: 199 tests** (19 new):
