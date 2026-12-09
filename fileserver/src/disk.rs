@@ -51,6 +51,7 @@ fn status(error: Error) -> Status {
         Error::Query(_) => Status::BadQuery,
         Error::NotIndexed => Status::NotIndexed,
         Error::InUse(_) => Status::Full,
+        Error::Quota(_) => Status::Quota,
         // A block that is not what was written (J74) is the disk's fault
         // too: an error, never wrong data.
         Error::Device(_) | Error::Magic | Error::NoSuper | Error::Corrupt(_) | Error::Checksum(_) => Status::DiskError,
@@ -358,6 +359,21 @@ mod tests {
         let n = store.read(name, 0, &mut data).unwrap();
         data.truncate(n);
         data
+    }
+
+    #[test]
+    fn a_quota_refused_is_said_as_quota() {
+        // (J117: EDQUOT in libc.)
+        let mut s = fresh();
+        s.write("mine", 0, b"x").unwrap();
+        s.set_owner("mine", 1000, 1000).unwrap();
+        s.volume.set_quota(1000, 2, 0).unwrap();
+        let block = vec![7u8; BLOCK_SIZE];
+        assert_eq!(s.write("mine", 0, &block), Ok(BLOCK_SIZE as u64));
+        assert_eq!(s.write("mine", BLOCK_SIZE as u64, &block), Err(Status::Quota));
+        assert_eq!(s.size("mine"), Ok(BLOCK_SIZE as u64), "nothing written");
+        assert_eq!(Status::from_u8(Status::Quota as u8), Status::Quota);
+        assert_eq!(Status::Quota.describe(), "over the disk quota");
     }
 
     #[test]

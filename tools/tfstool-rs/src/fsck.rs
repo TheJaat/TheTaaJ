@@ -35,6 +35,7 @@ fn label(problem: &Problem) -> &'static str {
         Kind::Indexes => "indexes",
         Kind::Copy(_) => "copy",
         Kind::Mend(_) => "mended from its copy",
+        Kind::Quotas => "quotas",
     }
 }
 

@@ -56,7 +56,8 @@ use crate::format::{
     VERSION_LINKS, attributes_block, parse_attributes, valid_attribute_name, valid_attribute_value, Attribute, VERSION_ATTRIBUTES,
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
-    OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks,
+    OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, Quota,
+    quotas_from_bytes, quotas_to_bytes,
 };
 use crate::btree::{self, Record, Tree};
 use crate::names::NameTree;
@@ -123,6 +124,8 @@ pub enum Error {
     /// A volume made smaller over blocks still in use (`resize`, J118):
     /// how many there are at or past the new end.
     InUse(u32),
+    /// The change would take the owner past its quota (J117).
+    Quota(u32),
 }
 
 impl fmt::Display for Error {
@@ -146,6 +149,7 @@ impl fmt::Display for Error {
             Error::NotLink => f.write_str("not a symbolic link"),
             Error::Query(why) => write!(f, "not a query: {why}"),
             Error::NotIndexed => f.write_str("no index answers the query"),
+            Error::Quota(owner) => write!(f, "owner {owner} would be past its quota"),
             Error::InUse(count) => write!(f, "{count} blocks at or past the new end are in use: a volume is made smaller only over free blocks"),
             Error::Checksum(block) => write!(f, "volume is damaged: block {block} is not what was written there (its checksum does not match)"),
         }
@@ -811,6 +815,12 @@ pub struct Volume<D: BlockDevice> {
     /// commit, if still free then.
     discarding: bool,
     freed: Vec<u32>,
+    /// The quotas (version 18, J117) as the tree read as has them: each
+    /// owner's limits and use. None: the volume keeps none.
+    quotas: Option<BTreeMap<u32, Quota>>,
+    /// While true, changes are counted against the quotas but no limit
+    /// refuses them: a roll back.
+    over_quota_allowed: bool,
     /// Whether every metadata block of the tree has a copy (version 16,
     /// J116): written with each, read when it is bad, and reached - so
     /// used - with it. Set by the mount, and by `allow_copies` for the
@@ -852,6 +862,7 @@ impl<D: BlockDevice> Volume<D> {
             assert!(newest >= volume.newest, "the map's newest time is older than an inode's");
             volume.newest = newest;
         }
+        volume.load_quotas()?;
         Ok(volume)
     }
 
@@ -916,6 +927,8 @@ impl<D: BlockDevice> Volume<D> {
             pinned: None,
             discarding: false,
             freed: Vec::new(),
+            quotas: None,
+            over_quota_allowed: false,
             copies: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
@@ -1834,12 +1847,290 @@ impl<D: BlockDevice> Volume<D> {
     ///
     /// While holding, nothing is written: the new root is the pending
     /// one, which the next change builds on and `commit_held` publishes.
+    ///
+    /// With quotas (J117), what the change does to each owner's use is
+    /// counted first - from the trees' difference, as the free map's - and
+    /// a change that takes an owner past a limit is refused, nothing
+    /// written; else the quotas' file goes into the tree with it.
     fn commit(&mut self, new_root: Ptr) -> Result<()> {
+        let (new_root, counted) = self.count_quotas(new_root)?;
         if self.holding {
             self.pending = Some(new_root);
+            if counted.is_some() {
+                self.quotas = counted;
+            }
             return Ok(());
         }
-        self.commit_as(new_root, self.sb.version)
+        self.commit_as(new_root, self.sb.version)?;
+        if counted.is_some() {
+            self.quotas = counted;
+        }
+        #[cfg(test)]
+        self.quotas_against_walk()?;
+        Ok(())
+    }
+
+    /// (Tests: the quotas kept up to date are what a walk counts, and
+    /// what the tree's file says.)
+    #[cfg(test)]
+    fn quotas_against_walk(&mut self) -> Result<()> {
+        let Some(kept) = self.quotas.clone() else { return Ok(()) };
+        let root = self.root();
+        let counted = self.counted_quotas(kept.clone())?;
+        if counted != kept {
+            return Err(Error::Corrupt(format!("the quotas kept up to date, {kept:?}, are not the counted ones, {counted:?}")));
+        }
+        if self.stored_quotas(root)? != Some(kept) {
+            return Err(Error::Corrupt("the quotas' file is not the quotas kept".into()));
+        }
+        Ok(())
+    }
+
+    /// The quotas after the change from the tree read as to `new_root`,
+    /// and the tree with them: unchanged (None) if the change moves no
+    /// owner's use. Error::Quota for an owner it takes past a limit.
+    fn count_quotas(&mut self, new_root: Ptr) -> Result<(Ptr, Option<BTreeMap<u32, Quota>>)> {
+        let Some(mut quotas) = self.quotas.clone().filter(|_| !self.repairing) else { return Ok((new_root, None)) };
+        let mut delta = BTreeMap::new();
+        self.usage_changes(Some(self.root()), Some(new_root), &mut delta)?;
+        delta.retain(|_, &mut (blocks, files)| blocks != 0 || files != 0);
+        if delta.is_empty() {
+            return Ok((new_root, None));
+        }
+        for (&owner, &(blocks, files)) in &delta {
+            let quota = quotas.entry(owner).or_default();
+            quota.blocks = quota.blocks.saturating_add_signed(blocks);
+            quota.files = quota.files.saturating_add_signed(files);
+            // Only what grows is held to a limit: anything may shrink.
+            if (blocks > 0 || files > 0) && quota.over() && !self.over_quota_allowed {
+                return Err(Error::Quota(owner));
+            }
+        }
+        quotas.retain(|_, q| *q != Quota::default());
+        let root = self.store_quotas(new_root, &quotas)?;
+        Ok((root, Some(quotas)))
+    }
+
+    /// The tree at `root` with the quotas' file saying `quotas`.
+    fn store_quotas(&mut self, root: Ptr, quotas: &BTreeMap<u32, Quota>) -> Result<Ptr> {
+        let entry = self.write_whole(QUOTAS_FILE, &quotas_to_bytes(quotas))?;
+        self.rewrite_path_from(root, &[], QUOTAS_FILE, Some(entry))
+    }
+
+    /// The quotas the tree at `root` keeps, if its file reads as one.
+    fn stored_quotas(&mut self, root: Ptr) -> Result<Option<BTreeMap<u32, Quota>>> {
+        let Some(entry) = self.find_in(root, QUOTAS_FILE)? else { return Ok(None) };
+        Ok(quotas_from_bytes(&self.read_whole(&entry)?))
+    }
+
+    /// What each owner uses changes from the tree `old` to `new` (either
+    /// may be none: a whole tree counted, or uncounted), added to
+    /// `delta`: blocks and files. Only the directories whose blocks
+    /// differ are read, as `changed_blocks` does - and a directory that
+    /// moved whole is not counted out and in again. The snapshots, the
+    /// indexes and the quotas' own file are charged to no one.
+    fn usage_changes(&mut self, old: Option<Ptr>, new: Option<Ptr>, delta: &mut BTreeMap<u32, (i64, i64)>) -> Result<()> {
+        // Whole directories gone and come: counted at the end, those in
+        // both (moved) left out.
+        let mut gone_dirs: Vec<(Ptr, usize)> = Vec::new();
+        let mut came_dirs: Vec<(Ptr, usize)> = Vec::new();
+        let mut pairs = vec![(old, new, 0usize)];
+        while let Some((old, new, depth)) = pairs.pop() {
+            if old.map(|p| p.0) == new.map(|p| p.0) {
+                continue;
+            }
+            if depth > MAX_DEPTH {
+                return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
+            }
+            let mut before = BTreeMap::new();
+            if let Some(old) = old {
+                for entry in self.entries(old)?.into_iter().filter(|e| e.inode != 0) {
+                    before.insert(entry.name, entry);
+                }
+            }
+            let after = match new {
+                Some(new) => self.entries(new)?.into_iter().filter(|e| e.inode != 0).collect(),
+                None => Vec::new(),
+            };
+            let skip = |entry: &DirEntry| depth == 0 && [INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE].iter().any(|name| entry.is_named(name));
+            for entry in after {
+                let old = before.remove(&entry.name);
+                if skip(&entry) {
+                    continue;
+                }
+                match old {
+                    Some(old) if old.inode == entry.inode && old.check == entry.check && old.kind == entry.kind => {}
+                    Some(old) if old.kind == TYPE_DIR && entry.kind == TYPE_DIR => {
+                        pairs.push((Some((old.inode, old.check)), Some((entry.inode, entry.check)), depth + 1));
+                    }
+                    old => {
+                        if let Some(old) = old {
+                            self.charge_entry(&old, -1, depth, delta, &mut gone_dirs)?;
+                        }
+                        self.charge_entry(&entry, 1, depth, delta, &mut came_dirs)?;
+                    }
+                }
+            }
+            for old in before.into_values() {
+                if !skip(&old) {
+                    self.charge_entry(&old, -1, depth, delta, &mut gone_dirs)?;
+                }
+            }
+        }
+        // A directory both gone and come is one moved: no change.
+        let came: BTreeSet<u32> = came_dirs.iter().map(|d| d.0 .0).collect();
+        let gone: BTreeSet<u32> = gone_dirs.iter().map(|d| d.0 .0).collect();
+        for (dirs, sign, other) in [(gone_dirs, -1, &came), (came_dirs, 1, &gone)] {
+            for (dir, depth) in dirs.into_iter().filter(|d| !other.contains(&d.0 .0)) {
+                let (old, new) = if sign < 0 { (Some(dir), None) } else { (None, Some(dir)) };
+                self.usage_changes_below(old, new, depth + 1, delta)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `usage_changes` for a directory gone or come whole, at `depth`.
+    fn usage_changes_below(&mut self, old: Option<Ptr>, new: Option<Ptr>, depth: usize, delta: &mut BTreeMap<u32, (i64, i64)>) -> Result<()> {
+        let mut to_visit = vec![(old.or(new).expect("one of them"), depth)];
+        let sign = if old.is_some() { -1 } else { 1 };
+        while let Some((dir, depth)) = to_visit.pop() {
+            if depth > MAX_DEPTH {
+                return Err(Error::Corrupt(format!("directories nest deeper than {MAX_DEPTH}")));
+            }
+            for entry in self.entries(dir)?.into_iter().filter(|e| e.inode != 0) {
+                if entry.kind == TYPE_DIR {
+                    to_visit.push(((entry.inode, entry.check), depth + 1));
+                } else {
+                    self.charge_entry(&entry, sign, depth, delta, &mut Vec::new())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One entry's charge, `sign` times, into `delta`: a file's or a
+    /// symbolic link's (its inode read); a directory put on `dirs`, to
+    /// be counted whole; a linked name nothing (the inode table's entry
+    /// is charged). An inode that cannot be read, being damaged, is
+    /// charged nothing: what it used is not known, and a check counts
+    /// again.
+    fn charge_entry(&mut self, entry: &DirEntry, sign: i64, depth: usize, delta: &mut BTreeMap<u32, (i64, i64)>, dirs: &mut Vec<(Ptr, usize)>) -> Result<()> {
+        match entry.kind {
+            TYPE_DIR => dirs.push(((entry.inode, entry.check), depth)),
+            TYPE_FILE | TYPE_SYMLINK => match self.read_inode((entry.inode, entry.check)) {
+                Ok(inode) => {
+                    let (owner, blocks) = inode.charge();
+                    let use_ = delta.entry(owner).or_default();
+                    use_.0 += sign * blocks as i64;
+                    use_.1 += sign;
+                }
+                Err(error) if damage(&error) => {}
+                Err(error) => return Err(error),
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// What each owner uses in the tree at `root`, counted whole.
+    fn usage_of(&mut self, root: Ptr) -> Result<BTreeMap<u32, (u64, u64)>> {
+        let mut delta = BTreeMap::new();
+        self.usage_changes(None, Some(root), &mut delta)?;
+        Ok(delta.into_iter().map(|(owner, (blocks, files))| (owner, (blocks.max(0) as u64, files.max(0) as u64))).collect())
+    }
+
+    /// Sets owner `owner`'s limits (J117): at most `blocks` blocks and
+    /// `files` files (0: no limit). The first quota raises the volume to
+    /// 18 and counts what every owner uses, walking the tree once; from
+    /// then on every commit keeps the counts. A limit below what the
+    /// owner uses already is set: it can only shrink until under it.
+    pub fn set_quota(&mut self, owner: u32, blocks: u64, files: u64) -> Result<()> {
+        self.allow_checksums()?;
+        self.raise_version(VERSION_QUOTAS)?;
+        self.commit_held_first()?;
+        let first = self.quotas.is_none();
+        let mut quotas = match self.quotas.clone() {
+            Some(quotas) => quotas,
+            None => self.counted_quotas(BTreeMap::new())?,
+        };
+        let quota = quotas.entry(owner).or_default();
+        (quota.block_limit, quota.file_limit) = (blocks, files);
+        // (An owner with no limits and nothing is kept by no one.)
+        quotas.retain(|_, q| *q != Quota::default());
+        let before = self.quotas.replace(quotas.clone());
+        let result = self.change(|v| {
+            let root = v.store_quotas(v.root(), &quotas)?;
+            v.commit_as(root, v.sb.version)
+        });
+        if result.is_err() {
+            self.quotas = before;
+        } else if first {
+            // The other slot too says quotas, as raising does.
+            self.commit_as(self.committed_root(), self.sb.version)?;
+        }
+        result
+    }
+
+    /// The quotas: each owner with a limit or anything charged, its
+    /// limits and use. None: the volume keeps none.
+    pub fn quotas(&self) -> Option<&BTreeMap<u32, Quota>> {
+        self.quotas.as_ref()
+    }
+
+    /// The limits of `limits`, with what each owner uses in the tree
+    /// read as, counted whole.
+    fn counted_quotas(&mut self, limits: BTreeMap<u32, Quota>) -> Result<BTreeMap<u32, Quota>> {
+        let root = self.root();
+        let usage = self.usage_of(root)?;
+        let mut quotas: BTreeMap<u32, Quota> = limits.into_iter().map(|(owner, q)| (owner, Quota { blocks: 0, files: 0, ..q })).collect();
+        for (owner, (blocks, files)) in usage {
+            let quota = quotas.entry(owner).or_default();
+            (quota.blocks, quota.files) = (blocks, files);
+        }
+        quotas.retain(|_, q| *q != Quota::default());
+        Ok(quotas)
+    }
+
+    /// What every owner uses counted again from the tree, the limits
+    /// kept, and written (check's repair, J117). Nothing on a volume
+    /// without quotas.
+    pub fn recount_quotas(&mut self) -> Result<()> {
+        if !self.quotas_on() {
+            return Ok(());
+        }
+        let root = self.root();
+        let limits = self.stored_quotas(root).ok().flatten().or_else(|| self.quotas.clone()).unwrap_or_default();
+        let quotas = self.counted_quotas(limits)?;
+        let before = self.quotas.replace(quotas.clone());
+        let result = self.change(|v| {
+            let root = v.store_quotas(v.root(), &quotas)?;
+            v.commit_as(root, v.sb.version)
+        });
+        if result.is_err() {
+            self.quotas = before;
+        }
+        result
+    }
+
+    /// Whether the superblock says quotas.
+    fn quotas_on(&self) -> bool {
+        self.sb.features() & FEATURE_QUOTAS != 0
+    }
+
+    /// The quotas as the tree read as keeps them, after a mount or a
+    /// failed commit: its file, or - unreadable - counted again, with no
+    /// limits known.
+    fn load_quotas(&mut self) -> Result<()> {
+        self.quotas = None;
+        if self.quotas_on() {
+            let root = self.root();
+            let stored = match self.stored_quotas(root) {
+                Ok(Some(quotas)) => quotas,
+                _ => self.counted_quotas(BTreeMap::new())?,
+            };
+            self.quotas = Some(stored);
+        }
+        Ok(())
     }
 
     /// The root of the tree the volume reads as: the pending one while
@@ -1870,6 +2161,7 @@ impl<D: BlockDevice> Volume<D> {
             // after it was built on that: none of it is committed.
             if pending.is_some() {
                 let _ = self.rebuild_free_map();
+                let _ = self.load_quotas();
             }
             return Err(error);
         }
@@ -1878,8 +2170,9 @@ impl<D: BlockDevice> Volume<D> {
         };
         if let Err(error) = self.commit_as(root, self.sb.version) {
             // The committed tree is the old one: what only the held
-            // changes reached is free again.
+            // changes reached is free again, and its quotas are the ones.
             let _ = self.rebuild_free_map();
+            let _ = self.load_quotas();
             return Err(error);
         }
         Ok(())
@@ -2006,6 +2299,9 @@ impl<D: BlockDevice> Volume<D> {
         // keeps copies.
         if version >= VERSION_LIMITS {
             reserved[1] = if self.copies { FEATURE_COPIES } else { 0 };
+            if version >= VERSION_QUOTAS && self.quotas.is_some() {
+                reserved[1] |= FEATURE_QUOTAS;
+            }
         }
         let mut map_check = 0;
         if let Some(map) = &written_map {
@@ -3395,7 +3691,7 @@ impl<D: BlockDevice> Volume<D> {
         let firsts = self.descend_from(root, &dirs)?;
         let mut listed = Vec::new();
         for entry in self.entries(firsts[dirs.len()])? {
-            if dirs.is_empty() && (entry.is_named(TABLE_NAME) || entry.is_named(INDEX_DIR) || entry.is_named(SNAPSHOTS_DIR)) {
+            if dirs.is_empty() && [TABLE_NAME, INDEX_DIR, SNAPSHOTS_DIR, QUOTAS_FILE].iter().any(|name| entry.is_named(name)) {
                 continue;
             }
             let entry = self.resolve(root, entry)?;
@@ -4942,12 +5238,18 @@ impl<D: BlockDevice> Volume<D> {
         let kept = self.snapshot_root(name)?;
         let root = self.root();
         let snapshots = self.find_in(root, SNAPSHOTS_DIR)?.ok_or(Error::NotFound)?;
-        self.spending(Spending::Removal, |v| {
+        // (No quota refuses it (J117): the way back from a failed update
+        // must not be shut by what the update deleted. The use is
+        // counted, and the limits are today's.)
+        self.over_quota_allowed = true;
+        let result = self.spending(Spending::Removal, |v| {
             v.change(|v| {
                 let root = v.rewrite_path_from(kept, &[], SNAPSHOTS_DIR, Some(snapshots))?;
                 v.commit(root)
             })
-        })
+        });
+        self.over_quota_allowed = false;
+        result
     }
 
     /// The root directory of the snapshot `name`.
@@ -5132,6 +5434,12 @@ impl<D: BlockDevice> Volume<D> {
         volume.used_count = volume.used.count();
         volume.newest = volume.newest.max(newest);
         volume.repairing = true;
+        // The quotas as stored, if they read (none counted while
+        // repairing: `repair` counts them again after).
+        if volume.quotas_on() {
+            let root = volume.root();
+            volume.quotas = Some(volume.stored_quotas(root).ok().flatten().unwrap_or_default());
+        }
         volume.hold();
         Ok(volume)
     }
@@ -10206,6 +10514,210 @@ mod tests {
             assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
             let mut v = Volume::mount(device).unwrap();
             assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 1), "after {writes_allowed} writes");
+            if done {
+                break;
+            }
+        }
+    }
+
+    // ---- quotas (J117) -----------------------------------------------------
+
+    /// What `owner` uses, as the volume keeps it: blocks and files.
+    fn use_of(v: &Volume<MemDevice>, owner: u32) -> (u64, u64) {
+        v.quotas().and_then(|q| q.get(&owner)).map_or((0, 0), |q| (q.blocks, q.files))
+    }
+
+    /// A file of `len` bytes at `path`, owned by `owner`.
+    fn owned(v: &mut Volume<MemDevice>, path: &str, len: usize, owner: u32) -> Result<()> {
+        v.put(path, &bytes(len, owner as u8))?;
+        v.set_owner(path, owner, owner)
+    }
+
+    #[test]
+    fn a_quota_counts_what_its_owner_has_and_refuses_more() {
+        let mut v = checked();
+        owned(&mut v, "before", 3 * BLOCK_SIZE, 7).unwrap();
+        // The first quota counts what is there; nobody else is limited.
+        v.set_quota(7, 20, 4).unwrap();
+        assert_eq!(v.superblock().version, VERSION_QUOTAS);
+        assert_ne!(v.superblock().features() & FEATURE_QUOTAS, 0);
+        assert_eq!(use_of(&v, 7), (1 + 3, 1), "its inode and three blocks");
+        assert!(!names(&mut v, "").iter().any(|n| n.starts_with('\x7f')), "the quotas' file is hidden");
+        // Growing: within the limit, then past it - refused, nothing
+        // changed.
+        v.write_at("before", 3 * BLOCK_SIZE as u64, &bytes(10 * BLOCK_SIZE, 1)).unwrap();
+        assert_eq!(use_of(&v, 7), (14, 1));
+        let generation = v.superblock().generation;
+        assert!(matches!(v.write_at("before", 13 * BLOCK_SIZE as u64, &bytes(7 * BLOCK_SIZE, 2)), Err(Error::Quota(7))));
+        assert_eq!(v.superblock().generation, generation, "nothing committed");
+        assert_eq!(v.metadata("before").unwrap().size, 13 * BLOCK_SIZE as u64);
+        assert_eq!(use_of(&v, 7), (14, 1));
+        // Others are not held to it.
+        owned(&mut v, "other", 30 * BLOCK_SIZE, 8).unwrap();
+        assert_eq!(use_of(&v, 8), (31, 1));
+        // Giving a file to 7 is growing 7: refused past the limit.
+        assert!(matches!(v.set_owner("other", 7, 7), Err(Error::Quota(7))));
+        assert_eq!(v.metadata("other").unwrap().owner, 8);
+        // Files: four at most.
+        for name in ["f1", "f2", "f3"] {
+            owned(&mut v, name, 1, 7).unwrap();
+        }
+        assert_eq!(use_of(&v, 7), (14 + 3 * 2, 4));
+        assert!(matches!(owned(&mut v, "f4", 1, 7), Err(Error::Quota(7))));
+        assert_eq!(v.metadata("f4").unwrap().owner, 0, "made, as 0's, and not given");
+        v.delete("f4").unwrap();
+        // Shrinking and deleting always may: past a limit set lower, too.
+        v.set_quota(7, 10, 4).unwrap();
+        v.truncate("before", BLOCK_SIZE as u64).unwrap();
+        assert_eq!(use_of(&v, 7), (2 + 3 * 2, 4));
+        v.delete("f1").unwrap();
+        assert_eq!(use_of(&v, 7), (2 + 2 * 2, 3));
+        // Kept on the disk.
+        let mut v = clean(v);
+        assert_eq!(use_of(&v, 7), (6, 3));
+        assert_eq!(v.quotas().unwrap()[&7].block_limit, 10);
+        assert!(matches!(owned(&mut v, "big", 5 * BLOCK_SIZE, 7), Err(Error::Quota(7))));
+        // A limit taken away: 0 is none.
+        v.set_quota(7, 0, 0).unwrap();
+        owned(&mut v, "big", 5 * BLOCK_SIZE, 7).unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn directories_links_and_snapshots_are_counted_once() {
+        let mut v = checked();
+        v.set_quota(5, 0, 0).unwrap();
+        v.make_directory("d").unwrap();
+        v.make_directory("d/e").unwrap();
+        owned(&mut v, "d/e/a", 2 * BLOCK_SIZE, 5).unwrap();
+        owned(&mut v, "d/b", 1, 5).unwrap();
+        v.symlink("d/s", b"b").unwrap();
+        v.set_owner("d/s", 5, 5).unwrap();
+        assert_eq!(use_of(&v, 5), (3 + 2 + 1, 3), "a symbolic link: its inode");
+        // A directory moved whole changes no one's use.
+        v.rename("d", "moved").unwrap();
+        assert_eq!(use_of(&v, 5), (6, 3));
+        // A second name is no second file.
+        v.link("moved/b", "again").unwrap();
+        assert_eq!(use_of(&v, 5), (6, 3));
+        v.delete("moved/b").unwrap();
+        assert_eq!(use_of(&v, 5), (6, 3), "the other name keeps it");
+        // What a snapshot keeps is no one's: deleting frees the quota.
+        v.snapshot("s").unwrap();
+        v.delete("moved/e/a").unwrap();
+        v.delete("moved/e").unwrap();
+        assert_eq!(use_of(&v, 5), (3, 2));
+        // A roll back is never refused, and counted.
+        v.set_quota(5, 3, 0).unwrap();
+        v.roll_back("s").unwrap();
+        assert_eq!(use_of(&v, 5), (6, 3));
+        assert_eq!(v.quotas().unwrap()[&5].block_limit, 3, "today's limits");
+        assert!(matches!(owned(&mut v, "more", 1, 5), Err(Error::Quota(5))));
+        // A whole directory gone.
+        v.delete("moved/e/a").unwrap();
+        v.delete("moved/e").unwrap();
+        v.delete("again").unwrap();
+        v.delete("moved/s").unwrap();
+        assert_eq!(use_of(&v, 5), (0, 0));
+        clean(v);
+    }
+
+    #[test]
+    fn held_changes_are_counted_together_and_a_failed_commit_forgets_them() {
+        let mut v = checked();
+        v.set_quota(3, 6, 0).unwrap();
+        v.hold();
+        owned(&mut v, "a", 2 * BLOCK_SIZE, 3).unwrap();
+        owned(&mut v, "b", 2 * BLOCK_SIZE, 3).unwrap();
+        assert_eq!(use_of(&v, 3), (6, 2));
+        assert!(matches!(owned(&mut v, "c", 1, 3), Err(Error::Quota(3))), "each held change alone");
+        v.commit_held().unwrap();
+        assert_eq!(use_of(&v, 3), (6, 2));
+        let mut v = clean(v);
+        v.hold();
+        v.delete("a").unwrap();
+        assert_eq!(use_of(&v, 3), (3, 1));
+        v.device.writes_left = Some(0);
+        assert!(v.commit_held().is_err());
+        v.device.writes_left = None;
+        assert_eq!(use_of(&v, 3), (6, 2), "as the tree on the disk");
+        clean(v);
+    }
+
+    #[test]
+    fn check_finds_a_wrong_count_and_repair_counts_again() {
+        let mut v = checked();
+        owned(&mut v, "a", 4 * BLOCK_SIZE, 9).unwrap();
+        v.set_quota(9, 100, 0).unwrap();
+        // The file says 9 uses 1 block and 7 files, and 2 has some.
+        let mut wrong = v.quotas().unwrap().clone();
+        wrong.get_mut(&9).unwrap().blocks = 1;
+        wrong.insert(2, Quota { blocks: 3, ..Quota::default() });
+        let root = v.store_quotas(v.root(), &wrong).unwrap();
+        v.commit_as(root, v.sb.version).unwrap();
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        assert_eq!(report.problems[0].kind, crate::check::Kind::Quotas);
+        assert!(report.problems[0].what.contains("owner 9 uses 5 blocks and 1 files, the file says 1 and 1"), "{}", report.problems[0].what);
+        let (device, done, report) = crate::check::repair(device).map_err(|(_, why)| why).unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
+        assert!(done.iter().any(|d| d.contains("counted again")), "{done:?}");
+        let v = Volume::mount(device).unwrap();
+        assert_eq!(use_of(&v, 9), (5, 1));
+        assert_eq!(v.quotas().unwrap()[&9].block_limit, 100, "the limits kept");
+        assert_eq!(use_of(&v, 2), (0, 0));
+        // A file that is not one: found, and written again.
+        let mut v = v;
+        let entry = v.write_whole(QUOTAS_FILE, b"nonsense").unwrap();
+        let root = v.rewrite_path_from(v.root(), &[], QUOTAS_FILE, Some(entry)).unwrap();
+        v.commit_as(root, v.sb.version).unwrap();
+        let mut device = v.into_device();
+        let report = crate::check::check(&mut device).unwrap();
+        assert!(report.problems.iter().any(|p| p.kind == crate::check::Kind::Quotas && p.what.contains("not one")), "{:?}", report.problems);
+        let mut v = Volume::mount(device).unwrap();
+        assert_eq!(use_of(&v, 9), (5, 1), "counted at the mount instead");
+        owned(&mut v, "b", 1, 9).unwrap();
+        clean(v);
+    }
+
+    #[test]
+    fn a_version_17_volume_saying_quotas_is_not_valid() {
+        let mut v = checked();
+        v.set_quota(1, 1, 1).unwrap();
+        use crate::format::features_of;
+        let mut sb = *v.superblock();
+        assert!(sb.is_valid());
+        sb.version = VERSION_LIMITS;
+        assert!(!sb.is_valid(), "17 knows only copies");
+        assert_eq!(features_of(VERSION_LIMITS) & FEATURE_QUOTAS, 0);
+        assert_eq!(features_of(VERSION_QUOTAS) & FEATURE_QUOTAS, FEATURE_QUOTAS);
+    }
+
+    #[test]
+    fn a_power_cut_with_quotas_leaves_old_or_new_counted_right() {
+        let mut v = checked();
+        owned(&mut v, "keep", 3 * BLOCK_SIZE, 4).unwrap();
+        owned(&mut v, "a", 12 * BLOCK_SIZE, 4).unwrap();
+        let base = v.into_device();
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.set_quota(4, 40, 10).is_ok()
+                && v.delete("a").is_ok()
+                && owned(&mut v, "b", 2 * BLOCK_SIZE, 4).is_ok()
+                && v.set_quota(4, 14, 10).is_ok()
+                && v.write_at("b", 0, &bytes(8 * BLOCK_SIZE, 5)).is_ok();
+            assert!(writes_allowed < 100_000, "never done");
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = crate::check::check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            assert_eq!(read(&mut v, "keep"), bytes(3 * BLOCK_SIZE, 4), "after {writes_allowed} writes");
+            if v.quotas().is_some() {
+                v.quotas_against_walk().unwrap();
+            }
             if done {
                 break;
             }

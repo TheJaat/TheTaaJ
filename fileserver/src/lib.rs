@@ -578,6 +578,9 @@ pub mod protocol {
         /// No index can answer the QUERY: none of its terms is on an
         /// indexed attribute that every match must have (J112).
         NotIndexed = 22,
+        /// The change would take the owner of a file past its quota on
+        /// the volume (J117). C's EDQUOT.
+        Quota = 23,
     }
 
     impl Status {
@@ -605,6 +608,7 @@ pub mod protocol {
                 20 => Status::NotSupported,
                 21 => Status::BadQuery,
                 22 => Status::NotIndexed,
+                23 => Status::Quota,
                 _ => Status::BadRequest,
             }
         }
@@ -634,6 +638,7 @@ pub mod protocol {
                 Status::NotSupported => "this file system keeps no attributes",
                 Status::BadQuery => "not a query",
                 Status::NotIndexed => "no index answers the query",
+                Status::Quota => "over the disk quota",
             }
         }
     }

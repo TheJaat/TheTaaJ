@@ -461,7 +461,7 @@ Handles, in order: answer, events.
 
 ## Answer (a reply)
 
-What most requests are answered: a Status (0 Ok ... 22 NotIndexed), then what the request says.
+What most requests are answered: a Status (0 Ok ... 23 Quota), then what the request says.
 
 | Byte | Field | Type |
 |---|---|---|
