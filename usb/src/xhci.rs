@@ -282,6 +282,11 @@ impl Dma {
         self.physical + offset as u64
     }
 
+    /// How many bytes there are.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
     /// Volatile, every access: the controller reads and writes this
     /// memory behind the compiler's back. Little-endian, as xHCI's
     /// rings, contexts and tables all are: on a big-endian CPU each word
@@ -363,7 +368,7 @@ impl Ring {
     /// Writes one TRB and returns its address. The control word, which
     /// holds the cycle bit, is written last: until then the TRB is not
     /// the controller's.
-    fn push(&mut self, dma: &mut Dma, parameter: u64, status: u32, control: u32) -> u64 {
+    pub(crate) fn push(&mut self, dma: &mut Dma, parameter: u64, status: u32, control: u32) -> u64 {
         let at = self.base + 16 * self.enqueue;
         dma.write64(at, parameter);
         dma.write32(at + 8, status);
@@ -400,7 +405,7 @@ pub enum Event {
 }
 
 impl Event {
-    fn from_trb(parameter: u64, status: u32, control: u32) -> Event {
+    pub(crate) fn from_trb(parameter: u64, status: u32, control: u32) -> Event {
         let code = (status >> 24) as u8;
         let slot = (control >> 24) as u8;
         match trb::kind(control) {

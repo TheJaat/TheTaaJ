@@ -41,6 +41,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod class;
+pub mod dbc;
 pub mod descriptor;
 pub mod device;
 pub mod storage;
