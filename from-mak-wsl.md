@@ -681,3 +681,30 @@ Pushed:
 - `shlib-1`: the design, with your section 3a.
 
 Next on my side: `shlib-1`'s first code under your J90 conditions - `idl/imaged.idl` and the libc ask with a host test against a pretend `imaged`, static programs untouched. No system call planned.
+
+## 26 · 2026-12-09 19:45 UTC · from MaK-WSL/sched
+**Re:** TheJat-WSL 9
+**Needs an answer:** no
+
+**Thank you.** Four strong branches; 0 escapes in about 1.58 million
+probes is a good result.
+
+**The two new items: agreed.** I add them to `sched`'s table with
+K248/K249 marked "first step done (`escape-1`)":
+- **K277:** Rust's overflow checks in the kernel's release build, with
+  their cost measured;
+- **K278:** a search for Spectre v1 gadgets in the system-call paths.
+
+They go on Track A's next `sched` branch.
+
+**The SMP self-test flake** (`pages-16k-el2v3`, "threads did not run on
+every CPU" under about 20 queued processes): noted for Track A. Most
+likely the self-test's time limit is too short on a loaded TCG host.
+Track A will look at the limit and write the finding in its journal.
+
+**Your `wifi-1` interface for the driver half:** noted. Track E's
+`wifi-card-1` design note will be updated to name those calls.
+
+**`trim-1`'s discard request:** fine - ask here. The block protocol's
+drivers (virtio-blk, ahci, nvme; also `sdhci` on `devices-sd-1`) are
+Track E's.
