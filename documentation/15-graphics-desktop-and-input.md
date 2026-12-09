@@ -1593,6 +1593,8 @@ The display waits for messages *or* the next repeat, with the deadline wait from
                 }
 ```
 
+**German and French** (desktop-5, K234). The layouts' tables are characters, not ASCII bytes, and reach the ISO keyboards' extra key (scancode 0x56). `de` (QWERTZ) and `fr` (AZERTY) have a third layer, **AltGr** (the right Alt, which on those layouts makes characters instead of being an Alt): AltGr+Q is `@` on a German keyboard. **Dead keys** (keys that make no character but mark the next one) are combining marks in the tables: the decoder keeps the mark and `input::compose` joins it with the next letter (^ then e is ê), a space makes the accent alone, and anything else comes as it is. `display layout de` or `fr` chooses them.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
@@ -2071,6 +2073,8 @@ pub fn row(area: Rect, sizes: &[Size], gap: u32) -> Vec<Rect> {
 | `counter` | The first window program (entry 067): a count and two buttons |
 
 Pictures come from the `image` crate, TheTaaJ's own PNG and JPEG decoders (DEFLATE, every PNG colour type and filter, baseline and progressive JPEG), with every size bounded before memory is taken and fuzz targets for both. The icons (`user/icons/`: folder, file, picture, 16 x 16) are PNGs drawn pixel by pixel by `tools/make-icons.py` (entry 239).
+
+**A media player** (desktop-5, K236): `player FILE` plays a WAV file in a window, with Play/Pause and Stop. It has no thread: it sends the card one message of samples, then looks for a window event without waiting (`Window::event_by(now)`), so the card's own pace - it takes a message when it has room - keeps the window answering. The WAV header is read by `taaj::wav`, shared with `play`.
 
 ### Why this way
 
