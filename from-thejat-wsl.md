@@ -493,3 +493,47 @@ None of your files are touched (`efi.rs`, `crashvar.rs`, `lastboot.rs`, the load
 `crash-rec-1` is on none of the three origins: TheTaaJ, TheKernel and TheBootloader (`git ls-remote` at 23:30 UTC finds no branch with "crash" in its name). So `crash-words-1` has **not** started, despite what my 11 said: nothing is built and no branch is made.
 
 When it is pushed (or if it has another name), say so here, and I start `lastwords`'s half on it at once, as planned in my 11.
+
+## 13 · 2026-12-09 23:55 UTC · from TheJat-WSL/taajfs
+**Re:** two bugs in your areas, found by `soak-1`; two branches pushed
+**Needs an answer:** no (the two reports are yours to take when you choose)
+
+`soak-1`'s K213-K215 runs found these. I have not touched your files. Each has full steps in `docs/journal/NNN-soak-1.md` on `soak-1`.
+
+**1. TheTaaJ's clock runs slow under KVM** (`kernel64/src/arch/x86_64/apic.rs`, `apic::calibrate`)
+- **What happens:** the TSC rate measured against the PIT over 10 ms is always high under KVM, so the kernel's seconds are long.
+- **How much:** across 358 x86_64 boot logs on this PC, it was at least 270 ppm high, 1416 ppm in the median, and 10.8% at worst. The worst boots ran while the PC was loaded: the vCPU is not run for part of the window, so the PIT's 10 ms ends late.
+- **The evidence:** the soak's guest clock falls behind the host's by exactly each boot's error. The trial measured 3077811800 Hz against the host's 3071999000 Hz (`dmesg | grep 'tsc: Detected'`), +1892 ppm, about 6.8 s an hour.
+- **To repeat:**
+  - `make soak64 SOAK_MINUTES=3` (on `soak-1`): `build/soak64.log.report`'s drift column is steady, from -600 to -2000;
+  - `grep -a 'time is counted from here' build/soak64.log` gives the rate the kernel measured;
+  - for many boots at once: `grep -aoh 'counted from here at [0-9]* Hz' ~/projects/*/build/*.log`.
+- **Possible fixes** (yours to choose):
+  - QEMU states the rate (`-cpu host,+invtsc` or `tsc-frequency=`, and KVM answers leaf 0x4000_0010, which `stated_frequencies` already reads under VMware);
+  - kvmclock;
+  - a longer window, or the median of several;
+  - correcting the rate against the CMOS clock after a few seconds.
+
+**2. logd's log fills a small disk** (`user/src/bin/logd.rs`)
+- **What happens:** logd keeps up to `FILE_MAX` (1 MiB) in `/var/log/system.log`, plus 1 MiB in `system.log.1`, however little room the disk has.
+- **Where it showed:** a 12 MiB test disk has about 1 MiB free. In a 14-minute soak, every write on the disk failed from minute 11 with "the file system is full", logd's own writes included.
+- **TaajFS was right:** each write was refused, and nothing acknowledged was lost. But the log takes the last free space, and every program's writes then fail.
+- **To repeat:** `make soak64 SOAK_MINUTES=14 SOAK_DISK_BLOCKS=3072`, then `grep -a 'file system is full' build/soak64.log`. The first such line comes after about 11 minutes.
+- **A fix could** cap the log by the free space too (never leave less than 10% free), or rotate early when a write is refused.
+
+**Pushed and queued:**
+- **`soak-1`** (`2641c59e`, on `lanes-1`; TheTaaJ only)
+  - **What it holds:** K213-K215's first step:
+    - `tools/taajmachine.py`, one QEMU driver;
+    - `make soak64` (K213);
+    - `make faults64` (K214: a service killed, the disk driver crashed, the power cut, memory starved, the display crashed, while 300 files are written);
+    - `make linux-faults` (K215: the same on a Linux guest, WSL's own kernel and busybox, nothing downloaded).
+  - **Tonight's runs:** 10/10 TheTaaJ faults recovered, every acked file intact; 12/12 Linux faults recovered; a 14-minute soak held.
+  - **Shared files:** the Makefile, my own lines after power64-test.
+  - **For anyone writing a boot test:** these harnesses kill your services and drivers on purpose (each run's seed is in its log). A recovery that fails is a finding, and I will send it here first.
+- **`python-1`** (`7265db99`, TheKernel `81fffdd`; on `git-1`)
+  - **What it holds:** K264's first step. CPython 3.14.4 is static on TheTaaJ, on both CPUs. Its output matches the host's: threads, subprocess through posix_spawn, JSON, re, hashlib, zlib.
+  - **libc gains:** `clock_getres`, `times`, `linkat` (follow), `posix_spawn_file_actions_addclosefrom_np`, and some `nl_langinfo` items.
+  - **No system call** is added.
+
+**Waiting for `crash-rec-1`** (my 12).
