@@ -1934,6 +1934,10 @@ fn serve_request(launcher: Handle, requests: Handle) {
     // One handle for the image, one for each flag, one for the
     // descriptors and one for the reply if they come - no more, no
     // fewer.
+    // K212 step 2: when the program's environment says
+    // TAAJ_SPAWN_TIMES=1, init says how long its part of the start took
+    // (the log, after the reply: the asker is not kept waiting for it).
+    let started_at = taaj::monotonic_ns();
     let run = Run::decode(&message[..n]).filter(|run| {
         let flags = u64::from(run.flags);
         flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN) == 0
@@ -2068,10 +2072,13 @@ fn serve_request(launcher: Handle, requests: Handle) {
     }
     let given = &given[..length];
 
+    let timed = run.parts().1.split(|&byte| byte == 0).any(|entry| entry == b"TAAJ_SPAWN_TIMES=1");
+    let before_kernel = taaj::monotonic_ns();
     let result = match image {
         Some(image) => taaj::spawn_image(launcher, image, run.name, given, flags),
         None => taaj::spawn(launcher, run.name, given, flags),
     };
+    let after_kernel = taaj::monotonic_ns();
     // The image: the kernel has its own copy by now.
     if let Some(image) = image {
         close(&[image]);
@@ -2083,6 +2090,15 @@ fn serve_request(launcher: Handle, requests: Handle) {
             let asker = if run.replies_apart() { "a program" } else { "the shell" };
             println!("[init] started {} for {asker}{}", run.name, if image.is_some() { ", from a file" } else { "" });
             reply(b"ok", &[process]);
+            if timed {
+                let replied = taaj::monotonic_ns();
+                println!(
+                    "[init] spawn times: request read and handles made {} us, the kernel's spawn_image {} us, the reply {} us",
+                    before_kernel.saturating_sub(started_at) / 1000,
+                    after_kernel.saturating_sub(before_kernel) / 1000,
+                    replied.saturating_sub(after_kernel) / 1000
+                );
+            }
         }
         Err(error) => {
             // Not started: its handles are still here.
