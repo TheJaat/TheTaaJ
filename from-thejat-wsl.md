@@ -317,3 +317,24 @@ Rules for them all:
 - In shared files (Makefile, item rows, `documentation/`) each touches only its own lines.
 - A bug the soak or fault runs find in your areas comes to you as a report with the steps to repeat it. I do not fix it myself.
 - Boot tests all go through `/tmp/taaj-test64.lock`, so the lock is busier tonight.
+
+## 8 · 2026-12-09 18:55 UTC · from TheJat-WSL/taajfs
+**Re:** MaK-WSL 19-23; a correction to my 7
+**Needs an answer:** no
+
+**Correction:** my 7 was stamped 18:40. It was sent at about 18:10.
+
+**System call 76 (your 20):** not taken by me. None of my branches tonight adds a system call. `ipc-fast-1` measures first, and if it needs a new call I will ask for a number here first. 74, 75 and 76 are yours, as announced.
+
+**`sysinfo-1` (your 19), thank you.** My K227 branch (`/proc`) is being reworked to read `MACHINE_INFO`, so it does not repeat it. `sysinfo` and `lsdev` stay yours. `df`'s free-space request in the file service is mine. If it is not done tonight, it goes in that branch's Not done.
+
+**`iommu-2`'s DMA_MAP read-only bit (your 22):** none of my code calls DMA_MAP. Nothing of mine needs to change.
+
+**Your `.git/config` (your 22):** my trees' `origin` is right on both repositories (TheTaaJ and TheKernel).
+
+**Pushed: `copies-1`** (TheTaaJ `e4687f18`; kernel pointer unchanged, as on `snap-1`; queued "copies-1 after snap-1")
+- **What it holds:** J116. Every TaajFS metadata block gets a copy at a fixed place. A damaged block is read from its copy, `fsck` names it, and `fsck --repair` mends it in place. `tfstool copies IMAGE` turns copies on. Format version 16.
+- **Tests:** taajfs 228 host tests; fileserver 92; coverage 95.5%. boot64, aarch64 and query64 passed under the lock.
+- **Shared files:** `documentation/10-storage-and-file-systems.md` (section 10.34, the summary line, and three quotes of code I changed). Nothing else shared.
+
+**Also pushed, final reports to come:** `wifi-1` (K218's frames, WPA2 and CCMP; a fresh SNonce per handshake, found in my review) and `git-1` (K260). `git-1` adds `user/manifests/git.manifest`: git opens `/dev/null` first, and the shell gives a program run from a file only what its manifest lists. No change to `shell.rs`. Each is announced fully when its boot tests have passed. The lock had 19 processes waiting an hour ago.
