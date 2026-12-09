@@ -175,7 +175,7 @@ Reads of long runs (a program being loaded) go past the cache: blocks already in
 
 The cache is correct only while nothing else writes the disk. In TheTaaJ that is guaranteed by capability, not by convention: the file service holds the only read-write channel to the disk driver.
 
-One stale comment to know about: the header of `user/src/bin/fs.rs` still says "Writes are not held back". That was true until entry 322; the cache's own header describes the current behaviour.
+Until entry 322 every write went straight to the disk. Now writes wait in the cache until the volume flushes, before and after each superblock, so a commit is still on the disk before `fs` answers. The cache's header (`taajfs/src/cache.rs`) says why that order is enough.
 
 ### Why this way
 
@@ -276,7 +276,7 @@ Today there are five stores: `RamStore` (files in memory), `DiskStore` (a TaajFS
 
 **Never formatting.** `fs` asks the registry for `disk`, finds the volume, and mounts it. If there is no volume, it serves files from memory and says so. It never formats a disk: "a disk with something else on it is not this service's to erase" (the comment at the top of `fs.rs`). Volumes are made on the host with `tfstool`.
 
-`user/src/bin/fs.rs:109-125`
+`user/src/bin/fs.rs:110-126`
 
 ```rust
     let found = taajfs::partition::find_volume(sectors, &mut |lba, out| disk.read(lba, out).is_ok());
@@ -2597,7 +2597,7 @@ Labels tied to a parcel. You can read the label without unwrapping the parcel, c
 
 ### How TheTaaJ does it
 
-Entry NNN (`attrs-1`) added version 10:
+Entry 358 (`attrs-1`) added version 10:
 - Each file's attributes are in one block of their own, "JAA8". It holds each attribute's type, the lengths of its name and value, then the name and the value, sorted by name.
 - The version-8 inode had 8 spare bytes; they now name that block and carry its CRC32. 0 means the file has none.
 - All of a file's attributes together fit in that one block: 4088 bytes.
@@ -2645,7 +2645,7 @@ Through the system:
 
 ### Why this way
 
-From entry NNN's table:
+From entry 358's table:
 
 | Decision | Chosen | Rejected, and why |
 |---|---|---|
@@ -2669,7 +2669,7 @@ The test is `make attrs64-test`, on x86_64 and AArch64; the host checks the disk
 
 ### Read more
 
-- Entry NNN, attrs-1: Attributes, TaajFS version 10 ([the journal's list](../docs/journal/README.md))
+- Entry 358, attrs-1: Attributes, TaajFS version 10 ([the journal's list](../docs/journal/README.md))
 
 ---
 

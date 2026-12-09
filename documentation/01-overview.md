@@ -121,6 +121,52 @@ The layers, from the bottom (after the diagram in entry 001):
   +--------------------------------------------------------------+
 ```
 
+The same stack today, with the names you will find in the source tree (`user/src/bin`, the top-level crates and `kernel/kernel64/src`):
+
+```
+ APPLICATIONS (ring 3 / EL0)
+   desktop   wm  fileman  edit  term  calc  view  settings  play  record
+   tools     shell  cat  ls  cp  mv  rm  mkdir  wc  top  ping  tlsget
+   ports     tcc  clang  rustc  httpd  your C and C++ programs
+ ----------------------------------------------------------------------
+ LIBRARIES (linked into each program)
+   system    libc (POSIX)  libc++  Rust std  user  librt
+   graphics  gui  gfx  ttf  image  fonts
+   other     net  tls  crypto  lineedit  script  idl/protocols
+ ----------------------------------------------------------------------
+ SERVICES (long-lived programs, restarted by keeper)
+   core      keeper/init  registry  service  proc  dev
+   data      fs (TaajFS, FAT)  swapd  settingsd  keyring
+   system    net  display  logd  auditd  notify  mixer  keyd  timesync
+ ----------------------------------------------------------------------
+ DRIVERS (user space, one process each)
+   storage   blk (virtio)  ahci  nvme  usbstorage
+   devices   usb  usbhid  hid  kbd  e1000  nic  gpu  audio (hda)
+             serial  power
+ ======================  user / kernel boundary  ======================
+ MICROKERNEL (ring 0 / EL1, kernel/kernel64)
+   run       threads  sched  smp  futex  signals  alarms  clock
+   memory    mm  paging  memory_object  regions  tlb  reclaim  pressure
+   ipc       channel  ipc  cap  queue  policy
+   programs  process  elf  syscall  spaces  account
+   hardware  interrupts  devices  pci  iommu/vtd  acpi  mmio_devices
+   insight   logring  tracing  crashreport  gdbstub  selftest
+ ----------------------------------------------------------------------
+ ARCH        x86_64  |  aarch64 (gic, psci, devicetree)
+ BOOT        TheBootloader: BIOS, UEFI, Secure Boot -> TaajBootInfo
+ HARDWARE    QEMU  |  VMware  |  a real PC  |  AArch64 virt
+```
+
+Every line between two bands is crossed by a message on a channel, never by a direct call. One `read()` by `cat`, for example, goes down and back up like this:
+
+```
+ cat --read()--> libc --message--> [kernel: check the handle's rights]
+     --> fs --message--> blk --MMIO and DMA--> the disk
+ the disk --interrupt--> kernel --wakes--> blk --reply--> fs --reply--> cat
+```
+
+Bulk data does not travel in the messages: a large read or a frame of pixels goes through a memory object that both sides map (`READ_INTO` and `WRITE_FROM` for files, a shared frame for a window), instead of being copied through the kernel in messages.
+
 A device driver is a normal program. The kernel hands it its device's registers, its DMA memory and its interrupt as handles, and when the device interrupts, the kernel only wakes the driver (the snippet in section 1). The keyboard driver `kbd`, for example, waits for its interrupt with a system call and reads I/O port 0x60 itself, in ring 3, because the kernel gave it the right to use exactly that port.
 
 There is also a "before merging" check that every change goes through. From `docs/who-does-what.md`, it says that nothing new in the kernel may know about files, paths, mounts, protocols or devices, and that anything added must be a generic mechanism whose journal entry says why it could not live in user space.

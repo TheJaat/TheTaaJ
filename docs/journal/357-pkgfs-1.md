@@ -1,6 +1,6 @@
 # Packages kept whole and shown read-only at /system: packagefs (pkgfs-1)
 
-*Journal entry #NNN · pkgfs-1, written on TheJat-WSL, 2026-12-08, at the user's request: "yes, add them, packagefs first on my lane ... do the development of these" (J99).*
+*Journal entry #357 · pkgfs-1, written on TheJat-WSL, 2026-12-08, at the user's request: "yes, add them, packagefs first on my lane ... do the development of these" (J99).*
 
 ## Why
 

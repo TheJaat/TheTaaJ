@@ -14,6 +14,10 @@
 //! control codes, ESC [ sequences):
 //!
 //!   Left, Right, Ctrl+B, Ctrl+F       a character back, forward
+//!   Ctrl+Left, Ctrl+Right,            a word back (to its start),
+//!   Alt+B, Alt+F                      forward (to its end); a word is
+//!                                     letters and digits, as in bash -
+//!                                     /usr/bin/file.txt is four
 //!   Home, End, Ctrl+A, Ctrl+E         the start, the end of the line
 //!   Backspace; Delete, Ctrl+D         the character before; under the
 //!                                     cursor (Ctrl+D on an empty line:
@@ -88,6 +92,10 @@ enum Key {
     Down,
     Left,
     Right,
+    /// Ctrl+Left or Alt+B (ESC [ 1 ; 5 D, ESC b).
+    WordLeft,
+    /// Ctrl+Right or Alt+F (ESC [ 1 ; 5 C, ESC f).
+    WordRight,
     Home,
     End,
     Delete,
@@ -99,8 +107,9 @@ enum State {
     Ground,
     /// After ESC.
     Escape,
-    /// After ESC [, with the number so far.
-    Csi(u8),
+    /// After ESC [, with the number so far, and the modifier's after a
+    /// ';' (ESC [ 1 ; 5 C: 5, Ctrl - xterm's 1 + 1 Shift + 2 Alt + 4 Ctrl).
+    Csi(u8, Option<u8>),
     /// After ESC O (Home, End and the arrows from some terminals).
     Ss3,
 }
@@ -127,32 +136,45 @@ impl Decoder {
                 self.state = State::Ground;
                 match byte {
                     b'[' => {
-                        self.state = State::Csi(0);
+                        self.state = State::Csi(0, None);
                         return None;
                     }
                     b'O' => {
                         self.state = State::Ss3;
                         return None;
                     }
+                    // Alt+B, Alt+F: the keyboard sends Alt + a letter as
+                    // ESC and the letter.
+                    b'b' => return Some(Key::WordLeft),
+                    b'f' => return Some(Key::WordRight),
                     // ESC alone (the Escape key) means nothing here; the
                     // byte after it is a key of its own.
                     _ => {}
                 }
             }
-            State::Csi(number) => {
+            State::Csi(number, modifier) => {
+                let more = |n: u8| n.saturating_mul(10).saturating_add(byte - b'0');
                 if byte.is_ascii_digit() {
-                    self.state = State::Csi(number.saturating_mul(10).saturating_add(byte - b'0'));
+                    self.state = match modifier {
+                        Some(m) => State::Csi(number, Some(more(m))),
+                        None => State::Csi(more(number), None),
+                    };
                     return None;
                 }
                 if byte == b';' {
-                    // Modifiers (ESC [ 1 ; 5 C): the key is what counts.
-                    self.state = State::Csi(0);
+                    // The modifier follows (ESC [ 1 ; 5 C).
+                    self.state = State::Csi(number, Some(0));
                     return None;
                 }
                 self.state = State::Ground;
+                // Ctrl or Alt with an arrow: a word. With other keys (and
+                // Shift alone) the key is what counts.
+                let word = modifier.is_some_and(|m| m.saturating_sub(1) & 6 != 0);
                 return match (byte, number) {
                     (b'A', _) => Some(Key::Up),
                     (b'B', _) => Some(Key::Down),
+                    (b'C', _) if word => Some(Key::WordRight),
+                    (b'D', _) if word => Some(Key::WordLeft),
                     (b'C', _) => Some(Key::Right),
                     (b'D', _) => Some(Key::Left),
                     (b'H', _) | (b'~', 1 | 7) => Some(Key::Home),
@@ -282,6 +304,14 @@ fn push_chars(out: &mut Vec<u8>, text: &[char]) {
     for &c in text {
         out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
     }
+}
+
+/// Is `c` part of a word, for Ctrl+Left and Right, Alt+B and F: letters
+/// and digits, as bash's (readline's) - so a path or a name with dots
+/// is several words, and the cursor stops inside it. (Ctrl+W, which
+/// takes a word away, goes back to a blank, as bash's does.)
+fn in_word(c: char) -> bool {
+    c.is_alphanumeric()
 }
 
 /// Is `c` where a word ends, for Ctrl+W and Tab: blanks, and the
@@ -483,6 +513,26 @@ impl Editor {
             }
             Key::Left | Key::Control(b'b') => self.cursor = self.cursor.saturating_sub(1),
             Key::Right | Key::Control(b'f') => self.cursor = (self.cursor + 1).min(self.line.len()),
+            Key::WordLeft => {
+                // Back over what is not a word, then over the word: to
+                // its start (readline's backward-word).
+                while self.cursor > 0 && !in_word(self.line[self.cursor - 1]) {
+                    self.cursor -= 1;
+                }
+                while self.cursor > 0 && in_word(self.line[self.cursor - 1]) {
+                    self.cursor -= 1;
+                }
+            }
+            Key::WordRight => {
+                // Over what is not a word, then over the word: to its end
+                // (readline's forward-word).
+                while self.cursor < self.line.len() && !in_word(self.line[self.cursor]) {
+                    self.cursor += 1;
+                }
+                while self.cursor < self.line.len() && in_word(self.line[self.cursor]) {
+                    self.cursor += 1;
+                }
+            }
             Key::Home | Key::Control(b'a') => self.cursor = 0,
             Key::End | Key::Control(b'e') => self.cursor = self.line.len(),
             Key::Control(b'u') => {

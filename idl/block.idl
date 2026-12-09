@@ -1,5 +1,5 @@
-# The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 BAD_REQUEST, 4 READ_ONLY, 5 NO_MEDIUM) and a payload.
-protocol block 2
+# The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
+protocol block 3
 
 # What disk this is: answered Described. The request is its byte alone.
 request Info 1
@@ -53,12 +53,21 @@ request CrashAt 9
 request ShutDown 10
     handle answer
 
-# What Info is answered; and since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next. A client reading only the first two still works.
+# Since version 3 (J117, TRIM): `count` sectors from `first` no longer needed - the disk may throw them away (an SSD erases them ahead of time). Answered OK (taken: reads of them may now return anything) or UNSUPPORTED; never waits for the medium. Only on the channel that may write; a disk whose Described says no discard answers UNSUPPORTED.
+request Discard 11
+    first: u64
+    count: u32
+    handle answer
+
+# What Info is answered; since version 2 (K10), how many requests the driver takes at once - 1 for one that answers each before it reads the next; since version 3 (J117), whether it takes Discard (1) or not (0), the sectors a discard is best aligned to and a multiple of (its granularity, at least 1), and the most sectors one Discard may name. A client reading only the first fields still works.
 reply Described
     status: u8
     sectors: u64
     read_only: u8
     depth: u8
+    discard: u8
+    discard_granularity: u32
+    discard_max: u32
 
 # What the other requests are answered: a status and, for Read, the sector.
 reply Answer

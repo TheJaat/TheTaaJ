@@ -3057,7 +3057,7 @@ The floor plan by the lift: useful only if someone updates it when walls move.
 
 There are two maps. The overview at the top of `libc/src/lib.rs` has a table for each half of the library, one line per file, and which files are tested alone on the host. Entry 191 found it badly out of date (it still described one-thread pthreads and an `emutls.c` that no longer existed, and said exec and wait "say they cannot"), and rewrote it, checking each line against the file's own opening comment and exports. Three of its own first claims were wrong and fixed before merging: for example, `errno` is a field of each thread's record, not a thread-local variable.
 
-`docs/c-programs.md` is the recipe page for writing and building a C program for TheTaaJ (the short way `make cput C=name`, the long way with three commands, and a "what you see, what it means" table). Its list of what the library "does not have" predates many of the entries in this chapter (it still says there is no `scanf` and no threads, and lists flags that have since changed), so treat that list as history and `libc/src/lib.rs` and this chapter as current.
+`docs/c-programs.md` is the recipe page for writing and building a C program for TheTaaJ (the short way `make cput C=name`, the long way with three commands, and a "what you see, what it means" table). Its header table and its list of what the library "does not have" are kept in step with this chapter: threads, `scanf` from a stream, `termios`, wide characters and all of `math.h` are there, and the compiler flags it gives are the Makefile's `TAAJ_CFLAGS`.
 
 ### Why this way
 

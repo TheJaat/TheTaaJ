@@ -128,7 +128,7 @@ impl Keyboard {
         for &byte in &bytes[..length] {
             event = self.decoder.feed(byte);
         }
-        terminal_bytes(event?, self.decoder.control_held())
+        terminal_bytes(event?, self.decoder.control_held(), self.decoder.alt_held())
     }
 }
 
