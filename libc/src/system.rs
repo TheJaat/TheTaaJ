@@ -202,6 +202,58 @@ pub unsafe extern "C" fn clock_gettime(clock: c_int, t: *mut Timespec) -> c_int 
     0
 }
 
+/// `clock_getres(clock, t)`: the step of each of clock_gettime's three
+/// clocks, a nanosecond: each is counted in nanoseconds from the CPU's
+/// counter. `t` may be null (only the clock is checked). 0, or -1 with
+/// errno EINVAL for any other clock.
+///
+/// # Safety
+/// `t` must be null or valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn clock_getres(clock: c_int, t: *mut Timespec) -> c_int {
+    if !matches!(clock, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_PROCESS_CPUTIME_ID) {
+        crate::errno::errno.store(crate::errno::EINVAL, core::sync::atomic::Ordering::Relaxed);
+        return -1;
+    }
+    if !t.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { t.write(timespec(1)) };
+    }
+    0
+}
+
+/// sys/times.h's `struct tms`: processor times in clock ticks.
+#[repr(C)]
+pub struct Tms {
+    tms_utime: c_long,
+    tms_stime: c_long,
+    tms_cutime: c_long,
+    tms_cstime: c_long,
+}
+
+/// Nanoseconds as clock ticks (sysconf's _SC_CLK_TCK a second).
+fn ticks(nanoseconds: u64) -> c_long {
+    (nanoseconds / (1_000_000_000 / abi::TICKS_PER_SECOND as u64)) as c_long
+}
+
+/// `times(buffer)`: the processor time this program has used, all its
+/// threads together, as tms_utime - the kernel keeps no separate system
+/// time, so tms_stime is 0, and none for children (0 too). Returns the
+/// ticks since the system started, which only mean anything as a
+/// difference.
+///
+/// # Safety
+/// `buffer` must be null or valid for writing.
+#[no_mangle]
+pub unsafe extern "C" fn times(buffer: *mut Tms) -> c_long {
+    if !buffer.is_null() {
+        let used = Tms { tms_utime: ticks(taaj::process_cpu_ns()), tms_stime: 0, tms_cutime: 0, tms_cstime: 0 };
+        // SAFETY: the caller's promise.
+        unsafe { buffer.write(used) };
+    }
+    ticks(taaj::monotonic_ns())
+}
+
 /// `timespec_get(t, base)`: C11's clock_gettime(CLOCK_REALTIME, t).
 /// Returns `base` if it is TIME_UTC, the only one; else 0.
 ///
@@ -441,6 +493,26 @@ pub extern "C" fn getsid(process: c_int) -> c_int {
     } else {
         process
     }
+}
+
+/// `getpgid(process)`: the process group a process is in - its own, as
+/// for getsid.
+#[no_mangle]
+pub extern "C" fn getpgid(process: c_int) -> c_int {
+    getsid(process)
+}
+
+/// `getpgrp()`: the caller's process group: itself.
+#[no_mangle]
+pub extern "C" fn getpgrp() -> c_int {
+    getpid()
+}
+
+/// `getppid()`: TheTaaJ does not tell a process which program started
+/// it: 0, as Linux says of a parent outside the caller's view.
+#[no_mangle]
+pub extern "C" fn getppid() -> c_int {
+    0
 }
 
 /// `setgroups(count, groups)`: the supplementary groups. TheTaaJ has no

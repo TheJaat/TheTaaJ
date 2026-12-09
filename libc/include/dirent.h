@@ -22,13 +22,20 @@ struct dirent {
     ino_t d_ino;          /* the number stat gives it (st_ino) */
     off_t d_off;
     unsigned short d_reclen;
-    unsigned char d_type; /* DT_REG or DT_DIR */
+    unsigned char d_type; /* DT_REG, DT_DIR or DT_LNK */
     char d_name[256];
 };
 
+/* d_type, with Linux's numbers. TheTaaJ's files are directories, files
+ * and symbolic links; the others are for programs that name them. */
 #define DT_UNKNOWN 0
+#define DT_FIFO 1
+#define DT_CHR 2
 #define DT_DIR 4
+#define DT_BLK 6
 #define DT_REG 8
+#define DT_LNK 10
+#define DT_SOCK 12
 
 typedef struct __taaj_dir DIR;
 

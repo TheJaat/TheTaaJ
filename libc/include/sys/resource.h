@@ -41,6 +41,8 @@ struct rlimit {
 #define RLIMIT_NOFILE 7
 #define RLIMIT_MEMLOCK 8
 #define RLIMIT_AS 9
+/* How many there are (Linux has it; Python counts with it). */
+#define RLIM_NLIMITS 10
 
 int getrlimit(int resource, struct rlimit *limit);
 int setrlimit(int resource, const struct rlimit *limit);

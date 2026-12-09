@@ -59,6 +59,10 @@ typedef int nl_item;
 #define MON_10 44
 #define MON_11 45
 #define MON_12 46
+/* POSIX's money and answer items (K264: Python's locale module). */
+#define CRNCYSTR  47 /* "-": "C" has no currency symbol (as glibc says) */
+#define YESEXPR   48 /* "^[yY]" */
+#define NOEXPR    49 /* "^[nN]" */
 
 /* The fact asked for, as a string that belongs to the library; "" for
  * an item it does not know. */

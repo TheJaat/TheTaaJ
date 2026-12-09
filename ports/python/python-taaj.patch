@@ -1,0 +1,190 @@
+--- a/configure
++++ b/configure
+@@ -4129,6 +4129,9 @@
+ 	*-*-wasi*)
+ 	    ac_sys_system=WASI
+ 	    ;;
++	*-unknown-none*)
++	    ac_sys_system=TheTaaJ
++	    ;;
+ 	*)
+ 		# for now, limit cross builds to known configurations
+ 		MACHDEP="unknown"
+@@ -4633,6 +4636,9 @@
+ 	wasm32-*-* | wasm64-*-*)
+ 		_host_ident=$host_cpu
+ 		;;
++	*-unknown-none*)
++		_host_ident=$host_cpu
++		;;
+ 	*)
+ 		# for now, limit cross builds to known configurations
+ 		MACHDEP="unknown"
+@@ -32711,7 +32717,8 @@
+ 
+ { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for HACL* library linking type" >&5
+ printf %s "checking for HACL* library linking type... " >&6; }
+-if test "$ac_sys_system" = "WASI"; then
++# Every module is built in on TheTaaJ too (no shared libraries yet).
++if test "$ac_sys_system" = "WASI" || test "$ac_sys_system" = "TheTaaJ"; then
+   LIBHACL_LDEPS_LIBTYPE=STATIC
+   { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: static" >&5
+ printf "%s\n" "static" >&6; }
+--- a/configure.ac
++++ b/configure.ac
+@@ -342,6 +342,9 @@
+ 	*-*-wasi*)
+ 	    ac_sys_system=WASI
+ 	    ;;
++	*-unknown-none*)
++	    ac_sys_system=TheTaaJ
++	    ;;
+ 	*)
+ 		# for now, limit cross builds to known configurations
+ 		MACHDEP="unknown"
+@@ -812,6 +815,9 @@
+ 	wasm32-*-* | wasm64-*-*)
+ 		_host_ident=$host_cpu
+ 		;;
++	*-unknown-none*)
++		_host_ident=$host_cpu
++		;;
+ 	*)
+ 		# for now, limit cross builds to known configurations
+ 		MACHDEP="unknown"
+@@ -8061,7 +8067,8 @@
+ # HACL*-based cryptographic primitives
+ 
+ AC_MSG_CHECKING([for HACL* library linking type])
+-if test "$ac_sys_system" = "WASI"; then
++# Every module is built in on TheTaaJ too (no shared libraries yet).
++if test "$ac_sys_system" = "WASI" || test "$ac_sys_system" = "TheTaaJ"; then
+   LIBHACL_LDEPS_LIBTYPE=STATIC
+   AC_MSG_RESULT([static])
+ else
+--- a/Lib/subprocess.py
++++ b/Lib/subprocess.py
+@@ -724,6 +724,11 @@
+         # and properly reports errors
+         return True
+ 
++    if sys.platform == 'thetaaj':
++        # TheTaaJ has no fork(): posix_spawn() is how a program starts
++        # another, and it reports every error to its caller.
++        return True
++
+     # Check libc name and runtime libc version
+     try:
+         ver = os.confstr('CS_GNU_LIBC_VERSION')
+@@ -754,6 +759,9 @@
+ # guarantee the given libc/syscall API will be used.
+ _USE_POSIX_SPAWN = _use_posix_spawn()
+ _HAVE_POSIX_SPAWN_CLOSEFROM = hasattr(os, 'POSIX_SPAWN_CLOSEFROM')
++# With no fork(), a program name with no directory is found by
++# posix_spawnp(), as the fork path would find it.
++_USE_POSIX_SPAWNP = sys.platform == 'thetaaj'
+ 
+ 
+ class Popen:
+@@ -1816,7 +1824,10 @@
+             if file_actions:
+                 kwargs['file_actions'] = file_actions
+ 
+-            self.pid = os.posix_spawn(executable, args, env, **kwargs)
++            if os.path.dirname(executable):
++                self.pid = os.posix_spawn(executable, args, env, **kwargs)
++            else:
++                self.pid = os.posix_spawnp(executable, args, env, **kwargs)
+             self._child_created = True
+ 
+             self._close_pipe_fds(p2cread, p2cwrite,
+@@ -1847,7 +1858,8 @@
+             if shell:
+                 # On Android the default shell is at '/system/bin/sh'.
+                 unix_shell = ('/system/bin/sh' if
+-                          hasattr(sys, 'getandroidapilevel') else '/bin/sh')
++                          hasattr(sys, 'getandroidapilevel') else
++                          '/sh' if sys.platform == 'thetaaj' else '/bin/sh')
+                 args = [unix_shell, "-c"] + args
+                 if executable:
+                     args[0] = executable
+@@ -1858,7 +1870,7 @@
+             sys.audit("subprocess.Popen", executable, args, cwd, env)
+ 
+             if (_USE_POSIX_SPAWN
+-                    and os.path.dirname(executable)
++                    and (os.path.dirname(executable) or _USE_POSIX_SPAWNP)
+                     and preexec_fn is None
+                     and (not close_fds or _HAVE_POSIX_SPAWN_CLOSEFROM)
+                     and not pass_fds
+--- a/Modules/getpath.c
++++ b/Modules/getpath.c
+@@ -797,6 +797,16 @@
+         PyMem_RawFree(path);
+         break;
+     }
++#elif defined(__TAAJ__)
++    // TheTaaJ sets no PATH and keeps no execute bits, so argv[0] alone
++    // cannot lead to the program; the C library knows its file, as
++    // Linux's /proc/self/exe.
++    char path[MAXPATHLEN + 1];
++    ssize_t length = readlink("/proc/self/exe", path, MAXPATHLEN);
++    if (length > 0 && path[0] == SEP) {
++        path[length] = '\0';
++        return decode_to_dict(dict, key, path);
++    }
+ #endif
+     return PyDict_SetItemString(dict, key, Py_None) == 0;
+ }
+--- a/Modules/posixmodule.h
++++ b/Modules/posixmodule.h
+@@ -23,8 +23,11 @@
+ PyAPI_FUNC(int) _Py_Gid_Converter(PyObject *, gid_t *);
+ #endif   // !MS_WINDOWS
+ 
++// (PYPTHREAD_SIGMASK is signalmodule.c's, defined after it includes
++// this: HAVE_PTHREAD_SIGMASK is what it says, for every file.)
+ #if (defined(PYPTHREAD_SIGMASK) || defined(HAVE_SIGWAIT) \
+-     || defined(HAVE_SIGWAITINFO) || defined(HAVE_SIGTIMEDWAIT))
++     || defined(HAVE_SIGWAITINFO) || defined(HAVE_SIGTIMEDWAIT) \
++     || (defined(HAVE_PTHREAD_SIGMASK) && !defined(HAVE_BROKEN_PTHREAD_SIGMASK)))
+ #  define HAVE_SIGSET_T
+ #endif
+ 
+--- a/Modules/selectmodule.c
++++ b/Modules/selectmodule.c
+@@ -22,6 +22,10 @@
+ #  include <unistd.h>             // close()
+ #endif
+ 
++#ifdef HAVE_SYS_SELECT_H
++#  include <sys/select.h>          // select(), fd_set (glibc's sys/types.h has them too)
++#endif
++
+ #ifdef HAVE_SYS_DEVPOLL_H
+ #include <sys/resource.h>
+ #include <sys/devpoll.h>
+--- a/Modules/socketmodule.c
++++ b/Modules/socketmodule.c
+@@ -5991,7 +5991,10 @@
+ #endif
+ 
+ 
+-#if defined(HAVE_GETHOSTBYNAME_R) || defined (HAVE_GETHOSTBYNAME) || defined (HAVE_GETHOSTBYADDR)
++/* getnameinfo() uses it too: a system with getnameinfo() but none of
++   the gethostby*() functions needs it (TheTaaJ). */
++#if defined(HAVE_GETHOSTBYNAME_R) || defined (HAVE_GETHOSTBYNAME) || defined (HAVE_GETHOSTBYADDR) \
++    || defined(HAVE_GETNAMEINFO)
+ static PyObject*
+ sock_decode_hostname(const char *name)
+ {
+@@ -6004,6 +6007,9 @@
+     return PyUnicode_FromString(name);
+ #endif
+ }
++#endif
++
++#if defined(HAVE_GETHOSTBYNAME_R) || defined (HAVE_GETHOSTBYNAME) || defined (HAVE_GETHOSTBYADDR)
+ 
+ /* Convenience function common to gethostbyname_ex and gethostbyaddr */
+ 

@@ -39,6 +39,9 @@ pub const AT_FDCWD: c_int = -100;
 /// fcntl.h's: do not follow a last symbolic link. There are none, so
 /// it changes nothing.
 pub const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+/// fcntl.h's, for linkat: link what a last symbolic link leads to, not
+/// the link (K264: Python's os.link asks it).
+pub const AT_SYMLINK_FOLLOW: c_int = 0x400;
 /// fcntl.h's, for unlinkat: remove a directory, as rmdir.
 pub const AT_REMOVEDIR: c_int = 0x200;
 /// fcntl.h's, for faccessat: as the program is, not as it started.

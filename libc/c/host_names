@@ -2,6 +2,8 @@ stdin taaj_stdin
 stdout taaj_stdout
 stderr taaj_stderr
 fopen taaj_fopen
+freopen taaj_freopen
+dup2 taaj_dup2
 fclose taaj_fclose
 fflush taaj_fflush
 setvbuf taaj_setvbuf
@@ -75,6 +77,7 @@ inet_aton taaj_inet_aton
 inet_ntoa taaj_inet_ntoa
 inet_pton taaj_inet_pton
 inet_ntop taaj_inet_ntop
+getnameinfo taaj_getnameinfo
 in6addr_any taaj_in6addr_any
 in6addr_loopback taaj_in6addr_loopback
 vasprintf taaj_vasprintf

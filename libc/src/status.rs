@@ -387,6 +387,7 @@ pub extern "C" fn umask(_mask: c_uint) -> c_uint {
 // readdir's kinds (dirent.h).
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
 
 /// dirent.h's `struct dirent`.
 #[repr(C)]
@@ -435,7 +436,12 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
         let mut entries = Vec::from([(String::from("."), DT_DIR), (String::from(".."), DT_DIR)]);
         files
             .list(name, |entry, kind, _size| {
-                entries.push((String::from(entry), if matches!(kind, Kind::Directory) { DT_DIR } else { DT_REG }));
+                let kind = match kind {
+                    Kind::Directory => DT_DIR,
+                    Kind::Symlink => DT_LNK,
+                    Kind::File => DT_REG,
+                };
+                entries.push((String::from(entry), kind));
             })
             .map_err(reason)?;
         Ok((format!("/{}", files.resolve(name)), entries))
@@ -874,14 +880,16 @@ pub unsafe extern "C" fn link(from: *const c_char, to: *const c_char) -> c_int {
 }
 
 /// `linkat(fromfd, from, tofd, to, flags)`: link, each name from its
-/// own directory descriptor (at.rs). Flags: none (a symbolic link is
-/// linked itself, as Linux does); others EINVAL.
+/// own directory descriptor (at.rs). With no flags a symbolic link is
+/// linked itself, as Linux does; with AT_SYMLINK_FOLLOW, what it leads
+/// to (`followed`). Other flags: EINVAL.
 ///
 /// # Safety
 /// Both names null or strings ending in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn linkat(fromfd: c_int, from: *const c_char, tofd: c_int, to: *const c_char, flags: c_int) -> c_int {
-    if flags != 0 {
+    use crate::at::AT_SYMLINK_FOLLOW;
+    if flags & !AT_SYMLINK_FOLLOW != 0 {
         return fail(EINVAL);
     }
     // SAFETY: the caller's promise, for each.
@@ -889,7 +897,42 @@ pub unsafe extern "C" fn linkat(fromfd: c_int, from: *const c_char, tofd: c_int,
         (Ok(from), Ok(to)) => (from, to),
         (Err(code), _) | (_, Err(code)) => return fail(code),
     };
+    if flags & AT_SYMLINK_FOLLOW != 0 {
+        return match followed(fromfd, from) {
+            Ok(from) => crate::descriptors::link_places(fromfd, &from, tofd, to),
+            Err(code) => fail(code),
+        };
+    }
     crate::descriptors::link_places(fromfd, from, tofd, to)
+}
+
+/// How many symbolic links `followed` goes through before it says
+/// ELOOP: sys/param.h's MAXSYMLINKS, as Linux.
+const SYMLINKS_MAX: usize = 40;
+
+/// The name `name` (from `dirfd`) leads to once every symbolic link it
+/// ends in is followed: a link's target from the root if it starts with
+/// '/', else from the link's own directory. (Links in the directories
+/// on the way are the file service's to follow, as for every name.)
+/// The name itself if it is no link; ENOENT and the like if it is not
+/// there; ELOOP if it is still a link after SYMLINKS_MAX were followed.
+fn followed(dirfd: c_int, name: &str) -> Result<String, c_int> {
+    let mut name = String::from(name);
+    // SYMLINKS_MAX links followed, and the name then read once more.
+    for _ in 0..=SYMLINKS_MAX {
+        let target = with(|state| crate::at::place(state, dirfd, &name)).and_then(|place| match place.files.read_link(&place.name) {
+            Ok(target) => Ok(Some(target)),
+            // Not a link: the file service's answer to reading one.
+            Err(taaj::files::FileError::Refused(taaj::files::Status::BadRequest)) => Ok(None),
+            Err(error) => Err(reason(error)),
+        })?;
+        let Some(target) = target else { return Ok(name) };
+        name = match (target.starts_with('/'), name.rfind('/')) {
+            (false, Some(slash)) => format!("{}/{}", &name[..slash], target),
+            _ => target,
+        };
+    }
+    Err(ELOOP)
 }
 
 /// `symlink(target, path)`: a symbolic link at `path` to `target`

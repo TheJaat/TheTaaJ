@@ -2847,6 +2847,89 @@ endif
 nasm-host:
 	@AR=$(LLVM_AR) tools/build-nasm.sh host $(NASM_HOST_DIR)
 
+# Git 2.56.1 (ports/git, K260): upstream git's C, built by its own
+# Makefile for TheTaaJ - downloaded once into host-tools/, checked by its
+# SHA-256 and changed by ports/git/git-taaj.patch (no fork: posix_spawn).
+# tools/build-git.sh says how. git64-test makes a repository on TheTaaJ
+# and the host's git checks it (kernel64/scripts/git-test.sh).
+.PHONY: git64 git-aarch64 git64-test aarch64-git-test
+GIT_X86_DIR   = $(BUILD_DIR)/git/x86_64
+GIT_A64_DIR   = $(BUILD_DIR)/git/aarch64
+GIT64_LOG     = $(BUILD_DIR)/git64.log
+GIT_A64_LOG   = $(BUILD_DIR)/aarch64/git.log
+git64: libc64 zlib64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-git.sh x86_64 $(GIT_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no git (sudo apt install clang lld)"
+endif
+
+git-aarch64: cprogs-aarch64 zlib-aarch64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-git.sh aarch64 $(GIT_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a $(C_A64_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no git for AArch64 (sudo apt install clang lld)"
+endif
+
+git64-test: iso64 git64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/git-test.sh x86_64 $(ISO64_IMG) $(GIT64_LOG).disk $(GIT64_LOG) $(GIT_X86_DIR)/git
+	@echo "git64-test passed"
+else
+	@echo "FAIL: git needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-git-test: kernel-aarch64 git-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/git-test.sh aarch64 $(KERNEL_A64_IMAGE) $(GIT_A64_LOG).disk $(GIT_A64_LOG) $(GIT_A64_DIR)/git
+	@echo "aarch64-git-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 git boot is not run"
+endif
+
+# CPython 3.14.4 (ports/python, K264): upstream Python, built by its own
+# configure and Makefile for TheTaaJ - downloaded once into host-tools/,
+# checked by its SHA-256 and changed by ports/python/python-taaj.patch;
+# every module built into the one program (no shared libraries yet).
+# tools/build-python.sh says how; it needs Python 3.14 on the host.
+# python64-test runs Python on TheTaaJ (kernel64/scripts/python-test.sh).
+.PHONY: python64 python-aarch64 python64-test aarch64-python-test
+PYTHON_X86_DIR = $(BUILD_DIR)/python/x86_64
+PYTHON_A64_DIR = $(BUILD_DIR)/python/aarch64
+PYTHON64_LOG   = $(BUILD_DIR)/python64.log
+PYTHON_A64_LOG = $(BUILD_DIR)/aarch64/python.log
+python64: libc64 zlib64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-python.sh x86_64 $(PYTHON_X86_DIR) "$(TAAJ_CFLAGS)" "$(TAAJ_LDFLAGS)" $(LIBC_A) $(C_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no Python (sudo apt install clang lld)"
+endif
+
+python-aarch64: cprogs-aarch64 zlib-aarch64
+ifeq ($(HAVE_CC),yes)
+	+@AR=$(LLVM_AR) tools/build-python.sh aarch64 $(PYTHON_A64_DIR) "$(TAAJ_A64_CFLAGS)" "$(TAAJ_A64_LDFLAGS)" $(C_A64_BIN)/libc.a $(C_A64_BIN)/libz.a
+else
+	@echo "Clang or lld not found: no Python for AArch64 (sudo apt install clang lld)"
+endif
+
+python64-test: iso64 python64 cprogs64 tfstool-rs
+ifeq ($(HAVE_CC),yes)
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_BIN)/sh $(KERNEL64_DIR)/scripts/python-test.sh x86_64 $(ISO64_IMG) $(PYTHON64_LOG).disk $(PYTHON64_LOG) $(PYTHON_X86_DIR)/root
+	@echo "python64-test passed"
+else
+	@echo "FAIL: Python needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+
+aarch64-python-test: kernel-aarch64 python-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	@TFSTOOL=$(TFSTOOL_RS) SH=$(C_A64_BIN)/sh $(KERNEL64_DIR)/scripts/python-test.sh aarch64 $(KERNEL_A64_IMAGE) $(PYTHON_A64_LOG).disk $(PYTHON_A64_LOG) $(PYTHON_A64_DIR)/root
+	@echo "aarch64-python-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 Python boot is not run"
+endif
+
 # tcc on TheTaaJ compiles three programs there, which run there; then
 # the C library and every C program, by a script (libc/build.taaj);
 # then a program typed into the editor. What it wrote is compared, byte
@@ -3757,6 +3840,8 @@ TEST64_PARTS = \
 	aarch64-nasm-test \
 	ninja64-test \
 	aarch64-ninja-test \
+	git64-test \
+	aarch64-git-test \
 	make64-test \
 	aarch64-make-test \
 	libmake64-test \
