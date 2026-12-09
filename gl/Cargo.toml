@@ -1,0 +1,8 @@
+[package]
+name = "gl"
+version = "0.1.0"
+edition = "2021"
+description = "A software rasteriser with an OpenGL ES 2-like subset (K230): triangles, textures, depth, blending, a fixed set of shaders"
+publish = false
+
+[dependencies]

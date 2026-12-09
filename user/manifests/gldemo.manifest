@@ -1,0 +1,2 @@
+# gldemo (K230): the software rasteriser's demo - a window, nothing else.
+uses windows
