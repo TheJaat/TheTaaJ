@@ -1,0 +1,62 @@
+# Touchpads over I2C and webcams, read on the host (devices-input-1: the rest of K220)
+
+*Journal entry #NNN · MaK-WSL/devices, 2026-12-09 (night). Wave 2 of the user's day of development. From `main`; stands alone.*
+
+## Why
+
+K220 is "the input devices a laptop has that TheTaaJ does not drive". USB keyboards and mice are driven (`usbhid`), PS/2 too. What is left: the **touchpad**, which on every laptop of the last ten years is not PS/2 and not USB but HID over I2C, on the chipset's DesignWare I2C controller; the **webcam** (USB Video Class); and the **function keys** that do not arrive as key codes (brightness, the radio switch, vendor keys), which come through ACPI.
+
+None of these exists in QEMU: it has **no I2C-HID device** (its I2C buses are the boards' - `smbus-eeprom`, sensors on Arm boards - and no `i2c-hid`; nothing on a PC machine), **no DesignWare I2C controller** on `q35`/`pc`, **no USB video device**, and no laptop ACPI. So this step is the protocol and parsing work, all of it host-tested, and design notes for what needs a real laptop.
+
+## What changed
+
+**`hid`** (new crate, `no_std`, no dependencies):
+- `report`: HID report descriptors (HID 1.11, 6.2.2) - short and long items, the global state with Push and Pop, usages with and without their page, ranges, collections - into a list of fields (report ID, kind, bit offset, size, count, logical range, usage) and the applications they belong to. Values read out of a report, signed when the logical minimum is negative. `pointer()` reads a mouse's buttons, X, Y and wheel; `touchpad()` a **precision touchpad's** report (Digitizer page: Touch Pad application, Finger collections with Tip Switch, Contact ID, X and Y; Contact Count; the button) into up to five contacts. A descriptor that is unbalanced, cut short, or with a field wider than 32 bits is refused, never half-read.
+- `i2c`: **HID over I2C** (Microsoft's 1.0 specification): the 30-byte HID descriptor read from the register ACPI's `_DSM` names, checked (length, version 1.00); the commands as bytes (report IDs of 15 and more in their own byte, as the specification says); a device started - SET_POWER on, RESET, and the reset's end awaited (an input report of length 0, at most 5 s); the report descriptor and input reports read (a 2-byte length in front; 0 means nothing new). All through a `Bus` trait.
+- `designware`: the **Synopsys DesignWare I2C controller** (DW_apb_i2c) as I2C master, the `Bus` the touchpad is on: checked by its component type (`0x44570140`, "DW"), its FIFO depths read, the SCL high and low counts computed for 100 and 400 kHz from the input clock with the I2C specification's minimum times, a transfer as commands in IC_DATA_CMD (a repeated start between the write and the read, a STOP on the last) - never more reads queued than the RX FIFO holds - and an abort read from IC_TX_ABRT_SOURCE: "nobody at that address" is told apart from the rest. Polled; the time limit is on a transfer standing still, not on its length.
+
+**`usb::uvc`** (new module): a webcam's configuration read - the Video Control header (the UVC version), the Video Streaming interface, its formats (uncompressed by FourCC and bits per pixel, MJPEG) and frames (size, largest frame, default and shortest interval, discrete or as a range), the isochronous alternate settings with what each moves per (micro)frame (packet size times USB 2's extra transactions); the frame closest to a size asked; the smallest alternate setting for the payload the camera asks for; the probe and commit control (its length by UVC version, its setup packets, its fields written and read); and the stream's payloads put together into frames (the header's frame ID and end-of-frame bits; a frame with an error bit, one that overflows the buffer, and one whose end was lost are dropped and counted).
+
+`Makefile` (`kernel64-test`, `BIGENDIAN_WHOLE`), `tools/coverage.py` and `tools/coverage-floor` (hid 91): the new crate tested like the others.
+
+## How I checked it
+
+- **QEMU:** `qemu-system-x86_64 -device help` (10.2) lists, for I2C, only `i2c-ddc` (a monitor's EDID), `i2c-echo`, `smbus-ipmi` and `vhost-user-i2c` (a virtio adapter passed to a daemon on the host); `qemu-system-aarch64` the same. No I2C-HID, no DesignWare controller (QEMU's other I2C controllers are built into Arm boards: Aspeed, i.MX, NPCM), no USB video. Nothing to boot against.
+- **Host tests, `hid` (6):** a common wheel mouse's descriptor and reports; a precision touchpad's descriptor laid out as Microsoft's sample (two fingers, scan time, contact count, button, a feature report with the most contacts) - its report length, both fingers' IDs, tips and coordinates, the count, the button, another report ID refused; refused descriptors (unbalanced, cut short, too wide, Pop with nothing pushed); Push/Pop, a long item skipped, a 4-byte usage with its own page, a signed 16-bit range at both ends. Then **a touchpad on a simulated DesignWare bus**: the controller (16-entry TX, 8-entry RX FIFO) checks every rule a real one enforces - TAR written only while it is off, a repeated start exactly between write and read, the RX FIFO never overflowed, reads of an empty FIFO - and a simulated I2C-HID touchpad at 0x2C answers by its registers; the device is started (power on before reset, checked), its 184-byte report descriptor read through the 8-entry FIFO and parsed, a finger's report read and taken apart. An address with nobody there gives `NoDevice` and the bus works after it. The commands and SCL counts byte for byte (133 MHz, 400 kHz: 112 high, 212 low).
+- **Host tests, `usb::uvc` (3):** a laptop webcam's configuration as one is laid out (interface association, VC header 1.00, YUY2 at 640x480 and 1280x720, MJPEG at 1280x720 and 1920x1080, three alternate settings of 128, 1024 and 3 x 1024 bytes); the frames chosen for sizes asked, the alternates for payloads; the probe control's bytes; frames put together, with the error, lost-end and overflow cases. A storage stick's configuration is no camera.
+- Coverage: hid 91.6 % of lines, usb 93.0 % (its floor 92).
+
+## Bugs
+
+1. **A long read timed out.** Evidence: the simulated touchpad test failed with `TimedOut` reading the report descriptor (184 bytes through an 8-entry RX FIFO): the 100 ms limit counted from the transfer's start, and the simulation's clock moves one tick per poll. Cause: a limit on the whole transfer is wrong for a transfer whose length is the device's choice - at 400 kHz a 1 KiB report descriptor takes 25 ms, and a slower bus or a stretched clock takes longer. Fix: the limit is on standing still - it restarts whenever a byte goes or comes. Proof: the test passes; a dead bus still times out (nothing moves).
+2. **A finished frame overwritten (found reading `uvc::Assembler` before its tests ran).** The first version returned a frame when the frame ID changed without an end-of-frame bit - but the new frame's data went into the same buffer at once, over the frame just returned. Fix: such a frame is incomplete anyway (its last payload was lost) and is dropped and counted; a frame is returned only by its end-of-frame bit. Proof: `payloads_make_frames` - the frame after a lost end comes out whole, the dropped count is right.
+3. (The test's own) the simulated touchpad's command register was written as 0x22 (its input register) - the test was wrong, not the code: the HID descriptor in the same test says 0x24. Fixed in the test.
+
+## Design notes
+
+**The touchpad, end to end (what a real laptop needs beyond this).**
+- *Finding it.* The controller: on Intel since Skylake a PCI function (class 0C.80, "Serial IO I2C", the registers in BAR 0) - bound like any PCI device by `devices`, no AML needed; its input clock is the chipset's (Linux's `intel-lpss-pci` keeps it per PCI id: 120 MHz on Sunrise Point and Cannon Point, 133 MHz on Broxton, 100 MHz on the older LPSS). AMD's (`AMDI0010`) and Intel's older ones are ACPI-only devices. The touchpad itself is always ACPI-only: a device with `_HID`/`_CID` `PNP0C50` under the controller, its address in `_CRS` (an I2cSerialBus resource), the HID descriptor's register from `_DSM` (GUID `3CDFF6F7-4267-4555-AD05-B30A3D8938DE`, function 1), its interrupt a GpioInt. **This needs an AML interpreter** - TheTaaJ reads only constant names (`acpi::sleep_type`); `_CRS` and `_DSM` are usually methods. That is the real next step, and it is shared with the function keys below.
+- *Its interrupt* is a GPIO pin of the chipset's pin controller (Intel's `INT34BB`/`INTC1055`..., another driver). Until there is one, polling the input register at 100 Hz works (an empty report is two bytes): the design is a `touchpad` program polling, then the GPIO interrupt when a pin-controller driver exists.
+- *Its reports* go to the same place as a mouse's: the input service. A precision touchpad's contacts are richer than a mouse's motion; the first driver turns one finger into motion and the button into a click, two fingers into scrolling, and keeps the contacts for gestures later.
+- *As a driver program* (the driver model, K27): `i2cbus` owns the controller (its BAR, no DMA - so the IOMMU gives it nothing) and serves transfers to the one device program per device; `touchpad` (hid::i2c + hid::report) asks it for transfers by address. One device per bus on most laptops, but the touchscreen and sensors share buses on some.
+
+**The webcam.** What `usb::uvc` does not do: the isochronous transfers. `xhci` has bulk and interrupt rings; isochronous TRBs (with their frame IDs) and the `usb` program handing a camera's streaming endpoint to a `camera` class driver - the same pattern as `usbstorage` and `usbbt` - are the next step, then a way to show the picture (YUY2 to the screen's format; MJPEG needs a JPEG decoder - `image` has one for baseline JPEG). Webcams are USB 2 high-speed: a 640x480 YUY2 at 30 frames per second needs 3 x 1024 bytes a microframe, the largest high-bandwidth setting; MJPEG is the way to anything larger.
+
+**Laptop function keys (ACPI events, WMI): not built.** On most laptops the keys come three ways:
+1. *As ordinary key codes* - volume, mute, play, often brightness: the keyboard controller sends `E0`-prefixed scancodes (PS/2) or the USB Consumer page. The input service maps them; nothing ACPI.
+2. *Through ACPI's own devices*: the lid (`PNP0C0D`), the sleep button (`PNP0C0E`), brightness on the display output device (Notify 0x86 up / 0x87 down, the levels from `_BCL`, set with `_BCM`). The firmware raises an SCI with a **GPE** set; the operating system runs `_Lxx`/`_Exx` for it, and these usually **ask the embedded controller** (ports 0x62/0x66, the query command 0x84) which event it was and run `_Qxx`, which does `Notify(device, code)`.
+3. *Through WMI* (`PNP0C14`, and vendors' own: `ATK0100`, `HPQ6001`, `IBM0068`...): a Notify(0x80) on the WMI device, then the method `_WED` gives the event's code, matched against the GUIDs in `_WDG`. Vendor tables (what code means which key) are per maker, as Linux's `asus-wmi`, `hp-wmi`, `thinkpad_acpi` keep them.
+
+What exists: `acpi` arms and reads the power button's fixed event (PM1 status), the kernel hands the `power` program the SCI and the PM1 ports. What all three of 2 and 3 need first: **an AML interpreter** (our own, as the rest - reading DSDT/SSDT into a namespace, running methods with OperationRegions for SystemIO, SystemMemory, PCI config and the EC), then the **GPE blocks** (from the FADT: status and enable registers beside PM1's, the `power` program already owns the SCI), then an **EC driver** (two ports, the query loop). Notify then becomes a message from the ACPI service to whoever subscribed to that device: the input service for keys, the display for brightness, power for the lid. The touchpad's `_CRS`/`_DSM` above need the same interpreter - so it is one item, before either.
+
+## What is still missing
+
+- An AML interpreter (for the touchpad's resources, and for every ACPI event that is not the power button).
+- A GPIO driver for the touchpad's interrupt (polling meanwhile).
+- The `i2cbus` and `touchpad` programs (the crate is ready for them).
+- Isochronous transfers in `xhci`; the `camera` program.
+- Hardware: none of this has met a real touchpad or camera.
+
+## Testing note
+
+Host tests only: `make kernel64-test` runs `hid`'s and `usb`'s. No boot test can see any of it (QEMU has none of these devices). Merge note: `bt-1` adds `bluetooth` on the same lines of `BIGENDIAN_WHOLE` and `tools/coverage.py` - whichever merges second takes both names.

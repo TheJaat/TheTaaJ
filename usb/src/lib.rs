@@ -44,6 +44,7 @@ pub mod class;
 pub mod descriptor;
 pub mod device;
 pub mod storage;
+pub mod uvc;
 pub mod xhci;
 
 #[cfg(test)]

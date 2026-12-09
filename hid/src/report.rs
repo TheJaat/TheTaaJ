@@ -1,0 +1,419 @@
+//! HID report descriptors (HID 1.11, section 6.2.2) and the reports they
+//! describe.
+//!
+//! A descriptor is a list of items - a prefix byte (tag, type, size) and
+//! 0, 1, 2 or 4 bytes of data. Global items (usage page, logical
+//! minimum and maximum, report size, count and ID) hold until changed;
+//! local ones (usages) only until the next main item; main items (Input,
+//! Output, Feature, Collection, End Collection) make the fields. Each
+//! Input, Output or Feature item is `count` fields of `size` bits, laid
+//! one after another in the report with that ID.
+//!
+//! `Descriptor::parse` reads one into a table of fields - each with its
+//! usage, place in its report, size, range and the collections it is in
+//! - and `Field::value` takes a value out of a report. `touchpad` and
+//! `pointer` are what a driver of a touchpad or a mouse asks of it.
+
+/// A usage: its page in the high 16 bits, its ID in the low.
+pub type Usage = u32;
+
+pub const fn usage(page: u16, id: u16) -> Usage {
+    (page as u32) << 16 | id as u32
+}
+
+pub const GENERIC_DESKTOP: u16 = 0x01;
+pub const BUTTON: u16 = 0x09;
+pub const DIGITIZER: u16 = 0x0D;
+
+pub const MOUSE: Usage = usage(GENERIC_DESKTOP, 0x02);
+pub const KEYBOARD: Usage = usage(GENERIC_DESKTOP, 0x06);
+pub const X: Usage = usage(GENERIC_DESKTOP, 0x30);
+pub const Y: Usage = usage(GENERIC_DESKTOP, 0x31);
+pub const WHEEL: Usage = usage(GENERIC_DESKTOP, 0x38);
+pub const TOUCH_SCREEN: Usage = usage(DIGITIZER, 0x04);
+pub const TOUCH_PAD: Usage = usage(DIGITIZER, 0x05);
+pub const FINGER: Usage = usage(DIGITIZER, 0x22);
+pub const TIP_SWITCH: Usage = usage(DIGITIZER, 0x42);
+pub const CONTACT_ID: Usage = usage(DIGITIZER, 0x51);
+pub const CONTACT_COUNT: Usage = usage(DIGITIZER, 0x54);
+
+/// The most fields one descriptor gives here: a five-finger touchpad has
+/// about 40, a keyboard with media keys about 20.
+pub const FIELDS_MAX: usize = 128;
+/// The most collections (applications, fingers, ...).
+pub const COLLECTIONS_MAX: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Input,
+    Output,
+    Feature,
+}
+
+/// A field: one value (a variable item's) or one slot of an array
+/// (whose value is a usage from `usage`..=`usage_max`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub kind: Kind,
+    pub report_id: u8,
+    /// Its first bit in the report, after the report ID's byte.
+    pub bit: u32,
+    pub size: u8,
+    pub usage: Usage,
+    /// An array's last usage; a variable's is `usage`.
+    pub usage_max: Usage,
+    pub variable: bool,
+    pub relative: bool,
+    pub constant: bool,
+    pub logical_min: i32,
+    pub logical_max: i32,
+    /// The innermost collection it is in (an index into `collections`),
+    /// and its application collection.
+    pub collection: u8,
+    pub application: u8,
+}
+
+impl Field {
+    /// Its value in `report` (the report as the device sent it, the
+    /// report ID's byte first if the descriptor has IDs): sign-extended
+    /// when its range is signed. None if the report is too short.
+    pub fn value(&self, report: &[u8], has_ids: bool) -> Option<i32> {
+        let skip = if has_ids { 8 } else { 0 };
+        let mut raw: u32 = 0;
+        for n in 0..u32::from(self.size).min(32) {
+            let at = skip + self.bit + n;
+            let byte = *report.get((at / 8) as usize)?;
+            raw |= u32::from((byte >> (at % 8)) & 1) << n;
+        }
+        if self.logical_min < 0 && self.size > 0 && self.size < 32 && raw & (1 << (self.size - 1)) != 0 {
+            raw |= !0 << self.size;
+        }
+        Some(raw as i32)
+    }
+}
+
+/// A collection: its usage, its type (0 physical, 1 application, 2
+/// logical, ...), its parent's index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Collection {
+    pub usage: Usage,
+    pub kind: u8,
+    pub parent: Option<u8>,
+}
+
+/// A descriptor read.
+pub struct Descriptor {
+    fields: [Field; FIELDS_MAX],
+    count: usize,
+    collections: [Collection; COLLECTIONS_MAX],
+    collection_count: usize,
+    /// Whether the reports begin with an ID byte.
+    pub has_ids: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// An item cut short at its end.
+    Truncated,
+    /// More fields or collections than fit here.
+    TooBig,
+    /// End Collection with none open, or Pop with nothing pushed.
+    Unbalanced,
+    /// Report Size of more than 32 bits.
+    FieldTooWide,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Globals {
+    page: u16,
+    logical_min: i32,
+    logical_max: i32,
+    size: u32,
+    count: u32,
+    report_id: u8,
+}
+
+/// A long item's prefix, which no device this reads uses: skipped.
+const LONG_ITEM: u8 = 0xFE;
+
+impl Descriptor {
+    pub fn parse(bytes: &[u8]) -> Result<Descriptor, Error> {
+        let blank = Field {
+            kind: Kind::Input,
+            report_id: 0,
+            bit: 0,
+            size: 0,
+            usage: 0,
+            usage_max: 0,
+            variable: false,
+            relative: false,
+            constant: true,
+            logical_min: 0,
+            logical_max: 0,
+            collection: 0,
+            application: 0,
+        };
+        let mut d = Descriptor {
+            fields: [blank; FIELDS_MAX],
+            count: 0,
+            collections: [Collection { usage: 0, kind: 0, parent: None }; COLLECTIONS_MAX],
+            collection_count: 0,
+            has_ids: false,
+        };
+        let mut globals = Globals::default();
+        let mut stack = [Globals::default(); 4];
+        let mut pushed = 0;
+        // Local items: usages (up to 16), a usage range.
+        let mut usages = [0 as Usage; 16];
+        let mut usage_count = 0;
+        let mut range: (Option<Usage>, Option<Usage>) = (None, None);
+        let mut open = [0u8; 16];
+        let mut depth = 0;
+        // Where the next field of each kind goes, per report ID (IDs are
+        // a byte; reports are kept apart by ID).
+        let mut offsets = [[0u32; 3]; 256];
+
+        let mut at = 0;
+        while at < bytes.len() {
+            let prefix = bytes[at];
+            if prefix == LONG_ITEM {
+                let size = *bytes.get(at + 1).ok_or(Error::Truncated)? as usize;
+                at += 3 + size;
+                continue;
+            }
+            let size = [0, 1, 2, 4][usize::from(prefix & 3)];
+            let data = bytes.get(at + 1..at + 1 + size).ok_or(Error::Truncated)?;
+            at += 1 + size;
+            let unsigned = data.iter().rev().fold(0u32, |v, &b| v << 8 | u32::from(b));
+            let signed = match size {
+                1 => unsigned as u8 as i8 as i32,
+                2 => unsigned as u16 as i16 as i32,
+                _ => unsigned as i32,
+            };
+            // A usage of one or two bytes is on the current page; of four,
+            // it names its page itself.
+            let full = |page: u16| if size == 4 { unsigned } else { usage(page, unsigned as u16) };
+            match (prefix >> 2) & 3 {
+                // Main items.
+                0 => {
+                    match prefix >> 4 {
+                        tag @ (0x8 | 0x9 | 0xB) => {
+                            let kind = match tag {
+                                0x8 => Kind::Input,
+                                0x9 => Kind::Output,
+                                _ => Kind::Feature,
+                            };
+                            if globals.size > 32 {
+                                return Err(Error::FieldTooWide);
+                            }
+                            let variable = unsigned & 0x02 != 0;
+                            let offset = &mut offsets[usize::from(globals.report_id)][kind as usize];
+                            let collection = if depth > 0 { open[depth - 1] } else { 0 };
+                            let application = (0..depth).map(|n| open[n]).find(|&c| d.collections[usize::from(c)].kind == 1).unwrap_or(collection);
+                            for n in 0..globals.count {
+                                let (first, last) = match (variable, range) {
+                                    (true, (Some(min), Some(max))) => {
+                                        let u = (min + n).min(max);
+                                        (u, u)
+                                    }
+                                    (true, _) if usage_count > 0 => {
+                                        let u = usages[(n as usize).min(usage_count - 1)];
+                                        (u, u)
+                                    }
+                                    (false, (Some(min), Some(max))) => (min, max),
+                                    (false, _) if usage_count > 0 => (usages[0], usages[usage_count - 1]),
+                                    _ => (0, 0),
+                                };
+                                if d.count == FIELDS_MAX {
+                                    return Err(Error::TooBig);
+                                }
+                                d.fields[d.count] = Field {
+                                    kind,
+                                    report_id: globals.report_id,
+                                    bit: *offset,
+                                    size: globals.size as u8,
+                                    usage: first,
+                                    usage_max: last,
+                                    variable,
+                                    relative: unsigned & 0x04 != 0,
+                                    constant: unsigned & 0x01 != 0,
+                                    logical_min: globals.logical_min,
+                                    logical_max: globals.logical_max,
+                                    collection,
+                                    application,
+                                };
+                                d.count += 1;
+                                *offset += globals.size;
+                            }
+                        }
+                        0xA => {
+                            if d.collection_count == COLLECTIONS_MAX || depth == open.len() {
+                                return Err(Error::TooBig);
+                            }
+                            let usage = if usage_count > 0 { usages[0] } else { range.0.unwrap_or(0) };
+                            let parent = if depth > 0 { Some(open[depth - 1]) } else { None };
+                            d.collections[d.collection_count] = Collection { usage, kind: unsigned as u8, parent };
+                            open[depth] = d.collection_count as u8;
+                            depth += 1;
+                            d.collection_count += 1;
+                        }
+                        0xC => {
+                            if depth == 0 {
+                                return Err(Error::Unbalanced);
+                            }
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                    usage_count = 0;
+                    range = (None, None);
+                }
+                // Global items.
+                1 => match prefix >> 4 {
+                    0x0 => globals.page = unsigned as u16,
+                    0x1 => globals.logical_min = signed,
+                    // A maximum is read as unsigned when the minimum is not
+                    // negative (0..255 in one byte is common).
+                    0x2 => globals.logical_max = if globals.logical_min >= 0 { unsigned as i32 } else { signed },
+                    0x7 => globals.size = unsigned,
+                    0x8 => {
+                        globals.report_id = unsigned as u8;
+                        d.has_ids = true;
+                    }
+                    0x9 => globals.count = unsigned,
+                    0xA => {
+                        if pushed == stack.len() {
+                            return Err(Error::TooBig);
+                        }
+                        stack[pushed] = globals;
+                        pushed += 1;
+                    }
+                    0xB => {
+                        if pushed == 0 {
+                            return Err(Error::Unbalanced);
+                        }
+                        pushed -= 1;
+                        globals = stack[pushed];
+                    }
+                    _ => {} // physical range, units: not needed here
+                },
+                // Local items.
+                2 => match prefix >> 4 {
+                    0x0 => {
+                        if usage_count < usages.len() {
+                            usages[usage_count] = full(globals.page);
+                            usage_count += 1;
+                        }
+                    }
+                    0x1 => range.0 = Some(full(globals.page)),
+                    0x2 => range.1 = Some(full(globals.page)),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return Err(Error::Unbalanced);
+        }
+        Ok(d)
+    }
+
+    pub fn fields(&self) -> &[Field] {
+        &self.fields[..self.count]
+    }
+
+    pub fn collections(&self) -> &[Collection] {
+        &self.collections[..self.collection_count]
+    }
+
+    /// The top-level applications: what the device is (a mouse, a
+    /// keyboard, a touchpad, ...), in order.
+    pub fn applications(&self) -> impl Iterator<Item = Usage> + '_ {
+        self.collections().iter().filter(|c| c.kind == 1 && c.parent.is_none()).map(|c| c.usage)
+    }
+
+    /// The first input field with `usage`, in collection `within` (or
+    /// anywhere, with None), in report `report_id`.
+    pub fn input(&self, usage: Usage, report_id: u8, within: Option<u8>) -> Option<&Field> {
+        self.fields().iter().find(|f| {
+            f.kind == Kind::Input && f.variable && f.usage == usage && f.report_id == report_id && within.is_none_or(|c| f.collection == c)
+        })
+    }
+
+    /// How long a report with this ID is, in bytes, without the ID.
+    pub fn report_length(&self, kind: Kind, report_id: u8) -> usize {
+        let bits = self.fields().iter().filter(|f| f.kind == kind && f.report_id == report_id).map(|f| f.bit + u32::from(f.size)).max().unwrap_or(0);
+        bits.div_ceil(8) as usize
+    }
+}
+
+/// A finger on a touchpad or touchscreen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Contact {
+    pub id: i32,
+    pub touching: bool,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// A touchpad's report read: up to 5 fingers, the button, how many
+/// fingers the report says are down (across several reports, on
+/// "hybrid" touchpads that send two or three at a time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Touches {
+    pub contacts: [Option<Contact>; 5],
+    pub count: Option<i32>,
+    pub button: bool,
+}
+
+/// The precision touchpad's input report (Windows' "PTP"): the touchpad
+/// application's report with fingers in it. Returns None if `report` is
+/// not that report.
+pub fn touchpad(d: &Descriptor, report: &[u8]) -> Option<Touches> {
+    let id = if d.has_ids { *report.first()? } else { 0 };
+    let application = d.collections().iter().position(|c| c.kind == 1 && matches!(c.usage, TOUCH_PAD | TOUCH_SCREEN))? as u8;
+    let mut touches = Touches::default();
+    let mut n = 0;
+    for (index, collection) in d.collections().iter().enumerate() {
+        if collection.usage != FINGER || n == touches.contacts.len() {
+            continue;
+        }
+        let index = index as u8;
+        let (Some(x), Some(y)) = (d.input(X, id, Some(index)), d.input(Y, id, Some(index))) else { continue };
+        if x.application != application {
+            continue;
+        }
+        let value = |field: Option<&Field>| field.and_then(|f| f.value(report, d.has_ids));
+        touches.contacts[n] = Some(Contact {
+            id: value(d.input(CONTACT_ID, id, Some(index))).unwrap_or(n as i32),
+            touching: value(d.input(TIP_SWITCH, id, Some(index))).unwrap_or(0) != 0,
+            x: x.value(report, d.has_ids)?,
+            y: y.value(report, d.has_ids)?,
+        });
+        n += 1;
+    }
+    if n == 0 {
+        return None;
+    }
+    touches.count = d.input(CONTACT_COUNT, id, None).and_then(|f| f.value(report, d.has_ids));
+    touches.button = d.input(usage(BUTTON, 1), id, None).and_then(|f| f.value(report, d.has_ids)).unwrap_or(0) != 0;
+    Some(touches)
+}
+
+/// A mouse's report (any report protocol, not just the boot one): the
+/// buttons (bit n for button n + 1), the movement, the wheel.
+pub fn pointer(d: &Descriptor, report: &[u8]) -> Option<(u8, i32, i32, i32)> {
+    let id = if d.has_ids { *report.first()? } else { 0 };
+    let x = d.input(X, id, None).filter(|f| f.relative)?;
+    let y = d.input(Y, id, None).filter(|f| f.relative)?;
+    let mut buttons = 0u8;
+    for n in 0..8u16 {
+        if let Some(field) = d.input(usage(BUTTON, n + 1), id, None) {
+            if field.value(report, d.has_ids)? != 0 {
+                buttons |= 1 << n;
+            }
+        }
+    }
+    let wheel = d.input(WHEEL, id, None).and_then(|f| f.value(report, d.has_ids)).unwrap_or(0);
+    Some((buttons, x.value(report, d.has_ids)?, y.value(report, d.has_ids)?, wheel))
+}
