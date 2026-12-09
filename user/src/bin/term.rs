@@ -1205,9 +1205,15 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         }
         println!("[term] {count} more panes were kept through the crash: a new shell asked for each");
     }
-    let mut kept_panes = kept_panes.and(kept.take());
+    // Held aside while restoring, so nothing writes over it; `kept`
+    // itself only when there is something to restore - `if`, not
+    // `Option::and`, whose argument (a `take`) is evaluated either way
+    // and left a terminal that never crashed with nothing to save into.
+    let mut kept_panes = if kept_panes.is_some() { kept.take() } else { None };
     let mut kept_dirty = false;
     let mut kept_saved = 0u64;
+    // The shape last written down: one pane, one tab, at the start.
+    let mut kept_shape: (usize, usize, Vec<Node>) = (1, 0, Vec::from([Node::Pane(0)]));
     // A key the terminal took for itself, by its code (Shift+Page Up,
     // Ctrl+plus, Ctrl+Shift+F, ...): its bytes, which come right after
     // the code, are not the program's - the next event, if it is bytes.
@@ -1244,10 +1250,17 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         let deadline = if held { taaj::ticks() + 1 } else { u64::MAX };
         // Or when the screen reader's text is due.
         let deadline = deadline.min(spoken.as_ref().and_then(Spoken::due).unwrap_or(u64::MAX));
-        // The other panes' text written down (term-4), when it is due.
+        // The other panes' text written down (term-4), when it is due -
+        // and the shape (panes, tabs, the tab shown) whenever it changed
+        // since the last time: a key that splits, closes or switches makes
+        // no output, so `taken` below never hears of it.
+        if kept.is_some() && (panes.len(), current, &tabs) != (kept_shape.0, kept_shape.1, &kept_shape.2) {
+            kept_dirty = true;
+        }
         if kept_dirty && restoring == 0 {
             if let Some(kept) = kept.as_mut().filter(|_| taaj::ticks() >= kept_saved + KEPT_EVERY) {
                 kept.save(&panes, &tabs, current);
+                kept_shape = (panes.len(), current, tabs.clone());
                 kept_saved = taaj::ticks();
                 kept_dirty = false;
             }
