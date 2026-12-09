@@ -212,6 +212,7 @@ Its files: `libc/src/descriptors.rs`, `user/src/files.rs`, the `fileserver` crat
 | K108 | 3 | Users and login (after J62 and `taajfs`' J76) |
 | J112 | 3 | Indexes and queries (after J111) |
 | J113 | 3 | Live queries (after J112) |
+| J119 | 3 | **Other systems' disks** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): exFAT (most USB sticks and SD cards today), then ext4 and NTFS read-only - each a service of its own, as FAT is |
 | K109 | 3 | Disk encryption (after K108; `crypto`'s libraries) |
 
 ### `taajfs` - TheJat-VM/taajfs · TaajFS version 7 (Era 14's other half)
@@ -221,6 +222,11 @@ Its files: the `taajfs` crate, `tools/tfstool-rs`, the store side of `user/src/b
 | Item | Wave | Note |
 |---|---|---|
 | K184 | 3 | Per-file encryption (after `crypto`'s K176/K177; and `files`' K108 and `crypto`'s K182, for whose keys: after files-2) |
+| J114 | 3 | **Snapshots and clones** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): a superblock's root kept as a named, read-only snapshot - nearly free with copy-on-write, as on ZFS, Btrfs, APFS; blocks freed only when no snapshot points to them; a writable clone; roll back to one (a failed update, with J102) |
+| J115 | 3 | **Small files as fast as Linux** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): measured against a Linux guest's ext4 on the same QEMU disk first; then fewer blocks and flushes per change (entry 190: a 1 KiB file made wrote 10 blocks and flushed 4 times) - more requests in one commit, small files inside their inode, a log for small changes in front of the commit |
+| J116 | 3 | **Repair, not only detection** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): every block is checked (entry 282) but a bad one is lost; keep two copies of the metadata (and of chosen files), and a scrub that reads everything and mends from the good copy, as ZFS and Btrfs |
+| J117 | 3 | **Compression, quotas, TRIM** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): blocks compressed per file (LZ4 or zstd); a limit per owner; freed blocks told to an SSD (TRIM, NVMe's deallocate) |
+| J118 | 3 | **Bigger limits, and resizing** (the user, 2026-12-09: for later; written by MaK-WSL/sched at the user's request): names up to 255 bytes (64 today, entry 094); the free map past what entry 230 covers (about 32 GiB then - check what version 8 left); growing and shrinking a volume |
 
 Version 8 (`taajfs-8`) was one format change for J74, J75, J76, symbolic links and E1, as the fewer-bigger-steps rule asks. Hard links (J109, `taajfs-9`) are version 9. J78's other half - reads served while a commit is written - needs a service with several threads (`ipc`'s K73): in the waiting table above.
 
