@@ -2472,6 +2472,35 @@ On the host: `cd ttf && cargo test` (the 150 words against HarfBuzz, `an_o_has_a
 - [228 The editor grows up, and text beyond ASCII](../docs/journal/228-editor-and-text.md)
 - [243 Text in every language](../docs/journal/243-k117-scripts.md)
 
+## Input methods
+
+### The idea
+
+A keyboard has keys for a few dozen characters; Chinese has thousands. An **input method** lets the user type letters and choose what they stand for: the letters typed are the **composition**, the characters they may stand for are the **candidates**, and the one chosen is **committed** - typed into the window as if it had a key.
+
+### An analogy
+
+A secretary taking dictation in shorthand: what you say is not written into the letter as you say it, but kept, and written out when you say which word you meant.
+
+### How TheTaaJ does it
+
+The state machine is `input::ime` (host-tested): pinyin's letters composed, candidates in pages of nine, space or a digit to choose, Enter for the letters themselves, Backspace and Escape to take back. An input method is a program with a window, `ime` (ime-1, K234): it tells the display it is the input method (`Request::InputMethod`), and the display puts its window away. **Ctrl+Space** turns it on: the display remembers the window with the focus, shows the input method's window by it, and sends it the keys meant for that window; what the method commits comes back as `Request::Commit` and is given to the remembered window as keys. Keys that are not the method's are committed back unchanged. A window may say where its caret is (`Request::Caret`) to have the method's window put under it.
+
+### Why this way
+
+| Decision | Chosen | Rejected, and why |
+|---|---|---|
+| Where the method runs | A program with its own window | In the display: the display has no file service (it must never wait for the disk), and the characters and a method's dictionary are on the disk |
+| Which window gets the text | The one with the focus when it was turned on | Whatever has the focus at each commit: a window that took the focus would get text meant for another |
+
+### See it work
+
+`make gui64-test`'s last boot types "echo ", turns pinyin on, types "nihao" and space, turns it off and presses Enter: the shell runs `echo 你好`.
+
+### Read more
+
+- [NNN Input methods: Chinese typed as pinyin](../docs/journal/NNN-ime-1.md)
+
 ## Measuring the desktop
 
 ### The idea
@@ -2608,6 +2637,7 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - Keys are held, not dropped, when a reader lags, and kept across a display replacement.
 - High contrast reaches inside windows; the magnifier enlarges the desktop round the pointer; a screen reader came later.
 - A GPU's screens get their memory in pieces; two monitors show one desktop, each at its own scale, turned on and off with Ctrl+Alt+P.
+- Input methods are programs: Ctrl+Space hands one the keys, and what it commits is typed into the window that had the focus.
 - Text beyond ASCII uses TrueType glyphs from TheTaaJ's own rasteriser, shaper and bidi code, with large fonts loaded from the disk when first needed.
 
 ## Glossary
@@ -2641,6 +2671,8 @@ Sound (entries 265 and 292) is an Intel HD Audio driver, `audio`, reached by the
 - **ramfb**: QEMU's simplest screen: RAM shown as pixels.
 - **Rasterising**: turning a glyph's outline into pixels at a size.
 - **Scanout**: one of a GPU's display outputs, showing a rectangle of a resource.
+- **Input method**: a program turning composed keys (pinyin letters) into characters a keyboard has no keys for.
+- **Candidate**: one of the characters or words the composed letters may stand for.
 - **Salted hash**: a one-way hash of a random salt and a secret, stored instead of the secret.
 - **Save-under**: saving the pixels under the arrow before drawing it, and putting them back.
 - **Scale factor**: each desktop pixel drawn as a square of screen pixels.
