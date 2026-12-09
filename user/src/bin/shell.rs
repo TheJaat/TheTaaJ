@@ -754,6 +754,7 @@ impl Shell {
         // Before the prompt is the moment to say which background jobs
         // have ended: never in the middle of another command's output.
         self.report_jobs();
+        self.let_go_of_ended_terminals();
         let variable = |language: &mut sh::Shell<Keyboard>, word: &str| language.fields_of(word).ok().and_then(|fields| fields.into_iter().next()).unwrap_or_default();
         let template = variable(language, if more { "\"${PS2-> }\"" } else { "\"${PS1-taaj:\\w> }\"" });
         // Read before anything else runs: the status of the line before.
@@ -1336,6 +1337,22 @@ impl Shell {
         };
         self.terminals.borrow_mut().extend([terminal, shell]);
         self.write(b"terminal: opened, with a shell of its own\n");
+    }
+
+    /// The extra terminals and pane shells that have ended: their handles
+    /// closed, so they leave the process table. A pane's shell ends when
+    /// its pane is closed (Ctrl+Shift+W) or its terminal crashed; holding
+    /// its handle kept it in `ps` as "ended" for good, and boot64-test's
+    /// last `ps` then had more processes than its first (term-4).
+    fn let_go_of_ended_terminals(&self) {
+        self.terminals.borrow_mut().retain(|&process| {
+            if let Ok(Some(_)) = taaj::poll(&[process]) {
+                let _ = taaj::close(process);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// A shell for a new tab or pane of this shell's terminal (K271,

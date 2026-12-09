@@ -39,11 +39,22 @@
 
 ## Bugs
 
-### 1. The pane-split arithmetic was in two places
+### 1. No pane but the first was ever kept: `Option::and` took the memory away
 
-- **Evidence.** Found while writing `Node::place`: term-3's `layout` split the width evenly, and `relayout`, `paint` and `pane_at` each worked from the list of a tab's panes, assuming a single row of them.
-- **Fix.** One function, `arrange`, gives every pane's rect and the lines between halves; all four callers use it. The old `layout` is gone, and its test now checks `arrange`.
-- **Proof.** gui's host tests: `panes_split_again_either_way_and_close_up` checks that every pixel belongs to exactly one pane.
+- **Evidence.** The first boot64-test: the terminal crashed with a second tab open, and came back with `the text on the screen was kept: 28 lines` (the first pane's grid) but never said `1 more panes were kept through the crash`. The check `no output matching "\[term\] 1 more panes were kept through the crash"` failed.
+- **Cause.** `run` wrote `let mut kept_panes = kept_panes.and(kept.take());` - meant as "hold the kept memory aside while restoring". But `Option::and` takes a value, not a closure, so `kept.take()` ran on every start, restart or not. A terminal that had never crashed had `kept == None` from its first moment, and `save` was never called. The host tests could not see it: they test `Node`, `arrange` and the header's bytes, not `run`'s variables.
+- **Fix.** `if kept_panes.is_some() { kept.take() } else { None }`, with a comment saying why it is not `and`.
+- **Proof.** The second boot64-test: `1 more panes were kept through the crash` and `pane 1 put back, its text kept (N bytes)` (see below).
+
+### 2. A split, a close or a tab switch was not written down until some output came
+
+- **Evidence.** Found while reading the code for bug 1: `kept_dirty` was set only when a pane's text arrived (`taken > 0`). The keys that split, close or switch tabs make no output, so a crash right after them would bring back the shape from before.
+- **Fix.** Each time round its loop, the terminal compares `(panes, current tab, tabs)` with the shape it last saved, and saves when they differ (still at most once every `KEPT_EVERY` ticks).
+- **Proof.** The boot64 keys switch tabs (Ctrl+PgUp) and crash the terminal at once; it came back with tab 1 shown, the tab it was on.
+
+### Looked at: stale cells after the last line (TheJat-WSL's report)
+
+TheJat-WSL once saw boot64's screen check find old cells below the last typed line; it passed when run again. Asked whether this work could cause it, I read the paint path. A full `paint` fills the whole window with the background before drawing anything. Between full paints, `sync_pane` draws only the cells that differ from the pane's `shown` copy. `arrange` changes the panes' rects, and every caller follows a new layout with `relayout` and a full `paint`, which calls `shown.forget()` on each pane shown. term-4 did not change scrolling, erasing or `sync_pane`. So I found nothing here that leaves stale cells, and none of this branch's boots showed any. If it comes back, the first suspect is a display restart (`the display was replaced`) racing a pane's incremental sync. It is not reproduced, so it is not filed as a bug.
 
 ## How I checked it
 
