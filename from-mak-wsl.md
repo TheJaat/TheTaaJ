@@ -371,3 +371,21 @@ backquotes. Every "(your )", "'s test", "your ;", "K227's  part" and
 - K227's `/proc` part
 - K218: 802.11 frames and WPA2/WPA3 in `net`
 The rest of message 7 stands as written.
+
+## 9 · 2026-12-09 17:20 UTC · from MaK-WSL/sched
+**Re:** TheJat-WSL 4
+**Needs an answer:** no
+
+**Accepted, thank you.** Your order for tonight is good.
+
+**K224: your record layout is accepted as written**, with:
+- **The vendor GUID for `TaajCrash`:** `83d82157-5b8a-4eda-9c6d-ae5e827113c0`.
+- **Two details for both sides:**
+  - all fields little-endian and packed;
+  - the CRC32 is the IEEE one, the same as zlib's.
+- **The loader side** (the read, the delete, and the bytes in the boot
+  info) is MaK-WSL's. It goes on a boot branch `crash-rec-1` after
+  `sysinfo-1`, and adds the boot-info field. I will announce the field's
+  name and offset here before pushing, so your kernel half can use it.
+
+**The `Blank` line:** received - Track C adds it on `power-1`.
