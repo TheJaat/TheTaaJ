@@ -1124,6 +1124,15 @@ impl Shell {
                 let _ = self.attend(Until::Jobs, &mut [0u8; PIECE_MAX]);
             }
             "kill" => match arguments {
+                // A signal (shell-7): `kill -TERM %1`, `kill -s HUP $$`,
+                // `kill -15 2` - to a job's programs, or to this shell.
+                [flag, target] | [_, flag, target] if flag.starts_with('-') && (arguments.len() == 2 || arguments[0] == "-s") => {
+                    let name = if arguments.len() == 3 { flag.as_str() } else { &flag[1..] };
+                    match signals::named(name) {
+                        Some(signal) => self.signal_job(target, signal),
+                        None => say!(self, "kill: {name}: no such signal\n"),
+                    }
+                }
                 // `%1` is how a Unix shell writes job 1; allowed.
                 [job] => match job.strip_prefix('%').unwrap_or(job).parse::<usize>() {
                     Ok(number @ 1..) => self.kill_job(number),
@@ -2098,7 +2107,13 @@ impl Shell {
         let mut reply = [0u8; 64];
         let mut handle = [0u64; 1];
         match taaj::receive(init, &mut reply, &mut handle) {
-            Ok((2, 1)) if &reply[..2] == b"ok" => Some(handle[0]),
+            Ok((2, 1)) if &reply[..2] == b"ok" => {
+                // SIGCHLD when it ends (shell-7, `trap CMD CHLD`), as libc
+                // asks for its children. Not caught, the kernel drops it
+                // (it is ignored by default): one call a program.
+                let _ = taaj::process_notify(handle[0], abi::signal::SIGCHLD);
+                Some(handle[0])
+            }
             Ok((n, _)) => {
                 self.tell(&reply[..n]);
                 self.tell(b"\n");
@@ -2477,6 +2492,32 @@ impl Shell {
     /// and waits until each has ended - which is at once: the kernel
     /// ends a program wherever it is. The next prompt says the job
     /// was stopped.
+    /// `kill -SIG TARGET` (shell-7): `signal` to this shell itself (its
+    /// process number, `$$`) or to each program of a job still running
+    /// (`%N` or N). A program that does not catch it ends as the signal
+    /// says; its end is noticed as any other's.
+    fn signal_job(&self, target: &str, signal: u64) {
+        if target.parse::<u64>().ok() == Some(taaj::process_id()) {
+            if let Err(error) = taaj::signal_send(abi::signal::SELF, signal) {
+                say!(self, "kill: {error:?}\n");
+            }
+            return;
+        }
+        let Ok(number @ 1..) = target.strip_prefix('%').unwrap_or(target).parse::<usize>() else {
+            return self.write(b"usage: kill [-SIGNAL] N (a job's number: see jobs; or $$, this shell)\n");
+        };
+        let jobs = self.jobs.borrow();
+        let Some(job) = jobs.iter().find(|job| job.number == number) else {
+            drop(jobs);
+            return say!(self, "kill: no job {number} (see jobs)\n");
+        };
+        for (n, &process) in job.processes.iter().enumerate() {
+            if job.codes[n].is_none() {
+                let _ = taaj::signal_send(process, signal);
+            }
+        }
+    }
+
     fn kill_job(&self, number: usize) {
         let mut jobs = self.jobs.borrow_mut();
         let Some(job) = jobs.iter_mut().find(|job| job.number == number) else {
@@ -2754,24 +2795,29 @@ impl sh::System for Keyboard<'_> {
         statuses
     }
 
-    /// Only SIGINT: the keyboard shell is sent no other signal - its
-    /// Ctrl+C is a key, read here, not a signal (`kill` of the shell
-    /// ends it). A trap on another is refused, said by `trap`, rather
-    /// than kept as if it would run.
+    /// SIGINT as the Ctrl+C key (the keyboard shell's Ctrl+C is a key it
+    /// reads, not a signal), and every signal the kernel can deliver -
+    /// TERM, HUP, CHLD, USR1, ... - caught by `signals`' entry (shell-7).
+    /// KILL and STOP, which nothing catches, are refused.
     fn trap_signal(&mut self, signal: i32, how: sh::Disposition) -> bool {
-        if signal != abi::signal::SIGINT as i32 {
-            return false;
+        if signal == abi::signal::SIGINT as i32 {
+            self.shell.int_trap.set(match how {
+                sh::Disposition::Catch => IntTrap::Catch,
+                sh::Disposition::Ignore => IntTrap::Ignore,
+                sh::Disposition::Default => IntTrap::Default,
+            });
         }
-        self.shell.int_trap.set(match how {
-            sh::Disposition::Catch => IntTrap::Catch,
-            sh::Disposition::Ignore => IntTrap::Ignore,
-            sh::Disposition::Default => IntTrap::Default,
-        });
-        true
+        // Every signal - SIGINT too, sent by `kill` rather than typed -
+        // through the kernel (shell-7): `signals::set`.
+        signals::set(signal, how)
     }
 
+    /// Ctrl+C's SIGINT first, then the signals the kernel delivered.
     fn caught(&mut self) -> Option<i32> {
-        self.shell.int_caught.replace(false).then_some(abi::signal::SIGINT as i32)
+        if self.shell.int_caught.replace(false) {
+            return Some(abi::signal::SIGINT as i32);
+        }
+        signals::take()
     }
 
     /// Where `run_words` would find the program: the root, then /bin.
@@ -2820,6 +2866,110 @@ impl sh::System for Keyboard<'_> {
     /// This shell's own processor time; its children's is not counted.
     fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
         (Some(taaj::process_cpu_ns()), None)
+    }
+}
+
+/// Signals for `trap` at the keyboard (shell-7): the kernel delivers a
+/// caught signal by starting a thread at an entry the program names,
+/// with the signal and the registers it had (abi `SIGNAL_SETUP`, kernel64
+/// signals.rs). libc's entry saves the vector registers and calls C
+/// handlers; this one needs neither: it only sets the signal's bit in
+/// CAUGHT - a few instructions that touch no vector register and no
+/// stack - and gives the registers back (`SIGNAL_RETURN`). The shell
+/// runs the trap between commands (`System::caught`), as sh.rs asks.
+/// A wait cut short by the signal is made again by `taaj` (`restarting`).
+mod signals {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Bit n: signal n came and its trap has not run yet.
+    pub static CAUGHT: AtomicU64 = AtomicU64::new(0);
+    /// What the kernel was told: caught, ignored.
+    static TOLD: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+    #[cfg(target_arch = "x86_64")]
+    core::arch::global_asm!(
+        ".global taaj_shell_signal_entry",
+        "taaj_shell_signal_entry:",
+        // rdi the signal, rsi the context (kernel64 signals.rs).
+        "lock bts qword ptr [rip + {caught}], rdi",
+        "mov rdi, rsi",
+        "mov eax, {back}",
+        "syscall",
+        "ud2",
+        caught = sym CAUGHT,
+        back = const abi::call::SIGNAL_RETURN,
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    core::arch::global_asm!(
+        ".global taaj_shell_signal_entry",
+        "taaj_shell_signal_entry:",
+        // x0 the signal, x1 the context; x9-x12 are free - the context
+        // has every register, and signal_return puts them all back.
+        "mov x9, #1",
+        "lsl x9, x9, x0",
+        "adrp x10, {caught}",
+        "add x10, x10, :lo12:{caught}",
+        "2: ldxr x11, [x10]",
+        "orr x11, x11, x9",
+        "stxr w12, x11, [x10]",
+        "cbnz w12, 2b",
+        "mov x0, x1",
+        "mov x8, #{back}",
+        "svc #0",
+        "brk #0",
+        caught = sym CAUGHT,
+        back = const abi::call::SIGNAL_RETURN,
+    );
+
+    extern "C" {
+        fn taaj_shell_signal_entry();
+    }
+
+    /// `trap`'s choice for `signal`, told to the kernel. False for one
+    /// that cannot be caught or ignored (KILL, STOP), or out of range.
+    pub fn set(signal: i32, how: crate::sh::Disposition) -> bool {
+        let Ok(signal @ 1..=63) = u64::try_from(signal) else { return false };
+        if signal == abi::signal::SIGKILL || signal == abi::signal::SIGSTOP {
+            return false;
+        }
+        let bit = abi::signal::bit(signal);
+        let (mut caught, mut ignored) = (TOLD[0].load(Ordering::Relaxed) & !bit, TOLD[1].load(Ordering::Relaxed) & !bit);
+        match how {
+            crate::sh::Disposition::Catch => caught |= bit,
+            crate::sh::Disposition::Ignore => ignored |= bit,
+            crate::sh::Disposition::Default => {}
+        }
+        let entry = if caught != 0 { taaj_shell_signal_entry as *const () as usize as u64 } else { 0 };
+        if taaj::signal_setup(entry, caught, ignored, 0).is_err() {
+            return false;
+        }
+        TOLD[0].store(caught, Ordering::Relaxed);
+        TOLD[1].store(ignored, Ordering::Relaxed);
+        // One that came before it was caught no longer runs a trap.
+        CAUGHT.fetch_and(!bit | caught, Ordering::AcqRel);
+        true
+    }
+
+    /// The lowest signal that came, taken: one at a time.
+    pub fn take() -> Option<i32> {
+        let pending = CAUGHT.load(Ordering::Acquire);
+        if pending == 0 {
+            return None;
+        }
+        let signal = pending.trailing_zeros();
+        CAUGHT.fetch_and(!(1 << signal), Ordering::AcqRel);
+        Some(signal as i32)
+    }
+
+    /// A signal as `kill` takes it: TERM, SIGTERM, term, or 15.
+    pub fn named(name: &str) -> Option<u64> {
+        if let Ok(number @ 1..=63) = name.parse::<u64>() {
+            return Some(number);
+        }
+        let upper = name.to_ascii_uppercase();
+        let upper = upper.strip_prefix("SIG").unwrap_or(&upper);
+        (1..=63).find(|&n| abi::signal::name(n).strip_prefix("SIG") == Some(upper))
     }
 }
 

@@ -627,7 +627,9 @@ EXPECT_KEYBOARD = ^1 line, 2 words, 10 bytes;^\[shell\] line: .echo clean.;^cat 
 # pipeline's last failing status, and without it the last command's;
 # `trap` keeps an EXIT trap, and a trap on INT runs after Ctrl+C at the
 # prompt. Tab after `service st` lists its subcommands, and after `$`
-# a variable's name is completed (K267). (The EXIT trap running is
+# a variable's name is completed (K267). Since shell-7 traps on the
+# kernel's signals too: TERM and HUP sent to the shell itself (`kill -TERM
+# $$`), CHLD when a background program ends. (The EXIT trap running is
 # gui-test's: a second terminal's shell ends. The first terminal's never
 # does.)
 SH1_KEYS = c o m m a n d spc minus v spc l s ret \
@@ -636,8 +638,12 @@ SH1_KEYS = c o m m a n d spc minus v spc l s ret \
            t r a p spc apostrophe e c h o spc b y e apostrophe spc shift-e shift-x shift-i shift-t ret t r a p ret \
            t r a p spc apostrophe e c h o spc g o t spc i n t apostrophe spc shift-i shift-n shift-t ret ctrl-c t r u e ret t r a p spc minus spc shift-i shift-n shift-t ret \
            s e r v i c e spc s t tab tab ctrl-u \
-           t a b v a r equal 7 ret e c h o spc shift-4 t a b v tab ret
-EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] line: .echo [$$]tabvar .;^7\s*$$
+           t a b v a r equal 7 ret e c h o spc shift-4 t a b v tab ret \
+           t r a p spc apostrophe e c h o spc g o t spc t e r m apostrophe spc shift-t shift-e shift-r shift-m semicolon spc k i l l spc minus shift-t shift-e shift-r shift-m spc shift-4 shift-4 semicolon spc t r u e ret \
+           t r a p spc apostrophe e c h o spc g o t spc h u p apostrophe spc shift-h shift-u shift-p semicolon spc k i l l spc minus s spc shift-h shift-u shift-p spc shift-4 shift-4 semicolon spc t r u e ret \
+           t r a p spc apostrophe e c h o spc g o t spc c h l d apostrophe spc shift-c shift-h shift-l shift-d semicolon spc h e l l o spc shift-7 ret \
+           w a i t semicolon spc t r u e semicolon spc t r a p spc minus spc shift-t shift-e shift-r shift-m spc shift-h shift-u shift-p spc shift-c shift-h shift-l shift-d ret
+EXPECT_SH1 = ^/(bin/)?ls\s*$$;^pipefail=1\s*$$;^plain=0\s*$$;^trap -- 'echo bye' EXIT;^got int\s*$$;\[shell\] Tab listed 3 names: start status stop\s*$$;\[shell\] line: .echo [$$]tabvar .;^7\s*$$;^got term\s*$$;^got hup\s*$$;^got chld\s*$$
 EXPECT_ERR   = ^cat: nofile: no such file or directory;^0 lines, 0 words, 0 bytes;^ls: nodir: no such file or directory
 # Keys typed while the display lags (K?-lost-key): it reads nothing for
 # 3 s but answers init, and a line of 36 keys is typed meanwhile - 72
