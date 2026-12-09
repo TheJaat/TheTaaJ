@@ -50,6 +50,18 @@ fn main() -> i64 {
         println!("Uptime         {}", taaj::machine::duration(seconds));
         println!("  running      {} processes, {} threads", info.processes, info.threads);
     }
+    // Power (K246, K247): the profile, and the CPU's energy counters
+    // or why there are none - as `energy` says it.
+    if let Ok(w) = taaj::energy_info(system, abi::energy::KEEP) {
+        let profile = devices::power::by_number(w[6]).map_or("?", |p| p.name);
+        let measured = match (w[0], w[1]) {
+            (abi::energy::SOURCE_NONE, abi::energy::ABSENT_VIRTUAL_MACHINE) => alloc::string::String::from("no energy counters (a virtual machine)"),
+            (abi::energy::SOURCE_NONE, abi::energy::ABSENT_NOT_X86) => alloc::string::String::from("no energy counters (not read on this architecture yet)"),
+            (abi::energy::SOURCE_NONE, _) => alloc::string::String::from("no energy counters (this CPU has none the kernel knows)"),
+            _ => alloc::format!("the CPU package {}.{:02} W", w[4] / 1000, w[4] % 1000 / 10),
+        };
+        println!("Power          profile {profile}; {measured}");
+    }
     let disks: alloc::vec::Vec<_> = machine.pci().into_iter().filter(|f| f.class == 0x01).collect();
     if disks.is_empty() {
         println!("Disks          no disk controller on PCI");
