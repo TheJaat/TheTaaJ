@@ -295,14 +295,17 @@ impl Screen {
     /// changed is sent first, so it counts in this part. Neither may be
     /// lost: on one CPU the bench keeps the driver from running, its
     /// channel fills, and a refused flush only joins the next - but a
-    /// refused report would never come. So both wait for room (the
-    /// driver runs meanwhile), a second at most.
+    /// refused report would never come. So both wait for room, a second
+    /// at most - asleep a tick at a time, not yielding: the display runs
+    /// at the interactive priority and the driver below it, and a yield
+    /// gives the CPU only to a thread as high (the first try lost both
+    /// reports exactly so).
     fn report(&mut self, part: u32) {
         let Some(gpu) = self.gpu else { return };
         let deadline = taaj::ticks() + 100;
         self.flush();
         while !self.changed.is_empty() && taaj::ticks() < deadline {
-            taaj::yield_now();
+            taaj::sleep(1);
             self.flush();
         }
         let mut message = [0u8; 16];
@@ -313,7 +316,7 @@ impl Screen {
                 println!("[display] the GPU's driver took no report for a second: part {part} not reported");
                 return;
             }
-            taaj::yield_now();
+            taaj::sleep(1);
         }
     }
 
