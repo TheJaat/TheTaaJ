@@ -493,4 +493,42 @@ static inline size_t net_stream_failed_encode(unsigned char *out, size_t room, u
     return at;
 }
 
+/* On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS). Handles: memory. Its length, or 0 if it does not fit. */
+static inline size_t net_stream_rings_encode(unsigned char *out, size_t room, uint8_t what)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, what))
+        return 0;
+    return at;
+}
+
+/* On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_stream_rings_taken_encode(unsigned char *out, size_t room, uint8_t what, uint8_t taken)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, what))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, taken))
+        return 0;
+    return at;
+}
+
+/* On a connection's channel, both ways (K210): records in the ring the receiver reads. `what` is always 5 (STREAM_READY). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_stream_ready_encode(unsigned char *out, size_t room, uint8_t what)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, what))
+        return 0;
+    return at;
+}
+
+/* On a connection's channel, both ways (K210): room in the ring the receiver writes. `what` is always 6 (STREAM_ROOM). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_stream_room_encode(unsigned char *out, size_t room, uint8_t what)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, what))
+        return 0;
+    return at;
+}
+
 #endif

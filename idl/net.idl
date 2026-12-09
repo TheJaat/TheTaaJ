@@ -221,3 +221,21 @@ reply StreamEnd
 reply StreamFailed
     what: u8
     status: u8
+
+# On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS).
+reply StreamRings
+    what: u8
+    handle memory
+
+# On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS).
+reply StreamRingsTaken
+    what: u8
+    taken: u8
+
+# On a connection's channel, both ways (K210): records in the ring the receiver reads. `what` is always 5 (STREAM_READY).
+reply StreamReady
+    what: u8
+
+# On a connection's channel, both ways (K210): room in the ring the receiver writes. `what` is always 6 (STREAM_ROOM).
+reply StreamRoom
+    what: u8

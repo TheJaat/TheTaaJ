@@ -14,7 +14,8 @@
 //!  a socket (K49)                      POLLIN: bytes held or come, the
 //!                                      end, a connection to accept, a
 //!                                      datagram; POLLOUT: room on its
-//!                                      channel (K64) - sockets.rs `ready`
+//!                                      channel (K64), or in its ring
+//!                                      (K210) - sockets.rs `ready`
 //! ```
 //!
 //! The kernel knows none of this: it knows channels. So poll asks each

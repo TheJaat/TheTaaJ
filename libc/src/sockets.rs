@@ -221,7 +221,9 @@ impl Socket {
                 let wait_on = if !readable {
                     Some([stream.channel(), abi::wait::READY])
                 } else if !writable && !*shut {
-                    Some([stream.channel(), abi::wait::WRITABLE])
+                    // Room on the channel, or (K210) the service's
+                    // doorbell saying there is room in the ring.
+                    Some([stream.channel(), stream.write_wait()])
                 } else {
                     None
                 };

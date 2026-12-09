@@ -1150,6 +1150,107 @@ impl StreamFailed {
     }
 }
 
+/// On a connection's channel, to the program, the first there if any (K210): the stream's rings, memory of STREAM_RING_MEMORY bytes. `what` is always 4 (STREAM_RINGS).
+///
+/// Its handles, in order: memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRings {
+    pub what: u8,
+}
+
+impl StreamRings {
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(StreamRings { what })
+    }
+}
+
+/// On a connection's channel, from the program, its first (K210): 1 if it took the rings, 0 if it keeps to messages. `what` is always 4 (STREAM_RINGS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRingsTaken {
+    pub what: u8,
+    pub taken: u8,
+}
+
+impl StreamRingsTaken {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        put_u8(out, &mut at, self.taken)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        let taken = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(StreamRingsTaken { what, taken })
+    }
+}
+
+/// On a connection's channel, both ways (K210): records in the ring the receiver reads. `what` is always 5 (STREAM_READY).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamReady {
+    pub what: u8,
+}
+
+impl StreamReady {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(StreamReady { what })
+    }
+}
+
+/// On a connection's channel, both ways (K210): room in the ring the receiver writes. `what` is always 6 (STREAM_ROOM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRoom {
+    pub what: u8,
+}
+
+impl StreamRoom {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.what)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let what = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(StreamRoom { what })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -1349,5 +1450,21 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(StreamFailed::decode(&out[..n]), Some(sent));
         assert_eq!(StreamFailed::decode(&out[..n + 1]), None);
+        let sent = StreamRings { what: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamRings::decode(&out[..n]), Some(sent));
+        assert_eq!(StreamRings::decode(&out[..n + 1]), None);
+        let sent = StreamRingsTaken { what: 7, taken: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamRingsTaken::decode(&out[..n]), Some(sent));
+        assert_eq!(StreamRingsTaken::decode(&out[..n + 1]), None);
+        let sent = StreamReady { what: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamReady::decode(&out[..n]), Some(sent));
+        assert_eq!(StreamReady::decode(&out[..n + 1]), None);
+        let sent = StreamRoom { what: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(StreamRoom::decode(&out[..n]), Some(sent));
+        assert_eq!(StreamRoom::decode(&out[..n + 1]), None);
     }
 }
