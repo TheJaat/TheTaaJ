@@ -13,3 +13,5 @@ fat = { path = "../fat" }
 [dev-dependencies]
 # Its protocol as idl/files.idl says it (K152).
 protocols = { path = "../protocols" }
+# exFAT volumes for ExFatStore's tests, made by the fat crate's builder.
+fat = { path = "../fat", features = ["make"] }

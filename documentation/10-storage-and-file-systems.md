@@ -2198,7 +2198,7 @@ The analogy is close; real books just lack the checksum.
 
 `taajfs::partition::find_volume` (entry 236) looks for an MBR partition of type 0x7F first (the USB stick's layout, entry 145), and otherwise for a GPT partition of TaajFS's own type GUID, `63269D6B-DB35-4854-9CD8-787AF848B87B`, a random version-4 GUID made for it:
 
-`taajfs/src/partition.rs:164-182`
+`taajfs/src/partition.rs:168-186`
 
 ```rust
 pub fn find_partition_of(disk_sectors: u64, mbr_types: &[u8], gpt_types: &[[u8; 16]], read: &mut dyn FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Option<(u64, u64)> {
@@ -2321,7 +2321,7 @@ The `fat` crate's `exfat` module (entry NNN, J119's first step) reads it. It che
 
 What is wrong is an error saying what. The tests' volumes come from a builder that shares no code with the reader, and `fsck.exfat` checks them. Volumes `mkfs.exfat` makes are read too, and they found the one bug the builder could not, because the builder and the reader made the same assumption:
 
-`fat/src/exfat/mod.rs:817-840`
+`fat/src/exfat/mod.rs:826-849`
 
 ```rust
 fn expand_upcase(bytes: &[u8]) -> Result<Vec<u16>, Error> {
@@ -2350,15 +2350,27 @@ fn expand_upcase(bytes: &[u8]) -> Result<Vec<u16>, Error> {
 }
 ```
 
-Serving exFAT at `/mnt`, writing it, and ext4 and NTFS are J119's next steps.
-
 `make fatcheck` now also ends with `exfat-check: 67 checks, fsck.exfat and dump.exfat agree` (with exfatprogs installed).
+
+### Since entry NNN: exFAT at /mnt, read only
+
+`mnt` now serves an exFAT volume too (J119's second step). Three small pieces join the reader to the service:
+- **`ExFatStore`** (`fileserver/src/exfat.rs`), beside `FatStore`. It says it is read-only, so every channel to it is, and an open to write is refused at once. A change asked for anyway is refused with `ReadOnly` (`the files are read-only here`), or with what another store would say first: `NotFound`, `Exists`, `IsDirectory`. Files show as `r--`, directories as `r-x`.
+- **`find_fat`** also takes MBR type 0x07, which exFAT shares with NTFS. GPT's basic data type was already taken.
+- **`mnt` looks at the boot sector**: `EXFAT   ` at byte 3 gives the exFAT store, anything else the FAT one. It says which: `[mnt] ready: install.disk's exFAT at sectors 0 to 16447, ... at /mnt, read only`, and warns when the volume was not put away cleanly.
+
+The test disk comes from the same builder as the reader's tests, moved into the crate as `fat::exfat::make` behind a feature, and run by `examples/exfatmake.rs`. Linux cannot fill an exFAT volume without root, and the builder shares no code with the reader.
+
+`make mnt64-test` (and `aarch64-mnt-test`) now ends with `tools/mnt-exfat-test.sh`: two more boots, the volume on a whole disk and in an MBR partition. They type `ls`, `cat` and `wc` (a file whose clusters lie apart, and one with no chain), then `write`, `mkdir` and `rm`, which must each say `the files are read-only here`. Afterwards the disk must be byte for byte as it was made.
+
+Writing exFAT, and ext4 and NTFS, are J119's next steps.
 
 ### Read more
 
 - [248 FAT](../docs/journal/248-fat.md)
 - [320 /mnt: a FAT volume on a second disk](../docs/journal/320-files-1.md)
 - Entry NNN, exfat-1: exFAT, read only ([the journal's list](../docs/journal/README.md))
+- Entry NNN, exfat-2: exFAT at /mnt, read only ([the journal's list](../docs/journal/README.md))
 
 ---
 

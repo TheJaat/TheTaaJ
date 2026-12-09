@@ -8,3 +8,12 @@ publish = false
 [dependencies]
 # None: core and alloc only, as taajfs, so the same code runs on the
 # host and in ring 3 on TheTaaJ.
+
+[features]
+# exfat::make: exFAT volumes made from a tree of files - the tests' own
+# builder, for the file service's tests and examples/exfatmake.rs.
+make = []
+
+[[example]]
+name = "exfatmake"
+required-features = ["make"]

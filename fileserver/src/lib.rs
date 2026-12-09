@@ -31,6 +31,7 @@ extern crate alloc;
 
 pub mod dev;
 pub mod disk;
+pub mod exfat;
 pub mod fat;
 pub mod mapcache;
 pub mod nodes;
@@ -42,6 +43,7 @@ pub mod watch;
 
 pub use dev::DevStore;
 pub use disk::DiskStore;
+pub use exfat::ExFatStore;
 pub use fat::FatStore;
 pub use proc::ProcStore;
 pub use nodes::{NodeId, Nodes};

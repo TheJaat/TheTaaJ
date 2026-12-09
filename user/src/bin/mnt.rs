@@ -2,7 +2,9 @@
 //! besides the system's, for /mnt. A disk that is one FAT volume
 //! throughout (as sticks and SD cards are made), or a FAT partition on
 //! it (MBR's or GPT's), through the file protocol every file service
-//! speaks (J61), on `fileserver`'s FatStore (J68).
+//! speaks (J61), on `fileserver`'s FatStore (J68) - or an exFAT volume,
+//! as sticks and cards of more than 32 GiB come, read only, on its
+//! ExFatStore (J119). The volume's boot sector says which.
 //!
 //! Its startup handles are fs's:
 //!
@@ -13,7 +15,7 @@
 //!   3, 4  its record of the requests it died serving, and where it
 //!      leaves its clients' channels (K148, K146), as fs's
 //!
-//! The first of those disks with a FAT volume is mounted. With none it
+//! The first of those disks with a FAT or exFAT volume is mounted. With none it
 //! serves an empty directory that cannot be changed, so that /mnt is
 //! there and says so.
 //!
@@ -28,7 +30,7 @@ extern crate alloc;
 
 use fat::{DeviceError, Sectors};
 use fileserver::protocol::{Kind, Status};
-use fileserver::{FatStore, Store};
+use fileserver::{ExFatStore, FatStore, Store};
 use taaj::disk::{Disk, Window};
 use taaj::services::{ServiceError, Services};
 use taaj::{println, Handle};
@@ -157,8 +159,14 @@ impl Store for Nothing {
     }
 }
 
-/// The FAT volume on disk `name`, if there is one.
-fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
+/// What was mounted: FAT, read and written, or exFAT, read only.
+enum Volume {
+    Fat(FatStore<DiskSectors>),
+    ExFat(ExFatStore<DiskSectors>),
+}
+
+/// The FAT or exFAT volume on disk `name`, if there is one.
+fn mount(name: &str, disk: Handle) -> Option<Volume> {
     let disk = Disk::new(disk);
     let sectors = match disk.info() {
         Ok((sectors, false)) => sectors,
@@ -169,14 +177,14 @@ fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
         // No such disk: its channel is closed (init's way of saying so).
         Err(_) => return None,
     };
-    // A disk that is one FAT volume throughout (as many sticks are made)
-    // has its boot sector at sector 0; else a FAT partition, if any.
+    // A disk that is one volume throughout (as many sticks are made) has
+    // its boot sector at sector 0; else a FAT or exFAT partition, if any.
     let mut sector0 = [0u8; SECTOR];
     if disk.read(0, &mut sector0).is_err() {
         println!("[mnt] cannot read {name}: not mounted");
         return None;
     }
-    let (start, count) = if fat::boot::layout(&sector0, sectors).is_ok() {
+    let (start, count) = if fat::boot::layout(&sector0, sectors).is_ok() || fat::exfat::is_exfat(&sector0) {
         (0, sectors)
     } else {
         match taajfs::partition::find_fat(sectors, &mut |lba, out| disk.read(lba, out).is_ok()) {
@@ -196,7 +204,28 @@ fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
         println!("[mnt] cannot read {name}: not mounted");
         return None;
     }
-    match FatStore::mount(DiskSectors { disk, window, start, sectors: count, boot }) {
+    let device = DiskSectors { disk, window, start, sectors: count, boot };
+    if fat::exfat::is_exfat(&boot) {
+        return match ExFatStore::mount(device) {
+            Ok(mut store) => {
+                println!(
+                    "[mnt] ready: {name}'s exFAT at sectors {start} to {}, {} of {} KiB free, at /mnt, read only",
+                    start + count - 1,
+                    store.free_bytes() / 1024,
+                    store.total_bytes() / 1024
+                );
+                if store.dirty() {
+                    println!("[mnt] {name}'s exFAT volume was not put away cleanly: what it holds may be partly written");
+                }
+                Some(Volume::ExFat(store))
+            }
+            Err(error) => {
+                println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
+                None
+            }
+        };
+    }
+    match FatStore::mount(device) {
         Ok(mut store) => {
             store.set_clock(taaj::realtime_ns);
             println!(
@@ -206,7 +235,7 @@ fn mount(name: &str, disk: Handle) -> Option<FatStore<DiskSectors>> {
                 store.free_bytes() / 1024,
                 store.total_bytes() / 1024
             );
-            Some(store)
+            Some(Volume::Fat(store))
         }
         Err(error) => {
             println!("[mnt] {name}, sectors {start} to {}: {error}: not mounted", start + count - 1);
@@ -241,9 +270,10 @@ fn main() -> i64 {
         }
     }
     match store {
-        Some(mut store) => serve::serve("mnt", &mut store, requests, look),
+        Some(Volume::Fat(mut store)) => serve::serve("mnt", &mut store, requests, look),
+        Some(Volume::ExFat(mut store)) => serve::serve("mnt", &mut store, requests, look),
         None => {
-            println!("[mnt] no FAT volume on another disk: /mnt is empty");
+            println!("[mnt] no FAT or exFAT volume on another disk: /mnt is empty");
             serve::serve("mnt", &mut Nothing, requests, look)
         }
     }
