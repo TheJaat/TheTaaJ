@@ -57,6 +57,7 @@ use crate::format::{
     index_file_name, index_key, indexable, Index, Names, INDEX_DIR, NAMES_FILE, VERSION_INDEX_TREES, VERSION_NAME_TREES, VERSION_OWN_INDEXES,
     hidden_in_root, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, VERSION_COPIES, VERSION_LIMITS, FEATURE_COPIES,
     OLD_LONG_NAME_MAX, MAP_MAGIC9, MAP9_GROUP, map9_groups, max_blocks, VERSION_QUOTAS, FEATURE_QUOTAS, QUOTAS_FILE, Quota,
+    FEATURE_COMPRESSION, COMPRESS_ATTRIBUTE, CLUSTER_BLOCKS, marker, marker_of, cluster_packed, cluster_stream,
     quotas_from_bytes, quotas_to_bytes,
 };
 use crate::btree::{self, Record, Tree};
@@ -673,6 +674,22 @@ impl Bitmap {
 }
 
 /// The blocks in use in `before` and free in `after`, in order.
+/// The slots of cluster `c` of a file of `count` data slots.
+fn cluster_range(c: usize, count: usize) -> core::ops::Range<usize> {
+    (c * CLUSTER_BLOCKS).min(count)..((c + 1) * CLUSTER_BLOCKS).min(count)
+}
+
+/// How many blocks the stream of a cluster whose slots are `slots`
+/// takes, if it is compressed (its last slot a marker).
+fn compressed_in(slots: &[Ptr]) -> Option<usize> {
+    slots.last().and_then(|&p| marker_of(p)).filter(|&m| m < slots.len())
+}
+
+/// How many data slots a file of `inode` has.
+fn slot_count(inode: &Inode) -> usize {
+    if inode.is_big() { inode.block_count as usize } else { inode.blocks.len() }
+}
+
 fn freed_between(before: &Bitmap, after: &Bitmap) -> Vec<u32> {
     let mut freed = Vec::new();
     for (i, (&old, &new)) in before.bytes.iter().zip(after.bytes.iter()).enumerate() {
@@ -818,6 +835,8 @@ pub struct Volume<D: BlockDevice> {
     /// The quotas (version 18, J117) as the tree read as has them: each
     /// owner's limits and use. None: the volume keeps none.
     quotas: Option<BTreeMap<u32, Quota>>,
+    /// Whether the volume may hold compressed clusters (version 18, J117).
+    compression: bool,
     /// While true, changes are counted against the quotas but no limit
     /// refuses them: a roll back.
     over_quota_allowed: bool,
@@ -929,6 +948,7 @@ impl<D: BlockDevice> Volume<D> {
             freed: Vec::new(),
             quotas: None,
             over_quota_allowed: false,
+            compression: false,
             copies: false,
             #[cfg(test)]
             depths: (INODE8_POINTERS, INODE8_POINTERS * INDEX8_POINTERS),
@@ -936,6 +956,7 @@ impl<D: BlockDevice> Volume<D> {
             low_mark: 0,
         };
         volume.copies = volume.sb.copies();
+        volume.compression = volume.sb.features() & FEATURE_COMPRESSION != 0;
         Ok(volume)
     }
 
@@ -2112,6 +2133,161 @@ impl<D: BlockDevice> Volume<D> {
         result
     }
 
+    /// Compression allowed (J117): the volume raised to 18 and its
+    /// feature bit in both slots - two commits, the tree unchanged -
+    /// before any cluster is written compressed.
+    fn allow_compression(&mut self) -> Result<()> {
+        if self.compression {
+            return Ok(());
+        }
+        self.allow_checksums()?;
+        self.raise_version(VERSION_QUOTAS)?;
+        self.commit_held_first()?;
+        self.compression = true;
+        let result = self.commit_as(self.committed_root(), self.sb.version).and_then(|()| self.commit_as(self.committed_root(), self.sb.version));
+        if result.is_err() && self.sb.features() & FEATURE_COMPRESSION == 0 {
+            self.compression = false;
+        }
+        result
+    }
+
+    /// The file at `path` compressed (J117): COMPRESS_ATTRIBUTE set, and
+    /// its data written again, a cluster at a time - two commits. Its
+    /// blocks saved: what it took before less what it takes now.
+    pub fn compress_file(&mut self, path: &str) -> Result<i64> {
+        self.set_attribute(path, Attribute::new(COMPRESS_ATTRIBUTE, crate::format::attribute_type::RAW, b""))?;
+        let file = self.lookup(path)?;
+        let before = self.used_count;
+        let data = self.read_all(&file)?;
+        if !data.is_empty() {
+            self.write_at(path, 0, &data)?;
+        }
+        Ok(i64::from(before) - i64::from(self.used_count))
+    }
+
+    /// Whether data written to the file of `inode` is compressed: it has
+    /// COMPRESS_ATTRIBUTE, on a volume that allows it.
+    fn wants_compression(&mut self, inode: &Inode) -> Result<bool> {
+        Ok(self.compression && self.attributes_of(inode)?.iter().any(|a| a.name == COMPRESS_ATTRIBUTE))
+    }
+
+    /// The bytes of a cluster whose slots are `slots`: as many blocks'
+    /// worth, decompressed or read block by block, holes zeros.
+    fn cluster_bytes(&mut self, slots: &[Ptr]) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; slots.len() * BLOCK_SIZE];
+        if let Some(m) = compressed_in(slots) {
+            let data = self.read_stream(&slots[..m], slots.len())?;
+            out[..data.len()].copy_from_slice(&data);
+            return Ok(out);
+        }
+        for (i, &pointer) in slots.iter().enumerate() {
+            if pointer.0 != 0 {
+                let block = self.read_checked(pointer)?;
+                out[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE].copy_from_slice(&block);
+            }
+        }
+        Ok(out)
+    }
+
+    /// What the compressed stream in `blocks` makes, a cluster of at
+    /// most `slots` blocks.
+    fn read_stream(&mut self, blocks: &[Ptr], slots: usize) -> Result<Vec<u8>> {
+        let mut raw = Vec::with_capacity(blocks.len() * BLOCK_SIZE);
+        for &pointer in blocks {
+            if pointer.0 == 0 {
+                return Err(Error::Corrupt("a compressed cluster names no block".into()));
+            }
+            raw.extend_from_slice(&self.read_checked(pointer)?);
+        }
+        cluster_stream(&raw, slots).map_err(Error::Corrupt)
+    }
+
+    /// A cluster's `data`, whole blocks, written: compressed if `compress`
+    /// and that saves a block at least; else block by block, a block of
+    /// zeros a hole. Its slots.
+    fn store_cluster(&mut self, data: &[u8], compress: bool) -> Result<Vec<Ptr>> {
+        let slots = data.len() / BLOCK_SIZE;
+        if compress && data.iter().any(|&b| b != 0) {
+            if let Some(raw) = cluster_packed(data, slots) {
+                let mut out = Vec::with_capacity(slots);
+                for chunk in raw.chunks(BLOCK_SIZE) {
+                    let mut block = empty_block();
+                    block.copy_from_slice(chunk);
+                    out.push(self.write_new(&block)?);
+                }
+                let m = out.len();
+                out.resize(slots, marker(m));
+                return Ok(out);
+            }
+        }
+        let mut out = Vec::with_capacity(slots);
+        for chunk in data.chunks(BLOCK_SIZE) {
+            if chunk.iter().all(|&b| b == 0) {
+                out.push((0, 0));
+            } else {
+                let mut block = empty_block();
+                block.copy_from_slice(chunk);
+                out.push(self.write_new(&block)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `data` written at `offset` into a file whose data blocks are
+    /// `blocks`, on a volume that allows compression: cluster by cluster.
+    /// A cluster neither compressed nor to be is written block by block,
+    /// as anywhere else; one that is, or is to be, is read whole,
+    /// changed, and written again whole. So is a compressed cluster at
+    /// the old end that the file now grows past: its markers stay last
+    /// in it, which is how it is known.
+    fn write_clusters(&mut self, blocks: &mut Vec<Ptr>, offset: u64, data: &[u8], compress: bool) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let block = BLOCK_SIZE as u64;
+        let end = offset + data.len() as u64;
+        let old_count = blocks.len();
+        let new_count = old_count.max(end.div_ceil(block) as usize);
+        let first = (offset / block) as usize / CLUSTER_BLOCKS;
+        let last = ((end - 1) / block) as usize / CLUSTER_BLOCKS;
+        let mut touched: BTreeSet<usize> = (first..=last).collect();
+        if new_count > old_count && old_count > 0 {
+            let c = (old_count - 1) / CLUSTER_BLOCKS;
+            if compressed_in(&blocks[cluster_range(c, old_count)]).is_some() {
+                touched.insert(c);
+            }
+        }
+        blocks.resize(new_count, (0, 0));
+        for c in touched {
+            let old_range = cluster_range(c, old_count);
+            let range = cluster_range(c, new_count);
+            let was = compressed_in(&blocks[old_range.clone()]);
+            let from = (range.start * BLOCK_SIZE) as u64;
+            let (start, stop) = (offset.max(from), end.min((range.end * BLOCK_SIZE) as u64));
+            if was.is_none() && !compress {
+                for i in range {
+                    let at = (i * BLOCK_SIZE) as u64;
+                    let (s, e) = (start.max(at), stop.min(at + block));
+                    if s >= e {
+                        continue;
+                    }
+                    let mut new = if blocks[i].0 != 0 { self.read_checked(blocks[i])? } else { empty_block() };
+                    new[(s - at) as usize..(e - at) as usize].copy_from_slice(&data[(s - offset) as usize..(e - offset) as usize]);
+                    blocks[i] = self.write_new(&new)?;
+                }
+                continue;
+            }
+            let mut bytes = self.cluster_bytes(&blocks[old_range])?;
+            bytes.resize(range.len() * BLOCK_SIZE, 0);
+            if start < stop {
+                bytes[(start - from) as usize..(stop - from) as usize].copy_from_slice(&data[(start - offset) as usize..(stop - offset) as usize]);
+            }
+            let new = self.store_cluster(&bytes, compress)?;
+            blocks[range].copy_from_slice(&new);
+        }
+        Ok(())
+    }
+
     /// Whether the superblock says quotas.
     fn quotas_on(&self) -> bool {
         self.sb.features() & FEATURE_QUOTAS != 0
@@ -2301,6 +2477,9 @@ impl<D: BlockDevice> Volume<D> {
             reserved[1] = if self.copies { FEATURE_COPIES } else { 0 };
             if version >= VERSION_QUOTAS && self.quotas.is_some() {
                 reserved[1] |= FEATURE_QUOTAS;
+            }
+            if version >= VERSION_QUOTAS && self.compression {
+                reserved[1] |= FEATURE_COMPRESSION;
             }
         }
         let mut map_check = 0;
@@ -3902,6 +4081,9 @@ impl<D: BlockDevice> Volume<D> {
         if !valid_attribute_value(attribute.kind, attribute.value.len()) {
             return Err(Error::BadSize);
         }
+        if attribute.name == COMPRESS_ATTRIBUTE {
+            self.allow_compression()?;
+        }
         self.change_attributes(path, |list| {
             match list.binary_search_by(|a| a.name.as_str().cmp(&attribute.name)) {
                 Ok(at) if list[at] == attribute => return false,
@@ -3932,6 +4114,9 @@ impl<D: BlockDevice> Volume<D> {
         }
         if list.iter().any(|a| !valid_attribute_value(a.kind, a.value.len())) {
             return Err(Error::BadSize);
+        }
+        if list.iter().any(|a| a.name == COMPRESS_ATTRIBUTE) {
+            self.allow_compression()?;
         }
         self.change_attributes(path, |now| {
             let changed = *now != list;
@@ -4725,7 +4910,12 @@ impl<D: BlockDevice> Volume<D> {
         // Which block each piece of the buffer comes from, gathered
         // first: then a run of neighbouring blocks - a file written in
         // one go is mostly one - is read from the device in one go.
-        let mut pieces: Vec<(Ptr, usize, usize)> = Vec::new();
+        // (A piece of a compressed cluster (J117) carries its block's
+        // index and its cluster's stream length: it is read from the
+        // cluster, decompressed once.)
+        let mut pieces: Vec<(Ptr, usize, usize, Option<(usize, usize)>)> = Vec::new();
+        let slots = slot_count(&inode);
+        let mut cluster_seen: Option<(usize, Option<usize>)> = None;
 
         while done < length {
             let at = offset + done as u64;
@@ -4739,14 +4929,52 @@ impl<D: BlockDevice> Volume<D> {
             let Some(pointer) = self.data_pointer(&inode, block_index, &mut cache)? else {
                 break;
             };
-            pieces.push((pointer, within, chunk));
+            let mut compressed = None;
+            if self.compression {
+                let c = block_index / CLUSTER_BLOCKS;
+                if cluster_seen.is_none_or(|(seen, _)| seen != c) {
+                    let range = cluster_range(c, slots);
+                    let last = match range.end.checked_sub(1) {
+                        Some(last) if last >= range.start => self.data_pointer(&inode, last, &mut cache)?,
+                        _ => None,
+                    };
+                    let m = last.and_then(marker_of).filter(|&m| m < range.len());
+                    cluster_seen = Some((c, m));
+                }
+                compressed = cluster_seen.and_then(|(_, m)| m).map(|m| (block_index, m));
+            }
+            pieces.push((pointer, within, chunk, compressed));
             done += chunk;
         }
 
         let mut at = 0;
         let mut run = Vec::new();
         let mut piece = 0;
+        let mut decoded: Option<(usize, Vec<u8>)> = None;
         while piece < pieces.len() {
+            if let Some((index, m)) = pieces[piece].3 {
+                let c = index / CLUSTER_BLOCKS;
+                if decoded.as_ref().is_none_or(|(seen, _)| *seen != c) {
+                    let mut stream = Vec::with_capacity(m);
+                    for k in 0..m {
+                        stream.push(self.data_pointer(&inode, c * CLUSTER_BLOCKS + k, &mut cache)?.unwrap_or((0, 0)));
+                    }
+                    let bytes = self.read_stream(&stream, cluster_range(c, slots).len())?;
+                    decoded = Some((c, bytes));
+                }
+                let bytes = &decoded.as_ref().expect("decoded just now").1;
+                let (_, within, chunk, _) = pieces[piece];
+                let from = (index % CLUSTER_BLOCKS) * BLOCK_SIZE + within;
+                // (Past what the stream makes: zeros.)
+                let have = bytes.len().saturating_sub(from).min(chunk);
+                if have > 0 {
+                    buffer[at..at + have].copy_from_slice(&bytes[from..from + have]);
+                }
+                buffer[at + have..at + chunk].fill(0);
+                at += chunk;
+                piece += 1;
+                continue;
+            }
             let first = pieces[piece].0 .0;
             // A hole (version 8): zeros, read from nowhere.
             if first == 0 {
@@ -4757,12 +4985,12 @@ impl<D: BlockDevice> Volume<D> {
                 continue;
             }
             let mut end = piece + 1;
-            while end < pieces.len() && end - piece < READ_RUN_MAX && pieces[end].0 .0 == first + (end - piece) as u32 {
+            while end < pieces.len() && end - piece < READ_RUN_MAX && pieces[end].3.is_none() && pieces[end].0 .0 == first + (end - piece) as u32 {
                 end += 1;
             }
             run.resize((end - piece) * BLOCK_SIZE, 0);
             self.device.read_blocks(first, &mut run)?;
-            for (n, &((number, check), within, chunk)) in pieces[piece..end].iter().enumerate() {
+            for (n, &((number, check), within, chunk, _)) in pieces[piece..end].iter().enumerate() {
                 // Each block of the run is checked whole, though only a
                 // piece of it may be wanted: a block that is not what was
                 // written is not read from at all.
@@ -4960,6 +5188,13 @@ impl<D: BlockDevice> Volume<D> {
             let mut blocks = v.file_blocks(&inode)?;
             let new_size = file.size.max(end);
             let mut done = 0;
+            // A volume that may hold compressed clusters: written a
+            // cluster at a time (J117).
+            if v.compression {
+                let compress = v.wants_compression(&inode)?;
+                v.write_clusters(&mut blocks, offset, data, compress)?;
+                done = data.len();
+            }
 
             while done < data.len() {
                 let at = offset + done as u64;
@@ -5055,10 +5290,18 @@ impl<D: BlockDevice> Volume<D> {
             self.allow_big_files()?;
         }
         self.allow_name(name)?;
+        let compress = match &old {
+            Some(inode) => self.wants_compression(inode)?,
+            None => false,
+        };
 
         self.change(|v| {
             let mut blocks = Vec::with_capacity(count as usize);
-            for i in 0..count {
+            if compress {
+                v.write_clusters(&mut blocks, offset, data, true)?;
+                blocks.resize(count as usize, (0, 0));
+            }
+            for i in blocks.len() as u64..count {
                 let (from, to) = (i * BLOCK_SIZE as u64, (i + 1) * BLOCK_SIZE as u64);
                 if to <= offset {
                     blocks.push(v.gap_block()?);
@@ -5105,12 +5348,29 @@ impl<D: BlockDevice> Volume<D> {
         self.spending(spending, |v| v.change(|v| {
             let inode = v.read_inode((file.inode, file.check))?;
             let mut blocks = v.file_blocks(&inode)?;
+            // A compressed cluster (J117) the cut falls in, or the file
+            // grows past the end of: read whole, cut, written again.
+            let old_count = blocks.len();
+            let mut cluster = None;
+            let reaching = if count <= old_count { count.checked_sub(1) } else { old_count.checked_sub(1) };
+            if let Some(c) = reaching.map(|n| n / CLUSTER_BLOCKS).filter(|_| v.compression) {
+                let old_range = cluster_range(c, old_count);
+                if compressed_in(&blocks[old_range.clone()]).is_some() {
+                    let range = cluster_range(c, count);
+                    let mut bytes = v.cluster_bytes(&blocks[old_range])?;
+                    bytes.resize(range.len() * BLOCK_SIZE, 0);
+                    let keep = (length - (range.start * BLOCK_SIZE) as u64).min(bytes.len() as u64) as usize;
+                    bytes[keep..].fill(0);
+                    let compress = v.wants_compression(&inode)?;
+                    cluster = Some((range, v.store_cluster(&bytes, compress)?));
+                }
+            }
             blocks.truncate(count);
             // A cut inside a block: the bytes after it are zeroed, in a
             // new copy of the block - past a file's end there are only
             // zeros, which a file grown again later reads.
             let tail = (length % BLOCK_SIZE as u64) as usize;
-            if length < file.size && tail != 0 {
+            if length < file.size && tail != 0 && cluster.is_none() {
                 if let Some(&last) = blocks.get(count - 1).filter(|p| p.0 != 0) {
                     let mut block = v.read_checked(last)?;
                     block[tail..].fill(0);
@@ -5120,6 +5380,9 @@ impl<D: BlockDevice> Volume<D> {
             while blocks.len() < count {
                 let gap = v.gap_block()?;
                 blocks.push(gap);
+            }
+            if let Some((range, slots)) = cluster {
+                blocks[range].copy_from_slice(&slots);
             }
             let new_inode = v.write_inode(length, inode.kind, blocks, Some(&inode))?;
             let entry = DirEntry::new(&file.name, new_inode.0, length, TYPE_FILE).checked(new_inode.1);
@@ -10721,6 +10984,290 @@ mod tests {
             if done {
                 break;
             }
+        }
+    }
+
+    // ---- compression (J117) ------------------------------------------------
+
+    use crate::format::COMPRESSED_MARK;
+
+    /// Text much like a log's: LZ4 makes it far smaller.
+    fn compressible(len: usize, seed: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len + 64);
+        let mut line = 0u32;
+        while out.len() < len {
+            out.extend_from_slice(format!("{seed} line {line}: the service answered in {} ms\n", line % 97).as_bytes());
+            line += 1;
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// Bytes LZ4 cannot make smaller.
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    fn compressed(v: &mut Volume<MemDevice>, path: &str) {
+        v.set_attribute(path, Attribute::new(COMPRESS_ATTRIBUTE, attribute_type::RAW, b"")).unwrap();
+    }
+
+    /// The data blocks the file at `path` takes, and its slots.
+    fn taken(v: &mut Volume<MemDevice>, path: &str) -> (usize, usize) {
+        let file = v.lookup(path).unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        let blocks = v.file_blocks(&inode).unwrap();
+        (blocks.iter().filter(|p| p.0 != 0).count(), blocks.len())
+    }
+
+    /// The file at `path` is `model`, read whole and in pieces.
+    fn same(v: &mut Volume<MemDevice>, path: &str, model: &[u8], what: &str) {
+        assert_eq!(v.metadata(path).unwrap().size, model.len() as u64, "{what}: its size");
+        assert!(read(v, path) == model, "{what}: its contents");
+        let file = v.lookup(path).unwrap();
+        for (offset, len) in [(0, 10), (BLOCK_SIZE - 3, 9), (CLUSTER_BLOCKS * BLOCK_SIZE - 5, 2 * BLOCK_SIZE), (model.len().saturating_sub(7), 50)] {
+            if offset >= model.len() {
+                continue;
+            }
+            let mut buffer = vec![0xEE; len];
+            let got = v.read_at(&file, offset as u64, &mut buffer).unwrap();
+            let want = &model[offset..(offset + len).min(model.len())];
+            assert!(&buffer[..got] == want, "{what}: {len} bytes at {offset}");
+        }
+    }
+
+    #[test]
+    fn a_compressed_file_reads_back_and_takes_fewer_blocks() {
+        let mut v = checked();
+        v.create("c").unwrap();
+        compressed(&mut v, "c");
+        assert_eq!(v.superblock().version, VERSION_QUOTAS);
+        assert_ne!(v.superblock().features() & FEATURE_COMPRESSION, 0);
+        // 25 blocks: three clusters and one block.
+        let mut model = compressible(25 * BLOCK_SIZE - 100, 1);
+        v.write_at("c", 0, &model).unwrap();
+        same(&mut v, "c", &model, "written");
+        let (blocks, slots) = taken(&mut v, "c");
+        assert_eq!(slots, 25);
+        assert!(blocks <= 7, "{blocks} blocks for 25 of text");
+        // Across a cluster's edge, in the middle.
+        let hello = b"HELLO ".repeat(1000);
+        v.write_at("c", 30000, &hello).unwrap();
+        model[30000..30000 + hello.len()].copy_from_slice(&hello);
+        same(&mut v, "c", &model, "overwritten");
+        // Grown: the last cluster, compressed, written again with its new
+        // blocks; then a gap far past the end.
+        let more = compressible(3 * BLOCK_SIZE, 2);
+        v.write_at("c", model.len() as u64, &more).unwrap();
+        model.extend_from_slice(&more);
+        same(&mut v, "c", &model, "appended");
+        let far = model.len() + 50000;
+        v.write_at("c", far as u64, b"tail").unwrap();
+        model.resize(far, 0);
+        model.extend_from_slice(b"tail");
+        same(&mut v, "c", &model, "past a gap");
+        // Noise stays as it is: no block saved.
+        let rough = noise(CLUSTER_BLOCKS * BLOCK_SIZE, 3);
+        v.write_at("c", 0, &rough).unwrap();
+        model[..rough.len()].copy_from_slice(&rough);
+        same(&mut v, "c", &model, "noise");
+        // Cut inside a compressed cluster, then grown: zeros after the cut.
+        v.truncate("c", 70001).unwrap();
+        model.truncate(70001);
+        same(&mut v, "c", &model, "cut");
+        v.truncate("c", 90000).unwrap();
+        model.resize(90000, 0);
+        same(&mut v, "c", &model, "grown");
+        v.truncate("c", 5).unwrap();
+        model.truncate(5);
+        same(&mut v, "c", &model, "cut short");
+        let mut v = clean(v);
+        same(&mut v, "c", &model, "remounted");
+    }
+
+    #[test]
+    fn random_writes_and_cuts_read_as_a_plain_copy_would() {
+        let mut v = checked();
+        v.create("c").unwrap();
+        compressed(&mut v, "c");
+        let mut model = Vec::new();
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for step in 0..120 {
+            match next(6) {
+                0 => {
+                    let length = next(30 * BLOCK_SIZE);
+                    v.truncate("c", length as u64).unwrap();
+                    model.resize(length, 0);
+                }
+                kind => {
+                    let offset = next(model.len() + 3 * BLOCK_SIZE);
+                    let len = 1 + next(12 * BLOCK_SIZE);
+                    let data = if kind == 1 { noise(len, step) } else { compressible(len, step as u8) };
+                    v.write_at("c", offset as u64, &data).unwrap();
+                    if model.len() < offset + len {
+                        model.resize(offset + len, 0);
+                    }
+                    model[offset..offset + len].copy_from_slice(&data);
+                }
+            }
+            same(&mut v, "c", &model, &format!("step {step}"));
+        }
+        clean(v);
+    }
+
+    #[test]
+    fn put_snapshots_copies_and_the_attribute_taken_away() {
+        let mut v = checked();
+        v.put("c", b"").unwrap();
+        compressed(&mut v, "c");
+        // A whole file replaced keeps its attributes, and is compressed.
+        let first = compressible(20 * BLOCK_SIZE, 1);
+        v.put("c", &first).unwrap();
+        assert!(taken(&mut v, "c").0 < 10);
+        same(&mut v, "c", &first, "put");
+        v.snapshot("before").unwrap();
+        let mut model = first.clone();
+        v.write_at("c", 9000, b"changed").unwrap();
+        model[9000..9007].copy_from_slice(b"changed");
+        same(&mut v, "c", &model, "after the snapshot");
+        let old = v.snapshot_lookup("before", "c").unwrap();
+        let mut buffer = vec![0; first.len()];
+        assert_eq!(v.snapshot_read_at(&old, 0, &mut buffer).unwrap(), first.len());
+        assert!(buffer == first, "the snapshot's");
+        // A file written before it asked: compressed by writing it again.
+        v.put("late", &first).unwrap();
+        let saved = v.compress_file("late").unwrap();
+        assert!(saved >= 10, "{saved}");
+        same(&mut v, "late", &first, "compressed late");
+        // Copies of the metadata, with compressed data.
+        v.allow_copies().unwrap();
+        same(&mut v, "c", &model, "with copies");
+        // The attribute gone: what is written is plain - a compressed
+        // cluster written into is written plain, whole; the rest stays.
+        assert!(v.remove_attribute("c", COMPRESS_ATTRIBUTE).unwrap());
+        v.write_at("c", 1, b"x").unwrap();
+        model[1] = b'x';
+        same(&mut v, "c", &model, "plain again");
+        let (blocks, _) = taken(&mut v, "c");
+        assert!(blocks > CLUSTER_BLOCKS && blocks < 20, "{blocks}");
+        let mut v = clean(v);
+        v.roll_back("before").unwrap();
+        same(&mut v, "c", &first, "rolled back");
+        clean(v);
+    }
+
+    /// The file `path`'s data pointers made `slots`, its size kept: one
+    /// commit.
+    fn with_slots(v: &mut Volume<MemDevice>, path: &str, slots: Vec<Ptr>) {
+        let file = v.lookup(path).unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        let new = v.write_inode(file.size, TYPE_FILE, slots, Some(&inode)).unwrap();
+        let entry = DirEntry::new(path, new.0, file.size, TYPE_FILE).checked(new.1);
+        let root = v.rewrite_path(&[], path, Some(entry)).unwrap();
+        v.commit(root).unwrap();
+    }
+
+    fn problems(v: Volume<MemDevice>) -> Vec<String> {
+        let mut device = v.into_device();
+        crate::check::check(&mut device).unwrap().problems.into_iter().map(|p| p.what).collect()
+    }
+
+    #[test]
+    fn check_finds_a_cluster_that_is_not_one() {
+        let make = || {
+            let mut v = checked();
+            v.create("c").unwrap();
+            compressed(&mut v, "c");
+            v.write_at("c", 0, &compressible(CLUSTER_BLOCKS * BLOCK_SIZE, 1)).unwrap();
+            v
+        };
+        let mut v = make();
+        let file = v.lookup("c").unwrap();
+        let inode = v.read_inode((file.inode, file.check)).unwrap();
+        let slots = v.file_blocks(&inode).unwrap();
+        let m = marker_of(slots[CLUSTER_BLOCKS - 1]).unwrap();
+        assert!(m < 3);
+        assert!(problems(v).is_empty());
+        // A stream that is not LZ4, its block whole.
+        let mut v = make();
+        let mut raw = empty_block();
+        put_u32(&mut raw, 0, crate::format::MAGIC_COMPRESSED);
+        put_u32(&mut raw, 4, 3);
+        put_u32(&mut raw, 8, 100);
+        raw[12..15].copy_from_slice(&[0xF0, 0xFF, 0xFF]);
+        let bad = v.write_new(&raw).unwrap();
+        let mut broken = vec![bad];
+        broken.resize(CLUSTER_BLOCKS, marker(1));
+        with_slots(&mut v, "c", broken);
+        let file = v.lookup("c").unwrap();
+        assert!(matches!(v.read_all(&file), Err(Error::Corrupt(_))));
+        let found = problems(v);
+        assert!(found.iter().any(|p| p.contains("not LZ4")), "{found:?}");
+        // Markers out of place: in a plain cluster, and saying another m.
+        for wrong in [
+            vec![(0, 0), marker(1), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)],
+            {
+                let mut s = slots.clone();
+                s[CLUSTER_BLOCKS - 2] = marker(m + 1);
+                s
+            },
+        ] {
+            let mut v = make();
+            with_slots(&mut v, "c", wrong);
+            let found = problems(v);
+            assert!(found.iter().any(|p| p.contains("compressed cluster")), "{found:?}");
+        }
+        // A hole with a check, where the volume keeps no compression.
+        let mut v = checked();
+        v.put("p", &[1; 3 * BLOCK_SIZE]).unwrap();
+        with_slots(&mut v, "p", vec![(0, COMPRESSED_MARK | 1), (0, 0), (0, 0)]);
+        let found = problems(v);
+        assert!(found.iter().any(|p| p.contains("a hole with a check")), "{found:?}");
+    }
+
+    #[test]
+    fn a_power_cut_while_compressing_leaves_old_or_new() {
+        let mut v = checked();
+        v.create("c").unwrap();
+        compressed(&mut v, "c");
+        let first = compressible(12 * BLOCK_SIZE, 1);
+        v.write_at("c", 0, &first).unwrap();
+        let base = v.into_device();
+        let mut second = first.clone();
+        second[20000..20010].copy_from_slice(b"0123456789");
+        second.truncate(30001);
+        for writes_allowed in 0.. {
+            let device = MemDevice { blocks: base.blocks.clone(), writes_left: Some(writes_allowed) };
+            let mut v = Volume::mount(device).unwrap();
+            let done = v.write_at("c", 20000, b"0123456789").is_ok() && v.truncate("c", 30001).is_ok();
+            let mut device = v.into_device();
+            device.writes_left = None;
+            let report = crate::check::check(&mut device).unwrap();
+            assert!(report.is_clean(), "after {writes_allowed} writes: {:?}", report.problems);
+            let mut v = Volume::mount(device).unwrap();
+            let now = read(&mut v, "c");
+            let mut between = first.clone();
+            between[20000..20010].copy_from_slice(b"0123456789");
+            assert!(now == first || now == between || now == second, "after {writes_allowed} writes");
+            if done {
+                assert!(now == second);
+                break;
+            }
+            assert!(writes_allowed < 10_000, "never done");
         }
     }
 }

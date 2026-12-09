@@ -79,7 +79,7 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             15 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, and snapshots",
             16 => "directories, big files, change stamps, long names, file times, a free map, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block",
             17 => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and a copy of every metadata block if its features say so",
-            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block and quotas",
+            _ => "directories, big files, change stamps, names of up to 255 bytes, file times, a free map of two levels, checksums, owners and modes, symbolic links, hard links, attributes, indexes of them, snapshots, and - if its features say so - a copy of every metadata block, quotas and compressed files",
         };
         writeln!(out, "format version {}: may hold {holds}", live.version)?;
         if live.version >= taajfs::format::VERSION_LIMITS {
@@ -89,6 +89,9 @@ pub fn dump<D: BlockDevice, W: Write>(device: &mut D, out: &mut W) -> io::Result
             }
             if live.features() & taajfs::format::FEATURE_QUOTAS != 0 {
                 said.push("quotas");
+            }
+            if live.features() & taajfs::format::FEATURE_COMPRESSION != 0 {
+                said.push("compressed files");
             }
             let said = if said.is_empty() { "none".to_string() } else { said.join(", ") };
             writeln!(out, "features: {said}")?;

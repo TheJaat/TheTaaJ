@@ -28,6 +28,7 @@ pub mod cache;
 pub mod check;
 pub mod device;
 pub mod format;
+pub mod lz4;
 pub mod names;
 pub mod partition;
 pub mod query;

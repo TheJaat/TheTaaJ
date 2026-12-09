@@ -36,7 +36,7 @@ use crate::format::{
     HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes,
-    Attribute, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
+    Attribute, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
 use crate::volume::{Bitmap, Volume, MAX_DEPTH};
 
@@ -788,8 +788,20 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
             data = level;
         }
+        // Compressed clusters (J117): each of its shape, and - reading the
+        // data - its stream whole.
+        let compression = self.sb.features() & FEATURE_COMPRESSION != 0;
+        if compression {
+            self.clusters(&data)?;
+        }
         let mut holes = 0;
         for &(number, check) in &data {
+            if number == 0 && check != 0 {
+                if compression && marker_of((number, check)).is_some() {
+                    continue;
+                }
+                return Err((None, format!("a hole with a check, {check:#x}")));
+            }
             if number == 0 {
                 holes += 1;
                 if let Some(kept) = &mut self.keeping {
@@ -814,6 +826,40 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             }
         }
         Ok(holes)
+    }
+}
+
+impl<D: BlockDevice> Walker<'_, D> {
+    /// The compressed clusters among a file's data pointers `data`: in
+    /// each cluster of CLUSTER_BLOCKS slots (the last perhaps fewer), a
+    /// marker only last, after the stream's m blocks, and as many markers
+    /// as the rest, each saying m; the stream decompressing, when data is
+    /// verified.
+    fn clusters(&mut self, data: &[Ptr]) -> core::result::Result<(), (Option<u32>, String)> {
+        for (c, slots) in data.chunks(CLUSTER_BLOCKS).enumerate() {
+            let at = c * CLUSTER_BLOCKS;
+            let Some(m) = slots.last().copied().and_then(marker_of) else {
+                if let Some(i) = slots.iter().position(|&p| marker_of(p).is_some()) {
+                    return Err((None, format!("data block {} is a compressed cluster's marker, in a cluster that is not one", at + i)));
+                }
+                continue;
+            };
+            if m >= slots.len() || slots[..m].iter().any(|p| p.0 == 0) || slots[m..].iter().any(|&p| marker_of(p) != Some(m)) {
+                return Err((None, format!("the compressed cluster at data block {at} is not of a compressed cluster's shape")));
+            }
+            if self.verify_data {
+                let mut raw = Vec::with_capacity(m * BLOCK_SIZE);
+                for &pointer in &slots[..m] {
+                    if pointer.0 < FIRST_DATA || pointer.0 >= self.sb.total_blocks {
+                        return Err((Some(pointer.0), format!("a data block, {}, is outside the volume", pointer.0)));
+                    }
+                    let block = self.read(pointer).map_err(|why| (Some(pointer.0), format!("a compressed block: {why}")))?;
+                    raw.extend_from_slice(&block);
+                }
+                cluster_stream(&raw, slots.len()).map_err(|why| (Some(slots[0].0), why))?;
+            }
+        }
+        Ok(())
     }
 }
 

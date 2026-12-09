@@ -198,6 +198,12 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.device.flush()
     }
 
+    /// Held, to be written at the next flush (or when the cache needs
+    /// the room).
+    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+        self.remember(number, buffer, true)
+    }
+
     /// The blocks forgotten here too - what the device has there is no
     /// longer known - then the device told.
     fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
@@ -207,12 +213,6 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
             self.blocks.remove(&number);
         }
         self.device.discard(first, count)
-    }
-
-    /// Held, to be written at the next flush (or when the cache needs
-    /// the room).
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
-        self.remember(number, buffer, true)
     }
 }
 

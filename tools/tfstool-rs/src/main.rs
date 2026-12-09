@@ -22,6 +22,7 @@
 //!   tfstool copies <image>                    a copy of every metadata block from now on (version 16, J116)
 //!   tfstool grow <image> <blocks>             the volume made <blocks> long, the new blocks free (J118)
 //!   tfstool trim <image>                      every free block's space given back to the host (J117)
+//!   tfstool compress <image> <name>           the file compressed: its clusters LZ4 where that saves a block (J117)
 //!   tfstool quota <image> [<owner> <blocks> <files>]  each owner's limits and use; or one's limits set, 0 none (J117)
 //!   tfstool shrink <image> <blocks>           the same, smaller: only over free blocks
 //!   tfstool snapshot <image> take|delete|rollback <snapshot>   (version 15, J114)
@@ -66,6 +67,7 @@ usage: tfstool mkfs  <image> [blocks]
        tfstool copies <image>              a copy of every metadata block (version 16)
        tfstool grow <image> <blocks>       the volume made bigger (17 past 32 GiB)
        tfstool trim <image>                every free block's space given back (a hole in the image)
+       tfstool compress <image> <name>     the file compressed, now and as it is written
        tfstool quota <image> [<owner> <blocks> <files>]
                                            each owner's limits and use; or one owner's limits set (0: none)
        tfstool shrink <image> <blocks>     the volume made smaller, over free blocks
@@ -138,6 +140,13 @@ fn run(args: &[&str]) -> Result<ExitCode, String> {
             let free = v.free_blocks();
             let told = v.trim().map_err(|e| format!("trim: {e}"))?;
             println!("trim: {told} of {free} free blocks given back to the host");
+            Ok(ExitCode::SUCCESS)
+        }
+
+        ["compress", image, name] => {
+            let mut v = open(image)?;
+            let saved = v.compress_file(name).map_err(|e| format!("compress: {e}"))?;
+            println!("compress: {name}: {saved} blocks saved");
             Ok(ExitCode::SUCCESS)
         }
 

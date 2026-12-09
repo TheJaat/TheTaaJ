@@ -164,8 +164,11 @@ pub const VERSION_NEWEST: u32 = VERSION_QUOTAS;
 pub const FEATURE_COPIES: u32 = 1;
 /// A version-18 feature: quotas (J117), kept in QUOTAS_FILE.
 pub const FEATURE_QUOTAS: u32 = 2;
+/// A version-18 feature: compressed clusters (J117) in files that ask
+/// for them (COMPRESS_ATTRIBUTE).
+pub const FEATURE_COMPRESSION: u32 = 4;
 /// The features this code knows: a volume saying any other is refused.
-pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS;
+pub const FEATURES_KNOWN: u32 = FEATURE_COPIES | FEATURE_QUOTAS | FEATURE_COMPRESSION;
 
 /// The features a volume of `version` may say.
 pub const fn features_of(version: u32) -> u32 {
@@ -1689,6 +1692,67 @@ pub const QUOTAS_FILE: &str = "\x7fquotas";
 /// owner uses, in blocks and in files (u64 each).
 pub const MAGIC_QUOTAS: u32 = u32::from_be_bytes(*b"JQT1");
 pub const QUOTA_RECORD: usize = 40;
+
+// ---- compression (version 18, J117) ---------------------------------
+
+/// A file with an attribute of this name (any type, any value) has its
+/// data compressed as it is written: each cluster of CLUSTER_BLOCKS
+/// blocks that LZ4 makes at least a block smaller.
+pub const COMPRESS_ATTRIBUTE: &str = "taaj:compress";
+/// The blocks of a file compressed together: 32 KiB.
+pub const CLUSTER_BLOCKS: usize = 8;
+/// A compressed cluster of `n` slots kept in `m` blocks (m < n): its
+/// first `m` pointers name the blocks of its stream, the others are
+/// markers - no block, and a check of COMPRESSED_MARK | m, which no
+/// hole (0, 0) is. Older code would read a marker as a hole; the
+/// feature bit keeps it from the volume.
+pub const COMPRESSED_MARK: u32 = 0xC1D5_0000;
+/// The start of a compressed cluster's stream, "JLZ1"; then the bytes of
+/// LZ4 that follow (u32) and the bytes they make (u32).
+pub const MAGIC_COMPRESSED: u32 = u32::from_be_bytes(*b"JLZ1");
+pub const COMPRESSED_HEADER: usize = 12;
+
+/// The marker for a cluster kept in `m` blocks.
+pub const fn marker(m: usize) -> (u32, u32) {
+    (0, COMPRESSED_MARK | m as u32)
+}
+
+/// How many blocks a cluster's stream takes, if `pointer` is a marker.
+pub fn marker_of(pointer: (u32, u32)) -> Option<usize> {
+    let m = (pointer.1 & 0xFFFF) as usize;
+    (pointer.0 == 0 && pointer.1 & 0xFFFF_0000 == COMPRESSED_MARK && (1..CLUSTER_BLOCKS).contains(&m)).then_some(m)
+}
+
+/// A cluster's `data` (`slots` blocks of it) as the blocks of a
+/// compressed stream - its zeros at the end left out, the header first -
+/// if that takes fewer blocks than `slots`; else None.
+pub fn cluster_packed(data: &[u8], slots: usize) -> Option<Vec<u8>> {
+    let size = data.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
+    let packed = crate::lz4::compress(&data[..size]);
+    let blocks = (COMPRESSED_HEADER + packed.len()).div_ceil(BLOCK_SIZE);
+    if blocks >= slots {
+        return None;
+    }
+    let mut raw = alloc::vec![0u8; blocks * BLOCK_SIZE];
+    put_u32(&mut raw, 0, MAGIC_COMPRESSED);
+    put_u32(&mut raw, 4, packed.len() as u32);
+    put_u32(&mut raw, 8, size as u32);
+    raw[COMPRESSED_HEADER..COMPRESSED_HEADER + packed.len()].copy_from_slice(&packed);
+    Some(raw)
+}
+
+/// What a compressed stream - `raw`, its blocks - makes, for a cluster of
+/// `slots` blocks; or why it is not one.
+pub fn cluster_stream(raw: &[u8], slots: usize) -> Result<Vec<u8>, String> {
+    if raw.len() < COMPRESSED_HEADER || get_u32(raw, 0) != MAGIC_COMPRESSED {
+        return Err(String::from("a compressed cluster's first block is not its start"));
+    }
+    let (packed, size) = (get_u32(raw, 4) as usize, get_u32(raw, 8) as usize);
+    if size > slots * BLOCK_SIZE || packed > raw.len() - COMPRESSED_HEADER || (COMPRESSED_HEADER + packed).div_ceil(BLOCK_SIZE) != raw.len() / BLOCK_SIZE {
+        return Err(alloc::format!("a compressed cluster says {packed} bytes making {size}, in {} blocks of {slots}", raw.len() / BLOCK_SIZE));
+    }
+    crate::lz4::decompress(&raw[COMPRESSED_HEADER..COMPRESSED_HEADER + packed], size).ok_or_else(|| String::from("a compressed cluster's stream is not LZ4"))
+}
 
 /// One owner's quota: its limits (0: none) and what it uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
