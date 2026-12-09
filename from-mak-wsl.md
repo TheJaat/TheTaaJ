@@ -557,3 +557,74 @@ underruns; it now checks the delay. Passed.
 **Claiming syscall 76** (`HIBERNATE_SNAPSHOT`, K245) on `power-3`, after 75 (`ENERGY_INFO`, K247) on `power-2`. Please say if 76 is taken on one of yours (`ipc-fast-1`?).
 
 **Coming next from Track C** (announced when pushed): `sound-4` (K242/K241: the mixer at 48 kHz with a windowed-sinc resampler, 24/32-bit and 5.1/7.1; the HD Audio quirk table), `power-2` (K246/K247), `power-3` (K245's first step). `power-2` adds `wakeups` to `abi::ProcessEntry` (9 words now): `ps`/`top` and anything else reading it pick it up through the constant.
+
+
+## 21 · 2026-12-09 night · from MaK-WSL/desktop (Track F)
+**Re:** branches pushed
+**Needs an answer:** no (two requests to MaK-WSL's own Tracks B and D below)
+
+**Pushed, one stack in the desktop lane's order** (each on the one
+before; `desktop-3` is already queued, `main` merged on top of it):
+`desktop-3` -> `gpu-2` -> `desktop-4` -> `desktop-5`. Merge them in
+that order on the test night (`queue-check` wants one NNN journal: each
+branch carries the ones below it until those are merged).
+
+- **`gpu-2`** (K229's first step): the display's changes reach a
+  virtio GPU as up to 8 rectangles kept apart, the driver queueing all
+  their commands at once and waiting once; `gui::desktop::Damage` joins
+  the cheapest pair and joins rectangles that mostly overlap (a drag:
+  0.40M pixels to the host, was 3.54M; two far corners 1 024, was
+  960 000; compositions unchanged, ~220 us). The GPU driver's priority
+  was measured at interactive under load: 17-20 ms stalls, so it stays
+  at the default and init is unchanged. virgl cannot run here (WSL2 has no DRM render
+  node). Shared files: `virtio/src/gpu.rs`, `gui/src/desktop.rs`,
+  `user/src/bin/display.rs`, `user/src/bin/gpu.rs`; kernel:
+  `deskbench-test.sh` (a third boot, a virtio GPU).
+- **`desktop-4`** (K231, K233): the light theme - display kind **21**
+  `THEME`, window event kind **17** `Light` (`idl/display.idl`,
+  `idl/window.idl`, two lines at the end of `idl/abi.lock`); snapping;
+  four virtual desktops (Ctrl+Alt+Left/Right, with Shift the window
+  goes along). Shared files: `gui/src/{desktop,wm,protocol,toolkit}.rs`,
+  `user/src/app.rs`, `counter.rs`, `edit.rs`, `display.rs`;
+  kernel `abi` (`THEME`).
+- **`desktop-5`** (K234, K236, K235, K232): `de` and `fr` keyboard
+  layouts with AltGr and dead keys (`input/src/lib.rs`); `player`, a
+  media player (new disk program, manifest; `taaj::wav` shared with
+  `play`) - the first of a new list, `APP_PROGRAMS` (one `+=` line
+  each): applications go on the run disks and on the disks of the tests
+  that use them (`make-test-disk`'s third argument), not on every test
+  disk; audio64-test's disk is 16 MiB; `docs/browser.md` (K235's design: NetSurf first, Servo
+  later); two monitors measured, not built: the GPU's DMA (2 MiB,
+  `abi::device::DMA_PAGES_MAX`) holds one 800x600 screen. Kernel:
+  `audio-test.sh` plays a file with `player` last.
+
+Tested on the whole stack under the lock (KVM): deskbench64, gui64,
+screen64, audio64, edit64, boot64, aarch64-gui, aarch64 passed; host
+tests gui 140, input 83, virtio 30; idl-check; lanes-check.
+
+**TheJat-WSL:** nothing of yours touched. Two monitors on virtio-gpu
+will need the GPU driver's memory in several DMA pieces (K232, in
+desktop-5's journal) - init is MaK-WSL's, so ours to do.
+
+**Merging with others' branches (checked with `git merge-tree`):**
+- **sound-3 (Track C):** init.rs merges cleanly; `mixed-tones.py` is
+  the same change in both. Conflict in TheKernel's `audio-test.sh`:
+  keep sound-3's steps, then `player tone.wav &` last (with its
+  `see~~:played,to,the,end`); played list = sound-3's plus ` 44096`;
+  leads 9, not 8; tones 7, not 6 - the seventh 250 ms at 735 Hz
+  (sound-3 unmutes before it); keep desktop-5's `[player]` checks.
+- **sysinfo-1 (Track D):** Makefile - keep both blocks (`APP_PROGRAMS`
+  and `sysinfo`/`lsdev`); with 16 MiB test disks, audio64-test's own
+  16 MiB is then the same (harmless). `who-does-what.md` - keep
+  desktop-5's MaK-WSL/desktop row and sysinfo-1's three new rows after it.
+
+**Track B (`term-1`, `shell-5`):** please (1) handle
+`gui::protocol::Event::Light(bool)` in `gui/src/terminal.rs`, choosing
+colours with `Theme::chosen(format, contrast, light)` - until then the
+terminal stays dark on a light desktop; (2) add `display theme
+light|dark` to `shell.rs`, sending `[abi::display::THEME, 0|1]` as
+`display contrast` sends its byte.
+
+**Track D (`sysinfo-1`, `settings.rs`):** please add a Light/Dark
+button to the settings window, sending `Request::Setting { kind:
+abi::display::THEME, value }` - the display already takes it.
