@@ -49,16 +49,17 @@ Where the self-tests' six seconds go (KVM, BIOS; from the timeline's list):
 
 **For TheJat-WSL (init's order, K259 steps 3-4), measured findings:**
 - Starting services in parallel would save at most what init takes now: about 0.1-0.2 s under KVM (`boot done` to `shell`). Worth doing for real hardware, where a driver may wait on its device, but not where the time is today.
-- DHCP does not hold up the shell now: `[shell] ready` comes before the network says anything past its card's features. The 1.5 s of K259's step 4 is not on the path to the shell or the desktop in these boots.
+- DHCP does not hold up the shell now: in a quick boot `[shell] ready` came at 1.93 s and DHCP's address at 2.89 s. The 1.5 s of K259's step 4 is not on the path to the shell or the desktop in these boots.
 
 ## How it was checked
 
 - `make boot-timeline` and `make boot-timeline BOOT_TIMELINE_ARGS="--accel tcg"`, the tables above. Each `selftest=quick` boot printed `self-tests: the quick ones only (selftest=quick, K259)` under the command line and the one `[kernel] self-tests:` line, and its only `[selftest]` lines were memory's seven and the timer's two.
-- The tests whose checks look for `[selftest]` lines, under the test lock: CHECKS.
+- A `selftest=quick` boot (UEFI, KVM), every line stamped: `self-tests: the quick ones only (selftest=quick, K259)` under the command line; memory's seven and the timer's two `[selftest]` lines, nothing else; the `[kernel] self-tests: the quick ones only` line; `[shell] ready` at 1.93 s; DHCP's address (`[net] the address is DHCP's`) at 2.89 s, a second after the shell.
+- The tests whose checks look for `[selftest]` lines, under the test lock: `smp64-test`, `boot64-test`, `boot64-uefi-test` and `aarch64-test` pass (392 s, 696 s, 662 s, 549 s). Run on `sysinfo-1`'s tree, which is this branch and more: the lock's queue was long, and one run covered both.
 
 ## Bugs
 
-None found: the kernel's change built and its checks passed at the first run (below). BUGS_EXTRA
+None found: the kernel's change built, and the checks above passed at their first run.
 
 ## What is left
 
