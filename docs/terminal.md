@@ -78,8 +78,8 @@ current background colour, as xterm's `bce`.
 
 Bold, italic and underline are drawn from the 5x8 bitmap font (bold
 doubled a pixel, italic slanted, underline its bottom row); characters
-beyond ASCII get their colours and underline but not bold or italic yet
-(K272: bold and italic faces). In high contrast every cell is pale text
+beyond ASCII, and every character in the TrueType face (below), get
+bold and italic made from the regular face (term-2, K272). In high contrast every cell is pale text
 on black, whatever colours it asked for; inverse is kept.
 
 ## The history
@@ -91,6 +91,65 @@ one), the wheel three lines a click; any key typed, or any text shown,
 goes back to the bottom. The history is kept through a crash of the
 terminal, with the rest of its text, in the memory init keeps for it.
 The alternate screen has none.
+
+## Fonts and zoom (K272)
+
+The terminal starts in TheTaaJ's 5x8 bitmap font, each of its pixels
+2x2 on a screen 800 or more wide: sharp, and what the boot tests read
+the screen by. **Ctrl+=** (or Ctrl+plus, or the keypad's +) and
+**Ctrl+-** step through DejaVu Sans Mono's sizes - 10, 12, 14, 16, 18,
+20, 22, 24, 28, 32, 36, 40 and 48 pixels per em
+(`gui::terminal::ZOOM_SIZES`) - drawn by TheTaaJ's TrueType rasteriser,
+ASCII too; **Ctrl+0** goes back to the bitmap font. One step up from
+the bitmap font at scale 2 (19 pixels per em) is 20, one down 18.
+
+- **The window keeps its size**: as many cells as fit in it are used
+  (`gui::terminal::zoomed`), and the text keeps its place from the top
+  left, as when the window is resized. A program asking the size
+  (`stty size`) is told the new one.
+- **The cell** is DejaVu Sans Mono's advance wide, its ascender to its
+  descender high and a pixel more (`gui::terminal::mono_cell`): 12x25
+  at 20 pixels per em.
+- **Bold and italic** are made from the regular face: bold drawn twice,
+  a sixteenth of the size apart (at least a pixel); italic each row
+  moved right by a fifth of its height above the baseline. TheTaaJ
+  carries no separate bold or italic faces: each would be another
+  0.5 MB in the kernel's image, which is near what the UEFI loader can
+  place (`fonts/README.txt`).
+- **The zoom is not kept**: a new terminal, or one started again after
+  a crash, starts in the bitmap font.
+
+## Search and links (K274)
+
+**Ctrl+Shift+F** opens a bar over the bottom row: what is typed there
+is looked for in the screen and the whole history, from the newest
+line back, ASCII's letters whatever their case. The match is shown
+selected (Ctrl+Shift+C copies it), the view moved to it.
+
+| Key | |
+|---|---|
+| typing, Backspace | the text looked for; looked for again from the end |
+| Enter, Up, Ctrl+Shift+F | the next match further back |
+| Down | the next match further on |
+| Escape | closes the bar; the match stays selected |
+
+A match lies within one line of the screen; "(not found)" on the bar
+says there is none further that way (the search does not wrap round).
+New output moves the view back to the bottom, as any output does.
+
+**Ctrl+click** on an address or an absolute path
+(`gui::terminal::link_at`):
+
+- **a path** - '/' at the start of a word - is opened by the shell
+  (`abi::stream::OPEN`): a directory in `fileman`, a `.png` or `.jpg`
+  in `view`, any other file in `edit`, each in the background. A path
+  that is not there is said on the screen.
+- **an address** (`http://`, `https://`, `ftp://`, `file://`) is copied
+  to the clipboard: TheTaaJ has no browser yet (K235). The log says
+  so.
+
+The punctuation after a link in a sentence (`.,;:!?`, a closing bracket
+it did not open) is not part of it.
 
 ## A terminfo description
 

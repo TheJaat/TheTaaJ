@@ -99,6 +99,13 @@ pub struct Glyphs {
     /// The bitmap font's baseline, below a cell's top: under its seventh
     /// row, where ',' and 'g' go on into the eighth.
     baseline: i32,
+    /// ASCII is drawn here too (K272: the terminal's TrueType face), not
+    /// left to the caller's bitmap font.
+    ascii: bool,
+    /// The look glyphs are drawn in (K272, for K269's attributes): bold
+    /// and italic made from the one face there is (`put`).
+    bold: bool,
+    italic: bool,
 }
 
 /// One cluster of a line, as shown: characters `start..end` of the
@@ -210,7 +217,38 @@ impl Glyphs {
     pub fn new(scale: usize) -> Option<Glyphs> {
         let built_in = vec![Font::parse(ttf::embedded::MONO)?, Font::parse(ttf::embedded::SANS)?];
         let scale = scale.max(1) as u32;
-        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32 })
+        Some(Glyphs { built_in, disk: Vec::new(), files: None, looked: false, misses: 0, kept: Vec::new(), size: (scale * 96 + 5) / 10, baseline: 7 * scale as i32, ascii: false, bold: false, italic: false })
+    }
+
+    /// Back to the bitmap font's cells at `scale` (`new`'s size and
+    /// baseline), the caller drawing ASCII.
+    pub fn set_scale(&mut self, scale: usize) {
+        let scale = scale.max(1) as u32;
+        (self.size, self.baseline, self.ascii) = ((scale * 96 + 5) / 10, 7 * scale as i32, false);
+    }
+
+    /// The built-in fonts at `size` pixels per em on a baseline
+    /// `baseline` below a cell's top, ASCII drawn here too (K272: the
+    /// terminal zoomed; `gui::terminal::mono_cell` gives the numbers).
+    /// The glyphs kept stay: they are kept by size.
+    pub fn set_size(&mut self, size: u32, baseline: i32) {
+        (self.size, self.baseline, self.ascii) = (size.clamp(1, ttf::SIZE_MAX), baseline, true);
+    }
+
+    /// Bold and italic for what is drawn next (K272), each made from the
+    /// regular face: bold the glyph again a pixel to the right (more at
+    /// big sizes), italic each row moved right by a fifth of its height
+    /// above the baseline - a slant of about 11 degrees, as oblique
+    /// faces have. TheTaaJ carries no separate faces: each would be
+    /// another 0.5 MB in the kernel's image (fonts/README.txt).
+    pub fn set_style(&mut self, bold: bool, italic: bool) {
+        (self.bold, self.italic) = (bold, italic);
+    }
+
+    /// Whether this draws `c` (rather than the caller's bitmap font):
+    /// `wanted`'s, and ASCII too after `set_size`.
+    pub fn draws(&self, c: char) -> bool {
+        Glyphs::wanted(c) || (self.ascii && c.is_ascii_graphic())
     }
 
     /// The fonts on the disk, from `files`: looked for at the first
@@ -399,9 +437,10 @@ impl Glyphs {
             let Some(glyph) = font.glyph(base) else { return };
             let mut origin = x;
             let mut advance = 0;
+            let (style, em_size) = ((self.bold, self.italic), self.size);
             if let Some(image) = self.image(n, glyph, size) {
                 (origin, advance) = (x + (width as i32 - image.advance as i32) / 2, image.advance as i32);
-                surface.coverage(origin + image.left, baseline - image.top, image.width, &image.coverage, colour, format);
+                put(surface, format, origin + image.left, baseline - image.top, image, baseline, colour, style, em_size);
             }
             // A joined Arabic letter, narrower than its cell: the joining
             // stroke (a tatweel's) across the gap on the sides it joins -
@@ -438,8 +477,10 @@ impl Glyphs {
         let left = x + (width as i32 - run) / 2;
         for placed in &shaped.glyphs {
             let (gx, gy) = ((placed.x * size as i32 + em / 2) / em, (placed.y * size as i32 + em / 2) / em);
+            let style = (self.bold, self.italic);
+            let em_size = self.size;
             if let Some(image) = self.image(n, placed.glyph, size) {
-                surface.coverage(left + gx + image.left, baseline - gy - image.top, image.width, &image.coverage, colour, format);
+                put(surface, format, left + gx + image.left, baseline - gy - image.top, image, baseline, colour, style, em_size);
             }
         }
     }
@@ -476,7 +517,7 @@ impl Glyphs {
                 ascii(surface, at, b'?', ink);
                 continue;
             }
-            if chars.len() == 1 && !Glyphs::wanted(chars[0]) {
+            if chars.len() == 1 && !self.draws(chars[0]) {
                 ascii(surface, at, chars[0] as u8, ink);
                 continue;
             }
@@ -518,6 +559,31 @@ impl Glyphs {
 
 /// The character a cluster is drawn by the font of: its first that is
 /// not a mark.
+/// `image` drawn with its top-left corner at (x, y), in the style asked
+/// for (`Glyphs::set_style`): bold drawn twice, `size / 16` pixels apart
+/// (at least one); italic a row at a time, each moved right a fifth of
+/// its height above `baseline`.
+#[allow(clippy::too_many_arguments)]
+fn put(surface: &mut Surface, format: &Format, x: i32, y: i32, image: &Glyph, baseline: i32, colour: u32, (bold, italic): (bool, bool), size: u32) {
+    let weight = (size / 16).max(1) as i32;
+    let width = image.width as usize;
+    if width == 0 {
+        return;
+    }
+    for pass in 0..1 + i32::from(bold) {
+        let dx = pass * weight;
+        if !italic {
+            surface.coverage(x + dx, y, image.width, &image.coverage, colour, format);
+            continue;
+        }
+        for (r, row) in image.coverage.chunks(width).enumerate() {
+            let at = y + r as i32;
+            let slant = (baseline - at).max(0) / 5;
+            surface.coverage(x + dx + slant, at, image.width, row, colour, format);
+        }
+    }
+}
+
 /// `image` drawn at (x, y), only its columns from `from` to `to`.
 fn clipped(surface: &mut Surface, format: &Format, x: i32, y: i32, image: &Glyph, (from, to): (i32, i32), colour: u32) {
     let first = (from - x).clamp(0, image.width as i32) as usize;
@@ -639,6 +705,34 @@ pub(crate) mod tests {
 
     fn lit(rows: &[String]) -> usize {
         rows.iter().map(|r| r.matches('#').count()).sum()
+    }
+
+    #[test]
+    fn a_sized_face_draws_ascii_too_in_its_styles() {
+        let mut glyphs = Glyphs::new(2).unwrap();
+        assert!(!glyphs.draws('A'));
+        let (_, _, baseline) = crate::terminal::mono_cell(20);
+        glyphs.set_size(20, baseline as i32);
+        assert!(glyphs.draws('A') && glyphs.draws('é') && !glyphs.draws(' '));
+        let regular = drawn(&mut glyphs, "H", 1);
+        assert!(lit(&regular) > 20, "{regular:#?}");
+        glyphs.set_style(true, false);
+        let bold = drawn(&mut glyphs, "H", 1);
+        assert!(lit(&bold) > lit(&regular) + 10, "bold has more ink");
+        glyphs.set_style(false, true);
+        let italic = drawn(&mut glyphs, "l", 1);
+        glyphs.set_style(false, false);
+        let upright = drawn(&mut glyphs, "l", 1);
+        // The top of an italic 'l' is further right than an upright one's.
+        let first = |rows: &[String], top: bool| {
+            let row = if top { rows.iter().find(|r| r.contains('#')) } else { rows.iter().rev().find(|r| r.contains('#')) };
+            row.unwrap().find('#').unwrap()
+        };
+        assert!(first(&italic, true) > first(&upright, true) + 1, "{italic:#?}");
+        assert!(first(&italic, false) <= first(&upright, false) + 1, "the foot, on the baseline, hardly moves");
+        // Back to the bitmap font's cells.
+        glyphs.set_scale(2);
+        assert!(!glyphs.draws('A') && glyphs.size() == 19);
     }
 
     #[test]

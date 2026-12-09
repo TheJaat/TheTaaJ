@@ -63,7 +63,7 @@ use input::discipline::{Discipline, PIECE_MAX};
 use input::held::{Held, Sent};
 use gui::spoken::Spoken;
 use taaj::speaker::Speaker;
-use gui::terminal::Place;
+use gui::terminal::{Face, Link, Place};
 use taaj::window::Window;
 use taaj::{println, Error, Handle};
 
@@ -100,6 +100,15 @@ struct Shown {
 static mut SHOWN: Shown = Shown { cells: [[0; MAX_COLUMNS]; MAX_ROWS], attrs: [[0; MAX_COLUMNS]; MAX_ROWS], selected: [[false; MAX_COLUMNS]; MAX_ROWS], cursor: (0, 0), rows: [0; MAX_ROWS] };
 
 impl Shown {
+    /// Row `row` as if never drawn: the next sync draws it whole (it had
+    /// the search's bar over it, K274).
+    fn forget_row(&mut self, row: usize) {
+        if row < MAX_ROWS {
+            self.cells[row] = [u32::MAX; MAX_COLUMNS];
+            self.rows[row] = 0;
+        }
+    }
+
     /// Nothing drawn: the next sync draws every cell (a new window).
     fn forget(&mut self) {
         self.cells = [[0; MAX_COLUMNS]; MAX_ROWS];
@@ -130,8 +139,19 @@ static mut NAMES: Option<taaj::Handle> = None;
 /// again later.
 const FONT_PATIENCE: u64 = 200;
 
+/// The fonts, made the first time they are wanted - at the face and size
+/// `place` draws in (K272).
+fn glyphs(place: &Place) -> Option<&'static mut Glyphs> {
+    let glyphs = fonts(place.scale)?;
+    match place.face {
+        Face::Bitmap => glyphs.set_scale(place.scale),
+        Face::Vector(size) => glyphs.set_size(size, place.baseline as i32),
+    }
+    Some(glyphs)
+}
+
 /// The fonts, made the first time they are wanted.
-fn glyphs(scale: usize) -> Option<&'static mut Glyphs> {
+fn fonts(scale: usize) -> Option<&'static mut Glyphs> {
     // SAFETY: the only references to GLYPHS and FONT_FILES are here, one
     // at a time; one thread.
     let glyphs = unsafe { &mut *(&raw mut GLYPHS) };
@@ -242,6 +262,29 @@ const WHEEL_LINES: usize = 3;
 /// Linux's key codes for Page Up and Page Down (`Event::KeyCode`).
 const PAGE_UP: u16 = 104;
 const PAGE_DOWN: u16 = 109;
+/// And for zooming (K272): Ctrl and the keys marked 0, - and = (+ with
+/// Shift), and the keypad's - and +.
+const KEY_0: u16 = 11;
+const KEY_MINUS: u16 = 12;
+const KEY_EQUAL: u16 = 13;
+const KEY_KP_MINUS: u16 = 74;
+const KEY_KP_PLUS: u16 = 78;
+/// Ctrl+Shift+F: find (K274).
+const KEY_F: u16 = 33;
+
+/// A search through the output and the history (K274): what is being
+/// looked for, as typed after Ctrl+Shift+F, and where it was last found
+/// (a line of `Grid::lines`, a column) - shown selected.
+#[derive(Default)]
+struct Search {
+    query: Vec<char>,
+    found: Option<(usize, usize)>,
+    /// Looked for, and not there (any more, that way).
+    missed: bool,
+}
+
+/// How much of the query fits on the search's bar.
+const QUERY_MAX: usize = 64;
 
 /// Text selected with the pointer (K120): from the cell the left button
 /// went down on to the one it is over now (or came up on), in reading
@@ -351,17 +394,41 @@ fn cell(surface: &mut Surface, place: &Place, colours: &Colours, column: usize, 
     let (x0, y0) = (place.pad + column * place.cell_width, place.pad + row * place.cell_height);
     let (ink, paper) = colours.of(attr, selected);
     surface.fill(Rect::new(x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32), paper);
-    // Beyond ASCII (K43): a TrueType glyph, and the bitmap font's loop
-    // below draws only the cursor's underline.
-    let ascii = if Glyphs::wanted(c) {
-        if let Some(glyphs) = glyphs(place.scale) {
+    // Beyond ASCII (K43) - and everything, in the TrueType face (K272):
+    // a TrueType glyph, bold and italic made from it; the bitmap font's
+    // loop below draws only the lines under it.
+    let vector = matches!(place.face, Face::Vector(_));
+    let ascii = if Glyphs::wanted(c) || (vector && c != ' ') {
+        if let Some(glyphs) = glyphs(place) {
+            glyphs.set_style(attr.bold(), attr.italic());
             glyphs.draw(surface, &colours.format, c, x0 as i32, y0 as i32, place.cell_width as u32, place.cell_height as u32, ink);
+            glyphs.set_style(false, false);
         }
         b' '
     } else {
         c as u8
     };
-    bitmap(surface, place, x0, y0, ascii, attr, cursor, ink);
+    if vector {
+        lines(surface, place, x0, y0, attr, cursor, ink);
+    } else {
+        bitmap(surface, place, x0, y0, ascii, attr, cursor, ink);
+    }
+}
+
+/// The lines under a cell in the TrueType face (K272): its underline
+/// (K269) just under the baseline, and the cursor's at the cell's
+/// bottom - apart, so the two are told apart, as in the bitmap font.
+/// Each a twelfth of the cell high, at least a pixel.
+#[allow(clippy::too_many_arguments)]
+fn lines(surface: &mut Surface, place: &Place, x0: usize, y0: usize, attr: Attr, cursor: bool, ink: u32) {
+    let thick = (place.cell_height / 12).max(1);
+    let line = |surface: &mut Surface, y: usize| surface.fill(Rect::new(x0 as i32, (y0 + y) as i32, place.cell_width as u32, thick as u32), ink);
+    if attr.underline() {
+        line(surface, (place.baseline + 1).min(place.cell_height - thick));
+    }
+    if cursor {
+        line(surface, place.cell_height - thick);
+    }
 }
 
 /// The bitmap font's glyph for `ascii` at (x0, y0), in `ink`, in the
@@ -539,7 +606,7 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
         }
     }
     let ink = |item: &gui::glyphs::Item| look(item).0;
-    if let Some(glyphs) = glyphs(place.scale) {
+    if let Some(glyphs) = glyphs(place) {
         glyphs.draw_line(
             surface,
             &colours.format,
@@ -563,7 +630,10 @@ fn draw_row(whole: &mut Surface, place: &Place, colours: &Colours, grid: &Grid, 
             Some(item) => look(item).0,
             None => colours.of(grid.shown(view.back, at.min(columns - 1), row).1, selection.contains(at, row)).0,
         };
-        bitmap(surface, place, x_of(at.min(columns - 1)), y0, b' ', Attr(0), true, ink);
+        match place.face {
+            Face::Bitmap => bitmap(surface, place, x_of(at.min(columns - 1)), y0, b' ', Attr(0), true, ink),
+            Face::Vector(_) => lines(surface, place, x_of(at.min(columns - 1)), y0, Attr(0), true, ink),
+        }
     }
 }
 
@@ -782,9 +852,17 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // The view (K270): at the bottom, and back there at any key typed or
     // any text shown (as the Linux console does).
     let mut view = View::default();
-    // Shift+Page Up/Down scrolled the view (seen as a key code): the key's
-    // bytes, which come after it, are not the program's.
-    let mut paged = false;
+    // A key the terminal took for itself, by its code (Shift+Page Up,
+    // Ctrl+plus, Ctrl+Shift+F, ...): its bytes, which come right after
+    // the code, are not the program's - the next event, if it is bytes.
+    let mut swallow = false;
+    // The modifiers held, as the last key code said (K274: Ctrl+click).
+    let mut modifiers = 0u8;
+    // A Ctrl+click on a link: the pointer is the link's until the button
+    // comes up - no selection is made by it.
+    let mut on_link = false;
+    // Ctrl+Shift+F's search (K274), while its bar is open.
+    let mut search: Option<Search> = None;
     paint(&mut window, &place, &colours, grid, view, shown, &selection);
     let what = if link.is_some() { "console" } else { "another terminal" };
     // The cells' size and scale too: the languages test draws rows on the
@@ -910,14 +988,86 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                 match taaj::receive(window.handle(), &mut message, &mut handles) {
                     Ok((n, given)) => {
                         let mut handles = &handles[..given];
-                        match Event::decode(&message[..n]) {
+                        let event = Event::decode(&message[..n]);
+                        // Bytes right after a code the terminal took are
+                        // that key's: dropped. Anything else ends that.
+                        let swallowed = core::mem::take(&mut swallow) && matches!(event, Some(Event::Key(_)));
+                        if let Some(Event::KeyCode { modifiers: held, .. }) = event {
+                            modifiers = held;
+                        }
+                        if let Some(Event::Focus(_)) = event {
+                            modifiers = 0;
+                        }
+                        match event {
+                            _ if swallowed => {}
+                            // Zoom (K272): Ctrl+plus, Ctrl+minus, Ctrl+0.
+                            Some(Event::KeyCode { code: code @ (KEY_EQUAL | KEY_MINUS | KEY_0 | KEY_KP_PLUS | KEY_KP_MINUS), down: true, modifiers: held })
+                                if held & (gui::protocol::CONTROL | gui::protocol::ALT) == gui::protocol::CONTROL =>
+                            {
+                                let step = match code {
+                                    KEY_EQUAL | KEY_KP_PLUS => 1,
+                                    KEY_MINUS | KEY_KP_MINUS => -1,
+                                    _ => 0,
+                                };
+                                let face = gui::terminal::zoom(place.face, place.scale, step);
+                                if face != place.face {
+                                    place = gui::terminal::zoomed(&place, face, (font::WIDTH, font::HEIGHT), MAX_COLUMNS, MAX_ROWS);
+                                    grid.resize(place.columns, place.rows);
+                                    selection = Selection::default();
+                                    view = View::default();
+                                    paint(&mut window, &place, &colours, grid, view, shown, &selection);
+                                    match face {
+                                        Face::Bitmap => println!("[term] window {}: zoom: the bitmap font, cells {}x{}, now {}x{}", window.id(), place.cell_width, place.cell_height, place.columns, place.rows),
+                                        Face::Vector(size) => println!("[term] window {}: zoom: DejaVu Sans Mono {size} pixels per em, cells {}x{}, now {}x{}", window.id(), place.cell_width, place.cell_height, place.columns, place.rows),
+                                    }
+                                }
+                                swallow = true;
+                            }
+                            // Find (K274): the search's bar opened, or the
+                            // next match further back if it is open.
+                            Some(Event::KeyCode { code: KEY_F, down: true, modifiers: held }) if held & (gui::protocol::CONTROL | gui::protocol::SHIFT) == gui::protocol::CONTROL | gui::protocol::SHIFT => {
+                                match search.as_mut() {
+                                    Some(open) => find(open, grid, &mut view, &mut selection, true),
+                                    None => {
+                                        search = Some(Search::default());
+                                        println!("[term] window {}: find", window.id());
+                                    }
+                                }
+                                swallow = true;
+                            }
+                            // The search's keys, while its bar is open: the
+                            // query typed, Enter or Up the next match back,
+                            // Down the next forward, Escape closes it (what
+                            // was found stays selected, to be copied).
+                            Some(Event::Key(bytes)) if search.is_some() => {
+                                let open = search.as_mut().expect("is some");
+                                match bytes {
+                                    b"\x1b" => {
+                                        search = None;
+                                        shown.forget_row(place.rows - 1);
+                                    }
+                                    b"\r" | b"\x1b[A" => find(open, grid, &mut view, &mut selection, true),
+                                    b"\x1b[B" => find(open, grid, &mut view, &mut selection, false),
+                                    [0x7F] | [0x08] => {
+                                        open.query.pop();
+                                        open.found = None;
+                                        find(open, grid, &mut view, &mut selection, true);
+                                    }
+                                    _ => {
+                                        let text = core::str::from_utf8(bytes).unwrap_or("");
+                                        if !text.is_empty() && !text.chars().any(char::is_control) {
+                                            open.query.extend(text.chars().take(QUERY_MAX.saturating_sub(open.query.len())));
+                                            open.found = None;
+                                            find(open, grid, &mut view, &mut selection, true);
+                                        }
+                                    }
+                                }
+                            }
                             // Through the line discipline: shown here, and
                             // to the shell when it is a whole line (or at
                             // once, in a raw mode) - held if the shell
                             // lags, not lost (K?-lost-key).
-                            Some(Event::Key(bytes)) if paged && matches!(bytes, b"\x1b[5~" | b"\x1b[6~") => paged = false,
                             Some(Event::Key(bytes)) => {
-                                paged = false;
                                 if selection.any && !selection.dragging {
                                     selection = Selection::default();
                                 }
@@ -936,7 +1086,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 let page = place.rows.saturating_sub(1).max(1);
                                 let back = if code == PAGE_UP { view.back + page } else { view.back.saturating_sub(page) };
                                 scroll(&mut view, &mut selection, grid, back);
-                                paged = true;
+                                swallow = true;
                             }
                             // The wheel (K270): WHEEL_LINES a click, up the
                             // history when turned away from the user.
@@ -945,6 +1095,23 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                 let back = if clicks > 0 { view.back + lines } else { view.back.saturating_sub(lines) };
                                 scroll(&mut view, &mut selection, grid, back);
                             }
+                            // Ctrl+click on a link (K274): an address or a
+                            // path - opened, not selected.
+                            Some(Event::Pointer { x, y, buttons }) if buttons & 1 != 0 && !selection.dragging && (on_link || modifiers & gui::protocol::CONTROL != 0) => {
+                                if !on_link {
+                                    let (column, row) = cell_at(&place, grid, x, y);
+                                    let line: Vec<char> = (0..place.columns).map(|c| grid.shown_at(view.back, c, row)).collect();
+                                    if let Some((start, end, kind)) = gui::terminal::link_at(&line, column) {
+                                        let text: alloc::string::String = line[start..end].iter().collect();
+                                        keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+                                        follow(&window, shell_keys, &text, kind);
+                                        on_link = true;
+                                    } else {
+                                        selection.pointer((column, row), buttons);
+                                    }
+                                }
+                            }
+                            Some(Event::Pointer { buttons, .. }) if on_link => on_link = buttons & 1 != 0,
                             // Selecting with the pointer (K120).
                             Some(Event::Pointer { x, y, buttons }) => selection.pointer(cell_at(&place, grid, x, y), buttons),
                             // Ctrl+Shift+C: the selection, to the clipboard.
@@ -1093,13 +1260,87 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         if let Some(text) = spoken.as_mut().and_then(|spoken| spoken.take(taaj::ticks())) {
             window.say(text.as_bytes());
         }
-        let changed = sync(&mut window.surface(), &place, &colours, grid, view, shown, &selection);
+        let mut changed = sync(&mut window.surface(), &place, &colours, grid, view, shown, &selection);
+        // The search's bar (K274), over the bottom row - drawn again each
+        // time, as the row under it is.
+        if let Some(open) = &search {
+            changed = changed.union(&bar(&mut window.surface(), &place, &colours, open));
+            shown.forget_row(place.rows - 1);
+        }
         if !changed.is_empty() {
             if wrote > 0 {
                 window.wrote(wrote);
             }
             window.damage(changed);
         }
+    }
+}
+
+/// The next match of the search (K274) - further back (`older`) or
+/// forward from the last one, or from the end if there was none - shown:
+/// the view moved to it, and it selected. Said in the log, for the
+/// tests and for whoever reads it.
+fn find(search: &mut Search, grid: &Grid, view: &mut View, selection: &mut Selection, older: bool) {
+    if search.query.is_empty() {
+        search.missed = false;
+        return;
+    }
+    let from = search.found.unwrap_or((usize::MAX, 0));
+    let from = if search.found.is_none() && !older { (0, usize::MAX) } else { from };
+    match grid.find(&search.query, from, older) {
+        Some((line, column)) => {
+            let (back, row) = grid.view_of(line);
+            *view = View { back };
+            let end = (column + search.query.len() - 1).min(grid.size().0 - 1);
+            *selection = Selection { anchor: (column, row), end: (end, row), dragging: false, any: true };
+            search.found = Some((line, column));
+            search.missed = false;
+            println!("[term] found \"{}\": line {line} of {}, column {column}", search.query.iter().collect::<alloc::string::String>(), grid.lines());
+        }
+        None => {
+            search.missed = true;
+            println!("[term] \"{}\" not found {}", search.query.iter().collect::<alloc::string::String>(), if older { "further back" } else { "further on" });
+        }
+    }
+}
+
+/// The search's bar (K274), over the bottom row: what is looked for,
+/// inverted, and "not found" if it is not. Returns where it is.
+fn bar(surface: &mut Surface, place: &Place, colours: &Colours, search: &Search) -> Rect {
+    let row = place.rows - 1;
+    let mut text: Vec<char> = "find: ".chars().chain(search.query.iter().copied()).collect();
+    if search.missed {
+        text.extend("  (not found)".chars());
+    }
+    for column in 0..place.columns {
+        let c = text.get(column).copied().unwrap_or(' ');
+        // The cursor at the query's end.
+        cell(surface, place, colours, column, row, c, Attr(console::INVERSE), column == 6 + search.query.len(), false);
+    }
+    Rect::new(place.pad as i32, (place.pad + row * place.cell_height) as i32, (place.columns * place.cell_width) as u32, place.cell_height as u32)
+}
+
+/// A link Ctrl+clicked (K274): a path opened by the shell, which chooses
+/// the program (`abi::stream::OPEN`); an address copied to the
+/// clipboard - TheTaaJ has no browser yet (K235) to open it in.
+fn follow(window: &Window, shell_keys: Handle, text: &str, kind: Link) {
+    match kind {
+        Link::Path => {
+            let mut message = [0u8; abi::stream::OPEN.len() + abi::stream::OPEN_PATH_MAX];
+            let length = abi::stream::OPEN.len() + text.len();
+            if text.len() <= abi::stream::OPEN_PATH_MAX && abi::stream::opened(&[abi::stream::OPEN, text.as_bytes()].concat()).is_some() {
+                message[..abi::stream::OPEN.len()].copy_from_slice(abi::stream::OPEN);
+                message[abi::stream::OPEN.len()..length].copy_from_slice(text.as_bytes());
+                let _ = taaj::send(shell_keys, &message[..length], &[]);
+                println!("[term] link {text}: asked the shell to open it");
+            } else {
+                println!("[term] link {text}: not a path the shell is asked to open");
+            }
+        }
+        Link::Url => match window.copy(text.as_bytes()) {
+            Ok(()) => println!("[term] link {text}: copied to the clipboard (there is no browser yet)"),
+            Err(error) => println!("[term] link {text}: no browser yet, and not copied: {error:?}"),
+        },
     }
 }
 

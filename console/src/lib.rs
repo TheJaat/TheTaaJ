@@ -720,6 +720,82 @@ impl Grid {
         }
     }
 
+    /// Every line there is to read (K274): the history's, oldest first,
+    /// then the screen's rows. Line `n` of them is `line_at`'s.
+    pub fn lines(&self) -> usize {
+        self.history_len() + self.rows
+    }
+
+    /// The character at `column` of line `line` (`lines`): a space past
+    /// a line's end or past the last line.
+    pub fn line_at(&self, line: usize, column: usize) -> char {
+        let history = self.history_len();
+        if column >= self.columns || line >= history + self.rows {
+            return ' ';
+        }
+        // Seen from the oldest line (`back` = history), line n is row n.
+        self.shown_at(history, column, line)
+    }
+
+    /// The view (`shown`'s `back`) that shows line `line` (`lines`), as
+    /// near the middle of the screen as the text allows, and the row it
+    /// is shown on there. For a search's find (K274).
+    pub fn view_of(&self, line: usize) -> (usize, usize) {
+        let history = self.history_len();
+        let line = line.min(history + self.rows - 1);
+        // Row r of view `back` shows line history - back + r.
+        let back = (history + self.rows / 2).saturating_sub(line).min(history);
+        (back, line + back - history)
+    }
+
+    /// Where `needle` is next found (K274): the line (`lines`) and column
+    /// it starts at, searching from just before `from` towards the
+    /// oldest text (`older`), or from just after it towards the newest -
+    /// ASCII's letters matched whatever their case. A `from` past the
+    /// last line starts at the very end. A match lies within one line (a
+    /// line longer than the screen is wide is several). None if it is
+    /// nowhere further: the search does not wrap round, so that "no
+    /// more" can be said.
+    pub fn find(&self, needle: &[char], from: (usize, usize), older: bool) -> Option<(usize, usize)> {
+        let (lines, columns) = (self.lines(), self.columns);
+        if needle.is_empty() || needle.len() > columns {
+            return None;
+        }
+        let same = |a: char, b: char| a == b || a.to_ascii_lowercase() == b.to_ascii_lowercase();
+        let here = |line: usize, column: usize| (0..needle.len()).all(|k| same(self.line_at(line, column + k), needle[k]));
+        let last = columns - needle.len();
+        let (from_line, from_column) = from;
+        if older {
+            let (mut line, mut column) = if from_line >= lines { (lines - 1, last as isize) } else { (from_line, from_column.min(last + 1) as isize - 1) };
+            loop {
+                while column >= 0 {
+                    if here(line, column as usize) {
+                        return Some((line, column as usize));
+                    }
+                    column -= 1;
+                }
+                if line == 0 {
+                    return None;
+                }
+                line -= 1;
+                column = last as isize;
+            }
+        } else {
+            let (mut line, mut column) = (from_line, from_column + 1);
+            while line < lines {
+                while column <= last {
+                    if here(line, column) {
+                        return Some((line, column));
+                    }
+                    column += 1;
+                }
+                line += 1;
+                column = 0;
+            }
+            None
+        }
+    }
+
     /// One byte of a terminal stream.
     pub fn write(&mut self, byte: u8, damage: &mut impl FnMut(Damage)) {
         // Inside a control sequence (K269): the byte is its.
@@ -1580,6 +1656,54 @@ mod tests {
         let mut damage = Vec::new();
         g.write_all(s.as_bytes(), &mut |d| damage.push(d));
         damage
+    }
+
+    #[test]
+    fn a_search_finds_text_in_the_history_and_on_the_screen() {
+        let mut g = grid(10, 3);
+        // Five lines on a screen of three: two go into the history.
+        write(&mut g, "apple\nBanana\ncherry\napple pie\nend");
+        assert_eq!(g.lines(), 2 + 3);
+        assert_eq!((0..6).map(|c| g.line_at(1, c)).collect::<String>(), "Banana");
+        assert_eq!(g.line_at(4, 0), 'e');
+        assert_eq!((g.line_at(5, 0), g.line_at(0, 10)), (' ', ' '));
+        let needle: Vec<char> = "APPLE".chars().collect();
+        // From the very end towards the oldest: the newest one first.
+        let first = g.find(&needle, (usize::MAX, 0), true);
+        assert_eq!(first, Some((3, 0)));
+        let second = g.find(&needle, first.unwrap(), true);
+        assert_eq!(second, Some((0, 0)));
+        // None older: no wrapping round.
+        assert_eq!(g.find(&needle, second.unwrap(), true), None);
+        // And back towards the newest.
+        assert_eq!(g.find(&needle, (0, 0), false), Some((3, 0)));
+        assert_eq!(g.find(&needle, (3, 0), false), None);
+        // Several on a line, from the right.
+        let mut g = grid(12, 2);
+        write(&mut g, "ab ab ab");
+        let ab: Vec<char> = "ab".chars().collect();
+        assert_eq!(g.find(&ab, (usize::MAX, 0), true), Some((0, 6)));
+        assert_eq!(g.find(&ab, (0, 6), true), Some((0, 3)));
+        // Nothing, or more than a line, is never found.
+        assert_eq!(g.find(&[], (0, 0), false), None);
+        assert_eq!(g.find(&['x'; 13], (0, 0), false), None);
+    }
+
+    #[test]
+    fn the_view_of_a_line_shows_it() {
+        let mut g = grid(10, 4);
+        for n in 0..20 {
+            write(&mut g, &format!("line {n}\n"));
+        }
+        let history = g.history_len();
+        for line in [0, 3, history - 1, history, g.lines() - 1] {
+            let (back, row) = g.view_of(line);
+            assert!(back <= history && row < 4, "line {line}: back {back} row {row}");
+            // The row shows the line.
+            let shown: String = (0..10).map(|c| g.shown_at(back, c, row)).collect();
+            let wanted: String = (0..10).map(|c| g.line_at(line, c)).collect();
+            assert_eq!(shown, wanted, "line {line}");
+        }
     }
 
     #[test]
