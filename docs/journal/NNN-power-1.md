@@ -33,7 +33,9 @@
   - `gui` (5 new, `idle`): blanking after the time and not before, input moving it on; the waking key, its repeat and release swallowed while another key passes; a release or the pointer waking it; never; a new time counted from now; minutes as ticks, 4 hours at most.
   - `kernel64` (5 new, `thermal`): leaf 6's bits (none for QEMU's and KVM's, ARAT alone not a sensor); TjMax's bits or 100; readings, invalid ones, never below 0; hot said once with hysteresis; critical said once while it lasts.
 - **Builds:** the x86_64 kernel and ISO, the AArch64 kernel, the user programs.
-- **Boots, under the test lock:** see the testing note - `screen64-test` (the firmware's framebuffer and a virtio GPU), and a boot that types `temp`.
+- **Boots, under the test lock** (KVM), from a copy of this branch's ISO and a test disk made by its Makefile:
+  - `screen-test.sh x86_64` (what `screen64-test` runs - the firmware's framebuffer, a big screen, and a virtio GPU): passed; the display says `the screen goes off after 10 minutes without a key or the pointer`.
+  - a boot typing `temp`: the kernel said `[thermal] no temperature sensor this kernel can read (CPUID leaf 6, Intel only)`, and `temp: no temperature sensor this system can read (an emulator's CPU, AMD's, or AArch64's)`; the next line ran (`== end ==`).
 
 ## Bugs
 
