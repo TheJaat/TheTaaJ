@@ -25,13 +25,14 @@
 //! (abi::CHANNEL_QUEUE_MAX messages) - a longer one is refused rather
 //! than left waiting for a reader that has not started.
 
-use crate::sh::{Command, Kind, Redirection, Shell, System};
+use crate::sh::{Command, Disposition, Kind, Redirection, Shell, System};
 use crate::spawn::{close_fd, output_flags, reap, start_jobs, Action, Failed, Job, INPUT_FLAGS, READ_WRITE_FLAGS};
 use alloc::ffi::CString;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, CStr};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// TheTaaJ, as the shell sees it.
 struct TheTaaJ {
@@ -203,6 +204,27 @@ impl TheTaaJ {
     }
 }
 
+/// The signals caught for `trap` and not yet run, a bit each.
+static CAUGHT: AtomicU64 = AtomicU64::new(0);
+
+/// A trapped signal's handler: it only says the signal came.
+extern "C" fn on_signal(signal: c_int) {
+    if (1..64).contains(&signal) {
+        CAUGHT.fetch_or(1 << signal, Ordering::AcqRel);
+    }
+}
+
+/// signal.h's SIG_DFL, SIG_IGN and SIG_ERR.
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+const SIG_ERR: usize = usize::MAX;
+
+extern "C" {
+    /// signal.c's `signal`.
+    #[link_name = "signal"]
+    fn signal_c(signal: c_int, handler: usize) -> usize;
+}
+
 impl System for TheTaaJ {
     /// Each descriptor changed, with a copy of what it was (-1 if it was
     /// not open).
@@ -234,17 +256,74 @@ impl System for TheTaaJ {
     }
 
     fn pipeline(&mut self, commands: &[Command]) -> i32 {
-        let Some((jobs, heres)) = self.jobs(commands) else { return 1 };
+        self.pipeline_statuses(commands).last().copied().unwrap_or(0)
+    }
+
+    /// Each command's status, in order: every one is waited for.
+    fn pipeline_statuses(&mut self, commands: &[Command]) -> Vec<i32> {
+        let Some((jobs, heres)) = self.jobs(commands) else { return alloc::vec![1] };
         let started = start_jobs(&jobs, None, None, "sh");
         heres.into_iter().for_each(|fd| close_fd(Some(fd)));
         match started {
-            Ok(ids) => ids.into_iter().fold(0, |_, id| status_of(reap(id))),
-            Err(Failed::NotStarted(code)) if code == crate::errno::ENOEXEC => 126,
-            Err(Failed::NotStarted(_)) => 127,
+            Ok(ids) => ids.into_iter().map(|id| status_of(reap(id))).collect(),
+            Err(Failed::NotStarted(code)) if code == crate::errno::ENOEXEC => alloc::vec![126],
+            Err(Failed::NotStarted(_)) => alloc::vec![127],
             // Not given the right to start programs, or no descriptor
             // for a pipe: said already.
-            Err(Failed::Refused(_)) => 126,
+            Err(Failed::Refused(_)) => alloc::vec![126],
         }
+    }
+
+    /// Through libc's `signal` (signal.c): a caught signal sets its bit
+    /// in CAUGHT, and the shell runs its trap between commands.
+    fn trap_signal(&mut self, signal: c_int, how: Disposition) -> bool {
+        let handler = match how {
+            Disposition::Catch => on_signal as extern "C" fn(c_int) as usize,
+            Disposition::Ignore => SIG_IGN,
+            Disposition::Default => SIG_DFL,
+        };
+        // SAFETY: a signal number and a handler, as signal.c takes them;
+        // on_signal only sets a bit of an atomic.
+        !(1..64).contains(&signal) || unsafe { signal_c(signal, handler) } != SIG_ERR
+    }
+
+    fn caught(&mut self) -> Option<c_int> {
+        let pending = CAUGHT.load(Ordering::Acquire);
+        if pending == 0 {
+            return None;
+        }
+        let signal = pending.trailing_zeros();
+        CAUGHT.fetch_and(!(1 << signal), Ordering::AcqRel);
+        Some(signal as c_int)
+    }
+
+    fn find_program(&mut self, name: &str) -> Option<String> {
+        crate::spawn::find_command(name)
+    }
+
+    fn limit(&mut self, resource: c_int) -> Option<(u64, u64)> {
+        let mut limit = crate::system::Rlimit { current: 0, maximum: 0 };
+        // SAFETY: `limit` is writable.
+        (unsafe { crate::system::getrlimit(resource, &mut limit) } == 0).then_some((limit.current, limit.maximum))
+    }
+
+    fn set_limit(&mut self, resource: c_int, soft: Option<u64>, hard: Option<u64>) -> Result<(), String> {
+        let (now_soft, now_hard) = self.limit(resource).ok_or_else(|| String::from("no such limit"))?;
+        let wanted = crate::system::Rlimit { current: soft.unwrap_or(now_soft), maximum: hard.unwrap_or(now_hard) };
+        // SAFETY: `wanted` is readable.
+        match unsafe { crate::system::setrlimit(resource, &wanted) } {
+            0 => Ok(()),
+            _ => Err(String::from("this limit cannot be raised, or changed, here")),
+        }
+    }
+
+    fn set_umask(&mut self, mask: u32) {
+        crate::status::umask(mask);
+    }
+
+    /// This shell's own time; its children's is not counted here.
+    fn cpu_times(&mut self) -> (Option<u64>, Option<u64>) {
+        (Some(taaj::process_cpu_ns()), None)
     }
 
     fn capture(&mut self, command: &Command) -> (String, i32) {
