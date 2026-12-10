@@ -33,12 +33,6 @@ K259 step 3 asked init to start the shell and the desktop sooner; step 4, to sta
   - `net64-test`: the network still comes up, now after the shell.
   - `handles64-test`: `fs tmp`.
 
-## Testing note
-
-- `servicefile`'s `init_conf_keeps_its_order_promises` reads the real `init.conf`. It fails if the shell is moved after the network, if the registry, fs, logd, swapd or settingsd are moved after the shell, or if `power` is not last.
-- For the night: `make boot-timeline` on `main` and on this branch (the median of `[shell] ready` after `[kernel] boot done`), `boot64-test`, `boot64-uefi-test`, `smp64-test`, `power64-test`, `net64-test`, `handles64-test`.
-- Order changes in `init.conf` also change the stop order (K149, the reverse). Check what stops before what, not only what starts first.
-
 ## Bugs
 
 None found: the boot tests run tonight.
@@ -47,3 +41,9 @@ None found: the boot tests run tonight.
 
 - **The gain is small by design.** Init's part was 0.1-0.2 s, and the night's timeline will say how much of it moved. The boot's big parts are elsewhere: the self-tests (about 6 s under KVM; `selftest=quick`, the user's decision), the firmware (1.1-1.5 s of OVMF), and stage 2 reading the kernel (0.6 s, BIOS).
 - K259 steps 5-6: programs started faster (K212) and a real PC's time (K1-K4).
+
+## Testing note
+
+- `servicefile`'s `init_conf_keeps_its_order_promises` reads the real `init.conf`. It fails if the shell is moved after the network, if the registry, fs, logd, swapd or settingsd are moved after the shell, or if `power` is not last.
+- For the night: `make boot-timeline` on `main` and on this branch (the median of `[shell] ready` after `[kernel] boot done`), `boot64-test`, `boot64-uefi-test`, `smp64-test`, `power64-test`, `net64-test`, `handles64-test`.
+- Order changes in `init.conf` also change the stop order (K149, the reverse). Check what stops before what, not only what starts first.
