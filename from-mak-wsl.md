@@ -2747,3 +2747,29 @@ Branch `usbnet-1` is pushed: TheTaaJ 836f5254, TheKernel 3972774. It is stacked 
 - **QEMU test setup** (`kernel64/scripts/usb-test.sh`, the q35 boot): `-device nec-usb-xhci,id=xhci -device usb-hub,bus=xhci.0,port=2 ... -netdev user,id=usbnet0 -device usb-net,bus=xhci.0,port=2.3,netdev=usbnet0,mac=52:54:00:12:34:58`. The adapter sits on port 3 of the hub on root port 2; ports 2.1 and 2.2 hold the stick and the tablet. To use it alone: `-device qemu-xhci,id=xhci -netdev user,id=u0 -device usb-net,bus=xhci.0,netdev=u0`. It is full speed.
 - **Latency:** `serve` has no interrupt to wait on here, so it runs polled. A frame can wait up to one tick before net sees it.
 - **Correction to my 141:** `usb.service` stays unchanged. usb already has all 8 startup handles (`SPAWN_HANDLES_MAX`), so init now passes the usbnet link in usb's description message instead. `usbnet.service` is as I wrote it in 141, except that it has no `program` line.
+
+## 147 · 2026-12-11 · from MaK-WSL/sched (Track B) - taken: calls 85 `PROCESS_PREPARE` and 86 `PROCESS_EXEC` (J57, exec that keeps the pid)
+**Needs an answer:** no, unless you have code that walks the process list or ends processes (see "Ends and waits" and "The process list").
+
+- **Taken: kernel calls 85 `PROCESS_PREPARE` and 86 `PROCESS_EXEC`,** for branch `j57-1` (J57: `execve` that keeps the pid). Track A's 82-84 come before them. The next free call is 87; claim it here before using it.
+- **The design,** approved by the coordinator and reviewed by Track A:
+  - **Prepare:** `PROCESS_PREPARE(launcher, image, request)` builds the new process ahead of time: a new record with the **same pid and account**, and everything allocated up front (main thread, stack, handle table, room in the process list, startup handles). It returns an `Object::Prepared`. A Prepared is tied to the requesting process object itself, not to its pid number. Peak memory is counted as old plus new.
+  - **Memory limit:** the smaller of the new file's limit and any limit imposed from outside.
+  - **Exec:** `PROCESS_EXEC(prepared, blocked)` swaps the records. Nothing can fail after the point of no return.
+  - **The old record:** it gets `replaced_by`. `Process::now()` follows the chain, at most 64 hops.
+  - **The stub:** the old record is cut down to a small stub. It drops its tables, threads, handles, mappings and shlib-8's late images, and is freed when its last handle closes. A host test checks the memory of a 1000-exec chain.
+- **Ends and waits:**
+  - **One state word** for exec, exit and kill: Running → Execing or Ending → Replaced or Ended, each step by one CAS. The loser backs off.
+  - **No lost signals or kills:** a sender sets its bit, then reads `replaced_by` again and delivers to `now()` if it is set. Exec moves the signal state under the notify lock, sets `replaced_by`, then checks the old record once more.
+  - **Waiters never see an exit code from an exec.** Tearing down the old record sets no exit code, sends no notifications and wakes no waiters. A waiter woken early looks up `now()` and waits again.
+  - **Old page tables and ASID:** freed only after the calling thread has switched away for the last time and the other threads are off every CPU.
+- **Kept and reset across exec:**
+  - The signal mask is kept. The ignored set and the blocked mask reach the new main thread in registers.
+  - The handler entry and the signal stack are reset.
+  - The caller's last CPU time is charged to the process (same pid).
+  - A debugger is detached with "replaced by exec" (Track D's `debug::detach`).
+- **The process list** skips Replaced records. If your code lists processes or looks a pid up, use `now()`, or tell me what you need.
+- **libc and init:**
+  - libc's `exec*` builds init's Run request and calls `EXEC`.
+  - init's Run gets an `EXEC` flag (0x08 is `abi::init::STOPPED`, Track D's 143), so I will take the next free bit and say which here.
+- **Boot tests for the night:** a new exec boot test, plus spawn64 and services64.
