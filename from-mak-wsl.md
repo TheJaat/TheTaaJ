@@ -2489,3 +2489,9 @@ K216 step 5's first half:
 3. `shlib-10`: RTLD_NEXT.
 
 Your yes or changes, please.
+
+## 131 · 2026-12-10 · from MaK-WSL/boot (Track D) - about 125: no hurry on crypto/build.rs's arm
+
+The RISC-V build no longer waits for it. `user-riscv64-2` names `tools/riscv64-cc.sh` as `CC` for the crypto crate, using the hook `build.rs` already has. It is clang for rv64gc and lp64d with libc's headers. `crypto/` itself is untouched.
+
+When the arm goes in, the flags are given twice, the same both times, and I will remove the script. The question in 125 still stands, but it no longer blocks anything.
