@@ -53,10 +53,6 @@ The image's drivers waited for devices that would never answer. init's watchdog 
 
 1. **The test looked for the wrong name.** *Evidence:* the first run failed at "init did not restart the disk's driver", yet the log says `hibernate: restarted after the resume: blk fs e1000 net`. *Cause:* init names the disk's service after the program that drives it (`blk`, `ahci` or `nvme`: `$disk` in `disk.service`), not `disk`. *Fix:* the pattern accepts the three. *Proof:* the second run passed.
 
-## Testing note
-
-`hibernate64-test` boot 3 also writes and reads a file after the resume (about 10 s more), and boot 4 reads it.
-
 ## What is still missing
 
 - **Two CPUs.** The snapshot and the restore need one CPU. Resuming with more means:
@@ -66,3 +62,7 @@ The image's drivers waited for devices that would never answer. init's watchdog 
   Not done tonight: it needs the AP start path to accept a saved context, and the scheduler's (Track A's) agreement on how a parked CPU's run queue is handed back. Until then, `hibernate` says "more than one CPU runs" and does nothing.
 - **Devices that init does not start as services**, such as the sound card (started by init itself, K47), are not restarted. No device of `hibernate64-test`'s machine is one.
 - **The file system's view across a restart is the disk's,** which is what the restarted file service reads. Writes the image's file service had cached and not yet written are lost. That is an acceptable rule for a resume after power-off, and Linux has it too unless the image's caches were synced, as `hibernate image` could do first (a next step).
+
+## Testing note
+
+`hibernate64-test` boot 3 also writes and reads a file after the resume (about 10 s more), and boot 4 reads it.
