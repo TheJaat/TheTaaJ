@@ -226,8 +226,11 @@ impl Random {
 fn random_ops(seed: u64, count: usize) -> Vec<Op> {
     let mut r = Random(seed);
     let long = "a name of more than fifteen units, to need three name entries";
+    // And two of 255 units: sets of 19 entries, longer than a sector.
+    let longest = "x".repeat(255);
+    let widest = "é".repeat(255);
     let pick = |r: &mut Random| -> String {
-        let names = ["a", "b", "c", "d", "dir", "e", long];
+        let names = ["a", "b", "c", "d", "dir", "e", long, &longest, &widest];
         let mut path = String::from(names[r.below(names.len() as u64) as usize]);
         if r.below(3) == 0 {
             path = format!("{}/{path}", ["dir", "d", "c"][r.below(3) as usize]);
@@ -627,13 +630,41 @@ fn touched(op: &Op) -> Vec<String> {
 #[test]
 fn cut_off_after_any_write_a_volume_loses_at_most_clusters() {
     let (base, ops) = crash_run();
+    cut_everywhere(&base, &ops, "cut");
+}
+
+/// Names of 255 units: sets of 19 entries, longer than a sector - made,
+/// moved across directories, written to (their sets rewritten) and
+/// removed, cut off after each write.
+#[test]
+fn cut_off_after_any_write_a_set_longer_than_a_sector_is_whole_or_gone() {
+    let long = "L".repeat(255);
+    let other = "é".repeat(255);
+    let image = Builder::new(9, 1, 200).image(&[file("kept", b"kept".to_vec(), Layout::Chained), dir("docs", vec![])]);
+    let ops = vec![
+        Op::Write(long.clone(), 0, b"a file with a long name".to_vec()),
+        Op::Write("a short one".into(), 0, b"short".to_vec()),
+        Op::Rename(long.clone(), format!("docs/{other}")),
+        Op::Write(format!("docs/{other}"), 23, b", grown".to_vec()),
+        Op::Remove("a short one".into()),
+        Op::Remove(format!("docs/{other}")),
+        Op::Flush,
+    ];
+    cut_everywhere(&image, &ops, "long-cut");
+}
+
+/// `ops` on `base`, cut off after each of their sector writes: each cut
+/// volume readable, its clusters held as they may be, every file the
+/// model finished read back; written out for exfat-check.sh as
+/// crash/PREFIX-K.img.
+fn cut_everywhere(base: &[u8], ops: &[Op], prefix: &str) {
     // How many sector writes the whole run takes.
-    let mut v = mount(MemDisk { bytes: base.clone(), writes_left: Some(usize::MAX) });
-    for op in &ops {
+    let mut v = mount(MemDisk { bytes: base.to_vec(), writes_left: Some(usize::MAX) });
+    for op in ops {
         run(&mut v, op).unwrap();
     }
     let total = usize::MAX - v.device.writes_left.unwrap();
-    assert!(total > 50, "{total} writes");
+    assert!(total > 20, "{total} writes");
     assert!(!mount(MemDisk { bytes: v.into_device().bytes, writes_left: None }).dirty(), "the whole run: clean");
     let samples = sample_dir().map(|d| {
         let dir = format!("{d}/crash");
@@ -642,7 +673,7 @@ fn cut_off_after_any_write_a_volume_loses_at_most_clusters() {
     });
     let mut cut_in = BTreeMap::new();
     for k in 0..=total {
-        let mut v = mount(MemDisk { bytes: base.clone(), writes_left: Some(k) });
+        let mut v = mount(MemDisk { bytes: base.to_vec(), writes_left: Some(k) });
         let mut model = snapshot(&mut v);
         let mut in_flight = None;
         for (n, op) in ops.iter().enumerate() {
@@ -677,11 +708,39 @@ fn cut_off_after_any_write_a_volume_loses_at_most_clusters() {
         }
         *cut_in.entry(in_flight).or_insert(0) += 1;
         if let Some(dir) = &samples {
-            std::fs::write(format!("{dir}/cut-{k:04}.img"), &v.device.bytes).unwrap();
+            std::fs::write(format!("{dir}/{prefix}-{k:04}.img"), &v.device.bytes).unwrap();
         }
     }
     // Every op was cut off somewhere in it.
     for n in 0..ops.len() {
         assert!(cut_in.contains_key(&Some(n)), "op {n} was never cut: {cut_in:?}");
     }
+}
+
+#[test]
+fn names_of_64_to_255_units_are_made_read_moved_and_removed() {
+    let mut v = empty(400);
+    v.make_directory("d").unwrap();
+    for (n, unit) in [(64, "a"), (65, "b"), (200, "c"), (255, "d"), (255, "é")] {
+        let name = unit.repeat(n);
+        v.write(&name, 0, name.as_bytes()).unwrap();
+        let entry = v.find(&name.to_uppercase()).unwrap();
+        // Its set: a file entry, a stream entry, a name entry per 15.
+        assert_eq!(entry.set.len() / ENTRY, 2 + n.div_ceil(15), "{n} {unit}");
+        // Its first two entries - what a rewrite writes - in one sector.
+        let (_, at) = entry.place.unwrap();
+        assert_eq!(at / 512, (at + 63) / 512, "{n} {unit}");
+        assert_eq!(read_all(&mut v, &name), name.as_bytes());
+        assert!(names(&mut v, "").contains(&name));
+        let moved = format!("d/{}", "z".repeat(n));
+        v.rename(&name, &moved).unwrap();
+        v.write(&moved, name.len() as u64, b"!").unwrap();
+        assert_eq!(read_all(&mut v, &moved).len(), name.len() + 1);
+        v.remove(&moved).unwrap();
+        assert!(names(&mut v, "d").is_empty());
+    }
+    assert_eq!(v.write(&"e".repeat(256), 0, b"x"), Err(Error::Name));
+    v.flush().unwrap();
+    let mut v = mount(v.into_device());
+    assert_eq!(names(&mut v, ""), ["d"]);
 }

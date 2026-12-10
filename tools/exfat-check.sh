@@ -24,7 +24,10 @@
 #     (crash/cut-*.img) are clean to fsck.exfat, or hold only what a cut
 #     can leave: clusters marked used past a file's end ("more clusters
 #     are allocated") and, from a move cut in two, two names for one
-#     file ("already allocated for the other file"); and fsck.exfat -y
+#     file ("already allocated for the other file"); and, from a set
+#     longer than a sector cut between its two writes, secondary entries
+#     with no file entry ("unknown entry type 0xc0" or "0xc1"), which the
+#     reader passes over; and fsck.exfat -y
 #     makes them clean. (That every finished file reads back is the
 #     test's own check.)
 
@@ -91,7 +94,7 @@ for image in "$SAMPLES"/crash/*.img; do
     [ -e "$image" ] || fail "no cut-off volumes in $SAMPLES/crash"
     "$TOOL" "$image" exfat tree > /dev/null || fail "the reader cannot walk the cut-off $image"
     if ! fsck.exfat -n "$image" > "$WORK/fsck" 2>&1; then
-        other=$(grep 'ERROR' "$WORK/fsck" | grep -v 'more clusters are allocated' | grep -v 'cluster is already allocated for the other file')
+        other=$(grep 'ERROR' "$WORK/fsck" | grep -v 'more clusters are allocated' | grep -v 'cluster is already allocated for the other file' | grep -v 'unknown entry type 0xc[01] ')
         [ -z "$other" ] || fail "cut off, $image has more than clusters past an end or a move in two: $other"
         cp "$image" "$WORK/fix.img"
         fsck.exfat -y "$WORK/fix.img" > /dev/null 2>&1

@@ -33,6 +33,8 @@ pub mod dev;
 pub mod disk;
 pub mod exfat;
 pub mod ext4;
+#[cfg(test)]
+mod long_names;
 pub mod ntfs;
 pub mod fat;
 pub mod live;
