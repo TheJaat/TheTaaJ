@@ -364,7 +364,7 @@ impl Driver {
     /// hands it to its class driver. A hub is kept here, and each device
     /// on its ports enumerated and adopted in turn (K2, journal entry
     /// 260).
-    fn adopt(&mut self, attached: Attached) {
+    fn adopt(&mut self, mut attached: Attached) {
         let port = Place(attached.port, attached.route);
         let (vendor, product, speed) = (attached.vendor, attached.product, attached.speed.name());
         let slot = usize::from(attached.slot) - 1;
@@ -396,6 +396,22 @@ impl Driver {
             }
             return;
         }
+        // Report-protocol functions' descriptors, read first: one that
+        // cannot be read is dropped (its endpoint left unread), so a
+        // device with nothing else to drive goes the not-driven way
+        // below - its slot freed, its port suspendable - rather than
+        // being kept with nothing driven.
+        let mut reports = [0; 2];
+        for n in 0..attached.functions.len() {
+            let Some(function) = attached.functions[n].filter(|f| f.kind == Kind::Report) else { continue };
+            match self.descriptor_memory(attached.slot, &function) {
+                Ok(memory) => reports[n] = memory,
+                Err(why) => {
+                    println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, HID - not driven: {why}");
+                    attached.functions[n] = None;
+                }
+            }
+        }
         if attached.functions.iter().all(Option::is_none) {
             match attached.storage_problem {
                 Some(why) => println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, mass storage - not driven: {why}"),
@@ -411,22 +427,11 @@ impl Driver {
             }
             return;
         }
-        let mut reports = [0; 2];
-        for (n, function) in attached.functions.iter().enumerate() {
-            let Some(function) = function else { continue };
+        for function in attached.functions.iter().flatten() {
             let what = match function.kind {
                 Kind::Keyboard => "keyboard",
                 Kind::Mouse => "mouse",
-                Kind::Report => match self.descriptor_memory(attached.slot, function) {
-                    Ok(memory) => {
-                        reports[n] = memory;
-                        "HID device (report protocol)"
-                    }
-                    Err(why) => {
-                        println!("[usb] port {port}: {vendor:04x}:{product:04x}, {speed}, HID - not driven: {why}");
-                        continue;
-                    }
-                },
+                Kind::Report => "HID device (report protocol)",
             };
             println!("[usb] port {port}: {what} ({vendor:04x}:{product:04x}, {speed}) ready");
         }

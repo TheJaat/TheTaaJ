@@ -84,6 +84,11 @@ The coordinator's rules for it (2026-12-10):
    - Fix: the tablet moved to q35 (behind its hub, on port 2.2), which has no mouse. The PC keeps a device that is not driven for the "named once" check: a smart card reader (`usb-ccid`, class 0x0B, now named in `class_name`).
    - Proof: for the night (below). This is from QEMU's `hid_pointer_activate` as I know it, not yet seen in a boot.
 
+5. **A report device whose descriptor could not be read was kept, driving nothing.** `adopt` logged "not driven" for the function but still put the device in use, so it held its slot, was handed to no one, and could never be suspended (Track C's usb-suspend-1 and hub-suspend-1 suspend only devices that go the not-driven way).
+   - Evidence: found while reviewing hub-suspend-1 against this branch.
+   - Fix: the descriptors are read before the not-driven check. A function whose descriptor fails is dropped, so a device left with nothing goes the not-driven way: its slot is disabled, its port is marked, and it is kept for suspend.
+   - Proof: `cargo check --bins` for both CPUs. A boot with a device whose report descriptor fails is not in usb-test (QEMU's devices all answer).
+
 ## How I checked it
 
 - `cargo test` in `hid`: 10 passed, 4 new:
