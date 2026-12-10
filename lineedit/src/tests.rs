@@ -993,3 +993,31 @@ fn a_cut_paste_is_said_and_needs_a_second_enter() {
     t.keys(b"y\n");
     assert_eq!(t.lines.last().map(String::as_str), Some("y"));
 }
+
+#[test]
+fn history_lists_numbers_finds_and_clears() {
+    // shell-17.
+    assert_eq!(history_ask(&[]), Ok(HistoryAsk::All));
+    assert_eq!(history_ask(&["3"]), Ok(HistoryAsk::Last(3)));
+    assert_eq!(history_ask(&["99999999999999999999999"]), Ok(HistoryAsk::Last(usize::MAX)));
+    assert_eq!(history_ask(&["-c"]), Ok(HistoryAsk::Clear));
+    assert_eq!(history_ask(&["cd", "/bin"]), Ok(HistoryAsk::Matching("cd /bin".to_string())));
+    assert_eq!(history_ask(&["--", "-c"]), Ok(HistoryAsk::Matching("-c".to_string())));
+    assert_eq!(history_ask(&["--", "12"]), Ok(HistoryAsk::Matching("12".to_string())));
+    assert!(history_ask(&["-x"]).is_err());
+    assert_eq!(history_ask(&["-"]), Ok(HistoryAsk::Matching("-".to_string())));
+    let mut t = Typing::new(80);
+    t.keys(b"ls\ncd /bin\necho hi\n\x1b[200~a\nb\x1b[201~\n");
+    let listed = t.editor.history_listing(&HistoryAsk::All);
+    assert_eq!(listed, vec![(1, "ls".to_string()), (2, "cd /bin".to_string()), (3, "echo hi".to_string()), (4, "a\u{21B5}b".to_string())]);
+    assert_eq!(t.editor.history_listing(&HistoryAsk::Last(2)).iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![3, 4]);
+    assert_eq!(t.editor.history_listing(&HistoryAsk::Last(0)), vec![]);
+    assert_eq!(t.editor.history_listing(&HistoryAsk::Matching("c".to_string())).iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(shown_history_line("x\x1b[2Jy\u{85}"), "x?[2Jy?");
+    // Cleared: nothing listed, Up finds nothing, nothing left to save.
+    t.editor.clear_history();
+    assert!(t.editor.history_listing(&HistoryAsk::All).is_empty());
+    assert_eq!(t.editor.to_save(""), "");
+    t.keys(b"\x1b[A");
+    assert_eq!(t.line(), "");
+}

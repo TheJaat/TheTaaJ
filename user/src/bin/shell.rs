@@ -159,7 +159,7 @@ fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
 /// stand first. (echo, cd, pwd, exit and source are the language's
 /// builtins, sh.rs's, since J82.)
 const OWN_COMMANDS: &[&str] =
-    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal"];
+    &["help", "clear", "uptime", "mem", "ps", "time", "run", "with", "fs", "display", "disk", "jobs", "kill", "wait", "services", "registry", "poweroff", "reboot", "stty", "terminal", "history"];
 /// The largest script `source` and `.` read - and the most a `read`
 /// takes in from a file at once.
 const SCRIPT_MAX: u64 = 64 * 1024;
@@ -253,6 +253,7 @@ const HELP: &[(&str, &str)] = &[
     ("; && ||", "A; B, A && B, A || B   one, then the other; B if A worked; B if it did not\n"),
     ("if while for case function", "if, while, for, case, NAME() { ...; }   the shell's language (sh)\n"),
     ("variables $ $? $( *", "NAME=value, $NAME, $?, $(COMMAND), *.c   variables; the last status;\n  a command's output; the files that match\n"),
+    ("history", "history   the lines typed, numbered, oldest first\nhistory N   the last N\nhistory TEXT   those holding TEXT (history -- TEXT: even a number or -c)\nhistory -c   forget them, here and in the history file, at once\n"),
     ("& jobs kill wait", "COMMAND &   run in the background\njobs   list the jobs in the background\nkill N   end job N\nwait   wait for them all (Ctrl+C: stop waiting)\n"),
     ("cd pwd", "cd [DIR], pwd   go to DIR (to the root); say where this is\n"),
     ("time", "time COMMAND   run COMMAND, and say how long it took\n"),
@@ -1239,6 +1240,7 @@ impl Shell {
             "mem" => self.mem(),
             "ps" => self.ps(),
             "jobs" => self.list_jobs(),
+            "history" => self.history(arguments),
             // Until every background job is over, or Ctrl+C. The next
             // prompt says how each ended.
             "wait" => {
@@ -2748,6 +2750,47 @@ impl Shell {
     }
 
     /// `jobs`: the background jobs, by number.
+    /// `history` (shell-17): lists the lines typed, or forgets them.
+    /// Shown with control characters made visible: the lines are what
+    /// was typed or pasted, and listing one must not act on the screen.
+    fn history(&self, arguments: &[String]) {
+        let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let ask = match lineedit::history_ask(&words) {
+            Ok(ask) => ask,
+            Err(error) => return say!(self, "{error}\n"),
+        };
+        if ask == lineedit::HistoryAsk::Clear {
+            return self.clear_history();
+        }
+        // Made first, written after: the editor is not borrowed while
+        // writing.
+        let lines = self.editor.borrow().history_listing(&ask);
+        let width = lines.last().map_or(1, |(n, _)| alloc::format!("{n}").len());
+        for (n, line) in lines {
+            let mut text = String::new();
+            let _ = write!(text, "{n:>width$}  {line}\n");
+            self.write(text.as_bytes());
+        }
+    }
+
+    /// `history -c` (shell-17): the lines forgotten here, and the
+    /// history file removed now, not at the next save - whoever clears
+    /// it (a password typed at the prompt by mistake) wants it gone at
+    /// once, and a crash before `exit` would have kept it. One request,
+    /// so whole or nothing: the file is there as it was, or not at all.
+    /// Another terminal's shell still holds what it read, and saves its
+    /// own lines at its `exit`.
+    fn clear_history(&self) {
+        self.editor.borrow_mut().clear_history();
+        let Some(files) = self.history_files() else {
+            return self.write(b"history: forgotten here; there is no file service for the file\n");
+        };
+        match files.remove(HISTORY_FILE) {
+            Ok(()) | Err(FileError::Refused(taaj::files::Status::NotFound)) => self.write(b"history: forgotten, and the file removed\n"),
+            Err(error) => say!(self, "history: forgotten here, but {HISTORY_FILE} was not removed: {}\n", error.describe()),
+        }
+    }
+
     fn list_jobs(&self) {
         // The lines are made first and written after: `write` must not
         // run while the list is borrowed, if only by habit.

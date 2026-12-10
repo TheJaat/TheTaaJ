@@ -34,6 +34,7 @@ To stop it from inside: `poweroff` (or `reboot`). The services are stopped first
 | `cat notes > copy`, `>> log`, `< input` | Output into a file, added to one; input from one |
 | `cat long \| wc` | What the first prints is what the second reads |
 | `primes &` | Run in the background; `jobs` lists those, `kill 1` ends job 1, `wait` waits for them all |
+| `history` | The lines typed, numbered, oldest first; `history 20` the last 20, `history cd` those holding `cd`, `history -c` forgets them and removes the history file at once |
 | `time cat long` | Run it, and say how long it took |
 | `cd docs`, `cd ..`, `cd`, `pwd` | Move around the directories; `cd` alone goes to the root |
 | `source script` | Run a file's lines as commands; stop at the first that fails |

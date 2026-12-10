@@ -493,6 +493,40 @@ pub fn visible_cells(text: &str) -> usize {
     cells_so_far
 }
 
+/// What `history` was asked (shell-17).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryAsk {
+    /// Every line.
+    All,
+    /// The newest N.
+    Last(usize),
+    /// Those holding this text.
+    Matching(String),
+    /// Forgotten, here and in the file (`-c`).
+    Clear,
+}
+
+/// `history`'s arguments (shell-17): none, a number, `-c`, or text to
+/// look for (several words: one text, as typed between them); `--`
+/// makes what follows text even if it is a number or `-c`.
+pub fn history_ask(arguments: &[&str]) -> Result<HistoryAsk, String> {
+    match arguments {
+        [] => Ok(HistoryAsk::All),
+        ["-c"] => Ok(HistoryAsk::Clear),
+        ["--", rest @ ..] if !rest.is_empty() => Ok(HistoryAsk::Matching(rest.join(" "))),
+        [number] if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) => Ok(HistoryAsk::Last(number.parse().unwrap_or(usize::MAX))),
+        [option, ..] if option.starts_with('-') && *option != "-" => Err(alloc::format!("history: {option}: not an option (history [N | -c | TEXT])")),
+        words => Ok(HistoryAsk::Matching(words.join(" "))),
+    }
+}
+
+/// A history line as `history` shows it (shell-17): a pasted line end
+/// or tab as the editor shows them (↵, ⇥), any other control character
+/// as '?' - a line is listed, never acted on by the terminal.
+pub fn shown_history_line(line: &str) -> String {
+    line.chars().map(|c| shown_as(c).unwrap_or(if c.is_control() { '?' } else { c })).collect()
+}
+
 /// What a prompt's escapes stand for (K266): the facts the shell knows.
 pub struct PromptFacts<'a> {
     /// The current directory, as the shell shows it.
@@ -881,6 +915,32 @@ impl Editor {
                 self.remember(line);
             }
         }
+    }
+
+    /// The history forgotten (shell-17's `history -c`): the lines kept
+    /// and those typed since the last save. The file is the shell's to
+    /// empty.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.typed.clear();
+        self.browsing = None;
+        self.draft.clear();
+    }
+
+    /// The lines `history` lists (shell-17): each numbered from 1, oldest
+    /// first, as `ask` says - shown safely (`shown_history_line`).
+    pub fn history_listing(&self, ask: &HistoryAsk) -> Vec<(usize, String)> {
+        let all = self.history.iter().enumerate().map(|(n, line)| (n + 1, line));
+        let chosen: Vec<(usize, &String)> = match ask {
+            HistoryAsk::All => all.collect(),
+            HistoryAsk::Last(count) => {
+                let skip = self.history.len().saturating_sub(*count);
+                all.skip(skip).collect()
+            }
+            HistoryAsk::Matching(text) => all.filter(|(_, line)| line.contains(text.as_str())).collect(),
+            HistoryAsk::Clear => Vec::new(),
+        };
+        chosen.into_iter().map(|(n, line)| (n, shown_history_line(line))).collect()
     }
 
     /// The history as the file keeps it: a line each, oldest first.
