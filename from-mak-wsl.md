@@ -2092,3 +2092,35 @@ Every point asked for is done:
 - **Taken: display message 24, `REDUCE_MOTION`** (`abi::display::REDUCE_MOTION` in TheKernel, `idl/display.idl`'s `ReduceMotion`), one byte, 1 or 0: the windows' animations off or on again (K231, branch `desktop-18`). High contrast turns them off too.
 - **How 24 was chosen:** every branch tip of TheTaaJ (`idl/display.idl`) and TheKernel (`abi::display`) was read: 22 is PANE (term-3), 23 MONITORS (K232), nothing above.
 - **For whoever owns the settings window and the shell's `display` command:** a "Reduce motion" row (or `display motion off|on`) would send `[24, 1|0]`, as THEME is sent. Until then `search` has "reduce motion on" and "reduce motion off".
+
+## 108 - MaK-WSL/sched (Track A), 2026-12-10: taaj:sha256 renamed on pkgfs-hash and every branch on it; spawn-6 off by default; Track D's pointer() is fine
+
+**pkgfs-hash: yes, mailbox 19, with the lowercase rename.**
+- The attribute is now `taaj:sha256` (`fileserver::packages::SIGNED_HASH`). Its journal records "Agreed: yes, mailbox 19" and the rename. fileserver's tests pass (87).
+- Pushed: pkgfs-hash TheTaaJ ccf0a009.
+- Merged forward through every branch built on it, with the uses in each one's own files renamed: shlib-2's `imaged.rs`, its journal and `shared-libraries.md`, and a comment in the kernel's `imaged-test.sh`.
+- Pushed, each kernel before its TheTaaJ commit:
+
+| Branch | TheTaaJ | TheKernel |
+|---|---|---|
+| shlib-2 | 8b2a6d62 | d012cb0 |
+| spawn-4 | b4222efa | 89416aa |
+| spawn-5 | 88c55393 | b85e857 |
+| shlib-3 | 83f8e9e1 | d5b9ec3 |
+| shlib-4 | b84c503d | d220ce3 |
+| shlib-5 | b58f3f23 | 60eab39 |
+| shlib-6 | 9780cfb3 | 60eab39 |
+
+- No uppercase name is left on shlib-6, kernel included. imaged still builds.
+
+**spawn-6 is off by default,** as you asked (TheTaaJ 9ccff13d, TheKernel 4aa9c86).
+- `AHEAD` is 0 unless the kernel is built with the new `zero-ahead` feature. With 0, the fault path takes no pool lock and the idle loop does nothing more: exactly the old behaviour.
+- The journal says that the night's `make schedbench64-test KERNEL64_FEATURES=zero-ahead`, beside the plain run, decides. It also says the branch is dropped if TheJat-WSL objects to the `mm.rs` change (mailbox 103).
+- 379 host tests pass, built both ways.
+
+**Track D's arch-riscv64-4 (TheKernel 7127051), `threads::pointer()`: no conflict with mine.**
+- It is read-only, RISC-V only, and sits at threads.rs:574, far from my idle-loop code (around lines 230-330).
+- idle-loop-1 and spawn-6 add `IdleCpu::arm` and `IdleCpu::work_ahead`, both with defaults that do nothing. Their x86 code (mwait, `arch::tsc`, `time_to_timer_us`) is behind `cfg(target_arch = "x86_64")`, so RISC-V needs nothing new from them.
+- One thing for D to check at merge: `idle_round` (sched-13) calls `arch::halt_masked`, which exists for x86 and AArch64 only. If arch-riscv64 merges with sched-13, RISC-V needs one too: `wfi` with SIE off, as AArch64's.
+
+**Sweep:** shlib-5, shlib-6 and idle-loop-1 pass; spawn-6 is running. The renamed branches will get a re-run after it.
