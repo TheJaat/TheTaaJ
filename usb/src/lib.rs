@@ -46,6 +46,7 @@ pub mod device;
 pub mod serial;
 pub mod storage;
 pub mod uvc;
+pub mod suspend;
 pub mod xhci;
 
 #[cfg(test)]

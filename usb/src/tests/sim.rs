@@ -83,6 +83,9 @@ pub struct HubPort {
     /// Its change bits (wPortChange): C_PORT_CONNECTION, set when a
     /// device comes or goes, until the driver clears it.
     pub changed: bool,
+    /// Suspended (hub-suspend-1): USB 2's PORT_SUSPEND, a USB 3 port's
+    /// link in U3. A reset or an unplugging ends it.
+    pub suspended: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -92,6 +95,8 @@ pub struct Port {
     pub enabled: bool,
     pub changes: u32,
     pub resets: u32,
+    /// The link state (PLS), written with LWS (usb-suspend-1).
+    pub link: u32,
 }
 
 #[derive(Clone, Default)]
@@ -250,6 +255,7 @@ impl Sim {
         let p = &mut s.devices[hub].hub[usize::from(port) - 1];
         p.device = None;
         p.enabled = false;
+        p.suspended = false;
         p.changed = true;
     }
 
@@ -387,7 +393,7 @@ impl State {
     fn portsc(&self, port: usize) -> u32 {
         let p = &self.ports[port];
         let speed = p.device.map_or(0, |d| u32::from(self.devices[d].speed));
-        u32::from(p.device.is_some()) | u32::from(p.enabled) << 1 | 1 << 9 | speed << 10 | p.changes
+        u32::from(p.device.is_some()) | u32::from(p.enabled) << 1 | p.link << 5 | 1 << 9 | speed << 10 | p.changes
     }
 
     fn write_portsc(&mut self, port: usize, value: u32) {
@@ -399,6 +405,15 @@ impl State {
             p.enabled = false;
         }
         p.changes &= !(value & (0x7F << 17));
+        // The link state, only with the strobe (LWS); U3 only from U0 on
+        // an enabled port, as xHCI 1.2 5.4.8 - and its change said (PLC).
+        if value & (1 << 16) != 0 {
+            let asked = (value >> 5) & 0xF;
+            assert!(asked == 0 || asked == 3 || asked == 15, "PLS {asked} is not writable");
+            assert!(asked != 3 || (p.enabled && p.link == 0), "U3 asked of a port not enabled or not in U0");
+            p.link = asked;
+            p.changes |= 1 << 22;
+        }
         if value & (1 << 4) != 0 {
             p.resets += 1;
             if p.device.is_some() {
@@ -714,13 +729,24 @@ impl State {
                 assert!(d.configured.is_some(), "a hub's port touched before SET_CONFIGURATION");
                 let usb3 = d.speed == 4;
                 assert!(!usb3 || d.hub_depth.is_some(), "a USB 3 hub's port touched before SET_HUB_DEPTH");
-                let port = d.hub.get_mut(usize::from(setup.index).checked_sub(1)?)?;
+                // PORT_LINK_STATE's state is wIndex's high byte.
+                let port = d.hub.get_mut(usize::from(setup.index & 0xFF).checked_sub(1)?)?;
                 match (setup.request, setup.value) {
                     (3, 8) => port.powered = true,
+                    (3, 2) if !usb3 => {
+                        assert!(port.enabled && !port.suspended, "PORT_SUSPEND on a port not enabled, or suspended already");
+                        port.suspended = true;
+                    }
+                    (3, 5) if usb3 => {
+                        assert_eq!(setup.index >> 8, 3, "only U3 is asked for");
+                        assert!(port.enabled && !port.suspended, "U3 asked of a link not in U0");
+                        port.suspended = true;
+                    }
                     (3, 4) => {
                         assert!(port.powered, "a reset of a hub port without power");
                         port.resets += 1;
                         port.enabled = port.device.is_some() && !port.stuck;
+                        port.suspended = false;
                     }
                     (1, 16) => port.changed = false,
                     (1, 19 | 20) => {}
@@ -740,10 +766,10 @@ impl State {
                     // USB 3 (K2): power at bit 9; the link state in bits
                     // 5-8 - U0 when enabled, RxDetect when nothing is
                     // there, Polling between; the speed field 0 (5 Gb/s).
-                    let link: u16 = if port.enabled { 0 } else if connected != 0 { 7 } else { 5 };
+                    let link: u16 = if port.suspended { 3 } else if port.enabled { 0 } else if connected != 0 { 7 } else { 5 };
                     status |= link << 5 | u16::from(port.powered) << 9;
                 } else {
-                    status |= u16::from(port.powered) << 8;
+                    status |= u16::from(port.powered) << 8 | u16::from(port.suspended) << 2;
                     status |= match speed {
                         2 => 1 << 9,
                         3 => 1 << 10,

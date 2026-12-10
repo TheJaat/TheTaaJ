@@ -404,6 +404,35 @@ pub fn hub_port_change<B: Bus>(controller: &mut Controller<B>, hub: &Attached, p
     Ok((status & descriptor::PORT_CONNECTED != 0, change & 1 != 0))
 }
 
+/// Suspends the device on port `port` of `hub` (hub-suspend-1, K83): a
+/// USB 2 hub's port by PORT_SUSPEND, a USB 3 hub's link put into U3.
+/// Only when a device is there, the port enabled and not suspended
+/// already (on USB 3: its link in U0). Whether the hub then says it is
+/// suspended. Its change bits are not touched: the hub's own report
+/// says a resume or an unplugging.
+pub fn suspend_below<B: Bus>(controller: &mut Controller<B>, hub: &Attached, port: u8) -> Result<bool, &'static str> {
+    let usb3 = matches!(hub.speed, Speed::Super);
+    let suspended = |status: u16| {
+        if usb3 {
+            (status & descriptor::PORT_LINK_MASK) >> descriptor::PORT_LINK_SHIFT == crate::suspend::U3 as u16
+        } else {
+            status & descriptor::PORT_SUSPENDED != 0
+        }
+    };
+    let (status, _) = hub_port_status(controller, hub.slot, port)?;
+    let in_u0 = !usb3 || status & descriptor::PORT_LINK_MASK == 0;
+    if status & descriptor::PORT_CONNECTED == 0 || status & descriptor::PORT_ENABLED == 0 || suspended(status) || !in_u0 {
+        return Ok(false);
+    }
+    let request = if usb3 {
+        descriptor::hub_port_link_state(port, crate::suspend::U3 as u8)
+    } else {
+        descriptor::hub_port_feature(true, port, descriptor::PORT_SUSPEND)
+    };
+    controller.control(hub.slot, request, &[]).map_err(|_| "the hub would not suspend the port")?;
+    Ok(suspended(hub_port_status(controller, hub.slot, port)?.0))
+}
+
 /// The status of a hub's port: (status, what changed).
 fn hub_port_status<B: Bus>(controller: &mut Controller<B>, hub: u8, port: u8) -> Result<(u16, u16), &'static str> {
     let n = controller.control(hub, descriptor::hub_port_status(port), &[]).map_err(|_| "the hub would not say how a port is")?;
