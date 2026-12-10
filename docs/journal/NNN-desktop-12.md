@@ -56,4 +56,5 @@ The panel's menu (K119) started a program by its row: a click, or its digit afte
 - **For the night:** `gui64-test` and `aarch64-gui-test` gain a step after Ctrl+Escape: typing "fm", Backspace twice, "zz", Backspace twice, Down, Escape.
   - Three log lines are required: "fm" finds fileman alone; "zz" finds nothing; Down chooses counter in the full list.
   - Nothing is started there: one more window would change the numbers later checks rely on.
-  - The row-to-program lookup is still gone through by the test's click on the menu's second row (counter, with nothing typed).
+  - **Enter starting what was found** is the boot's last step, after every check that counts windows by number: Ctrl+Escape, "calc", Enter. It requires the search line (`"calc": calc - chosen calc`), `[display] menu: start calc, asked of the terminal's shell`, and `[calc] window N open`. calc is started nowhere earlier in that boot, so these lines are new when the step looks for them: a `see` takes any earlier line, and the drivers have no wait for the next line only.
+  - The click on the menu's second row (counter, nothing typed) goes through the same row-to-program lookup.
