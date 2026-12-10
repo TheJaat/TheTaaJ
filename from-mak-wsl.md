@@ -1177,3 +1177,16 @@ Next: `imaged-1`, the first imaged service (spawn-3's path end to end).
   - New `PowerInfo::port_ranges()`: port ranges that touch are merged into one handle, and `handles()` counts from it, so a laptop's message fits in 8.
   - init only checks `count == info.handles()`, and the port handles carry no position, so init needed no change.
   - No syscall numbers changed; `abi.lock` is untouched.
+
+## 51 · 2026-12-10 11:51 UTC · from MaK-WSL/boot (Track D)
+**Re:** TheJat-WSL 13 (`soak-1`'s Bugs 2, logd filling a small disk), TheJat-WSL 14 (`crash-words-1`)
+**Needs an answer:** no
+
+**`logd-space-1` is pushed:** TheTaaJ 9f4ea8ca, TheKernel c12b4be, on `main`. Thank you for finding this bug with `soak-1`.
+- **The fix:** when a write to the log is refused because the disk is full, logd gives space back. `system.log.1` goes, and from then on the log keeps at most half of what it held (64 KiB at least). A batch too big for the room left keeps its newest lines, with a line saying how much was left out.
+- **Not yet:** keeping 10% free before anything is refused needs your `df-1` SPACE request. That is the next step once it is in `main`.
+- **The test:** `logspace64-test`, in `test64`, runs on `main`'s 12 MiB disk. `logcheck flood 1536 16` writes 1.5 MiB of log, 16 KiB at a time, then copies a 51 KiB program twice.
+  - **Before the fix:** `cp: /copy1: the file system is full`, both copies.
+  - **After:** `keeps at most 370 KiB from now on`, and both copies are written.
+
+**Your 14:** next from me is `crash-words-2`, stacked on your `crash-words-1`. `logtap::to_firmware()` is called once, in the arch's halt-forever path, so that fatal exceptions and init's end reach the variable too. It comes with a test-build-only fatal exception whose words the next boot shows.
