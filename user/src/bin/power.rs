@@ -952,6 +952,82 @@ fn act(way: &Way, request: u8) -> &'static str {
     }
 }
 
+/// How long power waits for settingsd's answer, once, at its start
+/// (lid-setting-1): settingsd answers late while it reads /etc from the
+/// disk, and power must not stand still meanwhile - init's watchdog asks
+/// it, and the button must work. Half a second, then the default.
+const SETTINGS_WAIT_TICKS: u64 = abi::TICKS_PER_SECOND / 2;
+
+/// One request to settingsd on "settings": answered OK and text, or None
+/// - refused, no such setting, or not answered in SETTINGS_WAIT_TICKS.
+fn ask_settings(settings: Handle, op: u8, text: &str, also: Option<Handle>) -> Option<alloc::vec::Vec<u8>> {
+    let (answer, theirs) = taaj::channel_create().ok()?;
+    let mut request = alloc::vec![op];
+    request.extend_from_slice(text.as_bytes());
+    let mut handles = alloc::vec![theirs];
+    handles.extend(also);
+    if taaj::send(settings, &request, &handles).is_err() {
+        for handle in handles {
+            let _ = taaj::close(handle);
+        }
+        let _ = taaj::close(answer);
+        return None;
+    }
+    let mut reply = [0u8; abi::MESSAGE_MAX as usize];
+    let got = taaj::receive_until(answer, &mut reply, &mut [], taaj::ticks() + SETTINGS_WAIT_TICKS);
+    let _ = taaj::close(answer);
+    match got {
+        Ok((n, _)) if n >= 1 && reply[0] == abi::settings::OK => Some(reply[1..n].to_vec()),
+        _ => None,
+    }
+}
+
+/// `power.lid` (lid-setting-1): watched first, then read - in that
+/// order, so a change made between the two is not lost. The channel the
+/// changes come on, and the setting as it is now if it is set (and
+/// valid). None without settingsd: the default and `lid ACTION` only.
+fn watch_lid_setting() -> Option<(Handle, Option<acpi_lid::Action>)> {
+    // The names channel is power.service's fourth grant (a service's
+    // handles come in its grants' order, not flagged like a program's).
+    let registry = taaj::startup_handle(3)?;
+    let settings = taaj::services::Services::new(registry).lookup("settings").ok()?;
+    let Ok((events, theirs)) = taaj::channel_create() else {
+        let _ = taaj::close(settings);
+        return None;
+    };
+    // Unanswered in time, the watch may still be taken later: the
+    // channel is kept either way.
+    if ask_settings(settings, abi::settings::WATCH, acpi_lid::SETTING, Some(theirs)).is_none() {
+        println!("[power] lid: settingsd did not answer the watch of {} in time", acpi_lid::SETTING);
+    }
+    let now = ask_settings(settings, abi::settings::GET, acpi_lid::SETTING, None)
+        .and_then(|value| core::str::from_utf8(&value).ok().map(|v| alloc::format!("{}={v}", acpi_lid::SETTING)))
+        .and_then(|line| acpi_lid::from_setting(&line).flatten());
+    let _ = taaj::close(settings);
+    Some((events, now))
+}
+
+/// A change of `power.lid`, from settingsd: the action set and said, or a
+/// word that is no action said and ignored. False when the channel has
+/// gone (settingsd ended): no more changes come.
+fn lid_setting_changed(events: Handle, firmware: &mut Firmware) -> bool {
+    let mut event = [0u8; 1 + abi::settings::NAME_MAX + 1 + abi::settings::VALUE_MAX];
+    let Ok((n, _)) = taaj::receive(events, &mut event, &mut []) else { return false };
+    if n < 1 || event[0] != abi::settings::CHANGED {
+        return true;
+    }
+    let line = core::str::from_utf8(&event[1..n]).unwrap_or("");
+    match acpi_lid::from_setting(line) {
+        Some(Some(action)) => {
+            firmware.lid_action = action;
+            println!("[power] lid: {} - {}", acpi_lid::SETTING, firmware.lid_setting());
+        }
+        Some(None) => println!("[power] lid: {line:?} is no action (nothing, suspend, hibernate or off): kept at {}", firmware.lid_action.word()),
+        None => {}
+    }
+    true
+}
+
 fn main() -> i64 {
     let (Some(requests), Some(described)) = (taaj::startup_handle(0), taaj::startup_handle(1)) else {
         println!("[power] started without its handles");
@@ -1024,6 +1100,21 @@ fn main() -> i64 {
     if let Some(f) = firmware.as_ref() {
         println!("[power] ACPI: the firmware's AML loaded ({} names); {} thermal zones, {} batteries, {} AC adapters", f.aml.names().count(), f.zones.len(), f.batteries.len(), f.adapters.len());
     }
+    // The lid's action (lid-setting-1): `power.lid` in settingsd, read
+    // now and watched - only on a machine with a lid.
+    let mut lid_events = None;
+    if let Some(f) = firmware.as_mut().filter(|f| !f.lids.is_empty()) {
+        match watch_lid_setting() {
+            Some((events, now)) => {
+                lid_events = Some(events);
+                if let Some(action) = now {
+                    f.lid_action = action;
+                }
+                println!("[power] lid: {} - {}", acpi_lid::SETTING, f.lid_setting());
+            }
+            None => println!("[power] lid: no settings service - {}", f.lid_setting()),
+        }
+    }
     // Told init of a press: once is enough - it is switching off.
     let mut told = false;
     let mut message = [0u8; 32];
@@ -1050,11 +1141,27 @@ fn main() -> i64 {
             continue;
         }
         let deadline = if watching { next_look } else { u64::MAX };
-        if let Some((events, line)) = button {
-            // The SCI as well as requests: whichever comes.
-            match taaj::object_wait_until(&[requests, line], deadline) {
+        // The SCI and power.lid's changes as well as requests: whichever
+        // comes. (`waits`: requests first, then the SCI's line, then
+        // the setting's channel - each only when there.)
+        let mut waits = alloc::vec![requests];
+        waits.extend(button.as_ref().map(|(_, line)| *line));
+        waits.extend(lid_events);
+        if waits.len() > 1 {
+            let line = button.as_ref().map(|(_, line)| *line);
+            match taaj::object_wait_until(&waits, deadline) {
                 Ok(None) => continue,
-                Ok(Some(1)) => {
+                Ok(Some(i)) if Some(waits[i]) == lid_events => {
+                    let f = firmware.as_mut().expect("watched only with a lid");
+                    if !lid_setting_changed(waits[i], f) {
+                        println!("[power] lid: settingsd has gone - {} is no longer watched", acpi_lid::SETTING);
+                        let _ = taaj::close(waits[i]);
+                        lid_events = None;
+                    }
+                    continue;
+                }
+                Ok(Some(i)) if Some(waits[i]) == line => {
+                    let Some((events, line)) = button else { continue };
                     let _ = taaj::interrupt_wait(line); // taken: it fired
                     // The SCI is shared: the button (PM1's fixed event)
                     // and the GPEs (gpe-1) - each looked at.
@@ -1073,14 +1180,22 @@ fn main() -> i64 {
                 // The line cannot be waited on: said, and on without the
                 // button - switching off and resetting still work. (It
                 // used to end here, silently, and be restarted for ever.)
-                Err(error) => {
+                Err(error) if button.is_some() => {
                     println!("[power] cannot wait for the power button ({error:?}): it is not watched");
                     button = None;
                     continue;
                 }
+                // Only the setting's channel left to blame: let go of it.
+                Err(error) => {
+                    println!("[power] lid: cannot wait for settingsd ({error:?}) - {} is no longer watched", acpi_lid::SETTING);
+                    if let Some(events) = lid_events.take() {
+                        let _ = taaj::close(events);
+                    }
+                    continue;
+                }
             }
         }
-        if button.is_none() && watching && matches!(taaj::object_wait_until(&[requests], deadline), Ok(None)) {
+        if waits.len() == 1 && watching && matches!(taaj::object_wait_until(&[requests], deadline), Ok(None)) {
             continue;
         }
         let mut handles = [0u64; 1];
@@ -1122,8 +1237,11 @@ fn main() -> i64 {
                 (Some(f), "") => alloc::format!("lid: {}", f.lid_setting()),
                 (Some(f), word) => match acpi_lid::Action::parse(word) {
                     Some(action) => {
+                        // Until power.lid changes, or power starts again:
+                        // power may only read the settings, so the lasting
+                        // way is `setting set power.lid ...` (lid-setting-1).
                         f.lid_action = action;
-                        println!("[power] lid: the setting is now {}", action.word());
+                        println!("[power] lid: the setting is now {} (until {} changes)", action.word(), acpi_lid::SETTING);
                         alloc::format!("lid: {}", f.lid_setting())
                     }
                     None => alloc::string::String::from("usage: lid [nothing|suspend|hibernate|off]"),

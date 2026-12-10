@@ -7,3 +7,9 @@ stop never
 # The system handle (thermal-1): passive cooling holds the CPU at the
 # saver profile through ENERGY_INFO; battery-1 tells it the power source.
 grant system none
+# What closing the lid does (lid-setting-1): settingsd's power.lid, read
+# at the start and watched. Only read: changing it is the user's, with
+# `setting set power.lid ACTION`. The names channel comes last, so the
+# handles above keep their places (power's startup_handle 0, 1 and 2).
+grant names send
+uses settings
