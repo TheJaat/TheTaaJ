@@ -89,7 +89,7 @@ K235's next step for `browse` (browse-1 read HTML with no CSS and showed a pictu
 - **A picture is never enlarged** (`fitted`): one asked bigger than its file is drawn at its own size in a bigger place.
 - **No `:root`, no custom properties:** the site's own `style.css` uses both, so the front page looks as before.
 
-## Testing
+## Testing note
 
 - Host: `cd html && cargo test` (samples 11, css 8).
 - Boots: see Testing notes.
