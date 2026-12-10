@@ -30,7 +30,10 @@
 //!   level only: `git remote add` is described as `remote 1 add ...`.
 //!
 //! The text after an option is its **description**, shown beside it when
-//! Tab lists options (shell-9), as fish and zsh do.
+//! Tab lists options (shell-9), as fish and zsh do. A word gets one by a
+//! line of its own, `WORD :: what it does` (shell-13: `add :: install
+//! package files`). `packages` is the kind for the packages installed
+//! (shell-13, `pkg remove`).
 //!
 //! An argument nothing says anything about is a file, as before K267.
 //!
@@ -57,6 +60,8 @@ pub enum Kind {
     Commands,
     /// The registry's services (what `services` lists).
     Services,
+    /// The packages installed (shell-13: `pkg`'s list, `/packages/active`).
+    Packages,
     /// The shell's variables' names.
     Variables,
     /// Nothing is offered.
@@ -99,6 +104,16 @@ impl Spec {
             let rule = |w: &str| w == "*" || w.parse::<usize>().is_ok() || (w.starts_with('-') && w.len() > 1);
             if !rule(first) {
                 let after = line[first.len()..].trim_start();
+                // A word's note (shell-13): `WORD :: what it does`, shown
+                // beside it when Tab lists the words it is among.
+                if let Some(note) = after.strip_prefix("::") {
+                    let note = note.trim();
+                    if !note.is_empty() && spec.notes.len() < SPEC_LINES_MAX {
+                        spec.notes.retain(|(w, _)| w != first);
+                        spec.notes.push((String::from(first), String::from(note)));
+                    }
+                    continue;
+                }
                 if after.split_whitespace().next().is_some_and(rule) {
                     let at = match spec.subs.iter().position(|(word, _)| word == first) {
                         Some(at) => at,
@@ -143,6 +158,7 @@ impl Spec {
             ["dirs"] => Kind::Dirs,
             ["commands"] => Kind::Commands,
             ["services"] => Kind::Services,
+            ["packages"] => Kind::Packages,
             ["variables"] => Kind::Variables,
             ["none"] => Kind::Nothing,
             words => Kind::Words(words.iter().map(|w| String::from(*w)).collect()),
@@ -189,7 +205,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("mv", "* files\n"),
     ("ln", "-s  a symbolic link\n* files\n"),
     ("wc", "-l  lines\n-w  words\n-c  bytes\n* files\n"),
-    ("pkg", "1 list add remove\nlist * none\nadd * files\nremove * none\n"),
+    ("pkg", "1 list add remove\nlist :: the packages installed, and their versions\nadd :: install package files (.tpk)\nremove :: take installed packages away\nlist * none\nadd * files\nremove * packages\n"),
     ("display", "1 stall deaf bench keys layout accel contrast zoom reader crash\n2 on off terminal wm\n* none\n"),
     ("stty", "1 size raw\n* none\n"),
     ("help", "1 commands\n* none\n"),
@@ -328,6 +344,11 @@ pub trait Sources {
     fn variables(&mut self) -> Vec<String>;
     /// `program`'s description: its file's, else `built_in`'s.
     fn spec(&mut self, program: &str) -> Option<Spec>;
+    /// The packages installed (shell-13). None by default: a source that
+    /// cannot know them offers nothing.
+    fn packages(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// What Tab could put in place of `word`, the word the cursor ends, in
@@ -370,15 +391,25 @@ pub fn candidates_noted(context: &Context, word: &str, sources: &mut impl Source
                 }
                 all
             } else {
-                match rules.argument(position) {
+                let words = match rules.argument(position) {
                     Kind::Files => sources.files(word, false),
                     Kind::Dirs => sources.files(word, true),
                     Kind::Commands => sources.commands(word),
                     Kind::Services => sources.services(),
+                    Kind::Packages => sources.packages(),
                     Kind::Variables => sources.variables(),
                     Kind::Nothing => Vec::new(),
                     Kind::Words(words) => words,
+                };
+                // The words' notes (shell-13), the subcommand's first.
+                for w in words.iter().filter(|w| w.starts_with(word)) {
+                    if let Some(note) = rules.note(w).or_else(|| spec.note(w)) {
+                        if !notes.iter().any(|(o, _): &(String, String)| o == w) {
+                            notes.push((w.clone(), String::from(note)));
+                        }
+                    }
                 }
+                words
             }
         }
     };
@@ -538,6 +569,37 @@ mod tests {
             }
             assert_eq!(spec.argument(1), Kind::Files, "{name}");
         }
+    }
+
+    #[test]
+    fn packages_and_words_notes() {
+        // shell-13: `pkg remove` offers the packages installed; the
+        // subcommands are listed with what they do.
+        struct Installed;
+        impl Sources for Installed {
+            fn files(&mut self, word: &str, _: bool) -> Vec<String> { Lists.files(word, false) }
+            fn commands(&mut self, word: &str) -> Vec<String> { Lists.commands(word) }
+            fn services(&mut self) -> Vec<String> { Lists.services() }
+            fn variables(&mut self) -> Vec<String> { Lists.variables() }
+            fn spec(&mut self, program: &str) -> Option<Spec> { built_in(program) }
+            fn packages(&mut self) -> Vec<String> { vec!["hello".to_string(), "zlib".to_string()] }
+        }
+        let offer = |line: &str| {
+            let word = line.rsplit(' ').next().unwrap_or("");
+            candidates_noted(&context(line), word, &mut Installed)
+        };
+        assert_eq!(offer("pkg remove ").0, ["hello", "zlib"]);
+        assert_eq!(offer("pkg remove hello z").0, ["zlib"], "any number of them");
+        let (words, notes) = offer("pkg ");
+        assert_eq!(words, ["add", "list", "remove"]);
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[0], ("add".to_string(), "install package files (.tpk)".to_string()));
+        assert_eq!(offer("pkg r").1.len(), 1, "only the words offered");
+        // A source that cannot know them (the tests' Lists): nothing.
+        assert_eq!(candidates(&context("pkg remove "), "", &mut Lists), Vec::<String>::new());
+        // `WORD ::` with no text says nothing; a later line wins.
+        let spec = Spec::parse("a ::\nb :: one\nb :: two\n");
+        assert_eq!((spec.note("a"), spec.note("b")), (None, Some("two")));
     }
 
     #[test]

@@ -768,6 +768,37 @@ fn a_syntax_error_is_shown_on_red_and_checked_once_a_line() {
 }
 
 #[test]
+fn a_program_put_in_bin_while_typing_turns_its_name_green() {
+    // shell-13: the shell heard /bin change and gives the new list; the
+    // line is shown again only if that changes a colour. Measured with
+    // 2000 commands: what a key costs when /bin did change.
+    let mut g = grid(40);
+    let mut e = coloured(&mut g, "> ", &["ls"], "");
+    type_on(&mut e, &mut g, b"newprog x");
+    assert_eq!(colour(&g, 2, 0), console::Colour::Index(1), "not there yet");
+    let mut many: Vec<String> = (0..2000).map(|n| alloc::format!("prog{n:04}")).collect();
+    many.push("ls".to_string());
+    let mut out = Vec::new();
+    e.set_commands(many.clone(), &mut out);
+    g.write_all(&out, &mut |_| {});
+    assert_eq!(colour(&g, 2, 0), console::Colour::Index(1), "still not");
+    many.push("newprog".to_string());
+    let start = std::time::Instant::now();
+    let mut out = Vec::new();
+    e.set_commands(many.clone(), &mut out);
+    let took = start.elapsed();
+    g.write_all(&out, &mut |_| {});
+    assert_eq!(colour(&g, 2, 0), console::Colour::Index(2), "green now");
+    assert_eq!(row_of(&g, 0), "> newprog x", "the line as it was");
+    std::println!("2001 commands given again: {took:?}");
+    assert!(took.as_millis() < 50, "{took:?}");
+    // The same list again: nothing written.
+    let mut out = Vec::new();
+    e.set_commands(many, &mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
 fn the_command_is_green_if_known_and_red_if_not() {
     let mut g = grid(40);
     let mut e = coloured(&mut g, "> ", &["ls", "echo"], "");

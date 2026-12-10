@@ -713,6 +713,21 @@ impl Editor {
         }
     }
 
+    /// The commands known changed while a line is typed (shell-13: the
+    /// shell heard `/bin` change): the list replaced, and the line shown
+    /// again if a colour changed - nothing is written otherwise.
+    pub fn set_commands(&mut self, mut commands: Vec<String>, out: &mut Vec<u8>) {
+        commands.sort();
+        commands.dedup();
+        if commands == self.commands {
+            return;
+        }
+        self.commands = commands;
+        if self.highlight {
+            self.show_line(out);
+        }
+    }
+
     /// The syntax checked as the line is typed (shell-12), with
     /// highlighting on: `checker` gives the byte of the line where the
     /// first wrong word starts. That word is shown on red.

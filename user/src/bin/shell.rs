@@ -294,6 +294,10 @@ struct Shell {
     power: Option<Handle>,
     system: Option<Handle>,
     files: Option<Files>,
+    /// `/bin` watched while colours are on (shell-13): when a program is
+    /// added or taken away, the commands known are listed again - at the
+    /// next key, not at each one (one wait that returns at once).
+    bin_watch: RefCell<Option<taaj::files::Watch>>,
     /// The file service again, by its read-only channel: what the shell
     /// itself uses - it only ever reads the programs it runs.
     look: Option<Files>,
@@ -820,6 +824,17 @@ impl Shell {
         // shell's, the language's and the programs on the disk -
         // Tab's list (`completions`).
         let commands = if highlight { self.completions("", true) } else { Vec::new() };
+        // /bin watched while the colours are on (shell-13), from the
+        // first prompt that has them; dropped (the watch ended) when
+        // they are turned off.
+        if highlight {
+            let mut watch = self.bin_watch.borrow_mut();
+            if watch.is_none() {
+                *watch = self.files.as_ref().and_then(|files| files.watch("bin").ok());
+            }
+        } else {
+            self.bin_watch.borrow_mut().take();
+        }
         let mut editor = self.editor.borrow_mut();
         editor.set_colours(highlight, suggest, commands);
         // Syntax errors marked as typed (shell-12), with the colours: the
@@ -837,6 +852,32 @@ impl Shell {
             })
         }));
         editor.begin(&prompt, columns);
+    }
+
+    /// `/bin` changed since the commands known were listed (shell-13):
+    /// what its watch heard drained, the commands listed again and the
+    /// line's colours brought up to date. Called when the watch's channel
+    /// wakes the prompt's wait (`attend`): nothing is asked at a key, and
+    /// `/bin` is never listed but when it changed.
+    fn commands_changed(&self) {
+        let heard = {
+            let watch = self.bin_watch.borrow();
+            let Some(watch) = watch.as_ref() else { return };
+            let mut heard = 0;
+            // Drained: many programs put in at once are one listing.
+            while heard < 64 && watch.next(0).is_some() {
+                heard += 1;
+            }
+            heard
+        };
+        if heard == 0 {
+            return;
+        }
+        let commands = self.completions("", true);
+        println!("[shell] /bin changed ({heard} events): {} commands known", commands.len());
+        let mut out = Vec::new();
+        self.editor.borrow_mut().set_commands(commands, &mut out);
+        self.screen_only(&out);
     }
 
     /// The terminal's width: asked at each prompt - a window may have
@@ -2346,6 +2387,8 @@ impl Shell {
             /// This job's input channel, when its input is the
             /// keyboard: where the program says it wants a line.
             Asking(usize),
+            /// `/bin` changed (shell-13): the commands known listed again.
+            Bin,
         }
         let mut keys = Some(self.keys);
         // When the foreground job was told of an untrapped SIGTERM
@@ -2428,6 +2471,14 @@ impl Shell {
             if let Some(keys) = keys {
                 watch(keys, Source::Keys);
             }
+            // At the prompt, with the colours on: /bin's watch, so that a
+            // program put in while a line is typed turns its name green
+            // at once (shell-13) - nothing is asked at each key.
+            if until == Until::Key {
+                if let Some(bin) = self.bin_watch.borrow().as_ref() {
+                    watch(bin.channel(), Source::Bin);
+                }
+            }
             for (at, job) in jobs.iter().enumerate() {
                 for (n, &process) in job.processes.iter().enumerate() {
                     if job.codes[n].is_none() {
@@ -2465,6 +2516,7 @@ impl Shell {
             };
             match ready.map(|index| sources[index]) {
                 None => {} // time to try the input again
+                Some(Source::Bin) => self.commands_changed(),
                 Some(Source::Process(at, n)) => {
                     let job = &mut jobs[at];
                     job.codes[n] = Some(taaj::wait_any(&[job.processes[n]])?.1);
@@ -3824,6 +3876,7 @@ fn main() -> i64 {
         // `> /dev/null`, `cat /proc/uptime` here mean what they mean
         // there.
         files: service("files").map(|files| with_mounts(Files::new(files), [("/tmp", service("tmp")), ("/dev", service("dev")), ("/proc", service("proc"))])),
+        bin_watch: RefCell::new(None),
         disk: service("disk.look").map(Disk::new),
         look: service("files.look").map(|look| with_mounts(Files::new(look), [("/tmp", service("tmp.look")), ("/dev", service("dev")), ("/proc", service("proc"))])),
         directory: RefCell::new(String::new()),
@@ -4181,5 +4234,14 @@ impl lineedit::complete::Sources for Completing<'_, '_> {
             }
         }
         lineedit::complete::built_in(name)
+    }
+
+    /// The packages installed (shell-13, `pkg remove`): `pkg`'s own list,
+    /// read with `pkg`'s own parser - only read; a list that is not there
+    /// or not readable offers nothing.
+    fn packages(&mut self) -> Vec<String> {
+        let Some(files) = self.shell.files.as_ref() else { return Vec::new() };
+        let Some(text) = read_whole(files, pkg::active::LIST, COMPLETE_FILE_MAX) else { return Vec::new() };
+        pkg::active::Active::parse(&text).map(|active| active.packages.into_iter().map(|(name, _)| name).collect()).unwrap_or_default()
     }
 }
