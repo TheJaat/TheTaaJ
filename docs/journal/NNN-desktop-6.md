@@ -40,6 +40,11 @@ Composition grows with the pixels drawn (3.6 times the pixels, 3.9 times the tim
 2. **The test's pointer did not reach the second monitor.** Evidence: `FAIL: the pointer did not reach the second monitor`; the click was at `(1275, 360)`, not `(1640, 360)`. Cause: one `mouse_move 1000 0` - QEMU's PS/2 mouse sends at most 127 a report and keeps the rest until the next move (gui-test.sh says so, at 120 a step): the pointer went 635. Fix: ten moves of 100. Proof: the boot's `[display] left button at (1640, 360)` (Testing note).
 3. **The screendump of the second output was asked wrongly.** Evidence: the first try, `screendump -d gpu0 -p 1 FILE`, wrote no picture. Cause: QMP's `screendump` has `device` and `head` arguments; HMP's takes them by position (`screendump FILE gpu0 1`). Fix: positional, with `id=gpu0` on the device. Proof: both pictures, 2560x1440 and 1024x768, checked by size and pixels.
 4. **`screen-test.sh` expected the old size.** Evidence: its GPU boot required `a 800x600 screen`. Cause: not a regression - the screen is now the device's 1280x800 (the pieces). Fix: the check requires the new line, with the pieces. Proof: `screen64-test` passed.
+5. **MONITORS took a display message number already taken.**
+   - **Evidence:** Track B found it on 2026-12-10. `PANE`, display message 22, from term-3 and announced in the mailbox, and this branch's `MONITORS` was 22 too. Either merged after the other would have had one message mean two things.
+   - **Cause:** the number was taken as the next after `THEME` (21) on this lane's own branches, without reading the mailbox or the other lanes' branches.
+   - **Fix:** MONITORS is 23. Before choosing, every branch tip of both repositories (`idl/display.idl`, `protocols/src/display.rs`, `abi::display`) and the mailbox were read: 22 was the highest taken. 23 is announced in the mailbox.
+   - **Proof:** `make idl-check` and `protocols`' tests pass with 23; no branch of either repository claims 23 for anything else.
 
 ## What is left
 
@@ -52,5 +57,7 @@ Composition grows with the pixels drawn (3.6 times the pixels, 3.9 times the tim
 ## Testing note
 
 - Host: `cd gui && cargo test` (145: `screen::` 4 new, `a_window_left_outside_a_smaller_desktop_comes_back_to_its_edge`), `cd virtio && cargo test` (32: `side_by_side`, `attach_backing_pieces`).
-- `make idl-check`: `display 1 Monitors 22 count:u8` appended to `idl/abi.lock`.
+- `make idl-check`: `display 1 Monitors 23 count:u8` appended to `idl/abi.lock`.
+  - It was 22 at first. `PANE` (Track B's term-3) had taken 22 and announced it in the mailbox; the clash was found on 2026-12-10, before either branch was merged.
+  - MONITORS is now 23 in `abi::display`, `idl/display.idl`, the lock, and the generated Rust, C and page. It was the highest number free on every branch of both machines, and is announced in the mailbox.
 - Boots under the lock, KVM, MaK-WSL, 2026-12-09 (the ones `touched-parts.py` picks, and the desktop's): `screen64-test` - the GPU boot at 1280x800 in pieces, and the new two-monitor boot (both outputs' pictures, the click on the second, the bench); `deskbench64-test`, `gui64-test`, `boot64-test`, `aarch64-screen-test`, `aarch64-test` passed.
