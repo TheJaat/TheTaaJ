@@ -1224,6 +1224,20 @@ endif
 	    $(KERNEL64_DIR)/scripts/check-boot.sh $(INTREMAP64_LOG) UEFI
 	@grep -aq '^\[iommu\] interrupt remapping on: ' $(INTREMAP64_LOG) || { echo "FAIL: interrupt remapping was not switched on (log: $(INTREMAP64_LOG))"; exit 1; }
 	@! grep -aq '\[iommu\] refused' $(INTREMAP64_LOG) || { echo "FAIL: something was refused (log: $(INTREMAP64_LOG))"; exit 1; }
+	@# The disk behind a bridge to conventional PCI (QEMU's pcie-pci-
+	@# bridge): its MSI-X carries the bridge's alias, and its entries
+	@# check the bus range instead (SVT 10) - the disk must still work.
+	@echo "Booting it with the disk behind a PCIe-to-PCI bridge (serial log: $(INTREMAP64_LOG)-bridge.log)..."
+	$(call make-test-disk,$(INTREMAP64_LOG)-bridge.disk,$(BOOT_TEST_DISK_BLOCKS))
+	@# (The disk in QEMU_ARGS, after the bridge: QEMU wants a bus made
+	@# before a device on it, and qemu-boot.sh puts DISK's first.)
+	@QEMU_ARGS="$(INTREMAP64_ARGS) -device pcie-pci-bridge,id=pb -drive file=$(INTREMAP64_LOG)-bridge.disk,format=raw,if=none,id=disk0 -device virtio-blk-pci,bus=pb,drive=disk0" \
+	    KEYS="$(TEST_KEYS)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(INTREMAP64_LOG)-bridge.log 30
+	@DISK=$(INTREMAP64_LOG)-bridge.disk TFSTOOL=$(TFSTOOL_RS) CWORDS_HOST=$(CWORDS_HOST) CWORDS_TAAJ=$(C_BIN)/cwords CPRIMES_HOST=$(CPRIMES_HOST) CPRIMES_LIMIT=$(CPRIMES_LIMIT) TYPED="$(TEST_TYPED)" EXPECT="$(TEST_EXPECT)" SCREEN_MAX_INK=700 \
+	    $(KERNEL64_DIR)/scripts/check-boot.sh $(INTREMAP64_LOG)-bridge.log UEFI
+	@grep -aEq '^\[iommu\] [0-9a-f:.]+: behind a bridge to conventional PCI - its interrupts from Buses' $(INTREMAP64_LOG)-bridge.log || { echo "FAIL: the disk behind the bridge was not given its alias (log: $(INTREMAP64_LOG)-bridge.log)"; exit 1; }
+	@grep -aq '^\[iommu\] interrupt remapping on: ' $(INTREMAP64_LOG)-bridge.log || { echo "FAIL: remapping not on with the bridge"; exit 1; }
+	@! grep -aq '\[iommu\] refused' $(INTREMAP64_LOG)-bridge.log || { echo "FAIL: something was refused behind the bridge"; exit 1; }
 	@for cpus in 20 2 1; do \
 	    echo "Booting it with $$cpus CPU(s) (serial log: $(INTREMAP64_LOG)-$$cpus.log)..."; \
 	    SMP=$$cpus QEMU_ARGS="$(INTREMAP64_ARGS)" $(KERNEL64_DIR)/scripts/qemu-boot.sh $(ISO64_IMG) $(INTREMAP64_LOG)-$$cpus.log 40; \
