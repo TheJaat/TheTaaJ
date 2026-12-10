@@ -619,35 +619,46 @@ impl<H: Hba> Disk<H> {
     /// disk can take seconds to come back. Stopping the one port is
     /// enough to make it forget whatever it was doing - which is also
     /// what a restarted driver needs.
-    pub fn start(mut hba: H, mut dma: Dma, interrupts: bool) -> Result<Disk<H>, &'static str> {
+    pub fn start(hba: H, dma: Dma, interrupts: bool) -> Result<Disk<H>, &'static str> {
+        Disk::start_on(hba, dma, interrupts, None)
+    }
+
+    /// As `start`, on port `on` if given - one of `disk_ports` - else on
+    /// the first port with a disk. Several disks on one controller
+    /// (ahci-ports-1, K9) are a Disk each: each on its own port, with its
+    /// own DMA memory and its own copy of the registers' mapping. The
+    /// controller-wide steps (the handoff, AHCI mode) are done again by
+    /// each, harmlessly: the BIOS has let go already, the mode is on; and
+    /// a Disk touches only its own port's registers and its own bit of
+    /// the controller's interrupt status.
+    pub fn start_on(mut hba: H, mut dma: Dma, interrupts: bool, on: Option<usize>) -> Result<Disk<H>, &'static str> {
         if dma.size < layout::needed(SECTOR) {
             return Err("too little DMA memory");
         }
         let cap = hba.read(hba::CAP);
-        if hba.read(hba::CAP2) & hba::CAP2_BOH != 0 {
-            take_from_bios(&mut hba)?;
-        }
-        let ghc = hba.read(hba::GHC);
-        hba.write(hba::GHC, ghc | hba::GHC_AE);
-
-        let implemented = hba.read(hba::PI);
-        let mut ports = (0..32).filter(|&n| implemented & (1 << n) != 0);
-        let mut port = ports.clone().find(|&n| {
-            let ssts = hba.read(port::register(n, port::SSTS));
-            let sig = hba.read(port::register(n, port::SIG));
-            attached(ssts, sig) == Attached::Disk
-        });
-        // No port has said what it holds: nothing switched their FIS
-        // receiving on, and a device sends its signature only then
-        // (K167: no firmware). Each port with a device, in turn, until a
-        // disk answers.
-        if port.is_none() {
-            port = ports.find(|&n| {
-                let unsaid = attached(hba.read(port::register(n, port::SSTS)), hba.read(port::register(n, port::SIG)));
-                unsaid == Attached::Other(port::SIG_NONE) && signature(&mut hba, &dma, cap, n) == port::SIG_ATA
-            });
-        }
-        let port = port.ok_or("no disk is attached")?;
+        take_over(&mut hba)?;
+        let port = match on {
+            // Only a port that holds a disk: a running one of another
+            // Disk says so already, and is not probed (probing stops it).
+            Some(n) if n < 32 && disk_ports_from(&mut hba, &dma, cap, Some(n)) & 1 << n != 0 => n,
+            Some(_) => return Err("no disk is attached on that port"),
+            None => {
+                // A port that has said it holds a disk first, as before:
+                // no probing (which takes time, and stops ports) then.
+                let implemented = hba.read(hba::PI);
+                let said = (0..32).filter(|&n| implemented & (1 << n) != 0).find(|&n| {
+                    attached(hba.read(port::register(n, port::SSTS)), hba.read(port::register(n, port::SIG))) == Attached::Disk
+                });
+                let found = match said {
+                    Some(n) => 1 << n,
+                    None => disk_ports_from(&mut hba, &dma, cap, None),
+                };
+                if found == 0 {
+                    return Err("no disk is attached");
+                }
+                found.trailing_zeros() as usize
+            }
+        };
 
         if dma.physical(dma.size) > 1 << 32 && cap & hba::CAP_S64A == 0 {
             return Err("the DMA memory is above 4 GiB, which this controller cannot reach");
@@ -938,6 +949,47 @@ fn wait_for<H: Hba>(hba: &mut H, limit: u64, mut done: impl FnMut(&mut H) -> boo
         }
         hba.pause();
     }
+}
+
+/// Takes the controller over from the firmware: the BIOS/OS handoff if
+/// it may own it, then AHCI mode (it may be in its old IDE-like mode).
+/// Done by every `Disk::start_on`, and before `disk_ports`.
+pub fn take_over<H: Hba>(hba: &mut H) -> Result<(), &'static str> {
+    if hba.read(hba::CAP2) & hba::CAP2_BOH != 0 {
+        take_from_bios(hba)?;
+    }
+    let ghc = hba.read(hba::GHC);
+    hba.write(hba::GHC, ghc | hba::GHC_AE);
+    Ok(())
+}
+
+/// Every port with a disk on it, as a mask (bit n: port n), after
+/// `take_over`. `dma` is where a port that has not said what it holds
+/// receives its signature (K167: no firmware set the ports up) - so call
+/// it before any Disk on this controller is started with that memory.
+pub fn disk_ports<H: Hba>(hba: &mut H, dma: &Dma) -> u32 {
+    let cap = hba.read(hba::CAP);
+    disk_ports_from(hba, dma, cap, None)
+}
+
+/// `disk_ports`, or only port `only`'s bit. A port that has said what it
+/// holds is believed; one with a device that has not said (its signature
+/// still SIG_NONE) is made to receive FISes, and asked - each in turn.
+fn disk_ports_from<H: Hba>(hba: &mut H, dma: &Dma, cap: u32, only: Option<usize>) -> u32 {
+    let implemented = hba.read(hba::PI);
+    let mut found = 0;
+    for n in (0..32).filter(|&n| implemented & (1 << n) != 0 && only.is_none_or(|o| o == n)) {
+        let said = attached(hba.read(port::register(n, port::SSTS)), hba.read(port::register(n, port::SIG)));
+        let disk = match said {
+            Attached::Disk => true,
+            Attached::Other(port::SIG_NONE) => signature(hba, dma, cap, n) == port::SIG_ATA,
+            _ => false,
+        };
+        if disk {
+            found |= 1 << n;
+        }
+    }
+    found
 }
 
 /// The BIOS/OS handoff: on a machine whose firmware uses the controller

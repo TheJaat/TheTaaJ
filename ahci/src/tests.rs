@@ -89,6 +89,9 @@ struct State {
     physical: u64,
     disk: Vec<u8>,
     identify: Vec<u8>,
+    /// A second disk (ahci-ports-1): its port, contents and IDENTIFY.
+    /// Every other port's disk is `disk`.
+    second: Option<(usize, Vec<u8>, Vec<u8>)>,
     time: u64,
     /// Commands carried out: (command, lba, sectors).
     done: Vec<(u8, u64, u32)>,
@@ -234,7 +237,10 @@ impl State {
             }
             ata::IDENTIFY => {
                 assert!(!write && bytes == SECTOR);
-                let identify = self.identify.clone();
+                let identify = match &self.second {
+                    Some((port, _, identify)) if *port == n => identify.clone(),
+                    _ => self.identify.clone(),
+                };
                 self.at(buffer, SECTOR).copy_from_slice(&identify);
                 None
             }
@@ -242,15 +248,15 @@ impl State {
                 let is_write = matches!(command, ata::WRITE_DMA_EXT | ata::WRITE_DMA);
                 assert_eq!(write, is_write, "the header's direction matches the command");
                 assert_eq!(bytes, count as usize * SECTOR, "the PRD covers the sectors");
-                if lba + u64::from(count) > (self.disk.len() / SECTOR) as u64 {
+                if lba + u64::from(count) > (self.disk_of(n).len() / SECTOR) as u64 {
                     Some(0x10) // IDNF: no such sector
                 } else {
                     let range = lba as usize * SECTOR..(lba as usize + count as usize) * SECTOR;
                     if is_write {
                         let data = self.at(buffer, bytes).to_vec();
-                        self.disk[range].copy_from_slice(&data);
+                        self.disk_of(n)[range].copy_from_slice(&data);
                     } else {
-                        let data = self.disk[range].to_vec();
+                        let data = self.disk_of(n)[range].to_vec();
                         self.at(buffer, bytes).copy_from_slice(&data);
                     }
                     None
@@ -277,6 +283,14 @@ impl State {
 }
 
 impl State {
+    /// Port `n`'s disk: the second's, if it is on that port.
+    fn disk_of(&mut self, n: usize) -> &mut Vec<u8> {
+        match &mut self.second {
+            Some((port, disk, _)) if *port == n => disk,
+            _ => &mut self.disk,
+        }
+    }
+
     /// A READ or WRITE FPDMA QUEUED: the disk takes it (CI's bit clears,
     /// a register FIS comes back), then finishes it now or, holding, when
     /// `finish_held` says.
@@ -315,7 +329,7 @@ impl State {
         if self.ports[n][reg(port::SACT)] & 1 << q.slot == 0 {
             return; // the port was stopped meanwhile: forgotten
         }
-        let sectors = (self.disk.len() / SECTOR) as u64;
+        let sectors = (self.disk_of(n).len() / SECTOR) as u64;
         let error = match self.fail_next.take() {
             Some(error) => Some(error),
             None if q.lba + u64::from(q.count) > sectors => Some(0x10),
@@ -333,9 +347,9 @@ impl State {
         let bytes = range.len();
         if q.write {
             let data = self.at(q.buffer, bytes).to_vec();
-            self.disk[range].copy_from_slice(&data);
+            self.disk_of(n)[range].copy_from_slice(&data);
         } else {
-            let data = self.disk[range].to_vec();
+            let data = self.disk_of(n)[range].to_vec();
             self.at(q.buffer, bytes).copy_from_slice(&data);
         }
         let command = if q.write { ata::WRITE_FPDMA_QUEUED } else { ata::READ_FPDMA_QUEUED };
@@ -1065,4 +1079,96 @@ fn a_queued_command_is_laid_out_as_the_standard_says() {
     assert_eq!(fis[..4], [ata::FIS_H2D, ata::FIS_COMMAND, ata::WRITE_FPDMA_QUEUED, 300u32 as u8]);
     assert_eq!(fis[4..14], [0x01, 0x02, 0x03, ata::DEVICE_LBA, 0x04, 0x05, 0x06, 1, 7 << 3, 0]);
     assert_eq!(queued_fis(false, 0, 65536, 0)[2..12], [ata::READ_FPDMA_QUEUED, 0, 0, 0, 0, ata::DEVICE_LBA, 0, 0, 0, 0]);
+}
+
+/// ahci-ports-1 (K9): `machine(Some(0))` with a second disk on port 4,
+/// of other contents and another model, and memory for two Disks of 16
+/// sectors each: the first half for port 0's, the second for port 4's.
+fn two_disk_machine(unsaid: bool) -> (Sim, Dma, Dma) {
+    let sim = machine(Some(0));
+    let half = layout::needed(16 * SECTOR);
+    assert_eq!(half % 1024, 0, "the second half's command list must be 1 KiB aligned");
+    let base = {
+        let mut s = sim.0.borrow_mut();
+        s.memory = Memory::new(2 * half);
+        let second: Vec<u8> = (0..DISK_SECTORS as usize * SECTOR).map(|i| !(i as u8)).collect();
+        s.second = Some((4, second, identify_data(DISK_SECTORS, true, "SECOND DISK")));
+        s.ports[4][reg(port::SSTS)] = 0x113;
+        s.ports[4][reg(port::SIG)] = port::SIG_ATA;
+        s.ports[4][reg(port::TFD)] = 0x50;
+        if unsaid {
+            for n in [0, 1, 4] {
+                s.unsaid[n] = Some(s.ports[n][reg(port::SIG)]);
+                s.ports[n][reg(port::SIG)] = port::SIG_NONE;
+            }
+        }
+        s.memory.base()
+    };
+    // SAFETY: two halves of the Sim's memory, which lives as long as it.
+    let (first, second) = unsafe { (Dma::new(base, PHYSICAL, half), Dma::new(base.add(half), PHYSICAL + half as u64, half)) };
+    (sim, first, second)
+}
+
+#[test]
+fn every_port_with_a_disk_is_found_and_each_driven_by_a_disk_of_its_own() {
+    let (sim, first, second) = two_disk_machine(false);
+    let mut hba = sim.clone();
+    take_over(&mut hba).unwrap();
+    assert_eq!(disk_ports(&mut hba, &first), 1 << 0 | 1 << 4, "port 1's CD drive is not a disk");
+
+    let mut a = Disk::start_on(sim.clone(), first, true, Some(0)).unwrap();
+    let mut b = Disk::start_on(sim.clone(), second, true, Some(4)).unwrap();
+    assert_eq!((a.port(), b.port()), (0, 4));
+    assert_eq!((a.identity.model(), b.identity.model()), ("QEMU HARDDISK", "SECOND DISK"));
+    {
+        let s = sim.0.borrow();
+        assert_eq!(s.ports[0][reg(port::CLB)], (PHYSICAL + layout::COMMAND_LIST as u64) as u32);
+        let second_list = PHYSICAL + layout::needed(16 * SECTOR) as u64 + layout::COMMAND_LIST as u64;
+        assert_eq!(s.ports[4][reg(port::CLB)], second_list as u32, "port 4's lists are in its own memory");
+        assert_eq!(s.ports[0][reg(port::CMD)] & port::CMD_ST, port::CMD_ST, "starting port 4 left port 0 running");
+    }
+
+    // Each reads its own disk, and a write to one leaves the other's alone.
+    a.transfer(false, 5, 1).unwrap();
+    b.transfer(false, 5, 1).unwrap();
+    let (from_a, from_b) = (data(&mut a, SECTOR).to_vec(), data(&mut b, SECTOR).to_vec());
+    assert_eq!(from_a, sim.0.borrow().disk[5 * SECTOR..6 * SECTOR]);
+    assert_eq!(from_b, sim.0.borrow().second.as_ref().unwrap().1[5 * SECTOR..6 * SECTOR]);
+    assert_ne!(from_a, from_b);
+    data(&mut b, SECTOR).fill(0xB4);
+    b.transfer(true, 9, 1).unwrap();
+    {
+        let s = sim.0.borrow();
+        assert!(s.second.as_ref().unwrap().1[9 * SECTOR..10 * SECTOR].iter().all(|&x| x == 0xB4));
+        assert!(s.disk[9 * SECTOR..10 * SECTOR].iter().any(|&x| x != 0xB4), "port 0's disk untouched");
+        // Each cleared only its own bit of the controller's interrupt
+        // status: both ended, both cleared.
+        assert_eq!(s.global[reg(hba::IS)] & (1 << 0 | 1 << 4), 0);
+    }
+    a.transfer(false, 9, 1).unwrap();
+    assert!(data(&mut a, SECTOR).iter().any(|&x| x != 0xB4));
+
+    // Asking for a port without a disk: the CD drive's, an empty one.
+    let (sim, first, _) = two_disk_machine(false);
+    assert_eq!(Disk::start_on(sim.clone(), first, false, Some(1)).err(), Some("no disk is attached on that port"));
+    let (sim, first, _) = two_disk_machine(false);
+    assert_eq!(Disk::start_on(sim.clone(), first, false, Some(2)).err(), Some("no disk is attached on that port"));
+    let (sim, first, _) = two_disk_machine(false);
+    assert_eq!(Disk::start_on(sim.clone(), first, false, Some(40)).err(), Some("no disk is attached on that port"));
+}
+
+/// K167 with two disks: no port has said what it holds; `disk_ports`
+/// asks each, and finds both.
+#[test]
+fn every_disk_is_found_on_ports_no_firmware_set_up() {
+    let (sim, first, second) = two_disk_machine(true);
+    let mut hba = sim.clone();
+    take_over(&mut hba).unwrap();
+    assert_eq!(disk_ports(&mut hba, &first), 1 << 0 | 1 << 4);
+    let a = Disk::start_on(sim.clone(), first, false, Some(0)).unwrap();
+    let b = Disk::start_on(sim.clone(), second, false, Some(4)).unwrap();
+    assert_eq!((a.identity.model(), b.identity.model()), ("QEMU HARDDISK", "SECOND DISK"));
+    // And `start` alone still takes the first.
+    let (sim, first, _) = two_disk_machine(true);
+    assert_eq!(Disk::start(sim, first, false).unwrap().port(), 0);
 }
