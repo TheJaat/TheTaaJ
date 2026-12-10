@@ -150,6 +150,53 @@ pub const ITALIC: u32 = 1 << 27;
 pub const UNDERLINE: u32 = 1 << 28;
 pub const INVERSE: u32 = 1 << 29;
 const STYLES: u32 = BOLD | ITALIC | UNDERLINE | INVERSE;
+/// A cell of a link (term-24, OSC 8): its look's text-colour bits name
+/// the link's entry (`Grid::links`), which holds the colour and the
+/// address. A look stays one u32, on the screen and in the history, and
+/// a link's cells keep their link as they scroll: the entry they name is
+/// only taken for another link once every cell naming it has been made
+/// plain again (`forget_link`).
+const LINK: u32 = 1 << 30;
+/// The links a grid holds at once (term-24), each its own address and
+/// colour: past them, the oldest is forgotten - its cells plain text.
+pub const LINKS: usize = 64;
+/// The longest link address kept (term-24). A longer one is cut, and
+/// never acted on (`LinkTarget::whole`): an address is only opened as
+/// it was given.
+pub const LINK_BYTES: usize = 512;
+/// A link entry's flags: in use, and changed from what the program gave
+/// (cut, control or bidi characters taken out, not UTF-8).
+const LINK_USED: u32 = 1;
+const LINK_ALTERED: u32 = 2;
+
+/// A link's entry (term-24).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct LinkEntry {
+    address: [u8; LINK_BYTES],
+    length: u32,
+    /// The text colour of its cells (13 bits, as a look's).
+    colour: u32,
+    flags: u32,
+}
+
+impl LinkEntry {
+    const NONE: LinkEntry = LinkEntry { address: [0; LINK_BYTES], length: 0, colour: 0, flags: 0 };
+
+    fn address(&self) -> &[u8] {
+        &self.address[..(self.length as usize).min(LINK_BYTES)]
+    }
+}
+
+/// A link's address as a cell shows it (term-24, `Grid::shown_link`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LinkTarget<'a> {
+    /// The address, cleaned: what is shown to the user.
+    pub address: &'a str,
+    /// Whether it is exactly what the program gave. One that is not -
+    /// cut, or with characters taken out - is shown, never acted on.
+    pub whole: bool,
+}
 const COLOUR_MASK: u32 = 0x1FFF;
 const BACKGROUND_SHIFT: u32 = 13;
 /// A colour given in 24 bits (term-7): this bit, and below it the slot
@@ -180,8 +227,8 @@ const DIRECT_PROBES: usize = 32;
 /// history's flag for a line that goes on. 5 (term-21): the main
 /// screen's size while the alternate one is shown. 6 (term-22): the
 /// terminal's own colours, for OSC 10 and 11's answers. 7 (term-23):
-/// the directory a program said (OSC 7).
-pub const LAYOUT: u32 = 0x5447_0007;
+/// the directory a program said (OSC 7). 8 (term-24): links (OSC 8).
+pub const LAYOUT: u32 = 0x5447_0008;
 
 /// One of a cell's two colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -734,6 +781,12 @@ pub struct Grid {
     directory: [u8; DIRECTORY_BYTES],
     directory_length: u32,
     directory_new: u32,
+    /// The links its cells name (term-24, OSC 8); `link_open` the one
+    /// being written (its entry plus one; 0: none), `link_next` the
+    /// entry taken next when no entry has the same address and colour.
+    links: [LinkEntry; LINKS],
+    link_open: u32,
+    link_next: u32,
     /// What a program asked of the clipboard (OSC 52) since
     /// `take_clipboard`: CLIP_* and, for CLIP_SET, the bytes.
     clip: [u8; OSC_CLIPBOARD_MAX],
@@ -798,6 +851,26 @@ pub fn local_directory(address: &[u8], out: &mut [u8; DIRECTORY_BYTES]) -> Optio
 /// bidi controls - embeddings, overrides, isolates, marks - too, so that
 /// a title cannot turn itself round to look like another; at most
 /// TITLE_CHARS characters. Into `out`; its length.
+/// A link's address (term-24) as it is kept: control and bidi characters
+/// taken out, as a title's are; what is not UTF-8 taken out; at most
+/// LINK_BYTES. Its length, and whether anything was changed.
+pub fn clean_link(raw: &[u8], out: &mut [u8; LINK_BYTES]) -> (usize, bool) {
+    let bidi = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}');
+    let (mut length, mut altered) = (0, false);
+    for chunk in raw.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c.is_control() || bidi(c) || length + c.len_utf8() > LINK_BYTES {
+                altered = true;
+            } else {
+                c.encode_utf8(&mut out[length..]);
+                length += c.len_utf8();
+            }
+        }
+        altered |= !chunk.invalid().is_empty();
+    }
+    (length, altered)
+}
+
 pub fn clean_title(raw: &[u8], out: &mut [u8; TITLE_BYTES]) -> usize {
     let bidi = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}');
     let (mut length, mut count) = (0, 0);
@@ -912,6 +985,9 @@ impl Grid {
             directory: [0; DIRECTORY_BYTES],
             directory_length: 0,
             directory_new: 0,
+            links: [LinkEntry::NONE; LINKS],
+            link_open: 0,
+            link_next: 0,
             title_length: 0,
             title_new: 0,
             clip: [0; OSC_CLIPBOARD_MAX],
@@ -946,6 +1022,10 @@ impl Grid {
         (self.escape, self.count, self.private, self.intermediate) = (GROUND, 0, 0, 0);
         (self.osc_length, self.osc_overflow, self.title_length, self.title_new, self.clip_length, self.clip_state) = (0, 0, 0, 0, 0, CLIP_NONE);
         self.directory_new = 0;
+        for entry in self.links.iter_mut() {
+            entry.flags = 0;
+        }
+        (self.link_open, self.link_next) = (0, 0);
         self.main_cursor = [0; 3];
         self.main_size = [0; 2];
         (self.wrapped, self.main_wrapped) = ([0; MAX_ROWS], [0; MAX_ROWS]);
@@ -1020,6 +1100,9 @@ impl Grid {
             (self.osc_length, self.osc_overflow, self.title_new, self.clip_state) = (0, 0, 0, CLIP_NONE);
             // Nor a directory said by a program that is gone (term-23).
             self.directory_new = 0;
+            // A link its program left open ends with it (term-24); the
+            // links its cells name are kept.
+            self.link_open = 0;
             if self.top >= self.bottom || self.bottom as usize >= rows {
                 (self.top, self.bottom) = (0, (rows - 1) as u32);
             }
@@ -1204,6 +1287,24 @@ impl Grid {
                     self.directory_new = 1;
                 }
             }
+            // A link (term-24): "params;address" starts one - the cells
+            // written next name it - and an empty address ends it. The
+            // address is cleaned as a title is (no control or bidi
+            // characters) and cut to LINK_BYTES; one so changed is marked,
+            // to be shown but never acted on. The terminal decides what a
+            // click does; the grid only keeps it.
+            b"8" => {
+                let Some(at) = rest.iter().position(|&b| b == b';') else { return };
+                let address = &rest[at + 1..];
+                if address.is_empty() {
+                    self.link_open = 0;
+                    return;
+                }
+                let mut cleaned = [0u8; LINK_BYTES];
+                let (length, altered) = clean_link(address, &mut cleaned);
+                let slot = self.take_link(&cleaned[..length], altered || overflow);
+                self.link_open = slot as u32 + 1;
+            }
             b"52" => {
                 // "Pc;Pd": which clipboards (any: there is one), the data.
                 let Some(at) = rest.iter().position(|&b| b == b';') else { return };
@@ -1326,9 +1427,10 @@ impl Grid {
         char::from_u32(v).filter(|c| !c.is_control()).unwrap_or(' ')
     }
 
-    /// A cell's look (K269).
+    /// A cell's look (K269), as it is drawn: a link's (term-24) in its
+    /// colour, underlined.
     pub fn attr(&self, column: usize, row: usize) -> Attr {
-        Attr(self.attrs[row][column])
+        self.look(self.attrs[row][column])
     }
 
     /// The layout word a grid found in memory holds (term-7): LAYOUT if
@@ -1414,6 +1516,11 @@ impl Grid {
         }
         for attr in [self.pen, self.saved[2], self.main_cursor[2]] {
             mark(&mut screen, attr);
+        }
+        // A link's colour is in its entry (term-24); kept while it is in
+        // use, wherever its cells are.
+        for entry in self.links.iter().filter(|e| e.flags & LINK_USED != 0) {
+            mark(&mut screen, entry.colour);
         }
         let mut used = screen;
         for back in 1..=self.history.len() {
@@ -1508,7 +1615,7 @@ impl Grid {
             Ok(line) => {
                 let (v, attr) = self.history.cell(line, column);
                 let cell = if v == WIDE { Cell::WideTail } else { Cell::Char { c: self.character(v & !MARKED), marks: [' '; MARKS_EACH], count: 0 } };
-                (cell, Attr(attr))
+                (cell, self.look(attr))
             }
         }
     }
@@ -1738,7 +1845,7 @@ impl Grid {
                     // A full reset: as new, but for the history.
                     b'c' => {
                         self.leave_alternate();
-                        (self.pen, self.modes, self.saved) = (0, 0, [0; 3]);
+                        (self.pen, self.modes, self.saved, self.link_open) = (0, 0, [0; 3], 0);
                         (self.top, self.bottom) = (0, (self.rows - 1) as u32);
                         self.control(0x0C, damage);
                     }
@@ -2168,6 +2275,94 @@ impl Grid {
             }
         }
         self.pen = pen.0 & (STYLES | COLOUR_MASK | COLOUR_MASK << BACKGROUND_SHIFT);
+        // A link being written in another colour now (term-24): an entry
+        // of its own, the same address.
+        if self.link_open != 0 {
+            let entry = self.links[(self.link_open - 1) as usize % LINKS];
+            if entry.colour != self.pen & COLOUR_MASK {
+                let slot = self.take_link(entry.address(), entry.flags & LINK_ALTERED != 0);
+                self.link_open = slot as u32 + 1;
+            }
+        }
+    }
+
+    /// What a character is written with (term-24): the pen, or - while a
+    /// link is open - the pen with its link's entry in place of the
+    /// text colour (which the entry holds).
+    fn ink(&self) -> u32 {
+        match self.link_open {
+            0 => self.pen,
+            open => (self.pen & !COLOUR_MASK) | LINK | ((open - 1) % LINKS as u32),
+        }
+    }
+
+    /// A look as it is drawn (term-24): a link's cell with its entry's
+    /// colour, underlined.
+    fn look(&self, attr: u32) -> Attr {
+        if attr & LINK == 0 {
+            return Attr(attr);
+        }
+        let entry = &self.links[(attr & COLOUR_MASK) as usize % LINKS];
+        Attr((attr & !(LINK | COLOUR_MASK)) | (entry.colour & COLOUR_MASK) | UNDERLINE)
+    }
+
+    /// An entry for a link (term-24): the one with this address and the
+    /// pen's colour if there is one, or the next in turn - forgotten
+    /// first if it was in use.
+    fn take_link(&mut self, address: &[u8], altered: bool) -> usize {
+        let colour = self.pen & COLOUR_MASK;
+        let flags = LINK_USED | if altered { LINK_ALTERED } else { 0 };
+        if let Some(slot) = self.links.iter().position(|e| e.flags == flags && e.colour == colour && e.address() == address) {
+            return slot;
+        }
+        let slot = self.link_next as usize % LINKS;
+        self.link_next = ((slot + 1) % LINKS) as u32;
+        if self.links[slot].flags & LINK_USED != 0 {
+            self.forget_link(slot);
+        }
+        let length = address.len().min(LINK_BYTES);
+        let entry = &mut self.links[slot];
+        entry.address[..length].copy_from_slice(&address[..length]);
+        (entry.length, entry.colour, entry.flags) = (length as u32, colour, flags);
+        slot
+    }
+
+    /// A link forgotten (term-24): every cell naming its entry - on the
+    /// screen, the main screen set aside, the history - made plain text
+    /// in the link's colour, so that the entry may hold another address
+    /// and no cell is ever taken for a link it was not written as.
+    fn forget_link(&mut self, slot: usize) {
+        let colour = self.links[slot].colour & COLOUR_MASK;
+        let plain = |attr: u32| if attr & LINK != 0 && (attr & COLOUR_MASK) as usize % LINKS == slot { (attr & !(LINK | COLOUR_MASK)) | colour } else { attr };
+        for attr in self.attrs.iter_mut().chain(self.main_attrs.iter_mut()).flatten() {
+            *attr = plain(*attr);
+        }
+        self.history.map_attrs(plain);
+        self.links[slot].flags = 0;
+        if self.link_open == slot as u32 + 1 {
+            self.link_open = 0;
+        }
+    }
+
+    /// The link of a cell as `back` shows it (term-24, OSC 8), if it is
+    /// one.
+    pub fn shown_link(&self, back: usize, column: usize, row: usize) -> Option<LinkTarget<'_>> {
+        if column >= self.columns || row >= self.rows {
+            return None;
+        }
+        let attr = match self.view(back, row) {
+            Err(row) => self.attrs[row][column],
+            Ok(line) => self.history.cell(line, column).1,
+        };
+        if attr & LINK == 0 {
+            return None;
+        }
+        let entry = &self.links[(attr & COLOUR_MASK) as usize % LINKS];
+        if entry.flags & LINK_USED == 0 {
+            return None;
+        }
+        let address = core::str::from_utf8(entry.address()).ok()?;
+        Some(LinkTarget { address, whole: entry.flags & LINK_ALTERED == 0 })
     }
 
     /// The look of erased cells: the pen's background, as xterm (bce).
@@ -2386,13 +2581,13 @@ impl Grid {
         let (column, row) = (self.column, self.row);
         self.clear(column, row);
         self.cells[row][column] = c as u32;
-        self.attrs[row][column] = self.pen;
+        self.attrs[row][column] = self.ink();
         damage(Damage::Cell { column, row, character: c });
         self.column += 1;
         if width == 2 && self.column < self.columns {
             self.clear(self.column, row);
             self.cells[row][self.column] = WIDE;
-            self.attrs[row][self.column] = self.pen;
+            self.attrs[row][self.column] = self.ink();
             damage(Damage::Cell { column: self.column, row, character: ' ' });
             self.column += 1;
         }
@@ -2611,6 +2806,87 @@ mod tests {
         let mut out = [0u8; REPLIES_MAX];
         let n = g.take_replies(&mut out);
         out[..n].to_vec()
+    }
+
+    #[test]
+    fn links_are_kept_with_their_cells_and_shown_underlined() {
+        let mut g = grid(20, 3);
+        write(&mut g, "a\x1b]8;;/docs/x.md\x1b\\\x1b[32mdoc\x1b]8;;\x1b\\ b");
+        let link = |g: &Grid, back: usize, column: usize, row: usize| g.shown_link(back, column, row).map(|l| (std::string::String::from(l.address), l.whole));
+        assert_eq!(link(&g, 0, 0, 0), None);
+        for column in 1..=3 {
+            assert_eq!(link(&g, 0, column, 0), Some(("/docs/x.md".into(), true)));
+            // Drawn in its colour, underlined.
+            assert_eq!(g.foreground(g.attr(column, 0)), Colour::Index(2));
+            assert!(g.attr(column, 0).0 & UNDERLINE != 0);
+        }
+        assert_eq!(link(&g, 0, 5, 0), None);
+        assert!(g.attr(5, 0).0 & UNDERLINE == 0);
+        // Written over: plain again.
+        write(&mut g, "\r\x1b[0mxy");
+        assert_eq!(link(&g, 0, 1, 0), None);
+        assert_eq!(link(&g, 0, 2, 0), Some(("/docs/x.md".into(), true)));
+        // Kept as it scrolls into the history.
+        write(&mut g, "\r\n\r\n\r\n");
+        assert_eq!(link(&g, 1, 2, 0), Some(("/docs/x.md".into(), true)));
+        assert!(g.shown(1, 2, 0).1 .0 & UNDERLINE != 0);
+        // A colour changed within a link: the same address.
+        write(&mut g, "\x1b]8;id=1;/a\x07p\x1b[31mq\x1b]8;;\x07");
+        let row = g.cursor().1;
+        assert_eq!(link(&g, 0, 0, row), Some(("/a".into(), true)));
+        assert_eq!(link(&g, 0, 1, row), Some(("/a".into(), true)));
+        assert_eq!(g.foreground(g.attr(1, row)), Colour::Index(1));
+        assert_eq!(g.foreground(g.attr(0, row)), Colour::Default);
+    }
+
+    #[test]
+    fn a_link_s_address_is_cleaned_cut_and_then_never_whole() {
+        let mut g = grid(20, 3);
+        let link = |g: &Grid, column: usize| g.shown_link(0, column, 0).map(|l| (std::string::String::from(l.address), l.whole));
+        // Bidi and control characters taken out: shown, not whole.
+        write(&mut g, "\x1b]8;;/a\u{202E}gpj.exe\x07x\x1b]8;;\x07");
+        assert_eq!(link(&g, 0), Some(("/agpj.exe".into(), false)));
+        // Not UTF-8.
+        write(&mut g, "\r");
+        for &byte in b"\x1b]8;;/a\xffb\x07y\x1b]8;;\x07" {
+            g.write(byte, &mut |_| {});
+        }
+        assert_eq!(link(&g, 0), Some(("/ab".into(), false)));
+        // Too long: cut, not whole; one that fits is whole.
+        let long = std::format!("/{}", "a".repeat(LINK_BYTES));
+        write(&mut g, &std::format!("\r\x1b]8;;{long}\x07z\x1b]8;;\x07"));
+        let (address, whole) = link(&g, 0).unwrap();
+        assert_eq!((address.len(), whole), (LINK_BYTES, false));
+        let fits = std::format!("/{}", "a".repeat(LINK_BYTES - 1));
+        write(&mut g, &std::format!("\r\x1b]8;;{fits}\x07z\x1b]8;;\x07"));
+        assert_eq!(link(&g, 0), Some((fits, true)));
+    }
+
+    #[test]
+    fn a_forgotten_link_s_cells_are_plain_never_another_s() {
+        let mut g = grid(80, 3);
+        write(&mut g, "\x1b[33m\x1b]8;;/first\x07F\x1b]8;;\x07\x1b[0m");
+        // LINKS more links, each another address: the first's entry is
+        // taken again, and its cell is plain text in its colour.
+        for n in 0..LINKS {
+            write(&mut g, &std::format!("\x1b]8;;/l{n}\x07\x1b]8;;\x07"));
+        }
+        assert_eq!(g.shown_link(0, 0, 0), None);
+        assert_eq!(g.foreground(g.attr(0, 0)), Colour::Index(3));
+        assert!(g.attr(0, 0).0 & UNDERLINE == 0);
+        // The same address again takes the entry it has.
+        write(&mut g, "\x1b]8;;/l5\x07A\x1b]8;;\x07\x1b]8;;/l5\x07B\x1b]8;;\x07");
+        assert_eq!(g.attrs[0][1], g.attrs[0][2]);
+        assert!(g.attrs[0][1] & LINK != 0);
+        // A reset forgets them all; a link left open ends with a crash.
+        write(&mut g, "\x1b]8;;/open\x07");
+        assert!(g.adopt(80, 3));
+        write(&mut g, "C");
+        assert_eq!(g.shown_link(0, 3, 0), None);
+        assert!(g.shown_link(0, 1, 0).is_some(), "kept across a crash");
+        g.reset(80, 3);
+        write(&mut g, "D");
+        assert_eq!(g.shown_link(0, 0, 0), None);
     }
 
     #[test]

@@ -1396,6 +1396,9 @@ struct Pane {
     /// The link under the pointer while Ctrl is held (term-8, K274): its
     /// row in the view and its cells `start..end`, drawn underlined.
     link: Option<(usize, usize, usize)>,
+    /// A program's link's whole address (term-24, OSC 8), shown over its
+    /// bottom rows after a Ctrl+click on it, until the next key or click.
+    link_bar: Option<Vec<char>>,
     /// Its cells, and where it is in the window (its pixels).
     place: Place,
     rect: Rect,
@@ -1530,6 +1533,7 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
         selection: Selection::default(),
         search: None,
         link: None,
+        link_bar: None,
         place,
         rect: Rect::new(0, 0, place.content_width, place.content_height),
         title: None,
@@ -1618,6 +1622,9 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
     // A Ctrl+click on a link: the pointer is the link's until the button
     // comes up - no selection is made by it.
     let mut on_link = false;
+    // The link (OSC 8, term-24) whose address the last Ctrl+click showed,
+    // and when: the next Ctrl+click on it opens it (`link_click`).
+    let mut link_shown: Option<(String, u64)> = None;
     let mut pointer = Pointer::default();
     // Whether the window was asked for every move of the pointer
     // (term-8, desktop-11's `Window::motion`): while a pane's program
@@ -1937,6 +1944,13 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                         // Bytes right after a code the terminal took are
                         // that key's: dropped. Anything else ends that.
                         let swallowed = core::mem::take(&mut swallow) && matches!(event, Some(Event::Key(_)));
+                        // A key: a link's address shown (term-24) goes.
+                        if matches!(event, Some(Event::Key(_))) {
+                            for pane in panes.iter_mut().filter(|pane| pane.link_bar.is_some()) {
+                                set_link_bar(&mut pane.link_bar, &mut pane.shown, &pane.place, None);
+                                repaint = true;
+                            }
+                        }
                         if let Some(Event::KeyCode { modifiers: held, .. }) = event {
                             // Ctrl let go (term-8): no link is underlined.
                             if held & gui::protocol::CONTROL == 0 && modifiers & gui::protocol::CONTROL != 0 {
@@ -2249,13 +2263,20 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                     }
                                 }
                                 if let Some(p) = pointer.pane {
-                                    let Pane { grid, view, selection, place: pane_place, rect, keys, shell_keys, .. } = &mut panes[p];
+                                    let Pane { grid, view, selection, place: pane_place, rect, keys, shell_keys, link_bar, shown, .. } = &mut panes[p];
                                     let shell_keys = *shell_keys;
                                     let at = cell_at(pane_place, grid, x - rect.x, y - rect.y);
                                     let mouse = grid.mouse().filter(|_| modifiers & gui::protocol::SHIFT == 0);
                                     if pointer.buttons == 0 && buttons != 0 {
                                         pointer.reported = mouse.is_some();
                                         pointer.word = false;
+                                        // A click: a link's address shown
+                                        // (term-24) goes - shown again if
+                                        // this is a link's.
+                                        if link_bar.is_some() {
+                                            set_link_bar(link_bar, shown, pane_place, None);
+                                            repaint = true;
+                                        }
                                     }
                                     if let (true, Some(mouse)) = (pointer.reported, mouse) {
                                         // To the program that asked (K273):
@@ -2278,7 +2299,18 @@ fn run(link: Option<Handle>, shell_keys: Handle, text: Handle, mut place: Place,
                                         // address or a path - opened, not
                                         // selected.
                                         let line: Vec<char> = (0..pane_place.columns).map(|c| grid.shown_at(view.back, c, at.1)).collect();
-                                        if let Some((start, end, kind)) = gui::terminal::link_at(&line, at.0) {
+                                        if let Some(target) = grid.shown_link(view.back, at.0, at.1) {
+                                            // A program's link (OSC 8,
+                                            // term-24): its address shown
+                                            // first; opened, if a path, by
+                                            // the next Ctrl+click.
+                                            let (address, whole) = (String::from(target.address), target.whole);
+                                            keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
+                                            let bar = hyperlink(&window, shell_keys, p, &address, whole, &mut link_shown);
+                                            set_link_bar(link_bar, shown, pane_place, bar);
+                                            repaint = true;
+                                            on_link = true;
+                                        } else if let Some((start, end, kind)) = gui::terminal::link_at(&line, at.0) {
                                             let text: alloc::string::String = line[start..end].iter().collect();
                                             keys.flush(|message| sent(taaj::send(shell_keys, message, &[])));
                                             follow(&window, shell_keys, &text, kind);
@@ -2686,6 +2718,7 @@ fn add_pane(panes: &mut Vec<Pane>, tabs: &mut Vec<Node>, want: Want, text: Handl
         selection: Selection::default(),
         search: None,
         link: None,
+        link_bar: None,
         place: *place,
         rect: Rect::default(),
         title: None,
@@ -2753,6 +2786,12 @@ fn sync_pane(surface: &mut Surface, colours: &Colours, pane: &mut Pane) -> Rect 
     if let Some(open) = &pane.search {
         changed = changed.union(&bar(&mut part, &pane.place, colours, open));
         pane.shown.forget_row(pane.place.rows - 1);
+    }
+    if let Some(text) = &pane.link_bar {
+        changed = changed.union(&link_bar(&mut part, &pane.place, colours, text));
+        for row in pane.place.rows - link_bar_rows(&pane.place, text)..pane.place.rows {
+            pane.shown.forget_row(row);
+        }
     }
     if changed.is_empty() {
         changed
@@ -2829,6 +2868,61 @@ fn follow(window: &Window, shell_keys: Handle, text: &str, kind: Link) {
             Err(error) => println!("[term] link {text}: no browser yet, and not copied: {error:?}"),
         },
     }
+}
+
+/// A Ctrl+click on a program's link (term-24, OSC 8): its whole address
+/// in the desktop's notification - its text on the screen is the
+/// program's to choose, and need not say where it goes - and, if this
+/// is the second Ctrl+click on it and its address is a path, the path
+/// opened as a path Ctrl+clicked in the text is (`follow`: the shell's
+/// OPEN, the path its own argument). No other address opens anything:
+/// there is no browser yet. The log says what was done, not the address.
+fn hyperlink(window: &Window, shell_keys: Handle, p: usize, address: &str, whole: bool, shown: &mut Option<(String, u64)>) -> Option<Vec<char>> {
+    use gui::terminal::LinkClick;
+    let id = window.id();
+    let (log, bar) = match gui::terminal::link_click(shown, address, whole, taaj::ticks()) {
+        LinkClick::Open(path) => {
+            follow(window, shell_keys, &path, Link::Path);
+            return None;
+        }
+        LinkClick::Shown => ("shown; Ctrl+click again to open", alloc::format!("link: {address}   (Ctrl+click it again to open it)")),
+        LinkClick::NotAPath => ("shown; not a path, not opened", alloc::format!("link: {address}   (not opened: only a file's path opens - there is no browser yet)")),
+        LinkClick::Altered => ("shown; changed, not opened", alloc::format!("link, never opened - characters were taken out of it, or it was too long: {address}")),
+    };
+    println!("[term] window {id}: pane {p}: a link Ctrl+clicked ({} bytes): {log}", address.len());
+    Some(bar.chars().collect())
+}
+
+/// The rows a link's address takes over a pane's bottom (term-24): as
+/// many as it needs, the whole pane at most.
+fn link_bar_rows(place: &Place, text: &[char]) -> usize {
+    text.len().div_ceil(place.columns.max(1)).clamp(1, place.rows.max(1))
+}
+
+/// A pane's link bar (term-24) set, or taken away: the rows it covered
+/// drawn again from the grid.
+fn set_link_bar(bar: &mut Option<Vec<char>>, shown: &mut Shown, place: &Place, new: Option<Vec<char>>) {
+    if let Some(old) = bar.take() {
+        for row in place.rows - link_bar_rows(place, &old)..place.rows {
+            shown.forget_row(row);
+        }
+    }
+    *bar = new;
+}
+
+/// A link's address (term-24) over the pane's bottom rows, inverted as
+/// the search's bar is - all of it: what a link's text says is the
+/// program's, and the address is where it goes. Returns where it is.
+fn link_bar(surface: &mut Surface, place: &Place, colours: &Colours, text: &[char]) -> Rect {
+    let rows = link_bar_rows(place, text);
+    let top = place.rows - rows;
+    for row in top..place.rows {
+        for column in 0..place.columns {
+            let c = text.get((row - top) * place.columns + column).copied().unwrap_or(' ');
+            cell(surface, place, colours, None, column, row, c, Attr(console::INVERSE), false, Mark::None);
+        }
+    }
+    Rect::new(place.pad as i32, (place.pad + top * place.cell_height) as i32, (place.columns * place.cell_width) as u32, (rows * place.cell_height) as u32)
 }
 
 /// The view moved to `back` lines up the history (K270), no further than

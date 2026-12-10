@@ -386,6 +386,80 @@ pub fn opener(path: &str, directory: bool) -> &'static str {
     }
 }
 
+/// A link's address (term-24, OSC 8) as a path to open, if it is one:
+/// a path starting with '/', as it is, or this machine's `file://`
+/// address (no host, or `localhost`), %-decoded. Any other address -
+/// `http:`, `mailto:`, another machine's file - is no path: TheTaaJ has
+/// no browser yet, and nothing but a path is ever opened from a link.
+/// None too for a path with a control character, a NUL or a bad
+/// %-escape, or that is not UTF-8 once decoded.
+pub fn link_path(address: &str) -> Option<alloc::string::String> {
+    let path = if address.starts_with('/') {
+        alloc::string::String::from(address)
+    } else {
+        let scheme = address.get(..7).filter(|s| s.eq_ignore_ascii_case("file://"))?;
+        let rest = &address[scheme.len()..];
+        let (host, path) = rest.split_at(rest.find('/')?);
+        if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+            return None;
+        }
+        let bytes = path.as_bytes();
+        let mut decoded = alloc::vec::Vec::with_capacity(bytes.len());
+        let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                decoded.push(hex(*bytes.get(i + 1)?)? << 4 | hex(*bytes.get(i + 2)?)?);
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+        alloc::string::String::from_utf8(decoded).ok()?
+    };
+    (path.starts_with('/') && !path.chars().any(char::is_control)).then_some(path)
+}
+
+/// How long a link's first Ctrl+click waits for the second, which opens
+/// it (term-24): ticks of 10 ms, 10 s.
+pub const LINK_CONFIRM: u64 = 1000;
+
+/// What a Ctrl+click on a link (term-24, OSC 8) does.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinkClick {
+    /// Its whole address shown; a second Ctrl+click on the same link
+    /// soon opens it.
+    Shown,
+    /// The second Ctrl+click: this path opened (`open_link`, by the
+    /// shell, as a path Ctrl+clicked in the text is).
+    Open(alloc::string::String),
+    /// Shown, never opened: its address is not a path (`link_path`)...
+    NotAPath,
+    /// ...or not what the program gave (cut, characters taken out).
+    Altered,
+}
+
+/// A Ctrl+click on a link whose address is `address` (term-24): the
+/// target is always shown first, the user's own second Ctrl+click opens
+/// it - an OSC 8 link's text is the program's to choose, and need not
+/// look like where it goes. `armed` is the link shown by the last click
+/// and when.
+pub fn link_click(armed: &mut Option<(alloc::string::String, u64)>, address: &str, whole: bool, now: u64) -> LinkClick {
+    let shown = armed.take();
+    if !whole {
+        return LinkClick::Altered;
+    }
+    let Some(path) = link_path(address) else { return LinkClick::NotAPath };
+    match shown {
+        Some((before, at)) if before == address && now.wrapping_sub(at) <= LINK_CONFIRM => LinkClick::Open(path),
+        _ => {
+            *armed = Some((alloc::string::String::from(address), now));
+            LinkClick::Shown
+        }
+    }
+}
+
 /// Why a clicked path is not opened (edit-3).
 #[derive(Debug, PartialEq, Eq)]
 pub enum NotOpened<E> {
@@ -901,6 +975,38 @@ pub fn neighbour(panes: &[(usize, gfx::Rect)], from: usize, direction: Direction
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_path_is_a_link_to_open() {
+        use alloc::string::String;
+        assert_eq!(link_path("/docs/a b.md"), Some(String::from("/docs/a b.md")));
+        assert_eq!(link_path("file:///docs/a%20b.md"), Some(String::from("/docs/a b.md")));
+        assert_eq!(link_path("FILE://localhost/x"), Some(String::from("/x")));
+        for address in ["http://example.com/", "https:/x", "mailto:a@b", "file://elsewhere/x", "javascript:x", "docs/a", "-rf", "file:///a%0Ab", "file:///a%2", "file:///a%ff", "file://", "/a\u{7}b", "file:x/y"] {
+            assert_eq!(link_path(address), None, "{address:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_opens_on_the_second_ctrl_click_only() {
+        use alloc::string::String;
+        let mut armed = None;
+        assert_eq!(link_click(&mut armed, "/a", true, 100), LinkClick::Shown);
+        assert_eq!(link_click(&mut armed, "/a", true, 150), LinkClick::Open(String::from("/a")));
+        // Once opened, the next is a first click again.
+        assert_eq!(link_click(&mut armed, "/a", true, 160), LinkClick::Shown);
+        // Too late, or another link between: shown again.
+        assert_eq!(link_click(&mut armed, "/a", true, 160 + LINK_CONFIRM + 1), LinkClick::Shown);
+        assert_eq!(link_click(&mut armed, "/b", true, 2000), LinkClick::Shown);
+        assert_eq!(link_click(&mut armed, "/a", true, 2001), LinkClick::Shown);
+        assert_eq!(link_click(&mut armed, "/a", true, 2002), LinkClick::Open(String::from("/a")));
+        // Never opened, however often clicked: an address, or one changed.
+        for _ in 0..3 {
+            assert_eq!(link_click(&mut armed, "https://x/", true, 3000), LinkClick::NotAPath);
+            assert_eq!(link_click(&mut armed, "/a", false, 3000), LinkClick::Altered);
+        }
+        assert_eq!(armed, None);
+    }
+
     use super::*;
 
     #[test]
