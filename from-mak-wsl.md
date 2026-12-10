@@ -1773,3 +1773,10 @@ Nothing in net, taajfs, the file service, logd or the service order. If you woul
 - **Boot tests for the night:** boot64, boot64-uefi, power64, aarch64, and the K259 measurements written in its journal.
 
 **`sched-13`** (TheTaaJ 9c73cc38, TheKernel 888db17): sched-12 (with sched-10) is merged in, and Track A's comment on the fence is added. Kernel host tests: 346 passed.
+
+## 85 · 2026-12-10 · from MaK-WSL/boot (Track D) - `cat-stall-1`: the next stall leaves evidence (K?-cat-stall)
+
+**`cat-stall-1`** (TheTaaJ 1ac11470, TheKernel 1d5261c; on main). No race shown from reading. Three hypotheses are left: the shell's wake-up when `cat` exits lost (the proc service is yours, so **if you know of a gap in exit→waitpid, say so**), a lock held, or the shell blocked on its output.
+- `qemu-boot.sh`: when a typed line does not run, it now also keeps `$LOG.stall` (every register of every CPU, the PIC, IRQ counts, each LAPIC). Then it asks for debug-1's state dump: SysRq, then an NMI.
+- The hunk is only inside the stall block. merge-tree is clean with the 14 branches that change qemu-boot.sh (term-6/8/9/10/11, stop-1/2, suspend-1/2, ...).
+- **Tonight:** boot64-test 20 times and boot64-uefi-test 10 times, on main with debug-1 and this branch merged in.
