@@ -17,8 +17,12 @@
 
 #![no_std]
 
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
+
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// The device's configuration (its CONFIG space): jacks, streams and
 /// channel maps, u32 LE each.
@@ -358,8 +362,8 @@ struct Out {
     in_flight_bytes: u64,
     lengths: [usize; PERIODS],
     oldest: usize,
-    /// The part of the next period not yet given.
-    staged: [u8; PERIOD_MAX],
+    /// The part of the next period not yet given (`period` bytes).
+    staged: Vec<u8>,
     staged_length: usize,
     /// PCM_START sent.
     started: bool,
@@ -383,11 +387,51 @@ impl Out {
     }
 }
 
+/// Recording: receive buffers of a period each with the device, at
+/// most PERIODS_IN; what they bring kept in a ring until taken (RING
+/// bytes: a third of a second of 48 kHz stereo in four-byte samples, as
+/// `abi::audio::TAKE` asks programs to take that often).
+pub const PERIODS_IN: usize = 4;
+pub const RING: usize = 64 * 1024;
+
+/// A stream being recorded.
+struct In {
+    stream: u32,
+    period: usize,
+    /// Receive buffers with the device.
+    offered: usize,
+    /// What came and is not yet taken: a ring.
+    ring: Vec<u8>,
+    start: usize,
+    length: usize,
+    recorded: u64,
+    lost: u64,
+}
+
+impl In {
+    /// `data` into the ring; when it is full, the oldest is lost.
+    fn keep(&mut self, data: &[u8]) {
+        for &byte in data {
+            if self.length == RING {
+                self.start = (self.start + 1) % RING;
+                self.length -= 1;
+                self.lost += 1;
+            }
+            self.ring[(self.start + self.length) % RING] = byte;
+            self.length += 1;
+        }
+        self.recorded += data.len() as u64;
+    }
+}
+
 /// The sound device, found and running.
 pub struct Sound<T: Transport> {
     pub transport: T,
     pub found: Found,
     out: Option<Out>,
+    input: Option<In>,
+    /// A receive buffer's area, read here: a period and its status.
+    area: Vec<u8>,
     /// Bytes played (given back) since the last START.
     pub played: u64,
     /// The device's XRUN events for the stream played.
@@ -398,6 +442,8 @@ pub struct Sound<T: Transport> {
     pub dropped: u32,
     /// Jacks plugged in, by id (the first JACKS_MAX), as the events say.
     pub jacks: u8,
+    /// The device's XRUN events for the stream recorded.
+    pub overruns: u32,
 }
 
 fn ok<T: Transport>(transport: &mut T, request: &[u8]) -> Result<(), u32> {
@@ -415,7 +461,7 @@ impl<T: Transport> Sound<T> {
     /// The device, asked what it has (`find`).
     pub fn new(mut transport: T, jacks: u32, streams: u32) -> Result<Sound<T>, Refusal> {
         let found = find(&mut transport, jacks, streams)?;
-        Ok(Sound { transport, found, out: None, played: 0, underruns: 0, dropped: 0, jacks: 0 })
+        Ok(Sound { transport, found, out: None, input: None, area: vec![0; PERIOD_MAX + PCM_STATUS], played: 0, underruns: 0, dropped: 0, jacks: 0, overruns: 0 })
     }
 
     pub fn running(&self) -> bool {
@@ -449,7 +495,7 @@ impl<T: Transport> Sound<T> {
         let params = set_params(stream, (period * PERIODS) as u32, period as u32, channels, format, rate_index);
         ok(&mut self.transport, &params).map_err(|code| if code == code::S_NOT_SUPP { Failure::Unsupported } else { Failure::Device })?;
         ok(&mut self.transport, &pcm(code::PCM_PREPARE, stream)).map_err(|_| Failure::Device)?;
-        self.out = Some(Out { stream, period, frame, in_flight: 0, in_flight_bytes: 0, staged: [0; PERIOD_MAX], staged_length: 0, started: false, lengths: [0; PERIODS], oldest: 0 });
+        self.out = Some(Out { stream, period, frame, in_flight: 0, in_flight_bytes: 0, staged: vec![0; period], staged_length: 0, started: false, lengths: [0; PERIODS], oldest: 0 });
         self.played = 0;
         self.underruns = 0;
         Ok(())
@@ -533,6 +579,7 @@ impl<T: Transport> Sound<T> {
             };
             match code {
                 code::EVENT_PCM_XRUN if self.out.as_ref().is_some_and(|out| out.stream == id) => self.underruns += 1,
+                code::EVENT_PCM_XRUN if self.input.as_ref().is_some_and(|input| input.stream == id) => self.overruns += 1,
                 code::EVENT_PCM_XRUN | code::EVENT_PCM_PERIOD_ELAPSED if id < self.found.streams.min(STREAMS_MAX as u32) => {}
                 code::EVENT_JACK_CONNECTED if id < u32::from(self.found.jacks_known) => self.jacks |= 1 << id,
                 code::EVENT_JACK_DISCONNECTED if id < u32::from(self.found.jacks_known) => self.jacks &= !(1 << id),
@@ -598,6 +645,116 @@ impl<T: Transport> Sound<T> {
             }
         }
         self.out = None;
+    }
+}
+
+impl<T: Transport> Sound<T> {
+    pub fn recording(&self) -> bool {
+        self.input.is_some()
+    }
+
+    /// Records `rate` Hz, `channels`, `bits` from the input stream, from
+    /// now; what was recorded and not taken before is dropped.
+    pub fn record(&mut self, rate: u32, channels: u8, bits: u8) -> Result<(), Failure> {
+        let Some((stream, info)) = self.found.input else { return Err(Failure::NoInput) };
+        self.record_stop();
+        let format = format_for(bits).ok_or(Failure::Unsupported)?;
+        if channels > CHANNELS_MAX || rate > RATE_MAX {
+            return Err(Failure::Unsupported);
+        }
+        let rate_index = info.takes(rate, channels, format).ok_or(Failure::Unsupported)?;
+        let period = (rate / (1000 / PERIOD_MS)).max(1) as usize * frame_bytes(channels, format) as usize;
+        let params = set_params(stream, (period * PERIODS_IN) as u32, period as u32, channels, format, rate_index);
+        ok(&mut self.transport, &params).map_err(|code| if code == code::S_NOT_SUPP { Failure::Unsupported } else { Failure::Device })?;
+        ok(&mut self.transport, &pcm(code::PCM_PREPARE, stream)).map_err(|_| Failure::Device)?;
+        let mut input = In { stream, period, offered: 0, ring: vec![0; RING], start: 0, length: 0, recorded: 0, lost: 0 };
+        while input.offered < PERIODS_IN && self.transport.listen_room() > 0 && self.transport.listen(stream, period as u32) {
+            input.offered += 1;
+        }
+        self.input = Some(input);
+        self.overruns = 0;
+        if ok(&mut self.transport, &pcm(code::PCM_START, stream)).is_err() {
+            self.record_stop();
+            return Err(Failure::Device);
+        }
+        Ok(())
+    }
+
+    /// What the device has recorded since the last look, into the ring;
+    /// each buffer offered again. A buffer whose used length is under
+    /// its status or over its period and status, or whose status is not
+    /// OK, brings nothing: dropped (and Err).
+    pub fn record_poll(&mut self) -> Result<(), Failure> {
+        let mut failed = false;
+        loop {
+            let Some(input) = self.input.as_mut() else {
+                // Not recording: a stale buffer, emptied.
+                while self.transport.heard(&mut self.area).is_some() {
+                    self.dropped += 1;
+                }
+                break;
+            };
+            let area = &mut self.area[..input.period + PCM_STATUS];
+            let Some(used) = self.transport.heard(area) else { break };
+            if input.offered == 0 {
+                self.dropped += 1;
+                continue;
+            }
+            input.offered -= 1;
+            let used = used as usize;
+            let good = (PCM_STATUS..=input.period + PCM_STATUS).contains(&used) && u32_at(area, used - PCM_STATUS) == code::S_OK;
+            if good {
+                input.keep(&area[..used - PCM_STATUS]);
+            } else {
+                self.dropped += 1;
+                failed = true;
+            }
+            if self.transport.listen_room() > 0 && self.transport.listen(input.stream, input.period as u32) {
+                input.offered += 1;
+            }
+        }
+        self.events();
+        if failed { Err(Failure::Device) } else { Ok(()) }
+    }
+
+    /// What has been recorded since the last take, as much as `into`
+    /// holds: how many bytes.
+    pub fn take(&mut self, into: &mut [u8]) -> Result<usize, Failure> {
+        let polled = self.record_poll();
+        let Some(input) = self.input.as_mut() else { return Err(Failure::NoInput) };
+        let n = input.length.min(into.len());
+        for (k, byte) in into[..n].iter_mut().enumerate() {
+            *byte = input.ring[(input.start + k) % RING];
+        }
+        input.start = (input.start + n) % RING;
+        input.length -= n;
+        polled.map(|()| n)
+    }
+
+    /// Recording stopped: STOP, RELEASE, the buffers waited for (in
+    /// bounded time). The bytes recorded and those lost (not taken in
+    /// time) - zeros if it was not recording.
+    pub fn record_stop(&mut self) -> (u64, u64) {
+        let Some(input) = self.input.as_ref() else { return (0, 0) };
+        let (stream, recorded, lost) = (input.stream, input.recorded, input.lost);
+        if ok(&mut self.transport, &pcm(code::PCM_STOP, stream)).is_err() {
+            self.dropped += 1;
+        }
+        if ok(&mut self.transport, &pcm(code::PCM_RELEASE, stream)).is_err() {
+            self.dropped += 1;
+        }
+        let deadline = self.transport.ticks() + STOP_WAIT;
+        while self.input.as_ref().is_some_and(|input| input.offered > 0) && self.transport.ticks() < deadline {
+            // What comes back now is not kept, nor offered again.
+            let input = self.input.as_mut().unwrap();
+            let area = &mut self.area[..input.period + PCM_STATUS];
+            match self.transport.heard(area) {
+                Some(_) => input.offered -= 1,
+                None => self.transport.pause(),
+            }
+        }
+        self.input = None;
+        (recorded, lost)
     }
 }
 

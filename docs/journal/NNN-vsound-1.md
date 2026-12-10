@@ -64,9 +64,29 @@ The search found no virtio-snd work on any branch. sound-5 to sound-8 are unmerg
     - JACK_CONNECTED and JACK_DISCONNECTED are kept only for jacks the start asked about;
     - anything else, short or unknown, is dropped.
 
+### Step 1, third part: recording
+
+- **`record`, `record_poll`, `take`, `record_stop`, `recording`,** as `hda::Player`'s, for `abi::audio`'s RECORD, TAKE and RECORD_STOP.
+  - **RECORD** on the input stream:
+    - with no input stream, `NoInput`; a form it doesn't take, `Unsupported` (as for playing);
+    - SET_PARAMS (periods of 10 ms) and PREPARE;
+    - 4 receive buffers of a period each offered;
+    - START. If START fails, the recording is stopped and `Device` answered.
+  - Recording and playing at once are two streams, each with its own state.
+- **What comes back is kept in a 64 KiB ring until taken** (a third of a second of 48 kHz stereo in four-byte samples, as `abi::audio::TAKE` asks programs to take that often). When it's full, the oldest is lost and counted, as HD Audio's ring does. Each buffer is offered again as it comes back.
+- **Untrusted:**
+  - The status is read where the device put it, at `used - 8`.
+  - A buffer brings nothing, is dropped and fails the poll when:
+    - its used length is under 8, or over its period and status;
+    - its status there isn't OK.
+  - A buffer back when none was offered is dropped. The transport never copies more than the area, and the driver never reads past it.
+  - XRUN on the input stream counts as an overrun.
+- **The `abi::audio` side:** RECORD_STOP returns the bytes recorded and lost. A stop sends STOP and RELEASE and waits at most 1 s for the buffers; what comes back then isn't kept.
+- **The crate now uses `alloc`**, for the staging period and the ring, so a program's stack doesn't hold 80 KiB. `audio.rs` uses `alloc` already.
+
 ## How I checked it
 
-`cd vsound && cargo test`: 10 tests pass, against a simulated device.
+`cd vsound && cargo test`: 14 tests pass, against a simulated device.
 
 - **The simulated device is QEMU's, from its source** (hw/audio/virtio-snd.c, v10.2.0, read for this):
   - two streams, the first half outputs and the rest inputs;
@@ -89,6 +109,21 @@ The search found no virtio-snd work on any branch. sound-5 to sound-8 are unmerg
 - **`what_the_device_gives_back_is_checked_and_a_lie_never_underflows`:** a used length of 3 or IO_ERR fails. Ten buffers back for one given: nine dropped, nothing counted twice.
 - **`events_are_read_by_their_ids_and_bad_ones_dropped`:** each kind of event, plus 50 000 random ones: no panic, no jack outside the known ones.
 - **`what_the_stream_cannot_take_is_refused_before_the_device_is_asked`:** 3 channels, 8 bits, an unknown rate and 384 kHz are refused with no request sent. The device's NOT_SUPP, IO_ERR and BAD_MSG map as above. 24 bits at 192 kHz uses the largest period. A START while playing stops the old stream first.
+- **`recording_takes_what_the_input_brings_in_order_and_offers_each_buffer_again`:**
+  - The requests are made on the input stream, and 4 buffers offered and offered again.
+  - Two periods are taken in pieces, in order.
+  - A short buffer with its status inside the data (QEMU's stop) is read right.
+  - The stop reports what was recorded.
+- **`a_recorded_buffer_that_lies_brings_nothing_and_never_reads_past_its_area`:**
+  - Each of these brings nothing: a used length of 3; 1 000 000; one byte over the area; IO_ERR; OK written somewhere other than where the used length puts it. A buffer never offered is dropped.
+  - Then 20 000 random used lengths and areas: what's recorded is exactly the well-formed ones, and what's lost is exactly what the ring couldn't hold.
+- **`what_is_not_taken_in_time_is_lost_oldest_first_and_counted`:** 37 periods, never taken; the newest 64 KiB is kept, and the rest counted as lost.
+- **`recording_without_an_input_or_in_a_form_it_does_not_take_is_refused`:**
+  - With no input: `NoInput` for RECORD and TAKE.
+  - 4 channels and 12 bits: `Unsupported`.
+  - A failed START: `Device`, not recording.
+  - Playing and recording at once.
+- **Bug in my own test, found by running it:** the random case wrote its status past the area for used lengths over a period plus its status. The driver was right; the test now writes a status only where it fits.
 - **Boot tests:** for the night.
 
 ## Bugs

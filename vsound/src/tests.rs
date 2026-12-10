@@ -158,6 +158,9 @@ impl Transport for Sim {
 
     fn heard(&mut self, into: &mut [u8]) -> Option<u32> {
         let (used, area) = self.recorded.pop_front()?;
+        // One offered buffer used up (if there was one: a lying device
+        // may give back what it was never given).
+        self.rx.pop_front();
         let n = area.len().min(into.len());
         into[..n].copy_from_slice(&area[..n]);
         Some(used)
@@ -469,4 +472,140 @@ fn what_the_stream_cannot_take_is_refused_before_the_device_is_asked() {
     sound.start(48000, 2, 16).unwrap();
     let c = codes(&sound.transport);
     assert_eq!(c[c.len() - 4..], [code::PCM_STOP, code::PCM_RELEASE, code::PCM_SET_PARAMS, code::PCM_PREPARE]);
+}
+
+/// A receive buffer as a device fills it: `data`, then the status right
+/// after it; the area as long as a period and its status.
+fn filled(period: usize, data: &[u8], status: u32) -> (u32, Vec<u8>) {
+    let mut area = std::vec![0xEEu8; period + PCM_STATUS];
+    area[..data.len()].copy_from_slice(data);
+    area[data.len()..data.len() + 4].copy_from_slice(&status.to_le_bytes());
+    ((data.len() + PCM_STATUS) as u32, area)
+}
+
+#[test]
+fn recording_takes_what_the_input_brings_in_order_and_offers_each_buffer_again() {
+    let mut sound = Sound::new(Sim::qemu(), 0, 2).expect("found");
+    sound.record(48000, 2, 16).expect("recording");
+    let c = codes(&sound.transport);
+    assert_eq!(c[c.len() - 3..], [code::PCM_SET_PARAMS, code::PCM_PREPARE, code::PCM_START]);
+    assert!(sound.transport.requests[sound.transport.requests.len() - 3..].iter().all(|r| r.1 == 1), "the input stream");
+    assert_eq!(sound.transport.rx.len(), PERIODS_IN);
+    let period = 1920;
+    let first = tone(period);
+    let second: Vec<u8> = tone(period).iter().map(|b| b ^ 0x5A).collect();
+    sound.transport.recorded.push_back(filled(period, &first, code::S_OK));
+    sound.transport.recorded.push_back(filled(period, &second, code::S_OK));
+    let mut out = std::vec![0u8; 3000];
+    assert_eq!(sound.take(&mut out), Ok(3000));
+    assert_eq!(&out[..period], &first[..]);
+    assert_eq!(&out[period..], &second[..3000 - period]);
+    assert_eq!(sound.take(&mut out), Ok(2 * period - 3000), "the rest");
+    assert_eq!(sound.take(&mut out), Ok(0), "nothing new");
+    assert_eq!(sound.transport.rx.len(), PERIODS_IN, "each buffer offered again");
+    // The stop: QEMU gives a buffer back short, its status inside the
+    // data area - read there.
+    sound.transport.recorded.push_back(filled(period, &tone(100), code::S_OK));
+    sound.record_poll().unwrap();
+    assert_eq!(sound.take(&mut out), Ok(100));
+    assert_eq!(sound.record_stop(), (2 * period as u64 + 100, 0));
+    let c = codes(&sound.transport);
+    assert_eq!(c[c.len() - 2..], [code::PCM_STOP, code::PCM_RELEASE]);
+    assert!(!sound.recording());
+    assert_eq!(sound.dropped, 0);
+}
+
+#[test]
+fn a_recorded_buffer_that_lies_brings_nothing_and_never_reads_past_its_area() {
+    let mut sound = Sound::new(Sim::qemu(), 0, 2).expect("found");
+    sound.record(48000, 2, 16).unwrap();
+    let period = 1920;
+    let mut bad_status = filled(period, &tone(64), code::S_IO_ERR);
+    let mut status_elsewhere = filled(period, &tone(64), code::S_OK);
+    // OK written at the period's end, but used says 64 + 8: wrong place.
+    status_elsewhere.1[64..68].copy_from_slice(&[0; 4]);
+    status_elsewhere.1[period..period + 4].copy_from_slice(&code::S_OK.to_le_bytes());
+    let lies = [
+        (3u32, std::vec![0u8; period + PCM_STATUS]),            // shorter than a status
+        (1_000_000, std::vec![0u8; period + PCM_STATUS]),       // longer than its area
+        ((period + PCM_STATUS + 1) as u32, std::vec![0u8; period + PCM_STATUS]),
+        bad_status.clone(),
+        status_elsewhere,
+    ];
+    for lie in lies {
+        sound.transport.recorded.push_back(lie);
+        assert_eq!(sound.record_poll(), Err(Failure::Device));
+    }
+    let mut out = std::vec![0u8; 100];
+    assert_eq!(sound.take(&mut out), Ok(0), "nothing kept from any of them");
+    assert_eq!(sound.dropped, 5);
+    // A buffer back that was never offered.
+    sound.record_stop();
+    bad_status.1[64..68].copy_from_slice(&code::S_OK.to_le_bytes());
+    sound.transport.recorded.push_back(bad_status);
+    let _ = sound.record_poll();
+    assert_eq!(sound.dropped, 6);
+    // Random used lengths and areas: never a panic, never more kept
+    // than the ring.
+    sound.record(48000, 2, 16).unwrap();
+    let mut x: u64 = 777;
+    let mut kept = 0u64;
+    for _ in 0..20_000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let used = (x % (period as u64 + 20)) as u32;
+        let mut area: Vec<u8> = (0..(period + PCM_STATUS)).map(|n| (x >> (n % 56)) as u8).collect();
+        if x % 2 == 0 && (PCM_STATUS..=period + PCM_STATUS).contains(&(used as usize)) {
+            let at = used as usize - PCM_STATUS;
+            area[at..at + 4].copy_from_slice(&code::S_OK.to_le_bytes());
+            kept += u64::from(used) - PCM_STATUS as u64;
+        }
+        sound.transport.recorded.push_back((used, area));
+        let _ = sound.record_poll();
+    }
+    let (recorded, lost) = sound.record_stop();
+    assert_eq!(recorded, kept, "exactly what was well formed");
+    assert_eq!(lost, kept.saturating_sub(RING as u64), "the ring kept its newest RING bytes");
+}
+
+#[test]
+fn what_is_not_taken_in_time_is_lost_oldest_first_and_counted() {
+    let mut sound = Sound::new(Sim::qemu(), 0, 2).expect("found");
+    sound.record(48000, 2, 16).unwrap();
+    let period = 1920;
+    let periods = RING / period + 3;
+    for n in 0..periods {
+        sound.transport.recorded.push_back(filled(period, &std::vec![n as u8; period], code::S_OK));
+        sound.record_poll().unwrap();
+    }
+    let total = (periods * period) as u64;
+    let mut out = std::vec![0u8; RING + 10];
+    assert_eq!(sound.take(&mut out), Ok(RING));
+    // The newest RING bytes: the last period's last.
+    assert_eq!(out[RING - 1], (periods - 1) as u8);
+    assert_eq!(out[0], ((total as usize - RING) / period) as u8);
+    assert_eq!(sound.record_stop(), (total, total - RING as u64));
+}
+
+#[test]
+fn recording_without_an_input_or_in_a_form_it_does_not_take_is_refused() {
+    let mut sim = Sim::qemu();
+    sim.streams.truncate(1);
+    let mut sound = Sound::new(sim, 0, 1).expect("found");
+    assert_eq!(sound.record(48000, 2, 16), Err(Failure::NoInput));
+    let mut out = [0u8; 8];
+    assert_eq!(sound.take(&mut out), Err(Failure::NoInput));
+    assert_eq!(sound.record_stop(), (0, 0));
+    let mut sound = Sound::new(Sim::qemu(), 0, 2).expect("found");
+    assert_eq!(sound.record(48000, 4, 16), Err(Failure::Unsupported));
+    assert_eq!(sound.record(48000, 2, 12), Err(Failure::Unsupported));
+    sound.transport.fail.push((code::PCM_START, code::S_IO_ERR));
+    assert_eq!(sound.record(48000, 2, 16), Err(Failure::Device));
+    assert!(!sound.recording());
+    // Recording and playing at once: two streams, each its own.
+    sound.transport.fail.clear();
+    sound.record(48000, 2, 24).unwrap();
+    sound.start(48000, 2, 16).unwrap();
+    assert!(sound.recording() && sound.running());
 }
