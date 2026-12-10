@@ -1796,8 +1796,10 @@ static void locks(void)
         close(output);
         check(flock(other, LOCK_EX | LOCK_NB) == 0 && flock(other, LOCK_UN) == 0, "and let go when it ended");
 
-        child = start_lock_child("deadlock", &output);
+        /* Byte 0 the parent's before the child starts: else the child
+         * could take both and end before the parent asks at all. */
         check(record(other, F_SETLK, F_WRLCK, 0, 1, NULL) == 0, "deadlock: the parent holds byte 0");
+        child = start_lock_child("deadlock", &output);
         said = 0;
         check(read(output, &said, 1) == 1 && said == 'h', "deadlock: the child holds byte 1");
         nanosleep(&wait, NULL); /* the child asks for byte 0 meanwhile */
@@ -1806,12 +1808,17 @@ static void locks(void)
          * else the child, which then ends, and the parent has byte 1. */
         errno = 0;
         int mine = record(other, F_SETLKW, F_WRLCK, 1, 1, NULL);
-        int refused_here = mine == -1 && errno == EDEADLK;
+        int why = errno;
+        int refused_here = mine == -1 && why == EDEADLK;
         if (refused_here)
             record(other, F_SETLK, F_UNLCK, 0, 1, NULL);
         said = 0;
-        check(read(output, &said, 1) == 1 && ((refused_here && said == 'w') || (mine == 0 && said == 'd')),
-              "deadlock: of two programs each waiting for the other, one is refused (EDEADLK) and the other has its lock");
+        ssize_t heard = read(output, &said, 1);
+        static char what[160];
+        snprintf(what, sizeof what,
+                 "deadlock: of two programs each waiting for the other, one is refused (EDEADLK) and the other has its lock"
+                 " (here %d errno %d, the child said %c, %d)", mine, why, said ? said : '-', (int)heard);
+        check(heard == 1 && ((refused_here && said == 'w') || (mine == 0 && said == 'd')), what);
         waitpid(child, &status, 0);
         close(output);
         check(record(other, F_SETLK, F_UNLCK, 0, 0, NULL) == 0, "the parent lets go of everything");
