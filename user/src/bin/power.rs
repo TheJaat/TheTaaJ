@@ -882,6 +882,27 @@ fn main() -> i64 {
             let _ = taaj::send(requests, answer.as_bytes(), &[]);
             continue;
         }
+        // BATTERY (battery-2), from the shell through init: the
+        // batteries as last read (every LOOK_TICKS), as one.
+        if n == 1 && message[0] == power::BATTERY {
+            let summary = match firmware.as_ref() {
+                Some(f) => acpi_battery::summary(&f.seen, f.on_battery),
+                None => acpi_battery::summary(&[], None),
+            };
+            let answer = protocols::power::Batteries {
+                source: summary.source,
+                count: summary.count,
+                percent: summary.percent,
+                state: summary.state,
+                rate_mw: summary.rate_mw,
+                minutes: summary.minutes,
+            };
+            let mut out = [0u8; 16];
+            if let Some(length) = answer.encode(&mut out) {
+                let _ = taaj::send(requests, &out[..length], &[]);
+            }
+            continue;
+        }
         // `suspend` (suspend-1), from the shell through init: answered
         // when back - or at once, if it cannot.
         if &message[..n] == power::ASK_SUSPEND {

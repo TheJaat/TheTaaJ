@@ -165,6 +165,57 @@ pub fn on_battery(adapters_online: &[Option<bool>], batteries: &[Battery]) -> Op
     None
 }
 
+/// What the shell's `battery` shows (battery-2): all the batteries as
+/// one, and the source. abi::power::BATTERIES carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    /// 0 not known, 1 mains, 2 the battery.
+    pub source: u8,
+    /// Batteries in their bays.
+    pub count: u8,
+    /// Of all of them together; 255 if not known.
+    pub percent: u8,
+    /// `_BST`'s state bits of any of them.
+    pub state: u8,
+    /// mW, the sum; 0 if not known.
+    pub rate_mw: u32,
+    /// To empty (discharging) or to full (charging); NOT_KNOWN if not known.
+    pub minutes: u32,
+}
+
+impl Summary {
+    pub const NOT_KNOWN: u32 = u32::MAX;
+}
+
+pub fn summary(batteries: &[Battery], on_battery: Option<bool>) -> Summary {
+    let present: Vec<&Battery> = batteries.iter().filter(|b| b.present).collect();
+    let sum = |f: fn(&Battery) -> Option<u64>| present.iter().map(|b| f(b)).sum::<Option<u64>>();
+    let (remaining, full, rate) = (sum(|b| b.remaining), sum(|b| b.full), sum(|b| b.rate));
+    let state = present.iter().fold(0, |s, b| s | b.state) as u8;
+    let percent = match (remaining, full) {
+        (Some(r), Some(f)) if f > 0 => (r * 100 / f).min(100) as u8,
+        _ => 255,
+    };
+    let minutes = match (remaining, full, rate) {
+        (_, _, Some(0) | None) => Summary::NOT_KNOWN,
+        (Some(r), _, Some(w)) if u64::from(state) & CHARGING == 0 && u64::from(state) & DISCHARGING != 0 => (r * 60 / w).min(u64::from(u32::MAX - 1)) as u32,
+        (Some(r), Some(f), Some(w)) if u64::from(state) & CHARGING != 0 => (f.saturating_sub(r) * 60 / w).min(u64::from(u32::MAX - 1)) as u32,
+        _ => Summary::NOT_KNOWN,
+    };
+    Summary {
+        source: match on_battery {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        count: present.len().min(255) as u8,
+        percent,
+        state,
+        rate_mw: rate.unwrap_or(0).min(u64::from(u32::MAX)) as u32,
+        minutes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -224,5 +275,25 @@ mod tests {
         assert_eq!(on_battery(&[], &[gone]), None, "an empty bay says nothing");
         let mah = Battery { full: Some(4000), remaining: Some(1000), ..Battery::default() };
         assert_eq!(mah.percent(), Some(25));
+    }
+
+    #[test]
+    fn the_summary_of_two_batteries() {
+        let b = |remaining, full, rate, state| Battery { path: "\\_SB_.BAT0".into(), present: true, design: Some(50000), full: Some(full), remaining: Some(remaining), rate: Some(rate), state, model: String::new() };
+        // Two discharging: 30000 + 10000 of 40000 + 40000 at 8000 + 2000 mW.
+        let s = summary(&[b(30000, 40000, 8000, DISCHARGING), b(10000, 40000, 2000, DISCHARGING)], Some(true));
+        assert_eq!(s, Summary { source: 2, count: 2, percent: 50, state: 1, rate_mw: 10000, minutes: 240 });
+        // Charging: (45000 - 30000) mWh at 15000 mW is an hour.
+        let s = summary(&[b(30000, 45000, 15000, CHARGING)], Some(false));
+        assert_eq!((s.source, s.percent, s.minutes), (1, 66, 60));
+        // Full, or a rate not known: no time.
+        assert_eq!(summary(&[b(45000, 45000, 0, 0)], Some(false)).minutes, Summary::NOT_KNOWN);
+        let mut unknown = b(1, 2, 3, DISCHARGING);
+        unknown.full = None;
+        assert_eq!(summary(&[unknown], None).percent, 255);
+        // None in the bay: a desktop.
+        let mut out = b(0, 0, 0, 0);
+        out.present = false;
+        assert_eq!(summary(&[out], None), Summary { source: 0, count: 0, percent: 255, state: 0, rate_mw: 0, minutes: Summary::NOT_KNOWN });
     }
 }

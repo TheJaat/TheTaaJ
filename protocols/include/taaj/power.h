@@ -1,4 +1,4 @@
-/* The `power` protocol, version 2. Switching the machine off and resetting it (abi::power): between init and the power service, which only init can reach. init sends Off or Reset on the request channel; power sends Button there when the power button is pressed. On a second channel init sends a Description of how this machine is switched off. (init's own "power off" and "reboot" requests, and the kernel's "power" message to init, are init's protocol, not this one.) The power service does not serve Version yet. Version 2 (thermal-1, ec-1, gpe-1): Description grew with PowerInfo - the SSDTs, the EC's ports, the GPE blocks.
+/* The `power` protocol, version 2. Switching the machine off and resetting it (abi::power): between init and the power service, which only init can reach. init sends Off or Reset on the request channel; power sends Button there when the power button is pressed, Hibernate when the lid asks for it, Woke after S3, and Batteries to answer Battery. On a second channel init sends a Description of how this machine is switched off. (init's own "power off" and "reboot" requests, and the kernel's "power" message to init, are init's protocol, not this one.) The power service does not serve Version yet. Version 2 (thermal-1, ec-1, gpe-1): Description grew with PowerInfo - the SSDTs, the EC's ports, the GPE blocks.
  * Written by tools/idl from idl/power.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_POWER_H
 #define TAAJ_PROTOCOL_POWER_H
@@ -10,6 +10,10 @@
 #define POWER_OP_OFF 1
 #define POWER_OP_RESET 2
 #define POWER_OP_BUTTON 3
+#define POWER_OP_HIBERNATE 4
+#define POWER_OP_WOKE 5
+#define POWER_OP_BATTERY 6
+#define POWER_OP_BATTERIES 7
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t power_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -107,6 +111,54 @@ static inline size_t power_description_encode(unsigned char *out, size_t room, u
     if (!taaj_put_u8(out, room, &at, gpe1_length))
         return 0;
     if (!taaj_put_u8(out, room, &at, gpe1_base))
+        return 0;
+    return at;
+}
+
+/* From power to init, unasked (lid-1, suspend-1): the lid asks for the machine to be hibernated. init runs `hibernate image` once the user has said where its passphrase comes from; until then it says so and does nothing. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_hibernate_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 4))
+        return 0;
+    return at;
+}
+
+/* From power to init, unasked (suspend-1): the machine is back from S3, where every device lost its state. init restarts every driver with a device, a DMA buffer or an interrupt line, and what uses them. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_woke_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 5))
+        return 0;
+    return at;
+}
+
+/* From init to power (battery-2), for the shell's `battery`: the batteries' state. power answers Batteries on the same channel. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_battery_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 6))
+        return 0;
+    return at;
+}
+
+/* From power to init, the answer to Battery (battery-2), which init passes to the shell. `source`: 0 not known, 1 mains, 2 the battery. `count`: batteries in their bays. `percent`: of all of them together, 255 if not known. `state`: ACPI's _BST bits of any of them (1 discharging, 2 charging, 4 critical). `rate_mw`: their sum, 0 if not known. `minutes`: to empty when discharging, to full when charging, 0xFFFFFFFF if not known. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t power_batteries_encode(unsigned char *out, size_t room, uint8_t source, uint8_t count, uint8_t percent, uint8_t state, uint32_t rate_mw, uint32_t minutes)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 7))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, source))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, count))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, percent))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, state))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, rate_mw))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, minutes))
         return 0;
     return at;
 }

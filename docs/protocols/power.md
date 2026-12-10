@@ -2,7 +2,7 @@
 
 *Version 2. Written by `tools/idl` from `idl/power.idl`.*
 
-Switching the machine off and resetting it (abi::power): between init and the power service, which only init can reach. init sends Off or Reset on the request channel; power sends Button there when the power button is pressed. On a second channel init sends a Description of how this machine is switched off. (init's own "power off" and "reboot" requests, and the kernel's "power" message to init, are init's protocol, not this one.) The power service does not serve Version yet. Version 2 (thermal-1, ec-1, gpe-1): Description grew with PowerInfo - the SSDTs, the EC's ports, the GPE blocks.
+Switching the machine off and resetting it (abi::power): between init and the power service, which only init can reach. init sends Off or Reset on the request channel; power sends Button there when the power button is pressed, Hibernate when the lid asks for it, Woke after S3, and Batteries to answer Battery. On a second channel init sends a Description of how this machine is switched off. (init's own "power off" and "reboot" requests, and the kernel's "power" message to init, are init's protocol, not this one.) The power service does not serve Version yet. Version 2 (thermal-1, ec-1, gpe-1): Description grew with PowerInfo - the SSDTs, the EC's ports, the GPE blocks.
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 
@@ -78,4 +78,42 @@ How the machine is switched off (abi::PowerInfo, 44 bytes), sent by init on powe
 | 40 | gpe1_block | u16 |
 | 42 | gpe1_length | u8 |
 | 43 | gpe1_base | u8 |
+
+## Hibernate (request 4)
+
+From power to init, unasked (lid-1, suspend-1): the lid asks for the machine to be hibernated. init runs `hibernate image` once the user has said where its passphrase comes from; until then it says so and does nothing.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 4 |
+
+## Woke (request 5)
+
+From power to init, unasked (suspend-1): the machine is back from S3, where every device lost its state. init restarts every driver with a device, a DMA buffer or an interrupt line, and what uses them.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 5 |
+
+## Battery (request 6)
+
+From init to power (battery-2), for the shell's `battery`: the batteries' state. power answers Batteries on the same channel.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 6 |
+
+## Batteries (request 7)
+
+From power to init, the answer to Battery (battery-2), which init passes to the shell. `source`: 0 not known, 1 mains, 2 the battery. `count`: batteries in their bays. `percent`: of all of them together, 255 if not known. `state`: ACPI's _BST bits of any of them (1 discharging, 2 charging, 4 critical). `rate_mw`: their sum, 0 if not known. `minutes`: to empty when discharging, to full when charging, 0xFFFFFFFF if not known.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 7 |
+| 1 | source | u8 |
+| 2 | count | u8 |
+| 3 | percent | u8 |
+| 4 | state | u8 |
+| 5 | rate_mw | u32 |
+| 9 | minutes | u32 |
 

@@ -19,7 +19,7 @@ Handles, in order: answer.
 
 ## Ask (a reply)
 
-The whole message is the ask: "power off" (ASK_OFF) or "reboot" (ASK_RESET); anything else is answered Refused. Asked on init's request channel instead, it is refused there too.
+The whole message is the ask: "power off" (ASK_OFF) or "reboot" (ASK_RESET); "lid" or "lid ACTION" (lid-1), "suspend" (suspend-1) and "battery" (battery-2), which init passes to the power service, and passes its answer back - power's text for lid and suspend, power's Batteries (protocol power) for battery; anything else is answered Refused. Asked on init's request channel instead, it is refused there too.
 
 | Byte | Field | Type |
 |---|---|---|

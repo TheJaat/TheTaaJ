@@ -1,4 +1,4 @@
-//! The `power` protocol, version 2. Switching the machine off and resetting it (abi::power): between init and the power service, which only init can reach. init sends Off or Reset on the request channel; power sends Button there when the power button is pressed. On a second channel init sends a Description of how this machine is switched off. (init's own "power off" and "reboot" requests, and the kernel's "power" message to init, are init's protocol, not this one.) The power service does not serve Version yet. Version 2 (thermal-1, ec-1, gpe-1): Description grew with PowerInfo - the SSDTs, the EC's ports, the GPE blocks.
+//! The `power` protocol, version 2. Switching the machine off and resetting it (abi::power): between init and the power service, which only init can reach. init sends Off or Reset on the request channel; power sends Button there when the power button is pressed, Hibernate when the lid asks for it, Woke after S3, and Batteries to answer Battery. On a second channel init sends a Description of how this machine is switched off. (init's own "power off" and "reboot" requests, and the kernel's "power" message to init, are init's protocol, not this one.) The power service does not serve Version yet. Version 2 (thermal-1, ec-1, gpe-1): Description grew with PowerInfo - the SSDTs, the EC's ports, the GPE blocks.
 //!
 //! Written by tools/idl from idl/power.idl: change that, not this.
 
@@ -11,6 +11,10 @@ pub const OP_VERSION: u8 = 0;
 pub const OP_OFF: u8 = 1;
 pub const OP_RESET: u8 = 2;
 pub const OP_BUTTON: u8 = 3;
+pub const OP_HIBERNATE: u8 = 4;
+pub const OP_WOKE: u8 = 5;
+pub const OP_BATTERY: u8 = 6;
+pub const OP_BATTERIES: u8 = 7;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -232,6 +236,125 @@ impl Description {
     }
 }
 
+/// From power to init, unasked (lid-1, suspend-1): the lid asks for the machine to be hibernated. init runs `hibernate image` once the user has said where its passphrase comes from; until then it says so and does nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hibernate;
+
+impl Hibernate {
+    pub const OP: u8 = 4;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Hibernate)
+    }
+}
+
+/// From power to init, unasked (suspend-1): the machine is back from S3, where every device lost its state. init restarts every driver with a device, a DMA buffer or an interrupt line, and what uses them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Woke;
+
+impl Woke {
+    pub const OP: u8 = 5;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Woke)
+    }
+}
+
+/// From init to power (battery-2), for the shell's `battery`: the batteries' state. power answers Batteries on the same channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Battery;
+
+impl Battery {
+    pub const OP: u8 = 6;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Battery)
+    }
+}
+
+/// From power to init, the answer to Battery (battery-2), which init passes to the shell. `source`: 0 not known, 1 mains, 2 the battery. `count`: batteries in their bays. `percent`: of all of them together, 255 if not known. `state`: ACPI's _BST bits of any of them (1 discharging, 2 charging, 4 critical). `rate_mw`: their sum, 0 if not known. `minutes`: to empty when discharging, to full when charging, 0xFFFFFFFF if not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Batteries {
+    pub source: u8,
+    pub count: u8,
+    pub percent: u8,
+    pub state: u8,
+    pub rate_mw: u32,
+    pub minutes: u32,
+}
+
+impl Batteries {
+    pub const OP: u8 = 7;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.source)?;
+        put_u8(out, &mut at, self.count)?;
+        put_u8(out, &mut at, self.percent)?;
+        put_u8(out, &mut at, self.state)?;
+        put_u32(out, &mut at, self.rate_mw)?;
+        put_u32(out, &mut at, self.minutes)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let source = get_u8(message, &mut at)?;
+        let count = get_u8(message, &mut at)?;
+        let percent = get_u8(message, &mut at)?;
+        let state = get_u8(message, &mut at)?;
+        let rate_mw = get_u32(message, &mut at)?;
+        let minutes = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(Batteries { source, count, percent, state, rate_mw, minutes })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
@@ -239,6 +362,10 @@ pub enum Request {
     Off(Off),
     Reset(Reset),
     Button(Button),
+    Hibernate(Hibernate),
+    Woke(Woke),
+    Battery(Battery),
+    Batteries(Batteries),
 }
 
 impl Request {
@@ -249,6 +376,10 @@ impl Request {
             Off::OP => Off::decode(message).map(Request::Off),
             Reset::OP => Reset::decode(message).map(Request::Reset),
             Button::OP => Button::decode(message).map(Request::Button),
+            Hibernate::OP => Hibernate::decode(message).map(Request::Hibernate),
+            Woke::OP => Woke::decode(message).map(Request::Woke),
+            Battery::OP => Battery::decode(message).map(Request::Battery),
+            Batteries::OP => Batteries::decode(message).map(Request::Batteries),
             _ => None,
         }
     }
@@ -288,5 +419,25 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Description::decode(&out[..n]), Some(sent));
         assert_eq!(Description::decode(&out[..n + 1]), None);
+        let sent = Hibernate;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Hibernate::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Hibernate(sent)));
+        assert_eq!(Hibernate::decode(&out[..n + 1]), None);
+        let sent = Woke;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Woke::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Woke(sent)));
+        assert_eq!(Woke::decode(&out[..n + 1]), None);
+        let sent = Battery;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Battery::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Battery(sent)));
+        assert_eq!(Battery::decode(&out[..n + 1]), None);
+        let sent = Batteries { source: 7, count: 7, percent: 7, state: 7, rate_mw: 0x1234_5678, minutes: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Batteries::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Batteries(sent)));
+        assert_eq!(Batteries::decode(&out[..n + 1]), None);
     }
 }
