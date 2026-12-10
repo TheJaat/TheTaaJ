@@ -45,7 +45,7 @@ The kernel reads no AML. The power service already loads the DSDT and SSDTs into
   - `interrupts::wired_line` gives the line already wired for a source;
   - `platform::wire_gsi`, under the I/O APICs' lock, so that two drivers asking at once get one line;
   - `arch::wire_pci`, which is None on AArch64: its PCI devices interrupt by message, and its boot reads the device tree.
-- **The power protocol (IDL):** `Route 4` and its reply `Routed`. `make idl` regenerated `protocols/src/power.rs`, `taaj/power.h` and `docs/protocols/power.md`. `make idl-check` passes. **The two new `idl/abi.lock` lines need TheJat-WSL's yes before this merges** (the lock's rule).
+- **The power protocol (IDL):** `Route 4` and its reply `Routed`. `make idl` regenerated `protocols/src/power.rs`, `taaj/power.h` and `docs/protocols/power.md`. `make idl-check` passes. **The two new `idl/abi.lock` lines need TheJat-WSL's yes before this merges** (the lock's rule). **Yes given** (2026-12-10, TheJat-WSL's mailbox message 15, through the coordinator): the lines are additions at the lock's end, and `make idl-check` passes.
 
 ## Track C's files touched (small additions, as agreed)
 
