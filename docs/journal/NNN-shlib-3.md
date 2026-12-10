@@ -79,6 +79,10 @@ Host tests in the day (boot tests run at night):
     - its code changing it;
     - a new thread starting from the initial values, and its changes staying its own.
   - The test wants "dyntls: thread-locals right", and "[imaged] linked /dyntls with libtls.so, libc.so".
-  - On the host, libtls.so and dyntls build and link with today's flags. Linking against the libc.so built before this branch fails, as it should, on the missing `__tls_get_addr`.
+  - On the host, `make libc-shared64 libc-shared-aarch64` builds with this branch.
+    - libc.so exports `__tls_get_addr` and `__taaj_tlsdesc_static` on both CPUs (`readelf --dyn-syms`).
+    - dyntls needs libtls.so and libc.so, and chello still only libc.so (`--as-needed`).
+    - imaged's linker links dyntls with both (`link_these`): on x86_64, 1.19 MB and 732 relocations for the kernel, 0.15 ms; on AArch64, 1.67 MB and 1024 relocations, 0.19 ms.
+    - Linking against a libc.so built before this branch fails, as it should, on the missing `__tls_get_addr`.
 - `ground64-test` and `aarch64-ground-test`: thread-locals in static programs, whose layout is libc's and unchanged.
 - `thread64-test` and `aarch64-thread-test`.
