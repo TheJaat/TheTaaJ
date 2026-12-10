@@ -120,6 +120,13 @@ pub trait System {
     /// Runs a command - a copy of this shell - and gives what it wrote
     /// to standard output, and its status.
     fn capture(&mut self, command: &Command) -> (String, i32);
+    /// The same, as the bytes it wrote (sh-fixes-2): a byte that is not
+    /// UTF-8 is kept - `$(printf '\377')`. By default `capture`'s text
+    /// as bytes: a `System` that can read bytes says so.
+    fn capture_bytes(&mut self, command: &Command) -> (Vec<u8>, i32) {
+        let (text, status) = self.capture(command);
+        (text.into_bytes(), status)
+    }
     /// The paths that match `pattern` (a backslash makes the next
     /// character itself), sorted; none if nothing does.
     fn glob(&mut self, pattern: &str) -> Vec<String>;
@@ -2363,6 +2370,83 @@ pub fn is_builtin(name: &str) -> bool {
     SPECIAL.contains(&name) || REGULAR.contains(&name)
 }
 
+/// Where a byte that is not UTF-8 is kept in the shell's text. The shell
+/// holds its words and variables as Rust strings, which can only be UTF-8;
+/// a byte that is not - always 0x80 to 0xFF, ASCII being UTF-8 - is kept
+/// as one character of Unicode's last private-use plane, U+10FF00 plus
+/// the byte (U+10FF80 to U+10FFFF), and goes back to being that byte
+/// wherever the shell's text becomes bytes: written out, a `printf` value,
+/// a here-document (`text_bytes`). As Python's "surrogateescape", without
+/// surrogates, which a Rust string cannot hold. Field splitting and
+/// patterns see one character, never a separator.
+///
+/// So that this is never ambiguous, a real character of U+10FF00 to
+/// U+10FFFF in what comes in is kept the same way, as its four UTF-8
+/// bytes (F4 8F BC-BF xx, each 0x80 or more): every character of that
+/// range in the shell's text means "this byte", and what goes out is
+/// exactly what came in.
+const BYTE_BASE: u32 = 0x10FF00;
+
+/// Bytes as the shell's text: UTF-8 as it is, each other byte - and each
+/// byte of a character of U+10FF00 to U+10FFFF - as its character
+/// (BYTE_BASE).
+pub fn text_from_bytes(bytes: &[u8]) -> String {
+    fn keep(out: &mut String, text: &str) {
+        for c in text.chars() {
+            if u32::from(c) >= BYTE_BASE {
+                for &byte in c.encode_utf8(&mut [0u8; 4]).as_bytes() {
+                    out.push(char::from_u32(BYTE_BASE + u32::from(byte)).unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match core::str::from_utf8(rest) {
+            Ok(text) => {
+                keep(&mut out, text);
+                return out;
+            }
+            Err(error) => {
+                let (good, after) = rest.split_at(error.valid_up_to());
+                keep(&mut out, core::str::from_utf8(good).unwrap_or_default());
+                let bad = error.error_len().unwrap_or(after.len());
+                for &byte in &after[..bad] {
+                    out.push(char::from_u32(BYTE_BASE + u32::from(byte)).unwrap_or(char::REPLACEMENT_CHARACTER));
+                }
+                rest = &after[bad..];
+            }
+        }
+    }
+}
+
+/// The shell's text as the bytes it stands for: each kept byte (BYTE_BASE)
+/// itself again, everything else its UTF-8.
+pub fn text_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match u32::from(c).checked_sub(BYTE_BASE) {
+            Some(byte @ 0x80..=0xFF) => out.push(byte as u8),
+            _ => out.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+        }
+    }
+    out
+}
+
+/// The shell's text as text again, for what takes text rather than bytes -
+/// a file's name, a program's arguments: its kept bytes put back, so a
+/// real U+10FFxx is itself again; a byte that is not UTF-8 is then
+/// U+FFFD, TheTaaJ's names and arguments being UTF-8.
+pub fn outside(text: &str) -> String {
+    if text.chars().all(|c| u32::from(c) < BYTE_BASE) {
+        return String::from(text);
+    }
+    String::from_utf8_lossy(&text_bytes(text)).into_owned()
+}
+
 /// The `printf` builtin's work: `format` with its escapes and
 /// conversions (%s %b %c %d %i %u %o %x %X %%, with flags, width and
 /// precision), used again while values are left, as POSIX has it. False
@@ -2376,10 +2460,10 @@ pub fn is_builtin(name: &str) -> bool {
 /// own and every argument - goes out as its UTF-8 bytes.
 fn printf(format: &str, values: &[String]) -> (Vec<u8>, bool) {
     let mut out: Vec<u8> = Vec::new();
-    // A character, as its UTF-8 bytes.
+    // A character, as its UTF-8 bytes - or a kept byte, as itself.
     fn put(out: &mut Vec<u8>, c: char) {
         let mut buffer = [0u8; 4];
-        out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+        out.extend_from_slice(&text_bytes(c.encode_utf8(&mut buffer)));
     }
     let mut ok = true;
     let mut next = 0;
@@ -2456,11 +2540,11 @@ fn printf(format: &str, values: &[String]) -> (Vec<u8>, bool) {
                         None => (rest.parse::<usize>().unwrap_or(0), None),
                     };
                     let body: Vec<u8> = match conversion {
-                        's' => precision.map_or(String::from(value), |p| value.chars().take(p).collect()).into_bytes(),
+                        's' => text_bytes(&precision.map_or(String::from(value), |p| value.chars().take(p).collect())),
                         // Its argument's escapes, as bytes too.
                         'b' => printf(value, &[]).0,
                         // The argument's first character, whole.
-                        'c' => value.chars().next().map(String::from).unwrap_or_default().into_bytes(),
+                        'c' => text_bytes(&value.chars().next().map(String::from).unwrap_or_default()),
                         'd' | 'i' | 'u' | 'o' | 'x' | 'X' => {
                             let number = if value.is_empty() {
                                 Some(0)
@@ -3545,7 +3629,9 @@ impl<S: System> Shell<S> {
                         environment: self.environment(&[]),
                         shell: Some(copy),
                     };
-                    let (output, status) = self.system.capture(&command);
+                    // As bytes, a byte that is not UTF-8 kept (text_from_bytes).
+                    let (output, status) = self.system.capture_bytes(&command);
+                    let output = text_from_bytes(&output);
                     self.substituted = Some(status);
                     Self::put(fields, output.trim_end_matches('\n'), *quoted || whole, &separators);
                 }
@@ -4743,6 +4829,8 @@ mod tests {
         statuses: BTreeMap<String, i32>,
         /// What a program prints, by name, when its output is captured.
         outputs: BTreeMap<String, String>,
+        /// The same as bytes, which need not be UTF-8 (sh-fixes-2).
+        byte_outputs: BTreeMap<String, Vec<u8>>,
         captured: Vec<String>,
         /// Standard input's lines, for read.
         input: Vec<String>,
@@ -4884,6 +4972,23 @@ mod tests {
             (self.outputs.get(name).cloned().unwrap_or_default(), *self.statuses.get(name).unwrap_or(&0))
         }
 
+        /// Bytes from `byte_outputs` if the command is named there, else
+        /// `capture`'s text.
+        fn capture_bytes(&mut self, command: &Command) -> (Vec<u8>, i32) {
+            let script = command.shell.as_ref().map(|copy| copy.script.clone()).unwrap_or_default();
+            let name = String::from(script.split(' ').next().unwrap_or(""));
+            match self.byte_outputs.get(&name).cloned() {
+                Some(bytes) => {
+                    self.captured.push(script);
+                    (bytes, *self.statuses.get(&name).unwrap_or(&0))
+                }
+                None => {
+                    let (text, status) = self.capture(command);
+                    (text.into_bytes(), status)
+                }
+            }
+        }
+
         fn glob(&mut self, pattern: &str) -> Vec<String> {
             let mut found: Vec<String> = self.files.iter().filter(|f| matches(pattern.as_bytes(), f.as_bytes())).cloned().collect();
             found.sort();
@@ -4915,7 +5020,7 @@ mod tests {
         }
 
         fn write(&mut self, fd: u32, text: &str) {
-            self.write_bytes(fd, text.as_bytes());
+            self.write_bytes(fd, &text_bytes(text));
         }
 
         fn write_bytes(&mut self, fd: u32, bytes: &[u8]) {
@@ -5240,6 +5345,43 @@ mod tests {
         // printf, built in.
         let shell = run("printf 'a\\nb\\n'; printf '%s-%d|%5s|%-3d|%03d\\n' x 7 r 4 9; printf '%s\\n' one two");
         assert_eq!(shell.system.out, "a\nb\nx-7|    r|4  |009\none\ntwo\n");
+    }
+
+    /// A command substitution's bytes are kept, a byte that is not UTF-8
+    /// too, through a variable, field splitting and `printf` (sh-fixes-2).
+    #[test]
+    fn a_substitution_keeps_its_bytes() {
+        let with = |output: &[u8], script: &str| {
+            let mut shell = shell();
+            shell.system.byte_outputs.insert(String::from("printf"), output.to_vec());
+            shell.run(script);
+            shell.system.out_bytes
+        };
+        // "é" in UTF-8, and a lone byte that is not UTF-8.
+        assert_eq!(with(&[0xC3, 0xA9], "x=$(printf '\\303\\251'); printf '%s' \"$x\""), [0xC3, 0xA9]);
+        assert_eq!(with(&[0xFF], "x=$(printf '\\377'); printf '%s' \"$x\""), [0xFF]);
+        assert_eq!(with(&[0xFF], "printf '%s' \"$(printf '\\377')\""), [0xFF], "without a variable");
+        assert_eq!(with(&[0xC3], "x=$(printf '\\303'); printf '[%s]' $x"), [b'[', 0xC3, b']'], "a lone first byte, unquoted");
+        // Field splitting splits at spaces, never inside a kept byte; the
+        // trailing new line is taken off as before.
+        assert_eq!(with(&[0xFF, b' ', 0xFE, b'\n'], "for w in $(printf x); do printf '<%s>' \"$w\"; done"), [b'<', 0xFF, b'>', b'<', 0xFE, b'>']);
+        // echo writes it too; %c takes the kept byte whole; %.1s one character.
+        assert_eq!(with(&[0x80, b'a'], "echo $(printf x)"), [0x80, b'a', b'\n']);
+        assert_eq!(with(&[0x80, b'a'], "printf '%c|%.1s' \"$(printf x)\" \"$(printf x)\""), [0x80, b'|', 0x80]);
+        // U+10FF00's own UTF-8 (F4 8F BC 80) and U+10FFFF's come out as the
+        // same bytes: a real character of that range is kept as its bytes,
+        // never taken for a kept byte.
+        assert_eq!(with(&[0xF4, 0x8F, 0xBC, 0x80], "x=$(printf '\\364\\217\\274\\200'); printf '%s' \"$x\""), [0xF4, 0x8F, 0xBC, 0x80]);
+        assert_eq!(with(&[0xF4, 0x8F, 0xBF, 0xBF, 0xFF], "printf '%s' \"$(printf x)\""), [0xF4, 0x8F, 0xBF, 0xBF, 0xFF]);
+        // Text that is UTF-8 - é, the euro, a character just below the
+        // range - is unchanged, in the shell's text and out.
+        assert_eq!(with("é€\u{10FEFF}".as_bytes(), "printf '%s' \"$(printf x)\""), "é€\u{10FEFF}".as_bytes());
+        assert_eq!(text_from_bytes("é€ plain".as_bytes()), "é€ plain");
+        assert_eq!(text_from_bytes("\u{10FF00}".as_bytes()).chars().count(), 4, "a real U+10FF00: its four bytes, each kept");
+        assert_eq!(text_bytes(&text_from_bytes(b"plain \xE2\x82\xAC")), b"plain \xE2\x82\xAC");
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(text_bytes(&text_from_bytes(&all)), all);
+        assert_eq!(text_from_bytes(&[0xE2, 0x82]).chars().count(), 2, "a cut-off sequence: each byte kept");
     }
 
     /// sh-fixes-1 (MaK-WSL's finding): an octal escape is one byte, not
