@@ -50,10 +50,6 @@ K242 asked for the sound path a modern desktop has: the mixer at 48 kHz (what al
 
 3. **The USB speaker's "1 missed" per sound** (usb-iso-1's open question). *Evidence:* one batch a sound answered with completion code 13 (Short Packet) - 1/1/1 in usb-iso-1's boot, 0/0/1 in sound-4's first. *Cause:* QEMU's `usb-audio` takes an isochronous packet only if it is exactly its nominal size (`streambuf_put` in `hw/usb/dev-audio.c` returns 0 for any other size: 192 bytes, 48 frames); `usbaudio` sent each sound's last batch with its frames split as evenly as they go, so the last packet was short whenever a sound's frames at 48 kHz were not a multiple of 48 - and those under-a-millisecond frames were not heard. sound-4's numbers fit exactly: 24000 and 14400 frames (multiples of 48: no error) and 11999 (not: one). *Fix:* the last batch is padded with silence to whole packets (`pump`, under 1 ms); `usbaudio-test.sh` now asks for no missed batch at all. *Proof:* `usbaudio64-test` under the lock: `batches missed: 0/0/0`, and the WAV file's tone in QEMU's recording is now 250 ms long (240 ms before: its last, short packet had not been heard).
 
-## Testing note
-
-`audio64-test` and `usbaudio64-test` now expect the 48 kHz byte counts. A failure in "the driver played N bytes" with numbers near 44.1 kHz's (88200, 52920, 44096) means an old `mixer` in the image. The frequency-response test is the resampler's check; it takes about 2 s in a debug build (`cargo test` in `hda/`), 0.2 s in release.
-
 ## Written up, not built
 
 **MIDI** (K242's optional part). A small General-MIDI-ish synth as a program the mixer plays like any other stream: `midi FILE` reads a Standard MIDI File (format 0 and 1: the header, the tracks' delta times and the tempo meta event), and renders note-on/off events with a few voices per program (a sine and a square with an ADSR envelope; 16 channels, 24 voices, channel 10 as noise-based drums), integer-only like the resampler. The instrument map (128 programs) starts as 8 families each with one sound. A SoundFont reader is the later step. Host-testable: a file in, the rendered samples' pitches out (as `wav-tones.py` measures). Not built tonight: the resampler and sample sizes came first.
@@ -72,3 +68,7 @@ K242 asked for the sound path a modern desktop has: the mixer at 48 kHz (what al
 - Dither when 24 bits are cut to 16 (rounded now: below the 16-bit noise floor of real DACs, but audible in very quiet fades).
 - Recording at more than 16 bits (`record` and the HD Audio input stay 16-bit).
 - Real machines' quirk entries: the table has QEMU's only.
+
+## Testing note
+
+`audio64-test` and `usbaudio64-test` now expect the 48 kHz byte counts. A failure in "the driver played N bytes" with numbers near 44.1 kHz's (88200, 52920, 44096) means an old `mixer` in the image. The frequency-response test is the resampler's check; it takes about 2 s in a debug build (`cargo test` in `hda/`), 0.2 s in release.
